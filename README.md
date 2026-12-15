@@ -1,0 +1,40 @@
+# Aionios Engine
+
+A modular Rust runtime for games you can step, measure and replay without a window.
+
+The default build runs a game on the CPU. A game chooses a fixed tick rate and provides one state transition. Workers run independent worlds. Each world has one writer. Rendering, sampling, UI, input devices and wall time live outside that transition.
+
+## Start here
+
+Use Rust 1.99.1 or a compatible newer stable toolchain. The repository lockfile pins the tested dependency graph.
+
+```sh
+cargo test --locked
+cargo run --locked --example replay -p aion-replay
+sh tools/check-lighting.sh
+cargo run --release --locked -p aion-render3d --example light_lab -- artifacts/gpu
+```
+
+The first two commands run without graphics dependencies. The lighting script builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames. The last command needs a working wgpu adapter. It reads back the shader's output and checks PQ encoding, bounced light, light leakage and rejection of a broken shader.
+
+## Compose the game
+
+| Crate | Use it for |
+| --- | --- |
+| [aion-core](crates/aion-core/src/lib.rs) | Fixed ticks, ordered inputs, deterministic random streams and bounded batches. No third-party dependencies. |
+| [aion-replay](crates/aion-replay/src/lib.rs) | Versioned recordings, exact per-tick verification, checkpoint restore and first-divergence comparisons. |
+| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance and D65 gamut transforms. |
+| [aion-inspect](docs/Inspection.md) | Optional EXR and PNG inspection, numerical quality gates and a CPU lighting reference. |
+| [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, draw passes, validation scopes and windowless readback. |
+
+Depend directly on the crates your game uses. A 2D game can use simulation and replay without the 3D crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.
+
+## Verification
+
+- [Playback and checkpoints](docs/Replay.md) define which bytes have to agree, including ordered events.
+- [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls.
+- `cargo test --locked --workspace` exercises all CPU contracts. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing.
+- `rustup target add wasm32-unknown-unknown` and `cargo check --locked --target wasm32-unknown-unknown -p aion-render3d` check the web graphics build.
+- [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain and Mesa software Vulkan. It accepts Docker's CPU and memory limits.
+
+This is an early runtime. The lighting example is an offscreen one-bounce experiment. Passing it says nothing about an OS compositor, a physical panel or a game's frame rate. The renderer does not yet provide production display HDR, a full real-time GI system or a general scene editor. Game content lives in separate repositories.
