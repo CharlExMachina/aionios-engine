@@ -35,4 +35,4 @@ the checked-in output is compiled.
 The `generate` example links the library, so it needs the *current* output
 to compile. If a generator change ever writes output that does not compile,
 restore the last good files (`git checkout -- crates/aion-vk-sys/src/generated`)
-and run the fixed generator again.
+and run the corrected generator again.

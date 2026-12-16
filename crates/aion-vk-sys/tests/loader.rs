@@ -132,7 +132,7 @@ mod linux {
     }
 
     /// A real library without `vkGetInstanceProcAddr` is rejected, and is
-    /// closed again (review F5: the handle used to leak).
+    /// closed again: its handle is not left mapped.
     #[test]
     fn non_vulkan_library_is_rejected_and_unloaded() {
         // Any small system library this process has not mapped yet.

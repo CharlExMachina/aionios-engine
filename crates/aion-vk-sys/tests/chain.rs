@@ -70,9 +70,10 @@ fn prelinked_node_is_rejected_before_any_write() {
     assert!(fence.pNext.is_null(), "node's successor was modified");
 }
 
-/// VKG-01: `VkPresentInfoKHR.pNext` and `VkPresentIdKHR.pNext` both point at
-/// the same fence-info node. The old helper walked from `id` to the fence and
-/// wrote the fence's `pNext`, which made the fence point at itself.
+/// `VkPresentInfoKHR.pNext` and `VkPresentIdKHR.pNext` both point at the
+/// same fence-info node. Pushing `id` onto `present` must not write the
+/// fence's `pNext`: a helper that walked to the tail and appended there would
+/// make the fence point at itself.
 #[test]
 fn shared_tail_cannot_become_a_self_loop() {
     let mut fence = VkSwapchainPresentFenceInfoKHR::default();

@@ -3,7 +3,7 @@
 
 use aion_vk_sys::*;
 
-/// One value of each group of promoted-extension interactions (review F2).
+/// One value of each group of promoted-extension interactions.
 #[test]
 fn promoted_extension_interaction_bits() {
     // VK_KHR_synchronization2 + VK_EXT_mesh_shader
@@ -36,7 +36,7 @@ fn promoted_extension_interaction_bits() {
     assert_eq!(VkToolPurposeFlags::DEBUG_MARKERS_BIT_EXT.0, 1 << 6);
 }
 
-/// VKG-04: a tagged struct embedded by value gets its own `sType`.
+/// A tagged struct embedded by value gets its own `sType`.
 #[test]
 fn embedded_tagged_struct_has_its_own_stype() {
     let info = VkComputePipelineCreateInfo::default();
@@ -91,7 +91,7 @@ fn version_helpers_match_the_c_macros() {
     assert_eq!(VK_API_VERSION_1_0, 0x0040_0000);
     assert_eq!(VK_API_VERSION_1_3, 0x0040_3000);
     assert_eq!(VK_API_VERSION_1_4, 0x0040_4000);
-    assert!(VK_API_VERSION_1_3 < VK_API_VERSION_1_4);
+    const { assert!(VK_API_VERSION_1_3 < VK_API_VERSION_1_4) };
     assert_eq!(VK_HEADER_VERSION, 363);
     assert_eq!(
         VK_HEADER_VERSION_COMPLETE,

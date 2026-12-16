@@ -224,8 +224,8 @@ fn scanner_catches_fixtures() {
         std::fs::create_dir_all(to.parent().unwrap()).expect("mkdir");
         std::fs::copy(fixtures.join(fixture), &to).expect("copy fixture");
     };
-    // Where the review's probes put them: a test file outside tests/generated
-    // and the library itself.
+    // A test file outside tests/generated, the library itself, a nested
+    // example, the manifest and an unknown file type.
     place("abi_extra.rs.txt", "tests/abi_extra.rs");
     place("lib_extra.rs.txt", "src/lib_extra.rs");
     place("xfuncs.rs.txt", "examples/deep/nested/xfuncs.rs");

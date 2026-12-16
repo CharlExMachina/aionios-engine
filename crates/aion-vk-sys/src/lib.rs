@@ -144,8 +144,8 @@ pub unsafe trait VkExtends<Base> {}
 
 /// Link one detached structure in front of `base`'s `pNext` chain.
 ///
-/// Afterwards `base.pNext` points at `next`, and `next.pNext` holds the old
-/// value of `base.pNext`. Only the two structures passed by `&mut` are
+/// Afterwards `base.pNext` points at `next`, and `next.pNext` holds the value
+/// `base.pNext` had before the call. Only the two structures passed by `&mut` are
 /// written; no pointer found in a chain is ever written through, so a chain
 /// made of shared or read-only structures is never modified. Only allowed
 /// for structures the registry says may extend `base`. Several pushes

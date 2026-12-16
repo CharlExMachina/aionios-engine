@@ -55,7 +55,7 @@ fn vendored_registry_is_the_pinned_version() {
     );
 }
 
-// Generator hygiene (review F6).
+// Generator hygiene.
 
 #[test]
 fn bitwise_not_constants_parse_strictly() {
@@ -276,7 +276,7 @@ fn every_promoted_interaction_in_vk_xml_is_generated() {
     assert!(checked >= PROMOTED_INTERACTIONS.len());
 }
 
-// Defaults of embedded tagged structs (review VKG-04).
+// Defaults of embedded tagged structs.
 
 /// Independent walk of vk.xml: every by-value member of a generated struct
 /// whose type is a tagged struct (has an `sType` value) must be listed in
