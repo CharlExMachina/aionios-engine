@@ -47,7 +47,9 @@ A backend records a path that provides the feature with `Capability::select` and
 
 `event::Timed` pairs an event with `at_us`, microseconds in the host's `TimeDomain`: `CLOCK_MONOTONIC` on Linux, Mach uptime on macOS, `performance.now()` in browsers. A backend's `host_time_us` reads the same clock, so "now" and event times compare directly. Timestamps order local input only and never enter simulation state.
 
-On macOS, `aion_metal::keycode` maps virtual key codes to `Key`, `Event::portable` converts one event and `Window::poll_portable` drains portable events.
+`Key::from_hid_usage` also accepts HID usage 0x32 (Non-US #) as `Backslash`, as the W3C table does; `Key::hid_usage` always gives 0x31.
+
+On macOS, `aion_metal::keycode` maps virtual key codes to `Key` and `Window::poll_portable` drains portable events. It translates each AppKit `flagsChanged` event with `aion_metal::modifiers` before Shift is merged, so left and right Shift, Control, Option and Command each report their own press and release, and held modifiers are forgotten on focus loss. `Event::portable` converts one event of the legacy stream, where both Shift keys are already merged under code 56 and the other modifiers are absent. The AppKit host cannot yet query whether the keyboard is ISO, so ISO keyboards report `Backquote` and `IntlBackslash` swapped. `keycode::key_on` applies the ISO swap for a host that knows the layout, and the native code is always kept.
 
 ## Drawable checks
 

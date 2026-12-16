@@ -278,8 +278,15 @@ keys! {
 }
 
 impl Key {
-    /// The key for a USB HID keyboard-page usage ID.
+    /// The key for a USB HID keyboard-page usage ID, or `None` for a usage
+    /// with no key here.
+    ///
+    /// Usage 0x32 (Keyboard Non-US # and ~) is accepted as an alias of
+    /// [`Key::Backslash`]: W3C UI Events (§ 2.1.4) assigns both it and 0x31
+    /// to `Backslash`, the key above Enter on US and ISO keyboards. The
+    /// reverse mapping, [`Key::hid_usage`], always gives 0x31.
     pub fn from_hid_usage(usage: u16) -> Option<Self> {
+        let usage = if usage == 0x32 { 0x31 } else { usage };
         Self::ALL
             .iter()
             .copied()
@@ -325,5 +332,27 @@ mod tests {
         assert_eq!(Key::from_code("keyw"), None);
         assert!(serde_json::from_str::<Key>("\"NotAKey\"").is_err());
         assert_eq!(Key::Fn.hid_usage(), None);
+    }
+
+    #[test]
+    fn hid_usages_match_fixed_fixtures() {
+        // Independent of the table round trip: values from the HID usage
+        // tables (keyboard page 0x07) and W3C UI Events.
+        for (usage, key) in [
+            (0x04, Key::KeyA),
+            (0x1A, Key::KeyW),
+            (0x31, Key::Backslash),
+            (0x32, Key::Backslash),
+            (0x35, Key::Backquote),
+            (0x64, Key::IntlBackslash),
+            (0x87, Key::IntlRo),
+            (0xE5, Key::ShiftRight),
+        ] {
+            assert_eq!(Key::from_hid_usage(usage), Some(key), "{usage:#x}");
+        }
+        assert_eq!(Key::Backslash.hid_usage(), Some(0x31));
+        for usage in [0x00, 0x01, 0x03, 0x74, 0xE8, 0xFFFF] {
+            assert_eq!(Key::from_hid_usage(usage), None, "{usage:#x}");
+        }
     }
 }

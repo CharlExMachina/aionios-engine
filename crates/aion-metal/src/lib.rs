@@ -10,6 +10,8 @@
 //!   `aion_color::output::View` and a readback check of the real drawable.
 //! * [`timing`] collects GPU pass timestamps without stalling the frame loop.
 //! * [`keycode`] maps macOS virtual key codes to portable physical keys.
+//! * [`modifiers`] turns AppKit `flagsChanged` events into per-side
+//!   modifier key presses and releases.
 //!
 //! API-neutral records (timing, HDR selection, output and capability
 //! reports, portable events, the CPU reference and pixel checks) live in
@@ -22,6 +24,7 @@ pub mod device;
 pub mod display;
 pub mod frames;
 pub mod keycode;
+pub mod modifiers;
 pub mod present;
 pub mod timing;
 #[cfg(target_os = "macos")]

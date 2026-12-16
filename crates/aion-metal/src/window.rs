@@ -12,12 +12,12 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CAMetalLayer;
 
-use crate::keycode;
+use crate::{keycode, modifiers::Modifiers};
 use aion_present::event::WindowEvent;
 
 /// The AppKit event as this host has always delivered it. Use
-/// [`Event::portable`] or [`Window::poll_portable`] for the API-neutral
-/// [`WindowEvent`] with physical [`aion_present::Key`] codes.
+/// [`Window::poll_portable`] for the API-neutral [`WindowEvent`] with
+/// physical [`aion_present::Key`] codes, including per-side modifiers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// `code` is the macOS virtual key code; `text` the produced characters.
@@ -54,6 +54,18 @@ impl Event {
     /// The API-neutral event. Key codes are mapped with [`keycode::key`];
     /// unknown codes become [`aion_present::Key::Unidentified`] and keep the
     /// native code for diagnostics.
+    ///
+    /// An `Event` from [`Window::poll`] or [`Window::poll_timed`] has
+    /// already lost modifier detail: both Shift keys arrive as one merged
+    /// modifier under code 56 (so right Shift converts to `ShiftLeft`, and
+    /// with both held only the first press and last release appear), and
+    /// Control, Option and Command changes are not reported at all. Use
+    /// [`Window::poll_portable`], which translates modifier events before
+    /// that merge.
+    ///
+    /// Keys are mapped with the ANSI table: on ISO keyboards the keys
+    /// reported as 0x0A and 0x32 come out swapped (see
+    /// [`keycode::key_on`]).
     pub fn portable(&self) -> WindowEvent {
         match self {
             Self::Key {
@@ -86,7 +98,15 @@ pub struct Window {
     layer: Retained<CAMetalLayer>,
     open: bool,
     focused: bool,
-    shift: bool,
+    modifiers: Modifiers,
+}
+
+/// One translated AppKit event, routed to the legacy stream, the portable
+/// stream or both.
+enum Item {
+    Both(Event),
+    Legacy(Event),
+    Portable(WindowEvent),
 }
 
 /// What the `CAMetalLayer` carries after the surface was configured.
@@ -155,7 +175,7 @@ impl Window {
             layer,
             open: true,
             focused: false,
-            shift: false,
+            modifiers: Modifiers::default(),
         })
     }
 
@@ -222,17 +242,14 @@ impl Window {
         self.open && self.app.isActive() && self.window.isKeyWindow() && !self.hidden()
     }
 
-    fn focus_change(&mut self, emit: &mut impl FnMut(Timed)) {
+    fn focus_change(&mut self, emit: &mut impl FnMut(u64, Item)) {
         let focused = self.focused();
         if focused != self.focused {
             self.focused = focused;
             if !focused {
-                self.shift = false;
+                self.modifiers.clear();
             }
-            emit(Timed {
-                at_us: Self::uptime_us(),
-                event: Event::Focus(focused),
-            });
+            emit(Self::uptime_us(), Item::Both(Event::Focus(focused)));
         }
     }
 
@@ -258,12 +275,23 @@ impl Window {
     }
 
     /// Drain events as API-neutral [`WindowEvent`]s with the same
-    /// timestamps and order as [`Window::poll_timed`].
+    /// timestamps as [`Window::poll_timed`]. Modifier keys are translated
+    /// from each `flagsChanged` event before Shift is merged, so every
+    /// physical Shift, Control, Option and Command key reports its own
+    /// press and release ([`crate::modifiers`]); held modifiers are
+    /// forgotten on focus loss. Other events match [`Event::portable`].
+    ///
+    /// Both drain methods share one modifier state, so a host may switch
+    /// between them.
     pub fn poll_portable(&mut self, mut emit: impl FnMut(aion_present::Timed)) {
-        self.poll_timed(|t| {
-            emit(aion_present::Timed {
-                event: t.event.portable(),
-                at_us: t.at_us,
+        objc2::rc::autoreleasepool(|_| {
+            self.poll_once(&mut |at_us, item| {
+                let event = match item {
+                    Item::Both(e) => e.portable(),
+                    Item::Portable(e) => e,
+                    Item::Legacy(_) => return,
+                };
+                emit(aion_present::Timed { event, at_us })
             })
         });
     }
@@ -271,10 +299,15 @@ impl Window {
     /// Drain events without allocating a second vector. A host should
     /// handle unexpected clock skew before inserting into its input queue.
     pub fn poll_timed(&mut self, mut emit: impl FnMut(Timed)) {
-        objc2::rc::autoreleasepool(|_| self.poll_once(&mut emit));
+        objc2::rc::autoreleasepool(|_| {
+            self.poll_once(&mut |at_us, item| match item {
+                Item::Both(event) | Item::Legacy(event) => emit(Timed { event, at_us }),
+                Item::Portable(_) => {}
+            })
+        });
     }
 
-    fn poll_once(&mut self, emit: &mut impl FnMut(Timed)) {
+    fn poll_once(&mut self, emit: &mut impl FnMut(u64, Item)) {
         self.focus_change(emit);
         loop {
             let event: Option<Retained<NSEvent>> = unsafe {
@@ -288,21 +321,24 @@ impl Window {
             let Some(event) = event else { break };
             let kind = event.r#type();
             let at_us = (event.timestamp() * 1e6).round() as u64;
-            let mut send = |event| emit(Timed { at_us, event });
+            let mut send = |item| emit(at_us, item);
             match kind {
                 NSEventType::FlagsChanged => {
-                    // Both shift keys form a single logical modifier. Its
-                    // up edge follows the last lift, independent of side.
-                    let down = event.modifierFlags().contains(NSEventModifierFlags::Shift);
-                    if down != self.shift {
-                        self.shift = down;
-                        send(Event::Key {
+                    let flags = event.modifierFlags().0 as u64;
+                    // Legacy: both shift keys form a single logical
+                    // modifier. Its up edge follows the last lift,
+                    // independent of side.
+                    if let Some(down) = self.modifiers.legacy_shift(flags) {
+                        send(Item::Legacy(Event::Key {
                             code: 56,
                             down,
                             repeat: false,
                             text: String::new(),
-                        });
+                        }));
                     }
+                    // Portable: one edge per physical key.
+                    self.modifiers
+                        .flags_changed(event.keyCode(), flags, |e| send(Item::Portable(e.event())));
                 }
                 NSEventType::KeyDown | NSEventType::KeyUp => {
                     let down = kind == NSEventType::KeyDown;
@@ -314,14 +350,20 @@ impl Window {
                         .modifierFlags()
                         .contains(NSEventModifierFlags::Command);
                     if command && down && (text == "q" || text == "w") {
-                        send(Event::Quit);
+                        send(Item::Both(Event::Quit));
                     } else {
-                        send(Event::Key {
+                        // TODO(iso): on ISO keyboards AppKit reports the
+                        // keys at 0x0A and 0x32 swapped. Normalising needs
+                        // the hardware layout (Carbon `KBGetLayoutType(
+                        // LMGetKbdType())`), which objc2 does not bind;
+                        // until a reviewed FFI binding exists the ANSI
+                        // table is used. See `keycode::key_on`.
+                        send(Item::Both(Event::Key {
                             code: event.keyCode(),
                             down,
                             repeat: down && event.isARepeat(),
                             text,
-                        });
+                        }));
                     }
                     continue;
                 }
@@ -335,11 +377,11 @@ impl Window {
                         NSEventType::LeftMouseUp => Phase::Up,
                         _ => Phase::Drag,
                     };
-                    send(Event::Pointer {
+                    send(Item::Both(Event::Pointer {
                         x: p.x,
                         y: h - p.y,
                         phase,
-                    });
+                    }));
                 }
                 _ => {}
             }
@@ -349,10 +391,7 @@ impl Window {
         self.focus_change(emit);
         if self.open && !self.is_open() {
             self.open = false;
-            emit(Timed {
-                event: Event::Quit,
-                at_us: Self::uptime_us(),
-            });
+            emit(Self::uptime_us(), Item::Both(Event::Quit));
         }
     }
 
