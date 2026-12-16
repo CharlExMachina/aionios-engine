@@ -121,6 +121,25 @@ impl Ctx<'_, '_> {
         }
     }
 
+    /// True when `name` is a struct (not a union) whose `Default` is not all
+    /// zeros: it has an `sType` value, or embeds such a struct by value.
+    fn needs_default(&self, name: &str) -> bool {
+        match self.kind(name) {
+            Some(TypeKind::Alias(t)) => self.needs_default(t),
+            Some(TypeKind::Struct {
+                members,
+                union: false,
+                ..
+            }) => members.iter().any(|m| {
+                (m.name == "sType" && m.values.is_some())
+                    || (m.ty.ptrs.is_empty()
+                        && m.bitfield.is_none()
+                        && self.needs_default(&m.ty.base))
+            }),
+            _ => false,
+        }
+    }
+
     fn src(&self, name: &str) -> String {
         self.sel
             .type_source
@@ -345,7 +364,8 @@ pub fn emit(sel: &Selection) -> Result<Vec<GeneratedFile>, String> {
     let handles = emit_handles(&ctx, &ordered, &mut abi)?;
     let enums = emit_enums(&ctx, &ordered, &resolved, &mut abi);
     let bitmasks = emit_bitmasks(&ctx, &ordered, &resolved, &mut abi);
-    let structs = emit_structs(&ctx, &ordered, &mut abi)?;
+    let mut nested = Vec::new();
+    let structs = emit_structs(&ctx, &ordered, &mut abi, &mut nested)?;
     let aliases = emit_aliases(&ctx, &ordered);
     let funcpointers = emit_funcpointers(&ctx, &ordered);
     let commands = emit_commands(&ctx);
@@ -445,7 +465,23 @@ pub fn emit(sel: &Selection) -> Result<Vec<GeneratedFile>, String> {
             path: "tests/generated/abi_layout.rs",
             contents: abi_rs,
         },
+        GeneratedFile {
+            path: "tests/generated/nested_defaults.rs",
+            contents: render_nested(&nested),
+        },
     ])
+}
+
+/// `tests/generated/nested_defaults.rs`: one `nested_default!(Struct, field,
+/// FieldType)` per embedded struct member that needs its own `Default`.
+fn render_nested(lines: &[String]) -> String {
+    let mut r = String::from(HEADER);
+    r.push_str("// Embedded struct members whose type needs its own `Default`; included by tests/api.rs.\n{\n");
+    for l in lines {
+        writeln!(r, "    {l}").unwrap();
+    }
+    r.push_str("}\n");
+    r
 }
 
 fn file_start(doc: &str) -> String {
@@ -728,9 +764,14 @@ fn bitfield_groups(members: &[Member]) -> Result<Vec<Vec<&Member>>, String> {
     Ok(out)
 }
 
-fn emit_structs(ctx: &Ctx, ordered: &[&str], abi: &mut Abi) -> Result<String, String> {
+fn emit_structs(
+    ctx: &Ctx,
+    ordered: &[&str],
+    abi: &mut Abi,
+    nested: &mut Vec<String>,
+) -> Result<String, String> {
     let mut s = file_start(
-        "Structures and unions, `#[repr(C)]`. `Default` zeroes every field and sets `sType`.",
+        "Structures and unions, `#[repr(C)]`. `Default` zeroes every field and sets `sType`,\n//! including the `sType` of a tagged struct embedded by value. A union's `Default` is all\n//! zeros: pick the variant and set its `sType` yourself.",
     );
     for name in ordered {
         let Some(TypeKind::Struct {
@@ -787,15 +828,39 @@ fn emit_structs(ctx: &Ctx, ordered: &[&str], abi: &mut Abi) -> Result<String, St
             .filter(|m| m.name == "sType")
             .and_then(|m| m.values.as_deref())
             .map(|v| v.split(',').next().unwrap_or(v));
+        // Embedded structs that need their own `Default` (unions are left
+        // zeroed: the caller picks the variant).
+        let mut inits = Vec::new();
+        if !*union {
+            for m in members {
+                if m.bitfield.is_none() && m.ty.ptrs.is_empty() && ctx.needs_default(&m.ty.base) {
+                    let mut init = "Default::default()".to_string();
+                    for _ in &m.ty.arrays {
+                        init = format!("core::array::from_fn(|_| {init})");
+                    }
+                    inits.push(format!("{} = {init}", ident(&m.name)));
+                    nested.push(format!(
+                        "nested_default!({name}, {}, {});",
+                        ident(&m.name),
+                        ctx.field_type(&m.ty)
+                    ));
+                }
+            }
+        }
+        let inits = if inits.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", inits.join(", "))
+        };
         match stype {
             Some(v) => {
                 let (owner, rust) = ctx
                     .value_names
                     .get(v)
                     .ok_or_else(|| format!("{name}: sType value {v} not generated"))?;
-                writeln!(s, "vk_tagged!({name}, {owner}::{rust});").unwrap();
+                writeln!(s, "vk_tagged!({name}, {owner}::{rust}{inits});").unwrap();
             }
-            None => writeln!(s, "vk_zeroed_default!({name});").unwrap(),
+            None => writeln!(s, "vk_zeroed_default!({name}{inits});").unwrap(),
         }
         for base in extends {
             if ctx.sel.types.contains(base) {

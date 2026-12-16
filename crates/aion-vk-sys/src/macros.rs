@@ -164,7 +164,9 @@ macro_rules! vk_bitmask {
     };
 }
 
-/// `Default` for a struct without `sType`: all fields zero / null / `None`.
+/// `Default` for a struct or union without `sType`: all fields zero / null /
+/// `None`, except the listed fields (embedded structs that need their own
+/// `Default`; never used for unions).
 macro_rules! vk_zeroed_default {
     ($name:ident) => {
         impl Default for $name {
@@ -176,16 +178,29 @@ macro_rules! vk_zeroed_default {
             }
         }
     };
+    ($name:ident; $($field:ident = $init:expr),+) => {
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    $($field: $init,)+
+                    // SAFETY: see the first arm.
+                    ..unsafe { core::mem::zeroed() }
+                }
+            }
+        }
+    };
 }
 
 /// `Default` (zeroed, with `sType` set) and `VkTaggedStructure` for a struct
-/// that starts with `sType`/`pNext`.
+/// that starts with `sType`/`pNext`. Listed fields are embedded structs that
+/// need their own `Default` (an embedded tagged struct gets its own `sType`).
 macro_rules! vk_tagged {
-    ($name:ident, $stype:expr) => {
+    ($name:ident, $stype:expr $(; $($field:ident = $init:expr),+)?) => {
         impl Default for $name {
             fn default() -> Self {
                 Self {
                     sType: $stype,
+                    $($($field: $init,)+)?
                     // SAFETY: see `vk_zeroed_default`.
                     ..unsafe { core::mem::zeroed() }
                 }

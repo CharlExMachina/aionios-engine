@@ -32,6 +32,14 @@
 //! - C bitfields (only `VkAccelerationStructureInstanceKHR`) are packed into one
 //!   `u32` per 32 bits, named `first_and_second`.
 //!
+//! # Defaults
+//!
+//! `Default` zeroes every field and sets `sType`, also in a tagged struct
+//! embedded by value (`VkComputePipelineCreateInfo::stage` starts as
+//! `PIPELINE_SHADER_STAGE_CREATE_INFO`). A union's `Default` is all zeros: when
+//! a union variant is a tagged struct, pick the variant and set its `sType`
+//! yourself.
+//!
 //! # Guarantees
 //!
 //! Struct and union layouts, enum values and constants are checked against

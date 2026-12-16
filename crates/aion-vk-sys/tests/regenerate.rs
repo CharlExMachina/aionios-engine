@@ -19,16 +19,19 @@ fn generated_sources_match_generator_output() {
             Err(e) => stale.push(format!("{} unreadable: {e}", f.path)),
         }
     }
-    // No stray files: everything in src/generated/ must come from the generator.
-    for entry in std::fs::read_dir(root.join("src/generated")).expect("list src/generated") {
-        let name = entry
-            .expect("dir entry")
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
-        let rel = format!("src/generated/{name}");
-        if !files.iter().any(|f| f.path == rel) {
-            stale.push(format!("{rel} is not produced by the generator"));
+    // No stray files: everything in the generated directories must come
+    // from the generator.
+    for dir in ["src/generated", "tests/generated"] {
+        for entry in std::fs::read_dir(root.join(dir)).expect("list generated dir") {
+            let name = entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            let rel = format!("{dir}/{name}");
+            if !files.iter().any(|f| f.path == rel) {
+                stale.push(format!("{rel} is not produced by the generator"));
+            }
         }
     }
     assert!(
@@ -271,4 +274,104 @@ fn every_promoted_interaction_in_vk_xml_is_generated() {
     );
     println!("promoted-extension interactions: {checked} items, all generated");
     assert!(checked >= PROMOTED_INTERACTIONS.len());
+}
+
+// Defaults of embedded tagged structs (review VKG-04).
+
+/// Independent walk of vk.xml: every by-value member of a generated struct
+/// whose type is a tagged struct (has an `sType` value) must be listed in
+/// `tests/generated/nested_defaults.rs`, which drives the `Default` check in
+/// `tests/api.rs`.
+#[test]
+fn every_embedded_tagged_member_is_listed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let xml = std::fs::read_to_string(root.join("registry/vk.xml")).expect("read registry/vk.xml");
+    let structs = std::fs::read_to_string(root.join("src/generated/structs.rs")).expect("structs");
+    let listed = std::fs::read_to_string(root.join("tests/generated/nested_defaults.rs"))
+        .unwrap_or_default();
+    let doc = roxmltree::Document::parse(&xml).expect("parse vk.xml");
+    let api_ok = |n: roxmltree::Node| {
+        n.attribute("api")
+            .is_none_or(|a| a.split(',').any(|x| x == "vulkan"))
+    };
+    let types: Vec<roxmltree::Node> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("type") && n.parent().is_some_and(|p| p.has_tag_name("types")))
+        .filter(|n| api_ok(*n))
+        .collect();
+    let find = |name: &str| {
+        types
+            .iter()
+            .find(|t| t.attribute("name") == Some(name))
+            .copied()
+    };
+    let resolve = |mut name: String| {
+        for _ in 0..8 {
+            match find(&name).and_then(|t| t.attribute("alias")) {
+                Some(a) => name = a.to_string(),
+                None => break,
+            }
+        }
+        name
+    };
+    let tagged = |name: &str| {
+        find(name).is_some_and(|t| {
+            t.attribute("category") == Some("struct")
+                && t.children().any(|m| {
+                    m.has_tag_name("member")
+                        && m.attribute("values").is_some()
+                        && m.children()
+                            .any(|c| c.has_tag_name("name") && c.text() == Some("sType"))
+                })
+        })
+    };
+    let mut expected = Vec::new();
+    for t in &types {
+        let Some(name) = t.attribute("name") else {
+            continue;
+        };
+        if t.attribute("category") != Some("struct")
+            || !structs.contains(&format!("pub struct {name} {{"))
+        {
+            continue;
+        }
+        for m in t
+            .children()
+            .filter(|c| c.has_tag_name("member") && api_ok(*c))
+        {
+            let text: String = m.descendants().filter_map(|d| d.text()).collect();
+            if text.contains('*') {
+                continue;
+            }
+            let ty = m
+                .children()
+                .find(|c| c.has_tag_name("type"))
+                .and_then(|c| c.text())
+                .unwrap_or("");
+            let field = m
+                .children()
+                .find(|c| c.has_tag_name("name"))
+                .and_then(|c| c.text())
+                .unwrap_or("");
+            if tagged(&resolve(ty.to_string())) {
+                expected.push(format!("nested_default!({name}, {field}, "));
+            }
+        }
+    }
+    let missing: Vec<&String> = expected
+        .iter()
+        .filter(|e| !listed.contains(e.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "embedded tagged members not covered: {missing:?}"
+    );
+    assert!(
+        !expected.is_empty(),
+        "found no embedded tagged members in vk.xml"
+    );
+    println!(
+        "embedded tagged struct members: {} found, all listed",
+        expected.len()
+    );
 }
