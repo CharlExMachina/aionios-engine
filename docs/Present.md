@@ -47,6 +47,13 @@ A backend records a path that provides the feature with `Capability::select` and
 
 `event::Timed` pairs an event with `at_us`, microseconds in the host's `TimeDomain`: `CLOCK_MONOTONIC` on Linux, Mach uptime on macOS, `performance.now()` in browsers. A backend's `host_time_us` reads the same clock, so "now" and event times compare directly. Timestamps order local input only and never enter simulation state.
 
+A `TimeDomain` is a normalised result: the adapter converts every stamp into it before labelling it. On Linux that takes work:
+
+- Wayland input events carry 32-bit milliseconds with an undefined base that wrap after about 49.7 days. Widening them loses order at the wrap. `event::WrappingMillis` extends them to a continuous count, and the adapter maps that to `CLOCK_MONOTONIC` by an offset measured on receipt, or uses the observation time.
+- `wp_presentation` feedback uses the clock its `clock_id` event names, and Vulkan present timing reports a time domain per result. `TimeDomain::from_clock_id` accepts only `CLOCK_MONOTONIC`. A stage in any other clock is converted, or left `None` in `PresentTime` with a reason.
+
+`PresentTime::ordered` accepts missing stages, so a proof also checks that the stages it relies on are present and that `source` is `hardware`.
+
 `Key::from_hid_usage` also accepts HID usage 0x32 (Non-US #) as `Backslash`, as the W3C table does; `Key::hid_usage` always gives 0x31.
 
 On macOS, `aion_metal::keycode` maps virtual key codes to `Key` and `Window::poll_portable` drains portable events. It translates each AppKit `flagsChanged` event with `aion_metal::modifiers` before Shift is merged, so left and right Shift, Control, Option and Command each report their own press and release, and held modifiers are forgotten on focus loss. `Event::portable` converts one event of the legacy stream, where both Shift keys are already merged under code 56 and the other modifiers are absent. The AppKit host cannot yet query whether the keyboard is ISO, so ISO keyboards report `Backquote` and `IntlBackslash` swapped. `keycode::key_on` applies the ISO swap for a host that knows the layout, and the native code is always kept.

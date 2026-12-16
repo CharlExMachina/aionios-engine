@@ -65,29 +65,92 @@ pub enum WindowEvent {
 /// An event with its host timestamp.
 ///
 /// `at_us` is microseconds in the host's [`TimeDomain`]: the event's own
-/// timestamp where the platform supplies one, otherwise the time it was
-/// observed. Each backend's `host_time_us()` reads the same clock, so
-/// "now" and event times are directly comparable. Hosts use it only to
-/// order local input, never as simulation state.
+/// timestamp where the platform supplies one *and* the adapter has mapped
+/// it into that domain, otherwise the time it was observed. Each backend's
+/// `host_time_us()` reads the same clock, so "now" and event times are
+/// directly comparable. Hosts use it only to order local input, never as
+/// simulation state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Timed<E = WindowEvent> {
+    /// The event.
     pub event: E,
+    /// Microseconds in the host's [`TimeDomain`].
     pub at_us: u64,
 }
 
 /// The clock a timestamp is expressed in.
+///
+/// A domain is a *normalised result*: every value labelled with it has
+/// already been converted into that clock by the adapter. A raw platform
+/// stamp is not in a domain just because its documentation mentions one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TimeDomain {
-    /// Linux `CLOCK_MONOTONIC`: Wayland input and presentation times, DRM
-    /// vblank timestamps and calibrated Vulkan timestamps.
+    /// Linux `CLOCK_MONOTONIC`, after normalisation by the adapter:
+    ///
+    /// * Wayland input events carry 32-bit milliseconds with an undefined
+    ///   base that wrap after about 49.7 days. Never widen them directly:
+    ///   unwrap with [`WrappingMillis`] and map them to `CLOCK_MONOTONIC`
+    ///   by an offset measured on receipt, or use the observation time.
+    /// * `wp_presentation` feedback is in the clock its `clock_id` event
+    ///   advertises, and Vulkan present timing reports a time domain per
+    ///   result. Check both ([`TimeDomain::from_clock_id`]); convert a
+    ///   stamp from another clock or leave that stage out (`None`) and
+    ///   record why, never label it `Monotonic`.
+    /// * DRM vblank timestamps and Vulkan timestamps mapped through
+    ///   calibration to `CLOCK_MONOTONIC` qualify as they are.
     Monotonic,
     /// Apple `mach_absolute_time` uptime: `NSEvent.timestamp`,
     /// `NSProcessInfo.systemUptime`, `CACurrentMediaTime`.
     MachAbsolute,
     /// The browser's `performance.now()` time origin.
     Performance,
+}
+
+impl TimeDomain {
+    /// The domain for a Linux `clockid_t`, as advertised by
+    /// `wp_presentation.clock_id`: `CLOCK_MONOTONIC` (1) is
+    /// [`TimeDomain::Monotonic`]. Every other clock (`CLOCK_REALTIME`,
+    /// `CLOCK_MONOTONIC_RAW`, `CLOCK_BOOTTIME`, ...) gives `None`: its
+    /// stamps must be converted or omitted, not compared with monotonic
+    /// ones.
+    pub const fn from_clock_id(clock_id: u32) -> Option<Self> {
+        match clock_id {
+            1 => Some(Self::Monotonic),
+            _ => None,
+        }
+    }
+}
+
+/// Extends wrapping 32-bit millisecond stamps (Wayland input `time`) to a
+/// continuous count, so ordering survives the wrap.
+///
+/// The first stamp is returned unchanged. Each later stamp is placed within
+/// ±2³¹ ms of the newest stamp seen so far, so a stamp just after a wrap
+/// lands after it and an older, late stamp lands before it without moving
+/// the newest. The result is still in the source's undefined base; the
+/// adapter maps it to its [`TimeDomain`] by an offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WrappingMillis {
+    newest: Option<i64>,
+}
+
+impl WrappingMillis {
+    /// The continuous value of `stamp`, in milliseconds.
+    pub fn extend(&mut self, stamp: u32) -> i64 {
+        let Some(newest) = self.newest else {
+            self.newest = Some(i64::from(stamp));
+            return i64::from(stamp);
+        };
+        // Signed distance from the newest stamp, modulo 2^32.
+        let delta = stamp.wrapping_sub(newest as u32) as i32;
+        let value = newest + i64::from(delta);
+        if value > newest {
+            self.newest = Some(value);
+        }
+        value
+    }
 }
 
 macro_rules! keys {
@@ -353,6 +416,46 @@ mod tests {
         assert_eq!(Key::Backslash.hid_usage(), Some(0x31));
         for usage in [0x00, 0x01, 0x03, 0x74, 0xE8, 0xFFFF] {
             assert_eq!(Key::from_hid_usage(usage), None, "{usage:#x}");
+        }
+    }
+
+    #[test]
+    fn wrapping_millis_keep_order_across_the_wrap() {
+        let mut w = WrappingMillis::default();
+        let start = u32::MAX - 15;
+        assert_eq!(w.extend(start), i64::from(start));
+        let after = w.extend(16);
+        assert_eq!(after, i64::from(u32::MAX) + 17);
+        assert!(after > i64::from(start));
+        // Naively widening the same stamps reverses their order.
+        assert!(u64::from(16u32) < u64::from(start));
+        // A late event from before the wrap stays before it.
+        let late = w.extend(u32::MAX - 7);
+        assert_eq!(late, i64::from(u32::MAX) - 7);
+        assert!(late < after);
+        // The newest did not move back: the next stamp continues from it.
+        assert_eq!(w.extend(20), after + 4);
+        // Equal stamps are equal.
+        assert_eq!(w.extend(20), after + 4);
+        // A second wrap.
+        let mut w = WrappingMillis::default();
+        let mut t = 0u32;
+        let mut last = w.extend(t);
+        for _ in 0..10 {
+            t = t.wrapping_add(1 << 30);
+            let v = w.extend(t);
+            assert_eq!(v - last, 1 << 30);
+            last = v;
+        }
+        assert!(last > i64::from(u32::MAX) * 2);
+    }
+
+    #[test]
+    fn only_clock_monotonic_is_the_monotonic_domain() {
+        assert_eq!(TimeDomain::from_clock_id(1), Some(TimeDomain::Monotonic));
+        // CLOCK_REALTIME, CLOCK_MONOTONIC_RAW, CLOCK_BOOTTIME, unknown.
+        for id in [0, 4, 7, 11, u32::MAX] {
+            assert_eq!(TimeDomain::from_clock_id(id), None, "{id}");
         }
     }
 }

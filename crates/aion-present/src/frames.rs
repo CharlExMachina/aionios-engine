@@ -172,7 +172,10 @@ pub struct PresentFlags {
 pub struct PresentTime {
     /// The frame (present) ID, the same ID as the matching [`FrameTime`].
     pub frame: u64,
-    /// Clock all timestamps in this record are expressed in.
+    /// Clock all timestamps in this record are expressed in, after
+    /// normalisation (see [`TimeDomain::Monotonic`]). A stage observed in a
+    /// clock that cannot be converted is left `None`, with the reason
+    /// recorded by the backend.
     pub domain: TimeDomain,
     /// The presentation engine finished the queue operations for this
     /// present (Vulkan `QUEUE_OPERATIONS_END`).
@@ -214,7 +217,9 @@ impl PresentTime {
     /// for every pair that is present. `gpu_end_ns` must be in the same
     /// domain (for example GPU timestamps mapped through calibration).
     /// Missing values are not violations; a discarded frame that claims a
-    /// first pixel is.
+    /// first pixel is. Because missing data passes, a proof must also check
+    /// that the stages it relies on are present and that `source` is
+    /// [`TimingSource::Hardware`].
     pub fn ordered(&self, gpu_end_ns: Option<u64>) -> bool {
         let chain = [gpu_end_ns, self.queue_ops_end_ns, self.first_pixel_out_ns];
         let mut last = None;
