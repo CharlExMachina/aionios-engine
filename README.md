@@ -28,6 +28,7 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
 | [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, indexed meshes, full-screen draws, SDR and HDR transforms, validation scopes and windowless readback. |
+| [aion-profile](docs/Profiling.md) | Optional GPU budget checks, per-section timings and offline re-analysis. |
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
 
 Depend directly on the crates your game uses. A 2D game can use simulation and replay without the 3D crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.
@@ -43,6 +44,10 @@ aionios capture --project tools/capture-test --size 640x360
 ```
 
 The default is HDR. The tool checks the encoder and adapter first and reports the reason for any SDR fallback. Use `--color hdr` to make that a hard failure. The command prints a JSON result with a capture ID, local movie path and actual output signal. For HDR it also returns measured light levels and a false-color map. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how to pin a tool version independently of gameplay, and how to inspect an event.
+
+## Profile a game
+
+Enable the CLI's `profile` feature and run `aionios profile list` in a game project. Use `aionios profile gpu --fps 60 --require-budget` to test every scene the game adapter registers. A missing timer, partial frame or software device cannot pass that gate. [Profiling](docs/Profiling.md) explains the adapter and timing contract.
 
 ## Verification
 

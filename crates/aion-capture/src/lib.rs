@@ -48,33 +48,6 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
         .opt_value_from_str::<_, PathBuf>("--project")?
         .unwrap_or_else(|| PathBuf::from("."));
     let p = Project::discover(&dir, build)?;
-    if let Some(pin) = &p.revision
-        && pin != build
-    {
-        // A single PATH entry can serve games on different revisions. Never
-        // download or build code implicitly when opening a project.
-        ensure!(
-            std::env::var_os("AIONIOS_DISPATCHED").is_none(),
-            "installed Aionios revision mismatch. Run the project's tool setup"
-        );
-        let home = std::env::home_dir().context("cannot locate the installed toolchain")?;
-        let program = home
-            .join(".local/share/aionios/toolchains")
-            .join(pin)
-            .join("bin/aionios");
-        ensure!(
-            program.is_file(),
-            "project requires Aionios {pin}. This host is {build}. Run the project's tool setup"
-        );
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(std::env::args_os().skip(1))
-            .env("AIONIOS_DISPATCHED", "1");
-        #[cfg(unix)]
-        return Err(std::os::unix::process::CommandExt::exec(&mut cmd))
-            .context("cannot start the installed Aionios revision");
-        #[cfg(not(unix))]
-        std::process::exit(cmd.status()?.code().unwrap_or(1));
-    }
     match action.as_str() {
         "list" => {
             finish(args)?;

@@ -14,12 +14,22 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "capture")]
         Some("capture") => return aion_capture::run(args.collect(), env!("AIONIOS_BUILD")),
+        #[cfg(feature = "profile")]
+        Some("profile") => return aion_profile::run(args.collect(), env!("AIONIOS_BUILD")),
         None | Some("help" | "--help" | "-h") => {
             println!("Aionios Engine · development tools");
             if cfg!(feature = "capture") {
                 println!("  aionios capture --help    Record, inspect and review a game replay");
-            } else {
-                println!("  No optional modules enabled. Build with --features capture to record.");
+            }
+            if cfg!(feature = "profile") {
+                println!(
+                    "  aionios profile --help    Measure GPU budgets and inspect saved evidence"
+                );
+            }
+            if !cfg!(any(feature = "capture", feature = "profile")) {
+                println!(
+                    "  No optional modules enabled. Build with --features capture,profile to enable both."
+                );
             }
         }
         _ => {

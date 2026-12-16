@@ -9,23 +9,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    schema: u32,
-    project: String,
-    modules: Modules,
-    #[serde(default)]
-    toolchain: Option<Toolchain>,
-}
-#[derive(Debug, Deserialize)]
-struct Toolchain {
-    revision: String,
-}
-#[derive(Debug, Deserialize)]
-struct Modules {
-    capture: Option<Module>,
-}
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Module {
@@ -45,29 +28,11 @@ pub struct Project {
     pub name: String,
     pub module: Module,
     pub build: &'static str,
-    pub revision: Option<String>,
 }
 impl Project {
     pub fn discover(start: &Path, build: &'static str) -> Result<Self> {
-        let cwd = fs::canonicalize(start).context("project directory does not exist")?;
-        let root = cwd
-            .ancestors()
-            .find(|dir| dir.join("aionios.json").is_file())
-            .context("no aionios.json in this directory or its parents. Use --project DIR")?;
-        let manifest: Manifest = read_json(&root.join("aionios.json"))?;
-        ensure!(
-            manifest.schema == 1 && !manifest.project.is_empty(),
-            "unsupported aionios.json. Expected schema 1 and a project name"
-        );
-        if let Some(pin) = &manifest.toolchain {
-            ensure!(
-                pin.revision.len() == 40 && pin.revision.bytes().all(|c| c.is_ascii_hexdigit()),
-                "expected full toolchain git revision"
-            );
-        }
-        let module = manifest.modules.capture.context(
-            "capture is disabled in this project. Register modules.capture in aionios.json",
-        )?;
+        let project = aion_project::Project::discover(start, build)?;
+        let module: Module = project.module("capture")?;
         ensure!(
             !module.adapter.is_empty()
                 && !module.qualities.is_empty()
@@ -75,11 +40,10 @@ impl Project {
             "invalid capture adapter, qualities or default scene"
         );
         Ok(Self {
-            root: root.to_owned(),
-            name: manifest.project,
+            root: project.root,
+            name: project.name,
             module,
             build,
-            revision: manifest.toolchain.map(|pin| pin.revision),
         })
     }
     fn folder(&self) -> PathBuf {
