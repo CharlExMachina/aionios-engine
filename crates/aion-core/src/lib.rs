@@ -1,12 +1,7 @@
-//! An owned game state, an explicit command order and a single writer per tick.
-//! No wall clock, renderer, global registry or dependency on a particular math model.
-
 use std::panic::{RefUnwindSafe, catch_unwind};
 
-/// A game chooses a rate once. All persistent information belongs to State.
 pub trait Game {
     const TICK_HZ: u32;
-    /// Change this identifier when rules, constants, or authoritative assets change.
     const RULES: &'static str;
     type State;
     type Command;
@@ -15,7 +10,6 @@ pub trait Game {
     fn step(state: &mut Self::State, commands: &[Self::Command], events: &mut Vec<Self::Event>);
 }
 
-/// Session time is separate from any scene-local time the game may reset.
 pub struct Runtime<G: Game> {
     tick: u64,
     state: G::State,
@@ -36,7 +30,6 @@ impl<G: Game> Runtime<G> {
         }
     }
 
-    /// Borrow the ordered event slice until the next tick. No implicit observers.
     #[inline]
     pub fn step(&mut self, commands: &[G::Command]) -> &[G::Event] {
         let next = self.tick.checked_add(1).expect("session tick overflow");
@@ -60,7 +53,6 @@ impl<G: Game> Runtime<G> {
     }
 }
 
-/// Stable key for a command. Sources increment their sequence within a tick.
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd, Copy, Clone)]
 pub struct Stamp {
     pub tick: u64,
@@ -74,7 +66,6 @@ pub enum InputError {
     Duplicate(Stamp),
 }
 
-/// Seal input before stepping. A stable identity is required even for simultaneous edges.
 pub fn seal<C>(last: u64, mut edges: Vec<(Stamp, C)>) -> Result<Vec<(u64, Vec<C>)>, InputError> {
     edges.sort_unstable_by_key(|e| e.0);
     let mut batches: Vec<(u64, Vec<C>)> = Vec::new();
@@ -95,9 +86,6 @@ pub fn seal<C>(last: u64, mut edges: Vec<(Stamp, C)>) -> Result<Vec<(u64, Vec<C>
     Ok(batches)
 }
 
-/// The job's only input is its stable world index. Return slots are in index order.
-/// A job panic is reported in that slot with unwind-enabled builds. Never reuse
-/// a partially stepped world. Single-worker jobs also run on threadless Wasm.
 pub fn run_batch<R, F>(worlds: usize, workers: usize, job: F) -> Vec<std::thread::Result<R>>
 where
     R: Send,
@@ -108,8 +96,6 @@ where
     if count <= 1 || cfg!(target_family = "wasm") {
         return (0..worlds).map(run).collect();
     }
-    // One atomic acquisition per *world*, never per tick. Scoping lets jobs borrow
-    // a single immutable input recording or asset store without reference counts.
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -137,8 +123,6 @@ where
     })
 }
 
-/// SplitMix64 with an explicit, checkpointable state. Give unrelated systems
-/// separate words so a cosmetic draw cannot change gameplay randomness.
 #[inline]
 pub fn random_word(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
