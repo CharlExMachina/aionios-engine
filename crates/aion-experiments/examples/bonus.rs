@@ -58,7 +58,32 @@ fn main() {
             variants: ["streak", "flat"].map(play).into(),
         }),
         Some("prove") => json!(play(&args.next().expect("expected variant ID"))),
-        _ => panic!("expected report or prove ID"),
+        Some("prepare") => {
+            let request: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+            let reviews = request["evaluations"].as_array().unwrap();
+            let mut html = String::from(
+                "<!doctype html><meta charset=utf-8><title>Bonus Run</title><h1>Ring scoring</h1>",
+            );
+            for id in ["flat", "streak"] {
+                let result = play(id);
+                html.push_str(&format!(
+                    "<h2>{id}</h2><p>Points for each ring: {}</p>",
+                    result.evidence["awards"]
+                ));
+            }
+            for review in reviews {
+                let text = review["note"].as_str().unwrap();
+                html.push_str(&format!(
+                    "<p>{}</p>",
+                    text.replace('&', "&amp;").replace('<', "&lt;")
+                ));
+            }
+            std::fs::create_dir_all("artifacts").unwrap();
+            let path = "artifacts/bonus.html";
+            std::fs::write(path, html).unwrap();
+            json!({"player":"web","session":request["session"],"path":path})
+        }
+        _ => panic!("expected report, prepare or prove ID"),
     };
     println!("{value}");
 }

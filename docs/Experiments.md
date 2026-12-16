@@ -20,14 +20,25 @@ aionios experiments freeze scoring
 aionios experiments inspect scoring
 aionios experiments run scoring streak
 aionios experiments verify scoring
+aionios experiments open scoring --prepare
 aionios experiments compare scoring v1/flat production
 ```
 
 Add `--project DIR` after the command to work from another directory. Each command emits one JSON object. Exit 0 means success, 2 indicates a bad request or failed operation, and 3 means a completed comparison found drift. Adapters send progress to stderr.
 
+## Open from a checkout
+
+Commit the experiment catalog, game sources and chosen evaluations to the game repository. After pulling that revision, run `aionios experiments open NAME` with the pinned tools. The command verifies the catalog, prepares the game with that edition's recorded feedback and asks the platform to open it. It leaves drafts, the comparison state and the production decision alone. There is no automatic Git operation or notebook import.
+
+- `list` reports each target's `players`. A headless target can leave this list empty.
+- `open NAME --player web --prepare` builds without opening a window. Agents get absolute `path` and optional `inline` paths, a session identifier, player name, evaluation count and reproduction count. Default opening uses the game’s automatic player selection. The system accepting an open request does not guarantee a rendered frame.
+- The package is private to the checkout. Keep it in an ignored build directory. Use a separate build for distribution so it contains no project feedback.
+- `history NAME` reads recorded reviews. Blind entries require `--reveal` to display the notes. Reviews from older editions remain in history.
+
 ## Connect a game
 
 - **report** runs all cases. Write one [Report](../crates/aion-experiments/src/lib.rs) with a rules version, the shared fixture (include course and input digests), a reference ID and a list of variants. Each variant contains a stable ID, a settings object and an evidence object. Use integers in declared units or decimal strings. Keep wall time and device details out of reproducible evidence. For code variants include a versioned behavior identifier.
+- **prepare PLAYER** is optional. Declare player IDs in the target's `players` array. The CLI supplies the requested ID or `auto`. Read one UTF-8 JSON object from stdin, up to 16 MiB. It has `schema: 1`, `engine`, `identity`, `head`, `selected`, `session` and `evaluations` containing checksummed [project records](../crates/aion-experiments/src/store.rs) for this edition. Render notes as plain text and keep them hidden during blind trials. Return `{"player":"web","path":"artifacts/lab.html","session":"…"}` on stdout, optionally including an `inline` path for an embedded host. Echo the supplied session and choose a declared player. All paths must resolve inside the project. The CLI checks the session, project registration and evaluation IDs again before opening. It rejects stale or mismatched builds. The adapter is trusted to use the supplied data.
 - **prove ID** independently exercises the chosen configuration through the product path and returns one Variant. Verify a lab replay in the single-configuration build and read back the actual settings. A cached copy of the report provides no independent check. The small example invokes its game for that ID again.
 - **Build** with `Experiment::open(...).production()?` on the build host. Validate the settings against the game's typed schema and current inputs. Emit just that configuration into the shipping target. The engine cannot enforce what an adapter measures or what the game links. Test the binary and its dependency graph. Only the lab needs the comparison UI and full catalog.
 
@@ -39,7 +50,15 @@ Commit `experiments/<name>/catalogs/<edition>.json` with the game code and its d
 
 A variant fingerprint covers rules, fixture and settings. The catalog digest also covers the variant IDs, reference and evidence. The lock seal separately records the engine revision used at freeze. Updating only the engine keeps variant identity intact. Verification runs on the installed project revision and reports changes by field and variant. To replay an archived implementation use the corresponding game revision and engine pin. Comparing archived measurements only needs the catalog files.
 
-## Resume a playtest
+## Save chosen observations
+
+Use `aionios experiments record scoring streak --by Lee --note "The third ring feels rewarding"` to preserve just one observation. When the source is a private notebook, `record scoring --file test.json --only flat --only streak --by Lee` saves only the specified variants' notes in one evaluation. Use stable IDs after ending a blind test. Repeated or missing selections fail before writing.
+
+A selected review starts with empty preferences and a fresh pair derived from the chosen IDs. A single ID pairs with the comparison reference or the next available alternative. The original bookmarks, pick, slot and blind order stay private. Each selected note is saved in full. For a single sentence out of a longer note, use the direct command. Passing `--file` without `--only` intentionally records the whole notebook.
+
+Review the new file under `experiments/<name>/evaluations/` before committing. Git carries it to other checkouts. Anyone with access to the project or a prepared build can read project reviews.
+
+## Optional notebook transfer
 
 Embed `Catalog::binding()` in the lab. [Binding](../crates/aion-experiments/src/notebook.rs) exports and imports a checksummed UTF-8 JSON file up to 64 KiB. Send the file with the matching player to another machine. This works offline. It carries the pair, active slot, blind shuffle seed, bookmarks, notes and optional pick. Stable IDs remain in the file, so blind mode hides labels during play and offers no secrecy against someone reading the file.
 

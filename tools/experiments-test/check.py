@@ -1,5 +1,6 @@
 """Exercise the published command surface using a disposable game project."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -53,6 +54,7 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
     undo=invoke('rollback','scoring',*approval[:-1],win['head'])
     assert undo['selected'] is None and undo['head']!=head
     assert len(invoke('history','scoring')['decisions']) == 2
+    invoke('record','scoring','flat','--by','Lee','--note','Feedback from v1')
     target['edition']='v2'
     write()
     newer = invoke('freeze','scoring')
@@ -67,7 +69,7 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
     again=invoke('record','scoring','--file','test.json','--by','Lee','--note','Rings feel better')
     assert again['evaluation']==rec['evaluation']
     invoke('record','scoring','--file','test.json','--by','Sky','--note','Prefer flat')
-    assert len(invoke('history','scoring')['evaluations'])==2
+    assert len(invoke('history','scoring')['evaluations'])==3
     invoke('export','scoring',rec['evaluation'],'--out','test.json',ok=False)
     assert original==(project/'test.json').read_bytes()
     bad=json.loads(original)
@@ -75,3 +77,80 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
     (project/'bad.json').write_text(json.dumps(bad))
     invoke('record','scoring','--file','bad.json','--by','Lee',ok=False)
     print('Portable evaluation, repeat import and safe export passed.')
+
+    # Checking out the game is enough. No notebook import in the new session.
+    for extra in [['--only','flat'],['--only'],['--only','streak','--only','streak']]:
+        invoke('record','scoring','--by','Lee','--file','test.json',*extra,ok=False)
+    chosen=invoke('record','scoring','--by','Lee','--file','test.json','--only','streak','--note','Rings feel better')
+    assert chosen['evaluation']==rec['evaluation']
+    (project/'test.json').unlink()
+    (project/'bad.json').unlink()
+    seen = invoke('list')['targets'][0]
+    assert seen['players']==['web']
+    before = invoke('history','scoring')
+    opened = invoke('open','scoring','--prepare')
+    assert opened['player']=='web' and opened['evaluations']==2 and not opened['launched']
+    assert opened['reproduced']==2 and opened['selected'] is None
+    assert opened['head']==newer['head'] and 'Rings' not in json.dumps(opened)
+    player=Path(opened['path'])
+    assert player.is_absolute() and player.is_relative_to(project.resolve())
+    html=player.read_text()
+    assert 'Rings feel better' in html and 'Prefer flat' in html and 'Feedback from v1' not in html
+    assert invoke('open','scoring','--player','web','--prepare')['path']==str(player)
+    if sys.platform in ('linux','darwin'):
+        # Capture the platform handoff without opening a window in CI.
+        opener=project/('open' if sys.platform=='darwin' else 'xdg-open')
+        opener.write_text('#!/bin/sh\nprintf "%s" "$1" > launched.txt\n')
+        opener.chmod(0o755)
+        old=os.environ['PATH']
+        try:
+            os.environ['PATH']=str(project)+os.pathsep+old
+            invoke('open','scoring','--prepare')
+            assert not (project/'launched.txt').exists()
+            assert invoke('open','scoring')['launched']
+            assert (project/'launched.txt').read_text()==str(player)
+        finally:
+            os.environ['PATH']=old
+    invoke('open','scoring','--player','missing','--prepare',ok=False)
+    assert invoke('history','scoring')==before
+    # A checkout may change while the player compiles. No stale launch.
+    wrapper=project/'check adapter.py'
+    wrapper.write_text("""
+import sys, json, subprocess
+from pathlib import Path
+adapter,mode,command=sys.argv[1:4]
+if command=='report':
+    r=json.loads(subprocess.check_output([adapter,'report']))
+    if mode=='drift':
+        r['variants'][0]['settings']['step']+=1
+    print(json.dumps(r))
+elif command=='prepare':
+    data=sys.stdin.buffer.read()
+    out=json.loads(subprocess.check_output([adapter,'prepare','web'],input=data))
+    if mode=='stale': out['session']='old'
+    if mode=='missing': out['path']='missing.html'
+    if mode=='escape': out['path']=adapter
+    if mode=='race':
+        entries=list(Path('experiments/scoring/evaluations').glob('*.json'))
+        entry=next(f for f in entries if json.loads(f.read_bytes())['identity']['edition']=='v2')
+        entry.rename(Path('moved.json'))
+        Path('filename.txt').write_text(str(entry))
+    print(json.dumps(out))
+""")
+    for mode,needle in [('stale','stale'),('missing','missing'),('escape','inside'),('race','changed'),('drift',None)]:
+        target['adapter']=[sys.executable,str(wrapper),str(adapter),mode]
+        write()
+        failure=invoke('open','scoring','--prepare',ok=False)
+        if mode=='drift':
+            assert failure['changes']['settings']==['streak'] and not failure['launched']
+        else:
+            assert needle in failure['error'], failure
+        if mode=='race':
+            (project/'moved.json').rename(project/(project/'filename.txt').read_text())
+    target['adapter']=[str(adapter)]
+    print('Reproduction, current feedback, session and project path are required before launch.')
+    del target['players']
+    write()
+    invoke('open','scoring','--prepare',ok=False)
+    assert invoke('verify','scoring')['reproduced']==2
+    print('Opening loads only the current edition, preserves decisions and supports headless-only projects.')

@@ -30,7 +30,11 @@ A tester’s record of their comparison, saved contenders and personal pick.
 
 **Evaluation**
 
-A saved snapshot of one tester’s notebook with an author and an optional comment.
+An authored review intentionally saved with the project. It can contain a single observation, selected notes or an entire notebook.
+
+**Project playtest**
+
+A local build of an experiment with its recorded evaluations for the active edition. It leaves personal drafts on their original device.
 
 **Pick**
 

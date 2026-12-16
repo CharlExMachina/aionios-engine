@@ -6,22 +6,28 @@ use serde_json::json;
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
 
 use serde::de::DeserializeOwned;
+use std::io::Write;
 use std::process::{Command, Stdio};
+
+mod open;
 
 const HELP: &str = r#"aionios experiments list [--project DIR]
 aionios experiments inspect NAME [ID]
+aionios experiments open NAME [--player PLAYER] [--prepare]
 aionios experiments freeze NAME
 aionios experiments run NAME [ID]
 aionios experiments verify NAME
 aionios experiments compare NAME LEFT RIGHT
-aionios experiments record NAME (ID | --file PATH) --by AUTHOR [--note TEXT]
+aionios experiments record NAME (ID | --file PATH [--only ID ...]) --by AUTHOR [--note TEXT]
 aionios experiments export NAME EVALUATION --out NEW_FILE
 aionios experiments history NAME [--reveal]
 aionios experiments promote NAME ID --expect HEAD --by NAME --reason TEXT
 aionios experiments rollback NAME --expect HEAD --by NAME --reason TEXT
 An explicit decision replays the catalog and calls the adapter's single-variant proof.
 Use reference, production, ID or EDITION/ID for inspection and comparison.
-Freeze, verify and run execute the trusted project adapter. Add --project DIR anywhere after the command.
+When recording a notebook, repeat --only ID to keep specific notes. Without it --file records the whole notebook.
+Open verifies and launches the lab. --prepare builds it without starting a window.
+Freeze, verify, run and open execute the trusted project adapter. Add --project DIR anywhere after the command.
 "#;
 
 #[derive(Deserialize)]
@@ -35,22 +41,49 @@ struct Target {
     description: String,
     edition: String,
     adapter: Vec<String>,
+    #[serde(default)]
+    players: Vec<String>,
 }
 
 impl Target {
     fn invoke<T: DeserializeOwned>(&self, p: &Project, argv: &[&str]) -> Result<T> {
+        self.invoke_with_input(p, argv, None)
+    }
+
+    fn invoke_with_input<T: DeserializeOwned>(
+        &self,
+        p: &Project,
+        argv: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<T> {
         let (exe, args) = self
             .adapter
             .split_first()
             .context("missing experiment adapter")?;
-        let out = Command::new(exe)
+        let mut child = Command::new(exe)
             .current_dir(&p.root)
             .args(args)
             .args(argv)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .output()
+            .spawn()
             .context("starting experiment adapter")?;
+        // Drain the response while supplying the review, even for a large notebook.
+        let (out, written) = std::thread::scope(|scope| {
+            let writer = child
+                .stdin
+                .take()
+                .zip(input)
+                .map(|(mut pipe, data)| scope.spawn(move || pipe.write_all(data)));
+            let out = child.wait_with_output();
+            (out, writer.map(|w| w.join()))
+        });
+        let out = out?;
         ensure!(
             out.status.success(),
             "adapter failed during {} ({})",
@@ -61,6 +94,11 @@ impl Target {
             out.stdout.len() <= store::MAX_FILE,
             "experiment report exceeds 16 MiB"
         );
+        if let Some(result) = written {
+            result
+                .map_err(|_| anyhow::anyhow!("writing experiment input failed"))?
+                .context("adapter did not accept the prepared experiment")?;
+        }
         serde_json::from_slice(&out.stdout).context("invalid adapter response")
     }
 }
@@ -105,7 +143,10 @@ fn dispatch(mut argv: Vec<OsString>, engine: &str) -> Result<Value> {
             slug(id)?;
             slug(&t.edition)?;
             ensure!(!t.adapter.is_empty(), "missing adapter for {id}");
-            targets.push(json!({"id":id,"description":t.description,"edition":t.edition}));
+            for player in &t.players {
+                slug(player)?;
+            }
+            targets.push(json!({"id":id,"description":t.description,"edition":t.edition,"players":t.players}));
         }
         return Ok(json!({"ok":true,"project":project,"engine":engine,"targets":targets}));
     }
@@ -128,6 +169,7 @@ fn dispatch(mut argv: Vec<OsString>, engine: &str) -> Result<Value> {
     let c = exp.catalog();
     let head = exp.head()?;
     let result = match command.as_str() {
+        "open" => open::prepare(&p, target, &exp, engine, args)?,
         "history" => {
             let reveal = args.contains("--reveal");
             ensure!(args.finish().is_empty(), "unexpected history argument");
@@ -145,24 +187,22 @@ fn dispatch(mut argv: Vec<OsString>, engine: &str) -> Result<Value> {
             let by: String = args.value_from_str("--by")?;
             let note: String = args.opt_value_from_str("--note")?.unwrap_or_default();
             let file: Option<PathBuf> = args.opt_value_from_str("--file")?;
+            let only: Vec<String> = args.values_from_str("--only")?;
             let book = if let Some(path) = file {
-                c.binding()
-                    .import(&store::read(&path, MAX_NOTEBOOK_BYTES)?)?
+                let source = c
+                    .binding()
+                    .import(&store::read(&path, MAX_NOTEBOOK_BYTES)?)?;
+                if only.is_empty() {
+                    source
+                } else {
+                    c.only_notes(&source, &only)?
+                }
             } else {
+                ensure!(only.is_empty(), "--only needs a notebook file");
                 let id: String = args
                     .free_from_str()
                     .context("record requires an ID or --file")?;
-                c.variant(&id)?;
-                let other = if id == c.report.reference {
-                    c.report
-                        .variants
-                        .iter()
-                        .find(|v| v.id != id)
-                        .map_or(&id, |v| &v.id)
-                } else {
-                    &c.report.reference
-                };
-                let mut book = Notebook::new(&id, other);
+                let mut book = c.review_for(&id)?;
                 if !note.is_empty() {
                     book.notes.insert(id, note.clone());
                 }

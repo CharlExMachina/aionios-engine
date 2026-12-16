@@ -204,3 +204,53 @@ fn new_edition_needs_fresh_proof_even_if_the_same_label_exists() {
         18
     );
 }
+
+#[test]
+fn record_just_two_of_a_hundred_observations() {
+    let p = Project::new();
+    let mut r = report();
+    r.reference = "v01".into();
+    r.variants = (1..=100)
+        .map(|i| Variant {
+            id: format!("v{i:02}"),
+            settings: json!({"bonus":i}),
+            evidence: json!({"score":i}),
+        })
+        .collect();
+    let c = Catalog::freeze("Bonus", "scoring", "first", "engine", r).unwrap();
+    c.install(&p.0).unwrap();
+    let mut book = Notebook::new("v35", "v01");
+    book.blind = true;
+    book.seed = 35673210;
+    book.pick = Some("v35".into());
+    book.saved.insert("v97".into());
+    for i in 1..=100 {
+        book.notes
+            .insert(format!("v{i:02}"), format!("Feedback number {i}."));
+    }
+    let project = p.open();
+    let before = project.head().unwrap();
+    assert!(c.only_notes(&book, &[]).is_err());
+    assert!(
+        c.only_notes(&book, &["v02".into(), "unknown".into()])
+            .is_err()
+    );
+    assert!(c.only_notes(&book, &["v23".into(), "v23".into()]).is_err());
+    assert!(project.evaluations().unwrap().is_empty());
+    let chosen = c.only_notes(&book, &["v81".into(), "v03".into()]).unwrap();
+    let e = project.record("Lee", "", &chosen).unwrap();
+    let other = c.only_notes(&book, &["v03".into(), "v81".into()]).unwrap();
+    assert_eq!(project.record("Lee", "", &other).unwrap().id, e.id);
+    let saved = p.open().evaluations().unwrap();
+    assert_eq!(saved.len(), 1);
+    let mut clean = Notebook::new("v03", "v81");
+    clean
+        .notes
+        .insert("v03".into(), "Feedback number 3.".into());
+    clean
+        .notes
+        .insert("v81".into(), "Feedback number 81.".into());
+    assert_eq!(saved[0].book, clean);
+    assert_eq!(book.notes.len(), 100);
+    assert_eq!(project.head().unwrap(), before);
+}

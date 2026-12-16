@@ -11,6 +11,48 @@ pub struct Binding {
 }
 
 impl Catalog {
+    /// Start a fresh review, without copying a player's comparison or preferences.
+    pub fn review_for(&self, id: &str) -> Result<Notebook> {
+        self.variant(id)?;
+        let other = if id != self.report.reference {
+            self.report.reference.as_str()
+        } else {
+            self.report
+                .variants
+                .iter()
+                .find(|v| v.id != id)
+                .map_or(id, |v| v.id.as_str())
+        };
+        Ok(Notebook::new(id, other))
+    }
+
+    /// Keep exactly the named notes. Even the active pair and blind seed are
+    /// private. Build from an empty review instead of redacting a clone.
+    pub fn only_notes(&self, source: &Notebook, ids: &[String]) -> Result<Notebook> {
+        self.binding().validate(source)?;
+        let mut notes = BTreeMap::new();
+        for id in ids {
+            let text = source
+                .notes
+                .get(id)
+                .filter(|s| !s.trim().is_empty())
+                .with_context(|| format!("no observation on {id}"))?;
+            ensure!(
+                notes.insert(id.clone(), text.clone()).is_none(),
+                "repeated variant {id}"
+            );
+        }
+        let mut keys = notes.keys();
+        let first = keys.next().context("choose at least one observation")?;
+        let mut review = if let Some(second) = keys.next() {
+            Notebook::new(first, second)
+        } else {
+            self.review_for(first)?
+        };
+        review.notes = notes;
+        Ok(review)
+    }
+
     pub fn binding(&self) -> Binding {
         Binding {
             identity: self.identity.clone(),
