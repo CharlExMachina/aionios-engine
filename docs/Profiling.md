@@ -84,3 +84,26 @@ python3 tools/profile-test/check.py target/debug/aionios
 ```
 
 The fixture checks unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
+
+## Native Metal
+
+Only the macOS player needs [aion-metal](../crates/aion-metal/src/lib.rs). Its device constructor explicitly selects Metal. Its AppKit host supplies a CAMetalLayer, focus events, the current drawable size and per-screen EDR information. Retain the window until after its surface is released. On focus loss stop interactive input, cancel held actions and suspend interactive time. A standalone headless replay can continue.
+
+Negotiate the display at launch and again when screens or available HDR headroom change. The default output is extended linear sRGB on a half-float EDR drawable. The SDR fallback records its reason. The optional [present check](../crates/aion-metal/src/present.rs) compares the actual drawable with the CPU reference before the OS composites it. Physical panel luminance needs independent measurement.
+
+Create a [GpuTimer](../crates/aion-metal/src/timing.rs) only when profiling. For each draw:
+
+1. Call `begin` with a unique frame ID. If the ring is full, draw normally and record a missing sample.
+2. Supply `pass` timestamps to every render pass in submission order. Call `resolve` on the final encoder, then submit it.
+3. Poll `collect_with` asynchronously. Join results to frames by ID. At the end call `drain`. A map failure, incomplete coverage or invalid counter cannot yield a successful frame budget.
+
+The total spans the first GPU start and last GPU end. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, repeat the same commands with `finish_isolated_pass` after each pass. Keep this second run out of the frame budget. Each in-flight slot owns its own query set. Resolve only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
+
+Run the hardware control on a Mac with GPU timestamp support.
+
+```sh
+cargo run --locked --release -p aion-metal --example timing
+cargo run --locked --release -p aion-metal --example timing -- --isolate
+```
+
+The first pass has a variable shader workload. The second stays fixed. Both commands validate every interval and increasing workload. The isolated run additionally checks that a heavier first pass does not inflate the second one. Report the device and driver with results.

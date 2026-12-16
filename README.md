@@ -28,6 +28,7 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
 | [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, indexed meshes, full-screen draws, SDR and HDR transforms, validation scopes and windowless readback. |
+| [aion-metal](crates/aion-metal/src/lib.rs) | AppKit window, native wgpu Metal device, EDR and SDR presentation, drawable checks and optional GPU timestamps. |
 | [aion-profile](docs/Profiling.md) | Optional GPU budget checks, per-section timings and offline re-analysis. |
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
 
