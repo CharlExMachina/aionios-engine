@@ -18,8 +18,16 @@ derived from it by `gen/` and carries the same license terms.
 
 1. Replace `vk.xml` with the new registry and update the version and hash above.
 2. `RUSTUP_TOOLCHAIN=1.99.1 cargo run -p aion-vk-sys --example generate`
-3. Review the diff of `src/generated/` and `tests/generated/`, then run the ABI
-   test against headers of the same version.
+3. Review the diff of `src/generated/` and `tests/generated/`.
+4. Install headers and validation layers of the same version and run the
+   Vulkan job, which makes the ABI and smoke tests mandatory (see
+   [`../README.md`](../README.md#vulkan-job)):
+
+   ```sh
+   VK_LOADER_LAYERS_DISABLE='~implicit~' AION_VK_ABI_REQUIRE=1 AION_VK_SMOKE_REQUIRE=1 \
+     AION_VK_SMOKE_PROFILE=radv-reference RUSTUP_TOOLCHAIN=1.99.1 \
+     cargo test --locked -p aion-vk-sys -- --nocapture
+   ```
 
 The build never reads the system copy of the registry or the generator; only
 the checked-in output is compiled.

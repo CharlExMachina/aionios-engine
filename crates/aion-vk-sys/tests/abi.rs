@@ -1,17 +1,26 @@
 //! ABI check: every generated struct/union (size, alignment, every non-bitfield
 //! member offset), every handle/enum/bitmask type (size, alignment), every
 //! enum and flag value, and every constant is compared with what a C compiler
-//! sees through the system Vulkan headers (`/usr/include/vulkan`, which must be
-//! the same version as the vendored registry; the C file `#error`s otherwise).
+//! sees through the system Vulkan headers.
 //!
 //! `tests/generated/abi_check.c` and `tests/generated/abi_layout.rs` are both
 //! produced by the generator, from the same list.
+//!
+//! Linux only. The headers must be exactly the registry's version
+//! (`VK_HEADER_VERSION_COMPLETE`, 1.4.363). Without a C compiler, without the
+//! headers, or with headers of another version, the test is skipped with the
+//! reason, unless `AION_VK_ABI_REQUIRE=1` (the Vulkan CI job), which turns
+//! each of those into a failure. `AION_VK_INCLUDE_DIR=<dir>` makes the check
+//! use `<dir>/vulkan/*.h` (searched before the system include path).
 
+#![cfg(target_os = "linux")]
 #![allow(non_snake_case)]
+
+mod support;
 
 use std::collections::BTreeMap;
 use std::mem::{align_of, offset_of, size_of};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aion_vk_sys::*;
@@ -66,47 +75,144 @@ fn rust_lines() -> Vec<String> {
     out
 }
 
+const REQUIRE: &str = "AION_VK_ABI_REQUIRE";
+
 fn target_triple() -> &'static str {
-    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-linux-gnu"
-    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+    } else if cfg!(target_arch = "aarch64") {
         "aarch64-unknown-linux-gnu"
     } else {
-        panic!("ABI check is only wired up for Linux x86_64/aarch64")
+        "unsupported"
     }
 }
 
-fn c_lines() -> Vec<String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = root.join("tests/generated/abi_check.c");
-    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aion-vk-sys-abi");
-    std::fs::create_dir_all(&out_dir).expect("create tmp dir");
-    let exe = out_dir.join("abi_check");
-    let compiler = cc::Build::new()
+fn out_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("aion-vk-sys-abi");
+    std::fs::create_dir_all(&dir).expect("create tmp dir");
+    dir
+}
+
+/// The C compiler, with `AION_VK_INCLUDE_DIR` first on the include path.
+fn compiler() -> Result<Command, String> {
+    if target_triple() == "unsupported" {
+        return Err(format!(
+            "the ABI check is wired up for Linux x86_64 and aarch64 only, not {}",
+            std::env::consts::ARCH
+        ));
+    }
+    let tool = cc::Build::new()
         .cargo_metadata(false)
         .cargo_warnings(false)
         .target(target_triple())
         .host(target_triple())
         .opt_level(0)
-        .out_dir(&out_dir)
+        .out_dir(out_dir())
         .std("c11")
-        .get_compiler();
-    let status = compiler
-        .to_command()
-        .arg(&src)
+        .try_get_compiler()
+        .map_err(|e| format!("no C compiler: {e}"))?;
+    let mut cmd = tool.to_command();
+    if let Some(dir) = std::env::var_os("AION_VK_INCLUDE_DIR") {
+        cmd.arg("-I").arg(dir);
+    }
+    Ok(cmd)
+}
+
+/// Compile and run `source`, returning its standard output.
+fn compile_and_run(name: &str, source: &Path) -> Result<String, String> {
+    let exe = out_dir().join(name);
+    let out = compiler()?
+        .arg(source)
         .arg("-o")
         .arg(&exe)
-        .status()
-        .expect("run C compiler");
-    assert!(status.success(), "compiling {} failed", src.display());
-    let output = Command::new(&exe).output().expect("run abi_check");
-    assert!(
-        output.status.success(),
-        "abi_check exited with {}",
-        output.status
-    );
-    String::from_utf8(output.stdout)
-        .expect("utf-8")
+        .output()
+        .map_err(|e| format!("cannot run the C compiler: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "compiling {} failed:\n{}",
+            source.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let run = Command::new(&exe)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+    if !run.status.success() {
+        return Err(format!("{} exited with {}", exe.display(), run.status));
+    }
+    String::from_utf8(run.stdout).map_err(|e| e.to_string())
+}
+
+fn version(v: u32) -> String {
+    format!(
+        "{}.{}.{} (variant {})",
+        VK_API_VERSION_MAJOR(v),
+        VK_API_VERSION_MINOR(v),
+        VK_API_VERSION_PATCH(v),
+        VK_API_VERSION_VARIANT(v)
+    )
+}
+
+/// Find the Vulkan headers and check their complete version.
+fn headers_match() -> Result<(), String> {
+    if let Some(dir) = std::env::var_os("AION_VK_INCLUDE_DIR") {
+        let core = Path::new(&dir).join("vulkan/vulkan_core.h");
+        if !core.is_file() {
+            return Err(format!(
+                "AION_VK_INCLUDE_DIR is set but {} does not exist",
+                core.display()
+            ));
+        }
+    }
+    let probe = out_dir().join("header_probe.c");
+    std::fs::write(
+        &probe,
+        "#include <stdio.h>\n#include <vulkan/vulkan_core.h>\n#include <vulkan/vulkan_wayland.h>\n\
+         int main(void) {\n\
+         #ifdef VK_HEADER_VERSION_COMPLETE\n    printf(\"%u\\n\", (unsigned)VK_HEADER_VERSION_COMPLETE);\n\
+         #else\n    printf(\"old %u\\n\", (unsigned)VK_HEADER_VERSION);\n#endif\n    return 0;\n}\n",
+    )
+    .expect("write header probe");
+    let out = compile_and_run("header_probe", &probe).map_err(|e| {
+        let first = e
+            .lines()
+            .find(|l| l.contains("error") || l.contains("fatal"))
+            .unwrap_or(e.lines().next().unwrap_or(""))
+            .trim()
+            .to_string();
+        format!(
+            "the Vulkan C headers are not usable ({first}); install the headers for {} \
+             (Arch: vulkan-headers, Debian/Ubuntu: libvulkan-dev of the same version)",
+            version(VK_HEADER_VERSION_COMPLETE)
+        )
+    })?;
+    let line = out.trim();
+    let found: u32 = match line.strip_prefix("old ") {
+        Some(patch) => {
+            return Err(format!(
+                "the installed Vulkan headers are too old (VK_HEADER_VERSION {patch}, no \
+                 VK_HEADER_VERSION_COMPLETE); the bindings are {}",
+                version(VK_HEADER_VERSION_COMPLETE)
+            ));
+        }
+        None => line
+            .parse()
+            .map_err(|e| format!("header probe printed {line:?}: {e}"))?,
+    };
+    if found != VK_HEADER_VERSION_COMPLETE {
+        return Err(format!(
+            "the installed Vulkan headers are {}, the bindings are generated from {}",
+            version(found),
+            version(VK_HEADER_VERSION_COMPLETE)
+        ));
+    }
+    Ok(())
+}
+
+fn c_lines() -> Vec<String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/generated/abi_check.c");
+    compile_and_run("abi_check", &src)
+        .unwrap_or_else(|e| panic!("{e}"))
         .lines()
         .map(str::to_string)
         .collect()
@@ -127,6 +233,12 @@ fn keyed(lines: &[String]) -> BTreeMap<String, String> {
 
 #[test]
 fn rust_layouts_and_values_match_c_headers() {
+    let required = support::env_flag(REQUIRE);
+    if let Err(reason) = headers_match() {
+        let by = required.then_some("AION_VK_ABI_REQUIRE=1");
+        support::skip("ABI check", REQUIRE, by, &reason);
+        return;
+    }
     let rust = rust_lines();
     let c = c_lines();
     assert_eq!(

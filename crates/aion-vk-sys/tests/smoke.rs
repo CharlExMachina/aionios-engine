@@ -3,18 +3,30 @@
 //! Loads `libvulkan.so.1`, creates a Vulkan 1.4 instance with the Khronos
 //! validation layer and a debug-utils messenger, lists every physical device
 //! with its driver and allowlisted extensions, reads features through a pNext
-//! chain, creates and destroys a logical device, and requires zero validation
-//! messages. On RADV it also requires the extensions the Linux backend is built
-//! around.
+//! chain, creates and destroys a logical device with a timeline semaphore, and
+//! requires zero validation messages.
 //!
-//! The same test binary is scanned with `nm` for X11 (Xlib/XCB) symbols.
+//! # Environment
 //!
-//! Run it with implicit layers disabled (MangoHud, Steam overlay, gamescope
-//! WSI and device-select are installed as implicit layers on the dev machine):
-//! `VK_LOADER_LAYERS_DISABLE='~implicit~' cargo test -p aion-vk-sys --test smoke -- --nocapture`.
-//! The test sets that variable itself when it is missing. Without a Vulkan
-//! loader the Vulkan part is skipped with the reason, unless
-//! `AION_VK_SMOKE_REQUIRE=1`.
+//! - Without `AION_VK_SMOKE_REQUIRE=1`, a host that cannot run the check (no
+//!   Vulkan loader, a loader older than 1.4, no validation layer, no physical
+//!   device, a device older than Vulkan 1.3) skips it with the reason. With
+//!   it, each of those is a failure.
+//! - `AION_VK_SMOKE_PROFILE=radv-reference` (the dev machine: Mesa RADV 26.3
+//!   on RDNA2/RDNA3) also requires at least one RADV device and, on every RADV
+//!   device, the extensions the Linux backend is built around. It implies
+//!   `AION_VK_SMOKE_REQUIRE=1`. Without a profile the test only checks that
+//!   probing and reporting work.
+//! - Implicit layers (MangoHud, Steam overlay, gamescope WSI, device-select on
+//!   the dev machine) must be off. When `VK_LOADER_LAYERS_DISABLE` is unset,
+//!   the test re-runs itself in a child process with
+//!   `VK_LOADER_LAYERS_DISABLE=~implicit~`; it never changes its own
+//!   environment.
+//!
+//! Vulkan CI job (see the crate README):
+//! `VK_LOADER_LAYERS_DISABLE='~implicit~' AION_VK_ABI_REQUIRE=1 AION_VK_SMOKE_REQUIRE=1 AION_VK_SMOKE_PROFILE=radv-reference cargo test --locked -p aion-vk-sys -- --nocapture`
+
+mod support;
 
 use std::ffi::CStr;
 use std::process::Command;
@@ -22,6 +34,43 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use aion_vk_sys::*;
+
+const REQUIRE: &str = "AION_VK_SMOKE_REQUIRE";
+const PROFILE: &str = "AION_VK_SMOKE_PROFILE";
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Profile {
+    /// Probe and report only.
+    Default,
+    /// The dev machine: RADV with the backend's extensions.
+    RadvReference,
+}
+
+fn profile() -> Profile {
+    match std::env::var(PROFILE) {
+        Err(std::env::VarError::NotPresent) => Profile::Default,
+        Ok(v) if v.is_empty() || v == "default" => Profile::Default,
+        Ok(v) if v == "radv-reference" => Profile::RadvReference,
+        Ok(v) => panic!("{PROFILE}={v:?}: expected `default` or `radv-reference`"),
+        Err(e) => panic!("{PROFILE}: {e}"),
+    }
+}
+
+/// Which switch, if any, makes a skip a failure.
+fn required_by() -> Option<&'static str> {
+    if profile() == Profile::RadvReference {
+        Some("AION_VK_SMOKE_PROFILE=radv-reference")
+    } else if support::env_flag(REQUIRE) {
+        Some("AION_VK_SMOKE_REQUIRE=1")
+    } else {
+        None
+    }
+}
+
+/// Skip with the reason, or fail when the run requires Vulkan.
+fn skip(reason: &str) {
+    support::skip("Vulkan smoke test", REQUIRE, required_by(), reason);
+}
 
 static VALIDATION_MESSAGES: AtomicU32 = AtomicU32::new(0);
 static OTHER_MESSAGES: AtomicU32 = AtomicU32::new(0);
@@ -84,7 +133,7 @@ fn version(v: u32) -> String {
 }
 
 /// Extensions the Linux backend depends on and RADV 26.3 reports on every
-/// RDNA2/RDNA3 device of the dev machine.
+/// RDNA2/RDNA3 device of the dev machine (`radv-reference` profile only).
 const RADV_REQUIRED: &[&CStr] = &[
     VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
@@ -99,6 +148,7 @@ const RADV_REQUIRED: &[&CStr] = &[
 ];
 
 /// Symbols whose presence means X11 window-system code was linked in.
+#[cfg(target_os = "linux")]
 fn x11_symbols(exe: &std::path::Path) -> Result<Vec<String>, String> {
     let out = Command::new("nm")
         .arg("-C")
@@ -130,7 +180,42 @@ fn x11_symbols(exe: &std::path::Path) -> Result<Vec<String>, String> {
 
 #[test]
 fn headless_vulkan_smoke() {
-    // 1. Symbol scan of this very binary (it links the whole crate API used below).
+    if std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_none() {
+        // Implicit layers off unless the caller already chose: run this test
+        // again in a child with the filter set, instead of mutating the
+        // environment of a multi-threaded process.
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = Command::new(&exe)
+            .args([
+                "--exact",
+                "headless_vulkan_smoke",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VK_LOADER_LAYERS_DISABLE", "~implicit~")
+            .output()
+            .unwrap_or_else(|e| panic!("re-running {}: {e}", exe.display()));
+        println!("re-ran in a child with VK_LOADER_LAYERS_DISABLE=~implicit~:");
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "smoke child failed: {}", out.status);
+        return;
+    }
+    println!(
+        "VK_LOADER_LAYERS_DISABLE={} profile={:?}",
+        std::env::var("VK_LOADER_LAYERS_DISABLE").unwrap_or_default(),
+        profile()
+    );
+    // SAFETY: the body is a sequence of raw Vulkan calls with valid, live
+    // arguments; each call site checks its result.
+    unsafe { run_vulkan() }
+}
+
+/// Binary-level counterpart of `tests/platform_gate.rs`: this test binary
+/// (which links the crate API used above) has no X11 symbols.
+#[cfg(target_os = "linux")]
+#[test]
+fn smoke_binary_has_no_x11_symbols() {
     let exe = std::env::current_exe().expect("current_exe");
     match x11_symbols(&exe) {
         Ok(found) => assert!(
@@ -139,34 +224,19 @@ fn headless_vulkan_smoke() {
             exe.display(),
             found.join("\n")
         ),
-        Err(e) => panic!("symbol scan: {e}"),
+        Err(e) => {
+            support::skip("symbol scan", REQUIRE, required_by(), &e);
+            return;
+        }
     }
     println!("nm: no xlib/xcb symbols in {}", exe.display());
-
-    // 2. Implicit layers off unless the caller already chose.
-    if std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_none() {
-        // SAFETY: this is the only test in this binary, so no other thread
-        // reads or writes the environment.
-        unsafe { std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~") };
-    }
-    println!(
-        "VK_LOADER_LAYERS_DISABLE={}",
-        std::env::var("VK_LOADER_LAYERS_DISABLE").unwrap_or_default()
-    );
-
-    // SAFETY: the whole body is a sequence of raw Vulkan calls with valid,
-    // live arguments; each call site checks its result.
-    unsafe { run_vulkan() }
 }
 
 unsafe fn run_vulkan() {
     let lib = match unsafe { VulkanLibrary::load() } {
         Ok(lib) => lib,
         Err(e) => {
-            if std::env::var_os("AION_VK_SMOKE_REQUIRE").is_some() {
-                panic!("{e}");
-            }
-            println!("SKIPPED Vulkan part: {e}");
+            skip(&e.to_string());
             return;
         }
     };
@@ -182,10 +252,13 @@ unsafe fn run_vulkan() {
             version(loader_version),
             version(VK_HEADER_VERSION_COMPLETE)
         );
-        assert!(
-            loader_version >= VK_API_VERSION_1_4,
-            "loader is older than Vulkan 1.4"
-        );
+        if loader_version < VK_API_VERSION_1_4 {
+            skip(&format!(
+                "the Vulkan loader is {}, older than 1.4",
+                version(loader_version)
+            ));
+            return;
+        }
 
         // Layers.
         let mut n = 0;
@@ -201,12 +274,16 @@ unsafe fn run_vulkan() {
         let layer_names: Vec<String> = layers.iter().map(|l| cstr_array(&l.layerName)).collect();
         println!("instance layers available: {layer_names:?}");
         let validation = c"VK_LAYER_KHRONOS_validation";
-        assert!(
-            layer_names
-                .iter()
-                .any(|l| l == validation.to_str().unwrap()),
-            "VK_LAYER_KHRONOS_validation is not installed; the smoke test requires it"
-        );
+        if !layer_names
+            .iter()
+            .any(|l| l == validation.to_str().unwrap())
+        {
+            skip(
+                "VK_LAYER_KHRONOS_validation is not installed (Arch: vulkan-validation-layers, \
+                 Debian: vulkan-validationlayers)",
+            );
+            return;
+        }
 
         // Instance extensions.
         let mut n = 0;
@@ -239,7 +316,10 @@ unsafe fn run_vulkan() {
                 }
             );
         }
-        assert!(inst_ext.iter().any(|e| e == "VK_EXT_debug_utils"));
+        if !inst_ext.iter().any(|e| e == "VK_EXT_debug_utils") {
+            skip("the loader does not report VK_EXT_debug_utils");
+            return;
+        }
 
         // Instance with validation + debug utils; the messenger is also chained
         // into vkCreateInstance so creation/destruction is covered.
@@ -300,9 +380,19 @@ unsafe fn run_vulkan() {
             ifn.vkEnumeratePhysicalDevices.unwrap()(instance, &mut n, pds.as_mut_ptr()),
             "devices",
         );
-        assert!(!pds.is_empty(), "no physical devices");
+        let destroy_instance = || {
+            ifn.vkDestroyDebugUtilsMessengerEXT.unwrap()(instance, messenger, ptr::null());
+            ifn.vkDestroyInstance.unwrap()(instance, ptr::null());
+        };
+        if pds.is_empty() {
+            destroy_instance();
+            skip("the loader reports no physical device");
+            return;
+        }
 
-        let mut chosen: Option<(VkPhysicalDevice, bool)> = None;
+        let reference = profile() == Profile::RadvReference;
+        let mut radv_devices = 0;
+        let mut chosen: Option<(VkPhysicalDevice, bool, u32)> = None;
         for (i, &pd) in pds.iter().enumerate() {
             // Device extensions first: the DRM properties struct is only chained when reported.
             let mut n = 0;
@@ -377,32 +467,59 @@ unsafe fn run_vulkan() {
                 missing.join(" ")
             );
             if driver.driverID == VkDriverId::MESA_RADV {
+                radv_devices += 1;
                 let absent: Vec<&str> = RADV_REQUIRED
                     .iter()
                     .filter(|n| !has(n))
                     .map(|n| n.to_str().unwrap())
                     .collect();
-                assert!(absent.is_empty(), "RADV GPU{i} is missing {absent:?}");
-                println!(
-                    "      RADV: all {} backend extensions present",
-                    RADV_REQUIRED.len()
-                );
+                if reference {
+                    assert!(absent.is_empty(), "RADV GPU{i} is missing {absent:?}");
+                    println!(
+                        "      radv-reference: all {} backend extensions present",
+                        RADV_REQUIRED.len()
+                    );
+                } else {
+                    println!(
+                        "      RADV backend extensions missing ({}): {}",
+                        absent.len(),
+                        absent.join(" ")
+                    );
+                }
             }
             let discrete = p.deviceType == VkPhysicalDeviceType::DISCRETE_GPU;
             if chosen.is_none() || (discrete && !chosen.unwrap().1) {
-                chosen = Some((pd, discrete));
+                chosen = Some((pd, discrete, p.apiVersion));
             }
         }
+        if reference {
+            assert!(
+                radv_devices > 0,
+                "{PROFILE}=radv-reference but no RADV device was found"
+            );
+        }
 
-        // Features through a pNext chain on the chosen device.
-        let (pd, _) = chosen.unwrap();
+        // Features through a pNext chain on the chosen device. The engine's
+        // minimum is a Vulkan 1.3 device; the 1.4 struct is only chained when
+        // the device reports 1.4.
+        let (pd, _, device_api) = chosen.unwrap();
+        if device_api < VK_API_VERSION_1_3 {
+            destroy_instance();
+            skip(&format!(
+                "the chosen device reports Vulkan {}, older than 1.3",
+                version(device_api)
+            ));
+            return;
+        }
         let mut f12 = VkPhysicalDeviceVulkan12Features::default();
         let mut f13 = VkPhysicalDeviceVulkan13Features::default();
         let mut f14 = VkPhysicalDeviceVulkan14Features::default();
         let mut features = VkPhysicalDeviceFeatures2::default();
         vk_push_next(&mut features, &mut f12);
         vk_push_next(&mut features, &mut f13);
-        vk_push_next(&mut features, &mut f14);
+        if device_api >= VK_API_VERSION_1_4 {
+            vk_push_next(&mut features, &mut f14);
+        }
         ifn.vkGetPhysicalDeviceFeatures2.unwrap()(pd, &mut features);
         println!(
             "chosen device features: timelineSemaphore={} dynamicRendering={} synchronization2={} maintenance5={} pushDescriptor={}",
@@ -494,8 +611,7 @@ unsafe fn run_vulkan() {
             "logical device: created, queue {queue:?}, timeline semaphore reached {value}, destroyed"
         );
 
-        ifn.vkDestroyDebugUtilsMessengerEXT.unwrap()(instance, messenger, ptr::null());
-        ifn.vkDestroyInstance.unwrap()(instance, ptr::null());
+        destroy_instance();
     }
     let v = VALIDATION_MESSAGES.load(Ordering::SeqCst);
     println!(

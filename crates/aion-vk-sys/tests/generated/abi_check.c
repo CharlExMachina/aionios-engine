@@ -6,9 +6,10 @@
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_wayland.h>
 
-#if VK_HEADER_VERSION != 363
-#error "system Vulkan headers do not match the vendored vk.xml (363)"
+#if !defined(VK_HEADER_VERSION_COMPLETE) || VK_HEADER_VERSION != 363
+#error "system Vulkan headers do not match the vendored vk.xml (1.4.363)"
 #endif
+_Static_assert(VK_HEADER_VERSION_COMPLETE == VK_MAKE_API_VERSION(0, 1, 4, 363), "system Vulkan headers do not match the vendored vk.xml (1.4.363)");
 
 #define S(T) printf("S %s %zu %zu\n", #T, sizeof(T), _Alignof(T));
 #define O(T, F) printf("O %s.%s %zu\n", #T, #F, offsetof(T, F));
