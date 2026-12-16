@@ -1,4 +1,4 @@
-use aion_check::{Finding, Repo, Rule, reach, scan, scan_built, unused_exemptions};
+use aion_check::{Finding, Repo, Rule, reach, scan, scan_built};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -10,21 +10,13 @@ fn repo(word: &str) -> Option<Repo> {
     }
 }
 
-fn report(findings: &[Finding], repo: Repo) -> ExitCode {
+fn report(findings: &[Finding]) -> ExitCode {
     for f in findings {
         println!("{f}");
     }
     for rule in Rule::ALL {
         let n = findings.iter().filter(|f| f.rule == rule).count();
         println!("{}\t{n}", rule.id());
-    }
-    for e in unused_exemptions(repo) {
-        println!(
-            "{}\texempt\t{}\tuntil {}",
-            Rule::Unused.id(),
-            e.prefix,
-            e.until
-        );
     }
     if findings.is_empty() {
         ExitCode::SUCCESS
@@ -39,21 +31,20 @@ fn main() -> ExitCode {
     let result = match words.as_slice() {
         ["reach", root, kind, coverage @ ..] if !coverage.is_empty() => repo(kind).map(|r| {
             let files: Vec<PathBuf> = coverage.iter().map(PathBuf::from).collect();
-            (reach(Path::new(root), r, &files), r)
+            reach(Path::new(root), r, &files)
         }),
-        [root, kind] => repo(kind).map(|r| (scan(Path::new(root), r), r)),
+        [root, kind] => repo(kind).map(|r| scan(Path::new(root), r)),
         [root, kind, built] => repo(kind).map(|r| {
-            let found = scan(Path::new(root), r).and_then(|mut all| {
+            scan(Path::new(root), r).and_then(|mut all| {
                 all.extend(scan_built(Path::new(built))?);
                 Ok(all)
-            });
-            (found, r)
+            })
         }),
         _ => None,
     };
     match result {
-        Some((Ok(findings), r)) => report(&findings, r),
-        Some((Err(e), _)) => {
+        Some(Ok(findings)) => report(&findings),
+        Some(Err(e)) => {
             eprintln!("aion-check: {e}");
             ExitCode::from(2)
         }

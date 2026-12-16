@@ -7,7 +7,6 @@ pub(crate) mod reach;
 mod suppress;
 mod syntax;
 mod unsafety;
-mod unused;
 
 use crate::Finding;
 use crate::files::Tree;
@@ -17,7 +16,6 @@ pub(crate) fn run(tree: &Tree, out: &mut Vec<Finding>) {
     unsafety::check(tree, out);
     reach::check(tree, out);
     suppress::check(tree, out);
-    unused::check(tree, out);
     marker::check(tree, out);
     grave::check(tree, out);
     deps::check(tree, out);

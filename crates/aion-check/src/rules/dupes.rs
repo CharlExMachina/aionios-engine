@@ -10,9 +10,7 @@ fn digest(run: &str) -> bool {
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     let mut same: BTreeMap<&[u8], Vec<&str>> = BTreeMap::new();
     for u in &tree.units {
-        if u.name() != "pending.tsv" {
-            same.entry(&u.bytes).or_default().push(&u.path);
-        }
+        same.entry(&u.bytes).or_default().push(&u.path);
     }
     for paths in same.values().filter(|p| p.len() > 1) {
         for p in paths {

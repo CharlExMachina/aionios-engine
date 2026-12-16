@@ -132,7 +132,7 @@ fn c1_classification() {
     }
     t.remove("secret.md");
     t.expect(&[]);
-    let data: Vec<(String, String)> = ["bin", "webp", "png", "csv", "glb", "motion", "f64", "tsv"]
+    let data: Vec<(String, String)> = ["bin", "webp", "png", "csv", "glb", "motion", "f64"]
         .iter()
         .map(|e| (format!("data/a.{e}"), format!("{e}\n")))
         .collect();
@@ -496,73 +496,6 @@ fn c5_suppressions() {
         p,
         "#![allow(clippy::arithmetic_side_effects)]\n#[allow(non_camel_case_types)]\nstruct a_b;\nfn main() {}\n",
     )]);
-}
-
-#[test]
-fn c6_unused_items_and_features() {
-    let t = Tree::new(Repo::Game);
-    let lib = "crates/app/src/lib.rs";
-    t.plant(&[(lib, "pub fn lonely() {}\n")], &[(Rule::Unused, lib, 1)]);
-    t.plant(
-        &[
-            (lib, "pub fn helper() {}\n"),
-            (
-                "crates/app/tests/t.rs",
-                "#[test]\nfn t() {\n    app::helper();\n}\n",
-            ),
-        ],
-        &[(Rule::Unused, lib, 1)],
-    );
-    t.plant(
-        &[
-            (lib, "pub enum Mode {\n    On,\n    Off,\n}\n"),
-            (
-                "crates/app/src/main.rs",
-                "fn main() {\n    let _ = app::Mode::On;\n}\n",
-            ),
-        ],
-        &[(Rule::Unused, lib, 3)],
-    );
-    t.plant(
-        &[(
-            "crates/app/Cargo.toml",
-            &format!("{APP}\n[features]\ndefault = []\n"),
-        )],
-        &[(Rule::Unused, "crates/app/Cargo.toml", 10)],
-    );
-    t.plant(
-        &[(
-            "crates/app/Cargo.toml",
-            &format!("{APP}\n[features]\nlab = []\n"),
-        )],
-        &[(Rule::Unused, "crates/app/Cargo.toml", 10)],
-    );
-    t.control(&[
-        (
-            "crates/app/Cargo.toml",
-            &format!("{APP}\n[features]\nlab = []\n"),
-        ),
-        ("tools/check.txt", "cargo test --features lab\n"),
-    ]);
-    t.control(&[
-        (
-            "crates/util/Cargo.toml",
-            &APP.replace("\"app\"", "\"util\""),
-        ),
-        ("crates/util/src/lib.rs", "pub fn shared() {}\n"),
-        (
-            "crates/app/Cargo.toml",
-            &format!("{APP}\n[dependencies]\nutil = {{ path = \"../util\" }}\n"),
-        ),
-        (
-            "crates/app/src/main.rs",
-            "fn main() {\n    util::shared();\n}\n",
-        ),
-    ]);
-    t.control(&[
-        ("crates/app/src/lib.rs", "pub extern \"C\" fn key_edge() {}\n"),
-        ("web/player.js", "export function press(instance) {\n  instance.exports.key_edge()\n}\npress(window.player)\n"),
-    ]);
 }
 
 #[test]

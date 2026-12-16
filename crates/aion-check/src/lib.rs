@@ -23,7 +23,6 @@ pub enum Rule {
     Unsafe,
     Reach,
     Suppress,
-    Unused,
     Marker,
     Gravestone,
     Dependency,
@@ -31,13 +30,12 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 10] = [
+    pub const ALL: [Rule; 9] = [
         Rule::Classify,
         Rule::Comment,
         Rule::Unsafe,
         Rule::Reach,
         Rule::Suppress,
-        Rule::Unused,
         Rule::Marker,
         Rule::Gravestone,
         Rule::Dependency,
@@ -51,7 +49,6 @@ impl Rule {
             Rule::Unsafe => "C3",
             Rule::Reach => "C4",
             Rule::Suppress => "C5",
-            Rule::Unused => "C6",
             Rule::Marker => "C7",
             Rule::Gravestone => "C8",
             Rule::Dependency => "C9",
@@ -128,21 +125,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-pub struct Exemption {
-    pub prefix: &'static str,
-    pub until: &'static str,
-}
-
-pub fn unused_exemptions(repo: Repo) -> Vec<Exemption> {
-    policy::in_flight_list(repo)
-        .iter()
-        .map(|f| Exemption {
-            prefix: f.prefix,
-            until: f.until,
-        })
-        .collect()
-}
 
 pub fn scan(root: &Path, repo: Repo) -> Result<Vec<Finding>, Error> {
     let tree = files::Tree::load(root, repo)?;
