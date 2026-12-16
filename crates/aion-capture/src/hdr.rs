@@ -176,6 +176,16 @@ pub fn codec(cmd: &mut Command, s: &Settings) -> Result<()> {
 
 pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
     let fps = s.fps.unwrap_or(60);
+    // Start the live input and encoder while the adapter is warming up.
+    // A private black P010 frame initializes FFmpeg's raw path. Trim it
+    // before the encoder and start real frame zero at PTS zero. No reserved
+    // timestamp, sample, cue or slot in the game's capture stream.
+    let live = s.mode == "live";
+    let filter = if live {
+        format!("trim=start_frame=1,setpts=PTS-STARTPTS,{COLOR}")
+    } else {
+        COLOR.to_owned()
+    };
     let mut cmd = ffmpeg(job);
     cmd.args([
         "-f",
@@ -190,7 +200,7 @@ pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
         "pipe:0",
         "-an",
         "-vf",
-        COLOR,
+        &filter,
     ]);
     codec(&mut cmd, s)?;
     cmd.args([
@@ -205,7 +215,19 @@ pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
         "passthrough",
         file,
     ]);
-    Worker::spawn(&mut cmd, job, true, false)
+    let mut worker = Worker::spawn(&mut cmd, job, true, false)?;
+    if live {
+        let mut black = vec![0; s.frame_bytes()];
+        let (y, uv) = black.split_at_mut(s.frame_bytes() / 3 * 2);
+        for (plane, code) in [(y, 64u16), (uv, 512u16)] {
+            for word in plane.as_chunks_mut::<2>().0 {
+                word.copy_from_slice(&(code << 6).to_le_bytes());
+            }
+        }
+        worker.input.as_mut().unwrap().write_all(&black)?;
+        worker.progress();
+    }
+    Ok(worker)
 }
 
 /// Verify the six unused bits of P010 and the legal ranges before encoding.
@@ -269,6 +291,11 @@ fn ramp(job: &Path, s: &Settings) -> Result<()> {
         131072,
     )?)?;
     check(&probe["streams"][0])?;
+    let stream = &probe["streams"][0];
+    ensure!(
+        stream["nb_frames"] == "2" && stream["start_pts"] == 0,
+        "unexpected HDR pre-roll or timestamps"
+    );
     let raw = output(
         job,
         ffmpeg(job).args([

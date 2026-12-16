@@ -118,5 +118,22 @@ exec "$TEST_FFMPEG" "$@"
     assert ask(*basic, fault="missing", success=False)["state"] == "failed"
     Path(hdr["heatmap"]).write_bytes(b"corrupt")
     assert "heatmap.png" in ask("verify", hdr["id"], success=False)["error"]
+    # The live encoder may warm up internally. Its first published picture
+    # must still be the first observed sample, with the original timestamp.
+    config = json.loads((project / "aionios.json").read_text())
+    config["modules"]["capture"]["live"] = True
+    (project / "aionios.json").write_text(json.dumps(config))
+    live = [*basic, "--scene", "silent", "--color", "hdr", "--mode", "live"]
+    movie = ask(*live, fault="live")
+    assert movie["frames"] == 6
+    ask("verify", movie["id"])
+    raw = run(["ffmpeg", "-v", "error", "-i", movie["movie"], "-f", "rawvideo", "-pix_fmt",
+               "yuv420p10le", "-fps_mode", "passthrough", "pipe:1"], stdout=PIPE, check=True).stdout
+    stride = 192 * 108 * 3
+    assert len(raw) == 6 * stride
+    for i, code in enumerate([573, 509, 723, 425, 313, 620]):
+        assert abs(int.from_bytes(raw[i*stride:i*stride+2], "little") - code) <= 4
+    assert "timestamps disagree" in ask(*live, fault="bad-pts", success=False)["error"]
+    print("Live HDR preserves all six source pictures, the first PTS and irregular intervals.")
     print("HDR ramp, heat map, fallbacks and strict signal verification passed.")
     print("Capture, audio, review, re-render, silent track, cancellation and negative controls passed.")

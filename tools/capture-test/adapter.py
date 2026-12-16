@@ -28,6 +28,30 @@ tape = b"orbit/1\n120\n"
 if request["replay"]:
     assert Path(request["replay"]).read_bytes() == tape
 (job / "replay.aion").write_bytes(tape)
+if settings["mode"] == "live":
+    # A fixture for the observed clock protocol, never a performance claim.
+    # Distinct first and last frames expose pre-roll leaks and off-by-one cuts.
+    assert hdr and not sound and fault in ("live", "bad-pts")
+    w, h = settings["width"], settings["height"]
+    frames = []
+    for i, (pts, tick, code) in enumerate([(0, 1, 573), (16215, 2, 509), (33700, 5, 723),
+                                           (66802, 8, 425), (83710, 10, 313), (100105, 13, 620)]):
+        payload = struct.pack("<H", code << 6) * (w * h) + struct.pack("<H", 512 << 6) * (w * h // 2)
+        send(dict(index=i, tick=tick, pts=pts, bytes=len(payload)))
+        sys.stdout.buffer.write(payload)
+        frames.append(dict(index=i, tick=tick, pts=pts, pending=False, interpolated=False))
+    send(dict(schema=1, first=1, end=14, hz=120, audio=False, identity="fixture",
+              observed=dict(frames=len(frames), durationUs=116973)))
+    s = json.loads(input())
+    assert s["frames"] == len(frames)
+    send(dict(schema=1, through=13, digest="fixture", width=w, height=h, color="pq2020",
+              events=[], quality=settings["quality"], presentation={"camera": "fixed"}, gameplay=True))
+    if fault == "bad-pts":
+        frames[1]["pts"] += 1
+    send(frames)
+    send(dict(through=13, digest="fixture", expectedSound=False, details={}))
+    sys.exit(0)
+
 send(dict(schema=1, first=1, end=121, hz=120, audio=sound, identity="orbit/1"))
 s = json.loads(input())
 w, h = settings["width"], settings["height"]
