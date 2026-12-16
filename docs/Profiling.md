@@ -99,6 +99,8 @@ Create a [GpuTimer](../crates/aion-metal/src/timing.rs) only when profiling. For
 
 The total spans the first GPU start and last GPU end. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, repeat the same commands with `finish_isolated_pass` after each pass. Keep this second run out of the frame budget. Each in-flight slot owns its own query set. Resolve only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
 
+If a query returns a frame without a usable interval, persist `FrameTime.span_error.map(SpanError::code)` with its submission ID. A `nonEnclosingStart` or `nonEnclosingEnd` means the first or last stamp fell inside the measured work. Individual durations may remain useful. Keep the total null. A pass omitted from the query reports `incomplete`, and invalid counters, periods and unrepresentable durations have separate codes. Track absent submissions (no returned ID) and unavailable timers independently. Missing samples count against coverage.
+
 Run the hardware control on a Mac with GPU timestamp support.
 
 ```sh

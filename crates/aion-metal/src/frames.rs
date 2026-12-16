@@ -7,12 +7,40 @@ pub struct PassTime {
     pub nanoseconds: Option<u64>,
 }
 
+/// Why the timestamp query returned no usable frame interval. Individual
+/// passes can still be valid. A missing query altogether has no FrameTime.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SpanError {
+    Incomplete,
+    InvalidPeriod,
+    InvalidCounter,
+    NonEnclosingStart,
+    NonEnclosingEnd,
+    OutOfRange,
+}
+
+impl SpanError {
+    /// Stable labels for host reports, independent of Rust Debug output.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Incomplete => "incomplete",
+            Self::InvalidPeriod => "invalidPeriod",
+            Self::InvalidCounter => "invalidCounter",
+            Self::NonEnclosingStart => "nonEnclosingStart",
+            Self::NonEnclosingEnd => "nonEnclosingEnd",
+            Self::OutOfRange => "outOfRange",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameTime {
     pub frame: u64,
     /// Earliest submission's start to the final pass's end. Covers the
     /// instrumented passes, excluding CPU staging and display scanout.
     pub span_ns: Option<u64>,
+    /// Set exactly when `span_ns` is missing.
+    pub span_error: Option<SpanError>,
     pub passes: Vec<PassTime>,
 }
 
@@ -53,19 +81,23 @@ pub(crate) fn decode(
             PassTime { name, nanoseconds }
         })
         .collect();
-    let span_ns = if complete
-        && bytes.len() == names.len() * 16
-        && ordered
-        && first == Some(bounds.0)
-        && last == Some(bounds.1)
-    {
-        duration(bounds.0, bounds.1, period)
+    let span = if !complete || names.is_empty() || bytes.len() != names.len() * 16 {
+        Err(SpanError::Incomplete)
+    } else if !period.is_finite() || period <= 0.0 {
+        Err(SpanError::InvalidPeriod)
+    } else if !ordered {
+        Err(SpanError::InvalidCounter)
+    } else if first != Some(bounds.0) {
+        Err(SpanError::NonEnclosingStart)
+    } else if last != Some(bounds.1) {
+        Err(SpanError::NonEnclosingEnd)
     } else {
-        None
+        duration(bounds.0, bounds.1, period).ok_or(SpanError::OutOfRange)
     };
     FrameTime {
         frame,
-        span_ns,
+        span_ns: span.ok(),
+        span_error: span.err(),
         passes,
     }
 }
@@ -110,6 +142,31 @@ mod tests {
         let t = measure(&[100, 100, 101, 102], 1., true);
         assert_eq!(t.passes[0].nanoseconds, None);
         assert_eq!(t.span_ns, Some(2));
+    }
+
+    #[test]
+    fn explain_missing_spans_without_discarding_valid_passes() {
+        for (counters, period, complete, reason) in [
+            ([2, 3, 1, 5], 1.0, true, "nonEnclosingStart"),
+            ([1, 9, 4, 5], 1.0, true, "nonEnclosingEnd"),
+            ([1, 2, 4, 3], 1.0, true, "invalidCounter"),
+            ([0, 2, 3, 4], 1.0, true, "invalidCounter"),
+            ([1, 2, 3, 4], 1.0, false, "incomplete"),
+            ([1, 2, 3, 4], f64::NAN, true, "invalidPeriod"),
+            ([1, 1, 1, 1], 1.0, true, "outOfRange"),
+        ] {
+            let t = measure(&counters, period, complete);
+            assert_eq!(t.span_ns, None);
+            assert_eq!(t.span_error.map(SpanError::code), Some(reason));
+            if reason.starts_with("nonEnclosing") {
+                assert!(t.passes.iter().all(|p| p.nanoseconds.is_some()));
+            }
+        }
+        assert_eq!(measure(&[1, 4, 2, 7], 1.0, true).span_error, None);
+        assert_eq!(
+            measure(&[1, 2], 1., true).span_error,
+            Some(SpanError::Incomplete)
+        );
     }
 
     #[test]
