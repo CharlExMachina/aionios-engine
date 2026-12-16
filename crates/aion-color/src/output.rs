@@ -20,16 +20,6 @@ pub struct View {
     peak: f64,
 }
 
-/// An observation for a single output surface, invalidated on display,
-/// color-space, OS HDR or device changes. Configuring is not verification.
-#[derive(Clone, Copy, Debug)]
-pub struct OutputProbe {
-    pub signal: Signal,
-    pub configured: bool,
-    pub verified: bool,
-    pub peak_nits: f64,
-}
-
 impl View {
     /// Preserve the approved SDR code values through unity. The corresponding
     /// nits are unknown, so both levels here are relative.
@@ -56,15 +46,6 @@ impl View {
             paper,
             peak,
         })
-    }
-    /// Prefer the host's first verified HDR path with usable headroom.
-    /// Graphics quality tiers, frame rate and simulation are independent.
-    pub fn select(paper: f64, outputs: &[OutputProbe]) -> Self {
-        outputs
-            .iter()
-            .filter(|p| p.configured && p.verified)
-            .find_map(|p| Self::hdr(p.signal, paper, p.peak_nits))
-            .unwrap_or(Self::SDR)
     }
     pub const fn signal(self) -> Signal {
         self.signal
@@ -104,26 +85,14 @@ mod tests {
     use super::*;
     use crate::{from_pq, rec2020_to_709};
     #[test]
-    fn no_unverified_signal_or_collapsed_shoulder() {
-        let mut probe = OutputProbe {
-            signal: Signal::Pq2020,
-            configured: true,
-            verified: false,
-            peak_nits: 1000.,
-        };
-        assert_eq!(View::select(203., &[]), View::SDR);
-        assert_eq!(View::select(203., &[probe]), View::SDR);
-        probe.verified = true;
-        assert_eq!(View::select(203., &[probe]).signal(), Signal::Pq2020);
-        probe.configured = false;
-        assert_eq!(View::select(203., &[probe]), View::SDR);
+    fn no_srgb_hdr_or_collapsed_shoulder() {
+        assert_eq!(View::hdr(Signal::Srgb, 203., 1000.), None);
+        assert_eq!(
+            View::hdr(Signal::Pq2020, 203., 1000.).map(View::signal),
+            Some(Signal::Pq2020)
+        );
         for broken in [0., 203., 203.000_000_1, 10_001., f64::NAN, f64::INFINITY] {
-            let p = OutputProbe {
-                configured: true,
-                peak_nits: broken,
-                ..probe
-            };
-            assert_eq!(View::select(203., &[p]), View::SDR);
+            assert_eq!(View::hdr(Signal::Pq2020, 203., broken), None);
         }
     }
     #[test]

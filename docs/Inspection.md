@@ -18,15 +18,15 @@ The thresholds above are example policies for this room. Every project must decl
 
 ## Choosing and testing output
 
-Keep lighting in a floating-point target until the final transform. For a surface, call [`View::select`](../crates/aion-color/src/output.rs) with the reference white and the platform host's probes in preference order. A path needs a configured surface, verified signaling and finite peak headroom. Unavailable, unverified or collapsed headroom selects sRGB. Invalidate the probes on a surface, device, display or OS color mode change. Offscreen tests can request `View::hdr` explicitly without making a claim about the monitor.
+Keep lighting in a floating-point target until the final transform. Offscreen tests request [`View::hdr`](../crates/aion-color/src/output.rs) explicitly without making a claim about the monitor; the platform host picks the view for a surface.
 
-Use [`OutputPass`](../crates/aion-render3d/src/output.rs) to bind a resolved, linear Rec.709 RGBA16F texture. Draw to a separate RGBA16F capture, preserving alpha. For artwork calibrated to SDR, the transform treats 1 as paper white and preserves linear values through that point. Above it, a shared RGB gain compresses highlights toward the selected peak. PQ converts primaries to Rec.2020 and limits components to the target range. scRGB retains negative values for downstream gamut handling. SDR preserves the original sRGB appearance and clips excess highlights. This calibration is a starting point for painted materials. Other content may need a different rendering transform before the display conversion.
+`View` transforms resolved, linear Rec.709 values. For artwork calibrated to SDR, the transform treats 1 as paper white and preserves linear values through that point. Above it, a shared RGB gain compresses highlights toward the selected peak. PQ converts primaries to Rec.2020 and limits components to the target range. scRGB retains negative values for downstream gamut handling. SDR preserves the original sRGB appearance and clips excess highlights. This calibration is a starting point for painted materials. Other content may need a different rendering transform before the display conversion.
 
-For web presentation, [the extended display helper](../crates/aion-color/web/output.mjs) probes a WebGPU RGBA16F canvas in [extended mode](https://developer.chrome.com/blog/new-in-webgpu-129#hdr_support_with_canvas_tone_mapping_mode). Feed it bottom-up, linear Rec.709 float pixels. It prefers a [linear sRGB canvas](https://developer.chrome.com/blog/new-in-webgpu-155-156). The extended sRGB alternative applies the transfer function itself. It tests the final surface with a 3× highlight and two midtones before binding the result to a viewer. The game host also checks display support, respects user controls and re-evaluates on mode or device change. A readback can verify GPU data through the output pass. A physical brightness reading requires an instrument.
+For web presentation, [the extended display helper](../crates/aion-color/web/output.mjs) probes a WebGPU RGBA16F canvas in [extended mode](https://developer.chrome.com/blog/new-in-webgpu-129#hdr_support_with_canvas_tone_mapping_mode). Feed it bottom-up, linear Rec.709 float pixels. It prefers a [linear sRGB canvas](https://developer.chrome.com/blog/new-in-webgpu-155-156). The extended sRGB alternative applies the transfer function itself. It tests the final surface with a 3× highlight and two midtones before binding the result to a viewer. The game host also checks display support, respects user controls and re-evaluates on mode or device change. A physical brightness reading requires an instrument.
 
 [Movie capture](Capture.md#hdr-output-and-measurement) measures the decoded 10-bit signal across the full take. Use its per-frame index and brightest frame to choose which original linear captures to diagnose.
 
-The display host must handle encoding exactly once. A GPU that can render floating-point pixels has demonstrated only an intermediate format. The [light lab](../crates/aion-render3d/examples/light_lab.rs) checks all three GPU transforms against the independent CPU implementation, including signed values and the highlight shoulder. It also rejects a destination that aliases its source.
+The display host must handle encoding exactly once. A GPU that can render floating-point pixels has demonstrated only an intermediate format.
 
 ## Capture contract
 
@@ -89,7 +89,7 @@ The normalized RGB error is the square root of total squared component differenc
 
 ## Reproduce the acceptance tests
 
-`sh tools/check-lighting.sh` runs both positive and negative controls, including a single over-peak pixel and an injected light leak. `cargo run --locked --release -p aion-render3d --example light_lab -- artifacts/gpu` uses a separate WGSL implementation of the one-bounce renderer. It reads an RGBA16F target, checks 4,097 ramp samples and nine known PQ patches, verifies that invalid shaders cannot replace the active one, and compares GPU radiance against the CPU image. The result identifies the actual adapter. A software Vulkan adapter is suitable for correctness tests. Performance numbers must identify the hardware separately.
+`sh tools/check-lighting.sh` runs both positive and negative controls, including a single over-peak pixel and an injected light leak.
 
 This suite can validate a signal in GPU memory. To certify output, also verify the surface format, OS color space and metadata, monitor transitions, reference-white settings, power and peak headroom. Use calibrated physical instrumentation to measure what the panel emits. Test SDR fallback separately. No pixel metric here certifies those stages.
 
