@@ -1,6 +1,3 @@
-//! Small CPU reference functions. These are for display and capture, never for
-//! the deterministic simulation. Negative scene values are not silently crushed.
-
 pub mod difference;
 pub mod output;
 pub mod video;
@@ -14,7 +11,6 @@ pub fn y2020([r, g, b]: Rgb) -> f64 {
     0.2627 * r + 0.6780 * g + 0.0593 * b
 }
 
-/// IEC 61966-2-1. The linear portion extends below zero for diagnostics.
 pub fn from_srgb(x: f64) -> f64 {
     if x <= 0.04045 {
         x / 12.92
@@ -36,8 +32,6 @@ const C1: f64 = 3424.0 / 4096.0;
 const C2: f64 = 2413.0 / 128.0;
 const C3: f64 = 2392.0 / 128.0;
 
-/// BT.2100 PQ full-range component EOTF, in cd/m². Reject invalid codes,
-/// including infinities, so a malformed signal never appears to pass a test.
 pub fn from_pq(value: f64) -> f64 {
     if !(0.0..=1.0).contains(&value) {
         return f64::NAN;
@@ -53,7 +47,6 @@ pub fn to_pq(nits: f64) -> f64 {
     ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2)
 }
 
-// Linear RGB matrices from chromaticities, with common D65 white.
 fn transform(c: Rgb, m: [Rgb; 3]) -> Rgb {
     m.map(|row| row[0] * c[0] + row[1] * c[1] + row[2] * c[2])
 }
@@ -88,8 +81,6 @@ pub fn rec2020_to_p3(c: Rgb) -> Rgb {
     )
 }
 
-/// Smallest of the three named RGB triangles containing the chromaticity.
-/// Brightness limits are tested separately. Include matrix round-off at primaries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gamut {
     Rec709,

@@ -1,15 +1,9 @@
-//! Reference output transform for extended, linear Rec.709 with D65 white.
-//! Keep display negotiation in the platform host. An intermediate texture or
-//! an adapter advertising float support alone says nothing about a display.
 use super::{Rgb, rec709_to_2020, to_pq, to_srgb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
-    /// Encoded sRGB. Use a plain UNORM attachment to avoid a second encode.
     Srgb,
-    /// Full-range PQ with Rec.2020 primaries.
     Pq2020,
-    /// Linear Rec.709. 1.0 represents 80 cd/m².
     ScRgb,
 }
 
@@ -21,16 +15,12 @@ pub struct View {
 }
 
 impl View {
-    /// Preserve the approved SDR code values through unity. The corresponding
-    /// nits are unknown, so both levels here are relative.
     pub const SDR: Self = Self {
         signal: Signal::Srgb,
         paper: 1.,
         peak: 1.,
     };
 
-    /// Request an explicit offscreen reference. Validate again after narrowing
-    /// values for GPU uniforms so the shoulder cannot have a zero denominator.
     pub fn hdr(signal: Signal, paper: f64, peak: f64) -> Option<Self> {
         if signal == Signal::Srgb
             || !paper.is_finite()
@@ -57,9 +47,6 @@ impl View {
         self.peak
     }
 
-    /// Reference transform for a *paint-calibrated* input. Preserve midtones
-    /// and share one highlight gain among channels. This avoids shifting
-    /// hue when one primary reaches the knee before the others.
     pub fn encode(self, rgb: Rgb) -> Rgb {
         if rgb.iter().any(|v| !v.is_finite()) {
             return [f64::NAN; 3];
