@@ -2,34 +2,14 @@
 //! Drain the hardware queue when available. Some profiles (including Apple's
 //! simulated extended controllers) expose only a live extended snapshot.
 //! The host decides how to bind the standard button layout to game actions.
+/// The portable pad event, re-exported at its original path.
+pub use crate::pad::Event;
 use crate::pad::{Pad, button::*};
 use objc2::{
     available, msg_send,
     rc::{Retained, autoreleasepool},
 };
 use objc2_game_controller::*;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Event {
-    Connected {
-        slot: usize,
-        state: Pad,
-        queued: bool,
-    },
-    /// History was lost. Cancel this slot, adopt the snapshot and require neutral.
-    Resync {
-        slot: usize,
-        state: Pad,
-    },
-    Changed {
-        slot: usize,
-        state: Pad,
-        age_us: u64,
-    },
-    Disconnected {
-        slot: usize,
-    },
-}
 
 fn direction(x: f32, y: f32) -> u32 {
     (u32::from(x < -0.5) * LEFT)
@@ -170,6 +150,12 @@ impl<const N: usize> Default for Controllers<N> {
         Self {
             slots: std::array::from_fn(|_| None),
         }
+    }
+}
+
+impl<const N: usize> crate::pad::Source for Controllers<N> {
+    fn poll(&mut self, emit: impl FnMut(Event)) {
+        Controllers::poll(self, emit)
     }
 }
 

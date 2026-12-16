@@ -29,3 +29,39 @@ pub mod button {
     pub const LEFT: u32 = 1 << 14;
     pub const RIGHT: u32 = 1 << 15;
 }
+
+/// A change on one stable controller slot, as every gamepad adapter reports
+/// it (Apple Game Controller today; a later Linux adapter reports the same
+/// shape). Platform-neutral: hosts handle it once for every platform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Connected {
+        slot: usize,
+        state: Pad,
+        /// The adapter drains a hardware queue for this controller. When
+        /// false it polls snapshots and can miss taps between polls.
+        queued: bool,
+    },
+    /// History was lost. Cancel this slot, adopt the snapshot and require neutral.
+    Resync {
+        slot: usize,
+        state: Pad,
+    },
+    Changed {
+        slot: usize,
+        state: Pad,
+        /// How long before the poll the change happened, when the platform
+        /// reports it (0 otherwise).
+        age_us: u64,
+    },
+    Disconnected {
+        slot: usize,
+    },
+}
+
+/// A gamepad adapter. Poll on the host thread before stepping the
+/// simulation, including while paused, to drain stale edges.
+pub trait Source {
+    /// Emit every change since the previous poll, in order.
+    fn poll(&mut self, emit: impl FnMut(Event));
+}
