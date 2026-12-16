@@ -1,5 +1,3 @@
-//! A game opts in twice. The host includes a command at build time and the
-//! project registers its implementations in aionios.json.
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
