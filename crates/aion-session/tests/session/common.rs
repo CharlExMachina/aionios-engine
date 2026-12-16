@@ -1,14 +1,10 @@
-//! A small generic test game: one holdable button and a steering axis.
-//! `Lamp<P>` accepts `P` commands per tick.
-#![allow(dead_code)]
-
 use aion_core::Game;
 use aion_input::{Edge, Hold};
-use aion_session::{Config, Controls, Mapper, Session};
+use aion_replay::Tape;
+use aion_session::{Commands, Config, Controls, Hooks, Mapper, Session, Timed, Untimed};
 use serde::{Deserialize, Serialize};
 
 pub const HZ: u32 = 120;
-/// Microseconds per tick at 120 Hz, rounded down.
 pub const TICK_US: u64 = 1_000_000 / HZ as u64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +23,7 @@ pub enum Cmd {
     Press,
     Release,
     Cancel,
+    Clear,
     Steer(i8),
     Mark(i32),
 }
@@ -38,8 +35,6 @@ pub enum Ev {
     Cancelled,
     Moved(i64),
 }
-
-pub struct Lamp<const P: usize, const REST: bool = true>;
 
 fn apply(w: &mut World, c: &Cmd, events: &mut Vec<Ev>) {
     match *c {
@@ -53,7 +48,7 @@ fn apply(w: &mut World, c: &Cmd, events: &mut Vec<Ev>) {
             w.releases += 1;
             events.push(Ev::Released);
         }
-        Cmd::Cancel if w.held => {
+        Cmd::Cancel | Cmd::Clear if w.held => {
             w.held = false;
             w.cancels += 1;
             events.push(Ev::Cancelled);
@@ -62,7 +57,22 @@ fn apply(w: &mut World, c: &Cmd, events: &mut Vec<Ev>) {
         Cmd::Mark(n) => w.marks += i64::from(n),
         _ => {}
     }
+    if *c == Cmd::Clear {
+        w.axis = 0;
+    }
 }
+
+fn step(w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
+    for c in commands {
+        apply(w, c, events);
+    }
+    if w.axis != 0 {
+        w.x += i64::from(w.axis);
+        events.push(Ev::Moved(w.x));
+    }
+}
+
+pub struct Lamp<const P: usize, const REST: bool = true>;
 
 impl<const P: usize, const REST: bool> Game for Lamp<P, REST> {
     const TICK_HZ: u32 = HZ;
@@ -71,20 +81,13 @@ impl<const P: usize, const REST: bool> Game for Lamp<P, REST> {
     type Command = Cmd;
     type Event = Ev;
     fn step(w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
-        for c in commands {
-            apply(w, c, events);
-        }
-        if w.axis != 0 {
-            w.x += i64::from(w.axis);
-            events.push(Ev::Moved(w.x));
-        }
+        step(w, commands, events)
     }
 }
 
 impl<const P: usize, const REST: bool> Controls for Lamp<P, REST> {
     const PENDING: usize = P;
-    type Mapper = Keys;
-    fn rest(w: &World, out: &mut Vec<Cmd>) {
+    fn rest(w: &World, _: &[Cmd], out: &mut Vec<Cmd>) {
         if !REST {
             return;
         }
@@ -100,8 +103,28 @@ impl<const P: usize, const REST: bool> Controls for Lamp<P, REST> {
     }
 }
 
-/// Key 0 and key 3 both hold the button; keys 1 and 2 steer left and right
-/// (the most recent one wins).
+pub struct Plain<const P: usize>;
+
+impl<const P: usize> Game for Plain<P> {
+    const TICK_HZ: u32 = HZ;
+    const RULES: &'static str = "plain/1";
+    type State = World;
+    type Command = Cmd;
+    type Event = Ev;
+    fn step(w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
+        step(w, commands, events)
+    }
+}
+
+impl<const P: usize> Controls for Plain<P> {
+    const PENDING: usize = P;
+    fn rest(w: &World, live: &[Cmd], out: &mut Vec<Cmd>) {
+        if !live.is_empty() || w.held || w.axis != 0 {
+            out.push(Cmd::Clear);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Down(u8),
@@ -116,9 +139,11 @@ pub struct Keys {
     last: i8,
     axis: i8,
 }
-impl Mapper<Cmd> for Keys {
+
+impl Mapper for Keys {
+    type Command = Cmd;
     type Change = Key;
-    fn map(&mut self, change: Key, out: &mut Vec<Cmd>) {
+    fn map(&mut self, change: Key, out: &mut Commands<'_, Cmd>) {
         let (key, down) = match change {
             Key::Down(k) => (k, true),
             Key::Up(k) => (k, false),
@@ -161,19 +186,61 @@ impl Mapper<Cmd> for Keys {
     }
 }
 
-pub type Small = Lamp<8>;
-pub type Roomy = Lamp<4096>;
-
-pub fn session<const P: usize>(now: u64) -> Session<Lamp<P>, 16, 4> {
-    Session::new(World::default(), now, Config::of::<Lamp<P>>()).unwrap()
+#[derive(Default)]
+pub struct Stage {
+    pub tape: Option<Tape<Cmd>>,
+    pub seen: Vec<(u64, i64, usize, bool)>,
 }
 
-pub fn session_with<const P: usize, const REST: bool>(now: u64) -> Session<Lamp<P, REST>, 16, 4> {
-    Session::new(World::default(), now, Config::of::<Lamp<P, REST>>()).unwrap()
+impl<G: Game<State = World, Command = Cmd, Event = Ev>> Hooks<G> for Stage {
+    fn script(&mut self, tick: u64, commands: &mut Vec<Cmd>) {
+        if let Some(tape) = &self.tape {
+            commands.extend_from_slice(tape.at(tick));
+        }
+    }
+    fn committed(&mut self, tick: u64, state: &World, events: &[Ev], last: bool) {
+        self.seen.push((tick, state.x, events.len(), last));
+    }
 }
 
-/// A deterministic pseudo-random stream.
+pub type Live<G, const QUEUE: usize = 16> = Session<G, Timed<Keys, QUEUE, 4>, Stage>;
+pub type Edit<G> = Session<G, Untimed, Stage>;
+
+pub fn live<G: Controls<State = World, Command = Cmd, Event = Ev>, const QUEUE: usize>(
+    initial: World,
+    now: u64,
+) -> Live<G, QUEUE> {
+    Session::new(
+        initial,
+        now,
+        Config::of::<G>(),
+        Timed::new(Keys::default()),
+        Stage::default(),
+    )
+    .unwrap()
+}
+
+pub fn edit<G: Controls<State = World, Command = Cmd, Event = Ev>>(now: u64) -> Edit<G> {
+    Session::new(
+        World::default(),
+        now,
+        Config::of::<G>(),
+        Untimed,
+        Stage::default(),
+    )
+    .unwrap()
+}
+
+pub fn script(batches: Vec<(u64, Vec<Cmd>)>) -> Stage {
+    let ticks = batches.last().map_or(0, |b| b.0);
+    Stage {
+        tape: Some(Tape::new(ticks, batches).unwrap()),
+        seen: Vec::new(),
+    }
+}
+
 pub struct Rng(pub u64);
+
 impl Rng {
     pub fn below(&mut self, n: u64) -> u64 {
         aion_core::random_word(&mut self.0) % n
