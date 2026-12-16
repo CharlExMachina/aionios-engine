@@ -1,13 +1,8 @@
-//! Game-owned alternatives and evidence. No game, device, renderer or clock
-//! is needed to read a catalog. CLI support is an optional host feature.
-
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Domain-separated BLAKE3 over compact JSON with recursively ordered keys.
-/// Use fixed units or decimal strings for measurements shared across hosts.
 pub fn digest(domain: &str, data: &impl Serialize) -> Result<String> {
     fn check(v: &Value) -> Result<()> {
         match v {
@@ -58,7 +53,6 @@ pub struct Variant {
     pub evidence: Value,
 }
 
-/// A trusted game's response. Keep hardware timings outside this record.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Report {

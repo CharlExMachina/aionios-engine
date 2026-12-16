@@ -1,4 +1,3 @@
-//! Minimal game adapter. Consecutive rings increase a combo until a miss.
 use aion_core::{Game, Runtime};
 use aion_experiments::{Report, Variant};
 use serde_json::json;
