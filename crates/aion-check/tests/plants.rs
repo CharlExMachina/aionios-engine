@@ -709,6 +709,29 @@ fn c8_gravestones() {
     t.write("crates/aion-vk-sys/registry/vk.xml", "");
     fs::write(t.root.join("crates/aion-vk-sys/registry/vk.xml"), xml).unwrap();
     t.expect(&[]);
+    let generated = "crates/aion-vk-sys/src/generated/bitmasks.rs";
+    let word = join(&["TEMPO", "RARY"]);
+    t.control(&[(
+        generated,
+        &format!("pub const {word}: u32 = 1;\npub const VK_FENCE_IMPORT_{word}_BIT: u32 = 1;\n"),
+    )]);
+    t.plant(
+        &[(
+            generated,
+            &format!("pub const {word}_{}: u32 = 1;\n", join(&["LEG", "ACY"])),
+        )],
+        &[
+            (Rule::Gravestone, generated, 1),
+            (Rule::Gravestone, generated, 1),
+        ],
+    );
+    t.plant(
+        &[(
+            "crates/aion-vk-sys/src/lib.rs",
+            &format!("pub const {word}: u32 = 1;\n"),
+        )],
+        &[(Rule::Gravestone, "crates/aion-vk-sys/src/lib.rs", 1)],
+    );
 }
 
 #[test]

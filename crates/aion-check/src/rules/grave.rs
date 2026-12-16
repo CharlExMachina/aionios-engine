@@ -1,7 +1,7 @@
 use crate::files::{Kind, Tree, Unit};
 use crate::lex::T;
 use crate::words::{Word, runs, words};
-use crate::{Finding, Rule};
+use crate::{Finding, Rule, policy};
 
 const PHRASES: &[&[&str]] = &[
     &["leg", "acy"],
@@ -142,7 +142,40 @@ fn tokenized(kind: Kind) -> bool {
     )
 }
 
-fn phrase_lines(u: &Unit, phrases: &[Vec<Pat>]) -> Vec<u32> {
+fn registry_names(tree: &Tree) -> Vec<Vec<String>> {
+    let Some(xml) = tree.units.iter().find(|u| u.pinned) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (open, close) in [("name=\"", "\""), ("<name>", "</name>")] {
+        let mut rest = xml.text.as_str();
+        while let Some(at) = rest.find(open) {
+            rest = &rest[at + open.len()..];
+            let Some(end) = rest.find(close) else {
+                break;
+            };
+            out.push(words(&rest[..end]).into_iter().map(|w| w.text).collect());
+            rest = &rest[end..];
+        }
+    }
+    out
+}
+
+fn from_registry(tree: &Tree, path: &str) -> bool {
+    policy::generated(tree.repo)
+        .iter()
+        .any(|(g, i)| path.starts_with(g) && policy::VK_XML.starts_with(i))
+}
+
+fn registry_word(text: &str, names: &[Vec<String>]) -> bool {
+    let ws: Vec<String> = words(text).into_iter().map(|w| w.text).collect();
+    !ws.is_empty()
+        && names
+            .iter()
+            .any(|n| n.windows(ws.len()).any(|w| w == ws.as_slice()))
+}
+
+fn phrase_lines(u: &Unit, phrases: &[Vec<Pat>], registry: Option<&[Vec<String>]>) -> Vec<u32> {
     if !tokenized(u.kind) {
         return hits(&words(&u.lexed.code), phrases);
     }
@@ -151,8 +184,11 @@ fn phrase_lines(u: &Unit, phrases: &[Vec<Pat>]) -> Vec<u32> {
         .iter()
         .filter(|x| x.kind == T::Ident || x.kind == T::Str)
         .flat_map(|x| {
-            hits(&words(&x.text), phrases)
+            let found = hits(&words(&x.text), phrases);
+            let pinned = !found.is_empty() && registry.is_some_and(|n| registry_word(&x.text, n));
+            found
                 .into_iter()
+                .filter(move |_| !pinned)
                 .map(move |l| x.line + l - 1)
         })
         .collect()
@@ -164,11 +200,13 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     phrases.extend(compile(ATTRIBUTIONS));
     let base = BASE.concat();
     let orig = ORIG.concat();
+    let registry = registry_names(tree);
     for u in &tree.units {
         if u.kind == Kind::Data || u.pinned || u.lockfile() {
             continue;
         }
-        for line in phrase_lines(u, &phrases) {
+        let pinned_names = from_registry(tree, &u.path).then_some(registry.as_slice());
+        for line in phrase_lines(u, &phrases, pinned_names) {
             out.push(Finding::new(Rule::Gravestone, &u.path, line));
         }
         if u.kind != Kind::Markdown {
