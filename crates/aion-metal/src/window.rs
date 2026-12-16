@@ -35,6 +35,15 @@ pub enum Phase {
     Up,
 }
 
+/// The event's own AppKit time in microseconds since system startup.
+/// Focus and window transitions use their observation time. Bindings use
+/// this only to order local input, never as simulation state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Timed {
+    pub event: Event,
+    pub at_us: u64,
+}
+
 pub struct Window {
     app: Retained<NSApplication>,
     window: Retained<NSWindow>,
@@ -42,6 +51,7 @@ pub struct Window {
     layer: Retained<CAMetalLayer>,
     open: bool,
     focused: bool,
+    shift: bool,
 }
 
 /// What the `CAMetalLayer` carries after the surface was configured.
@@ -110,6 +120,7 @@ impl Window {
             layer,
             open: true,
             focused: false,
+            shift: false,
         })
     }
 
@@ -176,11 +187,17 @@ impl Window {
         self.open && self.app.isActive() && self.window.isKeyWindow() && !self.hidden()
     }
 
-    fn focus_change(&mut self, out: &mut Vec<Event>) {
+    fn focus_change(&mut self, emit: &mut impl FnMut(Timed)) {
         let focused = self.focused();
         if focused != self.focused {
             self.focused = focused;
-            out.push(Event::Focus(focused));
+            if !focused {
+                self.shift = false;
+            }
+            emit(Timed {
+                at_us: Self::uptime_us(),
+                event: Event::Focus(focused),
+            });
         }
     }
 
@@ -195,14 +212,23 @@ impl Window {
 
     /// Drain pending AppKit events without blocking.
     pub fn poll(&mut self) -> Vec<Event> {
-        // The host runs its own loop instead of NSApplication.run. Drain
-        // transient event objects even when the player stays open for hours.
-        objc2::rc::autoreleasepool(|_| self.poll_once())
+        let mut events = Vec::new();
+        self.poll_timed(|ev| events.push(ev.event));
+        events
     }
 
-    fn poll_once(&mut self) -> Vec<Event> {
-        let mut out = Vec::new();
-        self.focus_change(&mut out);
+    pub fn uptime_us() -> u64 {
+        (objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1e6).round() as u64
+    }
+
+    /// Drain events without allocating a second vector. A host should
+    /// handle unexpected clock skew before inserting into its input queue.
+    pub fn poll_timed(&mut self, mut emit: impl FnMut(Timed)) {
+        objc2::rc::autoreleasepool(|_| self.poll_once(&mut emit));
+    }
+
+    fn poll_once(&mut self, emit: &mut impl FnMut(Timed)) {
+        self.focus_change(emit);
         loop {
             let event: Option<Retained<NSEvent>> = unsafe {
                 self.app.nextEventMatchingMask_untilDate_inMode_dequeue(
@@ -214,7 +240,23 @@ impl Window {
             };
             let Some(event) = event else { break };
             let kind = event.r#type();
+            let at_us = (event.timestamp() * 1e6).round() as u64;
+            let mut send = |event| emit(Timed { at_us, event });
             match kind {
+                NSEventType::FlagsChanged => {
+                    // Both shift keys form a single logical modifier. Its
+                    // up edge follows the last lift, independent of side.
+                    let down = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+                    if down != self.shift {
+                        self.shift = down;
+                        send(Event::Key {
+                            code: 56,
+                            down,
+                            repeat: false,
+                            text: String::new(),
+                        });
+                    }
+                }
                 NSEventType::KeyDown | NSEventType::KeyUp => {
                     let down = kind == NSEventType::KeyDown;
                     let text = event
@@ -225,9 +267,9 @@ impl Window {
                         .modifierFlags()
                         .contains(NSEventModifierFlags::Command);
                     if command && down && (text == "q" || text == "w") {
-                        out.push(Event::Quit);
+                        send(Event::Quit);
                     } else {
-                        out.push(Event::Key {
+                        send(Event::Key {
                             code: event.keyCode(),
                             down,
                             repeat: down && event.isARepeat(),
@@ -246,7 +288,7 @@ impl Window {
                         NSEventType::LeftMouseUp => Phase::Up,
                         _ => Phase::Drag,
                     };
-                    out.push(Event::Pointer {
+                    send(Event::Pointer {
                         x: p.x,
                         y: h - p.y,
                         phase,
@@ -255,14 +297,16 @@ impl Window {
                 _ => {}
             }
             self.app.sendEvent(&event);
-            self.focus_change(&mut out);
+            self.focus_change(emit);
         }
-        self.focus_change(&mut out);
+        self.focus_change(emit);
         if self.open && !self.is_open() {
             self.open = false;
-            out.push(Event::Quit);
+            emit(Timed {
+                event: Event::Quit,
+                at_us: Self::uptime_us(),
+            });
         }
-        out
     }
 
     pub fn close(&mut self) {

@@ -22,6 +22,7 @@ The first two commands run without graphics dependencies. The lighting script bu
 | Crate | Use it for |
 | --- | --- |
 | [aion-core](crates/aion-core/src/lib.rs) | Fixed ticks, ordered inputs, deterministic random streams and bounded batches. No third-party dependencies. |
+| [aion-input](docs/Input.md) | Optional timestamp queues, axis calibration, button ownership and an Apple Game Controller adapter. |
 | [aion-math](crates/aion-math/src/lib.rs) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
 | [aion-replay](crates/aion-replay/src/lib.rs) | Versioned recordings, exact per-tick verification, checkpoint restore and first-divergence comparisons. |
 | [aion-recovery](crates/aion-recovery/src/lib.rs) | Pause interactive play on display loss, reject stale callbacks and gate explicit resume. |
