@@ -27,7 +27,18 @@ fn args_read_little_endian_fields_in_order() {
 }
 
 fn build(target: &Path) {
+    let toolchain = [
+        "PATH",
+        "HOME",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "RUSTUP_TOOLCHAIN",
+    ]
+    .into_iter()
+    .filter_map(|k| std::env::var_os(k).map(|v| (k, v)));
     let status = Command::new(env!("CARGO"))
+        .env_clear()
+        .envs(toolchain)
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .args([
             "build",
@@ -49,7 +60,7 @@ fn build(target: &Path) {
         .expect("cargo runs");
     assert!(
         status.success(),
-        "aion-session and aion-wasm must build for wasm32-unknown-unknown (rustup target add wasm32-unknown-unknown)"
+        "aion-session and aion-wasm must build for wasm32-unknown-unknown; the build needs that Rust target installed"
     );
 }
 
