@@ -1,5 +1,4 @@
 #![cfg_attr(not(all(feature = "apple", target_os = "macos")), no_std)]
-#![deny(unsafe_code)]
 
 mod axis;
 pub mod pad;
