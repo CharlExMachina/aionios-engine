@@ -26,3 +26,43 @@ pub fn skip(what: &str, switch: &str, required_by: Option<&str>, reason: &str) {
     }
     println!("SKIPPED {what}: {reason} (set {switch}=1 to make this a failure)");
 }
+
+/// Case-insensitive substrings that mark X11 code
+/// (`gate_data/window_system_needles.txt`; kept out of the code so the gate
+/// never matches its own source).
+pub fn window_system_needles() -> Vec<&'static str> {
+    include_str!("../gate_data/window_system_needles.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Identifier-like tokens of `text` (`[A-Za-z0-9_]+`).
+pub fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+}
+
+/// True when `token` names X11 code: it contains a needle (case-insensitive)
+/// and is not a number (`0x11`), or it is spelled like an Xlib function, `X`
+/// then a capital then a lower-case letter (`XOpenDisplay`, `XFree`).
+pub fn foreign_window_system_token(token: &str, needles: &[&str]) -> bool {
+    let b = token.as_bytes();
+    if b.is_empty() || b[0].is_ascii_digit() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    needles.iter().any(|n| lower.contains(n))
+        || (b.len() >= 3 && b[0] == b'X' && b[1].is_ascii_uppercase() && b[2].is_ascii_lowercase())
+}
+
+/// Lines of `nm` or `ldd` output that name X11 symbols or libraries.
+pub fn foreign_window_system_lines(output: &str) -> Vec<String> {
+    let needles = window_system_needles();
+    output
+        .lines()
+        .filter(|l| tokens(l).any(|t| foreign_window_system_token(t, &needles)))
+        .map(|l| l.trim().to_string())
+        .collect()
+}

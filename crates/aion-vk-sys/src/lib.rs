@@ -8,10 +8,25 @@
 //!
 //! # What is generated
 //!
-//! Core Vulkan 1.0 to 1.4 plus the extensions in [`GENERATED_EXTENSIONS`].
+//! Core Vulkan 1.0 to 1.4 plus the extensions in [`GENERATED_EXTENSIONS`]
+//! (and the interaction values those extensions add to core features).
 //! Window-system code exists for Wayland only: no X11/Xlib/XCB, Win32,
-//! Android, Metal, DirectFB, QNX, Fuchsia or GGP item is generated, and the
-//! generator refuses to produce one (`gen/mod.rs`).
+//! Android, Metal, DirectFB, QNX, Fuchsia, GGP or OHOS type, struct, command
+//! or extension is generated, and the generator refuses to produce one
+//! (`gen/mod.rs`). `tests/platform_gate.rs` checks the crate's source and
+//! `tests/smoke.rs` the symbols and libraries of a binary that links it.
+//!
+//! The only exceptions are core enum values that name another platform's
+//! handle or driver as a plain number; they import nothing from that
+//! platform:
+//!
+//! - `VkExternalMemoryHandleTypeFlags::{OPAQUE_WIN32, OPAQUE_WIN32_KMT,
+//!   D3D11_TEXTURE, D3D11_TEXTURE_KMT, D3D12_HEAP, D3D12_RESOURCE}` (core 1.1),
+//! - `VkExternalSemaphoreHandleTypeFlags::{OPAQUE_WIN32, OPAQUE_WIN32_KMT,
+//!   D3D12_FENCE}` and its `D3D11_FENCE` alias (core 1.1),
+//! - `VkExternalFenceHandleTypeFlags::{OPAQUE_WIN32, OPAQUE_WIN32_KMT}`
+//!   (core 1.1),
+//! - `VkDriverId::GGP_PROPRIETARY` (core 1.2).
 //!
 //! # Naming
 //!

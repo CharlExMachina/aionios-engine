@@ -147,35 +147,21 @@ const RADV_REQUIRED: &[&CStr] = &[
     VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
 ];
 
-/// Symbols whose presence means X11 window-system code was linked in.
+/// Run `tool` on `exe` (Linux binutils / glibc tools).
 #[cfg(target_os = "linux")]
-fn x11_symbols(exe: &std::path::Path) -> Result<Vec<String>, String> {
-    let out = Command::new("nm")
-        .arg("-C")
+fn tool_output(tool: &str, args: &[&str], exe: &std::path::Path) -> Result<String, String> {
+    let out = Command::new(tool)
+        .args(args)
         .arg(exe)
         .output()
-        .map_err(|e| format!("cannot run nm: {e}"))?;
+        .map_err(|e| format!("cannot run {tool}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "nm failed: {}",
+            "{tool} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let lines = text.lines().count();
-    if lines < 100 {
-        return Err(format!(
-            "nm listed only {lines} symbols; is the binary stripped?"
-        ));
-    }
-    Ok(text
-        .lines()
-        .filter(|l| {
-            let l = l.to_ascii_lowercase();
-            l.contains("xlib") || l.contains("xcb") || l.contains("libx11")
-        })
-        .map(str::to_string)
-        .collect())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[test]
@@ -212,24 +198,71 @@ fn headless_vulkan_smoke() {
 }
 
 /// Binary-level counterpart of `tests/platform_gate.rs`: this test binary
-/// (which links the crate API used above) has no X11 symbols.
+/// (which links the crate API used above) has no X11 symbol, defined or
+/// imported (`nm`), and loads no X11 library (`ldd`).
 #[cfg(target_os = "linux")]
 #[test]
-fn smoke_binary_has_no_x11_symbols() {
+fn smoke_binary_imports_no_foreign_window_system() {
     let exe = std::env::current_exe().expect("current_exe");
-    match x11_symbols(&exe) {
-        Ok(found) => assert!(
-            found.is_empty(),
-            "X11 symbols in {}:\n{}",
-            exe.display(),
-            found.join("\n")
-        ),
+    let nm = match tool_output("nm", &["-C"], &exe) {
+        Ok(text) => text,
         Err(e) => {
             support::skip("symbol scan", REQUIRE, required_by(), &e);
             return;
         }
+    };
+    let symbols = nm.lines().count();
+    assert!(
+        symbols >= 100,
+        "nm listed only {symbols} symbols; is the binary stripped?"
+    );
+    let found = support::foreign_window_system_lines(&nm);
+    assert!(
+        found.is_empty(),
+        "foreign window-system symbols in {}:\n{}",
+        exe.display(),
+        found.join("\n")
+    );
+    let ldd = match tool_output("ldd", &[], &exe) {
+        Ok(text) => text,
+        Err(e) => {
+            support::skip("library scan", REQUIRE, required_by(), &e);
+            return;
+        }
+    };
+    let found = support::foreign_window_system_lines(&ldd);
+    assert!(
+        found.is_empty(),
+        "foreign window-system libraries linked into {}:\n{}",
+        exe.display(),
+        found.join("\n")
+    );
+    println!(
+        "nm: {symbols} symbols, ldd: {} libraries, no foreign window system in {}",
+        ldd.lines().count(),
+        exe.display()
+    );
+}
+
+/// The filter used above, on recorded `nm`/`ldd` output.
+#[test]
+fn import_filter_catches_fixtures() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/gate_data/fixtures");
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect("read fixture");
+    for bad in ["nm_bad.txt", "ldd_bad.txt"] {
+        let text = read(bad);
+        let wanted: Vec<&str> = text.lines().filter(|l| !l.contains("linux-vdso")).collect();
+        assert_eq!(
+            support::foreign_window_system_lines(&text).len(),
+            wanted.len(),
+            "{bad}: every line must be caught: {:?}",
+            support::foreign_window_system_lines(&text)
+        );
     }
-    println!("nm: no xlib/xcb symbols in {}", exe.display());
+    for clean in ["nm_clean.txt", "ldd_clean.txt"] {
+        let found = support::foreign_window_system_lines(&read(clean));
+        assert!(found.is_empty(), "{clean}: false hits {found:?}");
+    }
 }
 
 unsafe fn run_vulkan() {
