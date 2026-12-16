@@ -1,5 +1,3 @@
-//! Optional GPU profiler host. Runs a trusted project's renderer adapter.
-//! Analysis of saved measurements never starts a renderer.
 mod budget;
 use aion_project::Project;
 use anyhow::{Context, Result, bail, ensure};

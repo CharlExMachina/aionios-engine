@@ -1,11 +1,10 @@
-"""A renderer-free negative control for the profiler command contract."""
-
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 
 def adapter(case):
@@ -91,7 +90,6 @@ def check(cli, root):
     before = (profile / "summary.json").read_bytes()
     game["modules"] = {}
     project.write_text(json.dumps(game))
-    # No adapter or rendering code required for subsequent analysis.
     result = run("inspect", good["id"], "--fps", "120", "--require-budget", code=3)
     assert result["verdict"] == "over-budget" and result["sections"][1]["samplesOverBudget"] == 100
     assert (profile / "summary.json").read_bytes() == before
@@ -108,5 +106,8 @@ if __name__ == "__main__":
     if sys.argv[1] == "adapter":
         adapter(sys.argv[2])
     else:
-        with TemporaryDirectory(prefix="profile test ") as tmp:
-            check(Path(sys.argv[1]).resolve(), Path(tmp))
+        scratch = Path(mkdtemp(prefix="profile test "))
+        try:
+            check(Path(sys.argv[1]).resolve(), scratch)
+        finally:
+            shutil.rmtree(scratch)
