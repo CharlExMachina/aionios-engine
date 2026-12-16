@@ -1,15 +1,12 @@
-//! Native extended gamepads through Apple's Game Controller framework.
-//! Drain the hardware queue when available. Some profiles (including Apple's
-//! simulated extended controllers) expose only a live extended snapshot.
-//! The host decides how to bind the standard button layout to game actions.
-/// The portable pad event, re-exported at its original path.
-pub use crate::pad::Event;
-use crate::pad::{Pad, button::*};
+use crate::pad::{Event, Pad, Source, button::*};
 use objc2::{
     available, msg_send,
     rc::{Retained, autoreleasepool},
+    runtime::AnyObject,
 };
 use objc2_game_controller::*;
+
+const QUEUE_DEPTH: usize = 64;
 
 fn direction(x: f32, y: f32) -> u32 {
     (u32::from(x < -0.5) * LEFT)
@@ -18,9 +15,7 @@ fn direction(x: f32, y: f32) -> u32 {
         | (u32::from(y > 0.5) * UP)
 }
 
-fn extended(p: &GCExtendedGamepad) -> Pad {
-    // SAFETY: the framework supplies these mandatory elements for every
-    // GCExtendedGamepad. Objects remain retained during each read.
+fn read_mandatory_extended_elements(p: &GCExtendedGamepad) -> Pad {
     unsafe {
         let d = p.dpad();
         let mut buttons = direction(d.xAxis().value(), d.yAxis().value());
@@ -42,11 +37,7 @@ fn extended(p: &GCExtendedGamepad) -> Pad {
     }
 }
 
-/// Input snapshots use Y up, while standard gamepad axes use Y down.
-fn queued(input: &GCControllerInputState) -> Option<(Pad, u64)> {
-    // SAFETY: all named lookups are guarded and the returned protocols
-    // are retained. pressedInput conforms to GCPressedStateInput, whose
-    // isPressed selector returns Objective-C BOOL.
+fn read_named_elements_if_present(input: &GCControllerInputState) -> Option<(Pad, u64)> {
     unsafe {
         let pads = input.dpads();
         let keys = input.buttons();
@@ -78,79 +69,84 @@ fn queued(input: &GCControllerInputState) -> Option<(Pad, u64)> {
     }
 }
 
+fn extended_profile(controller: &GCController) -> Option<Retained<GCExtendedGamepad>> {
+    unsafe { controller.extendedGamepad() }
+}
+
+fn open_queue_on_macos_14(controller: &GCController) -> Option<Retained<GCControllerLiveInput>> {
+    if !available!(macos = 14.0) {
+        return None;
+    }
+    let (live, first) = unsafe {
+        let live = controller.input();
+        live.setInputStateQueueDepth(QUEUE_DEPTH as isize);
+        let first = live.capture();
+        (live, first)
+    };
+    read_named_elements_if_present(&first).map(|_| live)
+}
+
+fn next_state_of_live_queue(
+    queue: &GCControllerLiveInput,
+) -> Option<Retained<GCControllerInputState>> {
+    unsafe { queue.nextInputState() }
+}
+
+fn queued_state_lost_history(state: &GCControllerInputState) -> bool {
+    let changed: Option<Retained<AnyObject>> = unsafe { msg_send![state, changedElements] };
+    changed.is_none()
+}
+
+fn retained_controller_list() -> Vec<Retained<GCController>> {
+    unsafe { GCController::controllers() }.to_vec()
+}
+
+fn publish(last: &mut Pad, state: Pad, age_us: u64, gap: bool, f: &mut impl FnMut(Pad, u64, bool)) {
+    if gap || *last != state {
+        *last = state;
+        f(state, age_us, gap);
+    }
+}
+
 struct Device {
     controller: Retained<GCController>,
     profile: Retained<GCExtendedGamepad>,
-    input: Option<Retained<GCControllerLiveInput>>,
+    queue: Option<Retained<GCControllerLiveInput>>,
     state: Pad,
 }
+
 impl Device {
     fn open(controller: Retained<GCController>) -> Option<Self> {
-        // SAFETY: GCController.input and the queued-state API are available
-        // from macOS 14. The captured extended profile is held until detach.
-        unsafe {
-            let profile = controller.extendedGamepad()?;
-            let input = if available!(macos = 14.0) {
-                let live = controller.input();
-                live.setInputStateQueueDepth(64);
-                if queued(&live.capture()).is_some() {
-                    Some(live)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let state = extended(&profile);
-            Some(Self {
-                controller,
-                profile,
-                input,
-                state,
-            })
-        }
+        let profile = extended_profile(&controller)?;
+        let queue = open_queue_on_macos_14(&controller);
+        let state = read_mandatory_extended_elements(&profile);
+        Some(Self {
+            controller,
+            profile,
+            queue,
+            state,
+        })
     }
+
     fn drain(&mut self, mut f: impl FnMut(Pad, u64, bool)) {
-        let old = &mut self.state;
-        let mut publish = |state, age, gap: bool| {
-            if gap || *old != state {
-                *old = state;
-                f(state, age, gap);
-            }
+        let Some(queue) = &self.queue else {
+            let state = read_mandatory_extended_elements(&self.profile);
+            publish(&mut self.state, state, 0, false, &mut f);
+            return;
         };
-        if let Some(input) = &self.input {
-            // Bound work per poll. Each state is immutable and ordered oldest first.
-            for _ in 0..64 {
-                // SAFETY: input is live and was created on supported OS versions.
-                let Some(s) = (unsafe { input.nextInputState() }) else {
-                    break;
-                };
-                if let Some((value, age)) = queued(&s) {
-                    // SAFETY: nextInputState returns a snapshot conforming to
-                    // GCDevicePhysicalInputStateDiff. objc2 erases this protocol
-                    // qualifier on the typed return. A nil diff indicates a gap.
-                    let changed: Option<Retained<objc2::runtime::AnyObject>> =
-                        unsafe { msg_send![&*s, changedElements] };
-                    publish(value, age, changed.is_none());
-                }
+        for state in std::iter::from_fn(|| next_state_of_live_queue(queue)).take(QUEUE_DEPTH) {
+            if let Some((value, age)) = read_named_elements_if_present(&state) {
+                let gap = queued_state_lost_history(&state);
+                publish(&mut self.state, value, age, gap, &mut f);
             }
-        } else {
-            publish(extended(&self.profile), 0, false);
         }
     }
 }
 
-/// One stable slot per connected controller. Poll on the AppKit thread
-/// before stepping simulation, including while paused to drain stale edges.
-///
-/// On macOS 14 and later each slot drains up to 64 queued input states per
-/// poll (the queue depth); older systems and profiles without a queue are
-/// sampled once per poll and can miss taps between polls. Slots are drained
-/// in slot order, so events are ordered per slot only. See
-/// [`crate::pad::Source`].
 pub struct Controllers<const N: usize> {
     slots: [Option<Device>; N],
 }
+
 impl<const N: usize> Default for Controllers<N> {
     fn default() -> Self {
         Self {
@@ -159,29 +155,21 @@ impl<const N: usize> Default for Controllers<N> {
     }
 }
 
-impl<const N: usize> crate::pad::Source for Controllers<N> {
-    fn poll(&mut self, emit: impl FnMut(Event)) {
-        Controllers::poll(self, emit)
-    }
-}
-
-impl<const N: usize> Controllers<N> {
-    pub fn poll(&mut self, mut emit: impl FnMut(Event)) {
+impl<const N: usize> Source for Controllers<N> {
+    fn poll(&mut self, mut emit: impl FnMut(Event)) {
         autoreleasepool(|_| {
-            // SAFETY: controllers returns a retained, immutable list. Use
-            // object identity only to match an already retained live slot.
-            let devices = unsafe { GCController::controllers() };
+            let devices = retained_controller_list();
             let same = |slot: &Device, c: &GCController| std::ptr::eq(&*slot.controller, c);
             for (slot, entry) in self.slots.iter_mut().enumerate() {
                 if entry
                     .as_ref()
-                    .is_some_and(|p| !devices.iter().any(|c| same(p, &c)))
+                    .is_some_and(|p| !devices.iter().any(|c| same(p, c)))
                 {
                     *entry = None;
                     emit(Event::Disconnected { slot });
                 }
             }
-            for c in devices.iter() {
+            for c in devices {
                 if self.slots.iter().flatten().any(|p| same(p, &c)) {
                     continue;
                 }
@@ -193,7 +181,7 @@ impl<const N: usize> Controllers<N> {
                     emit(Event::Connected {
                         slot,
                         state: p.state,
-                        queued: p.input.is_some(),
+                        queued: p.queue.is_some(),
                     });
                     self.slots[slot] = Some(p);
                 }
@@ -220,28 +208,115 @@ impl<const N: usize> Controllers<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    const REQUIRE: &str = "AION_INPUT_CONTROLLER_REQUIRE";
+
     #[test]
-    fn real_apple_snapshot_round_trips_and_idle_does_not_repeat() {
+    fn simulated_extended_gamepad_is_sampled_as_snapshots() {
         autoreleasepool(|_| {
-            // SAFETY: only write to a simulated extended controller, never
-            // to physical input. No device connection is required.
+            let c = unsafe { GCController::controllerWithExtendedGamepad() };
+            let profile = extended_profile(&c).unwrap();
+            let mut d = Device::open(c).unwrap();
+            assert!(d.queue.is_none());
+            assert_eq!(d.state, Pad::default());
             unsafe {
-                let c = GCController::controllerWithExtendedGamepad();
-                let profile = c.extendedGamepad().unwrap();
-                let mut d = Device::open(c).unwrap();
-                assert_eq!(d.state, Pad::default());
                 profile.leftThumbstick().xAxis().setValue(0.625);
                 profile.leftThumbstick().yAxis().setValue(-0.5);
                 profile.dpad().xAxis().setValue(-1.);
                 profile.buttonA().setValue(1.);
-                let mut values = Vec::new();
-                d.drain(|s, _, _| values.push(s));
-                assert_eq!(values.last(), Some(&Pad::new(0.625, 0.5, LEFT | SOUTH)));
-                d.drain(|_, _, _| panic!("duplicate"));
-                profile.buttonA().setValue(0.);
-                d.drain(|s, _, _| values.push(s));
-                assert_eq!(values.last().unwrap().buttons, LEFT);
             }
+            let mut values = Vec::new();
+            d.drain(|s, age, gap| {
+                assert_eq!((age, gap), (0, false));
+                values.push(s)
+            });
+            assert_eq!(values.last(), Some(&Pad::new(0.625, 0.5, LEFT | SOUTH)));
+            d.drain(|_, _, _| panic!("duplicate"));
+            unsafe { profile.buttonA().setValue(0.) };
+            d.drain(|s, _, _| values.push(s));
+            assert_eq!(values.last().unwrap().buttons, LEFT);
         })
+    }
+
+    #[test]
+    fn queued_states_publish_changes_and_every_gap() {
+        let mut last = Pad::default();
+        let mut out = Vec::new();
+        let mut f = |s: Pad, age, gap| out.push((s.buttons, age, gap));
+        publish(&mut last, Pad::default(), 5, false, &mut f);
+        publish(&mut last, Pad::new(0., 0., SOUTH), 7, false, &mut f);
+        publish(&mut last, Pad::new(0., 0., SOUTH), 8, false, &mut f);
+        publish(&mut last, Pad::new(0., 0., SOUTH), 9, true, &mut f);
+        publish(&mut last, Pad::default(), 2, false, &mut f);
+        assert_eq!(out, [(SOUTH, 7, false), (SOUTH, 9, true), (0, 2, false)]);
+        assert_eq!(last, Pad::default());
+    }
+
+    #[test]
+    fn polling_tracks_connected_controllers_in_stable_slots() {
+        let mut pads = Controllers::<4>::default();
+        let mut first = Vec::new();
+        pads.poll(|e| first.push(e));
+        let connected = first
+            .iter()
+            .filter(|e| matches!(e, Event::Connected { .. }))
+            .count();
+        assert_eq!(connected, pads.slots.iter().flatten().count());
+        for e in &first {
+            match e {
+                Event::Connected { slot, .. }
+                | Event::Changed { slot, .. }
+                | Event::Resync { slot, .. } => assert!(*slot < 4),
+                other => panic!("first poll reported {other:?}"),
+            }
+        }
+        pads.poll(|e| {
+            assert!(
+                !matches!(e, Event::Connected { .. } | Event::Disconnected { .. }),
+                "{e:?}"
+            )
+        });
+    }
+
+    #[test]
+    fn physical_controller_drains_its_input_queue() {
+        let required = std::env::var(REQUIRE).is_ok_and(|v| v == "1");
+        let mut pads = Controllers::<4>::default();
+        let mut queued = None;
+        pads.poll(|e| {
+            if let Event::Connected {
+                slot, queued: true, ..
+            } = e
+            {
+                queued.get_or_insert(slot);
+            }
+        });
+        let Some(slot) = queued else {
+            assert!(
+                !required,
+                "{REQUIRE}=1 but no controller with an input queue is connected"
+            );
+            eprintln!(
+                "skipped: no controller with an input queue is connected; set {REQUIRE}=1 to require one"
+            );
+            return;
+        };
+        eprintln!("move a stick or press a button on controller slot {slot}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = false;
+        while !seen && Instant::now() < deadline {
+            pads.poll(|e| match e {
+                Event::Changed { slot: s, .. } | Event::Resync { slot: s, .. } if s == slot => {
+                    seen = true
+                }
+                _ => {}
+            });
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(seen || !required, "no queued input state in 10 s");
+        if !seen {
+            eprintln!("skipped: no input on controller slot {slot} within 10 s");
+        }
     }
 }

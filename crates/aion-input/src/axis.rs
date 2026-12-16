@@ -1,9 +1,3 @@
-//! Integer device conditioning. Right and up/down are game-defined. Map one
-//! component for a horizontal platformer, independently of vertical input.
-
-/// A symmetric axis with a distinct activation threshold. Nominal input
-/// range is ±32767. Output is always -127..=127. Low-magnitude stick noise
-/// stays at rest. Returning to the origin and reaching full travel are exact.
 #[derive(Clone, Copy, Debug)]
 pub struct Axis {
     inner: i32,
@@ -12,12 +6,9 @@ pub struct Axis {
     value: i8,
 }
 impl Axis {
-    /// The browser profile is a starting calibration for raw devices.
-    /// Already-conditioned devices can use `FILTERED` to avoid a second dead zone.
     pub const RAW: Self = Self::new(3604, 4587, 31456);
     pub const FILTERED: Self = Self::new(0, 0, 32767);
 
-    /// Set the neutral threshold, the wake threshold and full-scale point.
     pub const fn new(inner: u16, wake: u16, outer: u16) -> Self {
         assert!(inner <= wake && wake < outer && outer <= 32767);
         Self {
@@ -53,8 +44,6 @@ impl Axis {
     }
 }
 
-/// Keep input edges distinct from device cancellations. A new independent
-/// owner may press a held action again. Up is emitted only on final lift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
     Press,
@@ -68,11 +57,6 @@ impl Hold {
     pub fn active(self) -> bool {
         self.0 != 0
     }
-    pub fn owners(self) -> u64 {
-        self.0
-    }
-    /// The mask may contain several aliases for the same action. A key
-    /// repeat is a no-op. Losing an owner cannot release another owner's hold.
     pub fn update(&mut self, owners: u64, down: bool, cancel: bool) -> Option<Edge> {
         let before = self.0;
         if down && !cancel {

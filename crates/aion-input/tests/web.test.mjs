@@ -1,5 +1,3 @@
-// Exercise only the public browser entry, using synthetic Web API samples.
-// No window, game, network or JavaScript dependencies needed.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as web from '../web/input.mjs'

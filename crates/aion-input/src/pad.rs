@@ -1,5 +1,3 @@
-//! Standard gamepad positions. The primary stick uses right and down positive.
-//! A standard web mapping can pass its first sixteen pressed bits directly.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Pad {
     pub x: i16,
@@ -30,22 +28,13 @@ pub mod button {
     pub const RIGHT: u32 = 1 << 15;
 }
 
-/// A change on one stable controller slot, as every gamepad adapter reports
-/// it (Apple Game Controller today; a later Linux adapter reports the same
-/// shape). Platform-neutral: hosts handle it once for every platform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
     Connected {
         slot: usize,
         state: Pad,
-        /// The adapter drains a hardware queue for this controller. When
-        /// false it polls snapshots and can miss taps between polls.
         queued: bool,
     },
-    /// History was lost for this slot: the adapter's queue overflowed or
-    /// reported a gap, so changes between the last reported state and
-    /// `state` are unknown. Cancel this slot's active actions, adopt
-    /// `state` and require a return to neutral before new presses count.
     Resync {
         slot: usize,
         state: Pad,
@@ -53,8 +42,6 @@ pub enum Event {
     Changed {
         slot: usize,
         state: Pad,
-        /// How long before the poll the change happened, when the platform
-        /// reports it (0 otherwise).
         age_us: u64,
     },
     Disconnected {
@@ -62,25 +49,6 @@ pub enum Event {
     },
 }
 
-/// A gamepad adapter. Poll on the host thread before stepping the
-/// simulation, including while paused, to drain stale edges.
-///
-/// What a poll promises:
-///
-/// * **Order per slot.** Events for one slot are in the order the changes
-///   happened. Slots are drained one after another, so no order across
-///   slots is promised; use `age_us` (when non-zero) to interleave them.
-/// * **Bounded work.** An adapter drains at most a fixed number of queued
-///   states per slot per poll. Changes beyond that stay queued for the
-///   next poll (a backlog), so one poll may report only the oldest part of
-///   what happened since the previous one.
-/// * **Possible loss.** A slot without a hardware queue (`queued: false`
-///   in [`Event::Connected`]) is sampled once per poll, so a press and
-///   release between two polls can be missed entirely. A queued slot that
-///   loses history (queue overflow, gap) reports [`Event::Resync`].
 pub trait Source {
-    /// Emit the changes available since the previous poll, within the
-    /// limits above: ordered per slot, bounded per poll, and with
-    /// [`Event::Resync`] wherever history was lost.
     fn poll(&mut self, emit: impl FnMut(Event));
 }
