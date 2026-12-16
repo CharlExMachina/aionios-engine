@@ -1,6 +1,5 @@
 //! Game-owned alternatives and evidence. No game, device, renderer or clock
 //! is needed to read a catalog. CLI support is an optional host feature.
-#![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};

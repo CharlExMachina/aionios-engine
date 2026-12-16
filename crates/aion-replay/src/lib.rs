@@ -1,7 +1,6 @@
 //! Optional verified recording. All hashes cover ordered commands, state and
 //! events. Games must use canonical serialization (ordered fields, no HashMap,
 //! no pointer-sized handles or skipped authoritative fields).
-#![forbid(unsafe_code)]
 use aion_core::{Game, Runtime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;

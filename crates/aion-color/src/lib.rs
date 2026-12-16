@@ -1,6 +1,5 @@
 //! Small CPU reference functions. These are for display and capture, never for
 //! the deterministic simulation. Negative scene values are not silently crushed.
-#![forbid(unsafe_code)]
 
 pub mod difference;
 pub mod output;

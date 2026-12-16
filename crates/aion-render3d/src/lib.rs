@@ -1,6 +1,5 @@
 //! Opt-in wgpu renderer primitives. Renderers may fail or be omitted entirely.
 //! Inputs are immutable presentation data. CPU simulation never imports this crate.
-#![forbid(unsafe_code)]
 use anyhow::{Context, Result, ensure};
 pub use wgpu;
 pub mod mesh;

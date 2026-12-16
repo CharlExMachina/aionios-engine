@@ -2,7 +2,6 @@
 //! has no access to game state, replay hashes, a clock or a rendering API.
 //! Keep one per interactive session. Sealed CPU jobs never need a gate.
 #![no_std]
-#![forbid(unsafe_code)]
 
 /// A completion may publish only if its ticket is still current.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

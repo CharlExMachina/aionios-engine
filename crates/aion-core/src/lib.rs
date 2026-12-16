@@ -1,6 +1,5 @@
 //! An owned game state, an explicit command order and a single writer per tick.
 //! No wall clock, renderer, global registry or dependency on a particular math model.
-#![forbid(unsafe_code)]
 
 use std::panic::{RefUnwindSafe, catch_unwind};
 

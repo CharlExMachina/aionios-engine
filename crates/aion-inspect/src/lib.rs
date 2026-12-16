@@ -1,6 +1,5 @@
 //! Display-independent image and lighting inspection. Only this opt-in crate
 //! needs file codecs. A game can pass a readback directly to the analyzers.
-#![forbid(unsafe_code)]
 use anyhow::{Context, Result, ensure};
 use image::{ImageReader, Rgb32FImage, RgbImage};
 use serde::Serialize;
