@@ -98,11 +98,16 @@ pub unsafe trait VkHandle: Copy {
     fn as_raw(self) -> u64;
 }
 
-/// A struct that starts with `VkStructureType sType; void* pNext;`.
+/// A struct that starts with `VkStructureType sType; const void* pNext;` (or
+/// `void* pNext`).
 ///
 /// # Safety
-/// The implementing type must be `#[repr(C)]`, start with `sType` and `pNext`,
-/// and `STRUCTURE_TYPE` must be its registry `sType` value.
+/// The implementing type must be `#[repr(C)]` and start with exactly the
+/// prefix of `VkBaseOutStructure`: a `VkStructureType sType` at offset 0
+/// followed by a `pNext` pointer (`*const c_void` or `*mut c_void`) at the
+/// offset of `VkBaseOutStructure::pNext`, so a pointer to it may be read and
+/// written as a `VkBaseOutStructure` header. `STRUCTURE_TYPE` must be its
+/// registry `sType` value.
 pub unsafe trait VkTaggedStructure: Sized {
     /// The `sType` value `Default` writes.
     const STRUCTURE_TYPE: VkStructureType;
@@ -114,15 +119,32 @@ pub unsafe trait VkTaggedStructure: Sized {
 /// Only implement for pairs listed in the registry.
 pub unsafe trait VkExtends<Base> {}
 
-/// Prepend `next` (and whatever is already chained behind it) to `base`'s `pNext` chain.
+/// Link one detached structure in front of `base`'s `pNext` chain.
 ///
-/// After the call `base.pNext` points at `next`, and the old head of `base`'s
-/// chain hangs off the last structure of `next`'s chain. Only allowed for
-/// structures the registry says may extend `base`.
+/// Afterwards `base.pNext` points at `next`, and `next.pNext` holds the old
+/// value of `base.pNext`. Only the two structures passed by `&mut` are
+/// written; no pointer found in a chain is ever written through, so a chain
+/// made of shared or read-only structures is never modified. Only allowed
+/// for structures the registry says may extend `base`. Several pushes
+/// prepend in call order: pushing `a`, then `b`, gives `base -> b -> a`.
+///
+/// # Panics
+/// Before writing anything, when `next.pNext` is not null (`next` is already
+/// linked to something; build longer chains one node at a time), or when
+/// `next` is already the head of `base`'s chain.
 ///
 /// # Safety
-/// `next` and every structure already in either chain must outlive every use
-/// of `base`, and neither chain may contain a cycle or a structure twice.
+/// - `next` must not already be anywhere in `base`'s chain (only the head is
+///   checked), or the chain becomes a cycle.
+/// - `next` must stay at the same address and stay alive until the last use
+///   of `base` (by Vulkan or by code that walks the chain).
+/// - Until that last use, `next` must not be moved, and must not be read or
+///   written other than through the chain (`base.pNext` now holds a pointer
+///   derived from the `&mut` borrow of `next`), except where Vulkan writes
+///   output structures during a call.
+/// - `base`'s existing chain must satisfy the Vulkan valid-usage rules for
+///   `base` (live structures, each `sType` at most once unless the registry
+///   allows repeats), and adding `next` must keep it that way.
 pub unsafe fn vk_push_next<B, N>(base: &mut B, next: &mut N)
 where
     B: VkTaggedStructure,
@@ -130,15 +152,20 @@ where
 {
     let base = (base as *mut B).cast::<VkBaseOutStructure>();
     let next = (next as *mut N).cast::<VkBaseOutStructure>();
-    // SAFETY: both types start with `sType`/`pNext` (`VkTaggedStructure`), so
-    // they can be read as `VkBaseOutStructure`; the caller guarantees every
-    // structure in the chains is live and the chains are acyclic.
+    // SAFETY: both pointers come from live `&mut` borrows of types whose
+    // prefix is a `VkBaseOutStructure` header (`VkTaggedStructure`), so their
+    // `pNext` fields can be read and written through them. Nothing else is
+    // dereferenced.
     unsafe {
-        let mut last = next;
-        while !(*last).pNext.is_null() {
-            last = (*last).pNext;
-        }
-        (*last).pNext = (*base).pNext;
+        assert!(
+            (*next).pNext.is_null(),
+            "vk_push_next: `next` is already linked (its pNext is not null); push detached structures one at a time"
+        );
+        assert!(
+            (*base).pNext != next,
+            "vk_push_next: `next` is already the head of `base`'s chain"
+        );
+        (*next).pNext = (*base).pNext;
         (*base).pNext = next;
     }
 }
