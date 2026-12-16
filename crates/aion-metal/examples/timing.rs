@@ -2,8 +2,6 @@ use aion_metal::{device, timing, wgpu};
 use anyhow::{Result, ensure};
 use timing::GpuTimer;
 
-// The loop count enters the shader via first_instance. Each dependent
-// FMA changes the next iteration, and the result goes to a real attachment.
 const SHADER: &str = r#"
 struct Input {
     @builtin(position) pos: vec4f,
@@ -77,8 +75,6 @@ fn main() -> Result<()> {
     let mut fixed = samples.clone();
     let mut index = 0;
     for batch in 0..44 {
-        // Four in-flight submissions followed by a single poll. With the
-        // old latest-only view three of four records could disappear.
         for load in loads {
             ensure!(timer.begin(index), "slot not released after drain");
             let mut encoder = d.create_command_encoder(&Default::default());
@@ -109,7 +105,6 @@ fn main() -> Result<()> {
 
             index += 1;
         }
-        // A test-only synchronization point. The player polls without waiting.
         gpu.wait()?;
         let mut results = Vec::new();
         timer.drain(&gpu, |s| results.push(s))?;

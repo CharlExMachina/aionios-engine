@@ -1,6 +1,3 @@
-//! A Metal-only device. There is deliberately no fallback to GL or Vulkan:
-//! a host that cannot get Metal reports the error instead of silently
-//! presenting through another API.
 use anyhow::{Context, Result, ensure};
 use wgpu as gpu;
 
@@ -10,12 +7,9 @@ pub struct Gpu {
     pub device: gpu::Device,
     pub queue: gpu::Queue,
     pub info: gpu::AdapterInfo,
-    /// `TIMESTAMP_QUERY` was granted. Pass timings are available.
     pub timestamps: bool,
 }
 
-/// An instance restricted to the Metal backend. Debug-layer flags still
-/// follow `WGPU_*` environment variables.
 pub fn instance() -> gpu::Instance {
     let mut desc = gpu::InstanceDescriptor::new_without_display_handle_from_env();
     desc.backends = gpu::Backends::METAL;
@@ -23,8 +17,6 @@ pub fn instance() -> gpu::Instance {
 }
 
 impl Gpu {
-    /// Choose the high-performance Metal adapter compatible with `surface`
-    /// (or any Metal adapter for offscreen work) and request its full limits.
     pub async fn new(instance: gpu::Instance, surface: Option<&gpu::Surface<'_>>) -> Result<Self> {
         let adapter = instance
             .request_adapter(&gpu::RequestAdapterOptions {
@@ -65,7 +57,6 @@ impl Gpu {
         })
     }
 
-    /// Block until submitted work finishes. For capture and teardown only.
     pub fn wait(&self) -> Result<()> {
         self.device.poll(gpu::PollType::wait_indefinitely())?;
         Ok(())

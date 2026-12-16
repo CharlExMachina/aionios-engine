@@ -1,17 +1,11 @@
-//! Non-blocking GPU pass timestamps. Each frame reserves a pair of queries
-//! per named pass, resolves them into one of a few readback buffers and
-//! maps that buffer asynchronously. A full ring skips a measurement. Frame
-//! IDs identify those gaps without ever blocking the game.
 use crate::device::Gpu;
-use crate::frames::{self, FrameTime};
 use crate::wgpu as gpu;
+use aion_present::frames::{self, FrameTime};
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
 
-// A burst of eleven present submissions can precede the first readback
-// on a ProMotion display. Bound the asynchronous backlog without stalling.
 const RING: usize = 16;
 const _: () = assert!(RING <= u32::BITS as usize);
 const FINISHED: u8 = 3;
@@ -29,9 +23,6 @@ struct Slot {
     complete: bool,
 }
 
-/// Diagnostic use only. An isolated replay submits one pass at a time
-/// so another pass's outstanding work cannot contaminate its interval.
-/// Do not treat an isolated replay as a real frame pacing benchmark.
 pub fn finish_isolated_pass(gpu: &Gpu, encoder: &mut gpu::CommandEncoder) -> anyhow::Result<()> {
     let done = std::mem::replace(
         encoder,
@@ -50,11 +41,9 @@ pub struct GpuTimer {
     current: Option<usize>,
     period_ns: f64,
     frame: u64,
-    latest: Option<(u64, Vec<(&'static str, f64)>)>,
 }
 
 impl GpuTimer {
-    /// `None` when the device lacks `TIMESTAMP_QUERY`.
     pub fn new(gpu: &Gpu, passes: u32) -> Option<Self> {
         if !gpu.timestamps || passes == 0 || passes > gpu::QUERY_SET_MAX_QUERIES / 2 {
             return None;
@@ -98,12 +87,9 @@ impl GpuTimer {
             current: None,
             period_ns: f64::from(gpu.queue.get_timestamp_period()),
             frame: 0,
-            latest: None,
         })
     }
 
-    /// Start a frame. Returns false (and records nothing this frame) when all
-    /// readback buffers are still in flight.
     pub fn begin(&mut self, frame: u64) -> bool {
         self.used = 0;
         self.labels.clear();
@@ -118,7 +104,6 @@ impl GpuTimer {
         self.current.is_some()
     }
 
-    /// Timestamp writes for one render pass, if a pair of queries is free.
     pub fn pass(&mut self, label: &'static str) -> Option<gpu::RenderPassTimestampWrites<'_>> {
         let i = self.current?;
         if self.used + 2 > self.capacity {
@@ -135,9 +120,6 @@ impl GpuTimer {
         })
     }
 
-    /// Seal the set for this frame. Metal's end-of-fragment counter may
-    /// still contain the previous sample when read by an in-buffer blit.
-    /// Wait for GPU completion asynchronously before resolving the counters.
     pub fn resolve(&mut self, encoder: &mut gpu::CommandEncoder) {
         let Some(i) = self.current.take() else { return };
         if self.used == 0 {
@@ -185,7 +167,6 @@ impl GpuTimer {
         }
     }
 
-    /// For test and capture teardown only. Normal gameplay uses collect_with.
     pub fn drain(&mut self, gpu: &Gpu, mut receive: impl FnMut(FrameTime)) -> anyhow::Result<()> {
         gpu.wait()?;
         self.collect_with(gpu, &mut receive);
@@ -194,16 +175,6 @@ impl GpuTimer {
         Ok(())
     }
 
-    /// Collect finished results without blocking. Returns the newest frame's
-    /// pass durations in milliseconds.
-    pub fn collect(&mut self, gpu: &Gpu) -> Option<&(u64, Vec<(&'static str, f64)>)> {
-        self.collect_with(gpu, |_| {});
-        self.latest.as_ref()
-    }
-
-    /// Report every ready measurement, even when several frames finish
-    /// between polls. A busy ring or failed map leaves a missing frame ID.
-    /// Join by submission ID. Never reuse a previous sample in an empty slot.
     pub fn collect_with(&mut self, gpu: &Gpu, mut receive: impl FnMut(FrameTime)) {
         let _ = gpu.device.poll(gpu::PollType::Poll);
         self.resolve_finished(gpu);
@@ -211,30 +182,134 @@ impl GpuTimer {
             if slot.state.load(Ordering::Acquire) != READY {
                 continue;
             }
-            let n = slot.labels.len();
-            {
-                let data = slot.buffer.slice(..(n as u64 * 16)).get_mapped_range();
-                if let Ok(data) = data {
-                    let result = frames::decode(
-                        slot.frame,
-                        &slot.labels,
-                        &data,
-                        self.period_ns,
-                        slot.complete,
-                    );
-                    if self.latest.as_ref().is_none_or(|(f, _)| *f < slot.frame) {
-                        let rows = result
-                            .passes
-                            .iter()
-                            .filter_map(|p| p.nanoseconds.map(|v| (p.name, v as f64 * 1e-6)))
-                            .collect();
-                        self.latest = Some((slot.frame, rows));
-                    }
-                    receive(result);
-                }
+            let bytes = slot.labels.len() as u64 * 16;
+            if let Ok(data) = slot.buffer.slice(..bytes).get_mapped_range() {
+                receive(frames::decode(
+                    slot.frame,
+                    &slot.labels,
+                    &data,
+                    self.period_ns,
+                    slot.complete,
+                ));
             }
             slot.buffer.unmap();
             slot.state.store(FREE, Ordering::Release);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::device;
+
+    fn metal() -> Gpu {
+        pollster::block_on(Gpu::new(device::instance(), None)).unwrap()
+    }
+
+    fn target(gpu: &Gpu) -> gpu::TextureView {
+        gpu.device
+            .create_texture(&gpu::TextureDescriptor {
+                label: None,
+                size: gpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: gpu::TextureFormat::Rgba8Unorm,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+
+    fn clear(
+        encoder: &mut gpu::CommandEncoder,
+        view: &gpu::TextureView,
+        timestamps: Option<gpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+            color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: gpu::Operations {
+                    load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+                    store: gpu::StoreOp::Store,
+                },
+            })],
+            timestamp_writes: timestamps,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn timer_is_absent_without_timestamps_or_passes() {
+        let mut gpu = metal();
+        assert!(GpuTimer::new(&gpu, 0).is_none());
+        assert!(GpuTimer::new(&gpu, gpu::QUERY_SET_MAX_QUERIES / 2 + 1).is_none());
+        gpu.timestamps = false;
+        assert!(GpuTimer::new(&gpu, 1).is_none());
+    }
+
+    #[test]
+    fn a_full_ring_skips_frames_and_an_extra_pass_marks_the_frame_incomplete() {
+        let gpu = metal();
+        let Some(mut timer) = GpuTimer::new(&gpu, 1) else {
+            assert!(!gpu.timestamps);
+            return;
+        };
+        let view = target(&gpu);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        assert!(timer.begin(0));
+        clear(&mut encoder, &view, timer.pass("first"));
+        assert!(timer.pass("second").is_none());
+        timer.resolve(&mut encoder);
+        gpu.queue.submit(Some(encoder.finish()));
+        let mut records = Vec::new();
+        timer.drain(&gpu, |r| records.push(r)).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].passes.len(), 1);
+        assert_eq!(
+            records[0].span_error.map(aion_present::SpanError::code),
+            Some("incomplete")
+        );
+        let mut held = Vec::new();
+        for frame in 1..=RING as u64 {
+            assert!(timer.begin(frame));
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            clear(&mut encoder, &view, timer.pass("held"));
+            timer.resolve(&mut encoder);
+            held.push(encoder);
+        }
+        assert!(!timer.begin(RING as u64 + 1));
+        assert!(timer.pass("skipped").is_none());
+        gpu.queue.submit(held.into_iter().map(|e| e.finish()));
+        timer.drain(&gpu, |r| records.push(r)).unwrap();
+        assert_eq!(records.len(), RING + 1);
+        assert!(timer.begin(RING as u64 + 2));
+    }
+
+    #[test]
+    fn a_lost_device_drops_pending_measurements() {
+        let gpu = metal();
+        let Some(mut timer) = GpuTimer::new(&gpu, 1) else {
+            assert!(!gpu.timestamps);
+            return;
+        };
+        let view = target(&gpu);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        assert!(timer.begin(0));
+        clear(&mut encoder, &view, timer.pass("lost"));
+        timer.resolve(&mut encoder);
+        gpu.queue.submit(Some(encoder.finish()));
+        gpu.device.destroy();
+        let mut records = Vec::new();
+        timer.collect_with(&gpu, |r| records.push(r));
+        timer.collect_with(&gpu, |r| records.push(r));
+        assert!(records.is_empty());
     }
 }
