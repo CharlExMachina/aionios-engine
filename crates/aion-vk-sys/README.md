@@ -2,10 +2,10 @@
 
 Raw Vulkan 1.4 bindings for Aionios, generated in-tree from the pinned Khronos
 registry (`registry/vk.xml`, 1.4.363). Wayland is the only window system. No
-runtime dependencies: `libvulkan.so.1` is opened with `dlopen`. See the crate
-docs (`src/lib.rs`) for naming rules and guarantees, and
-[`registry/README.md`](registry/README.md) for the registry pin and how to
-update it.
+runtime dependencies: `libvulkan.so.1` is opened with `dlopen`. See
+[`docs/VkSys.md`](../../docs/VkSys.md) for naming rules, safety contracts and
+guarantees, and [`registry/README.md`](registry/README.md) for the registry pin
+and how to update it.
 
 ## Regenerating
 
@@ -25,25 +25,28 @@ host. Checks that need a particular Vulkan host skip with a printed reason
 
 | Test | Needs | Without it |
 | --- | --- | --- |
-| `regenerate`, `api`, `chain`, `loader`, `platform_gate` | nothing | always run |
+| `regenerate`, `api`, `chain`, `platform_gate` | nothing | always run |
+| `loader` | the C compiler that links the tests (Linux) | always run |
 | `abi` | Linux, a C compiler, Vulkan headers of exactly 1.4.363 | skipped with the reason |
-| `smoke` | Linux, Vulkan loader >= 1.4, `VK_LAYER_KHRONOS_validation`, a Vulkan 1.3+ device | skipped with the reason |
+| `smoke` | Linux, Vulkan loader >= 1.4, `VK_LAYER_KHRONOS_validation`, a compatible driver, a Vulkan 1.3+ device | skipped with the reason |
 | `smoke` (symbol scan) | Linux, `nm` and `ldd` | skipped with the reason |
 
-Switches (`0` or unset is off, `1` is on; any other value fails the test):
+Switches (`0` or unset is off, `1` is on; any other value, the empty string
+included, fails the test):
 
 - `AION_VK_ABI_REQUIRE=1`: missing or mismatched headers, or no C compiler,
   fail the ABI test instead of skipping it.
-- `AION_VK_SMOKE_REQUIRE=1`: no loader, a loader older than 1.4, no
-  validation layer, no device or a device older than 1.3 fail the smoke test,
+- `AION_VK_SMOKE_REQUIRE=1`: no loader, a loader older than 1.4 (a loader
+  without `vkEnumerateInstanceVersion` counts as 1.0), no validation layer, no
+  compatible driver, no device or a device older than 1.3 fail the smoke test,
   and a missing `nm`/`ldd` fails the symbol scan.
 - `AION_VK_SMOKE_PROFILE=radv-reference`: the dev machine (Mesa RADV 26.3 on
   RDNA2/RDNA3). Requires at least one RADV device and, on every RADV device,
   the ten extensions the Linux backend is built around (swapchain, present
   id2/wait2, present timing, calibrated timestamps, anti-lag, descriptor
   heap, physical-device DRM, HDR metadata, swapchain maintenance1). Implies
-  `AION_VK_SMOKE_REQUIRE=1`. Without a profile the smoke test only checks that
-  probing and reporting work.
+  `AION_VK_SMOKE_REQUIRE=1`. Unset or `default` is the plain run, which only
+  checks that probing and reporting work; any other value fails the test.
 - `AION_VK_INCLUDE_DIR=<dir>`: use `<dir>/vulkan/*.h` for the ABI test
   (searched before the system include path).
 

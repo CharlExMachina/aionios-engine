@@ -1,33 +1,8 @@
-//! ABI check against what a C compiler sees through the system Vulkan headers:
-//!
-//! - every generated struct/union: size, alignment, and for every non-bitfield
-//!   member its offset, size and type;
-//! - the bitfield struct (`VkAccelerationStructureInstanceKHR`): the bytes of
-//!   the whole struct with every bitfield set to a test pattern;
-//! - every handle/enum/bitmask type: size and alignment;
-//! - every `PFN_*` command and callback type: its full signature;
-//! - every enum and flag value and constant (floats by bit pattern).
-//!
-//! `tests/generated/abi_check.c` and `tests/generated/abi_layout.rs` are both
-//! produced by the generator, from the same list. Member and signature types
-//! are not taken from the generator: the test reads the Rust types the
-//! compiler sees (`std::any::type_name`), spells them in C and has the C
-//! compiler assert (`__builtin_types_compatible_p`) that each matches the
-//! header's declaration. Rust `i8` may be C `char` or `signed char`, and an
-//! array parameter (`*const [f32; 4]`) is compared as the pointer it decays to
-//! in C.
-//!
-//! Linux only. The headers must be exactly the registry's version
-//! (`VK_HEADER_VERSION_COMPLETE`, 1.4.363). Without a C compiler, without the
-//! headers, or with headers of another version, the test is skipped with the
-//! reason, unless `AION_VK_ABI_REQUIRE=1` (the Vulkan CI job), which turns
-//! each of those into a failure. `AION_VK_INCLUDE_DIR=<dir>` makes the check
-//! use `<dir>/vulkan/*.h` (searched before the system include path).
-
 #![cfg(target_os = "linux")]
 #![allow(non_snake_case)]
 
-mod support;
+#[path = "support/switch.rs"]
+mod switch;
 
 use std::collections::BTreeMap;
 use std::mem::{align_of, offset_of, size_of};
@@ -36,18 +11,11 @@ use std::process::Command;
 
 use aion_vk_sys::*;
 
-/// What the Rust side checks: lines compared one to one with the C program's
-/// output, and the Rust type of every member and `PFN_*`, which become C
-/// type assertions.
 struct RustSide {
     lines: Vec<String>,
-    /// (C expression of the header's type, label, Rust `type_name`).
     types: Vec<(String, String, &'static str)>,
 }
 
-/// Record offset, size and type of one member. A function of its own so the
-/// value it inspects lives in this frame only (one `layout!` per struct, all
-/// inlined into one function, would otherwise need thousands of stack slots).
 fn member<T, F>(
     out: &mut Vec<String>,
     types: &mut Vec<(String, String, &'static str)>,
@@ -59,7 +27,6 @@ fn member<T, F>(
     let field = field.trim_start_matches("r#");
     out.push(format!("O {ty}.{field} {offset}"));
     let value = std::mem::MaybeUninit::<T>::uninit();
-    // The projection reads nothing; it only computes the field's address.
     let _ = project(value.as_ptr());
     out.push(format!("M {ty}.{field} {}", size_of::<F>()));
     types.push((
@@ -67,6 +34,13 @@ fn member<T, F>(
         format!("{ty}.{field}"),
         std::any::type_name::<F>(),
     ));
+}
+
+fn bitfield_bytes<T>(fill: impl FnOnce(*mut T)) -> String {
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
+    fill(value.as_mut_ptr());
+    let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), size_of::<T>()) };
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn rust_side() -> RustSide {
@@ -88,7 +62,6 @@ fn rust_side() -> RustSide {
                     stringify!($t),
                     stringify!($f),
                     offset_of!($t, $f),
-                    // SAFETY: only the field's address is taken; nothing is read.
                     |p| unsafe { std::ptr::addr_of!((*p).$f) },
                 );
             )*
@@ -104,18 +77,12 @@ fn rust_side() -> RustSide {
         };
     }
     macro_rules! bitfields {
-        ($t:ident; $($f:ident = $v:literal),+) => {{
-            let mut value = std::mem::MaybeUninit::<$t>::zeroed();
-            let p = value.as_mut_ptr();
-            // SAFETY: writes to fields of a zeroed, properly aligned value.
-            $( unsafe { std::ptr::addr_of_mut!((*p).$f).write($v) }; )+
-            // SAFETY: every byte is initialised (zeroed, then field writes).
-            let bytes = unsafe {
-                std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), size_of::<$t>())
-            };
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        ($t:ident; $($f:ident = $v:literal),+) => {
+            let hex = bitfield_bytes::<$t>(|p| {
+                $( unsafe { std::ptr::addr_of_mut!((*p).$f).write($v) }; )+
+            });
             out.push(format!("B {} {hex}", stringify!($t)));
-        }};
+        };
     }
     macro_rules! value {
         ($t:ident, $v:ident, $c:ident) => {
@@ -146,14 +113,9 @@ fn rust_side() -> RustSide {
     RustSide { lines: out, types }
 }
 
-// Rust type names (`std::any::type_name`) turned back into C type names, so the
-// C compiler can check each against the header's own declaration. This is
-// independent of the generator: it reads the types the Rust compiler sees.
-
 #[derive(Debug, Clone)]
 enum CTy {
     Name(String),
-    /// Pointer; `true` when the pointee is const (`*const T`).
     Ptr(bool, Box<CTy>),
     Array(Box<CTy>, String),
     Fn(Option<Box<CTy>>, Vec<CTy>),
@@ -194,7 +156,6 @@ impl TyParser<'_> {
             return Ok(CTy::Array(Box::new(el), n));
         }
         if self.eat("core::option::Option<") {
-            // Only nullable function pointers are `Option` in these bindings.
             let inner = self.ty()?;
             if !self.eat(">") {
                 return Err(format!("unclosed Option at {:?}", self.s));
@@ -248,9 +209,6 @@ fn parse_rust_type(name: &str) -> Result<CTy, String> {
     Ok(t)
 }
 
-/// The C spellings a Rust scalar may stand for. `i8` is both `c_char` and
-/// `int8_t`, which C keeps apart (`char` vs `signed char`); likewise `u8` on
-/// targets where `char` is unsigned.
 fn c_names(rust: &str) -> Vec<String> {
     let one = |s: &str| vec![s.to_string()];
     match rust {
@@ -291,8 +249,6 @@ fn cartesian(parts: Vec<Vec<String>>) -> Vec<Vec<String>> {
     out
 }
 
-/// Every C abstract declarator for `t` (more than one when `i8`/`u8` occur),
-/// wrapped around `decl`. `konst` qualifies the outermost level.
 fn render(t: &CTy, konst: bool, decl: &str) -> Vec<String> {
     let q = if konst { "const " } else { "" };
     match t {
@@ -312,8 +268,6 @@ fn render(t: &CTy, konst: bool, decl: &str) -> Vec<String> {
             let parts: Vec<Vec<String>> = params
                 .iter()
                 .map(|p| match p {
-                    // C array parameters decay to a pointer to the element
-                    // (`const float blendConstants[4]`); Rust keeps the length.
                     CTy::Ptr(c, to) => match &**to {
                         CTy::Array(el, _) => render(&CTy::Ptr(*c, el.clone()), false, ""),
                         _ => render(p, false, ""),
@@ -338,7 +292,6 @@ fn render(t: &CTy, konst: bool, decl: &str) -> Vec<String> {
     }
 }
 
-/// C file asserting that every header type equals the Rust type turned into C.
 fn type_assertions(types: &[(String, String, &'static str)]) -> Result<String, String> {
     let mut c = String::from(
         "#include <stddef.h>\n#include <stdint.h>\n#include <vulkan/vulkan_core.h>\n#include <vulkan/vulkan_wayland.h>\n\n",
@@ -362,7 +315,6 @@ fn type_assertions(types: &[(String, String, &'static str)]) -> Result<String, S
     Ok(c)
 }
 
-/// Compile the type assertions; returns the failed assertions' messages.
 fn check_types(types: &[(String, String, &'static str)]) -> Result<Vec<String>, String> {
     let src = out_dir().join("abi_types.c");
     std::fs::write(&src, type_assertions(types)?).expect("write abi_types.c");
@@ -404,7 +356,6 @@ fn out_dir() -> PathBuf {
     dir
 }
 
-/// The C compiler, with `AION_VK_INCLUDE_DIR` first on the include path.
 fn compiler() -> Result<Command, String> {
     if target_triple() == "unsupported" {
         return Err(format!(
@@ -429,7 +380,6 @@ fn compiler() -> Result<Command, String> {
     Ok(cmd)
 }
 
-/// Compile and run `source`, returning its standard output.
 fn compile_and_run(name: &str, source: &Path) -> Result<String, String> {
     let exe = out_dir().join(name);
     let out = compiler()?
@@ -464,7 +414,6 @@ fn version(v: u32) -> String {
     )
 }
 
-/// Find the Vulkan headers and check their complete version.
 fn headers_match() -> Result<(), String> {
     if let Some(dir) = std::env::var_os("AION_VK_INCLUDE_DIR") {
         let core = Path::new(&dir).join("vulkan/vulkan_core.h");
@@ -540,7 +489,6 @@ fn keyed(lines: &[String], side: &str) -> BTreeMap<String, String> {
             (format!("{kind} {key}"), rest.to_string())
         })
         .collect();
-    // A repeated key would silently hide one of its values.
     assert_eq!(
         map.len(),
         lines.len(),
@@ -552,10 +500,10 @@ fn keyed(lines: &[String], side: &str) -> BTreeMap<String, String> {
 
 #[test]
 fn rust_layouts_and_values_match_c_headers() {
-    let required = support::env_flag(REQUIRE);
+    let required = switch::env_flag(REQUIRE);
     if let Err(reason) = headers_match() {
         let by = required.then_some("AION_VK_ABI_REQUIRE=1");
-        support::skip("ABI check", REQUIRE, by, &reason);
+        switch::skip("ABI check", REQUIRE, by, &reason);
         return;
     }
     let rust = rust_side();
