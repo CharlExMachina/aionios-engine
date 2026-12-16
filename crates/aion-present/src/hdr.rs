@@ -224,6 +224,7 @@ fn no_headroom(h: f64, reference_nits: f64, target_peak_nits: f64) -> String {
 pub struct OutputReport {
     /// Platform name of the output (`DP-1`, a screen name), when known.
     pub output: Option<String>,
+    /// The signal written to the presented image.
     pub signal: Encoding,
     /// The system's reference (SDR/paper) white in cd/m², when the platform
     /// reports luminances. `None` on macOS EDR, which reports only ratios.

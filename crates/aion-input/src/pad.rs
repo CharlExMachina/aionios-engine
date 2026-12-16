@@ -42,7 +42,10 @@ pub enum Event {
         /// false it polls snapshots and can miss taps between polls.
         queued: bool,
     },
-    /// History was lost. Cancel this slot, adopt the snapshot and require neutral.
+    /// History was lost for this slot: the adapter's queue overflowed or
+    /// reported a gap, so changes between the last reported state and
+    /// `state` are unknown. Cancel this slot's active actions, adopt
+    /// `state` and require a return to neutral before new presses count.
     Resync {
         slot: usize,
         state: Pad,
@@ -61,7 +64,23 @@ pub enum Event {
 
 /// A gamepad adapter. Poll on the host thread before stepping the
 /// simulation, including while paused, to drain stale edges.
+///
+/// What a poll promises:
+///
+/// * **Order per slot.** Events for one slot are in the order the changes
+///   happened. Slots are drained one after another, so no order across
+///   slots is promised; use `age_us` (when non-zero) to interleave them.
+/// * **Bounded work.** An adapter drains at most a fixed number of queued
+///   states per slot per poll. Changes beyond that stay queued for the
+///   next poll (a backlog), so one poll may report only the oldest part of
+///   what happened since the previous one.
+/// * **Possible loss.** A slot without a hardware queue (`queued: false`
+///   in [`Event::Connected`]) is sampled once per poll, so a press and
+///   release between two polls can be missed entirely. A queued slot that
+///   loses history (queue overflow, gap) reports [`Event::Resync`].
 pub trait Source {
-    /// Emit every change since the previous poll, in order.
+    /// Emit the changes available since the previous poll, within the
+    /// limits above: ordered per slot, bounded per poll, and with
+    /// [`Event::Resync`] wherever history was lost.
     fn poll(&mut self, emit: impl FnMut(Event));
 }

@@ -27,8 +27,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Pointer contact phase, in the window's logical coordinate space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerPhase {
+    /// Contact began (primary button pressed).
     Down,
+    /// Contact moved while held.
     Drag,
+    /// Contact ended (primary button released).
     Up,
 }
 
@@ -45,6 +48,7 @@ pub enum WindowEvent {
         /// The backend's native code, for diagnostics only. Never bind on it:
         /// its meaning differs per platform.
         native: u32,
+        /// Pressed (`true`) or released.
         down: bool,
         /// Auto-repeat from the OS. Only ever true on a down edge.
         repeat: bool,
@@ -54,7 +58,14 @@ pub enum WindowEvent {
     },
     /// Primary pointer position in logical points, origin at the top left of
     /// the content area.
-    Pointer { x: f64, y: f64, phase: PointerPhase },
+    Pointer {
+        /// Logical points from the left edge.
+        x: f64,
+        /// Logical points from the top edge.
+        y: f64,
+        /// Contact phase.
+        phase: PointerPhase,
+    },
     /// On loss, the host should cancel active actions before accepting new
     /// input.
     Focus(bool),
@@ -160,7 +171,7 @@ macro_rules! keys {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[non_exhaustive]
         pub enum Key {
-            $($(#[$m])* $name,)*
+            $(#[doc = concat!("W3C code `", $code, "`.")] $(#[$m])* $name,)*
         }
 
         impl Key {

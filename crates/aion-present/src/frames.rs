@@ -11,9 +11,13 @@
 use crate::event::TimeDomain;
 use serde::{Deserialize, Serialize};
 
+/// One instrumented GPU pass of a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PassTime {
+    /// The pass label given when the timestamps were requested.
     pub name: &'static str,
+    /// The pass's own begin-to-end interval, or `None` when its record is
+    /// missing, unordered or below one nanosecond. Never zero.
     pub nanoseconds: Option<u64>,
 }
 
@@ -21,11 +25,17 @@ pub struct PassTime {
 /// passes can still be valid. A missing query altogether has no FrameTime.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SpanError {
+    /// The frame ran out of queries or a pass record is missing.
     Incomplete,
+    /// The counter period is not finite and positive.
     InvalidPeriod,
+    /// A counter is zero or a pass ends before it begins.
     InvalidCounter,
+    /// The first pass's begin is not the earliest counter.
     NonEnclosingStart,
+    /// The last pass's end is not the latest counter.
     NonEnclosingEnd,
+    /// The span is below one nanosecond or does not fit in `u64`.
     OutOfRange,
 }
 
@@ -43,14 +53,17 @@ impl SpanError {
     }
 }
 
+/// One frame's GPU timing, from [`decode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameTime {
+    /// The frame (present) ID that submitted the work.
     pub frame: u64,
     /// Earliest submission's start to the final pass's end. Covers the
     /// instrumented passes, excluding CPU staging and display scanout.
     pub span_ns: Option<u64>,
     /// Set exactly when `span_ns` is missing.
     pub span_error: Option<SpanError>,
+    /// Every requested pass, in request order, valid or not.
     pub passes: Vec<PassTime>,
 }
 
@@ -186,7 +199,9 @@ pub struct PresentTime {
     pub first_pixel_out_ns: Option<u64>,
     /// Refresh period of the output at the time of presentation.
     pub refresh_ns: Option<u64>,
+    /// Presentation flags the backend observed.
     pub flags: PresentFlags,
+    /// Where the timestamps came from.
     pub source: TimingSource,
     /// The image was never shown (replaced or discarded by the compositor).
     /// A discarded frame has no `first_pixel_out_ns`.

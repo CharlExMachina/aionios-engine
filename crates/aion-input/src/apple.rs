@@ -142,6 +142,12 @@ impl Device {
 
 /// One stable slot per connected controller. Poll on the AppKit thread
 /// before stepping simulation, including while paused to drain stale edges.
+///
+/// On macOS 14 and later each slot drains up to 64 queued input states per
+/// poll (the queue depth); older systems and profiles without a queue are
+/// sampled once per poll and can miss taps between polls. Slots are drained
+/// in slot order, so events are ordered per slot only. See
+/// [`crate::pad::Source`].
 pub struct Controllers<const N: usize> {
     slots: [Option<Device>; N],
 }
