@@ -1,8 +1,3 @@
-// Final output transform. The scene is relative linear Rec.709 light where
-// 1.0 is reference white. An optional sRGB-encoded overlay (overlay 1:
-// straight alpha, 2: premultiplied) is composited in linear light. Mode 0 writes sRGB codes for an 8-bit
-// drawable. Mode 1 writes extended linear sRGB for an EDR float drawable,
-// with the aion-color shared-gain shoulder up to the negotiated headroom.
 struct Params {
     mode: u32,
     span: f32,
@@ -28,13 +23,12 @@ fn to_srgb(c: vec3f) -> vec3f {
 @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let xy = vec2i(pos.xy);
     var c = textureLoad(scene, xy, 0).rgb;
-    // NaN and negative light never reach the display.
     c = select(vec3f(0.), max(c, vec3f(0.)), c == c);
     if p.overlay != 0u {
         let o = textureLoad(hud, xy, 0);
         var rgb = o.rgb;
         if p.overlay == 2u && o.a > 0. {
-            rgb = rgb / o.a; // premultiplied overlay
+            rgb = rgb / o.a;
         }
         c = mix(c, to_linear(rgb), o.a);
     }

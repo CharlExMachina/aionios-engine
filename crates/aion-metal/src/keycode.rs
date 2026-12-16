@@ -1,28 +1,5 @@
-//! macOS virtual key codes (`kVK_*` in Carbon's `Events.h`, as delivered by
-//! `NSEvent.keyCode`) mapped to portable physical keys.
-//!
-//! The codes name physical positions on an ANSI/ISO/JIS Apple keyboard, so
-//! the mapping does not depend on the active layout. It follows the same
-//! correspondence browsers use to produce `KeyboardEvent.code` on macOS
-//! (W3C UI Events code values), so a binding table keyed by
-//! [`aion_present::Key`] behaves identically in the native and web players.
-//!
-//! [`TABLE`] and [`key`] use ANSI positions. On ISO keyboards AppKit reports
-//! the key left of `1` as 0x0A and the extra key next to left Shift as
-//! 0x32, the reverse of the table; [`key_on`] normalises that when the
-//! hardware layout is known. The AppKit host cannot query the layout yet
-//! (it needs the Carbon `KBGetLayoutType(LMGetKbdType())` call, which has
-//! no reviewed binding), so its events use the ANSI table and ISO users
-//! see `Backquote` and `IntlBackslash` swapped. Hosts that know the layout
-//! (a user setting, for example) can map with [`key_on`]; the native code
-//! is always kept for diagnostics.
-//!
-//! Pure data with no AppKit dependency, so it builds and is tested on every
-//! platform.
 use aion_present::Key;
 
-/// `(macOS virtual key code, portable key)`. Every code appears once and
-/// every key at most once.
 pub const TABLE: &[(u16, Key)] = &[
     (0x00, Key::KeyA),
     (0x01, Key::KeyS),
@@ -34,7 +11,6 @@ pub const TABLE: &[(u16, Key)] = &[
     (0x07, Key::KeyX),
     (0x08, Key::KeyC),
     (0x09, Key::KeyV),
-    // kVK_ISO_Section: the extra ISO key next to left Shift.
     (0x0A, Key::IntlBackslash),
     (0x0B, Key::KeyB),
     (0x0C, Key::KeyQ),
@@ -76,13 +52,10 @@ pub const TABLE: &[(u16, Key)] = &[
     (0x30, Key::Tab),
     (0x31, Key::Space),
     (0x32, Key::Backquote),
-    // kVK_Delete is the backspace key.
     (0x33, Key::Backspace),
     (0x35, Key::Escape),
     (0x36, Key::MetaRight),
     (0x37, Key::MetaLeft),
-    // kVK_Shift. The AppKit host also reports both shift keys, merged into
-    // one logical modifier, under this code.
     (0x38, Key::ShiftLeft),
     (0x39, Key::CapsLock),
     (0x3A, Key::AltLeft),
@@ -95,7 +68,6 @@ pub const TABLE: &[(u16, Key)] = &[
     (0x41, Key::NumpadDecimal),
     (0x43, Key::NumpadMultiply),
     (0x45, Key::NumpadAdd),
-    // kVK_ANSI_KeypadClear sits where NumLock is on PC keypads.
     (0x47, Key::NumLock),
     (0x48, Key::AudioVolumeUp),
     (0x49, Key::AudioVolumeDown),
@@ -118,7 +90,6 @@ pub const TABLE: &[(u16, Key)] = &[
     (0x5B, Key::Numpad8),
     (0x5C, Key::Numpad9),
     (0x5D, Key::IntlYen),
-    // kVK_JIS_Underscore.
     (0x5E, Key::IntlRo),
     (0x5F, Key::NumpadComma),
     (0x60, Key::F5),
@@ -127,7 +98,6 @@ pub const TABLE: &[(u16, Key)] = &[
     (0x63, Key::F3),
     (0x64, Key::F8),
     (0x65, Key::F9),
-    // kVK_JIS_Eisu and kVK_JIS_Kana.
     (0x66, Key::Lang2),
     (0x67, Key::F11),
     (0x68, Key::Lang1),
@@ -138,11 +108,9 @@ pub const TABLE: &[(u16, Key)] = &[
     (0x6E, Key::ContextMenu),
     (0x6F, Key::F12),
     (0x71, Key::F15),
-    // kVK_Help occupies the Insert position on Apple extended keyboards.
     (0x72, Key::Insert),
     (0x73, Key::Home),
     (0x74, Key::PageUp),
-    // kVK_ForwardDelete.
     (0x75, Key::Delete),
     (0x76, Key::F4),
     (0x77, Key::End),
@@ -155,40 +123,10 @@ pub const TABLE: &[(u16, Key)] = &[
     (0x7E, Key::ArrowUp),
 ];
 
-/// The portable key for a macOS virtual key code, or `None` for codes with
-/// no physical key assigned.
 pub fn key(code: u16) -> Option<Key> {
     TABLE.iter().find(|(c, _)| *c == code).map(|(_, k)| *k)
 }
 
-/// The physical layout of an Apple keyboard (Carbon `PhysicalKeyboardLayoutType`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Layout {
-    /// ANSI (US) keyboards, and the assumption when the layout is unknown.
-    #[default]
-    Ansi,
-    /// ISO (European) keyboards, with the extra key next to left Shift.
-    Iso,
-    /// JIS (Japanese) keyboards. Mapped like ANSI.
-    Jis,
-}
-
-/// The portable key for a virtual key code from a keyboard of `layout`.
-/// For ISO keyboards the codes 0x0A and 0x32 are swapped first, so
-/// [`Key::Backquote`] is always the key left of `1` and
-/// [`Key::IntlBackslash`] the key next to left Shift. Every other code maps
-/// as [`key`].
-pub fn key_on(code: u16, layout: Layout) -> Option<Key> {
-    let code = match (layout, code) {
-        (Layout::Iso, 0x0A) => 0x32,
-        (Layout::Iso, 0x32) => 0x0A,
-        _ => code,
-    };
-    key(code)
-}
-
-/// The macOS virtual key code for a portable key, or `None` when no Apple
-/// keyboard has that key. Gives the ANSI code (see [`key_on`]).
 pub fn code(key: Key) -> Option<u16> {
     TABLE.iter().find(|(_, k)| *k == key).map(|(c, _)| *c)
 }
@@ -214,7 +152,6 @@ mod tests {
 
     #[test]
     fn known_positions() {
-        // Codes the shipped game binds today, plus layout-sensitive cases.
         for (c, k, w3c) in [
             (0x0D, Key::KeyW, "KeyW"),
             (0x00, Key::KeyA, "KeyA"),
@@ -239,38 +176,8 @@ mod tests {
             assert_eq!(key(c), Some(k));
             assert_eq!(k.code(), w3c);
         }
-        // Unassigned codes stay unmapped rather than guessed.
         for c in [0x34, 0x42, 0x44, 0x46, 0x4D, 0x6C, 0x70, 0x7F, 0xFFFF] {
             assert_eq!(key(c), None, "{c:#x}");
-        }
-    }
-
-    #[test]
-    fn iso_keyboards_swap_section_and_grave() {
-        // Physical position -> raw AppKit code on each layout.
-        let left_of_one = [
-            (Layout::Ansi, 0x32),
-            (Layout::Iso, 0x0A),
-            (Layout::Jis, 0x32),
-        ];
-        for (layout, raw) in left_of_one {
-            assert_eq!(key_on(raw, layout), Some(Key::Backquote), "{layout:?}");
-        }
-        // The extra ISO key next to left Shift.
-        assert_eq!(key_on(0x32, Layout::Iso), Some(Key::IntlBackslash));
-        // ANSI keeps the table, which is what `key` and the host use.
-        assert_eq!(key_on(0x0A, Layout::Ansi), Some(Key::IntlBackslash));
-        assert_eq!(key_on(0x0A, Layout::Ansi), key(0x0A));
-        assert_eq!(Layout::default(), Layout::Ansi);
-        // Nothing else moves, on any layout.
-        for layout in [Layout::Ansi, Layout::Iso, Layout::Jis] {
-            for &(c, k) in TABLE {
-                if c != 0x0A && c != 0x32 {
-                    assert_eq!(key_on(c, layout), Some(k), "{c:#x} {layout:?}");
-                }
-            }
-            assert_eq!(key_on(0x2A, layout), Some(Key::Backslash));
-            assert_eq!(key_on(0x34, layout), None);
         }
     }
 }
