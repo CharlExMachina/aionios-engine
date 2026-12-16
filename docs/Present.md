@@ -49,7 +49,9 @@ On macOS, `aion_metal::keycode` maps virtual key codes to `Key`, `Event::portabl
 
 ## Drawable checks
 
-`verify::Reference` is the transform a present pass must apply: an `Encoding` and the `aion_color` view that defines the highlight shoulder. `verify::decode` turns a row-pitched readback (RGBA16F, RGBA32F, RGBA8, BGRA8 or packed 10-bit RGB) into floats. `verify::check` compares the presented image with the CPU transform of the scene readback and an optional RGBA8 overlay. It passes within 1 code for 8-bit SDR, 4 half-float steps for extended linear output and 1 code of 1023 for PQ. It also reports the worst pixel, the peak relative to reference white and how many pixels exceed it.
+`verify::Reference` is the transform a present pass must apply: an `Encoding` and the `aion_color` view that defines the highlight shoulder. It is built with `Reference::from_view` (or `Reference::SDR`), which derives the encoding from the view, so the two cannot disagree. `verify::decode` turns a row-pitched readback (RGBA16F, RGBA32F, RGBA8, BGRA8 or packed 10-bit RGB) into floats. `verify::check` compares the presented image with the CPU transform of the scene readback and an optional RGBA8 overlay. It passes within 1 code for 8-bit SDR, 4 half-float steps for extended linear output and 1 code of 1023 for PQ. It also reports the worst pixel (zero-based), the peak relative to reference white and how many pixels exceed it. For PQ a pixel exceeds white when its stored code is above the code nearest to paper white, so quantised paper white is never counted as a highlight.
+
+The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths are a `CheckError`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite or negative scene values still count as 0. `aion_metal::present::check` uses the same strict check; valid readbacks give the same result as before.
 
 ## Verification
 

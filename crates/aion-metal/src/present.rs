@@ -215,6 +215,12 @@ pub fn expected(out: &Output, scene: [f32; 4], hud: Option<([u8; 4], Overlay)>) 
 
 /// Compare a drawable readback with the CPU transform of the scene readback.
 /// SDR passes within 1 8-bit code, EDR within 4 binary16 spacings.
+///
+/// Uses the strict [`aion_present::verify::check`]: readbacks of different
+/// lengths still fail with "mismatched readbacks", and empty readbacks, a
+/// zero width or incomplete rows are now errors too. A non-finite drawable
+/// value fails the check instead of being ignored. Valid readbacks give the
+/// same result as before.
 pub fn check(
     out: &Output,
     width: u32,
@@ -274,4 +280,66 @@ pub fn read(gpu: &Gpu, texture: &gpu::Texture) -> Result<Vec<[f32; 4]>> {
     drop(data);
     buffer.unmap();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::Headroom;
+    use aion_color::output::{Signal as ColorSignal, View};
+
+    fn output(signal: Signal) -> Output {
+        let (view, peak_relative) = match signal {
+            Signal::Sdr => (View::SDR, 1.),
+            Signal::Edr => (View::hdr(ColorSignal::ScRgb, 203., 609.).unwrap(), 3.),
+        };
+        Output {
+            signal,
+            format: gpu::TextureFormat::Rgba16Float,
+            color_space: gpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            headroom: Headroom::default(),
+            peak_relative,
+            view,
+            reasons: vec![],
+            readable: true,
+            present_mode: gpu::PresentMode::Fifo,
+        }
+    }
+
+    #[test]
+    fn legacy_check_rejects_missing_and_corrupt_drawables() {
+        for out in [output(Signal::Sdr), output(Signal::Edr)] {
+            let scene = [[0.5f32, 0.25, 0.125, 1.]; 2];
+            let drawable: Vec<[f32; 4]> = scene
+                .iter()
+                .map(|s| {
+                    let e = expected(&out, *s, None);
+                    [e[0] as f32, e[1] as f32, e[2] as f32, 1.]
+                })
+                .collect();
+            assert!(check(&out, 2, &scene, None, &drawable).unwrap().pass);
+            let e = check(&out, 2, &scene, None, &drawable[..1]).unwrap_err();
+            assert_eq!(e.to_string(), "mismatched readbacks");
+            assert!(check(&out, 2, &[], None, &[]).is_err());
+            assert!(check(&out, 0, &scene, None, &drawable).is_err());
+            assert!(check(&out, 3, &scene, None, &drawable).is_err());
+            let nan = [[f32::NAN; 4]; 2];
+            assert!(!check(&out, 2, &scene, None, &nan).unwrap().pass);
+        }
+    }
+
+    #[test]
+    fn legacy_above_white_boundary_is_unchanged() {
+        let t = 1.0001_f32;
+        for out in [output(Signal::Sdr), output(Signal::Edr)] {
+            let count = |v: f32| {
+                check(&out, 1, &[[0.; 4]], None, &[[v, 0., 0., 1.]])
+                    .unwrap()
+                    .above_white
+            };
+            assert_eq!(count(f32::from_bits(t.to_bits() - 1)), 0);
+            assert_eq!(count(t), 0);
+            assert_eq!(count(f32::from_bits(t.to_bits() + 1)), 1);
+        }
+    }
 }

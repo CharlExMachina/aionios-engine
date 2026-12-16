@@ -74,10 +74,14 @@ impl Output {
 
     /// The API-neutral transform the present pass must apply, for
     /// [`aion_present::verify`].
+    ///
+    /// SDR always uses [`Reference::SDR`]; EDR uses [`Reference::from_view`]
+    /// on `view`, so the encoding follows the view (an scRGB view, as
+    /// [`negotiate`] produces, gives extended linear output).
     pub fn target(&self) -> Reference {
-        Reference {
-            encoding: self.signal.encoding(),
-            view: self.view,
+        match self.signal {
+            Signal::Sdr => Reference::SDR,
+            Signal::Edr => Reference::from_view(self.view),
         }
     }
 
