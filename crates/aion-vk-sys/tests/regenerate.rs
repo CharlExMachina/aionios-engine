@@ -134,3 +134,141 @@ fn header_version_complete_comes_from_the_registry() {
     let broken = xml.replace(line, &line.replace("(0, 1, 4,", "(0, one, 4,"));
     assert!(generator::generate(&broken).is_err());
 }
+
+// Interactions of promoted extensions (review F2).
+
+/// The nine values the review listed: `<require depends=...>` blocks of
+/// extensions promoted to core, whose `depends` names an allowlisted
+/// extension.
+const PROMOTED_INTERACTIONS: &[&str] = &[
+    // VK_KHR_synchronization2 + VK_EXT_mesh_shader
+    "VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT",
+    "VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT",
+    // VK_KHR_synchronization2 + VK_KHR_acceleration_structure
+    "VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR",
+    "VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR",
+    "VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR",
+    // VK_KHR_maintenance5 + VK_KHR_acceleration_structure
+    "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR",
+    "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR",
+    // VK_EXT_tooling_info + VK_EXT_debug_utils
+    "VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT",
+    "VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT",
+];
+
+fn generated_text() -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut text = String::new();
+    for entry in std::fs::read_dir(root.join("src/generated")).expect("list src/generated") {
+        text.push_str(&std::fs::read_to_string(entry.expect("entry").path()).expect("read"));
+    }
+    text
+}
+
+#[test]
+fn promoted_extension_interactions_are_generated() {
+    let text = generated_text();
+    let missing: Vec<&&str> = PROMOTED_INTERACTIONS
+        .iter()
+        .filter(|c| !text.contains(&format!("/// `{c}`")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "missing interaction values: {missing:?}"
+    );
+}
+
+/// Independent walk of vk.xml: every item of every `<require depends=...>`
+/// block of an extension promoted (directly or through another extension) to
+/// a core version, whose `depends` holds for core + the allowlist but not for
+/// core alone, is generated.
+#[test]
+fn every_promoted_interaction_in_vk_xml_is_generated() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let xml = std::fs::read_to_string(root.join("registry/vk.xml")).expect("read registry/vk.xml");
+    let doc = roxmltree::Document::parse(&xml).expect("parse vk.xml");
+    let api_ok = |n: roxmltree::Node| {
+        n.attribute("api")
+            .is_none_or(|a| a.split(',').any(|x| x == "vulkan"))
+    };
+    let features: Vec<String> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("feature") && api_ok(*n))
+        .filter_map(|n| n.attribute("name").map(str::to_string))
+        .collect();
+    let exts: std::collections::BTreeMap<&str, roxmltree::Node> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("extension"))
+        .filter_map(|n| Some((n.attribute("name")?, n)))
+        .collect();
+    let core = |n: &str| features.iter().any(|f| f == n);
+    let enabled = |n: &str| core(n) || generator::EXTENSION_ALLOWLIST.contains(&n);
+    let text = generated_text();
+    let mut checked = 0;
+    let mut missing = Vec::new();
+    for (name, ext) in &exts {
+        if generator::EXTENSION_ALLOWLIST.contains(name) {
+            continue;
+        }
+        let mut cur = ext.attribute("promotedto");
+        for _ in 0..8 {
+            match cur {
+                Some(p) if exts.contains_key(p) => cur = exts[p].attribute("promotedto"),
+                _ => break,
+            }
+        }
+        if !cur.is_some_and(core) {
+            continue;
+        }
+        for req in ext
+            .children()
+            .filter(|c| c.has_tag_name("require") && api_ok(*c))
+        {
+            let Some(dep) = req.attribute("depends") else {
+                continue;
+            };
+            let on = generator::eval_depends(dep, &enabled).expect("depends");
+            let core_only = generator::eval_depends(dep, &core).expect("depends");
+            if !on || core_only {
+                continue;
+            }
+            for item in req.children().filter(|c| c.is_element() && api_ok(*c)) {
+                let Some(item_name) = item.attribute("name") else {
+                    continue;
+                };
+                let found = match item.tag_name().name() {
+                    "enum" if item.attribute("protect").is_some() => continue,
+                    "enum" if item.attribute("extends").is_some() => {
+                        text.contains(&format!("/// `{item_name}`"))
+                    }
+                    "enum" => text.contains(&format!("pub const {item_name}:")),
+                    "command" => {
+                        text.contains(&format!("pub {item_name}: Option<PFN_{item_name}>"))
+                    }
+                    "type" => [
+                        format!("pub struct {item_name} "),
+                        format!("pub type {item_name} "),
+                        format!("pub union {item_name} "),
+                        format!("    {item_name}: "),
+                        format!("    {item_name},"),
+                    ]
+                    .iter()
+                    .any(|p| text.contains(p.as_str())),
+                    _ => continue,
+                };
+                checked += 1;
+                if !found {
+                    missing.push(format!("{name} ({dep}): {item_name}"));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} of {checked} promoted-extension interaction items are not generated:\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+    println!("promoted-extension interactions: {checked} items, all generated");
+    assert!(checked >= PROMOTED_INTERACTIONS.len());
+}

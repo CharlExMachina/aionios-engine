@@ -108,7 +108,7 @@ pub struct VkInstanceFn {
     pub vkCreateWaylandSurfaceKHR: Option<PFN_vkCreateWaylandSurfaceKHR>,
     /// `vkGetPhysicalDeviceWaylandPresentationSupportKHR`: `VK_KHR_wayland_surface`
     pub vkGetPhysicalDeviceWaylandPresentationSupportKHR: Option<PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR>,
-    /// `vkGetPhysicalDevicePresentRectanglesKHR`: `VK_KHR_swapchain`
+    /// `vkGetPhysicalDevicePresentRectanglesKHR`: `VK_KHR_swapchain`, `VK_KHR_device_group`
     pub vkGetPhysicalDevicePresentRectanglesKHR: Option<PFN_vkGetPhysicalDevicePresentRectanglesKHR>,
     /// `vkGetPhysicalDeviceSurfaceCapabilities2KHR`: `VK_KHR_get_surface_capabilities2`
     pub vkGetPhysicalDeviceSurfaceCapabilities2KHR: Option<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>,
@@ -606,11 +606,11 @@ pub struct VkDeviceFn {
     pub vkAcquireNextImageKHR: Option<PFN_vkAcquireNextImageKHR>,
     /// `vkQueuePresentKHR`: `VK_KHR_swapchain`
     pub vkQueuePresentKHR: Option<PFN_vkQueuePresentKHR>,
-    /// `vkGetDeviceGroupPresentCapabilitiesKHR`: `VK_KHR_swapchain`
+    /// `vkGetDeviceGroupPresentCapabilitiesKHR`: `VK_KHR_swapchain`, `VK_KHR_device_group`
     pub vkGetDeviceGroupPresentCapabilitiesKHR: Option<PFN_vkGetDeviceGroupPresentCapabilitiesKHR>,
-    /// `vkGetDeviceGroupSurfacePresentModesKHR`: `VK_KHR_swapchain`
+    /// `vkGetDeviceGroupSurfacePresentModesKHR`: `VK_KHR_swapchain`, `VK_KHR_device_group`
     pub vkGetDeviceGroupSurfacePresentModesKHR: Option<PFN_vkGetDeviceGroupSurfacePresentModesKHR>,
-    /// `vkAcquireNextImage2KHR`: `VK_KHR_swapchain`
+    /// `vkAcquireNextImage2KHR`: `VK_KHR_swapchain`, `VK_KHR_device_group`
     pub vkAcquireNextImage2KHR: Option<PFN_vkAcquireNextImage2KHR>,
     /// `vkReleaseSwapchainImagesKHR`: `VK_KHR_swapchain_maintenance1`
     pub vkReleaseSwapchainImagesKHR: Option<PFN_vkReleaseSwapchainImagesKHR>,

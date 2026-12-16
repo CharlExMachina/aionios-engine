@@ -1074,6 +1074,10 @@ impl VkAccessFlags2 {
     pub const SAMPLER_HEAP_READ_BIT_EXT: Self = Self(0x200000000000000);
     /// `VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT`
     pub const RESOURCE_HEAP_READ_BIT_EXT: Self = Self(0x400000000000000);
+    /// `VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR`
+    pub const ACCELERATION_STRUCTURE_READ_BIT_KHR: Self = Self(0x200000);
+    /// `VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR`
+    pub const ACCELERATION_STRUCTURE_WRITE_BIT_KHR: Self = Self(0x400000);
 }
 /// `VkAccessFlagBits2`: the single-bit values of [`VkAccessFlags2`].
 pub type VkAccessFlagBits2 = VkAccessFlags2;
@@ -1135,6 +1139,12 @@ impl VkPipelineStageFlags2 {
     pub const VERTEX_ATTRIBUTE_INPUT: Self = Self(0x2000000000);
     /// `VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT`
     pub const PRE_RASTERIZATION_SHADERS: Self = Self(0x4000000000);
+    /// `VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR`
+    pub const ACCELERATION_STRUCTURE_BUILD_BIT_KHR: Self = Self(0x2000000);
+    /// `VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT`
+    pub const TASK_SHADER_BIT_EXT: Self = Self(0x80000);
+    /// `VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT`
+    pub const MESH_SHADER_BIT_EXT: Self = Self(0x100000);
 }
 /// `VkPipelineStageFlagBits2`: the single-bit values of [`VkPipelineStageFlags2`].
 pub type VkPipelineStageFlagBits2 = VkPipelineStageFlags2;
@@ -1279,6 +1289,10 @@ impl VkBufferUsageFlags2 {
     pub const SHADER_DEVICE_ADDRESS: Self = Self(0x20000);
     /// `VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT`
     pub const DESCRIPTOR_HEAP_BIT_EXT: Self = Self(0x10000000);
+    /// `VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR`
+    pub const ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: Self = Self(0x80000);
+    /// `VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR`
+    pub const ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: Self = Self(0x100000);
 }
 /// `VkBufferUsageFlagBits2`: the single-bit values of [`VkBufferUsageFlags2`].
 pub type VkBufferUsageFlagBits2 = VkBufferUsageFlags2;
@@ -1662,6 +1676,10 @@ impl VkToolPurposeFlags {
     pub const ADDITIONAL_FEATURES: Self = Self(0x8);
     /// `VK_TOOL_PURPOSE_MODIFYING_FEATURES_BIT`
     pub const MODIFYING_FEATURES: Self = Self(0x10);
+    /// `VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT`
+    pub const DEBUG_REPORTING_BIT_EXT: Self = Self(0x20);
+    /// `VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT`
+    pub const DEBUG_MARKERS_BIT_EXT: Self = Self(0x40);
 }
 /// `VkToolPurposeFlagBits`: the single-bit values of [`VkToolPurposeFlags`].
 pub type VkToolPurposeFlagBits = VkToolPurposeFlags;

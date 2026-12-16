@@ -6,8 +6,10 @@
 //! the library itself never depends on the generator or on an XML parser.
 //!
 //! Scope: every `<feature>` of the `vulkan` API (1.0 to 1.4, including the
-//! internal base/compute/graphics splits) plus [`EXTENSION_ALLOWLIST`]. Items
-//! that only other extensions add are not generated. Platform types other than
+//! internal base/compute/graphics splits) plus [`EXTENSION_ALLOWLIST`], plus
+//! the `<require depends=...>` interaction blocks of extensions promoted to
+//! core whose `depends` needs an allowlisted extension (core alone does not
+//! satisfy it). Items that only other extensions add are not generated. Platform types other than
 //! Wayland are refused outright.
 
 #![allow(dead_code)]
@@ -17,11 +19,10 @@ mod registry;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use registry::parse_int;
 use registry::{
     ApiConst, CType, Command, EnumEntry, EnumVal, Extension, Registry, ReqEnumKind, TypeKind,
-    eval_depends,
 };
+pub use registry::{eval_depends, parse_int};
 
 /// Extensions generated on top of core Vulkan 1.0-1.4.
 ///
@@ -152,6 +153,20 @@ pub fn rust_const_expr(ctype: &str, value: &str) -> Result<(String, String), Str
     Ok((rty.to_string(), expr))
 }
 
+/// True when `ext` was promoted to a core version, directly or through a
+/// chain of extensions (`EXT` -> `KHR` -> `VK_VERSION_1_x`).
+fn promoted_into_core(reg: &Registry, ext: &Extension, is_core: &dyn Fn(&str) -> bool) -> bool {
+    let mut cur = ext.promoted_to.as_deref();
+    for _ in 0..8 {
+        match cur {
+            Some(p) if is_core(p) => return true,
+            Some(p) => cur = reg.extensions.get(p).and_then(|e| e.promoted_to.as_deref()),
+            None => return false,
+        }
+    }
+    false
+}
+
 pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
     let enabled = enabled_set(reg);
     let is_enabled = |n: &str| enabled.contains(n);
@@ -203,6 +218,35 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
     for ext in &extensions {
         for r in &ext.requires {
             blocks.push((Source(ext.name.clone()), Some(ext.number), r));
+        }
+    }
+    // Interactions of extensions promoted to core. When an extension was
+    // promoted, its `<require depends="other extension">` blocks stayed in
+    // the extension (for example VK_KHR_synchronization2 adds the mesh-shader
+    // and acceleration-structure stage bits only together with those
+    // extensions). Take every such block whose `depends` holds for core + the
+    // allowlist. Blocks that core alone satisfies are skipped: the core
+    // version already has those items under their core names, and the block
+    // only repeats them as extension-suffixed aliases.
+    let is_core = |n: &str| reg.features.iter().any(|f| f.name == n);
+    for ext in reg.extensions.values() {
+        if EXTENSION_ALLOWLIST.contains(&ext.name.as_str())
+            || !promoted_into_core(reg, ext, &is_core)
+            || !ext.supported.split(',').any(|s| s == "vulkan")
+        {
+            continue;
+        }
+        if let Some(p) = &ext.platform {
+            return Err(format!(
+                "{} is promoted to core but is a `{p}` platform extension",
+                ext.name
+            ));
+        }
+        for r in &ext.requires {
+            let Some(dep) = &r.depends else { continue };
+            if eval_depends(dep, &is_enabled)? && !eval_depends(dep, &is_core)? {
+                blocks.push((Source(ext.name.clone()), Some(ext.number), r));
+            }
         }
     }
 
