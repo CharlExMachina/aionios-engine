@@ -28,8 +28,21 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
 | [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, indexed meshes, full-screen draws, SDR and HDR transforms, validation scopes and windowless readback. |
+| [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
 
 Depend directly on the crates your game uses. A 2D game can use simulation and replay without the 3D crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.
+
+## Record a take
+
+Install the CLI with just the capture feature. The included CPU example needs Python 3 and FFmpeg with libx264, AAC and ffprobe. It has no graphics or game dependencies.
+
+```sh
+cargo install --locked --path crates/aionios-cli --features capture
+aionios capture list --project tools/capture-test
+aionios capture --project tools/capture-test --size 640x360
+```
+
+The command prints a JSON result with a capture ID and local movie path. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how to pin a tool version independently of gameplay, and how to inspect an event.
 
 ## Verification
 
