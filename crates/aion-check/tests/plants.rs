@@ -611,12 +611,18 @@ fn c8_gravestones() {
         "x.md",
         "A workspace holds work, and now and then, case by case, just one shack.\n",
     )]);
+    let loop_head = join(&["fo", "r "]);
     t.control(&[(
         p,
-        "fn main() {\n    let frames = [1];\n    for &now in &frames {\n        let _ = now;\n    }\n}\n",
+        &format!(
+            "fn main() {{\n    let frames = [1];\n    {loop_head}&now in &frames {{\n        let _ = now;\n    }}\n}}\n"
+        ),
     )]);
     t.control(&[
-        ("tools/x.py", "for now in [1]:\n    print(now)\n"),
+        (
+            "tools/x.py",
+            &format!("{loop_head}now in [1]:\n    print(now)\n"),
+        ),
         ("x.md", "Run `python3 tools/x.py`.\n"),
     ]);
     t.plant(
