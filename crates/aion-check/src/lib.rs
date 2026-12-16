@@ -5,6 +5,7 @@ mod manifest;
 mod policy;
 mod rules;
 mod sha256;
+mod wasm;
 mod words;
 
 use std::fmt;
@@ -106,6 +107,9 @@ pub enum Error {
     Coverage {
         path: PathBuf,
     },
+    Wasm {
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for Error {
@@ -120,6 +124,7 @@ impl fmt::Display for Error {
             Error::Coverage { path } => {
                 write!(f, "{} is not llvm-cov JSON export", path.display())
             }
+            Error::Wasm { path } => write!(f, "{} is not a Wasm module", path.display()),
         }
     }
 }
@@ -156,4 +161,33 @@ pub fn reach(root: &Path, repo: Repo, coverage: &[PathBuf]) -> Result<Vec<Findin
     let mut out = rules::reach::dynamic(&tree, coverage)?;
     out.sort();
     Ok(out)
+}
+
+pub fn scan_wasm(module: &Path) -> Result<Vec<Finding>, Error> {
+    let bytes = std::fs::read(module).map_err(|error| Error::Io {
+        path: module.to_path_buf(),
+        error,
+    })?;
+    let mut found: Vec<(String, u8)> = wasm::exports(&bytes)
+        .ok_or_else(|| Error::Wasm {
+            path: module.to_path_buf(),
+        })?
+        .into_iter()
+        .map(|e| (e.name, e.kind))
+        .collect();
+    found.sort();
+    let mut allowed: Vec<(String, u8)> = policy::WASM_EXPORTS
+        .iter()
+        .map(|(n, k)| (n.to_string(), *k))
+        .collect();
+    allowed.sort();
+    Ok(if found == allowed {
+        Vec::new()
+    } else {
+        vec![Finding {
+            rule: Rule::Unsafe,
+            path: module.to_path_buf(),
+            line: 0,
+        }]
+    })
 }

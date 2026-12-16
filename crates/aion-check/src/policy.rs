@@ -16,6 +16,12 @@ pub(crate) const INPUT_CRATE: &str = "crates/aion-input/";
 pub(crate) const INPUT_LIB: &str = "crates/aion-input/src/lib.rs";
 pub(crate) const INPUT_APPLE_CFG: &str = "cfg(all(feature = \"apple\", target_os = \"macos\"))";
 pub(crate) const WASM_CRATE: &str = "crates/aion-wasm/";
+pub(crate) const WASM_EXPORTS: &[(&str, u8)] = &[
+    ("memory", 2),
+    ("aion_call", 0),
+    ("aion_input", 0),
+    ("aion_output", 0),
+];
 pub(crate) const VK_XML: &str = "crates/aion-vk-sys/registry/vk.xml";
 pub(crate) const VK_XML_SHA256: &str =
     "55ec60950cfb18c3575dcf5fd52741b2bb70eb1e466408f803a91049973ee6fb";

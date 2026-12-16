@@ -1,4 +1,4 @@
-use aion_check::{Repo, Rule, reach, scan, scan_built};
+use aion_check::{Repo, Rule, reach, scan, scan_built, scan_wasm};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -330,6 +330,59 @@ fn c3_macros_and_dependencies() {
         &[(p, "fn main() {}\n#[wasm_bindgen]\nfn f() {}\n")],
         &[(Rule::Unsafe, p, 2)],
     );
+}
+
+fn module(exports: &[(&str, u8)]) -> Vec<u8> {
+    let mut body = vec![exports.len() as u8];
+    for (name, kind) in exports {
+        body.push(name.len() as u8);
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(&[*kind, 0]);
+    }
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    out.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+    out.push(7);
+    out.push(body.len() as u8);
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn c3_wasm_export_table() {
+    let t = Tree::new(Repo::Game);
+    let path = t.root.join("player.wasm");
+    let fixed = [
+        ("aion_output", 0),
+        ("memory", 2),
+        ("aion_input", 0),
+        ("aion_call", 0),
+    ];
+    fs::write(&path, module(&fixed)).unwrap();
+    assert_eq!(scan_wasm(&path).unwrap(), []);
+    let found = |exports: &[(&str, u8)]| {
+        fs::write(&path, module(exports)).unwrap();
+        scan_wasm(&path)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.rule, f.path, f.line))
+            .collect::<Vec<_>>()
+    };
+    let flagged = vec![(Rule::Unsafe, path.clone(), 0)];
+    let mut extra = fixed.to_vec();
+    extra.push(("key_edge", 0));
+    assert_eq!(found(&extra), flagged);
+    assert_eq!(found(&fixed[1..]), flagged);
+    assert_eq!(
+        found(&[
+            ("aion_output", 0),
+            ("memory", 0),
+            ("aion_input", 0),
+            ("aion_call", 0)
+        ]),
+        flagged
+    );
+    fs::write(&path, b"\0asm\x01\0\0\0\x07\x09").unwrap();
+    assert!(scan_wasm(&path).is_err());
 }
 
 #[test]
