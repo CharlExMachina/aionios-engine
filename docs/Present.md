@@ -2,7 +2,7 @@
 
 [aion-present](../crates/aion-present/src/lib.rs) holds the parts of presentation that do not depend on a GPU API or a window system. Each native backend talks to its own platform (Metal and AppKit on macOS, Vulkan and Wayland on Linux) and fills these records, so a game, a proof run or a profile reads the same shape everywhere. The crate depends on `aion-color`, `half` and `serde` only. Simulation crates never import it, and nothing in it feeds back into simulation state.
 
-`aion-metal` re-exports every item that moved here at its earlier path (`aion_metal::frames::FrameTime`, `aion_metal::display::Preferences`, `aion_metal::present::{Overlay, SignalCheck}`, `aion_metal::window::{Phase, Timed}`), so existing code compiles unchanged.
+On macOS, [aion-metal](Metal.md) fills these records.
 
 ## Timing
 
@@ -117,7 +117,7 @@ A `TimeDomain` is a normalised result: the adapter converts every stamp into it 
 
 `PresentTime::ordered` accepts missing stages, so a proof also checks that the stages it relies on are present and that `source` is `hardware`.
 
-On macOS, `aion_metal::keycode` maps virtual key codes to `Key` and `Window::poll_portable` drains portable events. It translates each AppKit `flagsChanged` event with `aion_metal::modifiers` before Shift is merged, so left and right Shift, Control, Option and Command each report their own press and release, and held modifiers are forgotten on focus loss. `Event::portable` converts one event of the legacy stream, where both Shift keys are already merged under code 56 and the other modifiers are absent. The AppKit host cannot yet query whether the keyboard is ISO, so ISO keyboards report `Backquote` and `IntlBackslash` swapped. `keycode::key_on` applies the ISO swap for a host that knows the layout, and the native code is always kept.
+On macOS, `aion_metal::window::Window::poll` drains these events. It maps virtual key codes with `aion_metal::keycode` and translates each AppKit `flagsChanged` event with `aion_metal::modifiers`, so left and right Shift, Control, Option and Command each report their own press and release, and held modifiers are forgotten on focus loss. ISO keyboards report `Backquote` and `IntlBackslash` swapped; see [Keyboard layouts on macOS](Input.md#keyboard-layouts-on-macos). The native code is always kept.
 
 ## Drawable checks
 
@@ -129,7 +129,7 @@ A backend renders a scene (relative linear Rec.709 light) and optionally an RGBA
 
 `verify::check` compares the presented image with the CPU transform of the scene readback and an optional RGBA8 overlay. It passes within 1 code for 8-bit SDR, 4 half-float steps for extended linear output (a GPU's `pow` and divide may differ from f64 by a few ulps before quantisation) and 1 code of 1023 for PQ. A pixel's error is the largest error of its three components in that unit, and `mean_error` averages those. It also reports the worst pixel (zero-based, row-major, the first with the largest error), the peak relative to reference white and how many pixels exceed it. For SDR and extended linear a pixel exceeds white when a component is above 1.0001, compared in f32. For PQ a pixel exceeds white when its stored code is above the code nearest to paper white, so quantised paper white is never counted as a highlight; the peak is decoded from the stored code, rounding included.
 
-The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths are a `CheckError`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite or negative scene values still count as 0. `aion_metal::present::check` uses the same strict check; valid readbacks give the same result as before.
+The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths are a `CheckError`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite or negative scene values still count as 0. On macOS the reference is `aion_metal::display::Output::target`.
 
 ## Verification
 

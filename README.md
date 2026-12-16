@@ -31,7 +31,7 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output transforms. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
 | [aion-present](docs/Present.md) | API-neutral presentation records every native backend fills: frame and present timing, HDR output selection with reasons, capability reports, portable window events and physical key codes, and drawable checks over raw readback bytes. No GPU or windowing dependency. |
-| [aion-metal](crates/aion-metal/src/lib.rs) | AppKit window, native wgpu Metal device, EDR and SDR presentation, drawable readback and optional GPU timestamps. Fills the `aion-present` records and re-exports them at their earlier paths. |
+| [aion-metal](docs/Metal.md) | AppKit window and surface, native wgpu Metal device, EDR and SDR presentation, drawable readback and optional GPU timestamps. Fills the `aion-present` records. |
 | [aion-profile](docs/Profiling.md) | Optional GPU budget checks, per-section timings and offline re-analysis. |
 | [aion-capture-gpu](docs/Capture.md#native-render-targets) | Native wgpu capture from the linear scene to HDR P010 or SDR RGBA, with optional byte-for-byte redraw checks. |
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
