@@ -1,6 +1,6 @@
 # Device input
 
-Use `aion-input` in a host that receives keyboard, pointer or controller events. Its default build uses `core` only. No window, device library or wall clock enters the simulation. Enable `apple` in a macOS host to read Game Controller devices. `aion-metal` supplies timed keyboard and mouse events through `Window::poll_timed`.
+Use `aion-input` in a host that receives keyboard, pointer or controller events. Its default build uses `core` only. No window, device library or wall clock enters the simulation. Enable `apple` in a macOS host to read Game Controller devices. Rust gamepad adapters report the platform-neutral `pad::Event` (also available as `apple::Event`) and implements `pad::Source`, so slot bookkeeping is written once. `aion-metal` supplies timed keyboard and mouse events through `Window::poll_timed` (macOS virtual key codes) or `Window::poll_portable`, which delivers [portable window events](Present.md#window-and-input-events) with physical `Key` codes. Bind keys to `Key`, not to a platform code. Its names are the browser's `KeyboardEvent.code` strings, so one binding table serves native and web players.
 
 ## Adapter contract
 

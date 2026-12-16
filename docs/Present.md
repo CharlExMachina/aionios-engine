@@ -1,0 +1,63 @@
+# Presentation records
+
+[aion-present](../crates/aion-present/src/lib.rs) holds the parts of presentation that do not depend on a GPU API or a window system. Each native backend talks to its own platform (Metal and AppKit on macOS, Vulkan and Wayland on Linux) and fills these records, so a game, a proof run or a profile reads the same shape everywhere. The crate depends on `aion-color`, `half` and `serde` only.
+
+`aion-metal` re-exports every item that moved here at its earlier path (`aion_metal::frames::FrameTime`, `aion_metal::display::Preferences`, `aion_metal::present::{Overlay, SignalCheck}`, `aion_metal::window::{Phase, Timed}`), so existing code compiles unchanged.
+
+## Timing
+
+`frames::FrameTime` is one frame's GPU span with per-pass `PassTime`s. `frames::decode` turns resolved timestamp pairs into it and explains a missing span with a stable `SpanError::code`. [Profiling](Profiling.md) describes the contract.
+
+`frames::PresentTime` records when a frame left the queue (`queue_ops_end_ns`) and when its first pixel was scanned out (`first_pixel_out_ns`), the refresh period, `wp_presentation`-style flags (`vsync`, `hw_clock`, `hw_completion`, `zero_copy`) and whether the frame was discarded. All of its timestamps share one `TimeDomain`. `source` says where the numbers came from:
+
+- `hardware`: a hardware clock, for example Vulkan present timing with hardware flags, checked against the kernel's vblank times.
+- `compositor`: the compositor or window server without hardware evidence, for example `wp_presentation` alone or a Metal drawable's `presentedTime`.
+- `estimated`: derived by the engine. Never evidence of presentation.
+
+`PresentTime::ordered` checks that GPU end, queue-operations end and first pixel out follow each other.
+
+## HDR output selection
+
+Every backend uses the same rule in `hdr::select`. Paper white lands on the system's reference white. Highlights reach `min(headroom, peak / paper)` times that white. The headroom is EDR potential headroom on macOS and target peak `T` over reference luminance `R` on Wayland. A headroom at or below 1.001 selects SDR with a reason. `hdr::smallest_headroom` picks the headroom for a window spanning several outputs. Unknown on any output makes it unknown.
+
+| Reference `R` | Target peak `T` | Result |
+| --- | --- | --- |
+| 200 | 200 | SDR: `no HDR headroom (peak 200 = reference 200 cd/m²)` |
+| 200 | 400 | PQ, paper 200, peak 2× (400 cd/m²) |
+| 200 | 1015 | PQ, paper 200, peak capped at 1000/203 ≈ 4.93× (985 cd/m²) |
+| 54 | 1015 | PQ, paper 54, peak 4.93× (266 cd/m²) |
+
+`hdr::OutputReport` is the record of the choice: output name, `signal` (`sdr-srgb`, `extended-linear-srgb` or `pq-bt2020`), reference and target luminances when the platform reports them, the headroom used, paper and relative peak, and every reason in the order it was found. `OutputReport::from_luminances` runs the whole rule for a backend that reports luminances. Backends add their own checks, such as a compositor's HDR switch, as further reasons. It serialises to JSON for proof and profile runs.
+
+## Capability reports
+
+`capability::CapabilityReport` has one `Capability` per optional feature: its stable ID, what the game `wanted` (`off`, `preferred` or `required`), the `selected` path (or none) and the reasons. IDs are strings, so platform-only features fit without a shared list. Common IDs are in `capability::feature` (`hdr_output`, `present_timing`, `anti_lag`, `descriptor_heap`, `metalfx_upscale` and others). `CapabilityReport::unmet` lists required features that are not in use. A host exits cleanly with their reasons. A missing preferred feature never stops the game.
+
+```json
+{"backend":"vulkan","features":[
+  {"feature":"descriptor_heap","wanted":"preferred","selected":"descriptor_indexing",
+   "reasons":["VK_EXT_descriptor_heap not supported"]}]}
+```
+
+## Window and input events
+
+`event::WindowEvent` carries key, pointer, focus and quit events. Each backend translates its native events at the edge. `event::Key` names a physical key position. Its variants and `Key::code` strings are the W3C `KeyboardEvent.code` values, and `Key::hid_usage` gives the USB HID keyboard usage that defines each position. The browser reports these strings directly, and every OS documents a mapping from its scan codes to HID usages, so each backend needs one table. A binding table keyed by `Key` therefore serves native and web players. Characters produced by a key travel separately as `text`, because they depend on the layout.
+
+`event::Timed` pairs an event with `at_us`, microseconds in the host's `TimeDomain`: `CLOCK_MONOTONIC` on Linux, Mach uptime on macOS, `performance.now()` in browsers. A backend's `host_time_us` reads the same clock, so "now" and event times compare directly. Timestamps order local input only and never enter simulation state.
+
+On macOS, `aion_metal::keycode` maps virtual key codes to `Key`, `Event::portable` converts one event and `Window::poll_portable` drains portable events.
+
+## Drawable checks
+
+`verify::Reference` is the transform a present pass must apply: an `Encoding` and the `aion_color` view that defines the highlight shoulder. `verify::decode` turns a row-pitched readback (RGBA16F, RGBA32F, RGBA8, BGRA8 or packed 10-bit RGB) into floats. `verify::check` compares the presented image with the CPU transform of the scene readback and an optional RGBA8 overlay. It passes within 1 code for 8-bit SDR, 4 half-float steps for extended linear output and 1 code of 1023 for PQ. It also reports the worst pixel, the peak relative to reference white and how many pixels exceed it.
+
+## Verification
+
+```sh
+cargo test --locked -p aion-present
+cargo tree --locked -p aion-present -e normal
+cargo test --locked -p aion-metal
+cargo check --locked --target aarch64-apple-darwin -p aion-metal -p aion-input --all-features --all-targets
+```
+
+The tests cover the HDR rule in the table above, the 1.001 threshold and degenerate inputs, report and capability serialisation, present-time ordering, key code uniqueness and round trips, the macOS key table, readback decoding and checks against PQ, extended linear and SDR references with negative controls.
