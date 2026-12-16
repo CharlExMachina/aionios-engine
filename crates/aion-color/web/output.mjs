@@ -80,17 +80,96 @@ const displayWGSL=`
     return vec4f(mapped,1.);
   }`
 
-export async function extendedDisplay(canvas,onLoss,half=true){
+// An extended default buffer can be copied by the browser without draining
+// every command buffer into JS memory. Probe a separate tiny surface first.
+// Its orientation, colorspace and float range must all survive the actual copy.
+function storage(gl,format,space,w,h){
+  gl.drawingBufferColorSpace=space
+  gl.drawingBufferStorage(format,w,h)
+  return gl.getError()===gl.NO_ERROR && gl.drawingBufferColorSpace===space &&
+    gl.drawingBufferWidth===w && gl.drawingBufferHeight===h
+}
+function copyFloat(queue,texture,source,w,h){
+  queue.copyExternalImageToTexture({source,flipY:true},
+    {texture,colorSpace:'srgb-linear',premultipliedAlpha:false},[w,h])
+}
+async function checkTransfer(device,gl){
+  if(!gl?.drawingBufferStorage||!gl.getContextAttributes()?.alpha)
+    return 'No floating-point canvas storage'
+  const source=gl.canvas.ownerDocument?.createElement('canvas')
+  if(!source)return 'No probe canvas'
+  source.width=1;source.height=2
+  const test=source.getContext('webgl2',{alpha:true,antialias:false,premultipliedAlpha:false})
+  if(!test)return 'No probe context'
+  let texture,result,reason=null
+  device.pushErrorScope('validation')
+  try{
+    if((!test.getExtension('EXT_color_buffer_float')&&!test.getExtension('EXT_color_buffer_half_float'))||
+        !storage(test,test.RGBA16F,'srgb-linear',1,2))throw Error('Float canvas unavailable')
+    test.clearBufferfv(test.COLOR,0,new Float32Array([.25,2,.5,1]))
+    test.enable(test.SCISSOR_TEST);test.scissor(0,0,1,1)
+    test.clearBufferfv(test.COLOR,0,new Float32Array([3,.5,.25,1]))
+    texture=device.createTexture({size:[1,2],format:'rgba16float',
+      usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC|GPUTextureUsage.RENDER_ATTACHMENT})
+    copyFloat(device.queue,texture,source,1,2)
+    result=device.createBuffer({size:512,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ})
+    const enc=device.createCommandEncoder()
+    enc.copyTextureToBuffer({texture},{buffer:result,bytesPerRow:256},[1,2])
+    device.queue.submit([enc.finish()])
+    await result.mapAsync(GPUMapMode.READ)
+    const words=new Uint16Array(result.getMappedRange())
+    // Accept up to two binary16 representable values of rounding. Test all
+    // channels and both scanlines, since a clipped or flipped copy is unusable.
+    const match=(row,expected)=>expected.every((v,i)=>Math.abs(words[128*row+i]-v)<=2)
+    if(!match(0,[0x4200,0x3800,0x3400,0x3c00])||!match(1,[0x3400,0x4000,0x3800,0x3c00]))
+      throw Error('Float copy failed range, gamma or orientation probe')
+    result.unmap()
+  }catch(error){reason=error.message}
+  finally{
+    texture?.destroy()
+    result?.destroy()
+    test.getExtension('WEBGL_lose_context')?.loseContext()
+  }
+  const fault=await device.popErrorScope()
+  return reason||fault?.message||null
+}
+
+function canvasBridge(gl,info){
+  let width=0,height=0,previous
+  const restore=()=>{
+    if(previous!==undefined&&!gl.isContextLost())
+      storage(gl,gl.RGBA8,previous,gl.canvas.width,gl.canvas.height)
+    previous=undefined
+    width=height=0
+  }
+  function prepare(w,h){
+    if(info.transfer!=='float-canvas')return false
+    if(w===width&&h===height)return true
+    previous??=gl.drawingBufferColorSpace
+    if(!storage(gl,gl.RGBA16F,'srgb-linear',w,h)){
+      restore()
+      info.transfer='readback'
+      info.transferReason='Float canvas allocation failed'
+      return false
+    }
+    width=w;height=h
+    return true
+  }
+  return {prepare,restore}
+}
+
+export async function extendedDisplay(canvas,onLoss,half=true,gl=null){
   if(!navigator.gpu)throw Error('WebGPU unavailable for extended output')
   const adapter=await navigator.gpu.requestAdapter()
   if(!adapter)throw Error('No WebGPU display adapter')
   const device=await adapter.requestDevice()
   const ctx=canvas.getContext('webgpu')
   const format='rgba16float'
-  let alive=true,texture,group
+  let alive=true,texture,group,bridge
   const close=()=>{
     if(!alive)return
     alive=false
+    bridge?.restore()
     ctx?.unconfigure()
     texture?.destroy()
     device.destroy()
@@ -121,10 +200,11 @@ export async function extendedDisplay(canvas,onLoss,half=true){
       if(!texture||w!==canvas.width||h!==canvas.height){
         texture?.destroy()
         canvas.width=w;canvas.height=h
-        texture=device.createTexture({size:[w,h],format:half?format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST})
+        texture=device.createTexture({size:[w,h],format:half?format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST|(half?GPUTextureUsage.RENDER_ATTACHMENT:0)})
         group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:texture.createView()}]})
       }
-      device.queue.writeTexture({texture},pixels,{bytesPerRow:w*(half?8:16)},[w,h])
+      if(gl&&pixels===gl.canvas)copyFloat(device.queue,texture,pixels,w,h)
+      else device.queue.writeTexture({texture},pixels,{bytesPerRow:w*(half?8:16)},[w,h])
       const target=ctx.getCurrentTexture(), e=device.createCommandEncoder()
       const pass=e.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',clearValue:[0,0,0,1],storeOp:'store'}]})
       pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end()
@@ -150,6 +230,11 @@ export async function extendedDisplay(canvas,onLoss,half=true){
     const expected=[3,.5,.25].map(v=>v*gain).map(v=>linear?v:1.055*v**(1/2.4)-.055)
     if(!alive||expected.some((v,i)=>Math.abs(unpack(words[i])-v)>.005))
       throw Error('Surface failed extended-range readback')
-    return {draw,close,ready:()=>device.queue.onSubmittedWorkDone(),info:{half,format,space:cfg.colorSpace,toneMapping:'extended',probe:words.slice(0,3).map(unpack)}}
+    const transferReason=half&&gl?await checkTransfer(device,gl):'Float canvas copy not requested'
+    if(!alive)throw Error('Display retired during negotiation')
+    const info={half,format,space:cfg.colorSpace,toneMapping:'extended',probe:words.slice(0,3).map(unpack),
+      transfer:transferReason?'readback':'float-canvas',transferReason}
+    bridge=canvasBridge(gl,info)
+    return {draw,close,prepare:bridge.prepare,ready:()=>device.queue.onSubmittedWorkDone(),info}
   }catch(e){close();throw e}
 }
