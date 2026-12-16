@@ -22,10 +22,11 @@ The first two commands run without graphics dependencies. The lighting script bu
 | --- | --- |
 | [aion-core](crates/aion-core/src/lib.rs) | Fixed ticks, ordered inputs, deterministic random streams and bounded batches. No third-party dependencies. |
 | [aion-input](docs/Input.md) | Timestamp queues, axis calibration, button ownership, Apple Game Controller and browser gamepad, keyboard and pointer adapters. |
-| [aion-math](crates/aion-math/src/lib.rs) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
+| [aion-math](docs/Math.md) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
 | [aion-replay](crates/aion-replay/src/lib.rs) | Versioned recordings, exact per-tick verification, checkpoint restore and first-divergence comparisons. |
 | [aion-experiments](docs/Experiments.md) | Reproduce variant tests, open a project playtest with recorded feedback and verify the production choice. |
 | [aion-session](docs/Session.md) | One deterministic interactive session host for any game: tick clock and rate, timed device samples or untimed commands with one overflow rule that never leaves a control held, paused-edit previews, per-tick hooks, atomic commits, digest chain, right-sized recording, pauses, focus loss and device-loss recovery. Builds for Wasm. |
+| [aion-wasm](docs/Wasm.md) | The one Wasm export boundary: a game implements a safe `Module` trait and invokes `aion_wasm::export!` once; the module exports a fixed set of four entries. |
 | [aion-recovery](crates/aion-recovery/src/lib.rs) | Pause interactive play on display loss, reject stale callbacks and gate explicit resume. |
 | [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output transforms. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
@@ -51,7 +52,7 @@ aionios capture list --project tools/capture-test
 aionios capture --project tools/capture-test --size 640x360
 ```
 
-The default is HDR. The tool checks the encoder and adapter first and reports the reason for any SDR fallback. Use `--color hdr` to make that a hard failure. The command prints a JSON result with a capture ID, local movie path and actual output signal. For HDR it also returns measured light levels and a false-color map. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how to pin a tool version independently of gameplay, and how to inspect an event.
+The default is HDR. The tool checks the encoder and adapter first and reports the reason for any SDR fallback. Use `--color hdr` to make that a hard failure. The command prints a JSON result with a capture ID, local movie path and actual output signal. For HDR it also returns measured light levels and a false-color map. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how a game pins the one engine revision its tools and gameplay share, and how to inspect an event.
 
 ## Profile a game
 
@@ -60,8 +61,9 @@ Enable the CLI's `profile` feature and run `aionios profile list` in a game proj
 ## Verification
 
 - [Playback and checkpoints](docs/Replay.md) define which bytes have to agree, including ordered events.
+- [Fixed-point math](docs/Math.md) defines how simulation arithmetic rounds and fails.
 - [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls.
-- `cargo test --locked --workspace` exercises all CPU contracts. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing.
+- `cargo test --locked --workspace` exercises all CPU contracts. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing. The Wasm boundary test needs `rustup target add wasm32-unknown-unknown` and Node; it builds `aion-session` and a sample module for `wasm32-unknown-unknown` and checks the module's export table.
 - [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain and Mesa software Vulkan. It accepts Docker's CPU and memory limits.
 
 HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) verifies the extended float surface, its transfer and the final display pass. Native window setup and physical display calibration remain host responsibilities. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.
