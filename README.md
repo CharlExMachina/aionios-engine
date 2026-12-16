@@ -64,6 +64,6 @@ Enable the CLI's `profile` feature and run `aionios profile list` in a game proj
 - [Fixed-point math](docs/Math.md) defines how simulation arithmetic rounds and fails.
 - [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls.
 - `cargo test --locked --workspace` exercises all CPU contracts. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing. The Wasm boundary test needs `rustup target add wasm32-unknown-unknown` and Node; it builds `aion-session` and a sample module for `wasm32-unknown-unknown` and checks the module's export table.
-- [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain and Mesa software Vulkan. It accepts Docker's CPU and memory limits.
+- [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain and Mesa software Vulkan. It accepts Docker's CPU and memory limits. Build it with `docker build -t aionios-linux - < tools/linux.Dockerfile`. Reading the file from stdin sends no build context, so no game data reaches the image builder.
 
 HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) verifies the extended float surface, its transfer and the final display pass. Native window setup and physical display calibration remain host responsibilities. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.
