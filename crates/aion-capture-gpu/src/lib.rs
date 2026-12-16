@@ -4,6 +4,7 @@
 //!
 //! A single reusable frame is deliberately backpressured. Call [Tap::write]
 //! only on an offline capture thread, after scene drawing has been submitted.
+//! For offline pixel comparisons, [Tap::confirmed] also checks a fresh redraw.
 //! The caller's wgpu features select the backend.
 #![cfg(not(target_family = "wasm"))]
 use anyhow::{Context, Result, ensure};
@@ -147,7 +148,26 @@ impl Tap {
         queue: &wgpu::Queue,
         mut sink: impl Write,
     ) -> Result<()> {
+        self.read(device, queue, |_| Ok(()), |data| Ok(sink.write_all(data)?))
+    }
+
+    /// Request repeated-readback verification for offline work. Allocates one
+    /// host frame. The regular tap never pays for a redraw or this allocation.
+    pub fn confirmed(self) -> Result<ConfirmedTap> {
+        let mut prior = Vec::new();
+        prior.try_reserve_exact(self.bytes())?;
+        Ok(ConfirmedTap { tap: self, prior })
+    }
+
+    fn read<T>(
+        &mut self,
+        device: &Device,
+        queue: &wgpu::Queue,
+        draw: impl FnOnce(&mut wgpu::CommandEncoder) -> Result<()>,
+        consume: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         let mut enc = device.create_command_encoder(&Default::default());
+        draw(&mut enc)?;
         enc.clear_buffer(&self.packed, 0, Some(4));
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -163,7 +183,7 @@ impl Tap {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = send.send(result);
             });
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<T> {
             device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submitted),
                 timeout: Some(Duration::from_secs(20)),
@@ -171,11 +191,57 @@ impl Tap {
             recv.recv_timeout(Duration::from_secs(1))??;
             let view = self.readback.slice(..).get_mapped_range()?;
             ensure!(view[..4] == [0u8; 4], "nonfinite light in capture source");
-            sink.write_all(&view[4..])?;
-            Ok(())
+            consume(&view[4..])
         })();
         self.readback.unmap();
         result
+    }
+}
+
+/// Offline-only confirmation of the bytes that will reach the encoder.
+/// This checks repeatability within a picture. Separate re-renders still
+/// need an independent comparison of the recorded frame hashes.
+pub struct ConfirmedTap {
+    tap: Tap,
+    prior: Vec<u8>,
+}
+
+impl ConfirmedTap {
+    /// Bound the work and fail the picture if the renderer cannot settle.
+    pub const MAX_DRAWS: u32 = 5;
+
+    pub fn bytes(&self) -> usize {
+        self.tap.bytes()
+    }
+
+    /// Render one immutable presentation repeatedly. Update uniforms and
+    /// state before entry. The closure must draw the whole target without
+    /// advancing pose, history, random streams or any other mutable state.
+    /// Only two consecutive byte-identical draws can commit one picture.
+    /// The return value is the number of draws, including the first two.
+    pub fn write(
+        &mut self,
+        device: &Device,
+        queue: &wgpu::Queue,
+        mut draw: impl FnMut(&mut wgpu::CommandEncoder) -> Result<()>,
+        mut sink: impl Write,
+    ) -> Result<u32> {
+        self.prior.clear();
+        for n in 1..=Self::MAX_DRAWS {
+            let confirmed = self.tap.read(device, queue, &mut draw, |data| {
+                if self.prior == data {
+                    sink.write_all(data)?;
+                    return Ok(true);
+                }
+                self.prior.clear();
+                self.prior.extend_from_slice(data);
+                Ok(false)
+            })?;
+            if confirmed {
+                return Ok(n);
+            }
+        }
+        anyhow::bail!("unstable GPU picture after {} draws", Self::MAX_DRAWS)
     }
 }
 

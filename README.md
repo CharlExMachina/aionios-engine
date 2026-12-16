@@ -31,7 +31,7 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, indexed meshes, full-screen draws, SDR and HDR transforms, validation scopes and windowless readback. |
 | [aion-metal](crates/aion-metal/src/lib.rs) | AppKit window, native wgpu Metal device, EDR and SDR presentation, drawable checks and optional GPU timestamps. |
 | [aion-profile](docs/Profiling.md) | Optional GPU budget checks, per-section timings and offline re-analysis. |
-| [aion-capture-gpu](docs/Capture.md#native-render-targets) | Optional native wgpu frame conversion from the linear scene to HDR P010 or SDR RGBA. |
+| [aion-capture-gpu](docs/Capture.md#native-render-targets) | Native wgpu capture from the linear scene to HDR P010 or SDR RGBA, with optional byte-for-byte redraw checks. |
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
 
 Depend directly on the crates your game uses. A 2D game can use simulation and replay without the 3D crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.

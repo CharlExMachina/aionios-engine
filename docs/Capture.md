@@ -96,7 +96,9 @@ The host can use `aion-capture-gpu` to record without opening a window. Supply a
 
 This path intentionally waits for the encoder. It uses one output buffer and one readback buffer, each containing one packed picture plus four diagnostic bytes. Recording from the live loop would change the measured performance. Nonfinite scene light, driver wait failures and truncated writes fail the take. The command line, codecs and GPU are all optional dependencies outside simulation.
 
-Run the signal check on a Mac with Metal or a Linux host with Vulkan. It sends linear half-float textures through both pipelines, compares the results to the double-precision color reference within one code value, and exercises unaligned widths, invalid light and interrupted writes.
+For frame comparisons, call `Tap::confirmed()` once after creating the tap. Prepare the game state, camera, sounds, temporal history and uniforms once for a picture. Then call `ConfirmedTap::write(device, queue, |encoder| draw_full_scene(encoder), sink)`. The draw closure may only re-encode the same frozen scene, including any clears. This path keeps one additional host picture. It sends a single packed frame after two consecutive byte-identical readbacks and reports the number of draws used. Five draws without agreement fail the picture. Use the returned counts in the capture receipt. This costs at least two renders per picture, so keep it out of live profiling. Compare independent exports by tick and frame hash as a separate check. Confirmation alone cannot establish cross-device pixel identity.
+
+Run the signal check on a Mac with Metal or a Linux host with Vulkan. It sends linear half-float textures through both pipelines, compares the results to the double-precision color reference within one code value, and exercises unaligned widths, invalid light and interrupted writes. It injects an intermittent change and a persistent alternation to check confirmation and bounded rejection.
 
 ```sh
 cargo test --locked -p aion-capture-gpu --test pixels -- --ignored --nocapture

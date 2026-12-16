@@ -1,6 +1,6 @@
 //! Run explicitly on an available Metal or Vulkan adapter. This must never
 //! turn a missing GPU into a passing graphics test.
-use aion_capture_gpu::{Format, Tap};
+use aion_capture_gpu::{ConfirmedTap, Format, Tap};
 use aion_color::{output::View, video};
 use anyhow::{Result, ensure};
 use half::f16;
@@ -114,6 +114,11 @@ fn compare_to_reference() -> Result<()> {
                 }
                 assert_eq!(v[3], 255);
             }
+            let mut sdr = sdr.confirmed()?;
+            let mut picture = vec![];
+            assert_eq!(sdr.write(&device, &queue, |_| Ok(()), &mut picture)?, 2);
+            assert_eq!(picture, out);
+            let original = rgb[w * h - 1];
             // A broken sink or a bad frame must not poison the next read.
             let mut short = [0u8; 3];
             assert!(tap.write(&device, &queue, &mut short[..]).is_err());
@@ -127,6 +132,56 @@ fn compare_to_reference() -> Result<()> {
             rgb[w * h - 1][1] = 0.;
             upload(&queue, &scene, &rgb);
             tap.write(&device, &queue, std::io::sink())?;
+            rgb[w * h - 1] = original;
+            let mut tap = tap.confirmed()?;
+            assert_eq!(tap.bytes(), data.len());
+            let mut bad = rgb.clone();
+            bad[0] = if rgb[0][0] > 0.5 { [0.; 3] } else { [1.; 3] };
+            // Force A,B,A,A. Agreement with a nonconsecutive draw is
+            // insufficient. Exactly one copy of A must reach the sink.
+            let mut pass = 0;
+            picture.clear();
+            let draws = tap.write(
+                &device,
+                &queue,
+                |_| {
+                    pass += 1;
+                    upload(&queue, &scene, if pass == 2 { &bad } else { &rgb });
+                    Ok(())
+                },
+                &mut picture,
+            )?;
+            assert_eq!((pass, draws), (4, 4));
+            assert_eq!(picture, data);
+            // No stale match with the preceding picture. Alternation
+            // must fail within the budget with no partial output.
+            pass = 0;
+            picture.clear();
+            let err = tap
+                .write(
+                    &device,
+                    &queue,
+                    |_| {
+                        pass += 1;
+                        upload(&queue, &scene, if pass % 2 == 0 { &bad } else { &rgb });
+                        Ok(())
+                    },
+                    &mut picture,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("unstable GPU picture"));
+            assert_eq!(pass, ConfirmedTap::MAX_DRAWS);
+            assert!(picture.is_empty());
+            assert!(
+                tap.write(&device, &queue, |_| anyhow::bail!("cancel"), &mut picture)
+                    .is_err()
+            );
+            assert!(
+                tap.write(&device, &queue, |_| Ok(()), &mut short[..])
+                    .is_err()
+            );
+            assert_eq!(tap.write(&device, &queue, |_| Ok(()), &mut picture)?, 2);
+            assert_eq!(picture, data);
             pixels += w * h;
         }
         eprintln!(
