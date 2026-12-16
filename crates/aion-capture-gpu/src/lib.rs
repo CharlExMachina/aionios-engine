@@ -1,11 +1,3 @@
-//! Direct offscreen recording for native wgpu hosts. The game supplies its
-//! resolved, scene-linear target before display conversion. This crate adds
-//! no window, codec, process, filesystem or simulation dependency.
-//!
-//! A single reusable frame is deliberately backpressured. Call [Tap::write]
-//! only on an offline capture thread, after scene drawing has been submitted.
-//! For offline pixel comparisons, [Tap::confirmed] also checks a fresh redraw.
-//! The caller's wgpu features select the backend.
 #![cfg(not(target_family = "wasm"))]
 use anyhow::{Context, Result, ensure};
 use std::{io::Write, time::Duration};
@@ -13,11 +5,8 @@ use wgpu::{BufferUsages as U, Device, Texture};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Format {
-    /// BT.2020 PQ, 203 cd/m² diffuse white, 1000 cd/m² mastering peak.
-    /// Ten-bit studio range, 4:2:0 center, MSB-aligned little endian.
     #[default]
     P010,
-    /// Opaque sRGB, RGBA byte order. For SDR deliveries.
     Rgba,
 }
 impl Format {
@@ -50,8 +39,6 @@ pub struct Tap {
 }
 
 impl Tap {
-    /// Bind once per target or format change. Retains two frame buffers,
-    /// each with a four-byte fault counter, independent of the shot length.
     pub async fn new(device: &Device, scene: &Texture, format: Format) -> Result<Self> {
         ensure!(
             scene.format() == wgpu::TextureFormat::Rgba16Float
@@ -140,8 +127,6 @@ impl Tap {
     pub fn bytes(&self) -> usize {
         self.readback.size() as usize - 4
     }
-    /// Convert a committed picture and stream it directly out of the mapping.
-    /// On a downstream error the mapping is still released.
     pub fn write(
         &mut self,
         device: &Device,
@@ -151,8 +136,6 @@ impl Tap {
         self.read(device, queue, |_| Ok(()), |data| Ok(sink.write_all(data)?))
     }
 
-    /// Request repeated-readback verification for offline work. Allocates one
-    /// host frame. The regular tap never pays for a redraw or this allocation.
     pub fn confirmed(self) -> Result<ConfirmedTap> {
         let mut prior = Vec::new();
         prior.try_reserve_exact(self.bytes())?;
@@ -198,27 +181,18 @@ impl Tap {
     }
 }
 
-/// Offline-only confirmation of the bytes that will reach the encoder.
-/// This checks repeatability within a picture. Separate re-renders still
-/// need an independent comparison of the recorded frame hashes.
 pub struct ConfirmedTap {
     tap: Tap,
     prior: Vec<u8>,
 }
 
 impl ConfirmedTap {
-    /// Bound the work and fail the picture if the renderer cannot settle.
     pub const MAX_DRAWS: u32 = 5;
 
     pub fn bytes(&self) -> usize {
         self.tap.bytes()
     }
 
-    /// Render one immutable presentation repeatedly. Update uniforms and
-    /// state before entry. The closure must draw the whole target without
-    /// advancing pose, history, random streams or any other mutable state.
-    /// Only two consecutive byte-identical draws can commit one picture.
-    /// The return value is the number of draws, including the first two.
     pub fn write(
         &mut self,
         device: &Device,

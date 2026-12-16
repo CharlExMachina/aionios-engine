@@ -1,11 +1,10 @@
-"""Black-box tests. Pass an absolute or relative path to the aionios binary."""
 import json
 import os
 from pathlib import Path
-from shutil import copy, which
+from shutil import copy, rmtree, which
 from subprocess import PIPE, Popen, run
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 
 cli = Path(sys.argv[1]).resolve()
@@ -19,17 +18,19 @@ def ask(*args, fault="", success=True, **env):
     return json.loads(output.stdout)
 
 
-with TemporaryDirectory(prefix="capture with spaces ") as folder:
-    project = Path(folder)
+project = Path(mkdtemp(prefix="capture with spaces "))
+try:
     for name in ("adapter.py", "aionios.json"):
         copy(example / name, project)
     assert ask("list")["scenes"] == ["orbit", "silent"]
     assert ask("list")["color"]["adapterHdr"]
-    # Legacy projects can only supply sRGB. Exercise their original sequence
-    # and the fail-closed behavior of an explicit HDR requirement.
     config = json.loads((project / "aionios.json").read_text())
     del config["modules"]["capture"]["hdr"]
     (project / "aionios.json").write_text(json.dumps(config))
+    assert "hdr" in ask("list", success=False)["error"]
+    config["modules"]["capture"]["hdr"] = False
+    (project / "aionios.json").write_text(json.dumps(config))
+    assert not ask("list")["color"]["adapterHdr"]
     basic = ["--size", "192x108"]
     original = ask(*basic)
     assert original["frames"] == 60
@@ -80,16 +81,14 @@ with TemporaryDirectory(prefix="capture with spaces ") as folder:
     config = json.loads((project / "aionios.json").read_text())
     config["modules"]["capture"]["hdr"] = True
     (project / "aionios.json").write_text(json.dumps(config))
-    # Fail the actual encoder discovery, separately from an unsupported
-    # adapter. All other commands use the real toolchain, including SDR.
-    limited = project / "ffmpeg"
-    limited.write_text("""#!/bin/sh
+    ffmpeg_without_main10 = project / "ffmpeg"
+    ffmpeg_without_main10.write_text("""#!/bin/sh
 for item in "$@"; do
     if [ "$item" = "-encoders" ]; then echo "libx264 aac"; exit 0; fi
 done
 exec "$TEST_FFMPEG" "$@"
 """)
-    limited.chmod(0o755)
+    ffmpeg_without_main10.chmod(0o755)
     env = dict(TEST_FFMPEG=which("ffmpeg"), PATH=str(project) + os.pathsep + os.environ["PATH"])
     fallback = ask(*basic, "--frames", "2", **env)
     assert fallback["output"]["signal"] == "srgb"
@@ -118,8 +117,6 @@ exec "$TEST_FFMPEG" "$@"
     assert ask(*basic, fault="missing", success=False)["state"] == "failed"
     Path(hdr["heatmap"]).write_bytes(b"corrupt")
     assert "heatmap.png" in ask("verify", hdr["id"], success=False)["error"]
-    # The live encoder may warm up internally. Its first published picture
-    # must still be the first observed sample, with the original timestamp.
     config = json.loads((project / "aionios.json").read_text())
     config["modules"]["capture"]["live"] = True
     (project / "aionios.json").write_text(json.dumps(config))
@@ -137,3 +134,5 @@ exec "$TEST_FFMPEG" "$@"
     print("Live HDR preserves all six source pictures, the first PTS and irregular intervals.")
     print("HDR ramp, heat map, fallbacks and strict signal verification passed.")
     print("Capture, audio, review, re-render, silent track, cancellation and negative controls passed.")
+finally:
+    rmtree(project)

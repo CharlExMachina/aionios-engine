@@ -48,8 +48,6 @@ struct Receipt {
     details: Value,
 }
 
-/// One JSON record followed, only for a picture, by exactly the declared
-/// raster. Reject truncated, repeated or out-of-order records before encoding.
 fn line<T: for<'a> Deserialize<'a>>(stream: &mut impl BufRead, limit: usize) -> Result<T> {
     let mut buf = Vec::with_capacity(limit.min(2048));
     stream.take(limit as u64 + 1).read_until(b'\n', &mut buf)?;
@@ -84,15 +82,11 @@ pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
     let attempt = hdr::negotiate(&job, &mut req.settings, hdr)
         .and_then(|()| run(project, &req, &id, &job))
         .or_else(|e| {
-            // Only the preflight can return Unavailable. Never silently retry
-            // an observation, change the signal mid-take or hide corruption.
             if let Some(reason) = e.downcast_ref::<hdr::Unavailable>()
                 && !cancelled(&job)
             {
                 req.settings
                     .output
-                    .as_mut()
-                    .unwrap()
                     .fallback(reason.0.clone(), req.settings.mode == "live")?;
                 return run(project, &req, &id, &job);
             }
@@ -123,7 +117,6 @@ pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
                 format!("{error:#}").chars().take(640).collect::<String>()
             };
             let result = json!({"ok":false,"state":state,"id":id,"directory":job,"error":reason});
-            // Leave the tape, validated prefix index and diagnostic logs intact.
             let _ = write_json(&job.join("status.json"), &result);
             Ok(result)
         }
@@ -384,8 +377,7 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
     let mut result = json!({"ok":proof.gameplay!=Some(false),"id":id,"state":"complete","mode":settings.mode,"scene":settings.scene,
         "size":[settings.width,settings.height],"quality":settings.quality,"fps":settings.fps,"frames":s.frames,
         "ticks":[s.first,s.end],"roundedUp":s.rounded_up,"verified":{"media":true,"replay":true,"presentation":true,"gameplay":proof.gameplay},
-        "movie":job.join("movie.mp4"),"manifest":job.join("manifest.json"),"preview":job.join("preview.png")});
-    result["output"] = json!(settings.output);
+        "movie":job.join("movie.mp4"),"manifest":job.join("manifest.json"),"preview":job.join("preview.png"),"output":settings.output});
     if settings.hdr() {
         result["heatmap"] = json!(job.join("heatmap.png"));
         result["luminance"] = json!(job.join("luminance.json"));

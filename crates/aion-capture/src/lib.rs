@@ -1,5 +1,3 @@
-//! Optional development host for fixed-tick games. Only trusted project
-//! adapters supply game images and audio. No desktop capture or editor.
 mod hdr;
 mod media;
 mod process;
@@ -113,8 +111,6 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
         _ => bail!("unknown capture action {action}. Use aionios capture --help"),
     }
 }
-/// Entrypoint for the optional CLI module. Integrations can use the public
-/// timeline separately without installing a process signal handler.
 pub fn run(args: Vec<OsString>, build: &'static str) -> ExitCode {
     if args.iter().any(|s| s == "--help" || s == "-h") {
         println!("{HELP}");

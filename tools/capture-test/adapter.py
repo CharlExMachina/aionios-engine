@@ -1,4 +1,3 @@
-"""A tiny standalone CPU adapter for testing the protocol without a GPU."""
 import hashlib
 import json
 import math
@@ -29,8 +28,6 @@ if request["replay"]:
     assert Path(request["replay"]).read_bytes() == tape
 (job / "replay.aion").write_bytes(tape)
 if settings["mode"] == "live":
-    # A fixture for the observed clock protocol, never a performance claim.
-    # Distinct first and last frames expose pre-roll leaks and off-by-one cuts.
     assert hdr and not sound and fault in ("live", "bad-pts")
     w, h = settings["width"], settings["height"]
     frames = []
@@ -71,14 +68,12 @@ for i in range(s["frames"]):
     x, y = int(w * (.5 + .32 * math.cos(a))), int(h * (.5 + .32 * math.sin(a)))
     radius = max(1, min(w, h) // 20)
     if hdr:
-        # P010 sample codes derived independently, neutral Rec.2020 at
-        # ~8 and ~600 nits. Use a static reference ramp for codec tests.
         def word(code):
             return struct.pack("<H", code << 6)
 
         if fault == "ramp":
-            # Black, 100 nits, 203 nits, 1000 nits.
-            row = b"".join(word(v) * (w // 4) for v in (64, 509, 573, 723))
+            black, nits100, nits203, nits1000 = 64, 509, 573, 723
+            row = b"".join(word(v) * (w // 4) for v in (black, nits100, nits203, nits1000))
             pixels = bytearray(row * h)
         else:
             pixels = bytearray(word(313) * (w * h))

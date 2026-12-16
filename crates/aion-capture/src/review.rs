@@ -152,8 +152,6 @@ pub fn review(
     fs::create_dir_all(&dir)?;
     let mut command = media::ffmpeg(&job);
     let clip = format!("{folder}/clip.mp4");
-    // Keep variable-rate samples on the microsecond grid. Explicit rationals
-    // also work on FFmpeg 5, which does not support "demux" here.
     let time_base = match s.clock {
         crate::timeline::Clock::Fixed { fps, .. } => format!("1:{fps}"),
         crate::timeline::Clock::Observed { .. } => "1:1000000".to_string(),

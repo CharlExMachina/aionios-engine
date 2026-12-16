@@ -1,5 +1,3 @@
-//! The local FFmpeg tools own codecs. We pipe a single frame at a time, with
-//! independent progress for the encoder and the game's presentation process.
 use crate::{
     Settings,
     process::{Worker, execute, output},
@@ -152,8 +150,6 @@ pub fn mux(job: &Path, s: &Schedule, settings: &Settings) -> Result<()> {
     result
 }
 
-/// Verify audio after codec priming and discard-only tail padding. Compare
-/// actual decoded samples with authored samples at the same time offsets.
 fn audio(job: &Path, movie: &str, samples: u64, expected_sound: bool) -> Result<Value> {
     let mut pcm = BufReader::new(File::open(job.join("audio.f32"))?);
     let mut decoder = Worker::spawn(
@@ -293,8 +289,6 @@ pub fn verify(
         video["duration_ts"],
         duration
     );
-    // Decode in display order. Container frame counts alone miss corrupt data,
-    // duplicated timestamps and reordered pictures.
     let mut probe_frames = Worker::spawn(
         probe(job).args([
             "-threads",

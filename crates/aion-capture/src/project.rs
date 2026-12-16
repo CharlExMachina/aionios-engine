@@ -15,7 +15,6 @@ use std::{
 pub struct SceneHost {
     pub adapter: Vec<String>,
     pub qualities: Vec<String>,
-    #[serde(default)]
     pub hdr: bool,
     #[serde(default)]
     pub live: bool,
@@ -32,7 +31,6 @@ impl SceneHost {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Module {
-    /// Only scenes with a different renderer need an override.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scene_adapters: BTreeMap<String, SceneHost>,
     pub adapter: Vec<String>,
@@ -43,7 +41,6 @@ pub struct Module {
     pub events: Vec<String>,
     #[serde(default)]
     pub live: bool,
-    #[serde(default)]
     pub hdr: bool,
 }
 impl Module {
@@ -153,13 +150,11 @@ pub struct Settings {
     pub fps: Option<u64>,
     pub mode: String,
     pub overlay: Option<String>,
-    // None is reserved for v1 captures made before signal negotiation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<crate::hdr::Output>,
+    pub output: crate::hdr::Output,
 }
 impl Settings {
     pub fn hdr(&self) -> bool {
-        self.output.as_ref().is_some_and(|o| o.signal == "pq2020")
+        self.output.signal == "pq2020"
     }
     pub fn frame_bytes(&self) -> usize {
         (self.width * self.height * if self.hdr() { 3 } else { 4 }) as usize
@@ -382,7 +377,7 @@ impl Request {
                 fps,
                 mode,
                 overlay,
-                output: Some(crate::hdr::Output::requested(color)),
+                output: crate::hdr::Output::requested(color),
             },
             range,
             replay,
@@ -409,7 +404,7 @@ mod tests {
     use super::*;
     #[test]
     fn scene_adapters_are_opt_in_and_enforce_their_own_capabilities() {
-        let default = json!({"adapter":["render"],"scenes":["first","next"],"defaultScene":"first","qualities":["low","max"],"live":true});
+        let default = json!({"adapter":["render"],"scenes":["first","next"],"defaultScene":"first","qualities":["low","max"],"live":true,"hdr":false});
         let mut module: Module = serde_json::from_value(default).unwrap();
         module.validate().unwrap();
         let h: SceneHost =
@@ -440,6 +435,27 @@ mod tests {
         assert_eq!(list(&p)["sceneOverrides"]["next"]["available"], false);
         p.module.scenes.pop();
         assert!(p.module.validate().is_err());
+    }
+    #[test]
+    fn adapters_declare_hdr_explicitly() {
+        let sdr: Module = serde_json::from_value(json!({"adapter":["render"],"scenes":["first"],"defaultScene":"first","qualities":["low"],"hdr":false})).unwrap();
+        assert!(!sdr.hdr);
+        let error = serde_json::from_value::<Module>(
+            json!({"adapter":["render"],"scenes":["first"],"defaultScene":"first","qualities":["low"]}),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("missing field `hdr`"));
+        let error =
+            serde_json::from_value::<SceneHost>(json!({"adapter":["native"],"qualities":["max"]}))
+                .unwrap_err();
+        assert!(error.to_string().contains("missing field `hdr`"));
+    }
+    #[test]
+    fn settings_without_an_output_are_rejected() {
+        let settings = json!({"scene":"first","quality":"low","profile":"draft","width":16,"height":16,
+            "fit":"pad","crf":21,"fps":60,"mode":"offline","overlay":null});
+        let error = serde_json::from_value::<Settings>(settings).unwrap_err();
+        assert!(error.to_string().contains("missing field `output`"));
     }
     #[test]
     fn exact_duration() {

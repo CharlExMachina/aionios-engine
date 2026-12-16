@@ -1,5 +1,3 @@
-//! Streaming, bounded-memory inspection of decoded Main 10 pictures.
-//! CLL/FALL use maxRGB. The false-color image uses photometric BT.2020 Y.
 use crate::{
     Settings,
     media::ffmpeg,
@@ -71,8 +69,6 @@ fn table() -> Vec<f32> {
 fn word(data: &[u8], i: usize) -> f32 {
     u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]) as f32
 }
-/// Process 2x2 blocks so the centered chroma pair and its contributions
-/// are read once. No conversion to an eight-bit intermediate.
 fn visit(
     bytes: &[u8],
     s: &Settings,
@@ -108,9 +104,6 @@ struct Light {
     over: u64,
 }
 
-// Split only the scan, without making another copy of a 4K frame. Fixed
-// bands and reduction order also keep ties and sums independent of worker
-// count. Small captures run entirely on the calling thread.
 fn analyze(bytes: &[u8], s: &Settings, lut: &[f32], workers: usize) -> Light {
     let rows = s.height as usize / 2;
     let n = if s.width * s.height < 500_000 { 1 } else { 8 };
@@ -194,9 +187,6 @@ pub fn scan(
         "-threads:v",
         "1",
     ]);
-    // A queue of eight raw 4K frames alone costs ~190 MiB. FFmpeg 5 only
-    // accepts thread_queue_size on input. Older and unknown builds keep
-    // their own queue policy. Probe the local decoder even on archived jobs.
     if s.width * s.height >= 1_000_000 {
         let version = output(job, ffmpeg(job).arg("-version"), 65536)?;
         if String::from_utf8_lossy(&version)
@@ -275,8 +265,6 @@ pub fn scan(
     Ok(stat)
 }
 
-/// Review PNGs must be usable on an ordinary display. Compress the upper
-/// quarter with one scalar, preserving chromaticity. The movie stays PQ.
 pub fn still(job: &Path, movie: &str, index: u64, path: &str, s: &Settings) -> Result<()> {
     let mut decoder = Worker::spawn(
         ffmpeg(job).args([
@@ -322,7 +310,8 @@ mod tests {
     fn worker_count_preserves_all_bands_and_ties() {
         let s: Settings = serde_json::from_value(serde_json::json!({
             "width": 1024, "height": 514, "fps": 60, "scene": "ramp", "quality": "high",
-            "profile": "draft", "fit": "pad", "mode": "offline", "crf": 21
+            "profile": "draft", "fit": "pad", "mode": "offline", "crf": 21,
+            "output": crate::hdr::Output::requested("hdr".into())
         }))
         .unwrap();
         let mut data = vec![0u8; s.width as usize * s.height as usize * 3];
@@ -341,7 +330,6 @@ mod tests {
             u64::from(s.width * s.height)
         );
         assert_eq!(reference.peak, 10000.);
-        // In 2x2 chroma-block order row 1, column 729 precedes row 0, column 876.
         assert_eq!(reference.pos, 1024 + 729);
         assert!(reference.histogram.into_iter().all(|n| n > 0));
         for workers in [2, 3, 4, 8] {

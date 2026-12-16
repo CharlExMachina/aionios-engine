@@ -1,5 +1,3 @@
-//! Host processes never run in the game. A stalled child must not leave an
-//! unfinished file labelled as a movie or make a job impossible to cancel.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::{Read, Write},
@@ -15,8 +13,6 @@ use std::{
 };
 pub(crate) static INTERRUPT: AtomicBool = AtomicBool::new(false);
 
-// A language version manager may be the direct child and keep a separate
-// interpreter on the pipe. Only signal the private group created below.
 fn terminate(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
@@ -73,8 +69,6 @@ impl Worker {
         let (stop, rx) = mpsc::channel();
         let (process, heartbeat, expired) = (child.clone(), progress.clone(), timeout.clone());
         let marker = job.join("cancel");
-        // Independent of blocked pipe reads and writes. No detached child may
-        // publish the result. The owner still checks exit status and media.
         thread::spawn(move || {
             while let Err(mpsc::RecvTimeoutError::Timeout) =
                 rx.recv_timeout(Duration::from_millis(100))

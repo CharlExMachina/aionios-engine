@@ -1,5 +1,3 @@
-// Linear Rec.709, reference white = 1. The HDR gain and BT.2100
-// conversion are independently tested against the f64 aion-color reference.
 struct Picture {
     fault: atomic<u32>,
     words: array<u32>,
@@ -8,7 +6,6 @@ struct Picture {
 @group(0) @binding(1) var<storage, read_write> dst: Picture;
 fn read_rgb(xy:vec2u) -> vec3f {
     let c = textureLoad(scene, xy, 0).rgb;
-    // Catch nonfinite scene light before any clamping or quantization.
     if !all(abs(c) <= vec3f(65504.0)) {
         atomicStore(&dst.fault, 1u);
         return vec3f(0.);
@@ -35,8 +32,6 @@ fn pack_two(pair:vec2f) -> u32 {
     let q = vec2u(round(pair));
     return (q.x << 6u) | (q.y << 22u);
 }
-// One invocation owns a 2x2 block and one interleaved CbCr pair. Average
-// chroma in nonlinear code space before rounding. No padded scanlines.
 @compute @workgroup_size(8,8) fn p010(@builtin(global_invocation_id) id:vec3u) {
     let size=textureDimensions(scene);
     let xy=id.xy*2u;
