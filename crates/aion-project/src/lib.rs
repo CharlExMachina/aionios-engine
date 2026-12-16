@@ -88,7 +88,8 @@ fn select_toolchain(pin: &str, build: &str) -> Result<()> {
     let program = home
         .join(".local/share/aionios/toolchains")
         .join(pin)
-        .join("bin/aionios");
+        .join("bin")
+        .join(format!("aionios{}", std::env::consts::EXE_SUFFIX));
     ensure!(
         program.is_file(),
         "project requires Aionios {pin}. This host is {build}. Run the project's tool setup"

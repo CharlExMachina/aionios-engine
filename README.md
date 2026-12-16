@@ -25,6 +25,7 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-input](docs/Input.md) | Timestamp queues, axis calibration, button ownership, Apple Game Controller and browser gamepad, keyboard and pointer adapters. |
 | [aion-math](crates/aion-math/src/lib.rs) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
 | [aion-replay](crates/aion-replay/src/lib.rs) | Versioned recordings, exact per-tick verification, checkpoint restore and first-divergence comparisons. |
+| [aion-experiments](docs/Experiments.md) | Preserve variants, reproduce their evidence, transfer playtest notebooks and verify a production choice. |
 | [aion-recovery](crates/aion-recovery/src/lib.rs) | Pause interactive play on display loss, reject stale callbacks and gate explicit resume. |
 | [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
@@ -35,6 +36,10 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
 
 Depend directly on the crates your game uses. A 2D game can use simulation and replay without the 3D crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.
+
+## Run an experiment
+
+Enable `experiments` on `aionios-cli` and register a game adapter. Run `aionios experiments list`, then `aionios experiments verify NAME`. A personal pick never changes a shipped build. The [guide and working example](docs/Experiments.md) cover offline playtesting, promotion and rollback.
 
 ## Record a take
 

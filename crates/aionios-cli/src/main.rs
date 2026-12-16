@@ -12,12 +12,19 @@ fn main() -> ExitCode {
                 env!("AIONIOS_BUILD")
             );
         }
+        #[cfg(feature = "experiments")]
+        Some("experiments") => return aion_experiments::run(args.collect(), env!("AIONIOS_BUILD")),
         #[cfg(feature = "capture")]
         Some("capture") => return aion_capture::run(args.collect(), env!("AIONIOS_BUILD")),
         #[cfg(feature = "profile")]
         Some("profile") => return aion_profile::run(args.collect(), env!("AIONIOS_BUILD")),
         None | Some("help" | "--help" | "-h") => {
             println!("Aionios Engine · development tools");
+            if cfg!(feature = "experiments") {
+                println!(
+                    "  aionios experiments --help    Preserve, compare and select game variants"
+                );
+            }
             if cfg!(feature = "capture") {
                 println!("  aionios capture --help    Record, inspect and review a game replay");
             }
@@ -26,9 +33,13 @@ fn main() -> ExitCode {
                     "  aionios profile --help    Measure GPU budgets and inspect saved evidence"
                 );
             }
-            if !cfg!(any(feature = "capture", feature = "profile")) {
+            if !cfg!(any(
+                feature = "capture",
+                feature = "profile",
+                feature = "experiments"
+            )) {
                 println!(
-                    "  No optional modules enabled. Build with --features capture,profile to enable both."
+                    "  No optional modules enabled. Build with --features capture,profile,experiments or select individual features."
                 );
             }
         }
