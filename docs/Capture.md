@@ -74,6 +74,34 @@ Find files in `artifacts/captures/<id>/`. The manifest records tool revision, ga
 
 Exit code 0 means the requested operation succeeded. Check `verified.gameplay` separately. A null verdict means there was no scenario assertion. A failed gameplay assertion retains a complete movie with `ok: false` and exits 1. A failed or cancelled capture exits 1 and preserves available evidence. Invalid requests and command errors exit 2. Background workers are terminated on cancellation or a 120-second progress timeout. `wait` reports a stale job if its owner stops updating for five minutes.
 
+## Native render targets
+
+A project may use different renderers for different scenes. The ordinary adapter remains the default. An optional `sceneAdapters` entry inside `modules.capture` selects another command for a named scene. Declare that name in `scenes` too. Each entry lists its own `qualities`, `hdr`, `live` and optional operating systems. `aionios capture list` reports these as `sceneOverrides`, with availability for this OS. Renders of a prior take keep that take's scene. An unavailable platform, quality or mode fails before starting a job.
+
+```json
+{
+  "sceneAdapters": {
+    "demo": {
+      "adapter": ["./bin/native-render", "--record"],
+      "qualities": ["max"],
+      "hdr": true,
+      "live": false,
+      "platforms": ["macos"]
+    }
+  }
+}
+```
+
+The host can use `aion-capture-gpu` to record without opening a window. Supply a resolved single-level `Rgba16Float` scene in linear Rec.709, where 1 is diffuse white. Bind the source once with `Tap::new`, then submit the scene and call `Tap::write` once per scheduled picture. The native renderer supplies the wgpu backend. The default `Format::P010` applies the same shoulder as the CPU reference, converts to PQ Rec.2020 and packs limited-range 10-bit 4:2:0 with centered chroma. `Format::Rgba` applies the SDR view. Include the requested picture size in the render target, with any padding already drawn.
+
+This path intentionally waits for the encoder. It uses one output buffer and one readback buffer, each containing one packed picture plus four diagnostic bytes. Recording from the live loop would change the measured performance. Nonfinite scene light, driver wait failures and truncated writes fail the take. The command line, codecs and GPU are all optional dependencies outside simulation.
+
+Run the signal check on a Mac with Metal or a Linux host with Vulkan. It sends linear half-float textures through both pipelines, compares the results to the double-precision color reference within one code value, and exercises unaligned widths, invalid light and interrupted writes.
+
+```sh
+cargo test --locked -p aion-capture-gpu --test pixels -- --ignored --nocapture
+```
+
 ## Adapter protocol, schema 1
 
 Copy the [minimal manifest](../tools/capture-test/aionios.json) and [CPU implementation](../tools/capture-test/adapter.py) into a new project to experiment. The test uses a toy tape. A game should use independently verified replay bytes and identify its build, rules and assets.

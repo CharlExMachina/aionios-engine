@@ -77,7 +77,11 @@ pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
     let (id, job) = project.new_job()?;
     status(&job, &id, "preparing", 0, 0)?;
     eprintln!("capture {id} · {}", job.display());
-    let attempt = hdr::negotiate(&job, &mut req.settings, project.module.hdr)
+    let hdr = project
+        .module
+        .host(&req.settings.scene)
+        .map_or(project.module.hdr, |h| h.hdr);
+    let attempt = hdr::negotiate(&job, &mut req.settings, hdr)
         .and_then(|()| run(project, &req, &id, &job))
         .or_else(|e| {
             // Only the preflight can return Unavailable. Never silently retry
@@ -129,7 +133,10 @@ pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
 fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> {
     let started = Instant::now();
     let settings = &req.settings;
-    let args = &project.module.adapter;
+    let args = project
+        .module
+        .host(&settings.scene)
+        .map_or(&project.module.adapter, |h| &h.adapter);
     let mut cmd = Command::new(&args[0]);
     cmd.current_dir(&project.root).args(&args[1..]);
     let mut adapter = Worker::spawn(&mut cmd, job, true, true)?;

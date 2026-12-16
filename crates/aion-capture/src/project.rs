@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -11,7 +12,29 @@ use std::{
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneHost {
+    pub adapter: Vec<String>,
+    pub qualities: Vec<String>,
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+impl SceneHost {
+    fn available(&self) -> bool {
+        self.platforms.is_empty() || self.platforms.iter().any(|s| s == std::env::consts::OS)
+    }
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Module {
+    /// Only scenes with a different renderer need an override.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scene_adapters: BTreeMap<String, SceneHost>,
     pub adapter: Vec<String>,
     pub scenes: Vec<String>,
     pub default_scene: String,
@@ -23,6 +46,29 @@ pub struct Module {
     #[serde(default)]
     pub hdr: bool,
 }
+impl Module {
+    pub fn host(&self, scene: &str) -> Option<&SceneHost> {
+        self.scene_adapters.get(scene)
+    }
+    fn validate(&self) -> Result<()> {
+        let usable = |args: &Vec<String>, tiers: &Vec<String>| {
+            args.first().is_some_and(|s| !s.trim().is_empty())
+                && !tiers.is_empty()
+                && tiers.iter().all(|q| !q.is_empty())
+        };
+        ensure!(
+            usable(&self.adapter, &self.qualities) && self.scenes.contains(&self.default_scene),
+            "invalid capture adapter, qualities or default scene"
+        );
+        for (scene, host) in &self.scene_adapters {
+            ensure!(
+                self.scenes.contains(scene) && usable(&host.adapter, &host.qualities),
+                "invalid capture adapter or qualities for scene {scene}"
+            );
+        }
+        Ok(())
+    }
+}
 pub struct Project {
     pub root: PathBuf,
     pub name: String,
@@ -33,12 +79,7 @@ impl Project {
     pub fn discover(start: &Path, build: &'static str) -> Result<Self> {
         let project = aion_project::Project::discover(start, build)?;
         let module: Module = project.module("capture")?;
-        ensure!(
-            !module.adapter.is_empty()
-                && !module.qualities.is_empty()
-                && module.scenes.contains(&module.default_scene),
-            "invalid capture adapter, qualities or default scene"
-        );
+        module.validate()?;
         Ok(Self {
             root: project.root,
             name: project.name,
@@ -212,11 +253,21 @@ impl Request {
             "unknown scene. Available scenes {:?}",
             project.module.scenes
         );
+        let host = project.module.host(&scene);
+        if let Some(host) = host {
+            ensure!(
+                host.available(),
+                "scene {scene} requires one of {:?}, running on {}",
+                host.platforms,
+                std::env::consts::OS
+            );
+        }
+        let qualities = host.map_or(&project.module.qualities, |h| &h.qualities);
         let mode = args
             .opt_value_from_str::<_, String>("--mode")?
             .unwrap_or_else(|| "offline".into());
         ensure!(
-            mode == "offline" || (mode == "live" && project.module.live),
+            mode == "offline" || (mode == "live" && host.map_or(project.module.live, |h| h.live)),
             "unsupported mode. See aionios capture list"
         );
         let color = args
@@ -262,11 +313,10 @@ impl Request {
         let quality = args
             .opt_value_from_str::<_, String>("--quality")?
             .or_else(|| prior.map(|s| s.quality.clone()))
-            .unwrap_or_else(|| project.module.qualities[0].clone());
+            .unwrap_or_else(|| qualities[0].clone());
         ensure!(
-            project.module.qualities.contains(&quality),
-            "unsupported quality. Available {:?}",
-            project.module.qualities
+            qualities.contains(&quality),
+            "unsupported quality for scene {scene}. Available {qualities:?}"
         );
         let requested_fps = args.opt_value_from_str::<_, u64>("--fps")?;
         let fps = if mode == "live" {
@@ -341,7 +391,11 @@ impl Request {
     }
 }
 pub fn list(project: &Project) -> Value {
-    json!({"schema":1,"project":project.name,"engine":project.build,"scenes":project.module.scenes,
+    let overrides=project.module.scene_adapters.iter().map(|(name,h)|{
+        (name,json!({"available":h.available(),"description":h.description,"platforms":h.platforms,"quality":h.qualities,
+          "modes":if h.live{vec!["offline","live"]}else{vec!["offline"]},"hdr":h.hdr}))
+    }).collect::<BTreeMap<_,_>>();
+    json!({"sceneOverrides":overrides,"schema":1,"project":project.name,"engine":project.build,"scenes":project.module.scenes,
         "defaultScene":project.module.default_scene,"quality":project.module.qualities,
         "profiles":["draft","review","master"],"modes":if project.module.live{vec!["offline","live"]}else{vec!["offline"]},"color":{"default":"auto","choices":["auto","hdr","sdr"],"prefer":"pq2020","fallback":"srgb","adapterHdr":project.module.hdr},
         "events":project.module.events,"input":"named scene or --replay PATH",
@@ -353,6 +407,40 @@ pub fn parsed(args: Vec<OsString>) -> pico_args::Arguments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scene_adapters_are_opt_in_and_enforce_their_own_capabilities() {
+        let default = json!({"adapter":["render"],"scenes":["first","next"],"defaultScene":"first","qualities":["low","max"],"live":true});
+        let mut module: Module = serde_json::from_value(default).unwrap();
+        module.validate().unwrap();
+        let h: SceneHost =
+            serde_json::from_value(json!({"adapter":["native"],"qualities":["max"],"hdr":true}))
+                .unwrap();
+        module.scene_adapters.insert("next".to_owned(), h);
+        module.validate().unwrap();
+        let mut p = Project {
+            module,
+            name: "demo".into(),
+            root: ".".into(),
+            build: "1",
+        };
+        let parse = |p: &Project, args: &[&str]| {
+            Request::parse(p, None, parsed(args.iter().map(OsString::from).collect()))
+        };
+        assert_eq!(parse(&p, &[]).unwrap().settings.quality, "low");
+        assert_eq!(
+            parse(&p, &["--scene", "next"]).unwrap().settings.quality,
+            "max"
+        );
+        assert!(parse(&p, &["--scene", "next", "--quality", "low"]).is_err());
+        assert!(parse(&p, &["--scene", "next", "--mode", "live"]).is_err());
+        assert!(parse(&p, &["--mode", "live"]).is_ok());
+        assert_eq!(list(&p)["sceneOverrides"]["next"]["available"], true);
+        p.module.scene_adapters.get_mut("next").unwrap().platforms = vec!["missing".into()];
+        assert!(parse(&p, &["--scene", "next"]).is_err());
+        assert_eq!(list(&p)["sceneOverrides"]["next"]["available"], false);
+        p.module.scenes.pop();
+        assert!(p.module.validate().is_err());
+    }
     #[test]
     fn exact_duration() {
         assert_eq!(milliseconds("3.1").unwrap(), 3100);
