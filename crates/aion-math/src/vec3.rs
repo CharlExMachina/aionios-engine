@@ -3,17 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::wide::{narrow, shr_round, sqrt_round};
 use crate::{Fx, MathError};
 
-/// A fixed-point 3-vector. Components are public; operations are checked.
-///
-/// Dot products, lengths and distances accumulate exact 128-bit products and
-/// round once, so they do not depend on component order beyond the sum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Vec3 {
-    /// X component.
     pub x: Fx,
-    /// Y component.
     pub y: Fx,
-    /// Z component.
     pub z: Fx,
 }
 
@@ -27,25 +20,20 @@ macro_rules! component_wise {
 }
 
 impl Vec3 {
-    /// The zero vector.
     pub const ZERO: Vec3 = Vec3::new(Fx::ZERO, Fx::ZERO, Fx::ZERO);
 
-    /// A vector from components.
     pub const fn new(x: Fx, y: Fx, z: Fx) -> Vec3 {
         Vec3 { x, y, z }
     }
 
-    /// `self + rhs`, exact.
     pub const fn checked_add(self, rhs: Vec3) -> Result<Vec3, MathError> {
         component_wise!(self, rhs, checked_add)
     }
 
-    /// `self − rhs`, exact.
     pub const fn checked_sub(self, rhs: Vec3) -> Result<Vec3, MathError> {
         component_wise!(self, rhs, checked_sub)
     }
 
-    /// `self × s`, one rounding per component.
     pub const fn checked_scale(self, s: Fx) -> Result<Vec3, MathError> {
         match (
             self.x.checked_mul(s),
@@ -57,7 +45,6 @@ impl Vec3 {
         }
     }
 
-    /// `−self`.
     pub const fn checked_neg(self) -> Result<Vec3, MathError> {
         match (
             self.x.checked_neg(),
@@ -69,7 +56,6 @@ impl Vec3 {
         }
     }
 
-    /// `self · rhs` from the exact sum of products, rounded once.
     pub const fn dot(self, rhs: Vec3) -> Result<Fx, MathError> {
         let terms = [
             wide_mul(self.x, rhs.x),
@@ -82,8 +68,6 @@ impl Vec3 {
         }
     }
 
-    /// `self × rhs`; each component is an exact difference of products,
-    /// rounded once.
     pub const fn cross(self, rhs: Vec3) -> Result<Vec3, MathError> {
         let (a, b) = (self, rhs);
         let x = diff(wide_mul(a.y, b.z), wide_mul(a.z, b.y));
@@ -95,8 +79,6 @@ impl Vec3 {
         }
     }
 
-    /// The exact squared length in Q64.64. Never overflows: each square is at
-    /// most 2^126.
     pub const fn length_squared_wide(self) -> u128 {
         self.x
             .square_wide()
@@ -104,7 +86,6 @@ impl Vec3 {
             .wrapping_add(self.z.square_wide())
     }
 
-    /// Length from the exact squared length, rounded once.
     pub const fn length(self) -> Result<Fx, MathError> {
         let root = sqrt_round(self.length_squared_wide());
         if root > i64::MAX as u128 {
@@ -114,7 +95,6 @@ impl Vec3 {
         }
     }
 
-    /// The exact squared distance in Q64.64.
     pub const fn distance_squared_wide(self, rhs: Vec3) -> Result<u128, MathError> {
         match self.checked_sub(rhs) {
             Ok(d) => Ok(d.length_squared_wide()),
@@ -122,7 +102,6 @@ impl Vec3 {
         }
     }
 
-    /// Distance to `rhs`, rounded once.
     pub const fn distance(self, rhs: Vec3) -> Result<Fx, MathError> {
         match self.checked_sub(rhs) {
             Ok(d) => d.length(),
@@ -130,7 +109,6 @@ impl Vec3 {
         }
     }
 
-    /// `self + (to − self) × t` per component.
     pub const fn lerp(self, to: Vec3, t: Fx) -> Result<Vec3, MathError> {
         match to.checked_sub(self) {
             Ok(d) => match d.checked_scale(t) {
@@ -141,8 +119,6 @@ impl Vec3 {
         }
     }
 
-    /// The unit vector in the same direction, each component divided by the
-    /// rounded length. A zero vector is a domain error.
     pub const fn normalize(self) -> Result<Vec3, MathError> {
         let length = match self.length() {
             Ok(l) => l,
@@ -161,13 +137,11 @@ impl Vec3 {
         }
     }
 
-    /// Converts for presentation only.
     pub fn to_f64(self) -> [f64; 3] {
         [self.x.to_f64(), self.y.to_f64(), self.z.to_f64()]
     }
 }
 
-/// Exact Q64.64 product; |a × b| <= 2^126 always fits.
 const fn wide_mul(a: Fx, b: Fx) -> i128 {
     (a.raw() as i128).wrapping_mul(b.raw() as i128)
 }
@@ -225,7 +199,6 @@ mod tests {
     fn products_round_once() {
         let a = v(fx!(0.5), Fx::EPSILON, fx!(-2));
         let b = v(fx!(0.5), Fx::HALF, fx!(0.25));
-        // 0.25 + 0.5 ulp - 0.5: one rounding of the exact sum.
         assert_eq!(a.dot(b), Ok(fx!(-0.25)));
         let x = v(Fx::ONE, Fx::ZERO, Fx::ZERO);
         let y = v(Fx::ZERO, Fx::ONE, Fx::ZERO);

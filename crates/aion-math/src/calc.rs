@@ -2,38 +2,19 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::{Fx, MathError};
 
-/// A checked fixed-point expression.
-///
-/// Arithmetic operators on [`Fx`] produce a `Calc` instead of panicking or
-/// wrapping. Each operation rounds as its `checked_*` method does, operands
-/// evaluate left to right as in any Rust expression, and the first error in
-/// that order is kept. Finish with [`Calc::get`]:
-///
-/// ```
-/// use aion_math::{fx, Fx, MathError};
-///
-/// let rise = (fx!(1.75) - fx!(0.5)) * fx!(2) + Fx::HALF;
-/// assert_eq!(rise.get()?, fx!(3));
-/// assert_eq!((Fx::MAX + Fx::ONE).get(), Err(MathError::Overflow));
-/// assert_eq!((Fx::ONE / Fx::ZERO).get(), Err(MathError::DivideByZero));
-/// # Ok::<(), MathError>(())
-/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "a Calc holds a checked result; finish it with .get()"]
 pub struct Calc(Result<Fx, MathError>);
 
 impl Calc {
-    /// Wraps a checked result.
     pub const fn new(result: Result<Fx, MathError>) -> Calc {
         Calc(result)
     }
 
-    /// The value, or the first error.
     pub const fn get(self) -> Result<Fx, MathError> {
         self.0
     }
 
-    /// The value, discarding the error.
     pub const fn ok(self) -> Option<Fx> {
         match self.0 {
             Ok(v) => Some(v),
@@ -41,22 +22,18 @@ impl Calc {
         }
     }
 
-    /// Applies `f` to the value, keeping an earlier error.
     pub fn then(self, f: impl FnOnce(Fx) -> Result<Fx, MathError>) -> Calc {
         Calc(self.0.and_then(f))
     }
 
-    /// The smaller value.
     pub fn min(self, other: impl Into<Calc>) -> Calc {
         self.zip(other.into(), |a, b| Ok(a.min(b)))
     }
 
-    /// The larger value.
     pub fn max(self, other: impl Into<Calc>) -> Calc {
         self.zip(other.into(), |a, b| Ok(a.max(b)))
     }
 
-    /// `max(lo, min(self, hi))`, as [`Fx::clamp`].
     pub fn clamp(self, lo: impl Into<Calc>, hi: impl Into<Calc>) -> Calc {
         let (lo, hi) = (lo.into(), hi.into());
         match (self.0, lo.0, hi.0) {
@@ -65,22 +42,18 @@ impl Calc {
         }
     }
 
-    /// `|self|`.
     pub fn abs(self) -> Calc {
         self.then(Fx::checked_abs)
     }
 
-    /// −1, 0 or 1.
     pub fn signum(self) -> Calc {
         self.then(|v| Ok(v.signum()))
     }
 
-    /// Square root, rounded to nearest.
     pub fn sqrt(self) -> Calc {
         self.then(Fx::sqrt)
     }
 
-    /// `self × num ÷ den` with a single rounding.
     pub fn mul_div(self, num: i64, den: i64) -> Calc {
         self.then(|v| v.mul_div(num, den))
     }
