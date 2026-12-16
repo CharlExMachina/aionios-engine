@@ -16,7 +16,6 @@
 //! Simulation crates never import this crate. Nothing here feeds back into
 //! simulation state.
 #![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 pub mod capability;
 pub mod event;
