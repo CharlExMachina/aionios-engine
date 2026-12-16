@@ -1,5 +1,3 @@
-//! Trusted local project discovery shared by development commands. A game can
-//! use its previously installed toolchain without modifying PATH for other games.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -70,8 +68,6 @@ impl Project {
     }
 }
 
-// No implicit download or build. Check the pin before parsing module-specific
-// options so an older host can launch a newer project (and vice versa).
 fn select_toolchain(pin: &str, build: &str) -> Result<()> {
     ensure!(
         pin.len() == 40 && pin.bytes().all(|c| c.is_ascii_hexdigit()),
