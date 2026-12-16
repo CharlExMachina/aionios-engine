@@ -44,8 +44,12 @@ use std::fmt;
 pub trait Mapper<C> {
     /// One device observation (a key edge, a stick sample, a disconnect).
     type Change;
-    /// Append the commands `change` produces, in order. Appending nothing is
-    /// allowed (a key repeat, a dead-zone sample).
+    /// Append the commands `change` produces, in order. `commands` already
+    /// holds the tick's pending commands. Appending nothing is allowed (a key
+    /// repeat, a dead-zone sample), and so is amending the last command to
+    /// coalesce movement within the tick, as the input contract recommends.
+    /// Never remove commands. When the result does not fit, the session
+    /// restores the length and the last command it had before this call.
     fn map(&mut self, change: Self::Change, commands: &mut Vec<C>);
     /// Forget every held device state. After `clear`, no later change may
     /// produce a release or cancel for a press observed before it. The
@@ -642,8 +646,8 @@ impl<G: Controls, const QUEUE: usize, const SOURCES: usize> Session<G, QUEUE, SO
 
     /// Pause for `reason` at `now_us`. The clock stops and the timed input
     /// epoch ends: queued samples are discarded and the mapper is cleared.
-    /// When a mapped device command entered the simulation since the last
-    /// rest, the game's rest commands are appended to the next tick, because
+    /// When a device sample was mapped since the last rest, the game's rest
+    /// commands are appended to the next tick, because
     /// releases during the pause are not observed. Untimed commands keep
     /// flowing as previewed edits, so they are not rested. Pausing a paused
     /// session only changes the reason. Refused only after a fault.
@@ -674,8 +678,8 @@ impl<G: Controls, const QUEUE: usize, const SOURCES: usize> Session<G, QUEUE, SO
     /// Focus or visibility was lost at host time `at_us`, noticed at
     /// `now_us`. Commits every tick through the one containing `at_us`, using
     /// only samples stamped at or before it; the last of those ticks also
-    /// receives the rest commands when a mapped command entered the
-    /// simulation since the last rest. Then pauses with [`Pause::Focus`].
+    /// receives the rest commands when a device sample was mapped since the
+    /// last rest. Then pauses with [`Pause::Focus`].
     /// After a gap longer than [`Config::max_gap_us`] nothing is committed
     /// and the session just pauses. Returns how many ticks were committed.
     pub fn interrupt(&mut self, at_us: u64, now_us: u64) -> Result<u64, Refused> {
@@ -889,19 +893,21 @@ impl<G: Controls, const QUEUE: usize, const SOURCES: usize> Session<G, QUEUE, SO
     ) -> Result<(), Refused> {
         let tick = self.tick().saturating_add(1);
         while let Some(sample) = self.queue.pop_through(cutoff_us) {
-            self.scratch.clear();
-            self.mapper.map(sample.change, &mut self.scratch);
-            if self.scratch.is_empty() {
-                continue;
-            }
-            if self.pending.len() + self.scratch.len() > G::PENDING {
-                self.scratch.clear();
+            let (len, last) = (self.pending.len(), self.pending.last().cloned());
+            self.mapper.map(sample.change, &mut self.pending);
+            if self.pending.len() > G::PENDING.max(len) {
+                // Refuse the sample whole: undo its appends and any amendment.
+                self.pending.truncate(len);
+                if let (Some(slot), Some(last)) = (self.pending.last_mut(), last) {
+                    *slot = last;
+                }
                 self.overflow(now_us);
                 break;
             }
+            // The mapper may have amended a command, so any mapped sample
+            // counts as input since the last rest.
             self.unrested = true;
             self.unrested_timed = true;
-            self.pending.append(&mut self.scratch);
             self.preview_stale = true;
             self.counters.peak_pending = self.counters.peak_pending.max(self.pending.len());
         }

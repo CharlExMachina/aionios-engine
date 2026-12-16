@@ -311,3 +311,74 @@ fn stress<const R: bool>(seed: u64) -> Result<Run, String> {
         counters: *s.counters(),
     })
 }
+
+/// A mapper that coalesces movement into the tick's last command, as the
+/// input contract recommends. Coalescing never consumes capacity, and a
+/// refused sample is undone whole, amendment included.
+#[test]
+fn coalescing_mappers_see_the_tick_and_are_undone_whole() {
+    #[derive(Default)]
+    struct Glide;
+    impl aion_session::Mapper<Cmd> for Glide {
+        type Change = Cmd;
+        fn map(&mut self, change: Cmd, out: &mut Vec<Cmd>) {
+            match (change, out.last_mut()) {
+                (Cmd::Steer(a), Some(Cmd::Steer(b))) => *b = a,
+                (Cmd::Mark(n), Some(Cmd::Mark(m))) => {
+                    // Amends, then appends: refused at capacity.
+                    *m += n;
+                    out.push(Cmd::Mark(0));
+                }
+                _ => out.push(change),
+            }
+        }
+        fn clear(&mut self) {}
+    }
+    struct Drift;
+    impl aion_core::Game for Drift {
+        const TICK_HZ: u32 = 120;
+        const RULES: &'static str = "drift/1";
+        type State = World;
+        type Command = Cmd;
+        type Event = Ev;
+        fn step(w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
+            Lamp::<2>::step(w, commands, events)
+        }
+    }
+    impl aion_session::Controls for Drift {
+        const PENDING: usize = 2;
+        type Mapper = Glide;
+        fn rest(w: &World, out: &mut Vec<Cmd>) {
+            Lamp::<2>::rest(w, out)
+        }
+        fn preview(w: &mut World, c: &Cmd, events: &mut Vec<Ev>) {
+            Lamp::<2>::preview(w, c, events)
+        }
+    }
+    let mut s: Session<Drift, 16, 1> =
+        Session::new(World::default(), 0, aion_session::Config::of::<Drift>()).unwrap();
+    for (i, c) in [Cmd::Press, Cmd::Steer(1), Cmd::Steer(-1), Cmd::Steer(1)]
+        .into_iter()
+        .enumerate()
+    {
+        s.push(0, 10 + i as u64, 20, c).unwrap();
+    }
+    s.push(0, 20, 20, Cmd::Mark(3)).unwrap();
+    assert_eq!(s.advance(TICK_US + 1), Ok(1));
+    // Press and one coalesced Steer(1) fit in two; the mark did not, and the
+    // overflow rested the hold and the steering.
+    assert_eq!(
+        s.tape().unwrap().at(1),
+        &[Cmd::Press, Cmd::Steer(1), Cmd::Cancel, Cmd::Steer(0)]
+    );
+    assert_eq!(s.counters().overflows, 1);
+
+    // An amend-then-append sample at capacity leaves the amended command as
+    // it was.
+    s.submit(Cmd::Mark(1)).unwrap();
+    s.submit(Cmd::Mark(2)).unwrap();
+    s.push(0, 2 * TICK_US, 2 * TICK_US, Cmd::Mark(5)).unwrap();
+    assert_eq!(s.advance(2 * TICK_US + 1), Ok(1));
+    assert_eq!(s.tape().unwrap().at(2), &[Cmd::Mark(1), Cmd::Mark(2)]);
+    assert_eq!(s.state().marks, 3);
+}
