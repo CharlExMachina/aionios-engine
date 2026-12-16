@@ -1,42 +1,73 @@
-//! Loader error paths and dispatch-table resolution, without a Vulkan driver.
-//!
-//! The `dlopen` tests are Linux-only (other platforms return
-//! `UnsupportedPlatform`, checked below). This binary opens no Vulkan loader,
-//! so `/proc/self/maps` shows only what these tests map.
-
 use std::ffi::CStr;
 
 use aion_vk_sys::*;
 
-unsafe extern "system" fn dummy_command() {}
-
-fn dummy() -> PFN_vkVoidFunction {
-    dummy_command
+extern "system" fn fake_create_device(
+    _physical_device: VkPhysicalDevice,
+    _create_info: *const VkDeviceCreateInfo,
+    _allocator: *const VkAllocationCallbacks,
+    _device: *mut VkDevice,
+) -> VkResult {
+    VkResult::ERROR_INITIALIZATION_FAILED
 }
 
-/// A resolver that returns `dummy` for the listed names only, and records
-/// every name it was asked for.
+extern "system" fn fake_get_calibrated_timestamps(
+    _device: VkDevice,
+    _count: u32,
+    _infos: *const VkCalibratedTimestampInfoKHR,
+    _timestamps: *mut u64,
+    _max_deviation: *mut u64,
+) -> VkResult {
+    VkResult::ERROR_INITIALIZATION_FAILED
+}
+
+extern "system" fn fake_get_calibrateable_time_domains(
+    _physical_device: VkPhysicalDevice,
+    _count: *mut u32,
+    _domains: *mut VkTimeDomainKHR,
+) -> VkResult {
+    VkResult::ERROR_INITIALIZATION_FAILED
+}
+
+type Entry = (&'static str, PFN_vkVoidFunction);
+
+fn create_device_entry() -> Entry {
+    let f: PFN_vkCreateDevice = fake_create_device;
+    let f = unsafe { core::mem::transmute::<PFN_vkCreateDevice, PFN_vkVoidFunction>(f) };
+    ("vkCreateDevice", f)
+}
+
+fn calibrated_timestamps_entry() -> Entry {
+    let f: PFN_vkGetCalibratedTimestampsEXT = fake_get_calibrated_timestamps;
+    let f =
+        unsafe { core::mem::transmute::<PFN_vkGetCalibratedTimestampsEXT, PFN_vkVoidFunction>(f) };
+    ("vkGetCalibratedTimestampsEXT", f)
+}
+
+fn time_domains_entry() -> Entry {
+    let f: PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT = fake_get_calibrateable_time_domains;
+    let f = unsafe {
+        core::mem::transmute::<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT, PFN_vkVoidFunction>(
+            f,
+        )
+    };
+    ("vkGetPhysicalDeviceCalibrateableTimeDomainsEXT", f)
+}
+
 fn resolver<'a>(
-    known: &'a [&'a str],
+    known: &'a [Entry],
     asked: &'a mut Vec<String>,
 ) -> impl FnMut(&CStr) -> Option<PFN_vkVoidFunction> + 'a {
     move |name: &CStr| {
         let name = name.to_str().expect("utf-8 command name");
         asked.push(name.to_string());
-        known.contains(&name).then(dummy)
+        known.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
     }
-}
-
-fn is_dummy<F: Copy>(f: Option<F>) -> bool {
-    assert_eq!(size_of::<F>(), size_of::<usize>());
-    // SAFETY: every `PFN_*` is a function pointer, the same size as `usize`.
-    f.is_some_and(|f| unsafe { core::mem::transmute_copy::<F, usize>(&f) } == dummy() as usize)
 }
 
 #[test]
 fn absent_commands_stay_none() {
     let mut asked = Vec::new();
-    // SAFETY: the resolver returns None or `dummy`, which is never called.
     let table = unsafe { VkInstanceFn::load(resolver(&[], &mut asked)) };
     assert!(table.vkCreateDevice.is_none());
     assert!(table.vkGetDeviceProcAddr.is_none());
@@ -48,21 +79,23 @@ fn absent_commands_stay_none() {
     assert!(asked.iter().any(|n| n == "vkCreateDevice"));
 
     let mut asked = Vec::new();
-    // SAFETY: as above.
-    let table = unsafe { VkInstanceFn::load(resolver(&["vkCreateDevice"], &mut asked)) };
-    assert!(is_dummy(table.vkCreateDevice));
+    let table = unsafe { VkInstanceFn::load(resolver(&[create_device_entry()], &mut asked)) };
+    assert_eq!(
+        table.vkCreateDevice.map(|f| f as usize),
+        Some(fake_create_device as PFN_vkCreateDevice as usize)
+    );
     assert!(table.vkDestroyInstance.is_none());
     assert!(table.vkGetDeviceProcAddr.is_none());
 }
 
-/// Each alias has its own slot, looked up by its exact name: a driver that
-/// only exposes the EXT spelling fills only the EXT slot.
 #[test]
 fn ext_only_alias_lookup_fills_only_the_ext_slot() {
     let mut asked = Vec::new();
-    // SAFETY: as above.
-    let dev = unsafe { VkDeviceFn::load(resolver(&["vkGetCalibratedTimestampsEXT"], &mut asked)) };
-    assert!(is_dummy(dev.vkGetCalibratedTimestampsEXT));
+    let dev = unsafe { VkDeviceFn::load(resolver(&[calibrated_timestamps_entry()], &mut asked)) };
+    assert_eq!(
+        dev.vkGetCalibratedTimestampsEXT.map(|f| f as usize),
+        Some(fake_get_calibrated_timestamps as PFN_vkGetCalibratedTimestampsEXT as usize)
+    );
     assert!(dev.vkGetCalibratedTimestampsKHR.is_none());
     assert_eq!(
         asked
@@ -74,12 +107,16 @@ fn ext_only_alias_lookup_fills_only_the_ext_slot() {
     );
 
     let mut asked = Vec::new();
-    let names = ["vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"];
-    // SAFETY: as above.
-    let inst = unsafe { VkInstanceFn::load(resolver(&names, &mut asked)) };
-    assert!(is_dummy(
+    let known = [time_domains_entry()];
+    let inst = unsafe { VkInstanceFn::load(resolver(&known, &mut asked)) };
+    assert_eq!(
         inst.vkGetPhysicalDeviceCalibrateableTimeDomainsEXT
-    ));
+            .map(|f| f as usize),
+        Some(
+            fake_get_calibrateable_time_domains
+                as PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT as usize
+        )
+    );
     assert!(
         inst.vkGetPhysicalDeviceCalibrateableTimeDomainsKHR
             .is_none()
@@ -89,32 +126,63 @@ fn ext_only_alias_lookup_fills_only_the_ext_slot() {
 #[test]
 fn load_device_without_get_device_proc_addr_is_none() {
     let mut asked = Vec::new();
-    // SAFETY: as above.
     let inst = unsafe { VkInstanceFn::load(resolver(&[], &mut asked)) };
-    // SAFETY: `load_device` returns before using `device` when the table has
-    // no vkGetDeviceProcAddr.
     assert!(unsafe { load_device(&inst, VkDevice::null()) }.is_none());
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use std::path::{Path, PathBuf};
 
-    /// True when a file of library `soname` (`libz.so.1` -> any mapped
-    /// `libz.so*`, since the soname is usually a symlink to a versioned file)
-    /// is mapped into this process.
-    fn mapped(soname: &str) -> bool {
-        let stem = &soname[..soname.find(".so").expect("soname") + 3];
-        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
-        maps.lines()
-            .filter_map(|l| l.rsplit('/').next())
-            .any(|file| file.starts_with(stem))
+    fn mapped(path: &Path) -> bool {
+        let path = path.to_str().expect("utf-8 path");
+        std::fs::read_to_string("/proc/self/maps")
+            .expect("read /proc/self/maps")
+            .lines()
+            .any(|l| l.ends_with(path))
+    }
+
+    fn library_without_entry_point() -> PathBuf {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("aion-vk-sys-loader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        let source = dir.join("no_entry_point.c");
+        std::fs::write(
+            &source,
+            "int aion_vk_sys_no_entry_point(void) { return 7; }\n",
+        )
+        .expect("write fixture source");
+        let library = dir.join("libaion_vk_sys_no_entry_point.so");
+        let target = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+        let compiler = cc::Build::new()
+            .cargo_metadata(false)
+            .cargo_warnings(false)
+            .target(&target)
+            .host(&target)
+            .opt_level(0)
+            .out_dir(&dir)
+            .try_get_compiler()
+            .expect("the C compiler that links this test binary");
+        let out = compiler
+            .to_command()
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .output()
+            .expect("run the C compiler");
+        assert!(
+            out.status.success(),
+            "building {} failed:\n{}",
+            library.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        library
     }
 
     #[test]
     fn missing_library_names_the_library_and_the_package() {
         let path = c"/nonexistent/aion-vk-sys-test/libvulkan.so.1";
-        // SAFETY: the path does not exist, so nothing is loaded.
         let err = unsafe { VulkanLibrary::load_from(path) }
             .err()
             .expect("a missing library must not load");
@@ -131,47 +199,44 @@ mod linux {
         assert!(text.contains("libvulkan1"), "{text}");
     }
 
-    /// A real library without `vkGetInstanceProcAddr` is rejected, and is
-    /// closed again: its handle is not left mapped.
     #[test]
-    fn non_vulkan_library_is_rejected_and_unloaded() {
-        // Any small system library this process has not mapped yet.
-        let candidates = ["libz.so.1", "libresolv.so.2", "libm.so.6"];
-        let mut tried = Vec::new();
-        for name in candidates {
-            if mapped(name) {
-                tried.push(format!("{name}: already mapped"));
-                continue;
+    fn library_without_entry_point_is_rejected() {
+        match unsafe { VulkanLibrary::load_from(c"libc.so.6") } {
+            Err(LoadError::MissingEntryPoint { library }) => {
+                assert_eq!(library, "libc.so.6");
+                let text = LoadError::MissingEntryPoint { library }.to_string();
+                assert!(text.contains("vkGetInstanceProcAddr"), "{text}");
             }
-            let c = std::ffi::CString::new(name).unwrap();
-            // SAFETY: a plain system library; its initialisers are trusted.
-            match unsafe { VulkanLibrary::load_from(&c) } {
-                Err(LoadError::MissingEntryPoint { library }) => {
-                    assert_eq!(library, name);
-                    let text = LoadError::MissingEntryPoint { library }.to_string();
-                    assert!(text.contains("vkGetInstanceProcAddr"), "{text}");
-                    assert!(
-                        !mapped(name),
-                        "{name} is still mapped after MissingEntryPoint: the handle leaked"
-                    );
-                    println!("{name}: rejected and unloaded ({tried:?})");
-                    return;
-                }
-                Err(LoadError::LibraryNotFound { reason, .. }) => {
-                    tried.push(format!("{name}: {reason}"));
-                }
-                Err(other) => panic!("{name}: unexpected {other:?}"),
-                Ok(_) => panic!("{name} loaded as a Vulkan loader"),
-            }
+            Err(other) => panic!("libc.so.6: unexpected {other:?}"),
+            Ok(_) => panic!("libc.so.6 loaded as a Vulkan loader"),
         }
-        panic!("no candidate library to test with: {tried:?}");
+    }
+
+    #[test]
+    fn rejected_library_is_closed() {
+        let library = library_without_entry_point();
+        assert!(
+            !mapped(&library),
+            "{} is mapped before the test loads it",
+            library.display()
+        );
+        let c = std::ffi::CString::new(library.to_str().expect("utf-8 path")).unwrap();
+        match unsafe { VulkanLibrary::load_from(&c) } {
+            Err(LoadError::MissingEntryPoint { .. }) => {}
+            Err(other) => panic!("{}: unexpected {other:?}", library.display()),
+            Ok(_) => panic!("{} loaded as a Vulkan loader", library.display()),
+        }
+        assert!(
+            !mapped(&library),
+            "{} is still mapped after MissingEntryPoint: the handle leaked",
+            library.display()
+        );
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn runtime_loading_is_linux_only() {
-    // SAFETY: always safe off Linux.
     let err = unsafe { VulkanLibrary::load() }.err().expect("not Linux");
     assert_eq!(err, LoadError::UnsupportedPlatform);
 }
