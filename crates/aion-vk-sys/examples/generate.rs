@@ -1,7 +1,3 @@
-//! Regenerate `src/generated/` and `tests/generated/` from `registry/vk.xml`.
-//!
-//! `RUSTUP_TOOLCHAIN=1.99.1 cargo run -p aion-vk-sys --example generate`
-
 #[path = "../gen/mod.rs"]
 mod generator;
 

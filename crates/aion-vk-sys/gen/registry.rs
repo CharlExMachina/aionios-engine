@@ -1,13 +1,7 @@
-//! Parse the parts of `vk.xml` the generator needs into plain Rust data.
-//!
-//! Only elements whose `api` attribute is absent or lists `vulkan` are read, so
-//! Vulkan SC variants never reach the output.
-
 use std::collections::BTreeMap;
 
 use roxmltree::Node;
 
-/// True when an element applies to the `vulkan` API (not only `vulkansc`).
 pub fn api_ok(node: Node) -> bool {
     match node.attribute("api") {
         None => true,
@@ -15,16 +9,11 @@ pub fn api_ok(node: Node) -> bool {
     }
 }
 
-/// A C declarator: `const char* const* name[4]` and friends.
 #[derive(Clone, Debug)]
 pub struct CType {
-    /// Base type name as written in `<type>` (`uint32_t`, `VkFormat`, ...).
     pub base: String,
-    /// `const` qualifies the base type.
     pub base_const: bool,
-    /// One entry per `*`, left to right; `true` when a `const` follows it.
     pub ptrs: Vec<bool>,
-    /// Array dimensions, outermost first; literal numbers or constant names.
     pub arrays: Vec<String>,
 }
 
@@ -33,17 +22,13 @@ pub struct Member {
     pub name: String,
     pub ty: CType,
     pub bitfield: Option<u32>,
-    /// `values=` on `sType` members.
     pub values: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub enum TypeKind {
-    /// `requires="vk_platform"` C scalar types.
     Primitive,
-    /// Platform types from a system header (`wl_display` from `wayland-client.h`).
     External(String),
-    /// `typedef X Name;`, or an opaque `struct Name;` when `None`.
     Basetype(Option<CType>),
     Bitmask {
         flags64: bool,
@@ -64,7 +49,6 @@ pub enum TypeKind {
         params: Vec<Member>,
     },
     Alias(String),
-    /// `define` and `include` entries: not emitted.
     Other,
 }
 
@@ -115,7 +99,6 @@ pub enum ReqEnumKind {
     Bitpos(u32),
     Value(String),
     Alias(String),
-    /// A bare `<enum name="..."/>` reference to an existing constant.
     Ref,
 }
 
@@ -149,21 +132,16 @@ pub struct Extension {
     pub platform: Option<String>,
     pub depends: Option<String>,
     pub promoted_to: Option<String>,
-    pub deprecated_by: Option<String>,
     pub requires: Vec<Require>,
 }
 
 #[derive(Debug, Default)]
 pub struct Registry {
     pub header_version: u32,
-    /// `VK_HEADER_VERSION_COMPLETE` as `(variant, major, minor)`; the patch is
-    /// always `VK_HEADER_VERSION`.
     pub header_version_complete: Option<(u32, u32, u32)>,
-    /// Registry order.
     pub types: Vec<TypeDef>,
     pub type_index: BTreeMap<String, usize>,
     pub enums: BTreeMap<String, EnumsBlock>,
-    /// API constants, registry order.
     pub api_consts: Vec<(String, ApiConst)>,
     pub commands: BTreeMap<String, Command>,
     pub command_order: Vec<String>,
@@ -178,7 +156,6 @@ impl Registry {
     }
 }
 
-/// Parse a registry integer: decimal, or hex with `0x`/`0X`, optionally negative.
 pub fn parse_int(s: &str) -> Result<i128, String> {
     let s = s.trim();
     let (neg, digits) = match s.strip_prefix('-') {
@@ -197,7 +174,6 @@ pub fn parse_int(s: &str) -> Result<i128, String> {
     Ok(if neg { -v } else { v })
 }
 
-/// Parse a `<member>`, `<param>` or `<proto>` element into a declarator.
 fn parse_decl(node: Node) -> Result<Member, String> {
     let mut pre = String::new();
     let mut base: Option<String> = None;
@@ -393,7 +369,6 @@ fn parse_require(node: Node) -> Result<Require, String> {
             "type" => req.types.push(name.to_string()),
             "command" => req.commands.push(name.to_string()),
             "enum" => {
-                // Beta (`protect=`) values never enter the bindings.
                 if item.attribute("protect").is_some() {
                     continue;
                 }
@@ -468,7 +443,6 @@ pub fn parse(xml: &str) -> Result<Registry, String> {
                     }
                     if let Some(def) = parse_type(t)? {
                         if reg.type_index.contains_key(&def.name) {
-                            // First `vulkan` definition wins.
                             continue;
                         }
                         reg.type_index.insert(def.name.clone(), reg.types.len());
@@ -607,7 +581,6 @@ pub fn parse(xml: &str) -> Result<Registry, String> {
                             platform: e.attribute("platform").map(str::to_string),
                             depends: e.attribute("depends").map(str::to_string),
                             promoted_to: e.attribute("promotedto").map(str::to_string),
-                            deprecated_by: e.attribute("deprecatedby").map(str::to_string),
                             requires,
                         },
                     );
@@ -625,8 +598,6 @@ pub fn parse(xml: &str) -> Result<Registry, String> {
     Ok(reg)
 }
 
-/// `#define VK_HEADER_VERSION_COMPLETE VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION)`
-/// -> `(0, 1, 4)`.
 fn parse_version_complete(node: Node) -> Result<(u32, u32, u32), String> {
     let mut after_macro = false;
     let mut args = String::new();
@@ -651,10 +622,6 @@ fn parse_version_complete(node: Node) -> Result<(u32, u32, u32), String> {
     Ok((num(parts[0])?, num(parts[1])?, num(parts[2])?))
 }
 
-/// Evaluate a registry `depends` expression (`A+B`, `A,B`, parentheses).
-///
-/// `+` binds tighter than `,`. Tokens of the form `Struct::member` name a
-/// feature bit, which is a runtime question, so they count as satisfied.
 pub fn eval_depends(expr: &str, enabled: &dyn Fn(&str) -> bool) -> Result<bool, String> {
     struct P<'a> {
         s: &'a [u8],

@@ -1,36 +1,14 @@
-//! In-tree generator for `aion-vk-sys`.
-//!
-//! Reads the vendored `registry/vk.xml` and returns the full text of every
-//! generated file. It is compiled only into `examples/generate.rs` (writes the
-//! files) and `tests/regenerate.rs` (fails when the committed files differ), so
-//! the library itself never depends on the generator or on an XML parser.
-//!
-//! Scope: every `<feature>` of the `vulkan` API (1.0 to 1.4, including the
-//! internal base/compute/graphics splits) plus [`EXTENSION_ALLOWLIST`], plus
-//! the `<require depends=...>` interaction blocks of extensions promoted to
-//! core whose `depends` needs an allowlisted extension (core alone does not
-//! satisfy it). Items that only other extensions add are not generated. Platform types other than
-//! Wayland are refused outright.
-
-#![allow(dead_code)]
-
 mod emit;
-mod registry;
+pub mod registry;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use registry::{
     ApiConst, CType, Command, EnumEntry, EnumVal, Extension, Registry, ReqEnumKind, TypeKind,
+    eval_depends, parse_int,
 };
-pub use registry::{eval_depends, parse_int};
 
-/// Extensions generated on top of core Vulkan 1.0-1.4.
-///
-/// Each entry is required by ARCHITECTURE.md section 2 or is the fallback (or
-/// a registry dependency) of something that is. The generator fails when an
-/// entry's `depends` expression is not satisfied by core 1.4 plus this list.
 pub const EXTENSION_ALLOWLIST: &[&str] = &[
-    // Wayland WSI and HDR output.
     "VK_KHR_surface",
     "VK_KHR_wayland_surface",
     "VK_KHR_swapchain",
@@ -41,7 +19,6 @@ pub const EXTENSION_ALLOWLIST: &[&str] = &[
     "VK_EXT_swapchain_maintenance1",
     "VK_EXT_swapchain_colorspace",
     "VK_EXT_hdr_metadata",
-    // Pacing and timing (present_id/present_wait are the fallback for *2).
     "VK_KHR_present_id",
     "VK_KHR_present_wait",
     "VK_KHR_present_id2",
@@ -50,64 +27,38 @@ pub const EXTENSION_ALLOWLIST: &[&str] = &[
     "VK_KHR_calibrated_timestamps",
     "VK_EXT_calibrated_timestamps",
     "VK_AMD_anti_lag",
-    // Modern Vulkan.
     "VK_EXT_descriptor_heap",
     "VK_KHR_unified_image_layouts",
     "VK_KHR_pipeline_binary",
-    // GPU selection, diagnostics and interop.
     "VK_EXT_physical_device_drm",
     "VK_EXT_debug_utils",
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_dma_buf",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore_fd",
-    // Deferred features, kept so they are one probe away.
     "VK_EXT_mesh_shader",
     "VK_KHR_ray_query",
     "VK_KHR_acceleration_structure",
     "VK_KHR_deferred_host_operations",
 ];
 
-/// The only platform (`platform=` attribute) an allowlisted extension may have.
 const ALLOWED_PLATFORM: &str = "wayland";
-/// The only system header a generated type may come from.
 const ALLOWED_HEADERS: &[&str] = &["vk_platform", "wayland-client.h"];
 
-/// One generated file: path relative to the crate root, and its contents.
 pub struct GeneratedFile {
     pub path: &'static str,
     pub contents: String,
 }
 
-/// Where a command, type or enum value first enters the bindings.
 #[derive(Clone, Debug)]
 pub struct Source(pub String);
 
-impl Source {
-    fn label(&self) -> String {
-        // `VK_BASE_VERSION_1_2`, `VK_GRAPHICS_VERSION_1_2`, `VK_VERSION_1_2` -> `Vulkan 1.2`.
-        if let Some(pos) = self.0.find("VERSION_") {
-            let ver = &self.0[pos + "VERSION_".len()..];
-            return format!("Vulkan {}", ver.replace('_', "."));
-        }
-        format!("`{}`", self.0)
-    }
-}
-
-/// Everything the emitter needs, selected from the registry.
 pub struct Selection<'r> {
     pub reg: &'r Registry,
-    /// Required type names (closure over members, parameters, aliases, bits).
     pub types: BTreeSet<String>,
-    /// First source of each type / command.
-    pub type_source: BTreeMap<String, Source>,
-    /// Values per enum or FlagBits type: block values, then added values.
     pub enum_values: BTreeMap<String, Vec<EnumEntry>>,
-    /// Constant name -> (Rust type, Rust expression), selection order.
     pub consts: Vec<(String, String, String, Source)>,
-    /// Required commands, registry order, with every source.
     pub commands: Vec<(String, Vec<Source>)>,
-    /// Commands that need a `PFN_` type (required ones plus alias targets).
     pub pfn_commands: BTreeSet<String>,
     pub extensions: Vec<&'r Extension>,
 }
@@ -123,7 +74,6 @@ fn ext_value(extnumber: i128, offset: i128, neg: bool) -> i128 {
     if neg { -v } else { v }
 }
 
-/// Rust type and expression for an API constant of C type `ctype`.
 pub fn rust_const_expr(ctype: &str, value: &str) -> Result<(String, String), String> {
     let v = value.trim();
     let rty = match ctype {
@@ -133,7 +83,6 @@ pub fn rust_const_expr(ctype: &str, value: &str) -> Result<(String, String), Str
         other => return Err(format!("constant type {other}")),
     };
     let expr = if let Some(inner) = v.strip_prefix("(~").and_then(|s| s.strip_suffix(')')) {
-        // `(~N)` with an optional C integer suffix; anything else is refused.
         let digits: String = inner.chars().take_while(|c| c.is_ascii_digit()).collect();
         let suffix = &inner[digits.len()..];
         if digits.is_empty() || !["", "U", "UL", "ULL"].contains(&suffix) {
@@ -153,8 +102,6 @@ pub fn rust_const_expr(ctype: &str, value: &str) -> Result<(String, String), Str
     Ok((rty.to_string(), expr))
 }
 
-/// True when `ext` was promoted to a core version, directly or through a
-/// chain of extensions (`EXT` -> `KHR` -> `VK_VERSION_1_x`).
 fn promoted_into_core(reg: &Registry, ext: &Extension, is_core: &dyn Fn(&str) -> bool) -> bool {
     let mut cur = ext.promoted_to.as_deref();
     for _ in 0..8 {
@@ -220,14 +167,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
             blocks.push((Source(ext.name.clone()), Some(ext.number), r));
         }
     }
-    // Interactions of extensions promoted to core. When an extension was
-    // promoted, its `<require depends="other extension">` blocks stayed in
-    // the extension (for example VK_KHR_synchronization2 adds the mesh-shader
-    // and acceleration-structure stage bits only together with those
-    // extensions). Take every such block whose `depends` holds for core + the
-    // allowlist. Blocks that core alone satisfies are skipped: the core
-    // version already has those items under their core names, and the block
-    // only repeats them as extension-suffixed aliases.
     let is_core = |n: &str| reg.features.iter().any(|f| f.name == n);
     for ext in reg.extensions.values() {
         if EXTENSION_ALLOWLIST.contains(&ext.name.as_str())
@@ -323,7 +262,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
         }
     }
 
-    // Commands: parameter and return types, alias targets.
     let mut pfn_commands: BTreeSet<String> = BTreeSet::new();
     for (name, srcs) in &commands {
         let mut cur = name.clone();
@@ -343,7 +281,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
         }
     }
 
-    // FlagBits -> bitmask reverse map.
     let mut bitmask_of: BTreeMap<String, String> = BTreeMap::new();
     for t in &reg.types {
         if let TypeKind::Bitmask { bits: Some(b), .. } = &t.kind {
@@ -351,9 +288,7 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
         }
     }
 
-    // Type closure.
     let mut types: BTreeSet<String> = BTreeSet::new();
-    let mut type_source: BTreeMap<String, Source> = BTreeMap::new();
     let mut array_consts: BTreeSet<String> = BTreeSet::new();
     let mut work = wanted_types;
     work.reverse();
@@ -365,7 +300,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
             .ty(&name)
             .ok_or_else(|| format!("type {name} (needed by {}) not found", src.0))?;
         types.insert(name.clone());
-        type_source.insert(name.clone(), src.clone());
         let mut push = |n: &str| work.push((n.to_string(), src.clone()));
         let mut push_ctype = |c: &CType, arrays: &mut BTreeSet<String>| {
             push(&c.base);
@@ -429,7 +363,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
         }
     }
 
-    // Enum values: block values first, then added values, deduplicated.
     let mut enum_values: BTreeMap<String, Vec<EnumEntry>> = BTreeMap::new();
     for name in &types {
         if let Some(TypeKind::Enum) = reg.ty(name).map(|t| &t.kind) {
@@ -448,10 +381,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
         }
     }
 
-    // A required type may name an `sType` or `objtypeenum` value that only a
-    // non-allowlisted extension adds (VK_EXT_descriptor_heap requires
-    // `VkTensorARM`, whose object type comes from VK_ARM_tensors). Pull exactly
-    // those values from wherever the registry defines them.
     let mut needed_values: Vec<(String, String)> = Vec::new();
     for name in &types {
         match reg.ty(name).map(|t| &t.kind) {
@@ -482,7 +411,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
         list.push(found);
     }
 
-    // API constants: those referenced by requires, aliases or array sizes.
     let mut wanted_consts: BTreeMap<String, Source> = BTreeMap::new();
     for (n, s) in &const_refs {
         wanted_consts.entry(n.clone()).or_insert(s.clone());
@@ -523,7 +451,6 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
     Ok(Selection {
         reg,
         types,
-        type_source,
         enum_values,
         consts: all_consts,
         commands,
@@ -532,12 +459,8 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
     })
 }
 
-/// One generated constant: name, Rust type, Rust expression, source.
 pub type Const = (String, String, String, Source);
 
-/// Append every alias in `const_aliases` to `all_consts`, typed like its
-/// target. Chains (`A -> B -> C`) resolve in any order; an alias whose target
-/// is never defined, or a cycle, is an error.
 pub fn resolve_const_aliases(
     mut all_consts: Vec<Const>,
     const_aliases: Vec<(String, String, Source)>,
@@ -568,7 +491,6 @@ pub fn resolve_const_aliases(
     Ok(all_consts)
 }
 
-/// Find the value `name` that some feature or extension adds to enum `target`.
 fn find_extension_value(
     reg: &Registry,
     target: &str,
@@ -612,7 +534,6 @@ fn find_extension_value(
     Ok(None)
 }
 
-/// Generate every output file from the text of `vk.xml`.
 pub fn generate(vk_xml: &str) -> Result<Vec<GeneratedFile>, String> {
     let reg = registry::parse(vk_xml)?;
     let sel = select(&reg)?;

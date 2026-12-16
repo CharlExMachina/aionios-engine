@@ -1,6 +1,3 @@
-//! The checked-in generated sources must be exactly what the generator
-//! produces from the vendored registry.
-
 #[path = "../gen/mod.rs"]
 mod generator;
 
@@ -19,8 +16,6 @@ fn generated_sources_match_generator_output() {
             Err(e) => stale.push(format!("{} unreadable: {e}", f.path)),
         }
     }
-    // No stray files: everything in the generated directories must come
-    // from the generator.
     for dir in ["src/generated", "tests/generated"] {
         for entry in std::fs::read_dir(root.join(dir)).expect("list generated dir") {
             let name = entry
@@ -55,8 +50,6 @@ fn vendored_registry_is_the_pinned_version() {
     );
 }
 
-// Generator hygiene.
-
 #[test]
 fn bitwise_not_constants_parse_strictly() {
     let ok = |v: &str| generator::rust_const_expr("uint32_t", v).map(|(_, e)| e);
@@ -67,8 +60,6 @@ fn bitwise_not_constants_parse_strictly() {
         generator::rust_const_expr("uint64_t", "(~0ULL)").unwrap(),
         ("u64".to_string(), "!0".to_string())
     );
-    // Anything after the digits other than a C integer suffix is an error,
-    // not silently dropped.
     for bad in ["(~0U-1)", "(~0U+1)", "(~0x1U)", "(~U)", "(~0UX)", "(~)"] {
         assert!(ok(bad).is_err(), "{bad} was accepted as {:?}", ok(bad));
     }
@@ -76,17 +67,16 @@ fn bitwise_not_constants_parse_strictly() {
 
 #[test]
 fn registry_integers_accept_both_hex_prefixes() {
-    assert_eq!(generator::parse_int("0x10"), Ok(16));
-    assert_eq!(generator::parse_int("0X10"), Ok(16));
-    assert_eq!(generator::parse_int("-3"), Ok(-3));
-    assert!(generator::parse_int("0x").is_err());
+    assert_eq!(generator::registry::parse_int("0x10"), Ok(16));
+    assert_eq!(generator::registry::parse_int("0X10"), Ok(16));
+    assert_eq!(generator::registry::parse_int("-3"), Ok(-3));
+    assert!(generator::registry::parse_int("0x").is_err());
 }
 
 #[test]
 fn constant_aliases_resolve_through_chains_in_any_order() {
     let src = || generator::Source("test".into());
     let consts = vec![("C".to_string(), "u32".to_string(), "7".to_string(), src())];
-    // A -> B -> C, with A listed before B.
     let aliases = vec![
         ("A".to_string(), "B".to_string(), src()),
         ("B".to_string(), "C".to_string(), src()),
@@ -100,10 +90,8 @@ fn constant_aliases_resolve_through_chains_in_any_order() {
         names,
         [("C", "u32", "7"), ("B", "u32", "C"), ("A", "u32", "B")]
     );
-    // A target that is never defined is an error, not a silent drop.
     let dangling = vec![("D".to_string(), "MISSING".to_string(), src())];
     assert!(generator::resolve_const_aliases(consts.clone(), dangling).is_err());
-    // So is a cycle.
     let cycle = vec![
         ("E".to_string(), "F".to_string(), src()),
         ("F".to_string(), "E".to_string(), src()),
@@ -128,52 +116,72 @@ fn header_version_complete_comes_from_the_registry() {
     assert!(constants(&xml).contains(
         "pub const VK_HEADER_VERSION_COMPLETE: u32 = VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);"
     ));
-    // A registry for another minor version produces another constant.
     let bumped = xml.replace(line, &line.replace("(0, 1, 4,", "(0, 1, 5,"));
     assert!(constants(&bumped).contains(
         "pub const VK_HEADER_VERSION_COMPLETE: u32 = VK_MAKE_API_VERSION(0, 1, 5, VK_HEADER_VERSION);"
     ));
-    // An unparseable definition is an error.
     let broken = xml.replace(line, &line.replace("(0, 1, 4,", "(0, one, 4,"));
     assert!(generator::generate(&broken).is_err());
 }
 
-// Interactions of promoted extensions (review F2).
-
-/// The nine values the review listed: `<require depends=...>` blocks of
-/// extensions promoted to core, whose `depends` names an allowlisted
-/// extension.
-const PROMOTED_INTERACTIONS: &[&str] = &[
-    // VK_KHR_synchronization2 + VK_EXT_mesh_shader
-    "VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT",
-    "VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT",
-    // VK_KHR_synchronization2 + VK_KHR_acceleration_structure
-    "VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR",
-    "VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR",
-    "VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR",
-    // VK_KHR_maintenance5 + VK_KHR_acceleration_structure
-    "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR",
-    "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR",
-    // VK_EXT_tooling_info + VK_EXT_debug_utils
-    "VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT",
-    "VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT",
+const PROMOTED_INTERACTIONS: &[(&str, &[&str])] = &[
+    (
+        "VK_KHR_synchronization2 + VK_EXT_mesh_shader",
+        &[
+            "VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT",
+            "VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT",
+        ],
+    ),
+    (
+        "VK_KHR_synchronization2 + VK_KHR_acceleration_structure",
+        &[
+            "VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR",
+            "VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR",
+            "VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR",
+        ],
+    ),
+    (
+        "VK_KHR_maintenance5 + VK_KHR_acceleration_structure",
+        &[
+            "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR",
+            "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR",
+        ],
+    ),
+    (
+        "VK_EXT_tooling_info + VK_EXT_debug_utils",
+        &[
+            "VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT",
+            "VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT",
+        ],
+    ),
 ];
 
 fn generated_text() -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut text = String::new();
-    for entry in std::fs::read_dir(root.join("src/generated")).expect("list src/generated") {
-        text.push_str(&std::fs::read_to_string(entry.expect("entry").path()).expect("read"));
+    for dir in ["src/generated", "tests/generated"] {
+        for entry in std::fs::read_dir(root.join(dir)).expect("list generated dir") {
+            text.push_str(&std::fs::read_to_string(entry.expect("entry").path()).expect("read"));
+        }
     }
     text
+}
+
+fn has_enum_value(text: &str, c_name: &str) -> bool {
+    text.contains(&format!(", {c_name});"))
 }
 
 #[test]
 fn promoted_extension_interactions_are_generated() {
     let text = generated_text();
-    let missing: Vec<&&str> = PROMOTED_INTERACTIONS
+    let missing: Vec<String> = PROMOTED_INTERACTIONS
         .iter()
-        .filter(|c| !text.contains(&format!("/// `{c}`")))
+        .flat_map(|(interaction, values)| {
+            values
+                .iter()
+                .filter(|c| !has_enum_value(&text, c))
+                .map(move |c| format!("{interaction}: {c}"))
+        })
         .collect();
     assert!(
         missing.is_empty(),
@@ -181,10 +189,6 @@ fn promoted_extension_interactions_are_generated() {
     );
 }
 
-/// Independent walk of vk.xml: every item of every `<require depends=...>`
-/// block of an extension promoted (directly or through another extension) to
-/// a core version, whose `depends` holds for core + the allowlist but not for
-/// core alone, is generated.
 #[test]
 fn every_promoted_interaction_in_vk_xml_is_generated() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -230,8 +234,8 @@ fn every_promoted_interaction_in_vk_xml_is_generated() {
             let Some(dep) = req.attribute("depends") else {
                 continue;
             };
-            let on = generator::eval_depends(dep, &enabled).expect("depends");
-            let core_only = generator::eval_depends(dep, &core).expect("depends");
+            let on = generator::registry::eval_depends(dep, &enabled).expect("depends");
+            let core_only = generator::registry::eval_depends(dep, &core).expect("depends");
             if !on || core_only {
                 continue;
             }
@@ -242,7 +246,7 @@ fn every_promoted_interaction_in_vk_xml_is_generated() {
                 let found = match item.tag_name().name() {
                     "enum" if item.attribute("protect").is_some() => continue,
                     "enum" if item.attribute("extends").is_some() => {
-                        text.contains(&format!("/// `{item_name}`"))
+                        has_enum_value(&text, item_name)
                     }
                     "enum" => text.contains(&format!("pub const {item_name}:")),
                     "command" => {
@@ -252,8 +256,9 @@ fn every_promoted_interaction_in_vk_xml_is_generated() {
                         format!("pub struct {item_name} "),
                         format!("pub type {item_name} "),
                         format!("pub union {item_name} "),
-                        format!("    {item_name}: "),
-                        format!("    {item_name},"),
+                        format!("vk_bitmask!({item_name}: "),
+                        format!("vk_enum!({item_name})"),
+                        format!("handle!({item_name}, "),
                     ]
                     .iter()
                     .any(|p| text.contains(p.as_str())),
@@ -273,15 +278,10 @@ fn every_promoted_interaction_in_vk_xml_is_generated() {
         missing.join("\n")
     );
     println!("promoted-extension interactions: {checked} items, all generated");
-    assert!(checked >= PROMOTED_INTERACTIONS.len());
+    let listed: usize = PROMOTED_INTERACTIONS.iter().map(|(_, v)| v.len()).sum();
+    assert!(checked >= listed);
 }
 
-// Defaults of embedded tagged structs.
-
-/// Independent walk of vk.xml: every by-value member of a generated struct
-/// whose type is a tagged struct (has an `sType` value) must be listed in
-/// `tests/generated/nested_defaults.rs`, which drives the `Default` check in
-/// `tests/api.rs`.
 #[test]
 fn every_embedded_tagged_member_is_listed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -374,4 +374,23 @@ fn every_embedded_tagged_member_is_listed() {
         "embedded tagged struct members: {} found, all listed",
         expected.len()
     );
+}
+
+#[test]
+fn untagged_struct_embedding_a_tagged_struct_is_rejected() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let xml = std::fs::read_to_string(root.join("registry/vk.xml")).expect("read registry/vk.xml");
+    let extent = "<type category=\"struct\" name=\"VkExtent2D\">";
+    assert!(xml.contains(extent));
+    let embedded = xml.replacen(
+        extent,
+        &format!("{extent}<member><type>VkPipelineShaderStageCreateInfo</type> <name>stage</name></member>"),
+        1,
+    );
+    let err = match generator::generate(&embedded) {
+        Ok(_) => panic!("an untagged struct with a tagged member was generated"),
+        Err(e) => e,
+    };
+    assert!(err.starts_with("VkExtent2D has no sType"), "{err}");
+    assert!(err.contains("stage = Default::default()"), "{err}");
 }
