@@ -1,5 +1,5 @@
 use crate::{
-    media,
+    hdr, media,
     process::{INTERRUPT, Worker},
     project::{ManifestOut, Project, Request, digest, write_json},
     timeline::{Event, Frame, Schedule, Source},
@@ -23,6 +23,7 @@ struct Picture {
     tick: u64,
     bytes: usize,
     pose: Option<String>,
+    pts: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,11 +73,28 @@ fn status(job: &Path, id: &str, phase: &str, n: u64, total: u64) -> Result<()> {
 fn cancelled(job: &Path) -> bool {
     INTERRUPT.load(Ordering::Relaxed) || job.join("cancel").exists()
 }
-pub fn capture(project: &Project, req: Request) -> Result<Value> {
+pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
     let (id, job) = project.new_job()?;
     status(&job, &id, "preparing", 0, 0)?;
     eprintln!("capture {id} · {}", job.display());
-    match run(project, &req, &id, &job) {
+    let attempt = hdr::negotiate(&job, &mut req.settings, project.module.hdr)
+        .and_then(|()| run(project, &req, &id, &job))
+        .or_else(|e| {
+            // Only the preflight can return Unavailable. Never silently retry
+            // an observation, change the signal mid-take or hide corruption.
+            if let Some(reason) = e.downcast_ref::<hdr::Unavailable>()
+                && !cancelled(&job)
+            {
+                req.settings
+                    .output
+                    .as_mut()
+                    .unwrap()
+                    .fallback(reason.0.clone(), req.settings.mode == "live")?;
+                return run(project, &req, &id, &job);
+            }
+            Err(e)
+        });
+    match attempt {
         Ok(value) => {
             write_json(&job.join("status.json"), &value)?;
             Ok(value)
@@ -123,7 +141,50 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
         status(job, id, "observing", 0, 0)?;
     }
     adapter.send(&request)?;
-    let source: Source = line(&mut stream, 65536).context("opening gameplay replay")?;
+    if settings.hdr() {
+        let ready: Value = line(&mut stream, 4096).context("HDR preflight")?;
+        if let Some(reason) = ready["hdrUnavailable"].as_str() {
+            return Err(hdr::Unavailable(reason.to_owned()).into());
+        }
+        ensure!(
+            ready["signal"] == "pq2020" && ready["format"] == "p010le",
+            "adapter did not confirm HDR output"
+        );
+    }
+    let mut submitted = Vec::new();
+    let source: Source = if live && settings.hdr() {
+        let mut encoder = hdr::encoder(job, settings, "pictures.tmp.mp4")?;
+        let mut data = vec![0; settings.frame_bytes()];
+        let source = loop {
+            let entry: Value = line(&mut stream, 65536)?;
+            if entry.get("schema").is_some() {
+                break serde_json::from_value(entry)?;
+            }
+            let pic: Picture = serde_json::from_value(entry)?;
+            ensure!(
+                pic.index == submitted.len() as u64
+                    && pic.index < crate::timeline::MAX_FRAMES
+                    && pic.bytes == data.len(),
+                "incorrect live HDR picture sequence or size"
+            );
+            let pts = pic.pts.context("missing live timestamp")?;
+            stream
+                .read_exact(&mut data)
+                .context("truncated live HDR frame")?;
+            hdr::validate_p010(&data)?;
+            encoder.input.as_mut().unwrap().write_all(&data)?;
+            encoder.progress();
+            adapter.progress();
+            submitted.push((pic.tick, pts));
+            if pic.index.is_multiple_of(60) {
+                status(job, id, "observing", pic.index + 1, 0)?;
+            }
+        };
+        encoder.finish()?;
+        source
+    } else {
+        line(&mut stream, 65536).context("opening gameplay replay")?
+    };
     let replay_path = job.join("replay.aion");
     ensure!(
         fs::metadata(&replay_path)
@@ -167,8 +228,8 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
         proof.width == settings.width
             && proof.height == settings.height
             && proof.quality == settings.quality
-            && proof.color == "srgb",
-        "adapter did not deliver requested dimensions, quality or sRGB"
+            && proof.color == if settings.hdr() { "pq2020" } else { "srgb" },
+        "adapter did not deliver requested dimensions, quality or signal"
     );
     ensure!(
         proof.events.windows(2).all(|e| e[0].tick <= e[1].tick)
@@ -185,6 +246,12 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
     let mut timing = if live {
         let frames: Vec<Frame> = line(&mut stream, 16 * 1024 * 1024).context("live frame index")?;
         s.validate(&frames)?;
+        if settings.hdr() {
+            ensure!(
+                frames.iter().map(|f| (f.tick, f.pts)).eq(submitted),
+                "live timestamps disagree with the encoded pictures"
+            );
+        }
         let mut indices = BufWriter::new(File::create(job.join("frames.jsonl"))?);
         for frame in &frames {
             serde_json::to_writer(&mut indices, frame)?;
@@ -195,7 +262,7 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
     } else {
         let mut encoder = media::encoder(job, settings, s)?;
         let mut indices = BufWriter::new(File::create(job.join("frames.jsonl"))?);
-        let mut rgba = vec![0u8; (settings.width * settings.height * 4) as usize];
+        let mut raster = vec![0u8; settings.frame_bytes()];
         let mut last_status = Instant::now();
         let rendering = Instant::now();
         for i in 0..s.frames {
@@ -203,23 +270,26 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
             let item: Picture = line(&mut stream, 4096)
                 .with_context(|| format!("missing frame {i} at tick {tick}"))?;
             ensure!(
-                item.index == i && item.tick == tick && item.bytes == rgba.len(),
+                item.index == i && item.tick == tick && item.bytes == raster.len(),
                 "expected frame {i} tick {tick} with {} bytes, got frame {} tick {} with {} bytes",
-                rgba.len(),
+                raster.len(),
                 item.index,
                 item.tick,
                 item.bytes
             );
             stream
-                .read_exact(&mut rgba)
-                .with_context(|| format!("short RGBA frame {i} at tick {tick}"))?;
+                .read_exact(&mut raster)
+                .with_context(|| format!("short raster frame {i} at tick {tick}"))?;
             adapter.progress();
-            let hash = blake3::hash(&rgba).to_hex().to_string();
+            if settings.hdr() {
+                hdr::validate_p010(&raster)?;
+            }
+            let hash = blake3::hash(&raster).to_hex().to_string();
             encoder
                 .input
                 .as_mut()
                 .unwrap()
-                .write_all(&rgba)
+                .write_all(&raster)
                 .with_context(|| format!("encoder rejected frame {i} at tick {tick}"))?;
             encoder.progress();
             let frame = Frame {
@@ -228,7 +298,12 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
                 pts: i,
                 pending: false,
                 interpolated: false,
-                rgba: Some(hash),
+                rgba: if settings.hdr() {
+                    None
+                } else {
+                    Some(hash.clone())
+                },
+                p010: settings.hdr().then_some(hash),
                 pose: item.pose,
             };
             serde_json::to_writer(&mut indices, &frame)?;
@@ -241,10 +316,10 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
             }
         }
         indices.flush()?;
-        drop(rgba);
+        drop(raster);
         let seconds = rendering.elapsed().as_secs_f64();
         encoder.finish()?;
-        json!({"pictureSeconds":seconds,"hostRasterBytes":settings.width*settings.height*4})
+        json!({"pictureSeconds":seconds,"hostRasterBytes":settings.frame_bytes()})
     };
     let receipt: Receipt =
         line(&mut stream, 1024 * 1024).context("adapter did not finish the take")?;
@@ -268,11 +343,11 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
         "silent project reported expected audio"
     );
     status(job, id, "verifying", s.frames, s.frames)?;
-    media::mux(job, s)?;
-    fs::remove_file(job.join(media::intermediate(s)))?;
+    media::mux(job, s, settings)?;
+    fs::remove_file(job.join(media::intermediate(s, settings)))?;
     let report = media::verify(job, "movie.tmp.mp4", settings, s, receipt.expected_sound)?;
     let preview_index = s.frames / 3;
-    media::still(job, "movie.tmp.mp4", preview_index, "preview.png")?;
+    media::still(job, "movie.tmp.mp4", preview_index, "preview.png", settings)?;
     let mut files = std::collections::BTreeMap::new();
     for path in [
         "frames.jsonl",
@@ -286,6 +361,11 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
     ] {
         files.insert(path.to_owned(), digest(&job.join(path))?);
     }
+    if settings.hdr() {
+        for name in ["heatmap.png", "luminance.json"] {
+            files.insert(name.to_owned(), digest(&job.join(name))?);
+        }
+    }
     if s.samples > 0 {
         files.insert("audio.f32".into(), digest(&job.join("audio.f32"))?);
     }
@@ -298,6 +378,13 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
         "size":[settings.width,settings.height],"quality":settings.quality,"fps":settings.fps,"frames":s.frames,
         "ticks":[s.first,s.end],"roundedUp":s.rounded_up,"verified":{"media":true,"replay":true,"presentation":true,"gameplay":proof.gameplay},
         "movie":job.join("movie.mp4"),"manifest":job.join("manifest.json"),"preview":job.join("preview.png")});
+    result["output"] = json!(settings.output);
+    if settings.hdr() {
+        result["heatmap"] = json!(job.join("heatmap.png"));
+        result["luminance"] = json!(job.join("luminance.json"));
+        result["maxCll"] = report["luminance"]["maxCll"].clone();
+        result["maxFall"] = report["luminance"]["maxFall"].clone();
+    }
     if live {
         result.as_object_mut().unwrap().remove("fps");
         result["drawFps"] = timing["observedFps"].clone();

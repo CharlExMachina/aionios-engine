@@ -32,7 +32,12 @@ fn open(project: &Project, job: &Path) -> Result<ManifestOut> {
         "preview.png",
         "schedule.json",
         "audio.f32",
+        "luminance.json",
+        "heatmap.png",
     ] {
+        if matches!(name, "heatmap.png" | "luminance.json") && !m.settings.hdr() {
+            continue;
+        }
         if name == "audio.f32" && m.schedule.samples == 0 {
             continue;
         }
@@ -158,17 +163,13 @@ pub fn review(
         "movie.mp4",
         "-vf",
         &format!("trim=start_frame={first}:end_frame={end},setpts=PTS-STARTPTS"),
-        "-c:v",
-        "libx264",
-        "-crf",
-        "14",
-        "-preset",
-        "veryfast",
-        "-fps_mode",
-        "passthrough",
-        "-enc_time_base:v",
-        &time_base,
     ]);
+    if m.settings.hdr() {
+        crate::hdr::codec(&mut command, &m.settings)?;
+    } else {
+        command.args(["-c:v", "libx264", "-crf", "14", "-preset", "veryfast"]);
+    }
+    command.args(["-fps_mode", "passthrough", "-enc_time_base:v", &time_base]);
     if s.samples > 0 {
         command.args([
             "-af",
@@ -198,7 +199,7 @@ pub fn review(
     let mut stills = Vec::new();
     for i in indices {
         let name = format!("{folder}/frame-{i}.png");
-        media::still(&job, "movie.mp4", i, &name)?;
+        media::still(&job, "movie.mp4", i, &name, &m.settings)?;
         stills.push(job.join(name));
     }
     out.insert("sourceFrames".into(), json!([first, end]));

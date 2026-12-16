@@ -1,5 +1,6 @@
 //! Optional development host for fixed-tick games. Only trusted project
 //! adapters supply game images and audio. No desktop capture or editor.
+mod hdr;
 mod media;
 mod process;
 mod project;
@@ -16,7 +17,7 @@ use std::{
 
 const HELP: &str = r#"aionios capture [--project DIR] [--scene NAME] [--quality NAME]
                 [--profile draft|review|master] [--size WIDTHxHEIGHT]
-                [--fps N] [--fit pad|reframe] [--replay FILE]
+                [--color auto|hdr|sdr] [--fps N] [--fit pad|reframe] [--replay FILE]
                 [--from-tick T] [--frames COUNT | --duration 3.5s]
 aionios capture list
 aionios capture --mode live [--scene NAME] [--overlay fps]
@@ -26,7 +27,8 @@ aionios capture verify ID
 aionios capture status|wait|cancel ID
 
 Run in a trusted game directory with aionios.json. The default is offline
-1080p60 SDR. Choose an output rate that divides the simulation rate. Ticks
+1080p60, HDR preferred. Auto reports any SDR fallback. Use --color hdr to
+require a 10-bit PQ movie. Choose a rate that divides the simulation rate. Ticks
 and source frame ranges end exclusively. Output indices start at zero.
 The CLI prints one JSON result. Progress and diagnostics go to stderr."#;
 

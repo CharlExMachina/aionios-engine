@@ -4,7 +4,7 @@ Run `aionios capture` inside a trusted game checkout. The CLI finds the nearest 
 
 ## Install a specific version
 
-A developer can install the tool without adding any dependencies to the shipped game. On macOS and Linux use Rust 1.99.1, Git, FFmpeg with libx264 and AAC, and ffprobe. The test adapter also needs Python 3. Run this from an engine clone to pin its current commit.
+A developer can install the tool without adding any dependencies to the shipped game. On macOS and Linux use Rust 1.99.1, Git, FFmpeg with AAC and ffprobe. Use FFmpeg with libx265 or HEVC VideoToolbox and Main 10 support for HDR. Include libx264 for SDR fallback. The test adapter also needs Python 3. Run this from an engine clone to pin its current commit.
 
 ```sh
 rev=$(git rev-parse HEAD)
@@ -29,6 +29,7 @@ The capture command runs to completion. It prints its ID on stderr as soon as th
 cd tools/capture-test
 aionios capture list
 aionios capture --scene orbit --profile draft
+aionios capture --scene orbit --color hdr --profile master
 aionios capture review "$id" --event Apex --around 250ms
 aionios capture render "$id" --profile master --fps 30
 aionios capture verify "$id"
@@ -38,10 +39,28 @@ aionios capture cancel "$id"
 ```
 
 - `list` reports what this game has registered. An omitted scene uses `defaultScene`. Quality defaults to the first listed value.
-- `--profile draft` gives 960 × 540 at CRF 21. The default `review` gives 1920 × 1080 at CRF 16. `master` gives 3840 × 2160 at CRF 12. `--size WIDTHxHEIGHT` overrides dimensions. Use even dimensions from 16 through 4096, up to 4096 × 2160 pixels. The adapter handles `--fit pad` or `--fit reframe` and records what it drew. A game can reject unsupported modes or dimensions.
+- `--profile draft` gives 960 × 540 at base CRF 21. The default `review` gives 1920 × 1080 at base CRF 16. `master` gives 3840 × 2160 at base CRF 12. The x264 path uses the base CRF, x265 adds one and VideoToolbox uses a size-dependent bitrate. `--size WIDTHxHEIGHT` overrides dimensions. Use even dimensions from 16 through 4096, up to 4096 × 2160 pixels. The adapter handles `--fit pad` or `--fit reframe` and records what it drew. A game can reject unsupported modes or dimensions.
 - `--replay FILE` opens an existing game recording. `render ID` makes a linked offline take using the parent's replay and original tick window. A shorter selection can override its start and length. A child that reaches the parent's end must match its gameplay digest. Rendering a live take reconstructs the game under the offline camera and clock. To see the original performance, use `review`.
 - `review` defaults to the first occurrence within the shot. Select another with `--occurrence 2`. The answer identifies the exact original frame, its two neighbours if the event fell between frames, or `unavailable` if the images cannot establish it. Previews of pending inputs and interpolated images cannot prove an exact match. The clip is a re-encoded excerpt, and PNGs come from decoded original frames. Indices are zero-based and the end of `sourceFrames` is exclusive.
 - `verify` checks archived file hashes, the index, decoded video times and decoded audio against the source. It preserves the original gameplay verdict. Use `render` to run gameplay again. Integrity checks detect accidental damage and do not authenticate a maliciously altered archive.
+
+## HDR output and measurement
+
+Every take defaults to `--color auto`. A movie has its own signal and can be captured in HDR even when the current screen only supports SDR. Changing quality, frame rate or camera never opts out of HDR. Read `output.signal`, `output.encoder`, `output.reason` and `output.lightMetadata` in the result.
+
+| Request | Selection |
+| --- | --- |
+| `auto` | Prefer 10-bit PQ in Rec.2020. Use sRGB on explicit lack of adapter or encoder support and report why. |
+| `hdr` | Require the same HDR path. Fail if unavailable. Recommended for regression tests. |
+| `sdr` | Opt out. Write H.264, limited-range BT.709 with sRGB transfer. |
+
+The CPU example provides a real 10-bit input. A GPU game should use resolved linear pixels, preserving highlights through compositing. [Rust reference](../crates/aion-color/src/video.rs) and [GPU output](../crates/aion-color/web/output.mjs) use 203 cd/m² reference white, a shared highlight gain toward a 1,000 cd/m² mastering target, D65, BT.2020 non-constant-luminance Y′CbCr and [PQ](https://www.itu.int/rec/R-REC-BT.2100/en). The reference white follows [BT.2408](https://www.itu.int/pub/R-REP-BT.2408). Encode exactly once. An SDR screenshot with PQ metadata fails the source contract.
+
+Aionios tries libx265 first offline, VideoToolbox first live. It encodes and decodes a four-step PQ ramp at the requested size, checks sample levels, profile, 10-bit pixel format, tags and chroma position before asking the game to draw. An explicit adapter preflight refusal can trigger one SDR retry in auto. A malformed signal, missing picture or encoder failure during a take fails the job. No mid-shot downgrade occurs.
+
+For HDR, inspect `luminance.json` and `heatmap.png`. The tool decodes all frames of the actual encoded picture stream before remuxing it without video transcoding. `verify` repeats the scan on the final MP4, including its decoded BLAKE3. MaxCLL is the maximum linear RGB component, MaxFALL the highest frame mean of per-pixel maximum RGB, both rounded up. The histogram, brightest pixel position and false-color map use linear Rec.2020 luminance Y. Counts above reference white and counts above the mastering target are distinct. `boundsNits` gives the inclusive upper bound of each color up to the overflow bin. Chroma is reconstructed per centered 2×2 block. A 65,537-entry inverse-PQ table limits decoding cost. For large frames the scanner requests a [one-packet output queue](https://www.ffmpeg.org/ffmpeg.html#Advanced-options) on [FFmpeg 6](https://github.com/FFmpeg/FFmpeg/blob/n6.0/fftools/ffmpeg_opt.c#L1436) or newer. [Earlier builds](https://github.com/FFmpeg/FFmpeg/blob/n5.1.6/fftools/ffmpeg_opt.c#L3569) retain the default queue. These are signal estimates and cannot certify the light emitted by a panel. Compare original linear buffers with [the inspection tools](Inspection.md) when investigating clipping.
+
+Where FFmpeg exposes both mastering and content-light options, Aionios writes and verifies target and measured light metadata. Otherwise `lightMetadata` is false and measurements remain available beside the file. Output always requires correct HEVC Main 10, hvc1, limited range, centered 4:2:0, BT.2020 primaries and matrix, and ST 2084 tags. Review clips keep the transfer function. Preview and review PNGs are tone-mapped for ordinary displays.
 
 ## Clocks and evidence
 
@@ -49,9 +68,9 @@ aionios capture cancel "$id"
 
 The default output is 60 fps. Choose an integer rate of 1–240 that divides the tick rate exactly. With audio, the tick rate must divide 48,000. Set `--from-tick T` plus either `--frames N` or `--duration 3.25s`. A duration rounds up to whole frames and reports `roundedUp`. The end must fit inside the source. If an implicit range has a fractional final frame, choose a shorter range explicitly. Limit 216,000 frames per job.
 
-**Live** requires an adapter with `live: true`. `aionios capture --mode live --overlay fps` records actual draw timestamps and committed ticks. The adapter owns real-time encoding. Preserve gaps and raise a recording failure for missing pictures. The CLI reports observed draws per second, tick intervals and timing anomalies. Each host must document where its measurements occur. Draws per second cannot establish actual panel refresh.
+**Live** requires an adapter with `live: true`. `aionios capture --mode live --overlay fps` records actual draw timestamps and committed ticks. For live SDR the adapter owns real-time H.264 encoding. For live HDR it delivers timed P010 pictures and Aionios encodes them and restores each observed timestamp. Preserve gaps and raise a recording failure for missing pictures. The CLI reports observed draws per second, tick intervals and timing anomalies. Each host must document where its measurements occur. Draws per second cannot establish actual panel refresh.
 
-Find files in `artifacts/captures/<id>/`. The manifest records tool revision, game identity, request, clock, checks and BLAKE3 hashes. The replay, presentation, events, JSONL frame index and original PCM stay alongside the MP4 and preview. Offline frames have a raw pixel hash and may have a game-supplied pose hash. Output is H.264 8-bit SDR with BT.709 primaries and matrix, sRGB transfer, limited range and optional mono AAC. Use [linear inspection](Inspection.md) for HDR measurements.
+Find files in `artifacts/captures/<id>/`. The manifest records tool revision, game identity, request, clock, checks and BLAKE3 hashes. The replay, presentation, events, JSONL frame index and original PCM stay alongside the MP4 and preview. Offline frames have a raw pixel hash and may have a game-supplied pose hash. Audio is optional mono AAC.
 
 Exit code 0 means the requested operation succeeded. Check `verified.gameplay` separately. A null verdict means there was no scenario assertion. A failed gameplay assertion retains a complete movie with `ok: false` and exits 1. A failed or cancelled capture exits 1 and preserves available evidence. Invalid requests and command errors exit 2. Background workers are terminated on cancellation or a 120-second progress timeout. `wait` reports a stale job if its owner stops updating for five minutes.
 
@@ -61,10 +80,12 @@ Copy the [minimal manifest](../tools/capture-test/aionios.json) and [CPU impleme
 
 The adapter runs from the project root using an executable and argument array. Use newline-delimited UTF-8 JSON over stdin and stdout. Flush each message, send diagnostics to stderr, and keep binary picture data on stdout immediately after its header. No shell expansion occurs.
 
-1. Read `{schema,id,directory,settings,replay,parent}`. The last two fields may be null. Open the named scene or supplied tape. Write `replay.aion` into `directory`. Return `{schema:1,first,end,hz,audio,identity}`. A live adapter collects its observations first and adds `observed:{frames,durationUs}`.
+Set `modules.capture.hdr` to true when the adapter supports the HDR protocol below. Its omission keeps old sRGB adapters functional with an explicit fallback reason.
+
+1. Read `{schema,id,directory,settings,replay,parent}`. The last two fields may be null. If `settings.output.signal` is `pq2020`, verify the source target and send `{"signal":"pq2020","format":"p010le"}` first, or send `{"hdrUnavailable":"reason"}` and exit before observing gameplay. Open the named scene or supplied tape. Write `replay.aion` into `directory`. Return `{schema:1,first,end,hz,audio,identity}`. A live adapter collects its observations first and adds `observed:{frames,durationUs}`. In live HDR send each `{index,tick,pts,bytes}` header and P010 picture after preflight, before this source record.
 2. Read the [schedule](../crates/aion-capture/src/timeline.rs). Fixed clocks include `fps` and `stride`. Observed clocks include `durationUs`. Both include `first,end,hz,frames,samples,roundedUp`. Replay warm-up from a trusted starting state. Derive the expected gameplay digest through `end-1`.
-3. Send `{schema:1,through,digest,width,height,quality,color:"srgb",events,presentation,gameplay}`. Events are ordered `{tick,name,data?}` records. Include actual renderer, transform, camera and asset information in `presentation`. Set `gameplay` to true, false or null.
-4. Offline, send exactly `frames` headers `{index,tick,bytes,pose?}`, each followed immediately by `width × height × 4` opaque top-down RGBA bytes. The host consumes one image at a time and the pipe applies backpressure. Live, write `pictures.tmp.mkv` with H.264 and microsecond timestamps, then send one JSON array of `{index,tick,pts,pending,interpolated}` records. The first live timestamp is zero. Fixed index PTS is in frames. Live index PTS is in microseconds.
+3. Send `{schema:1,through,digest,width,height,quality,color,events,presentation,gameplay}`. Use the negotiated `pq2020` or `srgb` signal. Events are ordered `{tick,name,data?}` records. Include actual renderer, transform, camera and asset information in `presentation`. Set `gameplay` to true, false or null.
+4. Offline, send exactly `frames` headers `{index,tick,bytes,pose?}`, each followed immediately by `width × height × 4` opaque top-down RGBA bytes for sRGB. HDR uses `width × height × 3` bytes of top-down P010. Put limited-range Y codes 64–940 first, then interleaved centered CbCr 64–960 at half width and height. Each sample uses the top ten bits of a little-endian 16-bit word with zero low bits. The host consumes one image at a time and the pipe applies backpressure. For live SDR, write `pictures.tmp.mkv` with H.264 and microsecond timestamps. Both live paths then send one JSON array of `{index,tick,pts,pending,interpolated}` records. The first live timestamp is zero. Fixed index PTS is in frames. Live index PTS is in microseconds.
 5. For sound, write exactly `samples` little-endian mono float32 samples to `audio.f32` at 48 kHz. Return `{through,digest,expectedSound,details}` from the actual presentation run, close stdout and exit successfully. Send `{"error":"reason"}` instead of a JSON record on failure.
 
 Run the black-box suite from the engine root with `cargo build --locked --release -p aionios-cli --features capture` and `python3 tools/capture-test/check.py target/release/aionios`. It exercises a second project, negative controls, frame and audio checks, event review, cancellation, and linked renders.

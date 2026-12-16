@@ -229,6 +229,8 @@ pub struct Frame {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rgba: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub p010: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -391,6 +393,7 @@ mod tests {
                 pending: i == 1,
                 interpolated: false,
                 rgba: None,
+                p010: None,
                 pose: None,
             })
             .collect();
@@ -418,6 +421,7 @@ mod tests {
                 pending: i == 1,
                 interpolated: false,
                 rgba: None,
+                p010: None,
                 pose: None,
             })
             .collect();

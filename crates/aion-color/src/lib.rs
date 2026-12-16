@@ -4,6 +4,7 @@
 
 pub mod difference;
 pub mod output;
+pub mod video;
 
 pub type Rgb = [f64; 3];
 

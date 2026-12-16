@@ -37,6 +37,8 @@ pub struct Module {
     pub events: Vec<String>,
     #[serde(default)]
     pub live: bool,
+    #[serde(default)]
+    pub hdr: bool,
 }
 pub struct Project {
     pub root: PathBuf,
@@ -146,6 +148,17 @@ pub struct Settings {
     pub fps: Option<u64>,
     pub mode: String,
     pub overlay: Option<String>,
+    // None is reserved for v1 captures made before signal negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<crate::hdr::Output>,
+}
+impl Settings {
+    pub fn hdr(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.signal == "pq2020")
+    }
+    pub fn frame_bytes(&self) -> usize {
+        (self.width * self.height * if self.hdr() { 3 } else { 4 }) as usize
+    }
 }
 #[derive(Debug)]
 pub struct Request {
@@ -241,6 +254,13 @@ impl Request {
         ensure!(
             mode == "offline" || (mode == "live" && project.module.live),
             "unsupported mode. See aionios capture list"
+        );
+        let color = args
+            .opt_value_from_str::<_, String>("--color")?
+            .unwrap_or_else(|| "auto".into());
+        ensure!(
+            matches!(color.as_str(), "auto" | "hdr" | "sdr"),
+            "use --color auto, hdr or sdr"
         );
         let overlay = args.opt_value_from_str::<_, String>("--overlay")?;
         ensure!(
@@ -348,6 +368,7 @@ impl Request {
                 fps,
                 mode,
                 overlay,
+                output: Some(crate::hdr::Output::requested(color)),
             },
             range,
             replay,
@@ -358,7 +379,7 @@ impl Request {
 pub fn list(project: &Project) -> Value {
     json!({"schema":1,"project":project.name,"engine":project.build,"scenes":project.module.scenes,
         "defaultScene":project.module.default_scene,"quality":project.module.qualities,
-        "profiles":["draft","review","master"],"modes":if project.module.live{vec!["offline","live"]}else{vec!["offline"]},"color":"sRGB SDR",
+        "profiles":["draft","review","master"],"modes":if project.module.live{vec!["offline","live"]}else{vec!["offline"]},"color":{"default":"auto","choices":["auto","hdr","sdr"],"prefer":"pq2020","fallback":"srgb","adapterHdr":project.module.hdr},
         "events":project.module.events,"input":"named scene or --replay PATH",
         "actions":["render","review","verify","status","wait","cancel"]})
 }

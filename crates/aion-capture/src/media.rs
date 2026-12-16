@@ -26,12 +26,15 @@ pub(crate) fn ffmpeg(job: &Path) -> Command {
     ]);
     cmd
 }
-fn probe(job: &Path) -> Command {
+pub(crate) fn probe(job: &Path) -> Command {
     let mut cmd = Command::new("ffprobe");
     cmd.current_dir(job).args(["-v", "error"]);
     cmd
 }
 pub fn encoder(job: &Path, settings: &Settings, s: &Schedule) -> Result<Worker> {
+    if settings.hdr() {
+        return crate::hdr::encoder(job, settings, "pictures.tmp.mp4");
+    }
     let Clock::Fixed { fps, .. } = s.clock else {
         anyhow::bail!("live frames are encoded by the adapter")
     };
@@ -77,15 +80,21 @@ pub fn encoder(job: &Path, settings: &Settings, s: &Schedule) -> Result<Worker> 
     ]);
     Worker::spawn(&mut cmd, job, true, false)
 }
-pub fn intermediate(s: &Schedule) -> &'static str {
+pub fn intermediate(s: &Schedule, settings: &Settings) -> &'static str {
     match s.clock {
+        Clock::Observed { .. } if settings.hdr() => "pictures.tmp.mp4",
         Clock::Fixed { .. } => "pictures.tmp.mp4",
         Clock::Observed { .. } => "pictures.tmp.mkv",
     }
 }
-pub fn mux(job: &Path, s: &Schedule) -> Result<()> {
+pub fn mux(job: &Path, s: &Schedule, settings: &Settings) -> Result<()> {
     let mut mux = ffmpeg(job);
-    mux.args(["-i", intermediate(s)]);
+    let temp = intermediate(s, settings);
+    if settings.hdr() {
+        let m = crate::hdr::measure::scan(job, temp, settings, s, true)?;
+        crate::hdr::tag(&mut mux, settings, &m);
+    }
+    mux.args(["-i", temp]);
     if s.samples != 0 {
         let size = fs::metadata(job.join("audio.f32"))
             .context("adapter omitted audio.f32")?
@@ -114,8 +123,20 @@ pub fn mux(job: &Path, s: &Schedule) -> Result<()> {
             "160k",
         ]);
     }
-    if matches!(s.clock, Clock::Observed { .. }) {
+    if settings.hdr() {
+        mux.args(["-tag:v", "hvc1"]);
+    }
+    if let Clock::Observed { duration_us } = s.clock {
         mux.args(["-video_track_timescale", "1000000"]);
+        if settings.hdr() {
+            let timing = crate::hdr::timing(&crate::review::index(job, s)?, duration_us)?;
+            if timing.len() > 96000 {
+                fs::write(job.join("timing.tmp.txt"), timing)?;
+                mux.args(["-/bsf:v", "timing.tmp.txt"]);
+            } else {
+                mux.args(["-bsf:v", &timing]);
+            }
+        }
     }
     mux.args([
         "-c:v",
@@ -126,7 +147,9 @@ pub fn mux(job: &Path, s: &Schedule) -> Result<()> {
         "+faststart",
         "movie.tmp.mp4",
     ]);
-    execute(job, &mut mux)
+    let result = execute(job, &mut mux);
+    let _ = fs::remove_file(job.join("timing.tmp.txt"));
+    result
 }
 
 /// Verify audio after codec priming and discard-only tail padding. Compare
@@ -219,19 +242,32 @@ pub fn verify(
     );
     let video = &streams[0];
     ensure!(
-        video["codec_name"] == "h264"
-            && video["pix_fmt"] == "yuv420p"
-            && video["width"] == settings.width
-            && video["height"] == settings.height,
+        video["width"] == settings.width && video["height"] == settings.height,
         "encoded video format or dimensions differ from the request"
     );
-    ensure!(
-        video["color_space"] == "bt709"
-            && video["color_primaries"] == "bt709"
-            && video["color_transfer"] == "iec61966-2-1"
-            && video["color_range"] == "tv",
-        "unexpected SDR transform"
-    );
+    let mut light = Value::Null;
+    if settings.hdr() {
+        crate::hdr::check(video)?;
+        let stats = crate::hdr::validate_stats(job, settings, video)?;
+        if movie == "movie.mp4" {
+            let decoded = crate::hdr::measure::scan(job, movie, settings, s, false)?;
+            ensure!(
+                decoded == stats,
+                "decoded HDR frames differ from luminance analysis"
+            );
+        }
+        light = json!(stats);
+    } else {
+        ensure!(
+            video["codec_name"] == "h264"
+                && video["pix_fmt"] == "yuv420p"
+                && video["color_space"] == "bt709"
+                && video["color_primaries"] == "bt709"
+                && video["color_transfer"] == "iec61966-2-1"
+                && video["color_range"] == "tv",
+            "unexpected SDR transform"
+        );
+    }
     let scale = video["time_base"]
         .as_str()
         .and_then(|t| t.strip_prefix("1/"))
@@ -261,6 +297,8 @@ pub fn verify(
     // duplicated timestamps and reordered pictures.
     let mut probe_frames = Worker::spawn(
         probe(job).args([
+            "-threads",
+            "4",
             "-select_streams",
             "v:0",
             "-show_frames",
@@ -304,10 +342,13 @@ pub fn verify(
         Value::Null
     };
     Ok(
-        json!({"decoded":count,"videoTimeBase":scale,"ptsUnit":stride,"color":"sRGB SDR / BT.709 limited","audio":audio}),
+        json!({"decoded":count,"videoTimeBase":scale,"ptsUnit":stride,"color":if settings.hdr() {"PQ HDR / BT.2020 limited"} else {"sRGB SDR / BT.709 limited"},"luminance":light,"audio":audio}),
     )
 }
-pub fn still(job: &Path, movie: &str, index: u64, path: &str) -> Result<()> {
+pub fn still(job: &Path, movie: &str, index: u64, path: &str, settings: &Settings) -> Result<()> {
+    if settings.hdr() {
+        return crate::hdr::measure::still(job, movie, index, path, settings);
+    }
     execute(
         job,
         ffmpeg(job).args([

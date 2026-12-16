@@ -25,7 +25,7 @@ The first two commands run without graphics dependencies. The lighting script bu
 | [aion-math](crates/aion-math/src/lib.rs) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
 | [aion-replay](crates/aion-replay/src/lib.rs) | Versioned recordings, exact per-tick verification, checkpoint restore and first-divergence comparisons. |
 | [aion-recovery](crates/aion-recovery/src/lib.rs) | Pause interactive play on display loss, reject stale callbacks and gate explicit resume. |
-| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. |
+| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
 | [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, indexed meshes, full-screen draws, SDR and HDR transforms, validation scopes and windowless readback. |
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
@@ -34,7 +34,7 @@ Depend directly on the crates your game uses. A 2D game can use simulation and r
 
 ## Record a take
 
-Install the CLI with just the capture feature. The included CPU example needs Python 3 and FFmpeg with libx264, AAC and ffprobe. It has no graphics or game dependencies.
+Install the CLI with just the capture feature. The included CPU example needs Python 3 and FFmpeg with AAC and ffprobe. Include a Main 10 encoder (libx265 or VideoToolbox) for HDR and libx264 for SDR fallback. It has no graphics or game dependencies.
 
 ```sh
 cargo install --locked --path crates/aionios-cli --features capture
@@ -42,7 +42,7 @@ aionios capture list --project tools/capture-test
 aionios capture --project tools/capture-test --size 640x360
 ```
 
-The command prints a JSON result with a capture ID and local movie path. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how to pin a tool version independently of gameplay, and how to inspect an event.
+The default is HDR. The tool checks the encoder and adapter first and reports the reason for any SDR fallback. Use `--color hdr` to make that a hard failure. The command prints a JSON result with a capture ID, local movie path and actual output signal. For HDR it also returns measured light levels and a false-color map. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how to pin a tool version independently of gameplay, and how to inspect an event.
 
 ## Verification
 
@@ -52,4 +52,4 @@ The command prints a JSON result with a capture ID and local movie path. [The in
 - `rustup target add wasm32-unknown-unknown` and `cargo check --locked --target wasm32-unknown-unknown -p aion-render3d` check the web graphics build.
 - [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain and Mesa software Vulkan. It accepts Docker's CPU and memory limits.
 
-This is an early runtime. The lighting example is an offscreen one-bounce experiment. Passing it says nothing about an OS compositor, a physical panel or a game's frame rate. The renderer does not yet provide production display HDR, a full real-time GI system or a general scene editor. Game content lives in separate repositories.
+HDR display and recording negotiate independently. [Web output](crates/aion-color/web/output.mjs) verifies an extended float surface and the final display pass. The native wgpu example exercises PQ and scRGB offscreen. Native window setup and physical display calibration remain host responsibilities. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.
