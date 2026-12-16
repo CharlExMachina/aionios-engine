@@ -19,6 +19,7 @@
 
 int main(void) {
     printf("H %d\n", VK_HEADER_VERSION);
+    U(VK_HEADER_VERSION_COMPLETE)
     U(VK_MAX_PHYSICAL_DEVICE_NAME_SIZE)
     U(VK_UUID_SIZE)
     U(VK_LUID_SIZE)

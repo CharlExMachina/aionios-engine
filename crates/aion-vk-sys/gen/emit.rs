@@ -467,6 +467,24 @@ fn emit_constants(ctx: &Ctx, abi: &mut Abi) -> String {
         ctx.sel.reg.header_version
     )
     .unwrap();
+    let (variant, major, minor) = ctx
+        .sel
+        .reg
+        .header_version_complete
+        .expect("checked by registry::parse");
+    writeln!(
+        s,
+        "/// `VK_HEADER_VERSION_COMPLETE`: the full version of the registry these bindings come from."
+    )
+    .unwrap();
+    writeln!(
+        s,
+        "pub const VK_HEADER_VERSION_COMPLETE: u32 = VK_MAKE_API_VERSION({variant}, {major}, {minor}, VK_HEADER_VERSION);"
+    )
+    .unwrap();
+    abi.lines
+        .push("constant!(VK_HEADER_VERSION_COMPLETE);".into());
+    abi.c.push("U(VK_HEADER_VERSION_COMPLETE)".into());
     for (name, rty, expr, src) in &ctx.sel.consts {
         writeln!(s, "/// `{name}` ({})", src.label()).unwrap();
         let rty = if rty == "&core::ffi::CStr" {

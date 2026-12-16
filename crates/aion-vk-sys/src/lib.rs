@@ -83,8 +83,6 @@ pub const VK_API_VERSION_1_2: u32 = VK_MAKE_API_VERSION(0, 1, 2, 0);
 pub const VK_API_VERSION_1_3: u32 = VK_MAKE_API_VERSION(0, 1, 3, 0);
 /// `VK_API_VERSION_1_4`.
 pub const VK_API_VERSION_1_4: u32 = VK_MAKE_API_VERSION(0, 1, 4, 0);
-/// `VK_HEADER_VERSION_COMPLETE`: the full version of the registry these bindings come from.
-pub const VK_HEADER_VERSION_COMPLETE: u32 = VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
 /// A Vulkan handle type.
 ///

@@ -8,6 +8,8 @@ use crate::*;
 
 /// `VK_HEADER_VERSION`: the patch version of the registry these bindings come from.
 pub const VK_HEADER_VERSION: u32 = 363;
+/// `VK_HEADER_VERSION_COMPLETE`: the full version of the registry these bindings come from.
+pub const VK_HEADER_VERSION_COMPLETE: u32 = VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 /// `VK_MAX_PHYSICAL_DEVICE_NAME_SIZE` (Vulkan 1.0)
 pub const VK_MAX_PHYSICAL_DEVICE_NAME_SIZE: u32 = 256;
 /// `VK_UUID_SIZE` (Vulkan 1.0)

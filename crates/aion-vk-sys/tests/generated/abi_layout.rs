@@ -4,6 +4,7 @@
 // Rust side of the ABI check; included by tests/abi.rs inside a function body.
 {
     header!(363);
+    constant!(VK_HEADER_VERSION_COMPLETE);
     constant!(VK_MAX_PHYSICAL_DEVICE_NAME_SIZE);
     constant!(VK_UUID_SIZE);
     constant!(VK_LUID_SIZE);

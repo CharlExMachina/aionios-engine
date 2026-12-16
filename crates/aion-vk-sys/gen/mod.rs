@@ -17,6 +17,7 @@ mod registry;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use registry::parse_int;
 use registry::{
     ApiConst, CType, Command, EnumEntry, EnumVal, Extension, Registry, ReqEnumKind, TypeKind,
     eval_depends,
@@ -121,7 +122,8 @@ fn ext_value(extnumber: i128, offset: i128, neg: bool) -> i128 {
     if neg { -v } else { v }
 }
 
-fn rust_const_expr(ctype: &str, value: &str) -> Result<(String, String), String> {
+/// Rust type and expression for an API constant of C type `ctype`.
+pub fn rust_const_expr(ctype: &str, value: &str) -> Result<(String, String), String> {
     let v = value.trim();
     let rty = match ctype {
         "uint32_t" => "u32",
@@ -130,7 +132,12 @@ fn rust_const_expr(ctype: &str, value: &str) -> Result<(String, String), String>
         other => return Err(format!("constant type {other}")),
     };
     let expr = if let Some(inner) = v.strip_prefix("(~").and_then(|s| s.strip_suffix(')')) {
+        // `(~N)` with an optional C integer suffix; anything else is refused.
         let digits: String = inner.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let suffix = &inner[digits.len()..];
+        if digits.is_empty() || !["", "U", "UL", "ULL"].contains(&suffix) {
+            return Err(format!("unsupported constant expression {v:?}"));
+        }
         format!("!{digits}")
     } else if rty == "f32" {
         let f = v.trim_end_matches(['F', 'f']);
@@ -232,9 +239,9 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
                             EnumVal::Int(ext_value(n, *offset, *neg))
                         }
                         ReqEnumKind::Bitpos(b) => EnumVal::Int(1i128 << b),
-                        ReqEnumKind::Value(v) => EnumVal::Int(
-                            registry_parse_int(v).map_err(|err| format!("{}: {err}", e.name))?,
-                        ),
+                        ReqEnumKind::Value(v) => {
+                            EnumVal::Int(parse_int(v).map_err(|err| format!("{}: {err}", e.name))?)
+                        }
                         ReqEnumKind::Alias(a) => EnumVal::Alias(a.clone()),
                         ReqEnumKind::Ref => continue,
                     };
@@ -256,8 +263,7 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
                                 src.clone(),
                             ));
                         } else {
-                            let n = registry_parse_int(v)
-                                .map_err(|err| format!("{}: {err}", e.name))?;
+                            let n = parse_int(v).map_err(|err| format!("{}: {err}", e.name))?;
                             consts.push((e.name.clone(), "u32".into(), n.to_string(), src.clone()));
                         }
                     }
@@ -468,14 +474,7 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
     }
     let mut all_consts = api_out;
     all_consts.extend(consts);
-    for (name, target, src) in const_aliases {
-        let Some(t) = all_consts.iter().find(|c| c.0 == target).cloned() else {
-            continue;
-        };
-        if !all_consts.iter().any(|c| c.0 == name) {
-            all_consts.push((name, t.1, target, src));
-        }
-    }
+    let all_consts = resolve_const_aliases(all_consts, const_aliases)?;
 
     Ok(Selection {
         reg,
@@ -487,6 +486,42 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
         pfn_commands,
         extensions,
     })
+}
+
+/// One generated constant: name, Rust type, Rust expression, source.
+pub type Const = (String, String, String, Source);
+
+/// Append every alias in `const_aliases` to `all_consts`, typed like its
+/// target. Chains (`A -> B -> C`) resolve in any order; an alias whose target
+/// is never defined, or a cycle, is an error.
+pub fn resolve_const_aliases(
+    mut all_consts: Vec<Const>,
+    const_aliases: Vec<(String, String, Source)>,
+) -> Result<Vec<Const>, String> {
+    let mut pending = const_aliases;
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut next = Vec::new();
+        for (name, target, src) in pending {
+            match all_consts.iter().find(|c| c.0 == target).cloned() {
+                Some(t) => {
+                    if !all_consts.iter().any(|c| c.0 == name) {
+                        all_consts.push((name, t.1, target, src));
+                    }
+                }
+                None => next.push((name, target, src)),
+            }
+        }
+        if next.len() == before {
+            let names: Vec<String> = next.iter().map(|(n, t, _)| format!("{n} -> {t}")).collect();
+            return Err(format!(
+                "constant aliases with no defined target: {}",
+                names.join(", ")
+            ));
+        }
+        pending = next;
+    }
+    Ok(all_consts)
 }
 
 /// Find the value `name` that some feature or extension adds to enum `target`.
@@ -520,7 +555,7 @@ fn find_extension_value(
                     EnumVal::Int(ext_value(n, *offset, *neg))
                 }
                 ReqEnumKind::Bitpos(b) => EnumVal::Int(1i128 << b),
-                ReqEnumKind::Value(v) => EnumVal::Int(registry_parse_int(v)?),
+                ReqEnumKind::Value(v) => EnumVal::Int(parse_int(v)?),
                 ReqEnumKind::Alias(a) => EnumVal::Alias(a.clone()),
                 ReqEnumKind::Ref => continue,
             };
@@ -531,20 +566,6 @@ fn find_extension_value(
         }
     }
     Ok(None)
-}
-
-fn registry_parse_int(s: &str) -> Result<i128, String> {
-    let s = s.trim();
-    let (neg, d) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s),
-    };
-    let v = match d.strip_prefix("0x") {
-        Some(h) => i128::from_str_radix(h, 16),
-        None => d.parse(),
-    }
-    .map_err(|e| format!("bad integer {s:?}: {e}"))?;
-    Ok(if neg { -v } else { v })
 }
 
 /// Generate every output file from the text of `vk.xml`.

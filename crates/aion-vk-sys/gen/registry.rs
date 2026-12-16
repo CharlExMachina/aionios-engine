@@ -156,6 +156,9 @@ pub struct Extension {
 #[derive(Debug, Default)]
 pub struct Registry {
     pub header_version: u32,
+    /// `VK_HEADER_VERSION_COMPLETE` as `(variant, major, minor)`; the patch is
+    /// always `VK_HEADER_VERSION`.
+    pub header_version_complete: Option<(u32, u32, u32)>,
     /// Registry order.
     pub types: Vec<TypeDef>,
     pub type_index: BTreeMap<String, usize>,
@@ -175,7 +178,8 @@ impl Registry {
     }
 }
 
-fn parse_int(s: &str) -> Result<i128, String> {
+/// Parse a registry integer: decimal, or hex with `0x`/`0X`, optionally negative.
+pub fn parse_int(s: &str) -> Result<i128, String> {
     let s = s.trim();
     let (neg, digits) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -443,6 +447,12 @@ pub fn parse(xml: &str) -> Result<Registry, String> {
                         let is_header_version = t.children().any(|c| {
                             c.has_tag_name("name") && c.text() == Some("VK_HEADER_VERSION")
                         });
+                        let is_complete = t.children().any(|c| {
+                            c.has_tag_name("name") && c.text() == Some("VK_HEADER_VERSION_COMPLETE")
+                        });
+                        if is_complete {
+                            reg.header_version_complete = Some(parse_version_complete(t)?);
+                        }
                         if is_header_version {
                             let text: String = t
                                 .children()
@@ -609,7 +619,36 @@ pub fn parse(xml: &str) -> Result<Registry, String> {
     if reg.header_version == 0 {
         return Err("VK_HEADER_VERSION not found".into());
     }
+    if reg.header_version_complete.is_none() {
+        return Err("VK_HEADER_VERSION_COMPLETE not found".into());
+    }
     Ok(reg)
+}
+
+/// `#define VK_HEADER_VERSION_COMPLETE VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION)`
+/// -> `(0, 1, 4)`.
+fn parse_version_complete(node: Node) -> Result<(u32, u32, u32), String> {
+    let mut after_macro = false;
+    let mut args = String::new();
+    for c in node.children() {
+        if c.has_tag_name("type") && c.text() == Some("VK_MAKE_API_VERSION") {
+            after_macro = true;
+        } else if after_macro && c.is_text() {
+            args.push_str(c.text().unwrap_or(""));
+        }
+    }
+    let bad = || format!("cannot parse VK_HEADER_VERSION_COMPLETE arguments {args:?}");
+    let inner = args
+        .trim()
+        .strip_prefix('(')
+        .and_then(|a| a.strip_suffix(')'))
+        .ok_or_else(bad)?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 4 || parts[3] != "VK_HEADER_VERSION" {
+        return Err(bad());
+    }
+    let num = |s: &str| s.parse::<u32>().map_err(|_| bad());
+    Ok((num(parts[0])?, num(parts[1])?, num(parts[2])?))
 }
 
 /// Evaluate a registry `depends` expression (`A+B`, `A,B`, parentheses).
