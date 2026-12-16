@@ -1,10 +1,16 @@
 use aion_input::Queue;
 use aion_replay::Tape;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Stop,
+}
+
 pub trait Mapper {
     type Command;
     type Change;
-    fn map(&mut self, change: Self::Change, commands: &mut Commands<'_, Self::Command>);
+    fn map(&mut self, change: Self::Change, commands: &mut Commands<'_, Self::Command>) -> Flow;
     fn clear(&mut self);
 }
 
@@ -76,6 +82,7 @@ pub struct Pending<C> {
 pub struct Drained {
     pub changed: bool,
     pub overflow: Option<usize>,
+    pub stop: Option<u64>,
 }
 
 pub trait Source<C> {
@@ -108,6 +115,7 @@ pub trait Input<C> {
 const IDLE: Drained = Drained {
     changed: false,
     overflow: None,
+    stop: None,
 };
 
 pub struct Untimed;
@@ -201,18 +209,23 @@ where
         self.epoch_us
     }
     fn drain(&mut self, cutoff_us: u64, pending: &mut Pending<M::Command>, cap: usize) -> Drained {
+        let mut stop = None;
         if !P::LIVE {
             while let Some(sample) = self.queue.pop_through(cutoff_us) {
-                self.mapper
+                let flow = self
+                    .mapper
                     .map(sample.change, &mut Commands::new(&mut self.scratch));
                 self.scratch.clear();
+                if flow == Flow::Stop {
+                    stop = stop.or(Some(sample.at_us));
+                }
             }
-            return IDLE;
+            return Drained { stop, ..IDLE };
         }
         let mut changed = false;
         while let Some(sample) = self.queue.pop_through(cutoff_us) {
             let mut commands = Commands::open(&mut pending.list, pending.sealed);
-            self.mapper.map(sample.change, &mut commands);
+            let flow = self.mapper.map(sample.change, &mut commands);
             if commands.list.len() > cap && commands.list.len() > commands.before {
                 commands.undo();
                 let mut dropped = 1;
@@ -224,16 +237,21 @@ where
                 return Drained {
                     changed,
                     overflow: Some(dropped),
+                    stop,
                 };
             }
             if commands.changed {
                 pending.owed = true;
                 changed = true;
             }
+            if flow == Flow::Stop {
+                stop = stop.or(Some(sample.at_us));
+            }
         }
         Drained {
             changed,
             overflow: None,
+            stop,
         }
     }
     fn end_epoch(&mut self, at_us: u64) -> usize {

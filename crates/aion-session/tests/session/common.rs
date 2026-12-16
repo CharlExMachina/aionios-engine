@@ -1,7 +1,9 @@
 use aion_core::Game;
 use aion_input::{Edge, Hold};
 use aion_replay::Tape;
-use aion_session::{Commands, Config, Controls, Hooks, Mapper, Played, Session, Timed, Untimed};
+use aion_session::{
+    Commands, Config, Controls, Flow, Hooks, Mapper, Played, Session, Timed, Untimed,
+};
 use serde::{Deserialize, Serialize};
 
 pub const HZ: u32 = 120;
@@ -143,7 +145,7 @@ pub struct Keys {
 impl Mapper for Keys {
     type Command = Cmd;
     type Change = Key;
-    fn map(&mut self, change: Key, out: &mut Commands<'_, Cmd>) {
+    fn map(&mut self, change: Key, out: &mut Commands<'_, Cmd>) -> Flow {
         let (key, down) = match change {
             Key::Down(k) => (k, true),
             Key::Up(k) => (k, false),
@@ -180,6 +182,7 @@ impl Mapper for Keys {
             }
             _ => {}
         }
+        Flow::Continue
     }
     fn clear(&mut self) {
         *self = Self::default();

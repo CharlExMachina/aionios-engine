@@ -246,6 +246,10 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
     }
 
     pub fn advance(&mut self, now_us: u64) -> Result<Progress, Refused> {
+        self.catch_up(now_us, true)
+    }
+
+    fn catch_up(&mut self, now_us: u64, yielding: bool) -> Result<Progress, Refused> {
         let last_us = self.running()?.last_us;
         let now = now_us.max(last_us);
         self.floor_us = self.floor_us.max(now);
@@ -260,18 +264,18 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         };
         clock.last_us = now;
         let target = clock.through(now);
-        self.run(target, None)
+        self.run(target, None, yielding)
     }
 
     pub fn step(&mut self) -> Result<Progress, Refused> {
         self.ready()?;
-        self.run(self.tick().saturating_add(1), None)
+        self.run(self.tick().saturating_add(1), None, false)
     }
 
     pub fn set_rate(&mut self, rate: NonZeroU32, now_us: u64) -> Result<Progress, Refused> {
         self.live()?;
         let progress = match self.life {
-            Life::Running(_) => self.advance(now_us)?,
+            Life::Running(_) => self.catch_up(now_us, false)?,
             _ => Progress::default(),
         };
         self.rate = rate;
@@ -295,7 +299,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
             Life::Running(clock) => (clock.last_us, clock.through(at_us)),
         };
         let progress = if at_us > last_us && at_us - last_us <= self.config.max_gap_us {
-            self.run(target, None)?
+            self.run(target, None, false)?
         } else {
             self.events.clear();
             Progress::default()
@@ -332,7 +336,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         if let Life::Running(clock) = &self.life {
             let (last_us, target) = (clock.last_us, clock.through(at_us));
             if at_us > last_us && at_us - last_us <= self.config.max_gap_us {
-                progress = self.run(target, None)?;
+                progress = self.run(target, None, false)?;
             } else {
                 self.events.clear();
             }
@@ -499,7 +503,12 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         rested
     }
 
-    fn run(&mut self, target: u64, close: Option<u64>) -> Result<Progress, Refused> {
+    fn run(
+        &mut self,
+        target: u64,
+        close: Option<u64>,
+        yielding: bool,
+    ) -> Result<Progress, Refused> {
         let mut progress = Progress::default();
         while self.tick() < target {
             let tick = self.tick() + 1;
@@ -527,6 +536,10 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
                 clock.open_us = clock.open_us.max(cutoff.saturating_add(1));
             }
             progress.ticks += 1;
+            if yielding && drained.stop.is_some() {
+                progress.stopped = drained.stop;
+                break;
+            }
         }
         if progress.ticks == 0 {
             self.events.clear();
@@ -635,7 +648,7 @@ where
             self.halt(Pause::Focus, at);
             return Ok(Progress::default());
         }
-        let progress = self.run(target, Some(at))?;
+        let progress = self.run(target, Some(at), false)?;
         self.settle(at);
         self.life = Life::Paused(Pause::Focus);
         Ok(progress)

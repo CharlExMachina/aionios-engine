@@ -1,7 +1,7 @@
 mod input;
 mod session;
 
-pub use input::{Commands, Live, Mapper, Played, Script, Timed, Untimed};
+pub use input::{Commands, Flow, Live, Mapper, Played, Script, Timed, Untimed};
 pub use session::Session;
 
 use aion_core::Game;
@@ -130,6 +130,7 @@ pub struct Counters {
 pub struct Progress {
     pub ticks: u64,
     pub dropped: usize,
+    pub stopped: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

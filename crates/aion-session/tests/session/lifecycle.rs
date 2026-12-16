@@ -226,9 +226,13 @@ fn a_demo_mapper_that_drops_gameplay_keeps_the_script_and_owes_no_rest() {
     impl aion_session::Mapper for Menu {
         type Command = Cmd;
         type Change = Key;
-        fn map(&mut self, change: Key, out: &mut aion_session::Commands<'_, Cmd>) {
-            self.keys.map(change, out);
+        fn map(
+            &mut self,
+            change: Key,
+            out: &mut aion_session::Commands<'_, Cmd>,
+        ) -> aion_session::Flow {
             self.shortcuts.push(change);
+            self.keys.map(change, out)
         }
         fn clear(&mut self) {
             self.keys.clear();

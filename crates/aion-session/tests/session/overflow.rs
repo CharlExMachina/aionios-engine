@@ -1,7 +1,7 @@
 use crate::common::*;
 use aion_core::Game;
 use aion_recovery::Phase;
-use aion_session::{Commands, Config, Counters, Mapper, Pause, Refused, Session, Timed};
+use aion_session::{Commands, Config, Counters, Flow, Mapper, Pause, Refused, Session, Timed};
 
 #[test]
 fn a_full_tick_refuses_the_input_and_rests_every_held_control_once() {
@@ -143,7 +143,7 @@ struct Glide;
 impl Mapper for Glide {
     type Command = Cmd;
     type Change = Cmd;
-    fn map(&mut self, change: Cmd, out: &mut Commands<'_, Cmd>) {
+    fn map(&mut self, change: Cmd, out: &mut Commands<'_, Cmd>) -> Flow {
         match (change, out.last_mut()) {
             (Cmd::Steer(a), Some(Cmd::Steer(b))) => *b = a,
             (Cmd::Mark(n), Some(Cmd::Mark(m))) => {
@@ -152,6 +152,7 @@ impl Mapper for Glide {
             }
             (change, _) => out.push(change),
         }
+        Flow::Continue
     }
     fn clear(&mut self) {}
 }

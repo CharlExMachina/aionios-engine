@@ -1,7 +1,7 @@
 use crate::common::*;
 use aion_replay::{Digest, Recording, Tape};
 use aion_session::{
-    Commands, Config, Counters, Mapper, Pause, Played, Progress, Refused, Session, Timed,
+    Commands, Config, Counters, Flow, Mapper, Pause, Played, Progress, Refused, Session, Timed,
 };
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
@@ -247,9 +247,10 @@ struct Tally(Vec<Key>);
 impl Mapper for Tally {
     type Command = Cmd;
     type Change = Key;
-    fn map(&mut self, change: Key, out: &mut Commands<'_, Cmd>) {
+    fn map(&mut self, change: Key, out: &mut Commands<'_, Cmd>) -> Flow {
         self.0.push(change);
         out.push(Cmd::Press);
+        Flow::Continue
     }
     fn clear(&mut self) {}
 }
