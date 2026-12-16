@@ -611,6 +611,24 @@ fn c8_gravestones() {
         "x.md",
         "A workspace holds work, and now and then, case by case, just one shack.\n",
     )]);
+    t.control(&[(
+        p,
+        "fn main() {\n    let frames = [1];\n    for &now in &frames {\n        let _ = now;\n    }\n}\n",
+    )]);
+    t.control(&[
+        ("tools/x.py", "for now in [1]:\n    print(now)\n"),
+        ("x.md", "Run `python3 tools/x.py`.\n"),
+    ]);
+    t.plant(
+        &[(
+            p,
+            &format!(
+                "fn main() {{\n    let _ = \"a\nb {}\";\n}}\n",
+                join(&["fo", "r now"])
+            ),
+        )],
+        &[(Rule::Gravestone, p, 3)],
+    );
     t.plant(
         &[("x.md", &format!("Pinned at {}.\n", join(&["868d", "495"])))],
         &[(Rule::Gravestone, "x.md", 1)],

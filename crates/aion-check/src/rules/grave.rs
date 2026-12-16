@@ -1,4 +1,5 @@
-use crate::files::{Kind, Tree};
+use crate::files::{Kind, Tree, Unit};
+use crate::lex::T;
 use crate::words::{Word, runs, words};
 use crate::{Finding, Rule};
 
@@ -127,6 +128,36 @@ fn resolve(dir: &str, target: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+fn tokenized(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Rust
+            | Kind::Js
+            | Kind::Wgsl
+            | Kind::C
+            | Kind::Shell
+            | Kind::Python
+            | Kind::Toml
+            | Kind::Css
+    )
+}
+
+fn phrase_lines(u: &Unit, phrases: &[Vec<Pat>]) -> Vec<u32> {
+    if !tokenized(u.kind) {
+        return hits(&words(&u.lexed.code), phrases);
+    }
+    u.lexed
+        .tokens
+        .iter()
+        .filter(|x| x.kind == T::Ident || x.kind == T::Str)
+        .flat_map(|x| {
+            hits(&words(&x.text), phrases)
+                .into_iter()
+                .map(move |l| x.line + l - 1)
+        })
+        .collect()
+}
+
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     let mut phrases = compile(PHRASES);
     let names = compile(PHRASES);
@@ -137,7 +168,7 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
         if u.kind == Kind::Data || u.pinned || u.lockfile() {
             continue;
         }
-        for line in hits(&words(&u.lexed.code), &phrases) {
+        for line in phrase_lines(u, &phrases) {
             out.push(Finding::new(Rule::Gravestone, &u.path, line));
         }
         if u.kind != Kind::Markdown {
