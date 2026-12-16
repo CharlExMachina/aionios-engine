@@ -23,8 +23,7 @@ fn a_preview_shows_pending_commands_without_touching_the_committed_tick() {
     s.step().unwrap();
     let mut batch = vec![Cmd::Press, Cmd::Mark(5), Cmd::Release];
     batch.extend((0..100).flat_map(|n| [Cmd::Mark(n), Cmd::Mark(-n)]));
-    let mut twin = edit::<Lamp<4096>>(0);
-    *twin.hooks_mut() = script(vec![(1, batch)]);
+    let mut twin = replay::<Lamp<4096>>(vec![(1, batch)]);
     twin.step().unwrap();
     assert_eq!(s.digest(), twin.digest());
 

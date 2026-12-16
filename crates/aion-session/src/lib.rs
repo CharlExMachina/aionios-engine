@@ -3,7 +3,7 @@
 mod input;
 mod session;
 
-pub use input::{Commands, Mapper, Timed, Untimed};
+pub use input::{Commands, Live, Mapper, Played, Script, Timed, Untimed};
 pub use session::Session;
 
 use aion_core::Game;
@@ -24,9 +24,6 @@ pub trait Controls:
 }
 
 pub trait Hooks<G: Game> {
-    fn script(&mut self, tick: u64, commands: &mut Vec<G::Command>) {
-        let _ = (tick, commands);
-    }
     fn committed(&mut self, tick: u64, state: &G::State, events: &[G::Event], last: bool) {
         let _ = (tick, state, events, last);
     }

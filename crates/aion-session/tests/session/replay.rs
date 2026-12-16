@@ -1,7 +1,7 @@
 use crate::common::*;
 use crate::schedule::drive;
 use aion_replay::Recording;
-use aion_session::{Config, RecordError, Session, Untimed};
+use aion_session::{Config, Played, RecordError, Session, Untimed};
 
 #[test]
 fn the_live_chain_equals_the_replayed_recording_at_every_observed_tick() {
@@ -19,11 +19,14 @@ fn the_live_chain_equals_the_replayed_recording_at_every_observed_tick() {
     assert!(decoded.checkpoints().count() >= 1);
     decoded.replay::<Lamp<3>>(end / 2, end).unwrap();
 
-    let mut playback = edit::<Lamp<3>>(0);
-    *playback.hooks_mut() = Stage {
-        tape: Some(decoded.tape().clone()),
-        seen: Vec::new(),
-    };
+    let mut playback: Replay<Lamp<3>> = Session::new(
+        World::default(),
+        0,
+        Config::of::<Lamp<3>>(),
+        Played(decoded.tape().clone()),
+        Stage::default(),
+    )
+    .unwrap();
     while playback.tick() < end {
         playback.step().unwrap();
         assert_eq!(Some(playback.digest()), decoded.digest(playback.tick()));
@@ -73,14 +76,23 @@ fn one_large_tick_does_not_make_later_batches_expensive() {
         s.submit(Cmd::Mark(n)).unwrap();
     }
     s.step().unwrap();
-    *s.hooks_mut() = script(vec![(2, (0..5000).map(Cmd::Mark).collect())]);
-    s.step().unwrap();
     for _ in 0..10 {
         s.submit(Cmd::Mark(1)).unwrap();
         s.step().unwrap();
     }
     let lengths: usize = s.batches().iter().map(|(_, b)| b.len()).sum();
     let retained: usize = s.batches().iter().map(|(_, b)| b.capacity()).sum();
-    assert_eq!(lengths, 4096 + 5000 + 10);
+    assert_eq!(lengths, 4096 + 10);
+    assert_eq!(retained, lengths);
+
+    let mut batches = vec![(1, (0..5000).map(Cmd::Mark).collect())];
+    batches.extend((2..12).map(|t| (t, vec![Cmd::Mark(1)])));
+    let mut p = replay::<Lamp<4096>>(batches);
+    for _ in 0..11 {
+        p.step().unwrap();
+    }
+    let lengths: usize = p.batches().iter().map(|(_, b)| b.len()).sum();
+    let retained: usize = p.batches().iter().map(|(_, b)| b.capacity()).sum();
+    assert_eq!(lengths, 5000 + 10);
     assert_eq!(retained, lengths);
 }

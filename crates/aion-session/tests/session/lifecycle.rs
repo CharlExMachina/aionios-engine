@@ -1,5 +1,5 @@
 use crate::common::*;
-use aion_session::{Config, Pause, Progress, Refused, Session, Timed, Untimed};
+use aion_session::{Config, Pause, Progress, Refused, Session, Untimed};
 
 fn holding() -> World {
     World {
@@ -141,8 +141,7 @@ fn a_resumed_clock_never_starts_before_the_input_epoch() {
 
 #[test]
 fn scripted_holds_are_not_rested_by_pauses_losses_or_focus_loss() {
-    let mut s = live::<Lamp<8>, 16>(World::default(), 0);
-    *s.hooks_mut() = script(vec![(1, vec![Cmd::Steer(1), Cmd::Press])]);
+    let mut s = demo::<Lamp<8>, _>(Keys::default(), vec![(1, vec![Cmd::Steer(1), Cmd::Press])]);
     s.step().unwrap();
     s.pause(Pause::Player, 10).unwrap();
     assert!(s.unpause(20));
@@ -156,19 +155,79 @@ fn scripted_holds_are_not_rested_by_pauses_losses_or_focus_loss() {
 }
 
 #[test]
+fn a_live_tap_in_a_scripted_session_leaves_the_script_hold_alone() {
+    let mut s = demo::<Lamp<8>, _>(Keys::default(), vec![(1, vec![Cmd::Steer(1)])]);
+    s.push(0, 10, 10, Key::Down(0)).unwrap();
+    s.push(0, 20, 20, Key::Up(0)).unwrap();
+    let loss = s.lost(s.gate().epoch(), 9_000).unwrap();
+    assert_eq!((loss.progress.ticks, loss.rested), (1, 0));
+    assert!(s.pending().is_empty());
+    let e = loss.ticket.epoch;
+    assert!(s.frame_ready(e, 1) && s.resume(e, 9_001));
+    s.step().unwrap();
+    assert_eq!(s.state().x, 2);
+    assert_eq!(s.state().presses, 0, "live gameplay never enters a script");
+    assert_eq!(s.batches(), &[(1, vec![Cmd::Steer(1)])]);
+
+    let mut t = demo::<Lamp<8>, _>(
+        Keys::default(),
+        vec![(1, vec![Cmd::Steer(1)]), (2, vec![Cmd::Steer(0)])],
+    );
+    t.push(0, 10, 10, Key::Down(0)).unwrap();
+    t.advance(2 * TICK_US + 1).unwrap();
+    t.pause(Pause::Player, 2 * TICK_US + 2).unwrap();
+    let loss = t.lost(t.gate().epoch(), 2 * TICK_US + 3).unwrap();
+    assert_eq!(loss.rested, 0);
+    assert!(t.pending().is_empty());
+    assert!(!t.state().held && t.state().axis == 0);
+}
+
+#[test]
+fn a_restart_never_rewinds_behind_a_lifecycle_stamp_at_tick_zero() {
+    let mut s = live::<Lamp<4096>, 16>(World::default(), 0);
+    s.pause(Pause::Player, 500_000).unwrap();
+    assert!(s.unpause(500_001));
+    assert!(
+        !s.start_clock(1_000),
+        "only a fresh clock starts at a frame"
+    );
+    assert_eq!(s.advance(20_000).unwrap().ticks, 0);
+    assert_eq!(s.advance(500_001 + TICK_US + 1).unwrap().ticks, 1);
+
+    let mut u = edit::<Lamp<4096>>(0);
+    u.pause(Pause::Player, 50_000).unwrap();
+    assert!(u.unpause(3_000));
+    assert_eq!(u.advance(20_000).unwrap().ticks, 0);
+    assert_eq!(u.advance(50_000 + TICK_US + 1).unwrap().ticks, 1);
+
+    let mut l = edit::<Lamp<4096>>(0);
+    let loss = l.lost(l.gate().epoch(), 5_000).unwrap();
+    assert!(l.frame_ready(loss.ticket.epoch, 0) && l.resume(loss.ticket.epoch, 2_000));
+    assert_eq!(l.advance(12_000).unwrap().ticks, 0);
+    let mut m = live::<Lamp<4096>, 16>(World::default(), 0);
+    let loss = m.lost(m.gate().epoch(), 5_000).unwrap();
+    assert!(m.frame_ready(loss.ticket.epoch, 0) && m.resume(loss.ticket.epoch, 2_000));
+    assert_eq!(m.advance(12_000).unwrap().ticks, 0);
+
+    let mut r = live::<Lamp<4096>, 16>(World::default(), 0);
+    assert_eq!(r.advance(100_000).unwrap().ticks, 12);
+    r.pause(Pause::Player, 50_000).unwrap();
+    assert!(r.unpause(60_000));
+    assert_eq!(r.advance(100_000).unwrap().ticks, 0, "a late pause stamp");
+}
+
+#[test]
 fn a_demo_mapper_that_drops_gameplay_keeps_the_script_and_owes_no_rest() {
     #[derive(Default)]
-    struct Demo {
+    struct Menu {
         keys: Keys,
         shortcuts: Vec<Key>,
     }
-    impl aion_session::Mapper for Demo {
+    impl aion_session::Mapper for Menu {
         type Command = Cmd;
         type Change = Key;
-        fn map(&mut self, change: Key, _: &mut aion_session::Commands<'_, Cmd>) {
-            let mut dropped = Vec::new();
-            self.keys
-                .map(change, &mut aion_session::Commands::new(&mut dropped));
+        fn map(&mut self, change: Key, out: &mut aion_session::Commands<'_, Cmd>) {
+            self.keys.map(change, out);
             self.shortcuts.push(change);
         }
         fn clear(&mut self) {
@@ -176,18 +235,14 @@ fn a_demo_mapper_that_drops_gameplay_keeps_the_script_and_owes_no_rest() {
             self.shortcuts.clear();
         }
     }
-    let mut s: Session<Lamp<8>, Timed<Demo, 16, 4>, Stage> = Session::new(
-        World::default(),
-        0,
-        Config::of::<Lamp<8>>(),
-        Timed::new(Demo::default()),
-        script(vec![(1, vec![Cmd::Steer(1)]), (3, vec![Cmd::Steer(0)])]),
-    )
-    .unwrap();
+    let mut s = demo::<Lamp<8>, _>(
+        Menu::default(),
+        vec![(1, vec![Cmd::Steer(1)]), (3, vec![Cmd::Steer(0)])],
+    );
     s.push(0, 10, 10, Key::Down(0)).unwrap();
     s.advance(TICK_US + 1).unwrap();
     assert_eq!(s.mapper().shortcuts, [Key::Down(0)]);
-    s.mapper_mut().shortcuts.clear();
+    s.mapper_mut().unwrap().shortcuts.clear();
     s.lost(s.gate().epoch(), TICK_US + 2).unwrap();
     assert!(s.pending().is_empty());
     let e = s.gate().epoch();

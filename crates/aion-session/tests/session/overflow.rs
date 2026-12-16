@@ -113,8 +113,7 @@ fn a_mapping_overflow_isolates_its_tick_and_reports_the_dropped_samples() {
 
 #[test]
 fn scripted_commands_are_sealed_and_never_capped() {
-    let mut s = edit::<Lamp<8>>(0);
-    *s.hooks_mut() = script(vec![(1, (0..20).map(Cmd::Mark).collect())]);
+    let mut s = replay::<Lamp<8>>(vec![(1, (0..20).map(Cmd::Mark).collect())]);
     s.step().unwrap();
     assert_eq!(s.state().marks, 190);
     assert_eq!(s.counters().overflows, 0);
@@ -229,6 +228,7 @@ fn a_mapper_fed_outside_the_session_reaches_no_tick() {
     s.pause(Pause::Player, 0).unwrap();
     let mut ignored = Vec::new();
     s.mapper_mut()
+        .unwrap()
         .map(Key::Down(0), &mut Commands::new(&mut ignored));
     assert_eq!(ignored, [Cmd::Press]);
     assert!(s.unpause(10));

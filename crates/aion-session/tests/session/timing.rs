@@ -153,24 +153,95 @@ fn the_clock_starts_at_the_first_frame_and_samples_are_conditioned() {
     );
 }
 
+fn hz(rate: u32) -> NonZeroU32 {
+    NonZeroU32::new(rate).unwrap()
+}
+
 #[test]
-fn a_rate_change_keeps_the_fraction_of_the_current_tick() {
+fn a_rate_change_near_the_origin_keeps_the_exact_phase() {
     let mut s = live::<Lamp<4096>, 16>(World::default(), 0);
-    let half = TICK_US / 2;
-    for f in 1..=100 {
+    s.advance(4_000).unwrap();
+    assert_eq!(s.alpha(), 480_000);
+    assert_eq!(s.set_rate(hz(60), 4_000).unwrap().ticks, 0);
+    assert_eq!(s.alpha(), 480_000);
+    assert_eq!(s.advance(12_666).unwrap().ticks, 0);
+    assert_eq!(s.advance(12_667).unwrap().ticks, 1);
+    assert_eq!(s.alpha(), 20);
+}
+
+#[test]
+fn setting_the_same_rate_changes_no_timing() {
+    let mut s = live::<Lamp<4096>, 16>(World::default(), 0);
+    for f in 1..=101 {
         s.advance(f * 10_000).unwrap();
     }
-    assert_eq!(s.advance(1_000_000 + half).unwrap().ticks, 0);
-    assert_eq!(s.tick(), 120);
-    let alpha = s.alpha();
-    assert!((499_000..501_000).contains(&alpha), "{alpha}");
-    let slow = NonZeroU32::new(60).unwrap();
-    assert_eq!(s.set_rate(slow, 1_000_000 + half).unwrap().ticks, 0);
-    assert!(s.alpha().abs_diff(alpha) < 1_000, "{}", s.alpha());
-    let next = 1_000_000 + half + 8_335;
-    assert_eq!(s.advance(next - 1).unwrap().ticks, 0);
-    assert_eq!(s.advance(next).unwrap().ticks, 1);
-    assert_eq!(s.advance(next + 16_667).unwrap().ticks, 1);
+    assert_eq!(s.alpha(), 200_000);
+    s.set_rate(hz(HZ), 1_010_000).unwrap();
+    assert_eq!(s.alpha(), 200_000);
+    s.advance(1_025_000).unwrap();
+    assert_eq!(s.tick(), 123);
+}
+
+#[test]
+fn repeated_rate_changes_track_the_exact_elapsed_ticks() {
+    for seed in 0..64 {
+        let mut rng = Rng(seed);
+        let mut s = edit::<Lamp<4096>>(0);
+        let mut same = edit::<Lamp<4096>>(0);
+        let (mut rate, mut now, mut units) = (u64::from(HZ), 0u64, 0u64);
+        for _ in 0..200 {
+            let dt = rng.below(20_000);
+            now += dt;
+            units += dt * rate;
+            if rng.below(3) == 0 {
+                rate = [1, 7, 30, 60, 90, 120, 144, 240][rng.below(8) as usize];
+                s.set_rate(hz(rate as u32), now).unwrap();
+                same.set_rate(hz(HZ), now).unwrap();
+            } else {
+                s.advance(now).unwrap();
+                same.advance(now).unwrap();
+            }
+            assert_eq!(s.tick(), units / 1_000_000, "seed {seed} at {now}");
+            assert_eq!(u64::from(s.alpha()), units % 1_000_000);
+            assert_eq!(same.tick(), now * u64::from(HZ) / 1_000_000);
+        }
+    }
+}
+
+#[test]
+fn input_on_an_exact_boundary_after_a_rate_change_joins_that_tick() {
+    let run = |stamp: u64| {
+        let mut s = live::<Lamp<4096>, 16>(World::default(), 0);
+        s.set_rate(hz(100), 5_000).unwrap();
+        s.push(1, stamp, stamp, Key::Down(1)).unwrap();
+        s.advance(9_000).unwrap();
+        s.advance(30_000).unwrap();
+        s.batches()[0].0
+    };
+    assert_eq!(run(9_000), 1);
+    assert_eq!(run(9_001), 2);
+}
+
+#[test]
+fn a_sample_at_an_already_sealed_cutoff_is_late() {
+    let run = |seal_first: bool| {
+        let mut s = live::<Lamp<4096>, 16>(World::default(), 0);
+        if seal_first {
+            s.advance(25_000).unwrap();
+        }
+        s.push(0, 25_000, 25_000, Key::Down(0)).unwrap();
+        s.advance(25_000).unwrap();
+        s.advance(35_000).unwrap();
+        (s.batches()[0].0, s.counters().late)
+    };
+    assert_eq!(run(false), (3, 0));
+    assert_eq!(run(true), (4, 1));
+
+    let mut s = live::<Lamp<4096>, 16>(World::default(), 0);
+    s.pause(Pause::Player, 25_000).unwrap();
+    assert!(s.unpause(30_000));
+    s.push(0, 30_000, 30_000, Key::Down(0)).unwrap();
+    assert_eq!(s.counters().late, 0, "a fresh epoch's origin is open");
 }
 
 #[test]

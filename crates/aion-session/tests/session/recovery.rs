@@ -1,6 +1,6 @@
 use crate::common::*;
 use aion_recovery::{Path, Phase};
-use aion_session::{Config, Controls, Hooks, Pause, Refused, Session, Untimed};
+use aion_session::{Config, Controls, Hooks, Pause, Played, Refused, Script, Session, Untimed};
 
 #[test]
 fn a_loss_freezes_rests_and_resumes_only_in_order_without_time_debt() {
@@ -107,9 +107,10 @@ impl aion_core::Game for Fragile {
     const RULES: &'static str = "fragile/1";
     type State = Brittle;
     type Command = u32;
-    type Event = ();
-    fn step(state: &mut Brittle, commands: &[u32], _: &mut Vec<()>) {
+    type Event = u32;
+    fn step(state: &mut Brittle, commands: &[u32], events: &mut Vec<u32>) {
         state.0 += commands.iter().sum::<u32>();
+        events.push(state.0);
     }
 }
 impl Controls for Fragile {
@@ -117,26 +118,41 @@ impl Controls for Fragile {
     fn rest(_: &Brittle, _: &[u32], _: &mut Vec<u32>) {}
 }
 
-#[derive(Default)]
-struct Feed {
-    at: Vec<(u64, u32)>,
-    seen: Vec<u64>,
-}
-impl Hooks<Fragile> for Feed {
-    fn script(&mut self, tick: u64, commands: &mut Vec<u32>) {
-        commands.extend(self.at.iter().filter(|(t, _)| *t == tick).map(|(_, c)| *c));
-    }
-    fn committed(&mut self, tick: u64, _: &Brittle, _: &[()], _: bool) {
-        self.seen.push(tick);
+struct Feed(Vec<(u64, u32)>);
+impl Script<u32> for Feed {
+    fn commands(&self, tick: u64, out: &mut Vec<u32>) {
+        out.extend(self.0.iter().filter(|(t, _)| *t == tick).map(|(_, c)| *c));
     }
 }
 
-fn fragile(at: Vec<(u64, u32)>) -> Session<Fragile, Untimed, Feed> {
-    let feed = Feed {
-        at,
-        seen: Vec::new(),
-    };
-    Session::new(Brittle(0), 0, Config::of::<Fragile>(), Untimed, feed).unwrap()
+#[derive(Default)]
+struct Seen(Vec<u64>);
+impl Hooks<Fragile> for Seen {
+    fn committed(&mut self, tick: u64, _: &Brittle, _: &[u32], _: bool) {
+        self.0.push(tick);
+    }
+}
+
+fn fragile(at: Vec<(u64, u32)>) -> Session<Fragile, Played<Feed>, Seen> {
+    Session::new(
+        Brittle(0),
+        0,
+        Config::of::<Fragile>(),
+        Played(Feed(at)),
+        Seen::default(),
+    )
+    .unwrap()
+}
+
+fn edits() -> Session<Fragile, Untimed, Seen> {
+    Session::new(
+        Brittle(0),
+        0,
+        Config::of::<Fragile>(),
+        Untimed,
+        Seen::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -148,7 +164,7 @@ fn a_fault_publishes_nothing_and_stops_every_transition() {
     let fault = s.advance(4 * 16_667).unwrap_err();
     assert!(matches!(fault, Refused::Fault(_)));
     assert_eq!((s.tick(), s.state()), (2, &Brittle(1)));
-    assert_eq!(s.hooks().seen, [1, 2]);
+    assert_eq!(s.hooks().0, [1, 2]);
     assert!(
         s.pending().is_empty(),
         "the faulted tick's script is not pending"
@@ -160,7 +176,6 @@ fn a_fault_publishes_nothing_and_stops_every_transition() {
     assert_eq!(recording.tape().ticks(), 2);
     assert_eq!(s.shown(), (&Brittle(1), &[][..]));
 
-    assert_eq!(s.submit(1), Err(fault.clone()));
     assert_eq!(s.step(), Err(fault.clone()));
     assert_eq!(s.advance(1_000_000), Err(fault.clone()));
     assert_eq!(s.pause(Pause::Player, 0), Err(fault.clone()));
@@ -168,25 +183,54 @@ fn a_fault_publishes_nothing_and_stops_every_transition() {
         s.set_rate(core::num::NonZeroU32::MIN, 0),
         Err(fault.clone())
     );
+    assert!(s.hooks_mut().is_err());
     assert!(!s.unpause(0));
     assert_eq!(s.lost(s.gate().epoch(), 0), Err(fault));
     assert!(!s.exhausted(s.gate().epoch()));
     assert_eq!((s.tick(), s.digest()), (2, digest));
+    assert_eq!(s.hooks().0, [1, 2]);
     assert!(
         Session::new(
             Brittle(3),
             0,
             Config::of::<Fragile>(),
             Untimed,
-            Feed::default()
+            Seen::default()
         )
         .is_err()
     );
 }
 
 #[test]
+fn a_fault_keeps_the_events_of_the_last_good_commit() {
+    let mut s = edits();
+    s.submit(1).unwrap();
+    s.step().unwrap();
+    assert_eq!(s.events(), &[(1, 1)]);
+    s.submit(4).unwrap();
+    assert!(matches!(s.step(), Err(Refused::Fault(_))));
+    assert_eq!(
+        s.events(),
+        &[(1, 1)],
+        "an immediate fault keeps the last output"
+    );
+    assert_eq!(s.submit(1), Err(s.step().unwrap_err()));
+
+    let mut t = fragile(vec![(2, 1), (4, 5)]);
+    assert_eq!(t.advance(16_667).unwrap().ticks, 1);
+    assert_eq!(t.events(), &[(1, 0)]);
+    assert!(matches!(t.advance(4 * 16_667), Err(Refused::Fault(_))));
+    assert_eq!(
+        t.events(),
+        &[(2, 1), (3, 1)],
+        "a later fault keeps the prefix"
+    );
+    assert_eq!(t.hooks().0, [1, 2, 3]);
+}
+
+#[test]
 fn a_fault_while_paused_leaves_the_pause_unchangeable() {
-    let mut s = fragile(vec![]);
+    let mut s = edits();
     s.pause(Pause::Player, 0).unwrap();
     s.submit(4).unwrap();
     assert!(matches!(s.step(), Err(Refused::Fault(_))));

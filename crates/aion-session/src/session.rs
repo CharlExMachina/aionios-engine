@@ -1,26 +1,65 @@
-use crate::input::{Input, Pending, Timed, Untimed};
+use crate::input::{Input, Pending, Source, Timed, Untimed};
 use crate::{
     Config, Controls, Counters, Hooks, Loss, Mapper, Pause, Progress, RecordError, Refused,
 };
 use aion_core::Runtime;
-use aion_input::{Rejected, Timeline};
+use aion_input::Rejected;
 use aion_recovery::{Epoch, Gate, Phase};
 use aion_replay::{Chain, Digest, Recording, Tape};
 use core::num::NonZeroU32;
 
+const US: u64 = 1_000_000;
+
 struct Clock {
-    line: Timeline,
+    rate: NonZeroU32,
+    origin_us: u64,
+    tick: u64,
+    phase: u64,
     last_us: u64,
-    alpha: u32,
+    open_us: u64,
+    fresh: bool,
 }
 
 impl Clock {
-    fn new(rate: NonZeroU32, origin_us: u64, tick: u64) -> Self {
+    fn new(rate: NonZeroU32, origin_us: u64, tick: u64, fresh: bool) -> Self {
         Self {
-            line: Timeline::new(rate, origin_us, tick),
+            rate,
+            origin_us,
+            tick,
+            phase: 0,
             last_us: origin_us,
-            alpha: 0,
+            open_us: origin_us,
+            fresh,
         }
+    }
+    fn units(&self, at_us: u64) -> u64 {
+        let elapsed = at_us.saturating_sub(self.origin_us);
+        self.phase
+            .saturating_add(elapsed.saturating_mul(u64::from(self.rate.get())))
+    }
+    fn through(&self, at_us: u64) -> u64 {
+        self.tick.saturating_add(self.units(at_us) / US)
+    }
+    fn covering(&self, at_us: u64) -> u64 {
+        self.tick.saturating_add(self.units(at_us).div_ceil(US))
+    }
+    fn cutoff(&self, tick: u64) -> u64 {
+        let units = tick
+            .saturating_sub(self.tick)
+            .saturating_mul(US)
+            .saturating_sub(self.phase);
+        self.origin_us
+            .saturating_add(units / u64::from(self.rate.get()))
+    }
+    fn alpha(&self) -> u32 {
+        (self.units(self.last_us) % US) as u32
+    }
+    fn rebase(&mut self, rate: NonZeroU32) {
+        let units = self.units(self.last_us);
+        self.tick = self.tick.saturating_add(units / US);
+        self.phase = units % US;
+        self.origin_us = self.last_us;
+        self.rate = rate;
     }
 }
 
@@ -60,6 +99,7 @@ pub struct Session<G: Controls, I, H> {
     events: Vec<(u64, G::Event)>,
     record: Record<G::Command>,
     counters: Counters,
+    floor_us: u64,
 }
 
 impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
@@ -77,7 +117,9 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         let runtime = Runtime::<G>::new(initial.clone());
         let chain = Chain::new(&runtime)?;
         let mut spare = Vec::new();
-        G::rest(&initial, &[], &mut spare);
+        if I::LIVE {
+            G::rest(&initial, &[], &mut spare);
+        }
         let owed = !spare.is_empty();
         spare.clear();
         input.start(now_us);
@@ -94,7 +136,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
             initial,
             chain,
             gate: Gate::new(),
-            life: Life::Running(Clock::new(config.rate, now_us, 0)),
+            life: Life::Running(Clock::new(config.rate, now_us, 0, true)),
             input,
             hooks,
             pending: Pending {
@@ -110,6 +152,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
                 truncated: false,
             },
             counters: Counters::default(),
+            floor_us: now_us,
         })
     }
 
@@ -150,7 +193,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
     }
     pub fn alpha(&self) -> u32 {
         match &self.life {
-            Life::Running(c) => c.alpha,
+            Life::Running(c) => c.alpha(),
             _ => 0,
         }
     }
@@ -166,8 +209,9 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
     pub fn hooks(&self) -> &H {
         &self.hooks
     }
-    pub fn hooks_mut(&mut self) -> &mut H {
-        &mut self.hooks
+    pub fn hooks_mut(&mut self) -> Result<&mut H, Refused> {
+        self.live()?;
+        Ok(&mut self.hooks)
     }
 
     pub fn recording(&self) -> Result<Recording<G::State, G::Command>, RecordError> {
@@ -188,16 +232,23 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         if self.tick() != 0 || !self.gate.accepts_input() {
             return false;
         }
+        let floor = self.floor_us;
         let Life::Running(clock) = &mut self.life else {
             return false;
         };
-        *clock = Clock::new(self.rate, now_us, 0);
+        if !clock.fresh {
+            return false;
+        }
+        let origin = now_us.max(floor);
+        *clock = Clock::new(self.rate, origin, 0, false);
+        self.floor_us = origin;
         true
     }
 
     pub fn advance(&mut self, now_us: u64) -> Result<Progress, Refused> {
         let last_us = self.running()?.last_us;
         let now = now_us.max(last_us);
+        self.floor_us = self.floor_us.max(now);
         if now - last_us > self.config.max_gap_us {
             self.events.clear();
             self.counters.stalls += 1;
@@ -208,37 +259,24 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
             return Err(Refused::Suspended);
         };
         clock.last_us = now;
-        clock.alpha = clock.line.fraction(now);
-        let target = clock.line.through(now);
-        self.events.clear();
+        let target = clock.through(now);
         self.run(target, None)
     }
 
     pub fn step(&mut self) -> Result<Progress, Refused> {
         self.ready()?;
-        self.events.clear();
         self.run(self.tick().saturating_add(1), None)
     }
 
     pub fn set_rate(&mut self, rate: NonZeroU32, now_us: u64) -> Result<Progress, Refused> {
-        if let Life::Faulted(e) = &self.life {
-            return Err(Refused::Fault(e.clone()));
-        }
+        self.live()?;
         let progress = match self.life {
             Life::Running(_) => self.advance(now_us)?,
             _ => Progress::default(),
         };
         self.rate = rate;
-        let tick = self.tick();
         if let Life::Running(clock) = &mut self.life {
-            let now = clock.last_us;
-            let origin = if clock.line.through(now) == tick {
-                now.saturating_sub(u64::from(clock.line.fraction(now)) / u64::from(rate.get()))
-            } else {
-                now
-            };
-            clock.line = Timeline::new(rate, origin, tick);
-            clock.alpha = clock.line.fraction(now);
+            clock.rebase(rate);
         }
         Ok(progress)
     }
@@ -254,12 +292,12 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
                 *p = Some(reason);
                 return Ok(Progress::default());
             }
-            Life::Running(clock) => (clock.last_us, clock.line.through(at_us)),
+            Life::Running(clock) => (clock.last_us, clock.through(at_us)),
         };
-        self.events.clear();
         let progress = if at_us > last_us && at_us - last_us <= self.config.max_gap_us {
             self.run(target, None)?
         } else {
+            self.events.clear();
             Progress::default()
         };
         self.halt(reason, at_us);
@@ -292,12 +330,14 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         }
         let mut progress = Progress::default();
         if let Life::Running(clock) = &self.life {
-            let (last_us, target) = (clock.last_us, clock.line.through(at_us));
-            self.events.clear();
+            let (last_us, target) = (clock.last_us, clock.through(at_us));
             if at_us > last_us && at_us - last_us <= self.config.max_gap_us {
                 progress = self.run(target, None)?;
+            } else {
+                self.events.clear();
             }
         }
+        self.settle(at_us);
         let ticket = self
             .gate
             .lost(epoch, self.tick(), at_us / 1000)
@@ -342,6 +382,13 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         !matches!(self.life, Life::Faulted(_)) && self.gate.exhausted(epoch)
     }
 
+    fn live(&self) -> Result<(), Refused> {
+        match &self.life {
+            Life::Faulted(e) => Err(Refused::Fault(e.clone())),
+            _ => Ok(()),
+        }
+    }
+
     fn ready(&self) -> Result<(), Refused> {
         match &self.life {
             Life::Faulted(e) => Err(Refused::Fault(e.clone())),
@@ -361,12 +408,21 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
 
     fn cutoff(&self, tick: u64) -> u64 {
         match &self.life {
-            Life::Running(clock) => clock.line.cutoff(tick),
+            Life::Running(clock) => clock.cutoff(tick),
             _ => 0,
         }
     }
 
+    fn settle(&mut self, at_us: u64) {
+        let last_us = match &self.life {
+            Life::Running(clock) => clock.last_us,
+            _ => 0,
+        };
+        self.floor_us = self.floor_us.max(at_us).max(last_us);
+    }
+
     fn halt(&mut self, reason: Pause, at_us: u64) {
+        self.settle(at_us);
         self.counters.discarded += self.input.end_epoch(at_us) as u64;
         if I::RESTS_ON_PAUSE {
             self.rest();
@@ -375,9 +431,10 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
     }
 
     fn reanchor(&mut self, now_us: u64) {
-        let origin = now_us.max(self.input.floor_us());
+        let origin = now_us.max(self.floor_us).max(self.input.floor_us());
+        self.floor_us = origin;
         self.counters.discarded += self.input.end_epoch(origin) as u64;
-        self.life = Life::Running(Clock::new(self.rate, origin, self.tick()));
+        self.life = Life::Running(Clock::new(self.rate, origin, self.tick(), false));
     }
 
     fn overflow(&mut self, discarded: usize) -> Refused {
@@ -465,15 +522,21 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
                 self.counters.discarded += self.input.end_epoch(cutoff) as u64;
                 self.rest();
             }
-            self.commit(tick, last)?;
+            self.commit(tick, last, progress.ticks == 0)?;
+            if let Life::Running(clock) = &mut self.life {
+                clock.open_us = clock.open_us.max(cutoff.saturating_add(1));
+            }
             progress.ticks += 1;
+        }
+        if progress.ticks == 0 {
+            self.events.clear();
         }
         Ok(progress)
     }
 
-    fn commit(&mut self, tick: u64, last: bool) -> Result<(), Refused> {
+    fn commit(&mut self, tick: u64, last: bool, first: bool) -> Result<(), Refused> {
         let live = self.pending.list.len();
-        self.hooks.script(tick, &mut self.spare);
+        self.input.script(tick, &mut self.spare);
         self.pending.list.append(&mut self.spare);
         let mut next = Runtime::<G>::from_checkpoint(self.tick(), self.runtime.state().clone());
         next.step(&self.pending.list);
@@ -484,6 +547,9 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         }
         self.runtime = next;
         self.counters.peak_pending = self.counters.peak_pending.max(self.pending.list.len());
+        if first {
+            self.events.clear();
+        }
         for event in self.runtime.events() {
             self.events.push((tick, event.clone()));
         }
@@ -518,10 +584,12 @@ impl<G: Controls, H: Hooks<G>> Session<G, Untimed, H> {
     }
 }
 
-impl<G, M, const QUEUE: usize, const SOURCES: usize, H> Session<G, Timed<M, QUEUE, SOURCES>, H>
+impl<G, M, const QUEUE: usize, const SOURCES: usize, P, H>
+    Session<G, Timed<M, QUEUE, SOURCES, P>, H>
 where
     G: Controls,
     M: Mapper<Command = G::Command>,
+    P: Source<G::Command>,
     H: Hooks<G>,
 {
     pub fn push(
@@ -531,12 +599,12 @@ where
         now_us: u64,
         change: M::Change,
     ) -> Result<(), Refused> {
-        let sealed_us = self.running()?.line.cutoff(self.tick());
+        let open_us = self.running()?.open_us;
         let at = at_us.min(now_us);
         if at < self.input.epoch_us {
             return Err(Refused::OldEpoch);
         }
-        let late = at < sealed_us;
+        let late = at < open_us;
         match self.input.queue.push(source, at, change) {
             Ok(clamped) => {
                 self.counters.samples += 1;
@@ -561,19 +629,14 @@ where
             return Err(Refused::OldEpoch);
         }
         let stalled = at.saturating_sub(clock.last_us) > self.config.max_gap_us;
-        let through = clock.line.through(at);
-        let first = if clock.line.cutoff(through) == at {
-            through
-        } else {
-            through.saturating_add(1)
-        };
-        let target = first.max(self.tick().saturating_add(1));
-        self.events.clear();
+        let target = clock.covering(at).max(self.tick().saturating_add(1));
         if stalled {
+            self.events.clear();
             self.halt(Pause::Focus, at);
             return Ok(Progress::default());
         }
         let progress = self.run(target, Some(at))?;
+        self.settle(at);
         self.life = Life::Paused(Pause::Focus);
         Ok(progress)
     }
@@ -581,8 +644,9 @@ where
     pub fn mapper(&self) -> &M {
         &self.input.mapper
     }
-    pub fn mapper_mut(&mut self) -> &mut M {
-        &mut self.input.mapper
+    pub fn mapper_mut(&mut self) -> Result<&mut M, Refused> {
+        self.live()?;
+        Ok(&mut self.input.mapper)
     }
     pub fn input_epoch_us(&self) -> u64 {
         self.input.epoch_us

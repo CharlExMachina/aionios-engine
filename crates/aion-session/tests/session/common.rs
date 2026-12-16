@@ -1,7 +1,7 @@
 use aion_core::Game;
 use aion_input::{Edge, Hold};
 use aion_replay::Tape;
-use aion_session::{Commands, Config, Controls, Hooks, Mapper, Session, Timed, Untimed};
+use aion_session::{Commands, Config, Controls, Hooks, Mapper, Played, Session, Timed, Untimed};
 use serde::{Deserialize, Serialize};
 
 pub const HZ: u32 = 120;
@@ -188,16 +188,10 @@ impl Mapper for Keys {
 
 #[derive(Default)]
 pub struct Stage {
-    pub tape: Option<Tape<Cmd>>,
     pub seen: Vec<(u64, i64, usize, bool)>,
 }
 
 impl<G: Game<State = World, Command = Cmd, Event = Ev>> Hooks<G> for Stage {
-    fn script(&mut self, tick: u64, commands: &mut Vec<Cmd>) {
-        if let Some(tape) = &self.tape {
-            commands.extend_from_slice(tape.at(tick));
-        }
-    }
     fn committed(&mut self, tick: u64, state: &World, events: &[Ev], last: bool) {
         self.seen.push((tick, state.x, events.len(), last));
     }
@@ -205,6 +199,8 @@ impl<G: Game<State = World, Command = Cmd, Event = Ev>> Hooks<G> for Stage {
 
 pub type Live<G, const QUEUE: usize = 16> = Session<G, Timed<Keys, QUEUE, 4>, Stage>;
 pub type Edit<G> = Session<G, Untimed, Stage>;
+pub type Replay<G> = Session<G, Played<Tape<Cmd>>, Stage>;
+pub type Demo<G, M = Keys> = Session<G, Timed<M, 16, 4, Played<Tape<Cmd>>>, Stage>;
 
 pub fn live<G: Controls<State = World, Command = Cmd, Event = Ev>, const QUEUE: usize>(
     initial: World,
@@ -231,12 +227,39 @@ pub fn edit<G: Controls<State = World, Command = Cmd, Event = Ev>>(now: u64) -> 
     .unwrap()
 }
 
-pub fn script(batches: Vec<(u64, Vec<Cmd>)>) -> Stage {
+pub fn tape(batches: Vec<(u64, Vec<Cmd>)>) -> Tape<Cmd> {
     let ticks = batches.last().map_or(0, |b| b.0);
-    Stage {
-        tape: Some(Tape::new(ticks, batches).unwrap()),
-        seen: Vec::new(),
-    }
+    Tape::new(ticks, batches).unwrap()
+}
+
+pub fn replay<G: Controls<State = World, Command = Cmd, Event = Ev>>(
+    batches: Vec<(u64, Vec<Cmd>)>,
+) -> Replay<G> {
+    Session::new(
+        World::default(),
+        0,
+        Config::of::<G>(),
+        Played(tape(batches)),
+        Stage::default(),
+    )
+    .unwrap()
+}
+
+pub fn demo<
+    G: Controls<State = World, Command = Cmd, Event = Ev>,
+    M: Mapper<Command = Cmd, Change = Key>,
+>(
+    mapper: M,
+    batches: Vec<(u64, Vec<Cmd>)>,
+) -> Demo<G, M> {
+    Session::new(
+        World::default(),
+        0,
+        Config::of::<G>(),
+        Timed::played(mapper, tape(batches)),
+        Stage::default(),
+    )
+    .unwrap()
 }
 
 pub struct Rng(pub u64);
