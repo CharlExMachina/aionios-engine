@@ -560,6 +560,16 @@ fn c8_gravestones() {
         join(&["Ast", "ra"]),
         join(&["Cla", "ude"]),
         join(&["target/ne", "on"]),
+        join(&["wor", "karound"]),
+        join(&["Wor", "karounds"]),
+        join(&["work a", "round"]),
+        join(&["ha", "ck"]),
+        join(&["Ha", "cky"]),
+        join(&["tempor", "ary"]),
+        join(&["Tempor", "arily"]),
+        join(&["for n", "ow"]),
+        join(&["just in c", "ase"]),
+        join(&["Just **in** c", "ase"]),
     ];
     for phrase in &phrases {
         t.plant(
@@ -578,6 +588,29 @@ fn c8_gravestones() {
         )],
         &[(Rule::Gravestone, p, 2)],
     );
+    for (ident, string) in [
+        (join(&["wor", "karound_flag"]), join(&["a ha", "ck"])),
+        (join(&["fo", "rNow"]), join(&["tempor", "ary"])),
+        (join(&["just_in_c", "ase"]), join(&["work-a", "round"])),
+    ] {
+        t.plant(
+            &[(
+                p,
+                &format!(
+                    "fn main() {{\n    let {ident} = \"{string}\";\n    let _ = {ident};\n}}\n"
+                ),
+            )],
+            &[
+                (Rule::Gravestone, p, 2),
+                (Rule::Gravestone, p, 2),
+                (Rule::Gravestone, p, 3),
+            ],
+        );
+    }
+    t.control(&[(
+        "x.md",
+        "A workspace holds work, and now and then, case by case, just one shack.\n",
+    )]);
     t.plant(
         &[("x.md", &format!("Pinned at {}.\n", join(&["868d", "495"])))],
         &[(Rule::Gravestone, "x.md", 1)],

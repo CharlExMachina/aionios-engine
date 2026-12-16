@@ -23,6 +23,12 @@ const PHRASES: &[&[&str]] = &[
     &["ol", "d format"],
     &["rev", "iew %f"],
     &["vk", "g %n"],
+    &["wor", "karound*"],
+    &["work a", "round*"],
+    &["ha", "ck*"],
+    &["tempor", "ar*"],
+    &["fo", "r now"],
+    &["jus", "t in case"],
 ];
 const ATTRIBUTIONS: &[&[&str]] = &[
     &["gemi", "ni ne", "on"],
