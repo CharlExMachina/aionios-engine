@@ -10,7 +10,10 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-const RING: usize = 8;
+// A burst of eleven present submissions can precede the first readback
+// on a ProMotion display. Bound the asynchronous backlog without stalling.
+const RING: usize = 16;
+const _: () = assert!(RING <= u32::BITS as usize);
 const FINISHED: u8 = 3;
 const MAPPING: u8 = 4;
 const FREE: u8 = 0;
