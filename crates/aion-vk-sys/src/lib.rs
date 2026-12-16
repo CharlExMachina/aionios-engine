@@ -42,8 +42,10 @@
 //!
 //! # Guarantees
 //!
-//! Struct and union layouts, enum values and constants are checked against
-//! the C headers of the same Vulkan version by `tests/abi.rs`; the generated
+//! `tests/abi.rs` checks against the C headers of the same Vulkan version:
+//! struct and union sizes and alignments, every member's offset, size and
+//! type, the packing of the bitfield words, every `PFN_*` command and
+//! callback signature, and every enum value and constant. The generated
 //! sources are checked against the generator by `tests/regenerate.rs`.
 
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
