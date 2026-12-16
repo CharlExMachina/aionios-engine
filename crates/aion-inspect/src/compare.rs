@@ -1,5 +1,3 @@
-//! Compare matching SDR passes. Report coverage separately from color, so a
-//! missing object cannot appear accurate just because its background matches.
 use crate::{heat, percentile, save_maps};
 use aion_color::difference::{delta_e_2000, lab_from_srgb};
 use anyhow::{Result, ensure};

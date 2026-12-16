@@ -1,5 +1,3 @@
-//! Compare matched, scene-linear Rec.709 indirect radiance buffers.
-//! Motion comparisons need a reprojected previous image or a locked camera.
 use crate::{heat, json, percentile, save_maps};
 use aion_color::{Rgb, y709};
 use anyhow::{Result, ensure};

@@ -28,6 +28,18 @@ For web presentation, [the extended display helper](../crates/aion-color/web/out
 
 The display host must handle encoding exactly once. A GPU that can render floating-point pixels has demonstrated only an intermediate format.
 
+### Reference functions
+
+`aion-color` holds CPU reference functions for display, capture and inspection. The simulation never uses them.
+
+- `to_srgb` and `from_srgb` follow IEC 61966-2-1. The linear segment extends below zero so negative diagnostic values survive a round trip.
+- `from_pq` is the BT.2100 PQ EOTF in cd/m². It returns NaN for a code outside `[0,1]`, infinities included, so a malformed signal never passes a check. `to_pq` does the same for light outside 0–10,000 cd/m².
+- The Rec.709, P3 and Rec.2020 matrices share a D65 white. `gamut_2020` names the smallest of the three triangles that contains a Rec.2020 colour and allows for matrix round-off at the primaries. Brightness limits are a separate check.
+- `output::Signal::Srgb` is encoded sRGB, meant for a plain UNORM attachment so nothing encodes twice. `Signal::Pq2020` is full-range PQ with Rec.2020 primaries. `Signal::ScRgb` is linear Rec.709 with 1.0 at 80 cd/m².
+- `View::SDR` keeps SDR code values unchanged up to 1. Its levels are relative, since the nits of an SDR display are unknown. `View::hdr` rejects an sRGB signal, a paper white below 1, a peak above 10,000 cd/m², non-finite levels and any peak that is not above paper white after narrowing to `f32`, so a GPU shoulder never divides by zero.
+- `video` converts to BT.2100 non-constant-luminance Y′CbCr, ten-bit limited range, D65. Chroma is averaged over each 2×2 cell in nonlinear code space before quantization, for centered 4:2:0. Decoding keeps the overshoot that legal-range PQ can produce at chroma edges. The mastering target is a creative choice, independent of the display's brightness.
+- `difference` computes D65 CIELAB and CIEDE2000 with unit weights for matched SDR images. Both inputs are encoded sRGB in `[0,1]` with the same white; no D50 or chromatic adaptation is applied. Hue angles are in degrees, including the discontinuity at 180°. HDR signals are compared in their original luminance domain instead.
+
 ## Capture contract
 
 Declare the encoding explicitly. Linear modes and GI require floating-point RGB OpenEXR. PQ accepts 16-bit RGB PNG or float EXR. Use 8- or 16-bit RGB PNG for sRGB. The tools reject ordinary screenshots labeled as HDR. For light measurements alpha is ignored. Supply composited or separate opaque passes, with no premultiplication left to undo. The reader does not inspect ICC profiles or infer a transfer function. JPEG, video-range PQ and HLG need external decoding first.
@@ -73,7 +85,7 @@ Use matched size, lighting, camera and sample locations. The inputs are 8-bit sR
 
 ### Inspecting indirect illumination
 
-The lab writes untonemapped direct, indirect, combined, albedo, normals and depth EXRs plus a visibility image and a guard mask. The scene has a finite area emitter, diffuse surfaces, colored walls, two occluders and a completely separated compartment. Integration uses explicit emitter sampling with shadow rays and one cosine-distributed bounce. A high-sample CPU solution still has sampling error. Only the sealed compartment has a known zero solution. The emitter and wall tests are intentionally separate.
+The lab writes untonemapped direct, indirect, combined, albedo, normals and depth EXRs plus a visibility image and a guard mask. The scene has a finite area emitter, diffuse surfaces, colored walls, two occluders and a completely separated compartment. Integration uses explicit emitter sampling with shadow rays and one cosine-distributed bounce. Each secondary ray starts at a point already offset along the surface normal and applies no second near cutoff, so a blocker where two surfaces meet still occludes. A high-sample CPU solution still has sampling error. Only the sealed compartment has a known zero solution. The emitter and wall tests are intentionally separate. `display-2020.exr` is a synthetic display-linear Rec.2020 signal: the lab maps the beauty pass to 203 cd/m² paper white with headroom up to 1,000 cd/m². That exposure is a choice for the test and says nothing about a measured display.
 
 Use matched **indirect-only** images for GI. The analyzer assumes scene-linear Rec.709 components in the same units, geometry, view and exposure. Compare EXR values before tonemapping. Inspect the other passes to distinguish a missing surface or normal from a lighting defect.
 
@@ -89,7 +101,7 @@ The normalized RGB error is the square root of total squared component differenc
 
 ## Reproduce the acceptance tests
 
-`sh tools/check-lighting.sh` runs both positive and negative controls, including a single over-peak pixel and an injected light leak.
+`sh tools/check-lighting.sh` runs both positive and negative controls, including a single over-peak pixel and an injected light leak. It needs only a CPU.
 
 This suite can validate a signal in GPU memory. To certify output, also verify the surface format, OS color space and metadata, monitor transitions, reference-white settings, power and peak headroom. Use calibrated physical instrumentation to measure what the panel emits. Test SDR fallback separately. No pixel metric here certifies those stages.
 

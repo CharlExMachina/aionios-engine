@@ -1,5 +1,4 @@
 #!/bin/sh
-# Positive and negative controls. This check needs a CPU only.
 set -eu
 cd "$(dirname "$0")/.."
 out=${1:-artifacts/lighting}
