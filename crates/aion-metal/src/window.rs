@@ -12,6 +12,12 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CAMetalLayer;
 
+use crate::keycode;
+use aion_present::event::WindowEvent;
+
+/// The AppKit event as this host has always delivered it. Use
+/// [`Event::portable`] or [`Window::poll_portable`] for the API-neutral
+/// [`WindowEvent`] with physical [`aion_present::Key`] codes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// `code` is the macOS virtual key code; `text` the produced characters.
@@ -28,20 +34,49 @@ pub enum Event {
     /// Command-Q or the close button.
     Quit,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Down,
-    Drag,
-    Up,
+/// Pointer phase. The same type as [`aion_present::PointerPhase`].
+pub use aion_present::event::PointerPhase as Phase;
+
+/// The event's own AppKit time in microseconds since system startup
+/// ([`aion_present::TimeDomain::MachAbsolute`], the clock read by
+/// [`host_time_us`]). Focus and window transitions use their observation
+/// time. Bindings use this only to order local input, never as simulation
+/// state. The same generic record as [`aion_present::Timed`].
+pub type Timed = aion_present::event::Timed<Event>;
+
+/// Now, in the time domain of [`Timed::at_us`]: `NSProcessInfo` system
+/// uptime in microseconds.
+pub fn host_time_us() -> u64 {
+    (objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1e6).round() as u64
 }
 
-/// The event's own AppKit time in microseconds since system startup.
-/// Focus and window transitions use their observation time. Bindings use
-/// this only to order local input, never as simulation state.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Timed {
-    pub event: Event,
-    pub at_us: u64,
+impl Event {
+    /// The API-neutral event. Key codes are mapped with [`keycode::key`];
+    /// unknown codes become [`aion_present::Key::Unidentified`] and keep the
+    /// native code for diagnostics.
+    pub fn portable(&self) -> WindowEvent {
+        match self {
+            Self::Key {
+                code,
+                down,
+                repeat,
+                text,
+            } => WindowEvent::Key {
+                key: keycode::key(*code).unwrap_or(aion_present::Key::Unidentified),
+                native: u32::from(*code),
+                down: *down,
+                repeat: *repeat,
+                text: text.clone(),
+            },
+            Self::Pointer { x, y, phase } => WindowEvent::Pointer {
+                x: *x,
+                y: *y,
+                phase: *phase,
+            },
+            Self::Focus(f) => WindowEvent::Focus(*f),
+            Self::Quit => WindowEvent::Quit,
+        }
+    }
 }
 
 pub struct Window {
@@ -217,8 +252,20 @@ impl Window {
         events
     }
 
+    /// Same as [`host_time_us`].
     pub fn uptime_us() -> u64 {
-        (objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1e6).round() as u64
+        host_time_us()
+    }
+
+    /// Drain events as API-neutral [`WindowEvent`]s with the same
+    /// timestamps and order as [`Window::poll_timed`].
+    pub fn poll_portable(&mut self, mut emit: impl FnMut(aion_present::Timed)) {
+        self.poll_timed(|t| {
+            emit(aion_present::Timed {
+                event: t.event.portable(),
+                at_us: t.at_us,
+            })
+        });
     }
 
     /// Drain events without allocating a second vector. A host should

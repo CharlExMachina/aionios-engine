@@ -3,8 +3,16 @@
 //! Every reason for not using it is recorded, and the outcome is only an
 //! observation for this surface, screen and OS setting. Re-run it whenever
 //! the window changes screens or the reported headroom changes.
+//!
+//! The selection rule itself (paper on reference white, shoulder to
+//! `min(headroom, peak / paper)`, the 1.001 headroom threshold) is shared
+//! with every backend in [`aion_present::hdr`].
 use aion_color::output::{Signal as ColorSignal, View};
+use aion_present::hdr::{self, Decline, Encoding, OutputReport};
+use aion_present::verify::Reference;
 use wgpu as gpu;
+
+pub use aion_present::hdr::Preferences;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -21,23 +29,11 @@ impl Signal {
             Self::Sdr => "sdr-srgb",
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Preferences {
-    /// Opt out with `false` for a deliberate SDR session.
-    pub hdr: bool,
-    /// Reference (diffuse paper) white in cd/m², BT.2408 style.
-    pub paper_nits: f64,
-    /// Content peak in cd/m². The shoulder never exceeds the display headroom.
-    pub peak_nits: f64,
-}
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            hdr: true,
-            paper_nits: 203.,
-            peak_nits: 1000.,
+    /// The API-neutral encoding this signal writes.
+    pub const fn encoding(self) -> Encoding {
+        match self {
+            Self::Edr => Encoding::ExtendedLinear,
+            Self::Sdr => Encoding::Sdr,
         }
     }
 }
@@ -73,10 +69,31 @@ impl Output {
     /// The result is exactly what the present pass must write to the drawable
     /// (before the drawable format's quantisation).
     pub fn reference(&self, rgb: [f64; 3]) -> [f64; 3] {
-        let rgb = rgb.map(|v| if v.is_finite() { v.max(0.) } else { 0. });
-        match self.signal {
-            Signal::Sdr => View::SDR.encode(rgb),
-            Signal::Edr => self.view.encode(rgb).map(|v| v * 80. / self.view.paper()),
+        self.target().encode(rgb)
+    }
+
+    /// The API-neutral transform the present pass must apply, for
+    /// [`aion_present::verify`].
+    pub fn target(&self) -> Reference {
+        Reference {
+            encoding: self.signal.encoding(),
+            view: self.view,
+        }
+    }
+
+    /// The API-neutral output report. EDR reports a headroom ratio (the
+    /// potential headroom), not luminances.
+    pub fn report(&self) -> OutputReport {
+        let hdr = self.signal == Signal::Edr;
+        OutputReport {
+            output: None,
+            signal: self.signal.encoding(),
+            reference_nits: None,
+            target_peak_nits: None,
+            headroom: self.headroom.potential.map(f64::from),
+            paper_nits: if hdr { self.view.paper() } else { 1. },
+            peak_relative: self.peak_relative,
+            reasons: self.reasons.clone(),
         }
     }
 }
@@ -114,37 +131,37 @@ pub fn negotiate(surface: &gpu::Surface<'_>, adapter: &gpu::Adapter, prefs: Pref
     } else if float.is_none() {
         reasons.push("surface offers no RGBA16F extended linear sRGB drawable".into());
     } else {
-        match potential {
-            None => reasons.push("display reports no EDR headroom".into()),
-            Some(p) if p.is_nan() || p <= 1.001 => reasons.push(format!(
+        // EDR keeps paper at the requested level; the OS rescales relative
+        // values onto the screen's reference white.
+        match hdr::select(&prefs, potential, ColorSignal::ScRgb, prefs.paper_nits) {
+            Err(Decline::Unknown) => reasons.push("display reports no EDR headroom".into()),
+            Err(Decline::NoHeadroom(p)) => reasons.push(format!(
                 "display headroom {p:.3}x: this screen cannot show values above reference white"
             )),
-            Some(p) => {
-                let peak_relative = p.min(prefs.peak_nits / prefs.paper_nits);
-                if let Some(view) = View::hdr(
-                    ColorSignal::ScRgb,
-                    prefs.paper_nits,
-                    prefs.paper_nits * peak_relative,
-                ) {
-                    reasons.push(format!(
-                        "EDR potential {p:.3}x, current {}, shoulder to {peak_relative:.3}x of {:.0} cd/m² white",
-                        room.current
-                            .map_or("unknown".into(), |c| format!("{c:.3}x")),
-                        prefs.paper_nits
-                    ));
-                    return Output {
-                        signal: Signal::Edr,
-                        format: gpu::TextureFormat::Rgba16Float,
-                        color_space: gpu::SurfaceColorSpace::ExtendedSrgbLinear,
-                        headroom: room,
-                        peak_relative,
-                        view,
-                        reasons,
-                        readable,
-                        present_mode,
-                    };
-                }
-                reasons.push("invalid paper/peak configuration".into());
+            Err(Decline::InvalidLevels) => reasons.push("invalid paper/peak configuration".into()),
+            Ok(hdr::Selection {
+                peak_relative,
+                view,
+                ..
+            }) => {
+                let p = potential.unwrap_or(f64::NAN);
+                reasons.push(format!(
+                    "EDR potential {p:.3}x, current {}, shoulder to {peak_relative:.3}x of {:.0} cd/m² white",
+                    room.current
+                        .map_or("unknown".into(), |c| format!("{c:.3}x")),
+                    prefs.paper_nits
+                ));
+                return Output {
+                    signal: Signal::Edr,
+                    format: gpu::TextureFormat::Rgba16Float,
+                    color_space: gpu::SurfaceColorSpace::ExtendedSrgbLinear,
+                    headroom: room,
+                    peak_relative,
+                    view,
+                    reasons,
+                    readable,
+                    present_mode,
+                };
             }
         }
     }

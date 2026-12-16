@@ -9,15 +9,23 @@
 //!   scene light onto the negotiated drawable, with a CPU reference built on
 //!   `aion_color::output::View` and a readback check of the real drawable.
 //! * [`timing`] collects GPU pass timestamps without stalling the frame loop.
+//! * [`keycode`] maps macOS virtual key codes to portable physical keys.
+//!
+//! API-neutral records (timing, HDR selection, output and capability
+//! reports, portable events, the CPU reference and pixel checks) live in
+//! [`aion_present`], which is re-exported. Items that moved keep their old
+//! paths here as re-exports.
 //!
 //! Simulation crates never import this crate. Presentation consumes sealed,
 //! immutable views of a tick and may be omitted, recreated or fail.
 pub mod device;
 pub mod display;
 pub mod frames;
+pub mod keycode;
 pub mod present;
 pub mod timing;
 #[cfg(target_os = "macos")]
 pub mod window;
 
+pub use aion_present;
 pub use wgpu;

@@ -1,11 +1,18 @@
 //! The final pass onto a negotiated drawable, plus the CPU reference and a
 //! readback check of what was actually written to the presented texture.
+//!
+//! The CPU reference, overlay unpacking, pixel comparison and byte decoding
+//! are API-neutral and live in [`aion_present::verify`]; the items below keep
+//! their `aion_metal::present` paths and behaviour.
 use crate::{
     device::Gpu,
     display::{Output, Signal},
 };
+use aion_present::verify::{self, PixelFormat};
 use anyhow::{Result, bail, ensure};
 use wgpu as gpu;
+
+pub use aion_present::verify::{Overlay, SignalCheck};
 
 pub struct PresentPass {
     pipeline: gpu::RenderPipeline,
@@ -16,38 +23,6 @@ pub struct PresentPass {
 }
 
 pub const SHADER: &str = include_str!("present.wgsl");
-
-/// How an RGBA8 sRGB-coded overlay is composited over the scene.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Overlay {
-    #[default]
-    None,
-    /// Colour codes with straight alpha.
-    Straight,
-    /// Colour codes multiplied by alpha, as left by premultiplied blending.
-    Premultiplied,
-}
-impl Overlay {
-    fn code(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Straight => 1,
-            Self::Premultiplied => 2,
-        }
-    }
-    /// Straight-alpha sRGB codes (0–1) and alpha for an overlay texel.
-    pub fn unpack(self, h: [u8; 4]) -> ([f64; 3], f64) {
-        let a = f64::from(h[3]) / 255.;
-        let c = [0, 1, 2].map(|k| {
-            let v = f64::from(h[k]) / 255.;
-            match self {
-                Self::Premultiplied if a > 0. => v / a,
-                _ => v,
-            }
-        });
-        (c, if self == Self::None { 0. } else { a })
-    }
-}
 
 impl PresentPass {
     pub fn new(gpu: &Gpu, out: &Output) -> Result<Self> {
@@ -233,49 +208,13 @@ fn pollster_block<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
-fn srgb_to_linear(c: f64) -> f64 {
-    aion_color::from_srgb(c)
-}
-
 /// Expected drawable value for a scene pixel and an optional overlay texel.
 pub fn expected(out: &Output, scene: [f32; 4], hud: Option<([u8; 4], Overlay)>) -> [f64; 3] {
-    let mut c = [scene[0], scene[1], scene[2]].map(|v| {
-        if v.is_finite() {
-            f64::from(v).max(0.)
-        } else {
-            0.
-        }
-    });
-    if let Some((h, mode)) = hud {
-        let (o, a) = mode.unpack(h);
-        for k in 0..3 {
-            c[k] += (srgb_to_linear(o[k]) - c[k]) * a;
-        }
-    }
-    out.reference(c)
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SignalCheck {
-    pub pixels: usize,
-    /// SDR: largest difference in 8-bit codes. EDR: largest difference in
-    /// units of the binary16 spacing at the expected value.
-    pub max_error: f64,
-    pub mean_error: f64,
-    pub worst: (u32, u32),
-    /// Largest value written, relative to reference white.
-    pub peak: f64,
-    /// Pixels with any component above reference white.
-    pub above_white: usize,
-    pub pass: bool,
-}
-
-fn half_spacing(v: f64) -> f64 {
-    let v = v.abs().max(6.103_515_625e-5);
-    2f64.powi(v.log2().floor() as i32 - 10)
+    verify::expected(&out.target(), scene, hud)
 }
 
 /// Compare a drawable readback with the CPU transform of the scene readback.
+/// SDR passes within 1 8-bit code, EDR within 4 binary16 spacings.
 pub fn check(
     out: &Output,
     width: u32,
@@ -283,41 +222,7 @@ pub fn check(
     hud: Option<(&[[u8; 4]], Overlay)>,
     drawable: &[[f32; 4]],
 ) -> Result<SignalCheck> {
-    ensure!(
-        scene.len() == drawable.len() && hud.is_none_or(|(h, _)| h.len() == scene.len()),
-        "mismatched readbacks"
-    );
-    let mut r = SignalCheck::default();
-    let mut sum = 0.;
-    for (i, (s, d)) in scene.iter().zip(drawable).enumerate() {
-        let e = expected(out, *s, hud.map(|(h, m)| (h[i], m)));
-        let mut err = 0f64;
-        for k in 0..3 {
-            let actual = f64::from(d[k]);
-            let diff = (actual - e[k]).abs();
-            err = err.max(match out.signal {
-                Signal::Sdr => ((actual * 255.).round() - (e[k] * 255.).round()).abs(),
-                Signal::Edr => diff / half_spacing(e[k]),
-            });
-            r.peak = r.peak.max(actual);
-        }
-        if d[..3].iter().any(|&v| v > 1.0001) {
-            r.above_white += 1;
-        }
-        sum += err;
-        if err > r.max_error {
-            r.max_error = err;
-            r.worst = (i as u32 % width, i as u32 / width);
-        }
-    }
-    r.pixels = scene.len();
-    r.mean_error = sum / r.pixels.max(1) as f64;
-    // GPU pow/divide may differ from f64 by a few ulps before quantisation.
-    r.pass = match out.signal {
-        Signal::Sdr => r.max_error <= 1.,
-        Signal::Edr => r.max_error <= 4.,
-    };
-    Ok(r)
+    Ok(verify::check(&out.target(), width, scene, hud, drawable)?)
 }
 
 /// Copy a single-sample 2D colour texture back to the CPU (blocking).
@@ -325,12 +230,14 @@ pub fn check(
 pub fn read(gpu: &Gpu, texture: &gpu::Texture) -> Result<Vec<[f32; 4]>> {
     use gpu::TextureFormat as F;
     let (w, h) = (texture.width(), texture.height());
-    let bpp = match texture.format() {
-        F::Rgba16Float => 8,
-        F::Rgba32Float => 16,
-        F::Rgba8Unorm | F::Rgba8UnormSrgb | F::Bgra8Unorm | F::Bgra8UnormSrgb => 4,
+    let format = match texture.format() {
+        F::Rgba16Float => PixelFormat::Rgba16Float,
+        F::Rgba32Float => PixelFormat::Rgba32Float,
+        F::Rgba8Unorm | F::Rgba8UnormSrgb => PixelFormat::Rgba8,
+        F::Bgra8Unorm | F::Bgra8UnormSrgb => PixelFormat::Bgra8,
         f => bail!("unsupported readback format {f:?}"),
     };
+    let bpp = format.bytes_per_pixel();
     ensure!(
         texture.usage().contains(gpu::TextureUsages::COPY_SRC) && texture.sample_count() == 1,
         "texture is not copyable"
@@ -363,25 +270,7 @@ pub fn read(gpu: &Gpu, texture: &gpu::Texture) -> Result<Vec<[f32; 4]>> {
     gpu.device.poll(gpu::PollType::wait_indefinitely())?;
     rx.recv()??;
     let data = buffer.slice(..).get_mapped_range()?;
-    let bgra = matches!(texture.format(), F::Bgra8Unorm | F::Bgra8UnormSrgb);
-    let mut out = Vec::with_capacity((w * h) as usize);
-    for row in data.chunks_exact(pitch as usize) {
-        for px in row[..(w * bpp) as usize].chunks_exact(bpp as usize) {
-            let v: [f32; 4] = match bpp {
-                8 => std::array::from_fn(|i| {
-                    half::f16::from_le_bytes([px[i * 2], px[i * 2 + 1]]).to_f32()
-                }),
-                16 => std::array::from_fn(|i| {
-                    f32::from_le_bytes(px[i * 4..i * 4 + 4].try_into().unwrap())
-                }),
-                _ => {
-                    let c: [f32; 4] = std::array::from_fn(|i| f32::from(px[i]) / 255.);
-                    if bgra { [c[2], c[1], c[0], c[3]] } else { c }
-                }
-            };
-            out.push(v);
-        }
-    }
+    let out = verify::decode(&data, w, h, pitch, format)?;
     drop(data);
     buffer.unmap();
     Ok(out)
