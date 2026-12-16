@@ -1,0 +1,231 @@
+use super::crate_dir;
+use crate::files::{Kind, Tree, Unit};
+use crate::lex::T;
+use crate::{Finding, Repo, Rule, json, manifest, policy};
+use std::collections::BTreeMap;
+
+fn lock_rev(source: &str) -> Option<String> {
+    if !source.starts_with("git+") || !source.contains(policy::ENGINE_REPO) {
+        return None;
+    }
+    let at = source.find("rev=")?;
+    Some(
+        source[at + 4..]
+            .split(['#', '&'])
+            .next()
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+fn pins(tree: &Tree, out: &mut Vec<Finding>) {
+    let mut revs: Vec<(String, &str, u32)> = Vec::new();
+    for (u, m) in tree.manifests() {
+        for (header, line) in &m.headers {
+            if header.first().is_some_and(|h| h == "patch") {
+                out.push(Finding::new(Rule::Dependency, &u.path, *line));
+            }
+        }
+        for d in m.deps() {
+            let engine = d
+                .git
+                .as_deref()
+                .is_some_and(|g| g.contains(policy::ENGINE_REPO));
+            if tree.repo == Repo::Engine {
+                if engine {
+                    out.push(Finding::new(Rule::Dependency, &u.path, d.line));
+                }
+                continue;
+            }
+            if let Some(line) = d.moving.filter(|_| engine) {
+                out.push(Finding::new(Rule::Dependency, &u.path, line));
+            }
+            if let Some(line) = d.path.filter(|_| d.package.starts_with("aion-")) {
+                out.push(Finding::new(Rule::Dependency, &u.path, line));
+            }
+            if let Some((rev, line)) = d.rev.filter(|_| engine) {
+                revs.push((rev, &u.path, line));
+            }
+        }
+    }
+    if tree.repo == Repo::Engine {
+        return;
+    }
+    for u in &tree.units {
+        if u.name() == "Cargo.lock" {
+            for x in &u.lexed.tokens {
+                if let Some(rev) = (x.kind == T::Str).then(|| lock_rev(&x.text)).flatten() {
+                    revs.push((rev, &u.path, x.line));
+                }
+            }
+        }
+        if u.name() == "aionios.json"
+            && let Ok(parsed) = json::parse(&u.bytes)
+        {
+            let rev = parsed
+                .value
+                .get("toolchain")
+                .and_then(|t| t.get("revision"))
+                .and_then(json::Value::str);
+            if let Some((rev, line)) = rev {
+                revs.push((rev.to_string(), &u.path, line));
+            }
+        }
+    }
+    let first = revs.first().map(|r| r.0.clone());
+    if revs.iter().any(|r| Some(&r.0) != first.as_ref()) {
+        for (_, path, line) in revs {
+            out.push(Finding::new(Rule::Dependency, path, line));
+        }
+    }
+}
+
+fn locks(tree: &Tree, out: &mut Vec<Finding>) {
+    for u in tree.units.iter().filter(|u| u.name() == "Cargo.lock") {
+        let m = manifest::parse(&u.lexed.tokens);
+        let mut seen: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for e in &m.entries {
+            if e.key == ["package", "name"]
+                && let Some(name) = e.val.str()
+                && (name.starts_with("aion-") || name.starts_with("whisker-"))
+            {
+                seen.entry(name).or_default().push(e.line);
+            }
+        }
+        for lines in seen.values().filter(|l| l.len() > 1) {
+            for &line in lines {
+                out.push(Finding::new(Rule::Dependency, &u.path, line));
+            }
+        }
+    }
+}
+
+fn owner<'a>(dirs: &'a [String], path: &str) -> Option<&'a str> {
+    dirs.iter()
+        .filter(|d| path.starts_with(d.as_str()))
+        .max_by_key(|d| d.len())
+        .map(String::as_str)
+}
+
+fn declared(tree: &Tree, out: &mut Vec<Finding>) {
+    let manifests: Vec<(&Unit, manifest::Manifest)> = tree.manifests().collect();
+    let dirs: Vec<String> = manifests
+        .iter()
+        .filter(|(_, m)| m.has_table("package"))
+        .map(|(u, _)| crate_dir(u.dir()))
+        .collect();
+    let readers: Vec<&Unit> = tree
+        .units
+        .iter()
+        .filter(|u| u.kind != Kind::Data && !u.manifest() && !u.lockfile())
+        .filter(|u| u.text.contains("metadata"))
+        .collect();
+    for (u, m) in &manifests {
+        if !m.has_table("package") {
+            continue;
+        }
+        let dir = crate_dir(u.dir());
+        let idents: Vec<&str> = tree
+            .rust()
+            .filter(|r| owner(&dirs, &r.path) == Some(dir.as_str()))
+            .flat_map(|r| r.lexed.tokens.iter())
+            .filter(|x| x.kind == T::Ident)
+            .map(|x| x.text.as_str())
+            .collect();
+        for d in m.deps() {
+            if d.workspace {
+                continue;
+            }
+            let ident = d.name.replace('-', "_");
+            let used = idents.contains(&ident.as_str())
+                || readers.iter().any(|r| {
+                    r.text.contains(&format!("\"{}\"", d.package))
+                        || r.text.contains(&format!("'{}'", d.package))
+                });
+            if !used {
+                out.push(Finding::new(Rule::Dependency, &u.path, d.line));
+            }
+            let banned = policy::BANNED_CRATES.contains(&d.package.as_str())
+                || (d.package == "wgpu"
+                    && !m
+                        .package()
+                        .is_some_and(|p| policy::WGPU_PACKAGES.contains(&p)));
+            if banned {
+                out.push(Finding::new(Rule::Dependency, &u.path, d.line));
+            }
+        }
+    }
+}
+
+fn glob(pattern: &str, path: &str) -> bool {
+    let p: Vec<&str> = pattern.split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    fn seg(p: &str, s: &str) -> bool {
+        match p.split_once('*') {
+            None => p == s,
+            Some((a, b)) => {
+                s.len() >= a.len() + b.len() && s.starts_with(a) && seg_rest(b, &s[a.len()..])
+            }
+        }
+    }
+    fn seg_rest(b: &str, s: &str) -> bool {
+        if !b.contains('*') {
+            return s.ends_with(b);
+        }
+        (0..=s.len()).any(|k| s.is_char_boundary(k) && seg(b, &s[k..]))
+    }
+    fn walk(p: &[&str], s: &[&str]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => walk(&p[1..], s) || (!s.is_empty() && walk(p, &s[1..])),
+            (Some(a), Some(b)) => seg(a, b) && walk(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    walk(&p, &s)
+}
+
+fn scripts(tree: &Tree, out: &mut Vec<Finding>) {
+    let mut globs: Vec<String> = Vec::new();
+    for u in tree.units.iter().filter(|u| u.name() == "package.json") {
+        let Ok(parsed) = json::parse(&u.bytes) else {
+            continue;
+        };
+        let Some(json::Value::Obj(members)) = parsed.value.get("scripts") else {
+            continue;
+        };
+        for (_, v) in members {
+            for word in v.str().map_or("", |s| s.0).split_whitespace() {
+                let word = word.trim_matches(['"', '\'']);
+                if word.contains('*') {
+                    globs.push(format!(
+                        "{}{}",
+                        crate_dir(u.dir()),
+                        word.trim_start_matches("./")
+                    ));
+                }
+            }
+        }
+    }
+    for u in &tree.units {
+        let ext = u.name().rsplit('.').next().unwrap_or("");
+        if !matches!(ext, "mjs" | "sh" | "py") {
+            continue;
+        }
+        let named = tree
+            .units
+            .iter()
+            .any(|o| o.path != u.path && o.kind != Kind::Data && o.text.contains(u.name()))
+            || globs.iter().any(|g| glob(g, &u.path));
+        if !named {
+            out.push(Finding::new(Rule::Dependency, &u.path, 0));
+        }
+    }
+}
+
+pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
+    pins(tree, out);
+    locks(tree, out);
+    declared(tree, out);
+    scripts(tree, out);
+}
