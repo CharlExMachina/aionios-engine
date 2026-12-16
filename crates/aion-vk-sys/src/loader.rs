@@ -21,6 +21,7 @@ mod sys {
         pub fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         pub fn dlerror() -> *mut c_char;
+        pub fn dlclose(handle: *mut c_void) -> c_int;
     }
 }
 
@@ -67,8 +68,25 @@ impl std::error::Error for LoadError {}
 
 /// The opened Vulkan loader and its global commands.
 ///
-/// The library is never unloaded: instances, devices and function pointers
-/// obtained from it stay valid for the life of the process.
+/// # What stays valid
+///
+/// After a successful load the library is never closed, so the code behind
+/// every function pointer resolved through it stays mapped for the life of
+/// the process. That is the only lifetime this type extends. Vulkan objects
+/// keep their own lifetimes: an instance or device is valid from its creation
+/// until it is destroyed, and a dispatch table loaded for it may only be
+/// called while it is alive.
+///
+/// # What a `Some` slot means
+///
+/// A `Some` command in [`VkEntryFn`], [`VkInstanceFn`] or [`VkDeviceFn`] means
+/// only that the loader or driver returned a pointer for that exact name.
+/// The loader returns pointers for commands whose extension was not enabled
+/// (instance-level lookups of device-extension commands, for example), and
+/// returns nothing for a core command beyond the version in use. Before
+/// calling one, check that the API version, extension (supported *and*
+/// enabled) and feature bits it needs are present, and that the instance or
+/// device the table was loaded for is alive.
 #[derive(Copy, Clone)]
 pub struct VulkanLibrary {
     get_instance_proc_addr: PFN_vkGetInstanceProcAddr,
@@ -94,8 +112,10 @@ impl VulkanLibrary {
     #[cfg(target_os = "linux")]
     pub unsafe fn load_from(library: &CStr) -> Result<Self, LoadError> {
         let name = library.to_string_lossy().into_owned();
-        // SAFETY: `library` is NUL-terminated; dlopen/dlsym/dlerror are
-        // thread-safe in glibc and musl. The returned handle is never closed.
+        // SAFETY: `library` is NUL-terminated; dlopen/dlsym/dlerror/dlclose
+        // are thread-safe in glibc and musl. On success the handle is never
+        // closed (see "What stays valid"); a library without the entry point
+        // is closed before returning, and nothing from it was kept.
         unsafe {
             let handle = sys::dlopen(library.as_ptr(), sys::RTLD_NOW | sys::RTLD_LOCAL);
             if handle.is_null() {
@@ -112,6 +132,7 @@ impl VulkanLibrary {
             }
             let sym = sys::dlsym(handle, c"vkGetInstanceProcAddr".as_ptr());
             if sym.is_null() {
+                sys::dlclose(handle);
                 return Err(LoadError::MissingEntryPoint { library: name });
             }
             let gipa =
@@ -140,8 +161,12 @@ impl VulkanLibrary {
 
     /// Resolve every instance-level command for `instance`.
     ///
+    /// Each slot is `None` when the loader returned NULL for that name; a
+    /// `Some` slot is only a successful lookup (see [`VulkanLibrary`]).
+    ///
     /// # Safety
-    /// `instance` must be a live instance created through this library.
+    /// `instance` must be a live instance created through this library. The
+    /// returned table may only be used while `instance` is alive.
     pub unsafe fn load_instance(&self, instance: VkInstance) -> VkInstanceFn {
         let gipa = self.get_instance_proc_addr;
         // SAFETY: the loader returns NULL or the named command for `instance`.
@@ -151,11 +176,13 @@ impl VulkanLibrary {
 
 /// Resolve every device-level command for `device`.
 ///
-/// Returns `None` when `instance_fn` has no `vkGetDeviceProcAddr`.
+/// Returns `None` when `instance_fn` has no `vkGetDeviceProcAddr`. Each slot
+/// of the table is `None` when the driver returned NULL for that name; a
+/// `Some` slot is only a successful lookup (see [`VulkanLibrary`]).
 ///
 /// # Safety
 /// `device` must be a live device created from the instance `instance_fn` was
-/// loaded for.
+/// loaded for. The returned table may only be used while `device` is alive.
 pub unsafe fn load_device(instance_fn: &VkInstanceFn, device: VkDevice) -> Option<VkDeviceFn> {
     let gdpa: PFN_vkGetDeviceProcAddr = instance_fn.vkGetDeviceProcAddr?;
     // SAFETY: the driver returns NULL or the named command for `device`.

@@ -960,7 +960,7 @@ fn level(ctx: &Ctx, name: &str) -> Result<Level, String> {
 
 fn emit_dispatch(ctx: &Ctx) -> Result<String, String> {
     let mut s = file_start(
-        "Dispatch tables. Every field is `None` when the loader or driver did not return the\n//! command (not supported, or its extension/version not enabled).",
+        "Dispatch tables. A field is `None` when the loader or driver returned NULL for that\n//! exact name. `Some` means only that the lookup succeeded: before calling a command, check\n//! the API version, extension enablement and feature bits it needs, and that the instance or\n//! device the table was loaded for is still alive (see `VulkanLibrary`).",
     );
     let tables = [
         (
@@ -1002,7 +1002,13 @@ fn emit_dispatch(ctx: &Ctx) -> Result<String, String> {
         }
         writeln!(s, "}}").unwrap();
         writeln!(s, "impl {tname} {{").unwrap();
-        writeln!(s, "    /// Resolve every command through `get`; names `get` returns `None` for stay `None`.").unwrap();
+        writeln!(
+            s,
+            "    /// Resolve every command through `get`, by its exact name (aliases have their own"
+        )
+        .unwrap();
+        writeln!(s, "    /// slots and are looked up separately); names `get` returns `None` for stay `None`.").unwrap();
+        writeln!(s, "    /// A `Some` slot is only a successful lookup, not a promise the command may be called.").unwrap();
         writeln!(s, "    ///").unwrap();
         writeln!(s, "    /// # Safety").unwrap();
         writeln!(s, "    /// `get` must return either `None` or a pointer to the command with that exact name,").unwrap();
