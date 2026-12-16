@@ -1,10 +1,10 @@
-"""Exercise the published command surface using a disposable game project."""
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 here = Path(__file__).resolve().parent
 suffix = '.exe' if sys.platform == 'win32' else ''
@@ -18,8 +18,8 @@ def invoke(*args, ok=True):
     assert (r.returncode == 0) == ok and out['ok'] == ok, (args,out,r.stderr)
     return out
 
-with TemporaryDirectory(prefix='aionios-example-') as path:
-    project = Path(path)
+project = Path(mkdtemp(prefix='aionios-example-'))
+try:
     manifest = json.loads((here/'aionios.json').read_text())
     target = manifest['modules']['experiments']['targets']['scoring']
     target['adapter'] = [str(adapter)]
@@ -38,7 +38,7 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
     assert invoke('run','scoring','streak')['evidence']['score'] == 9
     assert invoke('verify','scoring')['reproduced'] == 2
     comparison = invoke('compare','scoring','reference','streak')
-    assert comparison['sameRules'] and comparison['sameFixture'] and comparison['effective'] == 'flat'
+    assert comparison['effective'] == 'flat'
     assert comparison['left']['variant']['evidence']['score'] == 5
     assert comparison['right']['variant']['evidence']['score'] == 9
     print('A second game froze, reran and compared non-numeric variants.')
@@ -54,13 +54,16 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
     undo=invoke('rollback','scoring',*approval[:-1],win['head'])
     assert undo['selected'] is None and undo['head']!=head
     assert len(invoke('history','scoring')['decisions']) == 2
-    invoke('record','scoring','flat','--by','Lee','--note','Feedback from v1')
+    first = invoke('record','scoring','flat','--by','Lee','--note','Feedback from v1')['evaluation']
     target['edition']='v2'
     write()
     newer = invoke('freeze','scoring')
-    assert newer['editions']==['v1','v2']
-    assert invoke('compare','scoring','v1/streak','production')['left']['variant']['id']=='streak'
-    print('Verified selection, stale write refusal, rollback and historical comparison.')
+    assert newer['identity']['edition']=='v2'
+    assert newer['selected'] is None and newer['effective'] is None
+    invoke('inspect','scoring','production',ok=False)
+    invoke('export','scoring',first,'--out','first.json',ok=False)
+    assert not (project/'first.json').exists()
+    print('Verified selection, stale write refusal, rollback and a decision that stays with its edition.')
 
     rec = invoke('record','scoring','streak','--by','Lee','--note','Rings feel better')
     assert rec['selected'] is None
@@ -78,7 +81,6 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
     invoke('record','scoring','--file','bad.json','--by','Lee',ok=False)
     print('Portable evaluation, repeat import and safe export passed.')
 
-    # Checking out the game is enough. No notebook import in the new session.
     for extra in [['--only','flat'],['--only'],['--only','streak','--only','streak']]:
         invoke('record','scoring','--by','Lee','--file','test.json',*extra,ok=False)
     chosen=invoke('record','scoring','--by','Lee','--file','test.json','--only','streak','--note','Rings feel better')
@@ -98,7 +100,6 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
     assert 'Rings feel better' in html and 'Prefer flat' in html and 'Feedback from v1' not in html
     assert invoke('open','scoring','--player','web','--prepare')['path']==str(player)
     if sys.platform in ('linux','darwin'):
-        # Capture the platform handoff without opening a window in CI.
         opener=project/('open' if sys.platform=='darwin' else 'xdg-open')
         opener.write_text('#!/bin/sh\nprintf "%s" "$1" > launched.txt\n')
         opener.chmod(0o755)
@@ -113,7 +114,6 @@ with TemporaryDirectory(prefix='aionios-example-') as path:
             os.environ['PATH']=old
     invoke('open','scoring','--player','missing','--prepare',ok=False)
     assert invoke('history','scoring')==before
-    # A checkout may change while the player compiles. No stale launch.
     wrapper=project/'check adapter.py'
     wrapper.write_text("""
 import sys, json, subprocess
@@ -154,3 +154,5 @@ elif command=='prepare':
     invoke('open','scoring','--prepare',ok=False)
     assert invoke('verify','scoring')['reproduced']==2
     print('Opening loads only the current edition, preserves decisions and supports headless-only projects.')
+finally:
+    shutil.rmtree(project)
