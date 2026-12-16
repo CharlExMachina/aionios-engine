@@ -71,6 +71,7 @@ cargo test --locked -p aion-present
 cargo tree --locked -p aion-present -e normal
 cargo test --locked -p aion-metal
 cargo check --locked --target aarch64-apple-darwin -p aion-metal -p aion-input --all-features --all-targets
+cargo rustdoc --locked -p aion-present -- -W missing-docs
 ```
 
-The tests cover the HDR rule in the table above, the 1.001 threshold and degenerate inputs, report and capability serialisation, present-time ordering, key code uniqueness and round trips, the macOS key table, readback decoding and checks against PQ, extended linear and SDR references with negative controls.
+The tests cover the HDR rule in the table above, the 1.001 threshold and degenerate inputs, invalid preferences, the collected SDR reasons and the KDE downgrade, report and capability serialisation, fallbacks against required features, present-time ordering, wrapping input stamps and clock IDs, key code uniqueness and round trips, HID and ISO fixtures, the macOS key table, per-side modifier sequences, readback decoding and checks against PQ, extended linear and SDR references with negative controls for empty, malformed and non-finite readbacks and for quantised PQ paper white. The macOS window host is type-checked from Linux, not run.
