@@ -1,16 +1,3 @@
-//! CPU reference and pixel comparison for a present pass.
-//!
-//! A backend renders a scene (relative linear Rec.709 light) and optionally
-//! an RGBA8 overlay onto its presented image, reads the scene and the
-//! presented image back, decodes the raw bytes with [`decode`] and compares
-//! them with [`check`]. The expected value of every pixel comes from the
-//! `aion_color` reference transform in f64, so every backend is accepted by
-//! the same arithmetic.
-//!
-//! [`check`] is strict: it refuses empty or malformed layouts with a
-//! [`CheckError`], and any non-finite (or, for PQ, out-of-range) written
-//! value fails the check. A proof can therefore never pass on missing or
-//! corrupt output.
 use crate::hdr::Encoding;
 use aion_color::{
     from_pq,
@@ -19,20 +6,14 @@ use aion_color::{
 };
 use std::fmt;
 
-/// How an RGBA8 sRGB-coded overlay is composited over the scene.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Overlay {
-    /// No overlay: the scene is presented alone and overlay texels are
-    /// ignored.
     #[default]
     None,
-    /// Colour codes with straight alpha.
     Straight,
-    /// Colour codes multiplied by alpha, as left by premultiplied blending.
     Premultiplied,
 }
 impl Overlay {
-    /// The value present shaders receive for this mode (0, 1, 2).
     pub const fn code(self) -> u32 {
         match self {
             Self::None => 0,
@@ -40,9 +21,6 @@ impl Overlay {
             Self::Premultiplied => 2,
         }
     }
-    /// Straight-alpha sRGB codes (0–1) and alpha for an overlay texel.
-    /// Alpha is 0 for [`Overlay::None`]; premultiplied codes with alpha 0
-    /// are returned as stored.
     pub fn unpack(self, h: [u8; 4]) -> ([f64; 3], f64) {
         let a = f64::from(h[3]) / 255.;
         let c = [0, 1, 2].map(|k| {
@@ -56,13 +34,6 @@ impl Overlay {
     }
 }
 
-/// The transform a present pass must apply: the encoding written to the
-/// image and the `aion_color` view that defines the shoulder.
-///
-/// The encoding is always derived from the view ([`Reference::from_view`]),
-/// so the two cannot disagree: an sRGB view means [`Encoding::Sdr`], an
-/// scRGB view [`Encoding::ExtendedLinear`] and a PQ BT.2020 view
-/// [`Encoding::Pq`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reference {
     encoding: Encoding,
@@ -70,10 +41,8 @@ pub struct Reference {
 }
 
 impl Reference {
-    /// The SDR reference: 8-bit sRGB codes through [`View::SDR`].
     pub const SDR: Self = Self::from_view(View::SDR);
 
-    /// The reference for `view`, with the encoding its signal implies.
     pub const fn from_view(view: View) -> Self {
         let encoding = match view.signal() {
             Signal::Srgb => Encoding::Sdr,
@@ -83,20 +52,14 @@ impl Reference {
         Self { encoding, view }
     }
 
-    /// The signal the present pass writes.
     pub const fn encoding(&self) -> Encoding {
         self.encoding
     }
 
-    /// The `aion_color` view that defines the levels and the shoulder.
     pub const fn view(&self) -> View {
         self.view
     }
 
-    /// CPU reference for one pixel of relative linear Rec.709 paint light.
-    /// The result is exactly what the present pass must write to the image
-    /// (before the image format's quantisation). Non-finite and negative
-    /// inputs count as 0.
     pub fn encode(&self, rgb: [f64; 3]) -> [f64; 3] {
         let rgb = rgb.map(|v| if v.is_finite() { v.max(0.) } else { 0. });
         match self.encoding {
@@ -106,7 +69,6 @@ impl Reference {
         }
     }
 
-    /// A written component, relative to reference (paper) white.
     fn relative(&self, v: f64) -> f64 {
         match self.encoding {
             Encoding::Pq => from_pq(v) / self.view.paper(),
@@ -115,9 +77,6 @@ impl Reference {
     }
 }
 
-/// Expected image value for a scene pixel and an optional overlay texel.
-/// Non-finite and negative scene values count as 0 (deliberate
-/// sanitisation of the input, unlike the strict checks on the output).
 pub fn expected(r: &Reference, scene: [f32; 4], hud: Option<([u8; 4], Overlay)>) -> [f64; 3] {
     let mut c = [scene[0], scene[1], scene[2]].map(|v| {
         if v.is_finite() {
@@ -135,52 +94,24 @@ pub fn expected(r: &Reference, scene: [f32; 4], hud: Option<([u8; 4], Overlay)>)
     r.encode(c)
 }
 
-/// The result of [`check`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SignalCheck {
-    /// Pixels compared (every pixel of the readback; never 0 for a result
-    /// returned by [`check`]).
     pub pixels: usize,
-    /// Largest per-pixel error: the largest error of the pixel's three
-    /// colour components. SDR: difference in 8-bit codes. Extended linear:
-    /// difference in units of the binary16 spacing at the expected value.
-    /// PQ: difference in 10-bit codes. Infinite when any written component
-    /// is non-finite (or, for PQ, outside 0–1).
     pub max_error: f64,
-    /// Mean over all pixels of each pixel's largest component error, in the
-    /// same unit as `max_error`.
     pub mean_error: f64,
-    /// Zero-based `(x, y)` of the first pixel with `max_error`, counted from
-    /// the first pixel of the readback in row-major order.
     pub worst: (u32, u32),
-    /// Largest finite value written, relative to reference white (decoded
-    /// from PQ for PQ output, rounding of the stored code included).
     pub peak: f64,
-    /// Pixels with any component above reference white. SDR and extended
-    /// linear: a value above `1.0001` (compared in f32). PQ: a stored 10-bit
-    /// code above the code nearest to paper white.
     pub above_white: usize,
-    /// `max_error` is within the encoding's threshold (see [`check`]).
     pub pass: bool,
 }
 
-/// Why [`check`] refused to compare two readbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckError {
-    /// The scene, image (and overlay) readbacks have different lengths.
     Mismatch,
-    /// The readbacks hold no pixels.
     Empty,
-    /// The row width is 0.
     ZeroWidth,
-    /// The pixel count is not a whole number of rows.
-    IncompleteRows {
-        /// Pixels in each readback.
-        pixels: usize,
-        /// The row width passed to [`check`].
-        width: u32,
-    },
+    IncompleteRows { pixels: usize, width: u32 },
 }
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -205,19 +136,6 @@ fn code_error(actual: f64, expected: f64, max: f64) -> f64 {
     ((actual * max).round() - (expected * max).round()).abs()
 }
 
-/// Compare a presented-image readback with the CPU transform of the scene
-/// readback (and overlay, when one was composited). All slices are
-/// row-major with `width` pixels per row.
-///
-/// Pass thresholds: SDR ≤ 1 8-bit code; extended linear ≤ 4 binary16
-/// spacings (GPU `pow`/divide may differ from f64 by a few ulps before
-/// quantisation); PQ ≤ 1 10-bit code.
-///
-/// Refuses (with a [`CheckError`]) readbacks of different lengths, empty
-/// readbacks, a zero width and a pixel count that is not a whole number of
-/// rows. A written component that is non-finite, or outside 0–1 for PQ,
-/// gives that pixel an infinite error, so the check fails. Non-finite and
-/// negative scene values are sanitised to 0 (see [`expected`]).
 pub fn check(
     r: &Reference,
     width: u32,
@@ -241,8 +159,6 @@ pub fn check(
             width,
         });
     }
-    // The stored code nearest to paper white. Comparing decoded light with
-    // a small margin would count quantised paper white as a highlight.
     let white_code = (to_pq(r.view.paper()) * 1023.).round();
     let mut c = SignalCheck::default();
     let mut sum = 0.;
@@ -288,24 +204,15 @@ pub fn check(
     Ok(c)
 }
 
-/// Layout of one readback texel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
-    /// Four little-endian binary16 values.
     Rgba16Float,
-    /// Four little-endian f32 values.
     Rgba32Float,
-    /// Four 8-bit UNORM codes, RGBA order (sRGB-view formats included: the
-    /// codes are returned as stored, not decoded).
     Rgba8,
-    /// Four 8-bit UNORM codes, BGRA order. Returned as RGBA.
     Bgra8,
-    /// 32-bit little-endian word, R in bits 0–9, G 10–19, B 20–29, A 30–31
-    /// (Vulkan `A2B10G10R10_UNORM_PACK32`).
     Rgb10A2,
 }
 impl PixelFormat {
-    /// Bytes one texel occupies in a readback row.
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
             Self::Rgba16Float => 8,
@@ -315,8 +222,6 @@ impl PixelFormat {
     }
 }
 
-/// The readback buffer is smaller than `pitch * height`, a row is wider
-/// than `pitch`, or the layout's byte counts do not fit in `usize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutError;
 impl fmt::Display for LayoutError {
@@ -326,8 +231,6 @@ impl fmt::Display for LayoutError {
 }
 impl std::error::Error for LayoutError {}
 
-/// Bytes used per row and in total, checked against the buffer length
-/// without overflowing on 32-bit targets.
 fn layout(
     width: usize,
     height: usize,
@@ -343,10 +246,6 @@ fn layout(
     Ok((row, total))
 }
 
-/// Decode a row-pitched readback into RGBA floats. UNORM codes become
-/// `code / max`; floats are returned exactly. Bytes after `width` texels in
-/// a row (row alignment padding) are ignored, as are bytes after `height`
-/// rows. Returns `width * height` texels in row-major order.
 pub fn decode(
     data: &[u8],
     width: u32,
@@ -357,7 +256,6 @@ pub fn decode(
     let bpp = format.bytes_per_pixel() as usize;
     let (w, h, pitch) = (width as usize, height as usize, pitch as usize);
     let (row_bytes, total) = layout(w, h, pitch, bpp, data.len())?;
-    // row_bytes <= pitch, so w * h <= total / bpp and cannot overflow.
     let mut out = Vec::with_capacity(w * h);
     if pitch == 0 {
         return Ok(out);
@@ -479,7 +377,6 @@ mod tests {
         Reference::from_view(View::hdr(Signal::Pq2020, paper, paper * 1000. / 203.).unwrap())
     }
 
-    /// The exact quantised image a correct present pass writes for `scene`.
     fn written(r: &Reference, scene: &[[f32; 4]]) -> Vec<[f32; 4]> {
         scene
             .iter()
@@ -501,14 +398,11 @@ mod tests {
         for r in [sdr(), edr(3.), pq(54.)] {
             let good = written(&r, &px);
             assert!(check(&r, 2, &px, None, &good).unwrap().pass);
-            // Nothing to compare.
             assert!(check(&r, 2, &[], None, &[]).is_err());
-            // Zero width, with and without a wrong pixel (used to panic).
             assert!(check(&r, 0, &px, None, &good).is_err());
             let mut bad = good.clone();
             bad[1][0] = 0.;
             assert!(check(&r, 0, &px, None, &bad).is_err());
-            // Incomplete last row: 4 pixels at width 3, 1 pixel at width 2.
             assert!(check(&r, 3, &px, None, &good).is_err());
             assert!(check(&r, 2, &px[..1], None, &good[..1]).is_err());
         }
@@ -536,7 +430,6 @@ mod tests {
             );
             assert_eq!(c.worst, (0, 0));
         }
-        // Non-finite scene input stays a deliberate 0, not a failure.
         let r = sdr();
         let scene = [[f32::NAN, f32::INFINITY, -1., 1.]];
         let c = check(&r, 1, &scene, None, &[[0., 0., 0., 1.]]).unwrap();
@@ -552,10 +445,8 @@ mod tests {
                 .unwrap()
                 .pass
         );
-        // Rounds to code 0, but no 10-bit code decodes below 0.
         let c = check(&r, 1, &scene, None, &[[-0.0004, 0., 0., 1.]]).unwrap();
         assert!(!c.pass && c.max_error == f64::INFINITY, "{c:?}");
-        // Brightest highlight the view allows: expected code 1023 exactly.
         let top = Reference::from_view(View::hdr(Signal::Pq2020, 203., 10_000.).unwrap());
         let scene = [[1e30, 1e30, 1e30, 1.]];
         let e = expected(&top, scene[0], None);
@@ -583,7 +474,6 @@ mod tests {
             let at = check(&r, 2, &scene, None, &[white(code); 4]).unwrap();
             assert!(at.pass, "{paper} {at:?}");
             assert_eq!(at.above_white, 0, "{paper} {at:?}");
-            // Peak stays the decoded measurement, rounding included.
             let decoded = from_pq(f64::from((code / 1023.) as f32)) / paper;
             assert!((at.peak - decoded).abs() < 1e-12, "{paper} {at:?}");
             let over = check(&r, 2, &scene, None, &[white(code + 1.); 4]).unwrap();
@@ -595,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_above_white_threshold_is_compared_in_f32() {
+    fn linear_above_white_threshold_is_compared_in_f32() {
         let t = 1.0001_f32;
         let below = f32::from_bits(t.to_bits() - 1);
         let above = f32::from_bits(t.to_bits() + 1);
@@ -625,8 +515,6 @@ mod tests {
             assert_eq!(r.encoding().color_signal(), signal);
             assert_eq!(r.view(), view);
         }
-        // A PQ view always scores PQ codes, so a PQ-encoded white passes
-        // and the same light written as scRGB does not.
         let r = pq(203.);
         let scene = [[1., 1., 1., 1.]];
         let code = (aion_color::to_pq(203.) * 1023.).round() / 1023.;
@@ -663,8 +551,6 @@ mod tests {
 
     #[test]
     fn layout_sizes_never_overflow() {
-        // On 64-bit targets u32 inputs cannot overflow; 32-bit targets
-        // (wasm32) can, so the arithmetic is checked on usize directly.
         let max = usize::MAX;
         assert_eq!(layout(max, 1, max, 16, max), Err(LayoutError));
         assert_eq!(layout(1, max, 16, 16, max), Err(LayoutError));
@@ -692,7 +578,6 @@ mod tests {
 
     #[test]
     fn decode_handles_padding_and_every_format() {
-        // Two pixels per row, pitch 12 bytes for 4-byte formats.
         let mut data = vec![0u8; 24];
         data[..4].copy_from_slice(&[10, 20, 30, 255]);
         data[12..16].copy_from_slice(&[1, 2, 3, 4]);
