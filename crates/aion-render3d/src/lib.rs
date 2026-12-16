@@ -3,7 +3,12 @@
 #![forbid(unsafe_code)]
 use anyhow::{Context, Result, ensure};
 pub use wgpu;
+pub mod mesh;
+pub mod output;
 use wgpu as gpu;
+
+/// A three-vertex, full-screen triangle with the standard vs entry point.
+pub const FULLSCREEN_TRIANGLE: &str = include_str!("fullscreen.wgsl");
 
 pub struct Renderer {
     pub device: gpu::Device,
@@ -168,11 +173,7 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
     }
 
-    /// Explicit offline readback. Gameplay never calls this in the render loop.
-    /// Returns linear float components without clamping negative or HDR values.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn read(&self, target: &gpu::Texture) -> Result<Vec<[f32; 4]>> {
-        use std::time::Duration;
+    fn stage_capture(&self, target: &gpu::Texture) -> Result<Capture> {
         let (width, height) = (target.width(), target.height());
         let bpp = match target.format() {
             gpu::TextureFormat::Rgba16Float => 8,
@@ -211,16 +212,78 @@ impl Renderer {
             target.size(),
         );
         let submission = self.queue.submit([encoder.finish()]);
+        #[cfg(target_family = "wasm")]
+        let _ = submission;
+        Ok(Capture {
+            dest,
+            width,
+            height,
+            bpp,
+            pitch,
+            #[cfg(not(target_family = "wasm"))]
+            submission,
+        })
+    }
+
+    /// Offline readback on native hosts. Never block the interactive draw loop.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn read(&self, target: &gpu::Texture) -> Result<Vec<[f32; 4]>> {
+        use std::time::Duration;
+        let capture = self.stage_capture(target)?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let slice = dest.slice(..);
-        slice.map_async(gpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
+        capture
+            .dest
+            .slice(..)
+            .map_async(gpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
         self.device.poll(gpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: Some(capture.submission.clone()),
             timeout: Some(Duration::from_secs(30)),
         })?;
         rx.recv_timeout(Duration::from_secs(5))??;
+        capture.decode()
+    }
+
+    /// The browser owns GPU progress. Yield to its event loop until mapping
+    /// completes. Dropping a pending capture never publishes a partial image.
+    #[cfg(target_family = "wasm")]
+    pub async fn read_async(&self, target: &gpu::Texture) -> Result<Vec<[f32; 4]>> {
+        let capture = self.stage_capture(target)?;
+        let (tx, rx) = futures_channel::oneshot::channel();
+        capture
+            .dest
+            .slice(..)
+            .map_async(gpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        rx.await.context("readback cancelled")??;
+        capture.decode()
+    }
+}
+
+struct Capture {
+    dest: gpu::Buffer,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    pitch: u32,
+    #[cfg(not(target_family = "wasm"))]
+    submission: gpu::SubmissionIndex,
+}
+impl Capture {
+    /// Both paths return the same row order and preserve float components
+    /// outside [0,1]. Strip the device pitch before exposing pixels.
+    fn decode(self) -> Result<Vec<[f32; 4]>> {
+        let Capture {
+            dest,
+            width,
+            height,
+            bpp,
+            pitch,
+            ..
+        } = self;
+        let slice = dest.slice(..);
         let mapped = slice.get_mapped_range()?;
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
         for row in mapped.chunks_exact(pitch as usize) {

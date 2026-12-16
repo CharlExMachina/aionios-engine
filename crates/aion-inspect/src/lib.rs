@@ -6,11 +6,37 @@ use image::{ImageReader, Rgb32FImage, RgbImage};
 use serde::Serialize;
 use std::{fs, path::Path};
 
+pub mod compare;
 pub mod gi;
 pub mod hdr;
 pub mod scene;
+pub mod sequence;
 
 pub fn load(path: &Path) -> Result<Rgb32FImage> {
+    Ok(decode(path)?.into_rgb32f())
+}
+
+/// Require a signal with enough range to support the requested measurement.
+/// In particular a regular screenshot cannot stand in for HDR or GI radiance.
+pub fn load_signal(path: &Path, encoding: hdr::Encoding) -> Result<Rgb32FImage> {
+    use image::ColorType::*;
+    let frame = decode(path)?;
+    let supported = match encoding {
+        hdr::Encoding::Srgb => matches!(frame.color(), Rgb8 | Rgba8 | Rgb16 | Rgba16),
+        hdr::Encoding::Pq2020 => matches!(frame.color(), Rgb16 | Rgba16 | Rgb32F | Rgba32F),
+        _ => matches!(frame.color(), Rgb32F | Rgba32F),
+    };
+    ensure!(
+        supported,
+        "{} contains {:?}, incompatible with {:?}. Use floating-point EXR for linear light, 16-bit RGB PNG or EXR for PQ and RGB PNG for sRGB",
+        path.display(),
+        frame.color(),
+        encoding
+    );
+    Ok(frame.into_rgb32f())
+}
+
+pub fn decode(path: &Path) -> Result<image::DynamicImage> {
     let mut reader = ImageReader::open(path)?.with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
@@ -24,7 +50,7 @@ pub fn load(path: &Path) -> Result<Rgb32FImage> {
         u64::from(frame.width()) * u64::from(frame.height()) <= 36_000_000,
         "frame exceeds inspection budget"
     );
-    Ok(frame.into_rgb32f())
+    Ok(frame)
 }
 
 pub fn json(path: &Path, value: &impl Serialize) -> Result<()> {

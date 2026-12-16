@@ -24,10 +24,10 @@ fn main() -> anyhow::Result<()> {
         "floating-point targets unavailable, cannot certify HDR"
     );
     let fmt = wgpu::TextureFormat::Rgba16Float;
-    let shader = |frag: &str| [include_str!("shaders/fullscreen.wgsl"), frag].join("\n");
+    let shader = |frag: &str| [aion_render3d::FULLSCREEN_TRIANGLE, frag].join("\n");
     let signal_source = shader(include_str!("shaders/signal.wgsl"));
     let signal = pollster::block_on(r.fullscreen("signal", &signal_source, fmt))?;
-    let target = r.target("calibration", 4097, 2, fmt)?;
+    let target = r.target("calibration", 1025, 5, fmt)?;
     r.draw_fullscreen(&signal, &target, None);
     let samples = r.read(&target)?;
     let mut max_error = 0.;
@@ -61,6 +61,44 @@ fn main() -> anyhow::Result<()> {
             .is_err();
     r.draw_fullscreen(&signal, &target, None);
     let unchanged = samples == r.read(&target)?;
+    // Check the final transfer independently from the standalone PQ kernel.
+    // Includes signed and extreme luminance inputs, plus the SDR fallback.
+    use aion_color::output::{Signal, View};
+    let output = pollster::block_on(aion_render3d::output::OutputPass::new(&r))?;
+    let dst = r.target("Output test", 1025, 5, fmt)?;
+    let mut output_checks = vec![];
+    let mut views_ok = true;
+    for view in [
+        View::select(203., &[]),
+        View::hdr(Signal::Pq2020, 203., 1000.).unwrap(),
+        View::hdr(Signal::ScRgb, 203., 1000.).unwrap(),
+    ] {
+        let binding = output.bind(&r, &target, view)?;
+        ensure!(
+            output.draw(&r, &binding, &target).is_err(),
+            "input attachment alias accepted"
+        );
+        output.draw(&r, &binding, &dst)?;
+        let values = r.read(&dst)?;
+        let mut worst = 0_f64;
+        for (rgb, actual) in samples.iter().zip(values) {
+            let expected = view.encode([rgb[0] as f64, rgb[1] as f64, rgb[2] as f64]);
+            ensure!(
+                actual.iter().all(|v| v.is_finite()) && actual[3] == rgb[3],
+                "invalid output pixel"
+            );
+            for i in 0..3 {
+                worst = worst.max((f64::from(actual[i]) - expected[i]).abs());
+            }
+        }
+        let limit = if view.signal() == Signal::ScRgb {
+            0.008
+        } else {
+            1. / 1023.
+        };
+        views_ok &= worst <= limit;
+        output_checks.push(serde_json::json!({"signal":format!("{:?}",view.signal()),"max_error":worst,"limit":limit}));
+    }
     let n = 128;
     let spp = 128;
     let reference_spp = 2048;
@@ -108,6 +146,7 @@ fn main() -> anyhow::Result<()> {
         && regressions == 0
         && rejected
         && unchanged
+        && views_ok
         && metrics.invalid == 0
         && metrics.negative == 0
         && metrics.max_leak_y.is_some_and(|v| v < 1e-6)
@@ -116,7 +155,7 @@ fn main() -> anyhow::Result<()> {
     let evidence = serde_json::json!({
         "passed":passed,"adapter":info,"patch_codes":patches,"ramp_samples":4097,"max_code_error":max_error,
         "decreasing_steps":regressions,"bad_shader_rejected":rejected,"previous_pass_intact":unchanged,
-        "candidate_spp":spp,"reference_spp":reference_spp,"lighting":metrics
+        "candidate_spp":spp,"reference_spp":reference_spp,"lighting":metrics,"output_checks":output_checks
     });
     aion_inspect::json(&dest.join("result.json"), &evidence)?;
     println!("{evidence}");

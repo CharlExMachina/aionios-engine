@@ -10,7 +10,7 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Encoding {
-    /// sRGB code values in [0,1], such as an SDR screen capture.
+    /// sRGB code values in `[0,1]`, such as an SDR screen capture.
     Srgb,
     /// Relative scene-linear values, with no implied display.
     Scene709,
@@ -27,10 +27,10 @@ impl Encoding {
     pub fn absolute(self) -> bool {
         !matches!(self, Self::Srgb | Self::Scene709)
     }
-    fn wide(self) -> bool {
+    pub(crate) fn wide(self) -> bool {
         matches!(self, Self::Pq2020 | Self::Linear2020)
     }
-    fn decode(self, code: Rgb) -> Rgb {
+    pub(crate) fn decode(self, code: Rgb) -> Rgb {
         match self {
             Self::Srgb => code.map(color::from_srgb),
             Self::Pq2020 => code.map(color::from_pq),

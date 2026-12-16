@@ -2,6 +2,9 @@
 //! the deterministic simulation. Negative scene values are not silently crushed.
 #![forbid(unsafe_code)]
 
+pub mod difference;
+pub mod output;
+
 pub type Rgb = [f64; 3];
 
 pub fn y709([r, g, b]: Rgb) -> f64 {

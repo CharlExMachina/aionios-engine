@@ -22,10 +22,12 @@ The first two commands run without graphics dependencies. The lighting script bu
 | Crate | Use it for |
 | --- | --- |
 | [aion-core](crates/aion-core/src/lib.rs) | Fixed ticks, ordered inputs, deterministic random streams and bounded batches. No third-party dependencies. |
+| [aion-math](crates/aion-math/src/lib.rs) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
 | [aion-replay](crates/aion-replay/src/lib.rs) | Versioned recordings, exact per-tick verification, checkpoint restore and first-divergence comparisons. |
-| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance and D65 gamut transforms. |
-| [aion-inspect](docs/Inspection.md) | Optional EXR and PNG inspection, numerical quality gates and a CPU lighting reference. |
-| [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, draw passes, validation scopes and windowless readback. |
+| [aion-recovery](crates/aion-recovery/src/lib.rs) | Pause interactive play on display loss, reject stale callbacks and gate explicit resume. |
+| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. |
+| [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
+| [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, indexed meshes, full-screen draws, SDR and HDR transforms, validation scopes and windowless readback. |
 
 Depend directly on the crates your game uses. A 2D game can use simulation and replay without the 3D crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.
 

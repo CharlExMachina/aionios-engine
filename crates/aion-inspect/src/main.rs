@@ -1,6 +1,6 @@
 use aion_inspect::{
     hdr::{self, Config, Encoding},
-    load,
+    load_signal,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -12,6 +12,9 @@ const USAGE: &str =
     [--max-over COUNT] [--max-outside COUNT] [--max-negative COUNT]
 aion-inspect gi REFERENCE.exr CANDIDATE.exr OUT [--mask MASK.png] [--previous PREVIOUS.exr]
     [--max-nrmse VALUE] [--max-leak VALUE] [--max-flicker VALUE] [--max-bias VALUE]
+aion-inspect sequence OUT --encoding MODE --frame INPUT [--frame INPUT]...
+    [--peak VALUE] [--max-over COUNT] [--max-frame-average VALUE] [--max-mean-step VALUE]
+aion-inspect compare REFERENCE.png CANDIDATE.png OUT [--max-p95 VALUE] [--max-silhouette FRACTION]
 aion-inspect lab OUT [--size WIDTH] [--reference-spp N] [--candidate-spp N]
 
 Read the capture contract in docs/Inspection.md for signal units and defaults.
@@ -70,7 +73,7 @@ fn hdr(input: &str, out: &Path, args: &[String]) -> Result<bool> {
             _ => bail!("unrecognized option {key}"),
         }
     }
-    let analysis = hdr::analyze(&load(Path::new(input))?, config)?;
+    let analysis = hdr::analyze(&load_signal(Path::new(input), encoding)?, config)?;
     analysis.write(out)?;
     let report = &analysis.report;
     let mut failures = vec![];
@@ -102,8 +105,8 @@ fn gi(reference: &str, candidate: &str, out: &Path, args: &[String]) -> Result<b
             Ok(n)
         };
         match key {
-            "--mask" => mask = Some(image::open(value)?.into_luma8()),
-            "--previous" => previous = Some(load(Path::new(value))?),
+            "--mask" => mask = Some(aion_inspect::decode(Path::new(value))?.into_luma8()),
+            "--previous" => previous = Some(load_signal(Path::new(value), Encoding::Scene709)?),
             "--max-nrmse" => rmse = Some(limit()?),
             "--max-leak" => leak = Some(limit()?),
             "--max-flicker" => flicker = Some(limit()?),
@@ -113,8 +116,8 @@ fn gi(reference: &str, candidate: &str, out: &Path, args: &[String]) -> Result<b
         }
     }
     let comparison = aion_inspect::gi::compare(
-        &load(Path::new(reference))?,
-        &load(Path::new(candidate))?,
+        &load_signal(Path::new(reference), Encoding::Scene709)?,
+        &load_signal(Path::new(candidate), Encoding::Scene709)?,
         mask.as_ref(),
         previous.as_ref(),
         scale,
@@ -160,12 +163,108 @@ fn lab(out: &Path, args: &[String]) -> Result<bool> {
     }
     finish(out, &r, &failures)
 }
+fn limit(text: &str) -> Result<f64> {
+    let v = text.parse::<f64>()?;
+    ensure!(
+        v.is_finite() && v >= 0.,
+        "expected a finite non-negative threshold"
+    );
+    Ok(v)
+}
+fn sequence(out: &Path, args: &[String]) -> Result<bool> {
+    let name = pairs(args)?
+        .find(|(k, _)| *k == "--encoding")
+        .context("declare --encoding explicitly")?
+        .1;
+    let encoding: Encoding = serde_json::from_value(name.into())?;
+    let mut peak = Config::new(encoding).peak;
+    let (mut over, mut fall, mut step) = (None, None, None);
+    let mut frames = vec![];
+    for (k, v) in pairs(args)? {
+        match k {
+            "--encoding" => ensure!(v == name, "conflicting encodings"),
+            "--peak" => peak = limit(v)?,
+            "--frame" => frames.push(v),
+            "--max-over" => over = Some(v.parse::<u64>()?),
+            "--max-frame-average" => fall = Some(limit(v)?),
+            "--max-mean-step" => step = Some(limit(v)?),
+            _ => bail!("unknown sequence argument {k}"),
+        }
+    }
+    ensure!(
+        step.is_none() || frames.len() >= 2,
+        "mean step requires at least two frames"
+    );
+    let mut analyzer = aion_inspect::sequence::Analyzer::new(encoding, peak)?;
+    for file in frames {
+        analyzer.push(file.to_owned(), &load_signal(Path::new(file), encoding)?)?;
+    }
+    let (r, heatmap) = analyzer.finish()?;
+    std::fs::create_dir_all(out)?;
+    heatmap.save(out.join("peak-envelope.png"))?;
+    let mut failed = Vec::<String>::new();
+    if r.invalid > 0 {
+        failed.push("non-finite or invalid signal".into());
+    }
+    if over.is_some_and(|n| r.over_peak_samples > n) {
+        failed.push("peak pixel budget".into());
+    }
+    if fall.is_some_and(|v| r.max_average_max_rgb.value > v) {
+        failed.push("frame average maxRGB budget".into());
+    }
+    if step.is_some_and(|v| r.largest_mean_y_change.as_ref().unwrap().value > v) {
+        failed.push("mean Y change budget".into());
+    }
+    finish(out, &r, &failed)
+}
+fn compare(reference: &str, candidate: &str, out: &Path, args: &[String]) -> Result<bool> {
+    let (mut color, mut coverage) = (None, None);
+    for (k, v) in pairs(args)? {
+        match k {
+            "--max-p95" => color = Some(limit(v)?),
+            "--max-silhouette" => {
+                let n = limit(v)?;
+                ensure!(n <= 1., "use fraction of silhouette union");
+                coverage = Some(n);
+            }
+            _ => bail!("unknown SDR comparison option {k}"),
+        }
+    }
+    let read = |p: &str| -> Result<image::RgbaImage> {
+        let i = aion_inspect::decode(Path::new(p))?;
+        ensure!(
+            matches!(i.color(), image::ColorType::Rgb8 | image::ColorType::Rgba8),
+            "compare accepts 8-bit RGB or RGBA sRGB only"
+        );
+        if coverage.is_some() {
+            ensure!(
+                i.color().has_alpha(),
+                "silhouette test requires a separate alpha channel"
+            );
+        }
+        Ok(i.into_rgba8())
+    };
+    let diff = aion_inspect::compare::compare(&read(reference)?, &read(candidate)?)?;
+    diff.write(out)?;
+    let mut failed = Vec::<String>::new();
+    if color.is_some_and(|v| diff.report.p95_de00 > v) {
+        failed.push("SDR color budget".into());
+    }
+    if coverage.is_some_and(|v| diff.report.silhouette_error > v) {
+        failed.push("silhouette budget".into());
+    }
+    finish(out, &diff.report, &failed)
+}
 fn run() -> Result<bool> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [key] if key == "--help" || key == "-h" => {
             println!("{USAGE}");
             Ok(true)
+        }
+        [key, out, options @ ..] if key == "sequence" => sequence(Path::new(out), options),
+        [key, a, b, out, options @ ..] if key == "compare" => {
+            compare(a, b, Path::new(out), options)
         }
         [key, input, out, options @ ..] if key == "hdr" => hdr(input, Path::new(out), options),
         [key, reference, candidate, out, options @ ..] if key == "gi" => {

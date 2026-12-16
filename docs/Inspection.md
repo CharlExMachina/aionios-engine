@@ -16,9 +16,17 @@ out=artifacts/chamber
 
 The thresholds above are example policies for this room. Every project must declare its own acceptance criteria and reference captures. Keep the engine revision, graphics device, camera, game tick, viewport, exposure, temporal history, render path and output transform alongside the images.
 
+## Choosing and testing output
+
+Keep lighting in a floating-point target until the final transform. For a surface, call [`View::select`](../crates/aion-color/src/output.rs) with the reference white and the platform host's probes in preference order. A path needs a configured surface, verified signaling and finite peak headroom. Unavailable, unverified or collapsed headroom selects sRGB. Invalidate the probes on a surface, device, display or OS color mode change. Offscreen tests can request `View::hdr` explicitly without making a claim about the monitor.
+
+Use [`OutputPass`](../crates/aion-render3d/src/output.rs) to bind a resolved, linear Rec.709 RGBA16F texture. Draw to a separate RGBA16F capture, preserving alpha. For artwork calibrated to SDR, the transform treats 1 as paper white and preserves linear values through that point. Above it, a shared RGB gain compresses highlights toward the selected peak. PQ converts primaries to Rec.2020 and limits components to the target range. scRGB retains negative values for downstream gamut handling. SDR preserves the original sRGB appearance and clips excess highlights. This calibration is a starting point for painted materials. Other content may need a different rendering transform before the display conversion.
+
+The display host must handle encoding exactly once. A GPU that can render floating-point pixels has demonstrated only an intermediate format. The [light lab](../crates/aion-render3d/examples/light_lab.rs) checks all three GPU transforms against the independent CPU implementation, including signed values and the highlight shoulder. It also rejects a destination that aliases its source.
+
 ## Capture contract
 
-Declare the encoding explicitly. The input reader accepts RGB PNG or OpenEXR. Alpha is ignored. Supply composited or separate opaque passes, with no premultiplication left to undo. The reader does not inspect ICC profiles or infer a transfer function. JPEG, video-range PQ and HLG need external decoding first.
+Declare the encoding explicitly. Linear modes and GI require floating-point RGB OpenEXR. PQ accepts 16-bit RGB PNG or float EXR. Use 8- or 16-bit RGB PNG for sRGB. The tools reject ordinary screenshots labeled as HDR. For light measurements alpha is ignored. Supply composited or separate opaque passes, with no premultiplication left to undo. The reader does not inspect ICC profiles or infer a transfer function. JPEG, video-range PQ and HLG need external decoding first.
 
 | Encoding | Input values | Measurement |
 | --- | --- | --- |
@@ -38,6 +46,26 @@ Use `--roi x,y,width,height` and repeat `--probe x,y` for individual pixels. The
 - `waveform.png` and `parade.png` plot Y and RGB against horizontal position. The vertical scale extends from 12 stops below paper to two stops above peak. Gold and red guides locate paper and peak. The JSON histogram bins four samples per stop from −12 to +12, with end bins absorbing underflow and overflow.
 - `proof.png` is a convenience SDR preview. For absolute and scene signals it uses a simple shoulder and clips out-of-gamut colors to sRGB. Calculate metrics from the original float data.
 - Invalid samples fail the check. Apply `--max-over`, `--max-outside` or `--max-negative` for explicit channel, gamut and sign budgets in pixels. Valid wide-gamut scRGB can contain negative values, so negative channels have a separate policy.
+
+### Find the brightest frame
+
+```sh
+"$inspect" sequence "$out/flash" --encoding linear2020 --peak 1000 \
+    --frame "$out/display-2020.exr" --frame "$out/over-peak.exr" --max-over 0
+```
+
+This deliberately fails on the second frame. Each entry in `result.json` records the two brightest pixel locations, for Y and for the largest RGB component. The summary identifies the frame of each maximum, the highest mean Y, the highest mean of per-pixel maximum RGB, and the largest absolute change in mean Y. Frame numbers start at zero in command order. `peak-envelope.png` plots the maximum component at each pixel over time, normalized to peak. The analyzer keeps a running map, one input frame and compact statistics for each input.
+
+Use `--max-frame-average` to bound the mean of per-pixel maximum RGB and `--max-mean-step` to check adjacent mean Y changes. Large changes can be legitimate at a cut. Declare cut boundaries outside this test. The measurements describe the supplied frames and units. They cannot certify metadata for unseen frames or establish photosensitivity safety.
+
+### Check the painted result and silhouette
+
+```sh
+"$inspect" compare reference.png candidate.png artifacts/comparison \
+    --max-p95 2 --max-silhouette 0.005
+```
+
+Use matched size, lighting, camera and sample locations. The inputs are 8-bit sRGB PNGs. Supply straight-alpha RGBA for silhouettes. A pixel belongs to a subject at alpha 128 or above. The tool measures CIEDE2000 on their shared foreground in D65 Lab. It reports mean, median, p95, p99, maximum, worst pixel coordinates and the count above 2. The red and cyan pixels in `coverage.png` are missing and added coverage. The silhouette score is those pixels divided by the union. `delta-e.png` maps 0–5 units to the heat scale. Empty overlap is an error. Use a separate capture of the foreground to prevent a large static background from hiding an error.
 
 ### Inspecting indirect illumination
 
@@ -62,5 +90,7 @@ The normalized RGB error is the square root of total squared component differenc
 This suite can validate a signal in GPU memory. To certify output, also verify the surface format, OS color space and metadata, monitor transitions, reference-white settings, power and peak headroom. Use calibrated physical instrumentation to measure what the panel emits. Test SDR fallback separately. No pixel metric here certifies those stages.
 
 ## References
+
+[Sharma, Wu and Dalal](https://hajim.rochester.edu/ece/sites/gsharma/papers/CIEDE2000CRNAFeb05.pdf) describe the color difference algorithm and supply numerical tests. [Microsoft's HDR10 metadata description](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_5/ns-dxgi1_5-dxgi_hdr_metadata_hdr10) distinguishes pixel and frame-average light levels.
 
 The [Unity HDR debug views](https://docs.unity.com/en-us/engine/6000.0/manual/materials-and-shaders/graphics-color/hdr/hdr-in-urp/hdr-output-debug-views-urp) motivate gamut and headroom checks. [Unreal exposure diagnostics](https://dev.epicgames.com/documentation/unreal-engine/auto-exposure-in-unreal-engine?lang=en-US) illustrate luminance probes and histograms. [Lumen technical views](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) and [Unreal Path Tracer](https://dev.epicgames.com/documentation/en-us/unreal-engine/path-tracer-in-unreal-engine) inform the separation of geometry, indirect light and reference rendering. The transfer functions use [ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100/en). The 203 cd/m² patch follows [ITU-R BT.2408](https://www.itu.int/pub/R-REP-BT.2408).

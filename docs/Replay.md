@@ -23,3 +23,9 @@ After changing rules, use `compare` on a compatible input and initial-state sche
 `run_batch` gives each job an immutable index. The worker limit is independent of world count. Completion order cannot reorder results. Catchable panics are reported in their own slots on unwind builds. Abort, process failure and Wasm traps need host supervision. Discard a partially stepped world and restore a verified checkpoint. Threadless Wasm runs the same jobs inline.
 
 For a live client, keep the latest completed frame, gate ambiguous input during display loss and require an explicit resume. Preserve a known-good shader on compilation errors. Independent CPU replays continue whether a GPU exists or not.
+
+## Recovery at a completed tick
+
+The optional `aion-recovery` crate provides one `Gate` per interactive session. A host calls `lost` with its current epoch, the last completed tick and a monotonic millisecond counter. Retire the old callbacks and graphics resources. If the ticket requests input reconciliation, queue a recorded cancel for each affected hold and neutralize affected axes. Do this once per interruption. Do not convert a lost pointer into a release. Retain accepted commands in order and reserve space for their terminators before accepting a hold.
+
+Recreate the view from the frozen state. Only report `frame_ready` after the replacement has rendered the same tick, including essential cues, and passed an error check. A stale epoch or wrong tick cannot enable `resume`. On explicit resume reset the presentation clock so downtime never becomes extra steps. The retry policy selects reduced graphics after a second fault and inspection-only mode after a third. Thirty seconds of stable play resets the fault count. Use `exhausted` when no usable replacement exists. Device health, retry timers and graphics tiers stay out of the state hash.
