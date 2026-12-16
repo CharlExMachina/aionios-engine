@@ -31,12 +31,14 @@ Every backend uses the same rule in `hdr::select`. Paper white lands on the syst
 
 ## Capability reports
 
-`capability::CapabilityReport` has one `Capability` per optional feature: its stable ID, what the game `wanted` (`off`, `preferred` or `required`), the `selected` path (or none) and the reasons. IDs are strings, so platform-only features fit without a shared list. Common IDs are in `capability::feature` (`hdr_output`, `present_timing`, `anti_lag`, `descriptor_heap`, `metalfx_upscale` and others). `CapabilityReport::unmet` lists required features that are not in use. A host exits cleanly with their reasons. A missing preferred feature never stops the game.
+`capability::CapabilityReport` has one `Capability` per optional feature: its stable ID, what the game `wanted` (`off`, `preferred` or `required`), the `selected` path (or none), whether that path `satisfied` the request and the reasons. IDs name the capability, never a platform API, so a game asks for `upscale` and the Metal backend reports `metalfx_spatial` as the path. Platform-only features still fit without a shared list because IDs are strings. Common IDs are in `capability::feature` (`hdr_output`, `present_timing`, `anti_lag`, `descriptor_heap`, `upscale` and others).
+
+A backend records a path that provides the feature with `Capability::select` and a path that only keeps the game running with `Capability::fallback`. `CapabilityReport::unmet` lists required features that have no path or only a fallback, whatever the fallback is called. A host exits cleanly with their reasons. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. A record read from JSON without `satisfied` counts as not satisfied.
 
 ```json
 {"backend":"vulkan","features":[
   {"feature":"descriptor_heap","wanted":"preferred","selected":"descriptor_indexing",
-   "reasons":["VK_EXT_descriptor_heap not supported"]}]}
+   "satisfied":false,"reasons":["VK_EXT_descriptor_heap not supported"]}]}
 ```
 
 ## Window and input events
