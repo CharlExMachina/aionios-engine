@@ -65,8 +65,9 @@ pub fn decode(
                 last = Some(b);
                 bounds.0 = bounds.0.min(a);
                 bounds.1 = bounds.1.max(b);
-                ordered &= a > 0 && b >= a;
-                duration(a, b, period)
+                let sampled = a > 0 && b >= a && b != u64::MAX;
+                ordered &= sampled;
+                duration(a, b, period).filter(|_| sampled)
             });
             PassTime { name, nanoseconds }
         })
@@ -230,6 +231,20 @@ mod tests {
         let t = measure(&[100, 100, 101, 102], 1., true);
         assert_eq!(t.passes[0].nanoseconds, None);
         assert_eq!(t.span_ns, Some(2));
+    }
+
+    #[test]
+    fn a_counter_error_value_is_no_sample() {
+        let t0 = 1 << 50;
+        for v in [
+            [t0, u64::MAX, t0 + 3, t0 + 4],
+            [u64::MAX, u64::MAX, t0 + 3, t0 + 4],
+        ] {
+            let t = measure(&v, 1., true);
+            assert_eq!(t.passes[0].nanoseconds, None);
+            assert_eq!(t.passes[1].nanoseconds, Some(1));
+            assert_eq!(t.span_error, Some(SpanError::InvalidCounter));
+        }
     }
 
     #[test]

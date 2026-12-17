@@ -12,14 +12,14 @@ A GPU interval belongs to the frame that submitted it. Pass durations are never 
 
 `decode` reads one 16-byte record per pass name: begin and end counters as little-endian `u64`. `period` is nanoseconds per counter tick, and `complete` is false when the frame ran out of queries. The difference of two counters is taken before it is converted to nanoseconds, so a large counter keeps its low bits. The same bytes give the same result on every backend.
 
-- `PassTime::nanoseconds` is the pass's own interval, or `None` when its record is missing, unordered or below one nanosecond. It is never zero. A pass whose begin equals its end has no interval, but its counters still bound the frame span.
+- `PassTime::nanoseconds` is the pass's own interval, or `None` when its record is missing, unordered, holds a counter with all bits set or is below one nanosecond. It is never zero. A pass whose begin equals its end has no interval, but its counters still bound the frame span.
 - `FrameTime::span_ns` runs from the earliest begin to the latest end. It covers the instrumented passes only, not CPU staging or scanout. `span_error` is set exactly when `span_ns` is missing.
 
 | `SpanError` | Code | Meaning |
 | --- | --- | --- |
 | `Incomplete` | `incomplete` | The frame ran out of queries or a pass record is missing. |
 | `InvalidPeriod` | `invalidPeriod` | The counter period is not finite and positive. |
-| `InvalidCounter` | `invalidCounter` | A counter is zero or a pass ends before it begins. |
+| `InvalidCounter` | `invalidCounter` | A counter is zero or has all bits set (the value Metal writes for a sample it could not take, `MTLCounterErrorValue`), or a pass ends before it begins. |
 | `NonEnclosingStart` | `nonEnclosingStart` | The first pass's begin is not the earliest counter. |
 | `NonEnclosingEnd` | `nonEnclosingEnd` | The last pass's end is not the latest counter. |
 | `OutOfRange` | `outOfRange` | The span is below one nanosecond or does not fit in `u64`. |
