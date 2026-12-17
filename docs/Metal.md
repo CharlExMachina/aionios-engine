@@ -24,7 +24,7 @@
 
 `pixels` keeps the layer's contents scale in step with the backing store when the window moves between screens. `layer_state` reports what the layer carries after the surface was configured, with the raw `MTLPixelFormat` (115 is RGBA16Float, 80 is BGRA8Unorm). `screen_edr` reports AppKit's current, potential and reference EDR values for the window's screen.
 
-The AppKit and wgpu calls that Rust marks unsafe sit in four functions named for their contract: `new_titled_window` (a window created on the main thread that AppKit does not release on close), `make_view_the_layer_delegate`, `dequeue_pending_event` and `surface_retaining_layer`. `tests/reach.rs` maps each to the test that reaches it. The window tests need the main thread, which the Rust test harness never provides, so `tests/appkit.rs` runs the `aion-metal-appkit` binary: it opens a window, posts key, modifier, mouse and Command-Q events and checks their translation and timestamps, creates a surface and closes the window before dropping the surface.
+The AppKit and wgpu calls that Rust marks unsafe sit in four functions named for their contract: `new_titled_window` (a window created on the main thread that AppKit does not release on close), `make_view_the_layer_delegate`, `dequeue_pending_event` and `surface_retaining_layer`. `tests/reach.rs` maps each to the test that reaches it. The window tests need the main thread, which the Rust test harness never provides, so `tests/appkit.rs` is a test target without the harness (`harness = false`) whose `main` runs on the main thread: it opens a window, posts key, modifier, mouse and Command-Q events and checks their translation and timestamps, creates a surface and closes the window before dropping the surface.
 
 ## Modifier keys
 
