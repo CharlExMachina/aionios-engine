@@ -1,4 +1,4 @@
-use super::{Lexed, Src, T, js};
+use super::{Lexed, Src, T, ident_char, js};
 
 pub(crate) fn css(text: &str, line0: u32) -> Lexed {
     let mut s = Src::new(text);
@@ -27,10 +27,20 @@ pub(crate) fn css(text: &str, line0: u32) -> Lexed {
                 j += 1;
             }
             let body = s.slice(i + 1, j);
-            s.tok(T::Str, body, line);
+            s.string(body, line, i);
             let end = (j + 1).min(s.len());
             line += s.lines(i, end);
             i = end;
+            continue;
+        }
+        if ident_char(ch) || ch == '-' {
+            let mut j = i;
+            while j < s.len() && (ident_char(s.c[j]) || s.c[j] == '-') {
+                j += 1;
+            }
+            let word = s.slice(i, j);
+            s.tok_at(T::Ident, word, line, i);
+            i = j;
             continue;
         }
         i += 1;
@@ -44,20 +54,39 @@ fn lower_starts(s: &Src, i: usize, p: &str) -> bool {
         .all(|(k, ch)| s.at(i + k).to_ascii_lowercase() == ch)
 }
 
+const JS_TYPES: &[&str] = &[
+    "",
+    "module",
+    "application/ecmascript",
+    "application/javascript",
+    "application/x-ecmascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "text/javascript",
+    "text/javascript1.0",
+    "text/javascript1.1",
+    "text/javascript1.2",
+    "text/javascript1.3",
+    "text/javascript1.4",
+    "text/javascript1.5",
+    "text/jscript",
+    "text/livescript",
+    "text/x-ecmascript",
+    "text/x-javascript",
+];
+
 fn script_type(tag: &str) -> bool {
     let lower = tag.to_ascii_lowercase();
     let Some(at) = lower.find("type=") else {
         return true;
     };
-    let value: String = lower[at + 5..]
-        .trim_start_matches(['"', '\''])
-        .chars()
-        .take_while(|c| !matches!(c, '"' | '\'' | ' ' | '>'))
-        .collect();
-    matches!(
-        value.as_str(),
-        "" | "module" | "text/javascript" | "application/javascript"
-    )
+    let rest = &lower[at + 5..];
+    let value = match rest.chars().next() {
+        Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or(""),
+        _ => rest.split([' ', '>']).next().unwrap_or(""),
+    };
+    let essence = value.split(';').next().unwrap_or("").trim();
+    JS_TYPES.contains(&essence)
 }
 
 pub(crate) fn markup(text: &str) -> Lexed {
@@ -149,7 +178,7 @@ pub(crate) fn markdown(text: &str) -> Lexed {
     let mut i = 0;
     let mut line = 1;
     while i < s.len() {
-        let end = s.eol(i);
+        let mut end = s.eol(i);
         let row = s.slice(i, end);
         if let Some((ch, n)) = open {
             if fence(&row).is_some_and(|(c, m)| c == ch && m >= n) {
@@ -186,6 +215,7 @@ pub(crate) fn markdown(text: &str) -> Lexed {
                     Some(k) => {
                         line += s.lines(j, k);
                         j = k + n;
+                        end = end.max(s.eol(j));
                     }
                     None => j += n,
                 }
@@ -196,6 +226,7 @@ pub(crate) fn markdown(text: &str) -> Lexed {
                 s.comment(j, k, line);
                 line += s.lines(j, k);
                 j = k;
+                end = end.max(s.eol(j));
                 continue;
             }
             if s.starts(j, "](") {
@@ -207,9 +238,8 @@ pub(crate) fn markdown(text: &str) -> Lexed {
             }
             j += 1;
         }
-        let stop = s.eol(j.min(s.len()));
         line += 1;
-        i = stop + 1;
+        i = end + 1;
     }
     s.done()
 }

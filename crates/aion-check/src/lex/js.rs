@@ -81,7 +81,7 @@ fn finish(s: &mut Src, t: Template) {
     match inner {
         Some(lexed) => s.comments.extend(lexed.comments),
         None => {
-            if t.tag.is_none() && SHADER_MARKS.iter().any(|m| t.text.contains(m)) {
+            if SHADER_MARKS.iter().any(|m| t.text.contains(m)) {
                 s.comments.push(t.line);
             }
         }
@@ -136,7 +136,7 @@ pub(crate) fn js(text: &str, line0: u32) -> Lexed {
                 j += 1;
             }
             let body = s.slice(i + 1, j);
-            s.tok(T::Str, body, line);
+            s.string(body, line, i);
             let end = (j + 1).min(s.len());
             line += s.lines(i, end);
             i = end;
@@ -149,6 +149,7 @@ pub(crate) fn js(text: &str, line0: u32) -> Lexed {
                 _ => None,
             };
             let (j, closed, text) = piece(&s, i + 1);
+            s.string(text.clone(), line, i);
             let mut t = Template {
                 line,
                 tag,
@@ -158,9 +159,6 @@ pub(crate) fn js(text: &str, line0: u32) -> Lexed {
             line += s.lines(i, j);
             i = j;
             if closed {
-                if !t.text.contains("${") {
-                    s.tok(T::Str, t.text.clone(), t.line);
-                }
                 finish(&mut s, t);
                 prev = Prev::Value;
             } else {
@@ -185,6 +183,7 @@ pub(crate) fn js(text: &str, line0: u32) -> Lexed {
                         t.text.push('\n');
                     }
                     let (j, closed, text) = piece(&s, i + 1);
+                    s.string(text.clone(), line, i);
                     t.text.push_str(&text);
                     line += s.lines(i, j);
                     i = j;

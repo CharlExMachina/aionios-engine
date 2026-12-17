@@ -1,4 +1,15 @@
-use super::{Lexed, Src, T, block, ident_char, ident_start, quoted};
+use super::{Doc, Lexed, Src, T, block, ident_char, ident_start, quoted};
+
+fn own_line(s: &Src, i: usize) -> bool {
+    let mut k = i;
+    while k > 0 && s.c[k - 1] != '\n' {
+        k -= 1;
+        if !s.c[k].is_whitespace() {
+            return false;
+        }
+    }
+    true
+}
 
 pub(crate) fn rust(text: &str) -> Lexed {
     let mut s = Src::new(text);
@@ -28,6 +39,15 @@ pub(crate) fn rust(text: &str) -> Lexed {
         }
         if s.starts(i, "//") {
             let j = s.eol(i);
+            if s.starts(i, "///") && !s.starts(i, "////") {
+                let doc = Doc {
+                    line,
+                    text: s.slice(i + 3, j),
+                    next: s.tokens.len(),
+                    own_line: own_line(&s, i),
+                };
+                s.docs.push(doc);
+            }
             s.comment(i, j, line);
             i = j;
             continue;
@@ -41,7 +61,7 @@ pub(crate) fn rust(text: &str) -> Lexed {
         }
         if ch == '"' {
             let (j, body) = quoted(&s, i + 1, '"');
-            s.tok(T::Str, body, line);
+            s.string(body, line, i);
             line += s.lines(i, j);
             i = j;
             continue;
@@ -65,7 +85,7 @@ pub(crate) fn rust(text: &str) -> Lexed {
                 j += 1;
             }
             let word = s.slice(from, j);
-            s.tok(T::Ident, word, line);
+            s.tok_at(T::Ident, word, line, i);
             i = j;
             continue;
         }
@@ -77,11 +97,11 @@ pub(crate) fn rust(text: &str) -> Lexed {
                 j += 1;
             }
             let word = s.slice(i, j);
-            s.tok(T::Num, word, line);
+            s.tok_at(T::Num, word, line, i);
             i = j;
             continue;
         }
-        s.tok(T::Punct, ch.to_string(), line);
+        s.tok_at(T::Punct, ch.to_string(), line, i);
         i += 1;
     }
     let mut docs = Vec::new();
@@ -112,12 +132,12 @@ fn quote(s: &mut Src, i: usize, line: u32) -> usize {
             j += 1;
         }
         let body = s.slice(i + 1, j);
-        s.tok(T::Char, body, line);
+        s.tok_at(T::Char, body, line, i);
         return (j + 1).min(s.len());
     }
     if s.at(i + 2) == '\'' && s.at(i + 1) != '\'' && s.at(i + 1) != '\n' {
         let body = s.at(i + 1).to_string();
-        s.tok(T::Char, body, line);
+        s.tok_at(T::Char, body, line, i);
         return i + 3;
     }
     let mut j = i + 1;
@@ -125,7 +145,7 @@ fn quote(s: &mut Src, i: usize, line: u32) -> usize {
         j += 1;
     }
     let body = s.slice(i + 1, j);
-    s.tok(T::Life, body, line);
+    s.tok_at(T::Life, body, line, i);
     j.max(i + 1)
 }
 
@@ -149,12 +169,12 @@ fn prefixed(s: &mut Src, i: usize, line: u32) -> Option<usize> {
                 .collect();
             let end = s.find(k + 1, &close).unwrap_or(s.len());
             let body = s.slice(k + 1, end);
-            s.tok(T::Str, body, line);
+            s.string(body, line, i);
             return Some((end + close.len()).min(s.len()));
         }
         if s.at(j) == '"' {
             let (end, body) = quoted(s, j + 1, '"');
-            s.tok(T::Str, body, line);
+            s.string(body, line, i);
             return Some(end);
         }
         if p == "b" && s.at(j) == '\'' {

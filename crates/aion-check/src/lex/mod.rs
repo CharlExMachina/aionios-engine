@@ -24,6 +24,7 @@ pub(crate) struct Tok {
     pub(crate) kind: T,
     pub(crate) text: String,
     pub(crate) line: u32,
+    pub(crate) col: u32,
 }
 
 impl Tok {
@@ -40,9 +41,18 @@ impl Tok {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Doc {
+    pub(crate) line: u32,
+    pub(crate) text: String,
+    pub(crate) next: usize,
+    pub(crate) own_line: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Lexed {
     pub(crate) comments: Vec<u32>,
+    pub(crate) docs: Vec<Doc>,
     pub(crate) tokens: Vec<Tok>,
     pub(crate) code: String,
     pub(crate) links: Vec<(String, u32)>,
@@ -50,8 +60,10 @@ pub(crate) struct Lexed {
 
 pub(crate) struct Src {
     pub(crate) c: Vec<char>,
+    cols: Vec<u32>,
     code: Vec<char>,
     pub(crate) comments: Vec<u32>,
+    pub(crate) docs: Vec<Doc>,
     pub(crate) tokens: Vec<Tok>,
     pub(crate) links: Vec<(String, u32)>,
 }
@@ -59,10 +71,23 @@ pub(crate) struct Src {
 impl Src {
     pub(crate) fn new(text: &str) -> Src {
         let c: Vec<char> = text.chars().collect();
+        let mut cols = Vec::with_capacity(c.len() + 1);
+        let mut col = 1u32;
+        for &ch in &c {
+            cols.push(col);
+            col = if ch == '\n' {
+                1
+            } else {
+                col + ch.len_utf8() as u32
+            };
+        }
+        cols.push(col);
         Src {
             code: c.clone(),
+            cols,
             c,
             comments: Vec::new(),
+            docs: Vec::new(),
             tokens: Vec::new(),
             links: Vec::new(),
         }
@@ -74,6 +99,10 @@ impl Src {
 
     pub(crate) fn at(&self, i: usize) -> char {
         self.c.get(i).copied().unwrap_or('\0')
+    }
+
+    pub(crate) fn col(&self, i: usize) -> u32 {
+        self.cols[i.min(self.c.len())]
     }
 
     pub(crate) fn starts(&self, i: usize, p: &str) -> bool {
@@ -131,12 +160,32 @@ impl Src {
     }
 
     pub(crate) fn tok(&mut self, kind: T, text: String, line: u32) {
-        self.tokens.push(Tok { kind, text, line });
+        self.tokens.push(Tok {
+            kind,
+            text,
+            line,
+            col: 0,
+        });
+    }
+
+    pub(crate) fn tok_at(&mut self, kind: T, text: String, line: u32, at: usize) {
+        let col = self.col(at);
+        self.tokens.push(Tok {
+            kind,
+            text,
+            line,
+            col,
+        });
+    }
+
+    pub(crate) fn string(&mut self, text: String, line: u32, at: usize) {
+        self.tok_at(T::Str, text, line, at);
     }
 
     pub(crate) fn done(self) -> Lexed {
         Lexed {
             comments: self.comments,
+            docs: self.docs,
             tokens: self.tokens,
             code: self.code.into_iter().collect(),
             links: self.links,
@@ -231,7 +280,7 @@ pub(crate) fn clike(text: &str, nested: bool, strings: bool, line0: u32) -> Lexe
         }
         if strings && (ch == '"' || ch == '\'') {
             let (j, body) = quoted(&s, i + 1, ch);
-            s.tok(T::Str, body, line);
+            s.string(body, line, i);
             line += s.lines(i, j);
             i = j;
             continue;
@@ -242,7 +291,7 @@ pub(crate) fn clike(text: &str, nested: bool, strings: bool, line0: u32) -> Lexe
                 j += 1;
             }
             let word = s.slice(i, j);
-            s.tok(T::Ident, word, line);
+            s.tok_at(T::Ident, word, line, i);
             i = j;
             continue;
         }
