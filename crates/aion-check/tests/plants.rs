@@ -8,6 +8,9 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const WORKSPACE: &str = "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n";
 const APP: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n";
+const WASM_TOML: &str = "[package]\nname = \"aion-wasm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n";
+const WASM_LIB: &str = "#[macro_export]\nmacro_rules! export {\n    () => {\n        #[unsafe(no_mangle)]\n        pub extern \"C\" fn aion_call() {}\n    };\n}\n";
+const VK_TOML: &str = "[package]\nname = \"aion-vk-sys\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.rust]\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n";
 const ENGINE_REV: &str = "https://example.invalid/aionios-engine.git";
 
 fn join(parts: &[&str]) -> String {
@@ -40,6 +43,10 @@ impl Tree {
         tree.write("Cargo.toml", WORKSPACE);
         tree.write("crates/app/Cargo.toml", APP);
         tree.write("crates/app/src/main.rs", "fn main() {}\n");
+        if repo == Repo::Engine {
+            tree.write("crates/aion-wasm/Cargo.toml", WASM_TOML);
+            tree.write("crates/aion-wasm/src/lib.rs", WASM_LIB);
+        }
         tree.expect(&[]);
         tree
     }
@@ -332,19 +339,50 @@ fn c3_macros_and_dependencies() {
     );
 }
 
-fn module(exports: &[(&str, u8)]) -> Vec<u8> {
-    let mut body = vec![exports.len() as u8];
-    for (name, kind) in exports {
-        body.push(name.len() as u8);
-        body.extend_from_slice(name.as_bytes());
-        body.extend_from_slice(&[*kind, 0]);
-    }
-    let mut out = b"\0asm\x01\0\0\0".to_vec();
-    out.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
-    out.push(7);
+fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+    out.push(id);
     out.push(body.len() as u8);
-    out.extend_from_slice(&body);
+    out.extend_from_slice(body);
+}
+
+fn export_table(exports: &[(&str, u8, u8)]) -> Vec<u8> {
+    let mut table = vec![exports.len() as u8];
+    for (name, kind, index) in exports {
+        table.push(name.len() as u8);
+        table.extend_from_slice(name.as_bytes());
+        table.extend_from_slice(&[*kind, *index]);
+    }
+    table
+}
+
+fn raw_module(funcs: u8, bodies: u8, table: &[u8]) -> Vec<u8> {
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    section(&mut out, 1, &[1, 0x60, 0, 0]);
+    let mut types = vec![funcs];
+    types.resize(1 + funcs as usize, 0);
+    section(&mut out, 3, &types);
+    section(&mut out, 5, &[1, 0, 1]);
+    section(&mut out, 7, table);
+    let mut code = vec![bodies];
+    for _ in 0..bodies {
+        code.extend_from_slice(&[2, 0, 0x0b]);
+    }
+    section(&mut out, 10, &code);
     out
+}
+
+fn module(exports: &[(&str, u8)]) -> Vec<u8> {
+    let mut next = 0;
+    let indexed: Vec<(&str, u8, u8)> = exports
+        .iter()
+        .map(|&(name, kind)| {
+            let index = if kind == 0 { next } else { 0 };
+            next += u8::from(kind == 0);
+            (name, kind, index)
+        })
+        .collect();
+    let funcs = next.max(1);
+    raw_module(funcs, funcs, &export_table(&indexed))
 }
 
 #[test]
@@ -381,8 +419,35 @@ fn c3_wasm_export_table() {
         ]),
         flagged
     );
-    fs::write(&path, b"\0asm\x01\0\0\0\x07\x09").unwrap();
-    assert!(scan_wasm(&path).is_err());
+    let invalid = |bytes: Vec<u8>| {
+        fs::write(&path, bytes).unwrap();
+        assert!(scan_wasm(&path).is_err());
+    };
+    invalid(b"\0asm\x01\0\0\0\x07\x09".to_vec());
+    let valid = [
+        ("memory", 2, 0),
+        ("aion_call", 0, 0),
+        ("aion_input", 0, 1),
+        ("aion_output", 0, 2),
+    ];
+    let mut out_of_range = valid;
+    out_of_range[3].2 = 3;
+    invalid(raw_module(3, 3, &export_table(&out_of_range)));
+    let mut repeated = valid;
+    repeated[3].0 = "aion_input";
+    invalid(raw_module(3, 3, &export_table(&repeated)));
+    let mut trailing = export_table(&valid);
+    trailing.push(0);
+    invalid(raw_module(3, 3, &trailing));
+    invalid(raw_module(3, 2, &export_table(&valid)));
+    let mut reordered = raw_module(3, 3, &export_table(&valid));
+    let memory = reordered
+        .windows(5)
+        .position(|w| w == [5, 3, 1, 0, 1])
+        .unwrap();
+    let block: Vec<u8> = reordered.drain(memory..memory + 5).collect();
+    reordered.extend_from_slice(&block);
+    invalid(reordered);
 }
 
 #[test]
@@ -418,6 +483,8 @@ fn c3_build_script_cannot_compile_unsafe() {
 #[test]
 fn c4_reach_static() {
     let t = Tree::new(Repo::Engine);
+    t.write("crates/aion-vk-sys/Cargo.toml", VK_TOML);
+    t.expect(&[]);
     let lib = "pub fn load() {\n    unsafe { run() }\n}\n";
     let map = "const SITES: &[(&str, &str, &str)] = &[(\"src/lib.rs\", \"load\", \"loads\")];\n";
     let test = "\n#[test]\nfn loads() {\n    assert!(!SITES.is_empty());\n}\n";
@@ -616,7 +683,6 @@ fn c8_gravestones() {
         join(&["wor", "karound"]),
         join(&["Wor", "karounds"]),
         join(&["work a", "round"]),
-        join(&["ha", "ck"]),
         join(&["Ha", "cky"]),
         join(&["tempor", "ary"]),
         join(&["Tempor", "arily"]),
@@ -630,6 +696,10 @@ fn c8_gravestones() {
             &[(Rule::Gravestone, "x.md", 2)],
         );
     }
+    t.plant(
+        &[("x.md", &format!("Text.\n{} here.\n", join(&["ha", "ck"])))],
+        &[(Rule::Gravestone, "x.md", 2), (Rule::Marker, "x.md", 2)],
+    );
     let p = "crates/app/src/main.rs";
     t.plant(
         &[(
@@ -641,11 +711,23 @@ fn c8_gravestones() {
         )],
         &[(Rule::Gravestone, p, 2)],
     );
-    for (ident, string) in [
-        (join(&["wor", "karound_flag"]), join(&["a ha", "ck"])),
-        (join(&["fo", "rNow"]), join(&["tempor", "ary"])),
-        (join(&["just_in_c", "ase"]), join(&["work-a", "round"])),
+    for (ident, string, marker) in [
+        (join(&["wor", "karound_flag"]), join(&["a ha", "ck"]), true),
+        (join(&["fo", "rNow"]), join(&["tempor", "ary"]), false),
+        (
+            join(&["just_in_c", "ase"]),
+            join(&["work-a", "round"]),
+            false,
+        ),
     ] {
+        let mut want = vec![
+            (Rule::Gravestone, p, 2),
+            (Rule::Gravestone, p, 2),
+            (Rule::Gravestone, p, 3),
+        ];
+        if marker {
+            want.push((Rule::Marker, p, 2));
+        }
         t.plant(
             &[(
                 p,
@@ -653,11 +735,7 @@ fn c8_gravestones() {
                     "fn main() {{\n    let {ident} = \"{string}\";\n    let _ = {ident};\n}}\n"
                 ),
             )],
-            &[
-                (Rule::Gravestone, p, 2),
-                (Rule::Gravestone, p, 2),
-                (Rule::Gravestone, p, 3),
-            ],
+            &want,
         );
     }
     t.control(&[(
@@ -770,8 +848,8 @@ fn c9_dependencies() {
             (
                 "tools/x/Cargo.lock",
                 &format!(
-                    "[[package]]\nname = \"aion-core\"\nsource = \"git+{ENGINE_REV}?rev={}#x\"\n",
-                    "c".repeat(40)
+                    "[[package]]\nname = \"aion-core\"\nsource = \"git+{ENGINE_REV}?rev={c}#{c}\"\n",
+                    c = "c".repeat(40)
                 ),
             ),
         ],
@@ -872,4 +950,683 @@ fn c10_duplicates() {
             &format!("const E: &str = \"{digest}\";\n"),
         ),
     ]);
+}
+
+#[test]
+fn c2_language_comment_forms() {
+    let t = Tree::new(Repo::Game);
+    t.plant(
+        &[
+            ("tools/x.py", "def f(): \"hidden\"\n\nf()\n"),
+            ("x.md", "Run `python3 tools/x.py`.\n"),
+        ],
+        &[(Rule::Comment, "tools/x.py", 1)],
+    );
+    t.control(&[
+        ("tools/x.py", "x = \"shown\"\nprint(x, {\"k\": \"v\"})\n"),
+        ("x.md", "Run `python3 tools/x.py`.\n"),
+    ]);
+    t.plant(
+        &[
+            ("tools/x.sh", "echo \"$(echo ok # hidden\n)\"\n"),
+            ("x.md", "Run `sh tools/x.sh`.\n"),
+        ],
+        &[(Rule::Comment, "tools/x.sh", 1)],
+    );
+    t.control(&[
+        ("tools/x.sh", "echo \"# shown $(echo '#' ok)\"\n"),
+        ("x.md", "Run `sh tools/x.sh`.\n"),
+    ]);
+    t.plant(
+        &[(
+            "web/a.js",
+            "export const s = String.raw`void main() { // hidden\n}`\n",
+        )],
+        &[(Rule::Comment, "web/a.js", 1)],
+    );
+    t.control(&[("web/a.js", "export const s = String.raw`a\\b`\n")]);
+    t.plant(
+        &[(
+            "web/a.html",
+            "<script type=\"text/javascript; charset=utf-8\">// hidden\n</script>\n",
+        )],
+        &[(Rule::Comment, "web/a.html", 1)],
+    );
+    t.control(&[(
+        "web/a.html",
+        "<script type=\"text/plain\">// shown data\n</script>\n",
+    )]);
+    t.plant(
+        &[("x.md", "Text `a\nb` <!-- hidden --> [x](missing.md).\n")],
+        &[(Rule::Comment, "x.md", 2), (Rule::Gravestone, "x.md", 2)],
+    );
+    t.control(&[("x.md", "Text `a <!-- shown -->\nb` and [root](./).\n")]);
+}
+
+#[test]
+fn c2_safety_sections() {
+    let t = Tree::new(Repo::Engine);
+    let p = "crates/aion-vk-sys/src/lib.rs";
+    let u = "unsafe";
+    let item = format!("pub {u} trait T {{}}\n");
+    t.control(&[(
+        p,
+        &format!("/// # Safety\n/// Implement it only for T.\n{item}"),
+    )]);
+    t.control(&[(
+        p,
+        &format!("/// # Safety\n///\n/// Implement it only for T.\n#[doc(hidden)]\n{item}")
+            .replace("#[doc(hidden)]\n", ""),
+    )]);
+    t.control(&[
+        (
+            p,
+            &format!("/// # Safety\n/// `x` is live.\npub {u} extern \"C\" fn f(x: u8) {{\n    let _ = x;\n}}\n"),
+        ),
+        ("crates/aion-vk-sys/Cargo.toml", VK_TOML),
+        (
+            "crates/aion-vk-sys/tests/reach.rs",
+            "const SITES: &[(&str, &str, &str)] = &[(\"src/lib.rs\", \"f\", \"calls\")];\n\n#[test]\nfn calls() {\n    assert!(!SITES.is_empty());\n}\n",
+        ),
+    ]);
+    for (text, lines) in [
+        (format!("/// # Panics\n/// Never.\n{item}"), vec![1, 2]),
+        (
+            format!("/// Text.\n/// # Safety\n/// Live.\n{item}"),
+            vec![1, 2, 3],
+        ),
+        (
+            format!("/// # Safety\n/// Live.\n/// # Examples\n{item}"),
+            vec![1, 2, 3],
+        ),
+        (format!("/// # Safety\n{item}"), vec![1]),
+        (
+            "/// # Safety\n/// Live.\npub trait T {}\n".to_string(),
+            vec![1, 2],
+        ),
+        (
+            format!("/// # Safety\n/// Live.\npub(crate) {u} trait T {{}}\n"),
+            vec![1, 2],
+        ),
+        (
+            format!("/// # Safety\n/// Live.\n\nfn g() {{}}\n{item}"),
+            vec![1, 2],
+        ),
+        (format!("pub {u} trait T {{}} /// # Safety\n"), vec![1]),
+    ] {
+        let want: Vec<(Rule, &str, u32)> = lines.iter().map(|&l| (Rule::Comment, p, l)).collect();
+        t.plant(&[(p, &text)], &want);
+    }
+    let app = "crates/app/src/main.rs";
+    t.plant(
+        &[(
+            app,
+            "/// # Safety\n/// Live.\npub trait T {}\nfn main() {}\n",
+        )],
+        &[(Rule::Comment, app, 1), (Rule::Comment, app, 2)],
+    );
+    let grave = join(&["leg", "acy"]);
+    t.plant(
+        &[(p, &format!("/// # Safety\n/// The {grave} rule.\n{item}"))],
+        &[(Rule::Gravestone, p, 2)],
+    );
+}
+
+#[test]
+fn c3_shared_path_classifier() {
+    let t = Tree::new(Repo::Engine);
+    let u = "unsafe";
+    let input_toml = "[package]\nname = \"aion-input\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.rust]\nunsafe_code = \"deny\"\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n";
+    let lib = "#[cfg(all(feature = \"apple\", target_os = \"macos\"))]\n#[allow(unsafe_code)]\npub mod apple;\n";
+    t.write("crates/aion-input/Cargo.toml", input_toml);
+    t.write("crates/aion-input/src/lib.rs", lib);
+    t.write("crates/aion-input/src/apple.rs", "pub fn f() {}\n");
+    t.expect(&[]);
+    let lib_path = "crates/aion-input/src/lib.rs";
+    let extra = "crates/aion-input/src/apple.rs_extra.rs";
+    t.plant(
+        &[
+            (
+                lib_path,
+                &format!("{lib}#[allow(non_snake_case, unsafe_code)]\n#[path = \"apple.rs_extra.rs\"]\npub mod additional;\n"),
+            ),
+            (
+                extra,
+                &format!("pub fn read(x: &u8) -> u8 {{\n    {u} {{ core::ptr::read(x) }}\n}}\n"),
+            ),
+        ],
+        &[(Rule::Unsafe, lib_path, 4), (Rule::Unsafe, extra, 2)],
+    );
+    t.plant(
+        &[(
+            lib_path,
+            &format!("{lib}#[allow(non_camel_case_types, unsafe_code)]\npub mod other {{}}\n"),
+        )],
+        &[(Rule::Unsafe, lib_path, 4)],
+    );
+    let metal = "crates/aion-metal/src/x.rs";
+    let block = format!("{u} extern \"C\" {{}}\n");
+    t.control(&[(metal, &block)]);
+    t.plant(
+        &[
+            (metal, &block),
+            (
+                "crates/app/src/main.rs",
+                "#[path = \"../../aion-metal/src/x.rs\"]\nmod x;\nfn main() {}\n",
+            ),
+        ],
+        &[(Rule::Unsafe, metal, 1)],
+    );
+}
+
+#[test]
+fn c3_one_export_macro() {
+    let t = Tree::new(Repo::Engine);
+    let p = "crates/aion-wasm/src/lib.rs";
+    let u = "unsafe";
+    t.plant(&[(p, "pub fn f() {}\n")], &[(Rule::Unsafe, p, 0)]);
+    t.plant(
+        &[(p, &WASM_LIB.replace("export {", "exports {"))],
+        &[(Rule::Unsafe, p, 2)],
+    );
+    t.plant(
+        &[(p, &format!("#[cfg(feature = \"x\")]\n{WASM_LIB}"))],
+        &[(Rule::Unsafe, p, 3)],
+    );
+    t.plant(
+        &[(
+            p,
+            &format!("{WASM_LIB}#[macro_export]\nmacro_rules! extra {{\n    () => {{\n        #[{u}(no_mangle)]\n        pub extern \"C\" fn surprise() {{}}\n    }};\n}}\n"),
+        )],
+        &[(Rule::Unsafe, p, 2), (Rule::Unsafe, p, 9)],
+    );
+    t.plant(
+        &[(
+            p,
+            &WASM_LIB.replace(
+                "fn aion_call() {}",
+                &format!("fn aion_call() {{ {u} {{}} }}"),
+            ),
+        )],
+        &[(Rule::Unsafe, p, 2), (Rule::Reach, p, 5)],
+    );
+    t.plant(
+        &[(
+            "crates/aion-wasm/Cargo.toml",
+            "[package]\nname = \"aion-wasm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.rust]\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n",
+        )],
+        &[(Rule::Unsafe, "crates/aion-wasm/Cargo.toml", 0)],
+    );
+}
+
+#[test]
+fn c3_no_crate_depends_on_vk_sys() {
+    let t = Tree::new(Repo::Engine);
+    let renamed = "\n[workspace.dependencies]\nraw = { package = \"aion-vk-sys\", path = \"crates/aion-vk-sys\" }\n";
+    t.plant(
+        &[
+            ("Cargo.toml", &format!("{WORKSPACE}{renamed}")),
+            (
+                "crates/app/Cargo.toml",
+                &format!("{APP}\n[dependencies]\nraw.workspace = true\n"),
+            ),
+            ("crates/app/src/main.rs", "use raw as _;\nfn main() {}\n"),
+        ],
+        &[
+            (Rule::Unsafe, "Cargo.toml", 11),
+            (Rule::Unsafe, "crates/app/Cargo.toml", 10),
+        ],
+    );
+    t.plant(
+        &[
+            (
+                "crates/aion-metal/Cargo.toml",
+                "[package]\nname = \"aion-metal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naion-vk-sys = { path = \"../aion-vk-sys\" }\n\n[lints.rust]\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n",
+            ),
+            ("crates/aion-metal/src/lib.rs", "use aion_vk_sys as _;\n"),
+        ],
+        &[(Rule::Unsafe, "crates/aion-metal/Cargo.toml", 7)],
+    );
+}
+
+#[test]
+fn c4_reach_regions_and_roots() {
+    let t = Tree::new(Repo::Engine);
+    let p = "crates/aion-vk-sys/src/lib.rs";
+    let lib = "pub fn a(n: usize) {\n    let x = 1u8;\n    if n > 1 { unsafe { core::ptr::read_volatile(&x); } }\n}\n";
+    t.write(p, lib);
+    let col = lib.lines().nth(2).unwrap().find("unsafe").unwrap() as u32 + 1;
+    let run = |root: &str, body: u32| {
+        let json = format!(
+            "{{\"data\": [{{\"files\": [{{\"filename\": \"{root}/{p}\", \"segments\": [[1, 26, 1, true, true, false], [3, 14, {body}, true, true, false], [3, {end}, 1, true, false, false], [4, 2, 0, false, false, false]]}}]}}]}}",
+            end = col + 40
+        );
+        let cov = t.root.join("cov.json");
+        fs::write(&cov, json).unwrap();
+        reach(&t.root, Repo::Engine, &[cov])
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.rule, f.path, f.line))
+            .collect::<Vec<_>>()
+    };
+    let missed = vec![(Rule::Reach, PathBuf::from(p), 3)];
+    let here = fs::canonicalize(&t.root).unwrap().display().to_string();
+    assert_eq!(run(&here, 0), missed);
+    assert_eq!(run(&here, 1), []);
+    assert_eq!(run("/Users/someone/checkout", 1), []);
+    assert_eq!(run("/Users/someone/checkout", 0), missed);
+}
+
+#[test]
+fn c4_reach_after_a_closed_branch() {
+    let t = Tree::new(Repo::Engine);
+    let p = "crates/aion-vk-sys/src/lib.rs";
+    t.write(
+        p,
+        "pub fn b(n: usize) {\n    let x = 1u8;\n    if n > 1 {\n        let _ = x;\n    }\n    unsafe { core::ptr::read_volatile(&x) };\n}\n",
+    );
+    let run = |body: u32| {
+        let json = format!(
+            "{{\"data\": [{{\"files\": [{{\"filename\": \"{p}\", \"segments\": [[1, 20, 1, true, true, false], [3, 14, 1, true, true, false], [5, 5, 0, true, true, false], [5, 6, 0, false, false, false], [6, 14, {body}, true, true, false], [6, 45, 0, false, false, false], [7, 2, 0, false, false, false]]}}]}}]}}"
+        );
+        let cov = t.root.join("cov.json");
+        fs::write(&cov, json).unwrap();
+        reach(&t.root, Repo::Engine, &[cov])
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.rule, f.path, f.line))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(1), []);
+    assert_eq!(run(0), [(Rule::Reach, PathBuf::from(p), 6)]);
+}
+
+#[test]
+fn c4_reach_keys_literals_and_runners() {
+    let t = Tree::new(Repo::Engine);
+    t.write("crates/aion-vk-sys/Cargo.toml", VK_TOML);
+    let lib = "pub struct A;\npub struct B;\nimpl A {\n    pub fn load() {\n        unsafe { run() }\n    }\n}\nimpl B {\n    pub fn load() {\n        unsafe { run() }\n        unsafe { run() }\n    }\n}\n";
+    let rows = [
+        "(\"src/lib.rs\", \"A::load\", \"loads\")",
+        "(\"src/lib.rs\", \"B::load#1\", \"loads\")",
+        "(\"src/lib.rs\", \"B::load#2\", \"loads\")",
+    ];
+    let map = |rows: &[&str]| {
+        format!(
+            "const SITES: &[(&str, &str, &str)] = &[{}];\n\n#[test]\nfn loads() {{\n    assert!(!SITES.is_empty());\n}}\n",
+            rows.join(", ")
+        )
+    };
+    let lib_path = "crates/aion-vk-sys/src/lib.rs";
+    let map_path = "crates/aion-vk-sys/tests/reach.rs";
+    t.control(&[(lib_path, lib), (map_path, &map(&rows))]);
+    t.plant(
+        &[(lib_path, lib), (map_path, &map(&rows[..2]))],
+        &[(Rule::Reach, lib_path, 11)],
+    );
+    t.plant(
+        &[
+            (lib_path, lib),
+            (
+                map_path,
+                &map(&[
+                    rows[0],
+                    rows[1],
+                    rows[2],
+                    "(\"src/lib.rs\", \"C::load\", \"loads\")",
+                ]),
+            ),
+        ],
+        &[(Rule::Reach, map_path, 1)],
+    );
+    let runner = "(\"src/lib.rs\", \"A::load\", \"appkit\")";
+    let one = "pub struct A;\nimpl A {\n    pub fn load() {\n        unsafe { run() }\n    }\n}\n";
+    let toml = format!("{VK_TOML}\n[[test]]\nname = \"appkit\"\nharness = false\n");
+    t.control(&[
+        (lib_path, one),
+        (map_path, &map(&[runner])),
+        ("crates/aion-vk-sys/Cargo.toml", &toml),
+        (
+            "crates/aion-vk-sys/tests/appkit.rs",
+            "fn main() {\n    println!(\"appkit\");\n}\n",
+        ),
+    ]);
+    t.plant(
+        &[
+            (lib_path, one),
+            (map_path, &map(&[runner])),
+            (
+                "crates/aion-vk-sys/Cargo.toml",
+                &toml.replace("harness = false\n", ""),
+            ),
+            (
+                "crates/aion-vk-sys/tests/appkit.rs",
+                "fn main() {\n    println!(\"appkit\");\n}\n",
+            ),
+        ],
+        &[(Rule::Reach, map_path, 1)],
+    );
+    let fallback = "fn main() {\n    let x = aion_present::Capability::new(\"x\");\n    let _ = x.fallback(\"trial\");\n}\n";
+    t.plant(
+        &[
+            ("crates/app/src/main.rs", fallback),
+            (
+                "crates/app/tests/dummy.rs",
+                "pub const NAME: &str = \"trial run\";\n",
+            ),
+        ],
+        &[(Rule::Reach, "crates/app/src/main.rs", 3)],
+    );
+    t.control(&[
+        ("crates/app/src/main.rs", fallback),
+        (
+            "crates/app/tests/dummy.rs",
+            "pub const NAME: &str = \"trial\";\n",
+        ),
+    ]);
+}
+
+#[test]
+fn c5_level_reductions() {
+    let t = Tree::new(Repo::Game);
+    let p = "crates/app/src/main.rs";
+    let warn = join(&["wa", "rn"]);
+    let al = "al";
+    for (text, line) in [
+        (
+            format!("fn main() {{}}\n#[{warn}(dead_code)]\nfn f() {{}}\n"),
+            2,
+        ),
+        (format!("#![{warn}(unused)]\nfn main() {{}}\n"), 1),
+        (
+            format!("fn main() {{}}\n#[{al}low(clippy::all)]\nfn f() {{}}\n"),
+            2,
+        ),
+    ] {
+        t.plant(&[(p, &text)], &[(Rule::Suppress, p, line)]);
+    }
+    t.control(&[(p, "#![warn(clippy::pedantic)]\nfn main() {}\n")]);
+    let e = Tree::new(Repo::Engine);
+    let metal = "crates/aion-metal/Cargo.toml";
+    let lints = |table: &str| {
+        format!(
+            "[package]\nname = \"aion-metal\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.rust]\nunused = {{ level = \"deny\", priority = -1 }}\ndead_code = \"deny\"\n{table}"
+        )
+    };
+    e.control(&[(metal, &lints(""))]);
+    for (table, line) in [
+        ("unused-variables = \"allow\"\n", 9),
+        (
+            "\n[lints.clippy]\nall = { level = \"allow\", priority = -1 }\n",
+            11,
+        ),
+        ("\n[lints.clippy]\nmissing_safety_doc = \"allow\"\n", 11),
+    ] {
+        e.plant(&[(metal, &lints(table))], &[(Rule::Suppress, metal, line)]);
+    }
+    e.control(&[(metal, &lints("\n[lints.clippy]\npedantic = \"warn\"\n"))]);
+}
+
+#[test]
+fn c7_marker_case_and_parts() {
+    let t = Tree::new(Repo::Game);
+    for word in [
+        join(&["Fix", "me"]),
+        join(&["To", "do"]),
+        join(&["Tb", "d"]),
+    ] {
+        t.plant(
+            &[("x.md", &format!("Text.\n{word}: later.\n"))],
+            &[(Rule::Marker, "x.md", 2)],
+        );
+    }
+    let p = "crates/app/src/main.rs";
+    t.plant(
+        &[(
+            p,
+            &format!(
+                "fn main() {{\n    let my{} = 1;\n    let {}Later = 2;\n    let _ = (my{0}, {1}Later);\n}}\n",
+                join(&["TO", "DO"]),
+                join(&["fix", "me"])
+            ),
+        )],
+        &[(Rule::Marker, p, 2), (Rule::Marker, p, 3), (Rule::Marker, p, 4)],
+    );
+    t.control(&[(
+        "x.md",
+        &format!(
+            "{} and {} are lists.\n",
+            join(&["To", "dos"]),
+            join(&["TO", "DOs"])
+        ),
+    )]);
+    t.control(&[(
+        "data.js",
+        "export const blob = 'aveUXXXduOu7tBd2dkXxXwr+TbD8';\n",
+    )]);
+}
+
+#[test]
+fn c8_tokens_and_registry_names() {
+    let g = Tree::new(Repo::Game);
+    let grave = join(&["leg", "acy"]);
+    let fix = join(&["wor", "karound"]);
+    g.plant(
+        &[(
+            "web/a.js",
+            &format!("export const d = x => `{grave} ${{x}}`\nexport const e = `{fix} \\${{x}}`\n"),
+        )],
+        &[
+            (Rule::Gravestone, "web/a.js", 1),
+            (Rule::Gravestone, "web/a.js", 2),
+        ],
+    );
+    g.control(&[("web/a.js", "export const d = x => `plain ${x}`\n")]);
+    g.plant(
+        &[("web/a.css", &format!(".{grave} {{ --{fix}: red; }}\n"))],
+        &[
+            (Rule::Gravestone, "web/a.css", 1),
+            (Rule::Gravestone, "web/a.css", 1),
+        ],
+    );
+    g.control(&[("web/a.css", ".plain { --tone: red; }\n")]);
+    let e = Tree::new(Repo::Engine);
+    let xml = vk_xml();
+    e.write("crates/aion-vk-sys/registry/vk.xml", "");
+    fs::write(e.root.join("crates/aion-vk-sys/registry/vk.xml"), xml).unwrap();
+    e.expect(&[]);
+    let word = join(&["TEMPO", "RARY"]);
+    let lower = word.to_lowercase();
+    let generated = "crates/aion-vk-sys/src/generated/bitmasks.rs";
+    e.plant(
+        &[(generated, &format!("pub const FLAG: &str = \"{lower}\";\n"))],
+        &[(Rule::Gravestone, generated, 1)],
+    );
+    let extra = "crates/aion-vk-sys/src/generated/extra.rs";
+    e.plant(
+        &[(extra, &format!("pub const {word}: u32 = 1;\n"))],
+        &[(Rule::Gravestone, extra, 1)],
+    );
+    e.plant(
+        &[(
+            generated,
+            &format!(
+                "pub const {}: &str = \"{}\";\n",
+                grave.to_uppercase(),
+                join(&["depre", "cated"])
+            ),
+        )],
+        &[
+            (Rule::Gravestone, generated, 1),
+            (Rule::Gravestone, generated, 1),
+        ],
+    );
+    let probe = "crates/aion-vk-sys/tests/generated/probe.rs";
+    e.plant(
+        &[(
+            probe,
+            &format!("pub fn f() -> &'static str {{\n    \"{lower}\"\n}}\n"),
+        )],
+        &[(Rule::Gravestone, probe, 2)],
+    );
+}
+
+#[test]
+fn c9_engine_pins() {
+    let g = Tree::new(Repo::Game);
+    let rev = "a".repeat(40);
+    let main = (
+        "crates/app/src/main.rs",
+        "use aion_core as _;\nfn main() {}\n",
+    );
+    let floating = format!("{APP}\n[dependencies]\naion-core = {{ git = \"{ENGINE_REV}\" }}\n");
+    g.plant(
+        &[
+            ("crates/app/Cargo.toml", &floating),
+            main,
+            (
+                "aionios.json",
+                &format!("{{\"toolchain\": {{\"revision\": \"{rev}\"}}}}\n"),
+            ),
+        ],
+        &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+    );
+    g.plant(
+        &[
+            ("Cargo.toml", &format!("{WORKSPACE}\n[workspace.dependencies]\naion-core = {{ git = \"{ENGINE_REV}\" }}\n")),
+            ("crates/app/Cargo.toml", &format!("{APP}\n[dependencies]\naion-core.workspace = true\n")),
+            main,
+        ],
+        &[(Rule::Dependency, "Cargo.toml", 11)],
+    );
+    g.plant(
+        &[
+            ("Cargo.toml", &format!("{WORKSPACE}\n[workspace.dependencies]\naion-core = {{ git = \"{ENGINE_REV}\", rev = \"{rev}\" }}\n")),
+            ("crates/app/Cargo.toml", &format!("{APP}\n\n\n[dependencies]\naion-core.workspace = true\n")),
+            main,
+            (
+                "aionios.json",
+                &format!("{{\"toolchain\": {{\"revision\": \"{}\"}}}}\n", "b".repeat(40)),
+            ),
+        ],
+        &[
+            (Rule::Dependency, "Cargo.toml", 11),
+            (Rule::Dependency, "aionios.json", 1),
+        ],
+    );
+    let pinned = format!(
+        "{APP}\n[dependencies]\naion-core = {{ git = \"{ENGINE_REV}\", rev = \"{rev}\" }}\n"
+    );
+    let lock = |source: &str| format!("[[package]]\nname = \"aion-core\"\nsource = \"{source}\"\n");
+    g.control(&[
+        ("crates/app/Cargo.toml", &pinned),
+        main,
+        (
+            "Cargo.lock",
+            &lock(&format!("git+{ENGINE_REV}?rev={rev}#{rev}")),
+        ),
+        (
+            "aionios.json",
+            &format!("{{\"toolchain\": {{\"revision\": \"{rev}\"}}}}\n"),
+        ),
+    ]);
+    for source in [
+        format!("git+{ENGINE_REV}#{rev}"),
+        format!("git+{ENGINE_REV}?rev={rev}#{}", "b".repeat(40)),
+        format!("git+{ENGINE_REV}?rev={}#{}", &rev[..12], &rev[..12]),
+    ] {
+        g.plant(
+            &[
+                ("crates/app/Cargo.toml", &pinned),
+                main,
+                ("Cargo.lock", &lock(&source)),
+            ],
+            &[(Rule::Dependency, "Cargo.lock", 3)],
+        );
+    }
+    g.plant(
+        &[
+            ("crates/app/Cargo.toml", &pinned.replace(&rev, &rev[..12])),
+            main,
+        ],
+        &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+    );
+    g.plant(
+        &[(
+            "Cargo.toml",
+            &format!("{WORKSPACE}\n[replace]\n\"aion-core:0.1.0\" = {{ path = \"x\" }}\n"),
+        )],
+        &[(Rule::Dependency, "Cargo.toml", 10)],
+    );
+}
+
+#[test]
+fn c10_forty_character_digests() {
+    let t = Tree::new(Repo::Game);
+    let digest = "0123456789abcdef0123456789abcdef01234567";
+    t.plant(
+        &[
+            ("data1.txt", &format!("one {digest}\n")),
+            ("data2.txt", &format!("two {digest}\n")),
+        ],
+        &[
+            (Rule::Duplicate, "data1.txt", 1),
+            (Rule::Duplicate, "data2.txt", 1),
+        ],
+    );
+    let rev = "c".repeat(40);
+    t.control(&[
+        (
+            "crates/app/Cargo.toml",
+            &format!(
+                "{APP}\n[dependencies]\naion-core = {{ git = \"{ENGINE_REV}\", rev = \"{rev}\" }}\n"
+            ),
+        ),
+        (
+            "crates/app/src/main.rs",
+            "use aion_core as _;\nfn main() {}\n",
+        ),
+        (
+            "aionios.json",
+            &format!("{{\"toolchain\": {{\"revision\": \"{rev}\"}}}}\n"),
+        ),
+    ]);
+}
+
+#[test]
+fn c5_reductions_change_what_compiles() {
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!("aion-check-lints-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    fs::write(root.join("Cargo.toml"), WORKSPACE).unwrap();
+    let build = |manifest: &str, lib: &str| {
+        fs::write(root.join("crates/app/Cargo.toml"), manifest).unwrap();
+        fs::write(root.join("crates/app/src/lib.rs"), lib).unwrap();
+        Command::new(env!("CARGO"))
+            .args(["build", "--offline", "--quiet"])
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let own = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.rust]\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n";
+    let dead = "fn f() {}\n";
+    let unused = "pub fn sample(x: usize) {}\n";
+    let results = [
+        build(APP, dead),
+        build(
+            APP,
+            &format!("#[{}(dead_code)]\n{dead}", join(&["wa", "rn"])),
+        ),
+        build(own, unused),
+        build(
+            &format!("{own}unused-variables = \"{}\"\n", join(&["al", "low"])),
+            unused,
+        ),
+    ];
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(results, [false, true, false, true]);
 }
