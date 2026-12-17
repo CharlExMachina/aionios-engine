@@ -49,34 +49,58 @@ pub(crate) const fn state(status: MTLCommandBufferStatus) -> State {
     }
 }
 
+const fn joined(upload: Option<State>, work: State) -> State {
+    match (upload, work) {
+        (Some(State::Failed), _) | (_, State::Failed) => State::Failed,
+        (Some(State::Running), _) | (_, State::Running) => State::Running,
+        _ => State::Done,
+    }
+}
+
+fn failure(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> String {
+    buffer
+        .error()
+        .map_or_else(|| "no error reported".into(), |e| crate::device::error(&e))
+}
+
 #[derive(Clone)]
 pub struct Completion {
+    upload: Option<Raw<dyn MTLCommandBuffer>>,
     buffer: Raw<dyn MTLCommandBuffer>,
 }
 impl Completion {
     pub fn state(&self) -> State {
-        state(self.buffer.status())
+        joined(
+            self.upload.as_ref().map(|u| state(u.status())),
+            state(self.buffer.status()),
+        )
     }
     pub fn wait(&self) -> Result<()> {
         ensure!(
             self.buffer.status() != MTLCommandBufferStatus::NotEnqueued,
             "waiting on work that was never submitted"
         );
+        if let Some(upload) = &self.upload {
+            upload.waitUntilCompleted();
+        }
         self.buffer.waitUntilCompleted();
-        match self.state() {
+        if let Some(upload) = self
+            .upload
+            .as_ref()
+            .filter(|u| state(u.status()) == State::Failed)
+        {
+            bail!("staged writes for this work failed: {}", failure(upload));
+        }
+        match state(self.buffer.status()) {
             State::Done => Ok(()),
-            _ => bail!(
-                "Metal command buffer failed: {}",
-                self.buffer
-                    .error()
-                    .map_or_else(|| "no error reported".into(), |e| crate::device::error(&e))
-            ),
+            _ => bail!("Metal command buffer failed: {}", failure(&self.buffer)),
         }
     }
 }
 
 pub struct Encoder {
     buffer: Raw<dyn MTLCommandBuffer>,
+    pub(crate) owner: u64,
 }
 
 pub(crate) fn color_attachment(
@@ -177,19 +201,23 @@ impl Readback {
 }
 
 impl Encoder {
-    pub(crate) fn new(queue: &ProtocolObject<dyn MTLCommandQueue>) -> Result<Self> {
+    pub(crate) fn new(queue: &ProtocolObject<dyn MTLCommandQueue>, owner: u64) -> Result<Self> {
         let buffer = objc2::rc::autoreleasepool(|_| queue.commandBuffer())
             .context("Metal refused a command buffer")?;
-        Ok(Self { buffer })
+        Ok(Self { buffer, owner })
     }
 
-    pub(crate) fn commit(self) -> Completion {
+    pub(crate) fn commit(self, upload: Option<Raw<dyn MTLCommandBuffer>>) -> Completion {
         self.buffer.commit();
-        self.completion()
+        Completion {
+            upload,
+            buffer: self.buffer,
+        }
     }
 
     pub fn completion(&self) -> Completion {
         Completion {
+            upload: None,
             buffer: self.buffer.clone(),
         }
     }
@@ -200,6 +228,13 @@ impl Encoder {
 
     pub fn render(&mut self, pass: &Pass) -> Result<RenderPass<'_>> {
         let c = &pass.color;
+        same(self.owner, c.texture.owner)?;
+        if let Some(r) = c.resolve {
+            same(self.owner, r.owner)?;
+        }
+        if let Some(d) = pass.depth {
+            same(self.owner, d.owner)?;
+        }
         ensure!(
             c.resolve.is_none() || c.texture.samples() > 1,
             "only a multisampled target resolves"
@@ -249,6 +284,7 @@ impl Encoder {
                 .context("Metal refused a render pass")?;
         Ok(RenderPass {
             encoder,
+            owner: self.owner,
             _encoder: std::marker::PhantomData,
         })
     }
@@ -258,6 +294,7 @@ impl Encoder {
             .context("Metal refused a compute pass")?;
         Ok(ComputePass {
             encoder,
+            owner: self.owner,
             _encoder: std::marker::PhantomData,
         })
     }
@@ -268,6 +305,7 @@ impl Encoder {
     }
 
     pub fn fill(&mut self, buffer: &Buffer, len: u64, value: u8) -> Result<()> {
+        same(self.owner, buffer.owner)?;
         ensure!(len <= buffer.size(), "fill past the end of a buffer");
         let blit = self.blit()?;
         blit.fillBuffer_range_value(
@@ -286,6 +324,8 @@ impl Encoder {
     }
 
     pub fn read_buffer(&mut self, gpu: &Gpu, buffer: &Buffer) -> Result<Readback> {
+        gpu.owns(self.owner)?;
+        gpu.owns(buffer.owner)?;
         let to = Self::shared(gpu, buffer.size() as usize)?;
         let blit = self.blit()?;
         copy_from_buffer(&blit, buffer, &to);
@@ -298,6 +338,8 @@ impl Encoder {
     }
 
     pub fn read_texture(&mut self, gpu: &Gpu, texture: &Texture) -> Result<Readback> {
+        gpu.owns(self.owner)?;
+        gpu.owns(texture.owner)?;
         ensure!(
             texture.samples() == 1 && !texture.format().depth(),
             "only single-sample color textures are readable"
@@ -317,15 +359,25 @@ impl Encoder {
 
 pub struct RenderPass<'a> {
     encoder: Raw<dyn MTLRenderCommandEncoder>,
+    owner: u64,
     _encoder: std::marker::PhantomData<&'a mut Encoder>,
 }
 
-fn slot(index: usize, buffer: &Buffer, offset: u64) {
-    assert!(
+fn same(owner: u64, other: u64) -> Result<()> {
+    ensure!(
+        owner == other,
+        "a Metal object of one Gpu was bound in another Gpu's pass"
+    );
+    Ok(())
+}
+
+fn slot(index: usize, buffer: &Buffer, offset: u64) -> Result<()> {
+    ensure!(
         index < SLOTS && offset < buffer.size(),
         "binding {index} at offset {offset} of a {} byte buffer",
         buffer.size()
     );
+    Ok(())
 }
 
 fn bind_vertex_buffer(
@@ -390,7 +442,8 @@ fn draw_indexed_triangles(
 }
 
 impl RenderPass<'_> {
-    pub fn pipeline(&mut self, p: &RenderPipeline) {
+    pub fn pipeline(&mut self, p: &RenderPipeline) -> Result<()> {
+        same(self.owner, p.owner)?;
         self.encoder.setRenderPipelineState(&p.state);
         self.encoder.setDepthStencilState(Some(&p.depth));
         self.encoder
@@ -400,25 +453,34 @@ impl RenderPass<'_> {
         } else {
             MTLCullMode::None
         });
+        Ok(())
     }
-    pub fn vertex_buffer(&mut self, index: usize, buffer: &Buffer, offset: u64) {
-        slot(index, buffer, offset);
+    pub fn vertex_buffer(&mut self, index: usize, buffer: &Buffer, offset: u64) -> Result<()> {
+        same(self.owner, buffer.owner)?;
+        slot(index, buffer, offset)?;
         bind_vertex_buffer(&self.encoder, index, buffer, offset);
+        Ok(())
     }
-    pub fn fragment_buffer(&mut self, index: usize, buffer: &Buffer, offset: u64) {
-        slot(index, buffer, offset);
+    pub fn fragment_buffer(&mut self, index: usize, buffer: &Buffer, offset: u64) -> Result<()> {
+        same(self.owner, buffer.owner)?;
+        slot(index, buffer, offset)?;
         bind_fragment_buffer(&self.encoder, index, buffer, offset);
+        Ok(())
     }
-    pub fn fragment_texture(&mut self, index: usize, texture: &Texture) {
-        assert!(
+    pub fn fragment_texture(&mut self, index: usize, texture: &Texture) -> Result<()> {
+        same(self.owner, texture.owner)?;
+        ensure!(
             index < SLOTS && texture.samples() == 1,
             "texture binding {index}"
         );
         bind_fragment_texture(&self.encoder, index, texture);
+        Ok(())
     }
-    pub fn fragment_sampler(&mut self, index: usize, sampler: &Sampler) {
-        assert!(index < 16, "sampler binding {index}");
+    pub fn fragment_sampler(&mut self, index: usize, sampler: &Sampler) -> Result<()> {
+        same(self.owner, sampler.owner)?;
+        ensure!(index < 16, "sampler binding {index}");
         bind_fragment_sampler(&self.encoder, index, sampler);
+        Ok(())
     }
     pub fn viewport(&mut self, [x, y, w, h]: [u32; 4]) {
         self.encoder.setViewport(MTLViewport {
@@ -441,8 +503,9 @@ impl RenderPass<'_> {
             draw_triangles(&self.encoder, vertices, instances);
         }
     }
-    pub fn draw_indexed(&mut self, index: &Buffer, count: u32) {
-        assert!(
+    pub fn draw_indexed(&mut self, index: &Buffer, count: u32) -> Result<()> {
+        same(self.owner, index.owner)?;
+        ensure!(
             u64::from(count) * 4 <= index.size(),
             "{count} indices in a {} byte buffer",
             index.size()
@@ -450,6 +513,7 @@ impl RenderPass<'_> {
         if count > 0 {
             draw_indexed_triangles(&self.encoder, index, count);
         }
+        Ok(())
     }
 }
 
@@ -461,6 +525,7 @@ impl Drop for RenderPass<'_> {
 
 pub struct ComputePass<'a> {
     encoder: Raw<dyn MTLComputeCommandEncoder>,
+    owner: u64,
     _encoder: std::marker::PhantomData<&'a mut Encoder>,
 }
 
@@ -481,19 +546,25 @@ fn bind_compute_texture(
 }
 
 impl ComputePass<'_> {
-    pub fn pipeline(&mut self, p: &ComputePipeline) {
+    pub fn pipeline(&mut self, p: &ComputePipeline) -> Result<()> {
+        same(self.owner, p.owner)?;
         self.encoder.setComputePipelineState(&p.state);
+        Ok(())
     }
-    pub fn buffer(&mut self, index: usize, buffer: &Buffer) {
-        slot(index, buffer, 0);
+    pub fn buffer(&mut self, index: usize, buffer: &Buffer) -> Result<()> {
+        same(self.owner, buffer.owner)?;
+        slot(index, buffer, 0)?;
         bind_compute_buffer(&self.encoder, index, buffer);
+        Ok(())
     }
-    pub fn texture(&mut self, index: usize, texture: &Texture) {
-        assert!(
+    pub fn texture(&mut self, index: usize, texture: &Texture) -> Result<()> {
+        same(self.owner, texture.owner)?;
+        ensure!(
             index < SLOTS && texture.samples() == 1,
             "texture binding {index}"
         );
         bind_compute_texture(&self.encoder, index, texture);
+        Ok(())
     }
     pub fn dispatch(&mut self, groups: [u32; 2], threads: [u32; 2]) {
         let size = |[x, y]: [u32; 2]| MTLSize {
@@ -525,6 +596,24 @@ mod tests {
             MTLStoreAction::StoreAndMultisampleResolve
         );
         assert_eq!(store(false, true), MTLStoreAction::MultisampleResolve);
+    }
+
+    #[test]
+    fn work_waits_on_and_fails_with_its_staged_writes() {
+        use State::*;
+        for (upload, work, want) in [
+            (None, Done, Done),
+            (None, Running, Running),
+            (None, Failed, Failed),
+            (Some(Done), Done, Done),
+            (Some(Running), Done, Running),
+            (Some(Done), Running, Running),
+            (Some(Failed), Done, Failed),
+            (Some(Failed), Running, Failed),
+            (Some(Running), Failed, Failed),
+        ] {
+            assert_eq!(joined(upload, work), want, "{upload:?} {work:?}");
+        }
     }
 
     #[test]

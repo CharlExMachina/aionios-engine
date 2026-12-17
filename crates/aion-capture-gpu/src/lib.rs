@@ -97,9 +97,9 @@ impl Tap {
         enc.fill(&self.packed, 4, 0)?;
         {
             let mut pass = enc.compute()?;
-            pass.pipeline(&self.compute);
-            pass.texture(0, &self.scene);
-            pass.buffer(0, &self.packed);
+            pass.pipeline(&self.compute)?;
+            pass.texture(0, &self.scene)?;
+            pass.buffer(0, &self.packed)?;
             pass.dispatch(self.groups, [8, 8]);
         }
         let readback = enc.read_buffer(gpu, &self.packed)?;

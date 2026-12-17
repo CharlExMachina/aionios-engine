@@ -1,6 +1,6 @@
 use crate::encode::{Completion, Encoder};
 use crate::format::Format;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
@@ -15,6 +15,9 @@ use objc2_metal::{
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GPU: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type Raw<T> = Retained<ProtocolObject<T>>;
 
@@ -31,6 +34,7 @@ pub struct Info {
 pub struct Buffer {
     pub(crate) raw: Raw<dyn MTLBuffer>,
     size: u64,
+    pub(crate) owner: u64,
 }
 impl Buffer {
     pub fn size(&self) -> u64 {
@@ -51,9 +55,10 @@ pub struct TextureDesc {
 pub struct Texture {
     pub(crate) raw: Raw<dyn MTLTexture>,
     desc: TextureDesc,
+    pub(crate) owner: u64,
 }
 impl Texture {
-    pub(crate) fn wrap(raw: Raw<dyn MTLTexture>, format: Format) -> Self {
+    pub(crate) fn wrap(raw: Raw<dyn MTLTexture>, format: Format, owner: u64) -> Self {
         let desc = TextureDesc {
             width: raw.width() as u32,
             height: raw.height() as u32,
@@ -61,7 +66,7 @@ impl Texture {
             mips: raw.mipmapLevelCount() as u32,
             samples: raw.sampleCount() as u32,
         };
-        Self { raw, desc }
+        Self { raw, desc, owner }
     }
     pub fn width(&self) -> u32 {
         self.desc.width
@@ -89,10 +94,12 @@ pub enum Wrap {
 #[derive(Clone)]
 pub struct Sampler {
     pub(crate) raw: Raw<dyn MTLSamplerState>,
+    pub(crate) owner: u64,
 }
 
 pub struct Library {
     raw: Raw<dyn MTLLibrary>,
+    owner: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,15 +123,15 @@ pub struct RenderPipeline {
     pub(crate) state: Raw<dyn MTLRenderPipelineState>,
     pub(crate) depth: Raw<dyn MTLDepthStencilState>,
     pub(crate) cull_back: bool,
+    pub(crate) owner: u64,
 }
 
 pub struct ComputePipeline {
     pub(crate) state: Raw<dyn MTLComputePipelineState>,
+    pub(crate) owner: u64,
 }
 
-enum Op {
-    Zero(Buffer),
-    Clear(Texture),
+enum Copy {
     Buffer {
         dst: Buffer,
         offset: u64,
@@ -141,22 +148,37 @@ enum Op {
 #[derive(Default)]
 struct Staged {
     bytes: Vec<u8>,
-    ops: Vec<Op>,
+    zero: Vec<Buffer>,
+    clear: Vec<Texture>,
+    copies: Vec<Copy>,
 }
 impl Staged {
-    fn stage(&mut self, data: &[u8]) -> usize {
+    fn is_empty(&self) -> bool {
+        self.zero.is_empty() && self.clear.is_empty() && self.copies.is_empty()
+    }
+
+    fn stage(&mut self, data: &[u8], limit: u64) -> Result<usize> {
         let at = self.bytes.len().next_multiple_of(16);
+        let end = at.checked_add(data.len());
+        ensure!(
+            end.is_some_and(|end| end as u64 <= limit),
+            "staging {} more bytes after {} exceeds the {limit} byte buffer limit",
+            data.len(),
+            self.bytes.len()
+        );
         self.bytes.resize(at, 0);
         self.bytes.extend_from_slice(data);
-        at
+        Ok(at)
     }
 }
 
 pub struct Gpu {
     pub(crate) device: Raw<dyn MTLDevice>,
     pub(crate) queue: Raw<dyn MTLCommandQueue>,
+    pub(crate) id: u64,
     pub info: Info,
     pub timestamps: bool,
+    limit: u64,
     staged: RefCell<Staged>,
 }
 
@@ -288,6 +310,18 @@ pub(crate) fn error(e: &objc2_foundation::NSError) -> String {
     e.localizedDescription().to_string()
 }
 
+fn written(offset: u64, len: u64, size: u64) -> Result<()> {
+    ensure!(
+        offset.is_multiple_of(4) && len.is_multiple_of(4),
+        "write of {len} bytes at {offset} is not word aligned"
+    );
+    ensure!(
+        offset <= size && len <= size - offset,
+        "write of {len} bytes at {offset} runs past a {size} byte buffer"
+    );
+    Ok(())
+}
+
 fn function(library: &Library, name: &str) -> Result<Raw<dyn MTLFunction>> {
     library
         .raw
@@ -309,12 +343,22 @@ impl Gpu {
         let timestamps = device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary)
             && crate::timing::timestamp_set(&device).is_some();
         Ok(Self {
+            limit: device.maxBufferLength() as u64,
             device,
             queue,
+            id: NEXT_GPU.fetch_add(1, Ordering::Relaxed),
             info,
             timestamps,
             staged: RefCell::default(),
         })
+    }
+
+    pub(crate) fn owns(&self, owner: u64) -> Result<()> {
+        ensure!(
+            owner == self.id,
+            "a Metal object of one Gpu was used with another"
+        );
+        Ok(())
     }
 
     pub fn buffer(&self, size: u64) -> Result<Buffer> {
@@ -322,45 +366,45 @@ impl Gpu {
             size > 0 && size.is_multiple_of(4),
             "buffer size {size} is not a positive multiple of 4"
         );
+        ensure!(
+            size <= self.limit,
+            "buffer size {size} exceeds the {} byte device limit",
+            self.limit
+        );
         let raw = self
             .device
             .newBufferWithLength_options(size as usize, MTLResourceOptions::StorageModePrivate)
             .with_context(|| format!("Metal could not allocate {size} bytes"))?;
-        let buffer = Buffer { raw, size };
-        self.staged.borrow_mut().ops.push(Op::Zero(buffer.clone()));
+        let buffer = Buffer {
+            raw,
+            size,
+            owner: self.id,
+        };
+        self.staged.borrow_mut().zero.push(buffer.clone());
         Ok(buffer)
     }
 
     pub fn buffer_with(&self, bytes: &[u8]) -> Result<Buffer> {
-        let buffer = self.buffer((bytes.len() as u64).next_multiple_of(4).max(4))?;
-        self.stage_write(&buffer, 0, bytes);
+        let buffer = self.buffer(bytes.len() as u64)?;
+        self.write(&buffer, 0, bytes)?;
         Ok(buffer)
     }
 
-    pub fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) {
-        assert!(
-            offset.is_multiple_of(4)
-                && (bytes.len() as u64).is_multiple_of(4)
-                && offset + bytes.len() as u64 <= buffer.size,
-            "write of {} bytes at {offset} into a {} byte buffer",
-            bytes.len(),
-            buffer.size
-        );
-        self.stage_write(buffer, offset, bytes);
-    }
-
-    fn stage_write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) {
+    pub fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.owns(buffer.owner)?;
+        written(offset, bytes.len() as u64, buffer.size)?;
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
         let mut staged = self.staged.borrow_mut();
-        let at = staged.stage(bytes);
-        staged.ops.push(Op::Buffer {
+        let at = staged.stage(bytes, self.limit)?;
+        staged.copies.push(Copy::Buffer {
             dst: buffer.clone(),
             offset,
             at,
             len: bytes.len(),
         });
+        Ok(())
     }
 
     pub fn texture(&self, desc: TextureDesc) -> Result<Texture> {
@@ -379,19 +423,22 @@ impl Gpu {
             .device
             .newTextureWithDescriptor(&d)
             .with_context(|| format!("Metal could not allocate a {desc:?} texture"))?;
-        let texture = Texture { raw, desc };
+        let texture = Texture {
+            raw,
+            desc,
+            owner: self.id,
+        };
         if !desc.format.depth() {
-            self.staged
-                .borrow_mut()
-                .ops
-                .push(Op::Clear(texture.clone()));
+            self.staged.borrow_mut().clear.push(texture.clone());
         }
         Ok(texture)
     }
 
-    pub fn write_texture(&self, texture: &Texture, level: u32, bytes: &[u8]) {
-        assert!(
+    pub fn write_texture(&self, texture: &Texture, level: u32, bytes: &[u8]) -> Result<()> {
+        self.owns(texture.owner)?;
+        ensure!(
             texture.samples() == 1
+                && !texture.format().depth()
                 && level < texture.mips()
                 && bytes.len() == level_bytes(&texture.desc, level),
             "{} bytes do not fill level {level} of a {:?} texture",
@@ -399,12 +446,13 @@ impl Gpu {
             texture.desc
         );
         let mut staged = self.staged.borrow_mut();
-        let at = staged.stage(bytes);
-        staged.ops.push(Op::Texture {
+        let at = staged.stage(bytes, self.limit)?;
+        staged.copies.push(Copy::Texture {
             dst: texture.clone(),
             level,
             at,
         });
+        Ok(())
     }
 
     pub fn sampler(&self, wrap: Wrap, anisotropy: u16) -> Result<Sampler> {
@@ -424,7 +472,10 @@ impl Gpu {
             .device
             .newSamplerStateWithDescriptor(&d)
             .context("Metal refused a sampler")?;
-        Ok(Sampler { raw })
+        Ok(Sampler {
+            raw,
+            owner: self.id,
+        })
     }
 
     pub fn library(&self, source: &str) -> Result<Library> {
@@ -432,10 +483,14 @@ impl Gpu {
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(source), None)
             .map_err(|e| anyhow::anyhow!("MSL rejected: {}", error(&e)))?;
-        Ok(Library { raw })
+        Ok(Library {
+            raw,
+            owner: self.id,
+        })
     }
 
     pub fn render_pipeline(&self, p: &PipelineDesc) -> Result<RenderPipeline> {
+        self.owns(p.library.owner)?;
         ensure!(matches!(p.samples, 1 | 4), "{} samples", p.samples);
         let d = MTLRenderPipelineDescriptor::new();
         d.setVertexFunction(Some(&*function(p.library, p.vertex)?));
@@ -479,89 +534,103 @@ impl Gpu {
             state,
             depth,
             cull_back: p.cull_back,
+            owner: self.id,
         })
     }
 
     pub fn compute_pipeline(&self, library: &Library, name: &str) -> Result<ComputePipeline> {
+        self.owns(library.owner)?;
         let f = function(library, name)?;
         let state = self
             .device
             .newComputePipelineStateWithFunction_error(&f)
             .map_err(|e| anyhow::anyhow!("kernel {name} rejected: {}", error(&e)))?;
-        Ok(ComputePipeline { state })
-    }
-
-    pub fn encoder(&self) -> Result<Encoder> {
-        Encoder::new(&self.queue)
-    }
-
-    fn flush(&self) -> Result<()> {
-        let Staged { bytes, ops } = std::mem::take(&mut *self.staged.borrow_mut());
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let source = match bytes.is_empty() {
-            true => None,
-            false => Some(staging(&self.device, &bytes).context("Metal refused a staging buffer")?),
-        };
-        objc2::rc::autoreleasepool(|_| -> Result<()> {
-            let buffer = self
-                .queue
-                .commandBuffer()
-                .context("Metal refused a command buffer")?;
-            let mut blit: Option<Raw<dyn MTLBlitCommandEncoder>> = None;
-            for op in &ops {
-                if let Op::Clear(t) = op {
-                    if let Some(b) = blit.take() {
-                        b.endEncoding();
-                    }
-                    for level in 0..t.mips() {
-                        clear_level(&buffer, t, level)?;
-                    }
-                    continue;
-                }
-                let b = match blit.take() {
-                    Some(b) => b,
-                    None => buffer
-                        .blitCommandEncoder()
-                        .context("Metal refused a blit encoder")?,
-                };
-                match (op, source.as_deref()) {
-                    (Op::Zero(dst), _) => {
-                        b.fillBuffer_range_value(&dst.raw, NSRange::new(0, dst.size as usize), 0)
-                    }
-                    (
-                        Op::Buffer {
-                            dst,
-                            offset,
-                            at,
-                            len,
-                        },
-                        Some(from),
-                    ) => copy_buffer(&b, from, *at, dst, *offset, *len),
-                    (Op::Texture { dst, level, at }, Some(from)) => {
-                        copy_to_texture(&b, from, *at, dst, *level)
-                    }
-                    _ => bail!("staged copy without staged bytes"),
-                }
-                blit = Some(b);
-            }
-            if let Some(b) = blit {
-                b.endEncoding();
-            }
-            buffer.commit();
-            Ok(())
+        Ok(ComputePipeline {
+            state,
+            owner: self.id,
         })
     }
 
+    pub fn encoder(&self) -> Result<Encoder> {
+        Encoder::new(&self.queue, self.id)
+    }
+
+    fn flush(&self) -> Result<Option<Raw<dyn MTLCommandBuffer>>> {
+        self.upload(
+            |bytes| staging(&self.device, bytes),
+            || self.queue.commandBuffer(),
+        )
+    }
+
+    fn upload(
+        &self,
+        allocate: impl FnOnce(&[u8]) -> Option<Raw<dyn MTLBuffer>>,
+        command: impl FnOnce() -> Option<Raw<dyn MTLCommandBuffer>>,
+    ) -> Result<Option<Raw<dyn MTLCommandBuffer>>> {
+        let staged = self.staged.borrow();
+        if staged.is_empty() {
+            return Ok(None);
+        }
+        let source = match staged.copies.is_empty() {
+            true => None,
+            false => Some(allocate(&staged.bytes).context("Metal refused a staging buffer")?),
+        };
+        let buffer = objc2::rc::autoreleasepool(|_| -> Result<_> {
+            let buffer = command().context("Metal refused a command buffer")?;
+            encode_staged(&buffer, &staged, source.as_deref())?;
+            Ok(buffer)
+        })?;
+        drop(staged);
+        *self.staged.borrow_mut() = Staged::default();
+        buffer.commit();
+        Ok(Some(buffer))
+    }
+
     pub fn submit(&self, encoder: Encoder) -> Result<Completion> {
-        self.flush()?;
-        Ok(encoder.commit())
+        self.owns(encoder.owner)?;
+        let upload = self.flush()?;
+        Ok(encoder.commit(upload))
     }
 
     pub fn wait(&self) -> Result<()> {
         self.submit(self.encoder()?)?.wait()
     }
+}
+
+fn encode_staged(
+    buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    staged: &Staged,
+    source: Option<&ProtocolObject<dyn MTLBuffer>>,
+) -> Result<()> {
+    for t in &staged.clear {
+        for level in 0..t.mips() {
+            clear_level(buffer, t, level)?;
+        }
+    }
+    if staged.zero.is_empty() && source.is_none() {
+        return Ok(());
+    }
+    let blit = buffer
+        .blitCommandEncoder()
+        .context("Metal refused a blit encoder")?;
+    for dst in &staged.zero {
+        blit.fillBuffer_range_value(&dst.raw, NSRange::new(0, dst.size as usize), 0);
+    }
+    if let Some(from) = source {
+        for copy in &staged.copies {
+            match copy {
+                Copy::Buffer {
+                    dst,
+                    offset,
+                    at,
+                    len,
+                } => copy_buffer(&blit, from, *at, dst, *offset, *len),
+                Copy::Texture { dst, level, at } => copy_to_texture(&blit, from, *at, dst, *level),
+            }
+        }
+    }
+    blit.endEncoding();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -592,12 +661,154 @@ mod tests {
     }
 
     #[test]
-    fn staged_bytes_start_on_sixteen_byte_boundaries() {
+    fn staged_bytes_start_on_sixteen_byte_boundaries_within_the_limit() {
         let mut s = Staged::default();
-        assert_eq!(s.stage(&[1; 3]), 0);
-        assert_eq!(s.stage(&[2; 20]), 16);
-        assert_eq!(s.stage(&[3; 1]), 48);
+        assert_eq!(s.stage(&[1; 3], 64).unwrap(), 0);
+        assert_eq!(s.stage(&[2; 20], 64).unwrap(), 16);
+        assert_eq!(s.stage(&[3; 1], 64).unwrap(), 48);
         assert_eq!(s.bytes.len(), 49);
         assert_eq!(&s.bytes[16..20], &[2; 4]);
+        assert!(
+            s.stage(&[4; 1], 64)
+                .unwrap_err()
+                .to_string()
+                .contains("limit")
+        );
+        assert_eq!(s.bytes.len(), 49);
+        assert_eq!(s.stage(&[5; 0], 64).unwrap(), 64);
+        let mut s = Staged::default();
+        assert_eq!(s.stage(&[6; 64], 64).unwrap(), 0);
+        assert!(s.stage(&[7; 1], 64).is_err());
+    }
+
+    #[test]
+    fn write_ranges_use_checked_arithmetic() {
+        assert!(written(12, 4, 16).is_ok());
+        assert!(written(16, 0, 16).is_ok());
+        assert!(written(12, 8, 16).is_err());
+        assert!(written(20, 0, 16).is_err());
+        assert!(written(u64::MAX - 3, 8, 16).is_err());
+        assert!(written(u64::MAX - 3, 8, u64::MAX).is_err());
+        assert!(written(2, 4, 16).is_err());
+        assert!(written(0, 6, 16).is_err());
+    }
+
+    fn read(gpu: &Gpu, buffer: &Buffer) -> Vec<u8> {
+        let mut encoder = gpu.encoder().unwrap();
+        let readback = encoder.read_buffer(gpu, buffer).unwrap();
+        gpu.submit(encoder).unwrap();
+        readback.bytes().unwrap()
+    }
+
+    #[test]
+    fn writes_land_up_to_the_exact_end_and_reject_overruns() {
+        let gpu = Gpu::new().unwrap();
+        let buffer = gpu.buffer(16).unwrap();
+        gpu.write(&buffer, 12, &[1, 2, 3, 4]).unwrap();
+        assert!(gpu.write(&buffer, 12, &[9; 8]).is_err());
+        assert!(gpu.write(&buffer, u64::MAX - 3, &[9; 8]).is_err());
+        assert!(gpu.write(&buffer, 16, &[9; 4]).is_err());
+        gpu.write(&buffer, 16, &[]).unwrap();
+        assert!(gpu.buffer(gpu.limit + 4).is_err());
+        let mut want = [0; 16];
+        want[12..].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(read(&gpu, &buffer), want);
+    }
+
+    #[test]
+    fn buffers_from_bytes_take_whole_words() {
+        let gpu = Gpu::new().unwrap();
+        for len in 0..=5u8 {
+            let bytes: Vec<u8> = (1..=len).collect();
+            match gpu.buffer_with(&bytes) {
+                Ok(buffer) => {
+                    assert_eq!(len, 4);
+                    assert_eq!(buffer.size(), 4);
+                    assert_eq!(read(&gpu, &buffer), bytes);
+                }
+                Err(e) => {
+                    assert_ne!(len, 4);
+                    assert!(e.to_string().contains("multiple of 4"), "{e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_upload_keeps_its_writes_for_the_next_submission() {
+        let gpu = Gpu::new().unwrap();
+        let buffer = gpu.buffer_with(&[7; 8]).unwrap();
+        assert!(gpu.upload(|_| None, || gpu.queue.commandBuffer()).is_err());
+        assert!(
+            gpu.upload(|b| staging(&gpu.device, b), || None)
+                .unwrap_err()
+                .to_string()
+                .contains("command buffer")
+        );
+        assert!(gpu.buffer(gpu.limit + 4).is_err());
+        gpu.write(&buffer, 4, &[9; 4]).unwrap();
+        assert_eq!(read(&gpu, &buffer), [7, 7, 7, 7, 9, 9, 9, 9]);
+        assert!(gpu.staged.borrow().is_empty());
+        assert!(gpu.upload(|_| None, || None).unwrap().is_none());
+    }
+
+    #[test]
+    fn objects_stay_with_the_gpu_that_made_them() {
+        let a = Gpu::new().unwrap();
+        let b = Gpu::new().unwrap();
+        assert_ne!(a.id, b.id);
+        let buffer = a.buffer(16).unwrap();
+        let texture = a.texture(desc(1, 1, 1, 1)).unwrap();
+        assert!(b.write(&buffer, 0, &[0; 4]).is_err());
+        assert!(b.write_texture(&texture, 0, &[0; 4]).is_err());
+        let library = a.library("kernel void k() {}").unwrap();
+        assert!(b.compute_pipeline(&library, "k").is_err());
+        assert!(a.compute_pipeline(&library, "k").is_ok());
+        assert!(b.submit(a.encoder().unwrap()).is_err());
+        let mut encoder = a.encoder().unwrap();
+        assert!(encoder.read_buffer(&b, &buffer).is_err());
+        let readback = encoder.read_buffer(&a, &buffer).unwrap();
+        a.submit(encoder).unwrap();
+        assert_eq!(readback.bytes().unwrap(), [0; 16]);
+        let theirs = b.buffer(16).unwrap();
+        let target = b.texture(desc(1, 1, 1, 1)).unwrap();
+        let mut encoder = a.encoder().unwrap();
+        let pass = |texture| crate::encode::Pass {
+            color: crate::encode::Target {
+                texture,
+                resolve: None,
+                load: crate::encode::Load::Keep,
+                store: true,
+            },
+            depth: None,
+            timestamps: None,
+        };
+        assert!(encoder.render(&pass(&target)).is_err());
+        assert!(encoder.fill(&theirs, 4, 0).is_err());
+        {
+            let mut compute = encoder.compute().unwrap();
+            assert!(compute.buffer(0, &theirs).is_err());
+            assert!(compute.texture(0, &target).is_err());
+            assert!(
+                compute
+                    .pipeline(
+                        &b.compute_pipeline(&b.library("kernel void k() {}").unwrap(), "k")
+                            .unwrap()
+                    )
+                    .is_err()
+            );
+        }
+        {
+            let mut render = encoder.render(&pass(&texture)).unwrap();
+            assert!(render.vertex_buffer(0, &theirs, 0).is_err());
+            assert!(render.fragment_texture(0, &target).is_err());
+            assert!(
+                render
+                    .fragment_sampler(0, &b.sampler(Wrap::Clamp, 1).unwrap())
+                    .is_err()
+            );
+        }
+        a.submit(encoder).unwrap().wait().unwrap();
+        b.wait().unwrap();
     }
 }

@@ -44,7 +44,7 @@ impl PresentPass {
             blank,
             format: out.format,
         };
-        pass.configure(gpu, out, Overlay::None);
+        pass.configure(gpu, out, Overlay::None)?;
         Ok(pass)
     }
 
@@ -52,7 +52,7 @@ impl PresentPass {
         self.format
     }
 
-    pub fn configure(&self, gpu: &Gpu, out: &Output, overlay: Overlay) {
+    pub fn configure(&self, gpu: &Gpu, out: &Output, overlay: Overlay) -> Result<()> {
         let mode: u32 = match out.signal {
             Signal::Sdr => 0,
             Signal::Edr => 1,
@@ -62,7 +62,7 @@ impl PresentPass {
         data[0..4].copy_from_slice(&mode.to_le_bytes());
         data[4..8].copy_from_slice(&span.to_le_bytes());
         data[8..12].copy_from_slice(&overlay.code().to_le_bytes());
-        gpu.write(&self.params, 0, &data);
+        gpu.write(&self.params, 0, &data)
     }
 
     pub fn draw(
@@ -89,10 +89,10 @@ impl PresentPass {
             depth: None,
             timestamps,
         })?;
-        pass.pipeline(&self.pipeline);
-        pass.fragment_texture(0, scene);
-        pass.fragment_texture(1, hud.unwrap_or(&self.blank));
-        pass.fragment_buffer(0, &self.params, 0);
+        pass.pipeline(&self.pipeline)?;
+        pass.fragment_texture(0, scene)?;
+        pass.fragment_texture(1, hud.unwrap_or(&self.blank))?;
+        pass.fragment_buffer(0, &self.params, 0)?;
         pass.draw(3, 1);
         Ok(())
     }

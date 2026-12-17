@@ -80,13 +80,13 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
         mips: 2,
         samples: 1,
     })?;
-    gpu.write_texture(&art, 0, &[255; 16]);
-    gpu.write_texture(&art, 1, &[64, 128, 192, 255]);
+    gpu.write_texture(&art, 0, &[255; 16])?;
+    gpu.write_texture(&art, 1, &[64, 128, 192, 255])?;
     let sampler = gpu.sampler(Wrap::Clamp, 4)?;
     let quad = gpu.buffer_with(&floats(&[-1., -1., 1., -1., 1., 1., -1., 1.]))?;
     let index = gpu.buffer_with(&[0u32, 1, 2, 0, 2, 3].map(u32::to_le_bytes).concat())?;
     let tint = gpu.buffer(16)?;
-    gpu.write(&tint, 0, &floats(&[1., 0.5, 1., 1.]));
+    gpu.write(&tint, 0, &floats(&[1., 0.5, 1., 1.]))?;
     let textured = gpu.render_pipeline(&PipelineDesc {
         library: &library,
         vertex: "vs",
@@ -125,13 +125,13 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
             depth: Some(&depth),
             timestamps: None,
         })?;
-        pass.pipeline(&textured);
+        pass.pipeline(&textured)?;
         pass.viewport([2, 2, 4, 4]);
-        pass.vertex_buffer(0, &quad, 0);
-        pass.fragment_buffer(0, &tint, 0);
-        pass.fragment_texture(0, &art);
-        pass.fragment_sampler(0, &sampler);
-        pass.draw_indexed(&index, 6);
+        pass.vertex_buffer(0, &quad, 0)?;
+        pass.fragment_buffer(0, &tint, 0)?;
+        pass.fragment_texture(0, &art)?;
+        pass.fragment_sampler(0, &sampler)?;
+        pass.draw_indexed(&index, 6)?;
     }
     {
         let mut pass = enc.render(&Pass {
@@ -144,8 +144,8 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
             depth: None,
             timestamps: None,
         })?;
-        pass.pipeline(&flat);
-        pass.fragment_buffer(0, &half, 0);
+        pass.pipeline(&flat)?;
+        pass.fragment_buffer(0, &half, 0)?;
         pass.draw(3, 1);
     }
     assert!(
@@ -164,9 +164,9 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
     enc.fill(&packed, packed.size(), 0xab)?;
     {
         let mut pass = enc.compute()?;
-        pass.pipeline(&pack);
-        pass.texture(0, &resolved);
-        pass.buffer(0, &packed);
+        pass.pipeline(&pack)?;
+        pass.texture(0, &resolved)?;
+        pass.buffer(0, &packed)?;
         pass.dispatch([2, 2], [4, 4]);
     }
     let readback = enc.read_buffer(&gpu, &packed)?;

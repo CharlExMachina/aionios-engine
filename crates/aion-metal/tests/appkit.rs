@@ -162,7 +162,7 @@ mod appkit {
         let half: Vec<u8> = (0..w * h)
             .flat_map(|_| [0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c])
             .collect();
-        gpu.write_texture(&scene, 0, &half);
+        gpu.write_texture(&scene, 0, &half)?;
         let pass = PresentPass::new(&gpu, &out)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let drawable = loop {

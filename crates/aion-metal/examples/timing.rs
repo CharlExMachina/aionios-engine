@@ -84,8 +84,8 @@ fragment float4 fs(Input input [[stage_in]]) {
                         depth: None,
                         timestamps: timer.pass(label),
                     })?;
-                    pass.pipeline(&pipeline);
-                    pass.vertex_buffer(0, steps, 0);
+                    pass.pipeline(&pipeline)?;
+                    pass.vertex_buffer(0, steps, 0)?;
                     pass.draw(3, 1);
                     drop(pass);
                     if isolate {

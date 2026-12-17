@@ -31,7 +31,7 @@ pub struct Window {
     open: bool,
     focused: bool,
     modifiers: Modifiers,
-    format: Cell<Option<Format>>,
+    format: Cell<Option<(Format, u64)>>,
 }
 
 pub struct Drawable {
@@ -43,6 +43,7 @@ impl Drawable {
         &self.texture
     }
     pub fn present(self, gpu: &Gpu) -> Result<()> {
+        gpu.owns(self.texture.owner)?;
         let mut encoder = gpu.encoder()?;
         encoder.present(objc2::runtime::ProtocolObject::from_ref(&*self.drawable));
         gpu.submit(encoder)?;
@@ -150,11 +151,11 @@ impl Window {
         l.setAllowsNextDrawableTimeout(false);
         l.setDisplaySyncEnabled(true);
         l.setOpaque(true);
-        self.format.set(Some(c.format));
+        self.format.set(Some((c.format, gpu.id)));
     }
 
     pub fn acquire(&self) -> Result<Acquire> {
-        let format = self
+        let (format, owner) = self
             .format
             .get()
             .ok_or_else(|| anyhow::anyhow!("acquire before the layer was configured"))?;
@@ -168,7 +169,7 @@ impl Window {
         let next = objc2::rc::autoreleasepool(|_| self.layer.nextDrawable());
         Ok(match next {
             Some(drawable) => {
-                let texture = Texture::wrap(drawable.texture(), format);
+                let texture = Texture::wrap(drawable.texture(), format, owner);
                 Acquire::Ready(Drawable { drawable, texture })
             }
             None => Acquire::Timeout,

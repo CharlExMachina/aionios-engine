@@ -15,7 +15,7 @@ fn texture(gpu: &Gpu, w: u32, h: u32) -> Result<Texture> {
         samples: 1,
     })
 }
-fn upload(gpu: &Gpu, image: &Texture, rgb: &[[f64; 3]]) {
+fn upload(gpu: &Gpu, image: &Texture, rgb: &[[f64; 3]]) -> Result<()> {
     let data: Vec<u8> = rgb
         .iter()
         .flat_map(|&[r, g, b]| {
@@ -25,7 +25,7 @@ fn upload(gpu: &Gpu, image: &Texture, rgb: &[[f64; 3]]) {
                 .flat_map(f16::to_le_bytes)
         })
         .collect();
-    gpu.write_texture(image, 0, &data);
+    gpu.write_texture(image, 0, &data)
 }
 #[test]
 fn compare_to_reference() -> Result<()> {
@@ -53,7 +53,7 @@ fn compare_to_reference() -> Result<()> {
             };
             *p = c.map(|x| f16::from_f64(x).to_f64());
         }
-        upload(&gpu, &scene, &rgb);
+        upload(&gpu, &scene, &rgb)?;
         let mut tap = Tap::new(&gpu, &scene, Format::P010)?;
         assert_eq!(tap.bytes(), w * h * 3);
         let mut data = Vec::new();
@@ -94,13 +94,13 @@ fn compare_to_reference() -> Result<()> {
         assert!(tap.write(&gpu, &mut short[..]).is_err());
         for invalid in [f64::NAN, f64::INFINITY] {
             rgb[w * h - 1][1] = invalid;
-            upload(&gpu, &scene, &rgb);
+            upload(&gpu, &scene, &rgb)?;
             let mut out = vec![];
             assert!(tap.write(&gpu, &mut out).is_err());
             assert!(out.is_empty());
         }
         rgb[w * h - 1][1] = 0.;
-        upload(&gpu, &scene, &rgb);
+        upload(&gpu, &scene, &rgb)?;
         tap.write(&gpu, std::io::sink())?;
         rgb[w * h - 1] = original;
         let mut tap = tap.confirmed()?;
@@ -113,8 +113,7 @@ fn compare_to_reference() -> Result<()> {
             &gpu,
             |_| {
                 pass += 1;
-                upload(&gpu, &scene, if pass == 2 { &bad } else { &rgb });
-                Ok(())
+                upload(&gpu, &scene, if pass == 2 { &bad } else { &rgb })
             },
             &mut picture,
         )?;
@@ -127,8 +126,7 @@ fn compare_to_reference() -> Result<()> {
                 &gpu,
                 |_| {
                     pass += 1;
-                    upload(&gpu, &scene, if pass % 2 == 0 { &bad } else { &rgb });
-                    Ok(())
+                    upload(&gpu, &scene, if pass % 2 == 0 { &bad } else { &rgb })
                 },
                 &mut picture,
             )
