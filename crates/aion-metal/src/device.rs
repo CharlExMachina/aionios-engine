@@ -92,6 +92,21 @@ impl Texture {
     }
 }
 
+pub(crate) mod sealed {
+    pub trait Surface {
+        fn texture(&self) -> &super::Texture;
+    }
+}
+
+pub trait Surface: sealed::Surface {}
+
+impl sealed::Surface for Texture {
+    fn texture(&self) -> &Texture {
+        self
+    }
+}
+impl Surface for Texture {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrap {
     Repeat,

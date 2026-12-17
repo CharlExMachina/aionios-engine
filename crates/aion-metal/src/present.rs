@@ -1,5 +1,5 @@
 use crate::{
-    device::{Buffer, Gpu, PipelineDesc, RenderPipeline, Texture, TextureDesc},
+    device::{Buffer, Gpu, PipelineDesc, RenderPipeline, Surface, Texture, TextureDesc},
     display::{Output, Signal},
     encode::{Encoder, Load, Pass, Target},
     format::Format,
@@ -69,16 +69,16 @@ impl PresentPass {
     pub fn draw(
         &self,
         encoder: &mut Encoder,
-        target: &Texture,
+        target: &dyn Surface,
         scene: &Texture,
         hud: Option<&Texture>,
         timestamps: Option<Timestamps<'_>>,
     ) -> Result<()> {
+        let format = target.texture().format();
         ensure!(
-            target.format() == self.format,
-            "present pass built for {:?} cannot draw into {:?}",
-            self.format,
-            target.format()
+            format == self.format,
+            "present pass built for {:?} cannot draw into {format:?}",
+            self.format
         );
         let mut pass = encoder.render(&Pass {
             color: Target {
@@ -98,7 +98,8 @@ impl PresentPass {
     }
 }
 
-pub fn read(gpu: &Gpu, texture: &Texture) -> Result<Vec<[f32; 4]>> {
+pub fn read(gpu: &Gpu, surface: &dyn Surface) -> Result<Vec<[f32; 4]>> {
+    let texture = surface.texture();
     let format = texture
         .format()
         .readback()

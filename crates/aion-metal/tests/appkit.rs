@@ -114,6 +114,17 @@ mod appkit {
     }
 
     pub fn run() -> Result<()> {
+        for (w, h) in [
+            (0., 200.),
+            (320., f64::NAN),
+            (-320., 200.),
+            (f64::INFINITY, 1.),
+        ] {
+            ensure!(
+                window::Window::open("refused", w, h).is_err(),
+                "a {w}x{h} window opened"
+            );
+        }
         let mut window = window::Window::open("aion-metal AppKit check", 320., 200.)?;
         ensure!(window.is_open(), "window is not open");
         let before = window::host_time_us();
@@ -139,7 +150,7 @@ mod appkit {
         };
         let out = display::negotiate(window.screen_edr(), prefs);
         let (w, h) = window.pixels();
-        window.configure(&gpu, &display::configuration(&out, w, h));
+        window.configure(&gpu, &display::configuration(&out, w, h)?);
         let layer = window.layer_state();
         let edr = out.signal == Signal::Edr;
         let pixel = match out.format {
@@ -175,14 +186,14 @@ mod appkit {
             }
         };
         ensure!(
-            (drawable.texture().width(), drawable.texture().height()) == (w, h)
-                && drawable.texture().format() == out.format,
+            (drawable.target().width(), drawable.target().height()) == (w, h)
+                && drawable.target().format() == out.format,
             "drawable does not match the configuration"
         );
         let mut encoder = gpu.encoder()?;
-        pass.draw(&mut encoder, drawable.texture(), &scene, None, None)?;
+        pass.draw(&mut encoder, drawable.target(), &scene, None, None)?;
         gpu.submit(encoder)?;
-        let shown = present::read(&gpu, drawable.texture())?;
+        let shown = present::read(&gpu, drawable.target())?;
         let want = out.target().encode([0.5; 3]);
         ensure!(
             shown.iter().all(
@@ -191,6 +202,22 @@ mod appkit {
             "presented {:?}, expected {want:?}",
             shown[0]
         );
+        ensure!(
+            drawable.present(&Gpu::new()?).is_err(),
+            "a drawable was presented on another Gpu's queue"
+        );
+        let drawable = loop {
+            match window.acquire()? {
+                window::Acquire::Ready(d) => break d,
+                _ if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                _ => anyhow::bail!("no second drawable within two seconds"),
+            }
+        };
+        let mut encoder = gpu.encoder()?;
+        pass.draw(&mut encoder, drawable.target(), &scene, None, None)?;
+        gpu.submit(encoder)?;
         drawable.present(&gpu)?;
         gpu.wait()
     }

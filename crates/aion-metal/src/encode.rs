@@ -1,6 +1,7 @@
 use crate::bind::{Bound, Counts, check, range, sampler_slot, texture_slot};
 use crate::device::{
-    Buffer, ComputePipeline, IndexBuffer, Kernel, Layout, Raw, RenderPipeline, Sampler, Texture,
+    Buffer, ComputePipeline, IndexBuffer, Kernel, Layout, Raw, RenderPipeline, Sampler, Surface,
+    Texture,
 };
 use crate::format::Format;
 use crate::timing::Timestamps;
@@ -24,7 +25,7 @@ pub enum Load {
 }
 
 pub struct Target<'a> {
-    pub texture: &'a Texture,
+    pub texture: &'a dyn Surface,
     pub resolve: Option<&'a Texture>,
     pub load: Load,
     pub store: bool,
@@ -257,24 +258,22 @@ impl Encoder {
     pub fn render(&mut self, pass: &Pass) -> Result<RenderPass<'_>> {
         self.idle()?;
         let c = &pass.color;
-        same(self.owner, c.texture.owner)?;
+        let texture = c.texture.texture();
+        same(self.owner, texture.owner)?;
         ensure!(
-            !c.texture.format().depth(),
+            !texture.format().depth(),
             "{:?} is a depth format, not a color target",
-            c.texture.format()
+            texture.format()
         );
         let desc = MTLRenderPassDescriptor::new();
         let color = color_attachment(&desc);
-        color.setTexture(Some(&c.texture.raw));
+        color.setTexture(Some(&texture.raw));
         if let Some(r) = c.resolve {
             same(self.owner, r.owner)?;
-            ensure!(
-                c.texture.samples() > 1,
-                "only a multisampled target resolves"
-            );
+            ensure!(texture.samples() > 1, "only a multisampled target resolves");
             ensure!(
                 (r.width(), r.height(), r.format(), r.samples())
-                    == (c.texture.width(), c.texture.height(), c.texture.format(), 1),
+                    == (texture.width(), texture.height(), texture.format(), 1),
                 "resolve target does not match its multisampled target"
             );
             color.setResolveTexture(Some(&r.raw));
@@ -297,7 +296,7 @@ impl Encoder {
             ensure!(
                 d.format().depth()
                     && (d.width(), d.height(), d.samples())
-                        == (c.texture.width(), c.texture.height(), c.texture.samples()),
+                        == (texture.width(), texture.height(), texture.samples()),
                 "depth target does not match its color target"
             );
             let depth = desc.depthAttachment();
@@ -317,10 +316,10 @@ impl Encoder {
         self.open = Some(ProtocolObject::from_retained(encoder.clone()));
         Ok(RenderPass {
             target: Shape {
-                format: c.texture.format(),
-                width: c.texture.width(),
-                height: c.texture.height(),
-                samples: c.texture.samples(),
+                format: texture.format(),
+                width: texture.width(),
+                height: texture.height(),
+                samples: texture.samples(),
                 depth: pass.depth.is_some(),
             },
             encoder,
@@ -397,9 +396,10 @@ impl Encoder {
 
     pub fn read_texture<'a>(
         &mut self,
-        texture: &Texture,
+        surface: &dyn Surface,
         into: &'a mut Host,
     ) -> Result<Readback<'a>> {
+        let texture = surface.texture();
         same(self.owner, texture.owner)?;
         readable(texture)?;
         let pitch = (texture.width() * texture.format().bytes_per_pixel()) as usize;

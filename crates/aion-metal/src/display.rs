@@ -3,6 +3,7 @@ use aion_present::hdr::{self, Decline, Encoding, OutputReport, Preferences};
 use aion_present::verify::Reference;
 
 use crate::format::Format;
+use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -149,25 +150,58 @@ pub fn negotiate(screen: Option<ScreenEdr>, prefs: Preferences) -> Output {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Configuration {
-    pub format: Format,
-    pub color_space: ColorSpace,
-    pub edr: bool,
-    pub width: u32,
-    pub height: u32,
-    pub drawables: usize,
-    pub framebuffer_only: bool,
+    format: Format,
+    color_space: ColorSpace,
+    edr: bool,
+    width: u32,
+    height: u32,
 }
 
-pub fn configuration(out: &Output, width: u32, height: u32) -> Configuration {
-    Configuration {
+impl Configuration {
+    pub fn format(&self) -> Format {
+        self.format
+    }
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+    pub fn edr(&self) -> bool {
+        self.edr
+    }
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+pub fn configuration(out: &Output, width: u32, height: u32) -> Result<Configuration> {
+    let negotiated = matches!(
+        (out.signal, out.format, out.color_space),
+        (
+            Signal::Edr,
+            Format::Rgba16Float,
+            ColorSpace::ExtendedLinearSrgb
+        ) | (Signal::Sdr, Format::Bgra8Unorm, ColorSpace::Srgb)
+    );
+    ensure!(
+        negotiated,
+        "{:?} drawables in {:?} are not a negotiated {:?} output",
+        out.format,
+        out.color_space,
+        out.signal
+    );
+    ensure!(
+        (1..=16384).contains(&width) && (1..=16384).contains(&height),
+        "drawable size {width}x{height} outside 1..=16384"
+    );
+    Ok(Configuration {
         format: out.format,
         color_space: out.color_space,
         edr: out.signal == Signal::Edr,
-        width: width.max(1),
-        height: height.max(1),
-        drawables: 3,
-        framebuffer_only: false,
-    }
+        width,
+        height,
+    })
 }
 
 #[cfg(test)]
@@ -256,8 +290,9 @@ mod tests {
     }
 
     #[test]
-    fn configuration_renders_and_reads_back_the_drawable() {
-        let edr = configuration(&negotiate(screen(4., 4.), Preferences::default()), 0, 9);
+    fn configuration_holds_a_negotiated_output_at_a_drawable_size() {
+        let hdr = negotiate(screen(4., 4.), Preferences::default());
+        let edr = configuration(&hdr, 1, 9).unwrap();
         assert_eq!(
             edr,
             Configuration {
@@ -266,21 +301,34 @@ mod tests {
                 edr: true,
                 width: 1,
                 height: 9,
-                drawables: 3,
-                framebuffer_only: false,
             }
         );
-        let sdr = configuration(&negotiate(None, Preferences::default()), 5, 0);
+        let sdr = configuration(&negotiate(None, Preferences::default()), 5, 16384).unwrap();
         assert_eq!(
             (
-                sdr.format,
-                sdr.color_space.name(),
-                sdr.edr,
-                sdr.width,
-                sdr.height
+                sdr.format(),
+                sdr.color_space().name(),
+                sdr.edr(),
+                sdr.width(),
+                sdr.height()
             ),
-            (Format::Bgra8Unorm, "kCGColorSpaceSRGB", false, 5, 1)
+            (Format::Bgra8Unorm, "kCGColorSpaceSRGB", false, 5, 16384)
         );
+        for (w, h) in [(0, 9), (5, 0), (16385, 1), (1, 16385)] {
+            assert!(configuration(&hdr, w, h).is_err(), "{w}x{h}");
+        }
+        for (format, color_space) in [
+            (Format::Rgba8Unorm, ColorSpace::ExtendedLinearSrgb),
+            (Format::Bgra8Unorm, ColorSpace::ExtendedLinearSrgb),
+            (Format::Rgba16Float, ColorSpace::Srgb),
+        ] {
+            let out = Output {
+                format,
+                color_space,
+                ..hdr.clone()
+            };
+            assert!(configuration(&out, 8, 8).is_err(), "{format:?}");
+        }
         assert_eq!(
             ColorSpace::ExtendedLinearSrgb.name(),
             "kCGColorSpaceExtendedLinearSRGB"

@@ -11,13 +11,23 @@ use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NS
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::{
-    device::{Gpu, Raw, Texture},
+    device::{Gpu, Raw, Surface, Texture, sealed},
     display::{Configuration, ScreenEdr},
     format::Format,
     keycode,
     modifiers::Modifiers,
 };
 use std::cell::Cell;
+
+const DRAWABLES: usize = 3;
+
+fn window_size(width: f64, height: f64) -> Result<()> {
+    ensure!(
+        width.is_finite() && height.is_finite() && width > 0. && height > 0.,
+        "window size {width}x{height} is not a positive finite size"
+    );
+    Ok(())
+}
 
 pub fn host_time_us() -> u64 {
     (objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1e6).round() as u64
@@ -34,16 +44,37 @@ pub struct Window {
     format: Cell<Option<(Format, u64)>>,
 }
 
-pub struct Drawable {
-    drawable: Raw<dyn CAMetalDrawable>,
+pub struct Frame {
     texture: Texture,
 }
-impl Drawable {
-    pub fn texture(&self) -> &Texture {
+impl Frame {
+    pub fn width(&self) -> u32 {
+        self.texture.width()
+    }
+    pub fn height(&self) -> u32 {
+        self.texture.height()
+    }
+    pub fn format(&self) -> Format {
+        self.texture.format()
+    }
+}
+impl sealed::Surface for Frame {
+    fn texture(&self) -> &Texture {
         &self.texture
     }
+}
+impl Surface for Frame {}
+
+pub struct Drawable {
+    drawable: Raw<dyn CAMetalDrawable>,
+    frame: Frame,
+}
+impl Drawable {
+    pub fn target(&self) -> &Frame {
+        &self.frame
+    }
     pub fn present(self, gpu: &Gpu) -> Result<()> {
-        gpu.owns(self.texture.owner)?;
+        gpu.owns(self.frame.texture.owner)?;
         let mut encoder = gpu.encoder()?;
         encoder.present(objc2::runtime::ProtocolObject::from_ref(&*self.drawable));
         gpu.submit(encoder)?;
@@ -102,6 +133,7 @@ fn dequeue_pending_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
 
 impl Window {
     pub fn open(title: &str, width: f64, height: f64) -> Result<Self> {
+        window_size(width, height)?;
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| anyhow::anyhow!("AppKit requires the main thread"))?;
         let app = NSApplication::sharedApplication(mtm);
@@ -137,21 +169,21 @@ impl Window {
     pub fn configure(&self, gpu: &Gpu, c: &Configuration) {
         let l = &self.layer;
         l.setDevice(Some(&gpu.device));
-        l.setPixelFormat(c.format.metal());
-        l.setFramebufferOnly(c.framebuffer_only);
-        if l.wantsExtendedDynamicRangeContent() != c.edr {
-            l.setWantsExtendedDynamicRangeContent(c.edr);
+        l.setPixelFormat(c.format().metal());
+        l.setFramebufferOnly(false);
+        if l.wantsExtendedDynamicRangeContent() != c.edr() {
+            l.setWantsExtendedDynamicRangeContent(c.edr());
         }
         let space = objc2_core_graphics::CGColorSpace::with_name(Some(&CFString::from_static_str(
-            c.color_space.name(),
+            c.color_space().name(),
         )));
         l.setColorspace(space.as_deref());
-        l.setMaximumDrawableCount(c.drawables);
-        l.setDrawableSize(CGSize::new(f64::from(c.width), f64::from(c.height)));
+        l.setMaximumDrawableCount(DRAWABLES);
+        l.setDrawableSize(CGSize::new(f64::from(c.width()), f64::from(c.height())));
         l.setAllowsNextDrawableTimeout(false);
         l.setDisplaySyncEnabled(true);
         l.setOpaque(true);
-        self.format.set(Some((c.format, gpu.id)));
+        self.format.set(Some((c.format(), gpu.id)));
     }
 
     pub fn acquire(&self) -> Result<Acquire> {
@@ -170,7 +202,10 @@ impl Window {
         Ok(match next {
             Some(drawable) => {
                 let texture = Texture::wrap(drawable.texture(), format, owner);
-                Acquire::Ready(Drawable { drawable, texture })
+                Acquire::Ready(Drawable {
+                    drawable,
+                    frame: Frame { texture },
+                })
             }
             None => Acquire::Timeout,
         })
@@ -328,5 +363,26 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_open_at_positive_finite_sizes() {
+        for (w, h) in [
+            (0., 10.),
+            (10., -1.),
+            (f64::NAN, 10.),
+            (10., f64::INFINITY),
+            (f64::NEG_INFINITY, 1.),
+            (-0., 5.),
+        ] {
+            assert!(window_size(w, h).is_err(), "{w}x{h}");
+            assert!(Window::open("refused", w, h).is_err());
+        }
+        assert!(window_size(0.5, 1e6).is_ok());
     }
 }
