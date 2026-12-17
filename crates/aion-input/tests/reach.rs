@@ -36,14 +36,25 @@ const SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "src/apple.rs",
+        "tests::simulated_extended_gamepad_is_sampled_as_snapshots#1",
         "simulated_extended_gamepad_is_sampled_as_snapshots",
+    ),
+    (
+        "src/apple.rs",
+        "tests::simulated_extended_gamepad_is_sampled_as_snapshots#2",
+        "simulated_extended_gamepad_is_sampled_as_snapshots",
+    ),
+    (
+        "src/apple.rs",
+        "tests::simulated_extended_gamepad_is_sampled_as_snapshots#3",
         "simulated_extended_gamepad_is_sampled_as_snapshots",
     ),
 ];
 
 #[test]
 fn every_site_names_a_function_in_its_file() {
-    for (file, function, test) in SITES {
+    for (file, site, test) in SITES {
+        let function = site.split('#').next().unwrap().rsplit("::").next().unwrap();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
