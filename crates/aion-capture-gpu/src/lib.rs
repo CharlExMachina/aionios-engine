@@ -41,7 +41,7 @@ pub struct Tap {
     compute: ComputePipeline,
     scene: Texture,
     packed: Buffer,
-    groups: [u32; 2],
+    grid: [u32; 2],
 }
 
 #[cfg(target_os = "macos")]
@@ -53,22 +53,22 @@ impl Tap {
         );
         let (w, h) = (scene.width(), scene.height());
         let size = format.frame_bytes(w, h)? as u64 + 4;
-        let (name, block) = match format {
-            Format::P010 => ("p010", 16),
-            Format::Rgba => ("rgba", 8),
+        let (name, grid) = match format {
+            Format::P010 => ("p010", [w / 2, h / 2]),
+            Format::Rgba => ("rgba", [w, h]),
         };
         let library = gpu
             .library(include_str!("video.metal"))
             .context("cannot create video pipeline")?;
         let compute = gpu
-            .compute_pipeline(&library, name)
+            .compute_pipeline(&library, name, &[])
             .context("cannot create video pipeline")?;
         let packed = gpu.buffer(size).context("cannot bind video output")?;
         Ok(Self {
             compute,
             scene: scene.clone(),
             packed,
-            groups: [w.div_ceil(block), h.div_ceil(block)],
+            grid,
         })
     }
 
@@ -99,8 +99,8 @@ impl Tap {
             let mut pass = enc.compute()?;
             pass.pipeline(&self.compute)?;
             pass.texture(0, &self.scene)?;
-            pass.buffer(0, &self.packed)?;
-            pass.dispatch(self.groups, [8, 8]);
+            pass.buffer(0, &self.packed, 0)?;
+            pass.dispatch(self.grid, [8, 8])?;
         }
         let readback = enc.read_buffer(gpu, &self.packed)?;
         gpu.submit(enc)?;

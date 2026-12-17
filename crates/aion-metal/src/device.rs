@@ -1,20 +1,24 @@
+pub use crate::bind::Rate;
+use crate::bind::{Per, Stage};
 use crate::encode::{Completion, Encoder};
 use crate::format::Format;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLComputePipelineState,
-    MTLCounterSamplingPoint, MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLFunction, MTLLibrary, MTLLoadAction, MTLOrigin,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLCounterSamplingPoint, MTLCreateSystemDefaultDevice,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction, MTLLibrary,
+    MTLLoadAction, MTLOrigin, MTLPipelineOption, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLSize,
+    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage,
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_GPU: AtomicU64 = AtomicU64::new(1);
@@ -68,6 +72,9 @@ impl Texture {
         };
         Self { raw, desc, owner }
     }
+    pub fn desc(&self) -> TextureDesc {
+        self.desc
+    }
     pub fn width(&self) -> u32 {
         self.desc.width
     }
@@ -117,6 +124,15 @@ pub struct PipelineDesc<'a> {
     pub depth: Option<bool>,
     pub samples: u32,
     pub cull_back: bool,
+    pub streams: &'a [(usize, Rate)],
+}
+
+pub(crate) struct Layout {
+    pub(crate) format: Format,
+    pub(crate) samples: u32,
+    pub(crate) depth: bool,
+    pub(crate) vertex: Stage,
+    pub(crate) fragment: Stage,
 }
 
 pub struct RenderPipeline {
@@ -124,11 +140,42 @@ pub struct RenderPipeline {
     pub(crate) depth: Raw<dyn MTLDepthStencilState>,
     pub(crate) cull_back: bool,
     pub(crate) owner: u64,
+    pub(crate) layout: Rc<Layout>,
+}
+
+pub(crate) struct Kernel {
+    pub(crate) stage: Stage,
+    pub(crate) threads: u64,
 }
 
 pub struct ComputePipeline {
     pub(crate) state: Raw<dyn MTLComputePipelineState>,
     pub(crate) owner: u64,
+    pub(crate) kernel: Rc<Kernel>,
+}
+
+#[derive(Clone)]
+pub struct IndexBuffer {
+    pub(crate) buffer: Buffer,
+    count: u32,
+    vertices: u32,
+}
+impl IndexBuffer {
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+    pub fn vertices(&self) -> u32 {
+        self.vertices
+    }
+}
+
+fn indexed(indices: &[u32], vertices: u32) -> Result<u32> {
+    let count = u32::try_from(indices.len()).context("more than u32::MAX indices")?;
+    ensure!(count > 0, "an index buffer holds at least one index");
+    if let Some((at, i)) = indices.iter().enumerate().find(|(_, i)| **i >= vertices) {
+        bail!("index {i} at {at} is not below the {vertices} vertices it draws");
+    }
+    Ok(count)
 }
 
 enum Copy {
@@ -311,6 +358,9 @@ fn checked(desc: &TextureDesc) -> Result<()> {
     );
     Ok(())
 }
+
+const REFLECT: MTLPipelineOption =
+    MTLPipelineOption(MTLPipelineOption::BindingInfo.0 | MTLPipelineOption::BufferTypeInfo.0);
 
 pub(crate) fn error(e: &objc2_foundation::NSError) -> String {
     e.localizedDescription().to_string()
@@ -495,9 +545,24 @@ impl Gpu {
         })
     }
 
+    pub fn index_buffer(&self, indices: &[u32], vertices: u32) -> Result<IndexBuffer> {
+        let count = indexed(indices, vertices)?;
+        let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        Ok(IndexBuffer {
+            buffer: self.buffer_with(&bytes)?,
+            count,
+            vertices,
+        })
+    }
+
     pub fn render_pipeline(&self, p: &PipelineDesc) -> Result<RenderPipeline> {
         self.owns(p.library.owner)?;
         ensure!(matches!(p.samples, 1 | 4), "{} samples", p.samples);
+        ensure!(
+            !p.format.depth(),
+            "{:?} is a depth format, not a color target",
+            p.format
+        );
         let d = MTLRenderPipelineDescriptor::new();
         d.setVertexFunction(Some(&*function(p.library, p.vertex)?));
         d.setFragmentFunction(Some(&*function(p.library, p.fragment)?));
@@ -521,9 +586,14 @@ impl Gpu {
             ds.setDepthCompareFunction(MTLCompareFunction::LessEqual);
             ds.setDepthWriteEnabled(write);
         }
+        let mut reflection = None;
         let state = self
             .device
-            .newRenderPipelineStateWithDescriptor_error(&d)
+            .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                &d,
+                REFLECT,
+                Some(&mut reflection),
+            )
             .map_err(|e| {
                 anyhow::anyhow!(
                     "pipeline {}/{} rejected: {}",
@@ -532,6 +602,17 @@ impl Gpu {
                     error(&e)
                 )
             })?;
+        let reflection = reflection.context("Metal returned no pipeline reflection")?;
+        let streams: Vec<(usize, Per)> = p.streams.iter().map(|&(s, r)| (s, r.into())).collect();
+        let layout = Layout {
+            format: p.format,
+            samples: p.samples,
+            depth: p.depth.is_some(),
+            vertex: crate::bind::stage(&reflection.vertexBindings(), &streams)
+                .with_context(|| format!("vertex function {}", p.vertex))?,
+            fragment: crate::bind::stage(&reflection.fragmentBindings(), &[])
+                .with_context(|| format!("fragment function {}", p.fragment))?,
+        };
         let depth = self
             .device
             .newDepthStencilStateWithDescriptor(&ds)
@@ -541,19 +622,39 @@ impl Gpu {
             depth,
             cull_back: p.cull_back,
             owner: self.id,
+            layout: Rc::new(layout),
         })
     }
 
-    pub fn compute_pipeline(&self, library: &Library, name: &str) -> Result<ComputePipeline> {
+    pub fn compute_pipeline(
+        &self,
+        library: &Library,
+        name: &str,
+        grid: &[usize],
+    ) -> Result<ComputePipeline> {
         self.owns(library.owner)?;
-        let f = function(library, name)?;
+        let d = MTLComputePipelineDescriptor::new();
+        d.setComputeFunction(Some(&*function(library, name)?));
+        let mut reflection = None;
         let state = self
             .device
-            .newComputePipelineStateWithFunction_error(&f)
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &d,
+                REFLECT,
+                Some(&mut reflection),
+            )
             .map_err(|e| anyhow::anyhow!("kernel {name} rejected: {}", error(&e)))?;
+        let reflection = reflection.context("Metal returned no kernel reflection")?;
+        let streams: Vec<(usize, Per)> = grid.iter().map(|&s| (s, Per::Thread)).collect();
+        let stage = crate::bind::stage(&reflection.bindings(), &streams)
+            .with_context(|| format!("kernel {name}"))?;
         Ok(ComputePipeline {
-            state,
             owner: self.id,
+            kernel: Rc::new(Kernel {
+                stage,
+                threads: state.maxTotalThreadsPerThreadgroup() as u64,
+            }),
+            state,
         })
     }
 
@@ -594,6 +695,7 @@ impl Gpu {
 
     pub fn submit(&self, encoder: Encoder) -> Result<Completion> {
         self.owns(encoder.owner)?;
+        encoder.idle()?;
         let upload = self.flush()?;
         Ok(encoder.commit(upload))
     }
@@ -786,8 +888,8 @@ mod tests {
         assert!(b.write(&buffer, 0, &[0; 4]).is_err());
         assert!(b.write_texture(&texture, 0, &[0; 4]).is_err());
         let library = a.library("kernel void k() {}").unwrap();
-        assert!(b.compute_pipeline(&library, "k").is_err());
-        assert!(a.compute_pipeline(&library, "k").is_ok());
+        assert!(b.compute_pipeline(&library, "k", &[]).is_err());
+        assert!(a.compute_pipeline(&library, "k", &[]).is_ok());
         assert!(b.submit(a.encoder().unwrap()).is_err());
         let mut encoder = a.encoder().unwrap();
         assert!(encoder.read_buffer(&b, &buffer).is_err());
@@ -811,12 +913,12 @@ mod tests {
         assert!(encoder.fill(&theirs, 4, 0).is_err());
         {
             let mut compute = encoder.compute().unwrap();
-            assert!(compute.buffer(0, &theirs).is_err());
+            assert!(compute.buffer(0, &theirs, 0).is_err());
             assert!(compute.texture(0, &target).is_err());
             assert!(
                 compute
                     .pipeline(
-                        &b.compute_pipeline(&b.library("kernel void k() {}").unwrap(), "k")
+                        &b.compute_pipeline(&b.library("kernel void k() {}").unwrap(), "k", &[])
                             .unwrap()
                     )
                     .is_err()

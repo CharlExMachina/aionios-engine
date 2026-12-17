@@ -1,4 +1,9 @@
-use crate::device::{Buffer, ComputePipeline, Gpu, Raw, RenderPipeline, Sampler, Texture};
+use crate::bind::{Bound, Counts, check, range, sampler_slot, texture_slot};
+use crate::device::{
+    Buffer, ComputePipeline, Gpu, IndexBuffer, Kernel, Layout, Raw, RenderPipeline, Sampler,
+    Texture,
+};
+use crate::format::Format;
 use crate::timing::Timestamps;
 use anyhow::{Context, Result, bail, ensure};
 use objc2::rc::Retained;
@@ -12,8 +17,7 @@ use objc2_metal::{
     MTLRenderPipelineDescriptor, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStoreAction,
     MTLViewport, MTLWinding,
 };
-
-const SLOTS: usize = 31;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Load {
@@ -101,6 +105,7 @@ impl Completion {
 pub struct Encoder {
     buffer: Raw<dyn MTLCommandBuffer>,
     pub(crate) owner: u64,
+    open: Option<Raw<dyn MTLCommandEncoder>>,
 }
 
 pub(crate) fn color_attachment(
@@ -204,14 +209,26 @@ impl Encoder {
     pub(crate) fn new(queue: &ProtocolObject<dyn MTLCommandQueue>, owner: u64) -> Result<Self> {
         let buffer = objc2::rc::autoreleasepool(|_| queue.commandBuffer())
             .context("Metal refused a command buffer")?;
-        Ok(Self { buffer, owner })
+        Ok(Self {
+            buffer,
+            owner,
+            open: None,
+        })
+    }
+
+    pub(crate) fn idle(&self) -> Result<()> {
+        ensure!(
+            self.open.is_none(),
+            "a pass of this encoder is still open: its guard was never dropped"
+        );
+        Ok(())
     }
 
     pub(crate) fn commit(self, upload: Option<Raw<dyn MTLCommandBuffer>>) -> Completion {
         self.buffer.commit();
         Completion {
             upload,
-            buffer: self.buffer,
+            buffer: self.buffer.clone(),
         }
     }
 
@@ -227,22 +244,23 @@ impl Encoder {
     }
 
     pub fn render(&mut self, pass: &Pass) -> Result<RenderPass<'_>> {
+        self.idle()?;
         let c = &pass.color;
         same(self.owner, c.texture.owner)?;
-        if let Some(r) = c.resolve {
-            same(self.owner, r.owner)?;
-        }
-        if let Some(d) = pass.depth {
-            same(self.owner, d.owner)?;
-        }
         ensure!(
-            c.resolve.is_none() || c.texture.samples() > 1,
-            "only a multisampled target resolves"
+            !c.texture.format().depth(),
+            "{:?} is a depth format, not a color target",
+            c.texture.format()
         );
         let desc = MTLRenderPassDescriptor::new();
         let color = color_attachment(&desc);
         color.setTexture(Some(&c.texture.raw));
         if let Some(r) = c.resolve {
+            same(self.owner, r.owner)?;
+            ensure!(
+                c.texture.samples() > 1,
+                "only a multisampled target resolves"
+            );
             ensure!(
                 (r.width(), r.height(), r.format(), r.samples())
                     == (c.texture.width(), c.texture.height(), c.texture.format(), 1),
@@ -264,8 +282,11 @@ impl Encoder {
         }
         color.setStoreAction(store(c.store, c.resolve.is_some()));
         if let Some(d) = pass.depth {
+            same(self.owner, d.owner)?;
             ensure!(
-                d.format().depth() && d.samples() == c.texture.samples(),
+                d.format().depth()
+                    && (d.width(), d.height(), d.samples())
+                        == (c.texture.width(), c.texture.height(), c.texture.samples()),
                 "depth target does not match its color target"
             );
             let depth = desc.depthAttachment();
@@ -282,31 +303,52 @@ impl Encoder {
         let encoder =
             objc2::rc::autoreleasepool(|_| self.buffer.renderCommandEncoderWithDescriptor(&desc))
                 .context("Metal refused a render pass")?;
+        self.open = Some(ProtocolObject::from_retained(encoder.clone()));
         Ok(RenderPass {
+            target: Shape {
+                format: c.texture.format(),
+                width: c.texture.width(),
+                height: c.texture.height(),
+                samples: c.texture.samples(),
+                depth: pass.depth.is_some(),
+            },
             encoder,
-            owner: self.owner,
-            _encoder: std::marker::PhantomData,
+            parent: self,
+            pipeline: None,
+            vertex: Bound::default(),
+            fragment: Bound::default(),
         })
     }
 
     pub fn compute(&mut self) -> Result<ComputePass<'_>> {
+        self.idle()?;
         let encoder = objc2::rc::autoreleasepool(|_| self.buffer.computeCommandEncoder())
             .context("Metal refused a compute pass")?;
+        self.open = Some(ProtocolObject::from_retained(encoder.clone()));
         Ok(ComputePass {
             encoder,
-            owner: self.owner,
-            _encoder: std::marker::PhantomData,
+            parent: self,
+            pipeline: None,
+            bound: Bound::default(),
         })
     }
 
     fn blit(&mut self) -> Result<Raw<dyn MTLBlitCommandEncoder>> {
+        self.idle()?;
         objc2::rc::autoreleasepool(|_| self.buffer.blitCommandEncoder())
             .context("Metal refused a blit pass")
     }
 
     pub fn fill(&mut self, buffer: &Buffer, len: u64, value: u8) -> Result<()> {
         same(self.owner, buffer.owner)?;
-        ensure!(len <= buffer.size(), "fill past the end of a buffer");
+        ensure!(
+            len.is_multiple_of(4) && len <= buffer.size(),
+            "fill of {len} bytes in a {} byte buffer",
+            buffer.size()
+        );
+        if len == 0 {
+            return Ok(());
+        }
         let blit = self.blit()?;
         blit.fillBuffer_range_value(
             &buffer.raw,
@@ -357,25 +399,36 @@ impl Encoder {
     }
 }
 
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if let Some(open) = self.open.take() {
+            open.endEncoding();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    format: Format,
+    width: u32,
+    height: u32,
+    samples: u32,
+    depth: bool,
+}
+
 pub struct RenderPass<'a> {
     encoder: Raw<dyn MTLRenderCommandEncoder>,
-    owner: u64,
-    _encoder: std::marker::PhantomData<&'a mut Encoder>,
+    parent: &'a mut Encoder,
+    target: Shape,
+    pipeline: Option<Rc<Layout>>,
+    vertex: Bound,
+    fragment: Bound,
 }
 
 fn same(owner: u64, other: u64) -> Result<()> {
     ensure!(
         owner == other,
         "a Metal object of one Gpu was bound in another Gpu's pass"
-    );
-    Ok(())
-}
-
-fn slot(index: usize, buffer: &Buffer, offset: u64) -> Result<()> {
-    ensure!(
-        index < SLOTS && offset < buffer.size(),
-        "binding {index} at offset {offset} of a {} byte buffer",
-        buffer.size()
     );
     Ok(())
 }
@@ -441,9 +494,41 @@ fn draw_indexed_triangles(
     }
 }
 
+fn readable(texture: &Texture) -> Result<()> {
+    ensure!(
+        texture.samples() == 1 && !texture.format().depth(),
+        "only single-sample color textures bind for reading"
+    );
+    Ok(())
+}
+
+fn inside(target: &Shape, [x, y, w, h]: [u32; 4]) -> Result<()> {
+    let fits =
+        |at: u32, len: u32, max: u32| len > 0 && at.checked_add(len).is_some_and(|e| e <= max);
+    ensure!(
+        fits(x, w, target.width) && fits(y, h, target.height),
+        "viewport {x},{y} {w}x{h} is not inside the {}x{} target",
+        target.width,
+        target.height
+    );
+    Ok(())
+}
+
 impl RenderPass<'_> {
     pub fn pipeline(&mut self, p: &RenderPipeline) -> Result<()> {
-        same(self.owner, p.owner)?;
+        same(self.parent.owner, p.owner)?;
+        let l = &p.layout;
+        ensure!(
+            (l.format, l.samples, l.depth)
+                == (self.target.format, self.target.samples, self.target.depth),
+            "pipeline for {:?} at {} samples, depth {} does not fit a {:?} pass at {} samples, depth {}",
+            l.format,
+            l.samples,
+            l.depth,
+            self.target.format,
+            self.target.samples,
+            self.target.depth
+        );
         self.encoder.setRenderPipelineState(&p.state);
         self.encoder.setDepthStencilState(Some(&p.depth));
         self.encoder
@@ -453,36 +538,41 @@ impl RenderPass<'_> {
         } else {
             MTLCullMode::None
         });
+        self.pipeline = Some(p.layout.clone());
         Ok(())
     }
     pub fn vertex_buffer(&mut self, index: usize, buffer: &Buffer, offset: u64) -> Result<()> {
-        same(self.owner, buffer.owner)?;
-        slot(index, buffer, offset)?;
+        same(self.parent.owner, buffer.owner)?;
+        let r = range(index, buffer.size(), offset)?;
         bind_vertex_buffer(&self.encoder, index, buffer, offset);
+        self.vertex.buffers[index] = Some(r);
         Ok(())
     }
     pub fn fragment_buffer(&mut self, index: usize, buffer: &Buffer, offset: u64) -> Result<()> {
-        same(self.owner, buffer.owner)?;
-        slot(index, buffer, offset)?;
+        same(self.parent.owner, buffer.owner)?;
+        let r = range(index, buffer.size(), offset)?;
         bind_fragment_buffer(&self.encoder, index, buffer, offset);
+        self.fragment.buffers[index] = Some(r);
         Ok(())
     }
     pub fn fragment_texture(&mut self, index: usize, texture: &Texture) -> Result<()> {
-        same(self.owner, texture.owner)?;
-        ensure!(
-            index < SLOTS && texture.samples() == 1,
-            "texture binding {index}"
-        );
+        same(self.parent.owner, texture.owner)?;
+        texture_slot(index)?;
+        readable(texture)?;
         bind_fragment_texture(&self.encoder, index, texture);
+        self.fragment.textures[index] = true;
         Ok(())
     }
     pub fn fragment_sampler(&mut self, index: usize, sampler: &Sampler) -> Result<()> {
-        same(self.owner, sampler.owner)?;
-        ensure!(index < 16, "sampler binding {index}");
+        same(self.parent.owner, sampler.owner)?;
+        sampler_slot(index)?;
         bind_fragment_sampler(&self.encoder, index, sampler);
+        self.fragment.samplers[index] = true;
         Ok(())
     }
-    pub fn viewport(&mut self, [x, y, w, h]: [u32; 4]) {
+    pub fn viewport(&mut self, rect: [u32; 4]) -> Result<()> {
+        inside(&self.target, rect)?;
+        let [x, y, w, h] = rect;
         self.encoder.setViewport(MTLViewport {
             originX: f64::from(x),
             originY: f64::from(y),
@@ -497,22 +587,35 @@ impl RenderPass<'_> {
             width: w as usize,
             height: h as usize,
         });
+        Ok(())
     }
-    pub fn draw(&mut self, vertices: u32, instances: u32) {
+    fn ready(&self, counts: Counts) -> Result<()> {
+        let p = self
+            .pipeline
+            .as_ref()
+            .context("draw before a pipeline was bound")?;
+        check(&p.vertex, &self.vertex, counts).context("vertex function")?;
+        check(&p.fragment, &self.fragment, counts).context("fragment function")
+    }
+    pub fn draw(&mut self, vertices: u32, instances: u32) -> Result<()> {
+        self.ready(Counts {
+            vertices: u64::from(vertices),
+            instances: u64::from(instances),
+            threads: 0,
+        })?;
         if vertices > 0 && instances > 0 {
             draw_triangles(&self.encoder, vertices, instances);
         }
+        Ok(())
     }
-    pub fn draw_indexed(&mut self, index: &Buffer, count: u32) -> Result<()> {
-        same(self.owner, index.owner)?;
-        ensure!(
-            u64::from(count) * 4 <= index.size(),
-            "{count} indices in a {} byte buffer",
-            index.size()
-        );
-        if count > 0 {
-            draw_indexed_triangles(&self.encoder, index, count);
-        }
+    pub fn draw_indexed(&mut self, index: &IndexBuffer) -> Result<()> {
+        same(self.parent.owner, index.buffer.owner)?;
+        self.ready(Counts {
+            vertices: u64::from(index.vertices()),
+            instances: 1,
+            threads: 0,
+        })?;
+        draw_indexed_triangles(&self.encoder, &index.buffer, index.count());
         Ok(())
     }
 }
@@ -520,21 +623,24 @@ impl RenderPass<'_> {
 impl Drop for RenderPass<'_> {
     fn drop(&mut self) {
         self.encoder.endEncoding();
+        self.parent.open = None;
     }
 }
 
 pub struct ComputePass<'a> {
     encoder: Raw<dyn MTLComputeCommandEncoder>,
-    owner: u64,
-    _encoder: std::marker::PhantomData<&'a mut Encoder>,
+    parent: &'a mut Encoder,
+    pipeline: Option<Rc<Kernel>>,
+    bound: Bound,
 }
 
 fn bind_compute_buffer(
     e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     index: usize,
     buffer: &Buffer,
+    offset: u64,
 ) {
-    unsafe { e.setBuffer_offset_atIndex(Some(&buffer.raw), 0, index) }
+    unsafe { e.setBuffer_offset_atIndex(Some(&buffer.raw), offset as usize, index) }
 }
 
 fn bind_compute_texture(
@@ -545,41 +651,75 @@ fn bind_compute_texture(
     unsafe { e.setTexture_atIndex(Some(&texture.raw), index) }
 }
 
+fn threadgroup(kernel: &Kernel, grid: [u32; 2], threads: [u32; 2]) -> Result<u64> {
+    let group = u64::from(threads[0]) * u64::from(threads[1]);
+    ensure!(
+        group > 0 && group <= kernel.threads,
+        "threadgroups of {}x{} threads: this kernel takes 1 to {}",
+        threads[0],
+        threads[1],
+        kernel.threads
+    );
+    ensure!(
+        grid[0] > 0 && grid[1] > 0,
+        "an empty {}x{} grid",
+        grid[0],
+        grid[1]
+    );
+    Ok(u64::from(grid[0]) * u64::from(grid[1]))
+}
+
 impl ComputePass<'_> {
     pub fn pipeline(&mut self, p: &ComputePipeline) -> Result<()> {
-        same(self.owner, p.owner)?;
+        same(self.parent.owner, p.owner)?;
         self.encoder.setComputePipelineState(&p.state);
+        self.pipeline = Some(p.kernel.clone());
         Ok(())
     }
-    pub fn buffer(&mut self, index: usize, buffer: &Buffer) -> Result<()> {
-        same(self.owner, buffer.owner)?;
-        slot(index, buffer, 0)?;
-        bind_compute_buffer(&self.encoder, index, buffer);
+    pub fn buffer(&mut self, index: usize, buffer: &Buffer, offset: u64) -> Result<()> {
+        same(self.parent.owner, buffer.owner)?;
+        let r = range(index, buffer.size(), offset)?;
+        bind_compute_buffer(&self.encoder, index, buffer, offset);
+        self.bound.buffers[index] = Some(r);
         Ok(())
     }
     pub fn texture(&mut self, index: usize, texture: &Texture) -> Result<()> {
-        same(self.owner, texture.owner)?;
-        ensure!(
-            index < SLOTS && texture.samples() == 1,
-            "texture binding {index}"
-        );
+        same(self.parent.owner, texture.owner)?;
+        texture_slot(index)?;
+        readable(texture)?;
         bind_compute_texture(&self.encoder, index, texture);
+        self.bound.textures[index] = true;
         Ok(())
     }
-    pub fn dispatch(&mut self, groups: [u32; 2], threads: [u32; 2]) {
+    pub fn dispatch(&mut self, grid: [u32; 2], threads: [u32; 2]) -> Result<()> {
+        let kernel = self
+            .pipeline
+            .as_ref()
+            .context("dispatch before a pipeline was bound")?;
+        let count = threadgroup(kernel, grid, threads)?;
+        check(
+            &kernel.stage,
+            &self.bound,
+            Counts {
+                threads: count,
+                ..Counts::default()
+            },
+        )?;
         let size = |[x, y]: [u32; 2]| MTLSize {
             width: x as usize,
             height: y as usize,
             depth: 1,
         };
         self.encoder
-            .dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads));
+            .dispatchThreads_threadsPerThreadgroup(size(grid), size(threads));
+        Ok(())
     }
 }
 
 impl Drop for ComputePass<'_> {
     fn drop(&mut self) {
         self.encoder.endEncoding();
+        self.parent.open = None;
     }
 }
 

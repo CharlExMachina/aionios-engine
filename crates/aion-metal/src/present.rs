@@ -29,6 +29,7 @@ impl PresentPass {
             depth: None,
             samples: 1,
             cull_back: false,
+            streams: &[],
         })?;
         let params = gpu.buffer(16)?;
         let blank = gpu.texture(TextureDesc {
@@ -93,8 +94,7 @@ impl PresentPass {
         pass.fragment_texture(0, scene)?;
         pass.fragment_texture(1, hud.unwrap_or(&self.blank))?;
         pass.fragment_buffer(0, &self.params, 0)?;
-        pass.draw(3, 1);
-        Ok(())
+        pass.draw(3, 1)
     }
 }
 

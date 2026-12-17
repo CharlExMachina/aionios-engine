@@ -58,6 +58,7 @@ fragment float4 fs(Input input [[stage_in]]) {
             depth: None,
             samples: 1,
             cull_back: false,
+            streams: &[],
         })?;
         let isolate = std::env::args().any(|s| s == "--isolate");
         let loads = [16, 256, 1024, 4096];
@@ -86,7 +87,7 @@ fragment float4 fs(Input input [[stage_in]]) {
                     })?;
                     pass.pipeline(&pipeline)?;
                     pass.vertex_buffer(0, steps, 0)?;
-                    pass.draw(3, 1);
+                    pass.draw(3, 1)?;
                     drop(pass);
                     if isolate {
                         timing::finish_isolated_pass(&gpu, &mut encoder)?;

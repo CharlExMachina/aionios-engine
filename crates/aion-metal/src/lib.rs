@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod bind;
+#[cfg(target_os = "macos")]
 pub mod device;
 pub mod display;
 #[cfg(target_os = "macos")]

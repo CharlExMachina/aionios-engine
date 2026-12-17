@@ -1,4 +1,14 @@
 const SITES: &[(&str, &str, &str)] = &[
+    (
+        "src/bind.rs",
+        "buffer_binding",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/bind.rs",
+        "texture_binding",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
     ("src/window.rs", "new_titled_window", "appkit"),
     ("src/window.rs", "make_view_the_layer_delegate", "appkit"),
     ("src/window.rs", "dequeue_pending_event", "appkit"),
