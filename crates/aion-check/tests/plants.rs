@@ -146,7 +146,7 @@ fn c1_classification() {
             &[(Rule::Classify, "tools/x.py", 0)],
         );
     }
-    let data: Vec<(String, String)> = ["bin", "webp", "png", "csv", "glb", "motion", "f64"]
+    let data: Vec<(String, String)> = ["bin", "webp", "png", "csv", "glb", "ttf", "motion", "f64"]
         .iter()
         .map(|e| (format!("data/a.{e}"), format!("{e}\n")))
         .collect();

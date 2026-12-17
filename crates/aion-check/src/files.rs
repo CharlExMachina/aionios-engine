@@ -74,7 +74,7 @@ fn kind_of(ext: &str) -> Option<Kind> {
         "css" => Kind::Css,
         "md" => Kind::Markdown,
         "txt" => Kind::Text,
-        "bin" | "webp" | "png" | "csv" | "glb" | "motion" | "f64" => Kind::Data,
+        "bin" | "webp" | "png" | "csv" | "glb" | "ttf" | "motion" | "f64" => Kind::Data,
         _ => return None,
     })
 }
