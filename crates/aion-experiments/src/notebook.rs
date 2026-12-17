@@ -2,7 +2,6 @@ use super::*;
 
 pub const MAX_NOTEBOOK_BYTES: usize = 64 * 1024;
 
-/// Small enough to embed with a player. No parameters, evidence or CLI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -11,7 +10,6 @@ pub struct Binding {
 }
 
 impl Catalog {
-    /// Start a fresh review, without copying a player's comparison or preferences.
     pub fn review_for(&self, id: &str) -> Result<Notebook> {
         self.variant(id)?;
         let other = if id != self.report.reference {
@@ -26,8 +24,6 @@ impl Catalog {
         Ok(Notebook::new(id, other))
     }
 
-    /// Keep exactly the named notes. Even the active pair and blind seed are
-    /// private. Build from an empty review instead of redacting a clone.
     pub fn only_notes(&self, source: &Notebook, ids: &[String]) -> Result<Notebook> {
         self.binding().validate(source)?;
         let mut notes = BTreeMap::new();
@@ -61,7 +57,6 @@ impl Catalog {
     }
 }
 
-/// The displayed order belongs to the host. All choices use stable IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Notebook {
@@ -134,8 +129,6 @@ impl Binding {
         ensure!(bytes.len() <= MAX_NOTEBOOK_BYTES, "notebook exceeds 64 KiB");
         Ok(bytes)
     }
-    /// Resume the incoming comparison. Refuse to discard either opinion.
-    /// To intentionally replace local state, import without merging.
     pub fn merge(&self, local: &Notebook, incoming: &Notebook) -> Result<Notebook> {
         self.validate(local)?;
         self.validate(incoming)?;

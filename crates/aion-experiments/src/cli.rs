@@ -24,7 +24,7 @@ aionios experiments history NAME [--reveal]
 aionios experiments promote NAME ID --expect HEAD --by NAME --reason TEXT
 aionios experiments rollback NAME --expect HEAD --by NAME --reason TEXT
 An explicit decision replays the catalog and calls the adapter's single-variant proof.
-Use reference, production, ID or EDITION/ID for inspection and comparison.
+Use reference, production or ID for inspection and comparison.
 When recording a notebook, repeat --only ID to keep specific notes. Without it --file records the whole notebook.
 Open verifies and launches the lab. --prepare builds it without starting a window.
 Freeze, verify, run and open execute the trusted project adapter. Add --project DIR anywhere after the command.
@@ -73,7 +73,6 @@ impl Target {
             .stderr(Stdio::inherit())
             .spawn()
             .context("starting experiment adapter")?;
-        // Drain the response while supplying the review, even for a large notebook.
         let (out, written) = std::thread::scope(|scope| {
             let writer = child
                 .stdin
@@ -104,20 +103,11 @@ impl Target {
 }
 
 fn describe(exp: &Experiment, key: &str) -> Result<Value> {
-    let active = exp.catalog();
-    let (c, id) = match key {
-        "production" => match exp.decisions().last() {
-            Some(d) => {
-                let old = exp.edition(&d.edition)?;
-                (old, d.variant.as_deref().unwrap_or(&old.report.reference))
-            }
-            None => (active, active.report.reference.as_str()),
-        },
-        "reference" => (active, active.report.reference.as_str()),
-        s => match s.split_once('/') {
-            Some((edition, id)) => (exp.edition(edition)?, id),
-            None => (active, s),
-        },
+    let c = exp.catalog();
+    let id = match key {
+        "production" => exp.production()?.id.as_str(),
+        "reference" => c.report.reference.as_str(),
+        s => s,
     };
     Ok(
         json!({"edition":c.identity.edition,"rules":c.report.rules,"fixtureHash":digest("fixture",&c.report.fixture)?,"variant":c.variant(id)?,"fingerprint":c.fingerprint(id)?}),
@@ -220,8 +210,12 @@ fn dispatch(mut argv: Vec<OsString>, engine: &str) -> Result<Value> {
                 .into_iter()
                 .find(|r| r.id == id)
                 .context("unknown evaluation")?;
-            let binding = exp.edition(&review.identity.edition)?.binding();
-            store::publish(&out, &binding.export(&review.book)?)?;
+            ensure!(
+                review.identity == c.identity,
+                "evaluation belongs to edition {}. Export it from the game revision that froze that edition",
+                review.identity.edition
+            );
+            store::publish(&out, &c.binding().export(&review.book)?)?;
             json!({"evaluation":review.id,"file":out,"edition":review.identity.edition})
         }
         "promote" | "rollback" => {
@@ -266,7 +260,7 @@ fn dispatch(mut argv: Vec<OsString>, engine: &str) -> Result<Value> {
             ensure!(args.finish().is_empty(), "unexpected compare argument");
             let left = describe(&exp, &left)?;
             let right = describe(&exp, &right)?;
-            json!({"left":left,"right":right,"sameRules":left["rules"]==right["rules"],"sameFixture":left["fixtureHash"]==right["fixtureHash"]})
+            json!({"left":left,"right":right})
         }
         "run" | "verify" => {
             let id: Option<String> = if command == "run" {
@@ -289,8 +283,7 @@ fn dispatch(mut argv: Vec<OsString>, engine: &str) -> Result<Value> {
                 describe(&exp, &id)?
             } else {
                 json!({"variants":c.report.variants.iter().map(|v|&v.id).collect::<Vec<_>>(),
-                    "reference":c.report.reference,"rules":c.report.rules,"frozenWith":c.engine,
-                    "editions":exp.editions().collect::<Vec<_>>()})
+                    "reference":c.report.reference,"rules":c.report.rules,"frozenWith":c.engine})
             }
         }
         _ => bail!("unknown command. Run aionios experiments --help"),

@@ -11,11 +11,10 @@ Use Rust 1.99.1 or a compatible newer stable toolchain. The repository lockfile 
 ```sh
 cargo test --locked
 cargo run --locked --example replay -p aion-replay
-sh tools/check-lighting.sh
-cargo run --release --locked -p aion-render3d --example light_lab -- artifacts/gpu
+cargo test --locked -p aion-inspect --test lighting
 ```
 
-The first two commands run without graphics dependencies. The lighting script builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames. The last command needs a working wgpu adapter. It reads back the shader's output and checks PQ encoding, bounced light, light leakage and rejection of a broken shader.
+The first two commands run without graphics dependencies. The lighting test builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
 
 ## Compose the game
 
@@ -23,19 +22,21 @@ The first two commands run without graphics dependencies. The lighting script bu
 | --- | --- |
 | [aion-core](crates/aion-core/src/lib.rs) | Fixed ticks, ordered inputs, deterministic random streams and bounded batches. No third-party dependencies. |
 | [aion-input](docs/Input.md) | Timestamp queues, axis calibration, button ownership, Apple Game Controller and browser gamepad, keyboard and pointer adapters. |
-| [aion-math](crates/aion-math/src/lib.rs) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
+| [aion-math](docs/Math.md) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
 | [aion-replay](crates/aion-replay/src/lib.rs) | Versioned recordings, exact per-tick verification, checkpoint restore and first-divergence comparisons. |
 | [aion-experiments](docs/Experiments.md) | Reproduce variant tests, open a project playtest with recorded feedback and verify the production choice. |
+| [aion-session](docs/Session.md) | One deterministic interactive session host for any game: tick clock and rate, timed device samples or untimed commands with one overflow rule that never leaves a control held, paused-edit previews, per-tick hooks, atomic commits, digest chain, right-sized recording, pauses, focus loss and device-loss recovery. Builds for Wasm. |
+| [aion-wasm](docs/Wasm.md) | The one Wasm export boundary: a game implements a safe `Module` trait and invokes `aion_wasm::export!` once; the module exports a fixed set of four entries. |
 | [aion-recovery](crates/aion-recovery/src/lib.rs) | Pause interactive play on display loss, reject stale callbacks and gate explicit resume. |
-| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output selection. Includes WebGPU extended-range presentation and 10-bit video transforms. |
+| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output transforms. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
-| [aion-render3d](crates/aion-render3d/src/lib.rs) | Optional wgpu device setup, indexed meshes, full-screen draws, SDR and HDR transforms, validation scopes and windowless readback. |
-| [aion-metal](crates/aion-metal/src/lib.rs) | AppKit window, native wgpu Metal device, EDR and SDR presentation, drawable checks and optional GPU timestamps. |
+| [aion-present](docs/Present.md) | API-neutral presentation records every native backend fills: frame and present timing, HDR output selection with reasons, capability reports, portable window events and physical key codes, and drawable checks over raw readback bytes. No GPU or windowing dependency. |
+| [aion-metal](docs/Metal.md) | AppKit window and `CAMetalLayer`, a safe API over Metal with MSL compiled at run time, EDR and SDR presentation, drawable readback and optional GPU timestamps. Fills the `aion-present` records. |
 | [aion-profile](docs/Profiling.md) | Optional GPU budget checks, per-section timings and offline re-analysis. |
-| [aion-capture-gpu](docs/Capture.md#native-render-targets) | Native wgpu capture from the linear scene to HDR P010 or SDR RGBA, with optional byte-for-byte redraw checks. |
+| [aion-capture-gpu](docs/Capture.md#native-render-targets) | Native Metal capture from the linear scene to HDR P010 or SDR RGBA, with optional byte-for-byte redraw checks. |
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
 
-Depend directly on the crates your game uses. A 2D game can use simulation and replay without the 3D crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.
+Depend directly on the crates your game uses. A 2D game can use simulation and replay without any graphics crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.
 
 ## Run an experiment
 
@@ -43,15 +44,14 @@ Enable `experiments` on `aionios-cli` and register a game adapter. Run `aionios 
 
 ## Record a take
 
-Install the CLI with just the capture feature. The included CPU example needs Python 3 and FFmpeg with AAC and ffprobe. Include a Main 10 encoder (libx265 or VideoToolbox) for HDR and libx264 for SDR fallback. It has no graphics or game dependencies.
+Install the CLI with just the capture feature. It needs FFmpeg with AAC and ffprobe. Include a Main 10 encoder (libx265 or VideoToolbox) for HDR and libx264 for SDR fallback. It has no graphics or game dependencies. The test records, reviews and re-renders takes of a CPU test adapter in a scratch project.
 
 ```sh
 cargo install --locked --path crates/aionios-cli --features capture
-aionios capture list --project tools/capture-test
-aionios capture --project tools/capture-test --size 640x360
+cargo test --locked -p aionios-cli --features capture --test capture
 ```
 
-The default is HDR. The tool checks the encoder and adapter first and reports the reason for any SDR fallback. Use `--color hdr` to make that a hard failure. The command prints a JSON result with a capture ID, local movie path and actual output signal. For HDR it also returns measured light levels and a false-color map. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how to pin a tool version independently of gameplay, and how to inspect an event.
+The default is HDR. The tool checks the encoder and adapter first and reports the reason for any SDR fallback. Use `--color hdr` to make that a hard failure. The command prints a JSON result with a capture ID, local movie path and actual output signal. For HDR it also returns measured light levels and a false-color map. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how a game pins the one engine revision its tools and gameplay share, and how to inspect an event.
 
 ## Profile a game
 
@@ -60,9 +60,9 @@ Enable the CLI's `profile` feature and run `aionios profile list` in a game proj
 ## Verification
 
 - [Playback and checkpoints](docs/Replay.md) define which bytes have to agree, including ordered events.
+- [Fixed-point math](docs/Math.md) defines how simulation arithmetic rounds and fails.
 - [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls.
-- `cargo test --locked --workspace` exercises all CPU contracts. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing.
-- `rustup target add wasm32-unknown-unknown` and `cargo check --locked --target wasm32-unknown-unknown -p aion-render3d` check the web graphics build.
-- [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain and Mesa software Vulkan. It accepts Docker's CPU and memory limits.
+- `cargo test --locked --workspace` exercises all CPU contracts. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing. The colour output test and the Wasm boundary test need Node, and the Wasm boundary test also needs `rustup target add wasm32-unknown-unknown`; it builds `aion-session` and a sample module for `wasm32-unknown-unknown` and checks the module's export table.
+- [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain with the `wasm32-unknown-unknown` target, Node and Mesa software Vulkan, so `cargo test --locked --workspace` runs in it. It accepts Docker's CPU and memory limits. Build it with `docker build -t aionios-linux - < tools/linux.Dockerfile`. Reading the file from stdin sends no build context, so no game data reaches the image builder.
 
-HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) verifies the extended float surface, its transfer and the final display pass. The native wgpu example exercises PQ and scRGB offscreen. Native window setup and physical display calibration remain host responsibilities. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.
+HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) verifies the extended float surface, its transfer and the final display pass. Native window setup and physical display calibration remain host responsibilities. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.

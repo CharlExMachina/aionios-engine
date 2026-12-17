@@ -38,8 +38,6 @@ pub enum Clock {
     },
 }
 
-/// One offline picture depicts the committed state after the tick at its left edge.
-/// All ticks in [first,end), including the ones after the last picture, run.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
@@ -263,7 +261,6 @@ pub enum Match {
     Bracketed { before: Point, after: Point },
     Unavailable,
 }
-/// A presented preview at the right tick is not evidence for the sealed state.
 pub fn locate(frames: &[Frame], tick: u64) -> Match {
     let mut before = None;
     for frame in frames.iter().filter(|f| !f.pending && !f.interpolated) {

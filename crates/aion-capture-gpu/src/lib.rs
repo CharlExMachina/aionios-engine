@@ -1,23 +1,18 @@
-//! Direct offscreen recording for native wgpu hosts. The game supplies its
-//! resolved, scene-linear target before display conversion. This crate adds
-//! no window, codec, process, filesystem or simulation dependency.
-//!
-//! A single reusable frame is deliberately backpressured. Call [Tap::write]
-//! only on an offline capture thread, after scene drawing has been submitted.
-//! For offline pixel comparisons, [Tap::confirmed] also checks a fresh redraw.
-//! The caller's wgpu features select the backend.
 #![cfg(not(target_family = "wasm"))]
+#[cfg(target_os = "macos")]
+use aion_metal::{
+    device::{Buffer, ComputePipeline, Gpu, Texture},
+    encode::{Encoder, Host},
+    format::Format as Pixels,
+};
 use anyhow::{Context, Result, ensure};
-use std::{io::Write, time::Duration};
-use wgpu::{BufferUsages as U, Device, Texture};
+#[cfg(target_os = "macos")]
+use std::io::Write;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Format {
-    /// BT.2020 PQ, 203 cd/m² diffuse white, 1000 cd/m² mastering peak.
-    /// Ten-bit studio range, 4:2:0 center, MSB-aligned little endian.
     #[default]
     P010,
-    /// Opaque sRGB, RGBA byte order. For SDR deliveries.
     Rgba,
 }
 impl Format {
@@ -41,118 +36,76 @@ impl Format {
     }
 }
 
-pub struct Tap {
-    compute: wgpu::ComputePipeline,
-    resources: wgpu::BindGroup,
-    packed: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    groups: (u32, u32),
+#[cfg(target_os = "macos")]
+struct Kernel {
+    compute: ComputePipeline,
+    grid: [u32; 2],
+    offset: u64,
 }
 
+#[cfg(target_os = "macos")]
+pub struct Tap {
+    kernels: Vec<Kernel>,
+    scene: Texture,
+    packed: Buffer,
+    host: Host,
+}
+
+#[cfg(target_os = "macos")]
 impl Tap {
-    /// Bind once per target or format change. Retains two frame buffers,
-    /// each with a four-byte fault counter, independent of the shot length.
-    pub async fn new(device: &Device, scene: &Texture, format: Format) -> Result<Self> {
+    pub fn new(gpu: &Gpu, scene: &Texture, format: Format) -> Result<Self> {
         ensure!(
-            scene.format() == wgpu::TextureFormat::Rgba16Float
-                && scene.sample_count() == 1
-                && scene.depth_or_array_layers() == 1
-                && scene.dimension() == wgpu::TextureDimension::D2
-                && scene.mip_level_count() == 1
-                && scene.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING),
-            "capture requires a resolved single-level linear RGBA16F texture with TEXTURE_BINDING"
+            scene.format() == Pixels::Rgba16Float && scene.samples() == 1 && scene.mips() == 1,
+            "capture requires a resolved single-level linear RGBA16F texture"
         );
         let (w, h) = (scene.width(), scene.height());
         let size = format.frame_bytes(w, h)? as u64 + 4;
-        let limits = device.limits();
-        ensure!(
-            size <= limits.max_buffer_size && size <= limits.max_storage_buffer_binding_size,
-            "capture frame exceeds device storage limits"
-        );
-        let (name, block) = match format {
-            Format::P010 => ("p010", 16),
-            Format::Rgba => ("rgba", 8),
-        };
-        let groups = (w.div_ceil(block), h.div_ceil(block));
-        ensure!(
-            groups.0.max(groups.1) <= limits.max_compute_workgroups_per_dimension,
-            "capture frame exceeds device compute limits"
-        );
-        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("video output"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("video.wgsl").into()),
-        });
-        let compute = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name),
-            layout: None,
-            module: &module,
-            entry_point: Some(name),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        if let Some(err) = scope.pop().await {
-            let _ = memory.pop().await;
-            anyhow::bail!("cannot create video pipeline: {err}");
-        }
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let buffer = |label, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let packed = buffer("video convert", U::STORAGE | U::COPY_SRC | U::COPY_DST);
-        let readback = buffer("video readback", U::MAP_READ | U::COPY_DST);
-        let resources = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("video source"),
-            layout: &compute.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &scene.create_view(&Default::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: packed.as_entire_binding(),
-                },
+        let library = gpu
+            .library(include_str!("video.metal"))
+            .context("cannot create video pipeline")?;
+        let plans: &[(&str, [u32; 2], u64)] = match format {
+            Format::P010 => &[
+                ("luma", [w / 2, h], 4),
+                (
+                    "chroma",
+                    [w / 2, h / 2],
+                    4 + u64::from(w) * u64::from(h) * 2,
+                ),
             ],
-        });
-        let validation = scope.pop().await;
-        let memory = memory.pop().await;
-        if let Some(err) = validation.or(memory) {
-            anyhow::bail!("cannot bind video output: {err}");
-        }
+            Format::Rgba => &[("rgba", [w, h], 4)],
+        };
+        let kernels = plans
+            .iter()
+            .map(|&(name, grid, offset)| {
+                Ok(Kernel {
+                    compute: gpu
+                        .compute_pipeline(&library, name, &[0])
+                        .context("cannot create video pipeline")?,
+                    grid,
+                    offset,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let packed = gpu.buffer(size).context("cannot bind video output")?;
+        let host = gpu
+            .host(size as usize)
+            .context("cannot allocate video readback")?;
         Ok(Self {
-            compute,
-            resources,
+            kernels,
+            scene: scene.clone(),
             packed,
-            readback,
-            groups,
+            host,
         })
     }
 
     pub fn bytes(&self) -> usize {
-        self.readback.size() as usize - 4
-    }
-    /// Convert a committed picture and stream it directly out of the mapping.
-    /// On a downstream error the mapping is still released.
-    pub fn write(
-        &mut self,
-        device: &Device,
-        queue: &wgpu::Queue,
-        mut sink: impl Write,
-    ) -> Result<()> {
-        self.read(device, queue, |_| Ok(()), |data| Ok(sink.write_all(data)?))
+        self.packed.size() as usize - 4
     }
 
-    /// Request repeated-readback verification for offline work. Allocates one
-    /// host frame. The regular tap never pays for a redraw or this allocation.
+    pub fn write(&mut self, gpu: &Gpu, mut sink: impl Write) -> Result<()> {
+        self.read(gpu, |_| Ok(()), |data| Ok(sink.write_all(data)?))
+    }
+
     pub fn confirmed(self) -> Result<ConfirmedTap> {
         let mut prior = Vec::new();
         prior.try_reserve_exact(self.bytes())?;
@@ -161,74 +114,54 @@ impl Tap {
 
     fn read<T>(
         &mut self,
-        device: &Device,
-        queue: &wgpu::Queue,
-        draw: impl FnOnce(&mut wgpu::CommandEncoder) -> Result<()>,
+        gpu: &Gpu,
+        draw: impl FnOnce(&mut Encoder) -> Result<()>,
         consume: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
-        let mut enc = device.create_command_encoder(&Default::default());
+        let mut enc = gpu.encoder()?;
         draw(&mut enc)?;
-        enc.clear_buffer(&self.packed, 0, Some(4));
+        enc.fill(&self.packed, 4, 0)?;
         {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.compute);
-            pass.set_bind_group(0, &self.resources, &[]);
-            pass.dispatch_workgroups(self.groups.0, self.groups.1, 1);
+            let mut pass = enc.compute()?;
+            pass.texture(0, &self.scene)?;
+            pass.buffer(1, &self.packed, 0)?;
+            for k in &self.kernels {
+                pass.pipeline(&k.compute)?;
+                pass.buffer(0, &self.packed, k.offset)?;
+                pass.dispatch(k.grid, [8, 8])?;
+            }
         }
-        enc.copy_buffer_to_buffer(&self.packed, 0, &self.readback, 0, self.packed.size());
-        let submitted = queue.submit([enc.finish()]);
-        let (send, recv) = std::sync::mpsc::sync_channel(1);
-        self.readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-        let result = (|| -> Result<T> {
-            device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submitted),
-                timeout: Some(Duration::from_secs(20)),
-            })?;
-            recv.recv_timeout(Duration::from_secs(1))??;
-            let view = self.readback.slice(..).get_mapped_range()?;
-            ensure!(view[..4] == [0u8; 4], "nonfinite light in capture source");
-            consume(&view[4..])
-        })();
-        self.readback.unmap();
-        result
+        let readback = enc.read_buffer(&self.packed, &mut self.host)?;
+        gpu.submit(enc)?;
+        let view = readback.bytes()?;
+        ensure!(view[..4] == [0u8; 4], "nonfinite light in capture source");
+        consume(&view[4..])
     }
 }
 
-/// Offline-only confirmation of the bytes that will reach the encoder.
-/// This checks repeatability within a picture. Separate re-renders still
-/// need an independent comparison of the recorded frame hashes.
+#[cfg(target_os = "macos")]
 pub struct ConfirmedTap {
     tap: Tap,
     prior: Vec<u8>,
 }
 
+#[cfg(target_os = "macos")]
 impl ConfirmedTap {
-    /// Bound the work and fail the picture if the renderer cannot settle.
     pub const MAX_DRAWS: u32 = 5;
 
     pub fn bytes(&self) -> usize {
         self.tap.bytes()
     }
 
-    /// Render one immutable presentation repeatedly. Update uniforms and
-    /// state before entry. The closure must draw the whole target without
-    /// advancing pose, history, random streams or any other mutable state.
-    /// Only two consecutive byte-identical draws can commit one picture.
-    /// The return value is the number of draws, including the first two.
     pub fn write(
         &mut self,
-        device: &Device,
-        queue: &wgpu::Queue,
-        mut draw: impl FnMut(&mut wgpu::CommandEncoder) -> Result<()>,
+        gpu: &Gpu,
+        mut draw: impl FnMut(&mut Encoder) -> Result<()>,
         mut sink: impl Write,
     ) -> Result<u32> {
         self.prior.clear();
         for n in 1..=Self::MAX_DRAWS {
-            let confirmed = self.tap.read(device, queue, &mut draw, |data| {
+            let confirmed = self.tap.read(gpu, &mut draw, |data| {
                 if self.prior == data {
                     sink.write_all(data)?;
                     return Ok(true);

@@ -1,6 +1,3 @@
-//! Streaming signal measurements. Retain one input and a peak map, never a
-//! movie's decoded frame buffers. Y and the largest RGB component differ on
-//! saturated colors, so report both with their own frame indices.
 use crate::{hdr::Encoding, heat};
 use anyhow::{Result, ensure};
 use image::{Rgb, Rgb32FImage, RgbImage};

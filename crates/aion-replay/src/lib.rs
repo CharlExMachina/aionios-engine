@@ -1,7 +1,3 @@
-//! Optional verified recording. All hashes cover ordered commands, state and
-//! events. Games must use canonical serialization (ordered fields, no HashMap,
-//! no pointer-sized handles or skipped authoritative fields).
-#![forbid(unsafe_code)]
 use aion_core::{Game, Runtime};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
@@ -54,7 +50,6 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-/// A compact, sparse input script. The batch order within a tick is final.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Tape<C> {
     ticks: u64,
@@ -90,7 +85,6 @@ impl<C> Tape<C> {
             .binary_search_by_key(&tick, |p| p.0)
             .map_or(&[], |n| &self.batches[n].1)
     }
-    /// Iterate tick-ordered borrowed commands without cloning or per-tick searches.
     pub fn after(&self, tick: u64) -> impl Iterator<Item = &[C]> {
         let mut left = &self.batches[self.batches.partition_point(|(t, _)| *t <= tick)..];
         (tick..self.ticks).map(move |before| {
@@ -105,9 +99,6 @@ impl<C> Tape<C> {
     }
 }
 
-/// Hash a run in constant memory. Identical behavior under two explicitly
-/// compared rule versions must produce identical digests, so the build id is
-/// in the recording header and excluded from the behavioral chain.
 pub struct Chain {
     tick: u64,
     digest: Digest,
@@ -175,7 +166,6 @@ pub struct Recording<S, C> {
     hz: u32,
     initial: S,
     tape: Tape<C>,
-    // Index 0 is the initial state. Subsequent entries include ordered events.
     marks: Vec<Digest>,
     saves: Vec<Checkpoint<S>>,
 }
@@ -244,16 +234,12 @@ impl<S: Serialize + Clone, C: Serialize> Recording<S, C> {
     pub fn final_digest(&self) -> Digest {
         *self.marks.last().expect("initial digest")
     }
-    /// Strict verification always begins at the original initial state.
     pub fn verify<G: Game<State = S, Command = C>>(&self) -> Result<Runtime<G>, Error>
     where
         G::Event: Serialize,
     {
         self.replay::<G>(0, self.tape.ticks)
     }
-    /// Restore the latest checkpoint at or before 'from', then check each new
-    /// tick up to 'through'. Restore emits no historical events. To inspect
-    /// events AT tick k, pass k-1 as the checkpoint limit.
     pub fn replay<G: Game<State = S, Command = C>>(
         &self,
         from: u64,
@@ -323,8 +309,6 @@ impl<S: Serialize + Clone, C: Serialize> Recording<S, C> {
         }
         Ok(())
     }
-    /// Compare a new build from tick zero. Never load a previous build's saves.
-    /// A divergence may be intentional. Keep a separate gameplay assertion.
     pub fn compare<G: Game<State = S, Command = C>>(&self) -> Result<Runtime<G>, Error>
     where
         G::Event: Serialize,
@@ -341,8 +325,6 @@ impl<S: Serialize + Clone, C: Serialize> Recording<S, C> {
         }
         Ok(game)
     }
-    /// Versioned, integrity-checked container. This detects accidental corruption,
-    /// not malicious forgery. Use trusted local recordings with the same schema.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut buf = Vec::with_capacity(self.marks.len() * 32 + 128);
         buf.extend_from_slice(MAGIC);

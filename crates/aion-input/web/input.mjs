@@ -1,18 +1,9 @@
-// Browser hosts import only the devices they use. No DOM access or global
-// listeners at import time. All timestamps use the host's microsecond clock.
-
-/** Snapshot the standard Gamepad layout. Slot numbers are browser indices.
- * Poll once before advancing the host clock, even when several ticks are due.
- * Each event owns its values, since browsers can mutate live Gamepad objects.
- */
 export class BrowserGamepads {
   constructor({slots = 4, navigator = globalThis.navigator, target = globalThis.window} = {}) {
     this.navigator = navigator
     this.access = 'unavailable'
     this.slots = Array(slots).fill(null)
     this.target = target
-    // Same-model replacements can have identical ids, axes and buttons.
-    // Drain the interruption on the next poll alongside other game inputs.
     this.unplug = ({gamepad}) => {
       const last = this.slots[gamepad.index]
       if (last && last.id === gamepad.id) last.removed = true
@@ -22,8 +13,6 @@ export class BrowserGamepads {
     this.unsupported = 0
   }
 
-  // Re-sample on the next poll so the host can require neutral, preserving
-  // enough identity to disconnect a pad that vanished during the pause.
   reset() {
     for (const last of this.slots) if (last) last.refresh = true
   }
@@ -40,7 +29,6 @@ export class BrowserGamepads {
       states = this.navigator?.getGamepads?.()
       this.access = states ? 'available' : 'unavailable'
     } catch {
-      // Permission loss must also retire the last known held buttons.
       this.access = 'blocked'
     }
     this.connected = 0
@@ -74,15 +62,11 @@ export class BrowserGamepads {
   }
 }
 
-/** Time in the page's performance.now() domain. Legacy epoch timestamps and
- * missing stamps use observation time instead of delaying an edge indefinitely. */
 export function eventTimeUs(event, nowUs = Math.round(performance.now() * 1000)) {
   const stamp = Math.round(event.timeStamp * 1000)
   return stamp > 0 && stamp <= nowUs + 1000 ? stamp : nowUs
 }
 
-/** Return true from down to consume a key and receive its matching up.
- * A later change of focus, modifiers or binding context can't orphan the hold. */
 export function bindKeyboard({down, up, target = globalThis.window}) {
   const held = new Set()
   function press(e) {
@@ -112,7 +96,6 @@ export function bindKeyboard({down, up, target = globalThis.window}) {
   }
 }
 
-/** Capture one pointer per control. Bind separate elements for multitouch. */
 export function bindPointer(node, {accept, down, move, up}) {
   let owner = null
   function press(e) {
@@ -148,8 +131,6 @@ export function bindPointer(node, {accept, down, move, up}) {
   }
 }
 
-/** Let the host decide how to suspend or cancel active input. Blur and tab
- * visibility changes may both fire for one interruption. */
 export function onFocusLoss(lose, target = globalThis.window) {
   const doc = target.document
   const blur = e => lose(e, eventTimeUs(e))

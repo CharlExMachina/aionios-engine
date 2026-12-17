@@ -1,10 +1,5 @@
-//! D65 CIELAB and CIEDE2000 for matched SDR image comparisons.
-//! See Sharma, Wu and Dalal (2005), DOI 10.1002/col.20070. Unit weights.
-//! HDR signal checks belong in the original luminance domain.
 use super::{Rgb, from_srgb};
 
-/// Input is encoded sRGB in `[0,1]`, with the same D65 reference white for
-/// both images. No D50 print conversion or automatic adaptation is applied.
 pub fn lab_from_srgb(rgb: Rgb) -> [f64; 3] {
     let [r, g, b] = rgb.map(from_srgb);
     let curve = |t: f64| {
@@ -32,7 +27,6 @@ fn hue(a: f64, b: f64) -> f64 {
     b.atan2(a).to_degrees().rem_euclid(360.)
 }
 
-/// Angular quantities in degrees, including the discontinuity at 180°.
 pub fn delta_e_2000([l1, a1, b1]: [f64; 3], [l2, a2, b2]: [f64; 3]) -> f64 {
     let c = (a1.hypot(b1) + a2.hypot(b2)) * 0.5;
     let k = 1. + 0.5 * (1. - saturation(c));

@@ -1,5 +1,3 @@
-//! Standard gamepad positions. The primary stick uses right and down positive.
-//! A standard web mapping can pass its first sixteen pressed bits directly.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Pad {
     pub x: i16,
@@ -28,4 +26,29 @@ pub mod button {
     pub const DOWN: u32 = 1 << 13;
     pub const LEFT: u32 = 1 << 14;
     pub const RIGHT: u32 = 1 << 15;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Connected {
+        slot: usize,
+        state: Pad,
+        queued: bool,
+    },
+    Resync {
+        slot: usize,
+        state: Pad,
+    },
+    Changed {
+        slot: usize,
+        state: Pad,
+        age_us: u64,
+    },
+    Disconnected {
+        slot: usize,
+    },
+}
+
+pub trait Source {
+    fn poll(&mut self, emit: impl FnMut(Event));
 }

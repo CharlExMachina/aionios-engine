@@ -1,5 +1,3 @@
-//! Analyze the selected signal in its declared domain, without inventing
-//! display brightness for an SDR screenshot or a scene-linear pass.
 use crate::{byte, heat, json, mix, percentile, save_maps};
 use aion_color::{self as color, Gamut, Rgb};
 use anyhow::{Result, ensure};
@@ -10,17 +8,11 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Encoding {
-    /// sRGB code values in `[0,1]`, such as an SDR screen capture.
     Srgb,
-    /// Relative scene-linear values, with no implied display.
     Scene709,
-    /// Absolute linear Rec.709 components, in signal cd/m².
     Linear709,
-    /// Absolute linear Rec.2020 components, in signal cd/m².
     Linear2020,
-    /// Full-range normalized BT.2100 PQ Rec.2020.
     Pq2020,
-    /// Extended linear Rec.709, 1.0 = 80 cd/m² by convention.
     Scrgb,
 }
 impl Encoding {
@@ -45,7 +37,6 @@ pub struct Config {
     pub encoding: Encoding,
     pub paper: f64,
     pub peak: f64,
-    /// x, y, width, height in source pixels, origin at upper left.
     pub roi: Option<[u32; 4]>,
     pub probes: Vec<[u32; 2]>,
 }
@@ -157,7 +148,6 @@ fn scope(counts: &[[u32; 3]], w: u32, paper: f64, peak: f64) -> RgbImage {
     })
 }
 fn height(y: f64, paper: f64, peak: f64) -> f64 {
-    // Log stops, two stops over the peak, twelve under paper.
     ((y.max(0.) / paper).log2() - f64::from(FLOOR)).max(0.)
         / ((peak / paper).log2() + 2. - f64::from(FLOOR))
 }

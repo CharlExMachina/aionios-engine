@@ -1,7 +1,3 @@
-//! Compact, open-front diffuse test chamber. The right-hand compartment is
-//! separated by a floor-to-ceiling divider. There is no environment light.
-//! Trace a cosine-weighted secondary and explicitly sample the ceiling area
-//! emitter. This is a one-bounce reference, not a converged multi-bounce oracle.
 use crate::{byte, gi, hdr, json, save_maps};
 use aion_color::{self as color};
 use anyhow::{Result, ensure};
@@ -61,8 +57,6 @@ fn cast(origin: V, dir: V, far: f32) -> Option<Hit> {
         let z = (b.hi - origin) * inv;
         let near = a.min(z);
         let t = near.max_element();
-        // The origin already has a normal offset. A second near cutoff here
-        // would discard a neighboring blocker where two surfaces meet.
         if t <= 0.0 || t >= closest || t > a.max(z).min_element() {
             continue;
         }
@@ -158,7 +152,6 @@ fn trace(x: u32, y: u32, n: u32, samples: &[[f32; 4]], seed: u32) -> PixelData {
     let basis = if h.n.y.abs() > 0.5 { V::X } else { V::Y };
     let tangent = basis.cross(h.n);
     let bitangent = h.n.cross(tangent);
-    // With cosine-weighted sampling the primary BRDF*cos/pdf equals albedo.
     for sample in samples {
         let u = (sample[0] + shift[0]).fract();
         let theta = (sample[1] + shift[1]).fract() * TAU;
@@ -333,8 +326,6 @@ pub fn lab(path: &Path, n: u32, reference_spp: u32, candidate_spp: u32) -> Resul
     comparison.write(&path.join("gi"))?;
     let fault = gi::compare(&reference, &broken, Some(&guard), None, 0.15)?;
     fault.write(&path.join("fault"))?;
-    // A tagged, synthetic display-linear signal with headroom up to 1,000.
-    // A measured display is never inferred from this exposure choice.
     let mapped = Rgb32FImage::from_fn(n, n, |x, y| {
         let rgb = beauty.get_pixel(x, y).0.map(f64::from);
         let wide = color::rec709_to_2020(rgb);

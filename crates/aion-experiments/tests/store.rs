@@ -40,19 +40,12 @@ fn frozen() -> Project {
     p
 }
 #[test]
-fn archives_preserve_old_choices_and_reject_same_rules_remapping() {
+fn each_edition_freezes_once_and_opens_only_its_own_catalog() {
     let p = frozen();
     let c = Catalog::freeze("Bonus", "scoring", "first", "engine", report()).unwrap();
     assert!(c.install(&p.0).is_err());
     let mut other = report();
     other.variants[1].settings = json!({"bonus":3});
-    assert!(
-        Catalog::freeze("Bonus", "scoring", "second", "engine", other.clone())
-            .unwrap()
-            .install(&p.0)
-            .is_err()
-    );
-    other.rules = "bonus/2".into();
     Catalog::freeze("Bonus", "scoring", "second", "engine", other)
         .unwrap()
         .install(&p.0)
@@ -61,8 +54,17 @@ fn archives_preserve_old_choices_and_reject_same_rules_remapping() {
         p.open().catalog().variant("double").unwrap().settings["bonus"],
         2
     );
+    let second = Experiment::open(&p.0, "Bonus", "scoring", "second").unwrap();
+    assert_eq!(
+        second.catalog().variant("double").unwrap().settings["bonus"],
+        3
+    );
     assert!(Experiment::open(&p.0, "Bonus", "../scoring", "first").is_err());
     assert!(Experiment::open(&p.0, "Wrong", "scoring", "first").is_err());
+    assert!(Experiment::open(&p.0, "Bonus", "scoring", "third").is_err());
+    let catalogs = p.0.join("experiments/scoring/catalogs");
+    fs::rename(catalogs.join("second.json"), catalogs.join("third.json")).unwrap();
+    assert!(Experiment::open(&p.0, "Bonus", "scoring", "third").is_err());
 }
 
 #[test]
@@ -154,20 +156,6 @@ fn repeated_evaluations_are_idempotent_and_cannot_promote_a_pick() {
 }
 
 #[test]
-fn merging_separately_valid_editions_cannot_remap_an_existing_tape() {
-    let p = frozen();
-    let mut changed = report();
-    changed.variants[0].settings = json!({"bonus":4});
-    let sibling = Catalog::freeze("Bonus", "scoring", "other", "engine", changed).unwrap();
-    fs::write(
-        p.0.join("experiments/scoring/catalogs/other.json"),
-        serde_json::to_vec(&sibling).unwrap(),
-    )
-    .unwrap();
-    assert!(Experiment::open(&p.0, "Bonus", "scoring", "first").is_err());
-}
-
-#[test]
 fn new_edition_needs_fresh_proof_even_if_the_same_label_exists() {
     let p = frozen();
     let e = p.open();
@@ -180,6 +168,9 @@ fn new_edition_needs_fresh_proof_even_if_the_same_label_exists() {
     };
     e.decide(&choice, &a, &report(), &report().variants[1])
         .unwrap();
+    let review = e
+        .record("Lee", "Two coins", &Notebook::new("flat", "double"))
+        .unwrap();
     let mut r = report();
     r.variants[1].evidence["score"] = json!(18);
     Catalog::freeze("Bonus", "scoring", "next", "new", r.clone())
@@ -188,7 +179,10 @@ fn new_edition_needs_fresh_proof_even_if_the_same_label_exists() {
         .unwrap();
     let next = Experiment::open(&p.0, "Bonus", "scoring", "next").unwrap();
     assert!(next.production().is_err());
-    assert_eq!(next.selection().unwrap().evidence["score"], 14);
+    assert!(next.selection().is_none());
+    assert_eq!(next.decisions()[0].variant.as_deref(), Some("double"));
+    assert!(next.candidate(&Choice::Rollback).is_err());
+    assert_eq!(next.evaluations().unwrap()[0].id, review.id);
     let b = Approval {
         expected: &next.head().unwrap(),
         engine: "new",

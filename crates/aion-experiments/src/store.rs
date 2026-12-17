@@ -16,8 +16,6 @@ pub(crate) fn read(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Publish a complete file without replacing a racing writer's decision.
-/// The temporary file is a sibling, so the link stays on the same volume.
 pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let dir = path.parent().context("missing output directory")?;
@@ -66,92 +64,55 @@ fn directory(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(root.join("experiments").join(name))
 }
 
-fn catalogs(dir: &Path, project: &str, name: &str) -> Result<BTreeMap<String, Catalog>> {
-    let mut all = BTreeMap::new();
-    for path in records(&dir.join("catalogs"))? {
-        let c = Catalog::decode(&read(&path, MAX_FILE)?)?;
-        let i = &c.identity;
-        ensure!(
-            i.project == project
-                && i.experiment == name
-                && path.file_stem().and_then(|s| s.to_str()) == Some(&i.edition),
-            "wrong catalog at {}",
-            path.display()
-        );
-        all.insert(i.edition.clone(), c);
-    }
-    validate_mappings(all.values())?;
-    Ok(all)
-}
-
-// A tape can store just a rules identifier and variant ID. Check on read
-// too, since two branches may have added editions independently.
-fn validate_mappings<'a>(catalogs: impl Iterator<Item = &'a Catalog>) -> Result<()> {
-    let mut mappings = BTreeMap::new();
-    for c in catalogs {
-        for v in &c.report.variants {
-            if let Some(old) = mappings.insert((&c.report.rules, &v.id), &v.settings) {
-                ensure!(
-                    old == &v.settings,
-                    "variant {} changed under unchanged rules. Use a new ID or rules revision",
-                    v.id
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 impl Catalog {
     pub fn install(&self, project_root: &Path) -> Result<()> {
         let i = &self.identity;
         let dir = directory(project_root, &i.experiment)?;
         Self::decode(&serde_json::to_vec(self)?)?;
-        let existing = catalogs(&dir, &i.project, &i.experiment)?;
+        let path = catalog_path(&dir, &i.edition);
         ensure!(
-            !existing.contains_key(&i.edition),
+            !path.try_exists()?,
             "edition already exists. Freeze a new edition"
         );
-        validate_mappings(existing.values().chain(std::iter::once(self)))?;
-        append(
-            &dir.join("catalogs").join(format!("{}.json", i.edition)),
-            self,
-        )
+        append(&path, self)
     }
+}
+
+fn catalog_path(dir: &Path, edition: &str) -> PathBuf {
+    dir.join("catalogs").join(format!("{edition}.json"))
 }
 
 pub struct Experiment {
     dir: PathBuf,
+    catalog: Catalog,
     decisions: Vec<Decision>,
-    active: String,
-    catalogs: BTreeMap<String, Catalog>,
 }
 impl Experiment {
     pub fn open(root: &Path, project: &str, name: &str, edition: &str) -> Result<Self> {
         slug(edition)?;
         let dir = directory(root, name)?;
-        let catalogs = catalogs(&dir, project, name)?;
+        let path = catalog_path(&dir, edition);
         ensure!(
-            catalogs.contains_key(edition),
+            path.try_exists()?,
             "missing catalog {name}@{edition}. Run aionios experiments freeze {name}"
+        );
+        let catalog = Catalog::decode(&read(&path, MAX_FILE)?)?;
+        let i = &catalog.identity;
+        ensure!(
+            i.project == project && i.experiment == name && i.edition == edition,
+            "wrong catalog at {}",
+            path.display()
         );
         let mut exp = Self {
             dir,
-            active: edition.into(),
-            catalogs,
+            catalog,
             decisions: Vec::new(),
         };
         for path in records(&exp.dir.join("decisions"))? {
             ensure!(path == exp.next_path(), "gap or fork in decision history");
             let d: Decision = serde_json::from_slice(&read(&path, MAX_FILE)?)?;
-            let catalog = exp.edition(&d.edition)?;
-            let selected = d.variant.as_deref().unwrap_or(&catalog.report.reference);
             ensure!(
-                d.previous == exp.tip()
-                    && d.seal == catalog.seal
-                    && d.hash == d.checksum()?
-                    && d.fingerprint == catalog.fingerprint(selected)?
-                    && d.proof == digest("candidate", catalog.variant(selected)?)?,
+                d.previous == exp.tip() && d.hash == d.checksum()? && exp.proven(&d)?,
                 "decision integrity failed at {}",
                 path.display()
             );
@@ -160,15 +121,17 @@ impl Experiment {
         Ok(exp)
     }
     pub fn catalog(&self) -> &Catalog {
-        &self.catalogs[&self.active]
+        &self.catalog
     }
-    pub fn edition(&self, id: &str) -> Result<&Catalog> {
-        self.catalogs
-            .get(id)
-            .with_context(|| format!("unknown edition {id:?}"))
-    }
-    pub fn editions(&self) -> impl Iterator<Item = &str> {
-        self.catalogs.keys().map(String::as_str)
+    fn proven(&self, d: &Decision) -> Result<bool> {
+        let c = &self.catalog;
+        if d.edition != c.identity.edition {
+            return Ok(true);
+        }
+        let selected = d.variant.as_deref().unwrap_or(&c.report.reference);
+        Ok(d.seal == c.seal
+            && d.fingerprint == c.fingerprint(selected)?
+            && d.proof == digest("candidate", c.variant(selected)?)?)
     }
 }
 
@@ -226,8 +189,6 @@ impl Experiment {
     fn tip(&self) -> &str {
         self.decisions.last().map_or("", |d| &d.hash)
     }
-    /// Optimistic concurrency token. Both a new catalog and a new decision
-    /// invalidate a proposed change, including after a rollback.
     pub fn head(&self) -> Result<String> {
         digest("head", &(&self.catalog().seal, self.tip()))
     }
@@ -236,19 +197,18 @@ impl Experiment {
     }
     pub fn selection(&self) -> Option<&Variant> {
         let last = self.decisions.last()?;
-        self.catalogs[&last.edition]
-            .variant(last.variant.as_deref()?)
-            .ok()
+        if last.seal != self.catalog.seal {
+            return None;
+        }
+        self.catalog.variant(last.variant.as_deref()?).ok()
     }
 
-    /// Resolve a prior decision in today's catalog. An old ID alone is
-    /// insufficient, including when the previous choice was the reference.
     fn current<'a>(&'a self, last: &Decision) -> Result<&'a Variant> {
         let c = self.catalog();
         let id = last.variant.as_deref().unwrap_or(&c.report.reference);
         ensure!(
             c.fingerprint(id)? == last.fingerprint,
-            "historical variant changed. Evaluate and promote a current candidate"
+            "the chosen variant changed. Evaluate and promote a current candidate"
         );
         c.variant(id)
     }
@@ -274,12 +234,10 @@ impl Experiment {
                 match self.decisions.iter().rev().nth(1) {
                     Some(previous) => self.current(previous),
                     None => {
-                        let first = &self.catalogs[&self.decisions[0].edition];
                         let c = self.catalog();
                         ensure!(
-                            first.fingerprint(&first.report.reference)?
-                                == c.fingerprint(&c.report.reference)?,
-                            "original reference is unavailable under current rules"
+                            self.decisions[0].seal == c.seal,
+                            "the original reference belongs to another edition. Promote a current candidate"
                         );
                         c.variant(&c.report.reference)
                     }
@@ -288,8 +246,6 @@ impl Experiment {
         }
     }
 
-    /// Record a selection only after replaying today's full experiment and
-    /// independently exercising the intended single-variant product.
     pub fn decide(
         &self,
         choice: &Choice,
@@ -336,7 +292,7 @@ impl Experiment {
         let mut d = Decision {
             previous: self.tip().into(),
             hash: String::new(),
-            edition: self.active.clone(),
+            edition: c.identity.edition.clone(),
             seal: c.seal.clone(),
             engine: approval.engine.into(),
             platform: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
@@ -349,15 +305,13 @@ impl Experiment {
             proof: digest("candidate", product)?,
         };
         d.hash = d.checksum()?;
-        // Re-open after the potentially long verification. Concurrent
-        // writers targeting the same next file also race on a no-clobber link.
         let i = &c.identity;
         let root = self
             .dir
             .parent()
             .and_then(Path::parent)
             .context("invalid experiment root")?;
-        let fresh = Self::open(root, &i.project, &i.experiment, &self.active)?;
+        let fresh = Self::open(root, &i.project, &i.experiment, &i.edition)?;
         ensure!(
             approval.expected == fresh.head()?,
             "experiment changed while verifying"
@@ -367,8 +321,6 @@ impl Experiment {
     }
 }
 
-/// Immutable feedback snapshot. A retry on the other computer writes the
-/// same record, even if the machines disagree on the time.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Evaluation {
@@ -394,9 +346,16 @@ impl Experiment {
             "damaged evaluation at {}",
             path.display()
         );
-        let c = self.edition(&e.identity.edition)?;
-        ensure!(e.identity == c.identity, "mismatched evaluation");
-        c.binding().export(&e.book)?;
+        let c = &self.catalog.identity;
+        let i = &e.identity;
+        ensure!(
+            i.project == c.project && i.experiment == c.experiment,
+            "mismatched evaluation"
+        );
+        if i.edition == c.edition {
+            ensure!(i == c, "mismatched evaluation");
+            self.catalog.binding().export(&e.book)?;
+        }
         Ok(e)
     }
     pub fn evaluations(&self) -> Result<Vec<Evaluation>> {

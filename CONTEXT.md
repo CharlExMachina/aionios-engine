@@ -10,11 +10,11 @@ A question about a game that can be answered by playing or measuring alternative
 
 **Variant**
 
-One named alternative within an experiment. A blind label is a temporary way to display it.
+One named alternative within an experiment. A blind label hides its name during a trial.
 
 **Edition**
 
-A named snapshot of the experiment. A later edition can add variants while the earlier one stays available for comparison.
+A named snapshot of the experiment. The project names one active edition. An earlier edition lives in the game revision that froze it.
 
 **Catalog**
 
@@ -22,7 +22,7 @@ The frozen record of an edition. It connects each variant to its settings, the c
 
 **Reference**
 
-The fixed variant used to set up a fair comparison. The reference stays the same when a different variant goes into production.
+The fixed variant that sets up a fair comparison. The reference stays the same when a different variant goes into production.
 
 **Notebook**
 

@@ -83,8 +83,6 @@ fn calibration_is_symmetric_with_distinct_start_and_rest_thresholds() {
     assert_eq!(Pad::new(f32::NAN, 0., 0), Pad::default());
 }
 
-// 60 seconds, three sources, same-timestamp edges and frame stalls. The
-// negative control applies every delivered event to the first pending tick.
 fn run(schedule: u64, preserve_times: bool) -> Vec<(u64, usize)> {
     let t = Timeline::new(HZ, 0, 0);
     let mut events = Vec::new();

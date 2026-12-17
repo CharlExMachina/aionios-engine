@@ -1,7 +1,6 @@
 use aion_experiments::*;
 use serde_json::json;
 
-// A separate scoring experiment. The engine knows none of the scoring rules.
 fn scoring() -> Report {
     serde_json::from_value(json!({
         "rules":"bonus/1","fixture":{"waves":[2,5]},"reference":"flat",

@@ -1,0 +1,20 @@
+use crate::*;
+
+pub type VkPresentScalingFlagsEXT = VkPresentScalingFlagsKHR;
+pub type VkPresentGravityFlagsEXT = VkPresentGravityFlagsKHR;
+pub type VkTimeDomainEXT = VkTimeDomainKHR;
+pub type VkPresentScalingFlagBitsEXT = VkPresentScalingFlagBitsKHR;
+pub type VkPresentGravityFlagBitsEXT = VkPresentGravityFlagBitsKHR;
+pub type VkPhysicalDeviceVariablePointerFeatures = VkPhysicalDeviceVariablePointersFeatures;
+pub type VkPhysicalDeviceShaderDrawParameterFeatures = VkPhysicalDeviceShaderDrawParametersFeatures;
+pub type VkCalibratedTimestampInfoEXT = VkCalibratedTimestampInfoKHR;
+pub type VkSurfacePresentModeEXT = VkSurfacePresentModeKHR;
+pub type VkSurfacePresentScalingCapabilitiesEXT = VkSurfacePresentScalingCapabilitiesKHR;
+pub type VkSurfacePresentModeCompatibilityEXT = VkSurfacePresentModeCompatibilityKHR;
+pub type VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT = VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR;
+pub type VkSwapchainPresentFenceInfoEXT = VkSwapchainPresentFenceInfoKHR;
+pub type VkSwapchainPresentModesCreateInfoEXT = VkSwapchainPresentModesCreateInfoKHR;
+pub type VkSwapchainPresentModeInfoEXT = VkSwapchainPresentModeInfoKHR;
+pub type VkSwapchainPresentScalingCreateInfoEXT = VkSwapchainPresentScalingCreateInfoKHR;
+pub type VkReleaseSwapchainImagesInfoEXT = VkReleaseSwapchainImagesInfoKHR;
+pub type VkDeviceAddressRangeEXT = VkDeviceAddressRangeKHR;

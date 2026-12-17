@@ -1,0 +1,133 @@
+const SITES: &[(&str, &str, &str)] = &[
+    (
+        "src/bind.rs",
+        "buffer_binding",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/bind.rs",
+        "texture_binding",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    ("src/window.rs", "new_titled_window", "appkit"),
+    ("src/window.rs", "make_view_the_layer_delegate", "appkit"),
+    ("src/window.rs", "dequeue_pending_event", "appkit"),
+    (
+        "src/device.rs",
+        "staging",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/device.rs",
+        "describe_texture",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/device.rs",
+        "copy_buffer",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/device.rs",
+        "copy_to_texture",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "color_attachment",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "pipeline_color",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "copy_from_texture",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "copy_from_buffer",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "shared_bytes",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "bind_vertex_buffer",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "bind_fragment_buffer",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "bind_fragment_texture",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "bind_fragment_sampler",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "draw_triangles",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "draw_indexed_triangles",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "bind_compute_buffer",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "bind_compute_texture",
+        "draws_samples_resolves_computes_and_reads_back",
+    ),
+    (
+        "src/encode.rs",
+        "sample_attachment",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
+    ),
+    (
+        "src/encode.rs",
+        "sample_pass_edges",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
+    ),
+    (
+        "src/timing.rs",
+        "describe_samples",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
+    ),
+    (
+        "src/timing.rs",
+        "resolved",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
+    ),
+];
+
+#[test]
+fn every_site_names_a_function_in_its_file() {
+    for (file, site, _) in SITES {
+        let function = site.split('#').next().unwrap().rsplit("::").next().unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(&format!("fn {function}(")),
+            "{file}: {function}"
+        );
+    }
+}

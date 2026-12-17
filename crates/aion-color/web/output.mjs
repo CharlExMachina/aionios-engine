@@ -1,21 +1,15 @@
-// Aionios web output. Same relative linear Rec.709 source, reference white,
-// shared highlight gain and PQ function as output.rs and video.rs.
-// A physical output is renegotiated per surface. An offscreen target is
-// independent of the OS setting, document visibility and animation clock.
+const glsl=String.raw, wgsl=String.raw
+
 export const whiteNits=203, peakNits=1000
 
-export const paintToLinearGLSL=`
+export const paintToLinearGLSL=glsl`
   vec3 aionLinear(vec3 c) {
     c=max(c,vec3(0.));
     return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(vec3(.04045),c));
   }
 `
 
-// RGBA8 is a byte transport for pairs of P010 little-endian words here.
-// No sRGB conversion, blending, dithering, 8-bit picture or multi-sampling.
-// The first H rows are Y. The next H/2 rows are centered, interleaved CbCr.
-// gl.readPixels starts at row 0, so row 0 of the destination stores the top.
-export const p010FragmentGLSL=`
+export const p010FragmentGLSL=glsl`
   precision highp float;
   precision highp int;
   uniform highp sampler2D scene;
@@ -62,9 +56,7 @@ export const p010FragmentGLSL=`
   }
 `
 
-// Browser EDR uses a relative surface. 1 is diffuse white. Only the OS
-// and display know the actual available headroom at the viewer's settings.
-const displayWGSL=`
+const displayWGSL=wgsl`
   @group(0) @binding(0) var image:texture_2d<f32>;
   @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{
     let xy=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
@@ -80,9 +72,6 @@ const displayWGSL=`
     return vec4f(mapped,1.);
   }`
 
-// An extended default buffer can be copied by the browser without draining
-// every command buffer into JS memory. Probe a separate tiny surface first.
-// Its orientation, colorspace and float range must all survive the actual copy.
 function storage(gl,format,space,w,h){
   gl.drawingBufferColorSpace=space
   gl.drawingBufferStorage(format,w,h)
@@ -118,8 +107,6 @@ async function checkTransfer(device,gl){
     device.queue.submit([enc.finish()])
     await result.mapAsync(GPUMapMode.READ)
     const words=new Uint16Array(result.getMappedRange())
-    // Accept up to two binary16 representable values of rounding. Test all
-    // channels and both scanlines, since a clipped or flipped copy is unusable.
     const match=(row,expected)=>expected.every((v,i)=>Math.abs(words[128*row+i]-v)<=2)
     if(!match(0,[0x4200,0x3800,0x3400,0x3c00])||!match(1,[0x3400,0x4000,0x3800,0x3c00]))
       throw Error('Float copy failed range, gamma or orientation probe')
@@ -216,8 +203,6 @@ export async function extendedDisplay(canvas,onLoss,half=true,gl=null){
       device.queue.submit([e.finish()])
       return result
     }
-    // Exercise the real final pass on the configured surface. Check a 3x
-    // highlight and two midtones so both clamping and double gamma fail.
     const test=draw(half?new Uint16Array([0x4200,0x3800,0x3400,0x3c00]):new Float32Array([3,.5,.25,1]),1,1,true)
     await test.mapAsync(GPUMapMode.READ)
     const words=Array.from(new Uint16Array(test.getMappedRange()).slice(0,4))

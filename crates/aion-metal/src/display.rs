@@ -1,17 +1,13 @@
-//! Display-signal negotiation for one surface. HDR is the first choice:
-//! an RGBA16F drawable in extended linear sRGB with `CAMetalLayer` EDR.
-//! Every reason for not using it is recorded, and the outcome is only an
-//! observation for this surface, screen and OS setting. Re-run it whenever
-//! the window changes screens or the reported headroom changes.
 use aion_color::output::{Signal as ColorSignal, View};
-use wgpu as gpu;
+use aion_present::hdr::{self, Decline, Encoding, OutputReport, Preferences};
+use aion_present::verify::Reference;
+
+use crate::format::Format;
+use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
-    /// RGBA16F, `kCGColorSpaceExtendedLinearSRGB`, EDR on. 1.0 is SDR
-    /// (reference) white; the OS maps values above 1 into the live headroom.
     Edr,
-    /// 8-bit sRGB-encoded drawable. Paint values pass through unchanged.
     Sdr,
 }
 impl Signal {
@@ -21,23 +17,31 @@ impl Signal {
             Self::Sdr => "sdr-srgb",
         }
     }
+    pub const fn encoding(self) -> Encoding {
+        match self {
+            Self::Edr => Encoding::ExtendedLinear,
+            Self::Sdr => Encoding::Sdr,
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Preferences {
-    /// Opt out with `false` for a deliberate SDR session.
-    pub hdr: bool,
-    /// Reference (diffuse paper) white in cd/m², BT.2408 style.
-    pub paper_nits: f64,
-    /// Content peak in cd/m². The shoulder never exceeds the display headroom.
-    pub peak_nits: f64,
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenEdr {
+    pub current: f64,
+    pub potential: f64,
+    pub reference: f64,
 }
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            hdr: true,
-            paper_nits: 203.,
-            peak_nits: 1000.,
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorSpace {
+    Srgb,
+    ExtendedLinearSrgb,
+}
+impl ColorSpace {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Srgb => "kCGColorSpaceSRGB",
+            Self::ExtendedLinearSrgb => "kCGColorSpaceExtendedLinearSRGB",
         }
     }
 }
@@ -52,178 +56,310 @@ pub struct Headroom {
 #[derive(Clone, Debug)]
 pub struct Output {
     pub signal: Signal,
-    pub format: gpu::TextureFormat,
-    pub color_space: gpu::SurfaceColorSpace,
+    pub format: Format,
+    pub color_space: ColorSpace,
     pub headroom: Headroom,
-    /// Peak relative to reference white used for the highlight shoulder.
-    /// Exactly 1 for SDR.
     pub peak_relative: f64,
-    /// Same math as the offscreen PQ / scRGB outputs. The EDR signal is
-    /// `view.encode(c) * 80 / paper` (scRGB rescaled to relative white).
     pub view: View,
-    /// Why EDR was declined, or notes about the accepted configuration.
     pub reasons: Vec<String>,
-    /// The drawable can be read back to check the transmitted signal.
-    pub readable: bool,
-    pub present_mode: gpu::PresentMode,
 }
 
 impl Output {
-    /// CPU reference for one pixel of relative linear Rec.709 paint light.
-    /// The result is exactly what the present pass must write to the drawable
-    /// (before the drawable format's quantisation).
-    pub fn reference(&self, rgb: [f64; 3]) -> [f64; 3] {
-        let rgb = rgb.map(|v| if v.is_finite() { v.max(0.) } else { 0. });
+    pub fn target(&self) -> Reference {
         match self.signal {
-            Signal::Sdr => View::SDR.encode(rgb),
-            Signal::Edr => self.view.encode(rgb).map(|v| v * 80. / self.view.paper()),
+            Signal::Sdr => Reference::SDR,
+            Signal::Edr => Reference::from_view(self.view),
+        }
+    }
+
+    pub fn report(&self) -> OutputReport {
+        let hdr = self.signal == Signal::Edr;
+        OutputReport {
+            output: None,
+            signal: self.signal.encoding(),
+            reference_nits: None,
+            target_peak_nits: None,
+            headroom: self.headroom.potential.map(f64::from),
+            paper_nits: if hdr { self.view.paper() } else { 1. },
+            peak_relative: self.peak_relative,
+            reasons: self.reasons.clone(),
         }
     }
 }
 
-fn headroom(info: &gpu::DisplayHdrInfo) -> Headroom {
-    info.headroom
-        .map(|h| Headroom {
-            current: h.current,
-            potential: h.potential,
-            reference: h.reference,
+fn finite(v: f64) -> Option<f32> {
+    v.is_finite().then_some(v as f32)
+}
+
+fn headroom(screen: Option<ScreenEdr>) -> Headroom {
+    screen
+        .map(|s| Headroom {
+            current: finite(s.current),
+            potential: finite(s.potential),
+            reference: finite(s.reference).filter(|&r| r > 0.),
         })
         .unwrap_or_default()
 }
 
-/// Choose the drawable configuration for `surface` on `adapter`.
-pub fn negotiate(surface: &gpu::Surface<'_>, adapter: &gpu::Adapter, prefs: Preferences) -> Output {
-    let caps = surface.get_capabilities(adapter);
-    let hdr_info = surface.display_hdr_info(adapter);
-    let room = headroom(&hdr_info);
-    let mut reasons = Vec::new();
-    let readable = caps.usages.contains(gpu::TextureUsages::COPY_SRC);
-    let present_mode = if caps.present_modes.contains(&gpu::PresentMode::Fifo) {
-        gpu::PresentMode::Fifo
-    } else {
-        caps.present_modes[0]
-    };
-    let float = caps.format_capabilities.iter().find(|f| {
-        f.format == gpu::TextureFormat::Rgba16Float
-            && f.color_spaces
-                .contains(gpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
-    });
+pub fn negotiate(screen: Option<ScreenEdr>, prefs: Preferences) -> Output {
+    let room = headroom(screen);
     let potential = room.potential.map(f64::from);
-    if !prefs.hdr {
-        reasons.push("HDR disabled by option".into());
-    } else if float.is_none() {
-        reasons.push("surface offers no RGBA16F extended linear sRGB drawable".into());
+    let reason = if !prefs.hdr {
+        "HDR disabled by option".into()
     } else {
-        match potential {
-            None => reasons.push("display reports no EDR headroom".into()),
-            Some(p) if p.is_nan() || p <= 1.001 => reasons.push(format!(
+        match hdr::select(&prefs, potential, ColorSignal::ScRgb, prefs.paper_nits) {
+            Err(Decline::Unknown) => "display reports no EDR headroom".into(),
+            Err(Decline::NoHeadroom(p)) => format!(
                 "display headroom {p:.3}x: this screen cannot show values above reference white"
-            )),
-            Some(p) => {
-                let peak_relative = p.min(prefs.peak_nits / prefs.paper_nits);
-                if let Some(view) = View::hdr(
-                    ColorSignal::ScRgb,
-                    prefs.paper_nits,
-                    prefs.paper_nits * peak_relative,
-                ) {
-                    reasons.push(format!(
-                        "EDR potential {p:.3}x, current {}, shoulder to {peak_relative:.3}x of {:.0} cd/m² white",
-                        room.current
-                            .map_or("unknown".into(), |c| format!("{c:.3}x")),
-                        prefs.paper_nits
-                    ));
-                    return Output {
-                        signal: Signal::Edr,
-                        format: gpu::TextureFormat::Rgba16Float,
-                        color_space: gpu::SurfaceColorSpace::ExtendedSrgbLinear,
-                        headroom: room,
-                        peak_relative,
-                        view,
-                        reasons,
-                        readable,
-                        present_mode,
-                    };
-                }
-                reasons.push("invalid paper/peak configuration".into());
+            ),
+            Err(Decline::InvalidLevels) => "invalid paper/peak configuration".into(),
+            Ok(hdr::Selection {
+                headroom,
+                peak_relative,
+                view,
+                ..
+            }) => {
+                let reason = format!(
+                    "EDR potential {headroom:.3}x, current {}, shoulder to {peak_relative:.3}x of {:.0} cd/m² white",
+                    room.current
+                        .map_or("unknown".into(), |c| format!("{c:.3}x")),
+                    prefs.paper_nits
+                );
+                return Output {
+                    signal: Signal::Edr,
+                    format: Format::Rgba16Float,
+                    color_space: ColorSpace::ExtendedLinearSrgb,
+                    headroom: room,
+                    peak_relative,
+                    view,
+                    reasons: vec![reason],
+                };
             }
         }
-    }
-    let format = [
-        gpu::TextureFormat::Bgra8Unorm,
-        gpu::TextureFormat::Rgba8Unorm,
-    ]
-    .into_iter()
-    .find(|f| {
-        caps.format_capabilities
-            .iter()
-            .any(|c| c.format == *f && c.color_spaces.contains(gpu::SurfaceColorSpaces::SRGB))
-    })
-    .unwrap_or(caps.formats[0]);
+    };
     Output {
         signal: Signal::Sdr,
-        format,
-        color_space: gpu::SurfaceColorSpace::Srgb,
+        format: Format::Bgra8Unorm,
+        color_space: ColorSpace::Srgb,
         headroom: room,
         peak_relative: 1.,
         view: View::SDR,
-        reasons,
-        readable,
-        present_mode,
+        reasons: vec![reason],
     }
 }
 
-/// Surface configuration for a negotiated output. `COPY_SRC` is requested
-/// when available so the transmitted drawable can be verified.
-pub fn configuration(out: &Output, width: u32, height: u32) -> gpu::SurfaceConfiguration {
-    let mut usage = gpu::TextureUsages::RENDER_ATTACHMENT;
-    if out.readable {
-        usage |= gpu::TextureUsages::COPY_SRC;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Configuration {
+    format: Format,
+    color_space: ColorSpace,
+    edr: bool,
+    width: u32,
+    height: u32,
+}
+
+impl Configuration {
+    pub fn format(&self) -> Format {
+        self.format
     }
-    gpu::SurfaceConfiguration {
-        usage,
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+    pub fn edr(&self) -> bool {
+        self.edr
+    }
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+pub fn configuration(out: &Output, width: u32, height: u32) -> Result<Configuration> {
+    let negotiated = matches!(
+        (out.signal, out.format, out.color_space),
+        (
+            Signal::Edr,
+            Format::Rgba16Float,
+            ColorSpace::ExtendedLinearSrgb
+        ) | (Signal::Sdr, Format::Bgra8Unorm, ColorSpace::Srgb)
+    );
+    ensure!(
+        negotiated,
+        "{:?} drawables in {:?} are not a negotiated {:?} output",
+        out.format,
+        out.color_space,
+        out.signal
+    );
+    ensure!(
+        (1..=16384).contains(&width) && (1..=16384).contains(&height),
+        "drawable size {width}x{height} outside 1..=16384"
+    );
+    Ok(Configuration {
         format: out.format,
         color_space: out.color_space,
-        width: width.max(1),
-        height: height.max(1),
-        present_mode: out.present_mode,
-        desired_maximum_frame_latency: 2,
-        alpha_mode: gpu::CompositeAlphaMode::Opaque,
-        view_formats: vec![],
-    }
+        edr: out.signal == Signal::Edr,
+        width,
+        height,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen(current: f64, potential: f64) -> Option<ScreenEdr> {
+        Some(ScreenEdr {
+            current,
+            potential,
+            reference: 1.,
+        })
+    }
+
+    fn sdr(out: &Output, reason: &str) {
+        assert_eq!(out.signal, Signal::Sdr);
+        assert_eq!(out.format, Format::Bgra8Unorm);
+        assert_eq!(out.color_space, ColorSpace::Srgb);
+        assert_eq!(out.peak_relative, 1.);
+        assert_eq!(out.reasons, [reason]);
+        assert_eq!(out.report().signal, Encoding::Sdr);
+        assert_eq!(out.report().paper_nits, 1.);
+    }
+
     #[test]
-    fn edr_reference_is_relative_scrgb_with_a_capped_shoulder() {
+    fn edr_headroom_selects_an_extended_linear_float_drawable() {
+        let out = negotiate(screen(2., 4.), Preferences::default());
+        assert_eq!(out.signal, Signal::Edr);
+        assert_eq!(out.format, Format::Rgba16Float);
+        assert_eq!(out.color_space, ColorSpace::ExtendedLinearSrgb);
+        assert_eq!(out.headroom.reference, Some(1.));
+        assert_eq!(out.peak_relative, 4.);
+        assert_eq!(
+            out.reasons,
+            ["EDR potential 4.000x, current 2.000x, shoulder to 4.000x of 203 cd/m² white"]
+        );
+        let report = out.report();
+        assert_eq!(report.signal, Encoding::ExtendedLinear);
+        assert_eq!(report.headroom, Some(4.));
+        let capped = negotiate(screen(8., 8.), Preferences::default());
+        assert_eq!(capped.peak_relative, 1000. / 203.);
+    }
+
+    #[test]
+    fn hdr_disabled_by_option_selects_sdr() {
+        let prefs = Preferences {
+            hdr: false,
+            ..Default::default()
+        };
+        sdr(&negotiate(screen(4., 4.), prefs), "HDR disabled by option");
+    }
+
+    #[test]
+    fn unknown_headroom_selects_sdr() {
+        let out = negotiate(None, Preferences::default());
+        sdr(&out, "display reports no EDR headroom");
+        assert_eq!(out.headroom, Headroom::default());
+        let blank = ScreenEdr {
+            current: f64::NAN,
+            potential: f64::INFINITY,
+            reference: 0.,
+        };
+        let out = negotiate(Some(blank), Preferences::default());
+        sdr(&out, "display reports no EDR headroom");
+        assert_eq!(out.headroom, Headroom::default());
+    }
+
+    #[test]
+    fn headroom_at_reference_white_selects_sdr() {
+        sdr(
+            &negotiate(screen(1., 1.), Preferences::default()),
+            "display headroom 1.000x: this screen cannot show values above reference white",
+        );
+    }
+
+    #[test]
+    fn invalid_levels_select_sdr() {
+        let prefs = Preferences {
+            paper_nits: 0.,
+            ..Default::default()
+        };
+        sdr(
+            &negotiate(screen(4., 4.), prefs),
+            "invalid paper/peak configuration",
+        );
+    }
+
+    #[test]
+    fn configuration_holds_a_negotiated_output_at_a_drawable_size() {
+        let hdr = negotiate(screen(4., 4.), Preferences::default());
+        let edr = configuration(&hdr, 1, 9).unwrap();
+        assert_eq!(
+            edr,
+            Configuration {
+                format: Format::Rgba16Float,
+                color_space: ColorSpace::ExtendedLinearSrgb,
+                edr: true,
+                width: 1,
+                height: 9,
+            }
+        );
+        let sdr = configuration(&negotiate(None, Preferences::default()), 5, 16384).unwrap();
+        assert_eq!(
+            (
+                sdr.format(),
+                sdr.color_space().name(),
+                sdr.edr(),
+                sdr.width(),
+                sdr.height()
+            ),
+            (Format::Bgra8Unorm, "kCGColorSpaceSRGB", false, 5, 16384)
+        );
+        for (w, h) in [(0, 9), (5, 0), (16385, 1), (1, 16385)] {
+            assert!(configuration(&hdr, w, h).is_err(), "{w}x{h}");
+        }
+        for (format, color_space) in [
+            (Format::Rgba8Unorm, ColorSpace::ExtendedLinearSrgb),
+            (Format::Bgra8Unorm, ColorSpace::ExtendedLinearSrgb),
+            (Format::Rgba16Float, ColorSpace::Srgb),
+        ] {
+            let out = Output {
+                format,
+                color_space,
+                ..hdr.clone()
+            };
+            assert!(configuration(&out, 8, 8).is_err(), "{format:?}");
+        }
+        assert_eq!(
+            ColorSpace::ExtendedLinearSrgb.name(),
+            "kCGColorSpaceExtendedLinearSRGB"
+        );
+    }
+
+    #[test]
+    fn edr_target_encodes_relative_scrgb_with_a_capped_shoulder() {
         let view = View::hdr(ColorSignal::ScRgb, 203., 203. * 3.).unwrap();
         let out = Output {
             signal: Signal::Edr,
-            format: gpu::TextureFormat::Rgba16Float,
-            color_space: gpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            format: Format::Rgba16Float,
+            color_space: ColorSpace::ExtendedLinearSrgb,
             headroom: Headroom::default(),
             peak_relative: 3.,
             view,
             reasons: vec![],
-            readable: true,
-            present_mode: gpu::PresentMode::Fifo,
         };
-        // Paint through reference white is untouched.
+        let target = out.target();
         for v in [0., 0.18, 0.5, 1.] {
-            let r = out.reference([v, v * 0.5, v * 0.25]);
+            let r = target.encode([v, v * 0.5, v * 0.25]);
             assert!((r[0] - v).abs() < 1e-12 && (r[1] - v * 0.5).abs() < 1e-12);
         }
-        // Highlights approach but never exceed the negotiated headroom and
-        // share one gain, preserving hue.
         let mut last = 1.;
         for i in 1..200 {
             let v = 1. + i as f64 * 0.25;
-            let r = out.reference([v, v * 0.42, 0.1]);
+            let r = target.encode([v, v * 0.42, 0.1]);
             assert!(r[0] > last && r[0] < 3.);
             assert!((r[1] / r[0] - 0.42).abs() < 1e-12);
             last = r[0];
         }
-        assert_eq!(out.reference([f64::NAN, -1., 0.5])[0], 0.);
+        assert_eq!(target.encode([f64::NAN, -1., 0.5])[0], 0.);
     }
 }

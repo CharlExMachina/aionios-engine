@@ -1,15 +1,5 @@
-//! Exact wide-integer rounding primitives.
-//!
-//! Every function computes the exact rational result first and rounds once, to
-//! nearest with ties to even. The rule is symmetric about zero, so
-//! `f(-n, d) == -f(n, d)` whenever both sides are representable.
-
 use crate::MathError;
 
-/// Divides `n` by `d`, rounding to nearest with ties to even.
-///
-/// Fails with [`MathError::DivideByZero`] when `d` is zero and with
-/// [`MathError::Overflow`] when the quotient does not fit in `i128`.
 pub const fn div_round(n: i128, d: i128) -> Result<i128, MathError> {
     if d == 0 {
         return Err(MathError::DivideByZero);
@@ -23,7 +13,6 @@ pub const fn div_round(n: i128, d: i128) -> Result<i128, MathError> {
     let Some(remainder) = numerator.checked_rem(divisor) else {
         return Err(MathError::DivideByZero);
     };
-    // remainder < divisor <= 2^127, so doubling it cannot exceed u128.
     let Some(twice) = remainder.checked_mul(2) else {
         return Err(MathError::Overflow);
     };
@@ -39,7 +28,6 @@ pub const fn div_round(n: i128, d: i128) -> Result<i128, MathError> {
     signed(magnitude, negative)
 }
 
-/// Divides an unsigned `n` by `d`, rounding to nearest with ties to even.
 pub const fn div_round_u128(n: u128, d: u128) -> Result<u128, MathError> {
     let Some(quotient) = n.checked_div(d) else {
         return Err(MathError::DivideByZero);
@@ -47,7 +35,6 @@ pub const fn div_round_u128(n: u128, d: u128) -> Result<u128, MathError> {
     let Some(remainder) = n.checked_rem(d) else {
         return Err(MathError::DivideByZero);
     };
-    // Compare remainder with d - remainder instead of doubling, so any d works.
     let Some(rest) = d.checked_sub(remainder) else {
         return Err(MathError::Overflow);
     };
@@ -62,16 +49,10 @@ pub const fn div_round_u128(n: u128, d: u128) -> Result<u128, MathError> {
     }
 }
 
-/// Shifts `n` right by `bits` (`1..=126`), rounding to nearest with ties to even.
-///
-/// This is `div_round(n, 2^bits)` without a division.
 pub const fn shr_round(n: i128, bits: u32) -> Result<i128, MathError> {
     if bits == 0 || bits > 126 {
         return Err(MathError::Domain);
     }
-    // Arithmetic shift floors toward negative infinity, leaving a remainder
-    // in [0, 2^bits). Rounding that floor half-to-even gives the same result
-    // as rounding the exact quotient, which keeps the rule symmetric.
     let (Some(floor), Some(unit), Some(half)) = (
         n.checked_shr(bits),
         1_i128.checked_shl(bits),
@@ -91,23 +72,17 @@ pub const fn shr_round(n: i128, bits: u32) -> Result<i128, MathError> {
     }
 }
 
-/// Square root of `n`, rounded to nearest. Exact halves cannot occur for
-/// integers, so no tie rule is needed.
 pub const fn sqrt_round(n: u128) -> u128 {
     let root = n.isqrt();
-    // (root + 1/2)^2 = root^2 + root + 1/4, so round up when n - root^2 > root.
-    // root^2 <= n always holds for the floor root.
     let square = root.wrapping_mul(root);
     let excess = n.wrapping_sub(square);
     if excess > root {
-        // root <= 2^64 - 1, so the increment cannot overflow.
         root.wrapping_add(1)
     } else {
         root
     }
 }
 
-/// Narrows a wide value to `i64`.
 pub const fn narrow(n: i128) -> Result<i64, MathError> {
     if n < i64::MIN as i128 || n > i64::MAX as i128 {
         Err(MathError::Overflow)
@@ -116,10 +91,8 @@ pub const fn narrow(n: i128) -> Result<i64, MathError> {
     }
 }
 
-/// Applies a sign to a magnitude, failing if the result leaves `i128`.
 const fn signed(magnitude: u128, negative: bool) -> Result<i128, MathError> {
     if negative {
-        // -2^127 is representable; anything larger in magnitude is not.
         if magnitude > (i128::MAX as u128).wrapping_add(1) {
             Err(MathError::Overflow)
         } else {

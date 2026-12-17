@@ -1,5 +1,3 @@
-//! The sampling unit is a single timed GPU interval. Timing nested render
-//! passes, CPU submission, or waiting for a fence cannot supply that interval.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,8 +22,6 @@ pub(crate) struct Measurement {
 struct Section {
     name: String,
     draws: u64,
-    // One entry per attempted query. Null marks any disjoint, skipped,
-    // dropped or unresolved query. No synthetic zeroes or interpolated gaps.
     gpu_ns: Vec<Option<u64>>,
     #[serde(default)]
     context: Value,

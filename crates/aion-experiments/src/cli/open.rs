@@ -1,5 +1,3 @@
-//! Prepare a private playtest from the checkout. Drafts never enter this
-//! protocol. Builders receive only the active edition's saved evaluations.
 use super::*;
 use std::path::Path;
 
@@ -27,28 +25,28 @@ fn local_entry(project: &Project, path: &Path) -> Result<PathBuf> {
             || (resolved.is_dir() && resolved.extension().is_some_and(|s| s == "app")),
         "expected a player file or application"
     );
-    // Windows canonicalization adds a verbatim prefix which the shell and
-    // browser may treat as part of a URL. Return the conventional spelling
-    // only if it still resolves to the exact file we just checked.
     #[cfg(windows)]
-    if let Some(path) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        let simple = if let Some(unc) = path.strip_prefix(r"UNC\") {
-            PathBuf::from(format!(r"\\{unc}"))
-        } else {
-            PathBuf::from(path)
-        };
-        if simple.canonicalize().is_ok_and(|p| p == resolved) {
-            return Ok(simple);
-        }
-    }
+    let resolved = without_verbatim_prefix(&resolved).unwrap_or(resolved);
     Ok(resolved)
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(resolved: &Path) -> Option<PathBuf> {
+    let path = resolved.to_str()?.strip_prefix(r"\\?\")?;
+    let plain = match path.strip_prefix(r"UNC\") {
+        Some(unc) => PathBuf::from(format!(r"\\{unc}")),
+        None => PathBuf::from(path),
+    };
+    plain
+        .canonicalize()
+        .is_ok_and(|p| p == resolved)
+        .then_some(plain)
 }
 
 fn launch(entry: &Path) -> Result<()> {
     let mut cmd = match std::env::consts::OS {
         "macos" => {
             let mut cmd = Command::new("open");
-            // Finder may otherwise activate an old instance with old evaluations.
             if entry.is_dir() {
                 cmd.arg("-n");
             }
@@ -82,8 +80,6 @@ fn reviews(exp: &Experiment, engine: &str) -> Result<(String, Vec<Evaluation>)> 
         .into_iter()
         .filter(|r| r.identity == *id)
         .collect::<Vec<_>>();
-    // An evaluation's id covers its complete contents. The decision head
-    // includes the edition and stays independent of feedback.
     let keys = active.iter().map(|r| &r.id).collect::<Vec<_>>();
     let session = digest("open", &(engine, id, exp.head()?, keys))?;
     Ok((session, active))
@@ -119,7 +115,7 @@ pub(super) fn prepare(
     let (session, evaluations) = reviews(exp, engine)?;
     let request = serde_json::to_vec(&json!({
         "schema":1,"identity":catalog.identity,"engine":engine,"head":exp.head()?,
-        "session":session,"selected":exp.selection().filter(|_|exp.production().is_ok()).map(|v| &v.id),
+        "session":session,"selected":exp.selection().map(|v| &v.id),
         "evaluations":evaluations
     }))?;
     ensure!(

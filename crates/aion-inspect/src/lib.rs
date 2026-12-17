@@ -1,6 +1,3 @@
-//! Display-independent image and lighting inspection. Only this opt-in crate
-//! needs file codecs. A game can pass a readback directly to the analyzers.
-#![forbid(unsafe_code)]
 use anyhow::{Context, Result, ensure};
 use image::{ImageReader, Rgb32FImage, RgbImage};
 use serde::Serialize;
@@ -16,8 +13,6 @@ pub fn load(path: &Path) -> Result<Rgb32FImage> {
     Ok(decode(path)?.into_rgb32f())
 }
 
-/// Require a signal with enough range to support the requested measurement.
-/// In particular a regular screenshot cannot stand in for HDR or GI radiance.
 pub fn load_signal(path: &Path, encoding: hdr::Encoding) -> Result<Rgb32FImage> {
     use image::ColorType::*;
     let frame = decode(path)?;
@@ -60,7 +55,6 @@ pub fn json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Use the nearest-rank definition, including exact sample maxima.
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let rank = (p * sorted.len() as f64).ceil() as usize;
     sorted[rank.saturating_sub(1)]
@@ -74,7 +68,6 @@ fn mix(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
     })
 }
 
-/// False color with deliberately distinct invalid and over-budget colors.
 fn heat(v: f64) -> [u8; 3] {
     const COLORS: [[u8; 3]; 6] = [
         [12, 15, 35],

@@ -1,10 +1,5 @@
-//! A small, host-side state machine for presentation failure. It deliberately
-//! has no access to game state, replay hashes, a clock or a rendering API.
-//! Keep one per interactive session. Sealed CPU jobs never need a gate.
 #![no_std]
-#![forbid(unsafe_code)]
 
-/// A completion may publish only if its ticket is still current.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Epoch(u64);
 impl Epoch {
@@ -23,8 +18,6 @@ pub enum Phase {
     WaitingForResume,
     InspectOnly,
 }
-/// The host maps 'Reduced' to a cheaper verified path. If no such path is
-/// available it calls 'exhausted' and keeps input replay export available.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Path {
     Preferred,
@@ -36,8 +29,6 @@ pub enum Path {
 pub struct Ticket {
     pub epoch: Epoch,
     pub path: Path,
-    /// Cancel held input and clear axis state once per interrupted session.
-    /// Submit those commands on the first unsealed tick using normal recording.
     pub reconcile_input: bool,
     pub sealed_tick: u64,
 }
@@ -80,9 +71,6 @@ impl Gate {
         matches!(self.phase, Phase::Live)
     }
 
-    /// Call this from a device/context fault. Elapsed host milliseconds control
-    /// the retry budget only. They never advance or otherwise enter a world.
-    /// A stale completion cannot consume a new generation's retry allowance.
     pub fn lost(&mut self, epoch: Epoch, tick: u64, now_ms: u64) -> Option<Ticket> {
         if epoch != self.epoch || self.phase == Phase::InspectOnly {
             return None;
@@ -121,8 +109,6 @@ impl Gate {
             sealed_tick: self.sealed_tick,
         })
     }
-    /// Submit once the host has redrawn the frozen tick with all required
-    /// player cues and checked its error scope. Never resumes by itself.
     pub fn frame_ready(&mut self, epoch: Epoch, tick: u64) -> bool {
         if epoch != self.epoch || tick != self.sealed_tick || self.phase != Phase::WaitingForFrame {
             return false;

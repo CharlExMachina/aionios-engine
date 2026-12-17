@@ -1,178 +1,166 @@
-use aion_metal::{device, timing, wgpu};
-use anyhow::{Result, ensure};
-use timing::GpuTimer;
+fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    measure::run()?;
+    Ok(())
+}
 
-// The loop count enters the shader via first_instance. Each dependent
-// FMA changes the next iteration, and the result goes to a real attachment.
-const SHADER: &str = r#"
+#[cfg(target_os = "macos")]
+mod measure {
+    use aion_metal::device::{Gpu, PipelineDesc, TextureDesc};
+    use aion_metal::encode::{Load, Pass, Target};
+    use aion_metal::{format::Format, timing};
+    use anyhow::{Result, ensure};
+    use timing::GpuTimer;
+
+    const SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
 struct Input {
-    @builtin(position) pos: vec4f,
-    @location(0) @interpolate(flat) steps: u32
+    float4 pos [[position]];
+    uint steps [[flat]];
+};
+vertex Input vs(uint i [[vertex_id]], constant uint& steps [[buffer(0)]]) {
+    const float2 v[3] = {float2(-1., -1.), float2(3., -1.), float2(-1., 3.)};
+    Input o;
+    o.pos = float4(v[i], 0., 1.);
+    o.steps = steps;
+    return o;
 }
-@vertex fn vs(@builtin(vertex_index) i:u32,@builtin(instance_index) count:u32) -> Input {
-    let v=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
-    return Input(vec4f(v[i],0,1),count);
-}
-@fragment fn fs(input:Input) -> @location(0) vec4f {
-    var v=fract(input.pos.xyxy*vec4f(.02,.009,.053,.014));
-    for(var i=0u;i<input.steps;i++){
-        v=fract(v*v.zwxy+vec4f(.763,.105,.829,.345));
+fragment float4 fs(Input input [[stage_in]]) {
+    float4 v = fract(input.pos.xyxy * float4(.02, .009, .053, .014));
+    for (uint i = 0u; i < input.steps; i++) {
+        v = fract(v * v.zwxy + float4(.763, .105, .829, .345));
     }
     return v;
 }
 "#;
 
-fn main() -> Result<()> {
-    let gpu = pollster::block_on(device::Gpu::new(device::instance(), None))?;
-    let Some(mut timer) = GpuTimer::new(&gpu, 2) else {
-        anyhow::bail!("No GPU timestamps on {}", gpu.info.name)
-    };
-    let d = &gpu.device;
-    let format = wgpu::TextureFormat::Rgba16Float;
-    let target = d
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("Timing test"),
-            size: wgpu::Extent3d {
-                width: 384,
-                height: 384,
-                depth_or_array_layers: 1,
-            },
-            dimension: wgpu::TextureDimension::D2,
+    pub fn run() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let mut timer = GpuTimer::new(&gpu, 2)
+            .map_err(|off| anyhow::anyhow!("no GPU timing on {}: {off}", gpu.info.name))?;
+        let format = Format::Rgba16Float;
+        let target = gpu.texture(TextureDesc {
+            width: 384,
+            height: 384,
             format,
-            mip_level_count: 1,
-            sample_count: 1,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-        .create_view(&Default::default());
-    let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-    });
-    let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Counter check"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            targets: &[Some(format.into())],
-            compilation_options: Default::default(),
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    });
-    let isolate = std::env::args().any(|s| s == "--isolate");
-    let loads = [16, 256, 1024, 4096];
-    let mut samples = [const { Vec::<u64>::new() }; 4];
-    let mut spans = samples.clone();
-    let mut fixed = samples.clone();
-    let mut index = 0;
-    for batch in 0..44 {
-        // Four in-flight submissions followed by a single poll. With the
-        // old latest-only view three of four records could disappear.
-        for load in loads {
-            ensure!(timer.begin(index), "slot not released after drain");
-            let mut encoder = d.create_command_encoder(&Default::default());
-            for (label, steps) in [("load", load), ("fixed", 16)] {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
+            mips: 1,
+            samples: 1,
+        })?;
+        let library = gpu.library(SHADER)?;
+        let pipeline = gpu.render_pipeline(&PipelineDesc {
+            library: &library,
+            vertex: "vs",
+            fragment: "fs",
+            format,
+            blend: None,
+            depth: None,
+            samples: 1,
+            cull_back: false,
+            streams: &[],
+        })?;
+        let isolate = std::env::args().any(|s| s == "--isolate");
+        let loads = [16, 256, 1024, 4096];
+        let steps = loads
+            .map(|n: u32| gpu.buffer_with(&n.to_le_bytes()))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let mut samples = [const { Vec::<u64>::new() }; 4];
+        let mut spans = samples.clone();
+        let mut fixed = samples.clone();
+        let mut index = 0;
+        for batch in 0..44 {
+            for load in &steps {
+                ensure!(timer.begin(index), "slot not released after drain");
+                let mut encoder = gpu.encoder()?;
+                for (label, steps) in [("load", load), ("fixed", &steps[0])] {
+                    let mut pass = encoder.render(&Pass {
+                        color: Target {
+                            texture: &target,
+                            resolve: None,
+                            load: Load::Clear([0., 0., 0., 1.]),
+                            store: true,
                         },
-                    })],
-                    timestamp_writes: timer.pass(label),
-                    ..Default::default()
-                });
-                pass.set_pipeline(&pipeline);
-                pass.draw(0..3, steps..steps + 1);
-                drop(pass);
-                if isolate {
-                    timing::finish_isolated_pass(&gpu, &mut encoder)?;
+                        depth: None,
+                        timestamps: timer.pass(label),
+                    })?;
+                    pass.pipeline(&pipeline)?;
+                    pass.vertex_buffer(0, steps, 0)?;
+                    pass.draw(3, 1)?;
+                    drop(pass);
+                    if isolate {
+                        timing::finish_isolated_pass(&gpu, &mut encoder)?;
+                    }
+                }
+                timer.resolve();
+                gpu.submit(encoder)?;
+
+                index += 1;
+            }
+            gpu.wait()?;
+            let mut results = Vec::new();
+            timer.drain(&gpu, |s| results.push(s))?;
+            results.sort_by_key(|r| r.frame);
+            ensure!(
+                results.len() == 4,
+                "expected 4 records, got {}",
+                results.len()
+            );
+            for (i, r) in results.into_iter().enumerate() {
+                ensure!(
+                    r.frame == batch * 4 + i as u64
+                        && r.passes.len() == 2
+                        && r.passes[0].name == "load",
+                    "missing or stale sample"
+                );
+                if batch < 4 {
+                    continue;
+                }
+                if let Some(ns) = r.passes[0].nanoseconds {
+                    samples[i].push(ns)
+                }
+                if let Some(ns) = r.passes[1].nanoseconds {
+                    fixed[i].push(ns)
+                }
+                if let Some(ns) = r.span_ns {
+                    spans[i].push(ns)
                 }
             }
-            timer.resolve(&mut encoder);
-            gpu.queue.submit(Some(encoder.finish()));
-
-            index += 1;
+            timer.collect_with(|_| panic!("timing emitted twice"));
         }
-        // A test-only synchronization point. The player polls without waiting.
-        gpu.wait()?;
-        let mut results = Vec::new();
-        timer.drain(&gpu, |s| results.push(s))?;
-        results.sort_by_key(|r| r.frame);
-        ensure!(
-            results.len() == 4,
-            "expected 4 records, got {}",
-            results.len()
-        );
-        for (i, r) in results.into_iter().enumerate() {
+        let mut medians = [0; 4];
+        for i in 0..4 {
             ensure!(
-                r.frame == batch * 4 + i as u64
-                    && r.passes.len() == 2
-                    && r.passes[0].name == "load",
-                "missing or stale sample"
+                samples[i].len() >= 38 && spans[i].len() >= 38,
+                "insufficient coverage {:?} {:?}",
+                samples.each_ref().map(|x| x.len()),
+                spans.each_ref().map(|x| x.len())
             );
-            if batch < 4 {
-                continue;
-            }
-            if let Some(ns) = r.passes[0].nanoseconds {
-                samples[i].push(ns)
-            }
-            if let Some(ns) = r.passes[1].nanoseconds {
-                fixed[i].push(ns)
-            }
-            if let Some(ns) = r.span_ns {
-                spans[i].push(ns)
-            }
+            samples[i].sort_unstable();
+            spans[i].sort_unstable();
+            fixed[i].sort_unstable();
+            ensure!(fixed[i].len() >= 38, "second pass readings missing");
+            medians[i] = samples[i][samples[i].len() / 2];
+            println!(
+                "{{\"iterations\":{},\"samples\":{},\"medianNs\":{},\"spanMedianNs\":{},\"fixedMedianNs\":{},\"isolated\":{}}}",
+                loads[i],
+                samples[i].len(),
+                medians[i],
+                spans[i][spans[i].len() / 2],
+                fixed[i][fixed[i].len() / 2],
+                isolate
+            );
         }
-        timer.collect_with(&gpu, |_| panic!("timing emitted twice"));
-    }
-    let mut medians = [0; 4];
-    for i in 0..4 {
         ensure!(
-            samples[i].len() >= 38 && spans[i].len() >= 38,
-            "insufficient coverage {:?} {:?}",
-            samples.each_ref().map(|x| x.len()),
-            spans.each_ref().map(|x| x.len())
+            medians[3] > medians[1] * 3 && medians[2] > medians[1],
+            "known load not detected"
         );
-        samples[i].sort_unstable();
-        spans[i].sort_unstable();
-        fixed[i].sort_unstable();
-        ensure!(fixed[i].len() >= 38, "second pass readings missing");
-        medians[i] = samples[i][samples[i].len() / 2];
-        println!(
-            "{{\"iterations\":{},\"samples\":{},\"medianNs\":{},\"spanMedianNs\":{},\"fixedMedianNs\":{},\"isolated\":{}}}",
-            loads[i],
-            samples[i].len(),
-            medians[i],
-            spans[i][spans[i].len() / 2],
-            fixed[i][fixed[i].len() / 2],
-            isolate
-        );
+        if isolate {
+            ensure!(
+                medians[3] > fixed[3][fixed[3].len() / 2] * 8,
+                "fixed pass absorbed previous work"
+            );
+        }
+        Ok(())
     }
-    ensure!(
-        medians[3] > medians[1] * 3 && medians[2] > medians[1],
-        "known load not detected"
-    );
-    if isolate {
-        ensure!(
-            medians[3] > fixed[3][fixed[3].len() / 2] * 8,
-            "fixed pass absorbed previous work"
-        );
-    }
-    Ok(())
 }
