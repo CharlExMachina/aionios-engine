@@ -65,11 +65,17 @@ mod appkit {
             app.postEvent_atStart(&event, false);
         }
         let mut events = Vec::new();
-        window.poll(|e| {
-            if !matches!(e.event, WindowEvent::Focus(_)) {
-                events.push(e)
-            }
-        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !events.iter().any(|e: &Timed| e.event == WindowEvent::Quit)
+            && std::time::Instant::now() < deadline
+        {
+            window.poll(|e| {
+                if !matches!(e.event, WindowEvent::Focus(_)) {
+                    events.push(e)
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let (_, h) = window.points();
         let key = |key, native, down, text: &str| Timed {
             event: WindowEvent::Key {
