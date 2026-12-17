@@ -103,13 +103,14 @@ pub fn read(gpu: &Gpu, texture: &Texture) -> Result<Vec<[f32; 4]>> {
         .format()
         .readback()
         .with_context(|| format!("unsupported readback format {:?}", texture.format()))?;
+    let pitch = texture.width() * texture.format().bytes_per_pixel();
+    let mut host = gpu.host(pitch as usize * texture.height() as usize)?;
     let mut encoder = gpu.encoder()?;
-    let readback = encoder.read_texture(gpu, texture)?;
+    let readback = encoder.read_texture(texture, &mut host)?;
     gpu.submit(encoder)?;
-    let pitch = readback.pitch as u32;
     let data = readback.bytes()?;
     Ok(verify::decode(
-        &data,
+        data,
         texture.width(),
         texture.height(),
         pitch,

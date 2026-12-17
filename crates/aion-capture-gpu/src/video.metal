@@ -1,18 +1,18 @@
 #include <metal_stdlib>
 using namespace metal;
 
-static float3 read_rgb(texture2d<float, access::read> scene, uint2 xy, device uint* dst) {
+static float3 read_rgb(texture2d<float, access::read> scene, uint2 xy, device atomic_uint* fault) {
     float3 c = scene.read(xy).rgb;
     uint3 bits = as_type<uint3>(c) & 0x7f800000u;
     if (any(bits == uint3(0x7f800000u)) || any(abs(c) > float3(65504.))) {
-        dst[0] = 1u;
+        atomic_store_explicit(fault, 1u, memory_order_relaxed);
         return float3(0.);
     }
     return c;
 }
 
-static float3 codes(texture2d<float, access::read> scene, uint2 xy, device uint* dst) {
-    float3 rgb = read_rgb(scene, xy, dst);
+static float3 codes(texture2d<float, access::read> scene, uint2 xy, device atomic_uint* fault) {
+    float3 rgb = read_rgb(scene, xy, fault);
     float high = max(1., max(rgb.r, max(rgb.g, rgb.b)));
     float excess = high - 1.;
     float span = 1000. / 203. - 1.;
@@ -32,34 +32,36 @@ static uint pack_two(float2 pair) {
     return (q.x << 6u) | (q.y << 22u);
 }
 
-kernel void p010(texture2d<float, access::read> scene [[texture(0)]],
-                 device uint* dst [[buffer(0)]],
-                 uint2 id [[thread_position_in_grid]]) {
-    uint2 size = uint2(scene.get_width(), scene.get_height());
+kernel void luma(texture2d<float, access::read> scene [[texture(0)]],
+                 device uint* plane [[buffer(0)]],
+                 device atomic_uint* fault [[buffer(1)]],
+                 uint2 id [[thread_position_in_grid]],
+                 uint2 grid [[threads_per_grid]]) {
+    uint2 xy = uint2(id.x * 2u, id.y);
+    float a = codes(scene, xy, fault).x;
+    float b = codes(scene, xy + uint2(1, 0), fault).x;
+    plane[grid.x * id.y + id.x] = pack_two(float2(a, b));
+}
+
+kernel void chroma(texture2d<float, access::read> scene [[texture(0)]],
+                   device uint* plane [[buffer(0)]],
+                   device atomic_uint* fault [[buffer(1)]],
+                   uint2 id [[thread_position_in_grid]],
+                   uint2 grid [[threads_per_grid]]) {
     uint2 xy = id * 2u;
-    if (any(xy >= size)) {
-        return;
-    }
-    float3 a = codes(scene, xy, dst);
-    float3 b = codes(scene, xy + uint2(1, 0), dst);
-    float3 c = codes(scene, xy + uint2(0, 1), dst);
-    float3 d = codes(scene, xy + uint2(1, 1), dst);
-    device uint* words = dst + 1;
-    uint stride = size.x / 2u;
-    uint at = stride * xy.y + id.x;
-    words[at] = pack_two(float2(a.x, b.x));
-    words[at + stride] = pack_two(float2(c.x, d.x));
-    words[stride * (size.y + id.y) + id.x] = pack_two((a.yz + b.yz + c.yz + d.yz) * .25);
+    float3 a = codes(scene, xy, fault);
+    float3 b = codes(scene, xy + uint2(1, 0), fault);
+    float3 c = codes(scene, xy + uint2(0, 1), fault);
+    float3 d = codes(scene, xy + uint2(1, 1), fault);
+    plane[grid.x * id.y + id.x] = pack_two((a.yz + b.yz + c.yz + d.yz) * .25);
 }
 
 kernel void rgba(texture2d<float, access::read> scene [[texture(0)]],
-                 device uint* dst [[buffer(0)]],
-                 uint2 id [[thread_position_in_grid]]) {
-    uint2 size = uint2(scene.get_width(), scene.get_height());
-    if (any(id >= size)) {
-        return;
-    }
-    float3 c = saturate(read_rgb(scene, id, dst));
+                 device uint* pixels [[buffer(0)]],
+                 device atomic_uint* fault [[buffer(1)]],
+                 uint2 id [[thread_position_in_grid]],
+                 uint2 grid [[threads_per_grid]]) {
+    float3 c = saturate(read_rgb(scene, id, fault));
     float3 encoded = select(12.92 * c, 1.055 * pow(c, float3(1. / 2.4)) - .055, c > float3(.0031308));
-    dst[1 + size.x * id.y + id.x] = pack_float_to_unorm4x8(float4(encoded, 1.));
+    pixels[grid.x * id.y + id.x] = pack_float_to_unorm4x8(float4(encoded, 1.));
 }

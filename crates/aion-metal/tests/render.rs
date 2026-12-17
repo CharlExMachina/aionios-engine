@@ -171,7 +171,8 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
         pass.buffer(0, &packed, 0)?;
         pass.dispatch([8, 8], [4, 4])?;
     }
-    let readback = enc.read_buffer(&gpu, &packed)?;
+    let mut host = gpu.host(packed.size() as usize)?;
+    let readback = enc.read_buffer(&packed, &mut host)?;
     gpu.submit(enc)?.wait()?;
     let bytes = readback.bytes()?;
 
@@ -364,7 +365,13 @@ fn bindings_must_cover_what_each_draw_and_dispatch_reads() -> anyhow::Result<()>
     std::mem::forget(enc.compute()?);
     assert!(enc.render(&pass(&single, None)).is_err());
     assert!(enc.compute().is_err());
-    assert!(enc.read_buffer(&gpu, &packed).is_err());
+    let mut host = gpu.host(packed.size() as usize)?;
+    assert!(enc.read_buffer(&packed, &mut host).is_err());
+    let mut small = gpu.host(packed.size() as usize - 4)?;
+    let mut fresh = gpu.encoder()?;
+    assert!(fresh.read_buffer(&packed, &mut small).is_err());
+    assert!(fresh.read_texture(&msaa, &mut host).is_err());
+    assert!(gpu.host(0).is_err());
     assert!(refused(gpu.submit(enc)).contains("still open"));
     let mut enc = gpu.encoder()?;
     std::mem::forget(enc.render(&pass(&single, None))?);

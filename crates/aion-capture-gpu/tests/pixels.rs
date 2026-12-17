@@ -153,3 +153,43 @@ fn compare_to_reference() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn faults_in_many_blocks_and_threadgroups_stop_the_frame() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let (w, h) = (34, 18);
+    let scene = texture(&gpu, w as u32, h as u32)?;
+    let clean: Vec<[f64; 3]> = (0..w * h)
+        .map(|i| [0.25, (i % 7) as f64 * 0.1, 0.5])
+        .collect();
+    for format in [Format::P010, Format::Rgba] {
+        upload(&gpu, &scene, &clean)?;
+        let mut tap = Tap::new(&gpu, &scene, format)?;
+        let mut want = Vec::new();
+        tap.write(&gpu, &mut want)?;
+        for bad in [
+            vec![(0, 0)],
+            vec![(33, 17), (0, 17)],
+            vec![(1, 1), (9, 9), (17, 2), (25, 16), (33, 0)],
+        ] {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut rgb = clean.clone();
+                for &(x, y) in &bad {
+                    rgb[y * w + x][(x + y) % 3] = value;
+                }
+                upload(&gpu, &scene, &rgb)?;
+                let mut out = Vec::new();
+                let err = tap.write(&gpu, &mut out).unwrap_err();
+                ensure!(
+                    err.to_string().contains("nonfinite") && out.is_empty(),
+                    "{format:?} {bad:?} {value}: {err}"
+                );
+            }
+        }
+        upload(&gpu, &scene, &clean)?;
+        let mut again = Vec::new();
+        tap.write(&gpu, &mut again)?;
+        ensure!(again == want, "{format:?} frame after a fault differs");
+    }
+    Ok(())
+}

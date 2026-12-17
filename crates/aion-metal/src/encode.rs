@@ -1,7 +1,6 @@
 use crate::bind::{Bound, Counts, check, range, sampler_slot, texture_slot};
 use crate::device::{
-    Buffer, ComputePipeline, Gpu, IndexBuffer, Kernel, Layout, Raw, RenderPipeline, Sampler,
-    Texture,
+    Buffer, ComputePipeline, IndexBuffer, Kernel, Layout, Raw, RenderPipeline, Sampler, Texture,
 };
 use crate::format::Format;
 use crate::timing::Timestamps;
@@ -11,11 +10,10 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
     MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLCounterDontSample,
-    MTLCullMode, MTLDevice, MTLIndexType, MTLLoadAction, MTLOrigin, MTLPrimitiveType,
-    MTLRenderCommandEncoder, MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor,
+    MTLCullMode, MTLIndexType, MTLLoadAction, MTLOrigin, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor,
     MTLRenderPassSampleBufferAttachmentDescriptor, MTLRenderPipelineColorAttachmentDescriptor,
-    MTLRenderPipelineDescriptor, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStoreAction,
-    MTLViewport, MTLWinding,
+    MTLRenderPipelineDescriptor, MTLScissorRect, MTLSize, MTLStoreAction, MTLViewport, MTLWinding,
 };
 use std::rc::Rc;
 
@@ -188,20 +186,33 @@ fn copy_from_buffer(
     }
 }
 
-fn shared_bytes(buffer: &ProtocolObject<dyn MTLBuffer>, len: usize) -> Vec<u8> {
+fn shared_bytes(buffer: &ProtocolObject<dyn MTLBuffer>, len: usize) -> &[u8] {
     let at = buffer.contents().cast::<u8>().as_ptr();
-    unsafe { std::slice::from_raw_parts(at, len) }.to_vec()
+    unsafe { std::slice::from_raw_parts(at, len) }
 }
 
-pub struct Readback {
-    buffer: Raw<dyn MTLBuffer>,
+pub struct Host {
+    raw: Raw<dyn MTLBuffer>,
+    len: usize,
+    owner: u64,
+}
+impl Host {
+    pub(crate) fn new(raw: Raw<dyn MTLBuffer>, len: usize, owner: u64) -> Self {
+        Self { raw, len, owner }
+    }
+}
+
+pub struct Readback<'a> {
+    host: &'a mut Host,
     done: Completion,
+    len: usize,
     pub pitch: usize,
 }
-impl Readback {
-    pub fn bytes(self) -> Result<Vec<u8>> {
+impl<'a> Readback<'a> {
+    pub fn bytes(self) -> Result<&'a [u8]> {
         self.done.wait()?;
-        Ok(shared_bytes(&self.buffer, self.buffer.length()))
+        let host: &'a Host = self.host;
+        Ok(shared_bytes(&host.raw, self.len))
     }
 }
 
@@ -359,41 +370,48 @@ impl Encoder {
         Ok(())
     }
 
-    fn shared(gpu: &Gpu, len: usize) -> Result<Raw<dyn MTLBuffer>> {
-        gpu.device
-            .newBufferWithLength_options(len.max(1), MTLResourceOptions::StorageModeShared)
-            .with_context(|| format!("Metal could not allocate {len} readback bytes"))
+    fn fitting<'a>(&self, host: &'a mut Host, len: usize) -> Result<&'a mut Host> {
+        same(self.owner, host.owner)?;
+        ensure!(
+            len <= host.len,
+            "{len} bytes do not fit a {} byte readback buffer",
+            host.len
+        );
+        Ok(host)
     }
 
-    pub fn read_buffer(&mut self, gpu: &Gpu, buffer: &Buffer) -> Result<Readback> {
-        gpu.owns(self.owner)?;
-        gpu.owns(buffer.owner)?;
-        let to = Self::shared(gpu, buffer.size() as usize)?;
+    pub fn read_buffer<'a>(&mut self, buffer: &Buffer, into: &'a mut Host) -> Result<Readback<'a>> {
+        same(self.owner, buffer.owner)?;
+        let len = buffer.size() as usize;
+        let host = self.fitting(into, len)?;
         let blit = self.blit()?;
-        copy_from_buffer(&blit, buffer, &to);
+        copy_from_buffer(&blit, buffer, &host.raw);
         blit.endEncoding();
         Ok(Readback {
-            buffer: to,
+            host,
             done: self.completion(),
-            pitch: buffer.size() as usize,
+            len,
+            pitch: len,
         })
     }
 
-    pub fn read_texture(&mut self, gpu: &Gpu, texture: &Texture) -> Result<Readback> {
-        gpu.owns(self.owner)?;
-        gpu.owns(texture.owner)?;
-        ensure!(
-            texture.samples() == 1 && !texture.format().depth(),
-            "only single-sample color textures are readable"
-        );
+    pub fn read_texture<'a>(
+        &mut self,
+        texture: &Texture,
+        into: &'a mut Host,
+    ) -> Result<Readback<'a>> {
+        same(self.owner, texture.owner)?;
+        readable(texture)?;
         let pitch = (texture.width() * texture.format().bytes_per_pixel()) as usize;
-        let to = Self::shared(gpu, pitch * texture.height() as usize)?;
+        let len = pitch * texture.height() as usize;
+        let host = self.fitting(into, len)?;
         let blit = self.blit()?;
-        copy_from_texture(&blit, texture, &to, pitch);
+        copy_from_texture(&blit, texture, &host.raw, pitch);
         blit.endEncoding();
         Ok(Readback {
-            buffer: to,
+            host,
             done: self.completion(),
+            len,
             pitch,
         })
     }

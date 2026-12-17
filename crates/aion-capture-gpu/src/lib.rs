@@ -2,7 +2,7 @@
 #[cfg(target_os = "macos")]
 use aion_metal::{
     device::{Buffer, ComputePipeline, Gpu, Texture},
-    encode::Encoder,
+    encode::{Encoder, Host},
     format::Format as Pixels,
 };
 use anyhow::{Context, Result, ensure};
@@ -37,11 +37,18 @@ impl Format {
 }
 
 #[cfg(target_os = "macos")]
-pub struct Tap {
+struct Kernel {
     compute: ComputePipeline,
+    grid: [u32; 2],
+    offset: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub struct Tap {
+    kernels: Vec<Kernel>,
     scene: Texture,
     packed: Buffer,
-    grid: [u32; 2],
+    host: Host,
 }
 
 #[cfg(target_os = "macos")]
@@ -53,22 +60,41 @@ impl Tap {
         );
         let (w, h) = (scene.width(), scene.height());
         let size = format.frame_bytes(w, h)? as u64 + 4;
-        let (name, grid) = match format {
-            Format::P010 => ("p010", [w / 2, h / 2]),
-            Format::Rgba => ("rgba", [w, h]),
-        };
         let library = gpu
             .library(include_str!("video.metal"))
             .context("cannot create video pipeline")?;
-        let compute = gpu
-            .compute_pipeline(&library, name, &[])
-            .context("cannot create video pipeline")?;
+        let plans: &[(&str, [u32; 2], u64)] = match format {
+            Format::P010 => &[
+                ("luma", [w / 2, h], 4),
+                (
+                    "chroma",
+                    [w / 2, h / 2],
+                    4 + u64::from(w) * u64::from(h) * 2,
+                ),
+            ],
+            Format::Rgba => &[("rgba", [w, h], 4)],
+        };
+        let kernels = plans
+            .iter()
+            .map(|&(name, grid, offset)| {
+                Ok(Kernel {
+                    compute: gpu
+                        .compute_pipeline(&library, name, &[0])
+                        .context("cannot create video pipeline")?,
+                    grid,
+                    offset,
+                })
+            })
+            .collect::<Result<_>>()?;
         let packed = gpu.buffer(size).context("cannot bind video output")?;
+        let host = gpu
+            .host(size as usize)
+            .context("cannot allocate video readback")?;
         Ok(Self {
-            compute,
+            kernels,
             scene: scene.clone(),
             packed,
-            grid,
+            host,
         })
     }
 
@@ -97,12 +123,15 @@ impl Tap {
         enc.fill(&self.packed, 4, 0)?;
         {
             let mut pass = enc.compute()?;
-            pass.pipeline(&self.compute)?;
             pass.texture(0, &self.scene)?;
-            pass.buffer(0, &self.packed, 0)?;
-            pass.dispatch(self.grid, [8, 8])?;
+            pass.buffer(1, &self.packed, 0)?;
+            for k in &self.kernels {
+                pass.pipeline(&k.compute)?;
+                pass.buffer(0, &self.packed, k.offset)?;
+                pass.dispatch(k.grid, [8, 8])?;
+            }
         }
-        let readback = enc.read_buffer(gpu, &self.packed)?;
+        let readback = enc.read_buffer(&self.packed, &mut self.host)?;
         gpu.submit(enc)?;
         let view = readback.bytes()?;
         ensure!(view[..4] == [0u8; 4], "nonfinite light in capture source");

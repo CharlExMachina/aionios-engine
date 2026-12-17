@@ -1,6 +1,6 @@
 pub use crate::bind::Rate;
 use crate::bind::{Per, Stage};
-use crate::encode::{Completion, Encoder};
+use crate::encode::{Completion, Encoder, Host};
 use crate::format::Format;
 use anyhow::{Context, Result, bail, ensure};
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -545,6 +545,19 @@ impl Gpu {
         })
     }
 
+    pub fn host(&self, len: usize) -> Result<Host> {
+        ensure!(
+            len > 0 && len as u64 <= self.limit,
+            "readback buffer of {len} bytes outside 1 to {}",
+            self.limit
+        );
+        let raw = self
+            .device
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .with_context(|| format!("Metal could not allocate {len} readback bytes"))?;
+        Ok(Host::new(raw, len, self.id))
+    }
+
     pub fn index_buffer(&self, indices: &[u32], vertices: u32) -> Result<IndexBuffer> {
         let count = indexed(indices, vertices)?;
         let bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
@@ -802,10 +815,11 @@ mod tests {
     }
 
     fn read(gpu: &Gpu, buffer: &Buffer) -> Vec<u8> {
+        let mut host = gpu.host(buffer.size() as usize).unwrap();
         let mut encoder = gpu.encoder().unwrap();
-        let readback = encoder.read_buffer(gpu, buffer).unwrap();
+        let readback = encoder.read_buffer(buffer, &mut host).unwrap();
         gpu.submit(encoder).unwrap();
-        readback.bytes().unwrap()
+        readback.bytes().unwrap().to_vec()
     }
 
     #[test]
@@ -891,9 +905,12 @@ mod tests {
         assert!(b.compute_pipeline(&library, "k", &[]).is_err());
         assert!(a.compute_pipeline(&library, "k", &[]).is_ok());
         assert!(b.submit(a.encoder().unwrap()).is_err());
+        let mut theirs_host = b.host(16).unwrap();
+        let mut ours = a.host(16).unwrap();
         let mut encoder = a.encoder().unwrap();
-        assert!(encoder.read_buffer(&b, &buffer).is_err());
-        let readback = encoder.read_buffer(&a, &buffer).unwrap();
+        assert!(encoder.read_buffer(&buffer, &mut theirs_host).is_err());
+        assert!(encoder.read_texture(&texture, &mut theirs_host).is_err());
+        let readback = encoder.read_buffer(&buffer, &mut ours).unwrap();
         a.submit(encoder).unwrap();
         assert_eq!(readback.bytes().unwrap(), [0; 16]);
         let theirs = b.buffer(16).unwrap();
