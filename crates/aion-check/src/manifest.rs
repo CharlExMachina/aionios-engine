@@ -40,6 +40,7 @@ pub(crate) struct Dep {
     pub(crate) path: Option<u32>,
     pub(crate) features: Vec<String>,
     pub(crate) workspace: bool,
+    pub(crate) inherit: bool,
 }
 
 #[derive(Default)]
@@ -108,6 +109,7 @@ impl Manifest {
                             path: None,
                             features: Vec::new(),
                             workspace,
+                            inherit: false,
                         },
                     ));
                     out.len() - 1
@@ -124,6 +126,7 @@ impl Manifest {
                 Some("rev") => dep.rev = e.val.str().map(|r| (r.to_string(), e.line)),
                 Some("branch" | "tag") => dep.moving = Some(e.line),
                 Some("path") => dep.path = Some(e.line),
+                Some("workspace") => dep.inherit = matches!(e.val, Val::Bool(true)),
                 Some("features") => {
                     dep.features = e.val.strings().into_iter().map(str::to_string).collect()
                 }

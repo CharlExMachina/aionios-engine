@@ -55,7 +55,6 @@ impl Unit {
 }
 
 pub(crate) struct Tree {
-    pub(crate) root: PathBuf,
     pub(crate) repo: Repo,
     pub(crate) units: Vec<Unit>,
     pub(crate) found: Vec<Finding>,
@@ -132,6 +131,24 @@ pub(crate) fn lex(kind: Kind, text: &str, bytes: &[u8]) -> Result<Lexed, u32> {
         Kind::Text => lex::text(text),
         Kind::Data => Lexed::default(),
     })
+}
+
+pub(crate) fn resolve(dir: &str, target: &str) -> Option<String> {
+    let mut parts: Vec<&str> = if dir.is_empty() {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    };
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn is_test(path: &str) -> bool {
@@ -213,7 +230,6 @@ impl Tree {
             out
         };
         let mut tree = Tree {
-            root: root.clone(),
             repo,
             units: Vec::new(),
             found: Vec::new(),
