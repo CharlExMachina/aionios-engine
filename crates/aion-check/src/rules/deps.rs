@@ -172,14 +172,22 @@ fn declared(tree: &Tree, out: &mut Vec<Finding>) {
             if !used {
                 out.push(Finding::new(Rule::Dependency, &u.path, d.line));
             }
-            let banned = policy::BANNED_CRATES.contains(&d.package.as_str())
-                || (d.package == "wgpu"
-                    && !m
-                        .package()
-                        .is_some_and(|p| policy::WGPU_PACKAGES.contains(&p)));
-            if banned {
-                out.push(Finding::new(Rule::Dependency, &u.path, d.line));
-            }
+        }
+    }
+}
+
+fn banned(tree: &Tree, out: &mut Vec<Finding>) {
+    let packages: BTreeMap<String, String> = tree
+        .manifests()
+        .filter_map(|(u, m)| Some((u.path.clone(), m.package()?.to_string())))
+        .collect();
+    for (u, d) in resolved_deps(tree) {
+        let Some(package) = packages.get(&u.path).filter(|_| !d.workspace) else {
+            continue;
+        };
+        let wgpu = d.package == "wgpu" && !policy::WGPU_PACKAGES.contains(&package.as_str());
+        if wgpu || policy::BANNED_CRATES.contains(&d.package.as_str()) {
+            out.push(Finding::new(Rule::Dependency, &u.path, d.line));
         }
     }
 }
@@ -254,5 +262,6 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     pins(tree, out);
     locks(tree, out);
     declared(tree, out);
+    banned(tree, out);
     scripts(tree, out);
 }

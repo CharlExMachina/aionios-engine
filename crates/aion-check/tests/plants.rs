@@ -975,6 +975,29 @@ fn c9_dependencies() {
         ],
         &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
     );
+    let render = format!(
+        "{WORKSPACE}\n[workspace.dependencies]\nrender = {{ package = \"wgpu\", version = \"30\" }}\n"
+    );
+    let uses = ("crates/app/src/main.rs", "use render as _;\nfn main() {}\n");
+    for table in ["dependencies", "target.'cfg(unix)'.dependencies"] {
+        let inherits = format!("{APP}\n[{table}]\nrender.workspace = true\n");
+        g.plant(
+            &[
+                ("Cargo.toml", &render),
+                ("crates/app/Cargo.toml", &inherits),
+                uses,
+            ],
+            &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+        );
+        g.control(&[
+            ("Cargo.toml", &render),
+            (
+                "crates/app/Cargo.toml",
+                &inherits.replace("\"app\"", "\"whisker-metal\""),
+            ),
+            uses,
+        ]);
+    }
     g.control(&[
         (
             "web/package.json",
