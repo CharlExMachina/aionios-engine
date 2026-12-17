@@ -89,7 +89,7 @@ pub fn compare(
         (0., 0., 0., 0., 0., 0.);
     let (mut max_abs_y, mut worst_xy) = (-1., [0, 0]);
     let (mut max_leak_y, mut leak_xy) = (None, None);
-    let channel_error = |a: Rgb, b: Rgb| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>();
+    let channel_error = |a: Rgb, b: Rgb| (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum::<f64>();
     for (x, y, px) in reference.enumerate_pixels() {
         let r = px.0.map(f64::from);
         let c = candidate.get_pixel(x, y).0.map(f64::from);

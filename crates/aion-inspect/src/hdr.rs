@@ -143,13 +143,13 @@ fn scope(counts: &[[u32; 3]], w: u32, paper: f64, peak: f64) -> RgbImage {
             [9, 13, 26]
         };
         Pixel(std::array::from_fn(|i| {
-            (base[i] as f64 + 95. * (1. + f64::from(n[i])).ln()).min(255.) as u8
+            (base[i] as f64 + 95. * libm::log(1. + f64::from(n[i]))).min(255.) as u8
         }))
     })
 }
 fn height(y: f64, paper: f64, peak: f64) -> f64 {
-    ((y.max(0.) / paper).log2() - f64::from(FLOOR)).max(0.)
-        / ((peak / paper).log2() + 2. - f64::from(FLOOR))
+    (libm::log2(y.max(0.) / paper) - f64::from(FLOOR)).max(0.)
+        / (libm::log2(peak / paper) + 2. - f64::from(FLOOR))
 }
 fn false_color(y: f64, paper: f64, peak: f64) -> [u8; 3] {
     if y < 0. {
@@ -161,7 +161,7 @@ fn false_color(y: f64, paper: f64, peak: f64) -> [u8; 3] {
     if y <= paper {
         return heat(0.6 * (y / paper).sqrt());
     }
-    heat(0.6 + 0.4 * (y / paper).ln() / (peak / paper).ln())
+    heat(0.6 + 0.4 * libm::log(y / paper) / libm::log(peak / paper))
 }
 
 pub fn analyze(frame: &Rgb32FImage, cfg: Config) -> Result<Analysis> {
@@ -201,7 +201,7 @@ pub fn analyze(frame: &Rgb32FImage, cfg: Config) -> Result<Analysis> {
             encoded,
             linear,
             luminance,
-            stops_from_paper: (luminance > 0.).then(|| (luminance / paper).log2()),
+            stops_from_paper: (luminance > 0.).then(|| libm::log2(luminance / paper)),
         }
     };
     let mut probes = Vec::new();
@@ -305,7 +305,7 @@ pub fn analyze(frame: &Rgb32FImage, cfg: Config) -> Result<Analysis> {
             paper + lum.max(0.)
         };
         proof.put_pixel(x, y, Pixel(rgb709.map(|v| byte(color::to_srgb(v / denom)))));
-        let bin = (((lum.max(0.) / paper).log2() - f64::from(FLOOR)) * 4.) as usize;
+        let bin = ((libm::log2(lum.max(0.) / paper) - f64::from(FLOOR)) * 4.) as usize;
         histogram[bin.min(BINS - 1)] += 1;
         let column = x * sw / w;
         let row = |v| ((1. - height(v, paper, peak).min(1.)) * 255.).round() as u32;

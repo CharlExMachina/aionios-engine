@@ -37,7 +37,7 @@ fn compare_to_reference() -> Result<()> {
         let mut rgb = vec![[0.; 3]; w * h];
         for (i, p) in rgb.iter_mut().enumerate() {
             let k = i as f64 / (w * h) as f64;
-            let r = (k * 21.).sin() * 0.65;
+            let r = libm::sin(k * 21.) * 0.65;
             let s = if i % 17 == 0 { 40. } else { 1. };
             let c = match i % 11 {
                 0 => [0.; 3],

@@ -155,7 +155,7 @@ fn trace(x: u32, y: u32, n: u32, samples: &[[f32; 4]], seed: u32) -> PixelData {
     for sample in samples {
         let u = (sample[0] + shift[0]).fract();
         let theta = (sample[1] + shift[1]).fract() * TAU;
-        let (sin, cos) = theta.sin_cos();
+        let (sin, cos) = libm::sincosf(theta);
         let wi = h.n * (1. - u).sqrt() + (tangent * cos + bitangent * sin) * u.sqrt();
         if let Some(secondary) = cast(h.p + h.n * EPS, wi, 10.)
             && !secondary.emitter

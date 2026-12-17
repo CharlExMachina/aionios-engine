@@ -15,14 +15,14 @@ pub fn from_srgb(x: f64) -> f64 {
     if x <= 0.04045 {
         x / 12.92
     } else {
-        ((x + 0.055) / 1.055).powf(2.4)
+        libm::pow((x + 0.055) / 1.055, 2.4)
     }
 }
 pub fn to_srgb(x: f64) -> f64 {
     if x <= 0.0031308 {
         12.92 * x
     } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
+        1.055 * libm::pow(x, 1.0 / 2.4) - 0.055
     }
 }
 
@@ -36,15 +36,15 @@ pub fn from_pq(value: f64) -> f64 {
     if !(0.0..=1.0).contains(&value) {
         return f64::NAN;
     }
-    let p = value.powf(1.0 / M2);
-    10000.0 * ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)
+    let p = libm::pow(value, 1.0 / M2);
+    10000.0 * libm::pow((p - C1).max(0.0) / (C2 - C3 * p), 1.0 / M1)
 }
 pub fn to_pq(nits: f64) -> f64 {
     if !(0.0..=10000.0).contains(&nits) {
         return f64::NAN;
     }
-    let p = (nits / 10000.0).powf(M1);
-    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2)
+    let p = libm::pow(nits / 10000.0, M1);
+    libm::pow((C1 + C2 * p) / (1.0 + C3 * p), M2)
 }
 
 fn transform(c: Rgb, m: [Rgb; 3]) -> Rgb {

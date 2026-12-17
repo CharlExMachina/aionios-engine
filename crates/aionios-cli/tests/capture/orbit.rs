@@ -44,8 +44,8 @@ fn word(code: u16) -> [u8; 2] {
 
 fn disc(pixels: &mut [u8], w: usize, h: usize, tick: u64, color: &[u8]) {
     let angle = TAU * tick as f64 / 120.;
-    let x = (w as f64 * (0.5 + 0.32 * angle.cos())) as usize;
-    let y = (h as f64 * (0.5 + 0.32 * angle.sin())) as usize;
+    let x = (w as f64 * (0.5 + 0.32 * libm::cos(angle))) as usize;
+    let y = (h as f64 * (0.5 + 0.32 * libm::sin(angle))) as usize;
     let radius = (w.min(h) / 20).max(1);
     for row in y - radius..=y + radius {
         let r = ((radius * radius - row.abs_diff(y).pow(2)) as f64).sqrt() as usize;
@@ -178,7 +178,7 @@ pub fn adapter() {
         let samples = schedule["samples"].as_u64().unwrap();
         let audio: Vec<u8> = (0..samples)
             .flat_map(|i| {
-                let wave = 0.15 * (TAU * 440. * i as f64 / 48000.).sin();
+                let wave = 0.15 * libm::sin(TAU * 440. * i as f64 / 48000.);
                 let value = if fault == "silent" { 0. } else { wave };
                 (value as f32).to_le_bytes()
             })

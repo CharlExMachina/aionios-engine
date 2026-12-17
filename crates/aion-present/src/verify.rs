@@ -129,7 +129,8 @@ impl std::error::Error for CheckError {}
 
 fn half_spacing(v: f64) -> f64 {
     let v = v.abs().max(6.103_515_625e-5);
-    2f64.powi(v.log2().floor() as i32 - 10)
+    let (_, e) = libm::frexp(v);
+    libm::ldexp(1., e - 11)
 }
 
 fn code_error(actual: f64, expected: f64, max: f64) -> f64 {
