@@ -44,12 +44,11 @@ Enable `experiments` on `aionios-cli` and register a game adapter. Run `aionios 
 
 ## Record a take
 
-Install the CLI with just the capture feature. The included CPU example needs Python 3 and FFmpeg with AAC and ffprobe. Include a Main 10 encoder (libx265 or VideoToolbox) for HDR and libx264 for SDR fallback. It has no graphics or game dependencies.
+Install the CLI with just the capture feature. It needs FFmpeg with AAC and ffprobe. Include a Main 10 encoder (libx265 or VideoToolbox) for HDR and libx264 for SDR fallback. It has no graphics or game dependencies. The test records, reviews and re-renders takes of a CPU test adapter in a scratch project.
 
 ```sh
 cargo install --locked --path crates/aionios-cli --features capture
-aionios capture list --project tools/capture-test
-aionios capture --project tools/capture-test --size 640x360
+cargo test --locked -p aionios-cli --features capture --test capture
 ```
 
 The default is HDR. The tool checks the encoder and adapter first and reports the reason for any SDR fallback. Use `--color hdr` to make that a hard failure. The command prints a JSON result with a capture ID, local movie path and actual output signal. For HDR it also returns measured light levels and a false-color map. [The integration guide](docs/Capture.md) explains how a game registers its own renderer and replay reader, how a game pins the one engine revision its tools and gameplay share, and how to inspect an event.

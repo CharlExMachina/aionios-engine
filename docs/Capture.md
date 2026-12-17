@@ -4,7 +4,7 @@ Run `aionios capture` inside a trusted game checkout. The CLI finds the nearest 
 
 ## Install a specific version
 
-A developer can install the tool without adding any dependencies to the shipped game. On macOS and Linux use Rust 1.99.1, Git, FFmpeg with AAC and ffprobe. Use FFmpeg with libx265 or HEVC VideoToolbox and Main 10 support for HDR. Include libx264 for SDR fallback. The test adapter also needs Python 3. Run this from an engine clone to pin its current commit.
+A developer can install the tool without adding any dependencies to the shipped game. On macOS and Linux use Rust 1.99.1, Git, FFmpeg with AAC and ffprobe. Use FFmpeg with libx265 or HEVC VideoToolbox and Main 10 support for HDR. Include libx264 for SDR fallback. Run this from an engine clone to pin its current commit.
 
 ```sh
 rev=$(git rev-parse HEAD)
@@ -13,8 +13,6 @@ cargo install --locked --git https://github.com/CharlExMachina/aionios-engine.gi
   --rev "$rev" --root "$prefix" --features capture aionios-cli
 export PATH="$prefix/bin:$PATH"
 aionios --version
-aionios capture list --project tools/capture-test
-aionios capture --project tools/capture-test --size 640x360
 ```
 
 A game pins one engine revision. Its manifest names it as `"toolchain": {"revision": "<40 hex digits>"}`, the same revision its Rust dependencies use. A capture-enabled CLI uses the executable in that revision's directory when its own revision differs. Missing installations fail with setup instructions. Opening a project never implicitly fetches or installs software.
@@ -28,7 +26,6 @@ Each adapter, encoder and probe runs as a worker in its own process group. Cance
 The capture command runs to completion. It prints its ID on stderr as soon as the job exists. Stdout contains one JSON object. Use a second process to check progress or cancel a running job. Here `$id` represents the returned ID.
 
 ```sh
-cd tools/capture-test
 aionios capture list
 aionios capture --scene orbit --profile draft
 aionios capture --scene orbit --color hdr --profile master
@@ -118,7 +115,7 @@ cargo test --locked -p aion-capture-gpu --test pixels -- --nocapture
 
 ## Adapter protocol, schema 1
 
-Copy the [minimal manifest](../tools/capture-test/aionios.json) and [CPU implementation](../tools/capture-test/adapter.py) into a new project to experiment. The test uses a toy tape. A game should use independently verified replay bytes and identify its build, rules and assets.
+The [test project](../crates/aionios-cli/tests/capture/aionios.json) is a minimal manifest and the [test adapter](../crates/aionios-cli/tests/capture/orbit.rs) a minimal CPU implementation. The test adds the adapter entry, which launches the test program itself. The test uses a toy tape. A game should use independently verified replay bytes and identify its build, rules and assets.
 
 The adapter runs from the project root using an executable and argument array. Use newline-delimited UTF-8 JSON over stdin and stdout. Flush each message, send diagnostics to stderr, and keep binary picture data on stdout immediately after its header. No shell expansion occurs.
 
@@ -130,4 +127,4 @@ Every project sets `modules.capture.hdr`, and every `sceneAdapters` entry sets i
 4. Offline, send exactly `frames` headers `{index,tick,bytes,pose?}`, each followed immediately by `width × height × 4` opaque top-down RGBA bytes for sRGB. HDR uses `width × height × 3` bytes of top-down P010. Put limited-range Y codes 64–940 first, then interleaved centered CbCr 64–960 at half width and height. Each sample uses the top ten bits of a little-endian 16-bit word with zero low bits. The host consumes one image at a time and the pipe applies backpressure. For live SDR, write `pictures.tmp.mkv` with H.264 and microsecond timestamps. Both live paths then send one JSON array of `{index,tick,pts,pending,interpolated}` records. The first live timestamp is zero. Fixed index PTS is in frames. Live index PTS is in microseconds.
 5. For sound, write exactly `samples` little-endian mono float32 samples to `audio.f32` at 48 kHz. Return `{through,digest,expectedSound,details}` from the actual presentation run, close stdout and exit successfully. Send `{"error":"reason"}` instead of a JSON record on failure.
 
-Run the black-box suite from the engine root with `cargo build --locked --release -p aionios-cli --features capture` and `python3 tools/capture-test/check.py target/release/aionios`. It exercises a second project, rejection of a manifest without `hdr`, an adapter that declares `hdr: false`, negative controls, frame and audio checks, event review, cancellation, linked renders, a toolchain without a Main 10 encoder and live HDR timestamps.
+Run the black-box suite from the engine root with `cargo test --locked -p aionios-cli --features capture --test capture`. It exercises a second project, rejection of a manifest without `hdr`, an adapter that declares `hdr: false`, negative controls, frame and audio checks, event review, cancellation, linked renders, a toolchain without a Main 10 encoder and live HDR timestamps. Built without the `capture` feature, or on a host whose `ffmpeg` lacks `aac`, `libx264` or a Main 10 encoder (`libx265` or `hevc_videotoolbox`), or without `ffprobe`, it prints why it skipped. `AIONIOS_CLI_REQUIRE=1` turns that skip into a failure, and any value other than unset, `0` or `1` fails the test.
