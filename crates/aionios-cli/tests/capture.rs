@@ -254,8 +254,15 @@ fn damaged_artifacts_are_refused(c: &mut Context) {
 }
 
 fn invalid_requests_are_refused(c: &mut Context) {
-    c.ask(&["--fps", "59"], "", false);
-    c.ask(&["--size", "191x108"], "", false);
+    let calls = support::calls(&c.root);
+    let odd = c.ask(&["--size", "191x108"], "", false);
+    assert!(error(&odd).contains("use even dimensions"), "{odd}");
+    assert_eq!(support::calls(&c.root), calls);
+    let rate = c.ask(&["--fps", "59"], "", false);
+    assert!(
+        error(&rate).contains("fps must divide 120 Hz exactly"),
+        "{rate}"
+    );
     let escape = c.ask(&["review", "../escape", "--event", "Apex"], "", false);
     assert!(error(&escape).contains("invalid capture ID"));
 }

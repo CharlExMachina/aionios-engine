@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -6,6 +7,7 @@ use std::{env, fs};
 
 pub const REQUIRE: &str = "AIONIOS_CLI_REQUIRE";
 pub const ROLE: &str = "--fake-game";
+const CALLS: &str = "fake-game-calls.log";
 
 pub fn required() -> bool {
     match env::var_os(REQUIRE) {
@@ -23,7 +25,25 @@ pub fn skip(required: bool, what: &str, reason: &str) {
 
 pub fn fake_game() -> Option<Vec<String>> {
     let mut args = env::args().skip(1);
-    (args.next().as_deref() == Some(ROLE)).then(|| args.collect())
+    if args.next().as_deref() != Some(ROLE) {
+        return None;
+    }
+    let args: Vec<String> = args.collect();
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(CALLS)
+        .unwrap();
+    writeln!(log, "{}", args.join(" ")).unwrap();
+    Some(args)
+}
+
+pub fn calls(root: &Path) -> usize {
+    match fs::read_to_string(root.join(CALLS)) {
+        Ok(log) => log.lines().count(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("cannot read the fake game call log: {e}"),
+    }
 }
 
 pub fn game_program() -> Vec<String> {

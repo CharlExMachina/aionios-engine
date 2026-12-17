@@ -90,10 +90,15 @@ fn registered_target_is_listed(c: &mut Context) {
 }
 
 fn bad_requests_and_failed_adapters_are_rejected(c: &mut Context) {
-    c.run(&["gpu", "--target", "absent"], 2);
-    c.run(&["gpu", "--fps", "0"], 2);
+    let calls = support::calls(&c.root);
+    let unknown = c.error(&["gpu", "--target", "absent"]);
+    assert!(unknown.contains("unknown target"), "{unknown}");
+    let fps = c.error(&["gpu", "--fps", "0"]);
+    assert!(fps.contains("fps must be between 1 and 1000"), "{fps}");
+    assert_eq!(support::calls(&c.root), calls);
     c.run(&["gpu", "--", "wrong"], 2);
     c.run(&["gpu", "--", "reject"], 2);
+    assert_eq!(support::calls(&c.root), calls + 2);
     assert!(
         c.error(&["inspect", "../bad"])
             .contains("invalid profile ID")

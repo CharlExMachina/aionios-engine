@@ -109,10 +109,12 @@ fn discovery_does_not_run_the_adapter(c: &mut Context) {
     c.adapter("honest");
     assert_eq!(c.invoke(&["list"], true)["targets"][0]["id"], "scoring");
     c.invoke(&["inspect", "scoring"], false);
+    assert_eq!(support::calls(&c.root), 0);
 }
 
 fn a_second_game_freezes_reruns_and_compares(c: &mut Context) {
     let first = c.invoke(&["freeze", "scoring"], true);
+    assert!(support::calls(&c.root) > 0);
     assert_eq!(first["variants"], json!(["flat", "streak"]));
     assert!(first["selected"].is_null());
     c.head = text(&first["head"]);
