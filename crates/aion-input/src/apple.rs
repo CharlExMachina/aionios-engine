@@ -37,36 +37,69 @@ fn read_mandatory_extended_elements(p: &GCExtendedGamepad) -> Pad {
     }
 }
 
-fn read_named_elements_if_present(input: &GCControllerInputState) -> Option<(Pad, u64)> {
+struct Names<K> {
+    stick: Option<K>,
+    dpad: Option<K>,
+    south: Option<K>,
+    others: [(Option<K>, u32); 6],
+}
+
+fn element_names() -> Names<&'static GCInputButtonName> {
     unsafe {
-        let pads = input.dpads();
-        let keys = input.buttons();
-        let stick = pads.objectForKeyedSubscript(GCInputLeftThumbstick?)?;
-        let d = pads.objectForKeyedSubscript(GCInputDirectionPad?)?;
-        keys.objectForKeyedSubscript(GCInputButtonA?)?;
-        let mut buttons = direction(d.xAxis().value(), d.yAxis().value());
-        for (key, mask) in [
-            (GCInputButtonA, SOUTH),
-            (GCInputButtonB, EAST),
-            (GCInputButtonX, WEST),
-            (GCInputButtonY, NORTH),
-            (GCInputLeftShoulder, L1),
-            (GCInputRightShoulder, R1),
-            (GCInputButtonMenu, START),
-        ] {
-            if let Some(button) = key.and_then(|k| keys.objectForKeyedSubscript(k)) {
-                let pressed: bool = msg_send![&*button.pressedInput(), isPressed];
-                if pressed {
-                    buttons |= mask
-                }
-            }
+        Names {
+            stick: GCInputLeftThumbstick,
+            dpad: GCInputDirectionPad,
+            south: GCInputButtonA,
+            others: [
+                (GCInputButtonB, EAST),
+                (GCInputButtonX, WEST),
+                (GCInputButtonY, NORTH),
+                (GCInputLeftShoulder, L1),
+                (GCInputRightShoulder, R1),
+                (GCInputButtonMenu, START),
+            ],
         }
-        let age = (input.lastEventLatency() * 1_000_000.).round() as u64;
-        Some((
-            Pad::new(stick.xAxis().value(), -stick.yAxis().value(), buttons),
-            age,
-        ))
     }
+}
+
+fn assemble<K: Copy>(
+    names: &Names<K>,
+    axes: impl Fn(K) -> Option<(f32, f32)>,
+    pressed: impl Fn(K) -> Option<bool>,
+) -> Option<Pad> {
+    let (x, y) = axes(names.stick?)?;
+    let (dx, dy) = axes(names.dpad?)?;
+    let south = u32::from(pressed(names.south?)?) * SOUTH;
+    let buttons = names
+        .others
+        .iter()
+        .filter(|(key, _)| key.and_then(&pressed) == Some(true))
+        .fold(direction(dx, dy) | south, |all, (_, mask)| all | mask);
+    Some(Pad::new(x, -y, buttons))
+}
+
+fn dpad_axes(input: &GCControllerInputState, key: &GCInputDirectionPadName) -> Option<(f32, f32)> {
+    let pad = unsafe { input.dpads().objectForKeyedSubscript(key) }?;
+    Some(unsafe { (pad.xAxis().value(), pad.yAxis().value()) })
+}
+
+fn button_pressed(input: &GCControllerInputState, key: &GCInputButtonName) -> Option<bool> {
+    let button = unsafe { input.buttons().objectForKeyedSubscript(key) }?;
+    Some(unsafe { msg_send![&*button.pressedInput(), isPressed] })
+}
+
+fn event_age_us(input: &GCControllerInputState) -> u64 {
+    let latency = unsafe { input.lastEventLatency() };
+    (latency * 1_000_000.).round() as u64
+}
+
+fn read_named_elements_if_present(input: &GCControllerInputState) -> Option<(Pad, u64)> {
+    let pad = assemble(
+        &element_names(),
+        |key| dpad_axes(input, key),
+        |key| button_pressed(input, key),
+    )?;
+    Some((pad, event_age_us(input)))
 }
 
 fn extended_profile(controller: &GCController) -> Option<Retained<GCExtendedGamepad>> {
@@ -254,6 +287,63 @@ mod tests {
                 }]
             );
         })
+    }
+
+    fn named(keys: [Option<&'static str>; 3]) -> Names<&'static str> {
+        Names {
+            stick: keys[0],
+            dpad: keys[1],
+            south: keys[2],
+            others: [
+                (Some("b"), EAST),
+                (Some("x"), WEST),
+                (Some("y"), NORTH),
+                (None, L1),
+                (Some("r1"), R1),
+                (Some("menu"), START),
+            ],
+        }
+    }
+
+    fn read(names: &Names<&'static str>, present: &[&str]) -> Option<Pad> {
+        assemble(
+            names,
+            |k| match k {
+                "stick" if present.contains(&k) => Some((0.5, 0.25)),
+                "dpad" if present.contains(&k) => Some((-1., 0.)),
+                _ => None,
+            },
+            |k| {
+                present
+                    .contains(&k)
+                    .then_some(matches!(k, "a" | "b" | "menu"))
+            },
+        )
+    }
+
+    #[test]
+    fn named_elements_need_a_stick_a_dpad_and_south_and_skip_absent_buttons() {
+        let keys = [Some("stick"), Some("dpad"), Some("a")];
+        let all = ["stick", "dpad", "a", "b", "x", "y", "r1", "menu"];
+        assert_eq!(
+            read(&named(keys), &all),
+            Some(Pad::new(0.5, -0.25, LEFT | SOUTH | EAST | START))
+        );
+        assert_eq!(
+            read(&named(keys), &["stick", "dpad", "a"]),
+            Some(Pad::new(0.5, -0.25, LEFT | SOUTH))
+        );
+        for i in 0..3 {
+            let mut absent_key = keys;
+            absent_key[i] = None;
+            assert_eq!(read(&named(absent_key), &all), None, "key {i}");
+            let missing: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|k| Some(*k) != keys[i])
+                .collect();
+            assert_eq!(read(&named(keys), &missing), None, "element {i}");
+        }
     }
 
     #[test]

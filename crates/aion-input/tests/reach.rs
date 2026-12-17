@@ -6,9 +6,18 @@ const SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "src/apple.rs",
-        "read_named_elements_if_present",
+        "element_names",
         "simulated_extended_gamepad_is_sampled_as_snapshots",
     ),
+    (
+        "src/apple.rs",
+        "dpad_axes#1",
+        "simulated_extended_gamepad_is_sampled_as_snapshots",
+    ),
+    ("src/apple.rs", "dpad_axes#2", "controller"),
+    ("src/apple.rs", "button_pressed#1", "controller"),
+    ("src/apple.rs", "button_pressed#2", "controller"),
+    ("src/apple.rs", "event_age_us", "controller"),
     (
         "src/apple.rs",
         "extended_profile",
