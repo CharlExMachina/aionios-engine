@@ -27,7 +27,8 @@ fragment float4 fs(float4 pos [[position]],
                    constant Params& p [[buffer(0)]]) {
     uint2 xy = uint2(pos.xy);
     float3 c = scene.read(xy).rgb;
-    c = select(float3(0.), max(c, float3(0.)), c == c);
+    bool3 finite = (as_type<uint3>(c) & 0x7f800000u) != 0x7f800000u;
+    c = select(float3(0.), max(c, float3(0.)), finite);
     if (p.overlay != 0u) {
         float4 o = hud.read(xy);
         float3 rgb = o.rgb;

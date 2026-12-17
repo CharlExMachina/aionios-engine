@@ -16,6 +16,7 @@ use objc2_metal::{
     MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
     MTLTextureUsage,
 };
+use objc2_metal::{MTLCompileOptions, MTLMathMode};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -550,9 +551,15 @@ impl Gpu {
     }
 
     pub fn library(&self, source: &str) -> Result<Library> {
+        ensure!(
+            objc2::available!(macos = 15.0),
+            "IEEE-safe Metal math needs macOS 15 or later"
+        );
+        let options = MTLCompileOptions::new();
+        options.setMathMode(MTLMathMode::Safe);
         let raw = self
             .device
-            .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
             .map_err(|e| anyhow::anyhow!("MSL rejected: {}", error(&e)))?;
         Ok(Library {
             raw,
@@ -887,6 +894,40 @@ mod tests {
         assert_eq!(read(&gpu, &buffer), [7, 7, 7, 7, 9, 9, 9, 9]);
         assert!(gpu.staged.borrow().is_empty());
         assert!(gpu.upload(|_| None, || None).unwrap().is_none());
+    }
+
+    #[test]
+    fn libraries_keep_ieee_nonfinite_semantics() {
+        let gpu = Gpu::new().unwrap();
+        let library = gpu
+            .library(
+                "kernel void k(const device float* x [[buffer(0)]], device uint* out [[buffer(1)]], \
+                 uint i [[thread_position_in_grid]]) { \
+                 out[i] = uint(x[i] != x[i]) | uint(metal::isinf(x[i])) << 1u | uint(metal::isfinite(x[i])) << 2u; }",
+            )
+            .unwrap();
+        let kernel = gpu.compute_pipeline(&library, "k", &[0, 1]).unwrap();
+        let values = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1., 0.];
+        let input = gpu
+            .buffer_with(&values.map(f32::to_le_bytes).concat())
+            .unwrap();
+        let out = gpu.buffer(4 * values.len() as u64).unwrap();
+        let mut encoder = gpu.encoder().unwrap();
+        {
+            let mut pass = encoder.compute().unwrap();
+            pass.pipeline(&kernel).unwrap();
+            pass.buffer(0, &input, 0).unwrap();
+            pass.buffer(1, &out, 0).unwrap();
+            pass.dispatch([values.len() as u32, 1], [8, 1]).unwrap();
+        }
+        gpu.submit(encoder).unwrap();
+        let flags: Vec<u32> = read(&gpu, &out)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        assert_eq!(flags, [1, 2, 2, 4, 4]);
     }
 
     #[test]

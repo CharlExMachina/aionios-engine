@@ -4,7 +4,7 @@
 
 ## Device
 
-`device::Gpu::new` takes the system default Metal device and one command queue. There is no other API to fall back to. `Gpu::info` names the device. `Gpu::timestamps` says whether the device samples the `timestamp` counter set at stage boundaries. Shaders are Metal Shading Language source compiled at run time by `Gpu::library` with the default compile options. No offline `metal` compiler and no shader translator is involved.
+`device::Gpu::new` takes the system default Metal device and one command queue. There is no other API to fall back to. `Gpu::info` names the device. `Gpu::timestamps` says whether the device samples the `timestamp` counter set at stage boundaries. Shaders are Metal Shading Language source compiled at run time by `Gpu::library` with safe math (`MTLMathMode::Safe`), so NaN and infinities keep their IEEE meaning and a finiteness test is never folded away. Safe math needs macOS 15, and `Gpu::library` refuses to compile on older systems. No offline `metal` compiler and no shader translator is involved.
 
 Resources are created from the `Gpu` and belong to it. Every buffer, texture, sampler, library, pipeline, encoder and drawable records the `Gpu` that made it, and using it with another `Gpu`, whose command queue is not ordered with its own, is an error. Resources are cheap to clone:
 
@@ -58,7 +58,7 @@ AppKit reports modifier keys only as `flagsChanged` events carrying the changed 
 
 ## Present pass
 
-`present::PresentPass` is the final output transform. The scene is relative linear Rec.709 light where 1.0 is reference white, in an RGBA16Float or RGBA32Float texture of the drawable's size. An optional sRGB-encoded overlay of the same size, with straight or premultiplied alpha (`aion_present::Overlay`), is composited in linear light. NaN and negative light never reach the display. For SDR the pass writes sRGB codes. For EDR it writes extended linear sRGB with the shared-gain shoulder from `aion-color` up to the negotiated peak. The shader is [present.metal](../crates/aion-metal/src/present.metal). `PresentPass::draw` draws into a drawable or any texture of the output format. `present::read` copies a single-sample texture back to the CPU and blocks. It is for offline capture and verification, never the interactive loop.
+`present::PresentPass` is the final output transform. The scene is relative linear Rec.709 light where 1.0 is reference white, in an RGBA16Float or RGBA32Float texture of the drawable's size. An optional sRGB-encoded overlay of the same size, with straight or premultiplied alpha (`aion_present::Overlay`), is composited in linear light. Without an overlay the pass binds a parameter record with compositing off, so the scene reaches the display unchanged. The shader tests each channel's exponent bits and maps NaN and both infinities to 0 before it clamps negative light to 0, so neither reaches the display. For SDR the pass writes sRGB codes. For EDR it writes extended linear sRGB with the shared-gain shoulder from `aion-color` up to the negotiated peak. The shader is [present.metal](../crates/aion-metal/src/present.metal). `PresentPass::draw` draws into a drawable or any single-sample texture of the output format, and refuses a scene or overlay whose size differs from the target's. `present::read` copies a single-sample texture back to the CPU and blocks. It is for offline capture and verification, never the interactive loop.
 
 ## Timing
 
