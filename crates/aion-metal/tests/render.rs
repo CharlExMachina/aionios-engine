@@ -206,6 +206,71 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_stored_multisampled_target_loads_and_resolves_in_a_later_pass() -> anyhow::Result<()> {
+    let gpu = Gpu::new()?;
+    let library = gpu.library(SHADER)?;
+    let color = |samples| TextureDesc {
+        width: 8,
+        height: 4,
+        format: Format::Rgba8Unorm,
+        mips: 1,
+        samples,
+    };
+    let msaa = gpu.texture(color(4))?;
+    let resolved = gpu.texture(color(1))?;
+    let flat = gpu.render_pipeline(&PipelineDesc {
+        library: &library,
+        vertex: "vs_full",
+        fragment: "fs_flat",
+        format: Format::Rgba8Unorm,
+        blend: None,
+        depth: None,
+        samples: 4,
+        cull_back: false,
+        streams: &[],
+    })?;
+    let green = gpu.buffer_with(&floats(&[0., 1., 0., 1.]))?;
+    let mut enc = gpu.encoder()?;
+    drop(enc.render(&Pass {
+        color: Target {
+            texture: &msaa,
+            resolve: None,
+            load: Load::Clear([1., 0., 0., 1.]),
+            store: true,
+        },
+        depth: None,
+        timestamps: None,
+    })?);
+    {
+        let mut pass = enc.render(&Pass {
+            color: Target {
+                texture: &msaa,
+                resolve: Some(&resolved),
+                load: Load::Keep,
+                store: false,
+            },
+            depth: None,
+            timestamps: None,
+        })?;
+        pass.pipeline(&flat)?;
+        pass.viewport([4, 0, 4, 4])?;
+        pass.fragment_buffer(0, &green, 0)?;
+        pass.draw(3, 1)?;
+    }
+    gpu.submit(enc)?.wait()?;
+    let light = present::read(&gpu, &resolved)?;
+    for (i, p) in light.iter().enumerate() {
+        let want = if i % 8 < 4 {
+            [1., 0., 0., 1.]
+        } else {
+            [0., 1., 0., 1.]
+        };
+        assert_eq!(*p, want, "pixel {}, {}", i % 8, i / 8);
+    }
+    Ok(())
+}
+
 fn refused<T>(result: anyhow::Result<T>) -> String {
     match result {
         Ok(_) => panic!("accepted"),
