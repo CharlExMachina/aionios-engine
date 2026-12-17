@@ -1,51 +1,70 @@
-use super::crate_dir;
+use super::{crate_dir, resolved_deps};
 use crate::files::{Kind, Tree, Unit};
 use crate::lex::T;
 use crate::{Finding, Repo, Rule, json, manifest, policy};
 use std::collections::BTreeMap;
 
-fn lock_rev(source: &str) -> Option<String> {
+fn full_rev(rev: &str) -> bool {
+    rev.len() == 40
+        && rev
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+fn lock_source(source: &str) -> Option<(Option<&str>, Option<&str>)> {
     if !source.starts_with("git+") || !source.contains(policy::ENGINE_REPO) {
         return None;
     }
-    let at = source.find("rev=")?;
-    Some(
-        source[at + 4..]
-            .split(['#', '&'])
-            .next()
-            .unwrap_or("")
-            .to_string(),
-    )
+    let (url, commit) = match source.split_once('#') {
+        Some((u, c)) => (u, Some(c)),
+        None => (source, None),
+    };
+    let rev = url
+        .split_once('?')
+        .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("rev=")));
+    Some((rev, commit))
 }
 
 fn pins(tree: &Tree, out: &mut Vec<Finding>) {
     let mut revs: Vec<(String, &str, u32)> = Vec::new();
     for (u, m) in tree.manifests() {
         for (header, line) in &m.headers {
-            if header.first().is_some_and(|h| h == "patch") {
+            if header
+                .first()
+                .is_some_and(|h| h == "patch" || h == "replace")
+            {
                 out.push(Finding::new(Rule::Dependency, &u.path, *line));
             }
         }
-        for d in m.deps() {
-            let engine = d
-                .git
-                .as_deref()
-                .is_some_and(|g| g.contains(policy::ENGINE_REPO));
-            if tree.repo == Repo::Engine {
-                if engine {
-                    out.push(Finding::new(Rule::Dependency, &u.path, d.line));
-                }
-                continue;
+    }
+    for (u, d) in resolved_deps(tree) {
+        let engine = d
+            .git
+            .as_deref()
+            .is_some_and(|g| g.contains(policy::ENGINE_REPO));
+        if d.inherit {
+            continue;
+        }
+        if tree.repo == Repo::Engine {
+            if engine {
+                out.push(Finding::new(Rule::Dependency, &u.path, d.line));
             }
-            if let Some(line) = d.moving.filter(|_| engine) {
-                out.push(Finding::new(Rule::Dependency, &u.path, line));
-            }
-            if let Some(line) = d.path.filter(|_| d.package.starts_with("aion-")) {
-                out.push(Finding::new(Rule::Dependency, &u.path, line));
-            }
-            if let Some((rev, line)) = d.rev.filter(|_| engine) {
-                revs.push((rev, &u.path, line));
-            }
+            continue;
+        }
+        if let Some(line) = d.path.filter(|_| d.package.starts_with("aion-")) {
+            out.push(Finding::new(Rule::Dependency, &u.path, line));
+        }
+        if !engine {
+            continue;
+        }
+        if let Some(line) = d.moving {
+            out.push(Finding::new(Rule::Dependency, &u.path, line));
+            continue;
+        }
+        match d.rev {
+            Some((rev, line)) if full_rev(&rev) => revs.push((rev, &u.path, line)),
+            Some((_, line)) => out.push(Finding::new(Rule::Dependency, &u.path, line)),
+            None => out.push(Finding::new(Rule::Dependency, &u.path, d.line)),
         }
     }
     if tree.repo == Repo::Engine {
@@ -54,8 +73,16 @@ fn pins(tree: &Tree, out: &mut Vec<Finding>) {
     for u in &tree.units {
         if u.name() == "Cargo.lock" {
             for x in &u.lexed.tokens {
-                if let Some(rev) = (x.kind == T::Str).then(|| lock_rev(&x.text)).flatten() {
-                    revs.push((rev, &u.path, x.line));
+                let Some((rev, commit)) =
+                    (x.kind == T::Str).then(|| lock_source(&x.text)).flatten()
+                else {
+                    continue;
+                };
+                match rev {
+                    Some(rev) if full_rev(rev) && commit == Some(rev) => {
+                        revs.push((rev.to_string(), &u.path, x.line))
+                    }
+                    _ => out.push(Finding::new(Rule::Dependency, &u.path, x.line)),
                 }
             }
         }

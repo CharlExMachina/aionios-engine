@@ -1,13 +1,43 @@
+use super::resolved_deps;
 use crate::files::{Kind, Tree};
 use crate::words::runs;
-use crate::{Finding, Rule, policy};
-use std::collections::BTreeMap;
+use crate::{Finding, Repo, Rule, json, policy};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn digest(run: &str) -> bool {
-    run.len() >= 32 && run.len() != 40 && run.chars().all(|c| c.is_ascii_hexdigit())
+    run.len() >= 32 && run.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn pin_fields(tree: &Tree) -> BTreeSet<(String, u32)> {
+    let mut out = BTreeSet::new();
+    if tree.repo != Repo::Game {
+        return out;
+    }
+    for (u, d) in resolved_deps(tree) {
+        let engine = d
+            .git
+            .as_deref()
+            .is_some_and(|g| g.contains(policy::ENGINE_REPO));
+        if let Some((_, line)) = d.rev.filter(|_| engine) {
+            out.insert((u.path.clone(), line));
+        }
+    }
+    for u in tree.units.iter().filter(|u| u.name() == "aionios.json") {
+        if let Ok(parsed) = json::parse(&u.bytes)
+            && let Some((_, line)) = parsed
+                .value
+                .get("toolchain")
+                .and_then(|t| t.get("revision"))
+                .and_then(json::Value::str)
+        {
+            out.insert((u.path.clone(), line));
+        }
+    }
+    out
 }
 
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
+    let pins = pin_fields(tree);
     let mut same: BTreeMap<&[u8], Vec<&str>> = BTreeMap::new();
     for u in &tree.units {
         same.entry(&u.bytes).or_default().push(&u.path);
@@ -24,7 +54,7 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
         }
         let mut local: BTreeMap<String, u32> = BTreeMap::new();
         for (run, line) in runs(&u.text) {
-            if digest(&run) {
+            if digest(&run) && !pins.contains(&(u.path.clone(), line)) {
                 local.entry(run.to_ascii_lowercase()).or_insert(line);
             }
         }
