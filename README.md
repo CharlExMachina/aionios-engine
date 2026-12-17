@@ -11,10 +11,10 @@ Use Rust 1.99.1 or a compatible newer stable toolchain. The repository lockfile 
 ```sh
 cargo test --locked
 cargo run --locked --example replay -p aion-replay
-sh tools/check-lighting.sh
+cargo test --locked -p aion-inspect --test lighting
 ```
 
-The first two commands run without graphics dependencies. The lighting script builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
+The first two commands run without graphics dependencies. The lighting test builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
 
 ## Compose the game
 

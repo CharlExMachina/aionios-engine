@@ -101,7 +101,7 @@ The normalized RGB error is the square root of total squared component differenc
 
 ## Reproduce the acceptance tests
 
-`sh tools/check-lighting.sh` runs both positive and negative controls, including a single over-peak pixel and an injected light leak. It needs only a CPU.
+`cargo test --locked -p aion-inspect --test lighting` runs both positive and negative controls, including a single over-peak pixel and an injected light leak, and checks that each rejection exits 1 and the mislabeled SDR capture exits 2. It needs only a CPU and is part of `cargo test --locked --workspace`.
 
 This suite can validate a signal in GPU memory. To certify output, also verify the surface format, OS color space and metadata, monitor transitions, reference-white settings, power and peak headroom. Use calibrated physical instrumentation to measure what the panel emits. Test SDR fallback separately. No pixel metric here certifies those stages.
 
