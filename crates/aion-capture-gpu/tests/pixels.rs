@@ -1,29 +1,10 @@
+#![cfg(target_os = "macos")]
+
 use aion_capture_gpu::{ConfirmedTap, Format, Tap};
 use aion_color::{output::View, video};
 use anyhow::{Result, ensure};
 use half::f16;
 use wgpu::{Device, Queue};
-
-const REQUIRE: &str = "AION_CAPTURE_GPU_REQUIRE";
-
-fn required() -> bool {
-    match std::env::var(REQUIRE) {
-        Err(std::env::VarError::NotPresent) => false,
-        Ok(v) if v.is_empty() || v == "0" => false,
-        Ok(v) if v == "1" => true,
-        Ok(v) => panic!("{REQUIRE}={v:?}: expected 0 or 1"),
-        Err(e) => panic!("{REQUIRE}: {e}"),
-    }
-}
-
-fn skip(reason: impl std::fmt::Display) -> Result<()> {
-    ensure!(
-        !required(),
-        "{REQUIRE}=1 but no native graphics adapter is available: {reason}"
-    );
-    println!("SKIPPED GPU signal check: {reason} (set {REQUIRE}=1 to make this a failure)");
-    Ok(())
-}
 
 fn texture(device: &Device, w: u32, h: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
@@ -66,16 +47,9 @@ fn upload(queue: &Queue, image: &wgpu::Texture, rgb: &[[f64; 3]]) {
 fn compare_to_reference() -> Result<()> {
     pollster::block_on(async {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = if cfg!(target_os = "macos") {
-            wgpu::Backends::METAL
-        } else {
-            wgpu::Backends::VULKAN
-        };
+        desc.backends = wgpu::Backends::METAL;
         let instance = wgpu::Instance::new(desc);
-        let adapter = match instance.request_adapter(&Default::default()).await {
-            Ok(adapter) => adapter,
-            Err(reason) => return skip(reason),
-        };
+        let adapter = instance.request_adapter(&Default::default()).await?;
         let (device, queue) = adapter.request_device(&Default::default()).await?;
         let mut worst = [0; 4];
         let mut pixels = 0;

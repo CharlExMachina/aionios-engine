@@ -110,10 +110,10 @@ This path intentionally waits for the encoder. It uses one output buffer and one
 
 For frame comparisons, call `Tap::confirmed()` once after creating the tap. Prepare the game state, camera, sounds, temporal history and uniforms once for a picture. Then call `ConfirmedTap::write(device, queue, |encoder| draw_full_scene(encoder), sink)`. The draw closure may only re-encode the same frozen scene, including any clears. This path keeps one additional host picture. It sends a single packed frame after two consecutive byte-identical readbacks and reports the number of draws used. Five draws without agreement fail the picture. Use the returned counts in the capture receipt. This costs at least two renders per picture, so keep it out of live profiling. Compare independent exports by tick and frame hash as a separate check. Confirmation alone cannot establish cross-device pixel identity.
 
-The signal check runs on Metal on macOS and on Vulkan on Linux. It sends linear half-float textures through both pipelines, compares the results to the double-precision color reference within one code value, and exercises unaligned widths, primaries, negative and very bright light, invalid light and interrupted writes. It forces the draw sequence A, B, A, A, which must send exactly one copy of A, and a persistent alternation, which must fail within `ConfirmedTap::MAX_DRAWS` with no partial output. Without a graphics adapter the test prints the reason and skips. Set `AION_CAPTURE_GPU_REQUIRE=1` to make a missing adapter a failure; any other value than `0`, `1` or empty panics.
+The signal check runs on Metal and only on macOS, where a missing adapter fails it. It sends linear half-float textures through both pipelines, compares the results to the double-precision color reference within one code value, and exercises unaligned widths, primaries, negative and very bright light, invalid light and interrupted writes. It forces the draw sequence A, B, A, A, which must send exactly one copy of A, and a persistent alternation, which must fail within `ConfirmedTap::MAX_DRAWS` with no partial output.
 
 ```sh
-AION_CAPTURE_GPU_REQUIRE=1 cargo test --locked -p aion-capture-gpu --test pixels -- --nocapture
+cargo test --locked -p aion-capture-gpu --test pixels -- --nocapture
 ```
 
 ## Adapter protocol, schema 1
