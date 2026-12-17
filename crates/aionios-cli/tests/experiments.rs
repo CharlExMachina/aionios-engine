@@ -116,7 +116,7 @@ fn a_second_game_freezes_reruns_and_compares(c: &mut Context) {
     let first = c.invoke(&["freeze", "scoring"], true);
     assert!(support::calls(&c.root) > 0);
     assert_eq!(first["variants"], json!(["flat", "streak"]));
-    assert!(first["selected"].is_null());
+    assert_eq!(first.get("selected"), Some(&Value::Null));
     c.head = text(&first["head"]);
     c.invoke(&["freeze", "scoring"], false);
     let streak = c.invoke(&["inspect", "scoring", "streak"], true);
@@ -148,7 +148,7 @@ fn promotion_needs_the_current_head_and_rolls_back(c: &mut Context) {
         &[&rollback[..], &by, &["--expect", &current]].concat(),
         true,
     );
-    assert!(undo["selected"].is_null());
+    assert_eq!(undo.get("selected"), Some(&Value::Null));
     assert_ne!(undo["head"], json!(head));
     let history = c.invoke(&["history", "scoring"], true);
     assert_eq!(history["decisions"].as_array().unwrap().len(), 2);
@@ -172,8 +172,8 @@ fn a_decision_stays_with_its_edition(c: &mut Context) {
     c.adapter("honest");
     c.newer = c.invoke(&["freeze", "scoring"], true);
     assert_eq!(c.newer["identity"]["edition"], "v2");
-    assert!(c.newer["selected"].is_null());
-    assert!(c.newer["effective"].is_null());
+    assert_eq!(c.newer.get("selected"), Some(&Value::Null));
+    assert_eq!(c.newer.get("effective"), Some(&Value::Null));
     c.invoke(&["inspect", "scoring", "production"], false);
     let earlier = c.earlier.clone();
     c.invoke(
@@ -196,7 +196,7 @@ fn evaluations_export_and_import_repeatably(c: &mut Context) {
         ],
         true,
     );
-    assert!(rec["selected"].is_null());
+    assert_eq!(rec.get("selected"), Some(&Value::Null));
     c.rings = text(&rec["evaluation"]);
     let rings = c.rings.clone();
     c.invoke(&["export", "scoring", &rings, "--out", "test.json"], true);
@@ -266,7 +266,7 @@ fn open_prepares_the_current_edition_with_its_feedback(c: &mut Context) {
     assert_eq!(opened["evaluations"], 2);
     assert_eq!(opened["launched"], false);
     assert_eq!(opened["reproduced"], 2);
-    assert!(opened["selected"].is_null());
+    assert_eq!(opened.get("selected"), Some(&Value::Null));
     assert_eq!(opened["head"], c.newer["head"]);
     assert!(!opened.to_string().contains("Rings"));
     c.player = PathBuf::from(text(&opened["path"]));

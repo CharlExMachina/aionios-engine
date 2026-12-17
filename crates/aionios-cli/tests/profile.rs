@@ -116,7 +116,7 @@ fn incomplete_or_unidentified_evidence_fails_the_gpu_gate(c: &mut Context) {
         assert_eq!(result["ok"], false, "{case}");
         assert_eq!(result["verdict"], verdict, "{case}");
         if case == "unavailable" {
-            assert!(result["sections"][0]["gpuMs"]["p95"].is_null());
+            assert_eq!(result.pointer("/sections/0/gpuMs/p95"), Some(&Value::Null));
         }
     }
 }
@@ -136,6 +136,11 @@ fn valid_measurement_is_within_budget(c: &mut Context) {
     c.good = c.run(&["gpu", "--require-budget", "--", "valid"], 0);
     assert_eq!(c.good["ok"], true);
     assert_eq!(c.good["verdict"], "within-budget");
+    assert!(
+        c.good
+            .pointer("/sections/1/gpuMs/p95")
+            .is_some_and(Value::is_number)
+    );
 }
 
 fn inspect_reanalyzes_without_the_module_and_keeps_the_summary(c: &mut Context) {
