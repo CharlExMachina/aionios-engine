@@ -94,7 +94,10 @@ fn bad_requests_and_failed_adapters_are_rejected(c: &mut Context) {
     c.run(&["gpu", "--fps", "0"], 2);
     c.run(&["gpu", "--", "wrong"], 2);
     c.run(&["gpu", "--", "reject"], 2);
-    c.run(&["inspect", "../bad"], 2);
+    assert!(
+        c.error(&["inspect", "../bad"])
+            .contains("invalid profile ID")
+    );
 }
 
 fn incomplete_or_unidentified_evidence_fails_the_gpu_gate(c: &mut Context) {

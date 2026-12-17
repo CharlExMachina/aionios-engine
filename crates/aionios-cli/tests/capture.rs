@@ -256,7 +256,8 @@ fn damaged_artifacts_are_refused(c: &mut Context) {
 fn invalid_requests_are_refused(c: &mut Context) {
     c.ask(&["--fps", "59"], "", false);
     c.ask(&["--size", "191x108"], "", false);
-    c.ask(&["review", "../escape", "--event", "Apex"], "", false);
+    let escape = c.ask(&["review", "../escape", "--event", "Apex"], "", false);
+    assert!(error(&escape).contains("invalid capture ID"));
 }
 
 fn an_srgb_only_adapter_records_srgb_with_a_reason(c: &mut Context) {
