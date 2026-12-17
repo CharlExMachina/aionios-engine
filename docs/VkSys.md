@@ -46,22 +46,11 @@ Window-system code exists for Wayland only. No X11, Xlib, XCB, Win32, Android, M
 
 A dispatch slot is `None` when the loader or driver returned NULL for that exact name. Each alias is looked up by its own name, so a driver that exposes only the EXT spelling fills only the EXT slot. A `Some` slot means only that the lookup succeeded. The loader returns pointers for commands whose extension was not enabled, for example instance-level lookups of device-extension commands. Before calling a command, check that the API version, extension (supported and enabled) and feature bits it needs are present, and that the instance or device the table was loaded for is alive.
 
-## Safety contracts
+## Chains
 
-- `VulkanLibrary::load` and `load_from`: opening a library runs its initialisers, so the library must be trusted. If it exports `vkGetInstanceProcAddr`, that export must be a Vulkan loader's entry point. A library that does not export it is rejected and closed.
-- `VulkanLibrary::load_instance`: `instance` must be a live instance created through this library. The returned table may be used only while `instance` is alive.
-- `load_device`: when the instance table has `vkGetDeviceProcAddr`, `device` must be a live device created from the instance that table was loaded for, and the returned table may be used only while `device` is alive. When it has none, `device` is not used.
-- `VkEntryFn::load`, `VkInstanceFn::load`, `VkDeviceFn::load`: `get` must return either `None` or a pointer to the command with exactly the asked name and its signature, valid for the object the table will be used with.
-- `vk_push_next(base, next)` links one detached structure in front of `base`'s `pNext` chain. Afterwards `base.pNext` points at `next`, and `next.pNext` holds the value `base.pNext` had. Only the two structures passed by `&mut` are written. No pointer found in a chain is written through, so a chain of shared or read-only structures is never modified. Several pushes prepend in call order: pushing `a`, then `b`, gives `base -> b -> a`. Before writing anything it panics when `next.pNext` is not null, and when `next` is already the head of `base`'s chain. A successful link carries these obligations:
-  - `next` must not already be in `base`'s chain below the head.
-  - `next` must stay at the same address and alive until the last use of `base`, by Vulkan or by code that walks the chain.
-  - Until then `next` is read and written only through the chain, except where Vulkan writes output structures during a call.
-  - The chain must satisfy Vulkan's valid-usage rules for `base`: live structures, each `sType` at most once unless the registry allows repeats.
-- `VkHandle`: `OBJECT_TYPE` is the handle's `VkObjectType`, and `as_raw` returns the value Vulkan expects in `VkDebugUtilsObjectNameInfoEXT::objectHandle`. Implement it only for Vulkan handle types.
-- `VkTaggedStructure`: the type is `#[repr(C)]` and starts with the `VkBaseOutStructure` prefix, a `VkStructureType sType` at offset 0 then a `pNext` pointer at the offset of `VkBaseOutStructure::pNext`. `STRUCTURE_TYPE` is its registry `sType` value.
-- `VkExtends<Base>`: implemented only for the pairs the registry lists in `structextends`.
+`vk_push_next(base, next)` links one detached structure in front of `base`'s `pNext` chain. Afterwards `base.pNext` points at `next`, and `next.pNext` holds the value `base.pNext` had. Only the two structures passed by `&mut` are written. No pointer found in a chain is written through, so a chain of shared or read-only structures is never modified. Several pushes prepend in call order: pushing `a`, then `b`, gives `base -> b -> a`. Before writing anything it panics when `next.pNext` is not null, and when `next` is already the head of `base`'s chain.
 
-Clippy's `missing_safety_doc` lint asks for these contracts as doc comments. Code comments are not used in this repository, so the contracts live here and the crate's lint table turns that lint off.
+Each public unsafe function and trait states its contract in its `# Safety` doc section.
 
 ## Unsafe code inside the crate
 

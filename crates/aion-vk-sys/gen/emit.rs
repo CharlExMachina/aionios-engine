@@ -852,6 +852,8 @@ fn emit_dispatch(ctx: &Ctx) -> Result<String, String> {
         }
         writeln!(s, "}}").unwrap();
         writeln!(s, "impl {tname} {{").unwrap();
+        writeln!(s, "    /// # Safety").unwrap();
+        writeln!(s, "    /// `get` must return either `None` or a pointer to the command with exactly the asked name and its signature, valid for the object the table will be used with.").unwrap();
         writeln!(s, "    pub unsafe fn load(mut get: impl FnMut(&core::ffi::CStr) -> Option<PFN_vkVoidFunction>) -> Self {{").unwrap();
         writeln!(s, "        unsafe {{").unwrap();
         writeln!(s, "            Self {{").unwrap();

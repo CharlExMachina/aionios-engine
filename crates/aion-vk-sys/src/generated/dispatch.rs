@@ -8,6 +8,8 @@ pub struct VkEntryFn {
     pub vkEnumerateInstanceVersion: Option<PFN_vkEnumerateInstanceVersion>,
 }
 impl VkEntryFn {
+    /// # Safety
+    /// `get` must return either `None` or a pointer to the command with exactly the asked name and its signature, valid for the object the table will be used with.
     pub unsafe fn load(mut get: impl FnMut(&core::ffi::CStr) -> Option<PFN_vkVoidFunction>) -> Self {
         unsafe {
             Self {
@@ -65,6 +67,8 @@ pub struct VkInstanceFn {
     pub vkSubmitDebugUtilsMessageEXT: Option<PFN_vkSubmitDebugUtilsMessageEXT>,
 }
 impl VkInstanceFn {
+    /// # Safety
+    /// `get` must return either `None` or a pointer to the command with exactly the asked name and its signature, valid for the object the table will be used with.
     pub unsafe fn load(mut get: impl FnMut(&core::ffi::CStr) -> Option<PFN_vkVoidFunction>) -> Self {
         unsafe {
             Self {
@@ -366,6 +370,8 @@ pub struct VkDeviceFn {
     pub vkGetSemaphoreFdKHR: Option<PFN_vkGetSemaphoreFdKHR>,
 }
 impl VkDeviceFn {
+    /// # Safety
+    /// `get` must return either `None` or a pointer to the command with exactly the asked name and its signature, valid for the object the table will be used with.
     pub unsafe fn load(mut get: impl FnMut(&core::ffi::CStr) -> Option<PFN_vkVoidFunction>) -> Self {
         unsafe {
             Self {

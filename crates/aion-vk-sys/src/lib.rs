@@ -32,17 +32,29 @@ pub const VK_API_VERSION_1_0: u32 = VK_MAKE_API_VERSION(0, 1, 0, 0);
 pub const VK_API_VERSION_1_3: u32 = VK_MAKE_API_VERSION(0, 1, 3, 0);
 pub const VK_API_VERSION_1_4: u32 = VK_MAKE_API_VERSION(0, 1, 4, 0);
 
+/// # Safety
+/// `OBJECT_TYPE` must be the handle's `VkObjectType`, and `as_raw` must return the value Vulkan expects in `VkDebugUtilsObjectNameInfoEXT::objectHandle`. Implement it only for Vulkan handle types.
 pub unsafe trait VkHandle: Copy {
     const OBJECT_TYPE: VkObjectType;
     fn as_raw(self) -> u64;
 }
 
+/// # Safety
+/// The type must be `#[repr(C)]` and start with the `VkBaseOutStructure` prefix: a `VkStructureType sType` at offset 0, then a `pNext` pointer at the offset of `VkBaseOutStructure::pNext`. `STRUCTURE_TYPE` must be its registry `sType` value.
 pub unsafe trait VkTaggedStructure: Sized {
     const STRUCTURE_TYPE: VkStructureType;
 }
 
+/// # Safety
+/// Implement it only for the pairs the registry lists in `structextends`.
 pub unsafe trait VkExtends<Base> {}
 
+/// # Safety
+/// After a successful link:
+/// - `next` must not already be in `base`'s chain below the head.
+/// - `next` must stay at the same address and alive until the last use of `base`, by Vulkan or by code that walks the chain.
+/// - Until then `next` is read and written only through the chain, except where Vulkan writes output structures during a call.
+/// - The chain must satisfy Vulkan's valid-usage rules for `base`: live structures, each `sType` at most once unless the registry allows repeats.
 pub unsafe fn vk_push_next<B, N>(base: &mut B, next: &mut N)
 where
     B: VkTaggedStructure,
