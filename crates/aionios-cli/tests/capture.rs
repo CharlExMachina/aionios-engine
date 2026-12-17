@@ -6,15 +6,16 @@ mod support;
 
 use serde_json::{Value, json};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 const BASIC: [&str; 2] = ["--size", "192x108"];
 const MAIN10: [&str; 2] = ["libx265", "hevc_videotoolbox"];
+const GRACE: Duration = Duration::from_secs(10);
 
 fn ffmpeg_without_main_10() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -56,12 +57,116 @@ fn toolchain() -> Result<PathBuf, String> {
         .unwrap())
 }
 
-fn finish(child: Child, limit: Duration) -> Output {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || sender.send(child.wait_with_output().unwrap()).unwrap());
-    receiver
-        .recv_timeout(limit)
-        .unwrap_or_else(|_| panic!("aionios capture did not finish within {limit:?}"))
+struct Job {
+    root: PathBuf,
+    child: Child,
+    stdout: mpsc::Receiver<Vec<u8>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    closed: mpsc::Receiver<()>,
+    reaped: bool,
+}
+
+impl Job {
+    fn start(root: &Path, mut cmd: Command) -> Job {
+        let mut child = cmd.spawn().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        let (sender, stdout) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            out.read_to_end(&mut bytes).unwrap();
+            let _ = sender.send(bytes);
+        });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let (done, closed) = mpsc::channel();
+        let sink = stderr.clone();
+        thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            loop {
+                match err.read(&mut chunk).unwrap() {
+                    0 => break,
+                    n => sink.lock().unwrap().extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = done.send(());
+        });
+        Job {
+            root: root.to_owned(),
+            child,
+            stdout,
+            stderr,
+            closed,
+            reaped: false,
+        }
+    }
+
+    fn id(&self) -> Option<String> {
+        let bytes = self.stderr.lock().unwrap().clone();
+        let text = String::from_utf8_lossy(&bytes);
+        let (line, _) = text.split_once('\n')?;
+        line.split_whitespace().nth(1).map(str::to_owned)
+    }
+
+    fn started(&self, limit: Duration) -> String {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(id) = self.id() {
+                return id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "aionios capture printed no job ID within {limit:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn exit(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.reaped = true;
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn finish(mut self, limit: Duration) -> Output {
+        let status = self
+            .exit(limit)
+            .unwrap_or_else(|| panic!("aionios capture did not finish within {limit:?}"));
+        self.closed.recv_timeout(GRACE).unwrap_or_else(|_| {
+            panic!("a process started by aionios capture still holds its stderr {GRACE:?} after it exited")
+        });
+        let stdout = self.stdout.recv_timeout(GRACE).unwrap();
+        let stderr = self.stderr.lock().unwrap().clone();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if let Some(id) = self.id() {
+            let _ = support::aionios(&self.root)
+                .args(["capture", "cancel", &id])
+                .output();
+        }
+        if self.exit(GRACE).is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 fn probe(args: &[&str]) -> Value {
@@ -110,8 +215,8 @@ impl Context {
         cmd
     }
 
-    fn ask_with(&self, mut cmd: Command, args: &[&str], fault: &str, success: bool) -> Value {
-        let out = finish(cmd.spawn().unwrap(), Duration::from_secs(40));
+    fn ask_with(&self, cmd: Command, args: &[&str], fault: &str, success: bool) -> Value {
+        let out = Job::start(&self.root, cmd).finish(Duration::from_secs(40));
         assert_eq!(
             out.status.success(),
             success,
@@ -228,14 +333,10 @@ fn an_unverified_outcome_completes_but_fails(c: &mut Context) {
 }
 
 fn a_running_take_can_be_cancelled(c: &mut Context) {
-    let mut job = c.command(&BASIC, "stall").spawn().unwrap();
-    let mut stderr = BufReader::new(job.stderr.take().unwrap());
-    let mut line = String::new();
-    stderr.read_line(&mut line).unwrap();
-    thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()).unwrap());
-    let id = line.split_whitespace().nth(1).unwrap().to_owned();
+    let job = Job::start(&c.root, c.command(&BASIC, "stall"));
+    let id = job.started(GRACE);
     assert_eq!(c.ask(&["cancel", &id], "", true)["state"], "cancelling");
-    let out = finish(job, Duration::from_secs(10));
+    let out = job.finish(GRACE);
     assert_eq!(support::json(&out)["state"], "cancelled");
     assert_eq!(c.ask(&["wait", &id], "", false)["state"], "cancelled");
 }
