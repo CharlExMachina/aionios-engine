@@ -101,10 +101,27 @@ fn retained_controller_list() -> Vec<Retained<GCController>> {
     unsafe { GCController::controllers() }.to_vec()
 }
 
-fn publish(last: &mut Pad, state: Pad, age_us: u64, gap: bool, f: &mut impl FnMut(Pad, u64, bool)) {
-    if gap || *last != state {
-        *last = state;
-        f(state, age_us, gap);
+fn convert(
+    slot: usize,
+    last: &mut Pad,
+    queued: impl IntoIterator<Item = (Option<(Pad, u64)>, bool)>,
+    mut emit: impl FnMut(Event),
+) {
+    for (value, lost_history) in queued {
+        let Some((state, age_us)) = value else {
+            continue;
+        };
+        if lost_history {
+            *last = state;
+            emit(Event::Resync { slot, state });
+        } else if *last != state {
+            *last = state;
+            emit(Event::Changed {
+                slot,
+                state,
+                age_us,
+            });
+        }
     }
 }
 
@@ -128,18 +145,19 @@ impl Device {
         })
     }
 
-    fn drain(&mut self, mut f: impl FnMut(Pad, u64, bool)) {
+    fn drain(&mut self, slot: usize, emit: impl FnMut(Event)) {
         let Some(queue) = &self.queue else {
             let state = read_mandatory_extended_elements(&self.profile);
-            publish(&mut self.state, state, 0, false, &mut f);
+            convert(slot, &mut self.state, [(Some((state, 0)), false)], emit);
             return;
         };
-        for state in std::iter::from_fn(|| next_state_of_live_queue(queue)).take(QUEUE_DEPTH) {
-            if let Some((value, age)) = read_named_elements_if_present(&state) {
-                let gap = queued_state_lost_history(&state);
-                publish(&mut self.state, value, age, gap, &mut f);
-            }
-        }
+        let queued = std::iter::from_fn(|| next_state_of_live_queue(queue))
+            .take(QUEUE_DEPTH)
+            .map(|state| {
+                let value = read_named_elements_if_present(&state);
+                (value, value.is_some() && queued_state_lost_history(&state))
+            });
+        convert(slot, &mut self.state, queued, emit);
     }
 }
 
@@ -177,7 +195,7 @@ impl<const N: usize> Source for Controllers<N> {
                     break;
                 };
                 if let Some(mut p) = Device::open(c) {
-                    p.drain(|_, _, _| {});
+                    p.drain(slot, |_| {});
                     emit(Event::Connected {
                         slot,
                         state: p.state,
@@ -188,17 +206,7 @@ impl<const N: usize> Source for Controllers<N> {
             }
             for (slot, p) in self.slots.iter_mut().enumerate() {
                 if let Some(p) = p {
-                    p.drain(|state, age_us, gap| {
-                        if gap {
-                            emit(Event::Resync { slot, state });
-                            return;
-                        }
-                        emit(Event::Changed {
-                            slot,
-                            state,
-                            age_us,
-                        })
-                    });
+                    p.drain(slot, &mut emit);
                 }
             }
         });
@@ -226,31 +234,78 @@ mod tests {
                 profile.dpad().xAxis().setValue(-1.);
                 profile.buttonA().setValue(1.);
             }
-            let mut values = Vec::new();
-            d.drain(|s, age, gap| {
-                assert_eq!((age, gap), (0, false));
-                values.push(s)
-            });
-            assert_eq!(values.last(), Some(&Pad::new(0.625, 0.5, LEFT | SOUTH)));
-            d.drain(|_, _, _| panic!("duplicate"));
+            let mut events = Vec::new();
+            d.drain(2, |e| events.push(e));
+            assert_eq!(
+                events,
+                [Event::Changed {
+                    slot: 2,
+                    state: Pad::new(0.625, 0.5, LEFT | SOUTH),
+                    age_us: 0,
+                }]
+            );
+            d.drain(2, |e| panic!("duplicate {e:?}"));
             unsafe { profile.buttonA().setValue(0.) };
-            d.drain(|s, _, _| values.push(s));
-            assert_eq!(values.last().unwrap().buttons, LEFT);
+            events.clear();
+            d.drain(2, |e| events.push(e));
+            assert_eq!(
+                events,
+                [Event::Changed {
+                    slot: 2,
+                    state: Pad::new(0.625, 0.5, LEFT),
+                    age_us: 0,
+                }]
+            );
         })
     }
 
     #[test]
-    fn queued_states_publish_changes_and_every_gap() {
+    fn queued_states_convert_to_changes_and_a_resync_for_lost_history() {
+        let south = Pad::new(0., 0., SOUTH);
         let mut last = Pad::default();
-        let mut out = Vec::new();
-        let mut f = |s: Pad, age, gap| out.push((s.buttons, age, gap));
-        publish(&mut last, Pad::default(), 5, false, &mut f);
-        publish(&mut last, Pad::new(0., 0., SOUTH), 7, false, &mut f);
-        publish(&mut last, Pad::new(0., 0., SOUTH), 8, false, &mut f);
-        publish(&mut last, Pad::new(0., 0., SOUTH), 9, true, &mut f);
-        publish(&mut last, Pad::default(), 2, false, &mut f);
-        assert_eq!(out, [(SOUTH, 7, false), (SOUTH, 9, true), (0, 2, false)]);
+        let mut events = Vec::new();
+        convert(
+            1,
+            &mut last,
+            [
+                (Some((Pad::default(), 5)), false),
+                (Some((south, 7)), false),
+                (Some((south, 8)), false),
+                (None, false),
+                (Some((south, 9)), true),
+                (Some((Pad::default(), 2)), false),
+            ],
+            |e| events.push(e),
+        );
+        assert_eq!(
+            events,
+            [
+                Event::Changed {
+                    slot: 1,
+                    state: south,
+                    age_us: 7,
+                },
+                Event::Resync {
+                    slot: 1,
+                    state: south,
+                },
+                Event::Changed {
+                    slot: 1,
+                    state: Pad::default(),
+                    age_us: 2,
+                },
+            ]
+        );
         assert_eq!(last, Pad::default());
+    }
+
+    fn required() -> bool {
+        match std::env::var_os(REQUIRE).map(|v| v.into_string()) {
+            None => false,
+            Some(Ok(v)) if v == "0" => false,
+            Some(Ok(v)) if v == "1" => true,
+            Some(v) => panic!("{REQUIRE}={v:?}: expected 0 or 1"),
+        }
     }
 
     #[test]
@@ -281,7 +336,7 @@ mod tests {
 
     #[test]
     fn physical_controller_drains_its_input_queue() {
-        let required = std::env::var(REQUIRE).is_ok_and(|v| v == "1");
+        let required = required();
         let mut pads = Controllers::<4>::default();
         let mut queued = None;
         pads.poll(|e| {

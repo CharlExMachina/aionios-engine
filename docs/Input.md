@@ -78,7 +78,7 @@ cargo build --locked --release -p aion-input --target wasm32-unknown-unknown
 
 The pacing test delivers 2,000 edges under 48 synthetic schedules over one minute, including jitter and 40 and 149 ms stalls. It compares the full tick and edge sequences and repeats with timestamps discarded, applying every delivered event to the first pending tick as the control. This checks tick assignment. End-to-end input latency needs independent measurements through display presentation.
 
-The Apple tests run on a Mac. A simulated extended controller checks snapshot sampling and the unavailable queue, `Controllers::poll` runs against the connected controllers, and the dedup and gap rules are checked on synthetic states. `physical_controller_drains_its_input_queue` needs a physical controller on macOS 14 or later and someone to move it within 10 seconds. Without one it prints why it skipped. `AION_INPUT_CONTROLLER_REQUIRE=1` turns that skip into a failure:
+The Apple tests run on a Mac. A simulated extended controller checks snapshot sampling and the unavailable queue, `Controllers::poll` runs against the connected controllers, and the conversion from queued states to `Changed` and `Resync` events is checked on an exact synthetic sequence. `physical_controller_drains_its_input_queue` needs a physical controller on macOS 14 or later and someone to move it within 10 seconds. Without one it prints why it skipped. `AION_INPUT_CONTROLLER_REQUIRE=1` turns that skip into a failure, and any value other than unset, `0` or `1` fails the test:
 
 ```sh
 AION_INPUT_CONTROLLER_REQUIRE=1 cargo test --locked -p aion-input --features apple -- --nocapture
