@@ -1,4 +1,4 @@
-use crate::lex::{self, Lexed};
+use crate::lex::{self, Lexed, Origin};
 use crate::{Error, Finding, Repo, Rule, policy, sha256};
 use std::collections::BTreeSet;
 use std::fs;
@@ -55,6 +55,7 @@ impl Unit {
 
 pub(crate) struct Tree {
     pub(crate) repo: Repo,
+    pub(crate) origin: Origin,
     pub(crate) units: Vec<Unit>,
     pub(crate) found: Vec<Finding>,
     pub(crate) entries: BTreeSet<String>,
@@ -104,10 +105,10 @@ pub(crate) fn classify(path: &str) -> Option<Kind> {
     kind_of(ext)
 }
 
-pub(crate) fn lex(kind: Kind, text: &str, bytes: &[u8]) -> Result<Lexed, u32> {
+pub(crate) fn lex(kind: Kind, text: &str, bytes: &[u8], origin: Origin) -> Result<Lexed, u32> {
     Ok(match kind {
         Kind::Rust => lex::rust(text),
-        Kind::Js => lex::js(text, 1),
+        Kind::Js => lex::js(text, 1, origin),
         Kind::Wgsl => lex::clike(text, true, false, 1),
         Kind::C => lex::clike(text, false, true, 1),
         Kind::Shell => lex::shell(text),
@@ -120,7 +121,7 @@ pub(crate) fn lex(kind: Kind, text: &str, bytes: &[u8]) -> Result<Lexed, u32> {
                 ..Lexed::default()
             }
         }
-        Kind::Markup => lex::markup(text),
+        Kind::Markup => lex::markup(text, origin),
         Kind::Css => lex::css(text, 1),
         Kind::Dockerfile => lex::dockerfile(text),
         Kind::GitFile => lex::gitfile(text),
@@ -216,7 +217,7 @@ fn walk(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), Error> {
 }
 
 impl Tree {
-    pub(crate) fn load(root: &Path, repo: Repo) -> Result<Tree, Error> {
+    pub(crate) fn load(root: &Path, repo: Repo, origin: Origin) -> Result<Tree, Error> {
         let root = fs::canonicalize(root).map_err(|e| io(root, e))?;
         let paths = if root.join(".git").exists() {
             git_paths(&root)?
@@ -228,6 +229,7 @@ impl Tree {
         };
         let mut tree = Tree {
             repo,
+            origin,
             units: Vec::new(),
             found: Vec::new(),
             entries: BTreeSet::new(),
@@ -278,7 +280,7 @@ impl Tree {
             let text = String::from_utf8(bytes.clone()).map_err(|_| Error::Encoding {
                 path: PathBuf::from(&path),
             })?;
-            let lexed = lex(kind, &text, &bytes).map_err(|line| Error::Lex {
+            let lexed = lex(kind, &text, &bytes, self.origin).map_err(|line| Error::Lex {
                 path: PathBuf::from(&path),
                 line,
             })?;

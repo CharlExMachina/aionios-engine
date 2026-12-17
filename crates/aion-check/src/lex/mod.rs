@@ -9,6 +9,12 @@ pub(crate) use markup::{css, markdown, markup};
 pub(crate) use rust::rust;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Source,
+    Built,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum T {
     Ident,
     Str,

@@ -8,6 +8,7 @@ mod sha256;
 mod wasm;
 mod words;
 
+use lex::Origin;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -135,7 +136,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub fn scan(root: &Path, repo: Repo) -> Result<Vec<Finding>, Error> {
-    let tree = files::Tree::load(root, repo)?;
+    let tree = files::Tree::load(root, repo, Origin::Source)?;
     let mut out = tree.found.clone();
     rules::run(&tree, &mut out);
     out.sort();
@@ -143,7 +144,7 @@ pub fn scan(root: &Path, repo: Repo) -> Result<Vec<Finding>, Error> {
 }
 
 pub fn scan_built(dir: &Path) -> Result<Vec<Finding>, Error> {
-    let mut tree = files::Tree::load(dir, Repo::Game)?;
+    let mut tree = files::Tree::load(dir, Repo::Game, Origin::Built)?;
     tree.units.retain(|u| u.path.ends_with(".html"));
     let mut out: Vec<Finding> = tree
         .units
@@ -160,7 +161,7 @@ pub fn scan_built(dir: &Path) -> Result<Vec<Finding>, Error> {
 }
 
 pub fn reach(root: &Path, repo: Repo, coverage: &[PathBuf]) -> Result<Vec<Finding>, Error> {
-    let tree = files::Tree::load(root, repo)?;
+    let tree = files::Tree::load(root, repo, Origin::Source)?;
     let mut out = rules::reach::dynamic(&tree, coverage)?;
     out.sort();
     Ok(out)

@@ -1,4 +1,4 @@
-use super::{Lexed, Src, T, ident_char, js};
+use super::{Lexed, Origin, Src, T, ident_char, js};
 
 pub(crate) fn css(text: &str, line0: u32) -> Lexed {
     let mut s = Src::new(text);
@@ -89,7 +89,7 @@ fn script_type(tag: &str) -> bool {
     JS_TYPES.contains(&essence)
 }
 
-pub(crate) fn markup(text: &str) -> Lexed {
+pub(crate) fn markup(text: &str, origin: Origin) -> Lexed {
     let mut s = Src::new(text);
     let mut i = 0;
     let mut line = 1;
@@ -133,7 +133,7 @@ pub(crate) fn markup(text: &str) -> Lexed {
             let inner = if tag == "style" {
                 Some(css(&body, line))
             } else if script_type(&head) {
-                Some(js(&body, line))
+                Some(js(&body, line, origin))
             } else {
                 None
             };

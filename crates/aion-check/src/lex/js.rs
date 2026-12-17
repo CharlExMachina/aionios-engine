@@ -1,4 +1,4 @@
-use super::{Lexed, Src, T, block, clike};
+use super::{Lexed, Origin, Src, T, block, clike};
 
 const REGEX_AFTER: &str = "(,=:[!&|?{};+-*%<>~^";
 const REGEX_WORDS: &[&str] = &[
@@ -17,7 +17,7 @@ const REGEX_WORDS: &[&str] = &[
     "yield",
     "await",
 ];
-const SHADER_MARKS: &[&str] = &[
+const GLSL_MARKS: &[&str] = &[
     "gl_Position",
     "gl_FragColor",
     "void main",
@@ -25,10 +25,8 @@ const SHADER_MARKS: &[&str] = &[
     "precision highp",
     "precision mediump",
     "precision lowp",
-    "@vertex",
-    "@fragment",
-    "@compute",
 ];
+const WGSL_MARKS: &[&str] = &["@vertex", "@fragment", "@compute"];
 
 enum Prev {
     Start,
@@ -72,23 +70,26 @@ fn piece(s: &Src, i: usize) -> (usize, bool, String) {
     (s.len(), true, s.slice(i, s.len()))
 }
 
-fn finish(s: &mut Src, t: Template) {
-    let inner = match t.tag.as_deref() {
-        Some("glsl") => Some(clike(&t.text, false, false, t.line)),
-        Some("wgsl") => Some(clike(&t.text, true, false, t.line)),
+fn finish(s: &mut Src, t: Template, origin: Origin) {
+    let marked = |marks: &[&str]| marks.iter().any(|m| t.text.contains(m));
+    let wgsl = marked(WGSL_MARKS);
+    let shader = wgsl || marked(GLSL_MARKS);
+    let nested = match t.tag.as_deref() {
+        Some("glsl") => Some(false),
+        Some("wgsl") => Some(true),
+        _ if shader && origin == Origin::Built => Some(wgsl),
         _ => None,
     };
-    match inner {
-        Some(lexed) => s.comments.extend(lexed.comments),
-        None => {
-            if SHADER_MARKS.iter().any(|m| t.text.contains(m)) {
-                s.comments.push(t.line);
-            }
-        }
+    match nested {
+        Some(nested) => s
+            .comments
+            .extend(clike(&t.text, nested, false, t.line).comments),
+        None if shader => s.comments.push(t.line),
+        None => {}
     }
 }
 
-pub(crate) fn js(text: &str, line0: u32) -> Lexed {
+pub(crate) fn js(text: &str, line0: u32, origin: Origin) -> Lexed {
     let mut s = Src::new(text);
     let mut i = 0;
     let mut line = line0;
@@ -159,7 +160,7 @@ pub(crate) fn js(text: &str, line0: u32) -> Lexed {
             line += s.lines(i, j);
             i = j;
             if closed {
-                finish(&mut s, t);
+                finish(&mut s, t, origin);
                 prev = Prev::Value;
             } else {
                 t.text.push('0');
@@ -188,7 +189,7 @@ pub(crate) fn js(text: &str, line0: u32) -> Lexed {
                     line += s.lines(i, j);
                     i = j;
                     if closed {
-                        finish(&mut s, t);
+                        finish(&mut s, t, origin);
                         prev = Prev::Value;
                     } else {
                         t.text.push('0');

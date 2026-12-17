@@ -238,6 +238,37 @@ fn c2_built_html() {
         .map(|f| (f.rule, f.path, f.line))
         .collect();
     assert_eq!(found, [(Rule::Comment, PathBuf::from("index.html"), 1)]);
+    for (page, line) in [
+        (
+            "<script>let s=x`void main(){}`,w=y`@vertex fn v(){}`</script>\n",
+            None,
+        ),
+        (
+            "<script>let s=x`\nvoid main(){\n// a\n}`</script>\n",
+            Some(3),
+        ),
+        (
+            "<script>let s=`\nvoid main(){\n/* a */}`</script>\n",
+            Some(3),
+        ),
+        (
+            "<script>let w=y`@vertex fn v(){\n/* a /* b */ c */}`</script>\n",
+            Some(2),
+        ),
+    ] {
+        t.write("dist/index.html", page);
+        let found: Vec<(Rule, PathBuf, u32)> = scan_built(&t.root.join("dist"))
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.rule, f.path, f.line))
+            .collect();
+        let want: Vec<(Rule, PathBuf, u32)> = line
+            .map(|l| (Rule::Comment, PathBuf::from("index.html"), l))
+            .into_iter()
+            .collect();
+        assert_eq!(found, want, "{page}");
+    }
+    t.remove("dist/index.html");
 }
 
 #[test]
