@@ -4,15 +4,15 @@ Use an experiment when several versions of the same game are worth playing. A ga
 
 ## Try the sample
 
-The [Bonus Run adapter](../crates/aion-experiments/examples/bonus.rs) plays the same six ring pickups and misses under two scoring rules. The [test](../tools/experiments-test/check.py) exercises the whole CLI in a scratch project, including a second edition and a rollback.
+The [Bonus Run adapter](../crates/aionios-cli/tests/experiments/bonus.rs) plays the same six ring pickups and misses under two scoring rules. The [CLI test](../crates/aionios-cli/tests/experiments.rs) copies [its project](../crates/aionios-cli/tests/experiments/aionios.json) to a scratch directory, launches itself as that project's adapter and exercises the whole CLI, including a second edition and a rollback.
 
 ```sh
-cargo build --locked -p aionios-cli --features experiments
-cargo build --locked -p aion-experiments --example bonus
-python3 tools/experiments-test/check.py
+cargo test --locked -p aionios-cli --features experiments --test experiments
 ```
 
-For a game, install the CLI at its pinned revision. Compile just the tools you need. From an engine checkout use `cargo install --locked --path crates/aionios-cli --features experiments`. `aionios --version` prints the engine revision the CLI was built from, or `local` for a build outside a Git checkout. Reading a catalog needs no game, device, renderer or clock, and the CLI is the optional `cli` feature of `aion-experiments`. Register [modules.experiments](../tools/experiments-test/aionios.json) in the game's `aionios.json`. Each target has a description, edition and adapter argument vector. The CLI launches this trusted code in the project root directly, without a shell. Review unfamiliar adapters before running them.
+Built without the `experiments` feature the test prints why it skipped. `AIONIOS_CLI_REQUIRE=1` turns that skip into a failure, and any value other than unset, `0` or `1` fails the test.
+
+For a game, install the CLI at its pinned revision. Compile just the tools you need. From an engine checkout use `cargo install --locked --path crates/aionios-cli --features experiments`. `aionios --version` prints the engine revision the CLI was built from, or `local` for a build outside a Git checkout. Reading a catalog needs no game, device, renderer or clock, and the CLI is the optional `cli` feature of `aion-experiments`. Register `modules.experiments` in the game's `aionios.json`, as the [test project](../crates/aionios-cli/tests/experiments/aionios.json) does. Each target has a description, edition and adapter argument vector. The test adds its own adapter when it copies the project. The CLI launches this trusted code in the project root directly, without a shell. Review unfamiliar adapters before running them.
 
 ```sh
 aionios experiments list

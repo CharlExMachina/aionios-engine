@@ -1,6 +1,6 @@
 use aion_core::{Game, Runtime};
 use aion_experiments::{Report, Variant};
-use serde_json::json;
+use serde_json::{Value, json};
 const RINGS: [bool; 6] = [true, true, true, false, true, true];
 
 struct Bonus;
@@ -47,18 +47,17 @@ fn play(id: &str) -> Variant {
         evidence: json!({"score":game.state().total,"awards":points}),
     }
 }
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let value = match args.next().as_deref() {
-        Some("report") => json!(Report {
+pub fn respond(args: &[String]) -> Value {
+    match args[0].as_str() {
+        "report" => json!(Report {
             rules: Bonus::RULES.into(),
             reference: "flat".into(),
             fixture: json!({"hz":Bonus::TICK_HZ,"inputs":RINGS}),
             variants: ["streak", "flat"].map(play).into(),
         }),
-        Some("prove") => json!(play(&args.next().expect("expected variant ID"))),
-        Some("prepare") => {
-            let request: serde_json::Value = serde_json::from_reader(std::io::stdin()).unwrap();
+        "prove" => json!(play(&args[1])),
+        "prepare" => {
+            let request: Value = serde_json::from_reader(std::io::stdin()).unwrap();
             let reviews = request["evaluations"].as_array().unwrap();
             let mut html = String::from(
                 "<!doctype html><meta charset=utf-8><title>Bonus Run</title><h1>Ring scoring</h1>",
@@ -83,6 +82,5 @@ fn main() {
             json!({"player":"web","session":request["session"],"path":path})
         }
         _ => panic!("expected report, prepare or prove ID"),
-    };
-    println!("{value}");
+    }
 }
