@@ -4,7 +4,7 @@
 
 ## Device
 
-`device::Gpu::new` takes the system default Metal device and one command queue. There is no other API to fall back to. `Gpu::info` names the device. `Gpu::timestamps` says whether the device samples the `timestamp` counter set at stage boundaries. Shaders are Metal Shading Language source compiled at run time by `Gpu::library` with safe math (`MTLMathMode::Safe`), so NaN and infinities keep their IEEE meaning and a finiteness test is never folded away. Safe math needs macOS 15, and `Gpu::library` refuses to compile on older systems. No offline `metal` compiler and no shader translator is involved.
+`device::Gpu::new` takes the system default Metal device and one command queue. There is no other API to fall back to. `Gpu::info` names the device. `Gpu::timestamps` says whether the device samples the `timestamp` counter set at stage boundaries. Shaders are Metal Shading Language source compiled at run time by `Gpu::library` with relaxed math (`MTLMathMode::Relaxed`). The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with those functions or with the exponent bits. Setting a math mode needs macOS 15, and `Gpu::library` refuses to compile on older systems. No offline `metal` compiler and no shader translator is involved.
 
 Resources are created from the `Gpu` and belong to it. Every buffer, texture, sampler, library, pipeline, encoder and drawable records the `Gpu` that made it, and using it with another `Gpu`, whose command queue is not ordered with its own, is an error. Resources are cheap to clone:
 

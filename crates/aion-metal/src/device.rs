@@ -557,10 +557,10 @@ impl Gpu {
     pub fn library(&self, source: &str) -> Result<Library> {
         ensure!(
             objc2::available!(macos = 15.0),
-            "IEEE-safe Metal math needs macOS 15 or later"
+            "Metal math that keeps NaN and infinities needs macOS 15 or later"
         );
         let options = MTLCompileOptions::new();
-        options.setMathMode(MTLMathMode::Safe);
+        options.setMathMode(MTLMathMode::Relaxed);
         let raw = self
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
@@ -913,13 +913,15 @@ mod tests {
     }
 
     #[test]
-    fn libraries_keep_ieee_nonfinite_semantics() {
+    fn libraries_keep_nan_and_infinity_through_arithmetic() {
         let gpu = Gpu::new().unwrap();
         let library = gpu
             .library(
                 "kernel void k(const device float* x [[buffer(0)]], device uint* out [[buffer(1)]], \
                  uint i [[thread_position_in_grid]]) { \
-                 out[i] = uint(x[i] != x[i]) | uint(metal::isinf(x[i])) << 1u | uint(metal::isfinite(x[i])) << 2u; }",
+                 float v = x[i]; \
+                 out[i] = uint(metal::isnan(v)) | uint(metal::isinf(v)) << 1u | uint(metal::isfinite(v)) << 2u \
+                 | uint(metal::isnan(v - v)) << 3u; }",
             )
             .unwrap();
         let kernel = gpu.compute_pipeline(&library, "k", &[0, 1]).unwrap();
@@ -943,7 +945,7 @@ mod tests {
             .iter()
             .map(|w| u32::from_le_bytes(*w))
             .collect();
-        assert_eq!(flags, [1, 2, 2, 4, 4]);
+        assert_eq!(flags, [9, 10, 10, 4, 4]);
     }
 
     #[test]
