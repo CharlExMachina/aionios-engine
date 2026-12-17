@@ -462,6 +462,10 @@ impl Gpu {
         Ok(buffer)
     }
 
+    pub fn pending(&self) -> u64 {
+        self.staged.borrow().bytes.len() as u64
+    }
+
     pub fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
         self.owns(buffer.owner)?;
         written(offset, bytes.len() as u64, buffer.size)?;
@@ -857,6 +861,18 @@ mod tests {
         let mut want = [0; 16];
         want[12..].copy_from_slice(&[1, 2, 3, 4]);
         assert_eq!(read(&gpu, &buffer), want);
+    }
+
+    #[test]
+    fn staged_bytes_stay_pending_until_a_submission_uploads_them() {
+        let gpu = Gpu::new().unwrap();
+        let buffer = gpu.buffer(16).unwrap();
+        assert_eq!(gpu.pending(), 0);
+        gpu.write(&buffer, 0, &[1; 4]).unwrap();
+        gpu.write(&buffer, 4, &[2; 4]).unwrap();
+        assert_eq!(gpu.pending(), 20);
+        gpu.submit(gpu.encoder().unwrap()).unwrap().wait().unwrap();
+        assert_eq!(gpu.pending(), 0);
     }
 
     #[test]
