@@ -79,11 +79,10 @@ The host writes `artifacts/profiles/ID/summary.json`. `inspect` verifies the sav
 
 ```sh
 cargo test --locked -p aion-profile
-cargo build --locked -p aionios-cli --features profile
-python3 tools/profile-test/check.py target/debug/aionios
+cargo test --locked -p aionios-cli --features profile --test profile
 ```
 
-The fixture checks unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
+The [CLI test](../crates/aionios-cli/tests/profile.rs) runs the `aionios` binary against a scratch project and launches itself as the game adapter. It checks unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. Built without the `profile` feature it prints why it skipped. `AIONIOS_CLI_REQUIRE=1` turns that skip into a failure, and any value other than unset, `0` or `1` fails the test. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
 
 ## Native Metal
 
