@@ -1,5 +1,5 @@
 use super::crate_dir;
-use super::syntax::{attrs, close};
+use super::syntax::{Meta, attrs, lists};
 use crate::files::{Kind, Tree};
 use crate::lex::{T, Tok, rust};
 use crate::{Finding, Rule, policy};
@@ -7,37 +7,24 @@ use crate::{Finding, Rule, policy};
 const MISSING_DOCS: &str = concat!("missing", "_docs");
 const DEPR_ATTR: &str = concat!("depre", "cated");
 
-fn banned(name: &str) -> bool {
-    matches!(
-        name,
-        "dead_code" | "unused" | "warnings" | "path_statements"
-    ) || name.starts_with("unused_")
-        || name.starts_with("unreachable_")
+fn reduces(m: &Meta<'_>) -> bool {
+    policy::REDUCED_LEVELS.contains(&m.path.as_str())
+        && m.list.iter().flatten().any(|lint| {
+            let (tool, name) = policy::lint_path(&lint.path);
+            policy::denied_lint(tool, name)
+        })
 }
 
 fn silences(t: &[Tok]) -> bool {
-    (0..t.len()).any(|k| {
-        (t[k].ident("allow") || t[k].ident("expect"))
-            && t.get(k + 1).is_some_and(|x| x.punct('('))
-            && {
-                let end = close(t, k + 1);
-                let group = &t[k + 2..end.min(t.len())];
-                group.iter().enumerate().any(|(n, x)| {
-                    x.kind == T::Ident
-                        && banned(&x.text)
-                        && !(n > 0 && group[n - 1].punct(':'))
-                        && !group.get(n + 1).is_some_and(|y| y.punct(':'))
-                })
-            }
-    })
+    lists(t).any(|m| reduces(&m))
 }
 
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     for u in tree.rust() {
         let t = &u.lexed.tokens;
         for a in attrs(t) {
-            let head = a.head(t);
-            if head == Some("ignore") || head == Some(DEPR_ATTR) || silences(a.body(t)) {
+            let m = a.meta(t);
+            if m.path == "ignore" || m.path == DEPR_ATTR || silences(a.body(t)) {
                 out.push(Finding::new(Rule::Suppress, &u.path, t[a.at].line));
             }
         }
@@ -62,14 +49,19 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     for (u, m) in tree.manifests() {
         for e in &m.entries {
             let k: Vec<&str> = e.key.iter().map(String::as_str).collect();
-            let (name, level) = match k.as_slice() {
-                ["lints", _, name] | ["workspace", "lints", _, name] => (*name, e.val.str()),
-                ["lints", _, name, "level"] | ["workspace", "lints", _, name, "level"] => {
-                    (*name, e.val.str())
-                }
+            let (tool, name) = match k.as_slice() {
+                ["lints", tool, name]
+                | ["workspace", "lints", tool, name]
+                | ["lints", tool, name, "level"]
+                | ["workspace", "lints", tool, name, "level"] => (*tool, *name),
                 _ => continue,
             };
-            if banned(name) && matches!(level, Some("allow" | "expect" | "warn")) {
+            let tool = if tool == "rust" { "rustc" } else { tool };
+            let reduced = e
+                .val
+                .str()
+                .is_some_and(|l| policy::REDUCED_LEVELS.contains(&l));
+            if reduced && policy::denied_lint(tool, name) {
                 out.push(Finding::new(Rule::Suppress, &u.path, e.line));
             }
         }
