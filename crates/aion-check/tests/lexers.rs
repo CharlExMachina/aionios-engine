@@ -30,7 +30,7 @@ impl Tree {
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
         );
         tree.write("crates/app/src/main.rs", "fn main() {}\n");
-        tree.write("README.md", "Scripts: run.sh, tool.py, tool.mjs.\n");
+        tree.write("README.md", "Scripts: run.sh, tool.mjs.\n");
         tree.expect(&[]);
         tree
     }
@@ -191,19 +191,6 @@ fn shell_lexed() {
     t.control(
         p,
         "#!/bin/sh\necho $# ${#x} ${x#y} $((2#101)) 'a#b' \"a#b\" foo#bar \\#\ncat <<EOF\n# not a comment\nEOF\n",
-    );
-}
-
-#[test]
-fn python_lexed() {
-    let t = Tree::new();
-    let p = "tool.py";
-    t.plant(p, "# a\nx = 1\n", &[1]);
-    t.plant(p, "\"\"\"a\"\"\"\nx = 1\n", &[1]);
-    t.plant(p, "def f():\n    '''a\n    b'''\n    return 1\n", &[2]);
-    t.control(
-        p,
-        "#!/usr/bin/env python3\nx = \"\"\"a # b\"\"\"\ny = rb'#' + f\"{x}#\"\nprint(x, (\n    \"\"\"c\"\"\"\n))\n",
     );
 }
 

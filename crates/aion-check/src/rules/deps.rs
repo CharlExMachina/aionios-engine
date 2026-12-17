@@ -236,7 +236,7 @@ fn scripts(tree: &Tree, out: &mut Vec<Finding>) {
     }
     for u in &tree.units {
         let ext = u.name().rsplit('.').next().unwrap_or("");
-        if !matches!(ext, "mjs" | "sh" | "py") {
+        if !matches!(ext, "mjs" | "sh") {
             continue;
         }
         let named = tree

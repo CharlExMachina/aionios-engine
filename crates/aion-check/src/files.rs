@@ -13,7 +13,6 @@ pub(crate) enum Kind {
     Wgsl,
     C,
     Shell,
-    Python,
     Toml,
     Json,
     Markup,
@@ -68,7 +67,6 @@ fn kind_of(ext: &str) -> Option<Kind> {
         "wgsl" => Kind::Wgsl,
         "c" => Kind::C,
         "sh" => Kind::Shell,
-        "py" => Kind::Python,
         "toml" => Kind::Toml,
         "json" => Kind::Json,
         "html" | "xml" | "svg" => Kind::Markup,
@@ -113,7 +111,6 @@ pub(crate) fn lex(kind: Kind, text: &str, bytes: &[u8]) -> Result<Lexed, u32> {
         Kind::Wgsl => lex::clike(text, true, false, 1),
         Kind::C => lex::clike(text, false, true, 1),
         Kind::Shell => lex::shell(text),
-        Kind::Python => lex::python(text),
         Kind::Toml => lex::toml(text),
         Kind::Json => {
             let parsed = crate::json::parse(bytes)?;

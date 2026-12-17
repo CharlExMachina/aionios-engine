@@ -114,14 +114,7 @@ fn revision(run: &str) -> bool {
 fn tokenized(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Rust
-            | Kind::Js
-            | Kind::Wgsl
-            | Kind::C
-            | Kind::Shell
-            | Kind::Python
-            | Kind::Toml
-            | Kind::Css
+        Kind::Rust | Kind::Js | Kind::Wgsl | Kind::C | Kind::Shell | Kind::Toml | Kind::Css
     )
 }
 

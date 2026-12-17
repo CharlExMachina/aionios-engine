@@ -139,6 +139,12 @@ fn c1_classification() {
     }
     t.remove("secret.md");
     t.expect(&[]);
+    for repo in [Repo::Game, Repo::Engine] {
+        Tree::new(repo).plant(
+            &[("tools/x.py", "print(1)\n")],
+            &[(Rule::Classify, "tools/x.py", 0)],
+        );
+    }
     let data: Vec<(String, String)> = ["bin", "webp", "png", "csv", "glb", "motion", "f64"]
         .iter()
         .map(|e| (format!("data/a.{e}"), format!("{e}\n")))
@@ -749,13 +755,6 @@ fn c8_gravestones() {
             "fn main() {{\n    let frames = [1];\n    {loop_head}&now in &frames {{\n        let _ = now;\n    }}\n}}\n"
         ),
     )]);
-    t.control(&[
-        (
-            "tools/x.py",
-            &format!("{loop_head}now in [1]:\n    print(now)\n"),
-        ),
-        ("x.md", "Run `python3 tools/x.py`.\n"),
-    ]);
     t.plant(
         &[(
             p,
@@ -955,17 +954,6 @@ fn c10_duplicates() {
 #[test]
 fn c2_language_comment_forms() {
     let t = Tree::new(Repo::Game);
-    t.plant(
-        &[
-            ("tools/x.py", "def f(): \"hidden\"\n\nf()\n"),
-            ("x.md", "Run `python3 tools/x.py`.\n"),
-        ],
-        &[(Rule::Comment, "tools/x.py", 1)],
-    );
-    t.control(&[
-        ("tools/x.py", "x = \"shown\"\nprint(x, {\"k\": \"v\"})\n"),
-        ("x.md", "Run `python3 tools/x.py`.\n"),
-    ]);
     t.plant(
         &[
             ("tools/x.sh", "echo \"$(echo ok # hidden\n)\"\n"),

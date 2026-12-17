@@ -3,7 +3,7 @@ mod js;
 mod markup;
 mod rust;
 
-pub(crate) use hash::{dockerfile, gitfile, python, shell, text, toml};
+pub(crate) use hash::{dockerfile, gitfile, shell, text, toml};
 pub(crate) use js::js;
 pub(crate) use markup::{css, markdown, markup};
 pub(crate) use rust::rust;
