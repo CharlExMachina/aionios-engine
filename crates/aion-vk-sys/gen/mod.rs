@@ -54,7 +54,7 @@ pub struct Selection<'r> {
     pub types: BTreeSet<String>,
     pub enum_values: BTreeMap<String, Vec<EnumEntry>>,
     pub consts: Vec<(String, String, String, Source)>,
-    pub commands: Vec<(String, Vec<Source>)>,
+    pub commands: Vec<(String, Source)>,
     pub pfn_commands: BTreeSet<String>,
     pub extensions: Vec<&'r Extension>,
 }
@@ -144,8 +144,8 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
     }
 
     let mut wanted_types: Vec<(String, Source)> = Vec::new();
-    let mut commands: Vec<(String, Vec<Source>)> = Vec::new();
-    let mut command_pos: BTreeMap<String, usize> = BTreeMap::new();
+    let mut commands: Vec<(String, Source)> = Vec::new();
+    let mut command_seen: BTreeSet<String> = BTreeSet::new();
     let mut added_values: Vec<(String, EnumEntry)> = Vec::new();
     let mut consts: Vec<(String, String, String, Source)> = Vec::new();
     let mut const_names: BTreeSet<String> = BTreeSet::new();
@@ -195,12 +195,8 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
             wanted_types.push((t.clone(), src.clone()));
         }
         for c in &req.commands {
-            match command_pos.get(c) {
-                Some(&i) => commands[i].1.push(src.clone()),
-                None => {
-                    command_pos.insert(c.clone(), commands.len());
-                    commands.push((c.clone(), vec![src.clone()]));
-                }
+            if command_seen.insert(c.clone()) {
+                commands.push((c.clone(), src.clone()));
             }
         }
         for e in &req.enums {
@@ -259,16 +255,16 @@ pub fn select(reg: &Registry) -> Result<Selection<'_>, String> {
     }
 
     let mut pfn_commands: BTreeSet<String> = BTreeSet::new();
-    for (name, srcs) in &commands {
+    for (name, src) in &commands {
         let mut cur = name.clone();
         loop {
             pfn_commands.insert(cur.clone());
             match reg.commands.get(&cur) {
                 Some(Command::Alias(t)) => cur = t.clone(),
                 Some(Command::Def { ret, params }) => {
-                    wanted_types.push((ret.base.clone(), srcs[0].clone()));
+                    wanted_types.push((ret.base.clone(), src.clone()));
                     for p in params {
-                        wanted_types.push((p.ty.base.clone(), srcs[0].clone()));
+                        wanted_types.push((p.ty.base.clone(), src.clone()));
                     }
                     break;
                 }

@@ -493,11 +493,6 @@ fn emit_constants(ctx: &Ctx, abi: &mut Abi) -> String {
         .push("constant!(VK_HEADER_VERSION_COMPLETE);".into());
     abi.c.push("U(VK_HEADER_VERSION_COMPLETE)".into());
     for (name, rty, expr, _) in &ctx.sel.consts {
-        let rty = if rty == "&core::ffi::CStr" {
-            "&core::ffi::CStr".to_string()
-        } else {
-            rty.clone()
-        };
         writeln!(s, "pub const {name}: {rty} = {expr};").unwrap();
         match rty.as_str() {
             "&core::ffi::CStr" => abi.lines.push(format!("ext_name!({name});")),
