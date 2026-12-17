@@ -44,7 +44,7 @@ const fn finished(state: State) -> Option<bool> {
     }
 }
 
-pub fn period_ns(name: &str) -> f64 {
+pub(crate) fn period_ns(name: &str) -> f64 {
     if name.starts_with("Intel") {
         83.333
     } else {

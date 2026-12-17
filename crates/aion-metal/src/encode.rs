@@ -38,7 +38,7 @@ pub struct Pass<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
+pub(crate) enum State {
     Running,
     Done,
     Failed,
@@ -72,7 +72,7 @@ pub struct Completion {
     buffer: Raw<dyn MTLCommandBuffer>,
 }
 impl Completion {
-    pub fn state(&self) -> State {
+    pub(crate) fn state(&self) -> State {
         joined(
             self.upload.as_ref().map(|u| state(u.status())),
             state(self.buffer.status()),
@@ -244,7 +244,7 @@ impl Encoder {
         }
     }
 
-    pub fn completion(&self) -> Completion {
+    pub(crate) fn completion(&self) -> Completion {
         Completion {
             upload: None,
             buffer: self.buffer.clone(),

@@ -207,7 +207,6 @@ pub fn check(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelFormat {
     Rgba16Float,
-    Rgba32Float,
     Rgba8,
     Bgra8,
     Rgb10A2,
@@ -216,7 +215,6 @@ impl PixelFormat {
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
             Self::Rgba16Float => 8,
-            Self::Rgba32Float => 16,
             Self::Rgba8 | Self::Bgra8 | Self::Rgb10A2 => 4,
         }
     }
@@ -265,9 +263,6 @@ pub fn decode(
             let v: [f32; 4] = match format {
                 PixelFormat::Rgba16Float => std::array::from_fn(|i| {
                     half::f16::from_le_bytes([px[i * 2], px[i * 2 + 1]]).to_f32()
-                }),
-                PixelFormat::Rgba32Float => std::array::from_fn(|i| {
-                    f32::from_le_bytes([px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]])
                 }),
                 PixelFormat::Rgba8 => std::array::from_fn(|i| f32::from(px[i]) / 255.),
                 PixelFormat::Bgra8 => {
@@ -597,14 +592,6 @@ mod tests {
         assert_eq!(
             decode(&half, 1, 1, 8, PixelFormat::Rgba16Float).unwrap()[0],
             [1.5, -2., 0.25, 1.]
-        );
-        let full: Vec<u8> = [3.25f32, 0., 1e-3, 1.]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        assert_eq!(
-            decode(&full, 1, 1, 16, PixelFormat::Rgba32Float).unwrap()[0],
-            [3.25, 0., 1e-3, 1.]
         );
         assert_eq!(
             decode(&data, 4, 2, 12, PixelFormat::Rgba8),
