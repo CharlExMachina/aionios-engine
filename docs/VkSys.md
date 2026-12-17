@@ -1,6 +1,6 @@
 # Raw Vulkan bindings
 
-`aion-vk-sys` holds raw Vulkan 1.4 bindings generated in-tree from the pinned Khronos registry (`crates/aion-vk-sys/registry/vk.xml`, Vulkan 1.4.363). It has no runtime dependencies and no link-time dependency on Vulkan. `VulkanLibrary::load` opens `libvulkan.so.1` with `dlopen`, and every command is reached through a dispatch table (`VkEntryFn`, `VkInstanceFn`, `VkDeviceFn`). The public API is raw `unsafe`. Only boundary crates on the unsafe allowlist may depend on it. Building, testing and updating the registry are described in the crate [README](../crates/aion-vk-sys/README.md) and the [registry README](../crates/aion-vk-sys/registry/README.md).
+`aion-vk-sys` holds raw Vulkan 1.4 bindings generated in-tree from the pinned Khronos registry (`crates/aion-vk-sys/registry/vk.xml`, Vulkan 1.4.363). It has no runtime dependencies and no link-time dependency on Vulkan. `VulkanLibrary::load` opens `libvulkan.so.1` with `dlopen`, and every command is reached through a dispatch table (`VkEntryFn`, `VkInstanceFn`, `VkDeviceFn`). The public API is raw `unsafe`. No other crate depends on it until `aion-vulkan` wraps it. Building, testing and updating the registry are described in the crate [README](../crates/aion-vk-sys/README.md) and the [registry README](../crates/aion-vk-sys/registry/README.md).
 
 ## What is generated
 
