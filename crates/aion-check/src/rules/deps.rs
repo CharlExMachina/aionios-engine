@@ -94,8 +94,14 @@ fn pins(tree: &Tree, out: &mut Vec<Finding>) {
                 .get("toolchain")
                 .and_then(|t| t.get("revision"))
                 .and_then(json::Value::str);
-            if let Some((rev, line)) = rev {
-                revs.push((rev.to_string(), &u.path, line));
+            let root = u.path == "aionios.json";
+            match rev {
+                Some((rev, line)) if root && !full_rev(rev) => {
+                    out.push(Finding::new(Rule::Dependency, &u.path, line))
+                }
+                Some((rev, line)) => revs.push((rev.to_string(), &u.path, line)),
+                None if root => out.push(Finding::new(Rule::Dependency, &u.path, 0)),
+                None => {}
             }
         }
     }

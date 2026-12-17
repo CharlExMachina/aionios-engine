@@ -1618,6 +1618,45 @@ fn c9_engine_pins() {
             &format!("{{\"toolchain\": {{\"revision\": \"{rev}\"}}}}\n"),
         ),
     ]);
+    let locked = lock(&format!("git+{ENGINE_REV}?rev={rev}#{rev}"));
+    let project = |field: &str, extra: &[(&str, &str)], want: &[(Rule, &str, u32)]| {
+        let json = format!("{{\"schema\": 1{field}}}\n");
+        let mut files = vec![
+            ("crates/app/Cargo.toml", pinned.as_str()),
+            main,
+            ("Cargo.lock", locked.as_str()),
+            ("aionios.json", json.as_str()),
+        ];
+        files.extend(extra);
+        g.plant(&files, want);
+    };
+    let revision = |r: &str| format!(", \"toolchain\": {{\"revision\": \"{r}\"}}");
+    for field in [
+        "",
+        ", \"toolchain\": null",
+        ", \"toolchain\": {\"revision\": null}",
+    ] {
+        project(field, &[], &[(Rule::Dependency, "aionios.json", 0)]);
+    }
+    project(
+        &revision(&rev[..12]),
+        &[],
+        &[(Rule::Dependency, "aionios.json", 1)],
+    );
+    project(
+        &revision(&"b".repeat(40)),
+        &[],
+        &[
+            (Rule::Dependency, "Cargo.lock", 3),
+            (Rule::Dependency, "aionios.json", 1),
+            (Rule::Dependency, "crates/app/Cargo.toml", 10),
+        ],
+    );
+    project(
+        &revision(&rev),
+        &[("tests/fixture/aionios.json", "{\"schema\": 1}\n")],
+        &[],
+    );
     for source in [
         format!("git+{ENGINE_REV}#{rev}"),
         format!("git+{ENGINE_REV}?rev={rev}#{}", "b".repeat(40)),
