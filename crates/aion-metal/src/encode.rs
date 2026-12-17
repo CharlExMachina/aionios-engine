@@ -16,7 +16,7 @@ use objc2_metal::{
     MTLRenderPassSampleBufferAttachmentDescriptor, MTLRenderPipelineColorAttachmentDescriptor,
     MTLRenderPipelineDescriptor, MTLScissorRect, MTLSize, MTLStoreAction, MTLViewport, MTLWinding,
 };
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Load {
@@ -42,6 +42,7 @@ pub(crate) enum State {
     Running,
     Done,
     Failed,
+    Abandoned,
 }
 
 pub(crate) const fn state(status: MTLCommandBufferStatus) -> State {
@@ -55,6 +56,7 @@ pub(crate) const fn state(status: MTLCommandBufferStatus) -> State {
 const fn joined(upload: Option<State>, work: State) -> State {
     match (upload, work) {
         (Some(State::Failed), _) | (_, State::Failed) => State::Failed,
+        (_, State::Abandoned) => State::Abandoned,
         (Some(State::Running), _) | (_, State::Running) => State::Running,
         _ => State::Done,
     }
@@ -70,13 +72,22 @@ fn failure(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> String {
 pub struct Completion {
     upload: Option<Raw<dyn MTLCommandBuffer>>,
     buffer: Raw<dyn MTLCommandBuffer>,
+    encoder: Weak<()>,
 }
 impl Completion {
     pub(crate) fn state(&self) -> State {
-        joined(
-            self.upload.as_ref().map(|u| state(u.status())),
-            state(self.buffer.status()),
-        )
+        let status = self.buffer.status();
+        let work =
+            if status == MTLCommandBufferStatus::NotEnqueued && self.encoder.strong_count() == 0 {
+                State::Abandoned
+            } else {
+                state(status)
+            };
+        joined(self.upload.as_ref().map(|u| state(u.status())), work)
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        std::ptr::eq(&*self.buffer, &*other.buffer)
     }
     pub fn wait(&self) -> Result<()> {
         ensure!(
@@ -105,6 +116,7 @@ pub struct Encoder {
     buffer: Raw<dyn MTLCommandBuffer>,
     pub(crate) owner: u64,
     open: Option<Raw<dyn MTLCommandEncoder>>,
+    alive: Rc<()>,
 }
 
 pub(crate) fn color_attachment(
@@ -225,6 +237,7 @@ impl Encoder {
             buffer,
             owner,
             open: None,
+            alive: Rc::new(()),
         })
     }
 
@@ -241,6 +254,7 @@ impl Encoder {
         Completion {
             upload,
             buffer: self.buffer.clone(),
+            encoder: Rc::downgrade(&self.alive),
         }
     }
 
@@ -248,6 +262,7 @@ impl Encoder {
         Completion {
             upload: None,
             buffer: self.buffer.clone(),
+            encoder: Rc::downgrade(&self.alive),
         }
     }
 
@@ -305,14 +320,18 @@ impl Encoder {
             depth.setClearDepth(1.);
             depth.setStoreAction(MTLStoreAction::DontCare);
         }
-        if let Some(t) = &pass.timestamps {
+        let stamps = pass.timestamps.as_ref().and_then(|t| Some((t, t.next()?)));
+        if let Some((_, (samples, pair))) = &stamps {
             let a = sample_attachment(&desc);
-            a.setSampleBuffer(Some(t.samples));
-            sample_pass_edges(&a, t.start, t.end);
+            a.setSampleBuffer(Some(samples));
+            sample_pass_edges(&a, 2 * pair, 2 * pair + 1);
         }
         let encoder =
             objc2::rc::autoreleasepool(|_| self.buffer.renderCommandEncoderWithDescriptor(&desc))
                 .context("Metal refused a render pass")?;
+        if let Some((t, _)) = stamps {
+            t.attach(self.completion());
+        }
         self.open = Some(ProtocolObject::from_retained(encoder.clone()));
         Ok(RenderPass {
             target: Shape {
@@ -769,6 +788,7 @@ mod tests {
             (Some(Failed), Done, Failed),
             (Some(Failed), Running, Failed),
             (Some(Running), Failed, Failed),
+            (None, Abandoned, Abandoned),
         ] {
             assert_eq!(joined(upload, work), want, "{upload:?} {work:?}");
         }
@@ -786,5 +806,22 @@ mod tests {
         ] {
             assert_eq!(state(s), State::Running);
         }
+    }
+
+    #[test]
+    fn an_encoder_dropped_before_commit_abandons_its_work() {
+        let gpu = crate::device::Gpu::new().unwrap();
+        let kept = gpu.encoder().unwrap();
+        let dropped = gpu.encoder().unwrap();
+        let (open, gone) = (kept.completion(), dropped.completion());
+        assert!(open.same(&kept.completion()) && !open.same(&gone));
+        drop(dropped);
+        assert_eq!(
+            (open.state(), gone.state()),
+            (State::Running, State::Abandoned)
+        );
+        let done = gpu.submit(kept).unwrap();
+        done.wait().unwrap();
+        assert_eq!((open.state(), done.state()), (State::Done, State::Done));
     }
 }

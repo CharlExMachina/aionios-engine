@@ -100,22 +100,22 @@ const SITES: &[(&str, &str, &str)] = &[
     (
         "src/encode.rs",
         "sample_attachment",
-        "a_full_ring_skips_frames_and_an_extra_pass_marks_the_frame_incomplete",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
     ),
     (
         "src/encode.rs",
         "sample_pass_edges",
-        "a_full_ring_skips_frames_and_an_extra_pass_marks_the_frame_incomplete",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
     ),
     (
         "src/timing.rs",
         "describe_samples",
-        "a_full_ring_skips_frames_and_an_extra_pass_marks_the_frame_incomplete",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
     ),
     (
         "src/timing.rs",
         "resolved",
-        "a_full_ring_skips_frames_and_an_extra_pass_marks_the_frame_incomplete",
+        "metal_timestamps_cover_split_submissions_and_a_full_ring",
     ),
 ];
 

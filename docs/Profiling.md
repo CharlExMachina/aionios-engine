@@ -93,8 +93,10 @@ Negotiate the display at launch and again when screens or available HDR headroom
 Create a [GpuTimer](../crates/aion-metal/src/timing.rs) only when profiling. For each draw:
 
 1. Call `begin` with a unique frame ID. If the ring is full, draw normally and record a missing sample.
-2. Supply `pass` timestamps to every render pass in submission order. Call `resolve` with the final encoder, then submit it.
+2. Supply `pass` timestamps to every render pass in submission order, then call `resolve` and submit the frame's encoders.
 3. Poll `collect_with` asynchronously. Join results to frames by ID. At the end call `drain`. A failed command buffer, incomplete coverage or invalid counter cannot yield a successful frame budget.
+
+`GpuTimer::new` returns why timing is off (`timing::Off`: no stage-boundary timestamps, a pass count outside 1 to `MAX_PASSES`, or a counter sample buffer Metal refused). Record the reason and keep drawing untimed.
 
 The total spans the first GPU start and last GPU end. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, repeat the same commands with `finish_isolated_pass` after each pass. Keep this second run out of the frame budget. Each in-flight slot owns its own counter sample buffer. Counters are read only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
 

@@ -37,9 +37,8 @@ fragment float4 fs(Input input [[stage_in]]) {
 
     pub fn run() -> Result<()> {
         let gpu = Gpu::new()?;
-        let Some(mut timer) = GpuTimer::new(&gpu, 2) else {
-            anyhow::bail!("No GPU timestamps on {}", gpu.info.name)
-        };
+        let mut timer = GpuTimer::new(&gpu, 2)
+            .map_err(|off| anyhow::anyhow!("no GPU timing on {}: {off}", gpu.info.name))?;
         let format = Format::Rgba16Float;
         let target = gpu.texture(TextureDesc {
             width: 384,
@@ -93,7 +92,7 @@ fragment float4 fs(Input input [[stage_in]]) {
                         timing::finish_isolated_pass(&gpu, &mut encoder)?;
                     }
                 }
-                timer.resolve(&encoder);
+                timer.resolve();
                 gpu.submit(encoder)?;
 
                 index += 1;
