@@ -100,16 +100,17 @@ fn third_party(u: &Unit) -> Vec<u32> {
         }
     }
     for a in attrs(t) {
-        let m = a.meta(t);
-        let last = m.path.rsplit("::").next().unwrap_or("");
-        if policy::UNSAFE_ATTRS.contains(&last) {
-            out.push(t[a.at].line);
-        }
-        if m.path == "derive" {
-            for d in m.list.iter().flatten() {
-                let name = d.path.rsplit("::").next().unwrap_or("");
-                if policy::UNSAFE_DERIVES.contains(&name) {
-                    out.push(d.line());
+        for m in a.applied(t) {
+            let last = m.path.rsplit("::").next().unwrap_or("");
+            if policy::UNSAFE_ATTRS.contains(&last) {
+                out.push(t[a.at].line);
+            }
+            if m.path == "derive" {
+                for d in m.list.iter().flatten() {
+                    let name = d.path.rsplit("::").next().unwrap_or("");
+                    if policy::UNSAFE_DERIVES.contains(&name) {
+                        out.push(d.line());
+                    }
                 }
             }
         }

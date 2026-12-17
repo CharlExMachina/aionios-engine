@@ -27,7 +27,7 @@ pub(crate) struct Meta<'a> {
     pub(crate) toks: &'a [Tok],
 }
 
-impl Meta<'_> {
+impl<'a> Meta<'a> {
     pub(crate) fn names(&self) -> Vec<&str> {
         self.list
             .iter()
@@ -42,6 +42,15 @@ impl Meta<'_> {
 
     pub(crate) fn is_word(&self, name: &str) -> bool {
         self.path == name && self.list.is_none() && self.value.is_none()
+    }
+
+    pub(crate) fn applied(self) -> Vec<Meta<'a>> {
+        match self.list {
+            Some(list) if self.path == "cfg_attr" => {
+                list.into_iter().skip(1).flat_map(Meta::applied).collect()
+            }
+            list => vec![Meta { list, ..self }],
+        }
     }
 }
 
@@ -125,6 +134,10 @@ impl Attr {
 
     pub(crate) fn meta<'a>(&self, t: &'a [Tok]) -> Meta<'a> {
         meta(self.body(t))
+    }
+
+    pub(crate) fn applied<'a>(&self, t: &'a [Tok]) -> Vec<Meta<'a>> {
+        self.meta(t).applied()
     }
 }
 

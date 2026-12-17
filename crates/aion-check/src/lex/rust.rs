@@ -1,4 +1,5 @@
 use super::{Doc, Lexed, Src, T, block, ident_char, ident_start, quoted};
+use crate::rules::syntax::attrs;
 
 fn own_line(s: &Src, i: usize) -> bool {
     let mut k = i;
@@ -104,23 +105,11 @@ pub(crate) fn rust(text: &str) -> Lexed {
         s.tok_at(T::Punct, ch.to_string(), line, i);
         i += 1;
     }
-    let mut docs = Vec::new();
-    let t = &s.tokens;
-    for k in 0..t.len() {
-        if !t[k].punct('#') {
-            continue;
-        }
-        let open = if t.get(k + 1).is_some_and(|x| x.punct('!')) {
-            k + 2
-        } else {
-            k + 1
-        };
-        if t.get(open).is_some_and(|x| x.punct('['))
-            && t.get(open + 1).is_some_and(|x| x.ident("doc"))
-        {
-            docs.push(t[k].line);
-        }
-    }
+    let docs: Vec<u32> = attrs(&s.tokens)
+        .iter()
+        .filter(|a| a.applied(&s.tokens).iter().any(|m| m.path == "doc"))
+        .map(|a| s.tokens[a.at].line)
+        .collect();
     s.comments.extend(docs);
     s.done()
 }

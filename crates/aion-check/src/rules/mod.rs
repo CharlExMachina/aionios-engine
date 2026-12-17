@@ -6,7 +6,7 @@ mod marker;
 pub(crate) mod reach;
 mod scope;
 mod suppress;
-mod syntax;
+pub(crate) mod syntax;
 mod unsafety;
 
 use crate::Finding;

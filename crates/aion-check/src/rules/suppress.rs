@@ -23,8 +23,11 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     for u in tree.rust() {
         let t = &u.lexed.tokens;
         for a in attrs(t) {
-            let m = a.meta(t);
-            if m.path == "ignore" || m.path == DEPR_ATTR || silences(a.body(t)) {
+            let marked = a
+                .applied(t)
+                .iter()
+                .any(|m| m.path == "ignore" || m.path == DEPR_ATTR);
+            if marked || silences(a.body(t)) {
                 out.push(Finding::new(Rule::Suppress, &u.path, t[a.at].line));
             }
         }

@@ -187,6 +187,28 @@ fn c2_comment_exemptions_and_outputs() {
         &[("crates/app/src/generated.rs", "// a\nconst A: u8 = 1;\n")],
         &[(Rule::Comment, "crates/app/src/generated.rs", 1)],
     );
+    let main = "crates/app/src/main.rs";
+    for cond in ["target_os = \"linux\"", "feature = \"gpu\""] {
+        t.plant(
+            &[(
+                main,
+                &format!("fn main() {{}}\n#[cfg_attr({cond}, doc = \"Linux interface\")]\npub fn f() {{}}\n"),
+            )],
+            &[(Rule::Comment, main, 2)],
+        );
+        t.control(&[(
+            main,
+            &format!("fn main() {{}}\n#[cfg_attr({cond}, inline)]\nfn f() {{}}\n"),
+        )]);
+    }
+    t.plant(
+        &[(
+            main,
+            "fn main() {}\n#[cfg_attr(unix, cfg_attr(target_arch = \"x86_64\", doc(hidden)))]\npub fn f() {}\n",
+        )],
+        &[(Rule::Comment, main, 2)],
+    );
+    t.control(&[(main, "fn main() {}\n#[cfg_attr(doc, inline)]\nfn f() {}\n")]);
 }
 
 #[test]
@@ -341,6 +363,33 @@ fn c3_macros_and_dependencies() {
     );
     g.plant(
         &[(p, "fn main() {}\n#[wasm_bindgen]\nfn f() {}\n")],
+        &[(Rule::Unsafe, p, 2)],
+    );
+    for cond in ["target_os = \"linux\"", "feature = \"gpu\""] {
+        g.plant(
+            &[(
+                p,
+                &format!("fn main() {{}}\n#[derive(Clone, Copy)]\n#[cfg_attr({cond}, derive(bytemuck::Pod, bytemuck::Zeroable))]\nstruct A;\n"),
+            )],
+            &[(Rule::Unsafe, p, 3), (Rule::Unsafe, p, 3)],
+        );
+        g.plant(
+            &[(
+                p,
+                &format!("fn main() {{}}\n#[cfg_attr({cond}, wasm_bindgen)]\nfn f() {{}}\n"),
+            )],
+            &[(Rule::Unsafe, p, 2)],
+        );
+        g.control(&[(
+            p,
+            &format!("fn main() {{}}\n#[cfg_attr({cond}, derive(Debug))]\nstruct A;\n"),
+        )]);
+    }
+    g.plant(
+        &[(
+            p,
+            "fn main() {}\n#[cfg_attr(unix, cfg_attr(target_arch = \"wasm32\", derive(bytemuck::Pod)))]\nstruct A;\n",
+        )],
         &[(Rule::Unsafe, p, 2)],
     );
 }
@@ -622,6 +671,34 @@ fn c5_suppressions() {
         p,
         "#![allow(clippy::arithmetic_side_effects)]\n#[allow(non_camel_case_types)]\nstruct a_b;\nfn main() {}\n",
     )]);
+    let depr = join(&["depre", "cated"]);
+    for cond in ["target_os = \"linux\"", "feature = \"gpu\""] {
+        t.plant(
+            &[(
+                p,
+                &format!("fn main() {{}}\n#[test]\n#[cfg_attr({cond}, ignore = \"requires a GPU\")]\nfn t() {{}}\n"),
+            )],
+            &[(Rule::Suppress, p, 3)],
+        );
+        t.plant(
+            &[(
+                p,
+                &format!("fn main() {{}}\n#[cfg_attr({cond}, {depr})]\nfn f() {{}}\n"),
+            )],
+            &[(Rule::Suppress, p, 2), (Rule::Gravestone, p, 2)],
+        );
+        t.control(&[(
+            p,
+            &format!("fn main() {{}}\n#[test]\n#[cfg_attr({cond}, should_panic)]\nfn t() {{\n    panic!()\n}}\n"),
+        )]);
+    }
+    t.plant(
+        &[(
+            p,
+            "fn main() {}\n#[test]\n#[cfg_attr(unix, cfg_attr(target_arch = \"x86_64\", ignore))]\nfn t() {}\n",
+        )],
+        &[(Rule::Suppress, p, 3)],
+    );
 }
 
 #[test]
