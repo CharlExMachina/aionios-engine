@@ -1,7 +1,8 @@
-use crate::files::{Kind, Tree, Unit};
+use crate::files::{Kind, Tree, Unit, resolve};
 use crate::lex::T;
 use crate::words::{Word, runs, words};
-use crate::{Finding, Rule, policy};
+use crate::{Finding, Repo, Rule, policy};
+use std::collections::{BTreeMap, BTreeSet};
 
 const PHRASES: &[&[&str]] = &[
     &["leg", "acy"],
@@ -110,24 +111,6 @@ fn revision(run: &str) -> bool {
         && run.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-fn resolve(dir: &str, target: &str) -> Option<String> {
-    let mut parts: Vec<&str> = if dir.is_empty() {
-        Vec::new()
-    } else {
-        dir.split('/').collect()
-    };
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    Some(parts.join("/"))
-}
-
 fn tokenized(kind: Kind) -> bool {
     matches!(
         kind,
@@ -142,56 +125,145 @@ fn tokenized(kind: Kind) -> bool {
     )
 }
 
-fn registry_names(tree: &Tree) -> Vec<Vec<String>> {
-    let Some(xml) = tree.units.iter().find(|u| u.pinned) else {
-        return Vec::new();
-    };
+fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!(" {name}=\"");
+    let at = tag.find(&key)? + key.len();
+    tag[at..].split('"').next()
+}
+
+fn elements(xml: &str) -> impl Iterator<Item = &str> {
+    xml.split('<')
+        .skip(1)
+        .map(|e| e.split('>').next().unwrap_or(""))
+}
+
+fn upper_words(camel: &str) -> Vec<String> {
+    let c: Vec<char> = camel.chars().collect();
     let mut out = Vec::new();
+    let mut cur = String::new();
+    for k in 0..c.len() {
+        let boundary = k > 0 && {
+            let (p, ch) = (c[k - 1], c[k]);
+            (ch.is_ascii_uppercase() && (p.is_ascii_lowercase() || p.is_ascii_digit()))
+                || (ch.is_ascii_digit() && p.is_ascii_alphabetic())
+                || (ch.is_ascii_uppercase()
+                    && p.is_ascii_uppercase()
+                    && c.get(k + 1).is_some_and(|n| n.is_ascii_lowercase()))
+        };
+        if boundary && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur).to_ascii_uppercase());
+        }
+        cur.push(c[k]);
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_ascii_uppercase());
+    }
+    out
+}
+
+fn projection(ty: &str, value: &str, bitmask: bool, tags: &[&str]) -> String {
+    let tag = tags
+        .iter()
+        .filter(|t| {
+            ty.len() > t.len()
+                && ty.ends_with(*t)
+                && ty[..ty.len() - t.len()]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+        .max_by_key(|t| t.len())
+        .copied();
+    let mut base = ty.strip_prefix("Vk").unwrap_or(ty).to_string();
+    if let Some(t) = tag {
+        base.truncate(base.len() - t.len());
+    }
+    let tw = upper_words(&base.replacen("FlagBits", "", 1));
+    let mut vw: Vec<&str> = value.split('_').collect();
+    if vw.first() == Some(&"VK") {
+        vw.remove(0);
+    }
+    if tag.is_some_and(|t| vw.len() > 1 && vw.last() == Some(&t)) {
+        vw.pop();
+    }
+    if bitmask && vw.len() > 1 && vw.last() == Some(&"BIT") {
+        vw.pop();
+    }
+    let full = vw.len() > tw.len() && tw.iter().zip(&vw).all(|(a, b)| a == b);
+    let rest = if full { &vw[tw.len()..] } else { &vw[..] };
+    let name = rest.join("_");
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        let prefix = if full {
+            tw.last().cloned().unwrap_or_default()
+        } else {
+            "VALUE".into()
+        };
+        return format!("{prefix}_{name}");
+    }
+    name
+}
+
+fn registry_symbols(tree: &Tree) -> BTreeSet<String> {
+    let Some(xml) = tree.units.iter().find(|u| u.pinned) else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
     for (open, close) in [("name=\"", "\""), ("<name>", "</name>")] {
-        let mut rest = xml.text.as_str();
-        while let Some(at) = rest.find(open) {
-            rest = &rest[at + open.len()..];
-            let Some(end) = rest.find(close) else {
-                break;
-            };
-            out.push(words(&rest[..end]).into_iter().map(|w| w.text).collect());
-            rest = &rest[end..];
+        for piece in xml.text.split(open).skip(1) {
+            if let Some((name, _)) = piece.split_once(close) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    let tags: Vec<&str> = elements(&xml.text)
+        .filter(|e| e.starts_with("tag "))
+        .filter_map(|e| attr(e, "name"))
+        .collect();
+    let mut kinds: BTreeMap<&str, bool> = BTreeMap::new();
+    for e in elements(&xml.text).filter(|e| e.starts_with("enums ")) {
+        if let (Some(name), Some(kind @ ("enum" | "bitmask"))) = (attr(e, "name"), attr(e, "type"))
+        {
+            kinds.insert(name, kind == "bitmask");
+        }
+    }
+    let mut block: Option<&str> = None;
+    for e in elements(&xml.text) {
+        if e.starts_with("enums ") {
+            block = attr(e, "name");
+        } else if e.starts_with("/enums") {
+            block = None;
+        } else if e.starts_with("enum ")
+            && let Some(value) = attr(e, "name")
+            && let Some(ty) = attr(e, "extends").or(block)
+            && let Some(&bitmask) = kinds.get(ty)
+        {
+            out.insert(projection(ty, value, bitmask, &tags));
         }
     }
     out
 }
 
-fn from_registry(tree: &Tree, path: &str) -> bool {
-    policy::generated(tree.repo)
-        .iter()
-        .any(|(g, i)| path.starts_with(g) && policy::VK_XML.starts_with(i))
-}
-
-fn registry_word(text: &str, names: &[Vec<String>]) -> bool {
-    let ws: Vec<String> = words(text).into_iter().map(|w| w.text).collect();
-    !ws.is_empty()
-        && names
-            .iter()
-            .any(|n| n.windows(ws.len()).any(|w| w == ws.as_slice()))
-}
-
-fn phrase_lines(u: &Unit, phrases: &[Vec<Pat>], registry: Option<&[Vec<String>]>) -> Vec<u32> {
+fn phrase_lines(u: &Unit, phrases: &[Vec<Pat>], registry: Option<&BTreeSet<String>>) -> Vec<u32> {
     if !tokenized(u.kind) {
         return hits(&words(&u.lexed.code), phrases);
     }
-    u.lexed
+    let tokens = u
+        .lexed
         .tokens
         .iter()
         .filter(|x| x.kind == T::Ident || x.kind == T::Str)
+        .filter(|x| !(x.kind == T::Ident && registry.is_some_and(|r| r.contains(&x.text))))
         .flat_map(|x| {
-            let found = hits(&words(&x.text), phrases);
-            let pinned = !found.is_empty() && registry.is_some_and(|n| registry_word(&x.text, n));
-            found
+            hits(&words(&x.text), phrases)
                 .into_iter()
-                .filter(move |_| !pinned)
                 .map(move |l| x.line + l - 1)
-        })
-        .collect()
+        });
+    let docs = u.lexed.docs.iter().flat_map(|d| {
+        hits(&words(&d.text), phrases)
+            .into_iter()
+            .map(move |_| d.line)
+    });
+    tokens.chain(docs).collect()
 }
 
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
@@ -200,12 +272,14 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     phrases.extend(compile(ATTRIBUTIONS));
     let base = BASE.concat();
     let orig = ORIG.concat();
-    let registry = registry_names(tree);
+    let registry = registry_symbols(tree);
     for u in &tree.units {
         if u.kind == Kind::Data || u.pinned || u.lockfile() {
             continue;
         }
-        let pinned_names = from_registry(tree, &u.path).then_some(registry.as_slice());
+        let pinned_names = (tree.repo == Repo::Engine
+            && policy::VK_GENERATED_FILES.contains(&u.path.as_str()))
+        .then_some(&registry);
         for line in phrase_lines(u, &phrases, pinned_names) {
             out.push(Finding::new(Rule::Gravestone, &u.path, line));
         }
