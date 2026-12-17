@@ -134,7 +134,7 @@ mod appkit {
             "host clock went backwards"
         );
         for hdr in [false, true] {
-            presents_a_drawable(&window, hdr)?;
+            presents_a_drawable(&mut window, hdr)?;
         }
         window.close();
         ensure!(!window.is_open(), "window still open after close");
@@ -142,7 +142,21 @@ mod appkit {
         Ok(())
     }
 
-    fn presents_a_drawable(window: &window::Window, hdr: bool) -> Result<()> {
+    fn acquire(window: &mut window::Window, which: &str) -> Result<window::Drawable> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match window.acquire()? {
+                window::Acquire::Ready(d) => return Ok(d),
+                _ if std::time::Instant::now() < deadline => {
+                    window.poll(|_| {});
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                _ => anyhow::bail!("no {which} drawable within two seconds"),
+            }
+        }
+    }
+
+    fn presents_a_drawable(window: &mut window::Window, hdr: bool) -> Result<()> {
         let gpu = Gpu::new()?;
         let prefs = Preferences {
             hdr,
@@ -175,16 +189,7 @@ mod appkit {
             .collect();
         gpu.write_texture(&scene, 0, &half)?;
         let pass = PresentPass::new(&gpu, &out)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let drawable = loop {
-            match window.acquire()? {
-                window::Acquire::Ready(d) => break d,
-                _ if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                _ => anyhow::bail!("no drawable within two seconds"),
-            }
-        };
+        let drawable = acquire(window, "a")?;
         ensure!(
             (drawable.target().width(), drawable.target().height()) == (w, h)
                 && drawable.target().format() == out.format,
@@ -206,15 +211,7 @@ mod appkit {
             drawable.present(&Gpu::new()?).is_err(),
             "a drawable was presented on another Gpu's queue"
         );
-        let drawable = loop {
-            match window.acquire()? {
-                window::Acquire::Ready(d) => break d,
-                _ if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                _ => anyhow::bail!("no second drawable within two seconds"),
-            }
-        };
+        let drawable = acquire(window, "a second")?;
         let mut encoder = gpu.encoder()?;
         pass.draw(&mut encoder, drawable.target(), &scene, None, None)?;
         gpu.submit(encoder)?;
