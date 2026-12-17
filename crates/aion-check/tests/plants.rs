@@ -989,14 +989,41 @@ fn c9_dependencies() {
             ],
             &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
         );
-        g.control(&[
-            ("Cargo.toml", &render),
-            (
-                "crates/app/Cargo.toml",
-                &inherits.replace("\"app\"", "\"whisker-metal\""),
-            ),
-            uses,
-        ]);
+        g.plant(
+            &[
+                ("Cargo.toml", &render),
+                (
+                    "crates/app/Cargo.toml",
+                    &inherits.replace("\"app\"", "\"whisker-metal\""),
+                ),
+                uses,
+            ],
+            &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+        );
+    }
+    for banned in ["wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"] {
+        let ident = banned.replace('-', "_");
+        let main = format!("use {ident} as _;\nfn main() {{}}\n");
+        for package in ["app", "aion-metal", "aion-capture-gpu", "whisker-metal"] {
+            g.plant(
+                &[
+                    (
+                        "crates/app/Cargo.toml",
+                        &format!("{APP}\n[dependencies]\n{banned} = \"30\"\n")
+                            .replace("\"app\"", &format!("\"{package}\"")),
+                    ),
+                    ("crates/app/src/main.rs", &main),
+                ],
+                &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+            );
+        }
+        g.plant(
+            &[(
+                "Cargo.lock",
+                &format!("[[package]]\nname = \"app\"\n\n[[package]]\nname = \"{banned}\"\n"),
+            )],
+            &[(Rule::Dependency, "Cargo.lock", 5)],
+        );
     }
     g.control(&[
         (

@@ -176,6 +176,16 @@ fn wgsl_and_c_lexed() {
     t.plant("a.wgsl", "/* a /* b */ c */\n@vertex fn v() {}\n", &[1]);
     t.plant("a.c", "int a; // b \\\n c\nint d;\n", &[1]);
     t.plant("a.c", "/* a */ int b;\n", &[1]);
+    t.plant(
+        "a.metal",
+        "#include <metal_stdlib>\n// a\nkernel void k() {}\n",
+        &[2],
+    );
+    t.plant("a.metal", "kernel void k() {} /* a */\n", &[1]);
+    t.control(
+        "a.metal",
+        "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() {}\n",
+    );
     t.control(
         "a.c",
         "#include <a//b.h>\nconst char *s = \"//\";\nchar c = '/';\n",

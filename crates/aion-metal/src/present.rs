@@ -1,119 +1,54 @@
 use crate::{
-    device::Gpu,
+    device::{Buffer, Gpu, PipelineDesc, RenderPipeline, Texture, TextureDesc},
     display::{Output, Signal},
+    encode::{Encoder, Load, Pass, Target},
+    format::Format,
+    timing::Timestamps,
 };
-use aion_present::verify::{self, Overlay, PixelFormat};
-use anyhow::{Result, bail, ensure};
-use wgpu as gpu;
+use aion_present::verify::{self, Overlay};
+use anyhow::{Context, Result, ensure};
+
+pub const SHADER: &str = include_str!("present.metal");
 
 pub struct PresentPass {
-    pipeline: gpu::RenderPipeline,
-    layout: gpu::BindGroupLayout,
-    params: gpu::Buffer,
-    dummy: gpu::TextureView,
-    format: gpu::TextureFormat,
+    pipeline: RenderPipeline,
+    params: Buffer,
+    blank: Texture,
+    format: Format,
 }
-
-pub const SHADER: &str = include_str!("present.wgsl");
 
 impl PresentPass {
     pub fn new(gpu: &Gpu, out: &Output) -> Result<Self> {
-        let d = &gpu.device;
-        let scope = d.push_error_scope(gpu::ErrorFilter::Validation);
-        let module = d.create_shader_module(gpu::ShaderModuleDescriptor {
-            label: Some("Aionios present"),
-            source: gpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let texture = |binding| gpu::BindGroupLayoutEntry {
-            binding,
-            visibility: gpu::ShaderStages::FRAGMENT,
-            ty: gpu::BindingType::Texture {
-                sample_type: gpu::TextureSampleType::Float { filterable: false },
-                view_dimension: gpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let layout = d.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
-            label: Some("Aionios present"),
-            entries: &[
-                texture(0),
-                texture(1),
-                gpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: gpu::ShaderStages::FRAGMENT,
-                    ty: gpu::BindingType::Buffer {
-                        ty: gpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = d.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
-            label: Some("Aionios present"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = d.create_render_pipeline(&gpu::RenderPipelineDescriptor {
-            label: Some("Aionios present"),
-            layout: Some(&pipeline_layout),
-            vertex: gpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(gpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                targets: &[Some(out.format.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        if let Some(e) = pollster_block(scope.pop()) {
-            bail!("present pipeline rejected: {e}");
-        }
-        let params = d.create_buffer(&gpu::BufferDescriptor {
-            label: Some("Aionios present params"),
-            size: 16,
-            usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dummy = d
-            .create_texture(&gpu::TextureDescriptor {
-                label: Some("No overlay"),
-                size: gpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: gpu::TextureDimension::D2,
-                format: gpu::TextureFormat::Rgba8Unorm,
-                usage: gpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let library = gpu.library(SHADER)?;
+        let pipeline = gpu.render_pipeline(&PipelineDesc {
+            library: &library,
+            vertex: "vs",
+            fragment: "fs",
+            format: out.format,
+            blend: None,
+            depth: None,
+            samples: 1,
+            cull_back: false,
+        })?;
+        let params = gpu.buffer(16)?;
+        let blank = gpu.texture(TextureDesc {
+            width: 1,
+            height: 1,
+            format: Format::Rgba8Unorm,
+            mips: 1,
+            samples: 1,
+        })?;
         let pass = Self {
             pipeline,
-            layout,
             params,
-            dummy,
+            blank,
             format: out.format,
         };
         pass.configure(gpu, out, Overlay::None);
         Ok(pass)
     }
 
-    pub fn format(&self) -> gpu::TextureFormat {
+    pub fn format(&self) -> Format {
         self.format
     }
 
@@ -127,119 +62,57 @@ impl PresentPass {
         data[0..4].copy_from_slice(&mode.to_le_bytes());
         data[4..8].copy_from_slice(&span.to_le_bytes());
         data[8..12].copy_from_slice(&overlay.code().to_le_bytes());
-        gpu.queue.write_buffer(&self.params, 0, &data);
-    }
-
-    pub fn bind(
-        &self,
-        gpu: &Gpu,
-        scene: &gpu::TextureView,
-        hud: Option<&gpu::TextureView>,
-    ) -> gpu::BindGroup {
-        gpu.device.create_bind_group(&gpu::BindGroupDescriptor {
-            label: Some("Aionios present"),
-            layout: &self.layout,
-            entries: &[
-                gpu::BindGroupEntry {
-                    binding: 0,
-                    resource: gpu::BindingResource::TextureView(scene),
-                },
-                gpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gpu::BindingResource::TextureView(hud.unwrap_or(&self.dummy)),
-                },
-                gpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.params.as_entire_binding(),
-                },
-            ],
-        })
+        gpu.write(&self.params, 0, &data);
     }
 
     pub fn draw(
         &self,
-        encoder: &mut gpu::CommandEncoder,
-        target: &gpu::TextureView,
-        bind: &gpu::BindGroup,
-        timestamps: Option<gpu::RenderPassTimestampWrites<'_>>,
-    ) {
-        let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
-            label: Some("Aionios present"),
-            color_attachments: &[Some(gpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                depth_slice: None,
-                ops: gpu::Operations {
-                    load: gpu::LoadOp::Clear(gpu::Color::BLACK),
-                    store: gpu::StoreOp::Store,
-                },
-            })],
-            timestamp_writes: timestamps,
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bind, &[]);
-        pass.draw(0..3, 0..1);
-    }
-}
-
-fn pollster_block<F: std::future::Future>(f: F) -> F::Output {
-    let waker = std::task::Waker::noop();
-    let mut cx = std::task::Context::from_waker(waker);
-    let mut f = std::pin::pin!(f);
-    loop {
-        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-pub fn read(gpu: &Gpu, texture: &gpu::Texture) -> Result<Vec<[f32; 4]>> {
-    use gpu::TextureFormat as F;
-    let (w, h) = (texture.width(), texture.height());
-    let format = match texture.format() {
-        F::Rgba16Float => PixelFormat::Rgba16Float,
-        F::Rgba32Float => PixelFormat::Rgba32Float,
-        F::Rgba8Unorm | F::Rgba8UnormSrgb => PixelFormat::Rgba8,
-        F::Bgra8Unorm | F::Bgra8UnormSrgb => PixelFormat::Bgra8,
-        f => bail!("unsupported readback format {f:?}"),
-    };
-    let bpp = format.bytes_per_pixel();
-    ensure!(
-        texture.usage().contains(gpu::TextureUsages::COPY_SRC) && texture.sample_count() == 1,
-        "texture is not copyable"
-    );
-    let pitch = (w * bpp).next_multiple_of(gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = gpu.device.create_buffer(&gpu::BufferDescriptor {
-        label: Some("Readback"),
-        size: u64::from(pitch) * u64::from(h),
-        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        gpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: gpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(pitch),
-                rows_per_image: Some(h),
+        encoder: &mut Encoder,
+        target: &Texture,
+        scene: &Texture,
+        hud: Option<&Texture>,
+        timestamps: Option<Timestamps<'_>>,
+    ) -> Result<()> {
+        ensure!(
+            target.format() == self.format,
+            "present pass built for {:?} cannot draw into {:?}",
+            self.format,
+            target.format()
+        );
+        let mut pass = encoder.render(&Pass {
+            color: Target {
+                texture: target,
+                resolve: None,
+                load: Load::Clear([0., 0., 0., 1.]),
+                store: true,
             },
-        },
-        texture.size(),
-    );
-    gpu.queue.submit([enc.finish()]);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    buffer.slice(..).map_async(gpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    gpu.device.poll(gpu::PollType::wait_indefinitely())?;
-    rx.recv()??;
-    let data = buffer.slice(..).get_mapped_range()?;
-    let out = verify::decode(&data, w, h, pitch, format)?;
-    drop(data);
-    buffer.unmap();
-    Ok(out)
+            depth: None,
+            timestamps,
+        })?;
+        pass.pipeline(&self.pipeline);
+        pass.fragment_texture(0, scene);
+        pass.fragment_texture(1, hud.unwrap_or(&self.blank));
+        pass.fragment_buffer(0, &self.params, 0);
+        pass.draw(3, 1);
+        Ok(())
+    }
+}
+
+pub fn read(gpu: &Gpu, texture: &Texture) -> Result<Vec<[f32; 4]>> {
+    let format = texture
+        .format()
+        .readback()
+        .with_context(|| format!("unsupported readback format {:?}", texture.format()))?;
+    let mut encoder = gpu.encoder()?;
+    let readback = encoder.read_texture(gpu, texture)?;
+    gpu.submit(encoder)?;
+    let pitch = readback.pitch as u32;
+    let data = readback.bytes()?;
+    Ok(verify::decode(
+        &data,
+        texture.width(),
+        texture.height(),
+        pitch,
+        format,
+    )?)
 }

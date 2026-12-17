@@ -31,9 +31,9 @@ The first two commands run without graphics dependencies. The lighting test buil
 | [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output transforms. Includes WebGPU extended-range presentation and 10-bit video transforms. |
 | [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
 | [aion-present](docs/Present.md) | API-neutral presentation records every native backend fills: frame and present timing, HDR output selection with reasons, capability reports, portable window events and physical key codes, and drawable checks over raw readback bytes. No GPU or windowing dependency. |
-| [aion-metal](docs/Metal.md) | AppKit window and surface, native wgpu Metal device, EDR and SDR presentation, drawable readback and optional GPU timestamps. Fills the `aion-present` records. |
+| [aion-metal](docs/Metal.md) | AppKit window and `CAMetalLayer`, a safe API over Metal with MSL compiled at run time, EDR and SDR presentation, drawable readback and optional GPU timestamps. Fills the `aion-present` records. |
 | [aion-profile](docs/Profiling.md) | Optional GPU budget checks, per-section timings and offline re-analysis. |
-| [aion-capture-gpu](docs/Capture.md#native-render-targets) | Native wgpu capture from the linear scene to HDR P010 or SDR RGBA, with optional byte-for-byte redraw checks. |
+| [aion-capture-gpu](docs/Capture.md#native-render-targets) | Native Metal capture from the linear scene to HDR P010 or SDR RGBA, with optional byte-for-byte redraw checks. |
 | [aion-capture](docs/Capture.md) | Optional developer CLI. Record a replay to MP4, observe a live run, and review frames by gameplay event. |
 
 Depend directly on the crates your game uses. A 2D game can use simulation and replay without any graphics crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-replay/examples/replay.rs) shows the complete simulation contract.

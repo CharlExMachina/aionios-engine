@@ -1,7 +1,8 @@
 use aion_color::output::{Signal as ColorSignal, View};
 use aion_present::hdr::{self, Decline, Encoding, OutputReport, Preferences};
 use aion_present::verify::Reference;
-use wgpu as gpu;
+
+use crate::format::Format;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -24,6 +25,27 @@ impl Signal {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenEdr {
+    pub current: f64,
+    pub potential: f64,
+    pub reference: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorSpace {
+    Srgb,
+    ExtendedLinearSrgb,
+}
+impl ColorSpace {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Srgb => "kCGColorSpaceSRGB",
+            Self::ExtendedLinearSrgb => "kCGColorSpaceExtendedLinearSRGB",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Headroom {
     pub current: Option<f32>,
     pub potential: Option<f32>,
@@ -33,13 +55,12 @@ pub struct Headroom {
 #[derive(Clone, Debug)]
 pub struct Output {
     pub signal: Signal,
-    pub format: gpu::TextureFormat,
-    pub color_space: gpu::SurfaceColorSpace,
+    pub format: Format,
+    pub color_space: ColorSpace,
     pub headroom: Headroom,
     pub peak_relative: f64,
     pub view: View,
     pub reasons: Vec<String>,
-    pub present_mode: gpu::PresentMode,
 }
 
 impl Output {
@@ -65,22 +86,22 @@ impl Output {
     }
 }
 
-fn headroom(info: &gpu::DisplayHdrInfo) -> Headroom {
-    info.headroom
-        .map(|h| Headroom {
-            current: h.current,
-            potential: h.potential,
-            reference: h.reference,
+fn finite(v: f64) -> Option<f32> {
+    v.is_finite().then_some(v as f32)
+}
+
+fn headroom(screen: Option<ScreenEdr>) -> Headroom {
+    screen
+        .map(|s| Headroom {
+            current: finite(s.current),
+            potential: finite(s.potential),
+            reference: finite(s.reference).filter(|&r| r > 0.),
         })
         .unwrap_or_default()
 }
 
-pub fn negotiate(surface: &gpu::Surface<'_>, adapter: &gpu::Adapter, prefs: Preferences) -> Output {
-    select(&surface.display_hdr_info(adapter), prefs)
-}
-
-fn select(info: &gpu::DisplayHdrInfo, prefs: Preferences) -> Output {
-    let room = headroom(info);
+pub fn negotiate(screen: Option<ScreenEdr>, prefs: Preferences) -> Output {
+    let room = headroom(screen);
     let potential = room.potential.map(f64::from);
     let reason = if !prefs.hdr {
         "HDR disabled by option".into()
@@ -105,40 +126,47 @@ fn select(info: &gpu::DisplayHdrInfo, prefs: Preferences) -> Output {
                 );
                 return Output {
                     signal: Signal::Edr,
-                    format: gpu::TextureFormat::Rgba16Float,
-                    color_space: gpu::SurfaceColorSpace::ExtendedSrgbLinear,
+                    format: Format::Rgba16Float,
+                    color_space: ColorSpace::ExtendedLinearSrgb,
                     headroom: room,
                     peak_relative,
                     view,
                     reasons: vec![reason],
-                    present_mode: gpu::PresentMode::Fifo,
                 };
             }
         }
     };
     Output {
         signal: Signal::Sdr,
-        format: gpu::TextureFormat::Bgra8Unorm,
-        color_space: gpu::SurfaceColorSpace::Srgb,
+        format: Format::Bgra8Unorm,
+        color_space: ColorSpace::Srgb,
         headroom: room,
         peak_relative: 1.,
         view: View::SDR,
         reasons: vec![reason],
-        present_mode: gpu::PresentMode::Fifo,
     }
 }
 
-pub fn configuration(out: &Output, width: u32, height: u32) -> gpu::SurfaceConfiguration {
-    gpu::SurfaceConfiguration {
-        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Configuration {
+    pub format: Format,
+    pub color_space: ColorSpace,
+    pub edr: bool,
+    pub width: u32,
+    pub height: u32,
+    pub drawables: usize,
+    pub framebuffer_only: bool,
+}
+
+pub fn configuration(out: &Output, width: u32, height: u32) -> Configuration {
+    Configuration {
         format: out.format,
         color_space: out.color_space,
+        edr: out.signal == Signal::Edr,
         width: width.max(1),
         height: height.max(1),
-        present_mode: out.present_mode,
-        desired_maximum_frame_latency: 2,
-        alpha_mode: gpu::CompositeAlphaMode::Opaque,
-        view_formats: vec![],
+        drawables: 3,
+        framebuffer_only: false,
     }
 }
 
@@ -146,21 +174,18 @@ pub fn configuration(out: &Output, width: u32, height: u32) -> gpu::SurfaceConfi
 mod tests {
     use super::*;
 
-    fn screen(current: f32, potential: f32) -> gpu::DisplayHdrInfo {
-        gpu::DisplayHdrInfo {
-            headroom: Some(gpu::DisplayHeadroom {
-                current: Some(current),
-                potential: Some(potential),
-                reference: Some(1.),
-            }),
-            ..Default::default()
-        }
+    fn screen(current: f64, potential: f64) -> Option<ScreenEdr> {
+        Some(ScreenEdr {
+            current,
+            potential,
+            reference: 1.,
+        })
     }
 
     fn sdr(out: &Output, reason: &str) {
         assert_eq!(out.signal, Signal::Sdr);
-        assert_eq!(out.format, gpu::TextureFormat::Bgra8Unorm);
-        assert_eq!(out.color_space, gpu::SurfaceColorSpace::Srgb);
+        assert_eq!(out.format, Format::Bgra8Unorm);
+        assert_eq!(out.color_space, ColorSpace::Srgb);
         assert_eq!(out.peak_relative, 1.);
         assert_eq!(out.reasons, [reason]);
         assert_eq!(out.report().signal, Encoding::Sdr);
@@ -169,11 +194,11 @@ mod tests {
 
     #[test]
     fn edr_headroom_selects_an_extended_linear_float_drawable() {
-        let out = select(&screen(2., 4.), Preferences::default());
+        let out = negotiate(screen(2., 4.), Preferences::default());
         assert_eq!(out.signal, Signal::Edr);
-        assert_eq!(out.format, gpu::TextureFormat::Rgba16Float);
-        assert_eq!(out.color_space, gpu::SurfaceColorSpace::ExtendedSrgbLinear);
-        assert_eq!(out.present_mode, gpu::PresentMode::Fifo);
+        assert_eq!(out.format, Format::Rgba16Float);
+        assert_eq!(out.color_space, ColorSpace::ExtendedLinearSrgb);
+        assert_eq!(out.headroom.reference, Some(1.));
         assert_eq!(out.peak_relative, 4.);
         assert_eq!(
             out.reasons,
@@ -182,7 +207,7 @@ mod tests {
         let report = out.report();
         assert_eq!(report.signal, Encoding::ExtendedLinear);
         assert_eq!(report.headroom, Some(4.));
-        let capped = select(&screen(8., 8.), Preferences::default());
+        let capped = negotiate(screen(8., 8.), Preferences::default());
         assert_eq!(capped.peak_relative, 1000. / 203.);
     }
 
@@ -192,12 +217,20 @@ mod tests {
             hdr: false,
             ..Default::default()
         };
-        sdr(&select(&screen(4., 4.), prefs), "HDR disabled by option");
+        sdr(&negotiate(screen(4., 4.), prefs), "HDR disabled by option");
     }
 
     #[test]
     fn unknown_headroom_selects_sdr() {
-        let out = select(&gpu::DisplayHdrInfo::default(), Preferences::default());
+        let out = negotiate(None, Preferences::default());
+        sdr(&out, "display reports no EDR headroom");
+        assert_eq!(out.headroom, Headroom::default());
+        let blank = ScreenEdr {
+            current: f64::NAN,
+            potential: f64::INFINITY,
+            reference: 0.,
+        };
+        let out = negotiate(Some(blank), Preferences::default());
         sdr(&out, "display reports no EDR headroom");
         assert_eq!(out.headroom, Headroom::default());
     }
@@ -205,7 +238,7 @@ mod tests {
     #[test]
     fn headroom_at_reference_white_selects_sdr() {
         sdr(
-            &select(&screen(1., 1.), Preferences::default()),
+            &negotiate(screen(1., 1.), Preferences::default()),
             "display headroom 1.000x: this screen cannot show values above reference white",
         );
     }
@@ -217,20 +250,41 @@ mod tests {
             ..Default::default()
         };
         sdr(
-            &select(&screen(4., 4.), prefs),
+            &negotiate(screen(4., 4.), prefs),
             "invalid paper/peak configuration",
         );
     }
 
     #[test]
     fn configuration_renders_and_reads_back_the_drawable() {
-        let out = select(&screen(4., 4.), Preferences::default());
-        let config = configuration(&out, 0, 9);
+        let edr = configuration(&negotiate(screen(4., 4.), Preferences::default()), 0, 9);
         assert_eq!(
-            config.usage,
-            gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC
+            edr,
+            Configuration {
+                format: Format::Rgba16Float,
+                color_space: ColorSpace::ExtendedLinearSrgb,
+                edr: true,
+                width: 1,
+                height: 9,
+                drawables: 3,
+                framebuffer_only: false,
+            }
         );
-        assert_eq!((config.width, config.height), (1, 9));
+        let sdr = configuration(&negotiate(None, Preferences::default()), 5, 0);
+        assert_eq!(
+            (
+                sdr.format,
+                sdr.color_space.name(),
+                sdr.edr,
+                sdr.width,
+                sdr.height
+            ),
+            (Format::Bgra8Unorm, "kCGColorSpaceSRGB", false, 5, 1)
+        );
+        assert_eq!(
+            ColorSpace::ExtendedLinearSrgb.name(),
+            "kCGColorSpaceExtendedLinearSRGB"
+        );
     }
 
     #[test]
@@ -238,13 +292,12 @@ mod tests {
         let view = View::hdr(ColorSignal::ScRgb, 203., 203. * 3.).unwrap();
         let out = Output {
             signal: Signal::Edr,
-            format: gpu::TextureFormat::Rgba16Float,
-            color_space: gpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            format: Format::Rgba16Float,
+            color_space: ColorSpace::ExtendedLinearSrgb,
             headroom: Headroom::default(),
             peak_relative: 3.,
             view,
             reasons: vec![],
-            present_mode: gpu::PresentMode::Fifo,
         };
         let target = out.target();
         for v in [0., 0.18, 0.5, 1.] {

@@ -2,7 +2,7 @@ use super::{crate_dir, resolved_deps};
 use crate::files::{Kind, Tree, Unit};
 use crate::lex::T;
 use crate::{Finding, Repo, Rule, json, manifest, policy};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn full_rev(rev: &str) -> bool {
     rev.len() == 40
@@ -118,10 +118,13 @@ fn locks(tree: &Tree, out: &mut Vec<Finding>) {
         let m = manifest::parse(&u.lexed.tokens);
         let mut seen: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
         for e in &m.entries {
-            if e.key == ["package", "name"]
-                && let Some(name) = e.val.str()
-                && (name.starts_with("aion-") || name.starts_with("whisker-"))
-            {
+            let Some(name) = e.val.str().filter(|_| e.key == ["package", "name"]) else {
+                continue;
+            };
+            if policy::BANNED_CRATES.contains(&name) {
+                out.push(Finding::new(Rule::Dependency, &u.path, e.line));
+            }
+            if name.starts_with("aion-") || name.starts_with("whisker-") {
                 seen.entry(name).or_default().push(e.line);
             }
         }
@@ -183,16 +186,16 @@ fn declared(tree: &Tree, out: &mut Vec<Finding>) {
 }
 
 fn banned(tree: &Tree, out: &mut Vec<Finding>) {
-    let packages: BTreeMap<String, String> = tree
+    let packages: BTreeSet<String> = tree
         .manifests()
-        .filter_map(|(u, m)| Some((u.path.clone(), m.package()?.to_string())))
+        .filter(|(_, m)| m.package().is_some())
+        .map(|(u, _)| u.path.clone())
         .collect();
     for (u, d) in resolved_deps(tree) {
-        let Some(package) = packages.get(&u.path).filter(|_| !d.workspace) else {
-            continue;
-        };
-        let wgpu = d.package == "wgpu" && !policy::WGPU_PACKAGES.contains(&package.as_str());
-        if wgpu || policy::BANNED_CRATES.contains(&d.package.as_str()) {
+        if packages.contains(&u.path)
+            && !d.workspace
+            && policy::BANNED_CRATES.contains(&d.package.as_str())
+        {
             out.push(Finding::new(Rule::Dependency, &u.path, d.line));
         }
     }

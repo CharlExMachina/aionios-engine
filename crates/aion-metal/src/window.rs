@@ -3,14 +3,21 @@ use anyhow::{Result, ensure};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSScreen, NSView, NSWindow, NSWindowStyleMask,
+    NSEventModifierFlags, NSEventType, NSScreen, NSView, NSWindow, NSWindowOcclusionState,
+    NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_foundation::{CFRetained, CFString, CGSize};
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::CAMetalLayer;
-use wgpu as gpu;
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use crate::{keycode, modifiers::Modifiers};
+use crate::{
+    device::{Gpu, Raw, Texture},
+    display::{Configuration, ScreenEdr},
+    format::Format,
+    keycode,
+    modifiers::Modifiers,
+};
+use std::cell::Cell;
 
 pub fn host_time_us() -> u64 {
     (objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1e6).round() as u64
@@ -24,6 +31,29 @@ pub struct Window {
     open: bool,
     focused: bool,
     modifiers: Modifiers,
+    format: Cell<Option<Format>>,
+}
+
+pub struct Drawable {
+    drawable: Raw<dyn CAMetalDrawable>,
+    texture: Texture,
+}
+impl Drawable {
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
+    pub fn present(self, gpu: &Gpu) -> Result<()> {
+        let mut encoder = gpu.encoder()?;
+        encoder.present(objc2::runtime::ProtocolObject::from_ref(&*self.drawable));
+        gpu.submit(encoder)?;
+        Ok(())
+    }
+}
+
+pub enum Acquire {
+    Ready(Drawable),
+    Occluded,
+    Timeout,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,13 +62,6 @@ pub struct LayerState {
     pub pixel_format: u64,
     pub colorspace: Option<String>,
     pub contents_scale: f64,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ScreenEdr {
-    pub current: f64,
-    pub potential: f64,
-    pub reference: f64,
 }
 
 fn new_titled_window(mtm: MainThreadMarker, rect: NSRect) -> Retained<NSWindow> {
@@ -76,16 +99,6 @@ fn dequeue_pending_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
     }
 }
 
-fn surface_retaining_layer(
-    instance: &gpu::Instance,
-    layer: &CAMetalLayer,
-) -> Result<gpu::Surface<'static>> {
-    let target = gpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-        (layer as *const CAMetalLayer).cast_mut().cast(),
-    );
-    Ok(unsafe { instance.create_surface_unsafe(target) }?)
-}
-
 impl Window {
     pub fn open(title: &str, width: f64, height: f64) -> Result<Self> {
         let mtm = MainThreadMarker::new()
@@ -116,15 +129,50 @@ impl Window {
             open: true,
             focused: false,
             modifiers: Modifiers::default(),
+            format: Cell::new(None),
         })
     }
 
-    pub fn surface(&self, instance: &gpu::Instance) -> Result<gpu::Surface<'static>> {
-        surface_retaining_layer(instance, &self.layer)
+    pub fn configure(&self, gpu: &Gpu, c: &Configuration) {
+        let l = &self.layer;
+        l.setDevice(Some(&gpu.device));
+        l.setPixelFormat(c.format.metal());
+        l.setFramebufferOnly(c.framebuffer_only);
+        if l.wantsExtendedDynamicRangeContent() != c.edr {
+            l.setWantsExtendedDynamicRangeContent(c.edr);
+        }
+        let space = objc2_core_graphics::CGColorSpace::with_name(Some(&CFString::from_static_str(
+            c.color_space.name(),
+        )));
+        l.setColorspace(space.as_deref());
+        l.setMaximumDrawableCount(c.drawables);
+        l.setDrawableSize(CGSize::new(f64::from(c.width), f64::from(c.height)));
+        l.setAllowsNextDrawableTimeout(false);
+        l.setDisplaySyncEnabled(true);
+        l.setOpaque(true);
+        self.format.set(Some(c.format));
     }
 
-    pub fn layer(&self) -> &CAMetalLayer {
-        &self.layer
+    pub fn acquire(&self) -> Result<Acquire> {
+        let format = self
+            .format
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("acquire before the layer was configured"))?;
+        if !self
+            .window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+        {
+            return Ok(Acquire::Occluded);
+        }
+        let next = objc2::rc::autoreleasepool(|_| self.layer.nextDrawable());
+        Ok(match next {
+            Some(drawable) => {
+                let texture = Texture::wrap(drawable.texture(), format);
+                Acquire::Ready(Drawable { drawable, texture })
+            }
+            None => Acquire::Timeout,
+        })
     }
 
     pub fn scale(&self) -> f64 {
@@ -279,28 +327,5 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         self.close();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{device, display};
-    use aion_present::Preferences;
-
-    #[test]
-    fn surface_outlives_every_other_reference_to_its_layer() {
-        let instance = device::instance();
-        let layer = CAMetalLayer::new();
-        let surface = surface_retaining_layer(&instance, &layer).unwrap();
-        drop(layer);
-        let gpu = pollster::block_on(device::Gpu::new(instance, Some(&surface))).unwrap();
-        let out = display::negotiate(&surface, &gpu.adapter, Preferences::default());
-        surface.configure(&gpu.device, &display::configuration(&out, 8, 8));
-        assert_eq!(
-            out.reasons,
-            ["display reports no EDR headroom"],
-            "a layer outside any window has no screen"
-        );
     }
 }

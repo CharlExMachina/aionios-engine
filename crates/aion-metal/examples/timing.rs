@@ -1,107 +1,91 @@
-use aion_metal::{device, timing, wgpu};
+use aion_metal::device::{Gpu, PipelineDesc, TextureDesc};
+use aion_metal::encode::{Load, Pass, Target};
+use aion_metal::{format::Format, timing};
 use anyhow::{Result, ensure};
 use timing::GpuTimer;
 
 const SHADER: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
 struct Input {
-    @builtin(position) pos: vec4f,
-    @location(0) @interpolate(flat) steps: u32
+    float4 pos [[position]];
+    uint steps [[flat]];
+};
+vertex Input vs(uint i [[vertex_id]], constant uint& steps [[buffer(0)]]) {
+    const float2 v[3] = {float2(-1., -1.), float2(3., -1.), float2(-1., 3.)};
+    Input o;
+    o.pos = float4(v[i], 0., 1.);
+    o.steps = steps;
+    return o;
 }
-@vertex fn vs(@builtin(vertex_index) i:u32,@builtin(instance_index) count:u32) -> Input {
-    let v=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
-    return Input(vec4f(v[i],0,1),count);
-}
-@fragment fn fs(input:Input) -> @location(0) vec4f {
-    var v=fract(input.pos.xyxy*vec4f(.02,.009,.053,.014));
-    for(var i=0u;i<input.steps;i++){
-        v=fract(v*v.zwxy+vec4f(.763,.105,.829,.345));
+fragment float4 fs(Input input [[stage_in]]) {
+    float4 v = fract(input.pos.xyxy * float4(.02, .009, .053, .014));
+    for (uint i = 0u; i < input.steps; i++) {
+        v = fract(v * v.zwxy + float4(.763, .105, .829, .345));
     }
     return v;
 }
 "#;
 
 fn main() -> Result<()> {
-    let gpu = pollster::block_on(device::Gpu::new(device::instance(), None))?;
+    let gpu = Gpu::new()?;
     let Some(mut timer) = GpuTimer::new(&gpu, 2) else {
         anyhow::bail!("No GPU timestamps on {}", gpu.info.name)
     };
-    let d = &gpu.device;
-    let format = wgpu::TextureFormat::Rgba16Float;
-    let target = d
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("Timing test"),
-            size: wgpu::Extent3d {
-                width: 384,
-                height: 384,
-                depth_or_array_layers: 1,
-            },
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            mip_level_count: 1,
-            sample_count: 1,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        })
-        .create_view(&Default::default());
-    let shader = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-    });
-    let pipeline = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Counter check"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            targets: &[Some(format.into())],
-            compilation_options: Default::default(),
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    });
+    let format = Format::Rgba16Float;
+    let target = gpu.texture(TextureDesc {
+        width: 384,
+        height: 384,
+        format,
+        mips: 1,
+        samples: 1,
+    })?;
+    let library = gpu.library(SHADER)?;
+    let pipeline = gpu.render_pipeline(&PipelineDesc {
+        library: &library,
+        vertex: "vs",
+        fragment: "fs",
+        format,
+        blend: None,
+        depth: None,
+        samples: 1,
+        cull_back: false,
+    })?;
     let isolate = std::env::args().any(|s| s == "--isolate");
     let loads = [16, 256, 1024, 4096];
+    let steps = loads
+        .map(|n: u32| gpu.buffer_with(&n.to_le_bytes()))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let mut samples = [const { Vec::<u64>::new() }; 4];
     let mut spans = samples.clone();
     let mut fixed = samples.clone();
     let mut index = 0;
     for batch in 0..44 {
-        for load in loads {
+        for load in &steps {
             ensure!(timer.begin(index), "slot not released after drain");
-            let mut encoder = d.create_command_encoder(&Default::default());
-            for (label, steps) in [("load", load), ("fixed", 16)] {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    timestamp_writes: timer.pass(label),
-                    ..Default::default()
-                });
-                pass.set_pipeline(&pipeline);
-                pass.draw(0..3, steps..steps + 1);
+            let mut encoder = gpu.encoder()?;
+            for (label, steps) in [("load", load), ("fixed", &steps[0])] {
+                let mut pass = encoder.render(&Pass {
+                    color: Target {
+                        texture: &target,
+                        resolve: None,
+                        load: Load::Clear([0., 0., 0., 1.]),
+                        store: true,
+                    },
+                    depth: None,
+                    timestamps: timer.pass(label),
+                })?;
+                pass.pipeline(&pipeline);
+                pass.vertex_buffer(0, steps, 0);
+                pass.draw(3, 1);
                 drop(pass);
                 if isolate {
                     timing::finish_isolated_pass(&gpu, &mut encoder)?;
                 }
             }
-            timer.resolve(&mut encoder);
-            gpu.queue.submit(Some(encoder.finish()));
+            timer.resolve(&encoder);
+            gpu.submit(encoder)?;
 
             index += 1;
         }
@@ -134,7 +118,7 @@ fn main() -> Result<()> {
                 spans[i].push(ns)
             }
         }
-        timer.collect_with(&gpu, |_| panic!("timing emitted twice"));
+        timer.collect_with(|_| panic!("timing emitted twice"));
     }
     let mut medians = [0; 4];
     for i in 0..4 {

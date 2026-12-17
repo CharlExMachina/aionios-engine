@@ -6,8 +6,12 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 mod appkit {
-    use aion_metal::{device, modifiers::flags, window};
-    use aion_present::{Key, PointerPhase, Timed, WindowEvent};
+    use aion_metal::device::{Gpu, TextureDesc};
+    use aion_metal::display::{self, Signal};
+    use aion_metal::format::Format;
+    use aion_metal::present::{self, PresentPass};
+    use aion_metal::{modifiers::flags, window};
+    use aion_present::{Key, PointerPhase, Preferences, Timed, WindowEvent};
     use anyhow::{Result, ensure};
     use objc2::{MainThreadMarker, rc::Retained};
     use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
@@ -118,11 +122,76 @@ mod appkit {
             window::host_time_us() >= before,
             "host clock went backwards"
         );
-        let surface = window.surface(&device::instance())?;
+        for hdr in [false, true] {
+            presents_a_drawable(&window, hdr)?;
+        }
         window.close();
         ensure!(!window.is_open(), "window still open after close");
         drop(window);
-        drop(surface);
         Ok(())
+    }
+
+    fn presents_a_drawable(window: &window::Window, hdr: bool) -> Result<()> {
+        let gpu = Gpu::new()?;
+        let prefs = Preferences {
+            hdr,
+            ..Default::default()
+        };
+        let out = display::negotiate(window.screen_edr(), prefs);
+        let (w, h) = window.pixels();
+        window.configure(&gpu, &display::configuration(&out, w, h));
+        let layer = window.layer_state();
+        let edr = out.signal == Signal::Edr;
+        let pixel = match out.format {
+            Format::Rgba16Float => 115,
+            _ => 80,
+        };
+        ensure!(
+            layer.wants_edr == edr
+                && layer.pixel_format == pixel
+                && layer.colorspace.as_deref() == Some(out.color_space.name()),
+            "{layer:?} does not carry {out:?}"
+        );
+        let scene = gpu.texture(TextureDesc {
+            width: w,
+            height: h,
+            format: Format::Rgba16Float,
+            mips: 1,
+            samples: 1,
+        })?;
+        let half: Vec<u8> = (0..w * h)
+            .flat_map(|_| [0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c])
+            .collect();
+        gpu.write_texture(&scene, 0, &half);
+        let pass = PresentPass::new(&gpu, &out)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let drawable = loop {
+            match window.acquire()? {
+                window::Acquire::Ready(d) => break d,
+                _ if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                _ => anyhow::bail!("no drawable within two seconds"),
+            }
+        };
+        ensure!(
+            (drawable.texture().width(), drawable.texture().height()) == (w, h)
+                && drawable.texture().format() == out.format,
+            "drawable does not match the configuration"
+        );
+        let mut encoder = gpu.encoder()?;
+        pass.draw(&mut encoder, drawable.texture(), &scene, None, None)?;
+        gpu.submit(encoder)?;
+        let shown = present::read(&gpu, drawable.texture())?;
+        let want = out.target().encode([0.5; 3]);
+        ensure!(
+            shown.iter().all(
+                |p| (0..3).all(|c| (f64::from(p[c]) - want[c]).abs() < 2. / 255.) && p[3] == 1.
+            ),
+            "presented {:?}, expected {want:?}",
+            shown[0]
+        );
+        drawable.present(&gpu)?;
+        gpu.wait()
     }
 }
