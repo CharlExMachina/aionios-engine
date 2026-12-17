@@ -206,40 +206,58 @@ impl<const N: usize> Default for Controllers<N> {
     }
 }
 
+fn inventory<C, D>(
+    slots: &mut [Option<D>],
+    devices: Vec<C>,
+    same: impl Fn(&D, &C) -> bool,
+    mut open: impl FnMut(usize, C) -> Option<(D, Event)>,
+    emit: &mut impl FnMut(Event),
+) {
+    for (slot, entry) in slots.iter_mut().enumerate() {
+        if entry
+            .as_ref()
+            .is_some_and(|d| !devices.iter().any(|c| same(d, c)))
+        {
+            *entry = None;
+            emit(Event::Disconnected { slot });
+        }
+    }
+    for c in devices {
+        if slots.iter().flatten().any(|d| same(d, &c)) {
+            continue;
+        }
+        let Some(slot) = slots.iter().position(Option::is_none) else {
+            break;
+        };
+        if let Some((d, connected)) = open(slot, c) {
+            emit(connected);
+            slots[slot] = Some(d);
+        }
+    }
+}
+
 impl<const N: usize> Source for Controllers<N> {
     fn poll(&mut self, mut emit: impl FnMut(Event)) {
         autoreleasepool(|_| {
-            let devices = retained_controller_list();
-            let same = |slot: &Device, c: &GCController| std::ptr::eq(&*slot.controller, c);
-            for (slot, entry) in self.slots.iter_mut().enumerate() {
-                if entry
-                    .as_ref()
-                    .is_some_and(|p| !devices.iter().any(|c| same(p, c)))
-                {
-                    *entry = None;
-                    emit(Event::Disconnected { slot });
-                }
-            }
-            for c in devices {
-                if self.slots.iter().flatten().any(|p| same(p, &c)) {
-                    continue;
-                }
-                let Some(slot) = self.slots.iter().position(Option::is_none) else {
-                    break;
-                };
-                if let Some(mut p) = Device::open(c) {
-                    p.drain(slot, |_| {});
-                    emit(Event::Connected {
+            inventory(
+                &mut self.slots,
+                retained_controller_list(),
+                |d: &Device, c: &Retained<GCController>| std::ptr::eq(&*d.controller, &**c),
+                |slot, c| {
+                    let mut d = Device::open(c)?;
+                    d.drain(slot, |_| {});
+                    let connected = Event::Connected {
                         slot,
-                        state: p.state,
-                        queued: p.queue.is_some(),
-                    });
-                    self.slots[slot] = Some(p);
-                }
-            }
-            for (slot, p) in self.slots.iter_mut().enumerate() {
-                if let Some(p) = p {
-                    p.drain(slot, &mut emit);
+                        state: d.state,
+                        queued: d.queue.is_some(),
+                    };
+                    Some((d, connected))
+                },
+                &mut emit,
+            );
+            for (slot, d) in self.slots.iter_mut().enumerate() {
+                if let Some(d) = d {
+                    d.drain(slot, &mut emit);
                 }
             }
         });
@@ -344,6 +362,56 @@ mod tests {
                 .collect();
             assert_eq!(read(&named(keys), &missing), None, "element {i}");
         }
+    }
+
+    fn take(slots: &mut [Option<u32>], devices: &[u32]) -> Vec<Event> {
+        let mut events = Vec::new();
+        inventory(
+            slots,
+            devices.to_vec(),
+            |d, c| d == c,
+            |slot, c| {
+                (c % 2 == 1).then_some((
+                    c,
+                    Event::Connected {
+                        slot,
+                        state: Pad::default(),
+                        queued: false,
+                    },
+                ))
+            },
+            &mut |e| events.push(e),
+        );
+        events
+    }
+
+    #[test]
+    fn inventories_keep_each_controller_in_its_slot() {
+        let connected = |slot| Event::Connected {
+            slot,
+            state: Pad::default(),
+            queued: false,
+        };
+        let mut slots = [None; 3];
+        assert_eq!(take(&mut slots, &[7, 9]), [connected(0), connected(1)]);
+        assert_eq!(take(&mut slots, &[7, 9]), []);
+        assert_eq!(take(&mut slots, &[9, 7]), []);
+        assert_eq!(slots, [Some(7), Some(9), None]);
+        assert_eq!(take(&mut slots, &[9]), [Event::Disconnected { slot: 0 }]);
+        assert_eq!(take(&mut slots, &[4, 5, 9]), [connected(0)]);
+        assert_eq!(slots, [Some(5), Some(9), None]);
+        assert_eq!(take(&mut slots, &[5, 9, 3, 1]), [connected(2)]);
+        assert_eq!(slots, [Some(5), Some(9), Some(3)]);
+        assert_eq!(
+            take(&mut slots, &[1]),
+            [
+                Event::Disconnected { slot: 0 },
+                Event::Disconnected { slot: 1 },
+                Event::Disconnected { slot: 2 },
+                connected(0),
+            ]
+        );
+        assert_eq!(slots, [Some(1), None, None]);
     }
 
     #[test]
