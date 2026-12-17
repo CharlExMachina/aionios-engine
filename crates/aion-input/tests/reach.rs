@@ -19,21 +19,9 @@ const SITES: &[(&str, &str, &str)] = &[
         "open_queue_on_macos_14",
         "simulated_extended_gamepad_is_sampled_as_snapshots",
     ),
-    (
-        "src/apple.rs",
-        "next_state_of_live_queue",
-        "physical_controller_drains_its_input_queue",
-    ),
-    (
-        "src/apple.rs",
-        "queued_state_lost_history",
-        "physical_controller_drains_its_input_queue",
-    ),
-    (
-        "src/apple.rs",
-        "retained_controller_list",
-        "polling_tracks_connected_controllers_in_stable_slots",
-    ),
+    ("src/apple.rs", "next_state_of_live_queue", "controller"),
+    ("src/apple.rs", "queued_state_lost_history", "controller"),
+    ("src/apple.rs", "retained_controller_list", "controller"),
     (
         "src/apple.rs",
         "tests::simulated_extended_gamepad_is_sampled_as_snapshots#1",
@@ -61,6 +49,12 @@ fn every_site_names_a_function_in_its_file() {
             text.contains(&format!("fn {function}(")),
             "{file}: {function}"
         );
-        assert!(text.contains(&format!("fn {test}(")), "{file}: {test}");
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(format!("{test}.rs"));
+        assert!(
+            text.contains(&format!("fn {test}(")) || target.exists(),
+            "{file}: {test}"
+        );
     }
 }

@@ -216,9 +216,6 @@ impl<const N: usize> Source for Controllers<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
-
-    const REQUIRE: &str = "AION_INPUT_CONTROLLER_REQUIRE";
 
     #[test]
     fn simulated_extended_gamepad_is_sampled_as_snapshots() {
@@ -297,81 +294,5 @@ mod tests {
             ]
         );
         assert_eq!(last, Pad::default());
-    }
-
-    fn required() -> bool {
-        match std::env::var_os(REQUIRE).map(|v| v.into_string()) {
-            None => false,
-            Some(Ok(v)) if v == "0" => false,
-            Some(Ok(v)) if v == "1" => true,
-            Some(v) => panic!("{REQUIRE}={v:?}: expected 0 or 1"),
-        }
-    }
-
-    #[test]
-    fn polling_tracks_connected_controllers_in_stable_slots() {
-        let mut pads = Controllers::<4>::default();
-        let mut first = Vec::new();
-        pads.poll(|e| first.push(e));
-        let connected = first
-            .iter()
-            .filter(|e| matches!(e, Event::Connected { .. }))
-            .count();
-        assert_eq!(connected, pads.slots.iter().flatten().count());
-        for e in &first {
-            match e {
-                Event::Connected { slot, .. }
-                | Event::Changed { slot, .. }
-                | Event::Resync { slot, .. } => assert!(*slot < 4),
-                other => panic!("first poll reported {other:?}"),
-            }
-        }
-        pads.poll(|e| {
-            assert!(
-                !matches!(e, Event::Connected { .. } | Event::Disconnected { .. }),
-                "{e:?}"
-            )
-        });
-    }
-
-    #[test]
-    fn physical_controller_drains_its_input_queue() {
-        let required = required();
-        let mut pads = Controllers::<4>::default();
-        let mut queued = None;
-        pads.poll(|e| {
-            if let Event::Connected {
-                slot, queued: true, ..
-            } = e
-            {
-                queued.get_or_insert(slot);
-            }
-        });
-        let Some(slot) = queued else {
-            assert!(
-                !required,
-                "{REQUIRE}=1 but no controller with an input queue is connected"
-            );
-            eprintln!(
-                "skipped: no controller with an input queue is connected; set {REQUIRE}=1 to require one"
-            );
-            return;
-        };
-        eprintln!("move a stick or press a button on controller slot {slot}");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut seen = false;
-        while !seen && Instant::now() < deadline {
-            pads.poll(|e| match e {
-                Event::Changed { slot: s, .. } | Event::Resync { slot: s, .. } if s == slot => {
-                    seen = true
-                }
-                _ => {}
-            });
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(seen || !required, "no queued input state in 10 s");
-        if !seen {
-            eprintln!("skipped: no input on controller slot {slot} within 10 s");
-        }
     }
 }

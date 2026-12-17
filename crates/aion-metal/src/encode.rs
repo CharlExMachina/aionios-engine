@@ -201,8 +201,8 @@ impl Encoder {
     pub fn render(&mut self, pass: &Pass) -> Result<RenderPass<'_>> {
         let c = &pass.color;
         ensure!(
-            c.resolve.is_some() == (c.texture.samples() > 1),
-            "a multisampled target needs exactly one resolve target"
+            c.resolve.is_none() || c.texture.samples() > 1,
+            "only a multisampled target resolves"
         );
         let desc = MTLRenderPassDescriptor::new();
         let color = color_attachment(&desc);

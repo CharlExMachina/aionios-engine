@@ -148,6 +148,19 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
         pass.fragment_buffer(0, &half, 0);
         pass.draw(3, 1);
     }
+    assert!(
+        enc.render(&Pass {
+            color: Target {
+                texture: &blended,
+                resolve: Some(&resolved),
+                load: Load::Keep,
+                store: true,
+            },
+            depth: None,
+            timestamps: None,
+        })
+        .is_err()
+    );
     enc.fill(&packed, packed.size(), 0xab)?;
     {
         let mut pass = enc.compute()?;
