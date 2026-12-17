@@ -1,4 +1,5 @@
 use aion_check::{Repo, Rule, reach, scan, scan_built, scan_wasm};
+use aion_experiments::{Approval, Catalog, Choice, Experiment, Report};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -269,6 +270,52 @@ fn c2_built_html() {
         assert_eq!(found, want, "{page}");
     }
     t.remove("dist/index.html");
+}
+
+#[test]
+fn c10_experiment_records() {
+    let t = Tree::new(Repo::Game);
+    let course = "cd".repeat(32);
+    let engine = "ef".repeat(20);
+    let report = |score: u32| -> Report {
+        serde_json::from_value(serde_json::json!({"rules":"bonus/1","fixture":{"course":course},
+            "reference":"flat","variants":[{"id":"flat","settings":{"bonus":1},"evidence":{"score":score}},
+            {"id":"double","settings":{"bonus":2},"evidence":{"score":14}}]}))
+        .unwrap()
+    };
+    for (edition, score) in [("first", 6), ("second", 7)] {
+        Catalog::freeze("Bonus", "scoring", edition, &engine, report(score))
+            .unwrap()
+            .install(&t.root)
+            .unwrap();
+    }
+    let e = Experiment::open(&t.root, "Bonus", "scoring", "second").unwrap();
+    let approval = Approval {
+        expected: &e.head().unwrap(),
+        by: "Mae",
+        reason: "Found both hidden coins",
+        engine: &engine,
+    };
+    e.decide(
+        &Choice::Promote("double".into()),
+        &approval,
+        &report(7),
+        &report(7).variants[1],
+    )
+    .unwrap();
+    t.expect(&[]);
+    let seal = &e.catalog().seal;
+    t.plant(
+        &[("docs/a.md", &format!("Sealed as {seal}.\n"))],
+        &[(Rule::Duplicate, "docs/a.md", 1)],
+    );
+    t.plant(
+        &[(
+            "data/course.json",
+            &format!("{{\"course\": \"{course}\"}}\n"),
+        )],
+        &[(Rule::Duplicate, "data/course.json", 1)],
+    );
 }
 
 #[test]
