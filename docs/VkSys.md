@@ -67,7 +67,7 @@ Clippy's `missing_safety_doc` lint asks for these contracts as doc comments. Cod
 
 - The dispatch tables convert each `PFN_vkVoidFunction` to the command's own `PFN_*` type. Every `PFN_*` is a non-null function pointer of the same size, and the caller of `load` guarantees each name resolves to its own signature.
 - `vk_push_next` reads and writes the `pNext` of the two structures it holds by `&mut`. `VkTaggedStructure` guarantees both start with the `VkBaseOutStructure` header.
-- `all_zero_bytes` returns an all-zero value of a type marked `AllZeroBytesValid`. The generator marks every generated struct and union, whose fields are integers, floats, raw pointers, `Option` of function pointers, handles, enum and bitmask newtypes, or arrays, structs and unions of those. All-zero bytes are a valid value of each.
+- `Default` for a generated struct or union starts from `core::mem::zeroed()`. Their fields are integers, floats, raw pointers, `Option` of function pointers, handles, enum and bitmask newtypes, or arrays, structs and unions of those. All-zero bytes are a valid value of each.
 - Dispatchable handles are `Send` and `Sync`. A handle is an opaque identifier, and Vulkan's external synchronisation rules apply to calls, not to moving the value.
 - The loader calls `dlopen`, `dlsym`, `dlerror` and `dlclose`, which glibc and musl provide in libc and which are thread-safe there.
 

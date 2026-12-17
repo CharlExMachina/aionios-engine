@@ -1,9 +1,3 @@
-pub(crate) unsafe trait AllZeroBytesValid: Sized {}
-
-pub(crate) fn all_zero_bytes<T: AllZeroBytesValid>() -> T {
-    unsafe { core::mem::zeroed() }
-}
-
 macro_rules! vk_handle {
     ($name:ident, $objtype:expr) => {
         #[repr(transparent)]
@@ -147,10 +141,9 @@ macro_rules! vk_bitmask {
 
 macro_rules! vk_zeroed_default {
     ($name:ident) => {
-        unsafe impl $crate::macros::AllZeroBytesValid for $name {}
         impl Default for $name {
             fn default() -> Self {
-                $crate::macros::all_zero_bytes()
+                unsafe { core::mem::zeroed() }
             }
         }
     };
@@ -158,13 +151,12 @@ macro_rules! vk_zeroed_default {
 
 macro_rules! vk_tagged {
     ($name:ident, $stype:expr $(; $($field:ident = $init:expr),+)?) => {
-        unsafe impl $crate::macros::AllZeroBytesValid for $name {}
         impl Default for $name {
             fn default() -> Self {
                 Self {
                     sType: $stype,
                     $($($field: $init,)+)?
-                    ..$crate::macros::all_zero_bytes()
+                    ..unsafe { core::mem::zeroed() }
                 }
             }
         }
