@@ -116,3 +116,47 @@ pub fn read(gpu: &Gpu, texture: &Texture) -> Result<Vec<[f32; 4]>> {
         format,
     )?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::negotiate;
+    use aion_present::Preferences;
+
+    fn texture(gpu: &Gpu, format: Format) -> Texture {
+        gpu.texture(TextureDesc {
+            width: 2,
+            height: 2,
+            format,
+            mips: 1,
+            samples: 1,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_missing_overlay_leaves_the_scene_untouched() {
+        let gpu = Gpu::new().unwrap();
+        let out = negotiate(None, Preferences::default());
+        let scene = texture(&gpu, Format::Rgba16Float);
+        let half = [0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c].repeat(4);
+        gpu.write_texture(&scene, 0, &half).unwrap();
+        let pass = PresentPass::new(&gpu, &out).unwrap();
+        let mut shown = Vec::new();
+        for overlay in [Overlay::None, Overlay::Straight, Overlay::Premultiplied] {
+            pass.configure(&gpu, &out, overlay).unwrap();
+            let target = texture(&gpu, out.format);
+            let mut encoder = gpu.encoder().unwrap();
+            pass.draw(&mut encoder, &target, &scene, None, None)
+                .unwrap();
+            gpu.submit(encoder).unwrap();
+            shown.push(read(&gpu, &target).unwrap());
+        }
+        let want = out.target().encode([0.5; 3]);
+        for p in &shown[0] {
+            assert!((0..3).all(|c| (f64::from(p[c]) - want[c]).abs() < 2. / 255.));
+        }
+        assert_eq!(shown[0], shown[1]);
+        assert_eq!(shown[0], shown[2]);
+    }
+}

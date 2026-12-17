@@ -4,14 +4,14 @@ use anyhow::{Context, Result, ensure};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
-    MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLCompareFunction, MTLComputePipelineState, MTLCounterSamplingPoint,
-    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
-    MTLFunction, MTLLibrary, MTLLoadAction, MTLOrigin, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLSize,
-    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage,
+    MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
+    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLComputePipelineState,
+    MTLCounterSamplingPoint, MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor,
+    MTLDepthStencilState, MTLDevice, MTLFunction, MTLLibrary, MTLLoadAction, MTLOrigin,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
@@ -261,6 +261,12 @@ fn clear_level(
     color.setTexture(Some(&texture.raw));
     color.setLevel(level as usize);
     color.setLoadAction(MTLLoadAction::Clear);
+    color.setClearColor(MTLClearColor {
+        red: 0.,
+        green: 0.,
+        blue: 0.,
+        alpha: 0.,
+    });
     color.setStoreAction(MTLStoreAction::Store);
     buffer
         .renderCommandEncoderWithDescriptor(&desc)
@@ -750,6 +756,24 @@ mod tests {
         assert_eq!(read(&gpu, &buffer), [7, 7, 7, 7, 9, 9, 9, 9]);
         assert!(gpu.staged.borrow().is_empty());
         assert!(gpu.upload(|_| None, || None).unwrap().is_none());
+    }
+
+    #[test]
+    fn new_color_textures_read_as_transparent_black() {
+        let gpu = Gpu::new().unwrap();
+        for format in [Format::Rgba8Unorm, Format::Bgra8Unorm, Format::Rgba16Float] {
+            let texture = gpu
+                .texture(TextureDesc {
+                    format,
+                    ..desc(3, 2, 2, 1)
+                })
+                .unwrap();
+            assert_eq!(
+                crate::present::read(&gpu, &texture).unwrap(),
+                [[0.; 4]; 6],
+                "{format:?}"
+            );
+        }
     }
 
     #[test]
