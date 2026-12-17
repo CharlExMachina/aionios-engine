@@ -27,7 +27,7 @@ pub(crate) fn runs(code: &str) -> Vec<(String, u32)> {
     out
 }
 
-fn camel(run: &str) -> Vec<String> {
+pub(crate) fn camel(run: &str) -> Vec<String> {
     let c: Vec<char> = run.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -52,21 +52,4 @@ pub(crate) fn words(code: &str) -> Vec<Word> {
         .into_iter()
         .flat_map(|(run, line)| camel(&run).into_iter().map(move |text| Word { text, line }))
         .collect()
-}
-
-pub(crate) fn bounded(text: &str, needle: &str) -> Vec<u32> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(at) = text[from..].find(needle) {
-        let start = from + at;
-        let end = start + needle.len();
-        let before = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let after = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if before && after {
-            out.push(1 + text[..start].matches('\n').count() as u32);
-        }
-        from = end;
-    }
-    out
 }

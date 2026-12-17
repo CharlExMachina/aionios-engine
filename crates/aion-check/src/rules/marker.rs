@@ -1,24 +1,33 @@
 use crate::files::{Kind, Tree};
-use crate::words::bounded;
+use crate::lex::T;
+use crate::words::{camel, runs};
 use crate::{Finding, Rule};
+use std::collections::BTreeSet;
 
 const MARKERS: &[[&str; 2]] = &[
-    ["TO", "DO"],
-    ["FIX", "ME"],
-    ["X", "XX"],
-    ["HA", "CK"],
-    ["T", "BD"],
+    ["to", "do"],
+    ["fix", "me"],
+    ["x", "xx"],
+    ["ha", "ck"],
+    ["t", "bd"],
 ];
-const MACROS: &[&str] = &["todo", "unimplemented"];
+const MACROS: &[&str] = &[concat!("to", "do"), "unimplemented"];
 
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
+    let markers: Vec<String> = MARKERS.iter().map(|m| m.concat()).collect();
     for u in &tree.units {
         if u.kind == Kind::Data || u.pinned {
             continue;
         }
-        for m in MARKERS {
-            for line in bounded(&u.text, &m.concat()) {
-                out.push(Finding::new(Rule::Marker, &u.path, line));
+        let mut lines = BTreeSet::new();
+        for (run, line) in runs(&u.text) {
+            if markers.contains(&run.to_lowercase()) {
+                lines.insert(line);
+            }
+        }
+        for x in u.lexed.tokens.iter().filter(|x| x.kind == T::Ident) {
+            if camel(&x.text).iter().any(|p| markers.contains(p)) {
+                lines.insert(x.line);
             }
         }
         if u.kind == Kind::Rust {
@@ -27,9 +36,14 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
                 if MACROS.iter().any(|m| t[k].ident(m))
                     && t.get(k + 1).is_some_and(|x| x.punct('!'))
                 {
-                    out.push(Finding::new(Rule::Marker, &u.path, t[k].line));
+                    lines.insert(t[k].line);
                 }
             }
         }
+        out.extend(
+            lines
+                .into_iter()
+                .map(|l| Finding::new(Rule::Marker, &u.path, l)),
+        );
     }
 }
