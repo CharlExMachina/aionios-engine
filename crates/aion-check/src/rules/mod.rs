@@ -3,6 +3,7 @@ mod deps;
 mod dupes;
 mod grave;
 mod marker;
+mod math;
 pub(crate) mod reach;
 mod scope;
 mod suppress;
@@ -22,6 +23,7 @@ pub(crate) fn run(tree: &Tree, out: &mut Vec<Finding>) {
     grave::check(tree, out);
     deps::check(tree, out);
     dupes::check(tree, out);
+    math::check(tree, out);
 }
 
 pub(crate) fn crate_dir(dir: &str) -> String {
@@ -58,6 +60,7 @@ pub(crate) fn resolved_deps(tree: &Tree) -> Vec<(&Unit, Dep)> {
                 d.rev = w.rev.clone();
                 d.moving = w.moving;
                 d.path = w.path;
+                d.features.extend(w.features.iter().cloned());
             }
             out.push((*u, d));
         }

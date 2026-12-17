@@ -1117,6 +1117,87 @@ fn c10_duplicates() {
 }
 
 #[test]
+fn c11_portable_math() {
+    for repo in [Repo::Engine, Repo::Game] {
+        let t = Tree::new(repo);
+        let p = "crates/app/src/main.rs";
+        for (body, line) in [
+            ("fn main() {\n    let _ = 0.5_f32.sin();\n}\n", 2),
+            (
+                "fn main() {\n    let x = 2.0_f64;\n    let _ = x\n        .powi(3);\n}\n",
+                4,
+            ),
+            ("fn main() {\n    let _ = f64::exp(1.0);\n}\n", 2),
+            ("fn main() {\n    let _ = <f32>::ln(2.0);\n}\n", 2),
+            (
+                "fn main() {\n    let _: Vec<f32> = [1.0_f32].into_iter().map(f32::cos).collect();\n}\n",
+                2,
+            ),
+            (
+                "fn main() {\n    let _ = 1.0_f64.atan2(2.0).hypot(3.0);\n}\n",
+                2,
+            ),
+        ] {
+            let want: &[(Rule, &str, u32)] = if body.contains("hypot") {
+                &[(Rule::Math, p, line), (Rule::Math, p, line)]
+            } else {
+                &[(Rule::Math, p, line)]
+            };
+            t.plant(&[(p, body)], want);
+        }
+        t.plant(
+            &[(
+                "crates/app/tests/t.rs",
+                "#[test]\nfn t() {\n    assert!(1.0_f64.log2() > 0.0);\n}\n",
+            )],
+            &[(Rule::Math, "crates/app/tests/t.rs", 3)],
+        );
+        t.control(&[(
+            p,
+            "struct S {\n    sin: f32,\n}\nfn sin(x: f32) -> f32 {\n    x\n}\nfn main() {\n    let s = S { sin: 0.5 };\n    let _ = (sin(s.sin).sqrt(), \"x.sin()\", f32::MAX.mul_add(0.0, 1.0));\n}\n",
+        )]);
+        let uses = (p, "use glam as _;\nfn main() {}\n");
+        let member = |dep: &str| format!("{APP}\n[dependencies]\n{dep}\n");
+        let root = |dep: &str| format!("{WORKSPACE}\n[workspace.dependencies]\n{dep}\n");
+        t.plant(
+            &[("crates/app/Cargo.toml", &member("glam = \"0.32\"")), uses],
+            &[(Rule::Math, "crates/app/Cargo.toml", 10)],
+        );
+        t.plant(
+            &[
+                ("crates/app/Cargo.toml", &member("glam.workspace = true")),
+                ("Cargo.toml", &root("glam = \"0.32\"")),
+                uses,
+            ],
+            &[(Rule::Math, "crates/app/Cargo.toml", 10)],
+        );
+        t.control(&[
+            (
+                "crates/app/Cargo.toml",
+                &member("glam = { version = \"0.32\", features = [\"libm\"] }"),
+            ),
+            uses,
+        ]);
+        t.control(&[
+            ("crates/app/Cargo.toml", &member("glam.workspace = true")),
+            (
+                "Cargo.toml",
+                &root("glam = { version = \"0.32\", features = [\"libm\"] }"),
+            ),
+            uses,
+        ]);
+        t.control(&[
+            (
+                "crates/app/Cargo.toml",
+                &member("glam = { workspace = true, features = [\"libm\"] }"),
+            ),
+            ("Cargo.toml", &root("glam = \"0.32\"")),
+            uses,
+        ]);
+    }
+}
+
+#[test]
 fn c2_language_comment_forms() {
     let t = Tree::new(Repo::Game);
     t.plant(

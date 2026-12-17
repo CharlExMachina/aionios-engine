@@ -28,10 +28,11 @@ pub enum Rule {
     Gravestone,
     Dependency,
     Duplicate,
+    Math,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 9] = [
+    pub const ALL: [Rule; 10] = [
         Rule::Classify,
         Rule::Comment,
         Rule::Unsafe,
@@ -41,6 +42,7 @@ impl Rule {
         Rule::Gravestone,
         Rule::Dependency,
         Rule::Duplicate,
+        Rule::Math,
     ];
 
     pub fn id(self) -> &'static str {
@@ -54,6 +56,7 @@ impl Rule {
             Rule::Gravestone => "C8",
             Rule::Dependency => "C9",
             Rule::Duplicate => "C10",
+            Rule::Math => "C11",
         }
     }
 }

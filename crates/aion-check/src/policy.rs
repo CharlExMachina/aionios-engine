@@ -49,6 +49,13 @@ pub(crate) const BANNED_CRATES: &[&str] = &[
     "wgpu-types",
     "naga",
 ];
+pub(crate) const TRANSCENDENTALS: &[&str] = &[
+    "sin", "cos", "tan", "sin_cos", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+    "asinh", "acosh", "atanh", "powf", "powi", "exp", "exp2", "exp_m1", "ln", "ln_1p", "log",
+    "log2", "log10", "cbrt", "hypot",
+];
+pub(crate) const GLAM: &str = "glam";
+pub(crate) const GLAM_LIBM: &str = "libm";
 pub(crate) const UNSAFE_MACROS: &[&str] = &[
     "define_class",
     "extern_methods",
