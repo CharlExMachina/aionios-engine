@@ -2,7 +2,7 @@ use super::{crate_dir, resolved_deps};
 use crate::files::{Kind, Tree, Unit};
 use crate::lex::T;
 use crate::{Finding, Repo, Rule, json, manifest, policy};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 fn full_rev(rev: &str) -> bool {
     rev.len() == 40
@@ -186,16 +186,8 @@ fn declared(tree: &Tree, out: &mut Vec<Finding>) {
 }
 
 fn banned(tree: &Tree, out: &mut Vec<Finding>) {
-    let packages: BTreeSet<String> = tree
-        .manifests()
-        .filter(|(_, m)| m.package().is_some())
-        .map(|(u, _)| u.path.clone())
-        .collect();
     for (u, d) in resolved_deps(tree) {
-        if packages.contains(&u.path)
-            && !d.workspace
-            && policy::BANNED_CRATES.contains(&d.package.as_str())
-        {
+        if policy::BANNED_CRATES.contains(&d.package.as_str()) {
             out.push(Finding::new(Rule::Dependency, &u.path, d.line));
         }
     }

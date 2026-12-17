@@ -987,7 +987,10 @@ fn c9_dependencies() {
                 ("crates/app/Cargo.toml", &inherits),
                 uses,
             ],
-            &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+            &[
+                (Rule::Dependency, "Cargo.toml", 11),
+                (Rule::Dependency, "crates/app/Cargo.toml", 10),
+            ],
         );
         g.plant(
             &[
@@ -998,8 +1001,43 @@ fn c9_dependencies() {
                 ),
                 uses,
             ],
-            &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+            &[
+                (Rule::Dependency, "Cargo.toml", 11),
+                (Rule::Dependency, "crates/app/Cargo.toml", 10),
+            ],
         );
+    }
+    let rooted = format!(
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n\n{WORKSPACE}"
+    );
+    for root in [WORKSPACE.to_string(), rooted] {
+        let at = root.lines().count() as u32 + 3;
+        for banned in ["wgpu", "naga"] {
+            for declared in [
+                format!("{banned} = \"30\""),
+                format!("render = {{ package = \"{banned}\", version = \"30\" }}"),
+                format!("render.package = \"{banned}\"\nrender.version = \"30\""),
+            ] {
+                g.plant(
+                    &[(
+                        "Cargo.toml",
+                        &format!("{root}\n[workspace.dependencies]\n{declared}\n"),
+                    )],
+                    &[(Rule::Dependency, "Cargo.toml", at)],
+                );
+            }
+            g.plant(
+                &[(
+                    "Cargo.toml",
+                    &format!("{root}\n[workspace.dependencies.{banned}]\nversion = \"30\"\n"),
+                )],
+                &[(Rule::Dependency, "Cargo.toml", at)],
+            );
+        }
+        g.control(&[(
+            "Cargo.toml",
+            &format!("{root}\n[workspace.dependencies]\nanyhow = \"1\"\nrender = {{ package = \"objc2-metal\", version = \"0.3\" }}\n"),
+        )]);
     }
     for banned in ["wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"] {
         let ident = banned.replace('-', "_");

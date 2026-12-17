@@ -76,10 +76,6 @@ impl Manifest {
                 .any(|e| e.key.first().is_some_and(|f| f == name))
     }
 
-    pub(crate) fn package(&self) -> Option<&str> {
-        self.get(&["package", "name"]).and_then(|e| e.val.str())
-    }
-
     pub(crate) fn deps(&self) -> Vec<Dep> {
         let mut out: Vec<(Vec<String>, Dep)> = Vec::new();
         for e in &self.entries {
