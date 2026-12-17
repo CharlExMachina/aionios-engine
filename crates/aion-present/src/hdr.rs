@@ -77,6 +77,7 @@ impl fmt::Display for Decline {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Selection {
+    pub headroom: f64,
     pub peak_relative: f64,
     pub paper_nits: f64,
     pub peak_nits: f64,
@@ -113,6 +114,7 @@ pub fn select(
     let peak_nits = paper_nits * peak_relative;
     let view = View::hdr(signal, paper_nits, peak_nits).ok_or(Decline::InvalidLevels)?;
     Ok(Selection {
+        headroom: p,
         peak_relative,
         paper_nits,
         peak_nits,

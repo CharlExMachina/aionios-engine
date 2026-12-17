@@ -39,7 +39,6 @@ pub struct Output {
     pub peak_relative: f64,
     pub view: View,
     pub reasons: Vec<String>,
-    pub readable: bool,
     pub present_mode: gpu::PresentMode,
 }
 
@@ -77,14 +76,10 @@ fn headroom(info: &gpu::DisplayHdrInfo) -> Headroom {
 }
 
 pub fn negotiate(surface: &gpu::Surface<'_>, adapter: &gpu::Adapter, prefs: Preferences) -> Output {
-    let readable = surface
-        .get_capabilities(adapter)
-        .usages
-        .contains(gpu::TextureUsages::COPY_SRC);
-    select(&surface.display_hdr_info(adapter), readable, prefs)
+    select(&surface.display_hdr_info(adapter), prefs)
 }
 
-fn select(info: &gpu::DisplayHdrInfo, readable: bool, prefs: Preferences) -> Output {
+fn select(info: &gpu::DisplayHdrInfo, prefs: Preferences) -> Output {
     let room = headroom(info);
     let potential = room.potential.map(f64::from);
     let reason = if !prefs.hdr {
@@ -97,13 +92,13 @@ fn select(info: &gpu::DisplayHdrInfo, readable: bool, prefs: Preferences) -> Out
             ),
             Err(Decline::InvalidLevels) => "invalid paper/peak configuration".into(),
             Ok(hdr::Selection {
+                headroom,
                 peak_relative,
                 view,
                 ..
             }) => {
-                let p = potential.unwrap_or(f64::NAN);
                 let reason = format!(
-                    "EDR potential {p:.3}x, current {}, shoulder to {peak_relative:.3}x of {:.0} cd/m² white",
+                    "EDR potential {headroom:.3}x, current {}, shoulder to {peak_relative:.3}x of {:.0} cd/m² white",
                     room.current
                         .map_or("unknown".into(), |c| format!("{c:.3}x")),
                     prefs.paper_nits
@@ -116,7 +111,6 @@ fn select(info: &gpu::DisplayHdrInfo, readable: bool, prefs: Preferences) -> Out
                     peak_relative,
                     view,
                     reasons: vec![reason],
-                    readable,
                     present_mode: gpu::PresentMode::Fifo,
                 };
             }
@@ -130,18 +124,13 @@ fn select(info: &gpu::DisplayHdrInfo, readable: bool, prefs: Preferences) -> Out
         peak_relative: 1.,
         view: View::SDR,
         reasons: vec![reason],
-        readable,
         present_mode: gpu::PresentMode::Fifo,
     }
 }
 
 pub fn configuration(out: &Output, width: u32, height: u32) -> gpu::SurfaceConfiguration {
-    let mut usage = gpu::TextureUsages::RENDER_ATTACHMENT;
-    if out.readable {
-        usage |= gpu::TextureUsages::COPY_SRC;
-    }
     gpu::SurfaceConfiguration {
-        usage,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
         format: out.format,
         color_space: out.color_space,
         width: width.max(1),
@@ -180,7 +169,7 @@ mod tests {
 
     #[test]
     fn edr_headroom_selects_an_extended_linear_float_drawable() {
-        let out = select(&screen(2., 4.), true, Preferences::default());
+        let out = select(&screen(2., 4.), Preferences::default());
         assert_eq!(out.signal, Signal::Edr);
         assert_eq!(out.format, gpu::TextureFormat::Rgba16Float);
         assert_eq!(out.color_space, gpu::SurfaceColorSpace::ExtendedSrgbLinear);
@@ -193,7 +182,7 @@ mod tests {
         let report = out.report();
         assert_eq!(report.signal, Encoding::ExtendedLinear);
         assert_eq!(report.headroom, Some(4.));
-        let capped = select(&screen(8., 8.), true, Preferences::default());
+        let capped = select(&screen(8., 8.), Preferences::default());
         assert_eq!(capped.peak_relative, 1000. / 203.);
     }
 
@@ -203,19 +192,12 @@ mod tests {
             hdr: false,
             ..Default::default()
         };
-        sdr(
-            &select(&screen(4., 4.), true, prefs),
-            "HDR disabled by option",
-        );
+        sdr(&select(&screen(4., 4.), prefs), "HDR disabled by option");
     }
 
     #[test]
     fn unknown_headroom_selects_sdr() {
-        let out = select(
-            &gpu::DisplayHdrInfo::default(),
-            true,
-            Preferences::default(),
-        );
+        let out = select(&gpu::DisplayHdrInfo::default(), Preferences::default());
         sdr(&out, "display reports no EDR headroom");
         assert_eq!(out.headroom, Headroom::default());
     }
@@ -223,7 +205,7 @@ mod tests {
     #[test]
     fn headroom_at_reference_white_selects_sdr() {
         sdr(
-            &select(&screen(1., 1.), true, Preferences::default()),
+            &select(&screen(1., 1.), Preferences::default()),
             "display headroom 1.000x: this screen cannot show values above reference white",
         );
     }
@@ -235,26 +217,20 @@ mod tests {
             ..Default::default()
         };
         sdr(
-            &select(&screen(4., 4.), true, prefs),
+            &select(&screen(4., 4.), prefs),
             "invalid paper/peak configuration",
         );
     }
 
     #[test]
-    fn readback_usage_follows_the_surface() {
-        let readable = select(&screen(4., 4.), true, Preferences::default());
-        let config = configuration(&readable, 0, 9);
+    fn configuration_renders_and_reads_back_the_drawable() {
+        let out = select(&screen(4., 4.), Preferences::default());
+        let config = configuration(&out, 0, 9);
         assert_eq!(
             config.usage,
             gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC
         );
         assert_eq!((config.width, config.height), (1, 9));
-        let sealed = select(&screen(4., 4.), false, Preferences::default());
-        assert!(!sealed.readable);
-        assert_eq!(
-            configuration(&sealed, 4, 4).usage,
-            gpu::TextureUsages::RENDER_ATTACHMENT
-        );
     }
 
     #[test]
@@ -268,7 +244,6 @@ mod tests {
             peak_relative: 3.,
             view,
             reasons: vec![],
-            readable: true,
             present_mode: gpu::PresentMode::Fifo,
         };
         let target = out.target();

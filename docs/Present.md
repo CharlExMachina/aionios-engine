@@ -49,7 +49,7 @@ Every backend uses the same rule in `hdr::select`. Paper white lands on the syst
 3. `Decline::InvalidLevels` when paper and peak are not finite and positive with peak at or above paper. This comes before the ratio, so an invalid preference can never select the full headroom.
 4. `Decline::InvalidLevels` when the resulting levels do not form a valid `aion_color` view, for example a peak above 10,000 cd/m² or a flat shoulder with peak equal to paper.
 
-A `Selection` carries the relative peak, paper and peak in cd/m² and the `aion_color` view. `Selection::reference` is the drawable reference for that view.
+A `Selection` carries the headroom it was chosen for, the relative peak, paper and peak in cd/m² and the `aion_color` view. `Selection::reference` is the drawable reference for that view.
 
 | Reference `R` | Target peak `T` | Result |
 | --- | --- | --- |

@@ -296,7 +296,6 @@ mod tests {
         drop(layer);
         let gpu = pollster::block_on(device::Gpu::new(instance, Some(&surface))).unwrap();
         let out = display::negotiate(&surface, &gpu.adapter, Preferences::default());
-        assert!(out.readable);
         surface.configure(&gpu.device, &display::configuration(&out, 8, 8));
         assert_eq!(
             out.reasons,
