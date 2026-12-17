@@ -689,6 +689,8 @@ fn emit_structs(
             if m.bitfield.is_some() {
                 return Err(format!("{name}.{} is a C bitfield", m.name));
             }
+            writeln!(s, "    pub {}: {},", ident(&m.name), ctx.field_type(&m.ty)).unwrap();
+            checked.push(ident(&m.name));
         }
         writeln!(s, "}}").unwrap();
         if *union {
