@@ -28,8 +28,6 @@ vk_handle!(VkPipelineCache, VkObjectType::PIPELINE_CACHE);
 vk_handle!(VkPipelineBinaryKHR, VkObjectType::PIPELINE_BINARY_KHR);
 vk_handle!(VkDescriptorUpdateTemplate, VkObjectType::DESCRIPTOR_UPDATE_TEMPLATE);
 vk_handle!(VkSamplerYcbcrConversion, VkObjectType::SAMPLER_YCBCR_CONVERSION);
-vk_handle!(VkAccelerationStructureKHR, VkObjectType::ACCELERATION_STRUCTURE_KHR);
-vk_handle!(VkDeferredOperationKHR, VkObjectType::DEFERRED_OPERATION_KHR);
 vk_handle!(VkPrivateDataSlot, VkObjectType::PRIVATE_DATA_SLOT);
 vk_handle!(VkTensorARM, VkObjectType::TENSOR_ARM);
 vk_handle!(VkSurfaceKHR, VkObjectType::SURFACE_KHR);

@@ -36,10 +36,6 @@ pub const EXTENSION_ALLOWLIST: &[&str] = &[
     "VK_EXT_external_memory_dma_buf",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore_fd",
-    "VK_EXT_mesh_shader",
-    "VK_KHR_ray_query",
-    "VK_KHR_acceleration_structure",
-    "VK_KHR_deferred_host_operations",
 ];
 
 const ALLOWED_PLATFORM: &str = "wayland";

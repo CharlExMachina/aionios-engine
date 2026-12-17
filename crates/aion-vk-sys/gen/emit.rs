@@ -116,9 +116,7 @@ impl Ctx<'_, '_> {
                 ..
             }) => members.iter().any(|m| {
                 (m.name == "sType" && m.values.is_some())
-                    || (m.ty.ptrs.is_empty()
-                        && m.bitfield.is_none()
-                        && self.needs_default(&m.ty.base))
+                    || (m.ty.ptrs.is_empty() && self.needs_default(&m.ty.base))
             }),
             _ => false,
         }
@@ -667,43 +665,6 @@ fn emit_bitmasks(
     s
 }
 
-fn bitfield_groups(members: &[Member]) -> Result<Vec<Vec<&Member>>, String> {
-    let mut out: Vec<Vec<&Member>> = Vec::new();
-    let mut bits = 0;
-    for m in members {
-        match m.bitfield {
-            None => {
-                out.push(vec![m]);
-                bits = 0;
-            }
-            Some(w) => {
-                let continues = bits > 0
-                    && bits + w <= 32
-                    && out.last().is_some_and(|g| g[0].bitfield.is_some());
-                if continues {
-                    out.last_mut().unwrap().push(m);
-                    bits += w;
-                } else {
-                    out.push(vec![m]);
-                    bits = w;
-                }
-                if bits == 32 {
-                    bits = 0;
-                }
-            }
-        }
-    }
-    for g in &out {
-        if g[0].bitfield.is_some() && g.iter().map(|m| m.bitfield.unwrap()).sum::<u32>() != 32 {
-            return Err(format!(
-                "bitfield group starting at {} is not 32 bits",
-                g[0].name
-            ));
-        }
-    }
-    Ok(out)
-}
-
 fn emit_structs(
     ctx: &Ctx,
     ordered: &[&str],
@@ -729,33 +690,9 @@ fn emit_structs(
         }
         writeln!(s, "pub {kw} {name} {{").unwrap();
         let mut checked: Vec<String> = Vec::new();
-        let mut c_bits: Vec<String> = Vec::new();
-        let mut rust_bits: Vec<String> = Vec::new();
-        let mut pattern_seed: u32 = 0;
-        for group in bitfield_groups(members)? {
-            if group[0].bitfield.is_some() {
-                let mut lo = 0;
-                let mut packed: u64 = 0;
-                for m in &group {
-                    let w = m.bitfield.unwrap();
-                    pattern_seed += 1;
-                    let mask = if w == 32 { u32::MAX } else { (1u32 << w) - 1 };
-                    let pattern = 0x9E37_79B9u32.rotate_left(pattern_seed * 5) & mask;
-                    c_bits.push(format!("v_.{} = 0x{pattern:x};", m.name));
-                    packed |= u64::from(pattern) << lo;
-                    lo += w;
-                }
-                let fname = group
-                    .iter()
-                    .map(|m| m.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("_and_");
-                rust_bits.push(format!("{fname} = 0x{packed:x}"));
-                writeln!(s, "    pub {fname}: u32,").unwrap();
-            } else {
-                let m = group[0];
-                writeln!(s, "    pub {}: {},", ident(&m.name), ctx.field_type(&m.ty)).unwrap();
-                checked.push(ident(&m.name));
+        for m in members {
+            if m.bitfield.is_some() {
+                return Err(format!("{name}.{} is a C bitfield", m.name));
             }
         }
         writeln!(s, "}}").unwrap();
@@ -770,7 +707,7 @@ fn emit_structs(
         let mut inits = Vec::new();
         if !*union {
             for m in members {
-                if m.bitfield.is_none() && m.ty.ptrs.is_empty() && ctx.needs_default(&m.ty.base) {
+                if m.ty.ptrs.is_empty() && ctx.needs_default(&m.ty.base) {
                     let mut init = "Default::default()".to_string();
                     for _ in &m.ty.arrays {
                         init = format!("core::array::from_fn(|_| {init})");
@@ -811,14 +748,6 @@ fn emit_structs(
             }
         }
         abi.layout(name, &checked);
-        if !c_bits.is_empty() {
-            abi.c.push(format!(
-                "{{ {name} v_; memset(&v_, 0, sizeof v_); {} BYTES(\"{name}\", &v_, sizeof v_) }}",
-                c_bits.join(" ")
-            ));
-            abi.lines
-                .push(format!("bitfields!({name}; {});", rust_bits.join(", ")));
-        }
     }
     Ok(s)
 }
@@ -1024,7 +953,6 @@ impl Abi {
         c.push_str("#define V(N) printf(\"V %s %lld\\n\", #N, (long long)(N));\n");
         c.push_str("#define U(N) printf(\"V %s %llu\\n\", #N, (unsigned long long)(N));\n");
         c.push_str("#define F(N) { float f_ = (N); uint32_t u_; memcpy(&u_, &f_, sizeof u_); printf(\"F %s 0x%08x\\n\", #N, (unsigned)u_); }\n");
-        c.push_str("#define BYTES(N, P, Z) { const unsigned char *b_ = (const unsigned char *)(P); printf(\"B %s \", N); for (size_t i_ = 0; i_ < (Z); i_++) printf(\"%02x\", b_[i_]); printf(\"\\n\"); }\n");
         c.push_str("#define STR(N) printf(\"X %s %s\\n\", #N, N);\n\n");
         c.push_str("int main(void) {\n");
         c.push_str("    printf(\"H %d\\n\", VK_HEADER_VERSION);\n");

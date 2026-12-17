@@ -163,28 +163,4 @@ pub const GENERATED_EXTENSIONS: &[GeneratedExtension] = &[
         kind: ExtensionKind::Device,
         promoted_to: None,
     },
-    GeneratedExtension {
-        name: VK_EXT_MESH_SHADER_EXTENSION_NAME,
-        spec_version: VK_EXT_MESH_SHADER_SPEC_VERSION,
-        kind: ExtensionKind::Device,
-        promoted_to: None,
-    },
-    GeneratedExtension {
-        name: VK_KHR_RAY_QUERY_EXTENSION_NAME,
-        spec_version: VK_KHR_RAY_QUERY_SPEC_VERSION,
-        kind: ExtensionKind::Device,
-        promoted_to: None,
-    },
-    GeneratedExtension {
-        name: VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-        spec_version: VK_KHR_ACCELERATION_STRUCTURE_SPEC_VERSION,
-        kind: ExtensionKind::Device,
-        promoted_to: None,
-    },
-    GeneratedExtension {
-        name: VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-        spec_version: VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION,
-        kind: ExtensionKind::Device,
-        promoted_to: None,
-    },
 ];

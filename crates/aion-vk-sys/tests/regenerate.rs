@@ -124,37 +124,13 @@ fn header_version_complete_comes_from_the_registry() {
     assert!(generator::generate(&broken).is_err());
 }
 
-const PROMOTED_INTERACTIONS: &[(&str, &[&str])] = &[
-    (
-        "VK_KHR_synchronization2 + VK_EXT_mesh_shader",
-        &[
-            "VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT",
-            "VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT",
-        ],
-    ),
-    (
-        "VK_KHR_synchronization2 + VK_KHR_acceleration_structure",
-        &[
-            "VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR",
-            "VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR",
-            "VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR",
-        ],
-    ),
-    (
-        "VK_KHR_maintenance5 + VK_KHR_acceleration_structure",
-        &[
-            "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR",
-            "VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR",
-        ],
-    ),
-    (
-        "VK_EXT_tooling_info + VK_EXT_debug_utils",
-        &[
-            "VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT",
-            "VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT",
-        ],
-    ),
-];
+const PROMOTED_INTERACTIONS: &[(&str, &[&str])] = &[(
+    "VK_EXT_tooling_info + VK_EXT_debug_utils",
+    &[
+        "VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT",
+        "VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT",
+    ],
+)];
 
 fn generated_text() -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

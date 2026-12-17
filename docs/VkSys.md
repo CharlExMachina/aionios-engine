@@ -10,9 +10,8 @@ The bindings cover every `<feature>` of the `vulkan` API (1.0 to 1.4) plus the e
 - Pacing and timing: present id and present wait, present id 2 and present wait 2, present timing, calibrated timestamps (KHR and EXT), AMD anti-lag. Present id and present wait are the fallback when the `2` versions are missing.
 - Descriptor heap, unified image layouts, pipeline binary.
 - GPU selection, diagnostics and interop: physical-device DRM, debug utils, external memory fd, dma-buf, DRM format modifiers, external semaphore fd.
-- Mesh shader, ray query, acceleration structure and deferred host operations.
 
-An extension that was promoted to core keeps some `<require depends="...">` blocks in its own entry. The generator takes each such block whose `depends` holds for core plus the allowlist but not for core alone. For the pinned registry these are the stage and access bits that `VK_KHR_synchronization2` adds with `VK_EXT_mesh_shader` and with `VK_KHR_acceleration_structure`, the buffer usage bits that `VK_KHR_maintenance5` adds with `VK_KHR_acceleration_structure`, and the tool purpose bits that `VK_EXT_tooling_info` adds with `VK_EXT_debug_utils`. Blocks that core alone satisfies only repeat core items under extension names and are skipped.
+An extension that was promoted to core keeps some `<require depends="...">` blocks in its own entry. The generator takes each such block whose `depends` holds for core plus the allowlist but not for core alone. For the pinned registry these are the tool purpose bits that `VK_EXT_tooling_info` adds with `VK_EXT_debug_utils`. Blocks that core alone satisfies only repeat core items under extension names and are skipped.
 
 Window-system code exists for Wayland only. No X11, Xlib, XCB, Win32, Android, Metal, DirectFB, QNX, Fuchsia, GGP or OHOS type, struct, command or extension is generated. The only exceptions are core enum values that name another platform's handle or driver as a plain number. They import nothing from that platform:
 
@@ -30,7 +29,6 @@ Window-system code exists for Wayland only. No X11, Xlib, XCB, Win32, Android, M
 - `VkFooFlagBits` is a type alias of `VkFooFlags`, so a single bit and a mask are the same Rust type.
 - Type aliases from promoted extensions stay (`VkFooKHR` is `VkFoo`). Each command alias has its own dispatch slot.
 - Struct members and parameters of callback type are `Option<PFN_...>`, because C allows them to be null.
-- C bitfields (only `VkAccelerationStructureInstanceKHR`) are packed into one `u32` per 32 bits, low bit first, named `first_and_second`.
 - `wl_display` and `wl_surface` are opaque types, used only behind a pointer.
 
 ## Defaults
@@ -88,7 +86,7 @@ The generator fails, and names the item, when:
 - a constant uses an expression other than a number, a float or `(~N)` with a C integer suffix;
 - a constant alias has no defined target, or aliases form a cycle;
 - two values of one enum map to the same Rust name with different values;
-- a bitfield group is not 32 bits;
+- a selected struct has a C bitfield member;
 - an untagged struct embeds a struct whose `Default` sets an `sType`.
 
 A required type may name an `sType` or object-type value that only a non-allowlisted extension adds. `VK_EXT_descriptor_heap` requires `VkTensorARM`, whose object type comes from `VK_ARM_tensors`. The generator pulls exactly those values from wherever the registry defines them.
@@ -96,7 +94,7 @@ A required type may name an `sType` or object-type value that only a non-allowli
 ## Tests
 
 - `regenerate` compares the committed files with the generator output, checks that every promoted-extension interaction item is generated (an independent walk of `vk.xml`), that every embedded tagged member gets its own `Default`, and the generator's parsing and rejection rules.
-- `abi` compiles C against the system Vulkan headers of exactly the registry's version and compares struct and union sizes and alignments, every member's offset, size and type, the bitfield words, every `PFN_*` signature, and every enum value and constant (floats by bit pattern). An `i8` may be C `char` or `signed char`, and an array parameter is compared as the pointer it decays to.
+- `abi` compiles C against the system Vulkan headers of exactly the registry's version and compares struct and union sizes and alignments, every member's offset, size and type, every `PFN_*` signature, and every enum value and constant (floats by bit pattern). An `i8` may be C `char` or `signed char`, and an array parameter is compared as the pointer it decays to.
 - `platform_gate` scans every file of the crate except `registry/` and `tests/gate_data/` for X11 tokens, for Vulkan item names that contain another platform's name, and for extensions `vk.xml` assigns to a platform other than Wayland. Markdown is skipped and any other unknown file type is reported. `smoke` scans its own binary with `nm` and `ldd` for X11 symbols and libraries.
 - `loader` checks dispatch-table resolution with signature-correct fake commands, the load errors, and that a rejected library is unmapped again (a shared library built at test time from C).
 - `smoke` creates a Vulkan 1.4 instance with the validation layer and a debug-utils messenger, lists every device with its driver and allowlisted extensions, reads features through a `pNext` chain, creates a device with a timeline semaphore, and requires zero validation messages.

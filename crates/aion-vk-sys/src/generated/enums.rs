@@ -194,7 +194,6 @@ impl VkDescriptorType {
     pub const STORAGE_BUFFER_DYNAMIC: Self = Self(9);
     pub const INPUT_ATTACHMENT: Self = Self(10);
     pub const INLINE_UNIFORM_BLOCK: Self = Self(1000138000);
-    pub const ACCELERATION_STRUCTURE_KHR: Self = Self(1000150000);
     pub const fn name(self) -> Option<&'static str> {
         match self.0 {
             0 => Some("VK_DESCRIPTOR_TYPE_SAMPLER"),
@@ -209,7 +208,6 @@ impl VkDescriptorType {
             9 => Some("VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC"),
             10 => Some("VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT"),
             1000138000 => Some("VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK"),
-            1000150000 => Some("VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR"),
             _ => None,
         }
     }
@@ -901,13 +899,11 @@ impl VkIndexType {
     pub const UINT16: Self = Self(0);
     pub const UINT32: Self = Self(1);
     pub const UINT8: Self = Self(1000265000);
-    pub const NONE_KHR: Self = Self(1000165000);
     pub const fn name(self) -> Option<&'static str> {
         match self.0 {
             0 => Some("VK_INDEX_TYPE_UINT16"),
             1 => Some("VK_INDEX_TYPE_UINT32"),
             1000265000 => Some("VK_INDEX_TYPE_UINT8"),
-            1000165000 => Some("VK_INDEX_TYPE_NONE_KHR"),
             _ => None,
         }
     }
@@ -1017,17 +1013,11 @@ impl VkQueryType {
     pub const OCCLUSION: Self = Self(0);
     pub const PIPELINE_STATISTICS: Self = Self(1);
     pub const TIMESTAMP: Self = Self(2);
-    pub const MESH_PRIMITIVES_GENERATED_EXT: Self = Self(1000328000);
-    pub const ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR: Self = Self(1000150000);
-    pub const ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: Self = Self(1000150001);
     pub const fn name(self) -> Option<&'static str> {
         match self.0 {
             0 => Some("VK_QUERY_TYPE_OCCLUSION"),
             1 => Some("VK_QUERY_TYPE_PIPELINE_STATISTICS"),
             2 => Some("VK_QUERY_TYPE_TIMESTAMP"),
-            1000328000 => Some("VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT"),
-            1000150000 => Some("VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR"),
-            1000150001 => Some("VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR"),
             _ => None,
         }
     }
@@ -1080,10 +1070,6 @@ impl VkResult {
     pub const PIPELINE_BINARY_MISSING_KHR: Self = Self(1000483000);
     pub const ERROR_NOT_ENOUGH_SPACE_KHR: Self = Self(-1000483000);
     pub const ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT: Self = Self(-1000158000);
-    pub const THREAD_IDLE_KHR: Self = Self(1000268000);
-    pub const THREAD_DONE_KHR: Self = Self(1000268001);
-    pub const OPERATION_DEFERRED_KHR: Self = Self(1000268002);
-    pub const OPERATION_NOT_DEFERRED_KHR: Self = Self(1000268003);
     pub const fn name(self) -> Option<&'static str> {
         match self.0 {
             0 => Some("VK_SUCCESS"),
@@ -1120,10 +1106,6 @@ impl VkResult {
             1000483000 => Some("VK_PIPELINE_BINARY_MISSING_KHR"),
             -1000483000 => Some("VK_ERROR_NOT_ENOUGH_SPACE_KHR"),
             -1000158000 => Some("VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT"),
-            1000268000 => Some("VK_THREAD_IDLE_KHR"),
-            1000268001 => Some("VK_THREAD_DONE_KHR"),
-            1000268002 => Some("VK_OPERATION_DEFERRED_KHR"),
-            1000268003 => Some("VK_OPERATION_NOT_DEFERRED_KHR"),
             _ => None,
         }
     }
@@ -1516,24 +1498,6 @@ impl VkStructureType {
     pub const DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT: Self = Self(1000158006);
     pub const IMPORT_SEMAPHORE_FD_INFO_KHR: Self = Self(1000079000);
     pub const SEMAPHORE_GET_FD_INFO_KHR: Self = Self(1000079001);
-    pub const PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT: Self = Self(1000328000);
-    pub const PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT: Self = Self(1000328001);
-    pub const PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: Self = Self(1000348013);
-    pub const WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: Self = Self(1000150007);
-    pub const ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: Self = Self(1000150000);
-    pub const ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: Self = Self(1000150002);
-    pub const ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR: Self = Self(1000150003);
-    pub const ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: Self = Self(1000150004);
-    pub const ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: Self = Self(1000150005);
-    pub const ACCELERATION_STRUCTURE_GEOMETRY_KHR: Self = Self(1000150006);
-    pub const ACCELERATION_STRUCTURE_VERSION_INFO_KHR: Self = Self(1000150009);
-    pub const COPY_ACCELERATION_STRUCTURE_INFO_KHR: Self = Self(1000150010);
-    pub const COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR: Self = Self(1000150011);
-    pub const COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR: Self = Self(1000150012);
-    pub const PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: Self = Self(1000150013);
-    pub const PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR: Self = Self(1000150014);
-    pub const ACCELERATION_STRUCTURE_CREATE_INFO_KHR: Self = Self(1000150017);
-    pub const ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: Self = Self(1000150020);
     pub const TENSOR_VIEW_CREATE_INFO_ARM: Self = Self(1000460001);
     pub const fn name(self) -> Option<&'static str> {
         match self.0 {
@@ -1887,24 +1851,6 @@ impl VkStructureType {
             1000158006 => Some("VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT"),
             1000079000 => Some("VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR"),
             1000079001 => Some("VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR"),
-            1000328000 => Some("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT"),
-            1000328001 => Some("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT"),
-            1000348013 => Some("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR"),
-            1000150007 => Some("VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR"),
-            1000150000 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR"),
-            1000150002 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR"),
-            1000150003 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR"),
-            1000150004 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR"),
-            1000150005 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR"),
-            1000150006 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR"),
-            1000150009 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_VERSION_INFO_KHR"),
-            1000150010 => Some("VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR"),
-            1000150011 => Some("VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR"),
-            1000150012 => Some("VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR"),
-            1000150013 => Some("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR"),
-            1000150014 => Some("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR"),
-            1000150017 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR"),
-            1000150020 => Some("VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR"),
             1000460001 => Some("VK_STRUCTURE_TYPE_TENSOR_VIEW_CREATE_INFO_ARM"),
             _ => None,
         }
@@ -2027,8 +1973,6 @@ impl VkObjectType {
     pub const SWAPCHAIN_KHR: Self = Self(1000001000);
     pub const PIPELINE_BINARY_KHR: Self = Self(1000483000);
     pub const DEBUG_UTILS_MESSENGER_EXT: Self = Self(1000128000);
-    pub const ACCELERATION_STRUCTURE_KHR: Self = Self(1000150000);
-    pub const DEFERRED_OPERATION_KHR: Self = Self(1000268000);
     pub const TENSOR_ARM: Self = Self(1000460000);
     pub const fn name(self) -> Option<&'static str> {
         match self.0 {
@@ -2065,8 +2009,6 @@ impl VkObjectType {
             1000001000 => Some("VK_OBJECT_TYPE_SWAPCHAIN_KHR"),
             1000483000 => Some("VK_OBJECT_TYPE_PIPELINE_BINARY_KHR"),
             1000128000 => Some("VK_OBJECT_TYPE_DEBUG_UTILS_MESSENGER_EXT"),
-            1000150000 => Some("VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR"),
-            1000268000 => Some("VK_OBJECT_TYPE_DEFERRED_OPERATION_KHR"),
             1000460000 => Some("VK_OBJECT_TYPE_TENSOR_ARM"),
             _ => None,
         }
@@ -2144,88 +2086,6 @@ impl VkSemaphoreType {
         match self.0 {
             0 => Some("VK_SEMAPHORE_TYPE_BINARY"),
             1 => Some("VK_SEMAPHORE_TYPE_TIMELINE"),
-            _ => None,
-        }
-    }
-}
-vk_enum!(VkBuildAccelerationStructureModeKHR);
-impl VkBuildAccelerationStructureModeKHR {
-    pub const BUILD: Self = Self(0);
-    pub const UPDATE: Self = Self(1);
-    pub const fn name(self) -> Option<&'static str> {
-        match self.0 {
-            0 => Some("VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR"),
-            1 => Some("VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR"),
-            _ => None,
-        }
-    }
-}
-vk_enum!(VkCopyAccelerationStructureModeKHR);
-impl VkCopyAccelerationStructureModeKHR {
-    pub const CLONE: Self = Self(0);
-    pub const COMPACT: Self = Self(1);
-    pub const SERIALIZE: Self = Self(2);
-    pub const DESERIALIZE: Self = Self(3);
-    pub const fn name(self) -> Option<&'static str> {
-        match self.0 {
-            0 => Some("VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR"),
-            1 => Some("VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR"),
-            2 => Some("VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR"),
-            3 => Some("VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR"),
-            _ => None,
-        }
-    }
-}
-vk_enum!(VkAccelerationStructureTypeKHR);
-impl VkAccelerationStructureTypeKHR {
-    pub const TOP_LEVEL: Self = Self(0);
-    pub const BOTTOM_LEVEL: Self = Self(1);
-    pub const GENERIC: Self = Self(2);
-    pub const fn name(self) -> Option<&'static str> {
-        match self.0 {
-            0 => Some("VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR"),
-            1 => Some("VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR"),
-            2 => Some("VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR"),
-            _ => None,
-        }
-    }
-}
-vk_enum!(VkGeometryTypeKHR);
-impl VkGeometryTypeKHR {
-    pub const TRIANGLES: Self = Self(0);
-    pub const AABBS: Self = Self(1);
-    pub const INSTANCES: Self = Self(2);
-    pub const fn name(self) -> Option<&'static str> {
-        match self.0 {
-            0 => Some("VK_GEOMETRY_TYPE_TRIANGLES_KHR"),
-            1 => Some("VK_GEOMETRY_TYPE_AABBS_KHR"),
-            2 => Some("VK_GEOMETRY_TYPE_INSTANCES_KHR"),
-            _ => None,
-        }
-    }
-}
-vk_enum!(VkAccelerationStructureBuildTypeKHR);
-impl VkAccelerationStructureBuildTypeKHR {
-    pub const HOST: Self = Self(0);
-    pub const DEVICE: Self = Self(1);
-    pub const HOST_OR_DEVICE: Self = Self(2);
-    pub const fn name(self) -> Option<&'static str> {
-        match self.0 {
-            0 => Some("VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR"),
-            1 => Some("VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR"),
-            2 => Some("VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_OR_DEVICE_KHR"),
-            _ => None,
-        }
-    }
-}
-vk_enum!(VkAccelerationStructureCompatibilityKHR);
-impl VkAccelerationStructureCompatibilityKHR {
-    pub const COMPATIBLE: Self = Self(0);
-    pub const INCOMPATIBLE: Self = Self(1);
-    pub const fn name(self) -> Option<&'static str> {
-        match self.0 {
-            0 => Some("VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR"),
-            1 => Some("VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR"),
             _ => None,
         }
     }

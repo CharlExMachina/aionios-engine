@@ -36,13 +36,6 @@ fn member<T, F>(
     ));
 }
 
-fn bitfield_bytes<T>(fill: impl FnOnce(*mut T)) -> String {
-    let mut value = std::mem::MaybeUninit::<T>::zeroed();
-    fill(value.as_mut_ptr());
-    let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), size_of::<T>()) };
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn rust_side() -> RustSide {
     let mut out: Vec<String> = Vec::new();
     let mut types: Vec<(String, String, &'static str)> = Vec::new();
@@ -74,14 +67,6 @@ fn rust_side() -> RustSide {
                 stringify!($p).to_string(),
                 std::any::type_name::<$p>(),
             ));
-        };
-    }
-    macro_rules! bitfields {
-        ($t:ident; $($f:ident = $v:literal),+) => {
-            let hex = bitfield_bytes::<$t>(|p| {
-                $( unsafe { std::ptr::addr_of_mut!((*p).$f).write($v) }; )+
-            });
-            out.push(format!("B {} {hex}", stringify!($t)));
         };
     }
     macro_rules! value {
@@ -543,13 +528,12 @@ fn rust_layouts_and_values_match_c_headers() {
         .filter(|t| t.1.starts_with("PFN_"))
         .count();
     println!(
-        "ABI check: {} type layouts, {} member offsets, {} member sizes, {} member types, {} function pointer types, {} bitfield byte patterns, {} enum/flag/constant values, {} float constants (bit patterns), {} extension names: all match C",
+        "ABI check: {} type layouts, {} member offsets, {} member sizes, {} member types, {} function pointer types, {} enum/flag/constant values, {} float constants (bit patterns), {} extension names: all match C",
         count("S "),
         count("O "),
         count("M "),
         rust.types.len() - pfns,
         pfns,
-        count("B "),
         count("V "),
         count("F "),
         count("X ")

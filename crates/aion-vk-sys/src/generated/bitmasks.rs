@@ -95,8 +95,6 @@ impl VkAccessFlags {
     pub const MEMORY_READ: Self = Self(0x8000);
     pub const MEMORY_WRITE: Self = Self(0x10000);
     pub const NONE: Self = Self(0x0);
-    pub const ACCELERATION_STRUCTURE_READ_BIT_KHR: Self = Self(0x200000);
-    pub const ACCELERATION_STRUCTURE_WRITE_BIT_KHR: Self = Self(0x400000);
 }
 pub type VkAccessFlagBits = VkAccessFlags;
 vk_bitmask!(VkBufferUsageFlags: VkFlags);
@@ -112,8 +110,6 @@ impl VkBufferUsageFlags {
     pub const INDIRECT_BUFFER: Self = Self(0x100);
     pub const SHADER_DEVICE_ADDRESS: Self = Self(0x20000);
     pub const DESCRIPTOR_HEAP_BIT_EXT: Self = Self(0x10000000);
-    pub const ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: Self = Self(0x80000);
-    pub const ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: Self = Self(0x100000);
 }
 pub type VkBufferUsageFlagBits = VkBufferUsageFlags;
 vk_bitmask!(VkBufferCreateFlags: VkFlags);
@@ -135,8 +131,6 @@ impl VkShaderStageFlags {
     pub const COMPUTE: Self = Self(0x20);
     pub const ALL_GRAPHICS: Self = Self(0x1f);
     pub const ALL: Self = Self(0x7fffffff);
-    pub const TASK_BIT_EXT: Self = Self(0x40);
-    pub const MESH_BIT_EXT: Self = Self(0x80);
 }
 pub type VkShaderStageFlagBits = VkShaderStageFlags;
 vk_bitmask!(VkImageUsageFlags: VkFlags);
@@ -223,7 +217,6 @@ impl VkFormatFeatureFlags {
     pub const DISJOINT: Self = Self(0x400000);
     pub const COSITED_CHROMA_SAMPLES: Self = Self(0x800000);
     pub const SAMPLED_IMAGE_FILTER_MINMAX: Self = Self(0x10000);
-    pub const ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR: Self = Self(0x20000000);
 }
 pub type VkFormatFeatureFlagBits = VkFormatFeatureFlags;
 vk_bitmask!(VkQueryControlFlags: VkFlags);
@@ -282,8 +275,6 @@ impl VkQueryPipelineStatisticFlags {
     pub const TESSELLATION_CONTROL_SHADER_PATCHES: Self = Self(0x100);
     pub const TESSELLATION_EVALUATION_SHADER_INVOCATIONS: Self = Self(0x200);
     pub const COMPUTE_SHADER_INVOCATIONS: Self = Self(0x400);
-    pub const TASK_SHADER_INVOCATIONS_BIT_EXT: Self = Self(0x800);
-    pub const MESH_SHADER_INVOCATIONS_BIT_EXT: Self = Self(0x1000);
 }
 pub type VkQueryPipelineStatisticFlagBits = VkQueryPipelineStatisticFlags;
 vk_bitmask!(VkMemoryMapFlags: VkFlags);
@@ -340,9 +331,6 @@ impl VkPipelineStageFlags {
     pub const ALL_GRAPHICS: Self = Self(0x8000);
     pub const ALL_COMMANDS: Self = Self(0x10000);
     pub const NONE: Self = Self(0x0);
-    pub const TASK_SHADER_BIT_EXT: Self = Self(0x80000);
-    pub const MESH_SHADER_BIT_EXT: Self = Self(0x100000);
-    pub const ACCELERATION_STRUCTURE_BUILD_BIT_KHR: Self = Self(0x2000000);
 }
 pub type VkPipelineStageFlagBits = VkPipelineStageFlags;
 vk_bitmask!(VkSampleCountFlags: VkFlags);
@@ -405,37 +393,8 @@ impl VkSubgroupFeatureFlags {
     pub const ROTATE_CLUSTERED: Self = Self(0x400);
 }
 pub type VkSubgroupFeatureFlagBits = VkSubgroupFeatureFlags;
-vk_bitmask!(VkGeometryFlagsKHR: VkFlags);
-impl VkGeometryFlagsKHR {
-    pub const OPAQUE: Self = Self(0x1);
-    pub const NO_DUPLICATE_ANY_HIT_INVOCATION: Self = Self(0x2);
-}
-pub type VkGeometryFlagBitsKHR = VkGeometryFlagsKHR;
-vk_bitmask!(VkGeometryInstanceFlagsKHR: VkFlags);
-impl VkGeometryInstanceFlagsKHR {
-    pub const TRIANGLE_FACING_CULL_DISABLE: Self = Self(0x1);
-    pub const TRIANGLE_FLIP_FACING: Self = Self(0x2);
-    pub const FORCE_OPAQUE: Self = Self(0x4);
-    pub const FORCE_NO_OPAQUE: Self = Self(0x8);
-    pub const TRIANGLE_FRONT_COUNTERCLOCKWISE: Self = Self::TRIANGLE_FLIP_FACING;
-}
-pub type VkGeometryInstanceFlagBitsKHR = VkGeometryInstanceFlagsKHR;
-vk_bitmask!(VkBuildAccelerationStructureFlagsKHR: VkFlags);
-impl VkBuildAccelerationStructureFlagsKHR {
-    pub const ALLOW_UPDATE: Self = Self(0x1);
-    pub const ALLOW_COMPACTION: Self = Self(0x2);
-    pub const PREFER_FAST_TRACE: Self = Self(0x4);
-    pub const PREFER_FAST_BUILD: Self = Self(0x8);
-    pub const LOW_MEMORY: Self = Self(0x10);
-}
-pub type VkBuildAccelerationStructureFlagBitsKHR = VkBuildAccelerationStructureFlagsKHR;
 vk_bitmask!(VkPrivateDataSlotCreateFlags: VkFlags);
 pub type VkPrivateDataSlotCreateFlagBits = VkPrivateDataSlotCreateFlags;
-vk_bitmask!(VkAccelerationStructureCreateFlagsKHR: VkFlags);
-impl VkAccelerationStructureCreateFlagsKHR {
-    pub const DEVICE_ADDRESS_CAPTURE_REPLAY: Self = Self(0x1);
-}
-pub type VkAccelerationStructureCreateFlagBitsKHR = VkAccelerationStructureCreateFlagsKHR;
 vk_bitmask!(VkDescriptorUpdateTemplateCreateFlags: VkFlags);
 vk_bitmask!(VkPipelineCreationFeedbackFlags: VkFlags);
 impl VkPipelineCreationFeedbackFlags {
@@ -474,8 +433,6 @@ impl VkAccessFlags2 {
     pub const SHADER_STORAGE_WRITE: Self = Self(0x400000000);
     pub const SAMPLER_HEAP_READ_BIT_EXT: Self = Self(0x200000000000000);
     pub const RESOURCE_HEAP_READ_BIT_EXT: Self = Self(0x400000000000000);
-    pub const ACCELERATION_STRUCTURE_READ_BIT_KHR: Self = Self(0x200000);
-    pub const ACCELERATION_STRUCTURE_WRITE_BIT_KHR: Self = Self(0x400000);
 }
 pub type VkAccessFlagBits2 = VkAccessFlags2;
 vk_bitmask!(VkPipelineStageFlags2: VkFlags64);
@@ -506,9 +463,6 @@ impl VkPipelineStageFlags2 {
     pub const INDEX_INPUT: Self = Self(0x1000000000);
     pub const VERTEX_ATTRIBUTE_INPUT: Self = Self(0x2000000000);
     pub const PRE_RASTERIZATION_SHADERS: Self = Self(0x4000000000);
-    pub const ACCELERATION_STRUCTURE_BUILD_BIT_KHR: Self = Self(0x2000000);
-    pub const TASK_SHADER_BIT_EXT: Self = Self(0x80000);
-    pub const MESH_SHADER_BIT_EXT: Self = Self(0x100000);
 }
 pub type VkPipelineStageFlagBits2 = VkPipelineStageFlags2;
 vk_bitmask!(VkFormatFeatureFlags2: VkFlags64);
@@ -541,7 +495,6 @@ impl VkFormatFeatureFlags2 {
     pub const SAMPLED_IMAGE_DEPTH_COMPARISON: Self = Self(0x200000000);
     pub const SAMPLED_IMAGE_FILTER_CUBIC: Self = Self(0x2000);
     pub const HOST_IMAGE_TRANSFER: Self = Self(0x400000000000);
-    pub const ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR: Self = Self(0x20000000);
 }
 pub type VkFormatFeatureFlagBits2 = VkFormatFeatureFlags2;
 vk_bitmask!(VkRenderingFlags: VkFlags);
@@ -579,8 +532,6 @@ impl VkBufferUsageFlags2 {
     pub const INDIRECT_BUFFER: Self = Self(0x100);
     pub const SHADER_DEVICE_ADDRESS: Self = Self(0x20000);
     pub const DESCRIPTOR_HEAP_BIT_EXT: Self = Self(0x10000000);
-    pub const ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: Self = Self(0x80000);
-    pub const ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: Self = Self(0x100000);
 }
 pub type VkBufferUsageFlagBits2 = VkBufferUsageFlags2;
 vk_bitmask!(VkTensorViewCreateFlagsARM: VkFlags64);

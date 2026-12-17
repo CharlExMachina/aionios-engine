@@ -2,28 +2,6 @@ use aion_vk_sys::*;
 
 #[test]
 fn promoted_extension_interaction_bits() {
-    assert_eq!(VkPipelineStageFlags2::TASK_SHADER_BIT_EXT.0, 1 << 19);
-    assert_eq!(VkPipelineStageFlags2::MESH_SHADER_BIT_EXT.0, 1 << 20);
-    assert_eq!(
-        VkPipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_BIT_KHR.0,
-        1 << 25
-    );
-    assert_eq!(
-        VkAccessFlags2::ACCELERATION_STRUCTURE_READ_BIT_KHR.0,
-        1 << 21
-    );
-    assert_eq!(
-        VkAccessFlags2::ACCELERATION_STRUCTURE_WRITE_BIT_KHR.0,
-        1 << 22
-    );
-    assert_eq!(
-        VkBufferUsageFlags2::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR.0,
-        1 << 19
-    );
-    assert_eq!(
-        VkBufferUsageFlags2::ACCELERATION_STRUCTURE_STORAGE_BIT_KHR.0,
-        1 << 20
-    );
     assert_eq!(VkToolPurposeFlags::DEBUG_REPORTING_BIT_EXT.0, 1 << 5);
     assert_eq!(VkToolPurposeFlags::DEBUG_MARKERS_BIT_EXT.0, 1 << 6);
 }
@@ -105,7 +83,7 @@ fn bitmask_operators() {
     b &= F::STORAGE | F::SAMPLED;
     assert_eq!(b, F::STORAGE);
     assert_eq!(format!("{b:?}"), "VkImageUsageFlags(0x8)");
-    let high = VkPipelineStageFlags2::TASK_SHADER_BIT_EXT | VkPipelineStageFlags2(1 << 40);
+    let high = VkPipelineStageFlags2::COPY | VkPipelineStageFlags2(1 << 40);
     assert_eq!(high.bits() >> 40, 1);
     let bit: VkImageUsageFlagBits = F::SAMPLED;
     assert_eq!(bit, F::SAMPLED);
