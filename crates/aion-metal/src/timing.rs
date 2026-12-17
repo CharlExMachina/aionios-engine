@@ -14,6 +14,10 @@ const FREE: u8 = 0;
 const PENDING: u8 = 1;
 const READY: u8 = 2;
 
+const fn mapped(ok: bool) -> u8 {
+    if ok { READY } else { FREE }
+}
+
 struct Slot {
     set: gpu::QuerySet,
     buffer: gpu::Buffer,
@@ -162,7 +166,7 @@ impl GpuTimer {
             slot.buffer
                 .slice(..slot.labels.len() as u64 * 16)
                 .map_async(gpu::MapMode::Read, move |r| {
-                    state.store(if r.is_ok() { READY } else { FREE }, Ordering::Release);
+                    state.store(mapped(r.is_ok()), Ordering::Release);
                 });
         }
     }
@@ -195,6 +199,17 @@ impl GpuTimer {
             slot.buffer.unmap();
             slot.state.store(FREE, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod map_result {
+    use super::*;
+
+    #[test]
+    fn a_mapped_slot_is_ready_and_a_failed_map_frees_its_slot() {
+        assert_eq!(mapped(true), READY);
+        assert_eq!(mapped(false), FREE);
     }
 }
 
@@ -308,8 +323,20 @@ mod tests {
         gpu.queue.submit(Some(encoder.finish()));
         gpu.device.destroy();
         let mut records = Vec::new();
-        timer.collect_with(&gpu, |r| records.push(r));
-        timer.collect_with(&gpu, |r| records.push(r));
+        let free = |timer: &GpuTimer| {
+            timer
+                .slots
+                .iter()
+                .all(|s| s.state.load(Ordering::Acquire) == FREE)
+        };
+        for _ in 0..200 {
+            timer.collect_with(&gpu, |r| records.push(r));
+            if free(&timer) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(records.is_empty());
+        assert!(free(&timer));
     }
 }

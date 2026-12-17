@@ -53,4 +53,4 @@ cargo test --locked -p aion-metal
 cargo check --locked --target aarch64-apple-darwin -p aion-metal -p aion-input --all-features --all-targets
 ```
 
-On Linux the display selection, configuration, key-code and modifier tests run. These run only on a Mac: `appkit_window_opens_translates_posted_events_and_closes` (opens a small window), `surface_outlives_every_other_reference_to_its_layer`, and the timer tests `timer_is_absent_without_timestamps_or_passes`, `a_full_ring_skips_frames_and_an_extra_pass_marks_the_frame_incomplete` and `a_lost_device_drops_pending_measurements`.
+On Linux the display selection, configuration, key-code, modifier and timer map-result tests run. These run only on a Mac: the `appkit` test target (opens a small window), `surface_outlives_every_other_reference_to_its_layer`, and the timer tests `timer_is_absent_without_timestamps_or_passes`, `a_full_ring_skips_frames_and_an_extra_pass_marks_the_frame_incomplete` and `a_lost_device_drops_pending_measurements`.
