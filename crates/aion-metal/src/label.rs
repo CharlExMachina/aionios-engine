@@ -99,16 +99,39 @@ impl Label {
     }
 
     fn wrap(&self, room: f64) -> String {
+        let fits = |text: &str| self.measure(text).width <= room;
         let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
         for word in breaks(&self.words) {
-            match lines.last_mut() {
-                Some(line) if self.measure(&format!("{line} {word}")).width <= room => {
-                    line.push(' ');
-                    line.push_str(&word);
+            let joined = if line.is_empty() {
+                word.clone()
+            } else {
+                format!("{line} {word}")
+            };
+            if fits(&joined) {
+                line = joined;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if fits(&word) {
+                line = word;
+                continue;
+            }
+            for ch in word.chars() {
+                let next = format!("{line}{ch}");
+                if line.is_empty() || fits(&next) {
+                    line = next;
+                } else {
+                    lines.push(std::mem::take(&mut line));
+                    if ch != ' ' {
+                        line.push(ch);
+                    }
                 }
-                _ => lines.push(word),
             }
         }
+        lines.push(line);
         lines.join("\n")
     }
 
@@ -160,5 +183,71 @@ impl Label {
 impl Drop for Label {
     fn drop(&mut self) {
         self.backing.removeFromSuperlayer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INSET, Label};
+    use aion_present::device::{Device, Memory, Probe};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_quartz_core::CALayer;
+
+    fn holds(text: &str, want: &str) -> bool {
+        let mut rest = want;
+        for line in text.lines() {
+            let Some(after) = rest.strip_prefix(line) else {
+                return false;
+            };
+            rest = after.strip_prefix(' ').unwrap_or(after);
+        }
+        rest.is_empty()
+    }
+
+    fn shown(gpu: &str, width: f64) -> (String, super::LabelState) {
+        let dev = aion_build::dev().expect("aion-metal tests build aion-build with dev");
+        let device = Device {
+            model: Probe::Known("Mac16,5".to_string()),
+            memory: Probe::Known(Memory::Exact(48 << 30)),
+            cpu: Probe::Known("Apple M4 Max".to_string()),
+            gpu: Probe::Known(gpu.to_string()),
+        };
+        let want = aion_build::label(dev, &device.line());
+        let host = CALayer::new();
+        host.setBounds(CGRect::new(CGPoint::new(0., 0.), CGSize::new(width, 200.)));
+        let label = Label::attach(&host, &want, 2.);
+        let state = label.state(&host);
+        assert!(
+            holds(&state.text, &want)
+                && state.left >= INSET
+                && state.right == INSET
+                && state.bottom == INSET
+                && state.top >= 0.,
+            "{state:?} for {want:?} in {width}"
+        );
+        (want, state)
+    }
+
+    #[test]
+    fn a_name_wider_than_the_window_breaks_between_measured_characters() {
+        let token = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(2);
+        let (_, narrow) = shown(&token, 320.);
+        assert!(
+            !narrow.text.lines().any(|l| l.contains(&token)),
+            "{narrow:?}"
+        );
+        shown(&token, 480.);
+    }
+
+    #[test]
+    fn a_line_of_short_names_breaks_only_between_words() {
+        let gpu = "Apple M4 Max GPU with an unusually long marketing name";
+        let (want, narrow) = shown(gpu, 320.);
+        let (_, wide) = shown(gpu, 720.);
+        assert_eq!(narrow.text.replace('\n', " "), want);
+        assert!(
+            narrow.text.lines().count() > wide.text.lines().count(),
+            "{narrow:?} then {wide:?}"
+        );
     }
 }

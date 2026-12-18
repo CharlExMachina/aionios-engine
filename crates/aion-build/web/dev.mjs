@@ -1,4 +1,6 @@
 const GIB = 2 ** 30
+const INSET = 8
+const SEPARATOR = '·'
 
 function renderer(gl) {
   if (!gl) return {reason: 'no WebGL context was given to ask'}
@@ -32,17 +34,63 @@ export function line({model, memory, cpu, gpu}) {
   return [named(model, '', 'model'), ram, named(cpu, 'CPU ', 'CPU'), named(gpu, 'GPU ', 'GPU')].join(' · ')
 }
 
-export function mount({document = globalThis.document, device}) {
+function words(text) {
+  const out = []
+  for (const word of text.split(' ')) {
+    if (word === SEPARATOR && out.length) out[out.length - 1] += ` ${word}`
+    else out.push(word)
+  }
+  return out
+}
+
+function wrap(text, room, width) {
+  const fits = part => width(part) <= room
+  const lines = []
+  let row = ''
+  for (const word of words(text)) {
+    const joined = row ? `${row} ${word}` : word
+    if (fits(joined)) {
+      row = joined
+      continue
+    }
+    if (row) lines.push(row)
+    row = ''
+    if (fits(word)) {
+      row = word
+      continue
+    }
+    for (const ch of word) {
+      if (!row || fits(row + ch)) {
+        row += ch
+      } else {
+        lines.push(row)
+        row = ch === ' ' ? '' : ch
+      }
+    }
+  }
+  lines.push(row)
+  return lines.join('\n')
+}
+
+export function mount({document = globalThis.document, view = globalThis, device}) {
   document.title += ' (debug)'
   const label = document.createElement('div')
-  label.textContent = `Debug build · ${line(device)}`
+  const text = `Debug build · ${line(device)}`
   label.dataset.build = 'aionios-build=dev'
   Object.assign(label.style, {
-    position: 'fixed', right: '8px', bottom: '8px', zIndex: '2147483647',
+    position: 'fixed', right: `${INSET}px`, bottom: `${INSET}px`, zIndex: '2147483647',
     padding: '3px 6px', borderRadius: '4px', background: 'rgba(0, 0, 0, 0.55)', color: '#fff',
-    maxWidth: 'calc(100vw - 16px)', boxSizing: 'border-box', whiteSpace: 'normal', overflowWrap: 'break-word',
-    font: '11px system-ui, sans-serif', pointerEvents: 'none', userSelect: 'none',
+    whiteSpace: 'pre', font: '11px system-ui, sans-serif', pointerEvents: 'none', userSelect: 'none',
   })
   document.body.append(label)
+  const width = part => {
+    label.textContent = part
+    return label.getBoundingClientRect().width
+  }
+  const fit = () => {
+    label.textContent = wrap(text, document.documentElement.clientWidth - 2 * INSET, width)
+  }
+  fit()
+  view.addEventListener('resize', fit)
   return label
 }
