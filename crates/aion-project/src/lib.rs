@@ -9,12 +9,13 @@ use std::{
 };
 
 const REPOSITORY: &str = "https://github.com/CharlExMachina/aionios-engine.git";
+const CLI: &str = "aionios";
+const CHECKER: &str = "aion-check";
 const CLI_FEATURES: &str = "capture,profile,experiments";
-const PACKAGES: [(&str, &str, Option<&str>); 2] = [
-    ("aionios-cli", "aionios", Some(CLI_FEATURES)),
-    ("aion-check", "aion-check", None),
-];
+const PACKAGES: [(&str, Option<&str>); 2] =
+    [("aionios-cli", Some(CLI_FEATURES)), ("aion-check", None)];
 const RUSTUP: &str = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
+const NO_PROJECT: &str = "no aionios.json in this directory or its parents. Use --project DIR";
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -37,7 +38,8 @@ pub struct Project {
 
 impl Project {
     pub fn discover(start: &Path, build: &str) -> Result<Self> {
-        let (root, manifest) = read(start)?;
+        let root = root(start)?.context(NO_PROJECT)?;
+        let manifest = manifest(&root)?;
         if let Some(pin) = &manifest.toolchain {
             select_toolchain(revision(pin)?, build)?;
         }
@@ -63,22 +65,47 @@ impl Project {
 }
 
 pub fn toolchain_bin(start: &Path) -> Result<PathBuf> {
-    let (root, manifest) = read(start)?;
-    let pin = manifest.toolchain.with_context(|| {
+    let root = root(start)?.context(NO_PROJECT)?;
+    let pin = manifest(&root)?.toolchain.with_context(|| {
         format!(
             "{} pins no Aionios revision. Add \"toolchain\": {{\"revision\": \"<40 hex digits>\"}}",
             root.join("aionios.json").display()
         )
     })?;
-    Ok(installed(revision(&pin)?)?.join("bin"))
+    Ok(installed(revision(&pin)?, &[CLI, CHECKER])?.join("bin"))
 }
 
-fn read(start: &Path) -> Result<(PathBuf, Manifest)> {
+pub fn forward(build: &str) -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mut start = PathBuf::from(".");
+    while let Some(arg) = args.next() {
+        if arg == "--project" {
+            start = args.next().map_or(start, PathBuf::from);
+            break;
+        }
+        if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix("--project=")) {
+            start = PathBuf::from(dir);
+            break;
+        }
+    }
+    let Some(root) = root(&start)? else {
+        return Ok(());
+    };
+    if let Some(pin) = &manifest(&root)?.toolchain {
+        select_toolchain(revision(pin)?, build)?;
+    }
+    Ok(())
+}
+
+fn root(start: &Path) -> Result<Option<PathBuf>> {
     let cwd = fs::canonicalize(start).context("project directory does not exist")?;
-    let root = cwd
+    Ok(cwd
         .ancestors()
         .find(|dir| dir.join("aionios.json").is_file())
-        .context("no aionios.json in this directory or its parents. Use --project DIR")?;
+        .map(Path::to_owned))
+}
+
+fn manifest(root: &Path) -> Result<Manifest> {
     let path = root.join("aionios.json");
     let file = fs::File::open(&path)?;
     ensure!(
@@ -91,7 +118,7 @@ fn read(start: &Path) -> Result<(PathBuf, Manifest)> {
         manifest.schema == 1 && !manifest.project.trim().is_empty(),
         "unsupported aionios.json. Expected schema 1 and a project name"
     );
-    Ok((root.to_owned(), manifest))
+    Ok(manifest)
 }
 
 fn revision(toolchain: &Toolchain) -> Result<&str> {
@@ -107,8 +134,8 @@ fn select_toolchain(pin: &str, build: &str) -> Result<()> {
     if pin == build {
         return Ok(());
     }
-    let dir = installed(pin)?;
-    let program = dir.join("bin").join(executable("aionios"));
+    let dir = installed(pin, &[CLI])?;
+    let program = dir.join("bin").join(executable(CLI));
     let current = std::env::current_exe()
         .and_then(fs::canonicalize)
         .context("cannot locate this Aionios executable")?;
@@ -127,12 +154,17 @@ fn select_toolchain(pin: &str, build: &str) -> Result<()> {
     std::process::exit(cmd.status()?.code().unwrap_or(1));
 }
 
-fn installed(pin: &str) -> Result<PathBuf> {
+fn installed(pin: &str, needed: &[&str]) -> Result<PathBuf> {
     let toolchains = std::env::home_dir()
         .context("cannot locate the home directory that holds the installed toolchains")?
         .join(".local/share/aionios/toolchains");
     let dir = toolchains.join(pin);
-    if complete(&dir) {
+    let present = || {
+        needed
+            .iter()
+            .all(|bin| dir.join("bin").join(executable(bin)).is_file())
+    };
+    if present() {
         return Ok(dir);
     }
     eprintln!(
@@ -145,7 +177,7 @@ fn installed(pin: &str) -> Result<PathBuf> {
         .context("cannot create the toolchain install lock")?;
     lock.lock()
         .context("cannot take the toolchain install lock")?;
-    if complete(&dir) {
+    if present() {
         return Ok(dir);
     }
     let partial = toolchains.join(format!("{pin}.partial"));
@@ -161,20 +193,49 @@ fn installed(pin: &str) -> Result<PathBuf> {
     finished.map(|()| dir)
 }
 
-fn complete(dir: &Path) -> bool {
-    PACKAGES
-        .iter()
-        .all(|(_, bin, _)| dir.join("bin").join(executable(bin)).is_file())
+fn cargo(pin: &str) -> Result<(OsString, Option<PathBuf>)> {
+    if let Some(cargo) = std::env::var_os("CARGO") {
+        return Ok((cargo, None));
+    }
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&search).any(|dir| dir.join(executable("cargo")).is_file()) {
+        return Ok(("cargo".into(), None));
+    }
+    let asked = Command::new("rustup")
+        .args(["which", "cargo"])
+        .stdin(Stdio::null())
+        .output();
+    let out = match asked {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(
+            "installing Aionios {pin} needs Cargo, which is neither on PATH nor installed through rustup. Install Rust with `{RUSTUP}`, then run this command again"
+        ),
+        asked => asked.context("cannot run `rustup which cargo`")?,
+    };
+    ensure!(
+        out.status.success(),
+        "installing Aionios {pin} needs Cargo, which is not on PATH, and `rustup which cargo` exited with {}. Run `rustup default stable`, then run this command again",
+        out.status
+    );
+    let program = PathBuf::from(
+        String::from_utf8(out.stdout)
+            .context("rustup printed a cargo path that is not UTF-8")?
+            .trim(),
+    );
+    let dir = program.parent().map(Path::to_owned);
+    Ok((program.into(), dir))
 }
 
 fn install(pin: &str, toolchains: &Path, root: &Path) -> Result<()> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let (cargo, home) = cargo(pin)?;
     let search = std::env::var_os("PATH").unwrap_or_default();
     let search = std::env::join_paths(
-        std::iter::once(root.join("bin")).chain(std::env::split_paths(&search)),
+        [root.join("bin")]
+            .into_iter()
+            .chain(home)
+            .chain(std::env::split_paths(&search)),
     )
     .context("cannot extend PATH for the toolchain install")?;
-    for (package, _, features) in PACKAGES {
+    for (package, features) in PACKAGES {
         let mut args: Vec<OsString> = ["install", "--locked", "--git", REPOSITORY, "--rev", pin]
             .into_iter()
             .map(OsString::from)

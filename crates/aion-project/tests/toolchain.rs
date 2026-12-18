@@ -12,6 +12,9 @@ const LOG: &str = "AION_PROJECT_TEST_LOG";
 const FAIL: &str = "AION_PROJECT_TEST_FAIL";
 const LAUNCH: &str = "--launch";
 const WRONG: &str = "--wrong";
+const PATH_ROLE: &str = "--path";
+const FORWARD: &str = "--forward";
+const RUSTUP_CARGO: &str = "AION_PROJECT_TEST_RUSTUP_CARGO";
 const ANNOUNCE: &str = "aionios: installing the pinned Aionios";
 
 fn main() -> ExitCode {
@@ -25,10 +28,19 @@ fn main() -> ExitCode {
     {
         return pinned(&args[1..]);
     }
-    if args.get(1).is_some_and(|a| a == LAUNCH) {
-        return launch();
+    if Path::new(&args[0])
+        .file_stem()
+        .is_some_and(|s| s == "rustup")
+    {
+        return rustup(&args[1..]);
     }
-    let tests: [(&str, fn()); 6] = [
+    match args.get(1).map(String::as_str) {
+        Some(LAUNCH) => return launch(),
+        Some(PATH_ROLE) => return path(),
+        Some(FORWARD) => return forward(),
+        _ => {}
+    }
+    let tests: [(&str, fn()); 12] = [
         (
             "missing_pin_installs_then_dispatches",
             missing_pin_installs_then_dispatches,
@@ -52,6 +64,30 @@ fn main() -> ExitCode {
         (
             "wrong_toolchain_never_dispatches_to_itself",
             wrong_toolchain_never_dispatches_to_itself,
+        ),
+        (
+            "pin_without_the_checker_still_dispatches",
+            pin_without_the_checker_still_dispatches,
+        ),
+        (
+            "path_completes_a_pin_without_the_checker",
+            path_completes_a_pin_without_the_checker,
+        ),
+        (
+            "stale_partial_install_is_cleared_first",
+            stale_partial_install_is_cleared_first,
+        ),
+        (
+            "rustup_supplies_cargo_missing_from_path",
+            rustup_supplies_cargo_missing_from_path,
+        ),
+        (
+            "missing_rustup_names_the_rust_install",
+            missing_rustup_names_the_rust_install,
+        ),
+        (
+            "unknown_commands_forward_to_the_pin",
+            unknown_commands_forward_to_the_pin,
         ),
     ];
     let failed: Vec<&str> = tests
@@ -94,6 +130,13 @@ fn cargo(args: &[String]) -> ExitCode {
         eprintln!("cargo would ask to add {} to PATH", bin.display());
         return ExitCode::from(102);
     }
+    let me = env::current_exe().unwrap();
+    if me.file_stem().is_some_and(|s| s == "cargo")
+        && !env::split_paths(&search).any(|dir| Some(dir.as_path()) == me.parent())
+    {
+        eprintln!("the directory of rustup's cargo is not on PATH");
+        return ExitCode::from(103);
+    }
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(value("--target-dir")).unwrap();
     let name = match args.last().unwrap().as_str() {
@@ -119,6 +162,41 @@ fn pinned(args: &[String]) -> ExitCode {
         return launch();
     }
     ExitCode::SUCCESS
+}
+
+fn rustup(args: &[String]) -> ExitCode {
+    log(&format!("rustup {}", args.join(" ")));
+    if args != ["which", "cargo"] {
+        return ExitCode::from(2);
+    }
+    println!("{}", env::var(RUSTUP_CARGO).unwrap());
+    ExitCode::SUCCESS
+}
+
+fn path() -> ExitCode {
+    match aion_project::toolchain_bin(Path::new(".")) {
+        Ok(bin) => {
+            println!("{}", bin.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn forward() -> ExitCode {
+    match aion_project::forward(BUILD) {
+        Ok(()) => {
+            println!("not forwarded");
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn launch() -> ExitCode {
@@ -180,9 +258,13 @@ impl Scratch {
     }
 
     fn present(&self) {
-        let bin = self.pinned().join("bin");
+        self.holding(&self.pinned(), &["aionios", "aion-check"]);
+    }
+
+    fn holding(&self, dir: &Path, names: &[&str]) {
+        let bin = dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        for name in ["aionios", "aion-check"] {
+        for name in names {
             fs::copy(env::current_exe().unwrap(), bin.join(executable(name))).unwrap();
         }
     }
@@ -374,4 +456,148 @@ fn wrong_toolchain_never_dispatches_to_itself() {
         report(&out)
     );
     assert_eq!(s.calls(), [format!("pinned {WRONG}")], "{}", report(&out));
+}
+
+fn pin_without_the_checker_still_dispatches() {
+    let s = Scratch::new("old pin");
+    s.holding(&s.pinned(), &["aionios"]);
+    let out = s.launcher().output().unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(s.calls(), [format!("pinned {LAUNCH}")], "{}", report(&out));
+    assert_eq!(announcements(&out.stderr), 0, "{}", report(&out));
+    assert!(
+        !s.pinned()
+            .join("bin")
+            .join(executable("aion-check"))
+            .exists()
+    );
+}
+
+fn path_completes_a_pin_without_the_checker() {
+    let s = Scratch::new("path");
+    s.holding(&s.pinned(), &["aionios"]);
+    let out = s
+        .command(&env::current_exe().unwrap(), PATH_ROLE)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\n", s.pinned().join("bin").display())
+    );
+    assert_eq!(
+        s.calls(),
+        [s.install_call("aionios-cli"), s.install_call("aion-check")],
+        "{}",
+        report(&out)
+    );
+    for name in ["aionios", "aion-check"] {
+        assert!(s.pinned().join("bin").join(executable(name)).is_file());
+    }
+    s.assert_no_partial();
+}
+
+fn stale_partial_install_is_cleared_first() {
+    let s = Scratch::new("stale partial");
+    let partial = s.toolchains().join(format!("{PIN}.partial"));
+    s.holding(&partial, &["aionios"]);
+    fs::write(partial.join("interrupted"), "").unwrap();
+    let out = s.launcher().output().unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(
+        s.calls(),
+        [
+            s.install_call("aionios-cli"),
+            s.install_call("aion-check"),
+            format!("pinned {LAUNCH}"),
+        ],
+        "{}",
+        report(&out)
+    );
+    assert!(
+        !s.pinned().join("interrupted").exists(),
+        "the interrupted install leaked into the toolchain"
+    );
+    s.assert_no_partial();
+}
+
+fn rustup_supplies_cargo_missing_from_path() {
+    let s = Scratch::new("rustup");
+    let tools = s.root.join("rustup-bin");
+    let rust = s.root.join("rust/bin");
+    for (dir, name) in [(&tools, "rustup"), (&rust, "cargo")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::copy(env::current_exe().unwrap(), dir.join(executable(name))).unwrap();
+    }
+    let out = s
+        .launcher()
+        .env_remove("CARGO")
+        .env("PATH", &tools)
+        .env(RUSTUP_CARGO, rust.join(executable("cargo")))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(
+        s.calls(),
+        [
+            "rustup which cargo".to_owned(),
+            s.install_call("aionios-cli"),
+            s.install_call("aion-check"),
+            format!("pinned {LAUNCH}"),
+        ],
+        "{}",
+        report(&out)
+    );
+}
+
+fn missing_rustup_names_the_rust_install() {
+    let s = Scratch::new("no rust");
+    let empty = s.root.join("empty-path");
+    fs::create_dir_all(&empty).unwrap();
+    let out = s
+        .launcher()
+        .env_remove("CARGO")
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", report(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for needle in [
+        "neither on PATH nor installed through rustup",
+        "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+    ] {
+        assert!(stderr.contains(needle), "{needle}\n{}", report(&out));
+    }
+    assert!(s.calls().is_empty());
+    assert!(!s.pinned().exists());
+    s.assert_no_partial();
+}
+
+fn unknown_commands_forward_to_the_pin() {
+    let s = Scratch::new("forward");
+    s.present();
+    let project = s.project.display().to_string();
+    let args = ["later-command", "--project", &project];
+    let out = s
+        .command(&env::current_exe().unwrap(), FORWARD)
+        .args(args)
+        .current_dir(&s.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", report(&out));
+    assert_eq!(
+        s.calls(),
+        [format!("pinned {FORWARD} {}", args.join(" "))],
+        "{}",
+        report(&out)
+    );
+    let outside = s
+        .command(&env::current_exe().unwrap(), FORWARD)
+        .arg("later-command")
+        .current_dir(&s.root)
+        .output()
+        .unwrap();
+    assert_eq!(outside.status.code(), Some(2), "{}", report(&outside));
+    assert_eq!(String::from_utf8_lossy(&outside.stdout), "not forwarded\n");
+    assert_eq!(s.calls().len(), 1);
 }
