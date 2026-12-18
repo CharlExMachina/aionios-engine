@@ -14,6 +14,7 @@ mod proof {
     use aion_present::Preferences;
     use anyhow::{Result, bail, ensure};
     use std::io::BufRead;
+    use std::process::Command;
 
     fn step(name: &str) -> Result<()> {
         println!("{name}");
@@ -23,11 +24,17 @@ mod proof {
         Ok(())
     }
 
+    fn drive() -> Result<()> {
+        let mut run = Command::new(std::env::current_exe()?).spawn()?;
+        println!("driving {}", run.id());
+        ensure!(run.wait()?.success(), "the driven run failed");
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
-        ensure!(
-            cfg!(feature = "offscreen"),
-            "this example proves the offscreen feature; build it with --features offscreen"
-        );
+        if std::env::args().nth(1).as_deref() == Some("drive") {
+            return drive();
+        }
         let mut window = Window::open("aion-metal offscreen proof", 320., 200.)?;
         step("opened")?;
         let gpu = Gpu::new()?;

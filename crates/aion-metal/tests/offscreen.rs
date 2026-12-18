@@ -1,12 +1,13 @@
 #![cfg(target_os = "macos")]
 
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::NonNull;
 
 const EVERY_WINDOW: u32 = 0;
+const NAMED_BY_CARGO: &str = "CARGO_BIN_EXE_offscreen";
 
 fn copy_window_list() -> CFRetained<CFArray<CFDictionary<CFString, CFType>>> {
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -61,8 +62,6 @@ fn build_offscreen_example() -> PathBuf {
             "aion-metal",
             "--example",
             "offscreen",
-            "--features",
-            "offscreen",
             "--target-dir",
         ])
         .arg(&target)
@@ -73,8 +72,10 @@ fn build_offscreen_example() -> PathBuf {
 }
 
 #[test]
-fn an_offscreen_build_owns_no_window_through_a_whole_run() {
-    let mut run = Command::new(build_offscreen_example())
+fn a_cargo_test_run_owns_no_window_through_a_whole_run() {
+    let example = build_offscreen_example();
+    let mut run = Command::new(&example)
+        .env(NAMED_BY_CARGO, &example)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -90,4 +91,42 @@ fn an_offscreen_build_owns_no_window_through_a_whole_run() {
     }
     assert!(run.wait().unwrap().success(), "after {steps:?}");
     assert_eq!(steps, ["opened", "edr", "sdr", "closed"]);
+}
+
+#[test]
+fn an_offscreen_run_ends_when_its_driver_is_killed() {
+    let example = build_offscreen_example();
+    let mut driver = Command::new(&example)
+        .arg("drive")
+        .env(NAMED_BY_CARGO, &example)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _held = driver.stdin.take().unwrap();
+    let mut lines = BufReader::new(driver.stdout.take().unwrap()).lines();
+    let mut first: Vec<String> = (0..2).map(|_| lines.next().unwrap().unwrap()).collect();
+    first.sort();
+    assert_eq!(first[1], "opened", "{first:?}");
+    let run: u32 = first[0]
+        .strip_prefix("driving ")
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or_else(|| panic!("{first:?}"));
+    assert_eq!(windows_of(run), [] as [i64; 0]);
+    driver.kill().unwrap();
+    driver.wait().unwrap();
+    let after: Vec<String> = lines.map(Result::unwrap).collect();
+    assert_eq!(after, [] as [String; 0]);
+    let mut stderr = String::new();
+    driver
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains(&format!("its driver, pid {}, exited", driver.id())),
+        "{stderr}"
+    );
 }

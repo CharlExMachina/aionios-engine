@@ -48,7 +48,7 @@ A page cannot write to a fixed path that an agent can read, so the browser keeps
 
 ## Wiring a game
 
-The game's player crate declares `dev = ["aion-build/dev"]` and puts `dev` in its default features, so local builds are dev builds. Every production packaging path builds that crate without default features and names the features it wants. Library crates take a `Dev` as a value and declare no feature of their own. Their tests that need a token get it from a dev-dependency on `aion-build` with `features = ["dev"]`. Cargo unifies a dev-dependency's features only when it builds tests, examples or benchmarks, never into a plain build of the binary, so this does not make the packaged player a dev build. The same rule makes a game's tests open their windows offscreen: see [Native Metal](Metal.md#offscreen).
+The game's player crate declares `dev = ["aion-build/dev"]` and puts `dev` in its default features, so local builds are dev builds. Every production packaging path builds that crate without default features and names the features it wants. Library crates take a `Dev` as a value and declare no feature of their own. Their tests that need a token get it from a dev-dependency on `aion-build` with `features = ["dev"]`. Cargo unifies a dev-dependency's features only when it builds tests, examples or benchmarks, never into a plain build of the binary, so this does not make the packaged player a dev build. A game's tests open their windows offscreen with no wiring of their own: see [Native Metal](Metal.md#offscreen).
 
 ## Check C12
 

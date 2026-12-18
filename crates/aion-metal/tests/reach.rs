@@ -16,6 +16,16 @@ const SITES: &[(&str, &str, &str)] = &[
     ("src/window.rs", "route_quit_events", "appkit"),
     ("src/window.rs", "answer_quit_event", "appkit"),
     ("src/window.rs", "report_signals_as_quit", "appkit"),
+    (
+        "src/window.rs",
+        "watch_exit",
+        "a_watched_exit_wakes_its_watcher",
+    ),
+    (
+        "src/window.rs",
+        "wait_for_exit",
+        "a_watched_exit_wakes_its_watcher",
+    ),
     ("tests/appkit.rs", "appkit::WaitObserver::new", "appkit"),
     ("tests/appkit.rs", "appkit::workspace_activation_keys", "appkit"),
     ("tests/appkit.rs", "appkit::workspace_interrupt_names", "appkit"),
@@ -35,7 +45,7 @@ const SITES: &[(&str, &str, &str)] = &[
     (
         "tests/offscreen.rs",
         "copy_window_list",
-        "an_offscreen_build_owns_no_window_through_a_whole_run",
+        "a_cargo_test_run_owns_no_window_through_a_whole_run",
     ),
     ("src/label.rs", "show_text", "appkit"),
     (

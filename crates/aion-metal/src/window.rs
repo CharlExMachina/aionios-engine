@@ -27,11 +27,18 @@ use crate::{
     modifiers::Modifiers,
 };
 use std::cell::{Cell, OnceCell, RefCell};
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::parent_id;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const DRAWABLES: usize = 3;
 const OFFSCREEN_SCALE: f64 = 2.;
+const CARGO_BIN_EXE: &str = "CARGO_BIN_EXE_";
+const LAUNCHD: u32 = 1;
 const CORE_EVENTS: u32 = u32::from_be_bytes(*b"aevt");
 const QUIT_EVENT: u32 = u32::from_be_bytes(*b"quit");
 
@@ -287,6 +294,113 @@ fn dequeue_pending_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
     }
 }
 
+fn cargo_test_driver(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    exe: &Path,
+    parent: u32,
+) -> Result<Option<u32>> {
+    let named: Vec<OsString> = vars
+        .into_iter()
+        .filter(|(name, _)| name.to_str().is_some_and(|n| n.starts_with(CARGO_BIN_EXE)))
+        .map(|(_, path)| path)
+        .collect();
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let exe = exe.canonicalize()?;
+    if !named
+        .iter()
+        .any(|path| Path::new(path).canonicalize().is_ok_and(|path| path == exe))
+    {
+        return Ok(None);
+    }
+    ensure!(
+        parent != LAUNCHD,
+        "the Cargo test that started {} has exited",
+        exe.display()
+    );
+    Ok(Some(parent))
+}
+
+fn end_with(driver: u32) -> Result<()> {
+    let exit = watch_exit(driver)?;
+    ensure!(
+        parent_id() == driver,
+        "the Cargo test that started this run, pid {driver}, has exited"
+    );
+    std::thread::Builder::new()
+        .name("aion-metal driver".into())
+        .spawn(move || {
+            let reason = match wait_for_exit(&exit) {
+                Ok(()) => format!("its driver, pid {driver}, exited"),
+                Err(e) => format!("its driver, pid {driver}, cannot be watched: {e}"),
+            };
+            let _ = writeln!(io::stderr(), "aion-metal: offscreen run ends: {reason}");
+            std::process::exit(1);
+        })?;
+    Ok(())
+}
+
+fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    unsafe {
+        let raw = libc::kqueue();
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let queue = OwnedFd::from_raw_fd(raw);
+        let added = libc::kevent(
+            queue.as_raw_fd(),
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        );
+        if added < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(queue)
+    }
+}
+
+fn wait_for_exit(queue: &OwnedFd) -> io::Result<()> {
+    let mut event = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    loop {
+        let got = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if got > 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 fn pixels_of((w, h): (f64, f64), s: f64) -> (u32, u32) {
     (
         (w * s).round().max(1.) as u32,
@@ -299,10 +413,14 @@ impl Window {
         window_size(width, height)?;
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| anyhow::anyhow!("AppKit requires the main thread"))?;
-        if cfg!(feature = "offscreen") {
-            return Self::offscreen(width, height);
+        let exe = std::env::current_exe()?;
+        match cargo_test_driver(std::env::vars_os(), &exe, parent_id())? {
+            Some(driver) => {
+                end_with(driver)?;
+                Self::offscreen(width, height)
+            }
+            None => Screen::open(mtm, title, width, height).map(|s| Self(Host::Screen(s))),
         }
-        Screen::open(mtm, title, width, height).map(|s| Self(Host::Screen(s)))
     }
 
     pub fn offscreen(width: f64, height: f64) -> Result<Self> {
@@ -443,6 +561,10 @@ impl Offscreen {
         let target = target
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("acquire before the layer was configured"))?;
+        ensure!(
+            Rc::strong_count(&self.last) == 1,
+            "acquire while the last offscreen frame is still live: present or drop it first"
+        );
         if let Some(done) = self.last.take() {
             done.wait()?;
         }
@@ -861,5 +983,67 @@ mod tests {
         };
         drawable.present(&gpu).unwrap();
         offscreen.last.take().unwrap().wait().unwrap();
+    }
+
+    #[test]
+    fn a_cargo_test_drives_only_the_binary_it_names() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let roundabout = dir.join(".").join(exe.file_name().unwrap());
+        let var = |name: &str, path: &Path| (OsString::from(name), path.as_os_str().to_owned());
+        let other = var("CARGO_BIN_EXE_other", Path::new("/bin/sh"));
+        let driver =
+            |vars: Vec<(OsString, OsString)>, parent| cargo_test_driver(vars, &exe, parent);
+        assert_eq!(driver(vec![], 42).unwrap(), None);
+        assert_eq!(driver(vec![var("PATH", &exe)], 42).unwrap(), None);
+        assert_eq!(driver(vec![other.clone()], 42).unwrap(), None);
+        let missing = dir.join("no-such-binary");
+        assert_eq!(
+            driver(vec![var("CARGO_BIN_EXE_gone", &missing)], 42).unwrap(),
+            None
+        );
+        assert_eq!(
+            driver(vec![other, var("CARGO_BIN_EXE_player", &roundabout)], 42).unwrap(),
+            Some(42)
+        );
+        let orphaned = driver(vec![var("CARGO_BIN_EXE_player", &exe)], LAUNCHD)
+            .err()
+            .unwrap();
+        assert!(orphaned.to_string().contains("has exited"), "{orphaned}");
+    }
+
+    #[test]
+    fn a_watched_exit_wakes_its_watcher() {
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let queue = watch_exit(child.id()).unwrap();
+        drop(child.stdin.take());
+        wait_for_exit(&queue).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn an_offscreen_window_has_one_live_frame_at_a_time() {
+        let gpu = Gpu::new().unwrap();
+        let window = Window::offscreen(8., 8.).unwrap();
+        let out = display::negotiate(None, aion_present::Preferences::default());
+        window.configure(&gpu, &display::configuration(&out, 16, 16).unwrap());
+        let ready = || -> Result<Drawable> {
+            match window.acquire()? {
+                Acquire::Ready(drawable) => Ok(drawable),
+                _ => anyhow::bail!("an offscreen window always has a frame"),
+            }
+        };
+        let first = ready().unwrap();
+        let refused = ready().err().unwrap();
+        assert!(refused.to_string().contains("still live"), "{refused}");
+        drop(first);
+        let second = ready().unwrap();
+        assert!(ready().is_err());
+        second.present(&gpu).unwrap();
+        ready().unwrap().present(&gpu).unwrap();
+        ready().unwrap();
     }
 }
