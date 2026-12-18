@@ -11,8 +11,9 @@ mod proof {
     use aion_metal::format::Format;
     use aion_metal::present::{self, PresentPass};
     use aion_metal::window::{Acquire, Window};
-    use aion_present::Preferences;
+    use aion_present::{Preferences, WindowEvent};
     use anyhow::{Result, bail, ensure};
+    use objc2_foundation::{NSDate, NSRunLoop, ns_string};
     use std::io::BufRead;
     use std::process::Command;
 
@@ -31,9 +32,30 @@ mod proof {
         Ok(())
     }
 
+    fn quit_on_signal() -> Result<()> {
+        let mut window = Window::open("aion-metal offscreen proof", 320., 200.)?;
+        println!("waiting");
+        loop {
+            objc2::rc::autoreleasepool(|_| {
+                let _ = NSRunLoop::mainRunLoop().runMode_beforeDate(
+                    ns_string!("kCFRunLoopDefaultMode"),
+                    &NSDate::distantFuture(),
+                );
+            });
+            let mut quits = 0;
+            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+            if quits > 0 {
+                println!("quit {quits}");
+                return Ok(());
+            }
+        }
+    }
+
     pub fn run() -> Result<()> {
-        if std::env::args().nth(1).as_deref() == Some("drive") {
-            return drive();
+        match std::env::args().nth(1).as_deref() {
+            Some("drive") => return drive(),
+            Some("quit") => return quit_on_signal(),
+            _ => {}
         }
         let mut window = Window::open("aion-metal offscreen proof", 320., 200.)?;
         step("opened")?;
@@ -71,6 +93,7 @@ mod proof {
                     events == 0,
                     "{name}: an offscreen window reported {events} events"
                 );
+                window.wait_while_occluded();
                 let Acquire::Ready(drawable) = window.acquire()? else {
                     bail!("{name}: an offscreen window had no frame");
                 };

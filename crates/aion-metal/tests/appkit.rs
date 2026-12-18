@@ -42,7 +42,7 @@ mod appkit {
         CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
     };
     use objc2_core_graphics::{
-        CGSessionCopyCurrentDictionary, CGRectMakeWithDictionaryRepresentation,
+        CGRectMakeWithDictionaryRepresentation, CGSessionCopyCurrentDictionary,
     };
     use objc2_foundation::{
         NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter, NSNotificationName,
@@ -69,7 +69,6 @@ mod appkit {
     const CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
     const SENTINEL_POSTED: isize = 0x4149_0001;
     const SENTINEL_TERMINATE: isize = 0x4149_0002;
-    const SENTINEL_SIGTERM: isize = 0x4149_0003;
     const WAKE_EVENT: isize = 0x4149_0004;
 
     struct ObserverState {
@@ -280,7 +279,10 @@ mod appkit {
         unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(dict) }
     }
 
-    fn copy_window_list(option: u32, relative_to: u32) -> Option<CFRetained<CFArray<CFDictionary>>> {
+    fn copy_window_list(
+        option: u32,
+        relative_to: u32,
+    ) -> Option<CFRetained<CFArray<CFDictionary>>> {
         unsafe extern "C" {
             fn CGWindowListCopyWindowInfo(
                 option: u32,
@@ -451,8 +453,8 @@ mod appkit {
             let pid = cf_dict_i64(&dict, "kCGWindowOwnerPID").unwrap_or(-1) as i32;
             let layer = cf_dict_i64(&dict, "kCGWindowLayer").unwrap_or(0) as i32;
             let alpha = cf_dict_f64(&dict, "kCGWindowAlpha").unwrap_or(1.0);
-            let owner =
-                cf_dict_string(&dict, "kCGWindowOwnerName").unwrap_or_else(|| "unknown".to_string());
+            let owner = cf_dict_string(&dict, "kCGWindowOwnerName")
+                .unwrap_or_else(|| "unknown".to_string());
             above.push(WindowEntry {
                 number,
                 pid,
@@ -481,7 +483,11 @@ mod appkit {
             && b.origin.y < a.origin.y + a.size.height
     }
 
-    fn ensure_unobstructed_above(win_id: u32, ignore_win: Option<u32>, context: &str) -> Result<()> {
+    fn ensure_unobstructed_above(
+        win_id: u32,
+        ignore_win: Option<u32>,
+        context: &str,
+    ) -> Result<()> {
         let (self_bounds, above) = query_windows_above(win_id)?;
         for entry in above {
             if entry.alpha <= 0.0 || Some(entry.number) == ignore_win {
@@ -543,7 +549,9 @@ mod appkit {
                 "{context}: window closed while waiting for occluded={want_occluded}"
             );
             let api_occluded = window.occluded();
-            let raw_occluded = !ns.occlusionState().contains(NSWindowOcclusionState::Visible);
+            let raw_occluded = !ns
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
             ensure!(
                 api_occluded == raw_occluded,
                 "{context}: Window::occluded() ({api_occluded}) disagreed with occlusionState ({})",
@@ -552,7 +560,11 @@ mod appkit {
             if api_occluded == want_occluded {
                 return Ok(());
             }
-            wait_for_app_event(&app);
+            if want_occluded {
+                wait_for_app_event(&app);
+            } else {
+                window.wait_while_occluded();
+            }
             window.poll(|_| {});
         }
     }
@@ -964,7 +976,7 @@ mod appkit {
         Ok(())
     }
 
-    fn quits_on_terminate_signals_and_quit_events(
+    fn quits_on_terminate_and_quit_events(
         window: &mut window::Window,
     ) -> Result<Receiver<std::io::Result<Output>>> {
         let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
@@ -972,10 +984,6 @@ mod appkit {
         app.terminate(None);
         quits_after_sentinel(&app, window, SENTINEL_TERMINATE, "terminate:")?;
         let pid = std::process::id().to_string();
-        window.poll(|_| {});
-        let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
-        ensure!(kill.success(), "kill -TERM failed");
-        quits_after_sentinel(&app, window, SENTINEL_SIGTERM, "SIGTERM")?;
         let answer = send_quit(&pid)?;
         quits_from_apple_event(window, &answer)?;
         ensure!(
@@ -1016,7 +1024,10 @@ mod appkit {
             !app.isActive(),
             "test process remained active while active cover was frontmost"
         );
-        let control = new_control_window(mtm, NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 200.)));
+        let control = new_control_window(
+            mtm,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 200.)),
+        );
         control.setTitle(&NSString::from_str(CONTROL_TITLE));
         control.center();
         control.makeKeyAndOrderFront(None);
@@ -1134,7 +1145,7 @@ mod appkit {
         for hdr in [false, true] {
             offscreen_frames_match_the_drawable(&mut window, hdr)?;
         }
-        let answer = quits_on_terminate_signals_and_quit_events(&mut window)?;
+        let answer = quits_on_terminate_and_quit_events(&mut window)?;
         window.close();
         ensure!(!window.is_open(), "window still open after close");
         let reply = answer.recv()??;
@@ -1156,13 +1167,36 @@ mod appkit {
             .ok_or_else(|| anyhow::anyhow!("no window titled {title:?}"))
     }
 
+    fn quits_on_a_signal_while_covered(window: &mut window::Window) -> Result<()> {
+        window.poll(|_| {});
+        let pid = std::process::id().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
+        ensure!(kill.success(), "kill -TERM failed");
+        let mut quits = 0;
+        while quits == 0 {
+            ensure!(
+                window.occluded(),
+                "the window was uncovered before SIGTERM gave Quit"
+            );
+            window.wait_while_occluded();
+            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+        }
+        window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+        ensure!(quits == 1, "SIGTERM gave {quits} Quit events");
+        ensure!(window.is_open(), "SIGTERM closed the window");
+        Ok(())
+    }
+
     fn assert_occluded(window: &window::Window, gpu: &Gpu, how: &str) -> Result<()> {
         ensure!(window.occluded(), "{how}: window was not reported occluded");
         ensure!(
             matches!(window.acquire()?, window::Acquire::Occluded),
             "{how}: window did not report Acquire::Occluded"
         );
-        ensure!(gpu.pending() == 0, "{how}: occluded acquire staged GPU work");
+        ensure!(
+            gpu.pending() == 0,
+            "{how}: occluded acquire staged GPU work"
+        );
         Ok(())
     }
 
@@ -1202,6 +1236,7 @@ mod appkit {
             "covered window was closed or hidden"
         );
         assert_occluded(window, &gpu, "covered window")?;
+        quits_on_a_signal_while_covered(window)?;
         cover_ns.close();
         drop(cover_ns);
         ensure_unobstructed_above(win_id, Some(cover_win_id), "occlusion uncover")?;
