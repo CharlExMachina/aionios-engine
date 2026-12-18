@@ -1,0 +1,120 @@
+name: repeat
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.99.1
+  ATTEMPTS: 10
+
+jobs:
+  repeat:
+    name: repeat ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04
+          - os: macos
+            runner: macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        if: matrix.os == 'linux'
+        with:
+          node-version: 24
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: Install the Wasm target, the Vulkan loader and Mesa
+        if: matrix.os == 'linux'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Repeat the tests
+        id: repeat
+        timeout-minutes: 50
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            tests=("" "--workspace" "-p aion-build" "-p aion-build --features dev")
+          else
+            tests=("-p aion-metal -- --nocapture")
+          fi
+          : > failures.tsv
+          for attempt in $(seq "$ATTEMPTS"); do
+            for args in "${tests[@]}"; do
+              printf 'cargo test --locked %s\t%s\n' "$args" "$attempt" > running.tsv
+              echo "::group::Attempt $attempt of $ATTEMPTS: cargo test --locked --no-fail-fast $args"
+              if ! cargo test --locked --no-fail-fast $args 2>&1 | tee test.log; then
+                awk -v attempt="$attempt" '/^failures:$/ {f = 1; next} f && /^    [^ ]/ {print $1 "\t" attempt; next} f && NF {f = 0}' test.log | sort -u > failed.tsv
+                if [ ! -s failed.tsv ]; then
+                  cp running.tsv failed.tsv
+                fi
+                cat failed.tsv >> failures.tsv
+              fi
+              echo "::endgroup::"
+            done
+          done
+          rm running.tsv
+          if [ -s failures.tsv ]; then
+            cat failures.tsv
+            exit 1
+          fi
+      - name: Open or update the flaky issue
+        if: failure() && steps.repeat.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GUIDE: ${{ github.server_url }}/${{ github.repository }}/blob/main/docs/Flaky.md
+        run: |
+          if [ ! -s failures.tsv ]; then
+            awk -F '\t' '{print $1 " (did not finish)\t" $2}' running.tsv > failures.tsv
+          fi
+          gh label create flaky --force --color B60205 --description "A test that passed and failed on the same code"
+          cut -f1 failures.tsv | sort -u > names.txt
+          while read -r name; do
+            attempts=$(awk -F '\t' -v name="$name" '$1 == name {print $2}' failures.tsv | sort -n | paste -sd , -)
+            title="Flaky test: $name"
+            {
+              echo "Test: \`$name\`"
+              echo "Runner: $RUNNER_OS"
+              echo "Failed attempts: $attempts of $ATTEMPTS, with no retries"
+              echo "Run: $RUN_URL"
+              echo ""
+              echo "Act on it as $GUIDE describes."
+            } > body.md
+            number=$(TITLE="$title" gh issue list --label flaky --state open --limit 200 --json number,title --jq 'map(select(.title == env.TITLE)) | first | .number // empty')
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body-file body.md
+            else
+              gh issue create --title "$title" --label flaky --body-file body.md
+            fi
+          done < names.txt
