@@ -1,5 +1,8 @@
 use aion_present::{Key, PointerPhase, Timed, WindowEvent};
 use anyhow::{Result, ensure};
+use dispatch2::{
+    _dispatch_source_type_signal, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
@@ -12,7 +15,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRetained, CFString, CGSize};
 use objc2_foundation::{
     NSAppleEventManager, NSAppleEventManagerSuspensionID, NSDate, NSDefaultRunLoopMode, NSPoint,
-    NSRect, NSSize, NSString,
+    NSRect, NSRunLoop, NSSize, NSString, ns_string,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
@@ -29,13 +32,14 @@ use crate::{
     modifiers::Modifiers,
 };
 use std::cell::{Cell, OnceCell, RefCell};
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::parent_id;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 const DRAWABLES: usize = 3;
 const OFFSCREEN_SCALE: f64 = 2.;
@@ -43,8 +47,12 @@ const CARGO_BIN_EXE: &str = "CARGO_BIN_EXE_";
 const LAUNCHD: u32 = 1;
 const CORE_EVENTS: u32 = u32::from_be_bytes(*b"aevt");
 const QUIT_EVENT: u32 = u32::from_be_bytes(*b"quit");
+const QUIT_SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_SOURCES: OnceLock<[DispatchRetained<DispatchSource>; 2]> = OnceLock::new();
+static REGISTERED: Mutex<usize> = Mutex::new(0);
+static REGISTERING: Condvar = Condvar::new();
 
 struct Requests {
     quit: Cell<bool>,
@@ -99,11 +107,14 @@ impl Terminator {
     fn install(&self, app: &NSApplication) {
         app.setDelegate(Some(ProtocolObject::from_ref(self)));
         route_quit_events(self);
-        report_signals_as_quit();
     }
 
     fn take(&self) -> bool {
-        self.ivars().quit.replace(false) | SIGNALLED.swap(false, Ordering::SeqCst)
+        self.ivars().quit.replace(false) | signalled()
+    }
+
+    fn pending(&self) -> bool {
+        self.ivars().quit.get() || SIGNALLED.load(Ordering::SeqCst)
     }
 
     fn answer(&self) {
@@ -133,21 +144,61 @@ fn answer_quit_event(pending: NSAppleEventManagerSuspensionID) {
     }
 }
 
-extern "C" fn quit_on_signal(_: libc::c_int) {
-    SIGNALLED.store(true, Ordering::SeqCst);
+fn signalled() -> bool {
+    SIGNALLED.swap(false, Ordering::SeqCst)
 }
 
-fn report_signals_as_quit() {
+extern "C" fn record_signal(_: *mut c_void) {
+    SIGNALLED.store(true, Ordering::SeqCst);
+    DispatchQueue::main().exec_async(|| {});
+}
+
+extern "C" fn count_registration(_: *mut c_void) {
+    *REGISTERED.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    REGISTERING.notify_all();
+}
+
+fn new_signal_source(signal: libc::c_int) -> DispatchRetained<DispatchSource> {
+    unsafe {
+        let signals = (&raw const _dispatch_source_type_signal).cast_mut();
+        DispatchSource::new(signals, signal as usize, 0, None)
+    }
+}
+
+extern "C" fn leave_signal_to_its_source(_: libc::c_int) {}
+
+fn catch_first_signals() {
     let action = libc::sigaction {
-        sa_sigaction: quit_on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        sa_sigaction: leave_signal_to_its_source as extern "C" fn(libc::c_int)
+            as libc::sighandler_t,
         sa_mask: 0,
         sa_flags: libc::SA_RESETHAND,
     };
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    for signal in QUIT_SIGNALS {
         unsafe {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
+}
+
+fn report_signals_as_quit() {
+    SIGNAL_SOURCES.get_or_init(|| {
+        let sources = QUIT_SIGNALS.map(|signal| {
+            let source = new_signal_source(signal);
+            source.set_event_handler_f(record_signal);
+            source.set_registration_handler_f(count_registration);
+            source.resume();
+            source
+        });
+        let mut registered = REGISTERED.lock().unwrap_or_else(PoisonError::into_inner);
+        while *registered < sources.len() {
+            registered = REGISTERING
+                .wait(registered)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        sources
+    });
+    catch_first_signals();
 }
 
 fn window_size(width: f64, height: f64) -> Result<()> {
@@ -249,7 +300,6 @@ impl Drawable {
 pub enum Acquire {
     Ready(Drawable),
     Occluded,
-    Timeout,
 }
 
 pub use crate::label::LabelState;
@@ -286,15 +336,41 @@ fn make_view_the_layer_delegate(layer: &CAMetalLayer, view: &NSView) {
     }
 }
 
-fn dequeue_pending_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
+fn next_pending_event(app: &NSApplication, dequeue: bool) -> Option<Retained<NSEvent>> {
     unsafe {
         app.nextEventMatchingMask_untilDate_inMode_dequeue(
             NSEventMask::Any,
             Some(&NSDate::distantPast()),
             NSDefaultRunLoopMode,
-            true,
+            dequeue,
         )
     }
+}
+
+fn wait_for_input() {
+    let _ = NSRunLoop::mainRunLoop().runMode_beforeDate(
+        ns_string!("kCFRunLoopDefaultMode"),
+        &NSDate::distantFuture(),
+    );
+}
+
+fn next_drawable(layer: &CAMetalLayer) -> Result<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+    objc2::rc::autoreleasepool(|_| layer.nextDrawable()).ok_or_else(|| {
+        let size = layer.drawableSize();
+        let cause = if layer.device().is_none() {
+            "it has no device".to_string()
+        } else if size.width < 1. || size.height < 1. {
+            format!("its drawable size {}x{} is empty", size.width, size.height)
+        } else {
+            format!(
+                "its device cannot draw pixel format {} at {}x{}",
+                layer.pixelFormat().0,
+                size.width,
+                size.height
+            )
+        };
+        anyhow::anyhow!("the layer gave no drawable: {cause}")
+    })
 }
 
 fn cargo_test_driver(
@@ -422,12 +498,16 @@ impl Window {
         window_size(width, height)?;
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| anyhow::anyhow!("AppKit requires the main thread"))?;
-        if let Some(dev) = aion_build::dev()
-            && let Some(window) = Self::driven(dev, width, height)?
-        {
-            return Ok(window);
-        }
-        Screen::open(mtm, title, width, height).map(|s| Self(Host::Screen(s)))
+        let driven = match aion_build::dev() {
+            Some(dev) => Self::driven(dev, width, height)?,
+            None => None,
+        };
+        let window = match driven {
+            Some(window) => window,
+            None => Self(Host::Screen(Screen::open(mtm, title, width, height)?)),
+        };
+        report_signals_as_quit();
+        Ok(window)
     }
 
     fn driven(dev: Dev, width: f64, height: f64) -> Result<Option<Self>> {
@@ -540,9 +620,23 @@ impl Window {
         }
     }
 
-    pub fn poll(&mut self, emit: impl FnMut(Timed)) {
-        if let Host::Screen(s) = &mut self.0 {
-            s.poll(emit);
+    pub fn poll(&mut self, mut emit: impl FnMut(Timed)) {
+        match &mut self.0 {
+            Host::Screen(s) => s.poll(emit),
+            Host::Offscreen(_) => {
+                if signalled() {
+                    emit(Timed {
+                        event: WindowEvent::Quit,
+                        at_us: host_time_us(),
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn wait_while_occluded(&self) {
+        if let Host::Screen(s) = &self.0 {
+            s.wait_while_occluded();
         }
     }
 
@@ -685,17 +779,12 @@ impl Screen {
         if self.occluded() {
             return Ok(Acquire::Occluded);
         }
-        let next = objc2::rc::autoreleasepool(|_| self.layer.nextDrawable());
-        Ok(match next {
-            Some(drawable) => {
-                let texture = Texture::wrap(drawable.texture(), format, owner);
-                Acquire::Ready(Drawable {
-                    shown: Shown::Layer(drawable),
-                    frame: Frame { texture },
-                })
-            }
-            None => Acquire::Timeout,
-        })
+        let drawable = next_drawable(&self.layer)?;
+        let texture = Texture::wrap(drawable.texture(), format, owner);
+        Ok(Acquire::Ready(Drawable {
+            shown: Shown::Layer(drawable),
+            frame: Frame { texture },
+        }))
     }
 
     fn scale(&self) -> f64 {
@@ -791,9 +880,22 @@ impl Screen {
         objc2::rc::autoreleasepool(|_| self.drain(&mut emit));
     }
 
+    fn wait_while_occluded(&self) {
+        objc2::rc::autoreleasepool(|_| {
+            let queued = next_pending_event(&self.app, false).is_some();
+            if !queued
+                && self.is_open()
+                && (self.hidden() || self.occluded())
+                && !self.terminator.pending()
+            {
+                wait_for_input();
+            }
+        });
+    }
+
     fn drain(&mut self, emit: &mut impl FnMut(Timed)) {
         self.focus_change(emit);
-        while let Some(event) = dequeue_pending_event(&self.app) {
+        while let Some(event) = next_pending_event(&self.app, true) {
             let kind = event.r#type();
             let at_us = (event.timestamp() * 1e6).round() as u64;
             let mut send = |event| emit(Timed { event, at_us });
@@ -1066,5 +1168,27 @@ mod tests {
         second.present(&gpu).unwrap();
         ready().unwrap().present(&gpu).unwrap();
         ready().unwrap();
+    }
+
+    #[test]
+    fn a_layer_that_gives_no_drawable_says_why() {
+        use objc2_metal::MTLTexture;
+        let gpu = Gpu::new().unwrap();
+        let layer = CAMetalLayer::new();
+        layer.setAllowsNextDrawableTimeout(false);
+        let refused = next_drawable(&layer).err().unwrap().to_string();
+        assert_eq!(refused, "the layer gave no drawable: it has no device");
+        layer.setDevice(Some(&gpu.device));
+        let refused = next_drawable(&layer).err().unwrap().to_string();
+        assert_eq!(
+            refused,
+            "the layer gave no drawable: its drawable size 0x0 is empty"
+        );
+        layer.setDrawableSize(CGSize::new(16., 16.));
+        let drawable = next_drawable(&layer).unwrap();
+        assert_eq!(
+            (drawable.texture().width(), drawable.texture().height()),
+            (16, 16)
+        );
     }
 }

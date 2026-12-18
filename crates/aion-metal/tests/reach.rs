@@ -11,11 +11,20 @@ const SITES: &[(&str, &str, &str)] = &[
     ),
     ("src/window.rs", "new_titled_window", "appkit"),
     ("src/window.rs", "make_view_the_layer_delegate", "appkit"),
-    ("src/window.rs", "dequeue_pending_event", "appkit"),
+    ("src/window.rs", "next_pending_event", "appkit"),
     ("src/window.rs", "Terminator::new", "appkit"),
     ("src/window.rs", "route_quit_events", "appkit"),
     ("src/window.rs", "answer_quit_event", "appkit"),
-    ("src/window.rs", "report_signals_as_quit", "appkit"),
+    (
+        "src/window.rs",
+        "new_signal_source",
+        "a_signal_wakes_a_run_blocked_in_the_run_loop_as_one_quit",
+    ),
+    (
+        "src/window.rs",
+        "catch_first_signals",
+        "a_signal_wakes_a_run_blocked_in_the_run_loop_as_one_quit",
+    ),
     (
         "src/window.rs",
         "watch_exit",

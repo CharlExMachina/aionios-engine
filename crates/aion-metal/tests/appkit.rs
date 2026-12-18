@@ -69,7 +69,6 @@ mod appkit {
     const CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
     const SENTINEL_POSTED: isize = 0x4149_0001;
     const SENTINEL_TERMINATE: isize = 0x4149_0002;
-    const SENTINEL_SIGTERM: isize = 0x4149_0003;
     const WAKE_EVENT: isize = 0x4149_0004;
 
     struct ObserverState {
@@ -552,7 +551,11 @@ mod appkit {
             if api_occluded == want_occluded {
                 return Ok(());
             }
-            wait_for_app_event(&app);
+            if want_occluded {
+                wait_for_app_event(&app);
+            } else {
+                window.wait_while_occluded();
+            }
             window.poll(|_| {});
         }
     }
@@ -964,7 +967,7 @@ mod appkit {
         Ok(())
     }
 
-    fn quits_on_terminate_signals_and_quit_events(
+    fn quits_on_terminate_and_quit_events(
         window: &mut window::Window,
     ) -> Result<Receiver<std::io::Result<Output>>> {
         let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
@@ -972,10 +975,6 @@ mod appkit {
         app.terminate(None);
         quits_after_sentinel(&app, window, SENTINEL_TERMINATE, "terminate:")?;
         let pid = std::process::id().to_string();
-        window.poll(|_| {});
-        let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
-        ensure!(kill.success(), "kill -TERM failed");
-        quits_after_sentinel(&app, window, SENTINEL_SIGTERM, "SIGTERM")?;
         let answer = send_quit(&pid)?;
         quits_from_apple_event(window, &answer)?;
         ensure!(
@@ -1134,7 +1133,7 @@ mod appkit {
         for hdr in [false, true] {
             offscreen_frames_match_the_drawable(&mut window, hdr)?;
         }
-        let answer = quits_on_terminate_signals_and_quit_events(&mut window)?;
+        let answer = quits_on_terminate_and_quit_events(&mut window)?;
         window.close();
         ensure!(!window.is_open(), "window still open after close");
         let reply = answer.recv()??;
@@ -1154,6 +1153,26 @@ mod appkit {
             .iter()
             .find(|w| w.title().to_string() == title)
             .ok_or_else(|| anyhow::anyhow!("no window titled {title:?}"))
+    }
+
+    fn quits_on_a_signal_while_covered(window: &mut window::Window) -> Result<()> {
+        window.poll(|_| {});
+        let pid = std::process::id().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
+        ensure!(kill.success(), "kill -TERM failed");
+        let mut quits = 0;
+        while quits == 0 {
+            ensure!(
+                window.occluded(),
+                "the window was uncovered before SIGTERM gave Quit"
+            );
+            window.wait_while_occluded();
+            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+        }
+        window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+        ensure!(quits == 1, "SIGTERM gave {quits} Quit events");
+        ensure!(window.is_open(), "SIGTERM closed the window");
+        Ok(())
     }
 
     fn assert_occluded(window: &window::Window, gpu: &Gpu, how: &str) -> Result<()> {
@@ -1202,6 +1221,7 @@ mod appkit {
             "covered window was closed or hidden"
         );
         assert_occluded(window, &gpu, "covered window")?;
+        quits_on_a_signal_while_covered(window)?;
         cover_ns.close();
         drop(cover_ns);
         ensure_unobstructed_above(win_id, Some(cover_win_id), "occlusion uncover")?;

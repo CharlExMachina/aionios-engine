@@ -130,3 +130,27 @@ fn an_offscreen_run_ends_when_its_driver_is_killed() {
         "{stderr}"
     );
 }
+
+#[test]
+fn a_signal_wakes_a_run_blocked_in_the_run_loop_as_one_quit() {
+    let example = build_offscreen_example();
+    for signal in ["INT", "TERM"] {
+        let mut run = Command::new(&example)
+            .arg("quit")
+            .env(NAMED_BY_CARGO, &example)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(run.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "waiting", "SIG{signal}");
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(run.id().to_string())
+            .status()
+            .unwrap();
+        assert!(sent.success(), "kill -{signal}");
+        let after: Vec<String> = lines.map(Result::unwrap).collect();
+        assert_eq!(after, ["quit 1"], "SIG{signal}");
+        assert!(run.wait().unwrap().success(), "SIG{signal}");
+    }
+}
