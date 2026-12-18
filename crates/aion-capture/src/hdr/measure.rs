@@ -1,10 +1,4 @@
-use crate::{
-    Settings,
-    media::ffmpeg,
-    process::Workers,
-    project::write_json,
-    timeline::Schedule,
-};
+use crate::{Settings, media::ffmpeg, process::Workers, project::write_json, timeline::Schedule};
 use aion_color::{
     from_pq, rec2020_to_709, to_srgb,
     video::{MASTER_PEAK, REFERENCE_WHITE},

@@ -49,6 +49,13 @@ impl Tok {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct Word {
+    pub(crate) text: String,
+    pub(crate) line: u32,
+    pub(crate) command: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Doc {
     pub(crate) line: u32,
     pub(crate) text: String,
@@ -63,6 +70,7 @@ pub(crate) struct Lexed {
     pub(crate) tokens: Vec<Tok>,
     pub(crate) code: String,
     pub(crate) links: Vec<(String, u32)>,
+    pub(crate) words: Vec<Word>,
 }
 
 pub(crate) struct Src {
@@ -73,6 +81,7 @@ pub(crate) struct Src {
     pub(crate) docs: Vec<Doc>,
     pub(crate) tokens: Vec<Tok>,
     pub(crate) links: Vec<(String, u32)>,
+    pub(crate) words: Vec<Word>,
 }
 
 impl Src {
@@ -97,6 +106,7 @@ impl Src {
             docs: Vec::new(),
             tokens: Vec::new(),
             links: Vec::new(),
+            words: Vec::new(),
         }
     }
 
@@ -196,6 +206,7 @@ impl Src {
             tokens: self.tokens,
             code: self.code.into_iter().collect(),
             links: self.links,
+            words: self.words,
         }
     }
 }

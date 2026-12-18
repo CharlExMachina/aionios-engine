@@ -155,7 +155,13 @@ pub fn mux(w: &Workers, job: &Path, s: &Schedule, settings: &Settings) -> Result
     result
 }
 
-fn audio(w: &Workers, job: &Path, movie: &str, samples: u64, expected_sound: bool) -> Result<Value> {
+fn audio(
+    w: &Workers,
+    job: &Path,
+    movie: &str,
+    samples: u64,
+    expected_sound: bool,
+) -> Result<Value> {
     let mut pcm = BufReader::new(File::open(job.join("audio.f32"))?);
     let mut decoder = w.spawn(
         ffmpeg(job).args(["-i", movie, "-map", "0:a:0", "-f", "f32le", "pipe:1"]),

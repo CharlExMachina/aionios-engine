@@ -58,7 +58,11 @@ fn exited(child: Pid) -> Result<()> {
                 done.context("cannot wait for a worker")?;
                 let gone = !fired[0].flags().contains(EvFlags::EV_ERROR)
                     || fired[0].data() == Errno::ESRCH as isize;
-                ensure!(gone, "cannot wait for a worker: {}", Errno::from_raw(fired[0].data() as i32));
+                ensure!(
+                    gone,
+                    "cannot wait for a worker: {}",
+                    Errno::from_raw(fired[0].data() as i32)
+                );
                 return Ok(());
             }
         }
@@ -93,7 +97,12 @@ impl Workers {
         self.0.lock().unwrap().pids.retain(|&live| live != id);
     }
 
-    pub(crate) fn spawn(&self, cmd: &mut Command, pipe_in: bool, pipe_out: bool) -> Result<Worker<'_>> {
+    pub(crate) fn spawn(
+        &self,
+        cmd: &mut Command,
+        pipe_in: bool,
+        pipe_out: bool,
+    ) -> Result<Worker<'_>> {
         let label = cmd.get_program().to_string_lossy().into_owned();
         cmd.process_group(0)
             .stdin(if pipe_in {
@@ -215,9 +224,15 @@ mod tests {
     fn workers_report_their_exit_and_cancelling_kills_the_live_ones() {
         let workers = Workers::default();
         workers.execute(&mut shell("exit 0")).unwrap();
-        let failed = workers.execute(&mut shell("exit 3")).unwrap_err().to_string();
+        let failed = workers
+            .execute(&mut shell("exit 3"))
+            .unwrap_err()
+            .to_string();
         assert!(failed.contains("exit status: 3"), "{failed}");
-        assert_eq!(workers.output(&mut shell("printf ready"), 5).unwrap(), b"ready");
+        assert_eq!(
+            workers.output(&mut shell("printf ready"), 5).unwrap(),
+            b"ready"
+        );
         assert!(workers.output(&mut shell("printf toolong"), 5).is_err());
         assert!(workers.0.lock().unwrap().pids.is_empty());
         let mut blocked = workers.spawn(&mut Command::new("cat"), true, true).unwrap();
@@ -227,7 +242,10 @@ mod tests {
         reader.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty());
         assert!(blocked.finish().is_err());
-        let refused = workers.spawn(&mut shell("exit 0"), false, false).err().unwrap();
+        let refused = workers
+            .spawn(&mut shell("exit 0"), false, false)
+            .err()
+            .unwrap();
         assert_eq!(refused.to_string(), "capture cancelled");
         assert!(workers.0.lock().unwrap().pids.is_empty());
     }
@@ -246,7 +264,10 @@ mod tests {
     fn owner_ids_that_signal_a_group_or_init_are_refused() {
         for id in [0, 1, 4_294_967_295, u64::MAX] {
             let refused = pid(id).unwrap_err().to_string();
-            assert_eq!(refused, format!("{id} is not a process ID that can be signalled"));
+            assert_eq!(
+                refused,
+                format!("{id} is not a process ID that can be signalled")
+            );
         }
         assert_eq!(pid(2).unwrap(), Pid::from_raw(2));
     }
@@ -254,7 +275,9 @@ mod tests {
     #[test]
     fn an_exited_worker_keeps_its_process_until_it_leaves_the_live_list() {
         let workers = Workers::default();
-        let mut worker = workers.spawn(&mut Command::new("cat"), true, false).unwrap();
+        let mut worker = workers
+            .spawn(&mut Command::new("cat"), true, false)
+            .unwrap();
         let id = worker.child.id();
         let child = pid(id.into()).unwrap();
         let live = workers.0.lock().unwrap();

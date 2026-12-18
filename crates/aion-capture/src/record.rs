@@ -335,7 +335,14 @@ fn run(w: &Workers, project: &Project, req: &Request, id: &str, job: &Path) -> R
     fs::remove_file(job.join(media::intermediate(s, settings)))?;
     let report = media::verify(w, job, "movie.tmp.mp4", settings, s, receipt.expected_sound)?;
     let preview_index = s.frames / 3;
-    media::still(w, job, "movie.tmp.mp4", preview_index, "preview.png", settings)?;
+    media::still(
+        w,
+        job,
+        "movie.tmp.mp4",
+        preview_index,
+        "preview.png",
+        settings,
+    )?;
     let mut files = std::collections::BTreeMap::new();
     for path in [
         "frames.jsonl",

@@ -2499,6 +2499,7 @@ fn c13_wall_clock_waits() {
     for code in [
         "    std::thread::sleep(d);",
         "    thread::sleep_ms(5);",
+        "    tokio::time::sleep(d).await;",
         "    tokio::time::sleep_until(t).await;",
         "    std::thread::park_timeout(d);",
         "    thread::park_timeout_ms(5);",
@@ -2509,8 +2510,9 @@ fn c13_wall_clock_waits() {
         "    let _ = cv.wait_timeout_while(g, d, |v| *v);",
         "    let _ = tokio::time::timeout(d, f).await;",
         "    let _ = tokio::time::timeout_at(t, f).await;",
-        "    let _ = NSDate::dateWithTimeIntervalSinceNow(0.25);",
-        "    let _ = cv.wait_for(&mut g, Duration::from_millis(5));",
+        "    run_loop.runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.25));",
+        "    let _ = run_loop.runMode_beforeDate(mode, &NSDate::dateWithTimeIntervalSinceNow(0.1));",
+        "    let _ = app.nextEventMatchingMask_untilDate_inMode_dequeue(m, Some(&NSDate::dateWithTimeIntervalSinceNow(0.5)), mode, true);",
         "    while Instant::now() < deadline {}",
         "    while deadline > std::time::Instant::now() {}",
         "    loop { if start.elapsed() > LIMIT { break; } }",
@@ -2519,13 +2521,32 @@ fn c13_wall_clock_waits() {
         "    while SystemTime::now().duration_since(t).unwrap() < d {}",
         "    loop { match k { _ if (Instant::now() - t) > d => break, _ => {} } }",
         "    while !done && p.modified()?.elapsed().unwrap_or_default() < d {}",
+        "    while Instant::now() - start < Duration::from_secs(5) {}",
+        "    loop { if Instant::now() - start > limit { break; } }",
+        "    while let State { ready: false } = poll_state() { if start.elapsed() > limit { break } }",
+        "    if Instant::now() > self.at {}",
+        "    let late = t.elapsed() >= LIMIT;",
     ] {
         t.plant(&[(p, &body(code))], &[(Rule::Wait, p, 2)]);
     }
-    t.plant(
-        &[(p, "use std::thread::sleep;\nfn main() {}\n")],
-        &[(Rule::Wait, p, 1)],
-    );
+    for (code, line) in [
+        ("use std::thread::sleep;\nfn main() {}\n", 1),
+        ("use std::thread::{sleep, spawn};\nfn main() {}\n", 1),
+        (
+            "fn main() {\n    let now = Instant::now();\n    if now >= deadline {}\n}\n",
+            3,
+        ),
+        (
+            "fn main() {\n    for step in steps {\n        let t = Instant::now();\n        step();\n        if t.elapsed() > max_time {\n            max_time = t.elapsed();\n        }\n    }\n}\n",
+            5,
+        ),
+        (
+            "fn main() {\n    let until = NSDate::dateWithTimeIntervalSinceNow(0.25);\n    run_loop.runUntilDate(&until);\n}\n",
+            3,
+        ),
+    ] {
+        t.plant(&[(p, code)], &[(Rule::Wait, p, line)]);
+    }
     t.plant(
         &[(
             "crates/app/tests/t.rs",
@@ -2535,7 +2556,7 @@ fn c13_wall_clock_waits() {
     );
     t.control(&[(
         p,
-        "struct S {\n    timeout: u64,\n    sleep: bool,\n    at: Instant,\n}\nimpl Drop for S {\n    fn drop(&mut self) {\n        if Instant::now() > self.at && self.sleep {}\n    }\n}\nfn main() {\n    let start = Instant::now();\n    let mut times: Vec<Duration> = Vec::new();\n    for step in steps {\n        let t = Instant::now();\n        step();\n        times.push(t.elapsed());\n        let _: Option<Instant> = Some(t);\n    }\n    while let Ok(x) = rx.recv() {\n        let _ = (cv.wait(g), child.wait(), barrier.wait(), x.timeout);\n        thread::park();\n    }\n    let _ = watch.wait_for(|v| *v);\n    let timeout = 3;\n    if start.elapsed() > LIMIT {\n        println!(\"{:?} std::thread::sleep(d)\", start.elapsed());\n    }\n}\n",
+        "struct S {\n    timeout: u64,\n    sleep: bool,\n    at: Instant,\n}\nfn main() {\n    let start = Instant::now();\n    let mut times: Vec<Duration> = Vec::new();\n    let mut max_time = Duration::ZERO;\n    for step in steps {\n        let t = Instant::now();\n        step();\n        times.push(t.elapsed());\n        max_time = max_time.max(t.elapsed());\n        let _: Option<Instant> = Some(t);\n    }\n    while let Ok(x) = rx.recv() {\n        let _ = (cv.wait(g), child.wait(), barrier.wait(), x.timeout);\n        thread::park();\n    }\n    let _ = watch.wait_for(|v| *v);\n    let timeout = 3;\n    body.sleep();\n    let _ = cfg.timeout();\n    let _ = MyErr::timeout;\n    let stamp = NSDate::dateWithTimeIntervalSinceNow(3600.0);\n    run_loop.runMode_beforeDate(mode, &NSDate::distantFuture());\n    let ms = start.elapsed().as_millis();\n    let all: Vec<Duration> = vec![start.elapsed()];\n    if frames > 60 && self.sleep {}\n    println!(\"{ms} {all:?} {stamp:?} {:?} std::thread::sleep(d)\", start.elapsed());\n}\n",
     )]);
     let js = "web/a.js";
     for (code, line) in [
@@ -2544,6 +2565,8 @@ fn c13_wall_clock_waits() {
         ("await page.waitForTimeout(100)\n", 1),
         ("test('a', {\n  timeout: 5000,\n}, () => {})\n", 2),
         ("await page.waitForSelector('#a', { 'timeout': 2_000 })\n", 1),
+        ("await page.waitForSelector('#a', { timeout: 0.5 })\n", 1),
+        ("await page.waitForSelector('#a', { timeout: .5 })\n", 1),
         ("await new Promise((r) =>\n  setTimeout(r, 10))\n", 2),
         ("import { setTimeout } from 'node:timers/promises'\n", 1),
     ] {
@@ -2555,7 +2578,7 @@ fn c13_wall_clock_waits() {
     );
     t.control(&[(
         js,
-        "requestAnimationFrame(draw)\nawait page.waitForEvent('load')\nawait page.waitForSelector('#a', { timeout: 0 })\nconst timeout = 5\nclearTimeout(id)\nconsole.log('setTimeout', { timeout })\n",
+        "requestAnimationFrame(draw)\nawait page.waitForEvent('load')\nawait page.waitForSelector('#a', { timeout: 0 })\nawait page.waitForSelector('#b', { timeout: 0.0 })\nconst timeout = 5\nclearTimeout(id)\nconsole.log('setTimeout', { timeout }, 1.5)\n",
     )]);
     let sh = "tools/x.sh";
     let named = ("x.md", "Run `sh tools/x.sh`.\n");
@@ -2566,14 +2589,33 @@ fn c13_wall_clock_waits() {
         ("until curl -s localhost; do\n  sleep 1\ndone\n", 2),
         ("while ! test -f done; do /bin/sleep 0.1; done\n", 1),
         ("x=\"$(sleep 1)\"\n", 1),
+        ("y=`timeout 5 make`\n", 1),
         ("sh -c 'sleep 1'\n", 1),
+        ("bash -c \"timeout 5 make\"\n", 1),
+        ("bash -ec 'cd x && sleep 1'\n", 1),
+        ("eval 'sleep 1'\n", 1),
+        ("cargo build && sleep 1\n", 1),
+        ("make || timeout 3 make\n", 1),
+        ("cargo build; sleep 1\n", 1),
+        ("cargo build & sleep 1\n", 1),
+        ("cat log | timeout 3 grep x\n", 1),
+        ("(sleep 1)\n", 1),
+        ("if true; then sleep 1; fi\n", 1),
+        ("if sleep 1; then :; fi\n", 1),
+        ("if a; then :; else sleep 1; fi\n", 1),
+        ("! sleep 1\n", 1),
+        ("{ sleep 1; }\n", 1),
+        ("RUST_LOG=1 sleep 1\n", 1),
+        ("cargo test -- --timeout 60\n", 1),
+        ("cargo nextest run --test-timeout=60\n", 1),
+        ("npx playwright test --timeout=5000\n", 1),
     ] {
         t.plant(&[(sh, code), named], &[(Rule::Wait, sh, line)]);
     }
     t.control(&[
         (
             sh,
-            "cargo test &\nwait \"$!\"\nread -r line\necho timeout-minutes\n",
+            "echo \"no sleep here\"\necho \"test failed with timeout\"\ngrep timeout log.txt\ncargo test timeout\ncat dir/timeout.txt\ncargo test &\nwait \"$!\"\nread -r line\necho timeout-minutes\necho 'sleep 1'\nbash -c 'echo no sleep'\ncargo test -- --test-threads 1\nx=timeout\n",
         ),
         named,
     ]);
@@ -2588,18 +2630,31 @@ fn c13_wall_clock_waits() {
         )],
         &[(Rule::Wait, wf, 9), (Rule::Wait, wf, 10)],
     );
-    t.control(&[(wf, &job("      - run: |\n          cargo test --locked\n"))]);
+    for step in [
+        "      - run: sleep 5\n",
+        "      - run: timeout 60 cargo test\n",
+        "      - run: \"sleep 5\"\n",
+        "      - run: cargo test -- --test-timeout 60\n",
+    ] {
+        t.plant(&[(wf, &job(step))], &[(Rule::Wait, wf, 7)]);
+    }
+    t.control(&[(
+        wf,
+        &job("      - run: |\n          cargo test --locked\n      - run: echo timeout\n"),
+    )]);
     let pkg = "web/package.json";
-    t.plant(
-        &[(
-            pkg,
-            "{\n  \"scripts\": {\n    \"build\": \"node build.js\",\n    \"test\": \"sleep 1 && node --test\"\n  }\n}\n",
-        )],
-        &[(Rule::Wait, pkg, 4)],
-    );
+    for script in ["sleep 1 && node --test", "node --test --test-timeout 5000"] {
+        t.plant(
+            &[(
+                pkg,
+                &format!("{{\n  \"scripts\": {{\n    \"build\": \"node build.js\",\n    \"test\": \"{script}\"\n  }}\n}}\n"),
+            )],
+            &[(Rule::Wait, pkg, 4)],
+        );
+    }
     t.control(&[(
         pkg,
-        "{\n  \"scripts\": {\n    \"test\": \"node --test\"\n  }\n}\n",
+        "{\n  \"scripts\": {\n    \"test\": \"node --test\",\n    \"lint\": \"grep timeout src\"\n  }\n}\n",
     )]);
     let game = Tree::new(Repo::Game);
     game.control(&[(p, &body("    std::thread::sleep(d);"))]);

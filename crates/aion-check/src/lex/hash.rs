@@ -1,4 +1,4 @@
-use super::{Lexed, Src, T, ident_char, ident_start};
+use super::{Lexed, Src, T, Word, ident_char, ident_start};
 
 fn line_hash(text: &str, indent: bool) -> Lexed {
     let mut s = Src::new(text);
@@ -37,6 +37,34 @@ fn word_start(ch: char) -> bool {
     ch == '\0' || ch.is_whitespace() || ";&|()<>".contains(ch)
 }
 
+const RESERVED: [&str; 10] = [
+    "!", "{", "do", "then", "else", "elif", "if", "while", "until", "time",
+];
+const SHELLS: [&str; 2] = ["sh", "bash"];
+
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        name.chars().next().is_some_and(ident_start) && name.chars().all(ident_char)
+    })
+}
+
+#[derive(Default)]
+struct Simple {
+    expect: bool,
+    shell: bool,
+    runs: bool,
+}
+
+impl Simple {
+    fn fresh() -> Simple {
+        Simple {
+            expect: true,
+            ..Simple::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Eof,
@@ -48,6 +76,7 @@ struct Shell {
     s: Src,
     line: u32,
     heredocs: Vec<(String, bool)>,
+    cmd: Simple,
 }
 
 impl Shell {
@@ -155,12 +184,57 @@ impl Shell {
         (limit, text)
     }
 
-    fn code(&mut self, mut i: usize, stop: Stop) -> usize {
+    fn word(&mut self, i: usize) {
+        let mut j = i;
+        while j < self.s.len() && !word_start(self.s.c[j]) {
+            j += 1;
+        }
+        let text = self.s.slice(i, j);
+        let command = self.cmd.expect && !RESERVED.contains(&text.as_str()) && !assignment(&text);
+        if command {
+            let name = text.rsplit('/').next().unwrap_or_default();
+            self.cmd = Simple {
+                expect: false,
+                shell: SHELLS.contains(&name),
+                runs: name == "eval",
+            };
+        } else if self.cmd.shell
+            && text.starts_with('-')
+            && !text.starts_with("--")
+            && text.contains('c')
+        {
+            self.cmd.runs = true;
+        }
+        let line = self.line;
+        self.s.words.push(Word {
+            text,
+            line,
+            command,
+        });
+    }
+
+    fn nested(&mut self, body: &str, line: u32) {
+        if self.cmd.runs {
+            let inner = shell_from(body, line, false);
+            self.s.words.extend(inner.words);
+        }
+    }
+
+    fn code(&mut self, i: usize, stop: Stop) -> usize {
+        let outer = std::mem::replace(&mut self.cmd, Simple::fresh());
+        let end = self.segment(i, stop);
+        self.cmd = outer;
+        end
+    }
+
+    fn segment(&mut self, mut i: usize, stop: Stop) -> usize {
+        let start = i;
         let mut depth = 0i32;
         while i < self.s.len() {
             let ch = self.s.c[i];
             if ch == '\n' {
                 self.line += 1;
+                self.cmd = Simple::fresh();
                 i = self.heredoc_bodies(i + 1);
                 continue;
             }
@@ -173,6 +247,15 @@ impl Shell {
             }
             if stop == Stop::Backtick && ch == '`' {
                 return i + 1;
+            }
+            if !ch.is_whitespace()
+                && !"#`;&|()<>".contains(ch)
+                && (i == start || word_start(self.at(i - 1)))
+            {
+                self.word(i);
+            }
+            if ";&|()".contains(ch) {
+                self.cmd = Simple::fresh();
             }
             if ch == '(' {
                 depth += 1;
@@ -187,6 +270,7 @@ impl Shell {
                 let j = self.s.find(i + 1, "'").map_or(self.s.len(), |k| k + 1);
                 let body = self.s.slice(i + 1, j.saturating_sub(1));
                 let line = self.line;
+                self.nested(&body, line);
                 self.s.string(body, line, i);
                 self.line += self.s.lines(i, j);
                 i = j;
@@ -202,6 +286,7 @@ impl Shell {
                 }
                 let body = self.s.slice(i + 2, j);
                 let line = self.line;
+                self.nested(&body, line);
                 self.s.string(body, line, i);
                 self.line += self.s.lines(i, j);
                 i = (j + 1).min(self.s.len());
@@ -210,6 +295,7 @@ impl Shell {
             if ch == '"' {
                 let line = self.line;
                 let (j, text) = self.expansions(i + 1, None);
+                self.nested(&text, line);
                 self.s.string(text, line, i);
                 i = j;
                 continue;
@@ -293,6 +379,7 @@ fn shell_from(text: &str, line: u32, shebang: bool) -> Lexed {
         s,
         line,
         heredocs: Vec::new(),
+        cmd: Simple::default(),
     };
     sh.code(start, Stop::Eof);
     sh.s.done()
@@ -434,6 +521,7 @@ fn run_shell(s: &mut Src, text: &Text, line: u32) {
     let inner = shell_from(&code, line, false);
     s.comments.extend(inner.comments);
     s.tokens.extend(inner.tokens);
+    s.words.extend(inner.words);
     for (&(c, at), new) in text.iter().zip(inner.code.chars()) {
         if let Some(k) = at
             && c != new

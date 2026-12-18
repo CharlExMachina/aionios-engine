@@ -244,13 +244,15 @@ pub(crate) fn js(text: &str, line0: u32, origin: Origin) -> Lexed {
                 }
             }
         }
-        if ident_char(ch) {
+        let fraction = |k: usize| s.at(k) == '.' && s.at(k + 1).is_ascii_digit();
+        if ident_char(ch) || (fraction(i) && !matches!(prev, Prev::Value | Prev::Word(_))) {
+            let number = ch.is_ascii_digit() || ch == '.';
             let mut j = i;
-            while j < s.len() && ident_char(s.c[j]) {
+            while j < s.len() && (ident_char(s.c[j]) || (number && fraction(j))) {
                 j += 1;
             }
             let word = s.slice(i, j);
-            if ch.is_ascii_digit() {
+            if number {
                 s.tok(T::Num, word, line);
                 prev = Prev::Value;
             } else {
