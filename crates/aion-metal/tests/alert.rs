@@ -9,10 +9,13 @@ mod alert {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSAlertStyle;
     use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+    use std::path::Path;
     use std::ptr::NonNull;
 
     const EVERY_WINDOW: u32 = 0;
-    const SHOWN: &str = "~/Library/Logs/Die/last-run.log";
+    const HOME: &str = "/Users/p";
+    const KEPT: &str = "/Users/p/Library/Logs/Die/run-2026-12-18T180116Z-4821.log";
+    const SHOWN: &str = "~/Library/Logs/Die/run-2026-12-18T180116Z-4821.log";
     const LOG: &str = "aionios-fatal 1\napp: Die\n\nError: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\nended: exit 1\n";
 
     fn copy_window_list() -> CFRetained<CFArray<CFDictionary<CFString, CFType>>> {
@@ -42,30 +45,35 @@ mod alert {
             .count()
     }
 
+    fn buttons(alert: &objc2_app_kit::NSAlert) -> Vec<String> {
+        alert
+            .buttons()
+            .to_vec()
+            .iter()
+            .map(|button| button.title().to_string())
+            .collect()
+    }
+
     pub fn run() {
         let mtm =
             MainThreadMarker::new().expect("a test without the harness runs on the main thread");
         let dev = aion_build::dev().expect("aion-metal tests build aion-build with dev");
         let pid = std::process::id();
+        let home = Some(Path::new(HOME));
+        let kept = Some(Path::new(KEPT));
         assert_eq!(windows_of(pid), 0, "windows before any alert");
         for status in [0, libc::SIGKILL, libc::SIGTERM] {
             assert!(
-                fatal_alert(dev, mtm, "Die", status, LOG, SHOWN).is_none(),
+                fatal_alert(dev, mtm, "Die", status, LOG, home, kept).is_none(),
                 "status {status} needs no alert"
             );
         }
-        let alert = fatal_alert(dev, mtm, "Die", 1 << 8, LOG, SHOWN).expect("exit 1 alerts");
-        let buttons: Vec<String> = alert
-            .buttons()
-            .to_vec()
-            .iter()
-            .map(|button| button.title().to_string())
-            .collect();
+        let alert = fatal_alert(dev, mtm, "Die", 1 << 8, LOG, home, kept).expect("exit 1 alerts");
         assert_eq!(
             (
                 alert.messageText().to_string(),
                 alert.informativeText().to_string(),
-                buttons,
+                buttons(&alert),
                 alert.alertStyle(),
             ),
             (
@@ -75,10 +83,25 @@ mod alert {
                 NSAlertStyle::Critical,
             )
         );
-        let panic = fatal_alert(dev, mtm, "Die", 101 << 8, LOG, SHOWN).expect("exit 101 alerts");
+        let panic =
+            fatal_alert(dev, mtm, "Die", 101 << 8, LOG, home, kept).expect("exit 101 alerts");
         assert_eq!(
             panic.informativeText().to_string(),
             format!("An internal error stopped the game.\n\nThe log is at {SHOWN}.")
+        );
+        let unsaved =
+            fatal_alert(dev, mtm, "Die", 1 << 8, LOG, home, None).expect("an unsaved log alerts");
+        assert_eq!(
+            (
+                unsaved.informativeText().to_string(),
+                buttons(&unsaved),
+                unsaved.alertStyle(),
+            ),
+            (
+                "could not load assets/missing.png\n\nThe log could not be saved.".to_string(),
+                vec!["Close".to_string()],
+                NSAlertStyle::Critical,
+            )
         );
         assert_eq!(windows_of(pid), 0, "building an alert opens no window");
         println!("alert: built and inspected, never run, no window");

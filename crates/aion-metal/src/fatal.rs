@@ -5,7 +5,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
-    NSWorkspace,
+    NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::backtrace::Backtrace;
@@ -22,8 +22,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MARK: &str = "aionios-fatal 1";
 const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
-const LAST: &str = "last-run.log";
-const PREVIOUS: &str = "previous-run.log";
+const LOG: &str = "AIONIOS_FATAL_LOG";
+const RUN: &str = "run-";
+const SUFFIX: &str = ".log";
+const KEPT: usize = 5;
 const REVISION: &str = env!("AIONIOS_ENGINE_REVISION");
 const CAP: usize = 256 * 1024;
 const HEAD: usize = 4096;
@@ -31,6 +33,7 @@ const CUT: usize = 64;
 const WORDING: usize = 240;
 const PANIC: i32 = 101;
 const INTERNAL: &str = "An internal error stopped the game.";
+const UNSAVED: &str = "The log could not be saved.";
 const CLOSE: &str = "Close";
 const REVEAL: &str = "Show Log";
 
@@ -54,7 +57,7 @@ enum Stream {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Launch {
     bundled: bool,
-    stdout: Stream,
+    described: bool,
     stderr: Stream,
     driven: bool,
 }
@@ -69,10 +72,18 @@ enum Audience {
 fn audience(launch: Launch) -> Audience {
     if launch.driven || !launch.bundled || launch.stderr == Stream::Kept {
         Audience::Stderr
-    } else if launch.stdout == Stream::Kept {
-        Audience::Log
-    } else {
+    } else if launch.described {
         Audience::Player
+    } else {
+        Audience::Log
+    }
+}
+
+fn watched(audience: Audience, logged: bool) -> bool {
+    match audience {
+        Audience::Stderr => false,
+        Audience::Log => logged,
+        Audience::Player => true,
     }
 }
 
@@ -103,6 +114,12 @@ fn bundle(exe: &Path) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+fn described(exe: &Path) -> bool {
+    exe.parent()
+        .and_then(Path::parent)
+        .is_some_and(|contents| contents.join("Info.plist").is_file())
+}
+
 fn driven(dev: Dev, exe: &Path) -> bool {
     !matches!(
         cargo_test_driver(dev, std::env::vars_os(), exe, parent_id()),
@@ -113,7 +130,7 @@ fn driven(dev: Dev, exe: &Path) -> bool {
 fn launch(exe: &Path) -> Launch {
     Launch {
         bundled: bundle(exe).is_some(),
-        stdout: stream(io::stdout().as_fd()),
+        described: described(exe),
         stderr: stream(io::stderr().as_fd()),
         driven: aion_build::dev().is_some_and(|dev| driven(dev, exe)),
     }
@@ -147,6 +164,18 @@ struct Logs {
     dir: PathBuf,
 }
 
+struct Saved {
+    file: File,
+    path: PathBuf,
+}
+
+fn shown(home: Option<&Path>, path: &Path) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 impl Logs {
     fn in_home(home: Option<OsString>, app: &str) -> Option<Logs> {
         let home = PathBuf::from(home?);
@@ -156,29 +185,53 @@ impl Logs {
         })
     }
 
-    fn last(&self) -> PathBuf {
-        self.dir.join(LAST)
+    fn name(started: u64, pid: u32) -> String {
+        format!("{RUN}{}-{pid}{SUFFIX}", utc(started).replace(':', ""))
     }
 
-    fn shown(&self, path: &Path) -> String {
-        match path.strip_prefix(&self.home) {
-            Ok(rest) => format!("~/{}", rest.display()),
-            Err(_) => path.display().to_string(),
-        }
-    }
-
-    fn start(&self, header: &str) -> io::Result<File> {
+    fn start(&self, name: &str, header: &str) -> io::Result<Saved> {
         fs::create_dir_all(&self.dir)?;
-        match fs::rename(self.last(), self.dir.join(PREVIOUS)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut log = OpenOptions::new()
+        let draft = self.dir.join(format!(".{name}"));
+        let path = self.dir.join(name);
+        let mut file = OpenOptions::new()
+            .read(true)
             .append(true)
             .create_new(true)
-            .open(self.last())?;
-        log.write_all(header.as_bytes())?;
-        Ok(log)
+            .open(&draft)?;
+        let published = file
+            .try_lock()
+            .map_err(io::Error::from)
+            .and_then(|()| file.write_all(header.as_bytes()))
+            .and_then(|()| fs::rename(&draft, &path));
+        if let Err(e) = published {
+            let _ = fs::remove_file(&draft);
+            return Err(e);
+        }
+        self.prune();
+        Ok(Saved { file, path })
+    }
+
+    fn prune(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut runs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(RUN) && name.ends_with(SUFFIX))
+            })
+            .collect();
+        runs.sort_unstable_by(|a, b| b.cmp(a));
+        for old in runs.iter().skip(KEPT) {
+            let Ok(file) = File::open(old) else {
+                continue;
+            };
+            if file.try_lock().is_ok() {
+                let _ = fs::remove_file(old);
+            }
+        }
     }
 }
 
@@ -202,12 +255,12 @@ fn utc(seconds: u64) -> String {
     )
 }
 
-fn header(logs: &Logs, app: &str, exe: &Path, started: u64) -> String {
+fn header(home: &Path, app: &str, exe: &Path, started: u64) -> String {
     let build = aion_build::dev().map_or("production", |_| "dev");
     let sysctl = |name| read_sysctl_string(name).unwrap_or_else(|| "unknown".to_string());
     format!(
         "{MARK}\napp: {app}\nexecutable: {}\nbuild: {build}\nengine: {REVISION}\nmachine: {}\nmacos: {}\nstarted: {}\n\n",
-        logs.shown(exe),
+        shown(Some(home), exe),
         sysctl(c"hw.model"),
         sysctl(c"kern.osproductversion"),
         utc(started),
@@ -221,33 +274,47 @@ fn arm() {
     let Some(app) = bundle(&exe) else {
         return;
     };
-    if audience(launch(&exe)) == Audience::Stderr {
+    let audience = audience(launch(&exe));
+    if audience == Audience::Stderr {
         return;
     }
-    let Some(logs) = Logs::in_home(std::env::var_os("HOME"), app) else {
-        return;
-    };
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let Ok(mut log) = logs.start(&header(&logs, app, &exe, started)) else {
+    let saved = Logs::in_home(std::env::var_os("HOME"), app).and_then(|logs| {
+        let name = Logs::name(started, std::process::id());
+        logs.start(&name, &header(&logs.home, app, &exe, started))
+            .ok()
+    });
+    if !watched(audience, saved.is_some()) {
         return;
-    };
-    if let Err(e) = start_watcher(&exe) {
-        let _ = writeln!(log, "{MARK}: no watcher, so no ending follows: {e}");
     }
-    if point_stderr_at(&log).is_ok() {
+    if let Err(e) = start_watcher(&exe, saved.as_ref())
+        && let Some(saved) = &saved
+    {
+        let _ = writeln!(&saved.file, "{MARK}: no watcher, so no ending follows: {e}");
+    }
+    if let Some(saved) = saved
+        && point_stderr_at(&saved.file).is_ok()
+    {
         report_panics_with_backtraces();
     }
 }
 
-fn start_watcher(exe: &Path) -> io::Result<()> {
+fn start_watcher(exe: &Path, saved: Option<&Saved>) -> io::Result<()> {
     let (mut ready, signal) = io::pipe()?;
-    Command::new(exe)
+    let mut watcher = Command::new(exe);
+    watcher
         .env(WATCHER, std::process::id().to_string())
         .stdin(signal)
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    if let Some(saved) = saved {
+        watcher
+            .env(LOG, &saved.path)
+            .stderr(saved.file.try_clone()?);
+    }
+    watcher.spawn()?;
+    drop(watcher);
     ready.read_exact(&mut [0]).map_err(|e| match e.kind() {
         io::ErrorKind::UnexpectedEof => io::Error::other("the watcher ended before it was ready"),
         _ => e,
@@ -270,6 +337,12 @@ fn report_panics_with_backtraces() {
     }));
 }
 
+pub(crate) fn yield_to_the_watcher(app: &NSApplication) {
+    if let Some(id) = NSRunningApplication::currentApplication().bundleIdentifier() {
+        app.yieldActivationToApplicationWithBundleIdentifier(&id);
+    }
+}
+
 fn watch(game: OsString) -> ! {
     let parent = parent_id();
     if game.to_str().and_then(|pid| pid.parse().ok()) == Some(parent) {
@@ -278,31 +351,49 @@ fn watch(game: OsString) -> ! {
     exit_without_handlers(0)
 }
 
+fn inherited() -> Option<Saved> {
+    let path = PathBuf::from(std::env::var_os(LOG)?);
+    let file = File::from(io::stderr().as_fd().try_clone_to_owned().ok()?);
+    if let Ok(null) = File::open("/dev/null") {
+        let _ = point_stderr_at(&null);
+    }
+    file.metadata()
+        .ok()?
+        .is_file()
+        .then_some(Saved { file, path })
+}
+
 fn record(game: u32) -> Option<()> {
     let exe = std::env::current_exe().ok()?;
     let app = bundle(&exe)?;
-    let audience = audience(launch(&exe));
-    if audience == Audience::Stderr {
-        return None;
-    }
-    let logs = Logs::in_home(std::env::var_os("HOME"), app)?;
-    let mut log = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .open(logs.last())
-        .ok()?;
+    let saved = inherited();
     let exit = watch_exit(game).ok()?;
     signal_ready().ok()?;
     let ending = ending(wait_for_exit(&exit).ok()?);
-    end(&mut log, ending).ok()?;
-    if audience == Audience::Player {
-        let text = contents(&mut log).unwrap_or_default();
-        let path = logs.last();
-        if let Some(notice) = notice(app, ending, &text, &logs.shown(&path)) {
-            objc2::rc::autoreleasepool(|_| present(&notice, &path));
-        }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(notice) = conclude(app, ending, saved, home.as_deref())
+        && described(&exe)
+    {
+        objc2::rc::autoreleasepool(|_| present(&notice));
     }
     Some(())
+}
+
+fn conclude(
+    app: &str,
+    ending: Ending,
+    saved: Option<Saved>,
+    home: Option<&Path>,
+) -> Option<Notice> {
+    let (text, kept) = match saved {
+        Some(mut saved) => {
+            let ended = end(&mut saved.file, ending);
+            let text = contents(&mut saved.file).unwrap_or_default();
+            (text, ended.ok().map(|()| saved.path))
+        }
+        None => (String::new(), None),
+    };
+    notice(app, ending, &text, home, kept.as_deref())
 }
 
 fn contents(log: &mut File) -> io::Result<String> {
@@ -353,8 +444,7 @@ fn cap(log: &mut File) -> io::Result<()> {
 struct Notice {
     title: String,
     body: String,
-    close: &'static str,
-    reveal: &'static str,
+    reveal: Option<PathBuf>,
 }
 
 fn wording(text: &str) -> String {
@@ -364,7 +454,13 @@ fn wording(text: &str) -> String {
     }
 }
 
-fn notice(app: &str, ending: Ending, log: &str, shown: &str) -> Option<Notice> {
+fn notice(
+    app: &str,
+    ending: Ending,
+    log: &str,
+    home: Option<&Path>,
+    kept: Option<&Path>,
+) -> Option<Notice> {
     let Ending::Exit(code) = ending else {
         return None;
     };
@@ -379,14 +475,14 @@ fn notice(app: &str, ending: Ending, log: &str, shown: &str) -> Option<Notice> {
             .find_map(|line| line.strip_prefix("Error: "))
             .map(wording),
     };
+    let place = match kept {
+        Some(path) => format!("The log is at {}.", shown(home, path)),
+        None => UNSAVED.to_string(),
+    };
     Some(Notice {
         title: format!("{app} stopped because of an error"),
-        body: format!(
-            "{}\n\nThe log is at {shown}.",
-            cause.as_deref().unwrap_or(INTERNAL)
-        ),
-        close: CLOSE,
-        reveal: REVEAL,
+        body: format!("{}\n\n{place}", cause.as_deref().unwrap_or(INTERNAL)),
+        reveal: kept.map(Path::to_path_buf),
     })
 }
 
@@ -395,12 +491,14 @@ fn alert(mtm: MainThreadMarker, notice: &Notice) -> Retained<NSAlert> {
     alert.setAlertStyle(NSAlertStyle::Critical);
     alert.setMessageText(&NSString::from_str(&notice.title));
     alert.setInformativeText(&NSString::from_str(&notice.body));
-    alert.addButtonWithTitle(&NSString::from_str(notice.close));
-    alert.addButtonWithTitle(&NSString::from_str(notice.reveal));
+    alert.addButtonWithTitle(&NSString::from_str(CLOSE));
+    if notice.reveal.is_some() {
+        alert.addButtonWithTitle(&NSString::from_str(REVEAL));
+    }
     alert
 }
 
-fn present(notice: &Notice, log: &Path) {
+fn present(notice: &Notice) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -408,7 +506,13 @@ fn present(notice: &Notice, log: &Path) {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
     app.activate();
-    if alert(mtm, notice).runModal() == NSAlertSecondButtonReturn {
+    let alert = alert(mtm, notice);
+    alert.layout();
+    alert.window().orderFrontRegardless();
+    let answer = alert.runModal();
+    if let Some(log) = &notice.reveal
+        && answer == NSAlertSecondButtonReturn
+    {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&log.to_string_lossy()));
         NSWorkspace::sharedWorkspace()
             .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
@@ -421,9 +525,10 @@ pub fn fatal_alert(
     app: &str,
     status: i32,
     log: &str,
-    shown: &str,
+    home: Option<&Path>,
+    kept: Option<&Path>,
 ) -> Option<Retained<NSAlert>> {
-    notice(app, ending(status), log, shown).map(|notice| alert(mtm, &notice))
+    notice(app, ending(status), log, home, kept).map(|notice| alert(mtm, &notice))
 }
 
 #[cfg(test)]
@@ -437,27 +542,43 @@ mod tests {
         dir
     }
 
+    const MISSING: &str = "aionios-fatal 1\napp: Die\n\nError: a stale error\nwarning\nError: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
+
     #[test]
-    fn only_an_undriven_bundle_with_discarded_stderr_arms_and_discarded_stdout_alerts() {
+    fn only_an_undriven_bundle_with_discarded_stderr_arms_and_only_a_described_one_alerts() {
         for bundled in [false, true] {
-            for stdout in [Stream::Kept, Stream::Discarded] {
+            for described in [false, true] {
                 for stderr in [Stream::Kept, Stream::Discarded] {
                     for driven in [false, true] {
                         let launch = Launch {
                             bundled,
-                            stdout,
+                            described,
                             stderr,
                             driven,
                         };
-                        let want = match (bundled, stderr, driven, stdout) {
-                            (true, Stream::Discarded, false, Stream::Discarded) => Audience::Player,
-                            (true, Stream::Discarded, false, Stream::Kept) => Audience::Log,
+                        let want = match (bundled, stderr, driven, described) {
+                            (true, Stream::Discarded, false, true) => Audience::Player,
+                            (true, Stream::Discarded, false, false) => Audience::Log,
                             _ => Audience::Stderr,
                         };
                         assert_eq!(audience(launch), want, "{launch:?}");
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_player_gets_a_watcher_even_when_no_log_could_be_started() {
+        for (audience, logged, want) in [
+            (Audience::Stderr, false, false),
+            (Audience::Stderr, true, false),
+            (Audience::Log, false, false),
+            (Audience::Log, true, true),
+            (Audience::Player, false, true),
+            (Audience::Player, true, true),
+        ] {
+            assert_eq!(watched(audience, logged), want, "{audience:?} {logged}");
         }
     }
 
@@ -496,6 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn only_an_info_plist_file_in_contents_describes_a_bundle() {
+        let dir = scratch("described");
+        let exe = |app: &str| {
+            let macos = dir.join(app).join("Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            macos.join("die")
+        };
+        let listed = exe("Listed.app");
+        fs::write(dir.join("Listed.app/Contents/Info.plist"), "<plist/>").unwrap();
+        let bare = exe("Bare.app");
+        let folder = exe("Folder.app");
+        fs::create_dir_all(dir.join("Folder.app/Contents/Info.plist")).unwrap();
+        let inside = exe("Inside.app");
+        fs::write(dir.join("Inside.app/Contents/MacOS/Info.plist"), "<plist/>").unwrap();
+        assert!(described(&listed));
+        assert!(!described(&bare));
+        assert!(!described(&folder));
+        assert!(!described(&inside));
+        assert!(!described(Path::new("die")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_wait_status_gives_the_ending() {
         for (status, want, line) in [
             (0, Ending::Exit(0), "exit 0"),
@@ -514,33 +658,105 @@ mod tests {
 
     #[test]
     fn only_a_failed_exit_gives_a_notice_and_its_wording_never_decides() {
-        let shown = "~/Library/Logs/Die/last-run.log";
-        let log = "aionios-fatal 1\napp: Die\n\nError: a stale error\nwarning\nError: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\nended: exit 1\n";
-        let body = |cause: &str| format!("{cause}\n\nThe log is at {shown}.");
+        let home = Path::new("/Users/p");
+        let path = home.join("Library/Logs/Die/run-2026-12-18T180116Z-4821.log");
+        let kept = Some(path.as_path());
+        let body = |cause: &str| {
+            format!("{cause}\n\nThe log is at ~/Library/Logs/Die/run-2026-12-18T180116Z-4821.log.")
+        };
         for ending in [Ending::Exit(0), Ending::Signal(9), Ending::Signal(11)] {
-            assert_eq!(notice("Die", ending, log, shown), None, "{ending}");
+            assert_eq!(
+                notice("Die", ending, MISSING, Some(home), kept),
+                None,
+                "{ending}"
+            );
         }
         assert_eq!(
-            notice("Die", Ending::Exit(1), log, shown),
+            notice("Die", Ending::Exit(1), MISSING, Some(home), kept),
             Some(Notice {
                 title: "Die stopped because of an error".into(),
                 body: body("could not load assets/missing.png"),
-                close: "Close",
-                reveal: "Show Log",
+                reveal: Some(path.clone()),
             })
         );
-        let internal = notice("Die", Ending::Exit(101), log, shown).unwrap();
+        let internal = notice("Die", Ending::Exit(101), MISSING, Some(home), kept).unwrap();
         assert_eq!(internal.body, body(INTERNAL));
         let silent = notice(
             "Die",
             Ending::Exit(3),
             "aionios-fatal 1\n\nended: exit 3\n",
-            shown,
+            Some(home),
+            kept,
         );
         assert_eq!(silent.unwrap().body, body(INTERNAL));
         let long = format!("Error: {}\n", "é".repeat(WORDING + 9));
-        let cut = notice("Die", Ending::Exit(1), &long, shown).unwrap();
+        let cut = notice("Die", Ending::Exit(1), &long, Some(home), kept).unwrap();
         assert_eq!(cut.body, body(&format!("{}…", "é".repeat(WORDING))));
+        let elsewhere = notice("Die", Ending::Exit(1), MISSING, None, kept).unwrap();
+        assert!(
+            elsewhere
+                .body
+                .ends_with(&format!("The log is at {}.", path.display())),
+            "{}",
+            elsewhere.body
+        );
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_finished_still_gives_the_notice_without_show_log() {
+        let home = scratch("unsaved");
+        let path = home.join("run.log");
+        let saved = |file: File| {
+            Some(Saved {
+                file,
+                path: path.clone(),
+            })
+        };
+        let writable = || {
+            OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .unwrap()
+        };
+        fs::write(&path, MISSING).unwrap();
+        let finished = conclude("Die", Ending::Exit(1), saved(writable()), Some(&home)).unwrap();
+        assert_eq!(
+            finished,
+            Notice {
+                title: "Die stopped because of an error".into(),
+                body: "could not load assets/missing.png\n\nThe log is at ~/run.log.".into(),
+                reveal: Some(path.clone()),
+            }
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .ends_with("ended: exit 1\n")
+        );
+        fs::write(&path, MISSING).unwrap();
+        let unwritable = File::open(&path).unwrap();
+        let unsaved = conclude("Die", Ending::Exit(1), saved(unwritable), Some(&home)).unwrap();
+        assert_eq!(
+            unsaved,
+            Notice {
+                title: "Die stopped because of an error".into(),
+                body: format!("could not load assets/missing.png\n\n{UNSAVED}"),
+                reveal: None,
+            }
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), MISSING);
+        let missing = conclude("Die", Ending::Exit(1), None, Some(&home)).unwrap();
+        assert_eq!(missing.body, format!("{INTERNAL}\n\n{UNSAVED}"));
+        assert_eq!(missing.reveal, None);
+        let clean = conclude(
+            "Die",
+            Ending::Exit(0),
+            saved(File::open(&path).unwrap()),
+            None,
+        );
+        assert_eq!(clean, None);
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -560,40 +776,74 @@ mod tests {
         assert!(Logs::in_home(None, "Die").is_none());
         assert!(Logs::in_home(Some("relative".into()), "Die").is_none());
         let logs = Logs::in_home(Some("/Users/p".into()), "Die").unwrap();
+        assert_eq!(logs.dir, Path::new("/Users/p/Library/Logs/Die"));
+        let name = Logs::name(1_766_059_199, 4821);
+        assert_eq!(name, "run-2025-12-18T115959Z-4821.log");
+        let path = logs.dir.join(&name);
         assert_eq!(
-            logs.last(),
-            Path::new("/Users/p/Library/Logs/Die/last-run.log")
+            shown(Some(&logs.home), &path),
+            "~/Library/Logs/Die/run-2025-12-18T115959Z-4821.log"
         );
-        assert_eq!(logs.shown(&logs.last()), "~/Library/Logs/Die/last-run.log");
-        assert_eq!(
-            logs.shown(Path::new("/Applications/Die.app")),
-            "/Applications/Die.app"
-        );
+        let app = Path::new("/Applications/Die.app");
+        assert_eq!(shown(Some(&logs.home), app), "/Applications/Die.app");
+        assert_eq!(shown(None, &path), path.display().to_string());
     }
 
     #[test]
-    fn each_start_keeps_the_two_newest_runs_and_an_unwritable_home_refuses() {
-        let home = scratch("rotate");
+    fn each_run_gets_its_own_log_and_only_dead_runs_past_the_newest_are_pruned() {
+        let home = scratch("prune");
         let logs = Logs::in_home(Some(home.clone().into()), "Die").unwrap();
-        for run in ["one\n\n", "two\n\n", "three\n\n"] {
-            let mut log = logs.start(run).unwrap();
-            writeln!(log, "body of {run}").unwrap();
+        fs::create_dir_all(&logs.dir).unwrap();
+        let old = |day: u32| format!("run-2026-01-{day:02}T000000Z-1.log");
+        for day in 1..=7 {
+            fs::write(logs.dir.join(old(day)), "dead\n").unwrap();
         }
-        let read = |name| fs::read_to_string(logs.dir.join(name)).unwrap();
-        assert_eq!(read(LAST), "three\n\nbody of three\n\n\n");
-        assert_eq!(read(PREVIOUS), "two\n\nbody of two\n\n\n");
-        assert_eq!(fs::read_dir(&logs.dir).unwrap().count(), 2);
+        let live = logs.dir.join("run-2025-06-01T000000Z-2.log");
+        fs::write(&live, "live\n").unwrap();
+        let holder = File::open(&live).unwrap();
+        holder.try_lock().unwrap();
+        fs::write(logs.dir.join("notes.txt"), "kept\n").unwrap();
+        let mut own = logs
+            .start("run-2026-12-18T000000Z-3.log", "own\n\n")
+            .unwrap();
+        writeln!(own.file, "body").unwrap();
+        assert_eq!(own.path, logs.dir.join("run-2026-12-18T000000Z-3.log"));
+        assert!(File::open(&own.path).unwrap().try_lock().is_err());
+        let mut left: Vec<String> = fs::read_dir(&logs.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = vec![
+            "notes.txt".to_string(),
+            "run-2025-06-01T000000Z-2.log".to_string(),
+            "run-2026-12-18T000000Z-3.log".to_string(),
+        ];
+        want.extend((4..=7).map(old));
+        want.sort();
+        assert_eq!(left, want);
+        assert_eq!(fs::read_to_string(&own.path).unwrap(), "own\n\nbody\n");
+        assert_eq!(fs::read_to_string(&live).unwrap(), "live\n");
+        drop(own);
+        drop(holder);
+        let again = logs
+            .start("run-2026-12-19T000000Z-4.log", "again\n\n")
+            .unwrap();
+        assert!(!live.exists());
+        assert!(!logs.dir.join(old(4)).exists());
+        assert!(logs.dir.join("run-2026-12-18T000000Z-3.log").exists());
+        drop(again);
         let file = home.join("file");
         fs::write(&file, "").unwrap();
         let blocked = Logs::in_home(Some(file.into()), "Die").unwrap();
-        assert!(blocked.start("header\n\n").is_err());
+        assert!(blocked.start("run-x.log", "header\n\n").is_err());
         fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
     fn an_ending_closes_the_last_line_and_a_long_log_keeps_its_header_and_tail() {
         let home = scratch("cap");
-        let path = home.join(LAST);
+        let path = home.join("run.log");
         let open = || {
             OpenOptions::new()
                 .read(true)

@@ -2,19 +2,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn client(dev: bool) -> PathBuf {
+pub struct Client {
+    built: PathBuf,
+    test: String,
+}
+
+impl Client {
+    pub fn bin(&self, name: &str) -> PathBuf {
+        self.built.join(format!("{name}-{}", self.test))
+    }
+}
+
+pub fn client(dev: bool, test: &str) -> Client {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let root = crates.join("..");
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("client")
-        .join(if dev { "dev" } else { "production" });
+    let kind = if dev { "dev" } else { "production" };
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("client");
+    let dir = base.join(test).join(kind);
+    let target = base.join("target").join(kind);
     let workspace = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let profile = &workspace[workspace.find("[profile.release]").unwrap()..];
     let profile = profile.split("\n\n").next().unwrap();
     let path = |p: PathBuf| format!("{:?}", p.canonicalize().unwrap());
     let bin = |name: &str| {
         format!(
-            "[[bin]]\nname = \"{name}\"\npath = {}\n",
+            "[[bin]]\nname = \"{name}-{test}\"\npath = {}\n",
             path(crates.join(format!("aion-metal/examples/{name}.rs")))
         )
     };
@@ -47,8 +59,8 @@ pub fn client(dev: bool) -> PathBuf {
         "--offline",
         "--release",
         "--target-dir",
-        "target",
     ]);
+    cargo.arg(&target);
     if dev {
         cargo.args(["--features", "dev"]);
     }
@@ -57,5 +69,8 @@ pub fn client(dev: bool) -> PathBuf {
         "the label and die examples must build as an outside client in {}",
         dir.display()
     );
-    dir.join("target/release")
+    Client {
+        built: target.join("release"),
+        test: test.to_string(),
+    }
 }

@@ -41,11 +41,13 @@ pub(crate) const OFFSCREEN_STRINGS: &[&str] = &[
 pub(crate) const PLAYER_STRINGS: &[&str] = &["aionios-fatal 1"];
 pub(crate) const PLAYER_DIRS: &[&str] = &["MacOS", "Contents"];
 pub(crate) const PLAYER_BUNDLE: &str = ".app";
+pub(crate) const FAT_32: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
+pub(crate) const FAT_64: [u8; 4] = [0xca, 0xfe, 0xba, 0xbf];
 pub(crate) const MACH_O_MAGICS: &[[u8; 4]] = &[
     [0xcf, 0xfa, 0xed, 0xfe],
     [0xce, 0xfa, 0xed, 0xfe],
-    [0xca, 0xfe, 0xba, 0xbe],
-    [0xca, 0xfe, 0xba, 0xbf],
+    FAT_32,
+    FAT_64,
 ];
 pub(crate) const BUILD_PACKAGE: &str = "aion-build";
 pub(crate) const MIN_RESOLVER: u32 = 2;

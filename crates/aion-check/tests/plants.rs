@@ -2705,7 +2705,74 @@ fn c12_build_artifacts() {
     }
     let script = placed("Script.app/Contents/MacOS/game", b"#!/bin/sh\nexec game\n");
     assert_eq!(found(&script, Build::Production), [] as [u32; 0]);
+    let unmarked = &thin[..];
+    let marked = &watched[..];
+    for wide in [false, true] {
+        let name = |app: &str| format!("{app}{}.app/Contents/MacOS/game", u8::from(wide));
+        let mixed = placed(&name("Mixed"), &universal(wide, &[marked, unmarked]));
+        assert_eq!(found(&mixed, Build::Production), [7], "{wide}");
+        let split = placed(
+            &name("Split"),
+            &universal(
+                wide,
+                &[&watched[..thin.len() + 7], &watched[thin.len() + 7..]],
+            ),
+        );
+        assert_eq!(found(&split, Build::Production), [7], "{wide}");
+        let whole = placed(&name("Whole"), &universal(wide, &[marked, marked]));
+        assert_eq!(found(&whole, Build::Production), [] as [u32; 0], "{wide}");
+        let none = placed(&name("None"), &universal(wide, &[]));
+        assert_eq!(found(&none, Build::Production), [7], "{wide}");
+        let mut beyond = universal(wide, &[marked]);
+        beyond.truncate(beyond.len() - 1);
+        let beyond = placed(&name("Beyond"), &beyond);
+        assert_eq!(found(&beyond, Build::Production), [7], "{wide}");
+    }
+    let around = dir.join("Lost.app/Contents/Resources/../MacOS/./game");
+    fs::create_dir_all(dir.join("Lost.app/Contents/Resources")).unwrap();
+    let findings: Vec<u32> = scan_build(&around, Build::Production)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(findings, [7]);
+    let inside = Command::new(env!("CARGO_BIN_EXE_aion-check"))
+        .args(["build", "game", "production"])
+        .current_dir(dir.join("Lost.app/Contents/MacOS"))
+        .output()
+        .unwrap();
+    assert_eq!(inside.status.code(), Some(1), "{inside:?}");
+    let report = String::from_utf8(inside.stdout).unwrap();
+    assert!(report.starts_with("C12\tgame\t7\n"), "{report}");
     fs::remove_dir_all(&dir).unwrap();
+}
+
+fn universal(wide: bool, slices: &[&[u8]]) -> Vec<u8> {
+    let entry = if wide { 32 } else { 20 };
+    let mut out = if wide {
+        vec![0xca, 0xfe, 0xba, 0xbf]
+    } else {
+        vec![0xca, 0xfe, 0xba, 0xbe]
+    };
+    out.extend((slices.len() as u32).to_be_bytes());
+    let mut offset = 8 + entry * slices.len();
+    for slice in slices {
+        out.extend([0, 0, 0, 0x0c, 0, 0, 0, 0]);
+        if wide {
+            out.extend((offset as u64).to_be_bytes());
+            out.extend((slice.len() as u64).to_be_bytes());
+            out.extend([0; 8]);
+        } else {
+            out.extend((offset as u32).to_be_bytes());
+            out.extend((slice.len() as u32).to_be_bytes());
+            out.extend([0; 4]);
+        }
+        offset += slice.len();
+    }
+    for slice in slices {
+        out.extend(*slice);
+    }
+    out
 }
 
 #[test]

@@ -24,6 +24,7 @@ const OFFSCREEN_CODE: &[&str] = &[
 const FATAL_CODE: &[&str] = &[
     "aionios-fatal 1",
     "AIONIOS_FATAL_WATCHER",
+    "AIONIOS_FATAL_LOG",
     "_kqueue",
     "_kevent",
 ];
@@ -36,17 +37,17 @@ fn held(bytes: &[u8], marks: &[&'static str]) -> Vec<&'static str> {
         .collect()
 }
 
-fn bundled(binary: &Path, app: &Path) -> PathBuf {
+fn bundled(binary: &Path, app: &Path, name: &str) -> PathBuf {
     let macos = app.join("Contents/MacOS");
     fs::create_dir_all(&macos).unwrap();
-    let exe = macos.join(binary.file_name().unwrap());
+    let exe = macos.join(name);
     fs::copy(binary, &exe).unwrap();
     exe
 }
 
 #[test]
 fn a_production_window_client_holds_no_label_or_offscreen_code() {
-    let dev = common::client(true).join("label");
+    let dev = common::client(true, "label-code").bin("label");
     let bytes = fs::read(&dev).unwrap();
     assert_eq!(
         held(&bytes, LABEL_CODE),
@@ -59,7 +60,7 @@ fn a_production_window_client_holds_no_label_or_offscreen_code() {
         "the dev client opens offscreen for a Cargo test"
     );
     assert_eq!(scan_build(&dev, Build::Dev).unwrap(), []);
-    let production = common::client(false).join("label");
+    let production = common::client(false, "label-code").bin("label");
     let bytes = fs::read(&production).unwrap();
     assert_eq!(held(&bytes, LABEL_CODE), [] as [&str; 0]);
     assert_eq!(held(&bytes, OFFSCREEN_CODE), [] as [&str; 0]);
@@ -73,9 +74,8 @@ fn every_client_carries_the_fatal_path_and_passes_the_player_scan_in_a_bundle() 
         (true, Build::Dev, &["label"][..]),
         (false, Build::Production, &["label", "die"][..]),
     ] {
-        let built = common::client(dev);
-        for name in ["label", "die"] {
-            let binary = built.join(name);
+        let built = common::client(dev, "fatal-marks");
+        for binary in [built.bin("label"), built.bin("die")] {
             assert_eq!(
                 held(&fs::read(&binary).unwrap(), FATAL_CODE),
                 FATAL_CODE,
@@ -85,7 +85,7 @@ fn every_client_carries_the_fatal_path_and_passes_the_player_scan_in_a_bundle() 
         }
         for name in names {
             let app = root.join(format!("{build:?}")).join(format!("{name}.app"));
-            let exe = bundled(&built.join(name), &app);
+            let exe = bundled(&built.bin(name), &app, name);
             assert_eq!(scan_build(&exe, build).unwrap(), [], "{}", exe.display());
         }
     }
