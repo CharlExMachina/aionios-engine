@@ -16,6 +16,10 @@ mod appkit {
     use objc2::{MainThreadMarker, rc::Retained};
     use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
     use objc2_foundation::{NSPoint, NSString};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const SEND_QUIT: &str = "ObjC.import('Foundation');function run(argv){var target=$.NSAppleEventDescriptor.descriptorWithProcessIdentifier(parseInt(argv[0]));var event=$.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674,0x71756974,target,-1,0);var error=Ref();var reply=event.sendEventWithOptionsTimeoutError(3,10,error);if(!reply||reply.isNil())return 'no reply';var code=reply.paramDescriptorForKeyword(0x6572726e);return (code&&!code.isNil())?'refused '+code.int32Value:'answered'}";
 
     fn key(kind: NSEventType, flags: u64, at: f64, text: &str, code: u16) -> Retained<NSEvent> {
         let text = NSString::from_str(text);
@@ -113,6 +117,39 @@ mod appkit {
         Ok(())
     }
 
+    fn quits(window: &mut window::Window, how: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut quits = 0;
+        while quits == 0 && Instant::now() < deadline {
+            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+        ensure!(quits == 1, "{how} gave {quits} Quit events");
+        ensure!(window.is_open(), "{how} closed the window");
+        Ok(())
+    }
+
+    fn quits_on_terminate_signals_and_quit_events(window: &mut window::Window) -> Result<Child> {
+        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).terminate(None);
+        quits(window, "terminate:")?;
+        let pid = std::process::id().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
+        ensure!(kill.success(), "kill -TERM failed");
+        quits(window, "SIGTERM")?;
+        let sender = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", SEND_QUIT, &pid])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        quits(window, "a quit Apple event")?;
+        let mut sender = sender;
+        ensure!(
+            sender.try_wait()?.is_none(),
+            "the quit Apple event was answered before the window closed"
+        );
+        Ok(sender)
+    }
+
     pub fn run() -> Result<()> {
         for (w, h) in [
             (0., 200.),
@@ -136,8 +173,15 @@ mod appkit {
         for hdr in [false, true] {
             presents_a_drawable(&mut window, hdr)?;
         }
+        let sender = quits_on_terminate_signals_and_quit_events(&mut window)?;
         window.close();
         ensure!(!window.is_open(), "window still open after close");
+        let reply = sender.wait_with_output()?;
+        let reply = String::from_utf8_lossy(&reply.stdout);
+        ensure!(
+            reply.trim() == "answered",
+            "close answered the quit Apple event with {reply:?}"
+        );
         drop(window);
         Ok(())
     }

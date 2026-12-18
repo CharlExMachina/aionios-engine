@@ -12,6 +12,10 @@ const SITES: &[(&str, &str, &str)] = &[
     ("src/window.rs", "new_titled_window", "appkit"),
     ("src/window.rs", "make_view_the_layer_delegate", "appkit"),
     ("src/window.rs", "dequeue_pending_event", "appkit"),
+    ("src/window.rs", "Terminator::new", "appkit"),
+    ("src/window.rs", "route_quit_events", "appkit"),
+    ("src/window.rs", "answer_quit_event", "appkit"),
+    ("src/window.rs", "report_signals_as_quit", "appkit"),
     (
         "src/device.rs",
         "staging",
