@@ -15,8 +15,11 @@ mod appkit {
     use aion_present::{Key, PointerPhase, Preferences, Timed, WindowEvent};
     use anyhow::{Result, ensure};
     use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::{NSPoint, NSString};
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow, NSWindowOrderingMode,
+        NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -174,6 +177,7 @@ mod appkit {
             window::host_time_us() >= before,
             "host clock went backwards"
         );
+        reports_occlusion(&mut window, &title)?;
         for hdr in [false, true] {
             presents_a_drawable(&mut window, hdr)?;
         }
@@ -190,16 +194,108 @@ mod appkit {
         Ok(())
     }
 
-    fn acquire(window: &mut window::Window, which: &str) -> Result<window::Drawable> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match window.acquire()? {
-                window::Acquire::Ready(d) => return Ok(d),
-                _ if std::time::Instant::now() < deadline => {
-                    window.poll(|_| {});
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                _ => anyhow::bail!("no {which} drawable within two seconds"),
+    fn native_window(title: &str) -> Result<Retained<NSWindow>> {
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        app.windows()
+            .iter()
+            .find(|w| w.title().to_string() == title)
+            .ok_or_else(|| anyhow::anyhow!("no window titled {title:?}"))
+    }
+
+    fn wait_occlusion(window: &mut window::Window, occluded: bool, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while window.occluded() != occluded && Instant::now() < deadline {
+            window.poll(|_| {});
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        window.occluded() == occluded
+    }
+
+    fn assert_occluded(window: &window::Window, gpu: &Gpu, how: &str) -> Result<()> {
+        ensure!(window.occluded(), "{how}: window was not reported occluded");
+        ensure!(
+            matches!(window.acquire()?, window::Acquire::Occluded),
+            "{how}: window did not report Acquire::Occluded"
+        );
+        ensure!(gpu.pending() == 0, "{how}: occluded acquire staged GPU work");
+        Ok(())
+    }
+
+    fn reports_occlusion(window: &mut window::Window, title: &str) -> Result<()> {
+        let gpu = Gpu::new()?;
+        let out = display::negotiate(
+            window.screen_edr(),
+            Preferences {
+                hdr: false,
+                ..Default::default()
+            },
+        );
+        let (w, h) = window.pixels();
+        window.configure(&gpu, &display::configuration(&out, w, h)?);
+        let ns = native_window(title)?;
+        if wait_occlusion(window, false, Duration::from_millis(100)) {
+            let frame = ns.frame();
+            let cover_title = "aion-metal occlusion cover";
+            let mut cover = window::Window::open(
+                cover_title,
+                frame.size.width + 8.,
+                frame.size.height + 8.,
+            )?;
+            let cover_ns = native_window(cover_title)?;
+            cover_ns.setStyleMask(NSWindowStyleMask::Borderless);
+            cover_ns.setContentView(None);
+            cover_ns.setOpaque(true);
+            cover_ns.setFrame_display(
+                NSRect::new(
+                    NSPoint::new(frame.origin.x - 4., frame.origin.y - 4.),
+                    NSSize::new(frame.size.width + 8., frame.size.height + 8.),
+                ),
+                true,
+            );
+            cover_ns.orderWindow_relativeTo(NSWindowOrderingMode::Above, ns.windowNumber());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !window.occluded() && Instant::now() < deadline {
+                cover.poll(|_| {});
+                window.poll(|_| {});
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ensure!(
+                window.is_open() && !window.hidden(),
+                "covered window was closed or hidden"
+            );
+            assert_occluded(window, &gpu, "covered window")?;
+            cover.close();
+            drop(cover);
+            if wait_occlusion(window, false, Duration::from_millis(200)) {
+                ensure!(
+                    matches!(window.acquire()?, window::Acquire::Ready(_)),
+                    "uncovered window did not report Acquire::Ready"
+                );
+            }
+        } else {
+            ensure!(
+                window.is_open() && !window.hidden(),
+                "covered desktop window was closed or hidden"
+            );
+            assert_occluded(window, &gpu, "desktop-covered window")?;
+        }
+        Ok(())
+    }
+
+    fn acquire(window: &window::Window, which: &str) -> Result<window::Drawable> {
+        match window.acquire()? {
+            window::Acquire::Ready(d) => Ok(d),
+            window::Acquire::Occluded => {
+                ensure!(
+                    window.occluded(),
+                    "Acquire::Occluded returned for an unoccluded window"
+                );
+                window.next_drawable()?.ok_or_else(|| {
+                    anyhow::anyhow!("CAMetalLayer::nextDrawable returned nil for {which} drawable")
+                })
+            }
+            window::Acquire::Timeout => {
+                anyhow::bail!("CAMetalLayer::nextDrawable returned nil for {which} drawable")
             }
         }
     }
@@ -270,16 +366,12 @@ mod appkit {
     fn label_fits(
         window: &mut window::Window,
         dev: aion_build::Dev,
+        title: &str,
         want: &str,
         size: (f64, f64),
     ) -> Result<window::LabelState> {
-        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-        let ns = app
-            .windows()
-            .iter()
-            .find(|w| w.title().to_string().ends_with(" (debug)"))
-            .ok_or_else(|| anyhow::anyhow!("no debug window"))?;
-        ns.setContentSize(objc2_foundation::NSSize::new(size.0, size.1));
+        let ns = native_window(title)?;
+        ns.setContentSize(NSSize::new(size.0, size.1));
         window.poll(|_| {});
         ensure!(
             window.points() == size,
@@ -316,8 +408,8 @@ mod appkit {
             want.starts_with("Debug build · ") && want.contains(&gpu.info.name),
             "{want:?}"
         );
-        label_fits(window, dev, &want, (320., 200.))?;
-        label_fits(window, dev, &want, (480., 300.))?;
+        label_fits(window, dev, title, &want, (320., 200.))?;
+        label_fits(window, dev, title, &want, (480., 300.))?;
         let long =
             |name: &str| Probe::Known(format!("{name} with an unusually long marketing name"));
         let device = Device {
@@ -328,13 +420,13 @@ mod appkit {
         };
         window.show_label(dev, &device);
         let want = aion_build::label(dev, &device.line());
-        let narrow = label_fits(window, dev, &want, (320., 200.))?;
-        let wide = label_fits(window, dev, &want, (720., 300.))?;
+        let narrow = label_fits(window, dev, title, &want, (320., 200.))?;
+        let wide = label_fits(window, dev, title, &want, (720., 300.))?;
         ensure!(
             narrow.text.lines().count() > wide.text.lines().count(),
             "{narrow:?} then {wide:?}"
         );
-        label_fits(window, dev, &want, (480., 300.))?;
+        label_fits(window, dev, title, &want, (480., 300.))?;
         Ok(())
     }
 }
