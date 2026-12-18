@@ -153,6 +153,7 @@ pub struct Window {
     window: Retained<NSWindow>,
     view: Retained<NSView>,
     layer: Retained<CAMetalLayer>,
+    label: aion_build::Slot<crate::label::Label>,
     open: bool,
     focused: bool,
     modifiers: Modifiers,
@@ -203,6 +204,8 @@ pub enum Acquire {
     Occluded,
     Timeout,
 }
+
+pub use crate::label::LabelState;
 
 #[derive(Clone, Debug, Default)]
 pub struct LayerState {
@@ -277,6 +280,7 @@ impl Window {
             window,
             view,
             layer,
+            label: aion_build::Slot::default(),
             open: true,
             focused: false,
             modifiers: Modifiers::default(),
@@ -343,6 +347,9 @@ impl Window {
         let s = self.scale();
         if (self.layer.contentsScale() - s).abs() > 1e-9 {
             self.layer.setContentsScale(s);
+            if let Some(label) = self.label.get() {
+                label.rescale(s);
+            }
         }
         let (w, h) = self.points();
         (
@@ -363,6 +370,18 @@ impl Window {
             colorspace,
             contents_scale: self.layer.contentsScale(),
         }
+    }
+
+    pub fn show_label(&mut self, dev: aion_build::Dev, device: &aion_present::device::Device) {
+        let text = aion_build::label(dev, &device.line());
+        self.label.put(
+            dev,
+            crate::label::Label::attach(&self.layer, &text, self.scale()),
+        );
+    }
+
+    pub fn label(&self, _: aion_build::Dev) -> Option<LabelState> {
+        self.label.get().map(|l| l.state(&self.layer))
     }
 
     pub fn is_open(&self) -> bool {
@@ -461,6 +480,9 @@ impl Window {
             self.focus_change(emit);
         }
         self.focus_change(emit);
+        if let Some(label) = self.label.get() {
+            label.fit(&self.layer);
+        }
         if self.terminator.take() {
             emit(Timed {
                 event: WindowEvent::Quit,

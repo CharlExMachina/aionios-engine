@@ -19,6 +19,24 @@ mod kind {
     pub fn label(_: Dev, details: &str) -> String {
         format!("{LABEL} · {details}")
     }
+
+    pub struct Slot<T>(Option<T>);
+
+    impl<T> Default for Slot<T> {
+        fn default() -> Slot<T> {
+            Slot(None)
+        }
+    }
+
+    impl<T> Slot<T> {
+        pub fn put(&mut self, _: Dev, value: T) {
+            self.0 = Some(value);
+        }
+
+        pub fn get(&self) -> Option<&T> {
+            self.0.as_ref()
+        }
+    }
 }
 
 #[cfg(not(feature = "dev"))]
@@ -37,6 +55,24 @@ mod kind {
     pub fn label(dev: Dev, _: &str) -> String {
         match dev {}
     }
+
+    pub struct Slot<T>(std::marker::PhantomData<T>);
+
+    impl<T> Default for Slot<T> {
+        fn default() -> Slot<T> {
+            Slot(std::marker::PhantomData)
+        }
+    }
+
+    impl<T> Slot<T> {
+        pub fn put(&mut self, dev: Dev, _: T) {
+            match dev {}
+        }
+
+        pub fn get(&self) -> Option<&T> {
+            None
+        }
+    }
 }
 
-pub use kind::{Dev, dev, label, title};
+pub use kind::{Dev, Slot, dev, label, title};
