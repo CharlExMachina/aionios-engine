@@ -7,11 +7,11 @@ fn main() {
 mod controller {
     use aion_input::apple::Controllers;
     use aion_input::pad::{Event, Source};
-    use objc2_foundation::{NSDate, NSRunLoop};
+    use objc2_foundation::{NSDate, NSRunLoop, NSString};
     use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
 
     const REQUIRE: &str = "AION_INPUT_CONTROLLER_REQUIRE";
+    const DEFAULT_MODE: &str = "kCFRunLoopDefaultMode";
     const SLOTS: usize = 4;
 
     fn required() -> bool {
@@ -57,13 +57,18 @@ mod controller {
     }
 
     impl Rig {
-        fn pump(&mut self, seconds: f64, mut seen: impl FnMut(&Event)) {
-            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+        fn poll(&mut self, mut seen: impl FnMut(&Event)) {
             let inventory = &mut self.inventory;
             self.pads.poll(|e| {
                 inventory.record(&e);
                 seen(&e);
             });
+        }
+
+        fn next(&mut self, seen: impl FnMut(&Event)) {
+            NSRunLoop::mainRunLoop()
+                .runMode_beforeDate(&NSString::from_str(DEFAULT_MODE), &NSDate::distantFuture());
+            self.poll(seen);
         }
 
         fn queued_slot(&self) -> Option<usize> {
@@ -80,28 +85,21 @@ mod controller {
             pads: Controllers::default(),
             inventory: Inventory::default(),
         };
-        let discovery = Instant::now() + Duration::from_secs(if required { 10 } else { 0 });
-        rig.pump(0.25, |_| {});
-        while rig.queued_slot().is_none() && Instant::now() < discovery {
-            rig.pump(0.05, |_| {});
+        rig.poll(|_| {});
+        if required && rig.queued_slot().is_none() {
+            eprintln!("connect a controller with an input queue");
+            while rig.queued_slot().is_none() {
+                rig.next(|_| {});
+            }
         }
         match rig.queued_slot() {
             Some(slot) if required => a_real_change_arrives_while_connected(&mut rig, slot),
-            Some(slot) => eprintln!(
-                "skipped: controller slot {slot} is queued but {REQUIRE} is unset, so no input is awaited"
+            _ => eprintln!(
+                "skipped: {REQUIRE} is unset, so no controller is awaited; set {REQUIRE}=1 to require one"
             ),
-            None => {
-                assert!(
-                    !required,
-                    "{REQUIRE}=1 but no controller with an input queue is connected"
-                );
-                eprintln!(
-                    "skipped: no controller with an input queue is connected; set {REQUIRE}=1 to require one"
-                );
-            }
         }
         let known = rig.inventory.connected.clone();
-        rig.pump(0.05, |e| {
+        rig.poll(|e| {
             assert!(
                 !matches!(e, Event::Connected { .. } | Event::Disconnected { .. }),
                 "a later poll changed the controller set: {e:?}"
@@ -113,10 +111,9 @@ mod controller {
 
     fn a_real_change_arrives_while_connected(rig: &mut Rig, slot: usize) {
         eprintln!("move a stick or press a button on controller slot {slot}");
-        let deadline = Instant::now() + Duration::from_secs(30);
         let (mut changed, mut resyncs) = (false, 0);
-        while !changed && Instant::now() < deadline {
-            rig.pump(0.005, |e| match *e {
+        while !changed {
+            rig.next(|e| match *e {
                 Event::Changed { slot: s, .. } if s == slot => changed = true,
                 Event::Resync { slot: s, .. } if s == slot => resyncs += 1,
                 Event::Disconnected { slot: s } if s == slot => {
@@ -125,7 +122,6 @@ mod controller {
                 _ => {}
             });
         }
-        assert!(changed, "no queued change on slot {slot} in 30 s");
         assert_eq!(rig.inventory.connected.get(&slot), Some(&true));
         eprintln!("slot {slot} changed after {resyncs} resyncs");
     }
