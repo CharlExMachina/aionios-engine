@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use aion_check::{Build, scan_build};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,15 +13,23 @@ const LABEL_CODE: &[&str] = &[
     "removeFromSuperlayer",
 ];
 
-fn label_code(bytes: &[u8]) -> Vec<&'static str> {
-    LABEL_CODE
+const OFFSCREEN_CODE: &[&str] = &[
+    "CARGO_BIN_EXE_",
+    "the Cargo test that started",
+    "aion-metal: offscreen run ends",
+    "_kqueue",
+    "_kevent",
+];
+
+fn held(bytes: &[u8], marks: &[&'static str]) -> Vec<&'static str> {
+    marks
         .iter()
         .copied()
         .filter(|mark| bytes.windows(mark.len()).any(|w| w == mark.as_bytes()))
         .collect()
 }
 
-fn build(dir: &Path, dev: bool) -> Vec<u8> {
+fn build(dir: &Path, dev: bool) -> PathBuf {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let root = crates.join("..");
     let workspace = fs::read_to_string(root.join("Cargo.toml")).unwrap();
@@ -64,18 +73,28 @@ fn build(dir: &Path, dev: bool) -> Vec<u8> {
         "the label example must build as an outside client in {}",
         dir.display()
     );
-    fs::read(dir.join("target/release/label")).unwrap()
+    dir.join("target/release/label")
 }
 
 #[test]
-fn a_production_window_client_holds_no_label_code() {
+fn a_production_window_client_holds_no_label_or_offscreen_code() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("label-client");
     let dev = build(&root.join("dev"), true);
+    let bytes = fs::read(&dev).unwrap();
     assert_eq!(
-        label_code(&dev),
+        held(&bytes, LABEL_CODE),
         LABEL_CODE,
         "the dev client shows the label"
     );
+    assert_eq!(
+        held(&bytes, OFFSCREEN_CODE),
+        OFFSCREEN_CODE,
+        "the dev client opens offscreen for a Cargo test"
+    );
+    assert_eq!(scan_build(&dev, Build::Dev).unwrap(), []);
     let production = build(&root.join("production"), false);
-    assert_eq!(label_code(&production), [] as [&str; 0]);
+    let bytes = fs::read(&production).unwrap();
+    assert_eq!(held(&bytes, LABEL_CODE), [] as [&str; 0]);
+    assert_eq!(held(&bytes, OFFSCREEN_CODE), [] as [&str; 0]);
+    assert_eq!(scan_build(&production, Build::Production).unwrap(), []);
 }

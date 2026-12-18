@@ -192,7 +192,11 @@ pub fn scan_build(artifact: &Path, build: Build) -> Result<Vec<Finding>, Error> 
         path: artifact.to_path_buf(),
         error,
     })?;
-    Ok(policy::DEV_STRINGS
+    let strings = match build {
+        Build::Dev => policy::DEV_STRINGS.to_vec(),
+        Build::Production => [policy::DEV_STRINGS, policy::OFFSCREEN_STRINGS].concat(),
+    };
+    Ok(strings
         .iter()
         .zip(1..)
         .filter(|(text, _)| holds(&bytes, text.as_bytes()) == (build == Build::Production))

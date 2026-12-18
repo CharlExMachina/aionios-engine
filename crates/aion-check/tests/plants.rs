@@ -1450,6 +1450,22 @@ fn c9_dependencies() {
         )],
         &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
     );
+    let switch = |table: &str, features: &str| {
+        format!(
+            "{APP}\n[{table}]\naion-build = {{ git = \"{ENGINE_REV}\", rev = \"{}\"{features} }}\n",
+            "a".repeat(40)
+        )
+    };
+    let dev = ", features = [\"dev\"]";
+    g.control(&[("crates/app/Cargo.toml", &switch("dev-dependencies", dev))]);
+    g.plant(
+        &[("crates/app/Cargo.toml", &switch("dependencies", dev))],
+        &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+    );
+    g.plant(
+        &[("crates/app/Cargo.toml", &switch("dev-dependencies", ""))],
+        &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
+    );
     g.plant(
         &[("tools/test-x.mjs", "let a = 1\n")],
         &[(Rule::Dependency, "tools/test-x.mjs", 0)],
@@ -2487,6 +2503,15 @@ fn c12_build_artifacts() {
     let empty = artifact("empty", b"");
     assert_eq!(found(&empty, Build::Production), [] as [u32; 0]);
     assert_eq!(found(&empty, Build::Dev), [1, 2, 3]);
+    let driven = artifact(
+        "driven",
+        b"aionios-build=dev\0CARGO_BIN_EXE_\0aion-metal: offscreen run ends: \0",
+    );
+    assert_eq!(found(&driven, Build::Dev), [2, 3]);
+    assert_eq!(found(&driven, Build::Production), [1, 4, 5]);
+    let selector = artifact("selector", b"\0Game\0CARGO_BIN_EXE_player\0");
+    assert_eq!(found(&selector, Build::Production), [4]);
+    assert_eq!(found(&selector, Build::Dev), [1, 2, 3]);
     assert!(scan_build(&dir.join("missing"), Build::Production).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }

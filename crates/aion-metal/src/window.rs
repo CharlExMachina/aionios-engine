@@ -18,6 +18,8 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use objc2_metal::MTLDevice;
 
+use aion_build::Dev;
+
 use crate::{
     device::{Gpu, Raw, Surface, Texture, TextureDesc, new_texture, sealed},
     display::{self, Configuration, ScreenEdr},
@@ -181,6 +183,7 @@ struct Screen {
 }
 
 struct Offscreen {
+    dev: Dev,
     points: (f64, f64),
     open: bool,
     target: RefCell<Option<Target>>,
@@ -222,7 +225,7 @@ pub struct Drawable {
 
 enum Shown {
     Layer(Raw<dyn CAMetalDrawable>),
-    Offscreen(Rc<Cell<Option<Completion>>>),
+    Offscreen(Dev, Rc<Cell<Option<Completion>>>),
 }
 
 impl Drawable {
@@ -236,7 +239,7 @@ impl Drawable {
             encoder.present(ProtocolObject::from_ref(&**drawable));
         }
         let done = gpu.submit(encoder)?;
-        if let Shown::Offscreen(last) = self.shown {
+        if let Shown::Offscreen(_offscreen, last) = self.shown {
             last.set(Some(done));
         }
         Ok(())
@@ -295,13 +298,15 @@ fn dequeue_pending_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
 }
 
 fn cargo_test_driver(
+    _: Dev,
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     exe: &Path,
     parent: u32,
 ) -> Result<Option<u32>> {
+    let prefix = std::hint::black_box(CARGO_BIN_EXE);
     let named: Vec<OsString> = vars
         .into_iter()
-        .filter(|(name, _)| name.to_str().is_some_and(|n| n.starts_with(CARGO_BIN_EXE)))
+        .filter(|(name, _)| name.to_str().is_some_and(|n| n.starts_with(prefix)))
         .map(|(_, path)| path)
         .collect();
     if named.is_empty() {
@@ -322,7 +327,7 @@ fn cargo_test_driver(
     Ok(Some(parent))
 }
 
-fn end_with(driver: u32) -> Result<()> {
+fn end_with(_: Dev, driver: u32) -> Result<()> {
     let exit = watch_exit(driver)?;
     ensure!(
         parent_id() == driver,
@@ -413,19 +418,27 @@ impl Window {
         window_size(width, height)?;
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| anyhow::anyhow!("AppKit requires the main thread"))?;
-        let exe = std::env::current_exe()?;
-        match cargo_test_driver(std::env::vars_os(), &exe, parent_id())? {
-            Some(driver) => {
-                end_with(driver)?;
-                Self::offscreen(width, height)
-            }
-            None => Screen::open(mtm, title, width, height).map(|s| Self(Host::Screen(s))),
+        if let Some(dev) = aion_build::dev()
+            && let Some(window) = Self::driven(dev, width, height)?
+        {
+            return Ok(window);
         }
+        Screen::open(mtm, title, width, height).map(|s| Self(Host::Screen(s)))
     }
 
-    pub fn offscreen(width: f64, height: f64) -> Result<Self> {
+    fn driven(dev: Dev, width: f64, height: f64) -> Result<Option<Self>> {
+        let exe = std::env::current_exe()?;
+        let Some(driver) = cargo_test_driver(dev, std::env::vars_os(), &exe, parent_id())? else {
+            return Ok(None);
+        };
+        end_with(dev, driver)?;
+        Self::offscreen(dev, width, height).map(Some)
+    }
+
+    pub fn offscreen(dev: Dev, width: f64, height: f64) -> Result<Self> {
         window_size(width, height)?;
         Ok(Self(Host::Offscreen(Offscreen {
+            dev,
             points: (width, height),
             open: true,
             target: RefCell::new(None),
@@ -519,7 +532,7 @@ impl Window {
     pub fn screen_edr(&self) -> Option<ScreenEdr> {
         match &self.0 {
             Host::Screen(s) => s.screen_edr(),
-            Host::Offscreen(_) => Some(display::OFFSCREEN),
+            Host::Offscreen(o) => Some(display::offscreen(o.dev)),
         }
     }
 
@@ -584,7 +597,7 @@ impl Offscreen {
             }
         };
         Ok(Acquire::Ready(Drawable {
-            shown: Shown::Offscreen(self.last.clone()),
+            shown: Shown::Offscreen(self.dev, self.last.clone()),
             frame: Frame { texture },
         }))
     }
@@ -766,7 +779,7 @@ impl Screen {
             current: screen.maximumExtendedDynamicRangeColorComponentValue(),
             potential: screen.maximumPotentialExtendedDynamicRangeColorComponentValue(),
             reference: screen.maximumReferenceExtendedDynamicRangeColorComponentValue(),
-            offscreen: false,
+            offscreen: None,
         })
     }
 
@@ -863,6 +876,10 @@ impl Screen {
 mod tests {
     use super::*;
 
+    fn dev() -> Dev {
+        aion_build::dev().expect("aion-metal tests build aion-build with dev")
+    }
+
     #[test]
     fn windows_open_at_positive_finite_sizes() {
         for (w, h) in [
@@ -875,7 +892,7 @@ mod tests {
         ] {
             assert!(window_size(w, h).is_err(), "{w}x{h}");
             assert!(Window::open("refused", w, h).is_err());
-            assert!(Window::offscreen(w, h).is_err());
+            assert!(Window::offscreen(dev(), w, h).is_err());
         }
         assert!(window_size(0.5, 1e6).is_ok());
     }
@@ -883,14 +900,14 @@ mod tests {
     #[test]
     fn an_offscreen_window_presents_each_negotiated_output_without_a_screen() {
         let gpu = Gpu::new().unwrap();
-        let mut window = Window::offscreen(160., 90.).unwrap();
+        let mut window = Window::offscreen(dev(), 160., 90.).unwrap();
         assert_eq!(
             (window.points(), window.scale(), window.pixels()),
             ((160., 90.), 2., (320, 180))
         );
         assert!(window.is_open() && !window.hidden() && !window.occluded() && !window.focused());
         assert!(window.acquire().is_err());
-        assert_eq!(window.screen_edr(), Some(display::OFFSCREEN));
+        assert_eq!(window.screen_edr(), Some(display::offscreen(dev())));
         let (w, h) = window.pixels();
         let scene = gpu
             .texture(TextureDesc {
@@ -964,7 +981,7 @@ mod tests {
     #[test]
     fn an_offscreen_frame_waits_for_the_last_present() {
         let gpu = Gpu::new().unwrap();
-        let window = Window::offscreen(8., 8.).unwrap();
+        let window = Window::offscreen(dev(), 8., 8.).unwrap();
         let out = display::negotiate(None, aion_present::Preferences::default());
         window.configure(&gpu, &display::configuration(&out, 16, 16).unwrap());
         let Host::Offscreen(offscreen) = &window.0 else {
@@ -993,7 +1010,7 @@ mod tests {
         let var = |name: &str, path: &Path| (OsString::from(name), path.as_os_str().to_owned());
         let other = var("CARGO_BIN_EXE_other", Path::new("/bin/sh"));
         let driver =
-            |vars: Vec<(OsString, OsString)>, parent| cargo_test_driver(vars, &exe, parent);
+            |vars: Vec<(OsString, OsString)>, parent| cargo_test_driver(dev(), vars, &exe, parent);
         assert_eq!(driver(vec![], 42).unwrap(), None);
         assert_eq!(driver(vec![var("PATH", &exe)], 42).unwrap(), None);
         assert_eq!(driver(vec![other.clone()], 42).unwrap(), None);
@@ -1027,7 +1044,7 @@ mod tests {
     #[test]
     fn an_offscreen_window_has_one_live_frame_at_a_time() {
         let gpu = Gpu::new().unwrap();
-        let window = Window::offscreen(8., 8.).unwrap();
+        let window = Window::offscreen(dev(), 8., 8.).unwrap();
         let out = display::negotiate(None, aion_present::Preferences::default());
         window.configure(&gpu, &display::configuration(&out, 16, 16).unwrap());
         let ready = || -> Result<Drawable> {

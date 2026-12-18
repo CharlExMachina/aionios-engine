@@ -1295,7 +1295,8 @@ mod appkit {
             0x0000, 0x2e66, 0x3800, 0x3c00, 0x4000, 0x4400, 0x7e00, 0xbc00,
         ];
         let gpu = Gpu::new()?;
-        let offscreen = window::Window::offscreen(320., 200.)?;
+        let dev = aion_build::dev().expect("the appkit test builds aion-build with dev");
+        let offscreen = window::Window::offscreen(dev, 320., 200.)?;
         let prefs = Preferences {
             hdr,
             ..Default::default()
