@@ -1,16 +1,20 @@
-#[derive(Clone, Debug, PartialEq, Eq)]
+use serde::Serialize;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Probe<T> {
     Known(T),
     Unknown(&'static str),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Memory {
     Exact(u64),
     AtLeast(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Device {
     pub model: Probe<String>,
     pub memory: Probe<Memory>,
@@ -96,6 +100,29 @@ mod tests {
         assert_eq!(
             none.line(),
             "model unknown · RAM unknown · CPU unknown · GPU unknown"
+        );
+    }
+
+    #[test]
+    fn the_record_serialises_each_field_with_its_value_or_reason() {
+        let page = Device {
+            model: Probe::Unknown("browsers do not expose the device model"),
+            memory: Probe::Known(Memory::AtLeast(1 << 28)),
+            cpu: Probe::Unknown("browsers do not expose the CPU model"),
+            gpu: known("ANGLE (Apple, Metal)"),
+        };
+        assert_eq!(
+            serde_json::to_value(&page).unwrap(),
+            serde_json::json!({
+                "model": {"unknown": "browsers do not expose the device model"},
+                "memory": {"known": {"at_least": 268435456}},
+                "cpu": {"unknown": "browsers do not expose the CPU model"},
+                "gpu": {"known": "ANGLE (Apple, Metal)"},
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Probe::Known(Memory::Exact(36 << 30))).unwrap(),
+            serde_json::json!({"known": {"exact": 38654705664u64}})
         );
     }
 
