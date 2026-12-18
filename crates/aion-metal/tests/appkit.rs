@@ -1,9 +1,15 @@
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
-    if std::env::args().nth(1).as_deref() == Some("--active-cover") {
-        appkit::run_active_cover()?;
-    } else {
-        appkit::run()?;
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--active-cover") {
+            let sock = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("missing cover socket path"))?;
+            appkit::run_active_cover(&sock)?;
+        } else {
+            appkit::run()?;
+        }
     }
     Ok(())
 }
@@ -23,67 +29,182 @@ mod appkit {
         DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
     };
     use objc2_app_kit::{
-        NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow,
-        NSWindowDidChangeOcclusionStateNotification, NSWindowOrderingMode, NSWindowStyleMask,
-        NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
+        NSApplication, NSApplicationDidBecomeActiveNotification,
+        NSApplicationDidResignActiveNotification, NSBackingStoreType, NSEvent, NSEventMask,
+        NSEventModifierFlags, NSEventType, NSRunningApplication, NSWindow,
+        NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState, NSWindowOrderingMode,
+        NSWindowStyleMask, NSWorkspace, NSWorkspaceApplicationKey,
+        NSWorkspaceDidActivateApplicationNotification, NSWorkspaceScreensDidSleepNotification,
+        NSWorkspaceSessionDidResignActiveNotification,
+    };
+    use objc2_core_foundation::{
+        CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
+    };
+    use objc2_core_graphics::{
+        CGSessionCopyCurrentDictionary, CGRectMakeWithDictionaryRepresentation,
     };
     use objc2_foundation::{
-        NSDate, NSDefaultRunLoopMode, NSNotificationCenter, NSNotificationName, NSPoint, NSRect,
-        NSRunLoop, NSSize, NSString,
+        NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter, NSNotificationName,
+        NSPoint, NSRect, NSRunLoop, NSSize, NSString,
     };
-    use std::cell::Cell;
+    use objc2_quartz_core::CATransaction;
+    use std::cell::{Cell, RefCell};
+    use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
 
     const SEND_QUIT: &str = "ObjC.import('Foundation');function run(argv){var target=$.NSAppleEventDescriptor.descriptorWithProcessIdentifier(parseInt(argv[0]));var event=$.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674,0x71756974,target,-1,0);var error=Ref();var reply=event.sendEventWithOptionsTimeoutError(3,10,error);if(!reply||reply.isNil())return 'no reply';var code=reply.paramDescriptorForKeyword(0x6572726e);return (code&&!code.isNil())?'refused '+code.int32Value:'answered'}";
     const COVER_TITLE: &str = "aion-metal active cover";
+    const CONTROL_TITLE: &str = "aion-metal front control";
+    const CG_WINDOW_LIST_ON_SCREEN_ABOVE: u32 = 1 << 1;
+    const CG_WINDOW_LIST_INCLUDING_WINDOW: u32 = 1 << 3;
+    const CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
+    const SENTINEL_POSTED: isize = 0x4149_0001;
+    const SENTINEL_TERMINATE: isize = 0x4149_0002;
+    const SENTINEL_SIGTERM: isize = 0x4149_0003;
+    const WAKE_EVENT: isize = 0x4149_0004;
 
-    struct NoticeCount {
-        count: Cell<u32>,
+    struct ObserverState {
+        app: Retained<NSApplication>,
+        failure: RefCell<Option<String>>,
+        app_key: &'static NSString,
+        activate_name: &'static NSNotificationName,
+        self_pid: i32,
+        fail_on_foreign_activation: Cell<bool>,
     }
 
     define_class!(
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
-        #[name = "AionNoticeObserver"]
-        #[ivars = NoticeCount]
-        struct NoticeObserver;
+        #[name = "AionWaitObserver"]
+        #[ivars = ObserverState]
+        struct WaitObserver;
 
-        unsafe impl NSObjectProtocol for NoticeObserver {}
+        unsafe impl NSObjectProtocol for WaitObserver {}
 
-        impl NoticeObserver {
-            #[unsafe(method(notified:))]
-            fn notified(&self, _: &AnyObject) {
-                self.ivars().count.set(self.ivars().count.get() + 1);
+        impl WaitObserver {
+            #[unsafe(method(wake:))]
+            fn wake(&self, _: &AnyObject) {
+                self.post_wake();
+            }
+
+            #[unsafe(method(workspaceEvent:))]
+            fn workspace_event(&self, note: &NSNotification) {
+                let name = note.name();
+                if &*name == self.ivars().activate_name {
+                    if !self.ivars().fail_on_foreign_activation.get() {
+                        return;
+                    }
+                    let foreign = note
+                        .userInfo()
+                        .and_then(|info| info.objectForKey(self.ivars().app_key))
+                        .and_then(|obj| {
+                            let app = obj.downcast_ref::<NSRunningApplication>()?;
+                            let pid = running_app_pid(app);
+                            if pid == self.ivars().self_pid {
+                                return None;
+                            }
+                            let label = app
+                                .localizedName()
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            Some(format!("{label} (pid={pid})"))
+                        });
+                    if let Some(who) = foreign {
+                        self.record_failure(format!("foreign application activated: {who}"));
+                    }
+                } else {
+                    self.record_failure(format!("workspace notification: {name}"));
+                }
             }
         }
     );
 
-    impl NoticeObserver {
-        fn new(mtm: MainThreadMarker) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(NoticeCount {
-                count: Cell::new(0),
+    impl WaitObserver {
+        fn new(mtm: MainThreadMarker, fail_on_foreign_activation: bool) -> Retained<Self> {
+            let (app_key, activate_name) = workspace_activation_keys();
+            let app = NSApplication::sharedApplication(mtm);
+            let this = Self::alloc(mtm).set_ivars(ObserverState {
+                app,
+                failure: RefCell::new(None),
+                app_key,
+                activate_name,
+                self_pid: std::process::id() as i32,
+                fail_on_foreign_activation: Cell::new(fail_on_foreign_activation),
             });
             unsafe { msg_send![super(this), init] }
         }
 
-        fn count(&self) -> u32 {
-            self.ivars().count.get()
+        fn post_wake(&self) {
+            let event = sentinel_event(WAKE_EVENT);
+            self.ivars().app.postEvent_atStart(&event, true);
+        }
+
+        fn record_failure(&self, reason: String) {
+            let mut slot = self.ivars().failure.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+            self.post_wake();
+        }
+
+        fn take_failure(&self) -> Option<String> {
+            self.ivars().failure.borrow_mut().take()
+        }
+    }
+
+    fn workspace_activation_keys() -> (&'static NSString, &'static NSNotificationName) {
+        unsafe {
+            (
+                NSWorkspaceApplicationKey,
+                NSWorkspaceDidActivateApplicationNotification,
+            )
+        }
+    }
+
+    fn workspace_interrupt_names() -> [&'static NSNotificationName; 3] {
+        unsafe {
+            [
+                NSWorkspaceScreensDidSleepNotification,
+                NSWorkspaceSessionDidResignActiveNotification,
+                NSWorkspaceDidActivateApplicationNotification,
+            ]
+        }
+    }
+
+    fn app_notification_names() -> (
+        &'static NSNotificationName,
+        &'static NSNotificationName,
+        &'static NSNotificationName,
+    ) {
+        unsafe {
+            (
+                NSWindowDidChangeOcclusionStateNotification,
+                NSApplicationDidBecomeActiveNotification,
+                NSApplicationDidResignActiveNotification,
+            )
         }
     }
 
     fn observe_notification(
         center: &NSNotificationCenter,
-        observer: &NoticeObserver,
+        observer: &WaitObserver,
+        selector: objc2::runtime::Sel,
         name: &NSNotificationName,
         object: Option<&AnyObject>,
     ) {
         unsafe {
-            center.addObserver_selector_name_object(observer, sel!(notified:), Some(name), object);
+            center.addObserver_selector_name_object(observer, selector, Some(name), object);
         }
     }
 
-    fn unobserve_notification(center: &NSNotificationCenter, observer: &NoticeObserver) {
+    fn unobserve_notification(center: &NSNotificationCenter, observer: &WaitObserver) {
         unsafe {
             center.removeObserver(observer);
         }
@@ -107,93 +228,460 @@ mod appkit {
         }
     }
 
-    struct NotificationWatch {
-        center: Retained<NSNotificationCenter>,
-        observer: Retained<NoticeObserver>,
-    }
-
-    impl NotificationWatch {
-        fn occlusion(mtm: MainThreadMarker, window: &NSWindow) -> Self {
-            let center = NSNotificationCenter::defaultCenter();
-            let observer = NoticeObserver::new(mtm);
-            observe_notification(
-                &center,
-                &observer,
-                unsafe { NSWindowDidChangeOcclusionStateNotification },
-                Some(window),
-            );
-            Self { center, observer }
-        }
-
-        fn workspace_activation(mtm: MainThreadMarker) -> Self {
-            let center = NSWorkspace::sharedWorkspace().notificationCenter();
-            let observer = NoticeObserver::new(mtm);
-            observe_notification(
-                &center,
-                &observer,
-                unsafe { NSWorkspaceDidActivateApplicationNotification },
-                None,
-            );
-            Self { center, observer }
-        }
-
-        fn count(&self) -> u32 {
-            self.observer.count()
-        }
-
-        fn wait_next_pumping(&self, window: &mut window::Window, before: u32) {
-            while self.count() == before {
-                pump_run_loop();
-                window.poll(|_| {});
-            }
-        }
-
-        fn wait_next(&self, before: u32) {
-            while self.count() == before {
-                pump_run_loop();
-            }
+    fn peek_application_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
+        let past = NSDate::distantPast();
+        unsafe {
+            app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::ApplicationDefined,
+                Some(&past),
+                NSDefaultRunLoopMode,
+                false,
+            )
         }
     }
 
-    impl Drop for NotificationWatch {
+    fn new_cover_window(mtm: MainThreadMarker, rect: NSRect) -> Retained<NSWindow> {
+        unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window
+        }
+    }
+
+    fn new_control_window(mtm: MainThreadMarker, rect: NSRect) -> Retained<NSWindow> {
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                style,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            window.setReleasedWhenClosed(false);
+            window
+        }
+    }
+
+    fn cast_cf_dict(dict: CFRetained<CFDictionary>) -> CFRetained<CFDictionary<CFString, CFType>> {
+        unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(dict) }
+    }
+
+    fn copy_window_list(option: u32, relative_to: u32) -> Option<CFRetained<CFArray<CFDictionary>>> {
+        unsafe extern "C" {
+            fn CGWindowListCopyWindowInfo(
+                option: u32,
+                relative_to_window: u32,
+            ) -> Option<NonNull<CFArray>>;
+        }
+        unsafe {
+            let raw = CGWindowListCopyWindowInfo(option, relative_to)?;
+            let array = CFRetained::from_raw(raw);
+            Some(CFRetained::cast_unchecked::<CFArray<CFDictionary>>(array))
+        }
+    }
+
+    fn bounds_from_dict(dict: &CFDictionary) -> Option<CGRect> {
+        let mut rect = CGRect::ZERO;
+        let ok = unsafe { CGRectMakeWithDictionaryRepresentation(Some(dict), &mut rect) };
+        ok.then_some(rect)
+    }
+
+    struct WaitSubscription {
+        default_center: Retained<NSNotificationCenter>,
+        workspace_center: Retained<NSNotificationCenter>,
+        observer: Retained<WaitObserver>,
+    }
+
+    impl WaitSubscription {
+        fn new(
+            mtm: MainThreadMarker,
+            window: Option<&NSWindow>,
+            app: Option<&NSApplication>,
+            fail_on_foreign_activation: bool,
+        ) -> Self {
+            let default_center = NSNotificationCenter::defaultCenter();
+            let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+            let observer = WaitObserver::new(mtm, fail_on_foreign_activation);
+            let (occlusion_name, become_active_name, resign_active_name) = app_notification_names();
+            if let Some(win) = window {
+                observe_notification(
+                    &default_center,
+                    &observer,
+                    sel!(wake:),
+                    occlusion_name,
+                    Some(win),
+                );
+            }
+            if let Some(app_obj) = app {
+                observe_notification(
+                    &default_center,
+                    &observer,
+                    sel!(wake:),
+                    become_active_name,
+                    Some(app_obj),
+                );
+                observe_notification(
+                    &default_center,
+                    &observer,
+                    sel!(wake:),
+                    resign_active_name,
+                    Some(app_obj),
+                );
+            }
+            for name in workspace_interrupt_names() {
+                observe_notification(
+                    &workspace_center,
+                    &observer,
+                    sel!(workspaceEvent:),
+                    name,
+                    None,
+                );
+            }
+            Self {
+                default_center,
+                workspace_center,
+                observer,
+            }
+        }
+
+        fn check_failure(&self, context: &str) -> Result<()> {
+            if let Some(reason) = self.observer.take_failure() {
+                anyhow::bail!("{context}: {reason}");
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for WaitSubscription {
         fn drop(&mut self) {
-            unobserve_notification(&self.center, &self.observer);
+            unobserve_notification(&self.default_center, &self.observer);
+            unobserve_notification(&self.workspace_center, &self.observer);
         }
+    }
+
+    fn ensure_session_active() -> Result<()> {
+        let raw = CGSessionCopyCurrentDictionary()
+            .ok_or_else(|| anyhow::anyhow!("session precondition failed: no GUI session"))?;
+        let dict = cast_cf_dict(raw);
+        let on_console_key = CFString::from_static_str("kCGSSessionOnConsoleKey");
+        let on_console = dict
+            .get(&on_console_key)
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+            .unwrap_or(false);
+        ensure!(
+            on_console,
+            "session precondition failed: GUI session is not on the console"
+        );
+        let locked_key = CFString::from_static_str("CGSSessionScreenIsLocked");
+        let locked = dict
+            .get(&locked_key)
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+            .unwrap_or(false);
+        ensure!(
+            !locked,
+            "session precondition failed: GUI session screen is locked"
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct WindowEntry {
+        number: u32,
+        pid: i32,
+        layer: i32,
+        alpha: f64,
+        owner: String,
+        bounds: CGRect,
+    }
+
+    fn cf_dict_i64(dict: &CFDictionary<CFString, CFType>, key: &'static str) -> Option<i64> {
+        let key = CFString::from_static_str(key);
+        dict.get(&key)
+            .and_then(|v| v.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64))
+    }
+
+    fn cf_dict_f64(dict: &CFDictionary<CFString, CFType>, key: &'static str) -> Option<f64> {
+        let key = CFString::from_static_str(key);
+        dict.get(&key)
+            .and_then(|v| v.downcast_ref::<CFNumber>().and_then(CFNumber::as_f64))
+    }
+
+    fn cf_dict_string(dict: &CFDictionary<CFString, CFType>, key: &'static str) -> Option<String> {
+        let key = CFString::from_static_str(key);
+        dict.get(&key)
+            .and_then(|v| v.downcast_ref::<CFString>().map(ToString::to_string))
+    }
+
+    fn query_windows_above(win_id: u32) -> Result<(CGRect, Vec<WindowEntry>)> {
+        let option = CG_WINDOW_LIST_ON_SCREEN_ABOVE
+            | CG_WINDOW_LIST_INCLUDING_WINDOW
+            | CG_WINDOW_LIST_EXCLUDE_DESKTOP;
+        let list = copy_window_list(option, win_id)
+            .ok_or_else(|| anyhow::anyhow!("CGWindowListCopyWindowInfo returned null"))?;
+        let bounds_key = CFString::from_static_str("kCGWindowBounds");
+        let mut self_bounds = None;
+        let mut above = Vec::new();
+        for item in list.iter() {
+            let dict = cast_cf_dict(item);
+            let Some(number) = cf_dict_i64(&dict, "kCGWindowNumber").map(|n| n as u32) else {
+                continue;
+            };
+            let bounds = dict
+                .get(&bounds_key)
+                .and_then(|v| v.downcast_ref::<CFDictionary>().and_then(bounds_from_dict))
+                .unwrap_or(CGRect::ZERO);
+            if number == win_id {
+                self_bounds = Some(bounds);
+                continue;
+            }
+            let pid = cf_dict_i64(&dict, "kCGWindowOwnerPID").unwrap_or(-1) as i32;
+            let layer = cf_dict_i64(&dict, "kCGWindowLayer").unwrap_or(0) as i32;
+            let alpha = cf_dict_f64(&dict, "kCGWindowAlpha").unwrap_or(1.0);
+            let owner =
+                cf_dict_string(&dict, "kCGWindowOwnerName").unwrap_or_else(|| "unknown".to_string());
+            above.push(WindowEntry {
+                number,
+                pid,
+                layer,
+                alpha,
+                owner,
+                bounds,
+            });
+        }
+        let self_bounds = self_bounds.ok_or_else(|| {
+            anyhow::anyhow!("window {win_id} was not present in on-screen CGWindowList")
+        })?;
+        Ok((self_bounds, above))
+    }
+
+    fn flush_window_order(ns: &NSWindow, app: &NSApplication) {
+        ns.display();
+        CATransaction::flush();
+        let _ = peek_application_event(app);
+    }
+
+    fn rects_intersect(a: CGRect, b: CGRect) -> bool {
+        a.origin.x < b.origin.x + b.size.width
+            && b.origin.x < a.origin.x + a.size.width
+            && a.origin.y < b.origin.y + b.size.height
+            && b.origin.y < a.origin.y + a.size.height
+    }
+
+    fn rect_contains(outer: CGRect, inner: CGRect) -> bool {
+        outer.origin.x <= inner.origin.x
+            && outer.origin.y <= inner.origin.y
+            && outer.origin.x + outer.size.width >= inner.origin.x + inner.size.width
+            && outer.origin.y + outer.size.height >= inner.origin.y + inner.size.height
+    }
+
+    fn ensure_unobstructed_above(win_id: u32, ignore_win: Option<u32>, context: &str) -> Result<()> {
+        let (self_bounds, above) = query_windows_above(win_id)?;
+        for entry in above {
+            if entry.alpha <= 0.0 || Some(entry.number) == ignore_win {
+                continue;
+            }
+            if entry.layer == 0 && rects_intersect(self_bounds, entry.bounds) {
+                anyhow::bail!(
+                    "{context}: window {win_id} is behind {:?} (pid={}, win={}, layer={}, bounds={:?})",
+                    entry.owner,
+                    entry.pid,
+                    entry.number,
+                    entry.layer,
+                    entry.bounds
+                );
+            }
+            if entry.layer > 0 && rect_contains(entry.bounds, self_bounds) {
+                anyhow::bail!(
+                    "{context}: window {win_id} is covered by {:?} (pid={}, win={}, layer={}, bounds={:?})",
+                    entry.owner,
+                    entry.pid,
+                    entry.number,
+                    entry.layer,
+                    entry.bounds
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn is_window_above(target_win: u32, candidate_above: u32) -> Result<bool> {
+        let (self_bounds, above) = query_windows_above(target_win)?;
+        Ok(above
+            .iter()
+            .any(|e| e.number == candidate_above && rects_intersect(self_bounds, e.bounds)))
+    }
+
+    fn dequeue_any_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
+        let past = NSDate::distantPast();
+        unsafe {
+            app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&past),
+                NSDefaultRunLoopMode,
+                true,
+            )
+        }
+    }
+
+    fn drain_app_events(app: &NSApplication) {
+        while let Some(event) = dequeue_any_event(app) {
+            app.sendEvent(&event);
+        }
+    }
+
+    fn wait_for_occlusion(
+        mtm: MainThreadMarker,
+        window: &mut window::Window,
+        ns: &NSWindow,
+        want_occluded: bool,
+        fail_on_foreign_activation: bool,
+        context: &str,
+    ) -> Result<()> {
+        let app = NSApplication::sharedApplication(mtm);
+        let sub = WaitSubscription::new(mtm, Some(ns), None, fail_on_foreign_activation);
+        loop {
+            sub.check_failure(context)?;
+            ensure!(
+                window.is_open(),
+                "{context}: window closed while waiting for occluded={want_occluded}"
+            );
+            let api_occluded = window.occluded();
+            let raw_occluded = !ns.occlusionState().contains(NSWindowOcclusionState::Visible);
+            ensure!(
+                api_occluded == raw_occluded,
+                "{context}: Window::occluded() ({api_occluded}) disagreed with occlusionState ({})",
+                ns.occlusionState().0
+            );
+            if api_occluded == want_occluded {
+                return Ok(());
+            }
+            wait_for_app_event(&app);
+            window.poll(|_| {});
+        }
+    }
+
+    fn build_cover_bundle(exe: &Path, bundle_dir: &Path) -> Result<()> {
+        if bundle_dir.exists() {
+            let _ = fs::remove_dir_all(bundle_dir);
+        }
+        let macos_dir = bundle_dir.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos_dir)?;
+        let bin_path = macos_dir.join("aion-metal-cover");
+        if fs::hard_link(exe, &bin_path).is_err() {
+            fs::copy(exe, &bin_path)?;
+        }
+        let plist_path = bundle_dir.join("Contents").join("Info.plist");
+        let plist = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n",
+            "<dict>\n",
+            "  <key>CFBundleExecutable</key><string>aion-metal-cover</string>\n",
+            "  <key>CFBundleIdentifier</key><string>com.aionios.metal.test.cover</string>\n",
+            "  <key>CFBundleName</key><string>aion-metal-cover</string>\n",
+            "  <key>CFBundlePackageType</key><string>APPL</string>\n",
+            "  <key>CFBundleVersion</key><string>1</string>\n",
+            "  <key>NSPrincipalClass</key><string>NSApplication</string>\n",
+            "</dict>\n",
+            "</plist>\n",
+        );
+        fs::write(&plist_path, plist)?;
+        Ok(())
     }
 
     struct CoverProcess {
-        child: Child,
-        stdin: Option<ChildStdin>,
+        stream: Option<UnixStream>,
+        watcher: Option<JoinHandle<()>>,
+        bundle_dir: PathBuf,
+        sock_path: PathBuf,
+        pid: i32,
+        win_id: u32,
+        active: bool,
         ready: String,
     }
 
     impl CoverProcess {
         fn spawn() -> Result<Self> {
             let exe = std::env::current_exe()?;
-            let mut child = Command::new(exe)
-                .arg("--active-cover")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+            let id = std::process::id();
+            let tmp = std::env::temp_dir();
+            let bundle_dir = tmp.join(format!("aion-metal-cover-{id}.app"));
+            let sock_path = tmp.join(format!("aion-metal-cover-{id}.sock"));
+            if sock_path.exists() {
+                let _ = fs::remove_file(&sock_path);
+            }
+            build_cover_bundle(&exe, &bundle_dir)?;
+            let listener = UnixListener::bind(&sock_path)?;
+            let mut open_child = Command::new("/usr/bin/open")
+                .args(["-n", "-W"])
+                .arg(&bundle_dir)
+                .args(["--args", "--active-cover"])
+                .arg(&sock_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .spawn()?;
-            let stdin = child.stdin.take();
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("cover helper missing stdout"))?;
+            let connected = Arc::new(AtomicBool::new(false));
+            let connected_watch = Arc::clone(&connected);
+            let sock_watch = sock_path.clone();
+            let watcher = thread::spawn(move || {
+                let status = open_child.wait();
+                if !connected_watch.load(Ordering::SeqCst)
+                    && let Ok(mut s) = UnixStream::connect(&sock_watch)
+                {
+                    let _ = writeln!(s, "ERROR open exited before cover connected: {status:?}");
+                    let _ = s.flush();
+                }
+            });
             let mut guard = Self {
-                child,
-                stdin,
+                stream: None,
+                watcher: Some(watcher),
+                bundle_dir,
+                sock_path,
+                pid: 0,
+                win_id: 0,
+                active: false,
                 ready: String::new(),
             };
-            let mut reader = BufReader::new(stdout);
+            let (stream, _) = listener.accept()?;
+            connected.store(true, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
             let mut line = String::new();
             let n = reader.read_line(&mut line)?;
+            guard.stream = Some(reader.into_inner());
             ensure!(
                 n > 0 && line.starts_with("READY "),
                 "active cover helper failed before becoming ready: {line:?}"
             );
-            guard.ready = line.trim().to_string();
+            let ready = line.trim().to_string();
+            let mut pid = None;
+            let mut win_id = None;
+            let mut active = None;
+            for token in ready.split_whitespace().skip(1) {
+                if let Some(v) = token.strip_prefix("pid=") {
+                    pid = v.parse::<i32>().ok();
+                } else if let Some(v) = token.strip_prefix("win=") {
+                    win_id = v.parse::<u32>().ok();
+                } else if let Some(v) = token.strip_prefix("active=") {
+                    active = v.parse::<bool>().ok();
+                }
+            }
+            guard.pid = pid.ok_or_else(|| anyhow::anyhow!("cover missing pid: {ready:?}"))?;
+            guard.win_id =
+                win_id.ok_or_else(|| anyhow::anyhow!("cover missing win id: {ready:?}"))?;
+            guard.active =
+                active.ok_or_else(|| anyhow::anyhow!("cover missing active flag: {ready:?}"))?;
+            guard.ready = ready;
             Ok(guard)
         }
 
@@ -201,16 +689,27 @@ mod appkit {
             &self.ready
         }
 
-        fn was_active(&self) -> bool {
-            self.ready.contains(" active=true ")
+        fn pid(&self) -> i32 {
+            self.pid
+        }
+
+        fn win_id(&self) -> u32 {
+            self.win_id
+        }
+
+        fn is_active(&self) -> bool {
+            self.active
         }
     }
 
     impl Drop for CoverProcess {
         fn drop(&mut self) {
-            self.stdin.take();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.stream.take();
+            if let Some(handle) = self.watcher.take() {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_file(&self.sock_path);
+            let _ = fs::remove_dir_all(&self.bundle_dir);
         }
     }
 
@@ -221,41 +720,73 @@ mod appkit {
             .unwrap_or_else(|| "none".to_string())
     }
 
-    pub fn run_active_cover() -> Result<()> {
-        let mut cover = window::Window::open(COVER_TITLE, 320., 200.)?;
+    fn running_app_pid(app: &NSRunningApplication) -> i32 {
+        unsafe { msg_send![app, processIdentifier] }
+    }
+
+    fn frontmost_pid() -> Option<i32> {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| running_app_pid(&app))
+    }
+
+    pub fn run_active_cover(sock_path: &str) -> Result<()> {
+        let mut stream = UnixStream::connect(sock_path)?;
+        match run_active_cover_inner(&mut stream) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = writeln!(stream, "ERROR {err}");
+                let _ = stream.flush();
+                Err(err)
+            }
+        }
+    }
+
+    fn run_active_cover_inner(stream: &mut UnixStream) -> Result<()> {
+        ensure_session_active()?;
+        let mut cover = window::Window::open(COVER_TITLE, 336., 216.)?;
         let mtm = MainThreadMarker::new().unwrap();
         let app = NSApplication::sharedApplication(mtm);
         let cover_ns = native_window(COVER_TITLE)?;
-        let frame = cover_ns.frame();
-        cover_ns.setStyleMask(NSWindowStyleMask::Borderless);
-        cover_ns.setContentView(None);
-        cover_ns.setOpaque(true);
-        cover_ns.setFrame_display(
-            NSRect::new(
-                NSPoint::new(frame.origin.x - 8., frame.origin.y - 8.),
-                NSSize::new(frame.size.width + 16., frame.size.height + 16.),
-            ),
-            true,
-        );
         cover_ns.makeKeyAndOrderFront(None);
         app.activate();
         cover_ns.orderFrontRegardless();
-        let watch = NotificationWatch::occlusion(mtm, &cover_ns);
-        if cover.occluded() {
-            watch.wait_next_pumping(&mut cover, watch.count());
+        flush_window_order(&cover_ns, &app);
+        let win_id = cover_ns.windowNumber() as u32;
+        ensure_unobstructed_above(win_id, None, "active cover")?;
+        {
+            let sub = WaitSubscription::new(mtm, Some(&cover_ns), Some(&app), true);
+            while !app.isActive() || cover.occluded() {
+                sub.check_failure("active cover")?;
+                ensure!(cover.is_open(), "active cover closed before becoming ready");
+                let api_occluded = cover.occluded();
+                let raw_occluded = !cover_ns
+                    .occlusionState()
+                    .contains(NSWindowOcclusionState::Visible);
+                ensure!(
+                    api_occluded == raw_occluded,
+                    "active cover: Window::occluded() disagreed with occlusionState"
+                );
+                wait_for_app_event(&app);
+                cover.poll(|_| {});
+            }
         }
+        ensure!(app.isActive(), "active cover application did not activate");
         ensure!(!cover.occluded(), "active cover window remained occluded");
-        drop(watch);
-        println!(
-            "READY pid={} active={} frontmost={}",
+        writeln!(
+            stream,
+            "READY pid={} win={} active={} key={} frontmost={}",
             std::process::id(),
+            win_id,
             app.isActive(),
+            cover_ns.isKeyWindow(),
             frontmost_app()
-        );
-        std::io::stdout().flush()?;
-        std::thread::spawn(|| {
+        )?;
+        stream.flush()?;
+        let mut shutdown_stream = stream.try_clone()?;
+        thread::spawn(move || {
             let mut buf = [0u8; 1];
-            let _ = std::io::stdin().read(&mut buf);
+            let _ = shutdown_stream.read(&mut buf);
             std::process::exit(0);
         });
         app.run();
@@ -294,8 +825,47 @@ mod appkit {
         .expect("AppKit builds mouse events")
     }
 
+    fn sentinel_event(tag: isize) -> Retained<NSEvent> {
+        NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::new(0., 0.),
+            NSEventModifierFlags(0),
+            0.,
+            0,
+            None,
+            0,
+            tag,
+            0,
+        )
+        .expect("AppKit builds sentinel events")
+    }
+
+    fn has_sentinel(app: &NSApplication, tag: isize) -> bool {
+        peek_application_event(app).is_some_and(|e| e.data1() == tag)
+    }
+
+    fn drain_until_sentinel(
+        app: &NSApplication,
+        window: &mut window::Window,
+        tag: isize,
+        mut on_event: impl FnMut(Timed),
+    ) -> Result<()> {
+        let sentinel = sentinel_event(tag);
+        app.postEvent_atStart(&sentinel, false);
+        ensure!(
+            has_sentinel(app, tag),
+            "sentinel event {tag} did not enter the AppKit event queue"
+        );
+        while has_sentinel(app, tag) {
+            wait_for_app_event(app);
+            window.poll(&mut on_event);
+        }
+        Ok(())
+    }
+
     fn translates_posted_events(window: &mut window::Window) -> Result<()> {
         let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        window.poll(|_| {});
         let at = 12.5;
         for event in [
             key(NSEventType::KeyDown, 0, at, "a", 0x00),
@@ -314,14 +884,11 @@ mod appkit {
             app.postEvent_atStart(&event, false);
         }
         let mut events = Vec::new();
-        while !events.iter().any(|e: &Timed| e.event == WindowEvent::Quit) {
-            wait_for_app_event(&app);
-            window.poll(|e| {
-                if !matches!(e.event, WindowEvent::Focus(_)) {
-                    events.push(e)
-                }
-            });
-        }
+        drain_until_sentinel(&app, window, SENTINEL_POSTED, |e| {
+            if !matches!(e.event, WindowEvent::Focus(_)) {
+                events.push(e)
+            }
+        })?;
         let (_, h) = window.points();
         let key = |key, native, down, text: &str| Timed {
             event: WindowEvent::Key {
@@ -355,34 +922,60 @@ mod appkit {
         Ok(())
     }
 
-    fn quits(window: &mut window::Window, how: &str) -> Result<()> {
+    fn quits_after_sentinel(
+        app: &NSApplication,
+        window: &mut window::Window,
+        tag: isize,
+        how: &str,
+    ) -> Result<()> {
         let mut quits = 0;
-        loop {
-            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
-            if quits > 0 {
-                break;
-            }
-            pump_run_loop();
-        }
+        drain_until_sentinel(app, window, tag, |e| {
+            quits += usize::from(e.event == WindowEvent::Quit);
+        })?;
         window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
         ensure!(quits == 1, "{how} gave {quits} Quit events");
         ensure!(window.is_open(), "{how} closed the window");
         Ok(())
     }
 
+    fn quits_from_apple_event(window: &mut window::Window, sender: &mut Child) -> Result<()> {
+        let mut quits = 0;
+        loop {
+            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+            if quits > 0 {
+                break;
+            }
+            ensure!(
+                window.is_open(),
+                "a quit Apple event closed the window before reporting Quit"
+            );
+            ensure!(
+                sender.try_wait()?.is_none(),
+                "the quit Apple event sender exited before Quit arrived"
+            );
+            pump_run_loop();
+        }
+        window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+        ensure!(quits == 1, "a quit Apple event gave {quits} Quit events");
+        ensure!(window.is_open(), "a quit Apple event closed the window");
+        Ok(())
+    }
+
     fn quits_on_terminate_signals_and_quit_events(window: &mut window::Window) -> Result<Child> {
-        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).terminate(None);
-        quits(window, "terminate:")?;
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        window.poll(|_| {});
+        app.terminate(None);
+        quits_after_sentinel(&app, window, SENTINEL_TERMINATE, "terminate:")?;
         let pid = std::process::id().to_string();
+        window.poll(|_| {});
         let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
         ensure!(kill.success(), "kill -TERM failed");
-        quits(window, "SIGTERM")?;
-        let sender = Command::new("osascript")
+        quits_after_sentinel(&app, window, SENTINEL_SIGTERM, "SIGTERM")?;
+        let mut sender = Command::new("osascript")
             .args(["-l", "JavaScript", "-e", SEND_QUIT, &pid])
             .stdout(Stdio::piped())
             .spawn()?;
-        quits(window, "a quit Apple event")?;
-        let mut sender = sender;
+        quits_from_apple_event(window, &mut sender)?;
         ensure!(
             sender.try_wait()?.is_none(),
             "the quit Apple event was answered before the window closed"
@@ -391,24 +984,73 @@ mod appkit {
     }
 
     fn opens_in_front_of_active_process() -> Result<()> {
+        ensure_session_active()?;
         let mtm = MainThreadMarker::new().unwrap();
+        let app = NSApplication::sharedApplication(mtm);
         let cover = CoverProcess::spawn()?;
-        let cover_was_active = cover.was_active();
         let cover_ready = cover.ready_line().to_string();
-        let active_watch = NotificationWatch::workspace_activation(mtm);
-        let active_before = active_watch.count();
+        let cover_pid = cover.pid();
+        let cover_win_id = cover.win_id();
+        ensure!(
+            cover.is_active(),
+            "active cover helper did not report active=true: [{cover_ready}]"
+        );
+        ensure!(
+            frontmost_pid() == Some(cover_pid),
+            "active cover (pid={cover_pid}) is not frontmost (frontmost={:?}, app={})",
+            frontmost_pid(),
+            frontmost_app()
+        );
+        drain_app_events(&app);
+        if app.isActive() {
+            let sub = WaitSubscription::new(mtm, None, Some(&app), false);
+            while app.isActive() {
+                sub.check_failure("front check resign active")?;
+                wait_for_app_event(&app);
+                drain_app_events(&app);
+            }
+        }
+        ensure!(
+            !app.isActive(),
+            "test process remained active while active cover was frontmost"
+        );
+        let control = new_control_window(mtm, NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 200.)));
+        control.setTitle(&NSString::from_str(CONTROL_TITLE));
+        control.center();
+        control.makeKeyAndOrderFront(None);
+        app.activate();
+        flush_window_order(&control, &app);
+        let control_win_id = control.windowNumber() as u32;
+        let cover_above_control = is_window_above(control_win_id, cover_win_id)?;
+        control.close();
+        drop(control);
+        ensure!(
+            cover_above_control,
+            "control window without orderFrontRegardless was not behind active cover [{cover_ready}] (control_win={control_win_id}, app_active={})",
+            app.isActive()
+        );
         let title = "aion-metal front check";
         let mut window = window::Window::open(title, 320., 200.)?;
         ensure!(window.is_open(), "front-check window is not open");
         let ns = native_window(title)?;
+        flush_window_order(&ns, &app);
+        let win_id = ns.windowNumber() as u32;
+        let cover_above_window = is_window_above(win_id, cover_win_id)?;
+        ensure!(
+            !cover_above_window,
+            "Window::open landed behind active cover [{cover_ready}] (win={win_id})"
+        );
+        let window_above_cover = is_window_above(cover_win_id, win_id)?;
+        ensure!(
+            window_above_cover,
+            "Window::open was not ordered above active cover [{cover_ready}] (win={win_id})"
+        );
+        ensure_unobstructed_above(win_id, None, "front check")?;
         let occ_at_open = ns.occlusionState().0;
-        let watch = NotificationWatch::occlusion(mtm, &ns);
-        if window.occluded() {
-            watch.wait_next_pumping(&mut window, watch.count());
-        }
+        wait_for_occlusion(mtm, &mut window, &ns, false, true, "front check open")?;
         let occ_after_open = ns.occlusionState().0;
         println!(
-            "appkit: front_check cover=[{cover_ready}] occ_at_open={occ_at_open} occ_after_open={occ_after_open}"
+            "appkit: front_check cover=[{cover_ready}] control_behind={cover_above_control} win_above_cover={window_above_cover} occ_at_open={occ_at_open} occ_after_open={occ_after_open}"
         );
         ensure!(
             window.is_open() && !window.hidden(),
@@ -432,17 +1074,14 @@ mod appkit {
             matches!(window.acquire()?, window::Acquire::Ready(_)),
             "window opened over active process did not report Acquire::Ready"
         );
-        drop(watch);
         window.close();
         drop(window);
         drop(cover);
-        if cover_was_active {
-            active_watch.wait_next(active_before);
-        }
         Ok(())
     }
 
     pub fn run() -> Result<()> {
+        ensure_session_active()?;
         for (w, h) in [
             (0., 200.),
             (320., f64::NAN),
@@ -460,12 +1099,13 @@ mod appkit {
         let mut window = window::Window::open(&title, 320., 200.)?;
         ensure!(window.is_open(), "window is not open");
         let mtm = MainThreadMarker::new().unwrap();
+        let app = NSApplication::sharedApplication(mtm);
         let ns = native_window(&title)?;
+        flush_window_order(&ns, &app);
+        let win_id = ns.windowNumber() as u32;
+        ensure_unobstructed_above(win_id, None, "initial open")?;
         let occ_at_open = ns.occlusionState().0;
-        let watch = NotificationWatch::occlusion(mtm, &ns);
-        if window.occluded() {
-            watch.wait_next_pumping(&mut window, watch.count());
-        }
+        wait_for_occlusion(mtm, &mut window, &ns, false, true, "initial open")?;
         ensure!(!window.occluded(), "window remained occluded after open");
         let occ_after_open = ns.occlusionState().0;
         println!(
@@ -478,12 +1118,11 @@ mod appkit {
             window::host_time_us() >= before,
             "host clock went backwards"
         );
-        reports_occlusion(&mut window, &watch, &title)?;
+        reports_occlusion(mtm, &mut window, &title)?;
         for hdr in [false, true] {
             presents_a_drawable(&mut window, hdr)?;
         }
         let sender = quits_on_terminate_signals_and_quit_events(&mut window)?;
-        drop(watch);
         window.close();
         ensure!(!window.is_open(), "window still open after close");
         let reply = sender.wait_with_output()?;
@@ -516,8 +1155,8 @@ mod appkit {
     }
 
     fn reports_occlusion(
+        mtm: MainThreadMarker,
         window: &mut window::Window,
-        watch: &NotificationWatch,
         title: &str,
     ) -> Result<()> {
         let gpu = Gpu::new()?;
@@ -535,36 +1174,26 @@ mod appkit {
             "window was occluded before occlusion test"
         );
         let ns = native_window(title)?;
+        let win_id = ns.windowNumber() as u32;
         let frame = ns.frame();
-        let cover_title = "aion-metal occlusion cover";
-        let before_cover = watch.count();
-        let mut cover = window::Window::open(
-            cover_title,
-            frame.size.width + 8.,
-            frame.size.height + 8.,
-        )?;
-        let cover_ns = native_window(cover_title)?;
-        cover_ns.setStyleMask(NSWindowStyleMask::Borderless);
-        cover_ns.setContentView(None);
-        cover_ns.setOpaque(true);
-        cover_ns.setFrame_display(
-            NSRect::new(
-                NSPoint::new(frame.origin.x - 4., frame.origin.y - 4.),
-                NSSize::new(frame.size.width + 8., frame.size.height + 8.),
-            ),
-            true,
+        let cover_rect = NSRect::new(
+            NSPoint::new(frame.origin.x - 4., frame.origin.y - 4.),
+            NSSize::new(frame.size.width + 8., frame.size.height + 8.),
         );
+        let cover_ns = new_cover_window(mtm, cover_rect);
+        cover_ns.setOpaque(true);
+        let cover_win_id = cover_ns.windowNumber() as u32;
         cover_ns.orderWindow_relativeTo(NSWindowOrderingMode::Above, ns.windowNumber());
-        watch.wait_next_pumping(window, before_cover);
+        wait_for_occlusion(mtm, window, &ns, true, false, "occlusion cover")?;
         ensure!(
             window.is_open() && !window.hidden(),
             "covered window was closed or hidden"
         );
         assert_occluded(window, &gpu, "covered window")?;
-        let before_uncover = watch.count();
-        cover.close();
-        drop(cover);
-        watch.wait_next_pumping(window, before_uncover);
+        cover_ns.close();
+        drop(cover_ns);
+        ensure_unobstructed_above(win_id, Some(cover_win_id), "occlusion uncover")?;
+        wait_for_occlusion(mtm, window, &ns, false, true, "occlusion uncover")?;
         ensure!(
             !window.occluded(),
             "uncovered window remained reported occluded"
