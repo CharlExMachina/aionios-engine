@@ -89,6 +89,23 @@ pub(crate) const DENIED_CLIPPY: &[&str] = &[
 ];
 pub(crate) const REDUCED_LEVELS: &[&str] = &["allow", "expect", "warn"];
 
+pub(crate) const RETRY_PROPERTIES: &[&str] = &["retries", "retry"];
+pub(crate) const RERUN_FLAGS: &[&str] = &["--retries", "--test-retries"];
+pub(crate) const RERUN_FLAG_PREFIX: &str = "--rerun";
+pub(crate) const NEXTEST_CONFIG: &str = "nextest.toml";
+pub(crate) const NEXTEST_RETRIES: &str = "retries";
+pub(crate) const TEST_RUNNER_CONFIGS: &[&str] = &[
+    "playwright.config.",
+    "vitest.config.",
+    "jest.config.",
+    ".mocharc.",
+];
+pub(crate) const WORKFLOWS: &str = ".github/workflows/";
+pub(crate) const CONTINUE_ON_ERROR: &str = "continue-on-error";
+pub(crate) const TEST_CALLEES: &[&str] = &["test", "it", "describe", "suite"];
+pub(crate) const SKIP_CALLS: &[&str] = &["skip", "only", concat!("to", "do"), concat!("fix", "me")];
+pub(crate) const SKIP_OPTIONS: &[&str] = &["skip", "only", concat!("to", "do")];
+
 pub(crate) const VK_GENERATED_FILES: &[&str] = &[
     "crates/aion-vk-sys/src/generated/aliases.rs",
     "crates/aion-vk-sys/src/generated/basetypes.rs",

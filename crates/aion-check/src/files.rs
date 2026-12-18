@@ -152,10 +152,23 @@ pub(crate) fn resolve(dir: &str, target: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+const NODE_TEST_EXTS: &[&str] = &["js", "mjs"];
+const NODE_TEST_SUFFIXES: &[&str] = &[".test", "-test", "_test", ".spec"];
+
+fn node_test(path: &str) -> bool {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    NODE_TEST_EXTS.contains(&ext)
+        && (dir.split('/').any(|c| c == "test")
+            || stem == "test"
+            || stem.starts_with("test-")
+            || NODE_TEST_SUFFIXES.iter().any(|x| stem.ends_with(x)))
+}
+
 fn is_test(path: &str) -> bool {
-    path.split('/').any(|c| c == "tests")
-        || path.ends_with(".test.mjs")
-        || path.ends_with(".test.js")
+    path.split('/').any(|c| c == "tests") || node_test(path)
 }
 
 fn io(path: &Path, error: std::io::Error) -> Error {

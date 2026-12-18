@@ -259,8 +259,14 @@ impl Shell {
                 i = k;
                 continue;
             }
-            if ident_start(ch) {
+            let option = ch == '-'
+                && (i == 0 || word_start(self.at(i - 1)))
+                && (self.at(i + 1) == '-' || ident_start(self.at(i + 1)));
+            if option || ident_start(ch) {
                 let mut j = i;
+                while self.at(j) == '-' {
+                    j += 1;
+                }
                 while j < self.s.len() && (ident_char(self.s.c[j]) || self.s.c[j] == '-') {
                     j += 1;
                 }
@@ -331,25 +337,110 @@ fn block_indicator(word: &str) -> bool {
     }
 }
 
-fn block_key(head: &str) -> Option<String> {
-    let head = head.trim();
-    let (rest, word) = head
-        .rsplit_once([' ', '\t'])
-        .map_or(("", head), |(r, w)| (r.trim(), w));
+fn block_key(head: &str) -> Option<(String, usize)> {
+    let head = head.trim_end();
+    let (rest, word) = head.rsplit_once([' ', '\t']).unwrap_or(("", head));
     if !block_indicator(word) {
         return None;
     }
-    let mut rest = rest;
+    let mut col = head.len() - head.trim_start().len();
+    let mut rest = rest.trim_start();
+    let mut indent = col;
     while let Some(r) = rest.strip_prefix('-')
         && (r.is_empty() || r.starts_with([' ', '\t']))
     {
-        rest = r.trim_start();
+        indent = col;
+        let t = r.trim_start();
+        col += 1 + r.len() - t.len();
+        rest = t;
     }
     if rest.is_empty() {
-        return Some(String::new());
+        return Some((String::new(), indent));
     }
     let key = rest.strip_suffix(':')?.trim_end();
-    Some(key.trim_matches(['"', '\'']).to_string())
+    Some((key.trim_matches(['"', '\'']).to_string(), col))
+}
+
+fn quote(ch: char) -> bool {
+    ch == '"' || ch == '\''
+}
+
+fn lead(row: &str) -> usize {
+    row.chars().take_while(|&c| c == ' ').count()
+}
+
+fn deeper(s: &Src, from: usize, indent: usize) -> (usize, u32, usize) {
+    let (mut next, mut b, mut rows) = (from, from, 0);
+    while next < s.len() {
+        let end = s.eol(next);
+        let row = s.slice(next, end);
+        if !row.trim().is_empty() && lead(&row) <= indent {
+            break;
+        }
+        b = end;
+        rows += 1;
+        next = (end + 1).min(s.len());
+    }
+    (b, rows, next)
+}
+
+type Text = Vec<(char, Option<usize>)>;
+
+fn source(s: &Src, a: usize, b: usize) -> Text {
+    (a..b.min(s.len())).map(|k| (s.c[k], Some(k))).collect()
+}
+
+fn pad(s: &Src, a: usize) -> Text {
+    let start = s.c[..a]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |k| k + 1);
+    vec![(' ', None); a - start]
+}
+
+fn unquote(s: &Src, a: usize) -> Text {
+    let q = s.c[a];
+    let end = scalar_end(s, a, q);
+    let close = if end > a + 1 && s.at(end - 1) == q {
+        end - 1
+    } else {
+        end
+    };
+    let mut out = pad(s, a + 1);
+    let mut k = a + 1;
+    while k < close {
+        let ch = s.c[k];
+        if q == '"' && ch == '\\' {
+            let e = s.at(k + 1);
+            out.push(if matches!(e, '"' | '\\' | '/' | '\n') {
+                (e, Some(k + 1))
+            } else {
+                (' ', None)
+            });
+            k += 2;
+        } else if q == '\'' && ch == '\'' {
+            out.push((ch, Some(k + 1)));
+            k += 2;
+        } else {
+            out.push((ch, Some(k)));
+            k += 1;
+        }
+    }
+    out
+}
+
+fn run_shell(s: &mut Src, text: &Text, line: u32) {
+    let code: String = text.iter().map(|&(c, _)| c).collect();
+    let inner = shell_from(&code, line, false);
+    s.comments.extend(inner.comments);
+    s.tokens.extend(inner.tokens);
+    for (&(c, at), new) in text.iter().zip(inner.code.chars()) {
+        if let Some(k) = at
+            && c != new
+        {
+            s.blank(k, k + 1);
+        }
+    }
 }
 
 pub(crate) fn yaml(text: &str) -> Lexed {
@@ -357,10 +448,19 @@ pub(crate) fn yaml(text: &str) -> Lexed {
     let mut i = 0;
     let mut line = 1;
     let mut flow = 0u32;
+    let mut carry: Option<usize> = None;
     while i < s.len() {
         let start = i;
+        let row = s.slice(start, s.eol(start));
+        if row.trim().is_empty() {
+            line += 1;
+            i = s.eol(start) + 1;
+            continue;
+        }
+        let mut run = carry.take().filter(|&col| lead(&row) > col);
         let mut fresh = true;
         let mut last = i;
+        let mut scalar: Option<(usize, u32)> = None;
         while i < s.len() && s.c[i] != '\n' {
             let ch = s.c[i];
             if ch == ' ' || ch == '\t' {
@@ -373,8 +473,9 @@ pub(crate) fn yaml(text: &str) -> Lexed {
                 i = j;
                 break;
             }
-            if fresh && (ch == '\'' || ch == '"') {
+            if fresh && quote(ch) {
                 let j = scalar_end(&s, i, ch);
+                scalar = Some((i, line));
                 line += s.lines(i, j);
                 i = j;
                 last = j;
@@ -383,7 +484,15 @@ pub(crate) fn yaml(text: &str) -> Lexed {
             }
             let next = s.at(i + 1);
             let gap = next == '\0' || next.is_whitespace() || (flow > 0 && ",]}".contains(next));
-            if gap && (ch == ':' || (fresh && (ch == '-' || ch == '?'))) {
+            if gap && ch == ':' {
+                if let Some((a, at)) = scalar.take() {
+                    let key = s.slice(a, i);
+                    let key = key.trim().trim_matches(['"', '\'']);
+                    run = (flow == 0 && key == "run").then_some(a - start);
+                    s.tok_at(T::Key, key.to_string(), at, a);
+                }
+                fresh = true;
+            } else if gap && fresh && (ch == '-' || ch == '?') {
                 fresh = true;
             } else if fresh && (ch == '[' || ch == '{') {
                 flow += 1;
@@ -393,38 +502,47 @@ pub(crate) fn yaml(text: &str) -> Lexed {
                 flow -= 1;
                 fresh = false;
             } else {
+                if fresh {
+                    scalar = Some((i, line));
+                }
                 fresh = false;
             }
             i += 1;
             last = i;
         }
         let mut next = (i + 1).min(s.len());
-        let key = if flow == 0 {
+        let block = if flow == 0 {
             block_key(&s.slice(start, last))
         } else {
             None
         };
-        if let Some(key) = key {
-            let indent = s.c[start..].iter().take_while(|&&c| c == ' ').count();
-            let (a, mut b, mut rows) = (next, next, 0);
-            while next < s.len() {
-                let end = s.eol(next);
-                let row = s.slice(next, end);
-                let lead = row.chars().take_while(|&c| c == ' ').count();
-                if !row.trim().is_empty() && lead <= indent {
-                    break;
-                }
-                b = end;
-                rows += 1;
-                next = (end + 1).min(s.len());
-            }
-            if key == "run" && b > a {
-                let inner = shell_from(&s.slice(a, b), line + 1, false);
-                s.comments.extend(inner.comments);
-                s.tokens.extend(inner.tokens);
-                s.splice(a, &inner.code);
+        if let Some((key, indent)) = block {
+            let (b, rows, after) = deeper(&s, next, indent);
+            if key == "run" && rows > 0 {
+                let text = source(&s, next, b);
+                run_shell(&mut s, &text, line + 1);
             }
             line += rows;
+            next = after;
+        } else if let Some(col) = run.filter(|_| flow == 0) {
+            match scalar {
+                Some((a, at)) if quote(s.c[a]) => {
+                    let text = unquote(&s, a);
+                    run_shell(&mut s, &text, at);
+                }
+                Some((a, at)) => {
+                    let (b, rows, after) = deeper(&s, next, col);
+                    let mut text = pad(&s, a);
+                    text.extend(source(&s, a, last));
+                    if rows > 0 {
+                        text.extend(source(&s, s.eol(last), b));
+                    }
+                    run_shell(&mut s, &text, at);
+                    line += rows;
+                    next = after;
+                }
+                None => carry = Some(col),
+            }
         }
         line += 1;
         i = next;

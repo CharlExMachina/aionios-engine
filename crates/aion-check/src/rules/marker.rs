@@ -25,8 +25,16 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
                 lines.insert(line);
             }
         }
-        for x in u.lexed.tokens.iter().filter(|x| x.kind == T::Ident) {
-            if camel(&x.text).iter().any(|p| markers.contains(p)) {
+        for x in u
+            .lexed
+            .tokens
+            .iter()
+            .filter(|x| matches!(x.kind, T::Ident | T::Key))
+        {
+            if camel(x.text.trim_start_matches('-'))
+                .iter()
+                .any(|p| markers.contains(p))
+            {
                 lines.insert(x.line);
             }
         }
