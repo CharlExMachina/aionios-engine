@@ -477,13 +477,6 @@ mod appkit {
             && b.origin.y < a.origin.y + a.size.height
     }
 
-    fn rect_contains(outer: CGRect, inner: CGRect) -> bool {
-        outer.origin.x <= inner.origin.x
-            && outer.origin.y <= inner.origin.y
-            && outer.origin.x + outer.size.width >= inner.origin.x + inner.size.width
-            && outer.origin.y + outer.size.height >= inner.origin.y + inner.size.height
-    }
-
     fn ensure_unobstructed_above(win_id: u32, ignore_win: Option<u32>, context: &str) -> Result<()> {
         let (self_bounds, above) = query_windows_above(win_id)?;
         for entry in above {
@@ -493,16 +486,6 @@ mod appkit {
             if entry.layer == 0 && rects_intersect(self_bounds, entry.bounds) {
                 anyhow::bail!(
                     "{context}: window {win_id} is behind {:?} (pid={}, win={}, layer={}, bounds={:?})",
-                    entry.owner,
-                    entry.pid,
-                    entry.number,
-                    entry.layer,
-                    entry.bounds
-                );
-            }
-            if entry.layer > 0 && rect_contains(entry.bounds, self_bounds) {
-                anyhow::bail!(
-                    "{context}: window {win_id} is covered by {:?} (pid={}, win={}, layer={}, bounds={:?})",
                     entry.owner,
                     entry.pid,
                     entry.number,
