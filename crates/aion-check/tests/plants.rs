@@ -1110,6 +1110,21 @@ fn c5_js_tests_have_no_skip() {
             1,
             false,
         ),
+        (
+            "test('render', { ...(gpu ? {} : {skip: 'no GPU'}) }, render)\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            "test('render', ({skip: !gpu}), render)\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            "test('render', Object.assign({}, {skip: !gpu}), render)\n".to_string(),
+            1,
+            false,
+        ),
     ] {
         let mut want = vec![(Rule::Suppress, js, line)];
         if marker {

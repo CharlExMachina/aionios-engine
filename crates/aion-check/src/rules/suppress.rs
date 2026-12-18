@@ -68,21 +68,6 @@ fn span(t: &[Tok], from: usize) -> usize {
     k
 }
 
-fn closer(t: &[Tok], open: usize) -> usize {
-    let mut depth = 0;
-    for (k, x) in t.iter().enumerate().skip(open + 1) {
-        if opens(x) {
-            depth += 1;
-        } else if closes(x) {
-            if depth == 0 {
-                return k;
-            }
-            depth -= 1;
-        }
-    }
-    t.len()
-}
-
 fn args(t: &[Tok], open: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut a = open + 1;
@@ -117,26 +102,33 @@ fn skip_options(t: &[Tok], k: usize) -> Vec<u32> {
     }
     let mut out = Vec::new();
     for (a, b) in args(t, k + 1) {
-        if !t[a].punct('{') || closer(t, a) + 1 != b {
+        if function(t, (a, b)) {
             continue;
         }
-        let mut depth = 0;
-        for j in a + 1..b - 1 {
-            let key = depth == 0
-                && (j == a + 1 || t[j - 1].punct(','))
+        for j in a + 1..b {
+            let key = (t[j - 1].punct('{') || t[j - 1].punct(','))
                 && named(&t[j], policy::SKIP_OPTIONS, &[T::Ident, T::Str])
                 && [':', ',', '}', '('].iter().any(|&c| t[j + 1].punct(c));
             if key {
                 out.push(t[j].line);
             }
-            if opens(&t[j]) {
-                depth += 1;
-            } else if closes(&t[j]) {
-                depth -= 1;
-            }
         }
     }
     out
+}
+
+fn function(t: &[Tok], (a, b): (usize, usize)) -> bool {
+    let mut depth = 0;
+    t[a].ident("function")
+        || t[a].ident("async")
+        || (a..b).any(|k| {
+            if opens(&t[k]) {
+                depth += 1;
+            } else if closes(&t[k]) {
+                depth -= 1;
+            }
+            depth == 0 && t[k].punct('=') && t.get(k + 1).is_some_and(|x| x.punct('>'))
+        })
 }
 
 fn masked(tree: &Tree, out: &mut Vec<Finding>) {
