@@ -24,6 +24,7 @@ mod appkit {
     use aion_present::device::{Device, Memory, Probe};
     use aion_present::{Key, PointerPhase, Preferences, Timed, WindowEvent};
     use anyhow::{Result, ensure};
+    use dispatch2::DispatchQueue;
     use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
@@ -48,18 +49,19 @@ mod appkit {
         NSPoint, NSRect, NSRunLoop, NSSize, NSString,
     };
     use objc2_quartz_core::CATransaction;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Output, Stdio};
     use std::ptr::NonNull;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::thread::{self, JoinHandle};
 
-    const SEND_QUIT: &str = "ObjC.import('Foundation');function run(argv){var target=$.NSAppleEventDescriptor.descriptorWithProcessIdentifier(parseInt(argv[0]));var event=$.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674,0x71756974,target,-1,0);var error=Ref();var reply=event.sendEventWithOptionsTimeoutError(3,10,error);if(!reply||reply.isNil())return 'no reply';var code=reply.paramDescriptorForKeyword(0x6572726e);return (code&&!code.isNil())?'refused '+code.int32Value:'answered'}";
+    const SEND_QUIT: &str = "ObjC.import('Foundation');function run(argv){var target=$.NSAppleEventDescriptor.descriptorWithProcessIdentifier(parseInt(argv[0]));var event=$.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674,0x71756974,target,-1,0);var error=Ref();var reply=event.sendEventWithOptionsTimeoutError(3,$.NSAppleEventTimeOutNone,error);if(!reply||reply.isNil())return 'no reply';var code=reply.paramDescriptorForKeyword(0x6572726e);return (code&&!code.isNil())?'refused '+code.int32Value:'answered'}";
     const COVER_TITLE: &str = "aion-metal active cover";
     const CONTROL_TITLE: &str = "aion-metal front control";
     const CG_WINDOW_LIST_ON_SCREEN_ABOVE: u32 = 1 << 1;
@@ -75,8 +77,7 @@ mod appkit {
         failure: RefCell<Option<String>>,
         app_key: &'static NSString,
         activate_name: &'static NSNotificationName,
-        self_pid: i32,
-        fail_on_foreign_activation: Cell<bool>,
+        trusted: Option<Vec<i32>>,
     }
 
     define_class!(
@@ -98,16 +99,16 @@ mod appkit {
             fn workspace_event(&self, note: &NSNotification) {
                 let name = note.name();
                 if &*name == self.ivars().activate_name {
-                    if !self.ivars().fail_on_foreign_activation.get() {
+                    let Some(trusted) = &self.ivars().trusted else {
                         return;
-                    }
+                    };
                     let foreign = note
                         .userInfo()
                         .and_then(|info| info.objectForKey(self.ivars().app_key))
                         .and_then(|obj| {
                             let app = obj.downcast_ref::<NSRunningApplication>()?;
                             let pid = running_app_pid(app);
-                            if pid == self.ivars().self_pid {
+                            if trusted.contains(&pid) {
                                 return None;
                             }
                             let label = app
@@ -127,7 +128,7 @@ mod appkit {
     );
 
     impl WaitObserver {
-        fn new(mtm: MainThreadMarker, fail_on_foreign_activation: bool) -> Retained<Self> {
+        fn new(mtm: MainThreadMarker, trusted: Option<&[i32]>) -> Retained<Self> {
             let (app_key, activate_name) = workspace_activation_keys();
             let app = NSApplication::sharedApplication(mtm);
             let this = Self::alloc(mtm).set_ivars(ObserverState {
@@ -135,8 +136,11 @@ mod appkit {
                 failure: RefCell::new(None),
                 app_key,
                 activate_name,
-                self_pid: std::process::id() as i32,
-                fail_on_foreign_activation: Cell::new(fail_on_foreign_activation),
+                trusted: trusted.map(|pids| {
+                    let mut all = vec![std::process::id() as i32];
+                    all.extend_from_slice(pids);
+                    all
+                }),
             });
             unsafe { msg_send![super(this), init] }
         }
@@ -307,11 +311,11 @@ mod appkit {
             mtm: MainThreadMarker,
             window: Option<&NSWindow>,
             app: Option<&NSApplication>,
-            fail_on_foreign_activation: bool,
+            trusted: Option<&[i32]>,
         ) -> Self {
             let default_center = NSNotificationCenter::defaultCenter();
             let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
-            let observer = WaitObserver::new(mtm, fail_on_foreign_activation);
+            let observer = WaitObserver::new(mtm, trusted);
             let (occlusion_name, become_active_name, resign_active_name) = app_notification_names();
             if let Some(win) = window {
                 observe_notification(
@@ -527,11 +531,11 @@ mod appkit {
         window: &mut window::Window,
         ns: &NSWindow,
         want_occluded: bool,
-        fail_on_foreign_activation: bool,
+        trusted: Option<&[i32]>,
         context: &str,
     ) -> Result<()> {
         let app = NSApplication::sharedApplication(mtm);
-        let sub = WaitSubscription::new(mtm, Some(ns), None, fail_on_foreign_activation);
+        let sub = WaitSubscription::new(mtm, Some(ns), None, trusted);
         loop {
             sub.check_failure(context)?;
             ensure!(
@@ -603,32 +607,9 @@ mod appkit {
             if sock_path.exists() {
                 let _ = fs::remove_file(&sock_path);
             }
-            build_cover_bundle(&exe, &bundle_dir)?;
-            let listener = UnixListener::bind(&sock_path)?;
-            let mut open_child = Command::new("/usr/bin/open")
-                .args(["-n", "-W"])
-                .arg(&bundle_dir)
-                .args(["--args", "--active-cover"])
-                .arg(&sock_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()?;
-            let connected = Arc::new(AtomicBool::new(false));
-            let connected_watch = Arc::clone(&connected);
-            let sock_watch = sock_path.clone();
-            let watcher = thread::spawn(move || {
-                let status = open_child.wait();
-                if !connected_watch.load(Ordering::SeqCst)
-                    && let Ok(mut s) = UnixStream::connect(&sock_watch)
-                {
-                    let _ = writeln!(s, "ERROR open exited before cover connected: {status:?}");
-                    let _ = s.flush();
-                }
-            });
             let mut guard = Self {
                 stream: None,
-                watcher: Some(watcher),
+                watcher: None,
                 bundle_dir,
                 sock_path,
                 pid: 0,
@@ -636,6 +617,29 @@ mod appkit {
                 active: false,
                 ready: String::new(),
             };
+            build_cover_bundle(&exe, &guard.bundle_dir)?;
+            let listener = UnixListener::bind(&guard.sock_path)?;
+            let mut open_child = Command::new("/usr/bin/open")
+                .args(["-n", "-W"])
+                .arg(&guard.bundle_dir)
+                .args(["--args", "--active-cover"])
+                .arg(&guard.sock_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()?;
+            let connected = Arc::new(AtomicBool::new(false));
+            let connected_watch = Arc::clone(&connected);
+            let sock_watch = guard.sock_path.clone();
+            guard.watcher = Some(thread::spawn(move || {
+                let status = open_child.wait();
+                if !connected_watch.load(Ordering::SeqCst)
+                    && let Ok(mut s) = UnixStream::connect(&sock_watch)
+                {
+                    let _ = writeln!(s, "ERROR open exited before cover connected: {status:?}");
+                    let _ = s.flush();
+                }
+            }));
             let (stream, _) = listener.accept()?;
             connected.store(true, Ordering::SeqCst);
             let mut reader = BufReader::new(stream);
@@ -738,7 +742,7 @@ mod appkit {
         let win_id = cover_ns.windowNumber() as u32;
         ensure_unobstructed_above(win_id, None, "active cover")?;
         {
-            let sub = WaitSubscription::new(mtm, Some(&cover_ns), Some(&app), true);
+            let sub = WaitSubscription::new(mtm, Some(&cover_ns), Some(&app), Some(&[]));
             while !app.isActive() || cover.occluded() {
                 sub.check_failure("active cover")?;
                 ensure!(cover.is_open(), "active cover closed before becoming ready");
@@ -921,7 +925,23 @@ mod appkit {
         Ok(())
     }
 
-    fn quits_from_apple_event(window: &mut window::Window, sender: &mut Child) -> Result<()> {
+    fn send_quit(pid: &str) -> Result<Receiver<std::io::Result<Output>>> {
+        let sender = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", SEND_QUIT, pid])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let (reply, answer) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = reply.send(sender.wait_with_output());
+            DispatchQueue::main().exec_async(|| {});
+        });
+        Ok(answer)
+    }
+
+    fn quits_from_apple_event(
+        window: &mut window::Window,
+        answer: &Receiver<std::io::Result<Output>>,
+    ) -> Result<()> {
         let mut quits = 0;
         loop {
             window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
@@ -933,7 +953,7 @@ mod appkit {
                 "a quit Apple event closed the window before reporting Quit"
             );
             ensure!(
-                sender.try_wait()?.is_none(),
+                matches!(answer.try_recv(), Err(TryRecvError::Empty)),
                 "the quit Apple event sender exited before Quit arrived"
             );
             pump_run_loop();
@@ -944,7 +964,9 @@ mod appkit {
         Ok(())
     }
 
-    fn quits_on_terminate_signals_and_quit_events(window: &mut window::Window) -> Result<Child> {
+    fn quits_on_terminate_signals_and_quit_events(
+        window: &mut window::Window,
+    ) -> Result<Receiver<std::io::Result<Output>>> {
         let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
         window.poll(|_| {});
         app.terminate(None);
@@ -954,16 +976,13 @@ mod appkit {
         let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
         ensure!(kill.success(), "kill -TERM failed");
         quits_after_sentinel(&app, window, SENTINEL_SIGTERM, "SIGTERM")?;
-        let mut sender = Command::new("osascript")
-            .args(["-l", "JavaScript", "-e", SEND_QUIT, &pid])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        quits_from_apple_event(window, &mut sender)?;
+        let answer = send_quit(&pid)?;
+        quits_from_apple_event(window, &answer)?;
         ensure!(
-            sender.try_wait()?.is_none(),
+            matches!(answer.try_recv(), Err(TryRecvError::Empty)),
             "the quit Apple event was answered before the window closed"
         );
-        Ok(sender)
+        Ok(answer)
     }
 
     fn opens_in_front_of_active_process() -> Result<()> {
@@ -986,7 +1005,7 @@ mod appkit {
         );
         drain_app_events(&app);
         if app.isActive() {
-            let sub = WaitSubscription::new(mtm, None, Some(&app), false);
+            let sub = WaitSubscription::new(mtm, None, Some(&app), None);
             while app.isActive() {
                 sub.check_failure("front check resign active")?;
                 wait_for_app_event(&app);
@@ -1030,7 +1049,14 @@ mod appkit {
         );
         ensure_unobstructed_above(win_id, None, "front check")?;
         let occ_at_open = ns.occlusionState().0;
-        wait_for_occlusion(mtm, &mut window, &ns, false, true, "front check open")?;
+        wait_for_occlusion(
+            mtm,
+            &mut window,
+            &ns,
+            false,
+            Some(&[cover_pid]),
+            "front check open",
+        )?;
         let occ_after_open = ns.occlusionState().0;
         println!(
             "appkit: front_check cover=[{cover_ready}] control_behind={cover_above_control} win_above_cover={window_above_cover} occ_at_open={occ_at_open} occ_after_open={occ_after_open}"
@@ -1088,7 +1114,7 @@ mod appkit {
         let win_id = ns.windowNumber() as u32;
         ensure_unobstructed_above(win_id, None, "initial open")?;
         let occ_at_open = ns.occlusionState().0;
-        wait_for_occlusion(mtm, &mut window, &ns, false, true, "initial open")?;
+        wait_for_occlusion(mtm, &mut window, &ns, false, Some(&[]), "initial open")?;
         ensure!(!window.occluded(), "window remained occluded after open");
         let occ_after_open = ns.occlusionState().0;
         println!(
@@ -1105,10 +1131,10 @@ mod appkit {
         for hdr in [false, true] {
             presents_a_drawable(&mut window, hdr)?;
         }
-        let sender = quits_on_terminate_signals_and_quit_events(&mut window)?;
+        let answer = quits_on_terminate_signals_and_quit_events(&mut window)?;
         window.close();
         ensure!(!window.is_open(), "window still open after close");
-        let reply = sender.wait_with_output()?;
+        let reply = answer.recv()??;
         let reply = String::from_utf8_lossy(&reply.stdout);
         ensure!(
             reply.trim() == "answered",
@@ -1167,7 +1193,7 @@ mod appkit {
         cover_ns.setOpaque(true);
         let cover_win_id = cover_ns.windowNumber() as u32;
         cover_ns.orderWindow_relativeTo(NSWindowOrderingMode::Above, ns.windowNumber());
-        wait_for_occlusion(mtm, window, &ns, true, false, "occlusion cover")?;
+        wait_for_occlusion(mtm, window, &ns, true, None, "occlusion cover")?;
         ensure!(
             window.is_open() && !window.hidden(),
             "covered window was closed or hidden"
@@ -1176,7 +1202,7 @@ mod appkit {
         cover_ns.close();
         drop(cover_ns);
         ensure_unobstructed_above(win_id, Some(cover_win_id), "occlusion uncover")?;
-        wait_for_occlusion(mtm, window, &ns, false, true, "occlusion uncover")?;
+        wait_for_occlusion(mtm, window, &ns, false, Some(&[]), "occlusion uncover")?;
         ensure!(
             !window.occluded(),
             "uncovered window remained reported occluded"
