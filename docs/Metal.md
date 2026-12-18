@@ -37,7 +37,7 @@ A stream access indexes its slot by `vertex_id`, `instance_id` or the thread's p
 - The left mouse button reports `Pointer` with `Down`, `Drag` and `Up` in view points from the top left.
 - `Focus` reports each change of the window being active, key and visible. On focus loss the held modifiers are forgotten without releases: the host cancels its active actions, and keys still held on return are reported by their next `flagsChanged`.
 - `Quit` also follows the window closing.
-- `Quit` also follows every request to end the process that AppKit or the system makes: Quit from the Dock or the app menu, logout, restart and shutdown, `osascript` and Activity Monitor's Quit, and SIGINT or SIGTERM. Each request is one `Quit` event and the process keeps running, so the game can save before it closes the window and returns from `main`.
+- `Quit` also follows every request to end the process that AppKit or the system makes: Quit from the Dock or the app menu, logout, restart and shutdown, `osascript` and Activity Monitor's Quit, and SIGINT or SIGTERM. `poll` reports the requests recorded since its last pass as one `Quit`, so requests that arrive close together can give a single `Quit`, and a second `quit` Apple event answers the first one early. The process keeps running, so the game can save before it closes the window and returns from `main`.
 
 `at_us` is the event's own AppKit timestamp in microseconds since system start, the Mach uptime domain. Focus, close and termination requests use the observation time. `window::host_time_us` reads the same clock. Every other event goes on to the application for window management.
 
