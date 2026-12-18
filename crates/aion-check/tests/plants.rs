@@ -911,10 +911,7 @@ fn c5_masked_flakes() {
         nextest,
         "[profile.default]\noverrides = [{ filter = \"test(retries)\", slow-timeout = \"60s\" }]\n",
     )]);
-    t.control(&[(
-        js,
-        "const reason = process.platform === 'win32' && 'no player'\ntest('a', {skip: reason}, () => {})\nconst skip = !globalThis.gpu && 'no GPU'\ntest('b', {skip}, () => {})\ntest('c', {skip: false, only: 0}, () => {})\nconst run = reason ? test.skip : test\nrun('d', () => {})\ntest('e', t => {\n  if (reason) t.skip(reason)\n})\nconst reruns = 1\n",
-    )]);
+    t.control(&[(js, "const reruns = 1\n")]);
     t.control(&[(
         "web/src/net.js",
         "export const fetchOptions = { retries: 3 }\nexport const it = { skip() {} }\nit.skip()\n",
@@ -975,14 +972,80 @@ fn c5_run_values_are_shell() {
 }
 
 #[test]
-fn c5_test_context_skips() {
+fn c5_js_tests_have_no_skip() {
     let t = Tree::new(Repo::Game);
     let pending = join(&["to", "do"]);
+    let broken = join(&["fix", "me"]);
     let js = "web/tests/a.test.js";
     for (text, line, marker) in [
         (
+            "const name = 'render'\nfunction render() {}\ntest.skip(name, render)\n".to_string(),
+            3,
+            false,
+        ),
+        (
+            "function render() {}\ntest.skip(render)\n".to_string(),
+            2,
+            false,
+        ),
+        (
+            "test.skip(process.platform !== 'darwin', 'Metal required')\n".to_string(),
+            1,
+            false,
+        ),
+        ("test.skip()\n".to_string(), 1, false),
+        (
+            "test('render', t => {\n  try {\n    return t.skip('flaky')\n  } finally {\n    done()\n  }\n})\n"
+                .to_string(),
+            3,
+            false,
+        ),
+        (
+            "test('render', function () {\n  this.skip('flaky')\n})\n".to_string(),
+            2,
+            false,
+        ),
+        (
+            "test('render', t => {\n  if (process.env.GPU) return render()\n  t.skip('no GPU')\n})\n"
+                .to_string(),
+            3,
+            false,
+        ),
+        (
+            "test('render', t => {\n  if (!gpu) { t.skip(reason); return }\n})\n".to_string(),
+            2,
+            false,
+        ),
+        (
+            "test('render', t => {\n  if (!process.env.GPU) return t.skip('no GPU')\n})\n"
+                .to_string(),
+            2,
+            false,
+        ),
+        (
+            "test('render', t => {\n  gpu || t.skip(reason)\n})\n".to_string(),
+            2,
+            false,
+        ),
+        (
+            "test('render', t => {\n  const r = gpu ? null : t.skip(reason)\n})\n".to_string(),
+            2,
+            false,
+        ),
+        (
+            "test('render', t => {\n  const state = { t }\n  state.t.skip(2)\n})\n".to_string(),
+            3,
+            false,
+        ),
+        (
             "test('render', t => { t.skip('flaky'); return })\n".to_string(),
             1,
+            false,
+        ),
+        (
+            "test('a', async t => {\n  await t.test('b', st => {\n    st.skip('flaky')\n  })\n})\n"
+                .to_string(),
+            3,
             false,
         ),
         (
@@ -990,21 +1053,61 @@ fn c5_test_context_skips() {
             2,
             true,
         ),
-        ("it('a', (t) => t.skip())\n".to_string(), 1, false),
         (
-            "test('a', function (t) {\n  return t.skip()\n})\n".to_string(),
+            format!("test('render', t => {{\n  t.{broken}()\n}})\n"),
+            2,
+            true,
+        ),
+        (
+            "test('render', {skip: 'win32' === process.platform}, () => {})\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            "const reason = !gpu && 'no GPU'\ntest('render', {skip: reason}, () => {})\n"
+                .to_string(),
             2,
             false,
         ),
         (
-            "test('a', t => {\n  if (gpu) {\n    setup()\n  }\n  t.skip('x')\n})\n".to_string(),
-            5,
+            "const skip = !gpu\ntest('render', {skip}, () => {})\n".to_string(),
+            2,
             false,
         ),
         (
-            "test('a', async t => {\n  await t.test('b', st => {\n    st.skip('flaky')\n  })\n})\n"
+            "test('render', {skip: (true)}, () => {})\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            "test('render', {skip: false}, () => {})\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            "test('render', {concurrency: 1, only: 0}, () => {})\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            "test('render', {...base, 'skip': gpu}, () => {})\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            "test('render', {\n  skip() {\n    return true\n  },\n}, () => {})\n".to_string(),
+            2,
+            false,
+        ),
+        (
+            "test('a', async t => {\n  await t.test('b', {skip: !gpu}, () => {})\n})\n"
                 .to_string(),
-            3,
+            2,
+            false,
+        ),
+        (
+            "describe({skip: !gpu}, () => {})\n".to_string(),
+            1,
             false,
         ),
     ] {
@@ -1014,10 +1117,6 @@ fn c5_test_context_skips() {
         }
         t.plant(&[(js, &text)], &want);
     }
-    t.control(&[(
-        js,
-        "test('a', t => {\n  if (!gpu) { t.skip(reason); return }\n})\ntest('b', t => {\n  if (!gpu)\n    t.skip(reason)\n  if (!gpu) return t.skip(reason)\n  gpu || t.skip(reason)\n  const r = gpu ? null : t.skip(reason)\n})\ntest('c', async t => {\n  await t.test('d', () => {})\n})\n",
-    )]);
 }
 
 #[test]
@@ -1053,23 +1152,12 @@ fn c5_node_test_files() {
 }
 
 #[test]
-fn c5_conditional_skips_and_reads_stay_legal() {
+fn c5_skip_data_and_reads_stay_legal() {
     let t = Tree::new(Repo::Game);
     t.control(&[(
         "web/tests/a.test.js",
-        "import assert from 'node:assert'\ntest.skip(process.platform !== 'darwin', 'Metal required')\ntest('render', {skip: 'win32' === process.platform}, () => {})\ntest('read', () => {\n  assert.equal(result.retry, false)\n  assert.equal(config.retries, 0)\n})\n",
+        "import assert from 'node:assert'\ntest('request', () => {\n  const event = {skip: Boolean(1), only: 0}\n  assert.deepEqual(event, {skip: true})\n  assert.deepEqual(parse('a'), {name: 'a', skip, only: []})\n  assert.equal(event.skip, true)\n  assert.equal(result.retry, false)\n  assert.equal(config.retries, 0)\n})\n",
     )]);
-    t.plant(
-        &[(
-            "web/tests/a.test.js",
-            "test.skip(name, () => {})\ntest.skip()\ntest('a', {skip: 'win32'}, () => {})\n",
-        )],
-        &[
-            (Rule::Suppress, "web/tests/a.test.js", 1),
-            (Rule::Suppress, "web/tests/a.test.js", 2),
-            (Rule::Suppress, "web/tests/a.test.js", 3),
-        ],
-    );
 }
 
 #[test]
