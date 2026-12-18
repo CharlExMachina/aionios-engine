@@ -76,3 +76,6 @@ mod kind {
 }
 
 pub use kind::{Dev, Slot, dev, label, title};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod run;

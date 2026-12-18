@@ -2,6 +2,14 @@ const GIB = 2 ** 30
 const INSET = 8
 const SEPARATOR = '·'
 
+export const lastRun = {
+  feature: 'last_run',
+  wanted: 'preferred',
+  selected: 'manual_export',
+  satisfied: false,
+  reasons: ['a page cannot write to a fixed path that an agent can read'],
+}
+
 function renderer(gl) {
   if (!gl) return {reason: 'no WebGL context was given to ask'}
   const info = gl.getExtension('WEBGL_debug_renderer_info')

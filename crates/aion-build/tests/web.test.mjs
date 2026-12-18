@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {line, mount, probe} from '../web/dev.mjs'
+import {lastRun, line, mount, probe} from '../web/dev.mjs'
 
 const gl = renderer => ({
   getExtension: name => name === 'WEBGL_debug_renderer_info' && renderer !== undefined ? {UNMASKED_RENDERER_WEBGL: 37446} : null,
@@ -105,4 +105,14 @@ test('a name wider than the viewport breaks between measured characters and refi
   narrow.listeners.resize()
   assert.equal(narrow.label.textContent, wide)
   assert.ok(left(narrow.document, narrow.label) >= 8)
+})
+
+test('a page keeps no last run and reports the manual export as the fallback', () => {
+  assert.deepEqual(lastRun, {
+    feature: 'last_run',
+    wanted: 'preferred',
+    selected: 'manual_export',
+    satisfied: false,
+    reasons: ['a page cannot write to a fixed path that an agent can read'],
+  })
 })
