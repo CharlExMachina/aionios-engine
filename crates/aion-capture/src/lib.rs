@@ -14,6 +14,7 @@ use std::{
     fs::{File, TryLockError},
     path::PathBuf,
     process::ExitCode,
+    sync::Arc,
 };
 
 const HELP: &str = r#"aionios capture [--project DIR] [--scene NAME] [--quality NAME]
@@ -44,8 +45,10 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
     } else {
         "capture".into()
     };
+    let workers = Arc::new(process::Workers::default());
     if action != "wait" {
-        ctrlc::set_handler(process::cancel).context("cannot register cancellation")?;
+        let handler = Arc::clone(&workers);
+        ctrlc::set_handler(move || handler.cancel()).context("cannot register cancellation")?;
     }
     let mut args = project::parsed(argv);
     let dir = args
@@ -67,7 +70,7 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
                 None
             };
             let req = Request::parse(&p, parent, args)?;
-            record::capture(&p, req)
+            record::capture(&workers, &p, req)
         }
         "review" => {
             let event: String = args
@@ -81,14 +84,14 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
             )?;
             let id = args.free_from_str::<String>()?;
             finish(args)?;
-            review::review(&p, &id, &event, occurrence, around)
+            review::review(&workers, &p, &id, &event, occurrence, around)
         }
         "verify" | "status" | "wait" | "cancel" => {
             let id = args.free_from_str::<String>()?;
             finish(args)?;
             let job = p.job(&id)?;
             if action == "verify" {
-                return review::verify(&p, &id);
+                return review::verify(&workers, &p, &id);
             }
             let status: Value = read_json(&job.join("status.json"))?;
             if status["state"] != "running" || action == "status" {
@@ -99,8 +102,11 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
                 match owner.try_lock_shared() {
                     Err(TryLockError::WouldBlock) => {
                         let pid = status["pid"].as_u64().context("status has no owner pid")?;
-                        process::interrupt(u32::try_from(pid)?)?;
-                        return Ok(json!({"id":id,"state":"cancelling"}));
+                        if process::interrupt(pid)? {
+                            return Ok(json!({"id":id,"state":"cancelling"}));
+                        }
+                        eprintln!("capture owner {pid} has exited. Reading its final status");
+                        owner.lock_shared()?;
                     }
                     Err(TryLockError::Error(error)) => return Err(error.into()),
                     Ok(()) => {}

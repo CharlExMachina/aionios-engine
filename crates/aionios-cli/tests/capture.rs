@@ -6,7 +6,9 @@ mod support;
 
 use serde_json::{Value, json};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -140,15 +142,14 @@ impl Drop for Job {
         if self.reaped {
             return;
         }
-        match self.id() {
-            Some(id) => {
-                let _ = support::aionios(&self.root)
-                    .args(["capture", "cancel", &id])
-                    .output();
-            }
-            None => {
-                let _ = self.child.kill();
-            }
+        let cancelled = self.id().is_some_and(|id| {
+            support::aionios(&self.root)
+                .args(["capture", "cancel", &id])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        });
+        if !cancelled {
+            let _ = self.child.kill();
         }
         let _ = self.child.wait();
     }
@@ -326,11 +327,17 @@ fn a_running_take_can_be_cancelled(c: &mut Context) {
     assert_eq!(c.ask(&["wait", &id], "", false)["state"], "cancelled");
 }
 
-fn a_take_whose_owner_died_is_reported(c: &mut Context) {
+fn a_dead_take(c: &Context) -> (String, PathBuf) {
     let mut job = Job::start(&c.root, c.command(&BASIC, "hang"));
     let id = job.started();
     job.child.kill().unwrap();
     assert!(!job.finish().status.success());
+    let dir = c.root.join("artifacts/captures").join(&id);
+    (id, dir)
+}
+
+fn a_take_whose_owner_died_is_reported(c: &mut Context) {
+    let (id, _) = a_dead_take(c);
     for action in ["wait", "cancel"] {
         let stopped = c.ask(&[action, &id], "", false);
         assert!(
@@ -339,6 +346,56 @@ fn a_take_whose_owner_died_is_reported(c: &mut Context) {
         );
     }
     assert_eq!(c.ask(&["status", &id], "", true)["state"], "running");
+}
+
+fn running(dir: &Path, status: Value) -> File {
+    fs::write(dir.join("status.json"), status.to_string()).unwrap();
+    let owner = File::open(dir.join("owner.lock")).unwrap();
+    owner.lock().unwrap();
+    owner
+}
+
+fn cancel_refuses_owner_ids_it_must_not_signal(c: &mut Context) {
+    let (id, dir) = a_dead_take(c);
+    for pid in [0u64, 1, 4_294_967_295] {
+        let owner = running(&dir, json!({"id":id,"state":"running","pid":pid}));
+        let mut witness = Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut cancel = c.command(&["cancel", &id], "");
+        cancel.process_group(witness.id() as i32);
+        let refused = c.ask_with(cancel, &["cancel", &id], "", false);
+        assert_eq!(
+            error(&refused),
+            format!("{pid} is not a process ID that can be signalled")
+        );
+        drop(witness.stdin.take());
+        assert!(witness.wait().unwrap().success(), "cancel signalled pid {pid}");
+        drop(owner);
+    }
+}
+
+fn cancel_reports_the_final_status_of_an_owner_that_exited(c: &mut Context) {
+    let (id, dir) = a_dead_take(c);
+    let owner = running(&dir, json!({"id":id,"state":"running","pid":i32::MAX}));
+    let cancel = Job::start(&c.root, c.command(&["cancel", &id], ""));
+    cancel
+        .line
+        .recv()
+        .expect("cancel exited without reporting that the owner had exited");
+    let last = json!({"ok":true,"id":id,"state":"complete"});
+    fs::write(dir.join("status.json"), last.to_string()).unwrap();
+    drop(owner);
+    let out = cancel.finish();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{said}");
+    assert_eq!(support::json(&out), last);
+    assert_eq!(
+        said,
+        format!("capture owner {} has exited. Reading its final status\n", i32::MAX)
+    );
 }
 
 fn damaged_artifacts_are_refused(c: &mut Context) {
@@ -514,6 +571,8 @@ fn main() {
             an_unverified_outcome_completes_but_fails,
             a_running_take_can_be_cancelled,
             a_take_whose_owner_died_is_reported,
+            cancel_refuses_owner_ids_it_must_not_signal,
+            cancel_reports_the_final_status_of_an_owner_that_exited,
             damaged_artifacts_are_refused,
             invalid_requests_are_refused,
             an_srgb_only_adapter_records_srgb_with_a_reason,

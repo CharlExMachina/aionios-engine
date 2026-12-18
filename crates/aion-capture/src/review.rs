@@ -1,6 +1,6 @@
 use crate::{
     media,
-    process::execute,
+    process::Workers,
     project::{ManifestOut, Project, digest, read_json, write_json},
     timeline::{Event, Frame, Match, locate},
 };
@@ -66,11 +66,12 @@ pub(crate) fn index(job: &Path, s: &crate::timeline::Schedule) -> Result<Vec<Fra
     s.validate(&frames)?;
     Ok(frames)
 }
-pub fn verify(project: &Project, id: &str) -> Result<Value> {
+pub fn verify(w: &Workers, project: &Project, id: &str) -> Result<Value> {
     let job = project.job(id)?;
     let m = open(project, &job)?;
     let frames = index(&job, &m.schedule)?;
     let report = media::verify(
+        w,
         &job,
         "movie.mp4",
         &m.settings,
@@ -85,6 +86,7 @@ pub fn verify(project: &Project, id: &str) -> Result<Value> {
 }
 
 pub fn review(
+    w: &Workers,
     project: &Project,
     id: &str,
     event: &str,
@@ -188,7 +190,7 @@ pub fn review(
         "+faststart",
         &clip,
     ]);
-    execute(&mut command)?;
+    w.execute(&mut command)?;
     let indices = match match_info {
         Match::Exact { frame } => vec![frame.index],
         Match::Bracketed { before, after } => vec![before.index, after.index],
@@ -197,7 +199,7 @@ pub fn review(
     let mut stills = Vec::new();
     for i in indices {
         let name = format!("{folder}/frame-{i}.png");
-        media::still(&job, "movie.mp4", i, &name, &m.settings)?;
+        media::still(w, &job, "movie.mp4", i, &name, &m.settings)?;
         stills.push(job.join(name));
     }
     out.insert("sourceFrames".into(), json!([first, end]));
