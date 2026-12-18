@@ -21,7 +21,14 @@ mod ending {
     }
 
     fn wait() -> Result<()> {
-        println!("waiting at {}", aion_metal::window::host_time_us());
+        let ready = writeln!(
+            std::io::stdout(),
+            "waiting at {}",
+            aion_metal::window::host_time_us()
+        );
+        if ready.is_err() {
+            std::process::exit(0);
+        }
         std::io::stdin().read_to_end(&mut Vec::new())?;
         Ok(())
     }

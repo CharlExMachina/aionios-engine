@@ -194,6 +194,16 @@ fn bundle(exe: &Path) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+fn located(exe: &Path) -> Option<(PathBuf, String)> {
+    let bundled = |path: PathBuf| {
+        let app = bundle(&path)?.to_string();
+        Some((path, app))
+    };
+    bundled(exe.to_path_buf())
+        .or_else(|| bundled(exe.parent()?.canonicalize().ok()?.join(exe.file_name()?)))
+        .or_else(|| bundled(exe.canonicalize().ok()?))
+}
+
 fn described(exe: &Path) -> bool {
     exe.parent()
         .and_then(Path::parent)
@@ -291,7 +301,9 @@ impl Logs {
                 continue;
             }
             if generated(&name) {
-                runs.push(name);
+                if File::open(entry.path()).is_ok_and(|file| ours(&file, Leftover::Run)) {
+                    runs.push(name);
+                }
             } else if name.strip_prefix('.').is_some_and(generated) {
                 drafts.push(name);
             }
@@ -307,22 +319,31 @@ impl Logs {
 
     fn remove(&self, name: &str, leftover: Leftover) {
         let path = self.dir.join(name);
-        let Ok(mut file) = File::open(&path) else {
+        let Ok(file) = File::open(&path) else {
             return;
         };
         if file.try_lock().is_err() {
             return;
         }
-        let ours = match leftover {
-            Leftover::Draft => true,
-            Leftover::Run => {
-                let mut first = [0; MARK.len() + 1];
-                file.read_exact(&mut first).is_ok() && first == *format!("{MARK}\n").as_bytes()
-            }
-        };
-        if ours {
+        if ours(&file, leftover) {
             let _ = fs::remove_file(&path);
         }
+    }
+}
+
+fn ours(file: &File, leftover: Leftover) -> bool {
+    let mark = format!("{MARK}\n");
+    let mut first = Vec::with_capacity(mark.len());
+    if file
+        .take(mark.len() as u64)
+        .read_to_end(&mut first)
+        .is_err()
+    {
+        return false;
+    }
+    match leftover {
+        Leftover::Run => first == mark.as_bytes(),
+        Leftover::Draft => mark.as_bytes().starts_with(&first),
     }
 }
 
@@ -411,7 +432,7 @@ fn arm() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let Some(app) = bundle(&exe) else {
+    let Some((exe, app)) = located(&exe) else {
         return;
     };
     let audience = audience(launch(&exe));
@@ -421,11 +442,11 @@ fn arm() {
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let saved = Logs::in_home(std::env::var_os("HOME"), app)
+    let saved = Logs::in_home(std::env::var_os("HOME"), &app)
         .filter(|_| logged(audience))
         .and_then(|logs| {
             let name = Logs::name(started, std::process::id());
-            logs.start(&name, &header(&logs.home, app, &exe, started))
+            logs.start(&name, &header(&logs.home, &app, &exe, started))
                 .ok()
         });
     if !watched(audience, saved.is_some()) {
@@ -524,14 +545,13 @@ fn inherited() -> Option<Saved> {
 }
 
 fn record(game: u32, audience: Audience) -> Option<()> {
-    let exe = std::env::current_exe().ok()?;
-    let app = bundle(&exe)?;
+    let (_, app) = located(&std::env::current_exe().ok()?)?;
     let saved = inherited();
     let exit = watch_exit(game).ok()?;
     signal_ready().ok()?;
     let ending = ending(wait_for_exit(&exit).ok()?);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let (notice, _published) = conclude(app, ending, saved.as_ref(), home.as_deref());
+    let (notice, _published) = conclude(&app, ending, saved.as_ref(), home.as_deref());
     if let Some(notice) = notice
         && alerts(audience)
     {
@@ -851,6 +871,52 @@ mod tests {
     }
 
     #[test]
+    fn a_bundle_is_found_through_its_launch_path_its_resolved_folder_or_its_resolved_file() {
+        let home = scratch("located").canonicalize().unwrap();
+        let macos = home.join("Die.app/Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("die");
+        fs::write(&exe, "").unwrap();
+        let loose = home.join("elsewhere/die");
+        fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        fs::write(&loose, "").unwrap();
+        let pointed = home.join("Pointed.app/Contents/MacOS/die");
+        fs::create_dir_all(pointed.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&loose, &pointed).unwrap();
+        std::os::unix::fs::symlink(&loose, macos.join("outgoing")).unwrap();
+        std::os::unix::fs::symlink(&macos, home.join("link")).unwrap();
+        std::os::unix::fs::symlink(&exe, home.join("shortcut")).unwrap();
+        let die = |path: &Path| Some((path.to_path_buf(), "Die".to_string()));
+        assert_eq!(located(&exe), die(&exe));
+        assert_eq!(located(&home.join("link/die")), die(&exe));
+        assert_eq!(located(&home.join("shortcut")), die(&exe));
+        assert_eq!(
+            located(&home.join("link/outgoing")),
+            die(&macos.join("outgoing"))
+        );
+        assert_eq!(
+            located(&pointed),
+            Some((pointed.clone(), "Pointed".to_string()))
+        );
+        let other = home.join("Other.app/Contents/MacOS/die");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&exe, &other).unwrap();
+        assert_eq!(located(&other), Some((other.clone(), "Other".to_string())));
+        assert_eq!(located(&loose), None);
+        assert_eq!(located(&home.join("missing/die")), None);
+        let cased = home.join("die.app/contents/macos/die");
+        assert_eq!(cased.exists(), home.join("DIE.APP").exists());
+        if cased.exists() {
+            assert_eq!(located(&cased), die(&exe));
+            assert_eq!(
+                located(&home.join("die.app/contents/macos/outgoing")),
+                die(&macos.join("outgoing"))
+            );
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn a_bundle_executable_names_its_app() {
         for (exe, app) in [
             ("/Applications/Die.app/Contents/MacOS/die", Some("Die")),
@@ -1145,6 +1211,15 @@ mod tests {
             ("run-01.log", "another logger\n".to_string()),
             ("run-01-copy.log", engine("copied by hand\n")),
             (
+                "run-2026-06-01T000000Z-9.log",
+                "another logger\n".to_string(),
+            ),
+            (
+                ".run-2026-12-17T000000Z-8.log",
+                "another logger\n".to_string(),
+            ),
+            (".run-2026-12-17T000000Z-9.log", format!("{MARK}0\n")),
+            (
                 "run-2020-01-01T000000Z-9.log",
                 "another logger\n".to_string(),
             ),
@@ -1162,6 +1237,8 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let abandoned = logs.dir.join(".run-2026-12-17T000000Z-5.log");
         fs::write(&abandoned, engine("partial")).unwrap();
+        let started = logs.dir.join(".run-2026-12-17T000000Z-7.log");
+        fs::write(&started, &MARK[..7]).unwrap();
         let placing = logs.dir.join(".run-2026-12-17T000000Z-6.log");
         fs::write(&placing, "").unwrap();
         let placer = File::open(&placing).unwrap();
@@ -1219,6 +1296,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside).unwrap(), engine("outside\n"));
         assert!(folder.is_dir());
         assert!(logs.dir.join(".notes").exists());
+        assert!(!started.exists());
+        logs.remove("run-2020-01-01T000000Z-9.log", Leftover::Run);
+        assert!(logs.dir.join("run-2020-01-01T000000Z-9.log").exists());
         drop(again);
         let file = home.join("file");
         fs::write(&file, "").unwrap();

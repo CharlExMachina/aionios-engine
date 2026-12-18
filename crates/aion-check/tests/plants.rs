@@ -2753,7 +2753,8 @@ fn c12_build_artifacts() {
     let pointed = dir.join("Pointed.app/Contents/MacOS/game");
     fs::create_dir_all(pointed.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &pointed).unwrap();
-    for alias in [link.join("game"), shortcut, pointed] {
+    std::os::unix::fs::symlink(&elsewhere, dir.join("Alias.app/Contents/MacOS/outgoing")).unwrap();
+    for alias in [link.join("game"), shortcut, pointed, link.join("outgoing")] {
         assert_eq!(found(&alias, Build::Production), [7], "{}", alias.display());
     }
     let cased = dir.join("alias.app/contents/macos/game");
@@ -2764,15 +2765,22 @@ fn c12_build_artifacts() {
     );
     if cased.exists() {
         assert_eq!(found(&cased, Build::Production), [7]);
+        let outgoing = dir.join("alias.app/contents/macos/outgoing");
+        assert_eq!(found(&outgoing, Build::Production), [7]);
     }
-    let linked = Command::new(env!("CARGO_BIN_EXE_aion-check"))
-        .args(["build", "link/game", "production"])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert_eq!(linked.status.code(), Some(1), "{linked:?}");
-    let report = String::from_utf8(linked.stdout).unwrap();
-    assert!(report.starts_with("C12\tlink/game\t7\n"), "{report}");
+    for given in ["link/game", "link/outgoing"] {
+        let linked = Command::new(env!("CARGO_BIN_EXE_aion-check"))
+            .args(["build", given, "production"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(linked.status.code(), Some(1), "{linked:?}");
+        let report = String::from_utf8(linked.stdout).unwrap();
+        assert!(
+            report.starts_with(&format!("C12\t{given}\t7\n")),
+            "{report}"
+        );
+    }
     fs::remove_dir_all(&dir).unwrap();
 }
 

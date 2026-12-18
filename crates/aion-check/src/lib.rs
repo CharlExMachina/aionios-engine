@@ -225,11 +225,17 @@ fn bundled(path: &Path) -> bool {
         })
 }
 
+fn named_in_place(path: &Path) -> Option<PathBuf> {
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+}
+
 fn player(artifact: &Path, bytes: &[u8]) -> bool {
+    let given = resolved(artifact);
+    let named = named_in_place(&given);
     policy::MACH_O_MAGICS
         .iter()
         .any(|magic| bytes.starts_with(magic))
-        && [Some(resolved(artifact)), artifact.canonicalize().ok()]
+        && [Some(given), named, artifact.canonicalize().ok()]
             .iter()
             .flatten()
             .any(|path| bundled(path))

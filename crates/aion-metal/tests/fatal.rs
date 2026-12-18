@@ -465,6 +465,61 @@ fn an_armed_bundle_logs_every_ending_with_its_exit_status() {
 }
 
 #[test]
+fn a_bundle_launched_through_an_alias_logs_its_run() {
+    let binary = common::client(false, "aliased").bin("die");
+    let home = scratch("aliased");
+    let exe = bundled(&binary, &home);
+    let link = home.join("link");
+    std::os::unix::fs::symlink(exe.parent().unwrap(), &link).unwrap();
+    let shortcut = home.join("shortcut");
+    std::os::unix::fs::symlink(&exe, &shortcut).unwrap();
+    let cased = home.join("die.app/contents/macos/die");
+    assert_eq!(cased.exists(), home.join("DIE.APP").exists());
+    let aliases = [link.join("die"), shortcut, cased];
+    for alias in aliases.iter().filter(|alias| alias.exists()) {
+        let name = alias.display();
+        let ran = run(alias, &home, "error", None, Stdio::null(), &[]);
+        assert_eq!(ran.status.code(), Some(1), "{name}");
+        let log = log_of(&home, ran.pid).unwrap_or_else(|| panic!("{name}: no log"));
+        let (header, body) = log.split_once("\n\n").unwrap();
+        assert!(
+            header.starts_with(
+                "aionios-fatal 1\napp: Die\nexecutable: ~/Die.app/Contents/MacOS/die\n"
+            ),
+            "{name}: {log}"
+        );
+        assert_eq!(body, format!("{MISSING}ended: exit 1\n"), "{name}");
+    }
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn the_fixture_exits_0_when_its_readers_are_gone() {
+    let binary = common::client(false, "unread").bin("die");
+    let home = scratch("unread");
+    let exe = bundled(&binary, &home);
+    let gone = || {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        Stdio::from(writer)
+    };
+    for mode in ["later clean", "later caught", "later printed", "wait"] {
+        let status = Command::new(&exe)
+            .args(mode.split(' '))
+            .env_clear()
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(gone())
+            .stderr(gone())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{mode}");
+    }
+    assert!(!home.join(LOGS).exists());
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 fn a_launch_that_keeps_stderr_or_is_driven_arms_nothing() {
     for (kind, binary) in kinds("unarmed") {
         let home = scratch(&format!("unarmed-{kind}"));
