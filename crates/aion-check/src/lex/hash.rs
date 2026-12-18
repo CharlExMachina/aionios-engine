@@ -276,16 +276,160 @@ impl Shell {
     }
 }
 
-pub(crate) fn shell(text: &str) -> Lexed {
+fn shell_from(text: &str, line: u32, shebang: bool) -> Lexed {
     let s = Src::new(text);
-    let start = if s.starts(0, "#!") { s.eol(0) } else { 0 };
+    let start = if shebang && s.starts(0, "#!") {
+        s.eol(0)
+    } else {
+        0
+    };
     let mut sh = Shell {
         s,
-        line: 1,
+        line,
         heredocs: Vec::new(),
     };
     sh.code(start, Stop::Eof);
     sh.s.done()
+}
+
+pub(crate) fn shell(text: &str) -> Lexed {
+    shell_from(text, 1, true)
+}
+
+fn scalar_end(s: &Src, i: usize, quote: char) -> usize {
+    let mut j = i + 1;
+    while j < s.len() {
+        let ch = s.c[j];
+        if quote == '"' && ch == '\\' {
+            j += 2;
+            continue;
+        }
+        if ch == quote {
+            if quote == '\'' && s.at(j + 1) == '\'' {
+                j += 2;
+                continue;
+            }
+            return j + 1;
+        }
+        j += 1;
+    }
+    s.len()
+}
+
+fn block_indicator(word: &str) -> bool {
+    let mut chars = word.chars();
+    if !matches!(chars.next(), Some('|' | '>')) {
+        return false;
+    }
+    let chomp = |c: &char| matches!(c, '+' | '-');
+    let width = |c: &char| matches!(c, '1'..='9');
+    match chars.collect::<Vec<char>>().as_slice() {
+        [] => true,
+        [a] => chomp(a) || width(a),
+        [a, b] => (chomp(a) && width(b)) || (width(a) && chomp(b)),
+        _ => false,
+    }
+}
+
+fn block_key(head: &str) -> Option<String> {
+    let head = head.trim();
+    let (rest, word) = head
+        .rsplit_once([' ', '\t'])
+        .map_or(("", head), |(r, w)| (r.trim(), w));
+    if !block_indicator(word) {
+        return None;
+    }
+    let mut rest = rest;
+    while let Some(r) = rest.strip_prefix('-')
+        && (r.is_empty() || r.starts_with([' ', '\t']))
+    {
+        rest = r.trim_start();
+    }
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    let key = rest.strip_suffix(':')?.trim_end();
+    Some(key.trim_matches(['"', '\'']).to_string())
+}
+
+pub(crate) fn yaml(text: &str) -> Lexed {
+    let mut s = Src::new(text);
+    let mut i = 0;
+    let mut line = 1;
+    let mut flow = 0u32;
+    while i < s.len() {
+        let start = i;
+        let mut fresh = true;
+        let mut last = i;
+        while i < s.len() && s.c[i] != '\n' {
+            let ch = s.c[i];
+            if ch == ' ' || ch == '\t' {
+                i += 1;
+                continue;
+            }
+            if ch == '#' && (i == start || matches!(s.c[i - 1], ' ' | '\t')) {
+                let j = s.eol(i);
+                s.comment(i, j, line);
+                i = j;
+                break;
+            }
+            if fresh && (ch == '\'' || ch == '"') {
+                let j = scalar_end(&s, i, ch);
+                line += s.lines(i, j);
+                i = j;
+                last = j;
+                fresh = false;
+                continue;
+            }
+            let next = s.at(i + 1);
+            let gap = next == '\0' || next.is_whitespace() || (flow > 0 && ",]}".contains(next));
+            if gap && (ch == ':' || (fresh && (ch == '-' || ch == '?'))) {
+                fresh = true;
+            } else if fresh && (ch == '[' || ch == '{') {
+                flow += 1;
+            } else if flow > 0 && ch == ',' {
+                fresh = true;
+            } else if flow > 0 && (ch == ']' || ch == '}') {
+                flow -= 1;
+                fresh = false;
+            } else {
+                fresh = false;
+            }
+            i += 1;
+            last = i;
+        }
+        let mut next = (i + 1).min(s.len());
+        let key = if flow == 0 {
+            block_key(&s.slice(start, last))
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            let indent = s.c[start..].iter().take_while(|&&c| c == ' ').count();
+            let (a, mut b, mut rows) = (next, next, 0);
+            while next < s.len() {
+                let end = s.eol(next);
+                let row = s.slice(next, end);
+                let lead = row.chars().take_while(|&c| c == ' ').count();
+                if !row.trim().is_empty() && lead <= indent {
+                    break;
+                }
+                b = end;
+                rows += 1;
+                next = (end + 1).min(s.len());
+            }
+            if key == "run" && b > a {
+                let inner = shell_from(&s.slice(a, b), line + 1, false);
+                s.comments.extend(inner.comments);
+                s.tokens.extend(inner.tokens);
+                s.splice(a, &inner.code);
+            }
+            line += rows;
+        }
+        line += 1;
+        i = next;
+    }
+    s.done()
 }
 
 pub(crate) fn toml(text: &str) -> Lexed {

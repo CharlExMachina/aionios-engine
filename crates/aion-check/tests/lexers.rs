@@ -284,11 +284,42 @@ fn markdown_lexed() {
 }
 
 #[test]
+fn yaml_lexed() {
+    let t = Tree::new();
+    let p = ".github/workflows/x.yml";
+    t.plant(p, "# a\non: push\n", &[1]);
+    t.plant(p, "on: push # a\n", &[1]);
+    t.plant(p, "a:\n  - b # c\n", &[2]);
+    t.plant(p, "a: [b, c] # d\n", &[1]);
+    t.plant(p, "a: echo \"b # c\"\n", &[1]);
+    t.plant(p, "run: | # a\n  echo b\n", &[1]);
+    t.plant(
+        p,
+        "steps:\n  - run: |\n      echo a\n      # b\n      echo c # d\n  - run: e\n",
+        &[4, 5],
+    );
+    t.plant(p, "run: >-\n  # a\n  echo b\n", &[2]);
+    t.plant(p, "a: |\n  b\n# c\nd: e\n", &[3]);
+    t.plant(p, "a: 'b\n  c' # d\n", &[2]);
+    t.control(p, "a: b#c\nd: 'e # f'\ng: \"h # i\"\nj: 'k ''#'' l'\n");
+    t.control(
+        p,
+        "a: \"b \\\" # c\"\nd:\n  - \"e # f\"\ng: [\"h # i\", 'j # k']\n",
+    );
+    t.control(p, "body: |\n  # Title\n\n  text\n");
+    t.control(
+        p,
+        "run: |\n  echo '# a' \"# b\" ${{ c }}\n  d=$#\n  cat <<'E'\n  # e\n  E\n",
+    );
+    t.control("x.yaml", "a: b\n");
+}
+
+#[test]
 fn files_without_lexer_fail_classification() {
     let t = Tree::new();
-    t.write("ci/x.yml", "a: 1\n");
-    t.expect(&[(Rule::Classify, "ci/x.yml", 0)]);
-    fs::remove_file(t.root.join("ci/x.yml")).unwrap();
+    t.write("ci/x.ini", "a = 1\n");
+    t.expect(&[(Rule::Classify, "ci/x.ini", 0)]);
+    fs::remove_file(t.root.join("ci/x.ini")).unwrap();
     t.write("x.jsonc", "{}\n");
     t.expect(&[(Rule::Classify, "x.jsonc", 0)]);
 }
