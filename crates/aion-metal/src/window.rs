@@ -363,7 +363,7 @@ fn next_drawable(layer: &CAMetalLayer) -> Result<Retained<ProtocolObject<dyn CAM
             format!("its drawable size {}x{} is empty", size.width, size.height)
         } else {
             format!(
-                "its device cannot draw pixel format {} at {}x{}",
+                "its device could not allocate a pixel format {} drawable at {}x{}, so the GPU was lost or out of memory",
                 layer.pixelFormat().0,
                 size.width,
                 size.height

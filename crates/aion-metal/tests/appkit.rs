@@ -42,7 +42,7 @@ mod appkit {
         CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
     };
     use objc2_core_graphics::{
-        CGSessionCopyCurrentDictionary, CGRectMakeWithDictionaryRepresentation,
+        CGRectMakeWithDictionaryRepresentation, CGSessionCopyCurrentDictionary,
     };
     use objc2_foundation::{
         NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter, NSNotificationName,
@@ -279,7 +279,10 @@ mod appkit {
         unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(dict) }
     }
 
-    fn copy_window_list(option: u32, relative_to: u32) -> Option<CFRetained<CFArray<CFDictionary>>> {
+    fn copy_window_list(
+        option: u32,
+        relative_to: u32,
+    ) -> Option<CFRetained<CFArray<CFDictionary>>> {
         unsafe extern "C" {
             fn CGWindowListCopyWindowInfo(
                 option: u32,
@@ -450,8 +453,8 @@ mod appkit {
             let pid = cf_dict_i64(&dict, "kCGWindowOwnerPID").unwrap_or(-1) as i32;
             let layer = cf_dict_i64(&dict, "kCGWindowLayer").unwrap_or(0) as i32;
             let alpha = cf_dict_f64(&dict, "kCGWindowAlpha").unwrap_or(1.0);
-            let owner =
-                cf_dict_string(&dict, "kCGWindowOwnerName").unwrap_or_else(|| "unknown".to_string());
+            let owner = cf_dict_string(&dict, "kCGWindowOwnerName")
+                .unwrap_or_else(|| "unknown".to_string());
             above.push(WindowEntry {
                 number,
                 pid,
@@ -480,7 +483,11 @@ mod appkit {
             && b.origin.y < a.origin.y + a.size.height
     }
 
-    fn ensure_unobstructed_above(win_id: u32, ignore_win: Option<u32>, context: &str) -> Result<()> {
+    fn ensure_unobstructed_above(
+        win_id: u32,
+        ignore_win: Option<u32>,
+        context: &str,
+    ) -> Result<()> {
         let (self_bounds, above) = query_windows_above(win_id)?;
         for entry in above {
             if entry.alpha <= 0.0 || Some(entry.number) == ignore_win {
@@ -542,7 +549,9 @@ mod appkit {
                 "{context}: window closed while waiting for occluded={want_occluded}"
             );
             let api_occluded = window.occluded();
-            let raw_occluded = !ns.occlusionState().contains(NSWindowOcclusionState::Visible);
+            let raw_occluded = !ns
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
             ensure!(
                 api_occluded == raw_occluded,
                 "{context}: Window::occluded() ({api_occluded}) disagreed with occlusionState ({})",
@@ -1015,7 +1024,10 @@ mod appkit {
             !app.isActive(),
             "test process remained active while active cover was frontmost"
         );
-        let control = new_control_window(mtm, NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 200.)));
+        let control = new_control_window(
+            mtm,
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 200.)),
+        );
         control.setTitle(&NSString::from_str(CONTROL_TITLE));
         control.center();
         control.makeKeyAndOrderFront(None);
@@ -1181,7 +1193,10 @@ mod appkit {
             matches!(window.acquire()?, window::Acquire::Occluded),
             "{how}: window did not report Acquire::Occluded"
         );
-        ensure!(gpu.pending() == 0, "{how}: occluded acquire staged GPU work");
+        ensure!(
+            gpu.pending() == 0,
+            "{how}: occluded acquire staged GPU work"
+        );
         Ok(())
     }
 
