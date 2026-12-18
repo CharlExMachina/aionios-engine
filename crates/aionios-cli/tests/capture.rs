@@ -372,7 +372,10 @@ fn cancel_refuses_owner_ids_it_must_not_signal(c: &mut Context) {
             format!("{pid} is not a process ID that can be signalled")
         );
         drop(witness.stdin.take());
-        assert!(witness.wait().unwrap().success(), "cancel signalled pid {pid}");
+        assert!(
+            witness.wait().unwrap().success(),
+            "cancel signalled pid {pid}"
+        );
         drop(owner);
     }
 }
@@ -394,7 +397,10 @@ fn cancel_reports_the_final_status_of_an_owner_that_exited(c: &mut Context) {
     assert_eq!(support::json(&out), last);
     assert_eq!(
         said,
-        format!("capture owner {} has exited. Reading its final status\n", i32::MAX)
+        format!(
+            "capture owner {} has exited. Reading its final status\n",
+            i32::MAX
+        )
     );
 }
 
