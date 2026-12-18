@@ -39,7 +39,8 @@ export function mount({document = globalThis.document, device}) {
   Object.assign(label.style, {
     position: 'fixed', right: '8px', bottom: '8px', zIndex: '2147483647',
     padding: '3px 6px', borderRadius: '4px', background: 'rgba(0, 0, 0, 0.55)', color: '#fff',
-    font: '11px system-ui, sans-serif', whiteSpace: 'nowrap', pointerEvents: 'none', userSelect: 'none',
+    maxWidth: 'calc(100vw - 16px)', boxSizing: 'border-box', whiteSpace: 'normal', overflowWrap: 'break-word',
+    font: '11px system-ui, sans-serif', pointerEvents: 'none', userSelect: 'none',
   })
   document.body.append(label)
   return label

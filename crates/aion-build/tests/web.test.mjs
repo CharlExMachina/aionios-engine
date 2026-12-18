@@ -41,4 +41,20 @@ test('mount marks the title and adds one fixed label that takes no input', () =>
   assert.equal(label.style.right, '8px')
   assert.equal(label.style.bottom, '8px')
   assert.equal(label.style.pointerEvents, 'none')
+  assert.equal(label.style.maxWidth, 'calc(100vw - 16px)')
+  assert.equal(label.style.boxSizing, 'border-box')
+  assert.equal(label.style.whiteSpace, 'normal')
+  assert.equal(label.style.overflowWrap, 'break-word')
+})
+
+test('a long device line is shown whole and wraps inside the viewport', () => {
+  const body = {children: [], append(e) { this.children.push(e) }}
+  const document = {title: 'Whiskers', body, createElement: tag => ({tag, style: {}, dataset: {}})}
+  const renderer = 'ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Max with an unusually long marketing name)'
+  const label = mount({document, device: probe({navigator: {deviceMemory: 8}, gl: gl(renderer)})})
+  assert.equal(label.textContent, `Debug build · model unknown · ≥ 8 GB RAM · CPU unknown · GPU ${renderer}`)
+  assert.equal(label.style.right, '8px')
+  assert.equal(label.style.maxWidth, 'calc(100vw - 16px)')
+  assert.notEqual(label.style.whiteSpace, 'nowrap')
+  assert.equal(label.style.overflow, undefined)
 })
