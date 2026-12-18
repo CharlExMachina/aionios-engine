@@ -274,6 +274,7 @@ impl Window {
         window.center();
         window.makeKeyAndOrderFront(None);
         app.activate();
+        window.orderFrontRegardless();
         ensure!(window.isVisible(), "window failed to open");
         Ok(Self {
             app,
@@ -309,30 +310,23 @@ impl Window {
         self.format.set(Some((c.format(), gpu.id)));
     }
 
-    pub fn next_drawable(&self) -> Result<Option<Drawable>> {
+    pub fn acquire(&self) -> Result<Acquire> {
         let (format, owner) = self
             .format
             .get()
             .ok_or_else(|| anyhow::anyhow!("acquire before the layer was configured"))?;
-        let next = objc2::rc::autoreleasepool(|_| self.layer.nextDrawable());
-        Ok(next.map(|drawable| {
-            let texture = Texture::wrap(drawable.texture(), format, owner);
-            Drawable {
-                drawable,
-                frame: Frame { texture },
-            }
-        }))
-    }
-
-    pub fn acquire(&self) -> Result<Acquire> {
-        if self.format.get().is_none() {
-            anyhow::bail!("acquire before the layer was configured");
-        }
         if self.occluded() {
             return Ok(Acquire::Occluded);
         }
-        Ok(match self.next_drawable()? {
-            Some(drawable) => Acquire::Ready(drawable),
+        let next = objc2::rc::autoreleasepool(|_| self.layer.nextDrawable());
+        Ok(match next {
+            Some(drawable) => {
+                let texture = Texture::wrap(drawable.texture(), format, owner);
+                Acquire::Ready(Drawable {
+                    drawable,
+                    frame: Frame { texture },
+                })
+            }
             None => Acquire::Timeout,
         })
     }

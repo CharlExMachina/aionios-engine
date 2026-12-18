@@ -1,6 +1,10 @@
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
-    appkit::run()?;
+    if std::env::args().nth(1).as_deref() == Some("--active-cover") {
+        appkit::run_active_cover()?;
+    } else {
+        appkit::run()?;
+    }
     Ok(())
 }
 
@@ -14,16 +18,249 @@ mod appkit {
     use aion_present::device::{Device, Memory, Probe};
     use aion_present::{Key, PointerPhase, Preferences, Timed, WindowEvent};
     use anyhow::{Result, ensure};
-    use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_app_kit::{
-        NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow, NSWindowOrderingMode,
-        NSWindowStyleMask,
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
     };
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-    use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow,
+        NSWindowDidChangeOcclusionStateNotification, NSWindowOrderingMode, NSWindowStyleMask,
+        NSWorkspace, NSWorkspaceDidActivateApplicationNotification,
+    };
+    use objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSNotificationCenter, NSNotificationName, NSPoint, NSRect,
+        NSRunLoop, NSSize, NSString,
+    };
+    use std::cell::Cell;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Child, ChildStdin, Command, Stdio};
 
     const SEND_QUIT: &str = "ObjC.import('Foundation');function run(argv){var target=$.NSAppleEventDescriptor.descriptorWithProcessIdentifier(parseInt(argv[0]));var event=$.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674,0x71756974,target,-1,0);var error=Ref();var reply=event.sendEventWithOptionsTimeoutError(3,10,error);if(!reply||reply.isNil())return 'no reply';var code=reply.paramDescriptorForKeyword(0x6572726e);return (code&&!code.isNil())?'refused '+code.int32Value:'answered'}";
+    const COVER_TITLE: &str = "aion-metal active cover";
+
+    struct NoticeCount {
+        count: Cell<u32>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "AionNoticeObserver"]
+        #[ivars = NoticeCount]
+        struct NoticeObserver;
+
+        unsafe impl NSObjectProtocol for NoticeObserver {}
+
+        impl NoticeObserver {
+            #[unsafe(method(notified:))]
+            fn notified(&self, _: &AnyObject) {
+                self.ivars().count.set(self.ivars().count.get() + 1);
+            }
+        }
+    );
+
+    impl NoticeObserver {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(NoticeCount {
+                count: Cell::new(0),
+            });
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn count(&self) -> u32 {
+            self.ivars().count.get()
+        }
+    }
+
+    fn observe_notification(
+        center: &NSNotificationCenter,
+        observer: &NoticeObserver,
+        name: &NSNotificationName,
+        object: Option<&AnyObject>,
+    ) {
+        unsafe {
+            center.addObserver_selector_name_object(observer, sel!(notified:), Some(name), object);
+        }
+    }
+
+    fn unobserve_notification(center: &NSNotificationCenter, observer: &NoticeObserver) {
+        unsafe {
+            center.removeObserver(observer);
+        }
+    }
+
+    fn pump_run_loop() {
+        let run_loop = NSRunLoop::currentRunLoop();
+        let future = NSDate::distantFuture();
+        let _ = unsafe { run_loop.runMode_beforeDate(NSDefaultRunLoopMode, &future) };
+    }
+
+    fn wait_for_app_event(app: &NSApplication) {
+        let future = NSDate::distantFuture();
+        unsafe {
+            let _ = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&future),
+                NSDefaultRunLoopMode,
+                false,
+            );
+        }
+    }
+
+    struct NotificationWatch {
+        center: Retained<NSNotificationCenter>,
+        observer: Retained<NoticeObserver>,
+    }
+
+    impl NotificationWatch {
+        fn occlusion(mtm: MainThreadMarker, window: &NSWindow) -> Self {
+            let center = NSNotificationCenter::defaultCenter();
+            let observer = NoticeObserver::new(mtm);
+            observe_notification(
+                &center,
+                &observer,
+                unsafe { NSWindowDidChangeOcclusionStateNotification },
+                Some(window),
+            );
+            Self { center, observer }
+        }
+
+        fn workspace_activation(mtm: MainThreadMarker) -> Self {
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            let observer = NoticeObserver::new(mtm);
+            observe_notification(
+                &center,
+                &observer,
+                unsafe { NSWorkspaceDidActivateApplicationNotification },
+                None,
+            );
+            Self { center, observer }
+        }
+
+        fn count(&self) -> u32 {
+            self.observer.count()
+        }
+
+        fn wait_next_pumping(&self, window: &mut window::Window, before: u32) {
+            while self.count() == before {
+                pump_run_loop();
+                window.poll(|_| {});
+            }
+        }
+
+        fn wait_next(&self, before: u32) {
+            while self.count() == before {
+                pump_run_loop();
+            }
+        }
+    }
+
+    impl Drop for NotificationWatch {
+        fn drop(&mut self) {
+            unobserve_notification(&self.center, &self.observer);
+        }
+    }
+
+    struct CoverProcess {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        ready: String,
+    }
+
+    impl CoverProcess {
+        fn spawn() -> Result<Self> {
+            let exe = std::env::current_exe()?;
+            let mut child = Command::new(exe)
+                .arg("--active-cover")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()?;
+            let stdin = child.stdin.take();
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("cover helper missing stdout"))?;
+            let mut guard = Self {
+                child,
+                stdin,
+                ready: String::new(),
+            };
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let n = reader.read_line(&mut line)?;
+            ensure!(
+                n > 0 && line.starts_with("READY "),
+                "active cover helper failed before becoming ready: {line:?}"
+            );
+            guard.ready = line.trim().to_string();
+            Ok(guard)
+        }
+
+        fn ready_line(&self) -> &str {
+            &self.ready
+        }
+
+        fn was_active(&self) -> bool {
+            self.ready.contains(" active=true ")
+        }
+    }
+
+    impl Drop for CoverProcess {
+        fn drop(&mut self) {
+            self.stdin.take();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn frontmost_app() -> String {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .and_then(|app| app.localizedName().map(|n| n.to_string()))
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    pub fn run_active_cover() -> Result<()> {
+        let mut cover = window::Window::open(COVER_TITLE, 320., 200.)?;
+        let mtm = MainThreadMarker::new().unwrap();
+        let app = NSApplication::sharedApplication(mtm);
+        let cover_ns = native_window(COVER_TITLE)?;
+        let frame = cover_ns.frame();
+        cover_ns.setStyleMask(NSWindowStyleMask::Borderless);
+        cover_ns.setContentView(None);
+        cover_ns.setOpaque(true);
+        cover_ns.setFrame_display(
+            NSRect::new(
+                NSPoint::new(frame.origin.x - 8., frame.origin.y - 8.),
+                NSSize::new(frame.size.width + 16., frame.size.height + 16.),
+            ),
+            true,
+        );
+        cover_ns.makeKeyAndOrderFront(None);
+        app.activate();
+        cover_ns.orderFrontRegardless();
+        let watch = NotificationWatch::occlusion(mtm, &cover_ns);
+        if cover.occluded() {
+            watch.wait_next_pumping(&mut cover, watch.count());
+        }
+        ensure!(!cover.occluded(), "active cover window remained occluded");
+        drop(watch);
+        println!(
+            "READY pid={} active={} frontmost={}",
+            std::process::id(),
+            app.isActive(),
+            frontmost_app()
+        );
+        std::io::stdout().flush()?;
+        std::thread::spawn(|| {
+            let mut buf = [0u8; 1];
+            let _ = std::io::stdin().read(&mut buf);
+            std::process::exit(0);
+        });
+        app.run();
+        Ok(())
+    }
 
     fn key(kind: NSEventType, flags: u64, at: f64, text: &str, code: u16) -> Retained<NSEvent> {
         let text = NSString::from_str(text);
@@ -77,16 +314,13 @@ mod appkit {
             app.postEvent_atStart(&event, false);
         }
         let mut events = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !events.iter().any(|e: &Timed| e.event == WindowEvent::Quit)
-            && std::time::Instant::now() < deadline
-        {
+        while !events.iter().any(|e: &Timed| e.event == WindowEvent::Quit) {
+            wait_for_app_event(&app);
             window.poll(|e| {
                 if !matches!(e.event, WindowEvent::Focus(_)) {
                     events.push(e)
                 }
             });
-            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let (_, h) = window.points();
         let key = |key, native, down, text: &str| Timed {
@@ -122,11 +356,13 @@ mod appkit {
     }
 
     fn quits(window: &mut window::Window, how: &str) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
         let mut quits = 0;
-        while quits == 0 && Instant::now() < deadline {
+        loop {
             window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
-            std::thread::sleep(Duration::from_millis(1));
+            if quits > 0 {
+                break;
+            }
+            pump_run_loop();
         }
         window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
         ensure!(quits == 1, "{how} gave {quits} Quit events");
@@ -154,6 +390,58 @@ mod appkit {
         Ok(sender)
     }
 
+    fn opens_in_front_of_active_process() -> Result<()> {
+        let mtm = MainThreadMarker::new().unwrap();
+        let cover = CoverProcess::spawn()?;
+        let cover_was_active = cover.was_active();
+        let cover_ready = cover.ready_line().to_string();
+        let active_watch = NotificationWatch::workspace_activation(mtm);
+        let active_before = active_watch.count();
+        let title = "aion-metal front check";
+        let mut window = window::Window::open(title, 320., 200.)?;
+        ensure!(window.is_open(), "front-check window is not open");
+        let ns = native_window(title)?;
+        let occ_at_open = ns.occlusionState().0;
+        let watch = NotificationWatch::occlusion(mtm, &ns);
+        if window.occluded() {
+            watch.wait_next_pumping(&mut window, watch.count());
+        }
+        let occ_after_open = ns.occlusionState().0;
+        println!(
+            "appkit: front_check cover=[{cover_ready}] occ_at_open={occ_at_open} occ_after_open={occ_after_open}"
+        );
+        ensure!(
+            window.is_open() && !window.hidden(),
+            "window opened over active process was closed or hidden"
+        );
+        ensure!(
+            !window.occluded(),
+            "window opened over active process remained occluded"
+        );
+        let gpu = Gpu::new()?;
+        let out = display::negotiate(
+            window.screen_edr(),
+            Preferences {
+                hdr: false,
+                ..Default::default()
+            },
+        );
+        let (w, h) = window.pixels();
+        window.configure(&gpu, &display::configuration(&out, w, h)?);
+        ensure!(
+            matches!(window.acquire()?, window::Acquire::Ready(_)),
+            "window opened over active process did not report Acquire::Ready"
+        );
+        drop(watch);
+        window.close();
+        drop(window);
+        drop(cover);
+        if cover_was_active {
+            active_watch.wait_next(active_before);
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
         for (w, h) in [
             (0., 200.),
@@ -166,10 +454,23 @@ mod appkit {
                 "a {w}x{h} window opened"
             );
         }
+        let frontmost = frontmost_app();
         let dev = aion_build::dev().expect("the appkit test builds aion-build with dev");
         let title = aion_build::title(dev, "aion-metal AppKit check");
         let mut window = window::Window::open(&title, 320., 200.)?;
         ensure!(window.is_open(), "window is not open");
+        let mtm = MainThreadMarker::new().unwrap();
+        let ns = native_window(&title)?;
+        let occ_at_open = ns.occlusionState().0;
+        let watch = NotificationWatch::occlusion(mtm, &ns);
+        if window.occluded() {
+            watch.wait_next_pumping(&mut window, watch.count());
+        }
+        ensure!(!window.occluded(), "window remained occluded after open");
+        let occ_after_open = ns.occlusionState().0;
+        println!(
+            "appkit: frontmost={frontmost} occ_at_open={occ_at_open} occ_after_open={occ_after_open}"
+        );
         let before = window::host_time_us();
         translates_posted_events(&mut window)?;
         shows_the_debug_label(&mut window, dev, &title)?;
@@ -177,11 +478,12 @@ mod appkit {
             window::host_time_us() >= before,
             "host clock went backwards"
         );
-        reports_occlusion(&mut window, &title)?;
+        reports_occlusion(&mut window, &watch, &title)?;
         for hdr in [false, true] {
             presents_a_drawable(&mut window, hdr)?;
         }
         let sender = quits_on_terminate_signals_and_quit_events(&mut window)?;
+        drop(watch);
         window.close();
         ensure!(!window.is_open(), "window still open after close");
         let reply = sender.wait_with_output()?;
@@ -191,6 +493,7 @@ mod appkit {
             "close answered the quit Apple event with {reply:?}"
         );
         drop(window);
+        opens_in_front_of_active_process()?;
         Ok(())
     }
 
@@ -200,15 +503,6 @@ mod appkit {
             .iter()
             .find(|w| w.title().to_string() == title)
             .ok_or_else(|| anyhow::anyhow!("no window titled {title:?}"))
-    }
-
-    fn wait_occlusion(window: &mut window::Window, occluded: bool, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        while window.occluded() != occluded && Instant::now() < deadline {
-            window.poll(|_| {});
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        window.occluded() == occluded
     }
 
     fn assert_occluded(window: &window::Window, gpu: &Gpu, how: &str) -> Result<()> {
@@ -221,7 +515,11 @@ mod appkit {
         Ok(())
     }
 
-    fn reports_occlusion(window: &mut window::Window, title: &str) -> Result<()> {
+    fn reports_occlusion(
+        window: &mut window::Window,
+        watch: &NotificationWatch,
+        title: &str,
+    ) -> Result<()> {
         let gpu = Gpu::new()?;
         let out = display::negotiate(
             window.screen_edr(),
@@ -232,72 +530,60 @@ mod appkit {
         );
         let (w, h) = window.pixels();
         window.configure(&gpu, &display::configuration(&out, w, h)?);
+        ensure!(
+            !window.occluded(),
+            "window was occluded before occlusion test"
+        );
         let ns = native_window(title)?;
-        if wait_occlusion(window, false, Duration::from_millis(100)) {
-            let frame = ns.frame();
-            let cover_title = "aion-metal occlusion cover";
-            let mut cover = window::Window::open(
-                cover_title,
-                frame.size.width + 8.,
-                frame.size.height + 8.,
-            )?;
-            let cover_ns = native_window(cover_title)?;
-            cover_ns.setStyleMask(NSWindowStyleMask::Borderless);
-            cover_ns.setContentView(None);
-            cover_ns.setOpaque(true);
-            cover_ns.setFrame_display(
-                NSRect::new(
-                    NSPoint::new(frame.origin.x - 4., frame.origin.y - 4.),
-                    NSSize::new(frame.size.width + 8., frame.size.height + 8.),
-                ),
-                true,
-            );
-            cover_ns.orderWindow_relativeTo(NSWindowOrderingMode::Above, ns.windowNumber());
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !window.occluded() && Instant::now() < deadline {
-                cover.poll(|_| {});
-                window.poll(|_| {});
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            ensure!(
-                window.is_open() && !window.hidden(),
-                "covered window was closed or hidden"
-            );
-            assert_occluded(window, &gpu, "covered window")?;
-            cover.close();
-            drop(cover);
-            if wait_occlusion(window, false, Duration::from_millis(200)) {
-                ensure!(
-                    matches!(window.acquire()?, window::Acquire::Ready(_)),
-                    "uncovered window did not report Acquire::Ready"
-                );
-            }
-        } else {
-            ensure!(
-                window.is_open() && !window.hidden(),
-                "covered desktop window was closed or hidden"
-            );
-            assert_occluded(window, &gpu, "desktop-covered window")?;
-        }
+        let frame = ns.frame();
+        let cover_title = "aion-metal occlusion cover";
+        let before_cover = watch.count();
+        let mut cover = window::Window::open(
+            cover_title,
+            frame.size.width + 8.,
+            frame.size.height + 8.,
+        )?;
+        let cover_ns = native_window(cover_title)?;
+        cover_ns.setStyleMask(NSWindowStyleMask::Borderless);
+        cover_ns.setContentView(None);
+        cover_ns.setOpaque(true);
+        cover_ns.setFrame_display(
+            NSRect::new(
+                NSPoint::new(frame.origin.x - 4., frame.origin.y - 4.),
+                NSSize::new(frame.size.width + 8., frame.size.height + 8.),
+            ),
+            true,
+        );
+        cover_ns.orderWindow_relativeTo(NSWindowOrderingMode::Above, ns.windowNumber());
+        watch.wait_next_pumping(window, before_cover);
+        ensure!(
+            window.is_open() && !window.hidden(),
+            "covered window was closed or hidden"
+        );
+        assert_occluded(window, &gpu, "covered window")?;
+        let before_uncover = watch.count();
+        cover.close();
+        drop(cover);
+        watch.wait_next_pumping(window, before_uncover);
+        ensure!(
+            !window.occluded(),
+            "uncovered window remained reported occluded"
+        );
+        ensure!(
+            matches!(window.acquire()?, window::Acquire::Ready(_)),
+            "uncovered window did not report Acquire::Ready"
+        );
         Ok(())
     }
 
     fn acquire(window: &window::Window, which: &str) -> Result<window::Drawable> {
-        match window.acquire()? {
-            window::Acquire::Ready(d) => Ok(d),
-            window::Acquire::Occluded => {
-                ensure!(
-                    window.occluded(),
-                    "Acquire::Occluded returned for an unoccluded window"
-                );
-                window.next_drawable()?.ok_or_else(|| {
-                    anyhow::anyhow!("CAMetalLayer::nextDrawable returned nil for {which} drawable")
-                })
-            }
-            window::Acquire::Timeout => {
-                anyhow::bail!("CAMetalLayer::nextDrawable returned nil for {which} drawable")
-            }
-        }
+        let window::Acquire::Ready(drawable) = window.acquire()? else {
+            anyhow::bail!(
+                "expected Acquire::Ready for {which} drawable (occluded={})",
+                window.occluded()
+            );
+        };
+        Ok(drawable)
     }
 
     fn presents_a_drawable(window: &mut window::Window, hdr: bool) -> Result<()> {

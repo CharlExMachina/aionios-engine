@@ -16,6 +16,13 @@ const SITES: &[(&str, &str, &str)] = &[
     ("src/window.rs", "route_quit_events", "appkit"),
     ("src/window.rs", "answer_quit_event", "appkit"),
     ("src/window.rs", "report_signals_as_quit", "appkit"),
+    ("tests/appkit.rs", "appkit::NoticeObserver::new", "appkit"),
+    ("tests/appkit.rs", "appkit::observe_notification", "appkit"),
+    ("tests/appkit.rs", "appkit::unobserve_notification", "appkit"),
+    ("tests/appkit.rs", "appkit::pump_run_loop", "appkit"),
+    ("tests/appkit.rs", "appkit::wait_for_app_event", "appkit"),
+    ("tests/appkit.rs", "appkit::NotificationWatch::occlusion", "appkit"),
+    ("tests/appkit.rs", "appkit::NotificationWatch::workspace_activation", "appkit"),
     ("src/label.rs", "show_text", "appkit"),
     (
         "src/device.rs",
