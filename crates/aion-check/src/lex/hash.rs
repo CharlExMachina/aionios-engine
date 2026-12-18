@@ -259,8 +259,14 @@ impl Shell {
                 i = k;
                 continue;
             }
-            if ident_start(ch) {
+            let option = ch == '-'
+                && (i == 0 || word_start(self.at(i - 1)))
+                && (self.at(i + 1) == '-' || ident_start(self.at(i + 1)));
+            if option || ident_start(ch) {
                 let mut j = i;
+                while self.at(j) == '-' {
+                    j += 1;
+                }
                 while j < self.s.len() && (ident_char(self.s.c[j]) || self.s.c[j] == '-') {
                     j += 1;
                 }
@@ -352,6 +358,14 @@ fn block_key(head: &str) -> Option<String> {
     Some(key.trim_matches(['"', '\'']).to_string())
 }
 
+fn inline_run(s: &mut Src, start: usize, a: usize, b: usize, line: u32) {
+    let pad = " ".repeat(a - start);
+    let inner = shell_from(&format!("{pad}{}", s.slice(a, b)), line, false);
+    s.comments.extend(inner.comments);
+    s.tokens.extend(inner.tokens);
+    s.splice(a, &inner.code[pad.len()..]);
+}
+
 pub(crate) fn yaml(text: &str) -> Lexed {
     let mut s = Src::new(text);
     let mut i = 0;
@@ -361,6 +375,8 @@ pub(crate) fn yaml(text: &str) -> Lexed {
         let start = i;
         let mut fresh = true;
         let mut last = i;
+        let mut scalar: Option<(usize, u32)> = None;
+        let mut run = false;
         while i < s.len() && s.c[i] != '\n' {
             let ch = s.c[i];
             if ch == ' ' || ch == '\t' {
@@ -375,6 +391,7 @@ pub(crate) fn yaml(text: &str) -> Lexed {
             }
             if fresh && (ch == '\'' || ch == '"') {
                 let j = scalar_end(&s, i, ch);
+                scalar = Some((i, line));
                 line += s.lines(i, j);
                 i = j;
                 last = j;
@@ -383,7 +400,15 @@ pub(crate) fn yaml(text: &str) -> Lexed {
             }
             let next = s.at(i + 1);
             let gap = next == '\0' || next.is_whitespace() || (flow > 0 && ",]}".contains(next));
-            if gap && (ch == ':' || (fresh && (ch == '-' || ch == '?'))) {
+            if gap && ch == ':' {
+                if let Some((a, at)) = scalar.take() {
+                    let key = s.slice(a, i);
+                    let key = key.trim().trim_matches(['"', '\'']);
+                    run = flow == 0 && key == "run";
+                    s.tok_at(T::Ident, key.to_string(), at, a);
+                }
+                fresh = true;
+            } else if gap && fresh && (ch == '-' || ch == '?') {
                 fresh = true;
             } else if fresh && (ch == '[' || ch == '{') {
                 flow += 1;
@@ -393,6 +418,9 @@ pub(crate) fn yaml(text: &str) -> Lexed {
                 flow -= 1;
                 fresh = false;
             } else {
+                if fresh {
+                    scalar = Some((i, line));
+                }
                 fresh = false;
             }
             i += 1;
@@ -425,6 +453,10 @@ pub(crate) fn yaml(text: &str) -> Lexed {
                 s.splice(a, &inner.code);
             }
             line += rows;
+        } else if let Some((a, at)) = scalar.filter(|_| run && flow == 0)
+            && !matches!(s.c[a], '\'' | '"')
+        {
+            inline_run(&mut s, start, a, last, at);
         }
         line += 1;
         i = next;

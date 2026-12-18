@@ -1,8 +1,9 @@
 use super::crate_dir;
 use super::syntax::{Meta, attrs, lists};
-use crate::files::{Kind, Tree};
-use crate::lex::{T, Tok, rust};
-use crate::{Finding, Rule, policy};
+use crate::files::{Kind, Tree, Unit};
+use crate::lex::{T, Tok, rust, shell};
+use crate::{Finding, Rule, json, manifest, policy};
+use std::collections::BTreeSet;
 
 const MISSING_DOCS: &str = concat!("missing", "_docs");
 const DEPR_ATTR: &str = concat!("depre", "cated");
@@ -19,7 +20,101 @@ fn silences(t: &[Tok]) -> bool {
     lists(t).any(|m| reduces(&m))
 }
 
+fn rerun_flag(x: &Tok) -> bool {
+    x.kind == T::Ident
+        && (policy::RERUN_FLAGS.contains(&x.text.as_str())
+            || x.text.starts_with(policy::RERUN_FLAG_PREFIX))
+}
+
+fn rerun(x: &Tok) -> bool {
+    rerun_flag(x) || (x.kind == T::Str && shell(&x.text).tokens.iter().any(rerun_flag))
+}
+
+fn test_js(u: &Unit) -> bool {
+    u.kind == Kind::Js
+        && (u.test
+            || policy::TEST_RUNNER_CONFIGS
+                .iter()
+                .any(|c| u.name().starts_with(c)))
+}
+
+fn named(x: &Tok, list: &[&str], kinds: &[T]) -> bool {
+    kinds.contains(&x.kind) && list.contains(&x.text.as_str())
+}
+
+fn truthy(x: &Tok) -> bool {
+    match x.kind {
+        T::Ident => x.text == "true",
+        T::Str => !x.text.is_empty(),
+        T::Num => x.text != "0",
+        _ => false,
+    }
+}
+
+fn masks(t: &[Tok], k: usize) -> bool {
+    let x = &t[k];
+    let ident = [T::Ident];
+    let key = [T::Ident, T::Str];
+    let member = k > 0 && t[k - 1].punct('.');
+    let keyed = t.get(k + 1).is_some_and(|n| n.punct(':'));
+    let called = t.get(k + 1).is_some_and(|n| n.punct('('));
+    let on_test = k > 1 && named(&t[k - 2], policy::TEST_CALLEES, &ident);
+    let retry =
+        named(x, policy::RETRY_PROPERTIES, &key) && (keyed || (member && x.kind == T::Ident));
+    let skip_call = named(x, policy::SKIP_CALLS, &ident) && member && on_test && called;
+    let skip_option = named(x, policy::SKIP_OPTIONS, &key)
+        && !member
+        && keyed
+        && t.get(k + 2).is_some_and(truthy);
+    retry || skip_call || skip_option
+}
+
+fn masked(tree: &Tree, out: &mut Vec<Finding>) {
+    for u in &tree.units {
+        let t = &u.lexed.tokens;
+        if test_js(u) {
+            for k in 0..t.len() {
+                if masks(t, k) {
+                    out.push(Finding::new(Rule::Suppress, &u.path, t[k].line));
+                }
+            }
+        }
+        if matches!(u.kind, Kind::Shell | Kind::Yaml) {
+            for x in t.iter().filter(|x| rerun(x)) {
+                out.push(Finding::new(Rule::Suppress, &u.path, x.line));
+            }
+        }
+        if u.kind == Kind::Yaml && u.path.starts_with(policy::WORKFLOWS) {
+            for x in t.iter().filter(|x| x.ident(policy::CONTINUE_ON_ERROR)) {
+                out.push(Finding::new(Rule::Suppress, &u.path, x.line));
+            }
+        }
+        if u.kind == Kind::Toml && u.name() == policy::NEXTEST_CONFIG {
+            let lines: BTreeSet<u32> = manifest::parse(t)
+                .entries
+                .iter()
+                .filter(|e| e.key.iter().any(|p| p == policy::NEXTEST_RETRIES))
+                .map(|e| e.line)
+                .collect();
+            for line in lines {
+                out.push(Finding::new(Rule::Suppress, &u.path, line));
+            }
+        }
+        if u.name() == "package.json"
+            && let Ok(parsed) = json::parse(&u.bytes)
+            && let Some(json::Value::Obj(scripts)) = parsed.value.get("scripts")
+        {
+            for (text, line) in scripts.iter().filter_map(|(_, v)| v.str()) {
+                if shell(text).tokens.iter().any(rerun) {
+                    out.push(Finding::new(Rule::Suppress, &u.path, line));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
+    masked(tree, out);
     for u in tree.rust() {
         let t = &u.lexed.tokens;
         for a in attrs(t) {

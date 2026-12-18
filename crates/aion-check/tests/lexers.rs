@@ -311,6 +311,8 @@ fn yaml_lexed() {
         p,
         "run: |\n  echo '# a' \"# b\" ${{ c }}\n  d=$#\n  cat <<'E'\n  # e\n  E\n",
     );
+    t.plant(p, "steps:\n  - run: echo a;#b\n", &[2]);
+    t.control(p, "steps:\n  - run: echo '#a' \"#b\" c#d ${{ e }}\n");
     t.control("x.yaml", "a: b\n");
 }
 
