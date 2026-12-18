@@ -188,7 +188,7 @@ pub fn scan(
         "1",
     ]);
     if s.width * s.height >= 1_000_000 {
-        let version = output(job, ffmpeg(job).arg("-version"), 65536)?;
+        let version = output(ffmpeg(job).arg("-version"), 65536)?;
         if String::from_utf8_lossy(&version)
             .split_whitespace()
             .nth(2)
@@ -204,7 +204,7 @@ pub fn scan(
             cmd.args(["-thread_queue_size", "1"]);
         }
     }
-    let mut worker = Worker::spawn(cmd.args(["-f", "rawvideo", "pipe:1"]), job, false, true)?;
+    let mut worker = Worker::spawn(cmd.args(["-f", "rawvideo", "pipe:1"]), false, true)?;
     let mut source = worker.output.take().unwrap();
     let mut bytes = vec![0; s.frame_bytes()];
     let mut peak = Vec::new();
@@ -244,7 +244,6 @@ pub fn scan(
             fall = average;
             stat.brightest_average_frame = i;
         }
-        worker.progress();
     }
     ensure!(source.read(&mut [0u8; 1])? == 0, "extra decoded HDR data");
     worker.finish()?;
@@ -285,7 +284,6 @@ pub fn still(job: &Path, movie: &str, index: u64, path: &str, s: &Settings) -> R
             "rawvideo",
             "pipe:1",
         ]),
-        job,
         false,
         true,
     )?;

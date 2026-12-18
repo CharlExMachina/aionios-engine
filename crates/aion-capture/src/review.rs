@@ -188,7 +188,7 @@ pub fn review(
         "+faststart",
         &clip,
     ]);
-    execute(&job, &mut command)?;
+    execute(&mut command)?;
     let indices = match match_info {
         Match::Exact { frame } => vec![frame.index],
         Match::Bracketed { before, after } => vec![before.index, after.index],

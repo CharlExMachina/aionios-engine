@@ -8,14 +8,12 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 const BASIC: [&str; 2] = ["--size", "192x108"];
 const MAIN10: [&str; 2] = ["libx265", "hevc_videotoolbox"];
-const GRACE: Duration = Duration::from_secs(10);
 
 fn ffmpeg_without_main_10() {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -62,6 +60,7 @@ struct Job {
     child: Child,
     stdout: mpsc::Receiver<Vec<u8>>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    line: mpsc::Receiver<()>,
     closed: mpsc::Receiver<()>,
     reaped: bool,
 }
@@ -78,6 +77,7 @@ impl Job {
             let _ = sender.send(bytes);
         });
         let stderr = Arc::new(Mutex::new(Vec::new()));
+        let (first, line) = mpsc::channel();
         let (done, closed) = mpsc::channel();
         let sink = stderr.clone();
         thread::spawn(move || {
@@ -85,7 +85,13 @@ impl Job {
             loop {
                 match err.read(&mut chunk).unwrap() {
                     0 => break,
-                    n => sink.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    n => {
+                        let mut all = sink.lock().unwrap();
+                        all.extend_from_slice(&chunk[..n]);
+                        if all.contains(&b'\n') {
+                            let _ = first.send(());
+                        }
+                    }
                 }
             }
             let _ = done.send(());
@@ -95,6 +101,7 @@ impl Job {
             child,
             stdout,
             stderr,
+            line,
             closed,
             reaped: false,
         }
@@ -107,42 +114,18 @@ impl Job {
         line.split_whitespace().nth(1).map(str::to_owned)
     }
 
-    fn started(&self, limit: Duration) -> String {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(id) = self.id() {
-                return id;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "aionios capture printed no job ID within {limit:?}"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+    fn started(&self) -> String {
+        self.line
+            .recv()
+            .expect("aionios capture closed stderr before it printed a job ID");
+        self.id().unwrap()
     }
 
-    fn exit(&mut self, limit: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                self.reaped = true;
-                return Some(status);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn finish(mut self, limit: Duration) -> Output {
-        let status = self
-            .exit(limit)
-            .unwrap_or_else(|| panic!("aionios capture did not finish within {limit:?}"));
-        self.closed.recv_timeout(GRACE).unwrap_or_else(|_| {
-            panic!("a process started by aionios capture still holds its stderr {GRACE:?} after it exited")
-        });
-        let stdout = self.stdout.recv_timeout(GRACE).unwrap();
+    fn finish(mut self) -> Output {
+        let status = self.child.wait().unwrap();
+        self.reaped = true;
+        self.closed.recv().unwrap();
+        let stdout = self.stdout.recv().unwrap();
         let stderr = self.stderr.lock().unwrap().clone();
         Output {
             status,
@@ -157,15 +140,17 @@ impl Drop for Job {
         if self.reaped {
             return;
         }
-        if let Some(id) = self.id() {
-            let _ = support::aionios(&self.root)
-                .args(["capture", "cancel", &id])
-                .output();
+        match self.id() {
+            Some(id) => {
+                let _ = support::aionios(&self.root)
+                    .args(["capture", "cancel", &id])
+                    .output();
+            }
+            None => {
+                let _ = self.child.kill();
+            }
         }
-        if self.exit(GRACE).is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        let _ = self.child.wait();
     }
 }
 
@@ -216,7 +201,7 @@ impl Context {
     }
 
     fn ask_with(&self, cmd: Command, args: &[&str], fault: &str, success: bool) -> Value {
-        let out = Job::start(&self.root, cmd).finish(Duration::from_secs(40));
+        let out = Job::start(&self.root, cmd).finish();
         assert_eq!(
             out.status.success(),
             success,
@@ -333,12 +318,27 @@ fn an_unverified_outcome_completes_but_fails(c: &mut Context) {
 }
 
 fn a_running_take_can_be_cancelled(c: &mut Context) {
-    let job = Job::start(&c.root, c.command(&BASIC, "stall"));
-    let id = job.started(GRACE);
+    let job = Job::start(&c.root, c.command(&BASIC, "hang"));
+    let id = job.started();
     assert_eq!(c.ask(&["cancel", &id], "", true)["state"], "cancelling");
-    let out = job.finish(GRACE);
+    let out = job.finish();
     assert_eq!(support::json(&out)["state"], "cancelled");
     assert_eq!(c.ask(&["wait", &id], "", false)["state"], "cancelled");
+}
+
+fn a_take_whose_owner_died_is_reported(c: &mut Context) {
+    let mut job = Job::start(&c.root, c.command(&BASIC, "hang"));
+    let id = job.started();
+    job.child.kill().unwrap();
+    assert!(!job.finish().status.success());
+    for action in ["wait", "cancel"] {
+        let stopped = c.ask(&[action, &id], "", false);
+        assert!(
+            error(&stopped).contains("owner stopped"),
+            "{action}: {stopped}"
+        );
+    }
+    assert_eq!(c.ask(&["status", &id], "", true)["state"], "running");
 }
 
 fn damaged_artifacts_are_refused(c: &mut Context) {
@@ -513,6 +513,7 @@ fn main() {
             stream_faults_fail_without_a_movie,
             an_unverified_outcome_completes_but_fails,
             a_running_take_can_be_cancelled,
+            a_take_whose_owner_died_is_reported,
             damaged_artifacts_are_refused,
             invalid_requests_are_refused,
             an_srgb_only_adapter_records_srgb_with_a_reason,

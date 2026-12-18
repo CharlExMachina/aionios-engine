@@ -1,14 +1,14 @@
 use crate::{
     Settings,
     media::{ffmpeg, probe},
-    process::{Worker, output},
+    process::{INTERRUPT, Worker, output},
     project::read_json,
     timeline::Frame,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{fs, io::Write, path::Path, process::Command, sync::atomic::Ordering};
 
 pub mod measure;
 
@@ -75,8 +75,8 @@ pub fn negotiate(job: &Path, settings: &mut Settings, adapter_hdr: bool) -> Resu
         settings,
         adapter_hdr,
         || {
-            let listing = output(job, ffmpeg(job).arg("-encoders"), 2_000_000)?;
-            let help = output(job, ffmpeg(job).args(["-h", "full"]), 4_000_000)?;
+            let listing = output(ffmpeg(job).arg("-encoders"), 2_000_000)?;
+            let help = output(ffmpeg(job).args(["-h", "full"]), 4_000_000)?;
             let help = String::from_utf8_lossy(&help);
             Ok(Toolchain {
                 encoders: String::from_utf8_lossy(&listing)
@@ -90,7 +90,7 @@ pub fn negotiate(job: &Path, settings: &mut Settings, adapter_hdr: bool) -> Resu
         |s| {
             let result = ramp(job, s);
             let _ = fs::remove_file(job.join("probe.tmp.mp4"));
-            ensure!(!job.join("cancel").exists(), "capture cancelled");
+            ensure!(!INTERRUPT.load(Ordering::Relaxed), "capture cancelled");
             Ok(result)
         },
     )
@@ -233,7 +233,7 @@ pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
         "passthrough",
         file,
     ]);
-    let mut worker = Worker::spawn(&mut cmd, job, true, false)?;
+    let mut worker = Worker::spawn(&mut cmd, true, false)?;
     if live {
         let mut black = vec![0; s.frame_bytes()];
         let (y, uv) = black.split_at_mut(s.frame_bytes() / 3 * 2);
@@ -243,7 +243,6 @@ pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
             }
         }
         worker.input.as_mut().unwrap().write_all(&black)?;
-        worker.progress();
     }
     Ok(worker)
 }
@@ -300,7 +299,6 @@ fn ramp(job: &Path, s: &Settings) -> Result<()> {
     }
     encoder.finish()?;
     let probe: Value = serde_json::from_slice(&output(
-        job,
         probe(job).args(["-show_streams", "-of", "json", file]),
         131072,
     )?)?;
@@ -311,7 +309,6 @@ fn ramp(job: &Path, s: &Settings) -> Result<()> {
         "unexpected HDR pre-roll or timestamps"
     );
     let raw = output(
-        job,
         ffmpeg(job).args([
             "-i",
             file,

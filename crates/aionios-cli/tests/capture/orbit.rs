@@ -2,8 +2,7 @@ use serde_json::{Value, json};
 use std::f64::consts::TAU;
 use std::io::{self, BufRead, StdinLock, StdoutLock, Write};
 use std::path::Path;
-use std::time::Duration;
-use std::{env, fs, thread};
+use std::{env, fs};
 
 const TAPE: &[u8] = b"orbit/1\n120\n";
 const LIVE: [(u64, u64, u16); 6] = [
@@ -118,6 +117,10 @@ pub fn adapter() {
     let settings = &request["settings"];
     let sound = settings["scene"] != "silent";
     let fault = env::var("TEST_FAULT").unwrap();
+    if fault == "hang" {
+        io::copy(&mut link.input, &mut io::sink()).unwrap();
+        return;
+    }
     let hdr = settings["output"]["signal"] == "pq2020";
     if hdr {
         if fault == "unsupported" {
@@ -155,9 +158,6 @@ pub fn adapter() {
     let stride = schedule["stride"].as_u64().unwrap();
     let frames = schedule["frames"].as_u64().unwrap();
     for index in 0..frames {
-        if fault == "stall" {
-            thread::sleep(Duration::from_secs(60));
-        }
         if index == 2 && fault == "missing" {
             std::process::exit(1);
         }

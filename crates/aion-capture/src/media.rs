@@ -76,7 +76,7 @@ pub fn encoder(job: &Path, settings: &Settings, s: &Schedule) -> Result<Worker> 
         "passthrough",
         "pictures.tmp.mp4",
     ]);
-    Worker::spawn(&mut cmd, job, true, false)
+    Worker::spawn(&mut cmd, true, false)
 }
 pub fn intermediate(s: &Schedule, settings: &Settings) -> &'static str {
     match s.clock {
@@ -145,7 +145,7 @@ pub fn mux(job: &Path, s: &Schedule, settings: &Settings) -> Result<()> {
         "+faststart",
         "movie.tmp.mp4",
     ]);
-    let result = execute(job, &mut mux);
+    let result = execute(&mut mux);
     let _ = fs::remove_file(job.join("timing.tmp.txt"));
     result
 }
@@ -154,7 +154,6 @@ fn audio(job: &Path, movie: &str, samples: u64, expected_sound: bool) -> Result<
     let mut pcm = BufReader::new(File::open(job.join("audio.f32"))?);
     let mut decoder = Worker::spawn(
         ffmpeg(job).args(["-i", movie, "-map", "0:a:0", "-f", "f32le", "pipe:1"]),
-        job,
         false,
         true,
     )?;
@@ -187,7 +186,6 @@ fn audio(job: &Path, movie: &str, samples: u64, expected_sound: bool) -> Result<
             cross += x * y;
         }
         remaining -= n as u64;
-        decoder.progress();
     }
     let mut pad = Vec::new();
     decoded.take(4097).read_to_end(&mut pad)?;
@@ -226,7 +224,6 @@ pub fn verify(
     expected_sound: bool,
 ) -> Result<Value> {
     let data = output(
-        job,
         probe(job).args(["-show_streams", "-of", "json", movie]),
         131072,
     )?;
@@ -302,7 +299,6 @@ pub fn verify(
             "default=nw=1:nk=0",
             movie,
         ]),
-        job,
         false,
         true,
     )?;
@@ -314,7 +310,6 @@ pub fn verify(
                 "invalid presentation timestamp on frame {count}"
             );
             count += 1;
-            probe_frames.progress();
         }
     }
     probe_frames.finish()?;
@@ -343,19 +338,16 @@ pub fn still(job: &Path, movie: &str, index: u64, path: &str, settings: &Setting
     if settings.hdr() {
         return crate::hdr::measure::still(job, movie, index, path, settings);
     }
-    execute(
-        job,
-        ffmpeg(job).args([
-            "-i",
-            movie,
-            "-vf",
-            &format!("select=eq(n\\,{index})"),
-            "-frames:v",
-            "1",
-            "-an",
-            path,
-        ]),
-    )?;
+    execute(ffmpeg(job).args([
+        "-i",
+        movie,
+        "-vf",
+        &format!("select=eq(n\\,{index})"),
+        "-frames:v",
+        "1",
+        "-an",
+        path,
+    ]))?;
     ensure!(fs::metadata(job.join(path))?.len() > 0, "empty picture");
     Ok(())
 }

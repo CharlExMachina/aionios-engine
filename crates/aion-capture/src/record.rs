@@ -62,17 +62,20 @@ fn line<T: for<'a> Deserialize<'a>>(stream: &mut impl BufRead, limit: usize) -> 
     }
     Ok(serde_json::from_value(value)?)
 }
+pub(crate) const OWNER: &str = "owner.lock";
 fn status(job: &Path, id: &str, phase: &str, n: u64, total: u64) -> Result<()> {
     write_json(
         &job.join("status.json"),
         &json!({"id":id,"state":"running","pid":std::process::id(),"phase":phase,"frames":n,"total":total}),
     )
 }
-fn cancelled(job: &Path) -> bool {
-    INTERRUPT.load(Ordering::Relaxed) || job.join("cancel").exists()
+fn cancelled() -> bool {
+    INTERRUPT.load(Ordering::Relaxed)
 }
 pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
     let (id, job) = project.new_job()?;
+    let owner = File::create(job.join(OWNER))?;
+    owner.lock()?;
     status(&job, &id, "preparing", 0, 0)?;
     eprintln!("capture {id} · {}", job.display());
     let hdr = project
@@ -83,7 +86,7 @@ pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
         .and_then(|()| run(project, &req, &id, &job))
         .or_else(|e| {
             if let Some(reason) = e.downcast_ref::<hdr::Unavailable>()
-                && !cancelled(&job)
+                && !cancelled()
             {
                 req.settings
                     .output
@@ -98,11 +101,7 @@ pub fn capture(project: &Project, mut req: Request) -> Result<Value> {
             Ok(value)
         }
         Err(error) => {
-            let state = if cancelled(&job) {
-                "cancelled"
-            } else {
-                "failed"
-            };
+            let state = if cancelled() { "cancelled" } else { "failed" };
             for file in [
                 "movie.tmp.mp4",
                 "pictures.tmp.mp4",
@@ -132,7 +131,7 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
         .map_or(&project.module.adapter, |h| &h.adapter);
     let mut cmd = Command::new(&args[0]);
     cmd.current_dir(&project.root).args(&args[1..]);
-    let mut adapter = Worker::spawn(&mut cmd, job, true, true)?;
+    let mut adapter = Worker::spawn(&mut cmd, true, true)?;
     let mut stream = BufReader::with_capacity(65536, adapter.output.take().unwrap());
     let request = json!({"schema":1,"id":id,"directory":job,"settings":settings,"replay":req.replay,"parent":req.parent});
     write_json(&job.join("request.json"), &request)?;
@@ -173,8 +172,6 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
                 .context("truncated live HDR frame")?;
             hdr::validate_p010(&data)?;
             encoder.input.as_mut().unwrap().write_all(&data)?;
-            encoder.progress();
-            adapter.progress();
             submitted.push((pic.tick, pts));
             if pic.index.is_multiple_of(60) {
                 status(job, id, "observing", pic.index + 1, 0)?;
@@ -263,7 +260,6 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
         let mut encoder = media::encoder(job, settings, s)?;
         let mut indices = BufWriter::new(File::create(job.join("frames.jsonl"))?);
         let mut raster = vec![0u8; settings.frame_bytes()];
-        let mut last_status = Instant::now();
         let rendering = Instant::now();
         for i in 0..s.frames {
             let tick = s.tick(i).context("invalid fixed timeline")?;
@@ -280,7 +276,6 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
             stream
                 .read_exact(&mut raster)
                 .with_context(|| format!("short raster frame {i} at tick {tick}"))?;
-            adapter.progress();
             if settings.hdr() {
                 hdr::validate_p010(&raster)?;
             }
@@ -291,7 +286,6 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
                 .unwrap()
                 .write_all(&raster)
                 .with_context(|| format!("encoder rejected frame {i} at tick {tick}"))?;
-            encoder.progress();
             let frame = Frame {
                 index: i,
                 tick,
@@ -308,11 +302,9 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
             };
             serde_json::to_writer(&mut indices, &frame)?;
             indices.write_all(b"\n")?;
-            if last_status.elapsed().as_millis() >= 500 || i == 0 {
-                ensure!(!cancelled(job), "capture cancelled");
+            if i.is_multiple_of(60) {
                 indices.flush()?;
                 status(job, id, "rendering", i + 1, s.frames)?;
-                last_status = Instant::now();
             }
         }
         indices.flush()?;
@@ -402,7 +394,7 @@ fn run(project: &Project, req: &Request, id: &str, job: &Path) -> Result<Value> 
         files,
         result: result.clone(),
     };
-    ensure!(!cancelled(job), "capture cancelled");
+    ensure!(!cancelled(), "capture cancelled");
     write_json(&job.join("manifest.tmp.json"), &manifest)?;
     fs::rename(job.join("movie.tmp.mp4"), job.join("movie.mp4"))?;
     fs::rename(job.join("manifest.tmp.json"), job.join("manifest.json"))?;
