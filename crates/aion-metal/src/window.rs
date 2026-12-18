@@ -735,7 +735,6 @@ impl Screen {
         window.center();
         window.makeKeyAndOrderFront(None);
         app.activate();
-        crate::fatal::yield_to_the_watcher(&app);
         window.orderFrontRegardless();
         ensure!(window.isVisible(), "window failed to open");
         Ok(Self {

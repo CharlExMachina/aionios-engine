@@ -16,6 +16,7 @@ const LOGS: &str = "Library/Logs/Die";
 const KEPT: usize = 5;
 const CAP: usize = 256 * 1024;
 const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
+const ALERT: &str = "AIONIOS_FATAL_ALERT";
 const MISSING: &str = "Error: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
 
 struct Ended {
@@ -678,6 +679,34 @@ fn a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none() {
         (Some(0), Vec::new(), Vec::new())
     );
     assert!(!home.join("Library").exists());
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_handed_alert_runs_no_main_and_arms_nothing_whatever_the_watcher_left_it() {
+    let binary = common::client(false, "handed").bin("die");
+    let home = scratch("handed");
+    let exe = bundled(&binary, &home);
+    let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
+    let alert = (ALERT, OsString::from(MISSING));
+    let left = [
+        alert.clone(),
+        ("AIONIOS_FATAL_ALERT_LOG", log.clone().into()),
+        (WATCHER, format!("{}:1:player", std::process::id()).into()),
+        ("AIONIOS_FATAL_LOG", log.into()),
+    ];
+    for env in [&[alert][..], &left] {
+        let handed = run(&exe, &home, "marker", None, Stdio::null(), env);
+        assert_eq!(
+            (
+                handed.status.code(),
+                String::from_utf8_lossy(&handed.stdout)
+            ),
+            (Some(0), "".into()),
+            "{env:?}"
+        );
+        assert!(!home.join("Library").exists(), "{env:?}");
+    }
     fs::remove_dir_all(&home).unwrap();
 }
 

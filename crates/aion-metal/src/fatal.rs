@@ -1,13 +1,14 @@
 use crate::device::read_sysctl_string;
 use crate::window::{cargo_test_driver, exit_without_handlers, wait_for_exit, watch_exit};
 use aion_build::Dev;
+use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
-    NSRunningApplication, NSWorkspace,
+    NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSString, NSURL};
 use std::backtrace::Backtrace;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -18,11 +19,14 @@ use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, parent_id};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MARK: &str = "aionios-fatal 1";
 const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
 const LOG: &str = "AIONIOS_FATAL_LOG";
+const ALERT: &str = "AIONIOS_FATAL_ALERT";
+const ALERT_LOG: &str = "AIONIOS_FATAL_ALERT_LOG";
 const RUN: &str = "run-";
 const SUFFIX: &str = ".log";
 const KEPT: usize = 5;
@@ -42,6 +46,10 @@ const REVEAL: &str = "Show Log";
 static START: extern "C" fn() = start;
 
 extern "C" fn start() {
+    if let Some(text) = std::env::var_os(ALERT) {
+        show_the_handed_alert(text);
+        exit_without_handlers(0)
+    }
     match std::env::var_os(WATCHER) {
         None => arm(),
         Some(marker) => match role(&marker, pipe_of(io::stdin().as_fd())) {
@@ -526,12 +534,6 @@ fn report_panics_with_backtraces(log: File, onto_stderr: bool) {
     }));
 }
 
-pub(crate) fn yield_to_the_watcher(app: &NSApplication) {
-    if let Some(id) = NSRunningApplication::currentApplication().bundleIdentifier() {
-        app.yieldActivationToApplicationWithBundleIdentifier(&id);
-    }
-}
-
 fn inherited() -> Option<Saved> {
     let path = PathBuf::from(std::env::var_os(LOG)?);
     let file = File::from(io::stderr().as_fd().try_clone_to_owned().ok()?);
@@ -545,19 +547,62 @@ fn inherited() -> Option<Saved> {
 }
 
 fn record(game: u32, audience: Audience) -> Option<()> {
-    let (_, app) = located(&std::env::current_exe().ok()?)?;
+    let (exe, app) = located(&std::env::current_exe().ok()?)?;
     let saved = inherited();
     let exit = watch_exit(game).ok()?;
     signal_ready().ok()?;
     let ending = ending(wait_for_exit(&exit).ok()?);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let (notice, _published) = conclude(&app, ending, saved.as_ref(), home.as_deref());
-    if let Some(notice) = notice
-        && alerts(audience)
-    {
-        objc2::rc::autoreleasepool(|_| present(&notice));
+    notice
+        .filter(|_| alerts(audience))
+        .and_then(|notice| hand_off(&exe, &notice))
+}
+
+fn hand_off(exe: &Path, notice: &Notice) -> Option<()> {
+    let bundle = exe.ancestors().nth(3)?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&bundle.to_string_lossy()));
+    let (launched, answer) = mpsc::channel();
+    let done = RcBlock::new(move |_: *mut NSRunningApplication, _: *mut NSError| {
+        let _ = launched.send(());
+    });
+    NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+        &url,
+        &handed(notice),
+        Some(&done),
+    );
+    answer.recv().ok()
+}
+
+fn handed(notice: &Notice) -> Retained<NSWorkspaceOpenConfiguration> {
+    let mut names = vec![NSString::from_str(ALERT)];
+    let mut values = vec![NSString::from_str(&notice.body)];
+    if let Some(log) = &notice.reveal {
+        names.push(NSString::from_str(ALERT_LOG));
+        values.push(NSString::from_str(&log.to_string_lossy()));
     }
+    let names: Vec<&NSString> = names.iter().map(|name| &**name).collect();
+    let configuration = NSWorkspaceOpenConfiguration::configuration();
+    configuration.setCreatesNewApplicationInstance(true);
+    configuration.setPromptsUserIfNeeded(false);
+    configuration.setEnvironment(&NSDictionary::from_retained_objects(&names, &values));
+    configuration
+}
+
+fn show_the_handed_alert(text: OsString) -> Option<()> {
+    let (exe, app) = located(&std::env::current_exe().ok()?)?;
+    alerts(audience(launch(&exe))).then_some(())?;
+    let notice = relayed(&app, &text, std::env::var_os(ALERT_LOG));
+    objc2::rc::autoreleasepool(|_| present(&notice));
     Some(())
+}
+
+fn relayed(app: &str, text: &OsStr, log: Option<OsString>) -> Notice {
+    Notice {
+        title: title(app),
+        body: text.to_string_lossy().into_owned(),
+        reveal: log.map(PathBuf::from),
+    }
 }
 
 fn conclude(
@@ -669,10 +714,14 @@ fn notice(app: &str, ending: Ending, log: &str, record: FatalRecord<'_>) -> Opti
         FatalRecord::Unsaved => (UNSAVED.to_string(), None),
     };
     Some(Notice {
-        title: format!("{app} stopped because of an error"),
+        title: title(app),
         body: format!("{}\n\n{place}", cause.as_deref().unwrap_or(INTERNAL)),
         reveal,
     })
+}
+
+fn title(app: &str) -> String {
+    format!("{app} stopped because of an error")
 }
 
 fn alert(mtm: MainThreadMarker, notice: &Notice) -> Retained<NSAlert> {
@@ -694,7 +743,6 @@ fn present(notice: &Notice) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
-    app.activate();
     let alert = alert(mtm, notice);
     alert.layout();
     alert.window().orderFrontRegardless();
@@ -1033,6 +1081,34 @@ mod tests {
                 reveal: None,
             })
         );
+    }
+
+    #[test]
+    fn a_failed_exit_hands_its_alert_to_a_new_activated_instance_without_prompts() {
+        let log = Path::new("/Users/p/Library/Logs/Die/run-2026-12-18T180116Z-4821.log");
+        for reveal in [Some(log.to_path_buf()), None] {
+            let notice = Notice {
+                title: TITLE.into(),
+                body: format!("{CAUSE} é😀\n\nThe log is at ~/Library/Logs/Die/run.log."),
+                reveal,
+            };
+            let configuration = handed(&notice);
+            assert!(configuration.createsNewApplicationInstance());
+            assert!(configuration.activates());
+            assert!(!configuration.promptsUserIfNeeded());
+            let environment = configuration.environment();
+            let value = |name: &str| {
+                environment
+                    .objectForKey(&NSString::from_str(name))
+                    .map(|value| OsString::from(value.to_string()))
+            };
+            assert_eq!(
+                environment.count(),
+                1 + usize::from(notice.reveal.is_some())
+            );
+            let text = value(ALERT).unwrap();
+            assert_eq!(relayed("Die", &text, value(ALERT_LOG)), notice);
+        }
     }
 
     #[test]
