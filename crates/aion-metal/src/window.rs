@@ -373,7 +373,7 @@ fn next_drawable(layer: &CAMetalLayer) -> Result<Retained<ProtocolObject<dyn CAM
     })
 }
 
-fn cargo_test_driver(
+pub(crate) fn cargo_test_driver(
     _: Dev,
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     exe: &Path,
@@ -413,7 +413,7 @@ fn end_with(_: Dev, driver: u32) -> Result<()> {
         .name("aion-metal driver".into())
         .spawn(move || {
             let reason = match wait_for_exit(&exit) {
-                Ok(()) => format!("its driver, pid {driver}, exited"),
+                Ok(_) => format!("its driver, pid {driver}, exited"),
                 Err(e) => format!("its driver, pid {driver}, cannot be watched: {e}"),
             };
             let _ = writeln!(io::stderr(), "aion-metal: offscreen run ends: {reason}");
@@ -422,16 +422,16 @@ fn end_with(_: Dev, driver: u32) -> Result<()> {
     Ok(())
 }
 
-fn exit_without_handlers(status: i32) -> ! {
+pub(crate) fn exit_without_handlers(status: i32) -> ! {
     unsafe { libc::_exit(status) }
 }
 
-fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
+pub(crate) fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
     let change = libc::kevent {
         ident: pid as libc::uintptr_t,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD,
-        fflags: libc::NOTE_EXIT,
+        fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
         data: 0,
         udata: std::ptr::null_mut(),
     };
@@ -456,7 +456,7 @@ fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
     }
 }
 
-fn wait_for_exit(queue: &OwnedFd) -> io::Result<()> {
+pub(crate) fn wait_for_exit(queue: &OwnedFd) -> io::Result<i32> {
     let mut event = libc::kevent {
         ident: 0,
         filter: 0,
@@ -477,7 +477,7 @@ fn wait_for_exit(queue: &OwnedFd) -> io::Result<()> {
             )
         };
         if got > 0 {
-            return Ok(());
+            return Ok(event.data as i32);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -735,6 +735,7 @@ impl Screen {
         window.center();
         window.makeKeyAndOrderFront(None);
         app.activate();
+        crate::fatal::yield_to_the_watcher(&app);
         window.orderFrontRegardless();
         ensure!(window.isVisible(), "window failed to open");
         Ok(Self {
@@ -1136,15 +1137,18 @@ mod tests {
     }
 
     #[test]
-    fn a_watched_exit_wakes_its_watcher() {
-        let mut child = std::process::Command::new("/bin/cat")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let queue = watch_exit(child.id()).unwrap();
-        drop(child.stdin.take());
-        wait_for_exit(&queue).unwrap();
-        assert!(child.wait().unwrap().success());
+    fn a_watched_exit_wakes_its_watcher_with_the_wait_status() {
+        for (script, status) in [("read line; exit 0", 0), ("read line; exit 3", 3 << 8)] {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let queue = watch_exit(child.id()).unwrap();
+            drop(child.stdin.take());
+            assert_eq!(wait_for_exit(&queue).unwrap(), status, "{script}");
+            assert_eq!(child.wait().unwrap().code(), Some(status >> 8), "{script}");
+        }
     }
 
     #[test]

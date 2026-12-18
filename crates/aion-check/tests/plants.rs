@@ -2671,7 +2671,145 @@ fn c12_build_artifacts() {
     assert_eq!(found(&frame, Build::Production), [6]);
     assert_eq!(found(&frame, Build::Dev), [1, 2, 3]);
     assert!(scan_build(&dir.join("missing"), Build::Production).is_err());
+    let placed = |path: &str, bytes: &[u8]| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let thin = b"\xcf\xfa\xed\xfe\x0c\0\0\x01\0Game\0";
+    let lost = placed("Lost.app/Contents/MacOS/game", thin);
+    assert_eq!(found(&lost, Build::Production), [7]);
+    assert_eq!(found(&lost, Build::Dev), [1, 2, 3, 7]);
+    let fat = placed(
+        "Fat.app/Contents/MacOS/game",
+        b"\xca\xfe\xba\xbe\0\0\0\x02Game\0",
+    );
+    assert_eq!(found(&fat, Build::Production), [7]);
+    let watched = [&thin[..], b"aionios-fatal 1\napp: \0"].concat();
+    let kept = placed("Kept.app/Contents/MacOS/game", &watched);
+    assert_eq!(found(&kept, Build::Production), [] as [u32; 0]);
+    assert_eq!(found(&kept, Build::Dev), [1, 2, 3]);
+    for path in [
+        "loose/game",
+        "Res.app/Contents/Resources/game",
+        "Res.app/Stuff/MacOS/game",
+        "Folder/Contents/MacOS/game",
+        ".app/Contents/MacOS/game",
+    ] {
+        assert_eq!(
+            found(&placed(path, thin), Build::Production),
+            [] as [u32; 0],
+            "{path}"
+        );
+    }
+    let script = placed("Script.app/Contents/MacOS/game", b"#!/bin/sh\nexec game\n");
+    assert_eq!(found(&script, Build::Production), [] as [u32; 0]);
+    let unmarked = &thin[..];
+    let marked = &watched[..];
+    for wide in [false, true] {
+        let name = |app: &str| format!("{app}{}.app/Contents/MacOS/game", u8::from(wide));
+        let mixed = placed(&name("Mixed"), &universal(wide, &[marked, unmarked]));
+        assert_eq!(found(&mixed, Build::Production), [7], "{wide}");
+        let split = placed(
+            &name("Split"),
+            &universal(
+                wide,
+                &[&watched[..thin.len() + 7], &watched[thin.len() + 7..]],
+            ),
+        );
+        assert_eq!(found(&split, Build::Production), [7], "{wide}");
+        let whole = placed(&name("Whole"), &universal(wide, &[marked, marked]));
+        assert_eq!(found(&whole, Build::Production), [] as [u32; 0], "{wide}");
+        let none = placed(&name("None"), &universal(wide, &[]));
+        assert_eq!(found(&none, Build::Production), [7], "{wide}");
+        let mut beyond = universal(wide, &[marked]);
+        beyond.truncate(beyond.len() - 1);
+        let beyond = placed(&name("Beyond"), &beyond);
+        assert_eq!(found(&beyond, Build::Production), [7], "{wide}");
+    }
+    let around = dir.join("Lost.app/Contents/Resources/../MacOS/./game");
+    fs::create_dir_all(dir.join("Lost.app/Contents/Resources")).unwrap();
+    let findings: Vec<u32> = scan_build(&around, Build::Production)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(findings, [7]);
+    let inside = Command::new(env!("CARGO_BIN_EXE_aion-check"))
+        .args(["build", "game", "production"])
+        .current_dir(dir.join("Lost.app/Contents/MacOS"))
+        .output()
+        .unwrap();
+    assert_eq!(inside.status.code(), Some(1), "{inside:?}");
+    let report = String::from_utf8(inside.stdout).unwrap();
+    assert!(report.starts_with("C12\tgame\t7\n"), "{report}");
+    let aliased = placed("Alias.app/Contents/MacOS/game", thin);
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(dir.join("Alias.app/Contents/MacOS"), &link).unwrap();
+    let shortcut = dir.join("shortcut");
+    std::os::unix::fs::symlink(&aliased, &shortcut).unwrap();
+    let elsewhere = placed("elsewhere/game", thin);
+    let pointed = dir.join("Pointed.app/Contents/MacOS/game");
+    fs::create_dir_all(pointed.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &pointed).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join("Alias.app/Contents/MacOS/outgoing")).unwrap();
+    for alias in [link.join("game"), shortcut, pointed, link.join("outgoing")] {
+        assert_eq!(found(&alias, Build::Production), [7], "{}", alias.display());
+    }
+    let cased = dir.join("alias.app/contents/macos/game");
+    assert_eq!(
+        cased.exists(),
+        dir.join("ALIAS.APP").exists(),
+        "a volume either folds case or does not"
+    );
+    if cased.exists() {
+        assert_eq!(found(&cased, Build::Production), [7]);
+        let outgoing = dir.join("alias.app/contents/macos/outgoing");
+        assert_eq!(found(&outgoing, Build::Production), [7]);
+    }
+    for given in ["link/game", "link/outgoing", "link/../MacOS/outgoing"] {
+        let linked = Command::new(env!("CARGO_BIN_EXE_aion-check"))
+            .args(["build", given, "production"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(linked.status.code(), Some(1), "{linked:?}");
+        let report = String::from_utf8(linked.stdout).unwrap();
+        assert!(
+            report.starts_with(&format!("C12\t{given}\t7\n")),
+            "{report}"
+        );
+    }
     fs::remove_dir_all(&dir).unwrap();
+}
+
+fn universal(wide: bool, slices: &[&[u8]]) -> Vec<u8> {
+    let entry = if wide { 32 } else { 20 };
+    let mut out = if wide {
+        vec![0xca, 0xfe, 0xba, 0xbf]
+    } else {
+        vec![0xca, 0xfe, 0xba, 0xbe]
+    };
+    out.extend((slices.len() as u32).to_be_bytes());
+    let mut offset = 8 + entry * slices.len();
+    for slice in slices {
+        out.extend([0, 0, 0, 0x0c, 0, 0, 0, 0]);
+        if wide {
+            out.extend((offset as u64).to_be_bytes());
+            out.extend((slice.len() as u64).to_be_bytes());
+            out.extend([0; 8]);
+        } else {
+            out.extend((offset as u32).to_be_bytes());
+            out.extend((slice.len() as u32).to_be_bytes());
+            out.extend([0; 4]);
+        }
+        offset += slice.len();
+    }
+    for slice in slices {
+        out.extend(*slice);
+    }
+    out
 }
 
 #[test]

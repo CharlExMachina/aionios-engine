@@ -10,7 +10,7 @@ mod words;
 
 use lex::Origin;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Repo {
@@ -187,25 +187,118 @@ fn holds(bytes: &[u8], text: &[u8]) -> bool {
         .any(|(at, _)| bytes[at..].starts_with(text))
 }
 
+#[derive(Clone, Copy)]
+enum Mark {
+    Dev,
+    Offscreen,
+    Player,
+}
+
+fn name(dir: Option<&Path>) -> Option<&str> {
+    dir?.file_name()?.to_str()
+}
+
+fn resolved(artifact: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in std::path::absolute(artifact)
+        .unwrap_or_else(|_| artifact.to_path_buf())
+        .components()
+    {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn bundled(path: &Path) -> bool {
+    let mut dirs = path.ancestors().skip(1);
+    policy::PLAYER_DIRS
+        .iter()
+        .all(|dir| name(dirs.next()) == Some(*dir))
+        && name(dirs.next()).is_some_and(|app| {
+            app.len() > policy::PLAYER_BUNDLE.len() && app.ends_with(policy::PLAYER_BUNDLE)
+        })
+}
+
+fn named_in_place(path: &Path) -> Option<PathBuf> {
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+}
+
+fn player(artifact: &Path, bytes: &[u8]) -> bool {
+    let given = resolved(artifact);
+    let named = named_in_place(artifact);
+    policy::MACH_O_MAGICS
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+        && [Some(given), named, artifact.canonicalize().ok()]
+            .iter()
+            .flatten()
+            .any(|path| bundled(path))
+}
+
+fn word(bytes: &[u8], at: usize, wide: bool) -> Option<usize> {
+    let len = if wide { 8 } else { 4 };
+    let raw = bytes.get(at..at.checked_add(len)?)?;
+    usize::try_from(raw.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b))).ok()
+}
+
+fn slices(bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let wide = match bytes.get(..4)? {
+        magic if magic == policy::FAT_32 => false,
+        magic if magic == policy::FAT_64 => true,
+        _ => return Some(vec![bytes]),
+    };
+    let entry = if wide { 32 } else { 20 };
+    let count = word(bytes, 4, false)?;
+    let all = (0..count)
+        .map(|n| {
+            let at = 8 + n * entry;
+            let offset = word(bytes, at + 8, wide)?;
+            let size = word(bytes, at + if wide { 16 } else { 12 }, wide)?;
+            bytes.get(offset..offset.checked_add(size)?)
+        })
+        .collect::<Option<Vec<&[u8]>>>()?;
+    (!all.is_empty()).then_some(all)
+}
+
 pub fn scan_build(artifact: &Path, build: Build) -> Result<Vec<Finding>, Error> {
     let bytes = std::fs::read(artifact).map_err(|error| Error::Io {
         path: artifact.to_path_buf(),
         error,
     })?;
-    let strings = match build {
-        Build::Dev => policy::DEV_STRINGS.to_vec(),
-        Build::Production => [policy::DEV_STRINGS, policy::OFFSCREEN_STRINGS].concat(),
-    };
-    Ok(strings
-        .iter()
-        .zip(1..)
-        .filter(|(text, _)| holds(&bytes, text.as_bytes()) == (build == Build::Production))
-        .map(|(_, line)| Finding {
-            rule: Rule::Build,
-            path: artifact.to_path_buf(),
-            line,
-        })
-        .collect())
+    let player = player(artifact, &bytes);
+    let production = build == Build::Production;
+    Ok([
+        (policy::DEV_STRINGS, Mark::Dev),
+        (policy::OFFSCREEN_STRINGS, Mark::Offscreen),
+        (policy::PLAYER_STRINGS, Mark::Player),
+    ]
+    .into_iter()
+    .flat_map(|(texts, mark)| texts.iter().map(move |text| (mark, text)))
+    .zip(1..)
+    .filter(|((mark, text), _)| {
+        let held = holds(&bytes, text.as_bytes());
+        match mark {
+            Mark::Dev => held == production,
+            Mark::Offscreen => held && production,
+            Mark::Player => {
+                player
+                    && !slices(&bytes)
+                        .is_some_and(|all| all.iter().all(|slice| holds(slice, text.as_bytes())))
+            }
+        }
+    })
+    .map(|(_, line)| Finding {
+        rule: Rule::Build,
+        path: artifact.to_path_buf(),
+        line,
+    })
+    .collect())
 }
 
 pub fn scan_wasm(module: &Path) -> Result<Vec<Finding>, Error> {

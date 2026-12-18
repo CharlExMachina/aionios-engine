@@ -28,18 +28,49 @@ const SITES: &[(&str, &str, &str)] = &[
     (
         "src/window.rs",
         "watch_exit",
-        "a_watched_exit_wakes_its_watcher",
+        "a_watched_exit_wakes_its_watcher_with_the_wait_status",
     ),
     (
         "src/window.rs",
         "wait_for_exit",
-        "a_watched_exit_wakes_its_watcher",
+        "a_watched_exit_wakes_its_watcher_with_the_wait_status",
     ),
     (
         "src/window.rs",
         "exit_without_handlers",
         "an_offscreen_run_ends_when_its_driver_is_killed",
     ),
+    (
+        "src/fatal.rs",
+        "point_stderr_at",
+        "an_armed_bundle_logs_every_ending_with_its_exit_status",
+    ),
+    (
+        "src/fatal.rs",
+        "forget_the_marker",
+        "a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none",
+    ),
+    (
+        "src/fatal.rs",
+        "start_through_a_starter",
+        "an_armed_game_has_no_child_and_a_killed_watcher_leaves_none_under_it",
+    ),
+    (
+        "src/fatal.rs",
+        "leave_the_watcher_to_launchd",
+        "an_armed_game_has_no_child_and_a_killed_watcher_leaves_none_under_it",
+    ),
+    (
+        "tests/fatal.rs",
+        "watch_for_exit",
+        "an_armed_game_has_no_child_and_a_killed_watcher_leaves_none_under_it",
+    ),
+    (
+        "tests/fatal.rs",
+        "block_until_exit",
+        "an_armed_game_has_no_child_and_a_killed_watcher_leaves_none_under_it",
+    ),
+    ("tests/alert.rs", "alert::copy_window_list", "alert"),
     ("tests/appkit.rs", "appkit::WaitObserver::new", "appkit"),
     (
         "tests/appkit.rs",

@@ -787,7 +787,7 @@ fn encode_staged(
 pub const MODEL_UNREAD: &str = "sysctl hw.model returned no name";
 pub const CPU_UNREAD: &str = "sysctl machdep.cpu.brand_string returned no name";
 
-fn read_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+pub(crate) fn read_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
     let mut len = 0usize;
     let mut bytes = Vec::new();
     unsafe {
