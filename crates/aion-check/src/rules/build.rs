@@ -30,7 +30,9 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
         for k in 0..t.len() {
             if t[k].ident("cfg")
                 && t.get(k + 1).is_some_and(|x| x.punct('!'))
-                && t.get(k + 2).is_some_and(|x| x.punct('('))
+                && t
+                    .get(k + 2)
+                    .is_some_and(|x| x.punct('(') || x.punct('[') || x.punct('{'))
             {
                 lines.extend(dev_feature(&t[k + 2..close(t, k + 2).min(t.len())]));
             }

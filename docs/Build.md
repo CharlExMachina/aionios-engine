@@ -24,7 +24,7 @@ The game's player crate declares `dev = ["aion-build/dev"]` and puts `dev` in it
 
 `cargo test --locked` runs the source rule in both repositories:
 
-- `feature = "dev"` may appear in a `cfg`, `cfg_attr` or `cfg!` predicate only inside `crates/aion-build` of the engine. Everywhere else dev code is reached through the token, which is what makes the strings below present exactly when dev code is reachable.
+- `feature = "dev"` may appear in a `cfg`, `cfg_attr` or `cfg!` predicate, whichever of `()`, `[]` or `{}` delimits the macro, only inside `crates/aion-build` of the engine. Everywhere else dev code is reached through the token, which is what makes the strings below present exactly when dev code is reachable.
 - A manifest feature named `dev` must enable `aion-build/dev`.
 
 The artifact rule reads built bytes. `aion_check::scan_build(artifact, Build::Production)` reports a C12 finding for each dev string the file holds: `aionios-build=dev`, ` (debug)` and `Debug build`. `scan_build(artifact, Build::Dev)` reports each one the file lacks. The finding's line is the string's position in that list. The command line form is `aion-check build <artifact> <dev|production>`, which exits non-zero on any finding. A production packaging path runs the production scan on the executable or Wasm module and page it is about to ship and refuses to produce the artifact on a finding; a dev scan of the matching dev build is the positive control that the strings are still the ones the engine writes.

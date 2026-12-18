@@ -2001,12 +2001,20 @@ fn c12_dev_feature_only_in_aion_build() {
                 "fn main() {\n    if cfg!(any(unix, feature = \"dev\")) {}\n}\n",
                 2,
             ),
+            (
+                "fn main() {\n    let _ = cfg![feature = \"dev\"];\n}\n",
+                2,
+            ),
+            (
+                "fn main() {\n    let _ = cfg! {\n        feature = \"dev\"\n    };\n}\n",
+                3,
+            ),
         ] {
             t.plant(&[(p, body)], &[(Rule::Build, p, line)]);
         }
         t.control(&[(
             p,
-            "#[cfg(feature = \"devtools\")]\nfn f() {}\nfn main() {\n    let feature = \"dev\";\n    let _ = (feature, cfg!(feature = \"lab\"));\n}\n",
+            "#[cfg(feature = \"devtools\")]\nfn f() {}\nfn main() {\n    let feature = \"dev\";\n    let _ = (feature, cfg!(feature = \"lab\"), cfg![unix], cfg! {windows});\n}\n",
         )]);
         let build = "crates/aion-build/src/lib.rs";
         let gated = "#[cfg(feature = \"dev\")]\npub fn f() {}\n";
