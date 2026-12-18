@@ -4,7 +4,7 @@ An agent can ask how much GPU time a game used and recheck the same samples agai
 
 ## Commands
 
-Build with `cargo install --locked --path crates/aionios-cli --features profile`. To include recording as well use `--features capture,profile`. A game can pin the tool revision in [its manifest](Capture.md).
+[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. From an engine checkout, `cargo install --locked --path crates/aionios-cli --features profile` builds just this module, and `--features capture,profile` adds recording.
 
 ```sh
 aionios profile list

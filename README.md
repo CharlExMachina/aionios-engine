@@ -16,6 +16,22 @@ cargo test --locked -p aion-inspect --test lighting
 
 The first two commands run without graphics dependencies. `cargo test --locked` also builds the `aion-build` example for `wasm32-unknown-unknown` to prove production builds hold no dev strings, so it needs `rustup target add wasm32-unknown-unknown`. It also runs the browser debug label's Node suite, so it needs Node. The lighting test builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
 
+## Install the tools
+
+Install the command line once per machine. It is the only manual tool step.
+
+```sh
+cargo install --locked --force --root "$HOME/.local" \
+  --git https://github.com/CharlExMachina/aionios-engine.git \
+  --features capture,profile,experiments aionios-cli
+command -v aionios
+aionios toolchain path
+```
+
+This puts the launcher in `~/.local/bin`, which must be on PATH. `--force` replaces whatever launcher is already there, a symlink into an installed toolchain included. `command -v aionios` must print `~/.local/bin/aionios`; if it names another file, that older launcher comes first on PATH and must be removed. Run in a game checkout, `aionios toolchain path` must print a directory. A launcher from before this command existed answers `Unknown or disabled module` instead.
+
+In a game checkout `aionios` reads the engine revision that the game's `aionios.json` pins. When that revision is missing, the launcher installs it with `aion-check` under `~/.local/share/aionios/toolchains/` and then runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts and tests reach the pinned tools through `aionios toolchain path`, which prints the pinned `bin` directory, as in `"$(aionios toolchain path)/aion-check"`. [Install the tools](docs/Capture.md#install-the-tools) gives the details.
+
 ## Compose the game
 
 | Crate | Use it for |
