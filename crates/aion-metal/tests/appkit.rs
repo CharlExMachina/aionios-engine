@@ -603,6 +603,7 @@ mod appkit {
         watcher: Option<JoinHandle<()>>,
         bundle_dir: PathBuf,
         sock_path: PathBuf,
+        stderr_path: PathBuf,
         pid: i32,
         win_id: u32,
         active: bool,
@@ -616,6 +617,7 @@ mod appkit {
             let tmp = std::env::temp_dir();
             let bundle_dir = tmp.join(format!("aion-metal-cover-{id}.app"));
             let sock_path = tmp.join(format!("aion-metal-cover-{id}.sock"));
+            let stderr_path = tmp.join(format!("aion-metal-cover-{id}.stderr"));
             if sock_path.exists() {
                 let _ = fs::remove_file(&sock_path);
             }
@@ -624,6 +626,7 @@ mod appkit {
                 watcher: None,
                 bundle_dir,
                 sock_path,
+                stderr_path,
                 pid: 0,
                 win_id: 0,
                 active: false,
@@ -632,7 +635,8 @@ mod appkit {
             build_cover_bundle(&exe, &guard.bundle_dir)?;
             let listener = UnixListener::bind(&guard.sock_path)?;
             let mut open_child = Command::new("/usr/bin/open")
-                .args(["-n", "-W"])
+                .args(["-n", "-W", "--stderr"])
+                .arg(&guard.stderr_path)
                 .arg(&guard.bundle_dir)
                 .args(["--args", "--active-cover"])
                 .arg(&guard.sock_path)
@@ -708,6 +712,7 @@ mod appkit {
                 let _ = handle.join();
             }
             let _ = fs::remove_file(&self.sock_path);
+            let _ = fs::remove_file(&self.stderr_path);
             let _ = fs::remove_dir_all(&self.bundle_dir);
         }
     }

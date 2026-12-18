@@ -187,25 +187,59 @@ fn holds(bytes: &[u8], text: &[u8]) -> bool {
         .any(|(at, _)| bytes[at..].starts_with(text))
 }
 
+#[derive(Clone, Copy)]
+enum Mark {
+    Dev,
+    Offscreen,
+    Player,
+}
+
+fn name(dir: Option<&Path>) -> Option<&str> {
+    dir?.file_name()?.to_str()
+}
+
+fn player(artifact: &Path, bytes: &[u8]) -> bool {
+    let mut dirs = artifact.ancestors().skip(1);
+    policy::MACH_O_MAGICS
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+        && policy::PLAYER_DIRS
+            .iter()
+            .all(|dir| name(dirs.next()) == Some(*dir))
+        && name(dirs.next()).is_some_and(|app| {
+            app.len() > policy::PLAYER_BUNDLE.len() && app.ends_with(policy::PLAYER_BUNDLE)
+        })
+}
+
 pub fn scan_build(artifact: &Path, build: Build) -> Result<Vec<Finding>, Error> {
     let bytes = std::fs::read(artifact).map_err(|error| Error::Io {
         path: artifact.to_path_buf(),
         error,
     })?;
-    let strings = match build {
-        Build::Dev => policy::DEV_STRINGS.to_vec(),
-        Build::Production => [policy::DEV_STRINGS, policy::OFFSCREEN_STRINGS].concat(),
-    };
-    Ok(strings
-        .iter()
-        .zip(1..)
-        .filter(|(text, _)| holds(&bytes, text.as_bytes()) == (build == Build::Production))
-        .map(|(_, line)| Finding {
-            rule: Rule::Build,
-            path: artifact.to_path_buf(),
-            line,
-        })
-        .collect())
+    let player = player(artifact, &bytes);
+    let production = build == Build::Production;
+    Ok([
+        (policy::DEV_STRINGS, Mark::Dev),
+        (policy::OFFSCREEN_STRINGS, Mark::Offscreen),
+        (policy::PLAYER_STRINGS, Mark::Player),
+    ]
+    .into_iter()
+    .flat_map(|(texts, mark)| texts.iter().map(move |text| (mark, text)))
+    .zip(1..)
+    .filter(|((mark, text), _)| {
+        let held = holds(&bytes, text.as_bytes());
+        match mark {
+            Mark::Dev => held == production,
+            Mark::Offscreen => held && production,
+            Mark::Player => player && !held,
+        }
+    })
+    .map(|(_, line)| Finding {
+        rule: Rule::Build,
+        path: artifact.to_path_buf(),
+        line,
+    })
+    .collect())
 }
 
 pub fn scan_wasm(module: &Path) -> Result<Vec<Finding>, Error> {

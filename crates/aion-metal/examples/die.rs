@@ -1,0 +1,39 @@
+fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    ending::run()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod ending {
+    use anyhow::{Context, Result};
+    use std::io::Read;
+
+    pub fn run() -> Result<()> {
+        match std::env::args().nth(1).as_deref() {
+            Some("error") => {
+                std::fs::read("assets/missing.png").context("could not load assets/missing.png")?;
+            }
+            Some("panic") => panic!("the game panicked"),
+            Some("caught") => {
+                let Err(_) = std::panic::catch_unwind(|| panic!("a panic caught on main"));
+            }
+            Some("joined") => {
+                let Err(_) = std::thread::spawn(|| panic!("a panic on a joined worker")).join();
+            }
+            Some("resumed") => {
+                let Err(payload) =
+                    std::thread::spawn(|| panic!("a panic resumed from a worker")).join();
+                std::panic::resume_unwind(payload);
+            }
+            Some("printed") => eprintln!("Error: printed by a game that then returns Ok"),
+            Some("exit") => std::process::exit(3),
+            Some("wait") => {
+                println!("waiting at {}", aion_metal::window::host_time_us());
+                std::io::stdin().read_to_end(&mut Vec::new())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

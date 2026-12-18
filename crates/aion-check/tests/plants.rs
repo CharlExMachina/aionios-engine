@@ -2671,6 +2671,40 @@ fn c12_build_artifacts() {
     assert_eq!(found(&frame, Build::Production), [6]);
     assert_eq!(found(&frame, Build::Dev), [1, 2, 3]);
     assert!(scan_build(&dir.join("missing"), Build::Production).is_err());
+    let placed = |path: &str, bytes: &[u8]| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let thin = b"\xcf\xfa\xed\xfe\x0c\0\0\x01\0Game\0";
+    let lost = placed("Lost.app/Contents/MacOS/game", thin);
+    assert_eq!(found(&lost, Build::Production), [7]);
+    assert_eq!(found(&lost, Build::Dev), [1, 2, 3, 7]);
+    let fat = placed(
+        "Fat.app/Contents/MacOS/game",
+        b"\xca\xfe\xba\xbe\0\0\0\x02Game\0",
+    );
+    assert_eq!(found(&fat, Build::Production), [7]);
+    let watched = [&thin[..], b"aionios-fatal 1\napp: \0"].concat();
+    let kept = placed("Kept.app/Contents/MacOS/game", &watched);
+    assert_eq!(found(&kept, Build::Production), [] as [u32; 0]);
+    assert_eq!(found(&kept, Build::Dev), [1, 2, 3]);
+    for path in [
+        "loose/game",
+        "Res.app/Contents/Resources/game",
+        "Res.app/Stuff/MacOS/game",
+        "Folder/Contents/MacOS/game",
+        ".app/Contents/MacOS/game",
+    ] {
+        assert_eq!(
+            found(&placed(path, thin), Build::Production),
+            [] as [u32; 0],
+            "{path}"
+        );
+    }
+    let script = placed("Script.app/Contents/MacOS/game", b"#!/bin/sh\nexec game\n");
+    assert_eq!(found(&script, Build::Production), [] as [u32; 0]);
     fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -28,18 +28,24 @@ const SITES: &[(&str, &str, &str)] = &[
     (
         "src/window.rs",
         "watch_exit",
-        "a_watched_exit_wakes_its_watcher",
+        "a_watched_exit_wakes_its_watcher_with_the_wait_status",
     ),
     (
         "src/window.rs",
         "wait_for_exit",
-        "a_watched_exit_wakes_its_watcher",
+        "a_watched_exit_wakes_its_watcher_with_the_wait_status",
     ),
     (
         "src/window.rs",
         "exit_without_handlers",
         "an_offscreen_run_ends_when_its_driver_is_killed",
     ),
+    (
+        "src/fatal.rs",
+        "point_stderr_at",
+        "an_armed_bundle_logs_every_ending_with_its_exit_status",
+    ),
+    ("tests/alert.rs", "alert::copy_window_list", "alert"),
     ("tests/appkit.rs", "appkit::WaitObserver::new", "appkit"),
     (
         "tests/appkit.rs",
