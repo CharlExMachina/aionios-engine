@@ -274,6 +274,7 @@ impl Window {
         window.center();
         window.makeKeyAndOrderFront(None);
         app.activate();
+        window.orderFrontRegardless();
         ensure!(window.isVisible(), "window failed to open");
         Ok(Self {
             app,
@@ -314,11 +315,7 @@ impl Window {
             .format
             .get()
             .ok_or_else(|| anyhow::anyhow!("acquire before the layer was configured"))?;
-        if !self
-            .window
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
-        {
+        if self.occluded() {
             return Ok(Acquire::Occluded);
         }
         let next = objc2::rc::autoreleasepool(|_| self.layer.nextDrawable());
@@ -390,6 +387,13 @@ impl Window {
 
     pub fn hidden(&self) -> bool {
         self.window.isMiniaturized() || self.app.isHidden()
+    }
+
+    pub fn occluded(&self) -> bool {
+        !self
+            .window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
     }
 
     pub fn focused(&self) -> bool {
