@@ -20,6 +20,7 @@ The first two commands run without graphics dependencies. The lighting test buil
 
 | Crate | Use it for |
 | --- | --- |
+| [aion-build](docs/Build.md) | The dev build kind: a `Dev` token that exists only with the `dev` feature, the debug title and label, and the C12 check that production artifacts hold no dev strings. |
 | [aion-core](crates/aion-core/src/lib.rs) | Fixed ticks, ordered inputs, deterministic random streams and bounded batches. No third-party dependencies. |
 | [aion-input](docs/Input.md) | Timestamp queues, axis calibration, button ownership, Apple Game Controller and browser gamepad, keyboard and pointer adapters. |
 | [aion-math](docs/Math.md) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |

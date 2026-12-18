@@ -1,4 +1,4 @@
-use aion_check::{Repo, Rule, reach, scan, scan_built, scan_wasm};
+use aion_check::{Build, Repo, Rule, reach, scan, scan_build, scan_built, scan_wasm};
 use aion_experiments::{Approval, Catalog, Choice, Experiment, Report};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1980,4 +1980,94 @@ fn c5_reductions_change_what_compiles() {
     ];
     let _ = fs::remove_dir_all(&root);
     assert_eq!(results, [false, true, false, true]);
+}
+
+#[test]
+fn c12_dev_feature_only_in_aion_build() {
+    for repo in [Repo::Engine, Repo::Game] {
+        let t = Tree::new(repo);
+        let p = "crates/app/src/main.rs";
+        for (body, line) in [
+            ("#[cfg(feature = \"dev\")]\nfn f() {}\nfn main() {}\n", 1),
+            (
+                "fn main() {}\n#[cfg(not(feature = \"dev\"))]\nfn f() {}\n",
+                2,
+            ),
+            (
+                "#[derive(Debug)]\n#[cfg_attr(all(test, feature = \"dev\"), derive(Clone))]\nstruct S;\nfn main() {}\n",
+                2,
+            ),
+            (
+                "fn main() {\n    if cfg!(any(unix, feature = \"dev\")) {}\n}\n",
+                2,
+            ),
+        ] {
+            t.plant(&[(p, body)], &[(Rule::Build, p, line)]);
+        }
+        t.control(&[(
+            p,
+            "#[cfg(feature = \"devtools\")]\nfn f() {}\nfn main() {\n    let feature = \"dev\";\n    let _ = (feature, cfg!(feature = \"lab\"));\n}\n",
+        )]);
+        let build = "crates/aion-build/src/lib.rs";
+        let gated = "#[cfg(feature = \"dev\")]\npub fn f() {}\n";
+        if repo == Repo::Engine {
+            t.control(&[(build, gated)]);
+        } else {
+            t.plant(&[(build, gated)], &[(Rule::Build, build, 1)]);
+        }
+        let m = "crates/app/Cargo.toml";
+        t.plant(
+            &[(m, &format!("{APP}\n[features]\ndev = []\n"))],
+            &[(Rule::Build, m, 10)],
+        );
+        t.plant(
+            &[(
+                m,
+                &format!("{APP}\n[features]\ndev = [\"lab\"]\nlab = []\n"),
+            )],
+            &[(Rule::Build, m, 10)],
+        );
+        t.control(&[(
+            m,
+            &format!("{APP}\n[features]\ndefault = [\"dev\"]\ndev = [\"lab\", \"aion-build/dev\"]\nlab = []\n"),
+        )]);
+    }
+}
+
+#[test]
+fn c12_build_artifacts() {
+    let dir = std::env::temp_dir().join(format!("aion-check-build-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let artifact = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let found = |path: &Path, build: Build| -> Vec<u32> {
+        scan_build(path, build)
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                assert_eq!((f.rule, f.path.as_path()), (Rule::Build, path));
+                f.line
+            })
+            .collect()
+    };
+    let dev = artifact(
+        "dev",
+        b"\0\x7fELF Debug build \xff\0Game (debug)\0aionios-build=dev\0",
+    );
+    assert_eq!(found(&dev, Build::Dev), [] as [u32; 0]);
+    assert_eq!(found(&dev, Build::Production), [1, 2, 3]);
+    let production = artifact("production", b"\0asm Game\0Debug\0(debug)\0aionios-build\0");
+    assert_eq!(found(&production, Build::Production), [] as [u32; 0]);
+    assert_eq!(found(&production, Build::Dev), [1, 2, 3]);
+    let leak = artifact("leak", b"Game (debug)");
+    assert_eq!(found(&leak, Build::Production), [2]);
+    assert_eq!(found(&leak, Build::Dev), [1, 3]);
+    let empty = artifact("empty", b"");
+    assert_eq!(found(&empty, Build::Production), [] as [u32; 0]);
+    assert_eq!(found(&empty, Build::Dev), [1, 2, 3]);
+    assert!(scan_build(&dir.join("missing"), Build::Production).is_err());
+    fs::remove_dir_all(&dir).unwrap();
 }

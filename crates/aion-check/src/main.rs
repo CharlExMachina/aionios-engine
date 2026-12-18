@@ -1,4 +1,4 @@
-use aion_check::{Finding, Repo, Rule, reach, scan, scan_built};
+use aion_check::{Build, Finding, Repo, Rule, reach, scan, scan_build, scan_built};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -6,6 +6,14 @@ fn repo(word: &str) -> Option<Repo> {
     match word {
         "engine" => Some(Repo::Engine),
         "game" => Some(Repo::Game),
+        _ => None,
+    }
+}
+
+fn build(word: &str) -> Option<Build> {
+    match word {
+        "dev" => Some(Build::Dev),
+        "production" => Some(Build::Production),
         _ => None,
     }
 }
@@ -33,6 +41,7 @@ fn main() -> ExitCode {
             let files: Vec<PathBuf> = coverage.iter().map(PathBuf::from).collect();
             reach(Path::new(root), r, &files)
         }),
+        ["build", artifact, kind] => build(kind).map(|b| scan_build(Path::new(artifact), b)),
         [root, kind] => repo(kind).map(|r| scan(Path::new(root), r)),
         [root, kind, built] => repo(kind).map(|r| {
             scan(Path::new(root), r).and_then(|mut all| {
@@ -50,7 +59,7 @@ fn main() -> ExitCode {
         }
         None => {
             eprintln!(
-                "usage: aion-check <root> <engine|game> [built-dir]\n       aion-check reach <root> <engine|game> <llvm-cov.json>..."
+                "usage: aion-check <root> <engine|game> [built-dir]\n       aion-check reach <root> <engine|game> <llvm-cov.json>...\n       aion-check build <artifact> <dev|production>"
             );
             ExitCode::from(2)
         }
