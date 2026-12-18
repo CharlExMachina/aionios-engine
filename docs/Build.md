@@ -17,11 +17,34 @@ In a production build the closure that calls `title` is statically dead. The cra
 - `dev()` keeps the string `aionios-build=dev` in every artifact that calls it, so a dev build can be recognised even when it shows no title or label.
 - `Slot<T>` keeps a dev-only value in a struct that exists in both kinds. `Slot::default()` is empty, `put(dev, value)` takes the token, and `get()` gives the value back, or `None`. In a production build a `Slot` is zero-sized and has no drop code, so a struct with a `Slot<T>` field holds no trace of `T`.
 
-The engine's dev-only APIs that take the token are `aion_metal::device::describe`, `Window::show_label` and `Window::label` ([Native Metal](Metal.md#debug-label)).
+The engine's dev-only APIs that take the token are `aion_metal::device::describe`, `Window::show_label`, `Window::label` ([Native Metal](Metal.md#debug-label)) and the [last-run store](#last-run).
 
 ## Browser
 
 `web/dev.mjs` (package metadata `web-dev`) is the browser half, for dev pages only. `probe({navigator, gl})` returns the device record the page can know, with a reason for each part a browser withholds: the model and the CPU are never exposed, the memory is `navigator.deviceMemory` as a lower bound when the browser has it, and the GPU is the `WEBGL_debug_renderer_info` renderer of the WebGL context the page passes. `line(device)` gives the same text as `Device::line`. `mount({document, device})` appends ` (debug)` to `document.title` and adds one fixed element at the bottom right, 8 pixels from both edges, with `Debug build · ` and the line. Like the native label it is never wider than the viewport less 8 pixels on each side and wraps between words, so the start of the text stays on screen in a narrow page. It takes no pointer input and carries `aionios-build=dev`. A production page never imports the module, so its strings stay out; the page builder's production scan proves it. `tests/web.test.mjs` runs under Node through `tests/web.rs`.
+
+## Last run
+
+`aion_build::run::Store` keeps the run a developer just played, so an agent can read it later from a fixed path. It exists on every target except `wasm32`, and only a `Dev` opens one, so a production build cannot reach it.
+
+- `Store::open(dev, app)` on macOS uses `$HOME/Library/Application Support/<app>/Dev` and creates it. `app` must be one plain folder name, for example `Whisker Crackers`. `Store::at(dev, dir)` uses any folder.
+- `keep(replay)` makes `replay` the new `last-run.aion` in that folder and the old one, if any, `previous-run.aion`. Nothing older is kept. The replay is self-describing, so no metadata file sits next to it.
+- Failures are values, never panics: `Off` says why there is no store (`NoHome`, `App`, `Create`) and `KeepError` why a run was not kept. Each displays a reason the host prints.
+
+`keep` writes in this order and never removes `last-run.aion` first:
+
+1. Refuse an empty replay (`KeepError::Empty`) and write nothing.
+2. Create a fresh hidden `.last-run.<pid>.<n>.part` in the same folder, write the replay and `sync_all` it (`Write`).
+3. Open the folder and take an exclusive advisory lock on it with `File::lock` (`Lock`). Keeps from other threads and from other processes, such as two instances of the game quitting together, wait here, so each rotates and publishes in turn and the two newest runs survive. The lock goes when `keep` returns.
+4. If `last-run.aion` exists, hard-link it to a hidden `.previous-run.<pid>.<n>.part`, rename that over `previous-run.aion` and remove the hidden name if it is still there (`Rotate`). It is still there when `previous-run.aion` already was the same file as `last-run.aion`, after a failure at step 5, because a rename between two names for one file does nothing.
+5. Rename the new file over `last-run.aion` (`Publish`).
+6. Sync the folder, so the renames survive a power loss (`Unsynced`).
+
+Every rename is in one folder, so `last-run.aion` is at every instant either the complete old run or the complete new one. A failure at steps 1 to 5 removes the new file and leaves `last-run.aion` byte for byte as it was. Only `Unsynced` comes after the new run is in place, and its reason says so. On a failure at step 5, `previous-run.aion` already holds the same bytes as `last-run.aion`. The lock is advisory: it orders keeps, not other programs that write into the folder.
+
+The game decides what the run is and when to keep it. It calls `keep` once, when the interactive loop ends for any reason, including an error or a panic, and never in proof, profile, capture or tape modes. At tick zero, or when the recording was truncated past its limit, it does not call `keep`, so the last run stays, and prints the reason. Quit delivery in [Native Metal](Metal.md) gives the loop that chance for Dock Quit, logout, SIGINT and SIGTERM. SIGKILL, a forced quit and power loss before the write still lose the run.
+
+A page cannot write to a fixed path that an agent can read, so the browser keeps no last run. `web/dev.mjs` exports `lastRun`, a capability record for `last_run` whose selected path is `manual_export`, the game's own replay download, and which is not satisfied, with that reason.
 
 ## Wiring a game
 
@@ -46,4 +69,4 @@ cargo test --locked -p aion-build --features dev
 
 `aion-build` is a default workspace member, so plain `cargo test --locked` at the root runs its production tests, including the strip proof below. That proof builds for `wasm32-unknown-unknown`, so the root test run needs that Rust target, and `tests/web.rs` needs Node. The second command runs the crate's tests as a dev build, which the root run never does. The `linux` job in `.github/workflows/checks.yml` runs the root test run, so the strip proof, and then both `aion-build` test runs and `cargo check --locked -p aion-build --tests --features dev --target wasm32-unknown-unknown`.
 
-`tests/strip.rs` builds `examples/title.rs` four times with `--release`: for the host and for `wasm32-unknown-unknown`, each with and without `dev`, in separate target directories. Each dev artifact must hold every dev string and each production artifact none. A `dev()` that leaks `aionios-build=dev` into production, or a dev build that drops it, fails the test. It needs the `wasm32-unknown-unknown` Rust target. `tests/kind.rs` checks the token, title, label and `Slot` in whichever kind it is built as. `tests/web.rs` runs the browser module's Node suite and needs Node. `crates/aion-check/tests/plants.rs` plants each C12 source finding and its controls and scans artifacts made of known bytes.
+`tests/strip.rs` builds `examples/title.rs` four times with `--release`: for the host and for `wasm32-unknown-unknown`, each with and without `dev`, in separate target directories. Each dev artifact must hold every dev string and each production artifact none. A `dev()` that leaks `aionios-build=dev` into production, or a dev build that drops it, fails the test. It needs the `wasm32-unknown-unknown` Rust target. `tests/kind.rs` checks the token, title, label and `Slot` in whichever kind it is built as. `tests/run.rs` runs with `dev` on every target but `wasm32`. In any folder it checks that two keeps give `last-run.aion` and `previous-run.aion` and a third rotates them, that a folder where `previous-run.aion` is taken (after writing) leaves `last-run.aion` byte-identical, that a keep after a failed publish leaves no hidden older run, that two threads keeping at once leave the two newest runs, in either order, for 50 rounds, that an empty replay writes nothing, and that a folder that cannot be made turns the store off. On Unix it also checks that a read-only folder (before writing) and a file-size limit that stops the write (`ulimit -f` in a child, with SIGXFSZ ignored) leave both files byte-identical with no stray files. On macOS it re-runs itself with `HOME` set to a fresh folder and then without `HOME` to check `Store::open` and that bad app names turn the store off. `tests/web.rs` runs the browser module's Node suite and needs Node. `crates/aion-check/tests/plants.rs` plants each C12 source finding and its controls and scans artifacts made of known bytes.
