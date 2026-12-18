@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const LAST: &str = "last-run.aion";
+pub const LAST : &str="last-run.aion";
 pub const PREVIOUS: &str = "previous-run.aion";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
