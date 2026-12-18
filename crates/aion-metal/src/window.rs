@@ -1,13 +1,19 @@
 use aion_present::{Key, PointerPhase, Timed, WindowEvent};
 use anyhow::{Result, ensure};
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
+};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSScreen, NSView, NSWindow, NSWindowOcclusionState,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSScreen, NSView, NSWindow, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CFString, CGSize};
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSAppleEventManager, NSAppleEventManagerSuspensionID, NSDate, NSDefaultRunLoopMode, NSPoint,
+    NSRect, NSSize, NSString,
+};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::{
@@ -17,9 +23,118 @@ use crate::{
     keycode,
     modifiers::Modifiers,
 };
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const DRAWABLES: usize = 3;
+const CORE_EVENTS: u32 = u32::from_be_bytes(*b"aevt");
+const QUIT_EVENT: u32 = u32::from_be_bytes(*b"quit");
+
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+struct Requests {
+    quit: Cell<bool>,
+    reply: Cell<NSAppleEventManagerSuspensionID>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AionTerminator"]
+    #[ivars = Requests]
+    struct Terminator;
+
+    unsafe impl NSObjectProtocol for Terminator {}
+
+    unsafe impl NSApplicationDelegate for Terminator {
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            self.ivars().quit.set(true);
+            NSApplicationTerminateReply::TerminateCancel
+        }
+    }
+
+    impl Terminator {
+        #[unsafe(method(handleQuit:withReply:))]
+        fn handle_quit(&self, _: &AnyObject, _: &AnyObject) {
+            self.answer();
+            let pending = NSAppleEventManager::sharedAppleEventManager().suspendCurrentAppleEvent();
+            self.ivars().reply.set(pending);
+            self.ivars().quit.set(true);
+        }
+    }
+);
+
+thread_local! {
+    static TERMINATOR: OnceCell<Retained<Terminator>> = const { OnceCell::new() };
+}
+
+impl Terminator {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Requests {
+            quit: Cell::new(false),
+            reply: Cell::new(std::ptr::null()),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn shared(mtm: MainThreadMarker) -> Retained<Self> {
+        TERMINATOR.with(|t| t.get_or_init(|| Self::new(mtm)).clone())
+    }
+
+    fn install(&self, app: &NSApplication) {
+        app.setDelegate(Some(ProtocolObject::from_ref(self)));
+        route_quit_events(self);
+        report_signals_as_quit();
+    }
+
+    fn take(&self) -> bool {
+        self.ivars().quit.replace(false) | SIGNALLED.swap(false, Ordering::SeqCst)
+    }
+
+    fn answer(&self) {
+        let pending = self.ivars().reply.replace(std::ptr::null());
+        if !pending.is_null() {
+            answer_quit_event(pending);
+        }
+    }
+}
+
+fn route_quit_events(terminator: &Terminator) {
+    let events = NSAppleEventManager::sharedAppleEventManager();
+    unsafe {
+        let _: () = msg_send![
+            &events,
+            setEventHandler: terminator,
+            andSelector: sel!(handleQuit:withReply:),
+            forEventClass: CORE_EVENTS,
+            andEventID: QUIT_EVENT
+        ];
+    }
+}
+
+fn answer_quit_event(pending: NSAppleEventManagerSuspensionID) {
+    unsafe {
+        NSAppleEventManager::sharedAppleEventManager().resumeWithSuspensionID(pending);
+    }
+}
+
+extern "C" fn quit_on_signal(_: libc::c_int) {
+    SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+fn report_signals_as_quit() {
+    let action = libc::sigaction {
+        sa_sigaction: quit_on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        sa_mask: 0,
+        sa_flags: libc::SA_RESETHAND,
+    };
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        unsafe {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
 
 fn window_size(width: f64, height: f64) -> Result<()> {
     ensure!(
@@ -42,6 +157,7 @@ pub struct Window {
     focused: bool,
     modifiers: Modifiers,
     format: Cell<Option<(Format, u64)>>,
+    terminator: Retained<Terminator>,
 }
 
 pub struct Frame {
@@ -139,6 +255,8 @@ impl Window {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         app.finishLaunching();
+        let terminator = Terminator::shared(mtm);
+        terminator.install(&app);
         let rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(width, height));
         let window = new_titled_window(mtm, rect);
         window.setTitle(&NSString::from_str(title));
@@ -163,6 +281,7 @@ impl Window {
             focused: false,
             modifiers: Modifiers::default(),
             format: Cell::new(None),
+            terminator,
         })
     }
 
@@ -342,6 +461,12 @@ impl Window {
             self.focus_change(emit);
         }
         self.focus_change(emit);
+        if self.terminator.take() {
+            emit(Timed {
+                event: WindowEvent::Quit,
+                at_us: host_time_us(),
+            });
+        }
         if self.open && !self.is_open() {
             self.open = false;
             emit(Timed {
@@ -357,6 +482,7 @@ impl Window {
             self.open = false;
         }
         self.poll(|_| {});
+        self.terminator.answer();
     }
 }
 
