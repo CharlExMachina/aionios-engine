@@ -11,6 +11,7 @@ mod appkit {
     use aion_metal::format::Format;
     use aion_metal::present::{self, PresentPass};
     use aion_metal::{modifiers::flags, window};
+    use aion_present::device::{Device, Memory, Probe};
     use aion_present::{Key, PointerPhase, Preferences, Timed, WindowEvent};
     use anyhow::{Result, ensure};
     use objc2::{MainThreadMarker, rc::Retained};
@@ -266,22 +267,47 @@ mod appkit {
         gpu.wait()
     }
 
+    fn label_fits(
+        window: &mut window::Window,
+        dev: aion_build::Dev,
+        want: &str,
+        size: (f64, f64),
+    ) -> Result<window::LabelState> {
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        let ns = app
+            .windows()
+            .iter()
+            .find(|w| w.title().to_string().ends_with(" (debug)"))
+            .ok_or_else(|| anyhow::anyhow!("no debug window"))?;
+        ns.setContentSize(objc2_foundation::NSSize::new(size.0, size.1));
+        window.poll(|_| {});
+        ensure!(
+            window.points() == size,
+            "{:?} is not {size:?}",
+            window.points()
+        );
+        let label = window
+            .label(dev)
+            .ok_or_else(|| anyhow::anyhow!("no label after show_label"))?;
+        ensure!(
+            label.text.replace('\n', " ") == want
+                && label.left >= 8.
+                && label.right == 8.
+                && label.bottom == 8.
+                && label.top >= 0.
+                && label.scale == window.scale(),
+            "{label:?} in {size:?}"
+        );
+        Ok(label)
+    }
+
     fn shows_the_debug_label(
         window: &mut window::Window,
         dev: aion_build::Dev,
         title: &str,
     ) -> Result<()> {
-        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-        let ns = app
-            .windows()
-            .iter()
-            .find(|w| w.title().to_string() == title)
-            .ok_or_else(|| anyhow::anyhow!("no window titled {title:?}"))?;
         ensure!(title.ends_with(" (debug)"), "{title:?}");
-        ensure!(
-            window.layer_state().label.is_none(),
-            "a label before show_label"
-        );
+        ensure!(window.label(dev).is_none(), "a label before show_label");
         let gpu = Gpu::new()?;
         let device = aion_metal::device::describe(dev, &gpu);
         window.show_label(dev, &device);
@@ -290,24 +316,25 @@ mod appkit {
             want.starts_with("Debug build · ") && want.contains(&gpu.info.name),
             "{want:?}"
         );
-        for size in [None, Some((480., 300.))] {
-            if let Some((w, h)) = size {
-                ns.setContentSize(objc2_foundation::NSSize::new(w, h));
-                window.poll(|_| {});
-            }
-            let label = window
-                .layer_state()
-                .label
-                .ok_or_else(|| anyhow::anyhow!("no label after show_label"))?;
-            ensure!(
-                label.text == want
-                    && label.right == 8.
-                    && label.bottom == 8.
-                    && label.scale == window.scale(),
-                "{label:?} at {:?}",
-                window.points()
-            );
-        }
+        label_fits(window, dev, &want, (320., 200.))?;
+        label_fits(window, dev, &want, (480., 300.))?;
+        let long =
+            |name: &str| Probe::Known(format!("{name} with an unusually long marketing name"));
+        let device = Device {
+            model: Probe::Known("Mac16,5".to_string()),
+            memory: Probe::Known(Memory::Exact(48 << 30)),
+            cpu: long("Apple M4 Max"),
+            gpu: long("Apple M4 Max GPU"),
+        };
+        window.show_label(dev, &device);
+        let want = aion_build::label(dev, &device.line());
+        let narrow = label_fits(window, dev, &want, (320., 200.))?;
+        let wide = label_fits(window, dev, &want, (720., 300.))?;
+        ensure!(
+            narrow.text.lines().count() > wide.text.lines().count(),
+            "{narrow:?} then {wide:?}"
+        );
+        label_fits(window, dev, &want, (480., 300.))?;
         Ok(())
     }
 }

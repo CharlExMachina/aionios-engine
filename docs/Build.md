@@ -15,8 +15,9 @@ In a production build the closure that calls `title` is statically dead. The cra
 - `title(dev, base)` is `base` followed by ` (debug)`, for the window or document title.
 - `label(dev, details)` is `Debug build · ` followed by `details`, for the corner label. The engine supplies the details, for example the device line.
 - `dev()` keeps the string `aionios-build=dev` in every artifact that calls it, so a dev build can be recognised even when it shows no title or label.
+- `Slot<T>` keeps a dev-only value in a struct that exists in both kinds. `Slot::default()` is empty, `put(dev, value)` takes the token, and `get()` gives the value back, or `None`. In a production build a `Slot` is zero-sized and has no drop code, so a struct with a `Slot<T>` field holds no trace of `T`.
 
-The engine's dev-only APIs that take the token are `aion_metal::device::describe` and `Window::show_label` ([Native Metal](Metal.md#debug-label)).
+The engine's dev-only APIs that take the token are `aion_metal::device::describe`, `Window::show_label` and `Window::label` ([Native Metal](Metal.md#debug-label)).
 
 ## Browser
 
@@ -45,4 +46,4 @@ cargo test --locked -p aion-build --features dev
 
 `aion-build` is a default workspace member, so plain `cargo test --locked` at the root runs its production tests, including the strip proof below. That proof builds for `wasm32-unknown-unknown`, so the root test run needs that Rust target. The second command runs the crate's tests as a dev build, which the root run never does. The `linux` job in `.github/workflows/checks.yml` runs the root test run, so the strip proof, and then both `aion-build` test runs and `cargo check --locked -p aion-build --tests --features dev --target wasm32-unknown-unknown`.
 
-`tests/strip.rs` builds `examples/title.rs` four times with `--release`: for the host and for `wasm32-unknown-unknown`, each with and without `dev`, in separate target directories. Each dev artifact must hold every dev string and each production artifact none. A `dev()` that leaks `aionios-build=dev` into production, or a dev build that drops it, fails the test. It needs the `wasm32-unknown-unknown` Rust target. `tests/kind.rs` checks the token, title and label in whichever kind it is built as. `tests/web.rs` runs the browser module's Node suite and needs Node. `crates/aion-check/tests/plants.rs` plants each C12 source finding and its controls and scans artifacts made of known bytes.
+`tests/strip.rs` builds `examples/title.rs` four times with `--release`: for the host and for `wasm32-unknown-unknown`, each with and without `dev`, in separate target directories. Each dev artifact must hold every dev string and each production artifact none. A `dev()` that leaks `aionios-build=dev` into production, or a dev build that drops it, fails the test. It needs the `wasm32-unknown-unknown` Rust target. `tests/kind.rs` checks the token, title, label and `Slot` in whichever kind it is built as. `tests/web.rs` runs the browser module's Node suite and needs Node. `crates/aion-check/tests/plants.rs` plants each C12 source finding and its controls and scans artifacts made of known bytes.
