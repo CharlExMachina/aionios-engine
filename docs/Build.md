@@ -32,8 +32,11 @@ The artifact rule reads built bytes. `aion_check::scan_build(artifact, Build::Pr
 ## Verification
 
 ```sh
-cargo test --locked -p aion-build
+rustup target add wasm32-unknown-unknown
+cargo test --locked
 cargo test --locked -p aion-build --features dev
 ```
+
+`aion-build` is a default workspace member, so plain `cargo test --locked` at the root runs its production tests, including the strip proof below. That proof builds for `wasm32-unknown-unknown`, so the root test run needs that Rust target. The second command runs the crate's tests as a dev build, which the root run never does.
 
 `tests/strip.rs` builds `examples/title.rs` four times with `--release`: for the host and for `wasm32-unknown-unknown`, each with and without `dev`, in separate target directories. Each dev artifact must hold every dev string and each production artifact none. A `dev()` that leaks `aionios-build=dev` into production, or a dev build that drops it, fails the test. It needs the `wasm32-unknown-unknown` Rust target. `tests/kind.rs` checks the token, title and label in whichever kind it is built as. `crates/aion-check/tests/plants.rs` plants each C12 source finding and its controls and scans artifacts made of known bytes.

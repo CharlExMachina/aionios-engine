@@ -14,7 +14,7 @@ cargo run --locked --example replay -p aion-replay
 cargo test --locked -p aion-inspect --test lighting
 ```
 
-The first two commands run without graphics dependencies. The lighting test builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
+The first two commands run without graphics dependencies. `cargo test --locked` also builds the `aion-build` example for `wasm32-unknown-unknown` to prove production builds hold no dev strings, so it needs `rustup target add wasm32-unknown-unknown`. The lighting test builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
 
 ## Compose the game
 
