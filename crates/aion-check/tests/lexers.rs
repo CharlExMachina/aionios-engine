@@ -1,4 +1,7 @@
+mod common;
+
 use aion_check::{Repo, Rule, scan};
+use common::{APP, WASM_LIB, WASM_TOML, WORKSPACE};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,14 +24,10 @@ impl Tree {
         let root = std::env::temp_dir().join(format!("aion-check-lex-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let tree = Tree { root };
-        tree.write(
-            "Cargo.toml",
-            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n",
-        );
-        tree.write(
-            "crates/app/Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
-        );
+        tree.write("Cargo.toml", WORKSPACE);
+        tree.write("crates/app/Cargo.toml", APP);
+        tree.write("crates/aion-wasm/Cargo.toml", WASM_TOML);
+        tree.write("crates/aion-wasm/src/lib.rs", WASM_LIB);
         tree.write("crates/app/src/main.rs", "fn main() {}\n");
         tree.write("README.md", "Scripts: run.sh, tool.mjs.\n");
         tree.expect(&[]);
@@ -42,7 +41,7 @@ impl Tree {
     }
 
     fn found(&self) -> Vec<(Rule, String, u32)> {
-        scan(&self.root, Repo::Game)
+        scan(&self.root, Repo::Engine)
             .unwrap()
             .into_iter()
             .map(|f| (f.rule, f.path.to_string_lossy().into_owned(), f.line))
