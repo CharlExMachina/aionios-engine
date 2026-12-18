@@ -27,6 +27,7 @@ impl fmt::Display for Off {
 pub enum KeepError {
     Empty,
     Write(io::ErrorKind),
+    Lock(io::ErrorKind),
     Rotate(io::ErrorKind),
     Publish(io::ErrorKind),
     Unsynced(io::ErrorKind),
@@ -38,6 +39,10 @@ impl fmt::Display for KeepError {
         match self {
             KeepError::Empty => write!(f, "the replay is empty; {kept}"),
             KeepError::Write(kind) => write!(f, "the replay could not be written ({kind}); {kept}"),
+            KeepError::Lock(kind) => write!(
+                f,
+                "the last-run folder could not be locked against another keep ({kind}); {kept}"
+            ),
             KeepError::Rotate(kind) => {
                 write!(f, "the last run could not be set aside ({kind}); {kept}")
             }
@@ -115,7 +120,10 @@ mod live {
         fs::rename(&link, previous).inspect_err(|_| {
             let _ = fs::remove_file(&link);
         })?;
-        Ok(true)
+        match fs::remove_file(&link) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            removed => removed.map(|()| true),
+        }
     }
 
     impl Store {
@@ -147,11 +155,14 @@ mod live {
                 e.kind()
             };
             fill(file, replay).map_err(|e| KeepError::Write(abandon(e)))?;
+            let folder = File::open(&self.dir)
+                .and_then(|folder| folder.lock().map(|()| folder))
+                .map_err(|e| KeepError::Lock(abandon(e)))?;
             let rotated = set_aside(&self.dir, &last, &previous)
                 .map_err(|e| KeepError::Rotate(abandon(e)))?;
             fs::rename(&fresh, &last).map_err(|e| KeepError::Publish(abandon(e)))?;
-            File::open(&self.dir)
-                .and_then(|d| d.sync_all())
+            folder
+                .sync_all()
                 .map_err(|e| KeepError::Unsynced(e.kind()))?;
             Ok(Kept {
                 last,
