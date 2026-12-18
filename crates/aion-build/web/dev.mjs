@@ -18,8 +18,9 @@ export function probe({navigator = globalThis.navigator, gl} = {}) {
 }
 
 function gigabytes(bytes) {
-  const tenths = Math.round(bytes * 10 / GIB)
-  return tenths % 10 ? `${Math.floor(tenths / 10)}.${tenths % 10}` : `${tenths / 10}`
+  const hundredths = Math.floor(bytes * 100 / GIB)
+  const fraction = String(hundredths % 100).padStart(2, '0').replace(/0+$/, '')
+  return fraction ? `${Math.floor(hundredths / 100)}.${fraction}` : `${hundredths / 100}`
 }
 
 function named(probe, prefix, what) {

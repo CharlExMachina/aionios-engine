@@ -26,6 +26,9 @@ test('the line matches the native device line', () => {
   assert.equal(line(page), 'model unknown · ≥ 0.5 GB RAM · CPU unknown · GPU ANGLE (Apple, Metal)')
   assert.equal(line(probe({navigator: {deviceMemory: 8}})), 'model unknown · ≥ 8 GB RAM · CPU unknown · GPU unknown')
   assert.equal(line(probe({})), 'model unknown · RAM unknown · CPU unknown · GPU unknown')
+  for (const [memory, ram] of [[0.25, '0.25'], [0.5, '0.5'], [1, '1'], [8, '8'], [0.999, '0.99']]) {
+    assert.equal(line(probe({navigator: {deviceMemory: memory}})).split(' · ')[1], `≥ ${ram} GB RAM`)
+  }
 })
 
 test('mount marks the title and adds one fixed label that takes no input', () => {

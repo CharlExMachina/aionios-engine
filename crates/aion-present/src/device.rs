@@ -20,11 +20,14 @@ pub struct Device {
 
 const GIB: u128 = 1 << 30;
 
-fn gigabytes(bytes: u64) -> String {
-    let tenths = (u128::from(bytes) * 10 + GIB / 2) / GIB;
-    match tenths % 10 {
-        0 => format!("{}", tenths / 10),
-        tenth => format!("{}.{tenth}", tenths / 10),
+fn gigabytes(bytes: u64, places: usize, nearest: bool) -> String {
+    let scale = 10u128.pow(places as u32);
+    let half = if nearest { GIB / 2 } else { 0 };
+    let units = (u128::from(bytes) * scale + half) / GIB;
+    let fraction = format!("{:0places$}", units % scale);
+    match fraction.trim_end_matches('0') {
+        "" => format!("{}", units / scale),
+        fraction => format!("{}.{fraction}", units / scale),
     }
 }
 
@@ -38,8 +41,10 @@ fn named(probe: &Probe<String>, prefix: &str, what: &str) -> String {
 impl Device {
     pub fn line(&self) -> String {
         let memory = match self.memory {
-            Probe::Known(Memory::Exact(bytes)) => format!("{} GB RAM", gigabytes(bytes)),
-            Probe::Known(Memory::AtLeast(bytes)) => format!("≥ {} GB RAM", gigabytes(bytes)),
+            Probe::Known(Memory::Exact(bytes)) => format!("{} GB RAM", gigabytes(bytes, 1, true)),
+            Probe::Known(Memory::AtLeast(bytes)) => {
+                format!("≥ {} GB RAM", gigabytes(bytes, 2, false))
+            }
             Probe::Unknown(_) => "RAM unknown".to_string(),
         };
         [
@@ -95,15 +100,37 @@ mod tests {
     }
 
     #[test]
-    fn memory_rounds_to_a_tenth_of_a_gigabyte() {
+    fn exact_memory_rounds_to_the_nearest_tenth_of_a_gigabyte() {
         for (bytes, text) in [
             (8u64 << 30, "8"),
             ((8u64 << 30) + (1 << 20), "8"),
+            ((8u64 << 30) - (1 << 20), "8"),
             (3 << 29, "1.5"),
+            (1 << 28, "0.3"),
             (u64::MAX, "17179869184"),
             (0, "0"),
         ] {
-            assert_eq!(gigabytes(bytes), text, "{bytes}");
+            assert_eq!(gigabytes(bytes, 1, true), text, "{bytes}");
         }
+    }
+
+    #[test]
+    fn a_lower_bound_keeps_its_bucket_and_never_rounds_up() {
+        for (bytes, text) in [
+            (1u64 << 28, "0.25"),
+            (1 << 29, "0.5"),
+            (8 << 30, "8"),
+            ((1 << 30) - 1, "0.99"),
+            (u64::MAX, "17179869183.99"),
+        ] {
+            assert_eq!(gigabytes(bytes, 2, false), text, "{bytes}");
+        }
+        let page = Device {
+            model: Probe::Unknown("not exposed"),
+            memory: Probe::Known(Memory::AtLeast(1 << 28)),
+            cpu: Probe::Unknown("not exposed"),
+            gpu: Probe::Unknown("not exposed"),
+        };
+        assert!(page.line().contains("≥ 0.25 GB RAM"), "{}", page.line());
     }
 }
