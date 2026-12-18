@@ -63,6 +63,7 @@ Enable the CLI's `profile` feature and run `aionios profile list` in a game proj
 - [Playback and checkpoints](docs/Replay.md) define which bytes have to agree, including ordered events.
 - [Fixed-point math](docs/Math.md) defines how simulation arithmetic rounds and fails.
 - [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls.
+- [Flaky tests](docs/Flaky.md) are defects. The page explains how they are caught and how to fix one from its `flaky` issue.
 - `cargo test --locked --workspace` exercises all CPU contracts. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing. The colour output test and the Wasm boundary test need Node, and the Wasm boundary test also needs `rustup target add wasm32-unknown-unknown`; it builds `aion-session` and a sample module for `wasm32-unknown-unknown` and checks the module's export table.
 - [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain with the `wasm32-unknown-unknown` target, Node and Mesa software Vulkan, so `cargo test --locked --workspace` runs in it. It accepts Docker's CPU and memory limits. Build it with `docker build -t aionios-linux - < tools/linux.Dockerfile`. Reading the file from stdin sends no build context, so no game data reaches the image builder.
 
