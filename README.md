@@ -16,6 +16,17 @@ cargo test --locked -p aion-inspect --test lighting
 
 The first two commands run without graphics dependencies. `cargo test --locked` also builds the `aion-build` example for `wasm32-unknown-unknown` to prove production builds hold no dev strings, so it needs `rustup target add wasm32-unknown-unknown`. It also runs the browser debug label's Node suite, so it needs Node. The lighting test builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
 
+## Install the tools
+
+Install the command line once per machine. It is the only manual tool step.
+
+```sh
+cargo install --locked --git https://github.com/CharlExMachina/aionios-engine.git \
+  --features capture,profile,experiments aionios-cli
+```
+
+In a game checkout `aionios` reads the engine revision that the game's `aionios.json` pins. When that revision is missing, the launcher installs it with `aion-check` under `~/.local/share/aionios/toolchains/` and then runs it. Scripts and tests reach the pinned tools through `aionios toolchain path`, which prints the pinned `bin` directory, as in `"$(aionios toolchain path)/aion-check"`. [Install the tools](docs/Capture.md#install-the-tools) gives the details.
+
 ## Compose the game
 
 | Crate | Use it for |

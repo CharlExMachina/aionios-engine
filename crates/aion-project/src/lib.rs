@@ -1,10 +1,20 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::{
-    fs,
+    ffi::OsString,
+    fs, io,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
+
+const REPOSITORY: &str = "https://github.com/CharlExMachina/aionios-engine.git";
+const CLI_FEATURES: &str = "capture,profile,experiments";
+const PACKAGES: [(&str, &str, Option<&str>); 2] = [
+    ("aionios-cli", "aionios", Some(CLI_FEATURES)),
+    ("aion-check", "aion-check", None),
+];
+const RUSTUP: &str = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -27,28 +37,12 @@ pub struct Project {
 
 impl Project {
     pub fn discover(start: &Path, build: &str) -> Result<Self> {
-        let cwd = fs::canonicalize(start).context("project directory does not exist")?;
-        let root = cwd
-            .ancestors()
-            .find(|dir| dir.join("aionios.json").is_file())
-            .context("no aionios.json in this directory or its parents. Use --project DIR")?;
-        let path = root.join("aionios.json");
-        let file = fs::File::open(&path)?;
-        ensure!(
-            file.metadata()?.len() <= 32 * 1024 * 1024,
-            "oversize project manifest"
-        );
-        let manifest: Manifest =
-            serde_json::from_reader(file).with_context(|| format!("invalid {}", path.display()))?;
-        ensure!(
-            manifest.schema == 1 && !manifest.project.trim().is_empty(),
-            "unsupported aionios.json. Expected schema 1 and a project name"
-        );
-        if let Some(pin) = manifest.toolchain {
-            select_toolchain(&pin.revision, build)?;
+        let (root, manifest) = read(start)?;
+        if let Some(pin) = &manifest.toolchain {
+            select_toolchain(revision(pin)?, build)?;
         }
         Ok(Self {
-            root: root.to_owned(),
+            root,
             name: manifest.project,
             modules: manifest.modules,
         })
@@ -68,34 +62,169 @@ impl Project {
     }
 }
 
-fn select_toolchain(pin: &str, build: &str) -> Result<()> {
+pub fn toolchain_bin(start: &Path) -> Result<PathBuf> {
+    let (root, manifest) = read(start)?;
+    let pin = manifest.toolchain.with_context(|| {
+        format!(
+            "{} pins no Aionios revision. Add \"toolchain\": {{\"revision\": \"<40 hex digits>\"}}",
+            root.join("aionios.json").display()
+        )
+    })?;
+    Ok(installed(revision(&pin)?)?.join("bin"))
+}
+
+fn read(start: &Path) -> Result<(PathBuf, Manifest)> {
+    let cwd = fs::canonicalize(start).context("project directory does not exist")?;
+    let root = cwd
+        .ancestors()
+        .find(|dir| dir.join("aionios.json").is_file())
+        .context("no aionios.json in this directory or its parents. Use --project DIR")?;
+    let path = root.join("aionios.json");
+    let file = fs::File::open(&path)?;
+    ensure!(
+        file.metadata()?.len() <= 32 * 1024 * 1024,
+        "oversize project manifest"
+    );
+    let manifest: Manifest =
+        serde_json::from_reader(file).with_context(|| format!("invalid {}", path.display()))?;
+    ensure!(
+        manifest.schema == 1 && !manifest.project.trim().is_empty(),
+        "unsupported aionios.json. Expected schema 1 and a project name"
+    );
+    Ok((root.to_owned(), manifest))
+}
+
+fn revision(toolchain: &Toolchain) -> Result<&str> {
+    let pin = toolchain.revision.as_str();
     ensure!(
         pin.len() == 40 && pin.bytes().all(|c| c.is_ascii_hexdigit()),
         "expected full toolchain git revision"
     );
+    Ok(pin)
+}
+
+fn select_toolchain(pin: &str, build: &str) -> Result<()> {
     if pin == build {
         return Ok(());
     }
+    let dir = installed(pin)?;
+    let program = dir.join("bin").join(executable("aionios"));
+    let current = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .context("cannot locate this Aionios executable")?;
     ensure!(
-        std::env::var_os("AIONIOS_DISPATCHED").is_none(),
-        "installed Aionios revision mismatch. Run the project's tool setup"
+        current != fs::canonicalize(&program)?,
+        "{} is Aionios {build}, not the pinned {pin}. Remove {} and run the command again to reinstall the pin",
+        program.display(),
+        dir.display()
     );
-    let home = std::env::home_dir().context("cannot locate the installed toolchain")?;
-    let program = home
-        .join(".local/share/aionios/toolchains")
-        .join(pin)
-        .join("bin")
-        .join(format!("aionios{}", std::env::consts::EXE_SUFFIX));
-    ensure!(
-        program.is_file(),
-        "project requires Aionios {pin}. This host is {build}. Run the project's tool setup"
-    );
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(std::env::args_os().skip(1))
-        .env("AIONIOS_DISPATCHED", "1");
+    let mut cmd = Command::new(program);
+    cmd.args(std::env::args_os().skip(1));
     #[cfg(unix)]
     return Err(std::os::unix::process::CommandExt::exec(&mut cmd))
         .context("cannot start the installed Aionios revision");
     #[cfg(not(unix))]
     std::process::exit(cmd.status()?.code().unwrap_or(1));
+}
+
+fn installed(pin: &str) -> Result<PathBuf> {
+    let toolchains = std::env::home_dir()
+        .context("cannot locate the home directory that holds the installed toolchains")?
+        .join(".local/share/aionios/toolchains");
+    let dir = toolchains.join(pin);
+    if complete(&dir) {
+        return Ok(dir);
+    }
+    eprintln!(
+        "aionios: installing the pinned Aionios {pin} into {}",
+        dir.display()
+    );
+    fs::create_dir_all(&toolchains)
+        .with_context(|| format!("cannot create {}", toolchains.display()))?;
+    let lock = fs::File::create(toolchains.join(format!("{pin}.lock")))
+        .context("cannot create the toolchain install lock")?;
+    lock.lock()
+        .context("cannot take the toolchain install lock")?;
+    if complete(&dir) {
+        return Ok(dir);
+    }
+    let partial = toolchains.join(format!("{pin}.partial"));
+    remove(&partial)?;
+    let finished = install(pin, &toolchains, &partial).and_then(|()| {
+        remove(&partial.join("target"))?;
+        remove(&dir)?;
+        fs::rename(&partial, &dir).with_context(|| format!("cannot create {}", dir.display()))
+    });
+    if finished.is_err() {
+        remove(&partial)?;
+    }
+    finished.map(|()| dir)
+}
+
+fn complete(dir: &Path) -> bool {
+    PACKAGES
+        .iter()
+        .all(|(_, bin, _)| dir.join("bin").join(executable(bin)).is_file())
+}
+
+fn install(pin: &str, toolchains: &Path, root: &Path) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let search = std::env::join_paths(
+        std::iter::once(root.join("bin")).chain(std::env::split_paths(&search)),
+    )
+    .context("cannot extend PATH for the toolchain install")?;
+    for (package, _, features) in PACKAGES {
+        let mut args: Vec<OsString> = ["install", "--locked", "--git", REPOSITORY, "--rev", pin]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        args.extend([
+            "--root".into(),
+            root.into(),
+            "--target-dir".into(),
+            root.join("target").into(),
+        ]);
+        if let Some(features) = features {
+            args.extend(["--features".into(), features.into()]);
+        }
+        args.push(package.into());
+        let shown = std::iter::once(&cargo)
+            .chain(&args)
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let status = match Command::new(&cargo)
+            .args(&args)
+            .current_dir(toolchains)
+            .env("PATH", &search)
+            .stdin(Stdio::null())
+            .stdout(io::stderr())
+            .status()
+        {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(
+                "installing Aionios {pin} needs Cargo, and {} was not found. Install Rust with `{RUSTUP}`, then run this command again",
+                cargo.to_string_lossy()
+            ),
+            started => started.with_context(|| format!("cannot run `{shown}`"))?,
+        };
+        ensure!(
+            status.success(),
+            "installing Aionios {pin} failed: `{shown}` exited with {status}"
+        );
+    }
+    Ok(())
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("cannot remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn executable(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }

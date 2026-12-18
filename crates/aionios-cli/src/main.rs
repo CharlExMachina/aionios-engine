@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -10,6 +11,7 @@ fn main() -> ExitCode {
                 env!("AIONIOS_BUILD")
             );
         }
+        Some("toolchain") => return toolchain(args.collect()),
         #[cfg(feature = "experiments")]
         Some("experiments") => return aion_experiments::run(args.collect(), env!("AIONIOS_BUILD")),
         #[cfg(feature = "capture")]
@@ -18,6 +20,9 @@ fn main() -> ExitCode {
         Some("profile") => return aion_profile::run(args.collect(), env!("AIONIOS_BUILD")),
         None | Some("help" | "--help" | "-h") => {
             println!("Aionios Engine · development tools");
+            println!(
+                "  aionios toolchain path    Print the bin directory of this project's pinned tools, installing them first"
+            );
             if cfg!(feature = "experiments") {
                 println!(
                     "  aionios experiments --help    Preserve, compare and select game variants"
@@ -47,4 +52,21 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn toolchain(args: Vec<std::ffi::OsString>) -> ExitCode {
+    if args.len() != 1 || args[0] != "path" {
+        eprintln!("Usage: aionios toolchain path");
+        return ExitCode::from(2);
+    }
+    match aion_project::toolchain_bin(Path::new(".")) {
+        Ok(bin) => {
+            println!("{}", bin.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
 }

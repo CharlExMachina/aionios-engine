@@ -2,20 +2,23 @@
 
 Run `aionios capture` inside a trusted game checkout. The CLI finds the nearest `aionios.json` or accepts `--project DIR`. Each game declares its own scenes, quality levels, events and adapter. Aionios schedules frames, checks the stream, runs local codecs, tracks jobs and reviews evidence. Only the adapter knows how to open the game, render it, produce sound and verify gameplay.
 
-## Install a specific version
+## Install the tools
 
-A developer can install the tool without adding any dependencies to the shipped game. On macOS and Linux use Rust 1.99.1, Git, FFmpeg with AAC and ffprobe. Use FFmpeg with libx265 or HEVC VideoToolbox and Main 10 support for HDR. Include libx264 for SDR fallback. Run this from an engine clone to pin its current commit.
+A developer can install the tool without adding any dependencies to the shipped game. On macOS and Linux use Rust 1.99.1, Git, FFmpeg with AAC and ffprobe. Use FFmpeg with libx265 or HEVC VideoToolbox and Main 10 support for HDR. Include libx264 for SDR fallback. Install the launcher once per machine. It is the only manual step.
 
 ```sh
-rev=$(git rev-parse HEAD)
-prefix="$HOME/.local/share/aionios/toolchains/$rev"
 cargo install --locked --git https://github.com/CharlExMachina/aionios-engine.git \
-  --rev "$rev" --root "$prefix" --features capture aionios-cli
-export PATH="$prefix/bin:$PATH"
+  --features capture,profile,experiments aionios-cli
 aionios --version
 ```
 
-A game pins one engine revision. Its manifest names it as `"toolchain": {"revision": "<40 hex digits>"}`, the same revision its Rust dependencies use. A capture-enabled CLI uses the executable in that revision's directory when its own revision differs. Missing installations fail with setup instructions. Opening a project never implicitly fetches or installs software.
+A game pins one engine revision. Its manifest names it as `"toolchain": {"revision": "<40 hex digits>"}`, the same revision its Rust dependencies use. When the launcher's own revision differs, it runs `~/.local/share/aionios/toolchains/<revision>/bin/aionios` with the same arguments. If that directory lacks `aionios` or `aion-check`, the launcher first prints one line on stderr and installs both, the way rustup installs a pinned Rust toolchain:
+
+- It runs `cargo install --locked --git https://github.com/CharlExMachina/aionios-engine.git --rev <revision>` for `aionios-cli` with `capture,profile,experiments`, then for `aion-check`. `CARGO` selects the Cargo executable, as it does for Cargo's own subprocesses. Without Cargo the launcher names the rustup command that installs it.
+- Both install into `<revision>.partial` beside the final directory, which is renamed into place only when both succeed. A failed or interrupted install leaves no partial toolchain, and the next launch starts it again.
+- An exclusive lock on `toolchains/<revision>.lock` serializes concurrent launches. A launch that waited on the lock finds the finished toolchain and uses it.
+
+The first use of a revision needs network access and builds for a few minutes. Later uses are offline. `aionios toolchain path` installs the project's pin the same way when it is missing and prints its `bin` directory, so a script or test runs the pinned checker as `"$(aionios toolchain path)/aion-check"`. Never install a pinned revision by hand.
 
 The command runs the configured adapter as a local process with the game's permissions. Review unfamiliar game projects before using them. No daemon, editor or desktop recorder is involved.
 
