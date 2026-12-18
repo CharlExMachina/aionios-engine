@@ -105,6 +105,7 @@ pub(crate) const CONTINUE_ON_ERROR: &str = "continue-on-error";
 pub(crate) const TEST_CALLEES: &[&str] = &["test", "it", "describe", "suite"];
 pub(crate) const SKIP_CALLS: &[&str] = &["skip", "only", concat!("to", "do"), concat!("fix", "me")];
 pub(crate) const SKIP_OPTIONS: &[&str] = &["skip", "only", concat!("to", "do")];
+pub(crate) const CONTEXT_SKIPS: &[&str] = &["skip", concat!("to", "do")];
 
 pub(crate) const VK_GENERATED_FILES: &[&str] = &[
     "crates/aion-vk-sys/src/generated/aliases.rs",

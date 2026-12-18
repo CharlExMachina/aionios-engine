@@ -17,6 +17,7 @@ pub(crate) enum Origin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum T {
     Ident,
+    Key,
     Str,
     Char,
     Life,

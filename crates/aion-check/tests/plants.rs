@@ -895,9 +895,22 @@ fn c5_masked_flakes() {
             "[[profile.default.overrides]]\nfilter = \"test(a)\"\nretries = 3\n",
             3,
         ),
+        (
+            "[profile.default]\noverrides = [{ filter = \"test(slow)\", retries = 2 }]\n",
+            2,
+        ),
+        (
+            "[profile.default]\noverrides = [\n  { filter = \"test(a)\", slow-timeout = \"60s\" },\n  { filter = \"test(b)\", retries = { backoff = \"fixed\", count = 2 } },\n]\n",
+            4,
+        ),
+        ("[profile.ci.retries]\ncount = 2\n", 1),
     ] {
         t.plant(&[(nextest, text)], &[(Rule::Suppress, nextest, line)]);
     }
+    t.control(&[(
+        nextest,
+        "[profile.default]\noverrides = [{ filter = \"test(retries)\", slow-timeout = \"60s\" }]\n",
+    )]);
     t.control(&[(
         js,
         "const reason = process.platform === 'win32' && 'no player'\ntest('a', {skip: reason}, () => {})\nconst skip = !globalThis.gpu && 'no GPU'\ntest('b', {skip}, () => {})\ntest('c', {skip: false, only: 0}, () => {})\nconst run = reason ? test.skip : test\nrun('d', () => {})\ntest('e', t => {\n  if (reason) t.skip(reason)\n})\nconst reruns = 1\n",
@@ -917,6 +930,146 @@ fn c5_masked_flakes() {
         ),
     )]);
     t.control(&[(nextest, "[profile.default]\nslow-timeout = \"60s\"\n")]);
+}
+
+#[test]
+fn c5_run_values_are_shell() {
+    let t = Tree::new(Repo::Game);
+    let wf = ".github/workflows/x.yml";
+    let job = |steps: &str| format!("on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n{steps}");
+    for (steps, line) in [
+        ("      - run: \"cargo nextest run --retries 2\"\n", 6),
+        ("      - run: 'node --test --test-retries=1'\n", 6),
+        ("      - run: 'echo ''a'' --retries 2'\n", 6),
+        (
+            "      - run: \"cargo nextest run\n          --retries 2\"\n",
+            7,
+        ),
+        ("      - run: cargo nextest run\n          --retries 2\n", 7),
+        ("      - run:\n          cargo nextest run --retries 2\n", 7),
+        (
+            "      - run:\n          \"cargo nextest run --retries 2\"\n",
+            7,
+        ),
+        (
+            "      - run: |\n          echo a\n        \"continue-on-error\": true\n",
+            8,
+        ),
+        (
+            "      - run: >-\n          echo a\n        continue-on-error: true\n",
+            8,
+        ),
+    ] {
+        t.plant(&[(wf, &job(steps))], &[(Rule::Suppress, wf, line)]);
+    }
+    t.control(&[(
+        wf,
+        &job(
+            "      - run: echo continue-on-error\n      - run: \"cargo test --locked\"\n      - name: a\n        run: |\n          echo a\n        shell: bash\n",
+        ),
+    )]);
+    t.control(&[(
+        wf,
+        "on: push\ndefaults:\n  run:\n    shell: bash\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo a\n",
+    )]);
+}
+
+#[test]
+fn c5_test_context_skips() {
+    let t = Tree::new(Repo::Game);
+    let pending = join(&["to", "do"]);
+    let js = "web/tests/a.test.js";
+    for (text, line, marker) in [
+        (
+            "test('render', t => { t.skip('flaky'); return })\n".to_string(),
+            1,
+            false,
+        ),
+        (
+            format!("test('render', async (t) => {{\n  t.{pending}('later')\n}})\n"),
+            2,
+            true,
+        ),
+        ("it('a', (t) => t.skip())\n".to_string(), 1, false),
+        (
+            "test('a', function (t) {\n  return t.skip()\n})\n".to_string(),
+            2,
+            false,
+        ),
+        (
+            "test('a', t => {\n  if (gpu) {\n    setup()\n  }\n  t.skip('x')\n})\n".to_string(),
+            5,
+            false,
+        ),
+        (
+            "test('a', async t => {\n  await t.test('b', st => {\n    st.skip('flaky')\n  })\n})\n"
+                .to_string(),
+            3,
+            false,
+        ),
+    ] {
+        let mut want = vec![(Rule::Suppress, js, line)];
+        if marker {
+            want.push((Rule::Marker, js, line));
+        }
+        t.plant(&[(js, &text)], &want);
+    }
+    t.control(&[(
+        js,
+        "test('a', t => {\n  if (!gpu) { t.skip(reason); return }\n})\ntest('b', t => {\n  if (!gpu)\n    t.skip(reason)\n  if (!gpu) return t.skip(reason)\n  gpu || t.skip(reason)\n  const r = gpu ? null : t.skip(reason)\n})\ntest('c', async t => {\n  await t.test('d', () => {})\n})\n",
+    )]);
+}
+
+#[test]
+fn c5_node_test_files() {
+    let t = Tree::new(Repo::Game);
+    for path in [
+        "web/a.spec.js",
+        "web/a-test.js",
+        "web/a_test.js",
+        "web/test-a.js",
+        "web/test.js",
+        "test/a.mjs",
+        "web/test/helpers/b.js",
+    ] {
+        t.plant(
+            &[
+                (path, "test.skip('a', () => {})\n"),
+                ("README.md", &format!("Runs {path}.\n")),
+            ],
+            &[(Rule::Suppress, path, 1)],
+        );
+    }
+    for path in [
+        "web/src/latest.js",
+        "web/attest.js",
+        "web/fixtures/a.test.js.txt",
+    ] {
+        t.control(&[(
+            path,
+            "export const it = { skip() {} }\nit.skip('a', () => {})\n",
+        )]);
+    }
+}
+
+#[test]
+fn c5_conditional_skips_and_reads_stay_legal() {
+    let t = Tree::new(Repo::Game);
+    t.control(&[(
+        "web/tests/a.test.js",
+        "import assert from 'node:assert'\ntest.skip(process.platform !== 'darwin', 'Metal required')\ntest('render', {skip: 'win32' === process.platform}, () => {})\ntest('read', () => {\n  assert.equal(result.retry, false)\n  assert.equal(config.retries, 0)\n})\n",
+    )]);
+    t.plant(
+        &[(
+            "web/tests/a.test.js",
+            "test.skip(name, () => {})\ntest.skip()\ntest('a', {skip: 'win32'}, () => {})\n",
+        )],
+        &[
+            (Rule::Suppress, "web/tests/a.test.js", 1),
+            (Rule::Suppress, "web/tests/a.test.js", 2),
+            (Rule::Suppress, "web/tests/a.test.js", 3),
+        ],
+    );
 }
 
 #[test]
@@ -945,6 +1098,21 @@ fn c7_markers() {
             &format!("fn main() {{\n    {}!()\n}}\n", join(&["to", "do"])),
         )],
         &[(Rule::Marker, p, 2)],
+    );
+    let sh = "tools/ci.sh";
+    t.plant(
+        &[
+            (
+                sh,
+                &format!(
+                    "#!/bin/sh\ntool --{}Items\ntool --{}Count=1\n",
+                    join(&["to", "do"]),
+                    join(&["fix", "me"])
+                ),
+            ),
+            ("README.md", "Runs tools/ci.sh.\n"),
+        ],
+        &[(Rule::Marker, sh, 2), (Rule::Marker, sh, 3)],
     );
     t.control(&[(
         "x.md",

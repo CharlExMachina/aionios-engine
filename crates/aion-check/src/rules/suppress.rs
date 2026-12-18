@@ -2,11 +2,12 @@ use super::crate_dir;
 use super::syntax::{Meta, attrs, lists};
 use crate::files::{Kind, Tree, Unit};
 use crate::lex::{T, Tok, rust, shell};
-use crate::{Finding, Rule, json, manifest, policy};
-use std::collections::BTreeSet;
+use crate::{Finding, Rule, json, policy};
 
 const MISSING_DOCS: &str = concat!("missing", "_docs");
 const DEPR_ATTR: &str = concat!("depre", "cated");
+const PREFIXES: &[&str] = &["return", "await", "void"];
+const CONTROL: &[&str] = &["if", "while", "for"];
 
 fn reduces(m: &Meta<'_>) -> bool {
     policy::REDUCED_LEVELS.contains(&m.path.as_str())
@@ -51,6 +52,107 @@ fn truthy(x: &Tok) -> bool {
     }
 }
 
+fn opens(x: &Tok) -> bool {
+    x.punct('(') || x.punct('[') || x.punct('{')
+}
+
+fn closes(x: &Tok) -> bool {
+    x.punct(')') || x.punct(']') || x.punct('}')
+}
+
+fn span(t: &[Tok], from: usize) -> usize {
+    let mut depth = 0;
+    let mut k = from;
+    while k < t.len() {
+        if opens(&t[k]) {
+            depth += 1;
+        } else if closes(&t[k]) {
+            if depth == 0 {
+                return k;
+            }
+            depth -= 1;
+        } else if depth == 0 && (t[k].punct(',') || t[k].punct(';')) {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+fn closer(t: &[Tok], open: usize) -> usize {
+    let mut depth = 0;
+    for (k, x) in t.iter().enumerate().skip(open + 1) {
+        if opens(x) {
+            depth += 1;
+        } else if closes(x) {
+            if depth == 0 {
+                return k;
+            }
+            depth -= 1;
+        }
+    }
+    t.len()
+}
+
+fn opener(t: &[Tok], close: usize) -> Option<usize> {
+    let mut depth = 0;
+    for k in (0..close).rev() {
+        if closes(&t[k]) {
+            depth += 1;
+        } else if opens(&t[k]) {
+            if depth == 0 {
+                return Some(k);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+fn args(t: &[Tok], open: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut a = open + 1;
+    loop {
+        let e = span(t, a);
+        if e > a {
+            out.push((a, e));
+        }
+        if !t.get(e).is_some_and(|x| x.punct(',')) {
+            return out;
+        }
+        a = e + 1;
+    }
+}
+
+fn arrow(t: &[Tok], k: usize) -> bool {
+    t[k].punct('=') && t.get(k + 1).is_some_and(|x| x.punct('>'))
+}
+
+fn function(t: &[Tok], (a, b): (usize, usize)) -> bool {
+    let mut depth = 0;
+    t[a].ident("function")
+        || t[a].ident("async")
+        || (a..b).any(|k| {
+            if opens(&t[k]) {
+                depth += 1;
+            } else if closes(&t[k]) {
+                depth -= 1;
+            }
+            depth == 0 && arrow(t, k)
+        })
+}
+
+fn literal(t: &[Tok], (a, b): (usize, usize)) -> bool {
+    b == a + 1
+        && (matches!(t[a].kind, T::Str | T::Num) || t[a].ident("true") || t[a].ident("false"))
+}
+
+fn conditional(t: &[Tok], open: usize) -> bool {
+    let list = args(t, open);
+    list.first().is_some_and(|&first| !literal(t, first))
+        && !list.iter().any(|&arg| function(t, arg))
+}
+
 fn masks(t: &[Tok], k: usize) -> bool {
     let x = &t[k];
     let ident = [T::Ident];
@@ -60,13 +162,96 @@ fn masks(t: &[Tok], k: usize) -> bool {
     let called = t.get(k + 1).is_some_and(|n| n.punct('('));
     let on_test = k > 1 && named(&t[k - 2], policy::TEST_CALLEES, &ident);
     let retry =
-        named(x, policy::RETRY_PROPERTIES, &key) && (keyed || (member && x.kind == T::Ident));
-    let skip_call = named(x, policy::SKIP_CALLS, &ident) && member && on_test && called;
+        named(x, policy::RETRY_PROPERTIES, &key) && ((keyed && !member) || (member && called));
+    let skip_call = named(x, policy::SKIP_CALLS, &ident)
+        && member
+        && on_test
+        && called
+        && !conditional(t, k + 1);
     let skip_option = named(x, policy::SKIP_OPTIONS, &key)
         && !member
         && keyed
-        && t.get(k + 2).is_some_and(truthy);
+        && t.get(k + 2).is_some_and(truthy)
+        && span(t, k + 2) == k + 3;
     retry || skip_call || skip_option
+}
+
+fn context(t: &[Tok], (a, b): (usize, usize)) -> Option<(&str, usize, usize)> {
+    let mut k = a + usize::from(t[a].ident("async"));
+    let (param, body) = if t.get(k).is_some_and(|x| x.ident("function")) {
+        k += 1;
+        if t.get(k).is_some_and(|x| x.kind == T::Ident) {
+            k += 1;
+        }
+        if !t.get(k).is_some_and(|x| x.punct('(')) {
+            return None;
+        }
+        (k + 1, closer(t, k) + 1)
+    } else if t.get(k + 1).is_some_and(|_| arrow(t, k + 1)) {
+        (k, k + 3)
+    } else if t.get(k).is_some_and(|x| x.punct('(')) {
+        let close = closer(t, k);
+        if !t.get(close + 1).is_some_and(|_| arrow(t, close + 1)) {
+            return None;
+        }
+        (k + 1, close + 3)
+    } else {
+        return None;
+    };
+    let name = t.get(param).filter(|x| x.kind == T::Ident && param < b)?;
+    match t.get(body) {
+        Some(x) if x.punct('{') => Some((&name.text, body + 1, closer(t, body))),
+        Some(_) if body < b => Some((&name.text, body, b)),
+        _ => None,
+    }
+}
+
+fn guarded(t: &[Tok], mut j: usize) -> bool {
+    while j > 0 && PREFIXES.iter().any(|w| t[j - 1].ident(w)) {
+        j -= 1;
+    }
+    let Some(p) = j.checked_sub(1).map(|i| &t[i]) else {
+        return false;
+    };
+    p.ident("else")
+        || ['&', '|', '?', ':'].iter().any(|&c| p.punct(c))
+        || (p.punct(')')
+            && opener(t, j - 1)
+                .and_then(|o| o.checked_sub(1))
+                .is_some_and(|o| CONTROL.iter().any(|w| t[o].ident(w))))
+}
+
+fn context_skips(t: &[Tok], k: usize) -> Vec<u32> {
+    if !named(&t[k], policy::TEST_CALLEES, &[T::Ident])
+        || !t.get(k + 1).is_some_and(|x| x.punct('('))
+    {
+        return Vec::new();
+    }
+    let Some((param, a, b)) = args(t, k + 1)
+        .into_iter()
+        .find(|&arg| function(t, arg))
+        .and_then(|arg| context(t, arg))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut depth = 0;
+    for j in a..b {
+        if opens(&t[j]) {
+            depth += 1;
+        } else if closes(&t[j]) {
+            depth -= 1;
+        }
+        let skip = t[j].ident(param)
+            && t.get(j + 1).is_some_and(|x| x.punct('.'))
+            && t.get(j + 2)
+                .is_some_and(|x| named(x, policy::CONTEXT_SKIPS, &[T::Ident]))
+            && t.get(j + 3).is_some_and(|x| x.punct('('));
+        if depth == 0 && skip && !guarded(t, j) {
+            out.push(t[j].line);
+        }
+    }
+    out
 }
 
 fn masked(tree: &Tree, out: &mut Vec<Finding>) {
@@ -77,6 +262,9 @@ fn masked(tree: &Tree, out: &mut Vec<Finding>) {
                 if masks(t, k) {
                     out.push(Finding::new(Rule::Suppress, &u.path, t[k].line));
                 }
+                for line in context_skips(t, k) {
+                    out.push(Finding::new(Rule::Suppress, &u.path, line));
+                }
             }
         }
         if matches!(u.kind, Kind::Shell | Kind::Yaml) {
@@ -85,19 +273,18 @@ fn masked(tree: &Tree, out: &mut Vec<Finding>) {
             }
         }
         if u.kind == Kind::Yaml && u.path.starts_with(policy::WORKFLOWS) {
-            for x in t.iter().filter(|x| x.ident(policy::CONTINUE_ON_ERROR)) {
+            for x in t.iter().filter(|x| x.is(T::Key, policy::CONTINUE_ON_ERROR)) {
                 out.push(Finding::new(Rule::Suppress, &u.path, x.line));
             }
         }
         if u.kind == Kind::Toml && u.name() == policy::NEXTEST_CONFIG {
-            let lines: BTreeSet<u32> = manifest::parse(t)
-                .entries
-                .iter()
-                .filter(|e| e.key.iter().any(|p| p == policy::NEXTEST_RETRIES))
-                .map(|e| e.line)
-                .collect();
-            for line in lines {
-                out.push(Finding::new(Rule::Suppress, &u.path, line));
+            for (k, x) in t.iter().enumerate() {
+                if named(x, &[policy::NEXTEST_RETRIES], &[T::Ident, T::Str])
+                    && t.get(k + 1)
+                        .is_some_and(|n| n.punct('=') || n.punct('.') || n.punct(']'))
+                {
+                    out.push(Finding::new(Rule::Suppress, &u.path, x.line));
+                }
             }
         }
         if u.name() == "package.json"
