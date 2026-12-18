@@ -341,9 +341,13 @@ fn end_with(_: Dev, driver: u32) -> Result<()> {
                 Err(e) => format!("its driver, pid {driver}, cannot be watched: {e}"),
             };
             let _ = writeln!(io::stderr(), "aion-metal: offscreen run ends: {reason}");
-            std::process::exit(1);
+            exit_without_handlers(1)
         })?;
     Ok(())
+}
+
+fn exit_without_handlers(status: i32) -> ! {
+    unsafe { libc::_exit(status) }
 }
 
 fn watch_exit(pid: u32) -> io::Result<OwnedFd> {

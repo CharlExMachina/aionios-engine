@@ -26,6 +26,11 @@ const SITES: &[(&str, &str, &str)] = &[
         "wait_for_exit",
         "a_watched_exit_wakes_its_watcher",
     ),
+    (
+        "src/window.rs",
+        "exit_without_handlers",
+        "an_offscreen_run_ends_when_its_driver_is_killed",
+    ),
     ("tests/appkit.rs", "appkit::WaitObserver::new", "appkit"),
     ("tests/appkit.rs", "appkit::workspace_activation_keys", "appkit"),
     ("tests/appkit.rs", "appkit::workspace_interrupt_names", "appkit"),

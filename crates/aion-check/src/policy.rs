@@ -33,8 +33,14 @@ pub(crate) const BUILD_CRATE: &str = "crates/aion-build/";
 pub(crate) const DEV_FEATURE: &str = "dev";
 pub(crate) const DEV_ENABLES: &str = "aion-build/dev";
 pub(crate) const DEV_STRINGS: &[&str] = &["aionios-build=dev", " (debug)", "Debug build"];
-pub(crate) const OFFSCREEN_STRINGS: &[&str] = &["CARGO_BIN_EXE_", "aion-metal: offscreen run ends"];
+pub(crate) const OFFSCREEN_STRINGS: &[&str] = &[
+    "CARGO_BIN_EXE_",
+    "aion-metal: offscreen run ends",
+    "the last offscreen frame is still live",
+];
 pub(crate) const BUILD_PACKAGE: &str = "aion-build";
+pub(crate) const MIN_RESOLVER: u32 = 2;
+pub(crate) const RESOLVER_2_EDITION: u32 = 2021;
 pub(crate) const VK_XML: &str = "crates/aion-vk-sys/registry/vk.xml";
 pub(crate) const VK_XML_SHA256: &str =
     "55ec60950cfb18c3575dcf5fd52741b2bb70eb1e466408f803a91049973ee6fb";

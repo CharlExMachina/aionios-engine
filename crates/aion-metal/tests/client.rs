@@ -19,6 +19,7 @@ const OFFSCREEN_CODE: &[&str] = &[
     "aion-metal: offscreen run ends",
     "_kqueue",
     "_kevent",
+    "the last offscreen frame is still live",
 ];
 
 fn held(bytes: &[u8], marks: &[&'static str]) -> Vec<&'static str> {
@@ -41,9 +42,10 @@ fn build(dir: &Path, dev: bool) -> PathBuf {
     fs::write(
         dir.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"label-client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[features]\ndev = [\"aion-build/dev\"]\n\n[dependencies]\naion-build = {{ path = {} }}\naion-metal = {{ path = {} }}\nanyhow = \"1\"\n\n[[bin]]\nname = \"label\"\npath = {}\n\n{profile}\n",
+            "[package]\nname = \"label-client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[features]\ndev = [\"aion-build/dev\"]\n\n[dependencies]\naion-build = {{ path = {} }}\naion-metal = {{ path = {} }}\naion-present = {{ path = {} }}\nanyhow = \"1\"\n\n[[bin]]\nname = \"label\"\npath = {}\n\n{profile}\n",
             path(crates.join("aion-build")),
             path(crates.join("aion-metal")),
+            path(crates.join("aion-present")),
             path(crates.join("aion-metal/examples/label.rs")),
         ),
     )

@@ -2566,6 +2566,62 @@ fn c12_dev_feature_only_in_aion_build() {
 }
 
 #[test]
+fn c12_game_resolver() {
+    let g = Tree::new(Repo::Game);
+    let resolver = |value: &str| WORKSPACE.replace("resolver = \"3\"\n", value);
+    g.plant(
+        &[("Cargo.toml", &resolver(""))],
+        &[(Rule::Build, "Cargo.toml", 1)],
+    );
+    g.plant(
+        &[("Cargo.toml", &resolver("resolver = \"1\"\n"))],
+        &[(Rule::Build, "Cargo.toml", 3)],
+    );
+    g.plant(
+        &[(
+            "Cargo.toml",
+            &format!("{}\n[workspace.package]\nedition = \"2024\"\n", resolver("")),
+        )],
+        &[(Rule::Build, "Cargo.toml", 1)],
+    );
+    g.control(&[("Cargo.toml", &resolver("resolver = \"2\"\n"))]);
+    let nested = "platform/Cargo.toml";
+    let root_package = |edition: &str, extra: &str| {
+        format!(
+            "{}\n[package]\nname = \"platform\"\nversion = \"0.1.0\"\n{edition}\n[lints]\nworkspace = true\n{extra}",
+            resolver("")
+        )
+    };
+    g.control(&[(nested, &root_package("edition = \"2024\"\n", ""))]);
+    g.control(&[(
+        nested,
+        &root_package(
+            "edition.workspace = true\n",
+            "\n[workspace.package]\nedition = \"2021\"\n",
+        ),
+    )]);
+    g.control(&[(
+        nested,
+        &root_package("edition = \"2018\"\nresolver = \"2\"\n", ""),
+    )]);
+    for (edition, extra) in [
+        ("edition = \"2018\"\n", ""),
+        ("", ""),
+        (
+            "edition.workspace = true\n",
+            "\n[workspace.package]\nedition = \"2015\"\n",
+        ),
+    ] {
+        g.plant(
+            &[(nested, &root_package(edition, extra))],
+            &[(Rule::Build, nested, 1)],
+        );
+    }
+    let e = Tree::new(Repo::Engine);
+    e.control(&[("Cargo.toml", &resolver(""))]);
+}
+
+#[test]
 fn c12_build_artifacts() {
     let dir = std::env::temp_dir().join(format!("aion-check-build-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -2608,6 +2664,12 @@ fn c12_build_artifacts() {
     let selector = artifact("selector", b"\0Game\0CARGO_BIN_EXE_player\0");
     assert_eq!(found(&selector, Build::Production), [4]);
     assert_eq!(found(&selector, Build::Dev), [1, 2, 3]);
+    let frame = artifact(
+        "frame",
+        b"\0Game\0acquire while the last offscreen frame is still live: present or drop it first\0",
+    );
+    assert_eq!(found(&frame, Build::Production), [6]);
+    assert_eq!(found(&frame, Build::Dev), [1, 2, 3]);
     assert!(scan_build(&dir.join("missing"), Build::Production).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
