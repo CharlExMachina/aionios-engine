@@ -39,8 +39,7 @@ mod appkit {
         NSWorkspaceSessionDidResignActiveNotification,
     };
     use objc2_core_foundation::{
-        CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFRunLoop, CFRunLoopActivity,
-        CFRunLoopObserver, CFString, CFType, CGRect, kCFRunLoopDefaultMode,
+        CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
     };
     use objc2_core_graphics::{
         CGSessionCopyCurrentDictionary, CGRectMakeWithDictionaryRepresentation,
@@ -1156,36 +1155,11 @@ mod appkit {
             .ok_or_else(|| anyhow::anyhow!("no window titled {title:?}"))
     }
 
-    extern "C-unwind" fn send_sigterm(
-        _: *mut CFRunLoopObserver,
-        _: CFRunLoopActivity,
-        _: *mut std::ffi::c_void,
-    ) {
-        unsafe {
-            libc::kill(libc::getpid(), libc::SIGTERM);
-        }
-    }
-
-    fn sigterm_when_the_main_loop_sleeps() -> Result<()> {
-        let main = CFRunLoop::main().ok_or_else(|| anyhow::anyhow!("no main run loop"))?;
-        unsafe {
-            let observer = CFRunLoopObserver::new(
-                None,
-                CFRunLoopActivity::BeforeWaiting.0,
-                false,
-                0,
-                Some(send_sigterm),
-                std::ptr::null_mut(),
-            )
-            .ok_or_else(|| anyhow::anyhow!("no run loop observer"))?;
-            main.add_observer(Some(&observer), kCFRunLoopDefaultMode);
-        }
-        Ok(())
-    }
-
     fn quits_on_a_signal_while_covered(window: &mut window::Window) -> Result<()> {
         window.poll(|_| {});
-        sigterm_when_the_main_loop_sleeps()?;
+        let pid = std::process::id().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
+        ensure!(kill.success(), "kill -TERM failed");
         let mut quits = 0;
         while quits == 0 {
             ensure!(
