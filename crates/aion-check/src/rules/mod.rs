@@ -1,3 +1,4 @@
+mod build;
 mod comment;
 mod deps;
 mod dupes;
@@ -24,6 +25,7 @@ pub(crate) fn run(tree: &Tree, out: &mut Vec<Finding>) {
     deps::check(tree, out);
     dupes::check(tree, out);
     math::check(tree, out);
+    build::check(tree, out);
 }
 
 pub(crate) fn crate_dir(dir: &str) -> String {

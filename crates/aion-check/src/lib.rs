@@ -30,10 +30,11 @@ pub enum Rule {
     Dependency,
     Duplicate,
     Math,
+    Build,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 10] = [
+    pub const ALL: [Rule; 11] = [
         Rule::Classify,
         Rule::Comment,
         Rule::Unsafe,
@@ -44,6 +45,7 @@ impl Rule {
         Rule::Dependency,
         Rule::Duplicate,
         Rule::Math,
+        Rule::Build,
     ];
 
     pub fn id(self) -> &'static str {
@@ -58,6 +60,7 @@ impl Rule {
             Rule::Dependency => "C9",
             Rule::Duplicate => "C10",
             Rule::Math => "C11",
+            Rule::Build => "C12",
         }
     }
 }
@@ -165,6 +168,37 @@ pub fn reach(root: &Path, repo: Repo, coverage: &[PathBuf]) -> Result<Vec<Findin
     let mut out = rules::reach::dynamic(&tree, coverage)?;
     out.sort();
     Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Build {
+    Dev,
+    Production,
+}
+
+fn holds(bytes: &[u8], text: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == text[0])
+        .any(|(at, _)| bytes[at..].starts_with(text))
+}
+
+pub fn scan_build(artifact: &Path, build: Build) -> Result<Vec<Finding>, Error> {
+    let bytes = std::fs::read(artifact).map_err(|error| Error::Io {
+        path: artifact.to_path_buf(),
+        error,
+    })?;
+    Ok(policy::DEV_STRINGS
+        .iter()
+        .zip(1..)
+        .filter(|(text, _)| holds(&bytes, text.as_bytes()) == (build == Build::Production))
+        .map(|(_, line)| Finding {
+            rule: Rule::Build,
+            path: artifact.to_path_buf(),
+            line,
+        })
+        .collect())
 }
 
 pub fn scan_wasm(module: &Path) -> Result<Vec<Finding>, Error> {
