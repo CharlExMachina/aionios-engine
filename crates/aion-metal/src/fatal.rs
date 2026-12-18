@@ -9,15 +9,15 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::backtrace::Backtrace;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, PipeReader, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MARK: &str = "aionios-fatal 1";
@@ -34,6 +34,7 @@ const WORDING: usize = 240;
 const PANIC: i32 = 101;
 const INTERNAL: &str = "An internal error stopped the game.";
 const UNSAVED: &str = "The log could not be saved.";
+const LAUNCHER: &str = "The details are in the launcher's log.";
 const CLOSE: &str = "Close";
 const REVEAL: &str = "Show Log";
 
@@ -43,15 +44,26 @@ static START: extern "C" fn() = start;
 
 extern "C" fn start() {
     match std::env::var_os(WATCHER) {
-        Some(game) => watch(game),
         None => arm(),
+        Some(marker) => match role(&marker, parent_id(), pipe_of(io::stdin().as_fd())) {
+            Role::Watcher(game, audience) => {
+                record(game, audience);
+                exit_without_handlers(0)
+            }
+            Role::Orphan => exit_without_handlers(0),
+            Role::Stale => {
+                forget_the_marker();
+                arm();
+            }
+        },
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stream {
-    Kept,
     Discarded,
+    Read,
+    Kept,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,23 +79,47 @@ enum Audience {
     Stderr,
     Log,
     Player,
+    Launcher,
+}
+
+impl Audience {
+    fn name(self) -> &'static str {
+        match self {
+            Audience::Stderr => "stderr",
+            Audience::Log => "log",
+            Audience::Player => "player",
+            Audience::Launcher => "launcher",
+        }
+    }
+
+    fn named(name: &str) -> Option<Audience> {
+        [Audience::Log, Audience::Player, Audience::Launcher]
+            .into_iter()
+            .find(|audience| audience.name() == name)
+    }
 }
 
 fn audience(launch: Launch) -> Audience {
-    if launch.driven || !launch.bundled || launch.stderr == Stream::Kept {
-        Audience::Stderr
-    } else if launch.described {
-        Audience::Player
-    } else {
-        Audience::Log
+    if launch.driven || !launch.bundled {
+        return Audience::Stderr;
     }
+    match (launch.stderr, launch.described) {
+        (Stream::Discarded, true) => Audience::Player,
+        (Stream::Discarded, false) => Audience::Log,
+        (Stream::Read, true) => Audience::Launcher,
+        _ => Audience::Stderr,
+    }
+}
+
+fn logged(audience: Audience) -> bool {
+    matches!(audience, Audience::Log | Audience::Player)
 }
 
 fn watched(audience: Audience, logged: bool) -> bool {
     match audience {
         Audience::Stderr => false,
         Audience::Log => logged,
-        Audience::Player => true,
+        Audience::Player | Audience::Launcher => true,
     }
 }
 
@@ -96,8 +132,46 @@ fn stream(fd: BorrowedFd<'_>) -> Stream {
         (Ok(open), Ok(null)) if open.file_type().is_char_device() && open.rdev() == null.rdev() => {
             Stream::Discarded
         }
+        (Ok(open), _) if open.file_type().is_fifo() || open.file_type().is_socket() => Stream::Read,
         _ => Stream::Kept,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Watcher(u32, Audience),
+    Orphan,
+    Stale,
+}
+
+fn marker(game: u32, pipe: u64, audience: Audience) -> String {
+    format!("{game}:{pipe}:{}", audience.name())
+}
+
+fn role(marker: &OsStr, parent: u32, stdin: Option<u64>) -> Role {
+    let fields = marker.to_str().and_then(|text| {
+        let mut parts = text.split(':');
+        let game = parts.next()?.parse::<u32>().ok()?;
+        let pipe = parts.next()?.parse::<u64>().ok()?;
+        let audience = Audience::named(parts.next()?)?;
+        parts.next().is_none().then_some((game, pipe, audience))
+    });
+    match fields {
+        Some((game, pipe, audience)) if stdin == Some(pipe) => match game == parent {
+            true => Role::Watcher(game, audience),
+            false => Role::Orphan,
+        },
+        _ => Role::Stale,
+    }
+}
+
+fn pipe_of(fd: BorrowedFd<'_>) -> Option<u64> {
+    let found = File::from(fd.try_clone_to_owned().ok()?).metadata().ok()?;
+    found.file_type().is_fifo().then(|| found.ino())
+}
+
+fn forget_the_marker() {
+    unsafe { std::env::remove_var(WATCHER) };
 }
 
 fn bundle(exe: &Path) -> Option<&str> {
@@ -191,22 +265,8 @@ impl Logs {
 
     fn start(&self, name: &str, header: &str) -> io::Result<Saved> {
         fs::create_dir_all(&self.dir)?;
-        let draft = self.dir.join(format!(".{name}"));
         let path = self.dir.join(name);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create_new(true)
-            .open(&draft)?;
-        let published = file
-            .try_lock()
-            .map_err(io::Error::from)
-            .and_then(|()| file.write_all(header.as_bytes()))
-            .and_then(|()| fs::rename(&draft, &path));
-        if let Err(e) = published {
-            let _ = fs::remove_file(&draft);
-            return Err(e);
-        }
+        let file = place(&path, header.as_bytes(), true)?;
         self.prune();
         Ok(Saved { file, path })
     }
@@ -233,6 +293,29 @@ impl Logs {
             }
         }
     }
+}
+
+fn place(path: &Path, bytes: &[u8], append: bool) -> io::Result<File> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("a log path names no file"))?;
+    let draft = path.with_file_name(format!(".{}", name.to_string_lossy()));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .append(append)
+        .create_new(true)
+        .open(&draft)?;
+    let placed = file
+        .try_lock()
+        .map_err(io::Error::from)
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| fs::rename(&draft, path));
+    if let Err(e) = placed {
+        let _ = fs::remove_file(&draft);
+        return Err(e);
+    }
+    Ok(file)
 }
 
 fn utc(seconds: u64) -> String {
@@ -281,15 +364,17 @@ fn arm() {
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
-    let saved = Logs::in_home(std::env::var_os("HOME"), app).and_then(|logs| {
-        let name = Logs::name(started, std::process::id());
-        logs.start(&name, &header(&logs.home, app, &exe, started))
-            .ok()
-    });
+    let saved = Logs::in_home(std::env::var_os("HOME"), app)
+        .filter(|_| logged(audience))
+        .and_then(|logs| {
+            let name = Logs::name(started, std::process::id());
+            logs.start(&name, &header(&logs.home, app, &exe, started))
+                .ok()
+        });
     if !watched(audience, saved.is_some()) {
         return;
     }
-    if let Err(e) = start_watcher(&exe, saved.as_ref())
+    if let Err(e) = start_watcher(&exe, audience, saved.as_ref())
         && let Some(saved) = &saved
     {
         let _ = writeln!(&saved.file, "{MARK}: no watcher, so no ending follows: {e}");
@@ -301,22 +386,38 @@ fn arm() {
     }
 }
 
-fn start_watcher(exe: &Path, saved: Option<&Saved>) -> io::Result<()> {
-    let (mut ready, signal) = io::pipe()?;
+fn start_watcher(exe: &Path, audience: Audience, saved: Option<&Saved>) -> io::Result<()> {
+    let (ready, signal) = io::pipe()?;
+    let pipe =
+        pipe_of(signal.as_fd()).ok_or_else(|| io::Error::other("the ready pipe is no pipe"))?;
     let mut watcher = Command::new(exe);
     watcher
-        .env(WATCHER, std::process::id().to_string())
+        .env(WATCHER, marker(std::process::id(), pipe, audience))
         .stdin(signal)
         .stderr(Stdio::null());
+    if audience == Audience::Launcher {
+        watcher.stdout(Stdio::null());
+    }
     if let Some(saved) = saved {
         watcher
             .env(LOG, &saved.path)
             .stderr(saved.file.try_clone()?);
     }
-    watcher.spawn()?;
+    let child = watcher.spawn()?;
     drop(watcher);
-    ready.read_exact(&mut [0]).map_err(|e| match e.kind() {
-        io::ErrorKind::UnexpectedEof => io::Error::other("the watcher ended before it was ready"),
+    await_ready(child, ready)
+}
+
+fn await_ready(mut child: Child, mut ready: PipeReader) -> io::Result<()> {
+    let Err(e) = ready.read_exact(&mut [0]) else {
+        return Ok(());
+    };
+    let _ = child.kill();
+    let status = child.wait()?;
+    Err(match e.kind() {
+        io::ErrorKind::UnexpectedEof => {
+            io::Error::other(format!("the watcher ended before it was ready, {status}"))
+        }
         _ => e,
     })
 }
@@ -343,14 +444,6 @@ pub(crate) fn yield_to_the_watcher(app: &NSApplication) {
     }
 }
 
-fn watch(game: OsString) -> ! {
-    let parent = parent_id();
-    if game.to_str().and_then(|pid| pid.parse().ok()) == Some(parent) {
-        record(parent);
-    }
-    exit_without_handlers(0)
-}
-
 fn inherited() -> Option<Saved> {
     let path = PathBuf::from(std::env::var_os(LOG)?);
     let file = File::from(io::stderr().as_fd().try_clone_to_owned().ok()?);
@@ -363,7 +456,7 @@ fn inherited() -> Option<Saved> {
         .then_some(Saved { file, path })
 }
 
-fn record(game: u32) -> Option<()> {
+fn record(game: u32, audience: Audience) -> Option<()> {
     let exe = std::env::current_exe().ok()?;
     let app = bundle(&exe)?;
     let saved = inherited();
@@ -371,8 +464,9 @@ fn record(game: u32) -> Option<()> {
     signal_ready().ok()?;
     let ending = ending(wait_for_exit(&exit).ok()?);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(notice) = conclude(app, ending, saved, home.as_deref())
-        && described(&exe)
+    let (notice, _published) = conclude(app, ending, audience, saved.as_ref(), home.as_deref());
+    if let Some(notice) = notice
+        && audience != Audience::Log
     {
         objc2::rc::autoreleasepool(|_| present(&notice));
     }
@@ -382,25 +476,28 @@ fn record(game: u32) -> Option<()> {
 fn conclude(
     app: &str,
     ending: Ending,
-    saved: Option<Saved>,
+    audience: Audience,
+    saved: Option<&Saved>,
     home: Option<&Path>,
-) -> Option<Notice> {
-    let (text, kept) = match saved {
-        Some(mut saved) => {
-            let ended = end(&mut saved.file, ending);
-            let text = contents(&mut saved.file).unwrap_or_default();
-            (text, ended.ok().map(|()| saved.path))
-        }
-        None => (String::new(), None),
+) -> (Option<Notice>, Option<File>) {
+    let shot = saved.map(|saved| snapshot(&saved.file, ending));
+    let published = match (saved, &shot) {
+        (Some(saved), Some(Ok(bytes))) => place(&saved.path, bytes, false).ok(),
+        _ => None,
     };
-    notice(app, ending, &text, home, kept.as_deref())
-}
-
-fn contents(log: &mut File) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    log.seek(SeekFrom::Start(0))?;
-    log.read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let text = match &shot {
+        Some(Ok(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+        _ => String::new(),
+    };
+    let record = match (audience, saved, &published) {
+        (Audience::Launcher, _, _) => FatalRecord::Launcher,
+        (_, Some(saved), Some(_)) => FatalRecord::Saved {
+            home,
+            path: &saved.path,
+        },
+        _ => FatalRecord::Unsaved,
+    };
+    (notice(app, ending, &text, record), published)
 }
 
 fn signal_ready() -> io::Result<()> {
@@ -408,36 +505,37 @@ fn signal_ready() -> io::Result<()> {
     File::from(ready).write_all(b"\n")
 }
 
-fn end(log: &mut File, ending: Ending) -> io::Result<()> {
+fn snapshot(live: &File, ending: Ending) -> io::Result<Vec<u8>> {
+    let len = usize::try_from(live.metadata()?.len()).map_err(io::Error::other)?;
     let mut last = *b"\n";
-    if let Some(at) = log.metadata()?.len().checked_sub(1) {
-        log.read_exact_at(&mut last, at)?;
+    if let Some(at) = len.checked_sub(1) {
+        live.read_exact_at(&mut last, at as u64)?;
     }
     let break_line = if &last == b"\n" { "" } else { "\n" };
-    writeln!(log, "{break_line}ended: {ending}")?;
-    cap(log)
-}
-
-fn cap(log: &mut File) -> io::Result<()> {
-    let len = log.metadata()?.len();
-    if len <= CAP as u64 {
-        return Ok(());
+    let ended = format!("{break_line}ended: {ending}\n");
+    if len + ended.len() <= CAP {
+        let mut bytes = vec![0; len];
+        live.read_exact_at(&mut bytes, 0)?;
+        bytes.extend(ended.as_bytes());
+        return Ok(bytes);
     }
     let mut head = vec![0; HEAD];
-    log.read_exact_at(&mut head, 0)?;
+    live.read_exact_at(&mut head, 0)?;
     let header = head
         .windows(2)
         .position(|pair| pair == b"\n\n")
         .map_or(0, |at| at + 2);
-    let keep = CAP - header - CUT;
+    let keep = CAP - header - CUT - ended.len();
     let mut tail = vec![0; keep];
-    log.read_exact_at(&mut tail, len - keep as u64)?;
-    let line = tail.iter().position(|&b| b == b'\n').map_or(0, |at| at + 1);
-    let tail = &tail[line..];
-    let cut = len - (header + tail.len()) as u64;
-    let marker = format!("[{cut} bytes cut]\n");
-    log.set_len(0)?;
-    log.write_all(&[&head[..header], marker.as_bytes(), tail].concat())
+    live.read_exact_at(&mut tail, (len - keep) as u64)?;
+    let boundary = tail
+        .iter()
+        .take(4)
+        .position(|&b| b & 0xc0 != 0x80)
+        .unwrap_or(0);
+    let tail = &tail[boundary..];
+    let marker = format!("[{} bytes cut]\n", len - header - tail.len());
+    Ok([&head[..header], marker.as_bytes(), tail, ended.as_bytes()].concat())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -454,13 +552,17 @@ fn wording(text: &str) -> String {
     }
 }
 
-fn notice(
-    app: &str,
-    ending: Ending,
-    log: &str,
-    home: Option<&Path>,
-    kept: Option<&Path>,
-) -> Option<Notice> {
+#[derive(Clone, Copy, Debug)]
+pub enum FatalRecord<'a> {
+    Saved {
+        home: Option<&'a Path>,
+        path: &'a Path,
+    },
+    Unsaved,
+    Launcher,
+}
+
+fn notice(app: &str, ending: Ending, log: &str, record: FatalRecord<'_>) -> Option<Notice> {
     let Ending::Exit(code) = ending else {
         return None;
     };
@@ -475,14 +577,18 @@ fn notice(
             .find_map(|line| line.strip_prefix("Error: "))
             .map(wording),
     };
-    let place = match kept {
-        Some(path) => format!("The log is at {}.", shown(home, path)),
-        None => UNSAVED.to_string(),
+    let (place, reveal) = match record {
+        FatalRecord::Saved { home, path } => (
+            format!("The log is at {}.", shown(home, path)),
+            Some(path.to_path_buf()),
+        ),
+        FatalRecord::Unsaved => (UNSAVED.to_string(), None),
+        FatalRecord::Launcher => (LAUNCHER.to_string(), None),
     };
     Some(Notice {
         title: format!("{app} stopped because of an error"),
         body: format!("{}\n\n{place}", cause.as_deref().unwrap_or(INTERNAL)),
-        reveal: kept.map(Path::to_path_buf),
+        reveal,
     })
 }
 
@@ -525,15 +631,16 @@ pub fn fatal_alert(
     app: &str,
     status: i32,
     log: &str,
-    home: Option<&Path>,
-    kept: Option<&Path>,
+    record: FatalRecord<'_>,
 ) -> Option<Retained<NSAlert>> {
-    notice(app, ending(status), log, home, kept).map(|notice| alert(mtm, &notice))
+    notice(app, ending(status), log, record).map(|notice| alert(mtm, &notice))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("aion-fatal-{name}-{}", std::process::id()));
@@ -542,13 +649,34 @@ mod tests {
         dir
     }
 
+    fn live(path: &Path) -> Saved {
+        Saved {
+            file: OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(path)
+                .unwrap(),
+            path: path.to_path_buf(),
+        }
+    }
+
+    fn state(pid: u32) -> String {
+        let listed = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8(listed.stdout).unwrap().trim().to_string()
+    }
+
     const MISSING: &str = "aionios-fatal 1\napp: Die\n\nError: a stale error\nwarning\nError: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
+    const TITLE: &str = "Die stopped because of an error";
+    const CAUSE: &str = "could not load assets/missing.png";
 
     #[test]
-    fn only_an_undriven_bundle_with_discarded_stderr_arms_and_only_a_described_one_alerts() {
+    fn only_an_undriven_bundle_arms_and_its_stderr_and_description_choose_the_audience() {
         for bundled in [false, true] {
             for described in [false, true] {
-                for stderr in [Stream::Kept, Stream::Discarded] {
+                for stderr in [Stream::Discarded, Stream::Read, Stream::Kept] {
                     for driven in [false, true] {
                         let launch = Launch {
                             bundled,
@@ -556,9 +684,10 @@ mod tests {
                             stderr,
                             driven,
                         };
-                        let want = match (bundled, stderr, driven, described) {
-                            (true, Stream::Discarded, false, true) => Audience::Player,
-                            (true, Stream::Discarded, false, false) => Audience::Log,
+                        let want = match (bundled && !driven, stderr, described) {
+                            (true, Stream::Discarded, true) => Audience::Player,
+                            (true, Stream::Discarded, false) => Audience::Log,
+                            (true, Stream::Read, true) => Audience::Launcher,
                             _ => Audience::Stderr,
                         };
                         assert_eq!(audience(launch), want, "{launch:?}");
@@ -569,30 +698,127 @@ mod tests {
     }
 
     #[test]
-    fn a_player_gets_a_watcher_even_when_no_log_could_be_started() {
-        for (audience, logged, want) in [
-            (Audience::Stderr, false, false),
-            (Audience::Stderr, true, false),
-            (Audience::Log, false, false),
-            (Audience::Log, true, true),
-            (Audience::Player, false, true),
-            (Audience::Player, true, true),
+    fn each_audience_gets_its_duties_and_an_alert_needs_no_log() {
+        for (audience, log, with_log, without_log) in [
+            (Audience::Stderr, false, false, false),
+            (Audience::Log, true, true, false),
+            (Audience::Player, true, true, true),
+            (Audience::Launcher, false, true, true),
         ] {
-            assert_eq!(watched(audience, logged), want, "{audience:?} {logged}");
+            assert_eq!(logged(audience), log, "{audience:?}");
+            assert_eq!(watched(audience, true), with_log, "{audience:?}");
+            assert_eq!(watched(audience, false), without_log, "{audience:?}");
         }
     }
 
     #[test]
-    fn a_stream_is_discarded_only_on_the_null_device() {
+    fn a_stream_is_discarded_on_the_null_device_and_read_on_a_pipe_or_socket() {
         let dir = scratch("stream");
         let null = File::open("/dev/null").unwrap();
+        let zero = File::open("/dev/zero").unwrap();
         let (reader, writer) = io::pipe().unwrap();
+        let (socket, _peer) = UnixStream::pair().unwrap();
         let file = File::create(dir.join("file")).unwrap();
         assert_eq!(stream(null.as_fd()), Stream::Discarded);
-        assert_eq!(stream(reader.as_fd()), Stream::Kept);
-        assert_eq!(stream(writer.as_fd()), Stream::Kept);
+        assert_eq!(stream(reader.as_fd()), Stream::Read);
+        assert_eq!(stream(writer.as_fd()), Stream::Read);
+        assert_eq!(stream(socket.as_fd()), Stream::Read);
         assert_eq!(stream(file.as_fd()), Stream::Kept);
+        assert_eq!(stream(zero.as_fd()), Stream::Kept);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_marker_naming_the_inherited_pipe_makes_a_watcher_and_a_lost_parent_an_orphan() {
+        let (game, pipe) = (4821, 77);
+        assert_eq!(marker(game, pipe, Audience::Player), "4821:77:player");
+        for audience in [Audience::Log, Audience::Player, Audience::Launcher] {
+            let text = marker(game, pipe, audience);
+            let text = OsStr::new(&text);
+            assert_eq!(role(text, game, Some(pipe)), Role::Watcher(game, audience));
+            assert_eq!(role(text, 1, Some(pipe)), Role::Orphan);
+            assert_eq!(role(text, game, Some(pipe + 1)), Role::Stale);
+            assert_eq!(role(text, game, None), Role::Stale);
+        }
+        for stale in [
+            "",
+            "4821",
+            "4821:77",
+            "x:77:log",
+            "4821:x:log",
+            "-1:77:log",
+            "4821:77:stderr",
+            "4821:77:Log",
+            "4821:77:log:1",
+        ] {
+            assert_eq!(
+                role(OsStr::new(stale), game, Some(pipe)),
+                Role::Stale,
+                "{stale}"
+            );
+        }
+        let unreadable = OsStr::from_bytes(b"4821:77:\xfflog");
+        assert_eq!(role(unreadable, game, Some(pipe)), Role::Stale);
+    }
+
+    #[test]
+    fn a_pipe_is_known_by_its_inode_and_nothing_else_is_a_pipe() {
+        let dir = scratch("pipe");
+        let ino = |fd: BorrowedFd<'_>| {
+            File::from(fd.try_clone_to_owned().unwrap())
+                .metadata()
+                .unwrap()
+                .ino()
+        };
+        let (reader, writer) = io::pipe().unwrap();
+        let (_other, another) = io::pipe().unwrap();
+        assert_eq!(pipe_of(writer.as_fd()), Some(ino(writer.as_fd())));
+        assert_eq!(pipe_of(reader.as_fd()), Some(ino(reader.as_fd())));
+        assert_ne!(pipe_of(writer.as_fd()), pipe_of(another.as_fd()));
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let file = File::create(dir.join("file")).unwrap();
+        let null = File::open("/dev/null").unwrap();
+        assert_eq!(pipe_of(socket.as_fd()), None);
+        assert_eq!(pipe_of(file.as_fd()), None);
+        assert_eq!(pipe_of(null.as_fd()), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_watcher_that_never_gets_ready_is_reaped() {
+        let (ready, signal) = io::pipe().unwrap();
+        let mut ended = Command::new("/usr/bin/true");
+        ended
+            .stdin(signal)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = ended.spawn().unwrap();
+        drop(ended);
+        let pid = child.id();
+        let failed = await_ready(child, ready).unwrap_err();
+        assert_eq!(state(pid), "", "an ended watcher is reaped");
+        assert_eq!(
+            failed.to_string(),
+            "the watcher ended before it was ready, exit status: 0"
+        );
+        let (ready, signal) = io::pipe().unwrap();
+        let (held, hold) = io::pipe().unwrap();
+        let mut stuck = Command::new("/bin/sh");
+        stuck
+            .args(["-c", "exec 0<&-; exec cat <&1 >/dev/null"])
+            .stdin(signal)
+            .stdout(held)
+            .stderr(Stdio::null());
+        let child = stuck.spawn().unwrap();
+        drop(stuck);
+        let pid = child.id();
+        let failed = await_ready(child, ready).unwrap_err();
+        assert_eq!(state(pid), "", "a stuck watcher is killed and reaped");
+        drop(hold);
+        assert_eq!(
+            failed.to_string(),
+            "the watcher ended before it was ready, signal: 9 (SIGKILL)"
+        );
     }
 
     #[test]
@@ -660,39 +886,43 @@ mod tests {
     fn only_a_failed_exit_gives_a_notice_and_its_wording_never_decides() {
         let home = Path::new("/Users/p");
         let path = home.join("Library/Logs/Die/run-2026-12-18T180116Z-4821.log");
-        let kept = Some(path.as_path());
+        let kept = FatalRecord::Saved {
+            home: Some(home),
+            path: &path,
+        };
         let body = |cause: &str| {
             format!("{cause}\n\nThe log is at ~/Library/Logs/Die/run-2026-12-18T180116Z-4821.log.")
         };
         for ending in [Ending::Exit(0), Ending::Signal(9), Ending::Signal(11)] {
-            assert_eq!(
-                notice("Die", ending, MISSING, Some(home), kept),
-                None,
-                "{ending}"
-            );
+            for record in [kept, FatalRecord::Unsaved, FatalRecord::Launcher] {
+                assert_eq!(notice("Die", ending, MISSING, record), None, "{ending}");
+            }
         }
         assert_eq!(
-            notice("Die", Ending::Exit(1), MISSING, Some(home), kept),
+            notice("Die", Ending::Exit(1), MISSING, kept),
             Some(Notice {
-                title: "Die stopped because of an error".into(),
-                body: body("could not load assets/missing.png"),
+                title: TITLE.into(),
+                body: body(CAUSE),
                 reveal: Some(path.clone()),
             })
         );
-        let internal = notice("Die", Ending::Exit(101), MISSING, Some(home), kept).unwrap();
+        let internal = notice("Die", Ending::Exit(101), MISSING, kept).unwrap();
         assert_eq!(internal.body, body(INTERNAL));
         let silent = notice(
             "Die",
             Ending::Exit(3),
             "aionios-fatal 1\n\nended: exit 3\n",
-            Some(home),
             kept,
         );
         assert_eq!(silent.unwrap().body, body(INTERNAL));
         let long = format!("Error: {}\n", "é".repeat(WORDING + 9));
-        let cut = notice("Die", Ending::Exit(1), &long, Some(home), kept).unwrap();
+        let cut = notice("Die", Ending::Exit(1), &long, kept).unwrap();
         assert_eq!(cut.body, body(&format!("{}…", "é".repeat(WORDING))));
-        let elsewhere = notice("Die", Ending::Exit(1), MISSING, None, kept).unwrap();
+        let elsewhere = FatalRecord::Saved {
+            home: None,
+            path: &path,
+        };
+        let elsewhere = notice("Die", Ending::Exit(1), MISSING, elsewhere).unwrap();
         assert!(
             elsewhere
                 .body
@@ -700,59 +930,142 @@ mod tests {
             "{}",
             elsewhere.body
         );
+        assert_eq!(
+            notice("Die", Ending::Exit(1), "", FatalRecord::Launcher),
+            Some(Notice {
+                title: TITLE.into(),
+                body: format!("{INTERNAL}\n\n{LAUNCHER}"),
+                reveal: None,
+            })
+        );
     }
 
     #[test]
-    fn a_log_that_cannot_be_finished_still_gives_the_notice_without_show_log() {
+    fn the_ending_is_published_on_a_new_inode_that_later_writes_never_reach() {
+        let home = scratch("publish");
+        let dir = home.join("Library/Logs/Die");
+        fs::create_dir_all(&dir).unwrap();
+        let name = "run-2026-12-18T180116Z-4821.log";
+        let path = dir.join(name);
+        fs::write(&path, MISSING).unwrap();
+        let saved = live(&path);
+        let inode = saved.file.metadata().unwrap().ino();
+        let (notice, published) = conclude(
+            "Die",
+            Ending::Exit(1),
+            Audience::Player,
+            Some(&saved),
+            Some(&home),
+        );
+        let published = published.unwrap();
+        assert_eq!(
+            notice,
+            Some(Notice {
+                title: TITLE.into(),
+                body: format!("{CAUSE}\n\nThe log is at ~/Library/Logs/Die/{name}."),
+                reveal: Some(path.clone()),
+            })
+        );
+        let ended = format!("{MISSING}ended: exit 1\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), ended);
+        assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
+        assert!(File::open(&path).unwrap().try_lock().is_err());
+        writeln!(&saved.file, "written by a descendant after the ending").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), ended);
+        drop(published);
+        assert!(File::open(&path).unwrap().try_lock().is_ok());
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, [name]);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_notice_reads_only_the_bounded_snapshot() {
+        let home = scratch("bounded");
+        let path = home.join("run.log");
+        let lines: String = (0..40_000).map(|n| format!("line {n:06}\n")).collect();
+        fs::write(
+            &path,
+            format!("aionios-fatal 1\n\nError: an error the cut removes\n{lines}"),
+        )
+        .unwrap();
+        let saved = Saved {
+            file: File::open(&path).unwrap(),
+            path: path.clone(),
+        };
+        let (notice, _published) = conclude(
+            "Die",
+            Ending::Exit(1),
+            Audience::Player,
+            Some(&saved),
+            Some(&home),
+        );
+        assert_eq!(
+            notice.unwrap().body,
+            format!("{INTERNAL}\n\nThe log is at ~/run.log.")
+        );
+        assert!(fs::metadata(&path).unwrap().len() <= CAP as u64);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_published_still_gives_the_notice_without_show_log() {
         let home = scratch("unsaved");
         let path = home.join("run.log");
-        let saved = |file: File| {
-            Some(Saved {
-                file,
-                path: path.clone(),
-            })
-        };
-        let writable = || {
-            OpenOptions::new()
-                .read(true)
-                .append(true)
-                .open(&path)
-                .unwrap()
-        };
         fs::write(&path, MISSING).unwrap();
-        let finished = conclude("Die", Ending::Exit(1), saved(writable()), Some(&home)).unwrap();
-        assert_eq!(
-            finished,
-            Notice {
-                title: "Die stopped because of an error".into(),
-                body: "could not load assets/missing.png\n\nThe log is at ~/run.log.".into(),
-                reveal: Some(path.clone()),
-            }
+        let unplaced = Saved {
+            file: File::open(&path).unwrap(),
+            path: home.join("gone/run.log"),
+        };
+        let (unsaved, published) = conclude(
+            "Die",
+            Ending::Exit(1),
+            Audience::Player,
+            Some(&unplaced),
+            Some(&home),
         );
-        assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .ends_with("ended: exit 1\n")
-        );
-        fs::write(&path, MISSING).unwrap();
-        let unwritable = File::open(&path).unwrap();
-        let unsaved = conclude("Die", Ending::Exit(1), saved(unwritable), Some(&home)).unwrap();
+        assert!(published.is_none());
         assert_eq!(
             unsaved,
-            Notice {
-                title: "Die stopped because of an error".into(),
-                body: format!("could not load assets/missing.png\n\n{UNSAVED}"),
+            Some(Notice {
+                title: TITLE.into(),
+                body: format!("{CAUSE}\n\n{UNSAVED}"),
                 reveal: None,
-            }
+            })
         );
+        let unreadable = Saved {
+            file: OpenOptions::new().append(true).open(&path).unwrap(),
+            path: path.clone(),
+        };
+        let (unread, published) = conclude(
+            "Die",
+            Ending::Exit(1),
+            Audience::Player,
+            Some(&unreadable),
+            Some(&home),
+        );
+        assert!(published.is_none());
+        assert_eq!(unread.unwrap().body, format!("{INTERNAL}\n\n{UNSAVED}"));
         assert_eq!(fs::read_to_string(&path).unwrap(), MISSING);
-        let missing = conclude("Die", Ending::Exit(1), None, Some(&home)).unwrap();
-        assert_eq!(missing.body, format!("{INTERNAL}\n\n{UNSAVED}"));
-        assert_eq!(missing.reveal, None);
-        let clean = conclude(
+        let (missing, _) = conclude("Die", Ending::Exit(1), Audience::Player, None, Some(&home));
+        assert_eq!(missing.unwrap().body, format!("{INTERNAL}\n\n{UNSAVED}"));
+        let (launcher, _) = conclude("Die", Ending::Exit(1), Audience::Launcher, None, None);
+        assert_eq!(
+            launcher,
+            Some(Notice {
+                title: TITLE.into(),
+                body: format!("{INTERNAL}\n\n{LAUNCHER}"),
+                reveal: None,
+            })
+        );
+        let (clean, _) = conclude(
             "Die",
             Ending::Exit(0),
-            saved(File::open(&path).unwrap()),
+            Audience::Player,
+            Some(&live(&path)),
             None,
         );
         assert_eq!(clean, None);
@@ -841,44 +1154,73 @@ mod tests {
     }
 
     #[test]
-    fn an_ending_closes_the_last_line_and_a_long_log_keeps_its_header_and_tail() {
-        let home = scratch("cap");
+    fn a_snapshot_closes_the_last_line_and_a_long_log_keeps_its_header_and_a_bounded_tail() {
+        let home = scratch("snapshot");
         let path = home.join("run.log");
-        let open = || {
-            OpenOptions::new()
-                .read(true)
-                .append(true)
-                .open(&path)
-                .unwrap()
+        let shot = |text: &str, ending| {
+            fs::write(&path, text).unwrap();
+            let bytes = snapshot(&File::open(&path).unwrap(), ending).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            String::from_utf8(bytes).unwrap()
         };
         let header = "aionios-fatal 1\napp: Die\nstarted: 1970-01-01T00:00:00Z\n\n";
-        fs::write(&path, format!("{header}partial")).unwrap();
-        end(&mut open(), Ending::Exit(1)).unwrap();
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
+            shot(&format!("{header}partial"), Ending::Exit(1)),
             format!("{header}partial\nended: exit 1\n")
         );
+        assert_eq!(
+            shot(header, Ending::Exit(3)),
+            format!("{header}ended: exit 3\n")
+        );
+        assert_eq!(shot("", Ending::Exit(3)), "ended: exit 3\n");
         let lines: String = (0..40_000).map(|n| format!("line {n:06}\n")).collect();
-        fs::write(&path, format!("{header}{lines}")).unwrap();
-        end(&mut open(), Ending::Signal(9)).unwrap();
-        let capped = fs::read_to_string(&path).unwrap();
+        let long = format!("{header}{lines}");
+        let capped = shot(&long, Ending::Signal(9));
         assert!(capped.len() <= CAP, "{}", capped.len());
-        assert!(capped.len() > CAP - CUT - 32, "{}", capped.len());
+        assert!(capped.len() > CAP - CUT, "{}", capped.len());
         assert!(capped.starts_with(header), "{}", &capped[..200]);
-        assert!(capped.ends_with("line 039999\nended: signal 9\n"));
-        let rest = &capped[header.len()..];
-        let (marker, tail) = rest.split_once('\n').unwrap();
-        let kept: usize = tail.len();
-        let total = header.len() + lines.len() + "ended: signal 9\n".len();
+        let (marker, tail) = capped[header.len()..].split_once('\n').unwrap();
+        let tail = tail.strip_suffix("ended: signal 9\n").unwrap();
+        assert!(tail.ends_with("line 039999\n"));
+        assert!(long.ends_with(tail));
         assert_eq!(
             marker,
-            format!("[{} bytes cut]", total - header.len() - kept)
+            format!("[{} bytes cut]", long.len() - header.len() - tail.len())
         );
-        assert!(tail.starts_with("line "), "{}", &tail[..20]);
-        let mut again = open();
-        cap(&mut again).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), capped);
-        assert_eq!(contents(&mut again).unwrap(), capped);
+        let headless = shot(&lines, Ending::Exit(1));
+        let (marker, tail) = headless.split_once('\n').unwrap();
+        let tail = tail.strip_suffix("ended: exit 1\n").unwrap();
+        assert_eq!(marker, format!("[{} bytes cut]", lines.len() - tail.len()));
+        assert!(lines.ends_with(tail));
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn one_huge_line_keeps_a_bounded_fragment_that_starts_on_a_character() {
+        let home = scratch("line");
+        let path = home.join("run.log");
+        for unit in ["x", "é", "€", "😀"] {
+            for pad in 1..5 {
+                let header = format!("aionios-fatal 1\n{}\n\n", "p".repeat(pad));
+                let line = unit.repeat(300_000 / unit.len());
+                fs::write(&path, format!("{header}Error: {line}\n")).unwrap();
+                let bytes = snapshot(&File::open(&path).unwrap(), Ending::Exit(1)).unwrap();
+                assert!(bytes.len() <= CAP, "{unit} {pad}: {}", bytes.len());
+                let text = String::from_utf8(bytes).unwrap();
+                let rest = text.strip_prefix(&header).unwrap();
+                let (marker, tail) = rest.split_once('\n').unwrap();
+                assert!(
+                    marker.starts_with('[') && marker.ends_with(" bytes cut]"),
+                    "{marker}"
+                );
+                let fragment = tail.strip_suffix("\nended: exit 1\n").unwrap();
+                assert!(
+                    fragment.len() > CAP - header.len() - 2 * CUT,
+                    "{unit} {pad}"
+                );
+                assert!(line.ends_with(fragment), "{unit} {pad}");
+            }
+        }
         fs::remove_dir_all(&home).unwrap();
     }
 }

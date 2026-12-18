@@ -28,6 +28,22 @@ mod ending {
             }
             Some("printed") => eprintln!("Error: printed by a game that then returns Ok"),
             Some("exit") => std::process::exit(3),
+            Some("marker") => {
+                let marked = std::env::var_os("AIONIOS_FATAL_WATCHER").is_some();
+                println!("{}", if marked { "present" } else { "absent" });
+                std::process::exit(3);
+            }
+            Some("leave") => {
+                eprintln!("Error: {}", "x".repeat(300_000));
+                let _descendant = std::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "read _; head -c 300000 /dev/zero | tr '\\0' y >&2; echo done >&0",
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .spawn()?;
+                std::process::exit(3);
+            }
             Some("wait") => {
                 println!("waiting at {}", aion_metal::window::host_time_us());
                 std::io::stdin().read_to_end(&mut Vec::new())?;

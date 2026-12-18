@@ -5,7 +5,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod alert {
-    use aion_metal::fatal_alert;
+    use aion_metal::{FatalRecord, fatal_alert};
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSAlertStyle;
     use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -59,16 +59,18 @@ mod alert {
             MainThreadMarker::new().expect("a test without the harness runs on the main thread");
         let dev = aion_build::dev().expect("aion-metal tests build aion-build with dev");
         let pid = std::process::id();
-        let home = Some(Path::new(HOME));
-        let kept = Some(Path::new(KEPT));
+        let kept = FatalRecord::Saved {
+            home: Some(Path::new(HOME)),
+            path: Path::new(KEPT),
+        };
         assert_eq!(windows_of(pid), 0, "windows before any alert");
         for status in [0, libc::SIGKILL, libc::SIGTERM] {
             assert!(
-                fatal_alert(dev, mtm, "Die", status, LOG, home, kept).is_none(),
+                fatal_alert(dev, mtm, "Die", status, LOG, kept).is_none(),
                 "status {status} needs no alert"
             );
         }
-        let alert = fatal_alert(dev, mtm, "Die", 1 << 8, LOG, home, kept).expect("exit 1 alerts");
+        let alert = fatal_alert(dev, mtm, "Die", 1 << 8, LOG, kept).expect("exit 1 alerts");
         assert_eq!(
             (
                 alert.messageText().to_string(),
@@ -83,14 +85,13 @@ mod alert {
                 NSAlertStyle::Critical,
             )
         );
-        let panic =
-            fatal_alert(dev, mtm, "Die", 101 << 8, LOG, home, kept).expect("exit 101 alerts");
+        let panic = fatal_alert(dev, mtm, "Die", 101 << 8, LOG, kept).expect("exit 101 alerts");
         assert_eq!(
             panic.informativeText().to_string(),
             format!("An internal error stopped the game.\n\nThe log is at {SHOWN}.")
         );
-        let unsaved =
-            fatal_alert(dev, mtm, "Die", 1 << 8, LOG, home, None).expect("an unsaved log alerts");
+        let unsaved = fatal_alert(dev, mtm, "Die", 1 << 8, LOG, FatalRecord::Unsaved)
+            .expect("an unsaved log alerts");
         assert_eq!(
             (
                 unsaved.informativeText().to_string(),
@@ -99,6 +100,21 @@ mod alert {
             ),
             (
                 "could not load assets/missing.png\n\nThe log could not be saved.".to_string(),
+                vec!["Close".to_string()],
+                NSAlertStyle::Critical,
+            )
+        );
+        let launcher = fatal_alert(dev, mtm, "Die", 1 << 8, "", FatalRecord::Launcher)
+            .expect("a launcher's game alerts");
+        assert_eq!(
+            (
+                launcher.informativeText().to_string(),
+                buttons(&launcher),
+                launcher.alertStyle(),
+            ),
+            (
+                "An internal error stopped the game.\n\nThe details are in the launcher's log."
+                    .to_string(),
                 vec!["Close".to_string()],
                 NSAlertStyle::Critical,
             )

@@ -3,14 +3,19 @@
 mod common;
 
 use std::ffi::OsString;
-use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 
 const LOGS: &str = "Library/Logs/Die";
 const KEPT: usize = 5;
+const CAP: usize = 256 * 1024;
+const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
 const MISSING: &str = "Error: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
 
 struct Ended {
@@ -97,6 +102,7 @@ const ENDINGS: &[Ended] = &[
 struct Run {
     pid: u32,
     status: ExitStatus,
+    stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
@@ -158,6 +164,7 @@ fn finish(mut child: Child, mut stdout: BufReader<ChildStdout>) -> Run {
     Run {
         pid: child.id(),
         status: child.wait().unwrap(),
+        stdout: rest,
         stderr,
     }
 }
@@ -377,5 +384,111 @@ fn runs_at_once_keep_their_own_logs_and_a_live_run_is_never_pruned() {
         assert!(left.contains(name), "{left:?}");
     }
     assert_eq!(left.len(), KEPT + 2, "{left:?}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_stale_marker_is_cleared_and_an_orphaned_watcher_starts_no_game() {
+    let binary = common::client(false, "roles").bin("die");
+    let home = scratch("roles");
+    let exe = bundled(&binary, &home);
+    let own = format!("{}:1:log", std::process::id());
+    for stale in ["1", "garbage", "1:1:player", own.as_str()] {
+        let marked = [(WATCHER, OsString::from(stale))];
+        let armed = run(&exe, &home, "marker", None, Stdio::null(), &marked);
+        assert_eq!(
+            (armed.status.code(), String::from_utf8_lossy(&armed.stdout)),
+            (Some(3), "absent\n".into()),
+            "{stale}"
+        );
+        assert!(
+            log_of(&home, armed.pid)
+                .unwrap_or_else(|| panic!("{stale}: no log"))
+                .ends_with("\n\nended: exit 3\n"),
+            "{stale}"
+        );
+        let bare = run(&binary, &home, "marker", None, Stdio::piped(), &marked);
+        assert_eq!(
+            (
+                bare.status.code(),
+                String::from_utf8_lossy(&bare.stdout),
+                bare.stderr
+            ),
+            (Some(3), "absent\n".into(), Vec::new()),
+            "{stale}"
+        );
+    }
+    fs::remove_dir_all(&home).unwrap();
+    let home = scratch("roles");
+    let exe = bundled(&binary, &home);
+    let (mut ready, signal) = std::io::pipe().unwrap();
+    let pipe = File::from(signal.as_fd().try_clone_to_owned().unwrap())
+        .metadata()
+        .unwrap()
+        .ino();
+    let orphan = Command::new(&exe)
+        .arg("marker")
+        .env_clear()
+        .env("HOME", &home)
+        .env(WATCHER, format!("1:{pipe}:log"))
+        .stdin(signal)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    let mut signalled = Vec::new();
+    ready.read_to_end(&mut signalled).unwrap();
+    assert_eq!(
+        (orphan.status.code(), orphan.stdout, signalled),
+        (Some(0), Vec::new(), Vec::new())
+    );
+    assert!(!home.join("Library").exists());
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_descendant_that_outlives_the_game_never_changes_its_published_log() {
+    let binary = common::client(false, "descendant").bin("die");
+    let home = scratch("descendant");
+    let exe = bundled(&binary, &home);
+    let (mut gate, theirs) = UnixStream::pair().unwrap();
+    let mut game = Command::new(&exe)
+        .arg("leave")
+        .env_clear()
+        .env("HOME", &home)
+        .stdin(OwnedFd::from(theirs))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = Vec::new();
+    game.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    assert_eq!(game.wait().unwrap().code(), Some(3));
+    let published = log_of(&home, game.id()).expect("the game left a log");
+    assert!(published.len() <= CAP, "{}", published.len());
+    let (header, body) = published.split_once("\n\n").unwrap();
+    assert!(
+        header.starts_with("aionios-fatal 1\napp: Die\n"),
+        "{header}"
+    );
+    let (marker, rest) = body.split_once('\n').unwrap();
+    assert!(
+        marker.starts_with('[') && marker.ends_with(" bytes cut]"),
+        "{marker}"
+    );
+    let fragment = rest
+        .strip_suffix("\nended: exit 3\n")
+        .expect("the ending closes the published log");
+    assert!(fragment.len() > CAP - 4096 - 64, "{}", fragment.len());
+    assert!(
+        fragment.bytes().all(|b| b == b'x'),
+        "a fragment of the error line"
+    );
+    gate.write_all(b"\n").unwrap();
+    let mut done = String::new();
+    gate.read_to_string(&mut done).unwrap();
+    assert_eq!(done, "done\n", "the descendant wrote after the ending");
+    assert_eq!(log_of(&home, game.id()).unwrap(), published);
+    assert_eq!(runs(&home).len(), 1, "{:?}", runs(&home));
     fs::remove_dir_all(&home).unwrap();
 }

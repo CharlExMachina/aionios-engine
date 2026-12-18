@@ -45,6 +45,11 @@ const SITES: &[(&str, &str, &str)] = &[
         "point_stderr_at",
         "an_armed_bundle_logs_every_ending_with_its_exit_status",
     ),
+    (
+        "src/fatal.rs",
+        "forget_the_marker",
+        "a_stale_marker_is_cleared_and_an_orphaned_watcher_starts_no_game",
+    ),
     ("tests/alert.rs", "alert::copy_window_list", "alert"),
     ("tests/appkit.rs", "appkit::WaitObserver::new", "appkit"),
     (
