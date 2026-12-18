@@ -2,6 +2,7 @@ use super::crate_dir;
 use super::syntax::{attrs, close};
 use crate::files::Tree;
 use crate::lex::{T, Tok};
+use crate::manifest::{Entry, Manifest};
 use crate::{Finding, Repo, Rule, policy};
 use std::collections::BTreeSet;
 
@@ -16,6 +17,38 @@ fn banned_cfg(t: &[Tok], game: bool) -> impl Iterator<Item = u32> + '_ {
                             .any(|(key, value)| w[0].ident(key) && w[2].is(T::Str, value)))
         })
         .map(|w| w[0].line)
+}
+
+fn weak_resolver(m: &Manifest) -> Option<u32> {
+    let workspace = |key: &[String]| key.first().is_some_and(|k| k == "workspace");
+    let table = m
+        .headers
+        .iter()
+        .filter(|(k, _)| workspace(k))
+        .map(|(_, line)| *line)
+        .chain(
+            m.entries
+                .iter()
+                .filter(|e| workspace(&e.key))
+                .map(|e| e.line),
+        )
+        .min()?;
+    let number = |e: &Entry| e.val.str().and_then(|v| v.parse::<u32>().ok());
+    if let Some(e) = m
+        .get(&["workspace", "resolver"])
+        .or_else(|| m.get(&["package", "resolver"]))
+    {
+        return (!number(e).is_some_and(|r| r >= policy::MIN_RESOLVER)).then_some(e.line);
+    }
+    let edition = if m.is(&["package", "edition", "workspace"], "true") {
+        m.get(&["workspace", "package", "edition"])
+    } else {
+        m.get(&["package", "edition"])
+    };
+    (!edition
+        .and_then(number)
+        .is_some_and(|year| year >= policy::RESOLVER_2_EDITION))
+    .then_some(table)
 }
 
 fn exempt(tree: &Tree, path: &str) -> bool {
@@ -54,6 +87,9 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
             continue;
         }
         if game {
+            if let Some(line) = weak_resolver(&m) {
+                out.push(Finding::new(Rule::Build, &u.path, line));
+            }
             for e in &m.entries {
                 if let [target, key] = e.key.as_slice()
                     && matches!(target.as_str(), "lib" | "example")

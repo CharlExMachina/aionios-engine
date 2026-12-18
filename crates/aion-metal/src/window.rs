@@ -16,17 +16,31 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
+use objc2_metal::MTLDevice;
+
+use aion_build::Dev;
+
 use crate::{
-    device::{Gpu, Raw, Surface, Texture, sealed},
-    display::{Configuration, ScreenEdr},
+    device::{Gpu, Raw, Surface, Texture, TextureDesc, new_texture, sealed},
+    display::{self, Configuration, ScreenEdr},
+    encode::Completion,
     format::Format,
     keycode,
     modifiers::Modifiers,
 };
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::parent_id;
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const DRAWABLES: usize = 3;
+const OFFSCREEN_SCALE: f64 = 2.;
+const CARGO_BIN_EXE: &str = "CARGO_BIN_EXE_";
+const LAUNCHD: u32 = 1;
 const CORE_EVENTS: u32 = u32::from_be_bytes(*b"aevt");
 const QUIT_EVENT: u32 = u32::from_be_bytes(*b"quit");
 
@@ -148,7 +162,14 @@ pub fn host_time_us() -> u64 {
     (objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1e6).round() as u64
 }
 
-pub struct Window {
+pub struct Window(Host);
+
+enum Host {
+    Screen(Screen),
+    Offscreen(Offscreen),
+}
+
+struct Screen {
     app: Retained<NSApplication>,
     window: Retained<NSWindow>,
     view: Retained<NSView>,
@@ -159,6 +180,21 @@ pub struct Window {
     modifiers: Modifiers,
     format: Cell<Option<(Format, u64)>>,
     terminator: Retained<Terminator>,
+}
+
+struct Offscreen {
+    dev: Dev,
+    points: (f64, f64),
+    open: bool,
+    target: RefCell<Option<Target>>,
+    last: Rc<Cell<Option<Completion>>>,
+}
+
+struct Target {
+    device: Raw<dyn MTLDevice>,
+    owner: u64,
+    config: Configuration,
+    texture: Option<Texture>,
 }
 
 pub struct Frame {
@@ -183,9 +219,15 @@ impl sealed::Surface for Frame {
 impl Surface for Frame {}
 
 pub struct Drawable {
-    drawable: Raw<dyn CAMetalDrawable>,
+    shown: Shown,
     frame: Frame,
 }
+
+enum Shown {
+    Layer(Raw<dyn CAMetalDrawable>),
+    Offscreen(Dev, Rc<Cell<Option<Completion>>>),
+}
+
 impl Drawable {
     pub fn target(&self) -> &Frame {
         &self.frame
@@ -193,8 +235,13 @@ impl Drawable {
     pub fn present(self, gpu: &Gpu) -> Result<()> {
         gpu.owns(self.frame.texture.owner)?;
         let mut encoder = gpu.encoder()?;
-        encoder.present(objc2::runtime::ProtocolObject::from_ref(&*self.drawable));
-        gpu.submit(encoder)?;
+        if let Shown::Layer(drawable) = &self.shown {
+            encoder.present(ProtocolObject::from_ref(&**drawable));
+        }
+        let done = gpu.submit(encoder)?;
+        if let Shown::Offscreen(_offscreen, last) = self.shown {
+            last.set(Some(done));
+        }
         Ok(())
     }
 }
@@ -250,11 +297,331 @@ fn dequeue_pending_event(app: &NSApplication) -> Option<Retained<NSEvent>> {
     }
 }
 
+fn cargo_test_driver(
+    _: Dev,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    exe: &Path,
+    parent: u32,
+) -> Result<Option<u32>> {
+    let prefix = std::hint::black_box(CARGO_BIN_EXE);
+    let named: Vec<OsString> = vars
+        .into_iter()
+        .filter(|(name, _)| name.to_str().is_some_and(|n| n.starts_with(prefix)))
+        .map(|(_, path)| path)
+        .collect();
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let exe = exe.canonicalize()?;
+    if !named
+        .iter()
+        .any(|path| Path::new(path).canonicalize().is_ok_and(|path| path == exe))
+    {
+        return Ok(None);
+    }
+    ensure!(
+        parent != LAUNCHD,
+        "the Cargo test that started {} has exited",
+        exe.display()
+    );
+    Ok(Some(parent))
+}
+
+fn end_with(_: Dev, driver: u32) -> Result<()> {
+    let exit = watch_exit(driver)?;
+    ensure!(
+        parent_id() == driver,
+        "the Cargo test that started this run, pid {driver}, has exited"
+    );
+    std::thread::Builder::new()
+        .name("aion-metal driver".into())
+        .spawn(move || {
+            let reason = match wait_for_exit(&exit) {
+                Ok(()) => format!("its driver, pid {driver}, exited"),
+                Err(e) => format!("its driver, pid {driver}, cannot be watched: {e}"),
+            };
+            let _ = writeln!(io::stderr(), "aion-metal: offscreen run ends: {reason}");
+            exit_without_handlers(1)
+        })?;
+    Ok(())
+}
+
+fn exit_without_handlers(status: i32) -> ! {
+    unsafe { libc::_exit(status) }
+}
+
+fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    unsafe {
+        let raw = libc::kqueue();
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let queue = OwnedFd::from_raw_fd(raw);
+        let added = libc::kevent(
+            queue.as_raw_fd(),
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        );
+        if added < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(queue)
+    }
+}
+
+fn wait_for_exit(queue: &OwnedFd) -> io::Result<()> {
+    let mut event = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    loop {
+        let got = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if got > 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn pixels_of((w, h): (f64, f64), s: f64) -> (u32, u32) {
+    (
+        (w * s).round().max(1.) as u32,
+        (h * s).round().max(1.) as u32,
+    )
+}
+
 impl Window {
     pub fn open(title: &str, width: f64, height: f64) -> Result<Self> {
         window_size(width, height)?;
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| anyhow::anyhow!("AppKit requires the main thread"))?;
+        if let Some(dev) = aion_build::dev()
+            && let Some(window) = Self::driven(dev, width, height)?
+        {
+            return Ok(window);
+        }
+        Screen::open(mtm, title, width, height).map(|s| Self(Host::Screen(s)))
+    }
+
+    fn driven(dev: Dev, width: f64, height: f64) -> Result<Option<Self>> {
+        let exe = std::env::current_exe()?;
+        let Some(driver) = cargo_test_driver(dev, std::env::vars_os(), &exe, parent_id())? else {
+            return Ok(None);
+        };
+        end_with(dev, driver)?;
+        Self::offscreen(dev, width, height).map(Some)
+    }
+
+    pub fn offscreen(dev: Dev, width: f64, height: f64) -> Result<Self> {
+        window_size(width, height)?;
+        Ok(Self(Host::Offscreen(Offscreen {
+            dev,
+            points: (width, height),
+            open: true,
+            target: RefCell::new(None),
+            last: Rc::default(),
+        })))
+    }
+
+    pub fn configure(&self, gpu: &Gpu, c: &Configuration) {
+        match &self.0 {
+            Host::Screen(s) => s.configure(gpu, c),
+            Host::Offscreen(o) => o.configure(gpu, c),
+        }
+    }
+
+    pub fn acquire(&self) -> Result<Acquire> {
+        match &self.0 {
+            Host::Screen(s) => s.acquire(),
+            Host::Offscreen(o) => o.acquire(),
+        }
+    }
+
+    pub fn scale(&self) -> f64 {
+        match &self.0 {
+            Host::Screen(s) => s.scale(),
+            Host::Offscreen(_) => OFFSCREEN_SCALE,
+        }
+    }
+
+    pub fn points(&self) -> (f64, f64) {
+        match &self.0 {
+            Host::Screen(s) => s.points(),
+            Host::Offscreen(o) => o.points,
+        }
+    }
+
+    pub fn pixels(&self) -> (u32, u32) {
+        match &self.0 {
+            Host::Screen(s) => s.pixels(),
+            Host::Offscreen(o) => pixels_of(o.points, OFFSCREEN_SCALE),
+        }
+    }
+
+    pub fn layer_state(&self) -> LayerState {
+        match &self.0 {
+            Host::Screen(s) => s.layer_state(),
+            Host::Offscreen(o) => o.layer_state(),
+        }
+    }
+
+    pub fn show_label(&mut self, dev: aion_build::Dev, device: &aion_present::device::Device) {
+        if let Host::Screen(s) = &mut self.0 {
+            s.show_label(dev, device);
+        }
+    }
+
+    pub fn label(&self, dev: aion_build::Dev) -> Option<LabelState> {
+        match &self.0 {
+            Host::Screen(s) => s.label(dev),
+            Host::Offscreen(_) => None,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        match &self.0 {
+            Host::Screen(s) => s.is_open(),
+            Host::Offscreen(o) => o.open,
+        }
+    }
+
+    pub fn hidden(&self) -> bool {
+        match &self.0 {
+            Host::Screen(s) => s.hidden(),
+            Host::Offscreen(_) => false,
+        }
+    }
+
+    pub fn occluded(&self) -> bool {
+        match &self.0 {
+            Host::Screen(s) => s.occluded(),
+            Host::Offscreen(_) => false,
+        }
+    }
+
+    pub fn focused(&self) -> bool {
+        match &self.0 {
+            Host::Screen(s) => s.focused(),
+            Host::Offscreen(_) => false,
+        }
+    }
+
+    pub fn screen_edr(&self) -> Option<ScreenEdr> {
+        match &self.0 {
+            Host::Screen(s) => s.screen_edr(),
+            Host::Offscreen(o) => Some(display::offscreen(o.dev)),
+        }
+    }
+
+    pub fn poll(&mut self, emit: impl FnMut(Timed)) {
+        if let Host::Screen(s) = &mut self.0 {
+            s.poll(emit);
+        }
+    }
+
+    pub fn close(&mut self) {
+        match &mut self.0 {
+            Host::Screen(s) => s.close(),
+            Host::Offscreen(o) => {
+                o.open = false;
+                o.target.replace(None);
+            }
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Offscreen {
+    fn configure(&self, gpu: &Gpu, c: &Configuration) {
+        self.target.replace(Some(Target {
+            device: gpu.device.clone(),
+            owner: gpu.id,
+            config: *c,
+            texture: None,
+        }));
+    }
+
+    fn acquire(&self) -> Result<Acquire> {
+        let mut target = self.target.borrow_mut();
+        let target = target
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("acquire before the layer was configured"))?;
+        ensure!(
+            Rc::strong_count(&self.last) == 1,
+            "acquire while the last offscreen frame is still live: present or drop it first"
+        );
+        if let Some(done) = self.last.take() {
+            done.wait()?;
+        }
+        let texture = match &target.texture {
+            Some(texture) => texture.clone(),
+            None => {
+                let c = target.config;
+                let desc = TextureDesc {
+                    width: c.width(),
+                    height: c.height(),
+                    format: c.format(),
+                    mips: 1,
+                    samples: 1,
+                };
+                let texture = new_texture(&target.device, desc, target.owner)?;
+                target.texture.insert(texture).clone()
+            }
+        };
+        Ok(Acquire::Ready(Drawable {
+            shown: Shown::Offscreen(self.dev, self.last.clone()),
+            frame: Frame { texture },
+        }))
+    }
+
+    fn layer_state(&self) -> LayerState {
+        let mut state = LayerState {
+            contents_scale: OFFSCREEN_SCALE,
+            ..Default::default()
+        };
+        if let Some(t) = &*self.target.borrow() {
+            state.wants_edr = t.config.edr();
+            state.pixel_format = t.config.format().metal().0 as u64;
+            state.colorspace = Some(t.config.color_space().name().to_string());
+        }
+        state
+    }
+}
+
+impl Screen {
+    fn open(mtm: MainThreadMarker, title: &str, width: f64, height: f64) -> Result<Self> {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         app.finishLaunching();
@@ -290,7 +657,7 @@ impl Window {
         })
     }
 
-    pub fn configure(&self, gpu: &Gpu, c: &Configuration) {
+    fn configure(&self, gpu: &Gpu, c: &Configuration) {
         let l = &self.layer;
         l.setDevice(Some(&gpu.device));
         l.setPixelFormat(c.format().metal());
@@ -310,7 +677,7 @@ impl Window {
         self.format.set(Some((c.format(), gpu.id)));
     }
 
-    pub fn acquire(&self) -> Result<Acquire> {
+    fn acquire(&self) -> Result<Acquire> {
         let (format, owner) = self
             .format
             .get()
@@ -323,7 +690,7 @@ impl Window {
             Some(drawable) => {
                 let texture = Texture::wrap(drawable.texture(), format, owner);
                 Acquire::Ready(Drawable {
-                    drawable,
+                    shown: Shown::Layer(drawable),
                     frame: Frame { texture },
                 })
             }
@@ -331,16 +698,16 @@ impl Window {
         })
     }
 
-    pub fn scale(&self) -> f64 {
+    fn scale(&self) -> f64 {
         self.window.backingScaleFactor()
     }
 
-    pub fn points(&self) -> (f64, f64) {
+    fn points(&self) -> (f64, f64) {
         let b = self.view.bounds();
         (b.size.width, b.size.height)
     }
 
-    pub fn pixels(&self) -> (u32, u32) {
+    fn pixels(&self) -> (u32, u32) {
         let s = self.scale();
         if (self.layer.contentsScale() - s).abs() > 1e-9 {
             self.layer.setContentsScale(s);
@@ -348,14 +715,10 @@ impl Window {
                 label.rescale(s);
             }
         }
-        let (w, h) = self.points();
-        (
-            (w * s).round().max(1.) as u32,
-            (h * s).round().max(1.) as u32,
-        )
+        pixels_of(self.points(), s)
     }
 
-    pub fn layer_state(&self) -> LayerState {
+    fn layer_state(&self) -> LayerState {
         let colorspace = self
             .layer
             .colorspace()
@@ -369,7 +732,7 @@ impl Window {
         }
     }
 
-    pub fn show_label(&mut self, dev: aion_build::Dev, device: &aion_present::device::Device) {
+    fn show_label(&mut self, dev: aion_build::Dev, device: &aion_present::device::Device) {
         let text = aion_build::label(dev, &device.line());
         self.label.put(
             dev,
@@ -377,26 +740,26 @@ impl Window {
         );
     }
 
-    pub fn label(&self, _: aion_build::Dev) -> Option<LabelState> {
+    fn label(&self, _: aion_build::Dev) -> Option<LabelState> {
         self.label.get().map(|l| l.state(&self.layer))
     }
 
-    pub fn is_open(&self) -> bool {
+    fn is_open(&self) -> bool {
         self.open && (self.window.isVisible() || self.hidden())
     }
 
-    pub fn hidden(&self) -> bool {
+    fn hidden(&self) -> bool {
         self.window.isMiniaturized() || self.app.isHidden()
     }
 
-    pub fn occluded(&self) -> bool {
+    fn occluded(&self) -> bool {
         !self
             .window
             .occlusionState()
             .contains(NSWindowOcclusionState::Visible)
     }
 
-    pub fn focused(&self) -> bool {
+    fn focused(&self) -> bool {
         self.open && self.app.isActive() && self.window.isKeyWindow() && !self.hidden()
     }
 
@@ -414,16 +777,17 @@ impl Window {
         }
     }
 
-    pub fn screen_edr(&self) -> Option<ScreenEdr> {
+    fn screen_edr(&self) -> Option<ScreenEdr> {
         let screen: Retained<NSScreen> = self.window.screen()?;
         Some(ScreenEdr {
             current: screen.maximumExtendedDynamicRangeColorComponentValue(),
             potential: screen.maximumPotentialExtendedDynamicRangeColorComponentValue(),
             reference: screen.maximumReferenceExtendedDynamicRangeColorComponentValue(),
+            offscreen: None,
         })
     }
 
-    pub fn poll(&mut self, mut emit: impl FnMut(Timed)) {
+    fn poll(&mut self, mut emit: impl FnMut(Timed)) {
         objc2::rc::autoreleasepool(|_| self.drain(&mut emit));
     }
 
@@ -502,7 +866,7 @@ impl Window {
         }
     }
 
-    pub fn close(&mut self) {
+    fn close(&mut self) {
         if self.open {
             self.window.close();
             self.open = false;
@@ -512,15 +876,13 @@ impl Window {
     }
 }
 
-impl Drop for Window {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dev() -> Dev {
+        aion_build::dev().expect("aion-metal tests build aion-build with dev")
+    }
 
     #[test]
     fn windows_open_at_positive_finite_sizes() {
@@ -534,7 +896,175 @@ mod tests {
         ] {
             assert!(window_size(w, h).is_err(), "{w}x{h}");
             assert!(Window::open("refused", w, h).is_err());
+            assert!(Window::offscreen(dev(), w, h).is_err());
         }
         assert!(window_size(0.5, 1e6).is_ok());
+    }
+
+    #[test]
+    fn an_offscreen_window_presents_each_negotiated_output_without_a_screen() {
+        let gpu = Gpu::new().unwrap();
+        let mut window = Window::offscreen(dev(), 160., 90.).unwrap();
+        assert_eq!(
+            (window.points(), window.scale(), window.pixels()),
+            ((160., 90.), 2., (320, 180))
+        );
+        assert!(window.is_open() && !window.hidden() && !window.occluded() && !window.focused());
+        assert!(window.acquire().is_err());
+        assert_eq!(window.screen_edr(), Some(display::offscreen(dev())));
+        let (w, h) = window.pixels();
+        let scene = gpu
+            .texture(TextureDesc {
+                width: w,
+                height: h,
+                format: Format::Rgba16Float,
+                mips: 1,
+                samples: 1,
+            })
+            .unwrap();
+        let grey: Vec<u8> = (0..w * h)
+            .flat_map(|_| [0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c])
+            .collect();
+        gpu.write_texture(&scene, 0, &grey).unwrap();
+        for hdr in [false, true] {
+            let prefs = aion_present::Preferences {
+                hdr,
+                ..Default::default()
+            };
+            let out = display::negotiate(window.screen_edr(), prefs);
+            assert_eq!(out.signal == display::Signal::Edr, hdr);
+            window.configure(&gpu, &display::configuration(&out, w, h).unwrap());
+            let layer = window.layer_state();
+            assert_eq!(
+                (
+                    layer.wants_edr,
+                    layer.pixel_format,
+                    layer.colorspace.as_deref(),
+                    layer.contents_scale
+                ),
+                (
+                    hdr,
+                    out.format.metal().0 as u64,
+                    Some(out.color_space.name()),
+                    2.
+                )
+            );
+            let pass = crate::present::PresentPass::new(&gpu, &out).unwrap();
+            let want = out.target().encode([0.5; 3]);
+            for _ in 0..3 {
+                let Acquire::Ready(drawable) = window.acquire().unwrap() else {
+                    panic!("an offscreen window always has a frame");
+                };
+                let frame = drawable.target();
+                assert_eq!(
+                    (frame.width(), frame.height(), frame.format()),
+                    (w, h, out.format)
+                );
+                let mut encoder = gpu.encoder().unwrap();
+                pass.draw(&mut encoder, frame, &scene, None, None).unwrap();
+                gpu.submit(encoder).unwrap();
+                let shown = crate::present::read(&gpu, frame).unwrap();
+                assert!(
+                    shown.iter().all(|p| (0..3)
+                        .all(|c| (f64::from(p[c]) - want[c]).abs() < 2. / 255.)
+                        && p[3] == 1.),
+                    "presented {:?}, expected {want:?}",
+                    shown[0]
+                );
+                drawable.present(&gpu).unwrap();
+            }
+        }
+        let mut events = 0;
+        window.poll(|_| events += 1);
+        assert_eq!(events, 0);
+        window.close();
+        assert!(!window.is_open());
+        assert!(window.acquire().is_err());
+    }
+
+    #[test]
+    fn an_offscreen_frame_waits_for_the_last_present() {
+        let gpu = Gpu::new().unwrap();
+        let window = Window::offscreen(dev(), 8., 8.).unwrap();
+        let out = display::negotiate(None, aion_present::Preferences::default());
+        window.configure(&gpu, &display::configuration(&out, 16, 16).unwrap());
+        let Host::Offscreen(offscreen) = &window.0 else {
+            panic!("Window::offscreen opened a screen window");
+        };
+        let unsubmitted = gpu.encoder().unwrap();
+        offscreen.last.set(Some(unsubmitted.completion()));
+        let refused = window.acquire().err().unwrap();
+        assert!(refused.to_string().contains("never submitted"), "{refused}");
+        let Acquire::Ready(drawable) = window.acquire().unwrap() else {
+            panic!("an offscreen window always has a frame");
+        };
+        assert!(drawable.present(&Gpu::new().unwrap()).is_err());
+        let Acquire::Ready(drawable) = window.acquire().unwrap() else {
+            panic!("an offscreen window always has a frame");
+        };
+        drawable.present(&gpu).unwrap();
+        offscreen.last.take().unwrap().wait().unwrap();
+    }
+
+    #[test]
+    fn a_cargo_test_drives_only_the_binary_it_names() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let roundabout = dir.join(".").join(exe.file_name().unwrap());
+        let var = |name: &str, path: &Path| (OsString::from(name), path.as_os_str().to_owned());
+        let other = var("CARGO_BIN_EXE_other", Path::new("/bin/sh"));
+        let driver =
+            |vars: Vec<(OsString, OsString)>, parent| cargo_test_driver(dev(), vars, &exe, parent);
+        assert_eq!(driver(vec![], 42).unwrap(), None);
+        assert_eq!(driver(vec![var("PATH", &exe)], 42).unwrap(), None);
+        assert_eq!(driver(vec![other.clone()], 42).unwrap(), None);
+        let missing = dir.join("no-such-binary");
+        assert_eq!(
+            driver(vec![var("CARGO_BIN_EXE_gone", &missing)], 42).unwrap(),
+            None
+        );
+        assert_eq!(
+            driver(vec![other, var("CARGO_BIN_EXE_player", &roundabout)], 42).unwrap(),
+            Some(42)
+        );
+        let orphaned = driver(vec![var("CARGO_BIN_EXE_player", &exe)], LAUNCHD)
+            .err()
+            .unwrap();
+        assert!(orphaned.to_string().contains("has exited"), "{orphaned}");
+    }
+
+    #[test]
+    fn a_watched_exit_wakes_its_watcher() {
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let queue = watch_exit(child.id()).unwrap();
+        drop(child.stdin.take());
+        wait_for_exit(&queue).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn an_offscreen_window_has_one_live_frame_at_a_time() {
+        let gpu = Gpu::new().unwrap();
+        let window = Window::offscreen(dev(), 8., 8.).unwrap();
+        let out = display::negotiate(None, aion_present::Preferences::default());
+        window.configure(&gpu, &display::configuration(&out, 16, 16).unwrap());
+        let ready = || -> Result<Drawable> {
+            match window.acquire()? {
+                Acquire::Ready(drawable) => Ok(drawable),
+                _ => anyhow::bail!("an offscreen window always has a frame"),
+            }
+        };
+        let first = ready().unwrap();
+        let refused = ready().err().unwrap();
+        assert!(refused.to_string().contains("still live"), "{refused}");
+        drop(first);
+        let second = ready().unwrap();
+        assert!(ready().is_err());
+        second.present(&gpu).unwrap();
+        ready().unwrap().present(&gpu).unwrap();
+        ready().unwrap();
     }
 }

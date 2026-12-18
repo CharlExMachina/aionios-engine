@@ -186,7 +186,11 @@ fn declared(tree: &Tree, out: &mut Vec<Finding>) {
                 continue;
             }
             let ident = d.name.replace('-', "_");
-            let used = idents.contains(&ident.as_str())
+            let switch = d.dev
+                && d.package == policy::BUILD_PACKAGE
+                && d.features.iter().any(|f| f == policy::DEV_FEATURE);
+            let used = switch
+                || idents.contains(&ident.as_str())
                 || readers.iter().any(|r| {
                     r.text.contains(&format!("\"{}\"", d.package))
                         || r.text.contains(&format!("'{}'", d.package))

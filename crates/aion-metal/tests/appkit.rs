@@ -1131,6 +1131,9 @@ mod appkit {
         for hdr in [false, true] {
             presents_a_drawable(&mut window, hdr)?;
         }
+        for hdr in [false, true] {
+            offscreen_frames_match_the_drawable(&mut window, hdr)?;
+        }
         let answer = quits_on_terminate_signals_and_quit_events(&mut window)?;
         window.close();
         ensure!(!window.is_open(), "window still open after close");
@@ -1285,6 +1288,75 @@ mod appkit {
         gpu.submit(encoder)?;
         drawable.present(&gpu)?;
         gpu.wait()
+    }
+
+    fn offscreen_frames_match_the_drawable(window: &mut window::Window, hdr: bool) -> Result<()> {
+        const LIGHT: [u16; 8] = [
+            0x0000, 0x2e66, 0x3800, 0x3c00, 0x4000, 0x4400, 0x7e00, 0xbc00,
+        ];
+        let gpu = Gpu::new()?;
+        let dev = aion_build::dev().expect("the appkit test builds aion-build with dev");
+        let offscreen = window::Window::offscreen(dev, 320., 200.)?;
+        let prefs = Preferences {
+            hdr,
+            ..Default::default()
+        };
+        let out = display::negotiate(offscreen.screen_edr(), prefs);
+        ensure!(
+            (out.signal == Signal::Edr) == hdr,
+            "the offscreen screen negotiated {out:?}"
+        );
+        let (w, h) = window.pixels();
+        let config = display::configuration(&out, w, h)?;
+        window.configure(&gpu, &config);
+        offscreen.configure(&gpu, &config);
+        let (layer, frame) = (window.layer_state(), offscreen.layer_state());
+        ensure!(
+            (layer.wants_edr, layer.pixel_format, &layer.colorspace)
+                == (frame.wants_edr, frame.pixel_format, &frame.colorspace),
+            "the offscreen frame carries {frame:?}, the layer {layer:?}"
+        );
+        let scene = gpu.texture(TextureDesc {
+            width: w,
+            height: h,
+            format: Format::Rgba16Float,
+            mips: 1,
+            samples: 1,
+        })?;
+        let light: Vec<u8> = (0..w as usize * h as usize * 4)
+            .flat_map(|i| LIGHT[(i * 7 / 4 + i / 13) % LIGHT.len()].to_le_bytes())
+            .collect();
+        gpu.write_texture(&scene, 0, &light)?;
+        let pass = PresentPass::new(&gpu, &out)?;
+        let mut frames = Vec::new();
+        for (target, which) in [(&*window, "windowed"), (&offscreen, "offscreen")] {
+            let drawable = acquire(target, which)?;
+            let mut encoder = gpu.encoder()?;
+            pass.draw(&mut encoder, drawable.target(), &scene, None, None)?;
+            let len = w as usize * h as usize * out.format.bytes_per_pixel() as usize;
+            let mut host = gpu.host(len)?;
+            let readback = encoder.read_texture(drawable.target(), &mut host)?;
+            gpu.submit(encoder)?;
+            frames.push(readback.bytes()?.to_vec());
+            drawable.present(&gpu)?;
+        }
+        let differ = frames[0]
+            .iter()
+            .zip(&frames[1])
+            .filter(|(a, b)| a != b)
+            .count();
+        ensure!(
+            frames[0].len() == frames[1].len() && differ == 0,
+            "{:?}: the offscreen frame differs from the drawable in {differ} of {} bytes",
+            out.signal,
+            frames[0].len()
+        );
+        println!(
+            "appkit: {:?} offscreen frame matches the drawable in all {} bytes",
+            out.signal,
+            frames[0].len()
+        );
+        Ok(())
     }
 
     fn label_fits(

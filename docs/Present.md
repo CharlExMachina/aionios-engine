@@ -64,7 +64,7 @@ A `Selection` carries the headroom it was chosen for, the relative peak, paper a
 - `extended-linear-srgb`: float, extended linear sRGB primaries, 1.0 at reference white. The OS maps values above 1 into the live headroom (macOS EDR).
 - `pq-bt2020`: BT.2020 primaries and SMPTE ST 2084 (PQ), absolute cd/m² with paper white placed at the output's reference white.
 
-`hdr::OutputReport` is the record of the choice: output name (`DP-1`, a screen name), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport::sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs.
+`hdr::OutputReport` is the record of the choice: output name (`DP-1`, a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport::sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs.
 
 ## Capability reports
 

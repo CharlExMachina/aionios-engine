@@ -39,6 +39,7 @@ pub(crate) struct Dep {
     pub(crate) moving: Option<u32>,
     pub(crate) path: Option<u32>,
     pub(crate) features: Vec<String>,
+    pub(crate) dev: bool,
     pub(crate) workspace: bool,
     pub(crate) inherit: bool,
 }
@@ -104,6 +105,7 @@ impl Manifest {
                             moving: None,
                             path: None,
                             features: Vec::new(),
+                            dev: e.key[at] == "dev-dependencies",
                             workspace,
                             inherit: false,
                         },

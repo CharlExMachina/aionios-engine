@@ -17,7 +17,7 @@ In a production build the closure that calls `title` is statically dead. The cra
 - `dev()` keeps the string `aionios-build=dev` in every artifact that calls it, so a dev build can be recognised even when it shows no title or label.
 - `Slot<T>` keeps a dev-only value in a struct that exists in both kinds. `Slot::default()` is empty, `put(dev, value)` takes the token, and `get()` gives the value back, or `None`. In a production build a `Slot` is zero-sized and has no drop code, so a struct with a `Slot<T>` field holds no trace of `T`.
 
-The engine's dev-only APIs that take the token are `aion_metal::device::describe`, `Window::show_label`, `Window::label` ([Native Metal](Metal.md#debug-label)) and the [last-run store](#last-run).
+The engine's dev-only APIs that take the token are `aion_metal::device::describe`, `Window::show_label`, `Window::label` ([Native Metal](Metal.md#debug-label)), `Window::offscreen` and `display::offscreen` ([offscreen windows](Metal.md#offscreen), which `Window::open` selects only with a token) and the [last-run store](#last-run).
 
 ## Browser
 
@@ -48,7 +48,18 @@ A page cannot write to a fixed path that an agent can read, so the browser keeps
 
 ## Wiring a game
 
-The game's player crate declares `dev = ["aion-build/dev"]` and puts `dev` in its default features, so local builds are dev builds. Every production packaging path builds that crate without default features and names the features it wants. Library crates take a `Dev` as a value and declare no feature of their own. Their tests that need a token get it from a dev-dependency on `aion-build` with `features = ["dev"]`. Cargo unifies a dev-dependency's features only when it builds tests, examples or benchmarks, never into a plain build of the binary, so this does not make the packaged player a dev build.
+A player crate can declare `dev = ["aion-build/dev"]`, so a build with that feature, such as `cargo run --features dev`, is a dev build to play. If `dev` is among its default features, every plain local build is a dev build too, and every production packaging path builds the crate without default features and names the features it wants. Library crates take a `Dev` as a value and declare no feature of their own. Their tests that need a token get it from a dev-dependency on `aion-build` with `features = ["dev"]`.
+
+With resolver 2 or 3, Cargo turns a dev-dependency's features on for the whole build whenever that build includes a test, example or benchmark target. `cargo test`, with or without `--no-default-features` and in `--release`, and `cargo build --tests` make each binary they write a dev build: the binaries of every package that has integration tests or benchmarks. `cargo build --all-targets` writes every binary as a dev build, and `cargo build --examples` writes the examples in `target/<profile>/examples` as dev builds. A build without such targets, such as `cargo build`, `cargo run` or `cargo build --release`, leaves those features off, so it is a dev build only through a feature it enables itself. Under resolver 1 Cargo turns them on in every build, so a plain `cargo build --release` would be a dev build, and [C12](#check-c12) fails a game workspace that falls back to it.
+
+The binaries a game's tests start open their windows [offscreen](Metal.md#offscreen) only when they are dev builds, and a test run must not rewrite the player binary as one, so they are separate binaries with names of their own. A proof package, for example one whose binary is `whisker-rooftops-proof` and whose `main` calls the game's entry point, holds the tests that start its binaries, and it is the only package that declares:
+
+```toml
+[dev-dependencies]
+aion-build = { git = "https://github.com/CharlExMachina/aionios-engine.git", rev = "<engine revision>", features = ["dev"] }
+```
+
+The player package keeps no integration test or benchmark, because Cargo builds a package's binaries for those, and a `cargo test` of the workspace would build them with the proof package's features. After `cargo test --workspace`, in debug or release, `target/<profile>/<player>` is then still a production build and only `<bin>-proof` is a dev build, and a plain `cargo build` builds both as production builds unless the player crate enables `dev` by default. `cargo build --all-targets` still rewrites the player as a dev build, so a packaging path builds the player with its own `cargo build --release` right before it takes the file. A person who launches `<bin>-proof`, or any binary that a build with test targets wrote, gets a real window of a dev build, because only a Cargo test selects offscreen. C9 counts a dev-dependency on `aion-build` with the `dev` feature as used, because the dependency is what turns the switch on, even when no source names `aion_build`.
 
 ## Check C12
 
@@ -56,8 +67,9 @@ The game's player crate declares `dev = ["aion-build/dev"]` and puts `dev` in it
 
 - `feature = "dev"` may appear in a `cfg`, `cfg_attr` or `cfg!` predicate, whichever of `()`, `[]` or `{}` delimits the macro, only inside `crates/aion-build` of the engine. Everywhere else dev code is reached through the token, which is what makes the strings below present exactly when dev code is reachable.
 - A manifest feature named `dev` must enable `aion-build/dev`.
+- In a game, every workspace root resolves features with resolver 2 or later: its `[workspace]` or `[package]` sets `resolver` to 2 or more, or, without that line, it is a root package of edition 2021 or later. A virtual workspace without the line and a root package of edition 2015 or 2018 fall back to resolver 1. The finding is on the `resolver` line, or on the workspace table when there is none.
 
-The artifact rule reads built bytes. `aion_check::scan_build(artifact, Build::Production)` reports a C12 finding for each dev string the file holds: `aionios-build=dev`, ` (debug)` and `Debug build`. `scan_build(artifact, Build::Dev)` reports each one the file lacks. The finding's line is the string's position in that list. The command line form is `aion-check build <artifact> <dev|production>`, which exits non-zero on any finding. A production packaging path runs the production scan on the executable or Wasm module and page it is about to ship and refuses to produce the artifact on a finding; a dev scan of the matching dev build is the positive control that the strings are still the ones the engine writes.
+The artifact rule reads built bytes. `aion_check::scan_build(artifact, Build::Production)` reports a C12 finding for each dev string the file holds: `aionios-build=dev`, ` (debug)` and `Debug build`, then the offscreen strings `CARGO_BIN_EXE_`, `aion-metal: offscreen run ends` and `the last offscreen frame is still live`. `scan_build(artifact, Build::Dev)` reports each of the three dev strings the file lacks; the offscreen strings are only in dev builds that open a window, so the dev scan does not require them. The finding's line is the string's position in that list, 1 to 6. The command line form is `aion-check build <artifact> <dev|production>`, which exits non-zero on any finding. A production packaging path runs the production scan on the executable or Wasm module and page it is about to ship and refuses to produce the artifact on a finding; a dev scan of the matching dev build is the positive control that the strings are still the ones the engine writes.
 
 ## Verification
 

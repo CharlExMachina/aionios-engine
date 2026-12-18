@@ -3,6 +3,7 @@ use aion_present::hdr::{self, Decline, Encoding, OutputReport, Preferences};
 use aion_present::verify::Reference;
 
 use crate::format::Format;
+use aion_build::Dev;
 use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,16 @@ pub struct ScreenEdr {
     pub current: f64,
     pub potential: f64,
     pub reference: f64,
+    pub offscreen: Option<Dev>,
+}
+
+pub fn offscreen(dev: Dev) -> ScreenEdr {
+    ScreenEdr {
+        current: 16.,
+        potential: 16.,
+        reference: 0.,
+        offscreen: Some(dev),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +73,7 @@ pub struct Output {
     pub peak_relative: f64,
     pub view: View,
     pub reasons: Vec<String>,
+    pub offscreen: Option<Dev>,
 }
 
 impl Output {
@@ -75,7 +87,7 @@ impl Output {
     pub fn report(&self) -> OutputReport {
         let hdr = self.signal == Signal::Edr;
         OutputReport {
-            output: None,
+            output: self.offscreen.map(|_| "offscreen".to_string()),
             signal: self.signal.encoding(),
             reference_nits: None,
             target_peak_nits: None,
@@ -102,6 +114,7 @@ fn headroom(screen: Option<ScreenEdr>) -> Headroom {
 }
 
 pub fn negotiate(screen: Option<ScreenEdr>, prefs: Preferences) -> Output {
+    let offscreen = screen.and_then(|s| s.offscreen);
     let room = headroom(screen);
     let potential = room.potential.map(f64::from);
     let reason = if !prefs.hdr {
@@ -133,6 +146,7 @@ pub fn negotiate(screen: Option<ScreenEdr>, prefs: Preferences) -> Output {
                     peak_relative,
                     view,
                     reasons: vec![reason],
+                    offscreen,
                 };
             }
         }
@@ -145,6 +159,7 @@ pub fn negotiate(screen: Option<ScreenEdr>, prefs: Preferences) -> Output {
         peak_relative: 1.,
         view: View::SDR,
         reasons: vec![reason],
+        offscreen,
     }
 }
 
@@ -213,6 +228,7 @@ mod tests {
             current,
             potential,
             reference: 1.,
+            offscreen: None,
         })
     }
 
@@ -246,6 +262,36 @@ mod tests {
     }
 
     #[test]
+    fn the_offscreen_screen_selects_edr_and_names_the_output_offscreen() {
+        let dev = aion_build::dev().expect("aion-metal tests build aion-build with dev");
+        let out = negotiate(Some(offscreen(dev)), Preferences::default());
+        assert_eq!(out.signal, Signal::Edr);
+        assert_eq!(out.peak_relative, 1000. / 203.);
+        assert_eq!(
+            out.headroom,
+            Headroom {
+                current: Some(16.),
+                potential: Some(16.),
+                reference: None,
+            }
+        );
+        assert_eq!(out.report().output.as_deref(), Some("offscreen"));
+        let prefs = Preferences {
+            hdr: false,
+            ..Default::default()
+        };
+        let off = negotiate(Some(offscreen(dev)), prefs);
+        sdr(&off, "HDR disabled by option");
+        assert_eq!(off.report().output.as_deref(), Some("offscreen"));
+        for screen in [screen(16., 16.), None] {
+            assert_eq!(
+                negotiate(screen, Preferences::default()).report().output,
+                None
+            );
+        }
+    }
+
+    #[test]
     fn hdr_disabled_by_option_selects_sdr() {
         let prefs = Preferences {
             hdr: false,
@@ -263,6 +309,7 @@ mod tests {
             current: f64::NAN,
             potential: f64::INFINITY,
             reference: 0.,
+            offscreen: None,
         };
         let out = negotiate(Some(blank), Preferences::default());
         sdr(&out, "display reports no EDR headroom");
@@ -346,6 +393,7 @@ mod tests {
             peak_relative: 3.,
             view,
             reasons: vec![],
+            offscreen: None,
         };
         let target = out.target();
         for v in [0., 0.18, 0.5, 1.] {
