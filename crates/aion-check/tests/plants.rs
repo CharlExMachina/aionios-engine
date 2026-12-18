@@ -2524,10 +2524,7 @@ fn c12_dev_feature_only_in_aion_build() {
                 "fn main() {\n    if cfg!(any(unix, feature = \"dev\")) {}\n}\n",
                 2,
             ),
-            (
-                "fn main() {\n    let _ = cfg![feature = \"dev\"];\n}\n",
-                2,
-            ),
+            ("fn main() {\n    let _ = cfg![feature = \"dev\"];\n}\n", 2),
             (
                 "fn main() {\n    let _ = cfg! {\n        feature = \"dev\"\n    };\n}\n",
                 3,
@@ -2580,7 +2577,10 @@ fn c12_game_resolver() {
     g.plant(
         &[(
             "Cargo.toml",
-            &format!("{}\n[workspace.package]\nedition = \"2024\"\n", resolver("")),
+            &format!(
+                "{}\n[workspace.package]\nedition = \"2024\"\n",
+                resolver("")
+            ),
         )],
         &[(Rule::Build, "Cargo.toml", 1)],
     );
@@ -2770,7 +2770,10 @@ fn c13_wall_clock_waits() {
         ("const id = setInterval(tick, 16)\n", 1),
         ("await page.waitForTimeout(100)\n", 1),
         ("test('a', {\n  timeout: 5000,\n}, () => {})\n", 2),
-        ("await page.waitForSelector('#a', { 'timeout': 2_000 })\n", 1),
+        (
+            "await page.waitForSelector('#a', { 'timeout': 2_000 })\n",
+            1,
+        ),
         ("await page.waitForSelector('#a', { timeout: 0.5 })\n", 1),
         ("await page.waitForSelector('#a', { timeout: .5 })\n", 1),
         ("await new Promise((r) =>\n  setTimeout(r, 10))\n", 2),
@@ -2779,7 +2782,10 @@ fn c13_wall_clock_waits() {
         t.plant(&[(js, code)], &[(Rule::Wait, js, line)]);
     }
     t.plant(
-        &[("web/a.html", "<p>a</p>\n<script>\nsetTimeout(f, 1)\n</script>\n")],
+        &[(
+            "web/a.html",
+            "<p>a</p>\n<script>\nsetTimeout(f, 1)\n</script>\n",
+        )],
         &[(Rule::Wait, "web/a.html", 3)],
     );
     t.control(&[(
@@ -2827,7 +2833,9 @@ fn c13_wall_clock_waits() {
     ]);
     let wf = ".github/workflows/x.yml";
     let job = |steps: &str| {
-        format!("on: push\njobs:\n  a:\n    runs-on: x\n    timeout-minutes: 10\n    steps:\n{steps}")
+        format!(
+            "on: push\njobs:\n  a:\n    runs-on: x\n    timeout-minutes: 10\n    steps:\n{steps}"
+        )
     };
     t.plant(
         &[(

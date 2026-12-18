@@ -70,7 +70,12 @@ struct Toolchain {
 
 const MAIN10_ENCODERS: [&str; 2] = ["libx265", "hevc_videotoolbox"];
 
-pub fn negotiate(w: &Workers, job: &Path, settings: &mut Settings, adapter_hdr: bool) -> Result<()> {
+pub fn negotiate(
+    w: &Workers,
+    job: &Path,
+    settings: &mut Settings,
+    adapter_hdr: bool,
+) -> Result<()> {
     select(
         settings,
         adapter_hdr,
