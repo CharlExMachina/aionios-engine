@@ -215,18 +215,24 @@ fn resolved(artifact: &Path) -> PathBuf {
     out
 }
 
-fn player(artifact: &Path, bytes: &[u8]) -> bool {
-    let artifact = resolved(artifact);
-    let mut dirs = artifact.ancestors().skip(1);
-    policy::MACH_O_MAGICS
+fn bundled(path: &Path) -> bool {
+    let mut dirs = path.ancestors().skip(1);
+    policy::PLAYER_DIRS
         .iter()
-        .any(|magic| bytes.starts_with(magic))
-        && policy::PLAYER_DIRS
-            .iter()
-            .all(|dir| name(dirs.next()) == Some(*dir))
+        .all(|dir| name(dirs.next()) == Some(*dir))
         && name(dirs.next()).is_some_and(|app| {
             app.len() > policy::PLAYER_BUNDLE.len() && app.ends_with(policy::PLAYER_BUNDLE)
         })
+}
+
+fn player(artifact: &Path, bytes: &[u8]) -> bool {
+    policy::MACH_O_MAGICS
+        .iter()
+        .any(|magic| bytes.starts_with(magic))
+        && [Some(resolved(artifact)), artifact.canonicalize().ok()]
+            .iter()
+            .flatten()
+            .any(|path| bundled(path))
 }
 
 fn word(bytes: &[u8], at: usize, wide: bool) -> Option<usize> {

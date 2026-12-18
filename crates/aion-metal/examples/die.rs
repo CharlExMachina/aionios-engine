@@ -7,10 +7,27 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 mod ending {
     use anyhow::{Context, Result};
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     pub fn run() -> Result<()> {
-        match std::env::args().nth(1).as_deref() {
+        let mut args = std::env::args().skip(1);
+        match args.next().as_deref() {
+            Some("later") => {
+                wait()?;
+                end(args.next().as_deref())
+            }
+            mode => end(mode),
+        }
+    }
+
+    fn wait() -> Result<()> {
+        println!("waiting at {}", aion_metal::window::host_time_us());
+        std::io::stdin().read_to_end(&mut Vec::new())?;
+        Ok(())
+    }
+
+    fn end(mode: Option<&str>) -> Result<()> {
+        match mode {
             Some("error") => {
                 std::fs::read("assets/missing.png").context("could not load assets/missing.png")?;
             }
@@ -26,7 +43,12 @@ mod ending {
                     std::thread::spawn(|| panic!("a panic resumed from a worker")).join();
                 std::panic::resume_unwind(payload);
             }
-            Some("printed") => eprintln!("Error: printed by a game that then returns Ok"),
+            Some("printed") => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Error: printed by a game that then returns Ok"
+                );
+            }
             Some("exit") => std::process::exit(3),
             Some("marker") => {
                 let marked = std::env::var_os("AIONIOS_FATAL_WATCHER").is_some();
@@ -44,10 +66,7 @@ mod ending {
                     .spawn()?;
                 std::process::exit(3);
             }
-            Some("wait") => {
-                println!("waiting at {}", aion_metal::window::host_time_us());
-                std::io::stdin().read_to_end(&mut Vec::new())?;
-            }
+            Some("wait") => wait()?,
             _ => {}
         }
         Ok(())

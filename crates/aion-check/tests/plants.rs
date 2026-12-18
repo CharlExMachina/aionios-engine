@@ -2744,6 +2744,35 @@ fn c12_build_artifacts() {
     assert_eq!(inside.status.code(), Some(1), "{inside:?}");
     let report = String::from_utf8(inside.stdout).unwrap();
     assert!(report.starts_with("C12\tgame\t7\n"), "{report}");
+    let aliased = placed("Alias.app/Contents/MacOS/game", thin);
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(dir.join("Alias.app/Contents/MacOS"), &link).unwrap();
+    let shortcut = dir.join("shortcut");
+    std::os::unix::fs::symlink(&aliased, &shortcut).unwrap();
+    let elsewhere = placed("elsewhere/game", thin);
+    let pointed = dir.join("Pointed.app/Contents/MacOS/game");
+    fs::create_dir_all(pointed.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &pointed).unwrap();
+    for alias in [link.join("game"), shortcut, pointed] {
+        assert_eq!(found(&alias, Build::Production), [7], "{}", alias.display());
+    }
+    let cased = dir.join("alias.app/contents/macos/game");
+    assert_eq!(
+        cased.exists(),
+        dir.join("ALIAS.APP").exists(),
+        "a volume either folds case or does not"
+    );
+    if cased.exists() {
+        assert_eq!(found(&cased, Build::Production), [7]);
+    }
+    let linked = Command::new(env!("CARGO_BIN_EXE_aion-check"))
+        .args(["build", "link/game", "production"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(linked.status.code(), Some(1), "{linked:?}");
+    let report = String::from_utf8(linked.stdout).unwrap();
+    assert!(report.starts_with("C12\tlink/game\t7\n"), "{report}");
     fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -4,8 +4,8 @@ mod common;
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -125,7 +125,7 @@ fn bundled(binary: &Path, home: &Path) -> PathBuf {
 
 fn spawn(exe: &Path, home: &Path, mode: &str, stderr: Stdio, env: &[(&str, OsString)]) -> Child {
     Command::new(exe)
-        .arg(mode)
+        .args(mode.split(' '))
         .env_clear()
         .env("HOME", home)
         .envs(env.iter().cloned())
@@ -145,12 +145,183 @@ fn waiting(child: &mut Child) -> BufReader<ChildStdout> {
 }
 
 fn kill(child: &Child, signal: &str) {
+    send(child.id(), signal);
+}
+
+fn send(pid: u32, signal: &str) {
     let sent = Command::new("kill")
         .arg(format!("-{signal}"))
-        .arg(child.id().to_string())
+        .arg(pid.to_string())
         .status()
         .unwrap();
-    assert!(sent.success(), "kill -{signal}");
+    assert!(sent.success(), "kill -{signal} {pid}");
+}
+
+#[derive(Debug)]
+struct Process {
+    pid: u32,
+    ppid: u32,
+    stat: String,
+    command: String,
+}
+
+fn processes() -> Vec<Process> {
+    let listed = Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,stat=,command="])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(' ')?;
+            let (ppid, rest) = rest.trim_start().split_once(' ')?;
+            let (stat, command) = rest.trim_start().split_once(' ').unwrap_or((rest, ""));
+            Some(Process {
+                pid: pid.parse().ok()?,
+                ppid: ppid.parse().ok()?,
+                stat: stat.to_string(),
+                command: command.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
+fn children(pid: u32) -> Vec<Process> {
+    processes()
+        .into_iter()
+        .filter(|process| process.ppid == pid)
+        .collect()
+}
+
+fn watchers(exe: &Path) -> Vec<Process> {
+    let exe = exe.display().to_string();
+    processes()
+        .into_iter()
+        .filter(|process| process.command == exe)
+        .collect()
+}
+
+fn the_watcher(exe: &Path) -> Process {
+    let mut found = watchers(exe);
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.remove(0)
+}
+
+fn descriptor(pid: u32, fd: u32) -> String {
+    let listed = Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", &fd.to_string(), "-Fn"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix('n'))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn watch_for_exit(pid: u32) -> Option<OwnedFd> {
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let (queue, added) = unsafe {
+        let raw = libc::kqueue();
+        assert!(raw >= 0, "{}", io::Error::last_os_error());
+        let queue = OwnedFd::from_raw_fd(raw);
+        let added = libc::kevent(
+            queue.as_raw_fd(),
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        );
+        (queue, added)
+    };
+    if added == 0 {
+        return Some(queue);
+    }
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH),
+        "{pid}"
+    );
+    None
+}
+
+fn block_until_exit(queue: Option<OwnedFd>) {
+    let Some(queue) = queue else {
+        return;
+    };
+    let mut event = libc::kevent {
+        ident: 0,
+        filter: 0,
+        flags: 0,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    loop {
+        let got = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                &mut event,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if got == 1 {
+            return;
+        }
+        assert_eq!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+}
+
+fn without_thread_ids(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    let mut out = String::new();
+    let mut rest = text.as_ref();
+    while let Some(at) = rest.find("' (") {
+        out.push_str(&rest[..at + 1]);
+        rest = &rest[at + 1..];
+        let digits = rest[2..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && rest[2 + digits..].starts_with(')') {
+            rest = &rest[3 + digits..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+struct Unfinished(Option<Child>);
+
+impl Unfinished {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn finished(mut self) -> Child {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn finish(mut child: Child, mut stdout: BufReader<ChildStdout>) -> Run {
@@ -342,6 +513,8 @@ fn runs_at_once_keep_their_own_logs_and_a_live_run_is_never_pruned() {
     for name in &newest {
         fs::write(dir.join(name), "aionios-fatal 1\n\nended: exit 0\n").unwrap();
     }
+    let foreign = "run-01.log";
+    fs::write(dir.join(foreign), "another logger\n").unwrap();
     let mut first = spawn(&exe, &home, "wait", Stdio::null(), &[]);
     let first_out = waiting(&mut first);
     let first_pid = first.id();
@@ -383,12 +556,16 @@ fn runs_at_once_keep_their_own_logs_and_a_live_run_is_never_pruned() {
     for name in &newest {
         assert!(left.contains(name), "{left:?}");
     }
-    assert_eq!(left.len(), KEPT + 2, "{left:?}");
+    assert_eq!(
+        fs::read_to_string(dir.join(foreign)).unwrap(),
+        "another logger\n"
+    );
+    assert_eq!(left.len(), KEPT + 3, "{left:?}");
     fs::remove_dir_all(&home).unwrap();
 }
 
 #[test]
-fn a_stale_marker_is_cleared_and_an_orphaned_watcher_starts_no_game() {
+fn a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none() {
     let binary = common::client(false, "roles").bin("die");
     let home = scratch("roles");
     let exe = bundled(&binary, &home);
@@ -426,11 +603,14 @@ fn a_stale_marker_is_cleared_and_an_orphaned_watcher_starts_no_game() {
         .metadata()
         .unwrap()
         .ino();
+    let mut ended = Command::new("/usr/bin/true").spawn().unwrap();
+    let gone = ended.id();
+    assert!(ended.wait().unwrap().success());
     let orphan = Command::new(&exe)
         .arg("marker")
         .env_clear()
         .env("HOME", &home)
-        .env(WATCHER, format!("1:{pipe}:log"))
+        .env(WATCHER, format!("{gone}:{pipe}:log"))
         .stdin(signal)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -491,4 +671,147 @@ fn a_descendant_that_outlives_the_game_never_changes_its_published_log() {
     assert_eq!(log_of(&home, game.id()).unwrap(), published);
     assert_eq!(runs(&home).len(), 1, "{:?}", runs(&home));
     fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn an_armed_game_has_no_child_and_a_killed_watcher_leaves_none_under_it() {
+    let binary = common::client(false, "unparented").bin("die");
+    let home = scratch("unparented");
+    let exe = bundled(&binary, &home);
+    let mut game = spawn(&exe, &home, "wait", Stdio::null(), &[]);
+    let stdout = waiting(&mut game);
+    let pid = game.id();
+    assert!(children(pid).is_empty(), "{:?}", children(pid));
+    let watcher = the_watcher(&exe);
+    assert_eq!(watcher.ppid, 1, "{watcher:?}");
+    let exit = watch_for_exit(watcher.pid);
+    assert!(exit.is_some(), "{watcher:?}");
+    send(watcher.pid, "KILL");
+    block_until_exit(exit);
+    assert!(children(pid).is_empty(), "{:?}", children(pid));
+    let left: Vec<Process> = processes()
+        .into_iter()
+        .filter(|process| process.pid == watcher.pid && process.ppid != 1)
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let alive: Vec<Process> = processes()
+        .into_iter()
+        .filter(|process| process.pid == pid && !process.stat.starts_with('Z'))
+        .collect();
+    assert_eq!(alive.len(), 1, "the game runs on: {alive:?}");
+    drop(game.stdin.take());
+    let ended = finish(game, stdout);
+    assert_eq!(ended.status.code(), Some(0));
+    let log = log_of(&home, pid).unwrap();
+    assert!(log.starts_with("aionios-fatal 1\napp: Die\n"), "{log}");
+    assert!(!log.contains("ended:"), "{log}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_watcher_that_cannot_be_spawned_leaves_the_game_its_own_run() {
+    let binary = common::client(false, "unspawned").bin("die");
+    let home = scratch("unspawned");
+    let exe = bundled(&binary, &home);
+    let failed = format!(
+        "aionios-fatal 1: no watcher, so no ending follows: {}\n",
+        io::Error::from_raw_os_error(libc::EAGAIN)
+    );
+    let limited = |mode: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", "ulimit -u 1; exec \"$0\" \"$@\""])
+            .arg(&exe)
+            .arg(mode)
+            .env_clear()
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut game = limited("wait");
+    let stdout = waiting(&mut game);
+    let pid = game.id();
+    assert!(children(pid).is_empty(), "{:?}", children(pid));
+    assert!(watchers(&exe).is_empty(), "{:?}", watchers(&exe));
+    drop(game.stdin.take());
+    let ended = finish(game, stdout);
+    assert_eq!(ended.status.code(), Some(0));
+    let log = log_of(&home, pid).unwrap();
+    assert_eq!(log.split_once("\n\n").unwrap().1, failed, "{log}");
+    for (mode, code, body) in [
+        ("exit", 3, failed.clone()),
+        ("error", 1, format!("{failed}{MISSING}")),
+    ] {
+        let mut game = limited(mode);
+        let stdout = BufReader::new(game.stdout.take().unwrap());
+        let ended = finish(game, stdout);
+        assert_eq!(ended.status.code(), Some(code), "{mode}");
+        let log = log_of(&home, ended.pid).unwrap();
+        assert_eq!(log.split_once("\n\n").unwrap().1, body, "{mode}: {log}");
+    }
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_launcher_keeps_its_stream_unchanged_and_the_engine_keeps_a_record() {
+    for (kind, binary) in kinds("launcher") {
+        let home = scratch(&format!("launcher-{kind}"));
+        let exe = bundled(&binary, &home);
+        fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
+        for (mode, signal, ending) in [
+            ("clean", None, "exit 0"),
+            ("caught", None, "exit 0"),
+            ("printed", None, "exit 0"),
+            ("wait", Some("KILL"), "signal 9"),
+            ("wait", Some("TERM"), "signal 15"),
+        ] {
+            let name = format!("{kind} {mode} {signal:?}");
+            let bare = run(&binary, &home, mode, signal, Stdio::piped(), &[]);
+            let args = match signal {
+                Some(_) => mode.to_string(),
+                None => format!("later {mode}"),
+            };
+            let mut game = Unfinished(Some(spawn(&exe, &home, &args, Stdio::piped(), &[])));
+            let stdout = waiting(game.child());
+            let watcher = the_watcher(&exe);
+            assert_eq!(watcher.ppid, 1, "{name}: {watcher:?}");
+            assert_eq!(descriptor(watcher.pid, 1), "/dev/null", "{name}");
+            assert_eq!(descriptor(watcher.pid, 2), "/dev/null", "{name}");
+            let exit = watch_for_exit(watcher.pid);
+            assert!(exit.is_some(), "{name}");
+            match signal {
+                Some(signal) => kill(game.child(), signal),
+                None => drop(game.child().stdin.take()),
+            }
+            let ran = finish(game.finished(), stdout);
+            block_until_exit(exit);
+            assert_eq!(ran.status.code(), bare.status.code(), "{name}");
+            assert_eq!(ran.status.signal(), bare.status.signal(), "{name}");
+            assert_eq!(
+                without_thread_ids(&ran.stderr),
+                without_thread_ids(&bare.stderr),
+                "{name}: the launcher's bytes"
+            );
+            let log = log_of(&home, ran.pid).unwrap_or_else(|| panic!("{name}: no log"));
+            let (header, body) = log.split_once("\n\n").unwrap();
+            assert!(
+                header.starts_with("aionios-fatal 1\napp: Die\n"),
+                "{name}: {log}"
+            );
+            assert_eq!(header.lines().count(), 8, "{name}: {log}");
+            let ended = format!("ended: {ending}\n");
+            match mode {
+                "caught" => {
+                    assert!(body.contains("a panic caught on main\n"), "{name}: {log}");
+                    assert!(body.contains("die_launcher::main"), "{name}: {log}");
+                    assert!(body.ends_with(&ended), "{name}: {log}");
+                }
+                _ => assert_eq!(body, ended, "{name}: {log}"),
+            }
+        }
+        assert!(runs(&home).len() <= KEPT + 1, "{:?}", runs(&home));
+        fs::remove_dir_all(&home).unwrap();
+    }
 }

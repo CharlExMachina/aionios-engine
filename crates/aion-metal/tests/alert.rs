@@ -104,21 +104,6 @@ mod alert {
                 NSAlertStyle::Critical,
             )
         );
-        let launcher = fatal_alert(dev, mtm, "Die", 1 << 8, "", FatalRecord::Launcher)
-            .expect("a launcher's game alerts");
-        assert_eq!(
-            (
-                launcher.informativeText().to_string(),
-                buttons(&launcher),
-                launcher.alertStyle(),
-            ),
-            (
-                "An internal error stopped the game.\n\nThe details are in the launcher's log."
-                    .to_string(),
-                vec!["Close".to_string()],
-                NSAlertStyle::Critical,
-            )
-        );
         assert_eq!(windows_of(pid), 0, "building an alert opens no window");
         println!("alert: built and inspected, never run, no window");
     }
