@@ -5,13 +5,15 @@ use crate::lex::{T, Tok};
 use crate::{Finding, Repo, Rule, policy};
 use std::collections::BTreeSet;
 
-fn dev_feature(t: &[Tok]) -> impl Iterator<Item = u32> + '_ {
+fn banned_cfg(t: &[Tok], game: bool) -> impl Iterator<Item = u32> + '_ {
     t.windows(3)
-        .filter(|w| {
-            w[0].ident("feature")
-                && w[1].punct('=')
-                && w[2].kind == T::Str
-                && w[2].text == policy::DEV_FEATURE
+        .filter(move |w| {
+            w[1].punct('=')
+                && (w[0].ident("feature") && w[2].is(T::Str, policy::DEV_FEATURE)
+                    || game
+                        && policy::GAME_BANNED_CFG
+                            .iter()
+                            .any(|(key, value)| w[0].ident(key) && w[2].is(T::Str, value)))
         })
         .map(|w| w[0].line)
 }
@@ -21,20 +23,24 @@ fn exempt(tree: &Tree, path: &str) -> bool {
 }
 
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
+    let game = tree.repo == Repo::Game;
     for u in tree.rust().filter(|u| !exempt(tree, &u.path)) {
         let t = &u.lexed.tokens;
         let mut lines = BTreeSet::new();
         for a in attrs(t) {
-            lines.extend(dev_feature(&t[a.open..a.end.min(t.len())]));
+            let body = a.body(t);
+            let cfg = body
+                .first()
+                .is_some_and(|x| x.ident("cfg") || x.ident("cfg_attr"));
+            lines.extend(banned_cfg(body, game && cfg));
         }
         for k in 0..t.len() {
             if t[k].ident("cfg")
                 && t.get(k + 1).is_some_and(|x| x.punct('!'))
-                && t
-                    .get(k + 2)
+                && t.get(k + 2)
                     .is_some_and(|x| x.punct('(') || x.punct('[') || x.punct('{'))
             {
-                lines.extend(dev_feature(&t[k + 2..close(t, k + 2).min(t.len())]));
+                lines.extend(banned_cfg(&t[k + 2..close(t, k + 2).min(t.len())], game));
             }
         }
         out.extend(
@@ -46,6 +52,17 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     for (u, m) in tree.manifests() {
         if exempt(tree, &crate_dir(u.dir())) {
             continue;
+        }
+        if game {
+            for e in &m.entries {
+                if let [target, key] = e.key.as_slice()
+                    && matches!(target.as_str(), "lib" | "example")
+                    && matches!(key.as_str(), "crate-type" | "crate_type")
+                    && e.val.strings().contains(&policy::GAME_BANNED_CRATE_TYPE)
+                {
+                    out.push(Finding::new(Rule::Build, &u.path, e.line));
+                }
+            }
         }
         if let Some(e) = m.get(&["features", policy::DEV_FEATURE])
             && !e.val.strings().contains(&policy::DEV_ENABLES)

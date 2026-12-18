@@ -150,7 +150,7 @@ pub fn scan(root: &Path, repo: Repo) -> Result<Vec<Finding>, Error> {
 }
 
 pub fn scan_built(dir: &Path) -> Result<Vec<Finding>, Error> {
-    let mut tree = files::Tree::load(dir, Repo::Game, Origin::Built)?;
+    let mut tree = files::Tree::load(dir, Repo::Engine, Origin::Built)?;
     tree.units.retain(|u| u.path.ends_with(".html"));
     let mut out: Vec<Finding> = tree
         .units

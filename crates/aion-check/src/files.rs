@@ -81,8 +81,11 @@ fn kind_of(ext: &str) -> Option<Kind> {
     })
 }
 
-pub(crate) fn classify(path: &str) -> Option<Kind> {
+fn classify(repo: Repo, path: &str) -> Option<Kind> {
     let name = path.rsplit('/').next().unwrap_or(path);
+    if repo == Repo::Game && policy::GAME_BANNED_FILES.contains(&name) {
+        return None;
+    }
     match name {
         "Cargo.lock" => return Some(Kind::Toml),
         ".gitignore" | ".gitattributes" => return Some(Kind::GitFile),
@@ -93,16 +96,19 @@ pub(crate) fn classify(path: &str) -> Option<Kind> {
         return Some(Kind::Dockerfile);
     }
     let (stem, ext) = name.rsplit_once('.')?;
-    if stem.is_empty() {
+    let allowed = |ext: &str| repo != Repo::Game || !policy::GAME_BANNED_EXTENSIONS.contains(&ext);
+    if stem.is_empty() || !allowed(ext) {
         return None;
     }
     if ext == "txt"
-        && let Some((_, inner)) = stem.rsplit_once('.')
-        && let Some(k) = kind_of(&inner.to_ascii_lowercase())
+        && let Some(inner) = stem
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+        && let Some(k) = kind_of(&inner)
         && k != Kind::Data
         && k != Kind::Text
     {
-        return Some(k);
+        return allowed(&inner).then_some(k);
     }
     kind_of(ext)
 }
@@ -221,7 +227,7 @@ fn walk(root: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), Error> {
         };
         let ft = entry.file_type().map_err(|e| io(&entry.path(), e))?;
         if ft.is_dir() {
-            if matches!(name.as_str(), "target" | "node_modules" | ".git") || path == "web/dist" {
+            if matches!(name.as_str(), "target" | "node_modules" | ".git") {
                 continue;
             }
             walk(root, &path, out)?;
@@ -272,7 +278,7 @@ impl Tree {
                 }
                 continue;
             }
-            let Some(kind) = classify(&rel) else {
+            let Some(kind) = classify(repo, &rel) else {
                 tree.found.push(Finding::new(Rule::Classify, &rel, 0));
                 continue;
             };

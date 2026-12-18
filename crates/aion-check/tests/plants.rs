@@ -1,5 +1,8 @@
+mod common;
+
 use aion_check::{Build, Repo, Rule, reach, scan, scan_build, scan_built, scan_wasm};
 use aion_experiments::{Approval, Catalog, Choice, Experiment, Report};
+use common::{APP, WASM_LIB, WASM_TOML, WORKSPACE};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,10 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-const WORKSPACE: &str = "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n";
-const APP: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n";
-const WASM_TOML: &str = "[package]\nname = \"aion-wasm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n";
-const WASM_LIB: &str = "#[macro_export]\nmacro_rules! export {\n    () => {\n        #[unsafe(no_mangle)]\n        pub extern \"C\" fn aion_call() {}\n    };\n}\n";
 const VK_TOML: &str = "[package]\nname = \"aion-vk-sys\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.rust]\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"\n";
 const ENGINE_REV: &str = "https://example.invalid/aionios-engine.git";
 
@@ -152,6 +151,34 @@ fn c1_classification() {
         .collect();
     let files: Vec<(&str, &str)> = data.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
     t.control(&files);
+}
+
+#[test]
+fn c1_game_browser_files() {
+    let game = Tree::new(Repo::Game);
+    let engine = Tree::new(Repo::Engine);
+    for (path, text) in [
+        ("web/dist/app.js", "export const x = 1;\n"),
+        ("tools/run.mjs", "run();\n"),
+        ("index.html", "<p>play</p>\n"),
+        ("styles/app.css", "p {}\n"),
+        ("package.json", "{}\n"),
+        ("tools/package-lock.json", "{}\n"),
+        ("fixtures/app.js.txt", "run();\n"),
+    ] {
+        let files = [(path, text), ("README.md", "Run tools/run.mjs.\n")];
+        game.plant(&files, &[(Rule::Classify, path, 0)]);
+        engine.control(&files);
+    }
+    for ext in ["cjs", "ts", "jsx", "tsx", "wasm"] {
+        let path = format!("app.{ext}");
+        game.plant(&[(&path, "")], &[(Rule::Classify, &path, 0)]);
+    }
+    game.control(&[
+        ("icon.svg", "<svg/>\n"),
+        ("data.xml", "<data/>\n"),
+        ("reference/jasper.json", r#"{"source":"three.js"}"#),
+    ]);
 }
 
 #[test]
@@ -468,7 +495,7 @@ fn c3_macros_and_dependencies() {
             p,
             "fn main() {}\n#[cfg_attr(unix, cfg_attr(target_arch = \"wasm32\", derive(bytemuck::Pod)))]\nstruct A;\n",
         )],
-        &[(Rule::Unsafe, p, 2)],
+        &[(Rule::Unsafe, p, 2), (Rule::Build, p, 2)],
     );
 }
 
@@ -781,7 +808,7 @@ fn c5_suppressions() {
 
 #[test]
 fn c5_masked_flakes() {
-    let t = Tree::new(Repo::Game);
+    let t = Tree::new(Repo::Engine);
     let pending = join(&["to", "do"]);
     let broken = join(&["fix", "me"]);
     let js = "web/tests/a.test.js";
@@ -973,7 +1000,7 @@ fn c5_run_values_are_shell() {
 
 #[test]
 fn c5_js_tests_have_no_skip() {
-    let t = Tree::new(Repo::Game);
+    let t = Tree::new(Repo::Engine);
     let pending = join(&["to", "do"]);
     let broken = join(&["fix", "me"]);
     let js = "web/tests/a.test.js";
@@ -1136,7 +1163,7 @@ fn c5_js_tests_have_no_skip() {
 
 #[test]
 fn c5_node_test_files() {
-    let t = Tree::new(Repo::Game);
+    let t = Tree::new(Repo::Engine);
     for path in [
         "web/a.spec.js",
         "web/a-test.js",
@@ -1168,7 +1195,7 @@ fn c5_node_test_files() {
 
 #[test]
 fn c5_skip_data_and_reads_stay_legal() {
-    let t = Tree::new(Repo::Game);
+    let t = Tree::new(Repo::Engine);
     t.control(&[(
         "web/tests/a.test.js",
         "import assert from 'node:assert'\ntest('request', () => {\n  const event = {skip: Boolean(1), only: 0}\n  assert.deepEqual(event, {skip: true})\n  assert.deepEqual(parse('a'), {name: 'a', skip, only: []})\n  assert.equal(event.skip, true)\n  assert.equal(result.retry, false)\n  assert.equal(config.retries, 0)\n})\n",
@@ -1378,6 +1405,37 @@ fn c8_gravestones() {
 }
 
 #[test]
+fn c9_game_wasm_crates() {
+    let game = Tree::new(Repo::Game);
+    let engine = Tree::new(Repo::Engine);
+    let manifest = "crates/app/Cargo.toml";
+    let lock = "native/Cargo.lock";
+    for name in ["aion-wasm", "wasm-bindgen", "web-sys", "js-sys"] {
+        let dep = format!(
+            "{APP}\n[target.'cfg(unix)'.dependencies]\nbridge = {{ package = \"{name}\", version = \"1\" }}\n"
+        );
+        let package = format!("[[package]]\nname = \"{name}\"\n");
+        let local = APP.replace("\"app\"", &format!("\"{name}\""));
+        let path = format!("crates/{name}/Cargo.toml");
+        game.plant(&[(&path, &local)], &[(Rule::Dependency, &path, 2)]);
+        engine.control(&[(&path, &local)]);
+        let files = [
+            (manifest, dep.as_str()),
+            ("crates/app/src/main.rs", "use bridge as _;\nfn main() {}\n"),
+            (lock, package.as_str()),
+        ];
+        game.plant(
+            &files,
+            &[
+                (Rule::Dependency, manifest, 10),
+                (Rule::Dependency, lock, 2),
+            ],
+        );
+        engine.control(&files);
+    }
+}
+
+#[test]
 fn c9_dependencies() {
     let g = Tree::new(Repo::Game);
     let dep = |rev: char| {
@@ -1466,7 +1524,8 @@ fn c9_dependencies() {
         &[("crates/app/Cargo.toml", &switch("dev-dependencies", ""))],
         &[(Rule::Dependency, "crates/app/Cargo.toml", 10)],
     );
-    g.plant(
+    let e = Tree::new(Repo::Engine);
+    e.plant(
         &[("tools/test-x.mjs", "let a = 1\n")],
         &[(Rule::Dependency, "tools/test-x.mjs", 0)],
     );
@@ -1568,14 +1627,13 @@ fn c9_dependencies() {
             &[(Rule::Dependency, "Cargo.lock", 5)],
         );
     }
-    g.control(&[
+    e.control(&[
         (
             "web/package.json",
             "{\"scripts\": {\"test\": \"node --test tests/*.test.mjs\"}}\n",
         ),
         ("web/tests/a.test.mjs", "let a = 1\n"),
     ]);
-    let e = Tree::new(Repo::Engine);
     e.control(&[
         (
             "tools/web-output/Cargo.toml",
@@ -1704,7 +1762,7 @@ fn c11_portable_math() {
 
 #[test]
 fn c2_language_comment_forms() {
-    let t = Tree::new(Repo::Game);
+    let t = Tree::new(Repo::Engine);
     t.plant(
         &[
             ("tools/x.sh", "echo \"$(echo ok # hidden\n)\"\n"),
@@ -2108,7 +2166,7 @@ fn c5_level_reductions() {
 
 #[test]
 fn c7_marker_case_and_parts() {
-    let t = Tree::new(Repo::Game);
+    let t = Tree::new(Repo::Engine);
     for word in [
         join(&["Fix", "me"]),
         join(&["To", "do"]),
@@ -2147,10 +2205,10 @@ fn c7_marker_case_and_parts() {
 
 #[test]
 fn c8_tokens_and_registry_names() {
-    let g = Tree::new(Repo::Game);
+    let e = Tree::new(Repo::Engine);
     let grave = join(&["leg", "acy"]);
     let fix = join(&["wor", "karound"]);
-    g.plant(
+    e.plant(
         &[(
             "web/a.js",
             &format!("export const d = x => `{grave} ${{x}}`\nexport const e = `{fix} \\${{x}}`\n"),
@@ -2160,16 +2218,15 @@ fn c8_tokens_and_registry_names() {
             (Rule::Gravestone, "web/a.js", 2),
         ],
     );
-    g.control(&[("web/a.js", "export const d = x => `plain ${x}`\n")]);
-    g.plant(
+    e.control(&[("web/a.js", "export const d = x => `plain ${x}`\n")]);
+    e.plant(
         &[("web/a.css", &format!(".{grave} {{ --{fix}: red; }}\n"))],
         &[
             (Rule::Gravestone, "web/a.css", 1),
             (Rule::Gravestone, "web/a.css", 1),
         ],
     );
-    g.control(&[("web/a.css", ".plain { --tone: red; }\n")]);
-    let e = Tree::new(Repo::Engine);
+    e.control(&[("web/a.css", ".plain { --tone: red; }\n")]);
     let xml = vk_xml();
     e.write("crates/aion-vk-sys/registry/vk.xml", "");
     fs::write(e.root.join("crates/aion-vk-sys/registry/vk.xml"), xml).unwrap();
@@ -2407,6 +2464,45 @@ fn c5_reductions_change_what_compiles() {
     ];
     let _ = fs::remove_dir_all(&root);
     assert_eq!(results, [false, true, false, true]);
+}
+
+#[test]
+fn c12_game_wasm_targets() {
+    let game = Tree::new(Repo::Game);
+    let engine = Tree::new(Repo::Engine);
+    let rust = "crates/app/src/main.rs";
+    for (text, line) in [
+        (
+            "#[cfg(target_family = \"wasm\")]\nfn f() {}\nfn main() {}\n",
+            1,
+        ),
+        (
+            "#[cfg(all(test,\n    target_arch = \"wasm32\"))]\nfn f() {}\nfn main() {}\n",
+            2,
+        ),
+        (
+            "#[cfg_attr(not(target_family = \"wasm\"), inline)]\nfn f() {}\nfn main() {}\n",
+            1,
+        ),
+        (
+            "fn main() {\n    let _ = cfg!(target_arch = \"wasm32\");\n}\n",
+            2,
+        ),
+    ] {
+        game.plant(&[(rust, text)], &[(Rule::Build, rust, line)]);
+        engine.control(&[(rust, text)]);
+    }
+    game.control(&[(rust, "#[cfg(target_family = \"unix\")]\nfn f() {}\nfn main() { let target_arch = \"wasm32\"; }\n")]);
+    let manifest = "crates/app/Cargo.toml";
+    for target in ["[lib]", "[[example]]"] {
+        let body = format!("{APP}\n{target}\ncrate-type = [\n    \"rlib\", \"cdylib\"\n]\n");
+        game.plant(&[(manifest, &body)], &[(Rule::Build, manifest, 10)]);
+        engine.control(&[(manifest, &body)]);
+    }
+    game.control(&[(
+        manifest,
+        &format!("{APP}\n[lib]\ncrate-type = [\"rlib\"]\n"),
+    )]);
 }
 
 #[test]
