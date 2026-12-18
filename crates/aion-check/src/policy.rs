@@ -60,6 +60,29 @@ pub(crate) const TRANSCENDENTALS: &[&str] = &[
 ];
 pub(crate) const GLAM: &str = "glam";
 pub(crate) const GLAM_LIBM: &str = "libm";
+pub(crate) const WAIT_REPOS: &[Repo] = &[Repo::Engine];
+pub(crate) const WAIT_CALLS: &[&str] = &[
+    "sleep",
+    "sleep_ms",
+    "sleep_until",
+    "park_timeout",
+    "park_timeout_ms",
+    "recv_timeout",
+    "recv_deadline",
+    "wait_timeout",
+    "wait_timeout_ms",
+    "wait_timeout_while",
+    "timeout",
+    "timeout_at",
+    "dateWithTimeIntervalSinceNow",
+];
+pub(crate) const WAIT_FOR: &str = "wait_for";
+pub(crate) const CLOCKS: &[&str] = &["Instant", "SystemTime"];
+pub(crate) const CLOCK_NOW: &str = "now";
+pub(crate) const ELAPSED: &str = "elapsed";
+pub(crate) const JS_WAITS: &[&str] = &["setTimeout", "setInterval", "waitForTimeout"];
+pub(crate) const TIMEOUT_OPTION: &str = "timeout";
+pub(crate) const SHELL_WAITS: &[&str] = &["sleep", "timeout", "gtimeout"];
 pub(crate) const UNSAFE_MACROS: &[&str] = &[
     "define_class",
     "extern_methods",

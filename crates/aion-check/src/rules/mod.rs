@@ -10,6 +10,7 @@ mod scope;
 mod suppress;
 pub(crate) mod syntax;
 mod unsafety;
+mod waits;
 
 use crate::Finding;
 use crate::files::{Tree, Unit};
@@ -26,6 +27,7 @@ pub(crate) fn run(tree: &Tree, out: &mut Vec<Finding>) {
     dupes::check(tree, out);
     math::check(tree, out);
     build::check(tree, out);
+    waits::check(tree, out);
 }
 
 pub(crate) fn crate_dir(dir: &str) -> String {

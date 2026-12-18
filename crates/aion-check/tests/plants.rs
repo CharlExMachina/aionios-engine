@@ -2490,3 +2490,117 @@ fn c12_build_artifacts() {
     assert!(scan_build(&dir.join("missing"), Build::Production).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn c13_wall_clock_waits() {
+    let t = Tree::new(Repo::Engine);
+    let p = "crates/app/src/main.rs";
+    let body = |code: &str| format!("fn main() {{\n{code}\n}}\n");
+    for code in [
+        "    std::thread::sleep(d);",
+        "    thread::sleep_ms(5);",
+        "    tokio::time::sleep_until(t).await;",
+        "    std::thread::park_timeout(d);",
+        "    thread::park_timeout_ms(5);",
+        "    let _ = rx.recv_timeout(d);",
+        "    let _ = rx.recv_deadline(t);",
+        "    let _ = cv.wait_timeout(g, d);",
+        "    let _ = cv.wait_timeout_ms(g, 5);",
+        "    let _ = cv.wait_timeout_while(g, d, |v| *v);",
+        "    let _ = tokio::time::timeout(d, f).await;",
+        "    let _ = tokio::time::timeout_at(t, f).await;",
+        "    let _ = NSDate::dateWithTimeIntervalSinceNow(0.25);",
+        "    let _ = cv.wait_for(&mut g, Duration::from_millis(5));",
+        "    while Instant::now() < deadline {}",
+        "    while deadline > std::time::Instant::now() {}",
+        "    loop { if start.elapsed() > LIMIT { break; } }",
+        "    for _ in 0..3 { assert!(Instant::now() <= deadline); }",
+        "    loop { if t.elapsed().as_millis() as u64 >= 500 { break; } }",
+        "    while SystemTime::now().duration_since(t).unwrap() < d {}",
+        "    loop { match k { _ if (Instant::now() - t) > d => break, _ => {} } }",
+        "    while !done && p.modified()?.elapsed().unwrap_or_default() < d {}",
+    ] {
+        t.plant(&[(p, &body(code))], &[(Rule::Wait, p, 2)]);
+    }
+    t.plant(
+        &[(p, "use std::thread::sleep;\nfn main() {}\n")],
+        &[(Rule::Wait, p, 1)],
+    );
+    t.plant(
+        &[(
+            "crates/app/tests/t.rs",
+            "#[test]\nfn t() {\n    let deadline = Instant::now() + LIMIT;\n    loop {\n        if Instant::now() >= deadline {\n            panic!();\n        }\n    }\n}\n",
+        )],
+        &[(Rule::Wait, "crates/app/tests/t.rs", 5)],
+    );
+    t.control(&[(
+        p,
+        "struct S {\n    timeout: u64,\n    sleep: bool,\n    at: Instant,\n}\nimpl Drop for S {\n    fn drop(&mut self) {\n        if Instant::now() > self.at && self.sleep {}\n    }\n}\nfn main() {\n    let start = Instant::now();\n    let mut times: Vec<Duration> = Vec::new();\n    for step in steps {\n        let t = Instant::now();\n        step();\n        times.push(t.elapsed());\n        let _: Option<Instant> = Some(t);\n    }\n    while let Ok(x) = rx.recv() {\n        let _ = (cv.wait(g), child.wait(), barrier.wait(), x.timeout);\n        thread::park();\n    }\n    let _ = watch.wait_for(|v| *v);\n    let timeout = 3;\n    if start.elapsed() > LIMIT {\n        println!(\"{:?} std::thread::sleep(d)\", start.elapsed());\n    }\n}\n",
+    )]);
+    let js = "web/a.js";
+    for (code, line) in [
+        ("setTimeout(done, 5)\n", 1),
+        ("const id = setInterval(tick, 16)\n", 1),
+        ("await page.waitForTimeout(100)\n", 1),
+        ("test('a', {\n  timeout: 5000,\n}, () => {})\n", 2),
+        ("await page.waitForSelector('#a', { 'timeout': 2_000 })\n", 1),
+        ("await new Promise((r) =>\n  setTimeout(r, 10))\n", 2),
+        ("import { setTimeout } from 'node:timers/promises'\n", 1),
+    ] {
+        t.plant(&[(js, code)], &[(Rule::Wait, js, line)]);
+    }
+    t.plant(
+        &[("web/a.html", "<p>a</p>\n<script>\nsetTimeout(f, 1)\n</script>\n")],
+        &[(Rule::Wait, "web/a.html", 3)],
+    );
+    t.control(&[(
+        js,
+        "requestAnimationFrame(draw)\nawait page.waitForEvent('load')\nawait page.waitForSelector('#a', { timeout: 0 })\nconst timeout = 5\nclearTimeout(id)\nconsole.log('setTimeout', { timeout })\n",
+    )]);
+    let sh = "tools/x.sh";
+    let named = ("x.md", "Run `sh tools/x.sh`.\n");
+    for (code, line) in [
+        ("sleep 1\n", 1),
+        ("cargo build\ntimeout 60 cargo test\n", 2),
+        ("gtimeout 60 cargo test\n", 1),
+        ("until curl -s localhost; do\n  sleep 1\ndone\n", 2),
+        ("while ! test -f done; do /bin/sleep 0.1; done\n", 1),
+        ("x=\"$(sleep 1)\"\n", 1),
+        ("sh -c 'sleep 1'\n", 1),
+    ] {
+        t.plant(&[(sh, code), named], &[(Rule::Wait, sh, line)]);
+    }
+    t.control(&[
+        (
+            sh,
+            "cargo test &\nwait \"$!\"\nread -r line\necho timeout-minutes\n",
+        ),
+        named,
+    ]);
+    let wf = ".github/workflows/x.yml";
+    let job = |steps: &str| {
+        format!("on: push\njobs:\n  a:\n    runs-on: x\n    timeout-minutes: 10\n    steps:\n{steps}")
+    };
+    t.plant(
+        &[(
+            wf,
+            &job("      - run: |\n          cargo build\n          sleep 5\n          timeout 60 cargo test\n"),
+        )],
+        &[(Rule::Wait, wf, 9), (Rule::Wait, wf, 10)],
+    );
+    t.control(&[(wf, &job("      - run: |\n          cargo test --locked\n"))]);
+    let pkg = "web/package.json";
+    t.plant(
+        &[(
+            pkg,
+            "{\n  \"scripts\": {\n    \"build\": \"node build.js\",\n    \"test\": \"sleep 1 && node --test\"\n  }\n}\n",
+        )],
+        &[(Rule::Wait, pkg, 4)],
+    );
+    t.control(&[(
+        pkg,
+        "{\n  \"scripts\": {\n    \"test\": \"node --test\"\n  }\n}\n",
+    )]);
+    let game = Tree::new(Repo::Game);
+    game.control(&[(p, &body("    std::thread::sleep(d);"))]);
+}
