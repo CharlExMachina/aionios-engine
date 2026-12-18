@@ -113,6 +113,11 @@ fn pins(tree: &Tree, out: &mut Vec<Finding>) {
     }
 }
 
+fn banned_crate(repo: Repo, name: &str) -> bool {
+    policy::BANNED_CRATES.contains(&name)
+        || repo == Repo::Game && policy::GAME_BANNED_CRATES.contains(&name)
+}
+
 fn locks(tree: &Tree, out: &mut Vec<Finding>) {
     for u in tree.units.iter().filter(|u| u.name() == "Cargo.lock") {
         let m = manifest::parse(&u.lexed.tokens);
@@ -121,7 +126,7 @@ fn locks(tree: &Tree, out: &mut Vec<Finding>) {
             let Some(name) = e.val.str().filter(|_| e.key == ["package", "name"]) else {
                 continue;
             };
-            if policy::BANNED_CRATES.contains(&name) {
+            if banned_crate(tree.repo, name) {
                 out.push(Finding::new(Rule::Dependency, &u.path, e.line));
             }
             if name.starts_with("aion-") || name.starts_with("whisker-") {
@@ -160,6 +165,14 @@ fn declared(tree: &Tree, out: &mut Vec<Finding>) {
         if !m.has_table("package") {
             continue;
         }
+        if tree.repo == Repo::Game
+            && let Some(e) = m.get(&["package", "name"])
+            && e.val
+                .str()
+                .is_some_and(|name| policy::GAME_BANNED_CRATES.contains(&name))
+        {
+            out.push(Finding::new(Rule::Dependency, &u.path, e.line));
+        }
         let dir = crate_dir(u.dir());
         let idents: Vec<&str> = tree
             .rust()
@@ -187,7 +200,7 @@ fn declared(tree: &Tree, out: &mut Vec<Finding>) {
 
 fn banned(tree: &Tree, out: &mut Vec<Finding>) {
     for (u, d) in resolved_deps(tree) {
-        if policy::BANNED_CRATES.contains(&d.package.as_str()) {
+        if banned_crate(tree.repo, &d.package) {
             out.push(Finding::new(Rule::Dependency, &u.path, d.line));
         }
     }
