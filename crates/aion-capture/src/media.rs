@@ -1,6 +1,6 @@
 use crate::{
     Settings,
-    process::{Worker, execute, output},
+    process::{Worker, Workers},
     timeline::{Clock, SAMPLE_RATE, Schedule},
 };
 use anyhow::{Context, Result, ensure};
@@ -29,9 +29,14 @@ pub(crate) fn probe(job: &Path) -> Command {
     cmd.current_dir(job).args(["-v", "error"]);
     cmd
 }
-pub fn encoder(job: &Path, settings: &Settings, s: &Schedule) -> Result<Worker> {
+pub fn encoder<'w>(
+    w: &'w Workers,
+    job: &Path,
+    settings: &Settings,
+    s: &Schedule,
+) -> Result<Worker<'w>> {
     if settings.hdr() {
-        return crate::hdr::encoder(job, settings, "pictures.tmp.mp4");
+        return crate::hdr::encoder(w, job, settings, "pictures.tmp.mp4");
     }
     let Clock::Fixed { fps, .. } = s.clock else {
         anyhow::bail!("live frames are encoded by the adapter")
@@ -76,7 +81,7 @@ pub fn encoder(job: &Path, settings: &Settings, s: &Schedule) -> Result<Worker> 
         "passthrough",
         "pictures.tmp.mp4",
     ]);
-    Worker::spawn(&mut cmd, job, true, false)
+    w.spawn(&mut cmd, true, false)
 }
 pub fn intermediate(s: &Schedule, settings: &Settings) -> &'static str {
     match s.clock {
@@ -85,11 +90,11 @@ pub fn intermediate(s: &Schedule, settings: &Settings) -> &'static str {
         Clock::Observed { .. } => "pictures.tmp.mkv",
     }
 }
-pub fn mux(job: &Path, s: &Schedule, settings: &Settings) -> Result<()> {
+pub fn mux(w: &Workers, job: &Path, s: &Schedule, settings: &Settings) -> Result<()> {
     let mut mux = ffmpeg(job);
     let temp = intermediate(s, settings);
     if settings.hdr() {
-        let m = crate::hdr::measure::scan(job, temp, settings, s, true)?;
+        let m = crate::hdr::measure::scan(w, job, temp, settings, s, true)?;
         crate::hdr::tag(&mut mux, settings, &m);
     }
     mux.args(["-i", temp]);
@@ -145,16 +150,21 @@ pub fn mux(job: &Path, s: &Schedule, settings: &Settings) -> Result<()> {
         "+faststart",
         "movie.tmp.mp4",
     ]);
-    let result = execute(job, &mut mux);
+    let result = w.execute(&mut mux);
     let _ = fs::remove_file(job.join("timing.tmp.txt"));
     result
 }
 
-fn audio(job: &Path, movie: &str, samples: u64, expected_sound: bool) -> Result<Value> {
+fn audio(
+    w: &Workers,
+    job: &Path,
+    movie: &str,
+    samples: u64,
+    expected_sound: bool,
+) -> Result<Value> {
     let mut pcm = BufReader::new(File::open(job.join("audio.f32"))?);
-    let mut decoder = Worker::spawn(
+    let mut decoder = w.spawn(
         ffmpeg(job).args(["-i", movie, "-map", "0:a:0", "-f", "f32le", "pipe:1"]),
-        job,
         false,
         true,
     )?;
@@ -187,7 +197,6 @@ fn audio(job: &Path, movie: &str, samples: u64, expected_sound: bool) -> Result<
             cross += x * y;
         }
         remaining -= n as u64;
-        decoder.progress();
     }
     let mut pad = Vec::new();
     decoded.take(4097).read_to_end(&mut pad)?;
@@ -219,14 +228,14 @@ fn audio(job: &Path, movie: &str, samples: u64, expected_sound: bool) -> Result<
 }
 
 pub fn verify(
+    w: &Workers,
     job: &Path,
     movie: &str,
     settings: &Settings,
     s: &Schedule,
     expected_sound: bool,
 ) -> Result<Value> {
-    let data = output(
-        job,
+    let data = w.output(
         probe(job).args(["-show_streams", "-of", "json", movie]),
         131072,
     )?;
@@ -246,7 +255,7 @@ pub fn verify(
         crate::hdr::check(video)?;
         let stats = crate::hdr::validate_stats(job, settings, video)?;
         if movie == "movie.mp4" {
-            let decoded = crate::hdr::measure::scan(job, movie, settings, s, false)?;
+            let decoded = crate::hdr::measure::scan(w, job, movie, settings, s, false)?;
             ensure!(
                 decoded == stats,
                 "decoded HDR frames differ from luminance analysis"
@@ -289,7 +298,7 @@ pub fn verify(
         video["duration_ts"],
         duration
     );
-    let mut probe_frames = Worker::spawn(
+    let mut probe_frames = w.spawn(
         probe(job).args([
             "-threads",
             "4",
@@ -302,7 +311,6 @@ pub fn verify(
             "default=nw=1:nk=0",
             movie,
         ]),
-        job,
         false,
         true,
     )?;
@@ -314,7 +322,6 @@ pub fn verify(
                 "invalid presentation timestamp on frame {count}"
             );
             count += 1;
-            probe_frames.progress();
         }
     }
     probe_frames.finish()?;
@@ -331,7 +338,7 @@ pub fn verify(
             "unexpected audio duration, priming or format ({})",
             a["duration_ts"]
         );
-        audio(job, movie, s.samples, expected_sound)?
+        audio(w, job, movie, s.samples, expected_sound)?
     } else {
         Value::Null
     };
@@ -339,23 +346,27 @@ pub fn verify(
         json!({"decoded":count,"videoTimeBase":scale,"ptsUnit":stride,"color":if settings.hdr() {"PQ HDR / BT.2020 limited"} else {"sRGB SDR / BT.709 limited"},"luminance":light,"audio":audio}),
     )
 }
-pub fn still(job: &Path, movie: &str, index: u64, path: &str, settings: &Settings) -> Result<()> {
+pub fn still(
+    w: &Workers,
+    job: &Path,
+    movie: &str,
+    index: u64,
+    path: &str,
+    settings: &Settings,
+) -> Result<()> {
     if settings.hdr() {
-        return crate::hdr::measure::still(job, movie, index, path, settings);
+        return crate::hdr::measure::still(w, job, movie, index, path, settings);
     }
-    execute(
-        job,
-        ffmpeg(job).args([
-            "-i",
-            movie,
-            "-vf",
-            &format!("select=eq(n\\,{index})"),
-            "-frames:v",
-            "1",
-            "-an",
-            path,
-        ]),
-    )?;
+    w.execute(ffmpeg(job).args([
+        "-i",
+        movie,
+        "-vf",
+        &format!("select=eq(n\\,{index})"),
+        "-frames:v",
+        "1",
+        "-an",
+        path,
+    ]))?;
     ensure!(fs::metadata(job.join(path))?.len() > 0, "empty picture");
     Ok(())
 }

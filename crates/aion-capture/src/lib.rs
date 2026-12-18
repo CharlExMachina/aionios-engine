@@ -10,7 +10,11 @@ use anyhow::{Context, Result, bail, ensure};
 use project::{Project, Request, Settings, finish, read_json};
 use serde_json::{Value, json};
 use std::{
-    ffi::OsString, fs, path::PathBuf, process::ExitCode, sync::atomic::Ordering, time::Duration,
+    ffi::OsString,
+    fs::{File, TryLockError},
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
 };
 
 const HELP: &str = r#"aionios capture [--project DIR] [--scene NAME] [--quality NAME]
@@ -41,6 +45,11 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
     } else {
         "capture".into()
     };
+    let workers = Arc::new(process::Workers::default());
+    if action != "wait" {
+        let handler = Arc::clone(&workers);
+        ctrlc::set_handler(move || handler.cancel()).context("cannot register cancellation")?;
+    }
     let mut args = project::parsed(argv);
     let dir = args
         .opt_value_from_str::<_, PathBuf>("--project")?
@@ -61,7 +70,7 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
                 None
             };
             let req = Request::parse(&p, parent, args)?;
-            record::capture(&p, req)
+            record::capture(&workers, &p, req)
         }
         "review" => {
             let event: String = args
@@ -75,38 +84,42 @@ fn dispatch(mut argv: Vec<OsString>, build: &'static str) -> Result<Value> {
             )?;
             let id = args.free_from_str::<String>()?;
             finish(args)?;
-            review::review(&p, &id, &event, occurrence, around)
+            review::review(&workers, &p, &id, &event, occurrence, around)
         }
         "verify" | "status" | "wait" | "cancel" => {
             let id = args.free_from_str::<String>()?;
             finish(args)?;
             let job = p.job(&id)?;
             if action == "verify" {
-                return review::verify(&p, &id);
+                return review::verify(&workers, &p, &id);
             }
-            loop {
-                let status: Value = read_json(&job.join("status.json"))?;
-                if status["state"] != "running" || action == "status" {
-                    return Ok(status);
-                }
-                if action == "cancel" {
-                    fs::write(job.join("cancel"), b"cancel\n")?;
-                    return Ok(json!({"id":id,"state":"cancelling"}));
-                }
-                ensure!(
-                    !process::INTERRUPT.load(Ordering::Relaxed),
-                    "wait interrupted"
-                );
-                ensure!(
-                    fs::metadata(job.join("status.json"))?
-                        .modified()?
-                        .elapsed()
-                        .unwrap_or_default()
-                        < Duration::from_secs(300),
-                    "capture owner stopped updating status. Check its process and preserved tape"
-                );
-                std::thread::sleep(Duration::from_millis(200));
+            let status: Value = read_json(&job.join("status.json"))?;
+            if status["state"] != "running" || action == "status" {
+                return Ok(status);
             }
+            let owner = File::open(job.join(record::OWNER))?;
+            if action == "cancel" {
+                match owner.try_lock_shared() {
+                    Err(TryLockError::WouldBlock) => {
+                        let pid = status["pid"].as_u64().context("status has no owner pid")?;
+                        if process::interrupt(pid)? {
+                            return Ok(json!({"id":id,"state":"cancelling"}));
+                        }
+                        eprintln!("capture owner {pid} has exited. Reading its final status");
+                        owner.lock_shared()?;
+                    }
+                    Err(TryLockError::Error(error)) => return Err(error.into()),
+                    Ok(()) => {}
+                }
+            } else {
+                owner.lock_shared()?;
+            }
+            let status: Value = read_json(&job.join("status.json"))?;
+            ensure!(
+                status["state"] != "running",
+                "capture owner stopped before it finished. Check its process and preserved tape"
+            );
+            Ok(status)
         }
         _ => bail!("unknown capture action {action}. Use aionios capture --help"),
     }
@@ -116,10 +129,7 @@ pub fn run(args: Vec<OsString>, build: &'static str) -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    let result = ctrlc::set_handler(|| process::INTERRUPT.store(true, Ordering::Relaxed))
-        .context("cannot register cancellation")
-        .and_then(|_| dispatch(args, build));
-    match result {
+    match dispatch(args, build) {
         Ok(value) => {
             println!("{value}");
             if value["ok"] == false {

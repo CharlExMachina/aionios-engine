@@ -31,10 +31,11 @@ pub enum Rule {
     Duplicate,
     Math,
     Build,
+    Wait,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 11] = [
+    pub const ALL: [Rule; 12] = [
         Rule::Classify,
         Rule::Comment,
         Rule::Unsafe,
@@ -46,6 +47,7 @@ impl Rule {
         Rule::Duplicate,
         Rule::Math,
         Rule::Build,
+        Rule::Wait,
     ];
 
     pub fn id(self) -> &'static str {
@@ -61,6 +63,7 @@ impl Rule {
             Rule::Duplicate => "C10",
             Rule::Math => "C11",
             Rule::Build => "C12",
+            Rule::Wait => "C13",
         }
     }
 }

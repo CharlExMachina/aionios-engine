@@ -1,7 +1,7 @@
 use crate::{
     Settings,
     media::{ffmpeg, probe},
-    process::{Worker, output},
+    process::{Worker, Workers},
     project::read_json,
     timeline::Frame,
 };
@@ -70,13 +70,13 @@ struct Toolchain {
 
 const MAIN10_ENCODERS: [&str; 2] = ["libx265", "hevc_videotoolbox"];
 
-pub fn negotiate(job: &Path, settings: &mut Settings, adapter_hdr: bool) -> Result<()> {
+pub fn negotiate(w: &Workers, job: &Path, settings: &mut Settings, adapter_hdr: bool) -> Result<()> {
     select(
         settings,
         adapter_hdr,
         || {
-            let listing = output(job, ffmpeg(job).arg("-encoders"), 2_000_000)?;
-            let help = output(job, ffmpeg(job).args(["-h", "full"]), 4_000_000)?;
+            let listing = w.output(ffmpeg(job).arg("-encoders"), 2_000_000)?;
+            let help = w.output(ffmpeg(job).args(["-h", "full"]), 4_000_000)?;
             let help = String::from_utf8_lossy(&help);
             Ok(Toolchain {
                 encoders: String::from_utf8_lossy(&listing)
@@ -88,9 +88,9 @@ pub fn negotiate(job: &Path, settings: &mut Settings, adapter_hdr: bool) -> Resu
             })
         },
         |s| {
-            let result = ramp(job, s);
+            let result = ramp(w, job, s);
             let _ = fs::remove_file(job.join("probe.tmp.mp4"));
-            ensure!(!job.join("cancel").exists(), "capture cancelled");
+            ensure!(!w.cancelled(), "capture cancelled");
             Ok(result)
         },
     )
@@ -196,7 +196,7 @@ pub fn codec(cmd: &mut Command, s: &Settings) -> Result<()> {
     Ok(())
 }
 
-pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
+pub fn encoder<'w>(w: &'w Workers, job: &Path, s: &Settings, file: &str) -> Result<Worker<'w>> {
     let fps = s.fps.unwrap_or(60);
     let live = s.mode == "live";
     let filter = if live {
@@ -233,7 +233,7 @@ pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
         "passthrough",
         file,
     ]);
-    let mut worker = Worker::spawn(&mut cmd, job, true, false)?;
+    let mut worker = w.spawn(&mut cmd, true, false)?;
     if live {
         let mut black = vec![0; s.frame_bytes()];
         let (y, uv) = black.split_at_mut(s.frame_bytes() / 3 * 2);
@@ -243,7 +243,6 @@ pub fn encoder(job: &Path, s: &Settings, file: &str) -> Result<Worker> {
             }
         }
         worker.input.as_mut().unwrap().write_all(&black)?;
-        worker.progress();
     }
     Ok(worker)
 }
@@ -285,9 +284,9 @@ pub fn check(video: &Value) -> Result<()> {
     Ok(())
 }
 
-fn ramp(job: &Path, s: &Settings) -> Result<()> {
+fn ramp(w: &Workers, job: &Path, s: &Settings) -> Result<()> {
     let file = "probe.tmp.mp4";
-    let mut encoder = encoder(job, s, file)?;
+    let mut encoder = encoder(w, job, s, file)?;
     let mut data = vec![0u8; s.frame_bytes()];
     let count = (s.width * s.height) as usize;
     let codes = [64u16, 509, 573, 723];
@@ -299,8 +298,7 @@ fn ramp(job: &Path, s: &Settings) -> Result<()> {
         encoder.input.as_mut().unwrap().write_all(&data)?;
     }
     encoder.finish()?;
-    let probe: Value = serde_json::from_slice(&output(
-        job,
+    let probe: Value = serde_json::from_slice(&w.output(
         probe(job).args(["-show_streams", "-of", "json", file]),
         131072,
     )?)?;
@@ -310,8 +308,7 @@ fn ramp(job: &Path, s: &Settings) -> Result<()> {
         stream["nb_frames"] == "2" && stream["start_pts"] == 0,
         "unexpected HDR pre-roll or timestamps"
     );
-    let raw = output(
-        job,
+    let raw = w.output(
         ffmpeg(job).args([
             "-i",
             file,

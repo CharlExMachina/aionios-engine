@@ -60,6 +60,30 @@ pub(crate) const TRANSCENDENTALS: &[&str] = &[
 ];
 pub(crate) const GLAM: &str = "glam";
 pub(crate) const GLAM_LIBM: &str = "libm";
+pub(crate) const WAIT_REPOS: &[Repo] = &[Repo::Engine];
+pub(crate) const WAIT_PATHS: &[(&str, &[&str])] = &[
+    ("thread", &["sleep", "sleep_ms", "sleep_until"]),
+    ("time", &["sleep", "sleep_until", "timeout", "timeout_at"]),
+];
+pub(crate) const WAIT_METHODS: &[&str] = &[
+    "recv_timeout",
+    "recv_deadline",
+    "wait_timeout",
+    "park_timeout",
+];
+pub(crate) const CLOCKS: &[&str] = &["Instant", "SystemTime"];
+pub(crate) const CLOCK_NOW: &str = "now";
+pub(crate) const CLOCK_READS: &[&str] = &["elapsed", "duration_since"];
+pub(crate) const RUN_LOOP_WAITS: &[&str] = &[
+    "runUntilDate",
+    "runMode_beforeDate",
+    "nextEventMatchingMask_untilDate",
+];
+pub(crate) const TIMED_DATES: &[&str] = &["dateWithTimeIntervalSinceNow"];
+pub(crate) const JS_WAITS: &[&str] = &["setTimeout", "setInterval", "waitForTimeout"];
+pub(crate) const TIMEOUT_OPTION: &str = "timeout";
+pub(crate) const SHELL_WAITS: &[&str] = &["sleep", "timeout", "gtimeout"];
+pub(crate) const TIMEOUT_FLAGS: &[&str] = &["--timeout", "--test-timeout"];
 pub(crate) const UNSAFE_MACROS: &[&str] = &[
     "define_class",
     "extern_methods",

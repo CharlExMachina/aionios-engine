@@ -25,9 +25,10 @@ const SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "src/apple.rs",
-        "open_queue_on_macos_14",
+        "open_queue_on_macos_14#1",
         "simulated_extended_gamepad_is_sampled_as_snapshots",
     ),
+    ("src/apple.rs", "open_queue_on_macos_14#2", "controller"),
     ("src/apple.rs", "next_state_of_live_queue", "controller"),
     ("src/apple.rs", "queued_state_lost_history", "controller"),
     ("src/apple.rs", "retained_controller_list", "controller"),

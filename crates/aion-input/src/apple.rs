@@ -1,10 +1,12 @@
 use crate::pad::{Event, Pad, Source, button::*};
+use block2::RcBlock;
 use objc2::{
     available, msg_send,
     rc::{Retained, autoreleasepool},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
 };
 use objc2_game_controller::*;
+use std::ptr::NonNull;
 
 const QUEUE_DEPTH: usize = 64;
 
@@ -116,7 +118,10 @@ fn open_queue_on_macos_14(controller: &GCController) -> Option<Retained<GCContro
         let first = live.capture();
         (live, first)
     };
-    read_named_elements_if_present(&first).map(|_| live)
+    read_named_elements_if_present(&first)?;
+    let wake = RcBlock::new(|_: NonNull<ProtocolObject<dyn GCDevicePhysicalInput>>| {});
+    unsafe { live.setInputStateAvailableHandler(Some(&wake)) };
+    Some(live)
 }
 
 fn next_state_of_live_queue(
