@@ -683,19 +683,26 @@ fn a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none() {
 }
 
 #[test]
-fn a_handed_alert_runs_no_main_and_arms_nothing_whatever_the_watcher_left_it() {
+fn a_handed_alert_is_claimed_once_and_a_stale_one_lets_the_game_run() {
     let binary = common::client(false, "handed").bin("die");
     let home = scratch("handed");
     let exe = bundled(&binary, &home);
     let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
-    let alert = (ALERT, OsString::from(MISSING));
-    let left = [
-        alert.clone(),
-        ("AIONIOS_FATAL_ALERT_LOG", log.clone().into()),
-        (WATCHER, format!("{}:1:player", std::process::id()).into()),
-        ("AIONIOS_FATAL_LOG", log.into()),
-    ];
-    for env in [&[alert][..], &left] {
+    let named = |n: u128| home.join(format!("aionios-alert-{n:032x}"));
+    let claim = named(u128::from(std::process::id()));
+    let engine = format!(
+        "aionios-fatal-alert 1\nDie stopped because of an error\0{}\0{MISSING}",
+        log.display()
+    );
+    let left = |claim: &Path| {
+        [
+            (ALERT, claim.into()),
+            (WATCHER, format!("{}:1:player", std::process::id()).into()),
+            ("AIONIOS_FATAL_LOG", log.clone().into()),
+        ]
+    };
+    for env in [&left(&claim)[..1], &left(&claim)] {
+        fs::write(&claim, &engine).unwrap();
         let handed = run(&exe, &home, "marker", None, Stdio::null(), env);
         assert_eq!(
             (
@@ -705,8 +712,53 @@ fn a_handed_alert_runs_no_main_and_arms_nothing_whatever_the_watcher_left_it() {
             (Some(0), "".into()),
             "{env:?}"
         );
+        assert!(!claim.exists(), "{env:?}");
         assert!(!home.join("Library").exists(), "{env:?}");
     }
+    let foreign = named(u128::MAX - u128::from(std::process::id()));
+    fs::write(&foreign, "another program's\0file\0with fields").unwrap();
+    for stale in [&claim, &foreign, Path::new("garbage"), Path::new("")] {
+        let ran = run(
+            &exe,
+            &home,
+            "marker",
+            None,
+            Stdio::null(),
+            &left(stale)[..1],
+        );
+        assert_eq!(
+            (ran.status.code(), String::from_utf8_lossy(&ran.stdout)),
+            (Some(3), "absent\n".into()),
+            "{stale:?}"
+        );
+        assert!(
+            log_of(&home, ran.pid)
+                .unwrap_or_else(|| panic!("{stale:?}: no log"))
+                .ends_with("\n\nended: exit 3\n"),
+            "{stale:?}"
+        );
+        let bare = run(
+            &binary,
+            &home,
+            "marker",
+            None,
+            Stdio::piped(),
+            &left(stale)[..1],
+        );
+        assert_eq!(
+            (
+                bare.status.code(),
+                String::from_utf8_lossy(&bare.stdout),
+                bare.stderr
+            ),
+            (Some(3), "absent\n".into(), Vec::new()),
+            "{stale:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&foreign).unwrap(),
+        "another program's\0file\0with fields"
+    );
     fs::remove_dir_all(&home).unwrap();
 }
 

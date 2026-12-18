@@ -47,8 +47,13 @@ const SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "src/fatal.rs",
-        "forget_the_marker",
-        "a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none",
+        "forget",
+        "a_handed_alert_is_claimed_once_and_a_stale_one_lets_the_game_run",
+    ),
+    (
+        "src/fatal.rs",
+        "current_path",
+        "a_held_executable_is_found_where_its_bundle_moved_and_only_its_own_bundle_declares_it",
     ),
     (
         "src/fatal.rs",
