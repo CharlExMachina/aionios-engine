@@ -162,10 +162,13 @@ mod appkit {
                 "a {w}x{h} window opened"
             );
         }
-        let mut window = window::Window::open("aion-metal AppKit check", 320., 200.)?;
+        let dev = aion_build::dev().expect("the appkit test builds aion-build with dev");
+        let title = aion_build::title(dev, "aion-metal AppKit check");
+        let mut window = window::Window::open(&title, 320., 200.)?;
         ensure!(window.is_open(), "window is not open");
         let before = window::host_time_us();
         translates_posted_events(&mut window)?;
+        shows_the_debug_label(&mut window, dev, &title)?;
         ensure!(
             window::host_time_us() >= before,
             "host clock went backwards"
@@ -261,5 +264,50 @@ mod appkit {
         gpu.submit(encoder)?;
         drawable.present(&gpu)?;
         gpu.wait()
+    }
+
+    fn shows_the_debug_label(
+        window: &mut window::Window,
+        dev: aion_build::Dev,
+        title: &str,
+    ) -> Result<()> {
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        let ns = app
+            .windows()
+            .iter()
+            .find(|w| w.title().to_string() == title)
+            .ok_or_else(|| anyhow::anyhow!("no window titled {title:?}"))?;
+        ensure!(title.ends_with(" (debug)"), "{title:?}");
+        ensure!(
+            window.layer_state().label.is_none(),
+            "a label before show_label"
+        );
+        let gpu = Gpu::new()?;
+        let device = aion_metal::device::describe(dev, &gpu);
+        window.show_label(dev, &device);
+        let want = aion_build::label(dev, &device.line());
+        ensure!(
+            want.starts_with("Debug build · ") && want.contains(&gpu.info.name),
+            "{want:?}"
+        );
+        for size in [None, Some((480., 300.))] {
+            if let Some((w, h)) = size {
+                ns.setContentSize(objc2_foundation::NSSize::new(w, h));
+                window.poll(|_| {});
+            }
+            let label = window
+                .layer_state()
+                .label
+                .ok_or_else(|| anyhow::anyhow!("no label after show_label"))?;
+            ensure!(
+                label.text == want
+                    && label.right == 8.
+                    && label.bottom == 8.
+                    && label.scale == window.scale(),
+                "{label:?} at {:?}",
+                window.points()
+            );
+        }
+        Ok(())
     }
 }

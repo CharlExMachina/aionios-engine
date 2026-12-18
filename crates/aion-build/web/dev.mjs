@@ -1,0 +1,46 @@
+const GIB = 2 ** 30
+
+function renderer(gl) {
+  if (!gl) return {reason: 'no WebGL context was given to ask'}
+  const info = gl.getExtension('WEBGL_debug_renderer_info')
+  const name = info && gl.getParameter(info.UNMASKED_RENDERER_WEBGL)
+  return name ? {name} : {reason: 'WEBGL_debug_renderer_info is unavailable'}
+}
+
+export function probe({navigator = globalThis.navigator, gl} = {}) {
+  const memory = navigator?.deviceMemory
+  return {
+    model: {reason: 'browsers do not expose the device model'},
+    memory: memory > 0 ? {atLeast: memory * GIB} : {reason: 'navigator.deviceMemory is unavailable'},
+    cpu: {reason: 'browsers do not expose the CPU model'},
+    gpu: renderer(gl),
+  }
+}
+
+function gigabytes(bytes) {
+  const tenths = Math.round(bytes * 10 / GIB)
+  return tenths % 10 ? `${Math.floor(tenths / 10)}.${tenths % 10}` : `${tenths / 10}`
+}
+
+function named(probe, prefix, what) {
+  return 'name' in probe ? prefix + probe.name : `${what} unknown`
+}
+
+export function line({model, memory, cpu, gpu}) {
+  const ram = 'atLeast' in memory ? `≥ ${gigabytes(memory.atLeast)} GB RAM` : 'RAM unknown'
+  return [named(model, '', 'model'), ram, named(cpu, 'CPU ', 'CPU'), named(gpu, 'GPU ', 'GPU')].join(' · ')
+}
+
+export function mount({document = globalThis.document, device}) {
+  document.title += ' (debug)'
+  const label = document.createElement('div')
+  label.textContent = `Debug build · ${line(device)}`
+  label.dataset.build = 'aionios-build=dev'
+  Object.assign(label.style, {
+    position: 'fixed', right: '8px', bottom: '8px', zIndex: '2147483647',
+    padding: '3px 6px', borderRadius: '4px', background: 'rgba(0, 0, 0, 0.55)', color: '#fff',
+    font: '11px system-ui, sans-serif', whiteSpace: 'nowrap', pointerEvents: 'none', userSelect: 'none',
+  })
+  document.body.append(label)
+  return label
+}

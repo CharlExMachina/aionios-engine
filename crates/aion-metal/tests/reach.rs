@@ -16,6 +16,12 @@ const SITES: &[(&str, &str, &str)] = &[
     ("src/window.rs", "route_quit_events", "appkit"),
     ("src/window.rs", "answer_quit_event", "appkit"),
     ("src/window.rs", "report_signals_as_quit", "appkit"),
+    ("src/label.rs", "show_text", "appkit"),
+    (
+        "src/device.rs",
+        "read_sysctl_string",
+        "sysctl_reads_names_and_reports_each_reason_for_an_unknown_one",
+    ),
     (
         "src/device.rs",
         "staging",

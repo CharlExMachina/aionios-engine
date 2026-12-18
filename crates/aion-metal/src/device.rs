@@ -2,6 +2,7 @@ pub use crate::bind::Rate;
 use crate::bind::{Per, Stage};
 use crate::encode::{Completion, Encoder, Host};
 use crate::format::Format;
+use aion_present::device::{Device, Memory, Probe};
 use anyhow::{Context, Result, bail, ensure};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
@@ -780,9 +781,69 @@ fn encode_staged(
     Ok(())
 }
 
+pub const MODEL_UNREAD: &str = "sysctl hw.model returned no name";
+pub const CPU_UNREAD: &str = "sysctl machdep.cpu.brand_string returned no name";
+
+fn read_sysctl_string(name: &std::ffi::CStr) -> Option<String> {
+    let mut len = 0usize;
+    let mut bytes = Vec::new();
+    unsafe {
+        let null = std::ptr::null_mut();
+        if libc::sysctlbyname(name.as_ptr(), null, &mut len, null, 0) != 0 {
+            return None;
+        }
+        bytes.resize(len, 0u8);
+        if libc::sysctlbyname(name.as_ptr(), bytes.as_mut_ptr().cast(), &mut len, null, 0) != 0 {
+            return None;
+        }
+    }
+    bytes.truncate(len);
+    let text = std::ffi::CStr::from_bytes_until_nul(&bytes)
+        .ok()?
+        .to_str()
+        .ok()?;
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+fn sysctl_name(name: &std::ffi::CStr, reason: &'static str) -> Probe<String> {
+    read_sysctl_string(name).map_or(Probe::Unknown(reason), Probe::Known)
+}
+
+pub fn describe(_: aion_build::Dev, gpu: &Gpu) -> Device {
+    let memory = objc2_foundation::NSProcessInfo::processInfo().physicalMemory();
+    Device {
+        model: sysctl_name(c"hw.model", MODEL_UNREAD),
+        memory: Probe::Known(Memory::Exact(memory)),
+        cpu: sysctl_name(c"machdep.cpu.brand_string", CPU_UNREAD),
+        gpu: Probe::Known(gpu.info.name.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sysctl_reads_names_and_reports_each_reason_for_an_unknown_one() {
+        for (name, reason) in [
+            (c"hw.model", MODEL_UNREAD),
+            (c"machdep.cpu.brand_string", CPU_UNREAD),
+        ] {
+            assert!(
+                matches!(sysctl_name(name, reason), Probe::Known(n) if !n.is_empty()),
+                "{name:?}"
+            );
+            assert_eq!(
+                sysctl_name(c"aion.no.such.name", reason),
+                Probe::Unknown(reason)
+            );
+        }
+        let gpu = Gpu::new().unwrap();
+        let mac = describe(aion_build::dev().unwrap(), &gpu);
+        assert!(matches!(mac.memory, Probe::Known(Memory::Exact(b)) if b >= 1 << 30));
+        assert_eq!(mac.gpu, Probe::Known(gpu.info.name.clone()));
+        assert!(mac.line().contains(&format!("GPU {}", gpu.info.name)));
+    }
 
     fn desc(width: u32, height: u32, mips: u32, samples: u32) -> TextureDesc {
         TextureDesc {

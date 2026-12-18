@@ -7,6 +7,8 @@ pub mod display;
 pub mod encode;
 pub mod format;
 pub mod keycode;
+#[cfg(target_os = "macos")]
+mod label;
 pub mod modifiers;
 #[cfg(target_os = "macos")]
 pub mod present;

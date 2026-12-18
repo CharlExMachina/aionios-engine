@@ -153,6 +153,7 @@ pub struct Window {
     window: Retained<NSWindow>,
     view: Retained<NSView>,
     layer: Retained<CAMetalLayer>,
+    label: Option<crate::label::Label>,
     open: bool,
     focused: bool,
     modifiers: Modifiers,
@@ -204,12 +205,15 @@ pub enum Acquire {
     Timeout,
 }
 
+pub use crate::label::LabelState;
+
 #[derive(Clone, Debug, Default)]
 pub struct LayerState {
     pub wants_edr: bool,
     pub pixel_format: u64,
     pub colorspace: Option<String>,
     pub contents_scale: f64,
+    pub label: Option<LabelState>,
 }
 
 fn new_titled_window(mtm: MainThreadMarker, rect: NSRect) -> Retained<NSWindow> {
@@ -277,6 +281,7 @@ impl Window {
             window,
             view,
             layer,
+            label: None,
             open: true,
             focused: false,
             modifiers: Modifiers::default(),
@@ -343,6 +348,9 @@ impl Window {
         let s = self.scale();
         if (self.layer.contentsScale() - s).abs() > 1e-9 {
             self.layer.setContentsScale(s);
+            if let Some(label) = &self.label {
+                label.rescale(s);
+            }
         }
         let (w, h) = self.points();
         (
@@ -362,7 +370,17 @@ impl Window {
             pixel_format: self.layer.pixelFormat().0 as u64,
             colorspace,
             contents_scale: self.layer.contentsScale(),
+            label: self.label.as_ref().map(|l| l.state(&self.layer)),
         }
+    }
+
+    pub fn show_label(&mut self, dev: aion_build::Dev, device: &aion_present::device::Device) {
+        let text = aion_build::label(dev, &device.line());
+        self.label = Some(crate::label::Label::attach(
+            &self.layer,
+            &text,
+            self.scale(),
+        ));
     }
 
     pub fn is_open(&self) -> bool {
