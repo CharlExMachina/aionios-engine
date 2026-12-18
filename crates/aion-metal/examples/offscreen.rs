@@ -36,18 +36,18 @@ mod proof {
         let mut window = Window::open("aion-metal offscreen proof", 320., 200.)?;
         println!("waiting");
         loop {
-            let mut quits = 0;
-            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
-            if quits > 0 {
-                println!("quit {quits}");
-                return Ok(());
-            }
             objc2::rc::autoreleasepool(|_| {
                 let _ = NSRunLoop::mainRunLoop().runMode_beforeDate(
                     ns_string!("kCFRunLoopDefaultMode"),
                     &NSDate::distantFuture(),
                 );
             });
+            let mut quits = 0;
+            window.poll(|e| quits += usize::from(e.event == WindowEvent::Quit));
+            if quits > 0 {
+                println!("quit {quits}");
+                return Ok(());
+            }
         }
     }
 
