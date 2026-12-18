@@ -257,6 +257,28 @@ fn staging(device: &ProtocolObject<dyn MTLDevice>, bytes: &[u8]) -> Option<Raw<d
     }
 }
 
+pub(crate) fn new_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    desc: TextureDesc,
+    owner: u64,
+) -> Result<Texture> {
+    checked(&desc)?;
+    let d = MTLTextureDescriptor::new();
+    d.setTextureType(if desc.samples > 1 {
+        MTLTextureType::Type2DMultisample
+    } else {
+        MTLTextureType::Type2D
+    });
+    d.setPixelFormat(desc.format.metal());
+    describe_texture(&d, &desc);
+    d.setStorageMode(MTLStorageMode::Private);
+    d.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+    let raw = device
+        .newTextureWithDescriptor(&d)
+        .with_context(|| format!("Metal could not allocate a {desc:?} texture"))?;
+    Ok(Texture { raw, desc, owner })
+}
+
 fn describe_texture(desc: &MTLTextureDescriptor, d: &TextureDesc) {
     unsafe {
         desc.setWidth(d.width as usize);
@@ -485,26 +507,7 @@ impl Gpu {
     }
 
     pub fn texture(&self, desc: TextureDesc) -> Result<Texture> {
-        checked(&desc)?;
-        let d = MTLTextureDescriptor::new();
-        d.setTextureType(if desc.samples > 1 {
-            MTLTextureType::Type2DMultisample
-        } else {
-            MTLTextureType::Type2D
-        });
-        d.setPixelFormat(desc.format.metal());
-        describe_texture(&d, &desc);
-        d.setStorageMode(MTLStorageMode::Private);
-        d.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
-        let raw = self
-            .device
-            .newTextureWithDescriptor(&d)
-            .with_context(|| format!("Metal could not allocate a {desc:?} texture"))?;
-        let texture = Texture {
-            raw,
-            desc,
-            owner: self.id,
-        };
+        let texture = new_texture(&self.device, desc, self.id)?;
         if !desc.format.depth() {
             self.staged.borrow_mut().clear.push(texture.clone());
         }

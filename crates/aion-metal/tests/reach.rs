@@ -32,6 +32,11 @@ const SITES: &[(&str, &str, &str)] = &[
     ("tests/appkit.rs", "appkit::copy_window_list", "appkit"),
     ("tests/appkit.rs", "appkit::bounds_from_dict", "appkit"),
     ("tests/appkit.rs", "appkit::running_app_pid", "appkit"),
+    (
+        "tests/offscreen.rs",
+        "copy_window_list",
+        "an_offscreen_build_owns_no_window_through_a_whole_run",
+    ),
     ("src/label.rs", "show_text", "appkit"),
     (
         "src/device.rs",

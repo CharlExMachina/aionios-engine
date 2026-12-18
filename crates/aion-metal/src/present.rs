@@ -188,6 +188,7 @@ mod tests {
             current: 4.,
             potential: 4.,
             reference: 1.,
+            offscreen: false,
         };
         for out in [
             negotiate(None, Preferences::default()),
