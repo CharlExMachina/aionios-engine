@@ -14,6 +14,7 @@ pub(crate) enum Kind {
     C,
     Shell,
     Toml,
+    Yaml,
     Json,
     Markup,
     Css,
@@ -69,6 +70,7 @@ fn kind_of(ext: &str) -> Option<Kind> {
         "c" | "metal" => Kind::C,
         "sh" => Kind::Shell,
         "toml" => Kind::Toml,
+        "yml" | "yaml" => Kind::Yaml,
         "json" => Kind::Json,
         "html" | "xml" | "svg" => Kind::Markup,
         "css" => Kind::Css,
@@ -113,6 +115,7 @@ pub(crate) fn lex(kind: Kind, text: &str, bytes: &[u8], origin: Origin) -> Resul
         Kind::C => lex::clike(text, false, true, 1),
         Kind::Shell => lex::shell(text),
         Kind::Toml => lex::toml(text),
+        Kind::Yaml => lex::yaml(text),
         Kind::Json => {
             let parsed = crate::json::parse(bytes)?;
             Lexed {
