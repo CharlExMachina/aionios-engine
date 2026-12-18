@@ -231,7 +231,7 @@ fn named_in_place(path: &Path) -> Option<PathBuf> {
 
 fn player(artifact: &Path, bytes: &[u8]) -> bool {
     let given = resolved(artifact);
-    let named = named_in_place(&given);
+    let named = named_in_place(artifact);
     policy::MACH_O_MAGICS
         .iter()
         .any(|magic| bytes.starts_with(magic))

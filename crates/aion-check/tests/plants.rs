@@ -2768,7 +2768,7 @@ fn c12_build_artifacts() {
         let outgoing = dir.join("alias.app/contents/macos/outgoing");
         assert_eq!(found(&outgoing, Build::Production), [7]);
     }
-    for given in ["link/game", "link/outgoing"] {
+    for given in ["link/game", "link/outgoing", "link/../MacOS/outgoing"] {
         let linked = Command::new(env!("CARGO_BIN_EXE_aion-check"))
             .args(["build", given, "production"])
             .current_dir(&dir)
