@@ -2558,6 +2558,29 @@ fn c13_wall_clock_waits() {
         p,
         "struct S {\n    timeout: u64,\n    sleep: bool,\n    at: Instant,\n}\nfn main() {\n    let start = Instant::now();\n    let mut times: Vec<Duration> = Vec::new();\n    let mut max_time = Duration::ZERO;\n    for step in steps {\n        let t = Instant::now();\n        step();\n        times.push(t.elapsed());\n        max_time = max_time.max(t.elapsed());\n        let _: Option<Instant> = Some(t);\n    }\n    while let Ok(x) = rx.recv() {\n        let _ = (cv.wait(g), child.wait(), barrier.wait(), x.timeout);\n        thread::park();\n    }\n    let _ = watch.wait_for(|v| *v);\n    let timeout = 3;\n    body.sleep();\n    let _ = cfg.timeout();\n    let _ = MyErr::timeout;\n    let stamp = NSDate::dateWithTimeIntervalSinceNow(3600.0);\n    run_loop.runMode_beforeDate(mode, &NSDate::distantFuture());\n    let ms = start.elapsed().as_millis();\n    let all: Vec<Duration> = vec![start.elapsed()];\n    if frames > 60 && self.sleep {}\n    println!(\"{ms} {all:?} {stamp:?} {:?} std::thread::sleep(d)\", start.elapsed());\n}\n",
     )]);
+    t.plant(
+        &[(
+            p,
+            "fn main() {\n    let now = Instant::now();\n    {\n        let now = 5;\n        if now > 3 {}\n    }\n    if now >= deadline {}\n}\n",
+        )],
+        &[(Rule::Wait, p, 7)],
+    );
+    for code in [
+        "    let count = if enabled {\n        let t = Instant::now();\n        let n = work();\n        eprintln!(\"done in {:.2}s\", t.elapsed().as_secs_f64());\n        n\n    } else {\n        0\n    };\n    if count > 0 {}",
+        "    let items: Vec<u32> = inputs.iter().map(|x| {\n        let t = Instant::now();\n        let v = work(x);\n        println!(\"{:?}\", t.elapsed());\n        v\n    }).collect();\n    if items.len() > 0 {}",
+        "    let report = Report { frames: 60, seconds: start.elapsed().as_secs_f64() };\n    if report.frames > 0 {}",
+        "    let summary = format!(\"took {:.2}s\", start.elapsed().as_secs_f64());\n    if summary.len() > 80 {}",
+        "    let mut timing = if live {\n        json!({})\n    } else {\n        let rendering = Instant::now();\n        json!({\"ms\": rendering.elapsed().as_millis()})\n    };\n    if timing[\"hostRasterBytes\"].as_u64().unwrap() > 0 {}",
+        "    let all: Vec<Duration> = vec![start.elapsed()];\n    if all.len() > 0 {}",
+        "    let t = Instant::now();\n    println!(\"{:?}\", t.elapsed());\n    let t = 5;\n    if t > 3 {}",
+        "    let boxed = Box::<Duration>::new(start.elapsed());",
+        "    let res = Ok::<_, Error>(start.elapsed());",
+        "    record::<f64>(start.elapsed().as_secs_f64());",
+        "    let x = <Duration as Clone>::clone(&start.elapsed());",
+        "    let f = Box::<dyn Fn()>::new(|| {\n        println!(\"{:?}\", start.elapsed());\n    });",
+    ] {
+        t.control(&[(p, &body(code))]);
+    }
     let js = "web/a.js";
     for (code, line) in [
         ("setTimeout(done, 5)\n", 1),

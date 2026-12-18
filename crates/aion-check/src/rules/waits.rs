@@ -102,8 +102,38 @@ fn uses(t: &[Tok], locals: &[Local], j: usize) -> bool {
             .any(|l| l.name == x.text && l.from < j && j < l.to)
 }
 
+fn valued(
+    t: &[Tok],
+    pairs: &[usize],
+    from: usize,
+    end: usize,
+    reads: impl Fn(usize) -> bool,
+) -> bool {
+    let mut j = from;
+    let mut read = false;
+    while j < end {
+        let x = &t[j];
+        if (x.punct('(') || x.punct('[')) && pairs[j] != j {
+            j = pairs[j] + 1;
+            continue;
+        }
+        let operand =
+            (x.kind == T::Ident && !KEYWORDS.contains(&x.text.as_str())) || x.kind == T::Num;
+        if !operand
+            && ![':', '.', '+', '-', '*', '/', '%', '?']
+                .iter()
+                .any(|&c| x.punct(c))
+        {
+            return false;
+        }
+        read |= reads(j);
+        j += 1;
+    }
+    read
+}
+
 fn bound(t: &[Tok], pairs: &[usize], reads: impl Fn(usize, &[Local]) -> bool) -> Vec<Local> {
-    let mut out = Vec::new();
+    let mut out: Vec<Local> = Vec::new();
     for k in 0..t.len() {
         if !t[k].ident("let") {
             continue;
@@ -113,18 +143,34 @@ fn bound(t: &[Tok], pairs: &[usize], reads: impl Fn(usize, &[Local]) -> bool) ->
             continue;
         };
         let end = statement_end(t, pairs, at);
-        let Some(eq) = (at..end).find(|&j| {
-            t[j].punct('=')
-                && !t.get(j + 1).is_some_and(|n| n.punct('=') || n.punct('>'))
-                && !t[j - 1].punct('=')
-        }) else {
-            continue;
-        };
-        if (eq + 1..end).any(|j| reads(j, &out)) {
+        let to = scope_end(t, pairs, k);
+        let tainted = (at..end)
+            .find(|&j| {
+                t[j].punct('=')
+                    && !t.get(j + 1).is_some_and(|n| n.punct('=') || n.punct('>'))
+                    && !t[j - 1].punct('=')
+            })
+            .is_some_and(|eq| valued(t, pairs, eq + 1, end, |j| reads(j, &out)));
+        let mut resumed = Vec::new();
+        for l in out
+            .iter_mut()
+            .filter(|l| l.name == name.text && l.from <= k && k < l.to)
+        {
+            if to < l.to {
+                resumed.push(Local {
+                    name: l.name.clone(),
+                    from: to,
+                    to: l.to,
+                });
+            }
+            l.to = end;
+        }
+        out.extend(resumed);
+        if tainted {
             out.push(Local {
                 name: name.text.clone(),
                 from: end,
-                to: scope_end(t, pairs, k),
+                to,
             });
         }
     }
@@ -148,18 +194,70 @@ fn joined(a: &Tok, b: &Tok) -> bool {
     a.line == b.line && b.col == a.col + 1
 }
 
-fn comparison(t: &[Tok], k: usize) -> Option<usize> {
+fn arrow(t: &[Tok], k: usize) -> bool {
+    t[k].punct('>')
+        && k > 0
+        && (t[k - 1].punct('-') || t[k - 1].punct('='))
+        && joined(&t[k - 1], &t[k])
+}
+
+fn generics(t: &[Tok], pairs: &[usize]) -> Vec<bool> {
+    let mut out = vec![false; t.len()];
+    for k in 0..t.len() {
+        if !t[k].punct('<') || out[k] {
+            continue;
+        }
+        let shift = |j: Option<usize>| j.and_then(|j| t.get(j)).is_some_and(|y| y.punct('<'));
+        let operand = k.checked_sub(1).is_some_and(|p| {
+            let x = &t[p];
+            (x.kind == T::Ident && !KEYWORDS.contains(&x.text.as_str()))
+                || x.kind == T::Num
+                || x.kind == T::Str
+                || x.kind == T::Char
+                || x.punct(')')
+                || x.punct(']')
+                || x.punct('?')
+        });
+        if operand || shift(k.checked_sub(1)) || shift(Some(k + 1)) {
+            continue;
+        }
+        let (mut depth, mut inner, mut j) = (0, Vec::new(), k);
+        while let Some(x) = t.get(j) {
+            if (x.punct('(') || x.punct('[')) && pairs[j] != j {
+                j = pairs[j] + 1;
+                continue;
+            }
+            if [';', '{', '}', ')', ']'].iter().any(|&c| x.punct(c)) {
+                break;
+            }
+            if x.punct('<') {
+                depth += 1;
+                inner.push(j);
+            } else if x.punct('>') && !arrow(t, j) {
+                depth -= 1;
+                inner.push(j);
+                if depth == 0 {
+                    for i in inner.drain(..) {
+                        out[i] = true;
+                    }
+                    break;
+                }
+            }
+            j += 1;
+        }
+    }
+    out
+}
+
+fn comparison(t: &[Tok], generic: &[bool], k: usize) -> Option<usize> {
     let x = &t[k];
-    let open = x.punct('<');
-    if !open && !x.punct('>') {
+    if (!x.punct('<') && !x.punct('>')) || generic[k] || arrow(t, k) {
         return None;
     }
     let prev = k.checked_sub(1).map(|p| &t[p]).filter(|p| joined(p, x));
     let next = t.get(k + 1).filter(|n| joined(x, n));
     let same = |o: Option<&Tok>| o.is_some_and(|o| o.text == x.text);
-    let arrow = !open && prev.is_some_and(|p| p.punct('-') || p.punct('='));
-    let turbofish = open && k >= 2 && colons(t, k - 2);
-    if same(prev) || same(next) || arrow || turbofish {
+    if same(prev) || same(next) {
         return None;
     }
     Some(k + 1 + usize::from(next.is_some_and(|n| n.punct('='))))
@@ -201,8 +299,8 @@ fn right(t: &[Tok], pairs: &[usize], from: usize) -> usize {
     j
 }
 
-fn deadline(t: &[Tok], pairs: &[usize], clocks: &[Local], k: usize) -> bool {
-    let Some(from) = comparison(t, k) else {
+fn deadline(t: &[Tok], pairs: &[usize], generic: &[bool], clocks: &[Local], k: usize) -> bool {
+    let Some(from) = comparison(t, generic, k) else {
         return false;
     };
     (left(t, pairs, k)..k)
@@ -221,13 +319,16 @@ fn run_loop(t: &[Tok], pairs: &[usize], dates: &[Local], k: usize) -> bool {
 
 fn rust(t: &[Tok]) -> Vec<u32> {
     let pairs = partners(t);
+    let generic = generics(t, &pairs);
     let clocks = bound(t, &pairs, |j, found| clock(t, j) || uses(t, found, j));
     let dates = bound(t, &pairs, |j, _| {
         t[j].kind == T::Ident && policy::TIMED_DATES.contains(&t[j].text.as_str())
     });
     (0..t.len())
         .filter(|&k| {
-            call(t, &pairs, k) || deadline(t, &pairs, &clocks, k) || run_loop(t, &pairs, &dates, k)
+            call(t, &pairs, k)
+                || deadline(t, &pairs, &generic, &clocks, k)
+                || run_loop(t, &pairs, &dates, k)
         })
         .map(|k| t[k].line)
         .collect()
