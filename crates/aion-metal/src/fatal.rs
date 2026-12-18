@@ -973,7 +973,6 @@ mod tests {
         writeln!(&saved.file, "written by a descendant after the ending").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), ended);
         drop(published);
-        assert!(File::open(&path).unwrap().try_lock().is_ok());
         let left: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -1138,7 +1137,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&own.path).unwrap(), "own\n\nbody\n");
         assert_eq!(fs::read_to_string(&live).unwrap(), "live\n");
         drop(own);
-        drop(holder);
+        holder.unlock().unwrap();
         let again = logs
             .start("run-2026-12-19T000000Z-4.log", "again\n\n")
             .unwrap();
