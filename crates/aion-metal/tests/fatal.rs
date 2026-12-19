@@ -1142,6 +1142,41 @@ fn a_launcher_keeps_its_stream_unchanged_and_the_engine_keeps_a_record() {
     }
 }
 
+#[test]
+fn a_launcher_whose_reader_is_gone_still_leaves_the_panic_message_once_in_the_log() {
+    for (kind, binary) in kinds("unheard") {
+        let home = scratch(&format!("unheard-{kind}"));
+        let exe = bundled(&binary, &home);
+        fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let mut game = Unfinished(Some(spawn(
+            &exe,
+            &home,
+            "later caught",
+            Stdio::from(writer),
+            &[],
+        )));
+        let stdout = waiting(game.child());
+        let exit = watch_for_exit(the_watcher(&exe).pid);
+        assert!(exit.is_some(), "{kind}");
+        drop(game.child().stdin.take());
+        let ran = finish(game.finished(), stdout);
+        block_until_exit(exit);
+        assert_eq!(ran.status.code(), Some(0), "{kind}");
+        let log = log_of(&home, ran.pid).unwrap_or_else(|| panic!("{kind}: no log"));
+        let body = log.split_once("\n\n").unwrap().1;
+        assert_eq!(
+            body.matches("a panic caught on main").count(),
+            1,
+            "{kind}: the message is kept once: {log}"
+        );
+        assert!(body.contains("die_unheard::main"), "{kind}: {log}");
+        assert!(body.ends_with("ended: exit 0\n"), "{kind}: {log}");
+        fs::remove_dir_all(&home).unwrap();
+    }
+}
+
 fn chorus() -> String {
     let mut sung = String::new();
     for line in 0..25 {

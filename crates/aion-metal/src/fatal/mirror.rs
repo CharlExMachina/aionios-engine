@@ -42,6 +42,10 @@ impl Mirror {
         Ok(())
     }
 
+    pub(super) fn copied(&self) -> u64 {
+        self.copied.load(Ordering::Relaxed)
+    }
+
     pub(super) fn copy<'a>(&self, parts: impl IntoIterator<Item = &'a [u8]>, len: usize) {
         let log = self.log.load(Ordering::Acquire);
         if log < 0 {

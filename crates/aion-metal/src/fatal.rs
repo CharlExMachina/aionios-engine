@@ -569,11 +569,10 @@ fn arm(first: First) {
         let _ = writeln!(&saved.file, "{MARK}: no watcher, so no ending follows: {e}");
     }
     if let Some(saved) = saved {
-        let captured = match capture(audience) {
-            Some(Capture::Redirect) => point_stderr_at(&saved.file).is_ok(),
-            Some(Capture::Mirror) => mirror::STDERR.arm(&saved.file).is_ok(),
-            None => false,
-        };
+        let captured = capture(audience).filter(|capture| match capture {
+            Capture::Redirect => point_stderr_at(&saved.file).is_ok(),
+            Capture::Mirror => mirror::STDERR.arm(&saved.file).is_ok(),
+        });
         report_panics_with_backtraces(saved.file, captured);
     }
 }
@@ -634,12 +633,18 @@ fn point_stderr_at(log: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn report_panics_with_backtraces(log: File, captured: bool) {
+fn report_panics_with_backtraces(log: File, captured: Option<Capture>) {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let before = mirror::STDERR.copied();
         report(info);
+        let kept = match captured {
+            Some(Capture::Redirect) => true,
+            Some(Capture::Mirror) => mirror::STDERR.copied() != before,
+            None => false,
+        };
         let mut log = &log;
-        if !captured {
+        if !kept {
             let _ = writeln!(log, "{info}");
         }
         let _ = writeln!(log, "{}", Backtrace::force_capture());
