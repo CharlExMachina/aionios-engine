@@ -16,6 +16,7 @@ const LOGS: &str = "Library/Logs/Die";
 const KEPT: usize = 5;
 const CAP: usize = 256 * 1024;
 const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
+const ALERT: &str = "AIONIOS_FATAL_ALERT";
 const MISSING: &str = "Error: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
 
 struct Ended {
@@ -128,6 +129,7 @@ fn spawn(exe: &Path, home: &Path, mode: &str, stderr: Stdio, env: &[(&str, OsStr
         .args(mode.split(' '))
         .env_clear()
         .env("HOME", home)
+        .env("TMPDIR", home.join("tmp"))
         .envs(env.iter().cloned())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -681,6 +683,170 @@ fn a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+fn addressed(exe: &Path, launched: i64, log: &Path) -> String {
+    let found = fs::metadata(exe).unwrap();
+    format!(
+        "aionios-fatal-alert 1\n{launched:010}\n{}:{}\nDie stopped because of an error\0{}\0{MISSING}",
+        found.dev(),
+        found.ino(),
+        log.display()
+    )
+}
+
+#[test]
+fn a_handed_alert_is_claimed_once_by_its_recipient_and_any_other_value_lets_the_game_run() {
+    let binary = common::client(false, "handed").bin("die");
+    let home = scratch("handed");
+    let exe = bundled(&binary, &home);
+    let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
+    let named = |n: u128| home.join(format!("aionios-alert-{n:032x}"));
+    let claim = named(u128::from(std::process::id()));
+    let engine = addressed(&exe, 4821, &log);
+    let left = |claim: &Path| {
+        [
+            (ALERT, claim.into()),
+            (WATCHER, format!("{}:1:player", std::process::id()).into()),
+            ("AIONIOS_FATAL_LOG", log.clone().into()),
+        ]
+    };
+    for env in [&left(&claim)[..1], &left(&claim)] {
+        fs::write(&claim, &engine).unwrap();
+        let handed = run(&exe, &home, "marker", None, Stdio::null(), env);
+        assert_eq!(
+            (
+                handed.status.code(),
+                String::from_utf8_lossy(&handed.stdout)
+            ),
+            (Some(0), "".into()),
+            "{env:?}"
+        );
+        assert!(!claim.exists(), "{env:?}");
+        assert!(!home.join("Library").exists(), "{env:?}");
+    }
+    let foreign = named(u128::MAX - u128::from(std::process::id()));
+    fs::write(&foreign, "another program's\0file\0with fields").unwrap();
+    let elsewhere = named(u128::MAX / 2);
+    fs::write(&elsewhere, addressed(&binary, 4821, &log)).unwrap();
+    let unaddressed = named(u128::MAX / 3);
+    fs::write(
+        &unaddressed,
+        format!("aionios-fatal-alert 1\nDie stopped because of an error\0\0{MISSING}"),
+    )
+    .unwrap();
+    for stale in [
+        &claim,
+        &foreign,
+        &elsewhere,
+        &unaddressed,
+        Path::new("garbage"),
+        Path::new(""),
+    ] {
+        let ran = run(
+            &exe,
+            &home,
+            "marker",
+            None,
+            Stdio::null(),
+            &left(stale)[..1],
+        );
+        assert_eq!(
+            (ran.status.code(), String::from_utf8_lossy(&ran.stdout)),
+            (Some(3), "absent\n".into()),
+            "{stale:?}"
+        );
+        assert!(
+            log_of(&home, ran.pid)
+                .unwrap_or_else(|| panic!("{stale:?}: no log"))
+                .ends_with("\n\nended: exit 3\n"),
+            "{stale:?}"
+        );
+    }
+    fs::write(&claim, &engine).unwrap();
+    for stale in [&claim, &foreign, Path::new("garbage"), Path::new("")] {
+        let bare = run(
+            &binary,
+            &home,
+            "marker",
+            None,
+            Stdio::piped(),
+            &left(stale)[..1],
+        );
+        assert_eq!(
+            (
+                bare.status.code(),
+                String::from_utf8_lossy(&bare.stdout),
+                bare.stderr
+            ),
+            (Some(3), "absent\n".into(), Vec::new()),
+            "{stale:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&claim).unwrap(), engine);
+    assert_eq!(
+        fs::read_to_string(&elsewhere).unwrap(),
+        addressed(&binary, 4821, &log)
+    );
+    assert_eq!(
+        fs::read_to_string(&foreign).unwrap(),
+        "another program's\0file\0with fields"
+    );
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_start_sweeps_the_hand_offs_whose_watcher_and_launch_are_gone() {
+    let binary = common::client(false, "swept").bin("die");
+    let home = scratch("swept");
+    let exe = bundled(&binary, &home);
+    let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
+    let tmp = home.join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    let pid = std::process::id();
+    let named = |prefix: &str, n: u32| tmp.join(format!("{prefix}{:032x}", u128::from(n)));
+    let abandoned = named("aionios-alert-", pid);
+    let held = named("aionios-alert-", pid + 1);
+    let running = named("aionios-alert-", pid + 2);
+    fs::write(&abandoned, addressed(&exe, 0, &log)).unwrap();
+    fs::write(&held, addressed(&exe, 0, &log)).unwrap();
+    fs::write(&running, addressed(&exe, pid.into(), &log)).unwrap();
+    let holder = File::open(&held).unwrap();
+    holder.try_lock().unwrap();
+    let stage = named("aionios-notice-", pid);
+    fs::create_dir_all(stage.join("Die.app/Contents")).unwrap();
+    let owner = PathBuf::from(format!("{}.owner", stage.display()));
+    fs::write(
+        &owner,
+        format!("aionios-fatal-notice 1\n{:010}\n", i32::MAX),
+    )
+    .unwrap();
+    let bare = run(&binary, &home, "exit", None, Stdio::piped(), &[]);
+    assert_eq!(bare.status.code(), Some(3));
+    for kept in [&abandoned, &held, &running, &stage, &owner] {
+        assert!(
+            kept.exists(),
+            "a run that arms nothing sweeps nothing: {kept:?}"
+        );
+    }
+    let ran = run(&exe, &home, "exit", None, Stdio::null(), &[]);
+    assert_eq!(ran.status.code(), Some(3));
+    for gone in [&abandoned, &stage, &owner] {
+        assert!(!gone.exists(), "{gone:?}");
+    }
+    for kept in [&held, &running] {
+        assert_eq!(
+            fs::read_to_string(kept).unwrap(),
+            addressed(&exe, if kept == &held { 0 } else { pid.into() }, &log),
+            "{kept:?}"
+        );
+    }
+    holder.unlock().unwrap();
+    let again = run(&exe, &home, "exit", None, Stdio::null(), &[]);
+    assert_eq!(again.status.code(), Some(3));
+    assert!(!held.exists());
+    assert!(running.exists());
+    fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_descendant_that_outlives_the_game_never_changes_its_published_log() {
     let binary = common::client(false, "descendant").bin("die");
@@ -691,6 +857,7 @@ fn a_descendant_that_outlives_the_game_never_changes_its_published_log() {
         .arg("leave")
         .env_clear()
         .env("HOME", &home)
+        .env("TMPDIR", home.join("tmp"))
         .stdin(OwnedFd::from(theirs))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -779,6 +946,7 @@ fn a_watcher_that_cannot_be_spawned_leaves_the_game_its_own_run() {
             .arg(mode)
             .env_clear()
             .env("HOME", &home)
+            .env("TMPDIR", home.join("tmp"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

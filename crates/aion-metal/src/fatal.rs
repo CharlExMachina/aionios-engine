@@ -1,28 +1,63 @@
 use crate::device::read_sysctl_string;
 use crate::window::{cargo_test_driver, exit_without_handlers, wait_for_exit, watch_exit};
 use aion_build::Dev;
+use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication, NSApplicationActivationPolicy,
-    NSRunningApplication, NSWorkspace,
+    NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_core_foundation::{CFString, CFUserNotification, kCFUserNotificationStopAlertLevel};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSString, NSURL};
 use std::backtrace::Backtrace;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, PipeReader, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, parent_id};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MARK: &str = "aionios-fatal 1";
 const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
 const LOG: &str = "AIONIOS_FATAL_LOG";
+const ALERT: &str = "AIONIOS_FATAL_ALERT";
+const CLAIM: &str = "aionios-fatal-alert 1";
+const OWNER: &str = "aionios-fatal-notice 1";
+const CLAIMED: &str = "aionios-alert-";
+const STAGED: &str = "aionios-notice-";
+const OWNED: &str = ".owner";
+const UNLAUNCHED: &str = "0000000000";
+const NOTICE_TITLE: &str = "AIONIOS_FATAL_NOTICE_TITLE";
+const NOTICE_TEXT: &str = "AIONIOS_FATAL_NOTICE_TEXT";
+const NOTICE_LOG: &str = "AIONIOS_FATAL_NOTICE_LOG";
+const APPLET_READS: &[&str] = &[
+    "set logPath to do shell script \"printf %s \\\"$AIONIOS_FATAL_NOTICE_LOG\\\"\" without altering line endings",
+    "set alertTitle to do shell script \"printf %s \\\"$AIONIOS_FATAL_NOTICE_TITLE\\\"\" without altering line endings",
+    "set alertText to do shell script \"printf %s \\\"$AIONIOS_FATAL_NOTICE_TEXT\\\"\" without altering line endings",
+];
+const APPLET_SHOWS: &[&str] = &[
+    "set choices to {\"Close\"}",
+    "if logPath is not \"\" then set choices to {\"Show Log\", \"Close\"}",
+    "set answer to display alert alertTitle message alertText as critical buttons choices default button \"Close\"",
+    "if button returned of answer is \"Show Log\" then",
+    "try",
+    "do shell script \"open -R \" & quoted form of logPath",
+    "end try",
+    "end if",
+    "set here to POSIX path of (path to me)",
+];
+const APPLET_LEAVES: &[&str] = &[
+    "try",
+    "do shell script \"cd \" & quoted form of here & \"/.. && rm -rf \" & quoted form of here & \" && rmdir \\\"$PWD\\\" && rm -f \\\"$PWD.owner\\\"\"",
+    "end try",
+];
 const RUN: &str = "run-";
 const SUFFIX: &str = ".log";
 const KEPT: usize = 5;
@@ -42,6 +77,13 @@ const REVEAL: &str = "Show Log";
 static START: extern "C" fn() = start;
 
 extern "C" fn start() {
+    if let Some(claim) = std::env::var_os(ALERT) {
+        forget(ALERT);
+        if let Some(notice) = own().and_then(|own| claimed(Path::new(&claim), own)) {
+            show_the_handed_alert(notice);
+            exit_without_handlers(0)
+        }
+    }
     match std::env::var_os(WATCHER) {
         None => arm(),
         Some(marker) => match role(&marker, pipe_of(io::stdin().as_fd())) {
@@ -50,7 +92,7 @@ extern "C" fn start() {
                 exit_without_handlers(0)
             }
             Role::Stale => {
-                forget_the_marker();
+                forget(WATCHER);
                 arm();
             }
         },
@@ -176,8 +218,8 @@ fn pipe_of(fd: BorrowedFd<'_>) -> Option<u64> {
     found.file_type().is_fifo().then(|| found.ino())
 }
 
-fn forget_the_marker() {
-    unsafe { std::env::remove_var(WATCHER) };
+fn forget(name: &str) {
+    unsafe { std::env::remove_var(name) };
 }
 
 fn bundle(exe: &Path) -> Option<&str> {
@@ -439,6 +481,9 @@ fn arm() {
     if audience == Audience::Stderr {
         return;
     }
+    if let Ok(dir) = staging(&std::env::temp_dir()) {
+        sweep(&dir);
+    }
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -526,12 +571,6 @@ fn report_panics_with_backtraces(log: File, onto_stderr: bool) {
     }));
 }
 
-pub(crate) fn yield_to_the_watcher(app: &NSApplication) {
-    if let Some(id) = NSRunningApplication::currentApplication().bundleIdentifier() {
-        app.yieldActivationToApplicationWithBundleIdentifier(&id);
-    }
-}
-
 fn inherited() -> Option<Saved> {
     let path = PathBuf::from(std::env::var_os(LOG)?);
     let file = File::from(io::stderr().as_fd().try_clone_to_owned().ok()?);
@@ -545,19 +584,397 @@ fn inherited() -> Option<Saved> {
 }
 
 fn record(game: u32, audience: Audience) -> Option<()> {
-    let (_, app) = located(&std::env::current_exe().ok()?)?;
+    let (exe, app) = located(&std::env::current_exe().ok()?)?;
+    let armed = File::open(&exe).ok()?;
     let saved = inherited();
     let exit = watch_exit(game).ok()?;
     signal_ready().ok()?;
     let ending = ending(wait_for_exit(&exit).ok()?);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let (notice, _published) = conclude(&app, ending, saved.as_ref(), home.as_deref());
-    if let Some(notice) = notice
-        && alerts(audience)
-    {
-        objc2::rc::autoreleasepool(|_| present(&notice));
-    }
+    let notice = notice.filter(|_| alerts(audience))?;
+    let places: Vec<PathBuf> = [current_path(&armed), Some(exe)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let armed = identity(&armed.metadata().ok()?);
+    let tmp = std::env::temp_dir();
+    let mut desktop = Desktop {
+        app: &app,
+        notice: &notice,
+        armed,
+        tmp: &tmp,
+        open: opened,
+    };
+    explain(armed, &places, declared, &mut desktop);
     Some(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    dev: u64,
+    ino: u64,
+}
+
+fn identity(found: &fs::Metadata) -> Identity {
+    Identity {
+        dev: found.dev(),
+        ino: found.ino(),
+    }
+}
+
+fn own() -> Option<Identity> {
+    Some(identity(&fs::metadata(std::env::current_exe().ok()?).ok()?))
+}
+
+fn current_path(file: &File) -> Option<PathBuf> {
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return None;
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
+    Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+}
+
+fn declared(bundle: &Path) -> Option<Identity> {
+    let read = Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleExecutable", "raw", "-o", "-"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let name = read.status.success().then_some(read.stdout)?;
+    let name = name.strip_suffix(b"\n").unwrap_or(&name);
+    let found = fs::metadata(bundle.join("Contents/MacOS").join(OsStr::from_bytes(name))).ok()?;
+    Some(identity(&found))
+}
+
+trait Ways {
+    fn instance(&mut self, bundle: &Path) -> bool;
+    fn applet(&mut self) -> bool;
+    fn notice(&mut self);
+}
+
+fn explain(
+    armed: Identity,
+    places: &[PathBuf],
+    declared: impl Fn(&Path) -> Option<Identity>,
+    ways: &mut impl Ways,
+) {
+    let target = places
+        .iter()
+        .filter(|exe| bundle(exe).is_some())
+        .filter_map(|exe| exe.ancestors().nth(3))
+        .find(|bundle| declared(bundle) == Some(armed));
+    if target.is_some_and(|bundle| ways.instance(bundle)) || ways.applet() {
+        return;
+    }
+    ways.notice();
+}
+
+struct Desktop<'a, Open: FnMut(&Path, &[(&str, &OsStr)]) -> Option<i32>> {
+    app: &'a str,
+    notice: &'a Notice,
+    armed: Identity,
+    tmp: &'a Path,
+    open: Open,
+}
+
+impl<Open: FnMut(&Path, &[(&str, &OsStr)]) -> Option<i32>> Ways for Desktop<'_, Open> {
+    fn instance(&mut self, bundle: &Path) -> bool {
+        let Ok(claim) = staging(self.tmp).and_then(|dir| claim(&dir, self.armed, self.notice))
+        else {
+            return false;
+        };
+        let launched = (self.open)(bundle, &[(ALERT, claim.path.as_os_str())]);
+        claim.settle(launched)
+    }
+
+    fn applet(&mut self) -> bool {
+        let Ok((owner, stage)) = staging(self.tmp).and_then(|dir| staged(&dir)) else {
+            return false;
+        };
+        let applet = stage.join(format!("{}.app", self.app));
+        let mut environment = vec![
+            (NOTICE_TITLE, OsStr::new(&self.notice.title)),
+            (NOTICE_TEXT, OsStr::new(&self.notice.body)),
+        ];
+        if let Some(log) = &self.notice.reveal {
+            environment.push((NOTICE_LOG, log.as_os_str()));
+        }
+        let launched = compiled(&applet)
+            .ok()
+            .and_then(|()| (self.open)(&applet, &environment));
+        if launched.is_none() {
+            let _ = fs::remove_dir_all(&stage);
+        }
+        owner.settle(launched)
+    }
+
+    fn notice(&mut self) {
+        CFUserNotification::display_notice(
+            0.0,
+            kCFUserNotificationStopAlertLevel,
+            None,
+            None,
+            None,
+            Some(&CFString::from_str(&self.notice.title)),
+            Some(&CFString::from_str(&self.notice.body)),
+            Some(&CFString::from_str(CLOSE)),
+        );
+    }
+}
+
+fn staging(tmp: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(tmp)
+}
+
+fn compiled(applet: &Path) -> io::Result<()> {
+    fs::create_dir(
+        applet
+            .parent()
+            .ok_or_else(|| io::Error::other("an applet has no folder"))?,
+    )?;
+    let built = Command::new("/usr/bin/osacompile")
+        .arg("-o")
+        .arg(applet)
+        .args(
+            APPLET_READS
+                .iter()
+                .chain(APPLET_SHOWS)
+                .chain(APPLET_LEAVES)
+                .flat_map(|line| ["-e", line]),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !built.success() {
+        return Err(io::Error::other(format!("osacompile ended with {built}")));
+    }
+    Ok(())
+}
+
+fn opened(bundle: &Path, environment: &[(&str, &OsStr)]) -> Option<i32> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&bundle.to_string_lossy()));
+    let (launched, answer) = mpsc::channel();
+    let done = RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
+        let _ = launched.send(error.is_null().then(|| pid_of(app)));
+    });
+    NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+        &url,
+        &configuration(environment),
+        Some(&done),
+    );
+    answer.recv().ok().flatten()
+}
+
+fn pid_of(app: *mut NSRunningApplication) -> i32 {
+    unsafe { app.as_ref() }.map_or(0, |app| app.processIdentifier())
+}
+
+fn configuration(environment: &[(&str, &OsStr)]) -> Retained<NSWorkspaceOpenConfiguration> {
+    let names: Vec<Retained<NSString>> = environment
+        .iter()
+        .map(|(name, _)| NSString::from_str(name))
+        .collect();
+    let values: Vec<Retained<NSString>> = environment
+        .iter()
+        .map(|(_, value)| NSString::from_str(&value.to_string_lossy()))
+        .collect();
+    let names: Vec<&NSString> = names.iter().map(|name| &**name).collect();
+    let configuration = NSWorkspaceOpenConfiguration::configuration();
+    configuration.setCreatesNewApplicationInstance(true);
+    configuration.setPromptsUserIfNeeded(false);
+    configuration.setEnvironment(&NSDictionary::from_retained_objects(&names, &values));
+    configuration
+}
+
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+struct Stake {
+    path: PathBuf,
+    file: File,
+    slot: u64,
+}
+
+impl Stake {
+    fn settle(self, launched: Option<i32>) -> bool {
+        let Some(pid) = launched else {
+            let _ = fs::remove_file(&self.path);
+            return false;
+        };
+        let pid = u32::try_from(pid).unwrap_or(0);
+        let _ = self
+            .file
+            .write_all_at(format!("{pid:010}").as_bytes(), self.slot);
+        true
+    }
+}
+
+impl Drop for Stake {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn stake(path: PathBuf, mark: &str, payload: &[u8]) -> io::Result<Stake> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_EXLOCK)
+        .open(&path)?;
+    let record = [
+        mark.as_bytes(),
+        b"\n",
+        UNLAUNCHED.as_bytes(),
+        b"\n",
+        payload,
+    ]
+    .concat();
+    if let Err(e) = file.write_all(&record) {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(Stake {
+        path,
+        file,
+        slot: mark.len() as u64 + 1,
+    })
+}
+
+fn claim(dir: &Path, recipient: Identity, notice: &Notice) -> io::Result<Stake> {
+    let reveal = notice
+        .reveal
+        .as_deref()
+        .map_or(&[][..], |log| log.as_os_str().as_bytes());
+    let payload = [
+        addressed(recipient).as_bytes(),
+        b"\n",
+        notice.title.as_bytes(),
+        b"\0",
+        reveal,
+        b"\0",
+        notice.body.as_bytes(),
+    ]
+    .concat();
+    stake(dir.join(format!("{CLAIMED}{}", nonce()?)), CLAIM, &payload)
+}
+
+fn staged(dir: &Path) -> io::Result<(Stake, PathBuf)> {
+    let stage = dir.join(format!("{STAGED}{}", nonce()?));
+    let owner = stake(owned(&stage), OWNER, &[])?;
+    Ok((owner, stage))
+}
+
+fn owned(stage: &Path) -> PathBuf {
+    let mut owner = stage.as_os_str().to_owned();
+    owner.push(OWNED);
+    PathBuf::from(owner)
+}
+
+fn addressed(recipient: Identity) -> String {
+    format!("{}:{}", recipient.dev, recipient.ino)
+}
+
+fn nonced(nonce: &str) -> bool {
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    nonce.len() == 32 && nonce.bytes().all(hex)
+}
+
+fn claimed(path: &Path, own: Identity) -> Option<Notice> {
+    nonced(path.file_name()?.to_str()?.strip_prefix(CLAIMED)?).then_some(())?;
+    let bytes = fs::read(path).ok()?;
+    let rest = bytes.strip_prefix(CLAIM.as_bytes())?.strip_prefix(b"\n")?;
+    let mut lines = rest.splitn(3, |&b| b == b'\n');
+    let (_launched, recipient, rest) = (lines.next()?, lines.next()?, lines.next()?);
+    (recipient == addressed(own).as_bytes()).then_some(())?;
+    let mut fields = rest.splitn(3, |&b| b == 0);
+    let title = String::from_utf8_lossy(fields.next()?).into_owned();
+    let reveal = fields.next()?;
+    let body = String::from_utf8_lossy(fields.next()?).into_owned();
+    fs::remove_file(path).ok()?;
+    Some(Notice {
+        title,
+        body,
+        reveal: (!reveal.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(reveal))),
+    })
+}
+
+fn sweep(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let (mark, stage) = if name.strip_prefix(CLAIMED).is_some_and(nonced) {
+            (CLAIM, None)
+        } else if let Some(nonce) = name
+            .strip_prefix(STAGED)
+            .and_then(|rest| rest.strip_suffix(OWNED))
+            .filter(|nonce| nonced(nonce))
+        {
+            (OWNER, Some(dir.join(format!("{STAGED}{nonce}"))))
+        } else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_err() || recorded(&file, mark).is_none_or(alive) {
+            continue;
+        }
+        if let Some(stage) = stage {
+            let _ = fs::remove_dir_all(stage);
+        }
+        let _ = fs::remove_file(&path);
+    }
+}
+
+fn recorded(file: &File, mark: &str) -> Option<u32> {
+    let mut head = vec![0; mark.len() + UNLAUNCHED.len() + 2];
+    file.read_exact_at(&mut head, 0).ok()?;
+    let pid = head
+        .strip_prefix(mark.as_bytes())?
+        .strip_prefix(b"\n")?
+        .strip_suffix(b"\n")?;
+    pid.iter().all(u8::is_ascii_digit).then_some(())?;
+    std::str::from_utf8(pid).ok()?.parse().ok()
+}
+
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+fn show_the_handed_alert(notice: Notice) -> Option<()> {
+    let (exe, _) = located(&std::env::current_exe().ok()?)?;
+    alerts(audience(launch(&exe))).then_some(())?;
+    let _held = notice.reveal.as_deref().and_then(held);
+    objc2::rc::autoreleasepool(|_| present(&notice));
+    Some(())
+}
+
+fn held(log: &Path) -> Option<File> {
+    let file = File::open(log).ok()?;
+    file.try_lock_shared().ok()?;
+    Some(file)
 }
 
 fn conclude(
@@ -568,7 +985,9 @@ fn conclude(
 ) -> (Option<Notice>, Option<File>) {
     let shot = saved.map(|saved| snapshot(&saved.file, ending));
     let published = match (saved, &shot) {
-        (Some(saved), Some(Ok(bytes))) => place(&saved.path, bytes, false).ok(),
+        (Some(saved), Some(Ok(bytes))) => place(&saved.path, bytes, false)
+            .and_then(|file| file.lock_shared().map(|()| file))
+            .ok(),
         _ => None,
     };
     let text = match &shot {
@@ -669,10 +1088,14 @@ fn notice(app: &str, ending: Ending, log: &str, record: FatalRecord<'_>) -> Opti
         FatalRecord::Unsaved => (UNSAVED.to_string(), None),
     };
     Some(Notice {
-        title: format!("{app} stopped because of an error"),
+        title: title(app),
         body: format!("{}\n\n{place}", cause.as_deref().unwrap_or(INTERNAL)),
         reveal,
     })
+}
+
+fn title(app: &str) -> String {
+    format!("{app} stopped because of an error")
 }
 
 fn alert(mtm: MainThreadMarker, notice: &Notice) -> Retained<NSAlert> {
@@ -694,7 +1117,6 @@ fn present(notice: &Notice) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
-    app.activate();
     let alert = alert(mtm, notice);
     alert.layout();
     alert.window().orderFrontRegardless();
@@ -725,11 +1147,27 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
 
-    fn scratch(name: &str) -> PathBuf {
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("aion-fatal-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch(dir.canonicalize().unwrap())
     }
 
     fn live(path: &Path) -> Saved {
@@ -743,6 +1181,8 @@ mod tests {
         }
     }
 
+    const ARMED: Identity = Identity { dev: 1, ino: 10 };
+    const OTHER: Identity = Identity { dev: 1, ino: 11 };
     const MISSING: &str = "aionios-fatal 1\napp: Die\n\nError: a stale error\nwarning\nError: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
     const TITLE: &str = "Die stopped because of an error";
     const CAUSE: &str = "could not load assets/missing.png";
@@ -803,7 +1243,6 @@ mod tests {
         assert_eq!(stream(socket.as_fd()), Stream::Read);
         assert_eq!(stream(file.as_fd()), Stream::Kept);
         assert_eq!(stream(zero.as_fd()), Stream::Kept);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -854,7 +1293,6 @@ mod tests {
         assert_eq!(pipe_of(socket.as_fd()), None);
         assert_eq!(pipe_of(file.as_fd()), None);
         assert_eq!(pipe_of(null.as_fd()), None);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -872,7 +1310,7 @@ mod tests {
 
     #[test]
     fn a_bundle_is_found_through_its_launch_path_its_resolved_folder_or_its_resolved_file() {
-        let home = scratch("located").canonicalize().unwrap();
+        let home = scratch("located");
         let macos = home.join("Die.app/Contents/MacOS");
         fs::create_dir_all(&macos).unwrap();
         let exe = macos.join("die");
@@ -913,7 +1351,6 @@ mod tests {
                 die(&macos.join("outgoing"))
             );
         }
-        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -957,7 +1394,6 @@ mod tests {
         assert!(!described(&folder));
         assert!(!described(&inside));
         assert!(!described(Path::new("die")));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1036,6 +1472,696 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_asks_launch_services_for_a_new_activated_instance_without_prompts() {
+        let text = OsString::from(format!("{CAUSE} é😀"));
+        let environment = [(ALERT, OsStr::new("/tmp/claim")), (NOTICE_TEXT, &text)];
+        let configuration = configuration(&environment);
+        assert!(configuration.createsNewApplicationInstance());
+        assert!(configuration.activates());
+        assert!(!configuration.promptsUserIfNeeded());
+        let given = configuration.environment();
+        assert_eq!(given.count(), environment.len());
+        for (name, value) in environment {
+            let found = given.objectForKey(&NSString::from_str(name)).unwrap();
+            assert_eq!(OsString::from(found.to_string()), value, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_claim_carries_the_notice_once_to_its_recipient_and_only_an_engine_claim_is_taken() {
+        let dir = scratch("claim");
+        let log = Path::new("/Users/p/Library/Logs/Die/run-2026-12-18T180116Z-4821.log");
+        for reveal in [Some(log.to_path_buf()), None] {
+            let notice = Notice {
+                title: TITLE.into(),
+                body: format!("{CAUSE} é😀\n\nThe log is at ~/Library/Logs/Die/run.log."),
+                reveal,
+            };
+            let staked = claim(&dir, ARMED, &notice).unwrap();
+            let path = staked.path.clone();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert_eq!(name.len(), CLAIMED.len() + 32, "{name}");
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+            assert!(File::open(&path).unwrap().try_lock().is_err());
+            assert_eq!(recorded(&File::open(&path).unwrap(), CLAIM), Some(0));
+            let spawned = staked.file.try_clone().unwrap();
+            assert!(staked.settle(Some(4821)));
+            let settled = File::open(&path).unwrap();
+            assert!(settled.try_lock().is_ok());
+            drop(spawned);
+            assert_eq!(recorded(&settled, CLAIM), Some(4821));
+            drop(settled);
+            assert_eq!(claimed(&path, OTHER), None);
+            assert!(path.exists());
+            assert_eq!(claimed(&path, ARMED), Some(notice));
+            assert!(!path.exists());
+            assert_eq!(claimed(&path, ARMED), None);
+        }
+        let notice = Notice {
+            title: TITLE.into(),
+            body: CAUSE.into(),
+            reveal: None,
+        };
+        let refused = claim(&dir, ARMED, &notice).unwrap();
+        let path = refused.path.clone();
+        assert!(!refused.settle(None));
+        assert!(!path.exists());
+        let engine = format!(
+            "{CLAIM}\n{UNLAUNCHED}\n{}\n{TITLE}\0\0{CAUSE}",
+            addressed(ARMED)
+        );
+        let hex: String = (0..32u32)
+            .map(|at| char::from_digit(at * 7 % 16, 16).unwrap())
+            .collect();
+        let kept = [
+            (
+                format!("{CLAIMED}{hex}"),
+                "another program's\0file\0with fields".to_string(),
+            ),
+            (
+                format!("{CLAIMED}{hex}"),
+                format!("{CLAIM}\n{TITLE}\0\0{CAUSE}"),
+            ),
+            (format!("{CLAIMED}{hex}0"), engine.clone()),
+            (format!("{CLAIMED}{}", hex.to_uppercase()), engine.clone()),
+            (format!("{CLAIMED}{}", &hex[1..]), engine.clone()),
+            (format!("aionios-other-{hex}"), engine.clone()),
+            (
+                format!("{CLAIMED}{}", hex.replace('0', "/")),
+                engine.clone(),
+            ),
+        ];
+        for (name, text) in &kept {
+            let path = dir.join(name);
+            if fs::create_dir_all(path.parent().unwrap()).is_ok() && fs::write(&path, text).is_ok()
+            {
+                assert_eq!(claimed(&path, ARMED), None, "{name}");
+                assert_eq!(&fs::read_to_string(&path).unwrap(), text, "{name}");
+            }
+        }
+        let folder = dir.join(format!(
+            "{CLAIMED}{}",
+            hex.chars().rev().collect::<String>()
+        ));
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(claimed(&folder, ARMED), None);
+        assert!(folder.is_dir());
+        assert_eq!(
+            claimed(&dir.join(format!("{CLAIMED}{}", "f".repeat(32))), ARMED),
+            None
+        );
+    }
+
+    #[test]
+    fn a_claim_is_staked_at_an_absolute_path_that_a_receiver_elsewhere_takes_once() {
+        let tmp = scratch("relative");
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(tmp.strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        assert_eq!(relative.canonicalize().unwrap(), *tmp);
+        let elsewhere = tmp.join(here.components().map(|_| "w").collect::<PathBuf>());
+        fs::create_dir_all(&elsewhere).unwrap();
+        assert!(!elsewhere.join(&relative).exists());
+        let receiver = std::env::current_exe().unwrap();
+        let recipient = identity(&fs::metadata(&receiver).unwrap());
+        let notice = Notice {
+            title: TITLE.into(),
+            body: CAUSE.into(),
+            reveal: None,
+        };
+        let bundle = Path::new("/Applications/Die.app");
+        let mut given = Vec::new();
+        let mut desktop = Desktop {
+            app: "Die",
+            notice: &notice,
+            armed: recipient,
+            tmp: &relative,
+            open: |app: &Path, environment: &[(&str, &OsStr)]| {
+                let environment: Vec<(String, OsString)> = environment
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_os_string()))
+                    .collect();
+                given.push((app.to_path_buf(), environment));
+                given.last().map(|_| 4821)
+            },
+        };
+        assert!(desktop.instance(bundle));
+        assert_eq!(given.len(), 1);
+        let (app, environment) = &given[0];
+        assert_eq!(app, bundle);
+        assert_eq!(environment.len(), 1);
+        let (name, claim) = &environment[0];
+        assert_eq!(name, ALERT);
+        let claim = Path::new(claim);
+        assert!(claim.is_absolute(), "{claim:?}");
+        assert_eq!(claim.parent(), Some(&*tmp));
+        let receive = || {
+            Command::new(&receiver)
+                .arg("--list")
+                .current_dir(&elsewhere)
+                .env(ALERT, claim)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let taken = receive();
+        assert!(taken.status.success());
+        assert_eq!(String::from_utf8_lossy(&taken.stdout), "");
+        assert!(!claim.exists());
+        let again = receive();
+        assert!(again.status.success());
+        assert!(String::from_utf8_lossy(&again.stdout).contains(
+            "a_claim_is_staked_at_an_absolute_path_that_a_receiver_elsewhere_takes_once"
+        ));
+        for tmp in [relative.join("missing"), relative.clone()] {
+            let mut refusing = Desktop {
+                app: "Die",
+                notice: &notice,
+                armed: recipient,
+                tmp: &tmp,
+                open: |_: &Path, _: &[(&str, &OsStr)]| None,
+            };
+            assert!(!refusing.instance(bundle));
+        }
+        let left: Vec<PathBuf> = fs::read_dir(&*tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(left, [tmp.join("w")]);
+    }
+
+    #[test]
+    fn an_applet_stage_records_its_launch_and_a_refused_one_leaves_nothing() {
+        let tmp = scratch("staged");
+        let log = Path::new("/Users/p/Library/Logs/Die/run-2026-12-18T180116Z-4821.log");
+        let notice = Notice {
+            title: TITLE.into(),
+            body: CAUSE.into(),
+            reveal: Some(log.to_path_buf()),
+        };
+        let mut given = Vec::new();
+        let mut desktop = Desktop {
+            app: "Die",
+            notice: &notice,
+            armed: ARMED,
+            tmp: &tmp,
+            open: |app: &Path, environment: &[(&str, &OsStr)]| {
+                let environment: Vec<(String, OsString)> = environment
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_os_string()))
+                    .collect();
+                given.push((app.to_path_buf(), environment));
+                given.last().map(|_| 4821)
+            },
+        };
+        assert!(desktop.applet());
+        assert_eq!(given.len(), 1);
+        let (applet, environment) = &given[0];
+        let want = [
+            (NOTICE_TITLE, OsStr::new(TITLE)),
+            (NOTICE_TEXT, OsStr::new(CAUSE)),
+            (NOTICE_LOG, log.as_os_str()),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_os_string()));
+        assert_eq!(environment, &want);
+        assert_eq!(applet.file_name().unwrap(), "Die.app");
+        let stage = applet.parent().unwrap();
+        assert_eq!(stage.parent(), Some(&*tmp));
+        let nonce = stage.file_name().unwrap().to_str().unwrap();
+        assert!(nonce.strip_prefix(STAGED).is_some_and(nonced), "{nonce}");
+        assert!(
+            applet
+                .join("Contents/Resources/Scripts/main.scpt")
+                .is_file()
+        );
+        let owner = File::open(owned(stage)).unwrap();
+        assert_eq!(owner.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(owner.try_lock().is_ok());
+        assert_eq!(recorded(&owner, OWNER), Some(4821));
+        drop(owner);
+        let listed = || {
+            let mut left: Vec<PathBuf> = fs::read_dir(&*tmp)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            left.sort();
+            left
+        };
+        let before = listed();
+        assert_eq!(before, [stage.to_path_buf(), owned(stage)]);
+        let mut refusing = Desktop {
+            app: "Die",
+            notice: &notice,
+            armed: ARMED,
+            tmp: &tmp,
+            open: |_: &Path, _: &[(&str, &OsStr)]| None,
+        };
+        assert!(!refusing.applet());
+        assert_eq!(listed(), before);
+    }
+
+    #[test]
+    fn a_sweep_removes_only_hand_offs_whose_watcher_and_launch_are_gone() {
+        let tmp = scratch("sweep");
+        let notice = Notice {
+            title: TITLE.into(),
+            body: CAUSE.into(),
+            reveal: None,
+        };
+        let live = i32::try_from(std::process::id()).unwrap();
+        let dead = i32::MAX;
+        assert!(alive(live.unsigned_abs()));
+        assert!(!alive(dead.unsigned_abs()));
+        assert!(!alive(0));
+        assert!(alive(1));
+        let watching = claim(&tmp, ARMED, &notice).unwrap();
+        let killed = claim(&tmp, ARMED, &notice).unwrap();
+        let spawned = killed.file.try_clone().unwrap();
+        let killed = {
+            let path = killed.path.clone();
+            drop(killed);
+            path
+        };
+        let settled = |launched: i32| {
+            let staked = claim(&tmp, ARMED, &notice).unwrap();
+            let path = staked.path.clone();
+            assert!(staked.settle(Some(launched)));
+            path
+        };
+        let running = settled(live);
+        let ended = settled(dead);
+        let stage = |launched: Option<i32>| {
+            let (owner, stage) = staged(&tmp).unwrap();
+            fs::create_dir_all(stage.join("Die.app/Contents")).unwrap();
+            fs::write(stage.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
+            match launched {
+                Some(pid) => {
+                    assert!(owner.settle(Some(pid)));
+                    (None, stage)
+                }
+                None => (Some(owner), stage),
+            }
+        };
+        let (_, showing) = stage(Some(live));
+        let (_, shown) = stage(Some(dead));
+        let (compiling, compiled) = stage(None);
+        let (dropped, abandoned) = stage(None);
+        drop(dropped);
+        let hex: String = (0..32u32)
+            .map(|at| char::from_digit(at * 5 % 16, 16).unwrap())
+            .collect();
+        let upper: String = (0..32u32)
+            .map(|at| char::from_digit(at * 3 % 16, 16).unwrap())
+            .collect::<String>()
+            .to_uppercase();
+        let second: String = (0..32u32)
+            .map(|at| char::from_digit(at * 11 % 16, 16).unwrap())
+            .collect();
+        let ours = format!(
+            "{CLAIM}\n{dead:010}\n{}\n{TITLE}\0\0{CAUSE}",
+            addressed(ARMED)
+        );
+        let foreign = [
+            (
+                format!("{CLAIMED}{hex}"),
+                "another program's file\n".to_string(),
+            ),
+            (format!("{CLAIMED}{upper}"), ours.clone()),
+            (
+                format!("{CLAIMED}{second}"),
+                ours.replacen("alert 1", "alert 2", 1),
+            ),
+            (format!("{CLAIMED}{hex}0"), ours.clone()),
+            (format!("{CLAIMED}{hex}{OWNED}"), ours.clone()),
+            (format!("{STAGED}{hex}{OWNED}"), format!("{OWNER}\n4821\n")),
+            (
+                format!("{STAGED}{hex}.other"),
+                format!("{OWNER}\n{dead:010}\n"),
+            ),
+        ];
+        for (name, text) in &foreign {
+            fs::write(tmp.join(name), text).unwrap();
+        }
+        let reversed: String = hex.chars().rev().collect();
+        let folders = [
+            tmp.join(format!("{STAGED}{hex}")),
+            tmp.join(format!("{CLAIMED}{reversed}")),
+            tmp.join(format!("{STAGED}{reversed}")),
+        ];
+        for folder in &folders {
+            fs::create_dir(folder).unwrap();
+        }
+        let listed = || {
+            let mut left: Vec<PathBuf> = fs::read_dir(&*tmp)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            left.sort();
+            left
+        };
+        let before = listed();
+        sweep(&tmp);
+        drop(spawned);
+        let gone = [
+            killed,
+            ended,
+            shown.clone(),
+            owned(&shown),
+            abandoned.clone(),
+            owned(&abandoned),
+        ];
+        let want: Vec<PathBuf> = before
+            .iter()
+            .filter(|path| !gone.contains(path))
+            .cloned()
+            .collect();
+        assert_eq!(listed(), want);
+        for kept in [
+            &watching.path,
+            &running,
+            &owned(&showing),
+            &owned(&compiled),
+        ] {
+            assert!(kept.is_file(), "{kept:?}");
+        }
+        assert!(showing.join("Die.app/Contents/Info.plist").is_file());
+        for (name, text) in &foreign {
+            assert_eq!(&fs::read_to_string(tmp.join(name)).unwrap(), text, "{name}");
+        }
+        let watched = watching.path.clone();
+        drop(watching);
+        drop(compiling);
+        sweep(&tmp);
+        let gone = [watched, compiled.clone(), owned(&compiled)];
+        let want: Vec<PathBuf> = want
+            .into_iter()
+            .filter(|path| !gone.contains(path))
+            .collect();
+        assert_eq!(listed(), want);
+        sweep(&tmp.join("missing"));
+    }
+
+    #[test]
+    fn the_applet_leaves_by_deleting_its_bundle_its_folder_and_its_owner_and_nothing_else() {
+        let tmp = scratch("leaves");
+        let leave = |applet: &Path| {
+            let left = Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "set here to do shell script \"printf %s \\\"$AIONIOS_APPLET\\\"\" without altering line endings",
+                ])
+                .args(APPLET_LEAVES.iter().flat_map(|line| ["-e", line]))
+                .env_clear()
+                .env("AIONIOS_APPLET", format!("{}/", applet.display()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(left.success(), "{applet:?}");
+        };
+        let built = |name: &str| {
+            let (owner, stage) = staged(&tmp).unwrap();
+            assert!(owner.settle(Some(4821)));
+            let applet = stage.join(name);
+            fs::create_dir_all(applet.join("Contents/MacOS")).unwrap();
+            fs::write(applet.join("Contents/MacOS/applet"), "").unwrap();
+            (stage, applet)
+        };
+        fs::write(tmp.join("beside"), "kept\n").unwrap();
+        for name in ["Die.app", "It's a \"Game\" $HOME é.app"] {
+            let (stage, applet) = built(name);
+            leave(&applet);
+            assert!(!stage.exists(), "{name}");
+            assert!(!owned(&stage).exists(), "{name}");
+        }
+        let (stage, applet) = built("Die.app");
+        fs::write(stage.join("another"), "kept\n").unwrap();
+        leave(&applet);
+        assert!(!applet.exists());
+        assert_eq!(fs::read_to_string(stage.join("another")).unwrap(), "kept\n");
+        assert!(owned(&stage).is_file());
+        assert_eq!(fs::read_to_string(tmp.join("beside")).unwrap(), "kept\n");
+    }
+
+    #[test]
+    fn a_launch_answer_gives_the_started_process_or_no_pid() {
+        let current = NSRunningApplication::currentApplication();
+        assert_eq!(
+            pid_of(Retained::as_ptr(&current).cast_mut()),
+            current.processIdentifier()
+        );
+        assert_eq!(pid_of(std::ptr::null_mut()), 0);
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        refused: Vec<&'static str>,
+        asked: Vec<String>,
+    }
+
+    impl Ways for Fake {
+        fn instance(&mut self, bundle: &Path) -> bool {
+            self.asked.push(format!("instance {}", bundle.display()));
+            !self.refused.contains(&"instance")
+        }
+
+        fn applet(&mut self) -> bool {
+            self.asked.push("applet".into());
+            !self.refused.contains(&"applet")
+        }
+
+        fn notice(&mut self) {
+            self.asked.push("notice".into());
+        }
+    }
+
+    struct Case<'a> {
+        name: &'a str,
+        places: Vec<PathBuf>,
+        bundles: &'a [(&'a str, Identity)],
+        refused: &'a [&'static str],
+    }
+
+    impl<'a> Case<'a> {
+        fn new<const N: usize>(
+            name: &'a str,
+            places: [PathBuf; N],
+            bundles: &'a [(&'a str, Identity)],
+            refused: &'a [&'static str],
+        ) -> Self {
+            Case {
+                name,
+                places: places.into(),
+                bundles,
+                refused,
+            }
+        }
+    }
+
+    fn declaring<'a>(
+        bundles: &'a [(&'a str, Identity)],
+    ) -> impl Fn(&Path) -> Option<Identity> + 'a {
+        move |bundle| {
+            bundles
+                .iter()
+                .find(|(root, _)| bundle == Path::new(&format!("/{root}/Die.app")))
+                .map(|(_, found)| *found)
+        }
+    }
+
+    #[test]
+    fn only_the_bundle_that_declares_the_armed_executable_starts_and_a_refusal_falls_back() {
+        let exe = |root: &str| PathBuf::from(format!("/{root}/Die.app/Contents/MacOS/die"));
+        let cases = [
+            Case::new("match", [exe("g"), exe("g")], &[("g", ARMED)], &[]),
+            Case::new("moved", [exe("m"), exe("g")], &[("m", ARMED)], &[]),
+            Case::new(
+                "moved past another build",
+                [exe("m"), exe("g")],
+                &[("m", ARMED), ("g", OTHER)],
+                &[],
+            ),
+            Case::new("replaced", [exe("g"), exe("g")], &[("g", OTHER)], &[]),
+            Case::new("declares another", [exe("g")], &[("g", OTHER)], &[]),
+            Case::new("gone", [exe("g")], &[], &[]),
+            Case::new("loose", [PathBuf::from("/g/die")], &[("g", ARMED)], &[]),
+            Case::new("refused", [exe("g")], &[("g", ARMED)], &["instance"]),
+            Case::new(
+                "refused twice",
+                [exe("g")],
+                &[("g", ARMED)],
+                &["instance", "applet"],
+            ),
+            Case::new(
+                "declares another, applet refused",
+                [exe("g")],
+                &[("g", OTHER)],
+                &["applet"],
+            ),
+        ];
+        let asked: [&[&str]; 10] = [
+            &["instance /g/Die.app"],
+            &["instance /m/Die.app"],
+            &["instance /m/Die.app"],
+            &["applet"],
+            &["applet"],
+            &["applet"],
+            &["applet"],
+            &["instance /g/Die.app", "applet"],
+            &["instance /g/Die.app", "applet", "notice"],
+            &["applet", "notice"],
+        ];
+        for (case, asked) in cases.iter().zip(asked) {
+            let mut fake = Fake {
+                refused: case.refused.to_vec(),
+                ..Fake::default()
+            };
+            explain(ARMED, &case.places, declaring(case.bundles), &mut fake);
+            assert_eq!(fake.asked, asked, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn a_held_executable_is_found_where_its_bundle_moved_and_only_its_own_bundle_declares_it() {
+        let home = scratch("armed");
+        let build = |root: &str, name: &str, declares: &str| {
+            let macos = home.join(root).join("Die.app/Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            let plist = macos.parent().unwrap().join("Info.plist");
+            fs::write(
+                &plist,
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>{declares}</string></dict></plist>\n"
+                ),
+            )
+            .unwrap();
+            fs::write(macos.join(name), root).unwrap();
+            macos.join(name)
+        };
+        let saved = build("a", "die", "die");
+        let armed = File::open(&saved).unwrap();
+        let own = identity(&armed.metadata().unwrap());
+        assert_eq!(current_path(&armed), Some(saved.clone()));
+        assert_eq!(declared(&home.join("a/Die.app")), Some(own));
+        fs::create_dir(home.join("b")).unwrap();
+        fs::rename(home.join("a/Die.app"), home.join("b/Die.app")).unwrap();
+        build("a", "die", "die");
+        let moved = current_path(&armed).unwrap();
+        assert_eq!(moved, home.join("b/Die.app/Contents/MacOS/die"));
+        assert_ne!(declared(&home.join("a/Die.app")), Some(own));
+        let plist = home.join("b/Die.app/Contents/Info.plist");
+        let binary = Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1"])
+            .arg(&plist)
+            .status()
+            .unwrap();
+        assert!(binary.success());
+        assert!(!fs::read(&plist).unwrap().starts_with(b"<?xml"));
+        assert_eq!(declared(&home.join("b/Die.app")), Some(own));
+        let mut fake = Fake::default();
+        explain(own, &[moved, saved.clone()], declared, &mut fake);
+        assert_eq!(
+            fake.asked,
+            [format!("instance {}", home.join("b/Die.app").display())]
+        );
+        let launcher = build("c", "die", "bootstrap");
+        build("c", "bootstrap", "bootstrap");
+        let game = identity(&fs::metadata(&launcher).unwrap());
+        assert_ne!(declared(&home.join("c/Die.app")), Some(game));
+        let mut fake = Fake::default();
+        explain(game, &[launcher], declared, &mut fake);
+        assert_eq!(fake.asked, ["applet"]);
+        fs::remove_file(home.join("b/Die.app/Contents/MacOS/die")).unwrap();
+        assert_eq!(declared(&home.join("b/Die.app")), None);
+        assert_eq!(declared(&home.join("missing/Die.app")), None);
+    }
+
+    #[test]
+    fn a_shown_log_is_kept_from_pruning_while_its_alert_holds_it() {
+        let home = scratch("held");
+        let logs = Logs::in_home(Some(home.as_os_str().to_owned()), "Die").unwrap();
+        fs::create_dir_all(&logs.dir).unwrap();
+        let path = logs.dir.join("run-2026-01-01T000000Z-1.log");
+        fs::write(&path, format!("{MARK}\napp: Die\n\nError: {CAUSE}\n")).unwrap();
+        let saved = live(&path);
+        let (notice, published) = conclude("Die", Ending::Exit(1), Some(&saved), Some(&home));
+        let shown = notice.unwrap().reveal.unwrap();
+        drop(saved);
+        let hold = held(&shown).unwrap();
+        published.unwrap().unlock().unwrap();
+        for day in 2..=7 {
+            let newer = logs.dir.join(format!("run-2026-01-{day:02}T000000Z-1.log"));
+            fs::write(newer, format!("{MARK}\n\nended: exit 0\n")).unwrap();
+        }
+        logs.prune();
+        assert!(shown.exists());
+        hold.unlock().unwrap();
+        logs.prune();
+        assert!(!shown.exists());
+        assert_eq!(held(&shown).map(drop), None);
+    }
+
+    #[test]
+    fn the_applet_reads_its_title_text_and_log_from_its_environment_as_utf8() {
+        let given = [
+            (NOTICE_TITLE, "Café stopped because of an error"),
+            (
+                NOTICE_TEXT,
+                "could not load é😀 \"$HOME\" \\n\n\nThe log is at ~/José/run.log.",
+            ),
+            (NOTICE_LOG, "/Users/José/Library/Logs/Café/run-é.log"),
+        ];
+        for log in [given[2].1, ""] {
+            let read = Command::new("/usr/bin/osascript")
+                .args(APPLET_READS.iter().flat_map(|line| ["-e", line]))
+                .args([
+                    "-e",
+                    "return alertTitle & \"|\" & alertText & \"|\" & logPath",
+                ])
+                .env_clear()
+                .envs(given[..2].iter().copied())
+                .env(NOTICE_LOG, log)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(read.status.success(), "{log}");
+            assert_eq!(
+                String::from_utf8(read.stdout).unwrap(),
+                format!("{}|{}|{log}\n", given[0].1, given[1].1)
+            );
+        }
+    }
+
+    #[test]
+    fn the_applet_compiles_into_its_own_folder_and_a_used_folder_is_refused() {
+        let dir = scratch("applet");
+        let applet = dir
+            .join(format!("{STAGED}{}", nonce().unwrap()))
+            .join("Die.app");
+        compiled(&applet).unwrap();
+        assert!(
+            applet
+                .join("Contents/Resources/Scripts/main.scpt")
+                .is_file()
+        );
+        let script = Command::new("/usr/bin/osadecompile")
+            .arg(applet.join("Contents/Resources/Scripts/main.scpt"))
+            .output()
+            .unwrap();
+        let lines: Vec<String> = String::from_utf8(script.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        assert_eq!(lines, [APPLET_READS, APPLET_SHOWS, APPLET_LEAVES].concat());
+        assert!(compiled(&applet).is_err());
+    }
+
+    #[test]
     fn the_ending_is_published_on_a_new_inode_that_later_writes_never_reach() {
         let home = scratch("publish");
         let dir = home.join("Library/Logs/Die");
@@ -1067,7 +2193,6 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(left, [name]);
-        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1090,7 +2215,6 @@ mod tests {
             format!("{INTERNAL}\n\nThe log is at ~/run.log.")
         );
         assert!(fs::metadata(&path).unwrap().len() <= CAP as u64);
-        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1131,7 +2255,6 @@ mod tests {
         );
         let (clean, _) = conclude("Die", Ending::Exit(0), Some(&live(&path)), None);
         assert_eq!(clean, None);
-        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1195,7 +2318,7 @@ mod tests {
     #[test]
     fn each_run_gets_its_own_log_and_only_dead_engine_runs_past_the_newest_are_pruned() {
         let home = scratch("prune");
-        let logs = Logs::in_home(Some(home.clone().into()), "Die").unwrap();
+        let logs = Logs::in_home(Some(home.as_os_str().to_owned()), "Die").unwrap();
         fs::create_dir_all(&logs.dir).unwrap();
         let engine = |text: &str| format!("{MARK}\napp: Die\n\n{text}");
         let old = |day: u32| format!("run-2026-01-{day:02}T000000Z-1.log");
@@ -1304,7 +2427,6 @@ mod tests {
         fs::write(&file, "").unwrap();
         let blocked = Logs::in_home(Some(file.into()), "Die").unwrap();
         assert!(blocked.start("run-x.log", "header\n\n").is_err());
-        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1346,7 +2468,6 @@ mod tests {
         let tail = tail.strip_suffix("ended: exit 1\n").unwrap();
         assert_eq!(marker, format!("[{} bytes cut]", lines.len() - tail.len()));
         assert!(lines.ends_with(tail));
-        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -1375,6 +2496,5 @@ mod tests {
                 assert!(line.ends_with(fragment), "{unit} {pad}");
             }
         }
-        fs::remove_dir_all(&home).unwrap();
     }
 }

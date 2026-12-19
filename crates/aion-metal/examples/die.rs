@@ -58,7 +58,9 @@ mod ending {
             }
             Some("exit") => std::process::exit(3),
             Some("marker") => {
-                let marked = std::env::var_os("AIONIOS_FATAL_WATCHER").is_some();
+                let marked = ["AIONIOS_FATAL_WATCHER", "AIONIOS_FATAL_ALERT"]
+                    .iter()
+                    .any(|name| std::env::var_os(name).is_some());
                 println!("{}", if marked { "present" } else { "absent" });
                 std::process::exit(3);
             }
