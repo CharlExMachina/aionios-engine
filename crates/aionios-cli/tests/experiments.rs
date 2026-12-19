@@ -6,7 +6,7 @@ mod support;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 use std::{env, fs};
 
 const OPENER: &str = if cfg!(target_os = "macos") {
@@ -72,17 +72,39 @@ impl Context {
     }
 
     fn invoke(&self, args: &[&str], ok: bool) -> Value {
-        let out = support::aionios(&self.root)
-            .arg("experiments")
-            .args(args)
-            .output()
-            .unwrap();
-        answer(&out, args, ok)
+        invoke_in(&self.root, args, ok)
     }
 
     fn file(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
+}
+
+fn invoke_in(dir: &Path, args: &[&str], ok: bool) -> Value {
+    let out = support::aionios(dir)
+        .arg("experiments")
+        .args(args)
+        .output()
+        .unwrap();
+    answer(&out, args, ok)
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=tester@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
 }
 
 fn answer(out: &Output, args: &[&str], ok: bool) -> Value {
@@ -332,6 +354,47 @@ fn a_launch_needs_reproduction_session_and_project_path(c: &mut Context) {
     assert_eq!(failure["launched"], false);
 }
 
+fn feedback_travels_through_git_to_a_second_checkout(c: &mut Context) {
+    c.adapter("honest");
+    let record = |dir: &Path, note: &str| {
+        let args = ["record", "scoring", "streak", "--by", "Kit", "--note", note];
+        invoke_in(dir, &args, true);
+        git(dir, &["add", "aionios.json", ".gitignore", "experiments"]);
+        git(dir, &["commit", "-qm", note]);
+    };
+    fs::write(c.file(".gitignore"), "/artifacts/\n/fake-game-calls.log\n").unwrap();
+    git(&c.root, &["init", "-q"]);
+    record(&c.root, "Carried by Git");
+    let second = c.root.with_extension("second");
+    let paths = [&c.root, &second].map(|p| p.to_str().unwrap());
+    git(&c.root, &["clone", "-q", "--no-local", paths[0], paths[1]]);
+    let here = c.invoke(&["open", "scoring", "--prepare"], true);
+    let there = invoke_in(&second, &["open", "scoring", "--prepare"], true);
+    assert_eq!(there["session"], here["session"]);
+    assert_eq!(there["evaluations"], here["evaluations"]);
+    let player = PathBuf::from(text(&there["path"]));
+    assert!(player.starts_with(&second), "{there}");
+    assert!(
+        fs::read_to_string(&player)
+            .unwrap()
+            .contains("Carried by Git")
+    );
+    assert_eq!(git(&second, &["status", "--porcelain"]), "");
+    record(&c.root, "Pulled later");
+    git(&second, &["pull", "-q", "--ff-only"]);
+    let pulled = invoke_in(&second, &["open", "scoring", "--prepare"], true);
+    assert_eq!(pulled["path"], there["path"]);
+    assert_ne!(pulled["session"], there["session"]);
+    assert_eq!(
+        pulled["evaluations"],
+        json!(there["evaluations"].as_u64().unwrap() + 1)
+    );
+    let html = fs::read_to_string(&player).unwrap();
+    assert!(html.contains("Carried by Git") && html.contains("Pulled later"));
+    assert_eq!(git(&second, &["status", "--porcelain"]), "");
+    fs::remove_dir_all(&second).unwrap();
+}
+
 fn a_headless_target_verifies_but_cannot_open(c: &mut Context) {
     let target = c.target().as_object_mut().unwrap();
     target.remove("players");
@@ -379,6 +442,7 @@ fn main() {
             open_launches_the_system_opener,
             an_unknown_player_changes_nothing,
             a_launch_needs_reproduction_session_and_project_path,
+            feedback_travels_through_git_to_a_second_checkout,
             a_headless_target_verifies_but_cannot_open,
         ]
     );

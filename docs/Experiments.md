@@ -4,7 +4,7 @@ Use an experiment when several versions of the same game are worth playing. A ga
 
 ## Try the sample
 
-The [Bonus Run adapter](../crates/aionios-cli/tests/experiments/bonus.rs) plays the same six ring pickups and misses under two scoring rules. The [CLI test](../crates/aionios-cli/tests/experiments.rs) copies [its project](../crates/aionios-cli/tests/experiments/aionios.json) to a scratch directory, launches itself as that project's adapter and exercises the whole CLI, including a second edition and a rollback.
+The [Bonus Run adapter](../crates/aionios-cli/tests/experiments/bonus.rs) plays the same six ring pickups and misses under two scoring rules. The [CLI test](../crates/aionios-cli/tests/experiments.rs) copies [its project](../crates/aionios-cli/tests/experiments/aionios.json) to a scratch directory, launches itself as that project's adapter and exercises the whole CLI, including a second edition, a rollback and a second Git checkout that prepares the same session from the committed notes and picks up a pulled one. CI runs it on Linux.
 
 ```sh
 cargo test --locked -p aionios-cli --features experiments --test experiments
