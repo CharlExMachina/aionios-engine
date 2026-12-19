@@ -213,7 +213,10 @@ pub fn host_time_us() -> u64 {
     (objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1e6).round() as u64
 }
 
-pub struct Window(Host);
+mod player;
+pub use player::{FrameReport, Player};
+
+pub struct Window(Rc<Host>);
 
 enum Host {
     Screen(Screen),
@@ -225,10 +228,11 @@ struct Screen {
     window: Retained<NSWindow>,
     view: Retained<NSView>,
     layer: Retained<CAMetalLayer>,
-    label: aion_build::Slot<crate::label::Label>,
-    open: bool,
-    focused: bool,
-    modifiers: Modifiers,
+    label: RefCell<aion_build::Slot<crate::label::Label>>,
+    view_events: Retained<player::ViewEvents>,
+    open: Cell<bool>,
+    focused: Cell<bool>,
+    modifiers: RefCell<Modifiers>,
     format: Cell<Option<(Format, u64)>>,
     terminator: Retained<Terminator>,
 }
@@ -236,7 +240,7 @@ struct Screen {
 struct Offscreen {
     dev: Dev,
     points: (f64, f64),
-    open: bool,
+    open: Cell<bool>,
     target: RefCell<Option<Target>>,
     last: Rc<Cell<Option<Completion>>>,
 }
@@ -280,6 +284,14 @@ enum Shown {
 }
 
 impl Drawable {
+    fn layer(drawable: Raw<dyn CAMetalDrawable>, format: Format, owner: u64) -> Self {
+        let texture = Texture::wrap(drawable.texture(), format, owner);
+        Self {
+            shown: Shown::Layer(drawable),
+            frame: Frame { texture },
+        }
+    }
+
     pub fn target(&self) -> &Frame {
         &self.frame
     }
@@ -306,6 +318,7 @@ pub use crate::label::LabelState;
 
 #[derive(Clone, Debug, Default)]
 pub struct LayerState {
+    pub display_sync: Option<bool>,
     pub wants_edr: bool,
     pub pixel_format: u64,
     pub colorspace: Option<String>,
@@ -504,7 +517,9 @@ impl Window {
         };
         let window = match driven {
             Some(window) => window,
-            None => Self(Host::Screen(Screen::open(mtm, title, width, height)?)),
+            None => Self(Rc::new(Host::Screen(Screen::open(
+                mtm, title, width, height,
+            )?))),
         };
         report_signals_as_quit();
         Ok(window)
@@ -521,107 +536,110 @@ impl Window {
 
     pub fn offscreen(dev: Dev, width: f64, height: f64) -> Result<Self> {
         window_size(width, height)?;
-        Ok(Self(Host::Offscreen(Offscreen {
+        Ok(Self(Rc::new(Host::Offscreen(Offscreen {
             dev,
             points: (width, height),
-            open: true,
+            open: Cell::new(true),
             target: RefCell::new(None),
             last: Rc::default(),
-        })))
+        }))))
     }
 
     pub fn configure(&self, gpu: &Gpu, c: &Configuration) {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.configure(gpu, c),
             Host::Offscreen(o) => o.configure(gpu, c),
         }
     }
 
     pub fn acquire(&self) -> Result<Acquire> {
-        match &self.0 {
-            Host::Screen(s) => s.acquire(),
+        match &*self.0 {
+            Host::Screen(s) => {
+                ensure!(!s.view_events.attached(), "a player owns this window");
+                s.acquire()
+            }
             Host::Offscreen(o) => o.acquire(),
         }
     }
 
     pub fn scale(&self) -> f64 {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.scale(),
             Host::Offscreen(_) => OFFSCREEN_SCALE,
         }
     }
 
     pub fn points(&self) -> (f64, f64) {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.points(),
             Host::Offscreen(o) => o.points,
         }
     }
 
     pub fn pixels(&self) -> (u32, u32) {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.pixels(),
             Host::Offscreen(o) => pixels_of(o.points, OFFSCREEN_SCALE),
         }
     }
 
     pub fn layer_state(&self) -> LayerState {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.layer_state(),
             Host::Offscreen(o) => o.layer_state(),
         }
     }
 
     pub fn show_label(&mut self, dev: aion_build::Dev, device: &aion_present::device::Device) {
-        if let Host::Screen(s) = &mut self.0 {
+        if let Host::Screen(s) = &*self.0 {
             s.show_label(dev, device);
         }
     }
 
     pub fn label(&self, dev: aion_build::Dev) -> Option<LabelState> {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.label(dev),
             Host::Offscreen(_) => None,
         }
     }
 
     pub fn is_open(&self) -> bool {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.is_open(),
-            Host::Offscreen(o) => o.open,
+            Host::Offscreen(o) => o.open.get(),
         }
     }
 
     pub fn hidden(&self) -> bool {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.hidden(),
             Host::Offscreen(_) => false,
         }
     }
 
     pub fn occluded(&self) -> bool {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.occluded(),
             Host::Offscreen(_) => false,
         }
     }
 
     pub fn focused(&self) -> bool {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.focused(),
             Host::Offscreen(_) => false,
         }
     }
 
     pub fn screen_edr(&self) -> Option<ScreenEdr> {
-        match &self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.screen_edr(),
             Host::Offscreen(o) => Some(display::offscreen(o.dev)),
         }
     }
 
     pub fn poll(&mut self, mut emit: impl FnMut(Timed)) {
-        match &mut self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.poll(emit),
             Host::Offscreen(_) => {
                 if signalled() {
@@ -635,16 +653,16 @@ impl Window {
     }
 
     pub fn wait_while_occluded(&self) {
-        if let Host::Screen(s) = &self.0 {
+        if let Host::Screen(s) = &*self.0 {
             s.wait_while_occluded();
         }
     }
 
     pub fn close(&mut self) {
-        match &mut self.0 {
+        match &*self.0 {
             Host::Screen(s) => s.close(),
             Host::Offscreen(o) => {
-                o.open = false;
+                o.open.set(false);
                 o.target.replace(None);
             }
         }
@@ -724,6 +742,7 @@ impl Screen {
         let rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(width, height));
         let window = new_titled_window(mtm, rect);
         window.setTitle(&NSString::from_str(title));
+        let view_events = player::ViewEvents::install(mtm, &window);
         let view = NSView::initWithFrame(NSView::alloc(mtm), rect);
         let layer = CAMetalLayer::new();
         layer.setContentsScale(window.backingScaleFactor());
@@ -742,10 +761,11 @@ impl Screen {
             window,
             view,
             layer,
-            label: aion_build::Slot::default(),
-            open: true,
-            focused: false,
-            modifiers: Modifiers::default(),
+            label: RefCell::default(),
+            view_events,
+            open: Cell::new(true),
+            focused: Cell::new(false),
+            modifiers: RefCell::default(),
             format: Cell::new(None),
             terminator,
         })
@@ -766,7 +786,8 @@ impl Screen {
         l.setMaximumDrawableCount(DRAWABLES);
         l.setDrawableSize(CGSize::new(f64::from(c.width()), f64::from(c.height())));
         l.setAllowsNextDrawableTimeout(false);
-        l.setDisplaySyncEnabled(true);
+        l.setDisplaySyncEnabled(self.view_events.sync_enabled());
+        self.view_events.invalidate();
         l.setOpaque(true);
         self.format.set(Some((c.format(), gpu.id)));
     }
@@ -780,11 +801,7 @@ impl Screen {
             return Ok(Acquire::Occluded);
         }
         let drawable = next_drawable(&self.layer)?;
-        let texture = Texture::wrap(drawable.texture(), format, owner);
-        Ok(Acquire::Ready(Drawable {
-            shown: Shown::Layer(drawable),
-            frame: Frame { texture },
-        }))
+        Ok(Acquire::Ready(Drawable::layer(drawable, format, owner)))
     }
 
     fn scale(&self) -> f64 {
@@ -800,7 +817,7 @@ impl Screen {
         let s = self.scale();
         if (self.layer.contentsScale() - s).abs() > 1e-9 {
             self.layer.setContentsScale(s);
-            if let Some(label) = self.label.get() {
+            if let Some(label) = self.label.borrow().get() {
                 label.rescale(s);
             }
         }
@@ -814,6 +831,7 @@ impl Screen {
             .and_then(|c| objc2_core_graphics::CGColorSpace::name(Some(&c)))
             .map(|name: CFRetained<CFString>| name.to_string());
         LayerState {
+            display_sync: Some(self.layer.displaySyncEnabled()),
             wants_edr: self.layer.wantsExtendedDynamicRangeContent(),
             pixel_format: self.layer.pixelFormat().0 as u64,
             colorspace,
@@ -821,20 +839,20 @@ impl Screen {
         }
     }
 
-    fn show_label(&mut self, dev: aion_build::Dev, device: &aion_present::device::Device) {
+    fn show_label(&self, dev: aion_build::Dev, device: &aion_present::device::Device) {
         let text = aion_build::label(dev, &device.line());
-        self.label.put(
+        self.label.borrow_mut().put(
             dev,
             crate::label::Label::attach(&self.layer, &text, self.scale()),
         );
     }
 
     fn label(&self, _: aion_build::Dev) -> Option<LabelState> {
-        self.label.get().map(|l| l.state(&self.layer))
+        self.label.borrow().get().map(|l| l.state(&self.layer))
     }
 
     fn is_open(&self) -> bool {
-        self.open && (self.window.isVisible() || self.hidden())
+        self.open.get() && (self.window.isVisible() || self.hidden())
     }
 
     fn hidden(&self) -> bool {
@@ -849,15 +867,15 @@ impl Screen {
     }
 
     fn focused(&self) -> bool {
-        self.open && self.app.isActive() && self.window.isKeyWindow() && !self.hidden()
+        self.open.get() && self.app.isActive() && self.window.isKeyWindow() && !self.hidden()
     }
 
-    fn focus_change(&mut self, emit: &mut impl FnMut(Timed)) {
+    fn focus_change(&self, emit: &mut impl FnMut(Timed)) {
         let focused = self.focused();
-        if focused != self.focused {
-            self.focused = focused;
+        if focused != self.focused.get() {
+            self.focused.set(focused);
             if !focused {
-                self.modifiers.clear();
+                self.modifiers.borrow_mut().clear();
             }
             emit(Timed {
                 event: WindowEvent::Focus(focused),
@@ -876,7 +894,7 @@ impl Screen {
         })
     }
 
-    fn poll(&mut self, mut emit: impl FnMut(Timed)) {
+    fn poll(&self, mut emit: impl FnMut(Timed)) {
         objc2::rc::autoreleasepool(|_| self.drain(&mut emit));
     }
 
@@ -893,7 +911,7 @@ impl Screen {
         });
     }
 
-    fn drain(&mut self, emit: &mut impl FnMut(Timed)) {
+    fn drain(&self, emit: &mut impl FnMut(Timed)) {
         self.focus_change(emit);
         while let Some(event) = next_pending_event(&self.app, true) {
             let kind = event.r#type();
@@ -903,6 +921,7 @@ impl Screen {
                 NSEventType::FlagsChanged => {
                     let flags = event.modifierFlags().0 as u64;
                     self.modifiers
+                        .borrow_mut()
                         .flags_changed(event.keyCode(), flags, |e| send(e.event()));
                 }
                 NSEventType::KeyDown | NSEventType::KeyUp => {
@@ -918,8 +937,15 @@ impl Screen {
                         send(WindowEvent::Quit);
                     } else {
                         let code = event.keyCode();
+                        let key = keycode::key(code).unwrap_or(Key::Unidentified);
+                        if self
+                            .view_events
+                            .control(key, down, down && event.isARepeat())
+                        {
+                            continue;
+                        }
                         send(WindowEvent::Key {
-                            key: keycode::key(code).unwrap_or(Key::Unidentified),
+                            key,
                             native: u32::from(code),
                             down,
                             repeat: down && event.isARepeat(),
@@ -950,7 +976,7 @@ impl Screen {
             self.focus_change(emit);
         }
         self.focus_change(emit);
-        if let Some(label) = self.label.get() {
+        if let Some(label) = self.label.borrow().get() {
             label.fit(&self.layer);
         }
         if self.terminator.take() {
@@ -959,8 +985,8 @@ impl Screen {
                 at_us: host_time_us(),
             });
         }
-        if self.open && !self.is_open() {
-            self.open = false;
+        if self.open.get() && !self.is_open() {
+            self.open.set(false);
             emit(Timed {
                 event: WindowEvent::Quit,
                 at_us: host_time_us(),
@@ -968,10 +994,10 @@ impl Screen {
         }
     }
 
-    fn close(&mut self) {
-        if self.open {
+    fn close(&self) {
+        if self.open.get() {
             self.window.close();
-            self.open = false;
+            self.open.set(false);
         }
         self.poll(|_| {});
         self.terminator.answer();
@@ -1005,7 +1031,8 @@ mod tests {
 
     #[test]
     fn an_offscreen_window_presents_each_negotiated_output_without_a_screen() {
-        let gpu = Gpu::new().unwrap();
+        use aion_present::display::{Display, DrawOutcome, VSync};
+        let gpu = Rc::new(Gpu::new().unwrap());
         let mut window = Window::offscreen(dev(), 160., 90.).unwrap();
         assert_eq!(
             (window.points(), window.scale(), window.pixels()),
@@ -1075,6 +1102,31 @@ mod tests {
                 );
                 drawable.present(&gpu).unwrap();
             }
+            let mut player = window.player("unreadable/path", &gpu).unwrap();
+            let mut pixels = Vec::new();
+            for mode in [VSync::On, VSync::Off] {
+                player.set_vsync(mode);
+                player.request_redraw();
+                assert_eq!(player.status().requested, VSync::Off);
+                assert!(player.warning().is_none() && player.report(dev()).is_none());
+                let outcome = player
+                    .draw_if_ready(|frame| {
+                        let mut encoder = gpu.encoder()?;
+                        pass.draw(&mut encoder, frame, &scene, None, None)?;
+                        gpu.submit(encoder)?;
+                        pixels.push(crate::present::read(&gpu, frame)?);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(outcome, DrawOutcome::Submitted);
+                assert_eq!(
+                    player
+                        .draw_if_ready(|_| panic!("no redraw was requested"))
+                        .unwrap(),
+                    DrawOutcome::Idle
+                );
+            }
+            assert_eq!(pixels[0], pixels[1]);
         }
         let mut events = 0;
         window.poll(|_| events += 1);
@@ -1090,7 +1142,7 @@ mod tests {
         let window = Window::offscreen(dev(), 8., 8.).unwrap();
         let out = display::negotiate(None, aion_present::Preferences::default());
         window.configure(&gpu, &display::configuration(&out, 16, 16).unwrap());
-        let Host::Offscreen(offscreen) = &window.0 else {
+        let Host::Offscreen(offscreen) = &*window.0 else {
             panic!("Window::offscreen opened a screen window");
         };
         let unsubmitted = gpu.encoder().unwrap();

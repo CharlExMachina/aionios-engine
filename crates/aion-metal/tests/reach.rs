@@ -13,6 +13,23 @@ const SITES: &[(&str, &str, &str)] = &[
     ("src/window.rs", "make_view_the_layer_delegate", "appkit"),
     ("src/window.rs", "next_pending_event", "appkit"),
     ("src/window.rs", "Terminator::new", "appkit"),
+    (
+        "src/window/player/events.rs",
+        "ViewEvents::install",
+        "appkit",
+    ),
+    ("src/window/player/link.rs", "Link::start#1", "appkit"),
+    ("src/window/player/link.rs", "Link::start#2", "appkit"),
+    (
+        "src/window/player/feedback.rs",
+        "Feedback::observe#1",
+        "appkit",
+    ),
+    (
+        "src/window/player/feedback.rs",
+        "Feedback::observe#2",
+        "appkit",
+    ),
     ("src/window.rs", "route_quit_events", "appkit"),
     ("src/window.rs", "answer_quit_event", "appkit"),
     (

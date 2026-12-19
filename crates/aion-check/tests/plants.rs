@@ -1957,8 +1957,31 @@ fn c3_one_export_macro() {
 }
 
 #[test]
-fn c3_no_crate_depends_on_vk_sys() {
+fn c3_only_the_engine_vulkan_backend_takes_a_direct_dependency_on_vk_sys() {
     let t = Tree::new(Repo::Engine);
+    let path = "crates/aion-vulkan/Cargo.toml";
+    let source = "crates/aion-vulkan/src/lib.rs";
+    let usage = "use aion_vk_sys as _;\n";
+    let wrapper = format!(
+        "{}\n[dependencies]\naion-vk-sys = {{ path = \"../aion-vk-sys\" }}\n",
+        APP.replace("\"app\"", "\"aion-vulkan\"")
+    );
+    let native = wrapper.replace(
+        "[lints]\nworkspace = true",
+        "[lints.rust]\nunused = { level = \"deny\", priority = -1 }\ndead_code = \"deny\"",
+    );
+    t.control(&[(path, &native), (source, usage)]);
+    t.plant(
+        &[
+            (path, &native.replace("\"aion-vulkan\"", "\"renamed\"")),
+            (source, usage),
+        ],
+        &[(Rule::Unsafe, path, 11)],
+    );
+    Tree::new(Repo::Game).plant(
+        &[(path, &wrapper), (source, usage)],
+        &[(Rule::Unsafe, path, 10), (Rule::Dependency, path, 10)],
+    );
     let renamed = "\n[workspace.dependencies]\nraw = { package = \"aion-vk-sys\", path = \"crates/aion-vk-sys\" }\n";
     t.plant(
         &[

@@ -67,7 +67,7 @@ fn kind_of(ext: &str) -> Option<Kind> {
         "rs" => Kind::Rust,
         "js" | "mjs" => Kind::Js,
         "wgsl" => Kind::Wgsl,
-        "c" | "metal" => Kind::C,
+        "c" | "metal" | "vert" | "frag" => Kind::C,
         "sh" => Kind::Shell,
         "toml" => Kind::Toml,
         "yml" | "yaml" => Kind::Yaml,
