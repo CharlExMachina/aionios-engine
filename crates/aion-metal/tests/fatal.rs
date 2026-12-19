@@ -18,6 +18,7 @@ const CAP: usize = 256 * 1024;
 const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
 const ALERT: &str = "AIONIOS_FATAL_ALERT";
 const MISSING: &str = "Error: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
+const EMPTIED_AFTER: usize = 192 * 1024;
 
 struct Ended {
     mode: &'static str,
@@ -505,7 +506,14 @@ fn the_fixture_exits_0_when_its_readers_are_gone() {
         drop(reader);
         Stdio::from(writer)
     };
-    for mode in ["later clean", "later caught", "later printed", "wait"] {
+    for mode in [
+        "later clean",
+        "later caught",
+        "later printed",
+        "wait",
+        "chorus",
+        "flood",
+    ] {
         let status = Command::new(&exe)
             .args(mode.split(' '))
             .env_clear()
@@ -517,6 +525,22 @@ fn the_fixture_exits_0_when_its_readers_are_gone() {
             .unwrap();
         assert_eq!(status.code(), Some(0), "{mode}");
     }
+    let mut unsent = Command::new(&exe)
+        .arg("chorus")
+        .env_clear()
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(gone())
+        .spawn()
+        .unwrap();
+    let ready = waiting(&mut unsent);
+    let ended = finish(unsent, ready);
+    assert_eq!(
+        (ended.status.code(), ended.stdout, ended.stderr),
+        (Some(0), Vec::new(), Vec::new()),
+        "a chorus whose go never came"
+    );
     assert!(!home.join(LOGS).exists());
     fs::remove_dir_all(&home).unwrap();
 }
@@ -1096,16 +1120,157 @@ fn a_launcher_keeps_its_stream_unchanged_and_the_engine_keeps_a_record() {
             );
             assert_eq!(header.lines().count(), 8, "{name}: {log}");
             let ended = format!("ended: {ending}\n");
+            let launched = String::from_utf8_lossy(&ran.stderr);
+            let rest = body.strip_prefix(launched.as_ref()).unwrap_or_else(|| {
+                panic!("{name}: the log starts with the launcher's bytes: {log}")
+            });
             match mode {
                 "caught" => {
-                    assert!(body.contains("a panic caught on main\n"), "{name}: {log}");
-                    assert!(body.contains("die_launcher::main"), "{name}: {log}");
-                    assert!(body.ends_with(&ended), "{name}: {log}");
+                    assert!(launched.contains("a panic caught on main\n"), "{name}");
+                    assert!(
+                        !rest.contains("a panic caught on main"),
+                        "{name}: the message is kept once: {log}"
+                    );
+                    assert!(rest.contains("die_launcher::main"), "{name}: {log}");
+                    assert!(rest.ends_with(&ended), "{name}: {log}");
                 }
-                _ => assert_eq!(body, ended, "{name}: {log}"),
+                _ => assert_eq!(rest, ended, "{name}: {log}"),
             }
         }
         assert!(runs(&home).len() <= KEPT + 1, "{:?}", runs(&home));
+        fs::remove_dir_all(&home).unwrap();
+    }
+}
+
+fn chorus() -> String {
+    let mut sung = String::new();
+    for line in 0..25 {
+        for voice in 0..4 {
+            sung.push_str(&format!("voice {voice} line {line}\n"));
+        }
+    }
+    format!("{sung}a vectored line\na signal handler wrote this line\n{MISSING}")
+}
+
+fn drain(game: &mut Unfinished) -> std::thread::JoinHandle<Vec<u8>> {
+    let mut stderr = game.child().stderr.take().unwrap();
+    std::thread::spawn(move || {
+        let mut got = Vec::new();
+        stderr.read_to_end(&mut got).unwrap();
+        got
+    })
+}
+
+fn released(mut game: Unfinished, stdout: BufReader<ChildStdout>) -> Run {
+    drop(game.child().stdin.take());
+    finish(game.finished(), stdout)
+}
+
+fn sing(mut game: Unfinished, stdout: BufReader<ChildStdout>) -> Run {
+    let mut go = game.child().stdin.take().unwrap();
+    go.write_all(b"g").unwrap();
+    drop(go);
+    finish(game.finished(), stdout)
+}
+
+#[test]
+fn a_launcher_gets_every_byte_and_the_log_keeps_them_while_the_watcher_is_gone() {
+    for (kind, binary) in kinds("chorus") {
+        let home = scratch(&format!("chorus-{kind}"));
+        let exe = bundled(&binary, &home);
+        fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
+        let mut bare = Unfinished(Some(spawn(&binary, &home, "chorus", Stdio::piped(), &[])));
+        let stdout = waiting(bare.child());
+        let bare = sing(bare, stdout);
+        assert_eq!(
+            (bare.status.code(), String::from_utf8_lossy(&bare.stderr)),
+            (Some(1), chorus().into()),
+            "{kind}"
+        );
+        let mut game = Unfinished(Some(spawn(&exe, &home, "chorus", Stdio::piped(), &[])));
+        let stdout = waiting(game.child());
+        let watcher = the_watcher(&exe);
+        let exit = watch_for_exit(watcher.pid);
+        assert!(exit.is_some(), "{kind}: {watcher:?}");
+        send(watcher.pid, "KILL");
+        block_until_exit(exit);
+        let ran = sing(game, stdout);
+        assert_eq!(ran.status.code(), Some(1), "{kind}");
+        assert_eq!(ran.stderr, bare.stderr, "{kind}: the launcher's bytes");
+        let log = log_of(&home, ran.pid).unwrap_or_else(|| panic!("{kind}: no log"));
+        let (header, body) = log.split_once("\n\n").unwrap();
+        assert!(
+            header.starts_with("aionios-fatal 1\napp: Die\n"),
+            "{kind}: {log}"
+        );
+        assert_eq!(
+            body,
+            chorus(),
+            "{kind}: the log holds what the launcher got"
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+}
+
+#[test]
+fn a_launcher_gets_a_whole_flood_and_the_log_keeps_its_bounded_tail() {
+    for (kind, binary) in kinds("flood") {
+        let home = scratch(&format!("flood-{kind}"));
+        let exe = bundled(&binary, &home);
+        fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
+        let mut bare = Unfinished(Some(spawn(&binary, &home, "flood", Stdio::piped(), &[])));
+        let drained = drain(&mut bare);
+        let stdout = waiting(bare.child());
+        let mut bare = released(bare, stdout);
+        bare.stderr = drained.join().unwrap();
+        let flooded: String = (0..4500)
+            .map(|line| format!("flood {line:06} {}\n", "~".repeat(80)))
+            .collect();
+        let after = "Error: printed after a flood\n";
+        assert_eq!(
+            (bare.status.code(), String::from_utf8_lossy(&bare.stderr)),
+            (Some(0), format!("{flooded}{after}").into()),
+            "{kind}"
+        );
+        assert!(flooded.len() > 2 * EMPTIED_AFTER);
+        let mut game = Unfinished(Some(spawn(&exe, &home, "flood", Stdio::piped(), &[])));
+        let drained = drain(&mut game);
+        let stdout = waiting(game.child());
+        let watcher = the_watcher(&exe);
+        let exit = watch_for_exit(watcher.pid);
+        assert!(exit.is_some(), "{kind}: {watcher:?}");
+        let live = log_of(&home, game.child().id()).expect("a live log");
+        assert!(
+            live.len() < EMPTIED_AFTER + 4096,
+            "{kind}: the live log is bounded: {}",
+            live.len()
+        );
+        let mut ran = released(game, stdout);
+        ran.stderr = drained.join().unwrap();
+        block_until_exit(exit);
+        assert_eq!(ran.status.code(), Some(0), "{kind}");
+        assert_eq!(ran.stderr, bare.stderr, "{kind}: the launcher's bytes");
+        let log = log_of(&home, ran.pid).unwrap_or_else(|| panic!("{kind}: no log"));
+        let (_, body) = log.split_once("\n\n").unwrap();
+        let (marker, rest) = body.split_once('\n').unwrap();
+        let cut: usize = marker
+            .strip_prefix('[')
+            .and_then(|m| m.strip_suffix(" bytes cut]"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{kind}: {marker}"));
+        let kept = rest
+            .strip_suffix(&format!("{after}ended: exit 0\n"))
+            .unwrap_or_else(|| panic!("{kind}: the log ends with the last line: {log}"));
+        assert!(
+            flooded.ends_with(kept),
+            "{kind}: the log keeps the newest bytes"
+        );
+        assert_eq!(
+            cut + kept.len(),
+            flooded.len(),
+            "{kind}: the cut is counted"
+        );
+        assert!(log.len() <= CAP, "{kind}: {}", log.len());
         fs::remove_dir_all(&home).unwrap();
     }
 }

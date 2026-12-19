@@ -35,7 +35,7 @@ pub fn client(dev: bool, test: &str) -> Client {
     fs::write(
         dir.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"window-client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[features]\ndev = [\"aion-build/dev\"]\n\n[dependencies]\naion-build = {{ path = {} }}\naion-metal = {{ path = {} }}\naion-present = {{ path = {} }}\nanyhow = \"1\"\n\n{}\n{}\n{profile}\n",
+            "[package]\nname = \"window-client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[features]\ndev = [\"aion-build/dev\"]\n\n[dependencies]\naion-build = {{ path = {} }}\naion-metal = {{ path = {} }}\naion-present = {{ path = {} }}\nanyhow = \"1\"\nlibc = \"0.2\"\n\n{}\n{}\n{profile}\n",
             path(crates.join("aion-build")),
             path(crates.join("aion-metal")),
             path(crates.join("aion-present")),
