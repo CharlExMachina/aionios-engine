@@ -187,10 +187,6 @@ async function open() {
     text('hint', hint)
     text('banner', banner)
     element('banner').hidden = !banner
-    if (!game.hasAttribute('data-tick')) {
-      game.setAttribute('aria-busy', 'false')
-      cover('')
-    }
     game.dataset.tick = frame.tick
     return true
   }
@@ -199,6 +195,10 @@ async function open() {
   if (!gl.isContextLost()) restore('preferred')
   player = drive(scene, controls, {
     status, submit, restore, fail,
+    started() {
+      game.setAttribute('aria-busy', 'false')
+      cover('')
+    },
     view:() => view,
     configure:() => { if (prefs.pending) configure() },
     ready:() => !gl.isContextLost() && gpu.ready() && output.ready(),

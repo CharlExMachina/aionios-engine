@@ -1,4 +1,5 @@
 use aion_check::{Build, Finding, scan_build, scan_built, scan_wasm};
+use aion_present::display::Settings;
 use aion_project::{Project, REPOSITORY};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -66,7 +67,7 @@ fn name(s: &str) -> bool {
 impl Player {
     fn source(&self) -> Result<String> {
         ensure!(
-            !self.title.trim().is_empty() && name(&self.app_id),
+            !self.title.trim().is_empty() && Settings::valid_app_id(&self.app_id),
             "invalid web title or appId"
         );
         ensure!(
@@ -282,6 +283,31 @@ fn publish(player: &Player, module: &Path, out: &Path) -> Result<()> {
     result
 }
 
+fn destination(root: &Path, work: &Path, out: &Path) -> Result<PathBuf> {
+    let name = out.file_name().context("expected a player directory")?;
+    let parent = out.parent().context("expected an output parent")?;
+    let existing = parent
+        .ancestors()
+        .find(|p| p.exists())
+        .context("cannot find output parent")?;
+    let suffix = parent.strip_prefix(existing)?;
+    ensure!(
+        suffix
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "use an existing directory before navigating to its parent"
+    );
+    let parent = existing.canonicalize()?.join(suffix);
+    let out = parent.join(name);
+    ensure!(
+        !out.starts_with(root) && !work.starts_with(&out) && !root.starts_with(&out),
+        "web output must be outside the game project and distinct from the build directory"
+    );
+    ensure!(!out.is_symlink(), "output cannot be a symbolic link");
+    fs::create_dir_all(&parent)?;
+    Ok(out)
+}
+
 fn build(start: &Path, out: Option<PathBuf>, pin: &str) -> Result<PathBuf> {
     let project = Project::discover(start, pin)?;
     ensure!(
@@ -290,7 +316,7 @@ fn build(start: &Path, out: Option<PathBuf>, pin: &str) -> Result<PathBuf> {
     );
     let player: Player = project.module("web")?;
     let root = project.root.canonicalize()?;
-    ensure!(name(&player.app_id), "invalid web appId");
+    ensure!(Settings::valid_app_id(&player.app_id), "invalid web appId");
     let work = cache(&root, &player.app_id)?;
     ensure!(
         !work.starts_with(&root),
@@ -305,19 +331,7 @@ fn build(start: &Path, out: Option<PathBuf>, pin: &str) -> Result<PathBuf> {
     let lock = fs::File::create(work.join("build.lock"))?;
     lock.lock()?;
     let out = out.unwrap_or_else(|| work.join("player"));
-    let out = env::current_dir()?.join(out);
-    let name = out.file_name().context("expected a player directory")?;
-    let parent = out.parent().context("expected an output parent")?;
-    ensure!(
-        !out.starts_with(&root),
-        "web output must be outside the game project"
-    );
-    fs::create_dir_all(parent)?;
-    let out = parent.canonicalize()?.join(name);
-    ensure!(
-        !out.starts_with(&root) && !work.starts_with(&out),
-        "web output must be outside the game project and distinct from the build directory"
-    );
+    let out = destination(&root, &work, &env::current_dir()?.join(out))?;
     player.wrapper(&root, &work, pin)?;
     let module = compile(&work)?;
     publish(&player, &module, &out)?;

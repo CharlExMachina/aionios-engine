@@ -94,6 +94,7 @@ function host() {
     ready:() => true,
     submit(frame) { frames.push(frame); return true },
     status() {}, configure() {},
+    started() { events.push(['started']) },
     release() { events.push(['release']) },
     restore(path) { events.push(['restore', path]) },
     fail(error) { faults.push(error) }
@@ -123,8 +124,22 @@ test('one callback consumes a changed scene, coalescing redraws while the GPU is
   assert.deepEqual(faults, [])
 })
 
+test('a slow first draw cannot put the game into a stall pause before play', () => {
+  const {display, step, surface, events, frames} = host()
+  step(1)
+  surface.ready = () => false
+  step(500000)
+  assert.equal(display.input({type:'key'}), false)
+  assert.equal(frames.length, 1)
+  assert.deepEqual(events, [['focus', 0]])
+  surface.ready = () => true
+  step(700000)
+  assert.deepEqual(events, [['focus', 0], ['started'], ['advance', 700000]])
+})
+
 test('hiding cancels input and callbacks, and showing reanchors the clock without catch-up frames', () => {
   const {display, step, queued, frames, events} = host()
+  step(0)
   step(1)
   const stale = [...queued.values()][0]
   display.visible(false, 1)
@@ -134,12 +149,13 @@ test('hiding cancels input and callbacks, and showing reanchors the clock withou
   display.visible(true)
   stale()
   step(2)
-  assert.deepEqual(events, [['advance', 0], ['advance', 1], ['suspend', 1, 1], ['focus', 1], ['advance', 2]])
+  assert.deepEqual(events, [['focus', 0], ['started'], ['advance', 1], ['suspend', 1, 1], ['focus', 1], ['advance', 2]])
   assert.equal(frames.length, 2)
 })
 
 test('a restored context needs a visible full frame at the sealed tick and an explicit resume', () => {
   const {display, step, state, surface, queued, events, frames, faults} = host()
+  step(0)
   state.tick = 27
   state.paused = true
   step(1)
@@ -170,7 +186,7 @@ test('a restored context needs a visible full frame at the sealed tick and an ex
   display.resume()
   display.resume()
   assert.equal(state.paused, true)
-  assert.deepEqual(events.slice(2), [
+  assert.deepEqual(events.slice(3), [
     ['lost', 0], ['release'], ['suspend', 1, 1], ['restore', 'reduced'],
     ['focus', 1], ['ready', 1, 27], ['resume', 1, 5]
   ])

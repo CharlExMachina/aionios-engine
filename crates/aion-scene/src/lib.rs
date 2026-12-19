@@ -2,7 +2,7 @@ use aion_recovery::{Path, Phase};
 use serde::{Deserialize, Serialize};
 
 mod packet;
-pub use packet::{VERSION, serve};
+pub use packet::{FOCUS, FRAME, SUSPEND, VERSION, serve};
 
 pub trait Player {
     fn assets(&self) -> Assets<'_>;

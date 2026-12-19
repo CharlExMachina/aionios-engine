@@ -33,7 +33,8 @@ export function preference(id, resolve, storage = () => localStorage) {
 }
 
 export function drive(scene, controls, surface, clock) {
-  let state = scene.advance(clock.now())
+  let state = scene.focus(clock.now())
+  let starting = true
   let ticket = null, visible = true, lost = false, failed = false
   let dirty = true, full = true, awaiting = null
 
@@ -77,13 +78,18 @@ export function drive(scene, controls, surface, clock) {
     schedule()
   }
   const input = guard(event => {
-    if (!visible || lost || state.phase !== 'live') return false
+    if (starting || !visible || lost || state.phase !== 'live') return false
     update(scene.input(clock.now(), event))
     return state.accepted
   })
   const step = guard(() => {
     surface.configure()
-    if (state.phase === 'live') {
+    if (starting && !full) {
+      if (!surface.ready()) return
+      starting = false
+      surface.started()
+    }
+    if (!starting && state.phase === 'live') {
       controls.poll(clock.now(), input)
       if (failed) return
       const next = scene.advance(clock.now())
@@ -115,7 +121,7 @@ export function drive(scene, controls, surface, clock) {
       controls.clear()
       if (!show) {
         cancel()
-        update(scene.suspend(clock.now(), timeUs))
+        if (!starting || state.phase !== 'live') update(scene.suspend(clock.now(), timeUs))
       } else {
         update(scene.focus(clock.now()))
         redraw()

@@ -2,6 +2,9 @@ use super::*;
 use serde_json::{Value, json};
 
 pub const VERSION: u32 = 1;
+pub const FRAME: u32 = 4;
+pub const SUSPEND: u32 = 5;
+pub const FOCUS: u32 = 6;
 const VERTEX_BYTES: usize = 36;
 const SKIN_BYTES: usize = 20;
 
@@ -58,7 +61,7 @@ fn dispatch(
             Command::Input { now, event }
         }
         3 => Command::Advance(read::<Clock>(args)?.now),
-        4 => {
+        FRAME => {
             let v: Viewport = read(args)?;
             if v.width == 0
                 || v.height == 0
@@ -70,11 +73,11 @@ fn dispatch(
             frame(out, player.frame(v));
             return Ok(());
         }
-        5 => {
+        SUSPEND => {
             let Suspend { now, time_us } = read(args)?;
             Command::Suspend { now, time_us }
         }
-        6 => Command::Focus(read::<Clock>(args)?.now),
+        FOCUS => Command::Focus(read::<Clock>(args)?.now),
         7 => {
             let Recovery { epoch, now } = read(args)?;
             Command::Lost { now, epoch }

@@ -13,6 +13,13 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn valid_app_id(app_id: &str) -> bool {
+        !matches!(app_id, "" | "." | "..")
+            && app_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    }
+
     pub fn open(app_id: &str) -> Self {
         Self::load(directory().and_then(|root| location(&root, app_id)))
     }
@@ -79,12 +86,7 @@ fn directory() -> io::Result<PathBuf> {
 }
 
 fn location(root: &Path, app_id: &str) -> io::Result<PathBuf> {
-    if app_id.is_empty()
-        || !app_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-        || matches!(app_id, "." | "..")
-    {
+    if !Settings::valid_app_id(app_id) {
         return Err(io::Error::other("Invalid game ID"));
     }
     Ok(root.join("Aionios").join(app_id).join("vsync"))

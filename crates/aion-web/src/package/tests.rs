@@ -31,7 +31,16 @@ fn only_a_complete_release_can_replace_this_games_site() -> Result<()> {
     };
     let root = env::temp_dir().join(format!("aion-web-publish-{}", std::process::id()));
     fs::create_dir(&root)?;
-    let out = root.join("site");
+    let root = root.canonicalize()?;
+    let game = root.join("game");
+    let work = root.join("work");
+    fs::create_dir(&game)?;
+    let out = destination(&game, &work, &game.join("../site"))?;
+    assert_eq!(out, root.join("site"));
+    assert!(destination(&game, &work, &game.join("inside/site")).is_err());
+    assert!(!game.join("inside").exists());
+    assert!(destination(&game, &work, &game.join("../game/site")).is_err());
+    assert!(destination(&game, &work, &work).is_err());
     let wasm = root.join("module");
     fs::write(&wasm, module())?;
     publish(&player, &wasm, &out)?;
