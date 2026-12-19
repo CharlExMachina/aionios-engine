@@ -626,8 +626,8 @@ fn a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none() {
     let binary = common::client(false, "roles").bin("die");
     let home = scratch("roles");
     let exe = bundled(&binary, &home);
-    let own = format!("{}:1:log", std::process::id());
-    for stale in ["1", "garbage", "1:1:player", own.as_str()] {
+    let own = format!("{}:1:log:instance", std::process::id());
+    for stale in ["1", "garbage", "1:1:player:instance", own.as_str()] {
         let marked = [(WATCHER, OsString::from(stale))];
         let armed = run(&exe, &home, "marker", None, Stdio::null(), &marked);
         assert_eq!(
@@ -667,7 +667,7 @@ fn a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none() {
         .arg("marker")
         .env_clear()
         .env("HOME", &home)
-        .env(WATCHER, format!("{gone}:{pipe}:log"))
+        .env(WATCHER, format!("{gone}:{pipe}:log:instance"))
         .stdin(signal)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -705,7 +705,10 @@ fn a_handed_alert_is_claimed_once_by_its_recipient_and_any_other_value_lets_the_
     let left = |claim: &Path| {
         [
             (ALERT, claim.into()),
-            (WATCHER, format!("{}:1:player", std::process::id()).into()),
+            (
+                WATCHER,
+                format!("{}:1:player:instance", std::process::id()).into(),
+            ),
             ("AIONIOS_FATAL_LOG", log.clone().into()),
         ]
     };
@@ -789,6 +792,67 @@ fn a_handed_alert_is_claimed_once_by_its_recipient_and_any_other_value_lets_the_
     assert_eq!(
         fs::read_to_string(&foreign).unwrap(),
         "another program's\0file\0with fields"
+    );
+    fs::remove_dir_all(&home).unwrap();
+}
+
+fn environment(pid: u32) -> Vec<String> {
+    let listed = Command::new("ps")
+        .args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8_lossy(&listed.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_run_that_refused_its_claim_starts_a_watcher_that_skips_the_instance() {
+    let binary = common::client(false, "refused").bin("die");
+    let home = scratch("refused");
+    let exe = bundled(&binary, &home);
+    let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
+    let named = |n: u128| home.join(format!("aionios-alert-{n:032x}"));
+    let elsewhere = named(u128::from(std::process::id()));
+    fs::write(&elsewhere, addressed(&binary, 4821, &log)).unwrap();
+    let swept = named(u128::MAX / 2);
+    let copied = OsString::from(format!("{}:1:player:instance", std::process::id()));
+    for (alert, first) in [
+        (None, "instance"),
+        (Some(elsewhere.as_path()), "applet"),
+        (Some(swept.as_path()), "applet"),
+        (Some(Path::new("garbage")), "applet"),
+    ] {
+        let mut env = vec![(WATCHER, copied.clone())];
+        env.extend(alert.map(|alert| (ALERT, alert.into())));
+        let mut game = Unfinished(Some(spawn(&exe, &home, "later exit", Stdio::null(), &env)));
+        let stdout = waiting(game.child());
+        let watcher = the_watcher(&exe);
+        let marked = format!("{WATCHER}={}:", game.child().id());
+        let found: Vec<String> = environment(watcher.pid)
+            .into_iter()
+            .filter(|variable| variable.starts_with(&marked))
+            .collect();
+        assert_eq!(found.len(), 1, "{alert:?}: {found:?}");
+        assert!(
+            found[0].ends_with(&format!(":log:{first}")),
+            "{alert:?}: {found:?}"
+        );
+        drop(game.child().stdin.take());
+        let ran = finish(game.finished(), stdout);
+        assert_eq!(ran.status.code(), Some(3), "{alert:?}");
+        assert!(
+            log_of(&home, ran.pid)
+                .unwrap_or_else(|| panic!("{alert:?}: no log"))
+                .ends_with("\n\nended: exit 3\n"),
+            "{alert:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&elsewhere).unwrap(),
+        addressed(&binary, 4821, &log)
     );
     fs::remove_dir_all(&home).unwrap();
 }
