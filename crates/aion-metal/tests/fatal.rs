@@ -819,13 +819,20 @@ fn a_run_that_refused_its_claim_starts_a_watcher_that_skips_the_instance() {
     fs::write(&elsewhere, addressed(&binary, 4821, &log)).unwrap();
     let swept = named(u128::MAX / 2);
     let copied = OsString::from(format!("{}:1:player:instance", std::process::id()));
-    for (alert, first) in [
+    let cases = [
         (None, "instance"),
         (Some(elsewhere.as_path()), "applet"),
         (Some(swept.as_path()), "applet"),
         (Some(Path::new("garbage")), "applet"),
-    ] {
-        let mut env = vec![(WATCHER, copied.clone())];
+    ];
+    for (inherited, (alert, first)) in [true, false]
+        .into_iter()
+        .flat_map(|inherited| cases.map(|case| (inherited, case)))
+    {
+        let mut env: Vec<_> = inherited
+            .then(|| (WATCHER, copied.clone()))
+            .into_iter()
+            .collect();
         env.extend(alert.map(|alert| (ALERT, alert.into())));
         let mut game = Unfinished(Some(spawn(&exe, &home, "later exit", Stdio::null(), &env)));
         let stdout = waiting(game.child());
