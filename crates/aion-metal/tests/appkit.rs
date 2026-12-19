@@ -1431,8 +1431,13 @@ mod appkit {
         })?;
         ensure!(quit, "blocked drawable acquisition delayed quit");
         drop(held);
-        for (i, requested) in [VSync::Off, VSync::On, VSync::Off].into_iter().enumerate() {
-            if i != 0 {
+        for (toggle, requested) in [
+            (false, VSync::Off),
+            (true, VSync::On),
+            (false, VSync::On),
+            (true, VSync::Off),
+        ] {
+            if toggle {
                 app.postEvent_atStart(&key(NSEventType::KeyDown, 0, 11., "", 0x64), false);
                 drain_until_sentinel(&app, window, SENTINEL_POSTED, |event| {
                     assert!(!matches!(
@@ -1466,7 +1471,7 @@ mod appkit {
                 player.draw_if_ready(|_| anyhow::bail!("duplicate opportunity"))?
                     == DrawOutcome::Idle
             );
-            if requested.enabled() {
+            if toggle && requested.enabled() {
                 window.display_changed();
                 ns.setContentSize(NSSize::new(363., 209.));
                 window.poll(|_| {});

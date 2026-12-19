@@ -1,5 +1,5 @@
 use super::super::*;
-use aion_present::display::{TOGGLE_KEY, VSync};
+use aion_present::display::TOGGLE_KEY;
 use objc2_app_kit::NSWindowDelegate;
 use objc2_foundation::NSNotification;
 
@@ -7,7 +7,7 @@ use objc2_foundation::NSNotification;
 pub(in crate::window) struct State {
     revision: Cell<u64>,
     changed: Cell<bool>,
-    current: Cell<Option<VSync>>,
+    attached: Cell<bool>,
     toggle: Cell<bool>,
 }
 
@@ -75,15 +75,11 @@ impl ViewEvents {
     }
 
     pub(in crate::window) fn attached(&self) -> bool {
-        self.ivars().current.get().is_some()
+        self.ivars().attached.get()
     }
 
-    pub(in crate::window) fn sync_enabled(&self) -> bool {
-        self.ivars().current.get().is_some_and(VSync::enabled)
-    }
-
-    pub(super) fn set(&self, value: Option<VSync>) {
-        self.ivars().current.set(value);
+    pub(super) fn set_attached(&self, attached: bool) {
+        self.ivars().attached.set(attached);
         self.ivars().toggle.set(false);
     }
 

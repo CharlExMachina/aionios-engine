@@ -762,6 +762,11 @@ impl Screen {
         let view_events = player::ViewEvents::install(mtm, &window);
         let view = NSView::initWithFrame(NSView::alloc(mtm), rect);
         let layer = CAMetalLayer::new();
+        layer.setMaximumDrawableCount(DRAWABLES);
+        layer.setAllowsNextDrawableTimeout(false);
+        layer.setDisplaySyncEnabled(false);
+        layer.setFramebufferOnly(false);
+        layer.setOpaque(true);
         layer.setContentsScale(window.backingScaleFactor());
         view.setWantsLayer(true);
         view.setLayer(Some(&layer));
@@ -792,7 +797,6 @@ impl Screen {
         let l = &self.layer;
         l.setDevice(Some(&gpu.device));
         l.setPixelFormat(c.format().metal());
-        l.setFramebufferOnly(false);
         if l.wantsExtendedDynamicRangeContent() != c.edr() {
             l.setWantsExtendedDynamicRangeContent(c.edr());
         }
@@ -800,12 +804,8 @@ impl Screen {
             c.color_space().name(),
         )));
         l.setColorspace(space.as_deref());
-        l.setMaximumDrawableCount(DRAWABLES);
         l.setDrawableSize(CGSize::new(f64::from(c.width()), f64::from(c.height())));
-        l.setAllowsNextDrawableTimeout(false);
-        l.setDisplaySyncEnabled(self.view_events.sync_enabled());
         self.view_events.invalidate();
-        l.setOpaque(true);
         self.format.set(Some((c.format(), gpu.id)));
     }
 

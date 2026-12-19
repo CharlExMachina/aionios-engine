@@ -41,7 +41,7 @@ impl Window {
                 );
                 let removal = Removal::watch(gpu)?;
                 let settings = Settings::open(app_id);
-                s.view_events.set(Some(VSync::Off));
+                s.view_events.set_attached(true);
                 if let Some(dev) = aion_build::dev() {
                     feedback.put(dev, Feedback::default());
                 }
@@ -80,7 +80,7 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.link = None;
         if let Host::Screen(s) = &*self.host {
-            s.view_events.set(None);
+            s.view_events.set_attached(false);
             s.layer.setDisplaySyncEnabled(false);
             if objc2::available!(macos = 11.0) {
                 s.window.setSubtitle(ns_string!(""));
@@ -160,7 +160,6 @@ impl Player {
         );
         self.link = None;
         s.layer.setDisplaySyncEnabled(requested.enabled());
-        s.view_events.set(Some(requested));
         if plan.path == Path::DisplayLink {
             self.link = Some(Link::start(s));
         }
