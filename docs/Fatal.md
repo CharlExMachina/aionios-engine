@@ -124,7 +124,7 @@ Fatal means a non-zero exit, whatever caused it. Recoverable faults are values a
 
 ## Guard
 
-`aion-check build <artifact> <dev|production>` requires `aionios-fatal 1` in a Mach-O executable inside `<App>.app/Contents/MacOS/`, and in every architecture slice of a universal one ([Check C12](Build.md#check-c12)). It looks for the bundle in the path as given, resolved against the working folder, in the same file name in the folder that path resolves to and in the path the file system resolves the file to, so neither a symbolic link nor another casing of the bundle's folders hides a player, and neither does a link inside a bundle to a file elsewhere reached through a linked folder. A finding names the artifact as given. A game's packaging already runs that scan on the executable it is about to ship, so a player without the fatal path cannot ship.
+`aion-check build <artifact> <dev|production|review>` requires `aionios-fatal 1` in a Mach-O executable inside `<App>.app/Contents/MacOS/`, and in every architecture slice of a universal one ([Check C12](Build.md#check-c12)). It looks for the bundle in the path as given, resolved against the working folder, in the same file name in the folder that path resolves to and in the path the file system resolves the file to, so neither a symbolic link nor another casing of the bundle's folders hides a player, and neither does a link inside a bundle to a file elsewhere reached through a linked folder. A finding names the artifact as given. A game's packaging already runs that scan on the executable it is about to ship, so a player without the fatal path cannot ship.
 
 ## Tests
 
