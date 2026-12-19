@@ -24,6 +24,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod mirror;
+
 const MARK: &str = "aionios-fatal 1";
 const WATCHER: &str = "AIONIOS_FATAL_WATCHER";
 const LOG: &str = "AIONIOS_FATAL_LOG";
@@ -77,6 +79,7 @@ const REVEAL: &str = "Show Log";
 static START: extern "C" fn() = start;
 
 extern "C" fn start() {
+    mirror::resolve();
     let alert = std::env::var_os(ALERT);
     if alert.is_some() {
         forget(ALERT);
@@ -190,8 +193,18 @@ fn shares_stdout(audience: Audience) -> bool {
     audience == Audience::Log
 }
 
-fn redirects_stderr(audience: Audience) -> bool {
-    matches!(audience, Audience::Log | Audience::Player)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Capture {
+    Redirect,
+    Mirror,
+}
+
+fn capture(audience: Audience) -> Option<Capture> {
+    match audience {
+        Audience::Stderr => None,
+        Audience::Log | Audience::Player => Some(Capture::Redirect),
+        Audience::Launcher => Some(Capture::Mirror),
+    }
 }
 
 fn stream(fd: BorrowedFd<'_>) -> Stream {
@@ -556,8 +569,11 @@ fn arm(first: First) {
         let _ = writeln!(&saved.file, "{MARK}: no watcher, so no ending follows: {e}");
     }
     if let Some(saved) = saved {
-        let onto_stderr = redirects_stderr(audience) && point_stderr_at(&saved.file).is_ok();
-        report_panics_with_backtraces(saved.file, onto_stderr);
+        let captured = capture(audience).filter(|capture| match capture {
+            Capture::Redirect => point_stderr_at(&saved.file).is_ok(),
+            Capture::Mirror => mirror::STDERR.arm(&saved.file).is_ok(),
+        });
+        report_panics_with_backtraces(saved.file, captured);
     }
 }
 
@@ -617,12 +633,18 @@ fn point_stderr_at(log: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn report_panics_with_backtraces(log: File, onto_stderr: bool) {
+fn report_panics_with_backtraces(log: File, captured: Option<Capture>) {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let before = mirror::STDERR.copied();
         report(info);
+        let kept = match captured {
+            Some(Capture::Redirect) => true,
+            Some(Capture::Mirror) => mirror::STDERR.copied() != before,
+            None => false,
+        };
         let mut log = &log;
-        if !onto_stderr {
+        if !kept {
             let _ = writeln!(log, "{info}");
         }
         let _ = writeln!(log, "{}", Backtrace::force_capture());
@@ -1204,9 +1226,11 @@ pub fn fatal_alert(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::{Cell, RefCell};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Scratch(PathBuf);
 
@@ -1276,18 +1300,19 @@ mod tests {
 
     #[test]
     fn each_audience_gets_its_duties_and_an_alert_needs_no_log() {
+        let (redirect, mirror) = (Some(Capture::Redirect), Some(Capture::Mirror));
         for (audience, log, with_log, without_log, alert, stdout, stderr) in [
-            (Audience::Stderr, false, false, false, false, false, false),
-            (Audience::Log, true, true, false, false, true, true),
-            (Audience::Player, true, true, true, true, false, true),
-            (Audience::Launcher, true, true, true, true, false, false),
+            (Audience::Stderr, false, false, false, false, false, None),
+            (Audience::Log, true, true, false, false, true, redirect),
+            (Audience::Player, true, true, true, true, false, redirect),
+            (Audience::Launcher, true, true, true, true, false, mirror),
         ] {
             assert_eq!(logged(audience), log, "{audience:?}");
             assert_eq!(watched(audience, true), with_log, "{audience:?}");
             assert_eq!(watched(audience, false), without_log, "{audience:?}");
             assert_eq!(alerts(audience), alert, "{audience:?}");
             assert_eq!(shares_stdout(audience), stdout, "{audience:?}");
-            assert_eq!(redirects_stderr(audience), stderr, "{audience:?}");
+            assert_eq!(capture(audience), stderr, "{audience:?}");
         }
     }
 
@@ -2696,5 +2721,86 @@ mod tests {
                 assert!(line.ends_with(fragment), "{unit} {pad}");
             }
         }
+    }
+
+    struct Counted;
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe impl GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if COUNTING.with(Cell::get) {
+                ALLOCATED.fetch_add(1, Ordering::Relaxed);
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTED: Counted = Counted;
+
+    fn allocations(run: impl FnOnce()) -> usize {
+        let before = ALLOCATED.load(Ordering::Relaxed);
+        COUNTING.set(true);
+        run();
+        COUNTING.set(false);
+        ALLOCATED.load(Ordering::Relaxed) - before
+    }
+
+    #[test]
+    fn a_mirror_copies_after_the_header_and_empties_its_body_past_its_bound_without_allocating() {
+        let home = scratch("mirror");
+        let path = home.join("run.log");
+        let log = place(&path, b"aionios-fatal 1\n\n", true).unwrap();
+        let mirror = mirror::Mirror::new(16);
+        mirror.copy([b"unarmed\n".as_slice()], 8);
+        mirror.arm(&log).unwrap();
+        let copied = allocations(|| mirror.copy([b"0123456789".as_slice()], 10));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "aionios-fatal 1\n\n0123456789"
+        );
+        let emptied = allocations(|| {
+            mirror.copy([b"ab".as_slice(), b"".as_slice(), b"cdef\n".as_slice()], 7)
+        });
+        assert_eq!((copied, emptied), (0, 0));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "aionios-fatal 1\n\n[10 bytes cut]\nabcdef\n"
+        );
+        mirror.copy([b"0123456789abcde\n".as_slice()], 16);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "aionios-fatal 1\n\n[17 bytes cut]\n0123456789abcde\n"
+        );
+        drop(log);
+        assert!(
+            ours(&File::open(&path).unwrap(), Leftover::Run),
+            "the header stays"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_errno_as_the_write_left_it() {
+        let home = scratch("errno");
+        let path = home.join("run.log");
+        fs::write(&path, "aionios-fatal 1\n\n").unwrap();
+        let mirror = mirror::Mirror::new(16);
+        mirror.arm(&File::open(&path).unwrap()).unwrap();
+        assert!(File::open(home.join("missing")).is_err());
+        mirror.copy([b"0123456789abcdef!".as_slice()], 17);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "aionios-fatal 1\n\n");
     }
 }
