@@ -41,6 +41,7 @@ pub(crate) const OFFSCREEN_STRINGS: &[&str] = &[
 pub(crate) const PLAYER_STRINGS: &[&str] = &["aionios-fatal 1"];
 pub(crate) const PLAYER_DIRS: &[&str] = &["MacOS", "Contents"];
 pub(crate) const PLAYER_BUNDLE: &str = ".app";
+pub(crate) const PROJECT_NOTES: &str = "Contents/Resources/project-notes.json";
 pub(crate) const FAT_32: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
 pub(crate) const FAT_64: [u8; 4] = [0xca, 0xfe, 0xba, 0xbf];
 pub(crate) const MACH_O_MAGICS: &[[u8; 4]] = &[

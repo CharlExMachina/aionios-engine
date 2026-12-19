@@ -47,7 +47,7 @@ fn bundled(binary: &Path, app: &Path, name: &str) -> PathBuf {
 
 #[test]
 fn a_production_window_client_holds_no_label_or_offscreen_code() {
-    let dev = common::client(true, "label-code").bin("label");
+    let dev = common::client(true).bin("label");
     let bytes = fs::read(&dev).unwrap();
     assert_eq!(
         held(&bytes, LABEL_CODE),
@@ -60,7 +60,7 @@ fn a_production_window_client_holds_no_label_or_offscreen_code() {
         "the dev client opens offscreen for a Cargo test"
     );
     assert_eq!(scan_build(&dev, Build::Dev).unwrap(), []);
-    let production = common::client(false, "label-code").bin("label");
+    let production = common::client(false).bin("label");
     let bytes = fs::read(&production).unwrap();
     assert_eq!(held(&bytes, LABEL_CODE), [] as [&str; 0]);
     assert_eq!(held(&bytes, OFFSCREEN_CODE), [] as [&str; 0]);
@@ -74,7 +74,7 @@ fn every_client_carries_the_fatal_path_and_passes_the_player_scan_in_a_bundle() 
         (true, Build::Dev, &["label"][..]),
         (false, Build::Production, &["label", "die"][..]),
     ] {
-        let built = common::client(dev, "fatal-marks");
+        let built = common::client(dev);
         for binary in [built.bin("label"), built.bin("die")] {
             assert_eq!(
                 held(&fs::read(&binary).unwrap(), FATAL_CODE),

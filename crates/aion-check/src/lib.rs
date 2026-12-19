@@ -177,6 +177,7 @@ pub fn reach(root: &Path, repo: Repo, coverage: &[PathBuf]) -> Result<Vec<Findin
 pub enum Build {
     Dev,
     Production,
+    Review,
 }
 
 fn holds(bytes: &[u8], text: &[u8]) -> bool {
@@ -229,16 +230,22 @@ fn named_in_place(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
-fn player(artifact: &Path, bytes: &[u8]) -> bool {
-    let given = resolved(artifact);
-    let named = named_in_place(artifact);
-    policy::MACH_O_MAGICS
+fn bundle(artifact: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    if !policy::MACH_O_MAGICS
         .iter()
         .any(|magic| bytes.starts_with(magic))
-        && [Some(given), named, artifact.canonicalize().ok()]
-            .iter()
-            .flatten()
-            .any(|path| bundled(path))
+    {
+        return None;
+    }
+    [
+        Some(resolved(artifact)),
+        named_in_place(artifact),
+        artifact.canonicalize().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| bundled(path))
+    .and_then(|path| path.ancestors().nth(3).map(Path::to_path_buf))
 }
 
 fn word(bytes: &[u8], at: usize, wide: bool) -> Option<usize> {
@@ -271,34 +278,49 @@ pub fn scan_build(artifact: &Path, build: Build) -> Result<Vec<Finding>, Error> 
         path: artifact.to_path_buf(),
         error,
     })?;
-    let player = player(artifact, &bytes);
-    let production = build == Build::Production;
-    Ok([
+    let bundle = bundle(artifact, &bytes);
+    let dev = build == Build::Dev;
+    let marks: Vec<(Mark, &str)> = [
         (policy::DEV_STRINGS, Mark::Dev),
         (policy::OFFSCREEN_STRINGS, Mark::Offscreen),
         (policy::PLAYER_STRINGS, Mark::Player),
     ]
     .into_iter()
-    .flat_map(|(texts, mark)| texts.iter().map(move |text| (mark, text)))
-    .zip(1..)
-    .filter(|((mark, text), _)| {
-        let held = holds(&bytes, text.as_bytes());
-        match mark {
-            Mark::Dev => held == production,
-            Mark::Offscreen => held && production,
-            Mark::Player => {
-                player
-                    && !slices(&bytes)
-                        .is_some_and(|all| all.iter().all(|slice| holds(slice, text.as_bytes())))
+    .flat_map(|(texts, mark)| texts.iter().map(move |text| (mark, *text)))
+    .collect();
+    let notes = marks.len() as u32 + 1;
+    let mut found: Vec<u32> = marks
+        .into_iter()
+        .zip(1..)
+        .filter(|((mark, text), _)| {
+            let held = holds(&bytes, text.as_bytes());
+            match mark {
+                Mark::Dev => held != dev,
+                Mark::Offscreen => held && !dev,
+                Mark::Player => {
+                    bundle.is_some()
+                        && !slices(&bytes).is_some_and(|all| {
+                            all.iter().all(|slice| holds(slice, text.as_bytes()))
+                        })
+                }
             }
-        }
-    })
-    .map(|(_, line)| Finding {
-        rule: Rule::Build,
-        path: artifact.to_path_buf(),
-        line,
-    })
-    .collect())
+        })
+        .map(|(_, line)| line)
+        .collect();
+    if let Some(app) = &bundle
+        && !dev
+        && app.join(policy::PROJECT_NOTES).is_file() != (build == Build::Review)
+    {
+        found.push(notes);
+    }
+    Ok(found
+        .into_iter()
+        .map(|line| Finding {
+            rule: Rule::Build,
+            path: artifact.to_path_buf(),
+            line,
+        })
+        .collect())
 }
 
 pub fn scan_wasm(module: &Path) -> Result<Vec<Finding>, Error> {

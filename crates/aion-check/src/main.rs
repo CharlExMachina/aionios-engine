@@ -14,6 +14,7 @@ fn build(word: &str) -> Option<Build> {
     match word {
         "dev" => Some(Build::Dev),
         "production" => Some(Build::Production),
+        "review" => Some(Build::Review),
         _ => None,
     }
 }
@@ -59,7 +60,7 @@ fn main() -> ExitCode {
         }
         None => {
             eprintln!(
-                "usage: aion-check <root> <engine|game> [built-dir]\n       aion-check reach <root> <engine|game> <llvm-cov.json>...\n       aion-check build <artifact> <dev|production>"
+                "usage: aion-check <root> <engine|game> [built-dir]\n       aion-check reach <root> <engine|game> <llvm-cov.json>...\n       aion-check build <artifact> <dev|production|review>"
             );
             ExitCode::from(2)
         }

@@ -2690,6 +2690,31 @@ fn c12_build_artifacts() {
     let kept = placed("Kept.app/Contents/MacOS/game", &watched);
     assert_eq!(found(&kept, Build::Production), [] as [u32; 0]);
     assert_eq!(found(&kept, Build::Dev), [1, 2, 3]);
+    assert_eq!(found(&kept, Build::Review), [8]);
+    let reviewed = placed("Review.app/Contents/MacOS/game", &watched);
+    placed("Review.app/Contents/Resources/project-notes.json", b"{}");
+    assert_eq!(found(&reviewed, Build::Production), [8]);
+    assert_eq!(found(&reviewed, Build::Review), [] as [u32; 0]);
+    assert_eq!(found(&reviewed, Build::Dev), [1, 2, 3]);
+    assert_eq!(found(&dev, Build::Review), [1, 2, 3]);
+    assert_eq!(found(&production, Build::Review), [] as [u32; 0]);
+    for (kind, code, report) in [
+        (
+            "production",
+            Some(1),
+            "C12\tReview.app/Contents/MacOS/game\t8\n",
+        ),
+        ("review", Some(0), "C1\t0\n"),
+    ] {
+        let scanned = Command::new(env!("CARGO_BIN_EXE_aion-check"))
+            .args(["build", "Review.app/Contents/MacOS/game", kind])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(scanned.status.code(), code, "{scanned:?}");
+        let text = String::from_utf8(scanned.stdout).unwrap();
+        assert!(text.starts_with(report), "{kind}: {text}");
+    }
     for path in [
         "loose/game",
         "Res.app/Contents/Resources/game",

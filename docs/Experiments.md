@@ -4,7 +4,7 @@ Use an experiment when several versions of the same game are worth playing. A ga
 
 ## Try the sample
 
-The [Bonus Run adapter](../crates/aionios-cli/tests/experiments/bonus.rs) plays the same six ring pickups and misses under two scoring rules. The [CLI test](../crates/aionios-cli/tests/experiments.rs) copies [its project](../crates/aionios-cli/tests/experiments/aionios.json) to a scratch directory, launches itself as that project's adapter and exercises the whole CLI, including a second edition and a rollback.
+The [Bonus Run adapter](../crates/aionios-cli/tests/experiments/bonus.rs) plays the same six ring pickups and misses under two scoring rules. The [CLI test](../crates/aionios-cli/tests/experiments.rs) copies [its project](../crates/aionios-cli/tests/experiments/aionios.json) to a scratch directory, launches itself as that project's adapter and exercises the whole CLI, including a second edition, a rollback and a second Git checkout that prepares the same session from the committed notes and picks up a pulled one. CI runs it on Linux.
 
 ```sh
 cargo test --locked -p aionios-cli --features experiments --test experiments
@@ -32,7 +32,7 @@ Commit the experiment catalog, game sources and chosen evaluations to the game r
 
 - `list` reports each target's `players`. A headless target can leave this list empty.
 - `open NAME --player web --prepare` builds without opening a window. Agents get absolute `path` and optional `inline` paths, a session identifier, player name, evaluation count and reproduction count. Default opening uses the game’s automatic player selection. The system accepting an open request does not guarantee a rendered frame.
-- The package is private to the checkout. Keep it in an ignored build directory. Use a separate build for distribution so it contains no project feedback.
+- The package is private to the checkout. Keep it in an ignored build directory. Use a separate build for distribution so it contains no project feedback. A native player bundle carries the notes at `Contents/Resources/project-notes.json`. Its packaging runs `aion-check build <executable> review`, and every other packaging path runs the production scan, which refuses a bundle that carries them ([Check C12](Build.md#check-c12)).
 - `history NAME` reads recorded reviews. Blind entries require `--reveal` to display the notes. Reviews from earlier editions stay in history. Their checksums are verified, and only reviews of the active edition can be exported.
 - The session identifier is a digest of the engine revision, the catalog identity, the decision head and the IDs of the active edition's evaluations. An evaluation ID is a digest of its full contents, so any change to the feedback gives a new session.
 - On macOS an application bundle always opens as a new instance, so a running player with other evaluations is never reused. On Windows the returned paths drop the `\\?\` prefix when the plain spelling names the same file.
