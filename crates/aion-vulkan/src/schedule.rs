@@ -16,7 +16,7 @@ pub(crate) struct Schedule {
     phase: Phase,
     attempt: u64,
     pub latest: u64,
-    pub epoch_start: u64,
+    last_shown: u64,
 }
 
 impl Schedule {
@@ -26,7 +26,7 @@ impl Schedule {
             phase: Phase::Free,
             attempt: 0,
             latest: 0,
-            epoch_start: 1,
+            last_shown: 0,
         }
     }
 
@@ -63,8 +63,17 @@ impl Schedule {
         if ticket != self.driver.ticket() || !self.driver.apply(plan, None) {
             return false;
         }
-        self.epoch_start = self.latest + 1;
+        self.last_shown = self.latest;
         self.driver.grant(self.driver.ticket());
+        true
+    }
+
+    pub fn shown(&mut self, frame: u64, refresh_ns: Option<u64>) -> bool {
+        if self.driver.status().pending || frame <= self.last_shown {
+            return false;
+        }
+        self.last_shown = frame;
+        self.driver.refresh(refresh_ns);
         true
     }
 
@@ -226,6 +235,30 @@ mod tests {
         s.driver.request_redraw();
         s.callback(shown);
         assert!(s.next((40, 20)).is_none());
+    }
+
+    #[test]
+    fn late_feedback_cannot_restore_a_previous_refresh_period() {
+        let mut s = setup(VSync::Off);
+        for _ in 0..3 {
+            s.driver.request_redraw();
+            acquire(&mut s);
+            s.capacity(true, None);
+            s.submit();
+            s.retire(false);
+        }
+        assert!(s.shown(2, Some(12)));
+        assert!(!s.shown(1, Some(15)));
+        assert_eq!(
+            s.driver.status().active.as_ref().unwrap().refresh_ns,
+            Some(12)
+        );
+        s.driver.invalidate();
+        assert!(!s.shown(3, Some(13)));
+        assert!(s.next((10, 10)).is_some());
+        assert!(s.configured(plan(VSync::Off)));
+        assert!(!s.shown(3, Some(13)));
+        assert_eq!(s.driver.status().active.as_ref().unwrap().refresh_ns, None);
     }
 
     #[test]

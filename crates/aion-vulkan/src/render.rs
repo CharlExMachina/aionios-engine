@@ -1,4 +1,6 @@
-use crate::{Capture, Error, Lighting, Target, Vertex, diagnostics::Diagnostics, window::Endpoint};
+use crate::{
+    Error, Lighting, Readback, Target, Vertex, diagnostics::Diagnostics, window::Endpoint,
+};
 use aion_present::{
     FrameTime,
     display::{Plan, Ticket, VSync},
@@ -9,7 +11,7 @@ use device::{Device, Owned};
 use pipeline::Pipeline;
 use resources::Buffer;
 use std::{mem::size_of_val, ptr, time::Instant};
-use swap::Swap;
+use swap::{Retired, Swap};
 
 macro_rules! vk {
     ($table:expr, $name:ident) => {
@@ -60,19 +62,48 @@ pub(crate) struct Configuration {
     pub transfer: bool,
 }
 
+#[derive(Debug)]
 struct Acquired {
     index: u32,
     suboptimal: bool,
 }
 
+fn acquisition(result: VkResult, index: u32) -> Result<Option<Acquired>, Error> {
+    let suboptimal = match result {
+        VkResult::NOT_READY | VkResult::TIMEOUT => return Ok(None),
+        VkResult::SUBOPTIMAL_KHR => true,
+        other => {
+            check(other, "vkAcquireNextImageKHR")?;
+            false
+        }
+    };
+    Ok(Some(Acquired { index, suboptimal }))
+}
+
+fn present_result(
+    result: VkResult,
+    suboptimal: bool,
+    cancel: impl FnOnce(),
+) -> Result<bool, Error> {
+    match result {
+        VkResult::SUCCESS => Ok(suboptimal),
+        VkResult::SUBOPTIMAL_KHR => Ok(true),
+        other => {
+            cancel();
+            check(other, "vkQueuePresentKHR").map(|()| suboptimal)
+        }
+    }
+}
+
 pub(crate) struct Submission {
     pub reconfigure: bool,
-    pub capture: Option<Capture>,
+    pub readback: Option<Readback>,
     pub timing: Option<FrameTime>,
 }
 
 pub(crate) struct Renderer {
     swap: Option<Swap>,
+    retired: Vec<Retired>,
     pipeline: Option<Pipeline>,
     vertices: Buffer,
     vertex_count: u32,
@@ -104,6 +135,7 @@ impl Renderer {
         mesh.write(vertices);
         Ok(Self {
             swap: None,
+            retired: Vec::new(),
             pipeline: None,
             vertices: mesh,
             vertex_count: vertices.len() as u32,
@@ -133,7 +165,10 @@ impl Renderer {
         self.retire()?;
         let swap = self
             .device
-            .swap(size, request, self.swap.take(), self.diagnostics)?;
+            .swap(size, request, self.swap.as_ref(), self.diagnostics)?;
+        if let Some(previous) = self.swap.take().and_then(Swap::retire) {
+            self.retired.push(previous);
+        }
         if self
             .pipeline
             .as_ref()
@@ -170,18 +205,19 @@ impl Renderer {
                 &mut index,
             )
         };
-        if result == VkResult::NOT_READY || result == VkResult::TIMEOUT {
+        let Some(acquired) = acquisition(result, index)? else {
             return Ok((false, None, timing));
-        }
-        let suboptimal = result == VkResult::SUBOPTIMAL_KHR;
-        if !suboptimal {
-            check(result, "vkAcquireNextImageKHR")?;
-        }
+        };
         self.device.wait(self.available.raw)?;
         let span = sample.map(|start| start.elapsed().as_nanos() as u64);
         self.device.reset(self.available.raw)?;
-        swap.attachments[index as usize].retire(&self.device)?;
-        self.acquired = Some(Acquired { index, suboptimal });
+        let attachment = &mut swap.attachments[index as usize];
+        if attachment.pending {
+            attachment.retire(&self.device)?;
+            attachment.pending = false;
+            self.retired.clear();
+        }
+        self.acquired = Some(acquired);
         Ok((true, span, timing))
     }
 
@@ -237,26 +273,21 @@ impl Renderer {
         let queue_present = vk!(device.d, vkQueuePresentKHR);
         let requests = endpoint.arm(id, swap.plan.pacing.needs_callback().then_some(ticket));
         let result = unsafe { queue_present(device.queue, &present) };
-        attachment.pending = attachment.present.is_some()
-            && matches!(
-                result,
-                VkResult::SUCCESS
-                    | VkResult::SUBOPTIMAL_KHR
-                    | VkResult::ERROR_OUT_OF_DATE_KHR
-                    | VkResult::ERROR_SURFACE_LOST_KHR
-            );
-        let reconfigure = suboptimal || result == VkResult::SUBOPTIMAL_KHR;
-        if !matches!(result, VkResult::SUCCESS | VkResult::SUBOPTIMAL_KHR) {
-            endpoint.cancel(requests);
-            check(result, "vkQueuePresentKHR")?;
-        }
+        attachment.pending = matches!(
+            result,
+            VkResult::SUCCESS
+                | VkResult::SUBOPTIMAL_KHR
+                | VkResult::ERROR_OUT_OF_DATE_KHR
+                | VkResult::ERROR_SURFACE_LOST_KHR
+        );
+        let reconfigure = present_result(result, suboptimal, || endpoint.cancel(requests))?;
         self.current = (self.current + 1) % 2;
         let mut timing = None;
-        let capture = if let Some((dev, buffer)) = &frame.readback {
+        let readback = if let Some((dev, buffer)) = &frame.readback {
             device.wait(frame.submitted.raw)?;
             let rgba = buffer.rgba(*dev, swap.format == VkFormat::B8G8R8A8_SRGB);
             timing = device.timing(frame)?;
-            Some(Capture {
+            Some(Readback {
                 frame: id,
                 size: (swap.extent.width, swap.extent.height),
                 rgba,
@@ -266,7 +297,7 @@ impl Renderer {
         };
         Ok(Submission {
             reconfigure,
-            capture,
+            readback,
             timing,
         })
     }
@@ -275,5 +306,55 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         let _ = self.retire();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_signals_and_reconfiguration_have_distinct_outcomes() {
+        for result in [VkResult::NOT_READY, VkResult::TIMEOUT] {
+            assert!(acquisition(result, 0).unwrap().is_none());
+        }
+        for (result, suboptimal) in [(VkResult::SUCCESS, false), (VkResult::SUBOPTIMAL_KHR, true)] {
+            let image = acquisition(result, 4).unwrap().unwrap();
+            assert_eq!(image.index, 4);
+            assert_eq!(image.suboptimal, suboptimal);
+            for (present, refresh) in [
+                (VkResult::SUCCESS, suboptimal),
+                (VkResult::SUBOPTIMAL_KHR, true),
+            ] {
+                assert_eq!(
+                    present_result(present, image.suboptimal, || panic!(
+                        "cancelled a valid frame"
+                    ))
+                    .unwrap(),
+                    refresh
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_presents_cancel_requests_and_preserve_the_cause() {
+        for result in [
+            VkResult::ERROR_DEVICE_LOST,
+            VkResult::ERROR_SURFACE_LOST_KHR,
+            VkResult::ERROR_OUT_OF_DATE_KHR,
+        ] {
+            let mut cancellations = 0;
+            let error = present_result(result, true, || cancellations += 1).unwrap_err();
+            assert_eq!(cancellations, 1);
+            for e in [error, acquisition(result, 2).unwrap_err()] {
+                assert!(matches!(
+                    (result, e),
+                    (VkResult::ERROR_DEVICE_LOST, Error::DeviceLost)
+                        | (VkResult::ERROR_SURFACE_LOST_KHR, Error::SurfaceLost)
+                        | (VkResult::ERROR_OUT_OF_DATE_KHR, Error::OutOfDate)
+                ));
+            }
+        }
     }
 }

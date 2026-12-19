@@ -192,7 +192,7 @@ impl Device {
         frame.instances.write(&target.instances);
         frame.readback = if let Some(dev) = target.readback {
             if !job.swap.transfer {
-                return Err(Error::CaptureUnavailable);
+                return Err(Error::ReadbackUnavailable(dev));
             }
             let bytes = (extent.width as usize)
                 .checked_mul(extent.height as usize)

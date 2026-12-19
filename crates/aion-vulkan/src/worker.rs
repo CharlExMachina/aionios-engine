@@ -75,10 +75,8 @@ impl Backend {
     }
 
     fn handle(&mut self, command: Command) -> Result<Reply, Error> {
-        let configuring = matches!(command, Command::Configure(..));
         match self.run(command) {
             Err(Error::NoExtent) => Ok(Reply::Dormant),
-            Err(Error::OutOfDate) if configuring => Ok(Reply::Dormant),
             Err(Error::OutOfDate) => Ok(Reply::Reconfigure),
             Err(e @ (Error::DeviceLost | Error::SurfaceLost)) if !self.recovering => {
                 self.renderer = None;

@@ -18,7 +18,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use window::Window;
 use worker::{Command, Reply, Worker};
 
-pub use diagnostics::{Capture, Metrics};
+pub use diagnostics::{Metrics, PresentationInterval, Readback};
 pub use scene::{Instance, Lighting, Material, Target, Vertex};
 pub use window::{Button, HostEvent};
 
@@ -45,8 +45,8 @@ pub enum Error {
     Capacity,
     Worker,
     Io(std::io::Error),
-    CaptureUnavailable,
-    Probe,
+    ReadbackUnavailable(Dev),
+    Probe(Dev),
 }
 
 impl From<std::io::Error> for Error {
@@ -77,8 +77,8 @@ impl fmt::Display for Error {
             Self::Capacity => f.write_str("scene exceeds the frame buffer capacity"),
             Self::Worker => f.write_str("the Vulkan worker stopped"),
             Self::Io(e) => e.fmt(f),
-            Self::CaptureUnavailable => f.write_str("the surface does not support readback"),
-            Self::Probe => f.write_str("unknown Vulkan probe"),
+            Self::ReadbackUnavailable(_) => f.write_str("the surface does not support readback"),
+            Self::Probe(_) => f.write_str("unknown Vulkan probe"),
         }
     }
 }
@@ -95,7 +95,7 @@ pub struct Host {
     target: Target,
     diagnostics: Diagnostics,
     metrics: Metrics,
-    capture: Option<Capture>,
+    readback: Option<Readback>,
 }
 
 fn optional(id: &str, selected: Option<&str>, reason: &str) -> Capability {
@@ -130,7 +130,8 @@ impl Host {
         }
         let settings = Settings::open(app_id);
         let diagnostics = Diagnostics::open()?;
-        let window = Window::open(app_id, title, size)?;
+        let debug = diagnostics.dev.map(|dev| aion_build::title(dev, title));
+        let window = Window::open(app_id, debug.as_deref().unwrap_or(title), size)?;
         let worker = Worker::open(window.endpoint(), vertices, lighting, diagnostics)?;
         let mut schedule = Schedule::new(settings.vsync());
         schedule.driver.set_visible(window.visible());
@@ -144,7 +145,7 @@ impl Host {
             name: String::new(),
             target: Target::default(),
             metrics: Metrics::default(),
-            capture: None,
+            readback: None,
         })
     }
 
@@ -181,8 +182,8 @@ impl Host {
     pub fn metrics(&self, _: Dev) -> &Metrics {
         &self.metrics
     }
-    pub fn take_capture(&mut self, _: Dev) -> Option<Capture> {
-        self.capture.take()
+    pub fn take_readback(&mut self, _: Dev) -> Option<Readback> {
+        self.readback.take()
     }
 
     fn start(&mut self) -> Result<(), Error> {
@@ -200,7 +201,13 @@ impl Host {
     }
 
     fn report(&mut self, config: render::Configuration) {
+        self.metrics.configured();
         self.size = config.size;
+        if self.name != config.name
+            && let Some(dev) = self.diagnostics.dev
+        {
+            eprintln!("{}", aion_build::label(dev, &config.name));
+        }
         self.name = config.name;
         let driver = &mut self.schedule.driver;
         let timing = match self.window.clock() {
@@ -209,7 +216,7 @@ impl Host {
                 let mut record = optional(
                     feature::PRESENT_TIMING,
                     None,
-                    "The compositor clock differs from CLOCK_MONOTONIC. Only refresh, flags and discards are available.",
+                    "The compositor clock differs from CLOCK_MONOTONIC. Absolute presentation timestamps are unavailable.",
                 );
                 record.selected = Some("wp_presentation".into());
                 record
@@ -229,7 +236,7 @@ impl Host {
         driver.record(optional(
             "present_fences",
             config.present_fences.then_some("swapchain_maintenance1"),
-            "Presentation fences are unavailable. Retirement drains device work.",
+            "Presentation fences are unavailable. Reacquiring a presented image retires earlier chains.",
         ));
         if self.diagnostics.dev.is_some() {
             driver.record(optional(
@@ -271,6 +278,15 @@ impl Host {
                 timing,
             } => {
                 self.timing(timing);
+                if !available && self.diagnostics.dev.is_some() {
+                    self.metrics.unavailable += 1;
+                    self.diagnostics.trace(|_| {
+                        eprintln!(
+                            "Vulkan image unavailable count={}",
+                            self.metrics.unavailable
+                        )
+                    });
+                }
                 self.schedule.capacity(available, span);
             }
             Reply::Submitted(reply, target) => {
@@ -284,8 +300,8 @@ impl Host {
                         )
                     });
                     self.timing(reply.timing);
-                    if reply.capture.is_some() {
-                        self.capture = reply.capture;
+                    if reply.readback.is_some() {
+                        self.readback = reply.readback;
                     }
                 }
                 self.schedule.retire(reply.reconfigure);
@@ -334,12 +350,16 @@ impl Host {
         for callback in events.callbacks {
             self.schedule.callback(callback);
         }
-        for time in events.feedback {
-            if !time.discarded && !self.status().pending && time.frame >= self.schedule.epoch_start
-            {
-                self.schedule.driver.refresh(time.refresh_ns);
-            }
-            if self.diagnostics.dev.is_some() {
+        for window::Feedback { time, sample_ns } in events.feedback {
+            let current = !time.discarded && self.schedule.shown(time.frame, time.refresh_ns);
+            if let Some(dev) = self.diagnostics.dev {
+                if current {
+                    self.metrics
+                        .shown(dev, time.frame, self.window.clock(), sample_ns);
+                    if let Some(interval) = self.metrics.interval {
+                        self.diagnostics.trace(|_| eprintln!("Vulkan {interval:?}"));
+                    }
+                }
                 if time.discarded {
                     self.metrics.discarded += 1;
                 } else {

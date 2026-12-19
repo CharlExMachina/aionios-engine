@@ -1973,6 +1973,13 @@ fn c3_only_the_engine_vulkan_backend_takes_a_direct_dependency_on_vk_sys() {
     t.control(&[(path, &native), (source, usage)]);
     t.plant(
         &[
+            (path, &native.replace("../aion-vk-sys", "../external")),
+            (source, usage),
+        ],
+        &[(Rule::Unsafe, path, 11)],
+    );
+    t.plant(
+        &[
             (path, &native.replace("\"aion-vulkan\"", "\"renamed\"")),
             (source, usage),
         ],

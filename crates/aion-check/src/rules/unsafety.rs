@@ -208,7 +208,8 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
             && !(vulkan
                 && u.path == policy::VULKAN_MANIFEST
                 && d.name == policy::VK_SYS
-                && d.path.is_some()
+                && d.path.is_some_and(|(path, _)| path == "../aion-vk-sys")
+                && d.git.is_none()
                 && !d.workspace
                 && !d.inherit)
         {

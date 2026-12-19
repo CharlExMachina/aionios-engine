@@ -46,18 +46,24 @@ pub(crate) enum Callback {
     Capacity(Ticket, u64),
 }
 
+pub(crate) struct Feedback {
+    pub time: PresentTime,
+    pub sample_ns: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Events {
     pub input: Vec<HostEvent>,
     pub changed: bool,
     pub callbacks: Vec<Callback>,
-    pub feedback: Vec<PresentTime>,
+    pub feedback: Vec<Feedback>,
 }
 
 #[derive(Default)]
 struct State {
     events: Events,
     size: (u32, u32),
+    windowed_size: (u32, u32),
     configured: bool,
     suspended: bool,
     fullscreen: bool,
@@ -149,6 +155,7 @@ impl Window {
         let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).map_err(wayland)?;
         let mut state = State {
             size,
+            windowed_size: size,
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             relative_manager: globals.bind(&qh, 1..=1, ()).ok(),
             ..Default::default()
@@ -492,9 +499,10 @@ fn present_time(
     clock: Option<u32>,
     frame: u64,
     event: wp_presentation_feedback::Event,
-) -> Option<PresentTime> {
+) -> Option<Feedback> {
     use wp_presentation_feedback::{Event, Kind};
     let mut t = PresentTime::new(frame, TimeDomain::Monotonic, TimingSource::Compositor);
+    let mut sample_ns = None;
     match event {
         Event::Presented {
             tv_sec_hi,
@@ -504,12 +512,15 @@ fn present_time(
             flags,
             ..
         } => {
-            if clock == Some(1) && tv_nsec < 1_000_000_000 {
+            if clock.is_some() && tv_nsec < 1_000_000_000 {
                 let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
-                t.first_pixel_out_ns = secs
+                sample_ns = secs
                     .checked_mul(1_000_000_000)
                     .and_then(|base| base.checked_add(u64::from(tv_nsec)))
                     .filter(|n| *n > 0);
+                if clock == Some(1) {
+                    t.first_pixel_out_ns = sample_ns;
+                }
             }
             t.refresh_ns = (refresh != 0).then_some(u64::from(refresh));
             if let WEnum::Value(flags) = flags {
@@ -524,7 +535,7 @@ fn present_time(
         Event::Discarded => t.discarded = true,
         _ => return None,
     }
-    Some(t)
+    Some(Feedback { time: t, sample_ns })
 }
 
 impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u64> for State {
@@ -587,16 +598,6 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                 height,
                 states,
             } => {
-                let size = (
-                    u32::try_from(width)
-                        .ok()
-                        .filter(|w| *w != 0)
-                        .unwrap_or(state.size.0),
-                    u32::try_from(height)
-                        .ok()
-                        .filter(|h| *h != 0)
-                        .unwrap_or(state.size.1),
-                );
                 let has = |s: xdg_toplevel::State| {
                     states
                         .as_chunks::<4>()
@@ -606,6 +607,24 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                 };
                 let suspended = has(xdg_toplevel::State::Suspended);
                 let fullscreen = has(xdg_toplevel::State::Fullscreen);
+                let fallback = if fullscreen {
+                    state.size
+                } else {
+                    state.windowed_size
+                };
+                let size = (
+                    u32::try_from(width)
+                        .ok()
+                        .filter(|w| *w != 0)
+                        .unwrap_or(fallback.0),
+                    u32::try_from(height)
+                        .ok()
+                        .filter(|h| *h != 0)
+                        .unwrap_or(fallback.1),
+                );
+                if !fullscreen && !suspended {
+                    state.windowed_size = size;
+                }
                 state.events.changed |= state.size != size
                     || state.suspended != suspended
                     || state.fullscreen != fullscreen;
@@ -640,18 +659,15 @@ mod tests {
             seq_lo: 1,
             flags: WEnum::Value(Kind::Vsync | Kind::HwCompletion),
         };
-        let observed = present_time(Some(1), 8, shown()).unwrap();
+        let observed = present_time(Some(1), 8, shown()).unwrap().time;
         assert_eq!(observed.first_pixel_out_ns, Some(2_000_000_003));
         assert_eq!(observed.source, TimingSource::Compositor);
         assert!(observed.flags.vsync && observed.flags.hw_completion);
         assert_eq!(observed.refresh_ns, None);
-        assert_eq!(
-            present_time(Some(4), 8, shown())
-                .unwrap()
-                .first_pixel_out_ns,
-            None
-        );
-        let lost = present_time(Some(1), 9, Event::Discarded).unwrap();
+        let raw = present_time(Some(4), 8, shown()).unwrap();
+        assert_eq!(raw.time.first_pixel_out_ns, None);
+        assert_eq!(raw.sample_ns, Some(2_000_000_003));
+        let lost = present_time(Some(1), 9, Event::Discarded).unwrap().time;
         assert!(lost.discarded && lost.first_pixel_out_ns.is_none() && lost.ordered(None));
     }
 

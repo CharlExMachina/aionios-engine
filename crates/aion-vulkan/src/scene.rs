@@ -126,7 +126,7 @@ impl Target {
         Ok(())
     }
 
-    pub fn capture(&mut self, dev: Dev) {
+    pub fn readback(&mut self, dev: Dev) {
         self.readback = Some(dev);
     }
 

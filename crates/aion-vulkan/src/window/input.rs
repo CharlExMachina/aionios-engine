@@ -1,4 +1,5 @@
 use super::*;
+
 fn evdev_key(code: u32) -> Key {
     match code {
         1 => Key::Escape,
@@ -360,6 +361,74 @@ ignore_events!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_motion_follows_confirmed_locks_and_quit_needs_no_image() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(socket).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let qh = queue.handle();
+        let weak = connection.backend().downgrade();
+        let lock = zwp_locked_pointer_v1::ZwpLockedPointerV1::inert(weak.clone());
+        let relative = zwp_relative_pointer_v1::ZwpRelativePointerV1::inert(weak.clone());
+        let mut state = State {
+            locked: Some(lock.clone()),
+            ..Default::default()
+        };
+        let motion = |state: &mut State| {
+            let event = zwp_relative_pointer_v1::Event::RelativeMotion {
+                utime_hi: 0,
+                utime_lo: 9,
+                dx: 90.,
+                dy: 10.,
+                dx_unaccel: 5.,
+                dy_unaccel: -2.,
+            };
+            State::event(state, &relative, event, &(), &connection, &qh);
+        };
+        let capture = |state: &mut State, event| {
+            State::event(state, &lock, event, &(), &connection, &qh);
+        };
+        motion(&mut state);
+        assert!(state.events.input.is_empty());
+        capture(&mut state, zwp_locked_pointer_v1::Event::Locked);
+        motion(&mut state);
+        capture(&mut state, zwp_locked_pointer_v1::Event::Unlocked);
+        motion(&mut state);
+        state.unlock();
+        capture(&mut state, zwp_locked_pointer_v1::Event::Locked);
+        motion(&mut state);
+        assert!(!state.captured);
+        state.last_pointer = Some((9., 7.));
+        State::event(
+            &mut state,
+            &wl_pointer::WlPointer::inert(weak.clone()),
+            wl_pointer::Event::Motion {
+                time: 1,
+                surface_x: 5.,
+                surface_y: 10.,
+            },
+            &(),
+            &connection,
+            &qh,
+        );
+        State::event(
+            &mut state,
+            &xdg_toplevel::XdgToplevel::inert(weak),
+            xdg_toplevel::Event::Close,
+            &(),
+            &connection,
+            &qh,
+        );
+        assert_eq!(
+            state.events.input,
+            [
+                HostEvent::Look { dx: 5., dy: -2. },
+                HostEvent::Look { dx: -4., dy: 3. },
+                HostEvent::Window(WindowEvent::Quit)
+            ]
+        );
+    }
 
     #[test]
     fn keys_cover_capture_quit_modes_and_join_addresses() {

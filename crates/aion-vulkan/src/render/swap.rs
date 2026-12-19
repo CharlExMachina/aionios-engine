@@ -25,6 +25,11 @@ impl Attachment {
     }
 }
 
+pub(super) struct Retired {
+    _waits: Vec<Owned<VkSemaphore>>,
+    _chain: Owned<VkSwapchainKHR>,
+}
+
 pub(super) struct Swap {
     pub extent: VkExtent2D,
     pub attachments: Vec<Attachment>,
@@ -33,6 +38,21 @@ pub(super) struct Swap {
     pub format: VkFormat,
     pub transfer: bool,
     pub handle: Owned<VkSwapchainKHR>,
+}
+
+impl Swap {
+    pub fn retire(self) -> Option<Retired> {
+        let waits = self
+            .attachments
+            .into_iter()
+            .filter(|attachment| attachment.pending)
+            .map(|attachment| attachment.done)
+            .collect::<Vec<_>>();
+        (!waits.is_empty()).then_some(Retired {
+            _waits: waits,
+            _chain: self.handle,
+        })
+    }
 }
 
 fn format(formats: &[VkSurfaceFormatKHR]) -> Result<VkFormat, Error> {
@@ -84,7 +104,7 @@ impl Device {
         &self,
         size: (u32, u32),
         request: VSync,
-        old: Option<Swap>,
+        old: Option<&Swap>,
         diagnostics: Diagnostics,
     ) -> Result<Swap, Error> {
         let surface = self.surface.raw;
@@ -147,8 +167,8 @@ impl Device {
             preTransform: caps.currentTransform,
             compositeAlpha: alpha,
             presentMode: mode,
-            clipped: VK_TRUE,
-            oldSwapchain: old.as_ref().map(|s| s.handle.raw).unwrap_or_default(),
+            clipped: if transfer { VK_FALSE } else { VK_TRUE },
+            oldSwapchain: old.map(|s| s.handle.raw).unwrap_or_default(),
             ..Default::default()
         };
         let mut handle = VkSwapchainKHR::null();
@@ -158,7 +178,6 @@ impl Device {
             "vkCreateSwapchainKHR",
         )?;
         let chain = self.own(handle, vk!(self.d, vkDestroySwapchainKHR));
-        drop(old);
         let images = vk!(self.d, vkGetSwapchainImagesKHR);
         let images = enumerate("vkGetSwapchainImagesKHR", |n, out| unsafe {
             images(device, handle, n, out)

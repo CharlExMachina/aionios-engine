@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use aion_present::display::{Display, DrawOutcome, Pacing, Path, VSync};
-use aion_vulkan::{Capture, Error, Host, Instance, Lighting, Material, Vertex};
+use aion_vulkan::{Error, Host, Instance, Lighting, Material, Readback, Vertex};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use std::fs;
@@ -88,7 +88,7 @@ const TRIANGLE: Instance = Instance {
     grid: 0.,
 };
 
-fn frame(host: &mut Host) -> Result<Capture, Error> {
+fn frame(host: &mut Host) -> Result<Readback, Error> {
     let dev = aion_build::dev().unwrap();
     let mut submitted = false;
     for _ in 0..10 {
@@ -96,17 +96,17 @@ fn frame(host: &mut Host) -> Result<Capture, Error> {
     }
     loop {
         host.wait(None)?;
-        if let Some(capture) = host.take_capture(dev) {
+        if let Some(readback) = host.take_readback(dev) {
             assert!(submitted);
             let metrics = host.metrics(dev);
-            assert_eq!(metrics.acquire_ns.unwrap().0, capture.frame);
-            assert_eq!(metrics.gpu.as_ref().unwrap().frame, capture.frame);
-            let (w, h) = capture.size;
-            let pixel = |x: u32, y: u32| capture.rgba[(y * w + x) as usize];
+            assert_eq!(metrics.acquire_ns.unwrap().0, readback.frame);
+            assert_eq!(metrics.gpu.as_ref().unwrap().frame, readback.frame);
+            let (w, h) = readback.size;
+            let pixel = |x: u32, y: u32| readback.rgba[(y * w + x) as usize];
             assert_eq!(pixel(w / 2, h / 2), [0, 255, 0, 255]);
             assert_eq!(pixel(w / 3, 2 * h / 3), [255, 0, 0, 255]);
             assert_eq!(pixel(0, 0), [0, 0, 255, 255]);
-            return Ok(capture);
+            return Ok(readback);
         }
         if !submitted {
             let outcome = host.draw_if_ready(|target| {
@@ -126,7 +126,7 @@ fn frame(host: &mut Host) -> Result<Capture, Error> {
                     },
                     [overlay],
                 )?;
-                target.capture(dev);
+                target.readback(dev);
                 Ok(())
             })?;
             submitted = outcome == DrawOutcome::Submitted;
@@ -134,7 +134,18 @@ fn frame(host: &mut Host) -> Result<Capture, Error> {
     }
 }
 
-fn exercise() -> Result<(), Error> {
+fn settle(host: &mut Host) -> Result<(), Error> {
+    let dev = aion_build::dev().unwrap();
+    while {
+        let m = host.metrics(dev);
+        m.displayed + m.discarded < m.submitted
+    } {
+        host.wait(None)?;
+    }
+    Ok(())
+}
+
+fn exercise(probe: &str) -> Result<(), Error> {
     let dev = aion_build::dev().unwrap();
     let mesh = [[-0.9, -0.9, 0.5], [0.9, -0.9, 0.5], [0., 0.9, 0.5]]
         .into_iter()
@@ -156,11 +167,16 @@ fn exercise() -> Result<(), Error> {
     let on = frame(&mut host)?;
     assert_eq!(off.rgba, on.rgba);
     let plan = host.status().active.as_ref().unwrap();
-    assert_eq!(
-        (plan.path, plan.pacing),
-        (Path::Mailbox, Pacing::DisplayCallback)
-    );
+    let expected = match probe {
+        "native" => (Path::Mailbox, Pacing::DisplayCallback),
+        "fifo" => (Path::Fifo, Pacing::Backpressure),
+        "callback-fifo" => (Path::Fifo, Pacing::DisplayCallback),
+        _ => panic!("unknown path {probe}"),
+    };
+    assert_eq!((plan.path, plan.pacing), expected);
+    settle(&mut host)?;
     assert_eq!(frame(&mut host)?.rgba, on.rgba);
+    settle(&mut host)?;
     host.request_redraw();
     loop {
         host.wait(None)?;
@@ -175,19 +191,18 @@ fn exercise() -> Result<(), Error> {
     while frame(&mut host)?.size != (640, 480) {}
     host.set_fullscreen(false);
     host.set_vsync(VSync::Off);
-    let last = frame(&mut host)?;
+    let last = loop {
+        let readback = frame(&mut host)?;
+        if readback.size == off.size {
+            break readback;
+        }
+    };
+    assert_eq!(last.rgba, off.rgba);
     assert_eq!(
         host.status().active.as_ref().unwrap().pacing,
         Pacing::OnDemand
     );
-    while host
-        .metrics(dev)
-        .feedback
-        .as_ref()
-        .is_none_or(|p| p.frame < last.frame)
-    {
-        host.wait(None)?;
-    }
+    settle(&mut host)?;
     let metrics = host.metrics(dev);
     assert!(metrics.displayed > 0);
     assert_eq!(metrics.submitted, metrics.displayed + metrics.discarded);
@@ -197,28 +212,30 @@ fn exercise() -> Result<(), Error> {
 
 #[test]
 fn wayland_scene() {
-    if std::env::var_os("AION_WSI_CHILD").is_some() {
-        exercise().unwrap();
+    if let Ok(probe) = std::env::var("AION_WSI_CHILD") {
+        exercise(&probe).unwrap();
         return;
     }
     let weston = compositor();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "wayland_scene", "--nocapture"])
-        .env("AION_WSI_CHILD", "1")
-        .env("XDG_RUNTIME_DIR", &weston.runtime)
-        .env("XDG_CONFIG_HOME", &weston.runtime)
-        .env("WAYLAND_DISPLAY", "aion-wsi")
-        .env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("AION_VULKAN_PROBE")
-        .output()
-        .unwrap();
-    let messages = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    eprintln!("{messages}");
-    assert!(output.status.success());
-    assert!(!messages.contains("Validation Error") && !messages.contains("VUID-"));
+    for probe in ["native", "fifo", "callback-fifo"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "wayland_scene", "--nocapture"])
+            .env("AION_WSI_CHILD", probe)
+            .env("XDG_RUNTIME_DIR", &weston.runtime)
+            .env("XDG_CONFIG_HOME", &weston.runtime)
+            .env("WAYLAND_DISPLAY", "aion-wsi")
+            .env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
+            .env_remove("WAYLAND_SOCKET")
+            .env("AION_VULKAN_PROBE", probe)
+            .output()
+            .unwrap();
+        let messages = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!("{probe} {messages}");
+        assert!(output.status.success());
+        assert!(!messages.contains("Validation Error") && !messages.contains("VUID-"));
+    }
 }
