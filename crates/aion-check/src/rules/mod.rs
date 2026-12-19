@@ -63,7 +63,7 @@ pub(crate) fn resolved_deps(tree: &Tree) -> Vec<(&Unit, Dep)> {
                 d.git = w.git.clone();
                 d.rev = w.rev.clone();
                 d.moving = w.moving;
-                d.path = w.path;
+                d.path = w.path.clone();
                 d.features.extend(w.features.iter().cloned());
             }
             out.push((*u, d));

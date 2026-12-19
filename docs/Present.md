@@ -1,8 +1,20 @@
 # Presentation records
 
-[aion-present](../crates/aion-present/src/lib.rs) holds the parts of presentation that do not depend on a GPU API or a window system. Each native backend talks to its own platform (Metal and AppKit on macOS, Vulkan and Wayland on Linux) and fills these records, so a game, a proof run or a profile reads the same shape everywhere. The crate depends on `aion-color`, `half` and `serde` only. Simulation crates never import it, and nothing in it feeds back into simulation state.
+[aion-present](../crates/aion-present/src/lib.rs) holds the parts of presentation that do not depend on a GPU API or a window system. Each native backend talks to its own platform (Metal and AppKit on macOS, Vulkan and Wayland on Linux) and fills these records, so a game, a proof run or a profile reads the same shape everywhere. The crate depends on `aion-color`, `half`, `libm` and `serde`. Simulation crates never import it, and nothing in it feeds back into simulation state.
 
-On macOS, [aion-metal](Metal.md) fills these records.
+## VSync
+
+**VSync is Off by default.** Press F8 in an interactive player to toggle it. The [display API](../crates/aion-present/src/display.rs) gives menus the same control through `Display::set_vsync`. Fullscreen, simulation rate, input timestamps and replay rules are independent of the setting. Existing games adopt the player when they update their engine pin and rebuild. An earlier hardcoded presentation mode leaves the preference unset.
+
+[Metal](Metal.md), [Vulkan on Wayland](Vulkan.md) and the [browser host](WebPlayer.md) implement `Display`. Call `request_redraw` for a changed scene and `draw_if_ready` after servicing input and simulation. The closure borrows a target for one submission. `Deferred` keeps the request and arms a wake. `Idle` means no visible work is due. A hidden window drops old opportunities. A restored window requests one new frame. The [browser player](WebPlayer.md) drives the same scene lifetime from a single browser animation callback.
+
+`status().requested` holds the player's explicit choice. `pending` stays true until the driver applies a new plan. `active` reports the current path, pacing, delivery and capability reasons. A refresh period is present only when known. Each opportunity has a ticket. Reconfiguration and visibility changes invalidate prior tickets. Repeated requests coalesce and consuming a ticket once prevents a stale callback from triggering a second draw.
+
+- **Off** asks for immediate presentation and adds no refresh wait. The OS, compositor or GPU can still limit delivery. Higher power use and tearing are possible.
+- **On** asks for synchronized delivery. Metal takes the drawable from a display link where available. Wayland prefers callback-paced Mailbox. Synchronized backpressure is the fallback on both. A missed refresh never adds an extra render.
+- **Browser managed** preserves the requested setting and reports the browser's control of presentation. The same rule applies to WebGL and WebGPU.
+
+Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings::adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
 
 ## Timing
 

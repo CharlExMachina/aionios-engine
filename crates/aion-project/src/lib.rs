@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const REPOSITORY: &str = "https://github.com/CharlExMachina/aionios-engine.git";
+pub const REPOSITORY: &str = "https://github.com/CharlExMachina/aionios-engine.git";
 const CLI: &str = "aionios";
 const CHECKER: &str = "aion-check";
 const CLI_FEATURES: &str = "capture,profile,experiments";

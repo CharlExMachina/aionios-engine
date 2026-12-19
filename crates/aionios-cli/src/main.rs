@@ -13,6 +13,7 @@ fn main() -> ExitCode {
             );
         }
         Some("toolchain") => return toolchain(args.collect()),
+        Some("web") => return aion_web::run(args.collect(), env!("AIONIOS_BUILD")),
         #[cfg(feature = "experiments")]
         Some("experiments") => return aion_experiments::run(args.collect(), env!("AIONIOS_BUILD")),
         #[cfg(feature = "capture")]
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
         Some("profile") => return aion_profile::run(args.collect(), env!("AIONIOS_BUILD")),
         None | Some("help" | "--help" | "-h") => {
             println!("Aionios Engine · development tools");
+            println!("  aionios web build [--project DIR] [--out DIR]    Package a browser player");
             println!(
                 "  aionios toolchain path [--project DIR]    Print the bin directory of this project's pinned tools, installing them first"
             );

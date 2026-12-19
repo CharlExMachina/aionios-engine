@@ -427,6 +427,19 @@ fn function(library: &Library, name: &str) -> Result<Raw<dyn MTLFunction>> {
 impl Gpu {
     pub fn new() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("no Metal device")?;
+        Self::from_device(device)
+    }
+
+    pub(crate) fn replacement(&self) -> Result<Self> {
+        let devices = objc2_metal::MTLCopyAllDevices();
+        let other = (0..devices.count())
+            .map(|i| devices.objectAtIndex(i))
+            .find(|d| d.registryID() != self.info.registry_id)
+            .context("no replacement Metal device")?;
+        Self::from_device(other)
+    }
+
+    fn from_device(device: Raw<dyn MTLDevice>) -> Result<Self> {
         let queue = device.newCommandQueue().context("no Metal command queue")?;
         let info = Info {
             name: device.name().to_string(),

@@ -7,16 +7,19 @@ pub(crate) enum Entry {
 
 pub(crate) const ENGINE_UNSAFE: &[Entry] = &[
     Entry::Dir("crates/aion-vk-sys"),
+    Entry::Dir("crates/aion-vulkan"),
     Entry::Dir("crates/aion-metal"),
     Entry::Dir("crates/aion-wasm"),
     Entry::File("crates/aion-input/src/apple.rs"),
 ];
 pub(crate) const ENGINE_OWN_LINTS: &[&str] = &[
     "crates/aion-vk-sys/",
+    "crates/aion-vulkan/",
     "crates/aion-metal/",
     "crates/aion-input/",
 ];
 pub(crate) const VK_SYS: &str = "aion-vk-sys";
+pub(crate) const VULKAN_MANIFEST: &str = "crates/aion-vulkan/Cargo.toml";
 pub(crate) const INPUT_CRATE: &str = "crates/aion-input/";
 pub(crate) const INPUT_LIB: &str = "crates/aion-input/src/lib.rs";
 pub(crate) const INPUT_APPLE_CFG: &str = "cfg(all(feature = \"apple\", target_os = \"macos\"))";

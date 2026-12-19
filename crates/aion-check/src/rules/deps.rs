@@ -51,7 +51,7 @@ fn pins(tree: &Tree, out: &mut Vec<Finding>) {
             }
             continue;
         }
-        if let Some(line) = d.path.filter(|_| d.package.starts_with("aion-")) {
+        if let Some((_, line)) = d.path.filter(|_| d.package.starts_with("aion-")) {
             out.push(Finding::new(Rule::Dependency, &u.path, line));
         }
         if !engine {

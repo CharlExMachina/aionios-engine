@@ -1,6 +1,6 @@
 # Wasm boundary
 
-`aion-wasm` is the only crate a browser build exports through. A game implements the safe `Module` trait and invokes `aion_wasm::export!(Game)` once in its Wasm crate. The game crate keeps `#![forbid(unsafe_code)]`; the export attributes come from the engine macro.
+`aion-wasm` is the only crate a browser build exports through. The [web player](WebPlayer.md) implements the safe `Module` trait around a game’s portable scene. Its generated wrapper invokes the engine’s export macro outside the game repository and keeps `#![forbid(unsafe_code)]`. The game itself depends only on the safe scene interface.
 
 ## Export set
 

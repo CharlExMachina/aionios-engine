@@ -1150,6 +1150,7 @@ mod appkit {
         for hdr in [false, true] {
             offscreen_frames_match_the_drawable(&mut window, hdr)?;
         }
+        live_presentation(&mut window, &ns, dev)?;
         let answer = quits_on_terminate_and_quit_events(&mut window)?;
         window.close();
         ensure!(!window.is_open(), "window still open after close");
@@ -1396,6 +1397,100 @@ mod appkit {
             out.signal,
             frames[0].len()
         );
+        Ok(())
+    }
+
+    fn live_presentation(
+        window: &mut window::Window,
+        ns: &NSWindow,
+        dev: aion_build::Dev,
+    ) -> Result<()> {
+        use aion_present::display::{Display, DrawOutcome, Path, VSync};
+        let gpu = std::rc::Rc::new(Gpu::new()?);
+        let output = display::negotiate(window.screen_edr(), Preferences::default());
+        let (w, h) = window.pixels();
+        window.configure(&gpu, &display::configuration(&output, w, h)?);
+        ensure!(window.layer_state().display_sync == Some(false));
+        let held = (0..3)
+            .map(|_| acquire(window, "capacity"))
+            .collect::<Result<Vec<_>>>()?;
+        let mut player = window.player("test/session-only", &gpu)?;
+        ensure!(player.warning().is_some());
+        ensure!(window.acquire().is_err());
+        ensure!(
+            player.draw_if_ready(|_| anyhow::bail!("all drawables held"))? == DrawOutcome::Deferred
+        );
+        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        app.postEvent_atStart(
+            &key(NSEventType::KeyDown, flags::COMMAND, 10., "q", 0x0C),
+            false,
+        );
+        let mut quit = false;
+        drain_until_sentinel(&app, window, SENTINEL_POSTED, |event| {
+            quit |= event.event == WindowEvent::Quit
+        })?;
+        ensure!(quit, "blocked drawable acquisition delayed quit");
+        drop(held);
+        for (toggle, requested) in [
+            (false, VSync::Off),
+            (true, VSync::On),
+            (false, VSync::On),
+            (true, VSync::Off),
+        ] {
+            if toggle {
+                app.postEvent_atStart(&key(NSEventType::KeyDown, 0, 11., "", 0x64), false);
+                drain_until_sentinel(&app, window, SENTINEL_POSTED, |event| {
+                    assert!(!matches!(
+                        event.event,
+                        WindowEvent::Key { key: Key::F8, .. }
+                    ));
+                })?;
+            }
+            for _ in 0..10 {
+                player.request_redraw();
+            }
+            loop {
+                window.poll(|_| {});
+                if player.draw_if_ready(|frame| {
+                    ensure!((frame.width(), frame.height()) == window.pixels());
+                    Ok(())
+                })? == DrawOutcome::Submitted
+                {
+                    break;
+                }
+                player.wait()?;
+            }
+            let active = player.status().active.as_ref().unwrap();
+            ensure!(player.status().requested == requested && !player.status().pending);
+            ensure!(window.layer_state().display_sync == Some(requested.enabled()));
+            ensure!(
+                (active.path == Path::DisplayLink)
+                    == (requested.enabled() && objc2::available!(macos = 14.0))
+            );
+            ensure!(
+                player.draw_if_ready(|_| anyhow::bail!("duplicate opportunity"))?
+                    == DrawOutcome::Idle
+            );
+            if toggle && requested.enabled() {
+                window.display_changed();
+                ns.setContentSize(NSSize::new(363., 209.));
+                window.poll(|_| {});
+                ensure!(window.display_changed() && !window.display_changed());
+                let (width, height) = window.pixels();
+                window.configure(&gpu, &display::configuration(&output, width, height)?);
+                ensure!(window.layer_state().display_sync == Some(true));
+            }
+        }
+        while player.report(dev).unwrap().last_feedback.is_none() {
+            window.poll(|_| {});
+            player.request_redraw();
+            if player.draw_if_ready(|_| Ok(()))? == DrawOutcome::Deferred {
+                player.wait()?;
+            }
+        }
+        let report = player.report(dev).unwrap();
+        ensure!(report.presented + report.discarded <= report.submitted);
+        ensure!(report.last_feedback.unwrap().ordered(None));
         Ok(())
     }
 

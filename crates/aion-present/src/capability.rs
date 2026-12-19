@@ -14,6 +14,7 @@ pub mod feature {
     pub const FRACTIONAL_SCALE: &str = "fractional_scale";
     pub const TEARING: &str = "tearing";
     pub const VRR: &str = "vrr";
+    pub const VSYNC: &str = "vsync";
 
     pub const ALL: &[&str] = &[
         HDR_OUTPUT,
@@ -29,6 +30,7 @@ pub mod feature {
         FRACTIONAL_SCALE,
         TEARING,
         VRR,
+        VSYNC,
     ];
 }
 
@@ -252,6 +254,6 @@ mod tests {
             }
         }
         assert_eq!(feature::UPSCALE, "upscale");
-        assert_eq!(feature::ALL.len(), 13);
+        assert_eq!(feature::ALL.len(), 14);
     }
 }

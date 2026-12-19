@@ -1,5 +1,6 @@
 pub mod capability;
 pub mod device;
+pub mod display;
 pub mod event;
 pub mod frames;
 pub mod hdr;

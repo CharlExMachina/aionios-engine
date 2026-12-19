@@ -37,7 +37,7 @@ pub(crate) struct Dep {
     pub(crate) git: Option<String>,
     pub(crate) rev: Option<(String, u32)>,
     pub(crate) moving: Option<u32>,
-    pub(crate) path: Option<u32>,
+    pub(crate) path: Option<(String, u32)>,
     pub(crate) features: Vec<String>,
     pub(crate) dev: bool,
     pub(crate) workspace: bool,
@@ -123,7 +123,9 @@ impl Manifest {
                 Some("git") => dep.git = e.val.str().map(str::to_string),
                 Some("rev") => dep.rev = e.val.str().map(|r| (r.to_string(), e.line)),
                 Some("branch" | "tag") => dep.moving = Some(e.line),
-                Some("path") => dep.path = Some(e.line),
+                Some("path") => {
+                    dep.path = Some((e.val.str().unwrap_or_default().to_string(), e.line))
+                }
                 Some("workspace") => dep.inherit = matches!(e.val, Val::Bool(true)),
                 Some("features") => {
                     dep.features = e.val.strings().into_iter().map(str::to_string).collect()

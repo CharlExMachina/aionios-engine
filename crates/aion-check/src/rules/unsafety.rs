@@ -199,8 +199,20 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
             }
         }
     }
+    let vulkan = tree.repo == Repo::Engine
+        && tree.manifests().any(|(u, m)| {
+            u.path == policy::VULKAN_MANIFEST && m.is(&["package", "name"], "aion-vulkan")
+        });
     for (u, d) in resolved_deps(tree) {
-        if d.package == policy::VK_SYS {
+        if d.package == policy::VK_SYS
+            && !(vulkan
+                && u.path == policy::VULKAN_MANIFEST
+                && d.name == policy::VK_SYS
+                && d.path.is_some_and(|(path, _)| path == "../aion-vk-sys")
+                && d.git.is_none()
+                && !d.workspace
+                && !d.inherit)
+        {
             out.push(Finding::new(Rule::Unsafe, &u.path, d.line));
         }
     }
