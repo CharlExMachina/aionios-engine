@@ -2,6 +2,7 @@ mod events;
 mod feedback;
 mod link;
 mod queue;
+mod removal;
 
 use super::*;
 use aion_present::display::{
@@ -11,6 +12,7 @@ use feedback::Feedback;
 use link::Link;
 use objc2_metal::MTLTexture;
 use queue::Queue;
+use removal::Removal;
 
 pub(super) use events::ViewEvents;
 pub use feedback::FrameReport;
@@ -23,6 +25,7 @@ pub struct Player {
     revision: u64,
     link: Option<Link>,
     queue: Queue,
+    removal: Option<Removal>,
     feedback: aion_build::Slot<Feedback>,
 }
 
@@ -30,20 +33,21 @@ impl Window {
     pub fn player(&self, app_id: &str, gpu: &Rc<Gpu>) -> Result<Player> {
         ensure!(self.is_open(), "player requires an open window");
         let mut feedback = aion_build::Slot::default();
-        let settings = match &*self.0 {
+        let (settings, removal) = match &*self.0 {
             Host::Screen(s) => {
                 ensure!(
                     !s.view_events.attached(),
                     "a player already owns this window"
                 );
+                let removal = Removal::watch(gpu)?;
                 let settings = Settings::open(app_id);
                 s.view_events.set(Some(VSync::Off));
                 if let Some(dev) = aion_build::dev() {
                     feedback.put(dev, Feedback::default());
                 }
-                Some(settings)
+                (Some(settings), Some(removal))
             }
-            Host::Offscreen(_) => None,
+            Host::Offscreen(_) => (None, None),
         };
         let requested = settings.as_ref().map_or(VSync::Off, Settings::vsync);
         let mut driver = Driver::new(requested);
@@ -66,6 +70,7 @@ impl Window {
             revision: 0,
             link: None,
             queue: Queue::new(),
+            removal,
             feedback,
         })
     }
@@ -104,12 +109,30 @@ impl Player {
         self.settings.as_ref().and_then(Settings::warning)
     }
 
+    pub fn device_lost(&self) -> bool {
+        self.removal.as_ref().is_some_and(Removal::lost)
+    }
+
+    pub fn replace_gpu(&mut self) -> Result<Rc<Gpu>> {
+        ensure!(self.device_lost(), "Metal device is still attached");
+        self.link = None;
+        self.queue = Queue::new();
+        self.driver.invalidate();
+        let gpu = Rc::new(self.gpu.replacement()?);
+        let removal = Removal::watch(&gpu)?;
+        ensure!(!removal.lost(), "replacement Metal device disconnected");
+        self.removal = Some(removal);
+        self.gpu = gpu.clone();
+        Ok(gpu)
+    }
+
     pub fn wait(&mut self) -> Result<()> {
         let Host::Screen(s) = &*self.host else {
             return Ok(());
         };
         objc2::rc::autoreleasepool(|_| {
             if next_pending_event(&s.app, false).is_some()
+                || self.removal.as_ref().is_some_and(Removal::lost)
                 || !s.is_open()
                 || s.terminator.pending()
                 || self.revision != s.view_events.revision()
@@ -212,31 +235,8 @@ impl Player {
         }
         Ok(Some((Drawable::layer(raw, format, owner), acquire_ns)))
     }
-}
 
-impl Display for Player {
-    type Target = Frame;
-    type Error = anyhow::Error;
-
-    fn set_vsync(&mut self, value: VSync) {
-        if let Some(settings) = &mut self.settings {
-            settings.set_vsync(value);
-            self.driver.set_vsync(value);
-        }
-    }
-
-    fn status(&self) -> &DisplayStatus {
-        self.driver.status()
-    }
-
-    fn request_redraw(&mut self) {
-        self.driver.request_redraw();
-    }
-
-    fn draw_if_ready(
-        &mut self,
-        encode: impl FnOnce(&mut Frame) -> Result<()>,
-    ) -> Result<DrawOutcome> {
+    fn try_draw(&mut self, encode: impl FnOnce(&mut Frame) -> Result<()>) -> Result<DrawOutcome> {
         let host = self.host.clone();
         let (mut drawable, acquire_ns) = match &*host {
             Host::Screen(s) => {
@@ -269,6 +269,10 @@ impl Display for Player {
             self.driver.defer();
             return Err(error);
         }
+        if self.device_lost() {
+            self.driver.invalidate();
+            return Ok(DrawOutcome::Deferred);
+        }
         if let Host::Screen(s) = &*host
             && (!s.is_open() || s.view_events.revision() != self.revision)
         {
@@ -287,5 +291,39 @@ impl Display for Player {
             feedback.submitted(acquire_ns);
         }
         Ok(DrawOutcome::Submitted)
+    }
+}
+
+impl Display for Player {
+    type Target = Frame;
+    type Error = anyhow::Error;
+
+    fn set_vsync(&mut self, value: VSync) {
+        if let Some(settings) = &mut self.settings {
+            settings.set_vsync(value);
+            self.driver.set_vsync(value);
+        }
+    }
+
+    fn status(&self) -> &DisplayStatus {
+        self.driver.status()
+    }
+
+    fn request_redraw(&mut self) {
+        self.driver.request_redraw();
+    }
+
+    fn draw_if_ready(
+        &mut self,
+        encode: impl FnOnce(&mut Frame) -> Result<()>,
+    ) -> Result<DrawOutcome> {
+        if self.device_lost() {
+            return Ok(DrawOutcome::Deferred);
+        }
+        let result = self.try_draw(encode);
+        if self.device_lost() {
+            return Ok(DrawOutcome::Deferred);
+        }
+        result
     }
 }

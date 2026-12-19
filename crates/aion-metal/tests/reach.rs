@@ -18,6 +18,26 @@ const SITES: &[(&str, &str, &str)] = &[
         "ViewEvents::install",
         "appkit",
     ),
+    (
+        "src/window/player/removal.rs",
+        "notices",
+        "a_removal_invalidates_only_the_attached_device",
+    ),
+    (
+        "src/window/player/removal.rs",
+        "callback",
+        "a_removal_invalidates_only_the_attached_device",
+    ),
+    (
+        "src/window/player/removal.rs",
+        "Removal::watch",
+        "a_removal_invalidates_only_the_attached_device",
+    ),
+    (
+        "src/window/player/removal.rs",
+        "Removal::drop",
+        "a_removal_invalidates_only_the_attached_device",
+    ),
     ("src/window/player/link.rs", "Link::start#1", "appkit"),
     ("src/window/player/link.rs", "Link::start#2", "appkit"),
     (

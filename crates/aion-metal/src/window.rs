@@ -652,9 +652,26 @@ impl Window {
         }
     }
 
+    pub fn wait_for_event(&self) {
+        if let Host::Screen(s) = &*self.0 {
+            s.wait_for_event(false);
+        }
+    }
+
+    pub fn notice(&self, message: &str) {
+        if let Host::Screen(s) = &*self.0 {
+            let label = NSString::from_str(message);
+            if objc2::available!(macos = 11.0) {
+                s.window.setSubtitle(&label);
+            } else {
+                s.window.setTitle(&label);
+            }
+        }
+    }
+
     pub fn wait_while_occluded(&self) {
         if let Host::Screen(s) = &*self.0 {
-            s.wait_while_occluded();
+            s.wait_for_event(true);
         }
     }
 
@@ -898,12 +915,12 @@ impl Screen {
         objc2::rc::autoreleasepool(|_| self.drain(&mut emit));
     }
 
-    fn wait_while_occluded(&self) {
+    fn wait_for_event(&self, occlusion_only: bool) {
         objc2::rc::autoreleasepool(|_| {
             let queued = next_pending_event(&self.app, false).is_some();
             if !queued
                 && self.is_open()
-                && (self.hidden() || self.occluded())
+                && (!occlusion_only || self.hidden() || self.occluded())
                 && !self.terminator.pending()
             {
                 wait_for_input();

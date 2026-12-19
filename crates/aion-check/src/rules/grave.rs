@@ -266,13 +266,16 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
     let base = BASE.concat();
     let orig = ORIG.concat();
     let registry = registry_symbols(tree);
+    let metal = BTreeSet::from([["MTLDeviceWas", "RemovedNotification"].concat()]);
     for u in &tree.units {
         if u.kind == Kind::Data || u.pinned || u.lockfile() {
             continue;
         }
-        let pinned_names = (tree.repo == Repo::Engine
-            && policy::VK_GENERATED_FILES.contains(&u.path.as_str()))
-        .then_some(&registry);
+        let pinned_names = match (tree.repo, u.path.as_str()) {
+            (Repo::Engine, "crates/aion-metal/src/window/player/removal.rs") => Some(&metal),
+            (Repo::Engine, name) if policy::VK_GENERATED_FILES.contains(&name) => Some(&registry),
+            _ => None,
+        };
         for line in phrase_lines(u, &phrases, pinned_names) {
             out.push(Finding::new(Rule::Gravestone, &u.path, line));
         }

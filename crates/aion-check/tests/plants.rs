@@ -2229,6 +2229,17 @@ fn c7_marker_case_and_parts() {
 #[test]
 fn c8_tokens_and_registry_names() {
     let e = Tree::new(Repo::Engine);
+    let notice = join(&["MTLDeviceWas", "RemovedNotification"]);
+    let metal = "crates/aion-metal/src/window/player/removal.rs";
+    e.control(&[(metal, &format!("use objc2_metal::{notice};\n"))]);
+    e.plant(
+        &[(metal, &format!("let message = \"{notice}\";\n"))],
+        &[(Rule::Gravestone, metal, 1)],
+    );
+    e.plant(
+        &[(metal, &format!("let {notice}Copy = false;\n"))],
+        &[(Rule::Gravestone, metal, 1)],
+    );
     let grave = join(&["leg", "acy"]);
     let fix = join(&["wor", "karound"]);
     e.plant(
