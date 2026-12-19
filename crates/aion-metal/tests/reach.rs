@@ -48,7 +48,17 @@ const SITES: &[(&str, &str, &str)] = &[
     (
         "src/fatal.rs",
         "forget",
-        "a_handed_alert_is_claimed_once_and_a_stale_one_lets_the_game_run",
+        "a_handed_alert_is_claimed_once_by_its_recipient_and_any_other_value_lets_the_game_run",
+    ),
+    (
+        "src/fatal.rs",
+        "alive",
+        "a_sweep_removes_only_hand_offs_whose_watcher_and_launch_are_gone",
+    ),
+    (
+        "src/fatal.rs",
+        "pid_of",
+        "a_launch_answer_gives_the_started_process_or_no_pid",
     ),
     (
         "src/fatal.rs",
