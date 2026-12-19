@@ -77,25 +77,44 @@ const REVEAL: &str = "Show Log";
 static START: extern "C" fn() = start;
 
 extern "C" fn start() {
-    if let Some(claim) = std::env::var_os(ALERT) {
+    let alert = std::env::var_os(ALERT);
+    if alert.is_some() {
         forget(ALERT);
-        if let Some(notice) = own().and_then(|own| claimed(Path::new(&claim), own)) {
+    }
+    let first = match handed(alert.as_deref(), own) {
+        Handed::Alert(notice) => {
             show_the_handed_alert(notice);
             exit_without_handlers(0)
         }
-    }
+        Handed::Run(first) => first,
+    };
     match std::env::var_os(WATCHER) {
-        None => arm(),
+        None => arm(first),
         Some(marker) => match role(&marker, pipe_of(io::stdin().as_fd())) {
-            Role::Watcher(game, audience) => {
-                record(game, audience);
+            Role::Watcher(watch) => {
+                record(watch);
                 exit_without_handlers(0)
             }
             Role::Stale => {
                 forget(WATCHER);
-                arm();
+                arm(first);
             }
         },
+    }
+}
+
+enum Handed {
+    Alert(Notice),
+    Run(First),
+}
+
+fn handed(alert: Option<&OsStr>, own: impl FnOnce() -> Option<Identity>) -> Handed {
+    let Some(claim) = alert else {
+        return Handed::Run(First::Instance);
+    };
+    match own().and_then(|own| claimed(Path::new(claim), own)) {
+        Some(notice) => Handed::Alert(notice),
+        None => Handed::Run(First::Applet),
     }
 }
 
@@ -190,13 +209,41 @@ fn stream(fd: BorrowedFd<'_>) -> Stream {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    Instance,
+    Applet,
+}
+
+impl First {
+    fn name(self) -> &'static str {
+        match self {
+            First::Instance => "instance",
+            First::Applet => "applet",
+        }
+    }
+
+    fn named(name: &str) -> Option<First> {
+        [First::Instance, First::Applet]
+            .into_iter()
+            .find(|first| first.name() == name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watch {
+    game: u32,
+    audience: Audience,
+    first: First,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
-    Watcher(u32, Audience),
+    Watcher(Watch),
     Stale,
 }
 
-fn marker(game: u32, pipe: u64, audience: Audience) -> String {
-    format!("{game}:{pipe}:{}", audience.name())
+fn marker(game: u32, pipe: u64, audience: Audience, first: First) -> String {
+    format!("{game}:{pipe}:{}:{}", audience.name(), first.name())
 }
 
 fn role(marker: &OsStr, stdin: Option<u64>) -> Role {
@@ -205,10 +252,16 @@ fn role(marker: &OsStr, stdin: Option<u64>) -> Role {
         let game = parts.next()?.parse::<u32>().ok()?;
         let pipe = parts.next()?.parse::<u64>().ok()?;
         let audience = Audience::named(parts.next()?)?;
-        parts.next().is_none().then_some((game, pipe, audience))
+        let first = First::named(parts.next()?)?;
+        let watch = Watch {
+            game,
+            audience,
+            first,
+        };
+        parts.next().is_none().then_some((pipe, watch))
     });
     match fields {
-        Some((game, pipe, audience)) if stdin == Some(pipe) => Role::Watcher(game, audience),
+        Some((pipe, watch)) if stdin == Some(pipe) => Role::Watcher(watch),
         _ => Role::Stale,
     }
 }
@@ -470,7 +523,7 @@ fn header(home: &Path, app: &str, exe: &Path, started: u64) -> String {
     )
 }
 
-fn arm() {
+fn arm(first: First) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -497,7 +550,7 @@ fn arm() {
     if !watched(audience, saved.is_some()) {
         return;
     }
-    if let Err(e) = start_watcher(&exe, audience, saved.as_ref())
+    if let Err(e) = start_watcher(&exe, audience, first, saved.as_ref())
         && let Some(saved) = &saved
     {
         let _ = writeln!(&saved.file, "{MARK}: no watcher, so no ending follows: {e}");
@@ -508,13 +561,18 @@ fn arm() {
     }
 }
 
-fn start_watcher(exe: &Path, audience: Audience, saved: Option<&Saved>) -> io::Result<()> {
+fn start_watcher(
+    exe: &Path,
+    audience: Audience,
+    first: First,
+    saved: Option<&Saved>,
+) -> io::Result<()> {
     let (ready, signal) = io::pipe()?;
     let pipe =
         pipe_of(signal.as_fd()).ok_or_else(|| io::Error::other("the ready pipe is no pipe"))?;
     let mut watcher = Command::new(exe);
     watcher
-        .env(WATCHER, marker(std::process::id(), pipe, audience))
+        .env(WATCHER, marker(std::process::id(), pipe, audience, first))
         .stdin(signal)
         .stderr(Stdio::null());
     if !shares_stdout(audience) {
@@ -583,16 +641,16 @@ fn inherited() -> Option<Saved> {
         .then_some(Saved { file, path })
 }
 
-fn record(game: u32, audience: Audience) -> Option<()> {
+fn record(watch: Watch) -> Option<()> {
     let (exe, app) = located(&std::env::current_exe().ok()?)?;
     let armed = File::open(&exe).ok()?;
     let saved = inherited();
-    let exit = watch_exit(game).ok()?;
+    let exit = watch_exit(watch.game).ok()?;
     signal_ready().ok()?;
     let ending = ending(wait_for_exit(&exit).ok()?);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let (notice, _published) = conclude(&app, ending, saved.as_ref(), home.as_deref());
-    let notice = notice.filter(|_| alerts(audience))?;
+    let notice = notice.filter(|_| alerts(watch.audience))?;
     let places: Vec<PathBuf> = [current_path(&armed), Some(exe)]
         .into_iter()
         .flatten()
@@ -606,7 +664,7 @@ fn record(game: u32, audience: Audience) -> Option<()> {
         tmp: &tmp,
         open: opened,
     };
-    explain(armed, &places, declared, &mut desktop);
+    explain(armed, watch.first, &places, declared, &mut desktop);
     Some(())
 }
 
@@ -658,12 +716,14 @@ trait Ways {
 
 fn explain(
     armed: Identity,
+    first: First,
     places: &[PathBuf],
     declared: impl Fn(&Path) -> Option<Identity>,
     ways: &mut impl Ways,
 ) {
     let target = places
         .iter()
+        .filter(|_| first == First::Instance)
         .filter(|exe| bundle(exe).is_some())
         .filter_map(|exe| exe.ancestors().nth(3))
         .find(|bundle| declared(bundle) == Some(armed));
@@ -683,7 +743,7 @@ struct Desktop<'a, Open: FnMut(&Path, &[(&str, &OsStr)]) -> Option<i32>> {
 
 impl<Open: FnMut(&Path, &[(&str, &OsStr)]) -> Option<i32>> Ways for Desktop<'_, Open> {
     fn instance(&mut self, bundle: &Path) -> bool {
-        let Ok(claim) = staging(self.tmp).and_then(|dir| claim(&dir, self.armed, self.notice))
+        let Ok(mut claim) = staging(self.tmp).and_then(|dir| claim(&dir, self.armed, self.notice))
         else {
             return false;
         };
@@ -692,7 +752,7 @@ impl<Open: FnMut(&Path, &[(&str, &OsStr)]) -> Option<i32>> Ways for Desktop<'_, 
     }
 
     fn applet(&mut self) -> bool {
-        let Ok((owner, stage)) = staging(self.tmp).and_then(|dir| staged(&dir)) else {
+        let Ok((mut owner, stage)) = staging(self.tmp).and_then(|dir| staged(&dir)) else {
             return false;
         };
         let applet = stage.join(format!("{}.app", self.app));
@@ -804,7 +864,7 @@ struct Stake {
 }
 
 impl Stake {
-    fn settle(self, launched: Option<i32>) -> bool {
+    fn settle(&mut self, launched: Option<i32>) -> bool {
         let Some(pid) = launched else {
             let _ = fs::remove_file(&self.path);
             return false;
@@ -1144,6 +1204,7 @@ pub fn fatal_alert(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
 
@@ -1183,6 +1244,7 @@ mod tests {
 
     const ARMED: Identity = Identity { dev: 1, ino: 10 };
     const OTHER: Identity = Identity { dev: 1, ino: 11 };
+    const TRANSLOCATED: Identity = Identity { dev: 2, ino: 10 };
     const MISSING: &str = "aionios-fatal 1\napp: Die\n\nError: a stale error\nwarning\nError: could not load assets/missing.png\n\nCaused by:\n    No such file or directory (os error 2)\n";
     const TITLE: &str = "Die stopped because of an error";
     const CAUSE: &str = "could not load assets/missing.png";
@@ -1248,28 +1310,41 @@ mod tests {
     #[test]
     fn only_a_marker_naming_the_inherited_pipe_makes_a_watcher() {
         let (game, pipe) = (4821, 77);
-        assert_eq!(marker(game, pipe, Audience::Player), "4821:77:player");
+        assert_eq!(
+            marker(game, pipe, Audience::Player, First::Instance),
+            "4821:77:player:instance"
+        );
         for audience in [Audience::Log, Audience::Player, Audience::Launcher] {
-            let text = marker(game, pipe, audience);
-            let text = OsStr::new(&text);
-            assert_eq!(role(text, Some(pipe)), Role::Watcher(game, audience));
-            assert_eq!(role(text, Some(pipe + 1)), Role::Stale);
-            assert_eq!(role(text, None), Role::Stale);
+            for first in [First::Instance, First::Applet] {
+                let text = marker(game, pipe, audience, first);
+                let text = OsStr::new(&text);
+                let watch = Watch {
+                    game,
+                    audience,
+                    first,
+                };
+                assert_eq!(role(text, Some(pipe)), Role::Watcher(watch));
+                assert_eq!(role(text, Some(pipe + 1)), Role::Stale);
+                assert_eq!(role(text, None), Role::Stale);
+            }
         }
         for stale in [
             "",
             "4821",
             "4821:77",
-            "x:77:log",
-            "4821:x:log",
-            "-1:77:log",
-            "4821:77:stderr",
-            "4821:77:Log",
-            "4821:77:log:1",
+            "4821:77:log",
+            "x:77:log:instance",
+            "4821:x:log:instance",
+            "-1:77:log:instance",
+            "4821:77:stderr:instance",
+            "4821:77:Log:instance",
+            "4821:77:log:notice",
+            "4821:77:log:Applet",
+            "4821:77:log:applet:1",
         ] {
             assert_eq!(role(OsStr::new(stale), Some(pipe)), Role::Stale, "{stale}");
         }
-        let unreadable = OsStr::from_bytes(b"4821:77:\xfflog");
+        let unreadable = OsStr::from_bytes(b"4821:77:\xfflog:instance");
         assert_eq!(role(unreadable, Some(pipe)), Role::Stale);
     }
 
@@ -1497,7 +1572,7 @@ mod tests {
                 body: format!("{CAUSE} é😀\n\nThe log is at ~/Library/Logs/Die/run.log."),
                 reveal,
             };
-            let staked = claim(&dir, ARMED, &notice).unwrap();
+            let mut staked = claim(&dir, ARMED, &notice).unwrap();
             let path = staked.path.clone();
             let name = path.file_name().unwrap().to_str().unwrap();
             assert_eq!(name.len(), CLAIMED.len() + 32, "{name}");
@@ -1506,6 +1581,7 @@ mod tests {
             assert_eq!(recorded(&File::open(&path).unwrap(), CLAIM), Some(0));
             let spawned = staked.file.try_clone().unwrap();
             assert!(staked.settle(Some(4821)));
+            drop(staked);
             let settled = File::open(&path).unwrap();
             assert!(settled.try_lock().is_ok());
             drop(spawned);
@@ -1522,7 +1598,7 @@ mod tests {
             body: CAUSE.into(),
             reveal: None,
         };
-        let refused = claim(&dir, ARMED, &notice).unwrap();
+        let mut refused = claim(&dir, ARMED, &notice).unwrap();
         let path = refused.path.clone();
         assert!(!refused.settle(None));
         assert!(!path.exists());
@@ -1570,6 +1646,28 @@ mod tests {
             claimed(&dir.join(format!("{CLAIMED}{}", "f".repeat(32))), ARMED),
             None
         );
+    }
+
+    #[test]
+    fn a_record_keeps_its_lock_until_its_pid_is_written() {
+        let dir = scratch("order");
+        let notice = Notice {
+            title: TITLE.into(),
+            body: CAUSE.into(),
+            reveal: None,
+        };
+        let records = [
+            (claim(&dir, ARMED, &notice).unwrap(), CLAIM),
+            (staged(&dir).unwrap().0, OWNER),
+        ];
+        for (mut staked, mark) in records {
+            let sweeper = File::open(&staked.path).unwrap();
+            assert!(staked.settle(Some(4821)), "{mark}");
+            assert!(sweeper.try_lock().is_err(), "{mark}");
+            assert_eq!(recorded(&sweeper, mark), Some(4821), "{mark}");
+            drop(staked);
+            assert!(sweeper.try_lock().is_ok(), "{mark}");
+        }
     }
 
     #[test]
@@ -1745,7 +1843,7 @@ mod tests {
             path
         };
         let settled = |launched: i32| {
-            let staked = claim(&tmp, ARMED, &notice).unwrap();
+            let mut staked = claim(&tmp, ARMED, &notice).unwrap();
             let path = staked.path.clone();
             assert!(staked.settle(Some(launched)));
             path
@@ -1753,7 +1851,7 @@ mod tests {
         let running = settled(live);
         let ended = settled(dead);
         let stage = |launched: Option<i32>| {
-            let (owner, stage) = staged(&tmp).unwrap();
+            let (mut owner, stage) = staged(&tmp).unwrap();
             fs::create_dir_all(stage.join("Die.app/Contents")).unwrap();
             fs::write(stage.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
             match launched {
@@ -1883,7 +1981,7 @@ mod tests {
             assert!(left.success(), "{applet:?}");
         };
         let built = |name: &str| {
-            let (owner, stage) = staged(&tmp).unwrap();
+            let (mut owner, stage) = staged(&tmp).unwrap();
             assert!(owner.settle(Some(4821)));
             let applet = stage.join(name);
             fs::create_dir_all(applet.join("Contents/MacOS")).unwrap();
@@ -2015,12 +2113,108 @@ mod tests {
             &["applet", "notice"],
         ];
         for (case, asked) in cases.iter().zip(asked) {
-            let mut fake = Fake {
-                refused: case.refused.to_vec(),
-                ..Fake::default()
+            for first in [First::Instance, First::Applet] {
+                let mut fake = Fake {
+                    refused: case.refused.to_vec(),
+                    ..Fake::default()
+                };
+                explain(
+                    ARMED,
+                    first,
+                    &case.places,
+                    declaring(case.bundles),
+                    &mut fake,
+                );
+                let asked: &[&str] = match first {
+                    First::Instance => asked,
+                    First::Applet if case.refused.contains(&"applet") => &["applet", "notice"],
+                    First::Applet => &["applet"],
+                };
+                assert_eq!(fake.asked, asked, "{} {first:?}", case.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_that_refused_its_claim_hands_its_death_to_the_applet_and_never_to_an_instance() {
+        let tmp = scratch("refused");
+        let notice = Notice {
+            title: TITLE.into(),
+            body: CAUSE.into(),
+            reveal: None,
+        };
+        let bundle = Path::new("/g/Die.app");
+        let places = [bundle.join("Contents/MacOS/die")];
+        let bundles = [("g", ARMED)];
+        let pipe = 77;
+        let watched = |first: First| {
+            let text = marker(4821, pipe, Audience::Player, first);
+            match role(OsStr::new(&text), Some(pipe)) {
+                Role::Watcher(watch) => watch.first,
+                Role::Stale => panic!("{text}"),
+            }
+        };
+        for refusal in ["translocated", "swept", "taken", "unidentified"] {
+            let launched = RefCell::new(Vec::new());
+            let mut desktop = Desktop {
+                app: "Die",
+                notice: &notice,
+                armed: ARMED,
+                tmp: &tmp,
+                open: |app: &Path, environment: &[(&str, &OsStr)]| {
+                    let claim = environment
+                        .iter()
+                        .find(|(name, _)| *name == ALERT)
+                        .map(|(_, claim)| PathBuf::from(claim));
+                    launched.borrow_mut().push((app.to_path_buf(), claim));
+                    Some(i32::MAX)
+                },
             };
-            explain(ARMED, &case.places, declaring(case.bundles), &mut fake);
-            assert_eq!(fake.asked, asked, "{}", case.name);
+            let Handed::Run(first) = handed(None, || Some(ARMED)) else {
+                panic!("{refusal}: an ordinary launch was handed an alert");
+            };
+            explain(
+                ARMED,
+                watched(first),
+                &places,
+                declaring(&bundles),
+                &mut desktop,
+            );
+            let claim = {
+                let launched = launched.borrow();
+                assert_eq!(launched.len(), 1, "{refusal}");
+                assert_eq!(launched[0].0, bundle, "{refusal}");
+                launched[0].1.clone().unwrap()
+            };
+            let own = match refusal {
+                "translocated" => Some(TRANSLOCATED),
+                "swept" => {
+                    sweep(&tmp);
+                    Some(ARMED)
+                }
+                "taken" => {
+                    let taken = handed(Some(claim.as_os_str()), || Some(ARMED));
+                    assert!(matches!(taken, Handed::Alert(_)), "{refusal}");
+                    Some(ARMED)
+                }
+                _ => None,
+            };
+            let Handed::Run(first) = handed(Some(claim.as_os_str()), || own) else {
+                panic!("{refusal}: the instance took its claim");
+            };
+            explain(
+                ARMED,
+                watched(first),
+                &places,
+                declaring(&bundles),
+                &mut desktop,
+            );
+            let launched = launched.borrow();
+            assert_eq!(launched.len(), 2, "{refusal}: {launched:?}");
+            let (applet, given) = &launched[1];
+            assert_eq!(applet.file_name().unwrap(), "Die.app", "{refusal}");
+            assert_eq!(applet.ancestors().nth(2), Some(&*tmp), "{refusal}");
+            assert_eq!(given, &None, "{refusal}");
         }
     }
 
@@ -2062,7 +2256,13 @@ mod tests {
         assert!(!fs::read(&plist).unwrap().starts_with(b"<?xml"));
         assert_eq!(declared(&home.join("b/Die.app")), Some(own));
         let mut fake = Fake::default();
-        explain(own, &[moved, saved.clone()], declared, &mut fake);
+        explain(
+            own,
+            First::Instance,
+            &[moved, saved.clone()],
+            declared,
+            &mut fake,
+        );
         assert_eq!(
             fake.asked,
             [format!("instance {}", home.join("b/Die.app").display())]
@@ -2072,7 +2272,7 @@ mod tests {
         let game = identity(&fs::metadata(&launcher).unwrap());
         assert_ne!(declared(&home.join("c/Die.app")), Some(game));
         let mut fake = Fake::default();
-        explain(game, &[launcher], declared, &mut fake);
+        explain(game, First::Instance, &[launcher], declared, &mut fake);
         assert_eq!(fake.asked, ["applet"]);
         fs::remove_file(home.join("b/Die.app/Contents/MacOS/die")).unwrap();
         assert_eq!(declared(&home.join("b/Die.app")), None);
