@@ -2209,8 +2209,7 @@ mod tests {
                 declaring(&bundles),
                 &mut desktop,
             );
-            drop(desktop);
-            let launched = launched.into_inner();
+            let launched = launched.borrow();
             assert_eq!(launched.len(), 2, "{refusal}: {launched:?}");
             let (applet, given) = &launched[1];
             assert_eq!(applet.file_name().unwrap(), "Die.app", "{refusal}");
