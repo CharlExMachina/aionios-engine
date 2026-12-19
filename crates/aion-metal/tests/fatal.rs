@@ -48,7 +48,7 @@ const ENDINGS: &[Ended] = &[
         signal: None,
         ending: "exit 101",
         code: Some(101),
-        holds: &["the game panicked", "die_armed::main"],
+        holds: &["the game panicked", "die::main"],
     },
     Ended {
         mode: "caught",
@@ -397,17 +397,17 @@ fn revision() -> String {
         })
 }
 
-fn kinds(test: &str) -> [(&'static str, PathBuf); 2] {
+fn kinds() -> [(&'static str, PathBuf); 2] {
     [
-        ("dev", common::client(true, test).bin("die")),
-        ("production", common::client(false, test).bin("die")),
+        ("dev", common::client(true).bin("die")),
+        ("production", common::client(false).bin("die")),
     ]
 }
 
 #[test]
 fn an_armed_bundle_logs_every_ending_with_its_exit_status() {
     let engine = format!("engine: {}", revision());
-    for (kind, binary) in kinds("armed") {
+    for (kind, binary) in kinds() {
         let home = scratch(&format!("armed-{kind}"));
         let exe = bundled(&binary, &home);
         for want in ENDINGS {
@@ -469,7 +469,7 @@ fn an_armed_bundle_logs_every_ending_with_its_exit_status() {
 
 #[test]
 fn a_bundle_launched_through_an_alias_logs_its_run() {
-    let binary = common::client(false, "aliased").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("aliased");
     let exe = bundled(&binary, &home);
     let link = home.join("link");
@@ -498,7 +498,7 @@ fn a_bundle_launched_through_an_alias_logs_its_run() {
 
 #[test]
 fn the_fixture_exits_0_when_its_readers_are_gone() {
-    let binary = common::client(false, "unread").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("unread");
     let exe = bundled(&binary, &home);
     let gone = || {
@@ -547,7 +547,7 @@ fn the_fixture_exits_0_when_its_readers_are_gone() {
 
 #[test]
 fn a_launch_that_keeps_stderr_or_is_driven_arms_nothing() {
-    for (kind, binary) in kinds("unarmed") {
+    for (kind, binary) in kinds() {
         let home = scratch(&format!("unarmed-{kind}"));
         let exe = bundled(&binary, &home);
         let bare = run(&binary, &home, "error", None, Stdio::piped(), &[]);
@@ -583,7 +583,7 @@ fn a_launch_that_keeps_stderr_or_is_driven_arms_nothing() {
 
 #[test]
 fn runs_at_once_keep_their_own_logs_and_a_live_run_is_never_pruned() {
-    let binary = common::client(false, "concurrent").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("concurrent");
     let exe = bundled(&binary, &home);
     let dir = home.join(LOGS);
@@ -647,7 +647,7 @@ fn runs_at_once_keep_their_own_logs_and_a_live_run_is_never_pruned() {
 
 #[test]
 fn a_stale_marker_is_cleared_and_a_watcher_whose_game_is_gone_starts_none() {
-    let binary = common::client(false, "roles").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("roles");
     let exe = bundled(&binary, &home);
     let own = format!("{}:1:log:instance", std::process::id());
@@ -719,7 +719,7 @@ fn addressed(exe: &Path, launched: i64, log: &Path) -> String {
 
 #[test]
 fn a_handed_alert_is_claimed_once_by_its_recipient_and_any_other_value_lets_the_game_run() {
-    let binary = common::client(false, "handed").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("handed");
     let exe = bundled(&binary, &home);
     let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
@@ -834,7 +834,7 @@ fn environment(pid: u32) -> Vec<String> {
 
 #[test]
 fn a_run_that_refused_its_claim_starts_a_watcher_that_skips_the_instance() {
-    let binary = common::client(false, "refused").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("refused");
     let exe = bundled(&binary, &home);
     let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
@@ -890,7 +890,7 @@ fn a_run_that_refused_its_claim_starts_a_watcher_that_skips_the_instance() {
 
 #[test]
 fn a_start_sweeps_the_hand_offs_whose_watcher_and_launch_are_gone() {
-    let binary = common::client(false, "swept").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("swept");
     let exe = bundled(&binary, &home);
     let log = home.join(LOGS).join("run-2026-12-18T180116Z-4821.log");
@@ -944,7 +944,7 @@ fn a_start_sweeps_the_hand_offs_whose_watcher_and_launch_are_gone() {
 
 #[test]
 fn a_descendant_that_outlives_the_game_never_changes_its_published_log() {
-    let binary = common::client(false, "descendant").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("descendant");
     let exe = bundled(&binary, &home);
     let (mut gate, theirs) = UnixStream::pair().unwrap();
@@ -992,7 +992,7 @@ fn a_descendant_that_outlives_the_game_never_changes_its_published_log() {
 
 #[test]
 fn an_armed_game_has_no_child_and_a_killed_watcher_leaves_none_under_it() {
-    let binary = common::client(false, "unparented").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("unparented");
     let exe = bundled(&binary, &home);
     let mut game = spawn(&exe, &home, "wait", Stdio::null(), &[]);
@@ -1027,7 +1027,7 @@ fn an_armed_game_has_no_child_and_a_killed_watcher_leaves_none_under_it() {
 
 #[test]
 fn a_watcher_that_cannot_be_spawned_leaves_the_game_its_own_run() {
-    let binary = common::client(false, "unspawned").bin("die");
+    let binary = common::client(false).bin("die");
     let home = scratch("unspawned");
     let exe = bundled(&binary, &home);
     let failed = format!(
@@ -1074,7 +1074,7 @@ fn a_watcher_that_cannot_be_spawned_leaves_the_game_its_own_run() {
 
 #[test]
 fn a_launcher_keeps_its_stream_unchanged_and_the_engine_keeps_a_record() {
-    for (kind, binary) in kinds("launcher") {
+    for (kind, binary) in kinds() {
         let home = scratch(&format!("launcher-{kind}"));
         let exe = bundled(&binary, &home);
         fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
@@ -1131,7 +1131,7 @@ fn a_launcher_keeps_its_stream_unchanged_and_the_engine_keeps_a_record() {
                         !rest.contains("a panic caught on main"),
                         "{name}: the message is kept once: {log}"
                     );
-                    assert!(rest.contains("die_launcher::main"), "{name}: {log}");
+                    assert!(rest.contains("die::main"), "{name}: {log}");
                     assert!(rest.ends_with(&ended), "{name}: {log}");
                 }
                 _ => assert_eq!(rest, ended, "{name}: {log}"),
@@ -1144,7 +1144,7 @@ fn a_launcher_keeps_its_stream_unchanged_and_the_engine_keeps_a_record() {
 
 #[test]
 fn a_launcher_whose_reader_is_gone_still_leaves_the_panic_message_once_in_the_log() {
-    for (kind, binary) in kinds("unheard") {
+    for (kind, binary) in kinds() {
         let home = scratch(&format!("unheard-{kind}"));
         let exe = bundled(&binary, &home);
         fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
@@ -1171,7 +1171,7 @@ fn a_launcher_whose_reader_is_gone_still_leaves_the_panic_message_once_in_the_lo
             1,
             "{kind}: the message is kept once: {log}"
         );
-        assert!(body.contains("die_unheard::main"), "{kind}: {log}");
+        assert!(body.contains("die::main"), "{kind}: {log}");
         assert!(body.ends_with("ended: exit 0\n"), "{kind}: {log}");
         fs::remove_dir_all(&home).unwrap();
     }
@@ -1210,7 +1210,7 @@ fn sing(mut game: Unfinished, stdout: BufReader<ChildStdout>) -> Run {
 
 #[test]
 fn a_launcher_gets_every_byte_and_the_log_keeps_them_while_the_watcher_is_gone() {
-    for (kind, binary) in kinds("chorus") {
+    for (kind, binary) in kinds() {
         let home = scratch(&format!("chorus-{kind}"));
         let exe = bundled(&binary, &home);
         fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();
@@ -1249,7 +1249,7 @@ fn a_launcher_gets_every_byte_and_the_log_keeps_them_while_the_watcher_is_gone()
 
 #[test]
 fn a_launcher_gets_a_whole_flood_and_the_log_keeps_its_bounded_tail() {
-    for (kind, binary) in kinds("flood") {
+    for (kind, binary) in kinds() {
         let home = scratch(&format!("flood-{kind}"));
         let exe = bundled(&binary, &home);
         fs::write(home.join("Die.app/Contents/Info.plist"), "<plist/>").unwrap();

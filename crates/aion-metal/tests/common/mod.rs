@@ -1,24 +1,29 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub struct Client {
     built: PathBuf,
-    test: String,
 }
 
 impl Client {
     pub fn bin(&self, name: &str) -> PathBuf {
-        self.built.join(format!("{name}-{}", self.test))
+        self.built.join(name)
     }
 }
 
-pub fn client(dev: bool, test: &str) -> Client {
+pub fn client(dev: bool) -> &'static Client {
+    static BUILT: [OnceLock<Client>; 2] = [OnceLock::new(), OnceLock::new()];
+    BUILT[usize::from(dev)].get_or_init(|| build(dev))
+}
+
+fn build(dev: bool) -> Client {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let root = crates.join("..");
     let kind = if dev { "dev" } else { "production" };
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("client");
-    let dir = base.join(test).join(kind);
+    let dir = base.join(kind);
     let target = base.join("target").join(kind);
     let workspace = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let profile = &workspace[workspace.find("[profile.release]").unwrap()..];
@@ -26,7 +31,7 @@ pub fn client(dev: bool, test: &str) -> Client {
     let path = |p: PathBuf| format!("{:?}", p.canonicalize().unwrap());
     let bin = |name: &str| {
         format!(
-            "[[bin]]\nname = \"{name}-{test}\"\npath = {}\n",
+            "[[bin]]\nname = \"{name}\"\npath = {}\n",
             path(crates.join(format!("aion-metal/examples/{name}.rs")))
         )
     };
@@ -71,6 +76,5 @@ pub fn client(dev: bool, test: &str) -> Client {
     );
     Client {
         built: target.join("release"),
-        test: test.to_string(),
     }
 }
