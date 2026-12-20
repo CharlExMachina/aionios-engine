@@ -31,10 +31,7 @@ impl Surface {
         pad: bool,
         hud: bool,
     ) -> Result<Self> {
-        ensure!(
-            width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 4096 * 2160,
-            "requested surface exceeds 4096 × 2160 pixels. Try --size 1920x1080"
-        );
+        aion_capture::protocol::validate_size(width, height)?;
         let (w, h) = if !pad {
             (width, height)
         } else if u64::from(width) * 9 > u64::from(height) * 16 {

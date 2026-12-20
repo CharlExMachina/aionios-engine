@@ -92,7 +92,9 @@ aionios capture render lab.aion --timing observed
 | `share` (default) | 1920 × 1080 | 60 | On | HDR10 |
 | `master` | 3840 × 2160 | 60 | Off | HDR10 |
 
-`pad` preserves 16∶9 composition and fills unused space with black. `reframe` asks the presenter for the requested aspect ratio. Use even dimensions with at most 8,847,360 pixels. Use `--frames N` for N complete frames or `--duration` for an interval with a possible partial final frame. The duration accepts milliseconds or seconds with up to three decimal places.
+`pad` preserves 16∶9 composition and fills unused space with black. `reframe` asks the presenter for the requested aspect ratio. Use even dimensions from 16 to 8192 with at most 35,389,440 pixels. For an 8K UHD frame use `--size 7680x4320`. The renderer and encoder each need to handle the requested size. Use `--frames N` for N complete frames or `--duration` for an interval with a possible partial final frame. The duration accepts milliseconds or seconds with up to three decimal places.
+
+The movie result includes the decoded audio measurements. Check `audio.hasSignal` for a peak above 0.0001 of full scale, `audio.decodedPeak` for the measured level and `audio.samples` for the length. A silent interval can contain a full track of silent samples.
 
 The default fixed clock selects a half-open tick range. For a rate `p/q` and a take clock `H`, frame `i` samples `first + i × H × q / p`. A 120 Hz scene previewed at 15 FPS can export 60 distinct pictures per second from committed ticks. Subtick pictures interpolate continuous transforms, rig poses and camera motion, or hold a frame at discontinuities. Use `--exact` to refuse interpolation and holds. The 48 kHz mix follows absolute sample boundaries, including warm-up for voices that began before a cut.
 

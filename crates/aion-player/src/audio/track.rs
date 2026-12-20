@@ -1,5 +1,6 @@
 use super::Mixer;
 use aion_capture::{
+    protocol::AUDIO_SIGNAL_FLOOR,
     take::{Action, DrawLog, Take},
     timeline::{Schedule, sample_boundary},
 };
@@ -29,7 +30,7 @@ impl<W: Write> Sink<W> {
                 .iter_mut()
                 .zip(&block[first..n])
             {
-                self.audible |= v.abs() > 0.00001;
+                self.audible |= v.abs() > AUDIO_SIGNAL_FLOOR;
                 out.copy_from_slice(&v.to_le_bytes());
             }
             self.file.write_all(&bytes[..4 * (n - first)])?;

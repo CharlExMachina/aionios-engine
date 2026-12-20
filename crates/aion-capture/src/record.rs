@@ -286,7 +286,7 @@ fn run(w: &Workers, project: &Project, req: &Request, id: &str, job: &Path) -> R
     let checks = json!({"media":report,"digest":receipt.digest,"replay":true,"presentation":true,"gameplay":receipt.gameplay,
         "timing":timing,
         "expectedSound":receipt.expected_sound,"previewIndex":preview_index});
-    let mut result = json!({"ok":receipt.gameplay!=Some(false),"id":id,"state":"complete","take":replay_path,"renderer":settings.renderer,"next":format!("aionios capture verify {id}"),"sampling":sampling,"audioSamples":s.samples,"hud":settings.hud,"scene":settings.scene,
+    let mut result = json!({"ok":receipt.gameplay!=Some(false),"id":id,"state":"complete","take":replay_path,"renderer":settings.renderer,"next":format!("aionios capture verify {id}"),"sampling":sampling,"audio":report["audio"],"hud":settings.hud,"scene":settings.scene,
         "size":[settings.width,settings.height],"quality":settings.quality,"fps":settings.fps,"frames":s.frames,
         "ticks":[s.first,s.end],"roundedUp":s.rounded_up,"verified":{"media":true,"replay":true,"presentation":true,"gameplay":receipt.gameplay},
         "movie":job.join("movie.mp4"),"manifest":job.join("manifest.json"),"preview":job.join("preview.png"),"output":settings.output});

@@ -26,6 +26,8 @@ aionios capture status|wait|cancel ID
 
 Every profile defaults to HDR10. Only --color sdr selects SDR.
 Share makes 1080p60 with HUD, draft makes 540p30 and master makes 2160p60 without HUD.
+Use even dimensions from 16 to 8192, up to 8192x4320 pixels in either orientation.
+The result reports audio.hasSignal and audio.decodedPeak for the decoded track.
 Open a window with aionios play --scene ID. Press F9 to start or stop a take.
 Record reads a demo by default. Use --ticks N for idle play in a scene without a demo.
 Use --input FILE with {"ticks":120,"batches":[{"tick":1,"commands":[1]}]} and your game's commands.

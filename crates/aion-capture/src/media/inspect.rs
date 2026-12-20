@@ -161,22 +161,24 @@ pub fn movie(w: &Workers, path: &Path, color: Option<&str>) -> Result<Value> {
         .filter(|v| v["codec_type"] == "video");
     let video = tracks.next().context("no video track")?;
     ensure!(tracks.next().is_none(), "expected a single video");
-    let hdr = video["color_transfer"] == "smpte2084";
-    let actual = if hdr { "hdr" } else { "sdr" };
-    ensure!(
-        color.is_none_or(|value| value == actual),
-        "movie color differs from request"
-    );
+    let transfer = video["color_transfer"].as_str().unwrap_or("unspecified");
+    let actual = match transfer {
+        "smpte2084" => "hdr",
+        "iec61966-2-1" => "sdr",
+        _ => anyhow::bail!("unsupported video transfer {transfer}. HDR10 requires PQ (smpte2084)"),
+    };
+    if let Some(requested) = color {
+        ensure!(
+            requested == actual,
+            "requested {requested}, found {actual} with transfer {transfer}"
+        );
+    }
+    let hdr = actual == "hdr";
     let plane = Plane {
         width: u32::try_from(number(&video["width"])?)?,
         height: u32::try_from(number(&video["height"])?)?,
     };
-    ensure!(
-        (16..=8192).contains(&plane.width)
-            && (16..=8192).contains(&plane.height)
-            && plane.width * plane.height <= 4096 * 2160,
-        "unsupported video dimensions"
-    );
+    crate::protocol::validate_size(plane.width, plane.height)?;
     let frames = number(&video["nb_frames"])?;
     ensure!(
         (1..=crate::timeline::MAX_FRAMES).contains(&frames),

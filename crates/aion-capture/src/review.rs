@@ -98,7 +98,8 @@ pub fn verify(w: &Workers, project: &Project, id: &str, color: Option<&str>) -> 
     if let Some(color) = color {
         ensure!(
             color == m.settings.output.requested,
-            "movie color differs from request"
+            "requested {color}, capture uses {}",
+            m.settings.output.requested
         );
     }
     let frames = index(&job, &m.schedule)?;

@@ -95,6 +95,19 @@ pub struct Settings {
     pub output: Output,
 }
 
+pub const AUDIO_SIGNAL_FLOOR: f32 = 0.0001;
+
+pub fn validate_size(width: u32, height: u32) -> Result<()> {
+    ensure!(
+        [width, height]
+            .into_iter()
+            .all(|n| (16..=8192).contains(&n) && n.is_multiple_of(2))
+            && width * height <= 8192 * 4320,
+        "use even dimensions from 16 to 8192 with at most 35,389,440 pixels. Try --size 1920x1080"
+    );
+    Ok(())
+}
+
 impl Settings {
     pub fn hdr(&self) -> bool {
         self.output.signal == "pq2020"
@@ -110,14 +123,7 @@ impl Settings {
         self.format().frame_bytes(self.width, self.height)
     }
     pub fn validate(&self) -> Result<()> {
-        let (w, h) = (self.width, self.height);
-        ensure!(
-            [w, h]
-                .into_iter()
-                .all(|n| (16..=8192).contains(&n) && n.is_multiple_of(2))
-                && w * h <= 4096 * 2160,
-            "use even dimensions up to 4096 × 2160 pixels in either orientation. Try --size 1920x1080"
-        );
+        validate_size(self.width, self.height)?;
         ensure!(
             matches!(self.fit.as_str(), "pad" | "reframe"),
             "use --fit pad or reframe"
@@ -285,5 +291,37 @@ impl Receipt {
             "inconsistent gameplay receipt"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_dimensions_include_native_eight_k_and_portrait() {
+        for (w, h) in [(16, 16), (7680, 4320), (8192, 4320), (722, 406)] {
+            for (width, height) in [(w, h), (h, w)] {
+                validate_size(width, height).unwrap();
+                assert_eq!(
+                    Format::Rgba.frame_bytes(width, height).unwrap(),
+                    (width * height * 4) as usize
+                );
+                assert_eq!(
+                    Format::P010.frame_bytes(width, height).unwrap(),
+                    (width * height * 3) as usize
+                );
+            }
+        }
+        for (w, h) in [
+            (14, 16),
+            (721, 405),
+            (8194, 16),
+            (8192, 4322),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(validate_size(w, h).is_err());
+            assert!(validate_size(h, w).is_err());
+        }
     }
 }

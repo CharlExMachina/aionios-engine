@@ -248,9 +248,11 @@ fn audio(
     } else {
         0.
     };
+    let floor = f64::from(crate::protocol::AUDIO_SIGNAL_FLOOR);
+    let has_signal = decoded_peak > floor;
     ensure!(
-        !expected_sound || peak > 0.0001,
-        "audio was expected but the PCM track is silent"
+        !expected_sound || (peak > floor && has_signal),
+        "audio was expected but the source or decoded track is silent"
     );
     if ref_energy > 0.0001 {
         ensure!(
@@ -261,7 +263,7 @@ fn audio(
         ensure!(energy < 0.001, "unexpected signal in silent track");
     }
     Ok(
-        json!({"samples":samples,"rate":SAMPLE_RATE,"correlation":corr,"trailingCodecSamples":pad.len()/4,"sourcePeak":peak,"decodedPeak":decoded_peak}),
+        json!({"samples":samples,"rate":SAMPLE_RATE,"correlation":corr,"trailingCodecSamples":pad.len()/4,"sourcePeak":peak,"decodedPeak":decoded_peak,"hasSignal":has_signal}),
     )
 }
 

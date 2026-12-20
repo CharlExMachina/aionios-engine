@@ -317,7 +317,7 @@ fn drive_seals_the_same_scene_after_a_failed_switch_and_applies_timing_and_view_
         true,
     );
     assert_eq!(film["frames"], 15);
-    assert_eq!(film["audioSamples"], 12000);
+    assert_eq!(film["audio"]["samples"], 12000);
     let event = c.ask(&["review", path, "--event", "Apex"], "", true);
     assert_eq!(event["digest"], replies[5]["digest"]);
     let check = c.ask(&["verify", path], "", true);
@@ -383,7 +383,7 @@ fn an_unscripted_scene_accepts_commands_and_seeks(c: &mut Context) {
         true,
     );
     assert_eq!(movie["frames"], 12);
-    assert_eq!(movie["audioSamples"], 24000);
+    assert_eq!(movie["audio"]["samples"], 24000);
     assert_eq!(movie["sampling"]["interpolated"], 11);
     assert_eq!(movie["roundedUp"], true);
     let streams = probe(&[
@@ -414,6 +414,9 @@ fn a_take_verifies_and_reviews_its_events(c: &mut Context) {
     let parent = c.original["id"].as_str().unwrap();
     let verified = c.ask(&["verify", parent], "", true);
     assert_eq!(verified["media"]["audio"]["samples"], 48000);
+    assert_eq!(c.original["audio"], verified["media"]["audio"]);
+    assert_eq!(c.original["audio"]["hasSignal"], true);
+    assert!(c.original["audio"]["decodedPeak"].as_f64().unwrap() > 0.);
     let review = c.ask(&["review", parent, "--event", "Apex"], "", true);
     assert_eq!(review["match"], "bracketed");
     let stills = review["stills"].as_array().unwrap();
@@ -462,6 +465,8 @@ fn a_linked_render_starts_at_a_later_tick(c: &mut Context) {
 fn the_silent_scene_records_one_frame(c: &mut Context) {
     let silent = c.basic(&["--scene", "silent", "--frames", "1"], "", true);
     assert_eq!(silent["frames"], 1);
+    assert_eq!(silent["audio"]["hasSignal"], false);
+    assert_eq!(silent["audio"]["decodedPeak"], 0.);
 }
 
 fn appearance_changes_require_explicit_restyling(c: &mut Context) {
@@ -660,6 +665,16 @@ fn color_requests_and_unknown_outcomes(c: &mut Context) {
     let sdr = c.basic(&["--color", "sdr", "--frames", "3"], "unknown", true);
     assert_eq!(sdr["output"]["signal"], "srgb");
     assert_eq!(sdr["verified"]["gameplay"], Value::Null);
+    let movie = path(&sdr["movie"]);
+    let loose = c.root.join("delivery.mp4");
+    fs::copy(&movie, &loose).unwrap();
+    let refusal = c.ask(
+        &["verify", loose.to_str().unwrap(), "--color", "hdr"],
+        "",
+        false,
+    );
+    assert!(error(&refusal).contains("found sdr with transfer iec61966-2-1"));
+    assert_eq!(fs::read(loose).unwrap(), fs::read(movie).unwrap());
     let one = c.basic(&["--color", "hdr", "--frames", "1"], "", true);
     assert_eq!(one["output"]["signal"], "pq2020");
     assert_eq!(one["signalValid"], true);
