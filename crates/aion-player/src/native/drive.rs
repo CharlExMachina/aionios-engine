@@ -8,7 +8,7 @@ use aion_capture::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use pico_args::Arguments;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -52,14 +52,24 @@ impl Script {
     }
 }
 
-pub fn perform(
+const PREVIEW_SIZE: [u32; 2] = [640, 360];
+
+#[derive(Serialize)]
+struct Preview {
+    fps: Rate,
+    frames: u64,
+    size: [u32; 2],
+    still: PathBuf,
+}
+
+fn perform(
     dev: Dev,
     entry: &Entry,
     input: Option<&Path>,
     ticks: Option<u64>,
     preview: Option<Rate>,
     record: bool,
-) -> Result<(Box<dyn Running>, u64)> {
+) -> Result<(Box<dyn Running>, Option<Preview>)> {
     let script = input.map(Script::load).transpose()?;
     let demo = entry.info().demo_ticks.filter(|_| script.is_none());
     let duration = ticks
@@ -85,8 +95,9 @@ pub fn perform(
         Mode::Live
     })?;
     let mut batches = script.into_iter().flat_map(|s| s.batches).peekable();
+    let [width, height] = PREVIEW_SIZE;
     let mut surface = preview
-        .map(|_| Surface::new(dev, run.as_ref(), 640, 360, true, true))
+        .map(|_| Surface::new(dev, run.as_ref(), width, height, true, true))
         .transpose()?;
     let mut draws = 0;
     let mut last = None;
@@ -120,10 +131,16 @@ pub fn perform(
             bail!("recording limit reached at tick {tick}. Start a fresh segment");
         }
     }
-    if let Some(pixels) = last {
-        eprintln!("preview {}", png(&pixels, 640, 360)?.display());
-    }
-    Ok((run, draws))
+    let preview = match preview.zip(last) {
+        Some((fps, pixels)) => Some(Preview {
+            fps,
+            frames: draws,
+            size: PREVIEW_SIZE,
+            still: png(&pixels, width, height)?,
+        }),
+        None => None,
+    };
+    Ok((run, preview))
 }
 
 pub fn demo(
@@ -166,7 +183,7 @@ pub fn play(
     if !record && input.is_none() && ticks.is_none() && preview.is_none() && !demo {
         return super::live::play(catalog, scene.as_deref(), build, Some((dev, out)));
     }
-    let (mut run, draws) = perform(dev, entry, input.as_deref(), ticks, preview, record)?;
+    let (mut run, preview) = perform(dev, entry, input.as_deref(), ticks, preview, record)?;
     let mut value = if record {
         let take = Take::new(vec![run.seal(RENDERER, build)?])?;
         let path = match out {
@@ -182,8 +199,16 @@ pub fn play(
         value["ok"] = json!(true);
         value
     };
-    value["previewFrames"] = json!(draws);
-    value["previewFps"] = json!(preview);
+    if let Some(preview) = preview {
+        if record && let Some(render) = value["next"].as_str() {
+            let [width, height] = preview.size;
+            value["next"] = json!(format!(
+                "{render} --fps {} --size {width}x{height}",
+                preview.fps
+            ));
+        }
+        value["preview"] = json!(preview);
+    }
     value["gameplay"] = json!(run.outcome());
     send(&mut io::stdout().lock(), &value)
 }

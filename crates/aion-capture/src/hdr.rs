@@ -16,9 +16,13 @@ const COLOR: &str =
     "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=limited";
 const MAIN10_ENCODERS: [&str; 2] = ["libx265", "hevc_videotoolbox"];
 
-pub fn available(w: &Workers, inventory: &crate::protocol::Inventory) -> Result<String> {
+pub fn available(
+    w: &Workers,
+    inventory: &crate::protocol::Inventory,
+    color: &str,
+) -> Result<String> {
     ensure!(
-        inventory.hdr,
+        inventory.hdr || color == "sdr",
         "{}",
         inventory
             .reason
@@ -38,9 +42,9 @@ pub fn available(w: &Workers, inventory: &crate::protocol::Inventory) -> Result<
         hud: true,
         exact: false,
         restyle: false,
-        output: crate::protocol::Output::requested("hdr")?,
+        output: crate::protocol::Output::requested(color)?,
     };
-    let path = std::env::temp_dir().join(format!("aionios-hdr-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("aionios-{color}-{}", std::process::id()));
     fs::create_dir(&path)?;
     let result = negotiate(w, &path, &mut settings);
     let _ = fs::remove_dir(&path);

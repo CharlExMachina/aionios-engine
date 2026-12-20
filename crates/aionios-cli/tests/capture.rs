@@ -240,8 +240,12 @@ fn a_single_player_lists_all_scenes(c: &mut Context) {
     assert_eq!(names, ["orbit", "silent", "lab/orbit"]);
     assert_eq!(list["defaultScene"], "orbit");
     assert_eq!(list["color"]["default"], "hdr");
-    assert_eq!(list["color"]["hdr"], true, "{list}");
-    assert!(list["color"]["encoder"].is_string());
+    assert_eq!(list["color"]["hdr"]["available"], true, "{list}");
+    assert!(list["color"]["hdr"]["encoder"].is_string());
+    assert_eq!(
+        list["color"]["sdr"],
+        json!({"available":true,"encoder":"libx264"})
+    );
     assert_eq!(list["scenes"][2]["demoTicks"], Value::Null);
     let scenes = support::aionios(&c.root)
         .args(["scenes", "--json"])
@@ -621,6 +625,17 @@ fn unavailable_main_10_requires_explicit_sdr(c: &mut Context) {
         cmd.env("TEST_FFMPEG", &c.ffmpeg).env("PATH", &search);
         c.ask_with(cmd, &args, "", success)
     };
+    let mut cmd = c.command(&["list"], "");
+    cmd.env("TEST_FFMPEG", &c.ffmpeg).env("PATH", &search);
+    let list = c.ask_with(cmd, &["list"], "", true);
+    assert_eq!(list["color"]["hdr"]["available"], false);
+    assert!(
+        list["color"]["hdr"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Main 10")
+    );
+    assert_eq!(list["color"]["sdr"]["available"], true);
     for profile in ["draft", "share", "master"] {
         let refused = without(&["--profile", profile, "--frames", "1"], false);
         assert!(error(&refused).contains("Main 10 encoder"));
@@ -690,8 +705,24 @@ fn a_damaged_heatmap_is_refused(c: &mut Context) {
 
 fn a_fifteen_fps_preview_can_export_at_sixty(c: &mut Context) {
     let record = c.ask(&["record", "--preview-fps", "15"], "", true);
-    assert_eq!(record["previewFrames"], 15);
+    let preview = &record["preview"];
+    assert_eq!(preview["frames"], 15);
+    assert_eq!(preview["fps"], 15);
+    assert_eq!(preview["size"], json!([640, 360]));
+    assert!(path(&preview["still"]).is_file());
     let path = record["take"].as_str().unwrap();
+    assert_eq!(
+        record["next"],
+        format!("aionios capture render '{path}' --fps 15 --size 640x360")
+    );
+    let clip = c.ask(
+        &["render", path, "--fps", "15", "--size", "640x360"],
+        "",
+        true,
+    );
+    assert_eq!(clip["frames"], preview["frames"]);
+    assert_eq!(clip["size"], preview["size"]);
+    assert_eq!(clip["fps"], preview["fps"]);
     let movie = c.ask(
         &["render", path, "--size", "192x108", "--fps", "60"],
         "",

@@ -35,7 +35,10 @@ Use --drive with one JSON request per line. Try {"op":"advance","ticks":30} then
 Advance to an event with {"op":"advance","event":"Jump","maxTicks":240}.
 Use state, still, switch, restart, camera, hud or speed to direct a take between ticks.
 A take is portable. Render it at several rates without changing gameplay.
-Input ticks start at one. The selected end is exclusive. Output indices start at zero.
+Frame zero starts at --from-tick (default 1). The selected end is exclusive.
+--preview-fps draws a preview and saves its last still. Run the returned next command to make a preview movie.
+To check a standalone movie, use aionios capture verify delivery.mp4 --color hdr > measurement.json.
+Check signalValid, rangeDemonstrated and luminance.peakYNits. Source matching needs the capture folder.
 The CLI prints JSON and sends progress to stderr."#;
 
 pub fn player(action: &str, args: Vec<OsString>, build: &str) -> ExitCode {

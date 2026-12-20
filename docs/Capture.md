@@ -27,7 +27,7 @@ aionios capture list --json
 aionios play --scene docks
 ```
 
-Both commands read the same catalog. An exact ID selects one entry. For two scenes named `city/docks` and `lab/docks`, use the entire ID. Omitting `--scene` selects the catalog default. The capture list includes demo lengths, input modes, active sessions, saved takes and the result of the native readback and HDR encoder probes. A successful probe at small dimensions still requires the selected size to pass at export.
+Both commands read the same catalog. An exact ID selects one entry. For two scenes named `city/docks` and `lab/docks`, use the entire ID. Omitting `--scene` selects the catalog default. The capture list includes demo lengths, input modes, active sessions, saved takes and the result of the native readback and HDR encoder probes. The `color.hdr` and `color.sdr` entries each report availability, with the selected encoder or a reason for failure. A successful probe at small dimensions still requires the selected size to pass at export.
 
 ## Record once
 
@@ -48,6 +48,8 @@ aionios capture verify lab.aion
 aionios capture verify lab.aion --tick 60
 aionios capture review docks.aion --event Jump --occurrence 2
 ```
+
+With `--preview-fps`, the player draws the selected frames and writes the final still. The `preview` object gives its size, rate, frame count and still path. Run the returned `next` command to encode the preview movie. To make another movie at the same size, change `--fps` in that command and keep the take path.
 
 A command file uses the game's serialized commands. The following input fits a game with integer commands. Ticks begin at one. Batches must be nonempty and strictly increasing. An omitted tick receives no commands.
 
@@ -96,7 +98,7 @@ aionios capture render lab.aion --timing observed
 
 The movie result includes the decoded audio measurements. Check `audio.hasSignal` for a peak above 0.0001 of full scale, `audio.decodedPeak` for the measured level and `audio.samples` for the length. A silent interval can contain a full track of silent samples.
 
-The default fixed clock selects a half-open tick range. For a rate `p/q` and a take clock `H`, frame `i` samples `first + i × H × q / p`. A 120 Hz scene previewed at 15 FPS can export 60 distinct pictures per second from committed ticks. Subtick pictures interpolate continuous transforms, rig poses and camera motion, or hold a frame at discontinuities. Use `--exact` to refuse interpolation and holds. The 48 kHz mix follows absolute sample boundaries, including warm-up for voices that began before a cut.
+Movie frame zero uses `--from-tick`, which defaults to tick 1. The default fixed clock selects a half-open tick range. For a rate `p/q` and a take clock `H`, frame `i` samples `first + i × H × q / p`. A 120 Hz scene previewed at 15 FPS can export 60 distinct pictures per second from committed ticks. Subtick pictures interpolate continuous transforms, rig poses and camera motion, or hold a frame at discontinuities. Use `--exact` to refuse interpolation and holds. The 48 kHz mix follows absolute sample boundaries, including warm-up for voices that began before a cut.
 
 Observed timing uses recorded submission times for a live window or preview. Each draw carries a submission time. A compositor reply identifies a presented or discarded frame. Presented timestamps stay in the clock domain reported by the device. Missing replies stay unconfirmed. Observed output skips discarded frames and preserves the submission intervals of the others. A submission timestamp alone cannot establish when a display showed a picture. Use fixed timing for portable edits with a requested frame rate.
 
@@ -118,6 +120,8 @@ aionios capture review ID --event Jump --around 250ms
 The lock ties cancellation to the active job. A failed export preserves a sealed take. An incomplete movie stays out of the published results. The result separates media, presentation, replay and gameplay. An unasserted outcome is JSON `null`. An explicit negative outcome makes the command fail even when the movie passes verification.
 
 ## HDR output and measurement
+
+To check a standalone delivery without changing it, run `aionios capture verify delivery.mp4 --color hdr > measurement.json`. A mismatch rejects the file. For a passing HDR10 delivery, read `luminance.peakYNits`, `luminance.maxCll` and `luminance.maxFall`. A movie without its source reports `sourceMatched` as `null`.
 
 The native player reads resolved, linear Rec. 709 scene pixels before the monitor transform. It confirms that a repeat draw is identical. HDR maps 203 nits of reference white to a 1,000 nit master, then sends limited-range P010 to the encoder. An index binds each frame's time, pose, byte count and digest. Independent linear samples check the input plane and the decoded result.
 

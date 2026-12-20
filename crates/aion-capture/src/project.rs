@@ -345,15 +345,14 @@ pub fn list(project: &Project, inventory: &Inventory, workers: &Workers) -> Valu
             })
         })
         .collect::<Vec<_>>();
-    let hdr = crate::hdr::available(workers, inventory);
-    let (encoder, reason) = match hdr {
-        Ok(name) => (Some(name), None),
-        Err(error) => (None, Some(format!("{error:#}"))),
+    let support = |color| match crate::hdr::available(workers, inventory, color) {
+        Ok(encoder) => json!({"available":true,"encoder":encoder}),
+        Err(error) => json!({"available":false,"reason":format!("{error:#}")}),
     };
     json!({"project":project.name, "engine":project.build, "target":inventory.target,
         "renderer":inventory.renderer, "scenes":entries,"defaultScene":inventory.default_scene,
         "quality":inventory.qualities,"profiles":["draft","share","master"],
-        "color":{"default":"hdr","choices":["hdr","sdr"],"hdr":encoder.is_some(),"encoder":encoder,"reason":reason},
+        "color":{"default":"hdr","hdr":support("hdr"),"sdr":support("sdr")},
         "actions":["record","start","stop","render","review","verify","status","wait","cancel"]})
 }
 
