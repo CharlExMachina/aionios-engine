@@ -135,7 +135,7 @@ Declare one command under `modules.player` in `aionios.json`. It runs relative t
 {"player":{"command":["platform/target/release/game"]}}
 ```
 
-Use [aion-player](../crates/aion-player/src/lib.rs) with the `native` feature for desktop targets. Include `dev` in the development build. Pass a `Catalog<Entry>` and a build label to `aion_player::run`. Each entry has a typed [scene](Replay.md), initial state, title, optional command tape and a presenter factory. The presenter supplies assets, bindings, event names, sounds, a frame and an optional gameplay outcome. Use the same catalog through `aion_player::Browser` for [web builds](WebPlayer.md).
+Use [aion-player](../crates/aion-player/src/lib.rs) with the `native` feature for desktop targets. [Enable `aion-build/dev`](Build.md) in the development build. Pass a `Catalog<Entry>`, a build label and `aion_build::dev()` to `aion_player::run`. Each entry has a typed [scene](Replay.md), initial state, title, optional command tape and a presenter factory. The presenter supplies assets, bindings, event names, sounds, a frame and an optional gameplay outcome. Use the same catalog through `aion_player::Browser` for [web builds](WebPlayer.md).
 
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 

@@ -103,7 +103,42 @@ fn attestations(u: &Unit) -> BTreeSet<(String, u32)> {
         .collect()
 }
 
+fn decision_links(tree: &Tree) -> BTreeSet<(&str, String, u32)> {
+    let mut links = BTreeSet::new();
+    let mut records = BTreeMap::new();
+    for u in &tree.units {
+        let Some(n) = u
+            .name()
+            .strip_suffix(".json")
+            .filter(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_digit()))
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n > 0 && u.dir().ends_with("/decisions"))
+        else {
+            continue;
+        };
+        let Ok(doc) = json::parse(&u.bytes) else {
+            continue;
+        };
+        if shaped(&doc.value, DECISION) {
+            records.insert((u.dir(), n), (u.path.as_str(), doc.value));
+        }
+    }
+    for (&(dir, number), (path, record)) in &records {
+        if let Some((prior, parent)) = records.get(&(dir, number - 1))
+            && let Some((hash, line)) = parent.get("hash").and_then(Value::str)
+            && let Some((previous, at)) = record.get("previous").and_then(Value::str)
+            && hash.len() == 64
+            && hash == previous
+        {
+            links.insert((*prior, hash.to_ascii_lowercase(), line));
+            links.insert((*path, previous.to_ascii_lowercase(), at));
+        }
+    }
+    links
+}
+
 pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
+    let links = decision_links(tree);
     let pins = pin_fields(tree);
     let mut same: BTreeMap<&[u8], Vec<&str>> = BTreeMap::new();
     for u in &tree.units {
@@ -124,7 +159,8 @@ pub(crate) fn check(tree: &Tree, out: &mut Vec<Finding>) {
         for (run, line) in runs(&u.text) {
             if digest(&run) && !pins.contains(&(u.path.clone(), line)) {
                 let run = run.to_ascii_lowercase();
-                let attest = attested.contains(&(run.clone(), line));
+                let attest = attested.contains(&(run.clone(), line))
+                    || links.contains(&(u.path.as_str(), run.clone(), line));
                 let entry = local.entry(run).or_insert((line, true));
                 entry.1 &= attest;
             }

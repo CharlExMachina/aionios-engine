@@ -28,13 +28,14 @@ use std::{
 };
 use surface::{RENDERER, Surface};
 
-pub fn run(catalog: Result<Catalog<Entry>>, build: &str) -> ExitCode {
-    run_with(catalog, build, std::env::args_os().skip(1))
+pub fn run(catalog: Result<Catalog<Entry>>, build: &str, dev: Option<Dev>) -> ExitCode {
+    run_with(catalog, build, dev, std::env::args_os().skip(1))
 }
 
 pub fn run_with(
     catalog: Result<Catalog<Entry>>,
     build: &str,
+    dev: Option<Dev>,
     argv: impl IntoIterator<Item = OsString>,
 ) -> ExitCode {
     let execute = || -> Result<()> {
@@ -43,7 +44,7 @@ pub fn run_with(
         let command = args.next().unwrap_or_else(|| OsString::from("play"));
         let command = command.to_str().context("unrecognized command")?;
         let mut args = Arguments::from_vec(args.collect());
-        if let Some(dev) = aion_build::dev() {
+        if let Some(dev) = dev {
             return development(dev, catalog, build, command, args);
         }
         ensure!(command == "play", "development command unavailable");

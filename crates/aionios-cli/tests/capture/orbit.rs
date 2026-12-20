@@ -228,6 +228,7 @@ pub fn play(args: Vec<String>) {
     if aion_player::run_with(
         catalog(&effect),
         "orbit fixture",
+        aion_build::dev(),
         args.into_iter().map(Into::into),
     ) != ExitCode::SUCCESS
     {

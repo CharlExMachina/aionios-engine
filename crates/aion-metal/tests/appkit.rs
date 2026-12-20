@@ -1420,13 +1420,9 @@ mod appkit {
         ensure!(
             player.draw_if_ready(|_| anyhow::bail!("all drawables held"))? == DrawOutcome::Deferred
         );
-        let waker = player.waker();
-        let woke = std::thread::spawn(move || waker.wake());
-        player.wait()?;
-        woke.join().unwrap();
         ensure!(
             !player.ready(),
-            "a held drawable pool left the player ready"
+            "a pending drawable request made the player ready before acquisition"
         );
         let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
         app.postEvent_atStart(
@@ -1477,6 +1473,15 @@ mod appkit {
             );
             ensure!(
                 player.draw_if_ready(|_| anyhow::bail!("duplicate opportunity"))?
+                    == DrawOutcome::Idle
+            );
+            let waker = player.waker();
+            let woke = std::thread::spawn(move || waker.wake());
+            player.wait()?;
+            woke.join().unwrap();
+            ensure!(!player.ready(), "a wake requested another frame");
+            ensure!(
+                player.draw_if_ready(|_| anyhow::bail!("wake submitted an idle frame"))?
                     == DrawOutcome::Idle
             );
             player.request_redraw();
