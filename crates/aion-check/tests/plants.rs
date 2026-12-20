@@ -1606,7 +1606,7 @@ fn c9_dependencies() {
     for banned in ["wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"] {
         let ident = banned.replace('-', "_");
         let main = format!("use {ident} as _;\nfn main() {{}}\n");
-        for package in ["app", "aion-metal", "aion-capture-gpu", "whisker-metal"] {
+        for package in ["app", "aion-metal", "aion-capture", "whisker-metal"] {
             g.plant(
                 &[
                     (

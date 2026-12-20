@@ -1,6 +1,9 @@
-use super::{Device, Error, Owned, check, enumerate, resources::Depth};
-use crate::diagnostics::Diagnostics;
-use aion_present::display::{Offers, Path, Plan, VSync, resolve};
+use super::{
+    Acquired, DEPTH_FORMAT, Device, Error, Owned, acquisition, check, enumerate, present_result,
+    resources::{Image, range},
+};
+use crate::{diagnostics::Diagnostics, window::Endpoint};
+use aion_present::display::{Offers, Path, Plan, Ticket, VSync, resolve};
 use aion_vk_sys::*;
 use std::ptr;
 
@@ -33,7 +36,7 @@ pub(super) struct Retired {
 pub(super) struct Swap {
     pub extent: VkExtent2D,
     pub attachments: Vec<Attachment>,
-    pub depth: Depth,
+    pub depth: Image,
     pub plan: Plan,
     pub format: VkFormat,
     pub transfer: bool,
@@ -52,6 +55,137 @@ impl Swap {
             _waits: waits,
             _chain: self.handle,
         })
+    }
+}
+
+pub(super) struct Chain {
+    pub swap: Option<Swap>,
+    retired: Vec<Retired>,
+    pub acquired: Option<Acquired>,
+    available: Owned<VkFence>,
+}
+
+impl Chain {
+    pub fn new(device: &Device) -> Result<Self, Error> {
+        Ok(Self {
+            swap: None,
+            retired: Vec::new(),
+            acquired: None,
+            available: device.fence(VkFenceCreateFlags::empty())?,
+        })
+    }
+
+    pub fn retire(&mut self, device: &Device) -> Result<(), Error> {
+        device.idle()?;
+        if let Some(swap) = &mut self.swap {
+            for attachment in &mut swap.attachments {
+                attachment.retire(device)?;
+            }
+        }
+        self.acquired = None;
+        Ok(())
+    }
+
+    pub fn configure(
+        &mut self,
+        device: &Device,
+        size: (u32, u32),
+        request: VSync,
+        diagnostics: Diagnostics,
+    ) -> Result<&Swap, Error> {
+        self.retire(device)?;
+        let swap = device.swap(size, request, self.swap.as_ref(), diagnostics)?;
+        if let Some(previous) = self.swap.take().and_then(Swap::retire) {
+            self.retired.push(previous);
+        }
+        Ok(self.swap.insert(swap))
+    }
+
+    pub fn acquire(&mut self, device: &Device) -> Result<bool, Error> {
+        let swap = self.swap.as_mut().expect("configured swapchain");
+        let mut index = 0;
+        let result = unsafe {
+            vk!(device.d, vkAcquireNextImageKHR)(
+                device.device.raw,
+                swap.handle.raw,
+                0,
+                VkSemaphore::null(),
+                self.available.raw,
+                &mut index,
+            )
+        };
+        let Some(acquired) = acquisition(result, index)? else {
+            return Ok(false);
+        };
+        device.wait(self.available.raw)?;
+        device.reset(self.available.raw)?;
+        let attachment = &mut swap.attachments[index as usize];
+        if attachment.pending {
+            attachment.retire(device)?;
+            attachment.pending = false;
+            self.retired.clear();
+        }
+        self.acquired = Some(acquired);
+        Ok(true)
+    }
+
+    pub fn submit(
+        &self,
+        device: &Device,
+        cmd: VkCommandBuffer,
+        fence: VkFence,
+    ) -> Result<(), Error> {
+        let swap = self.swap.as_ref().expect("configured swapchain");
+        let index = self.acquired.as_ref().expect("an acquired image").index;
+        let submit = VkSubmitInfo {
+            commandBufferCount: 1,
+            pCommandBuffers: &cmd,
+            signalSemaphoreCount: 1,
+            pSignalSemaphores: &swap.attachments[index as usize].done.raw,
+            ..Default::default()
+        };
+        device.reset(fence)?;
+        check(
+            unsafe { vk!(device.d, vkQueueSubmit)(device.queue, 1, &submit, fence) },
+            "vkQueueSubmit",
+        )
+    }
+
+    pub fn present(
+        &mut self,
+        device: &Device,
+        endpoint: &Endpoint,
+        id: u64,
+        ticket: Ticket,
+    ) -> Result<bool, Error> {
+        let Acquired { index, suboptimal } = self.acquired.take().expect("an acquired image");
+        let swap = self.swap.as_mut().expect("configured swapchain");
+        let attachment = &mut swap.attachments[index as usize];
+        let mut present = VkPresentInfoKHR {
+            waitSemaphoreCount: 1,
+            pWaitSemaphores: &attachment.done.raw,
+            swapchainCount: 1,
+            pSwapchains: &swap.handle.raw,
+            pImageIndices: &index,
+            ..Default::default()
+        };
+        let mut fences = VkSwapchainPresentFenceInfoKHR::default();
+        if let Some(fence) = &attachment.present {
+            fences.swapchainCount = 1;
+            fences.pFences = &fence.raw;
+            present.pNext = ptr::from_ref(&fences).cast();
+        }
+        let queue_present = vk!(device.d, vkQueuePresentKHR);
+        let requests = endpoint.arm(id, swap.plan.pacing.needs_callback().then_some(ticket));
+        let result = unsafe { queue_present(device.queue, &present) };
+        attachment.pending = matches!(
+            result,
+            VkResult::SUCCESS
+                | VkResult::SUBOPTIMAL_KHR
+                | VkResult::ERROR_OUT_OF_DATE_KHR
+                | VkResult::ERROR_SURFACE_LOST_KHR
+        );
+        present_result(result, suboptimal, || endpoint.cancel(requests))
     }
 }
 
@@ -107,7 +241,7 @@ impl Device {
         old: Option<&Swap>,
         diagnostics: Diagnostics,
     ) -> Result<Swap, Error> {
-        let surface = self.surface.raw;
+        let surface = self.surface.as_ref().expect("a window surface").raw;
         let physical = self.physical;
         let formats = vk!(self.i, vkGetPhysicalDeviceSurfaceFormatsKHR);
         let formats = enumerate("vkGetPhysicalDeviceSurfaceFormatsKHR", |n, out| unsafe {
@@ -186,7 +320,7 @@ impl Device {
         for image in images {
             attachments.push(Attachment {
                 image,
-                color: self.view(image, format, VkImageAspectFlags::COLOR)?,
+                color: self.view(image, format, range(VkImageAspectFlags::COLOR))?,
                 done: self.semaphore()?,
                 present: self
                     .present_fences
@@ -195,7 +329,13 @@ impl Device {
                 pending: false,
             });
         }
-        let depth = self.depth(extent)?;
+        let depth = self.image(
+            extent,
+            DEPTH_FORMAT,
+            VkImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            VkSampleCountFlags::COUNT_1,
+            1,
+        )?;
         Ok(Swap {
             extent,
             attachments,

@@ -1,6 +1,6 @@
 use aion_core::Game;
+use aion_core::replay::Tape;
 use aion_input::{Edge, Hold};
-use aion_replay::Tape;
 use aion_session::{
     Commands, Config, Controls, Flow, Hooks, Mapper, Played, Session, Timed, Untimed,
 };
@@ -74,6 +74,7 @@ fn step(w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
     }
 }
 
+#[derive(Default, Serialize)]
 pub struct Lamp<const P: usize, const REST: bool = true>;
 
 impl<const P: usize, const REST: bool> Game for Lamp<P, REST> {
@@ -82,7 +83,7 @@ impl<const P: usize, const REST: bool> Game for Lamp<P, REST> {
     type State = World;
     type Command = Cmd;
     type Event = Ev;
-    fn step(w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
+    fn step(&self, w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
         step(w, commands, events)
     }
 }
@@ -105,6 +106,7 @@ impl<const P: usize, const REST: bool> Controls for Lamp<P, REST> {
     }
 }
 
+#[derive(Default, Serialize)]
 pub struct Plain<const P: usize>;
 
 impl<const P: usize> Game for Plain<P> {
@@ -113,7 +115,7 @@ impl<const P: usize> Game for Plain<P> {
     type State = World;
     type Command = Cmd;
     type Event = Ev;
-    fn step(w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
+    fn step(&self, w: &mut World, commands: &[Cmd], events: &mut Vec<Ev>) {
         step(w, commands, events)
     }
 }
@@ -205,11 +207,19 @@ pub type Edit<G> = Session<G, Untimed, Stage>;
 pub type Replay<G> = Session<G, Played<Tape<Cmd>>, Stage>;
 pub type Demo<G, M = Keys> = Session<G, Timed<M, 16, 4, Played<Tape<Cmd>>>, Stage>;
 
-pub fn live<G: Controls<State = World, Command = Cmd, Event = Ev>, const QUEUE: usize>(
+pub fn scene<G: Game + Default + Serialize>() -> aion_core::world::Scene<G> {
+    aion_core::world::Scene::new("sessions", "sandbox", G::default()).unwrap()
+}
+
+pub fn live<
+    G: Default + Serialize + Controls<State = World, Command = Cmd, Event = Ev>,
+    const QUEUE: usize,
+>(
     initial: World,
     now: u64,
 ) -> Live<G, QUEUE> {
     Session::new(
+        scene(),
         initial,
         now,
         Config::of::<G>(),
@@ -219,8 +229,11 @@ pub fn live<G: Controls<State = World, Command = Cmd, Event = Ev>, const QUEUE: 
     .unwrap()
 }
 
-pub fn edit<G: Controls<State = World, Command = Cmd, Event = Ev>>(now: u64) -> Edit<G> {
+pub fn edit<G: Default + Serialize + Controls<State = World, Command = Cmd, Event = Ev>>(
+    now: u64,
+) -> Edit<G> {
     Session::new(
+        scene(),
         World::default(),
         now,
         Config::of::<G>(),
@@ -235,10 +248,11 @@ pub fn tape(batches: Vec<(u64, Vec<Cmd>)>) -> Tape<Cmd> {
     Tape::new(ticks, batches).unwrap()
 }
 
-pub fn replay<G: Controls<State = World, Command = Cmd, Event = Ev>>(
+pub fn replay<G: Default + Serialize + Controls<State = World, Command = Cmd, Event = Ev>>(
     batches: Vec<(u64, Vec<Cmd>)>,
 ) -> Replay<G> {
     Session::new(
+        scene(),
         World::default(),
         0,
         Config::of::<G>(),
@@ -249,13 +263,14 @@ pub fn replay<G: Controls<State = World, Command = Cmd, Event = Ev>>(
 }
 
 pub fn demo<
-    G: Controls<State = World, Command = Cmd, Event = Ev>,
+    G: Default + Serialize + Controls<State = World, Command = Cmd, Event = Ev>,
     M: Mapper<Command = Cmd, Change = Key>,
 >(
     mapper: M,
     batches: Vec<(u64, Vec<Cmd>)>,
 ) -> Demo<G, M> {
     Session::new(
+        scene(),
         World::default(),
         0,
         Config::of::<G>(),

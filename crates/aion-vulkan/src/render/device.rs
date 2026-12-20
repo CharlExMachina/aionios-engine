@@ -32,9 +32,10 @@ pub(super) struct Device {
     pub name: String,
     pub timestamp_period: Option<f64>,
     pub present_fences: bool,
+    pub max_dimension: u32,
     pub memory: VkPhysicalDeviceMemoryProperties,
     pub device: Owned<VkDevice>,
-    pub surface: Owned<VkSurfaceKHR>,
+    pub surface: Option<Owned<VkSurfaceKHR>>,
     _instance: Owned<VkInstance>,
 }
 
@@ -70,7 +71,7 @@ const MAINTENANCE: [(&CStr, &CStr); 2] = [
 fn adapter(
     i: &VkInstanceFn,
     instance: VkInstance,
-    surface: VkSurfaceKHR,
+    surface: Option<VkSurfaceKHR>,
     supported: &[&'static CStr],
 ) -> Result<Adapter, Error> {
     let list = vk!(i, vkEnumeratePhysicalDevices);
@@ -88,7 +89,7 @@ fn adapter(
         let extensions = enumerate("vkEnumerateDeviceExtensionProperties", |n, out| unsafe {
             list(physical, ptr::null(), n, out)
         })?;
-        if !supports(&extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME) {
+        if surface.is_some() && !supports(&extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME) {
             continue;
         }
         let maintenance = supported
@@ -118,18 +119,20 @@ fn adapter(
             if !family.queueFlags.contains(VkQueueFlags::GRAPHICS) {
                 continue;
             }
-            let mut supported = VK_FALSE;
-            check(
-                unsafe {
-                    vk!(i, vkGetPhysicalDeviceSurfaceSupportKHR)(
-                        physical,
-                        index as u32,
-                        surface,
-                        &mut supported,
-                    )
-                },
-                "vkGetPhysicalDeviceSurfaceSupportKHR",
-            )?;
+            let mut supported = VK_TRUE;
+            if let Some(surface) = surface {
+                check(
+                    unsafe {
+                        vk!(i, vkGetPhysicalDeviceSurfaceSupportKHR)(
+                            physical,
+                            index as u32,
+                            surface,
+                            &mut supported,
+                        )
+                    },
+                    "vkGetPhysicalDeviceSurfaceSupportKHR",
+                )?;
+            }
             if supported == VK_TRUE {
                 let candidate = Adapter {
                     physical,
@@ -151,20 +154,21 @@ fn adapter(
 }
 
 impl Device {
-    pub fn open(endpoint: &Endpoint) -> Result<Self, Error> {
+    pub fn open(window: Option<&Endpoint>) -> Result<Self, Error> {
         let library = unsafe { VulkanLibrary::load() }.map_err(|e| Error::Loader(e.to_string()))?;
         let entry = library.entry;
         let list = vk!(entry, vkEnumerateInstanceExtensionProperties);
         let available = enumerate("vkEnumerateInstanceExtensionProperties", |n, out| unsafe {
             list(ptr::null(), n, out)
         })?;
-        let mut enabled = vec![
-            VK_KHR_SURFACE_EXTENSION_NAME.as_ptr(),
-            VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME.as_ptr(),
-        ];
+        let mut enabled = Vec::new();
+        if window.is_some() {
+            enabled.push(VK_KHR_SURFACE_EXTENSION_NAME.as_ptr());
+            enabled.push(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME.as_ptr());
+        }
         let mut maintenance = Vec::new();
         let capabilities = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
-        if supports(&available, capabilities) {
+        if window.is_some() && supports(&available, capabilities) {
             for (surface, swap) in MAINTENANCE {
                 if supports(&available, surface) {
                     enabled.push(surface.as_ptr());
@@ -195,34 +199,38 @@ impl Device {
         let i = unsafe { library.load_instance(instance) };
         let destroy = vk!(i, vkDestroyInstance);
         let holder = Owned::new(instance, move |h| unsafe { destroy(h, ptr::null()) });
-        let surface_info = VkWaylandSurfaceCreateInfoKHR {
-            display: endpoint.display_ptr().cast(),
-            surface: endpoint.surface_ptr().cast(),
-            ..Default::default()
-        };
-        let mut surface = VkSurfaceKHR::null();
-        check(
-            unsafe {
-                vk!(i, vkCreateWaylandSurfaceKHR)(
-                    instance,
-                    &surface_info,
-                    ptr::null(),
-                    &mut surface,
-                )
-            },
-            "vkCreateWaylandSurfaceKHR",
-        )?;
-        let destroy = vk!(i, vkDestroySurfaceKHR);
-        let surface = Owned::new(surface, move |h| unsafe {
-            destroy(instance, h, ptr::null())
-        });
+        let surface = window
+            .map(|endpoint| {
+                let surface_info = VkWaylandSurfaceCreateInfoKHR {
+                    display: endpoint.display_ptr().cast(),
+                    surface: endpoint.surface_ptr().cast(),
+                    ..Default::default()
+                };
+                let mut surface = VkSurfaceKHR::null();
+                check(
+                    unsafe {
+                        vk!(i, vkCreateWaylandSurfaceKHR)(
+                            instance,
+                            &surface_info,
+                            ptr::null(),
+                            &mut surface,
+                        )
+                    },
+                    "vkCreateWaylandSurfaceKHR",
+                )?;
+                let destroy = vk!(i, vkDestroySurfaceKHR);
+                Ok::<_, Error>(Owned::new(surface, move |h| unsafe {
+                    destroy(instance, h, ptr::null())
+                }))
+            })
+            .transpose()?;
         let Adapter {
             physical,
             family,
             props,
             timestamp_period,
             maintenance,
-        } = adapter(&i, instance, surface.raw, &maintenance)?;
+        } = adapter(&i, instance, surface.as_ref().map(|s| s.raw), &maintenance)?;
         let priority = 1.0f32;
         let queue_info = VkDeviceQueueCreateInfo {
             queueFamilyIndex: family,
@@ -238,7 +246,10 @@ impl Device {
             swapchainMaintenance1: VK_TRUE,
             ..Default::default()
         };
-        let mut extensions = vec![VK_KHR_SWAPCHAIN_EXTENSION_NAME.as_ptr()];
+        let mut extensions = Vec::new();
+        if window.is_some() {
+            extensions.push(VK_KHR_SWAPCHAIN_EXTENSION_NAME.as_ptr());
+        }
         if let Some(name) = maintenance {
             extensions.push(name.as_ptr());
             v13.pNext = ptr::from_mut(&mut present).cast();
@@ -280,6 +291,7 @@ impl Device {
             name: String::from_utf8_lossy(&name).into_owned(),
             timestamp_period,
             present_fences: maintenance.is_some(),
+            max_dimension: props.limits.maxImageDimension2D,
             memory,
             device: owner,
             surface,

@@ -1,5 +1,5 @@
 use crate::common::*;
-use aion_replay::Digest;
+use aion_core::replay::Digest;
 use aion_session::{Commands, Config, Flow, Mapper, Pause, Session, Timed};
 
 #[derive(Default)]
@@ -42,6 +42,7 @@ fn frame(s: &mut Host, now: u64) {
 
 fn run(frames: &[u64]) -> Outcome {
     let mut s: Host = Session::new(
+        scene(),
         World::default(),
         0,
         Config::of::<Lamp<8>>(),
@@ -75,6 +76,7 @@ fn a_controller_menu_press_pauses_on_the_same_tick_for_every_frame_schedule() {
 #[test]
 fn a_stop_commits_the_whole_tick_of_its_sample_and_nothing_after() {
     let mut s: Host = Session::new(
+        scene(),
         World::default(),
         0,
         Config::of::<Lamp<8>>(),

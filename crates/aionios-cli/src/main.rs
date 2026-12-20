@@ -16,8 +16,10 @@ fn main() -> ExitCode {
         Some("web") => return aion_web::run(args.collect(), env!("AIONIOS_BUILD")),
         #[cfg(feature = "experiments")]
         Some("experiments") => return aion_experiments::run(args.collect(), env!("AIONIOS_BUILD")),
-        #[cfg(feature = "capture")]
-        Some("capture") => return aion_capture::run(args.collect(), env!("AIONIOS_BUILD")),
+        Some(action @ ("scenes" | "play")) => {
+            return aion_capture::cli::player(action, args.collect(), env!("AIONIOS_BUILD"));
+        }
+        Some("capture") => return aion_capture::cli::run(args.collect(), env!("AIONIOS_BUILD")),
         #[cfg(feature = "profile")]
         Some("profile") => return aion_profile::run(args.collect(), env!("AIONIOS_BUILD")),
         None | Some("help" | "--help" | "-h") => {
@@ -31,21 +33,12 @@ fn main() -> ExitCode {
                     "  aionios experiments --help    Preserve, compare and select game variants"
                 );
             }
-            if cfg!(feature = "capture") {
-                println!("  aionios capture --help    Record, inspect and review a game replay");
-            }
+            println!("  aionios scenes --json     Show playable scenes and available demos");
+            println!("  aionios play --scene ID   Open a scene in the game player");
+            println!("  aionios capture --help    Record gameplay, render HDR and inspect events");
             if cfg!(feature = "profile") {
                 println!(
                     "  aionios profile --help    Measure GPU budgets and inspect saved evidence"
-                );
-            }
-            if !cfg!(any(
-                feature = "capture",
-                feature = "profile",
-                feature = "experiments"
-            )) {
-                println!(
-                    "  No optional modules enabled. Build with --features capture,profile,experiments or select individual features."
                 );
             }
         }

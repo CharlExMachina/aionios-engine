@@ -56,6 +56,7 @@ export function drive(scene, controls, surface, clock) {
     }
   }
   function update(next) {
+    if (next.epoch !== state.epoch) full = true
     if (next.paused !== state.paused || next.epoch !== state.epoch) controls.clear()
     dirty ||= next.changed
     state = next
@@ -115,6 +116,12 @@ export function drive(scene, controls, surface, clock) {
   schedule()
   return {
     input, redraw,
+    select: id => {
+      if (!visible || lost || failed || state.phase !== 'live') return false
+      update(scene.select(id, clock.now()))
+      redraw()
+      return state.accepted
+    },
     visible: guard((show, timeUs = clock.now()) => {
       if (visible === show) return
       visible = show

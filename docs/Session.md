@@ -2,7 +2,7 @@
 
 `aion-session` is the one host between a player's devices and the sealed commands a tick consumes. It works for any `aion_core::Game`. The game supplies its facts. The engine supplies the tick clock, the input path and its overflow rule, scripted playback, paused-edit previews, the replay digest chain, the recording, pauses, focus loss and device-loss recovery.
 
-The crate reads no clock, thread or platform state. Every time is a host-supplied microsecond value, and host time only decides which tick a command joins. The simulation sees sealed commands only. It builds for `wasm32-unknown-unknown`. No call panics on input, timing or recovery order: every refusal is a `Refused` or `RecordError` value.
+The crate reads no clock, thread or platform state. Every time is a host-supplied microsecond value, and host time only decides which tick a command joins. The simulation sees sealed commands only. It builds for `wasm32-unknown-unknown`. No call panics on input, timing or recovery order: every refusal is a `Refused` or `aion_core::replay::Error` value.
 
 ## What the game supplies
 
@@ -27,7 +27,7 @@ A session takes one source of gameplay commands, chosen by its input type: live 
 | `Played<T>` | The script `T` | None | Playback of a recorded tape, a comparison peer, a headless bot. |
 | `Timed<M, QUEUE, SOURCES, Played<T>>` (`Timed::played(mapper, script)`) | The script `T` | As for `Timed` | A demo or comparison driven by a script while the player's devices still reach the mapper for menus and shortcuts. Samples are queued, stamped, mapped in tick order and their commands dropped. |
 
-A script implements `Script<C>`: `commands(&self, tick, &mut out)` appends the sealed commands of a tick. `aion_replay::Tape` implements it. Lookup is read-only, so a fault cannot advance a script past the last committed tick. Script commands are recorded and digested like any command; they are not capped, never make a rest owed and are never rested. A scripted session never calls `rest`.
+A script implements `Script<C>`: `commands(&self, tick, &mut out)` appends the sealed commands of a tick. `aion_core::replay::Tape` implements it. Lookup is read-only, so a fault cannot advance a script past the last committed tick. Script commands are recorded and digested like any command; they are not capped, never make a rest owed and are never rested. A scripted session never calls `rest`.
 
 A `Mapper` has `map(change, &mut Commands) -> Flow` and `clear()`. `Commands` only lets it append (`push`) or amend the last live command (`last_mut`, to coalesce movement). The rest batch and every command before it are sealed: `last_mut` returns `None` over them, so a rest is never amended. A sample whose commands do not fit is undone whole: its appends are dropped and its amendment is restored. `Commands::new` wraps a scratch vector for a host that feeds the mapper outside the session and discards what it maps. After `clear`, no change may produce a release or cancel for a press observed before it.
 
@@ -37,7 +37,7 @@ A push stamped after `now_us` is clamped to it; a stamp behind its source's prev
 
 ## Hooks
 
-`Hooks` belong to the session (`Session::new(.., hooks)`, read through `hooks()`, changed through `hooks_mut()`). `committed(tick, &state, &events, last)` observes each committed tick, once, in order, on every call that commits. `last` is true for the final tick of the call, so presentation can deform only the final pose while still stepping every tick.
+`Hooks` belong to the session (`Session::new(scene, initial, now_us, config, input, hooks)`, read through `hooks()`, changed through `hooks_mut()`). `committed(tick, &state, &events, last)` observes each committed tick, once, in order, on every call that commits. `last` is true for the final tick of the call, so presentation can deform only the final pose while still stepping every tick.
 
 ## Lifecycle
 
@@ -73,7 +73,7 @@ The session keeps a lifecycle floor: the latest host time it has acted at (const
 | `lost(epoch, at_us)` | Device or context loss. See below. |
 | `shown()` | What to draw: the frozen committed tick with no events from a loss until the next accepted command or commit, the committed tick and its events when nothing is pending, otherwise the preview and the events of the latest previewed command. |
 | `events()` | Events of every tick the latest successful `advance`, `step`, `set_rate`, `pause`, `interrupt` or `lost` committed, tagged with their tick; empty when that call committed nothing. Refused calls, and `pause`, `lost` and `set_rate` outside Running, leave them. A call that faults keeps the events of the ticks it committed before the fault, or, when it committed none, the previous call's events. |
-| `digest()`, `batches()`, `truncated()`, `recording()` | The live digest chain, the committed commands, whether `record_limit` was passed, and a verified `aion_replay::Recording` rebuilt from the batches. |
+| `digest()`, `batches()`, `truncated()`, `recording()` | The live digest chain, the committed commands, whether `record_limit` was passed, and a sealed `aion_core::replay::Recording` with checkpoints. |
 | `counters()` | Samples, clamps, late samples, overflows, discarded samples, rest batches, stalls, queue and pending peaks. Never digested. |
 
 ## The overflow rule
@@ -109,7 +109,7 @@ A commit steps a copy of the committed state and observes it in the digest chain
 
 A recording stores the commands each tick committed, rest and script commands included, and no host decision. Replaying it never consults the overflow rule, the clock or the mapper; a `Played` session over its tape steps the same digests. Each committed batch is stored right-sized; the pending buffer is reused, so one large tick does not make later recordings expensive. Past `record_limit` commands the session keeps playing and `recording()` returns `Truncated`; `batches()` keeps the prefix that fit and is never presented with a later live digest.
 
-The digest is `aion_replay`'s behavioural chain: tick rate, initial state, ordered commands, state and events. It does not include the rules fingerprint, and the session does not add it. `aion_replay` keeps the fingerprint in the recording header and checks it separately so that two rule builds with identical behaviour produce identical digests; folding it into the session's chain would make the live digest disagree with every replay of the same commands.
+`begin_recording()` starts a new history at the committed state, absolute tick and digest. Use it after a full buffer. A new history preserves the chain and leaves sealed recordings independent. Saving runs no gameplay steps. Call `recording.verify(session.scene())` to check the sealed recording, including every event.
 
 ## Determinism
 

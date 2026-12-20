@@ -1,12 +1,11 @@
-#![cfg(not(target_family = "wasm"))]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use aion_metal::{
     device::{Buffer, ComputePipeline, Gpu, Texture},
     encode::{Encoder, Host},
     format::Format as Pixels,
 };
 use anyhow::{Context, Result, ensure};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use std::io::Write;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -36,14 +35,14 @@ impl Format {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 struct Kernel {
     compute: ComputePipeline,
     grid: [u32; 2],
     offset: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub struct Tap {
     kernels: Vec<Kernel>,
     scene: Texture,
@@ -51,7 +50,7 @@ pub struct Tap {
     host: Host,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 impl Tap {
     pub fn new(gpu: &Gpu, scene: &Texture, format: Format) -> Result<Self> {
         ensure!(
@@ -139,13 +138,13 @@ impl Tap {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub struct ConfirmedTap {
     tap: Tap,
     prior: Vec<u8>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 impl ConfirmedTap {
     pub const MAX_DRAWS: u32 = 5;
 
@@ -178,6 +177,79 @@ impl ConfirmedTap {
     }
 }
 
+impl Format {
+    pub fn pack(self, pixels: &[[f32; 4]], width: u32, height: u32) -> Result<Vec<u8>> {
+        let size = self.frame_bytes(width, height)?;
+        let w = width as usize;
+        let h = height as usize;
+        ensure!(
+            pixels.len() == w * h,
+            "linear readback has incorrect dimensions"
+        );
+        ensure!(
+            pixels
+                .iter()
+                .flatten()
+                .all(|x| x.is_finite() && x.abs() <= 65504.),
+            "nonfinite light in capture source"
+        );
+        let mut data = vec![0; size];
+        let rows = if cfg!(target_family = "wasm") || pixels.len() < 131072 {
+            h
+        } else {
+            let workers = std::thread::available_parallelism().map_or(1, usize::from);
+            h.div_ceil(2 * workers) * 2
+        };
+        let (luma, chroma) = match self {
+            Self::P010 => data.split_at_mut(2 * w * h),
+            Self::Rgba => data.split_at_mut(size),
+        };
+        let convert = |source: &[[f32; 4]], colors: &mut [u8], uv: &mut [u8]| match self {
+            Self::Rgba => {
+                for (pixel, out) in source.iter().zip(colors.as_chunks_mut::<4>().0) {
+                    let [r, g, b, _] = *pixel;
+                    let [r, g, b] = aion_color::output::View::SDR
+                        .encode([r, g, b].map(f64::from))
+                        .map(|x| (255. * x).round() as u8);
+                    *out = [r, g, b, 255];
+                }
+            }
+            Self::P010 => {
+                let colors = colors.as_chunks_mut::<2>().0;
+                let uv = uv.as_chunks_mut::<2>().0;
+                let pack = |x: f64| ((x.round() as u16) << 6).to_le_bytes();
+                for (block, rows) in source.chunks_exact(w * 2).enumerate() {
+                    for x in (0..w).step_by(2) {
+                        let mut cb = 0.;
+                        let mut cr = 0.;
+                        for i in [x, x + 1, w + x, w + x + 1] {
+                            let [r, g, b, _] = rows[i];
+                            let [y, u, v] = aion_color::video::pq_codes([r, g, b].map(f64::from));
+                            colors[block * 2 * w + i] = pack(y);
+                            cb += u;
+                            cr += v;
+                        }
+                        uv[block * w + x] = pack(cb * 0.25);
+                        uv[block * w + x + 1] = pack(cr * 0.25);
+                    }
+                }
+            }
+        };
+        if rows >= h {
+            convert(pixels, luma, chroma);
+        } else {
+            std::thread::scope(|scope| {
+                let mut uv = chroma.chunks_mut(rows * w);
+                let bpp = if self == Self::P010 { 2 } else { 4 };
+                for (input, dst) in pixels.chunks(rows * w).zip(luma.chunks_mut(rows * w * bpp)) {
+                    let uv = uv.next().unwrap_or_default();
+                    scope.spawn(move || convert(input, dst, uv));
+                }
+            });
+        }
+        Ok(data)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +261,23 @@ mod tests {
         assert!(Format::P010.frame_bytes(101, 10).is_err());
         assert!(Format::P010.frame_bytes(16, 0).is_err());
         assert!(Format::Rgba.frame_bytes(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn linear_reference_rejects_bad_pixels_and_preserves_hdr_highlights() {
+        let pixels = vec![[1., 1., 1., 1.]; 512 * 512];
+        let frame = Format::default().pack(&pixels, 512, 512).unwrap();
+        for (i, &word) in frame.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(
+                u16::from_le_bytes(word),
+                if i < 512 * 512 { 573 << 6 } else { 512 << 6 }
+            );
+        }
+        let bright = Format::P010.pack(&[[4.; 4]; 4], 2, 2).unwrap();
+        assert!(u16::from_le_bytes(bright[..2].try_into().unwrap()) > 573 << 6);
+        let sdr = Format::Rgba.pack(&[[4.; 4]; 4], 2, 2).unwrap();
+        assert_eq!(sdr, [255; 16]);
+        assert!(Format::Rgba.pack(&[[f32::NAN; 4]], 1, 1).is_err());
+        assert!(Format::P010.pack(&pixels, 16, 16).is_err());
     }
 }

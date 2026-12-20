@@ -1,5 +1,7 @@
+pub mod inspect;
 use crate::{
     Settings,
+    hdr::measure::{Pass, Plane, Stats, scan},
     process::{Worker, Workers},
     timeline::{Clock, SAMPLE_RATE, Schedule},
 };
@@ -29,6 +31,23 @@ pub(crate) fn probe(job: &Path) -> Command {
     cmd.current_dir(job).args(["-v", "error"]);
     cmd
 }
+fn track_scale(s: &Schedule) -> Result<u64> {
+    match s.clock {
+        Clock::Observed { .. } => Ok(1_000_000),
+        Clock::Fixed {
+            fps,
+            duration: [_, d],
+        } => {
+            let scale = fps.numerator() / crate::timeline::gcd(fps.numerator(), d) * d;
+            ensure!(
+                i32::try_from(scale).is_ok(),
+                "MP4 time base cannot express this duration and frame rate"
+            );
+            Ok(scale * 1000u64.min(i32::MAX as u64 / scale))
+        }
+    }
+}
+
 pub fn encoder<'w>(
     w: &'w Workers,
     job: &Path,
@@ -36,11 +55,10 @@ pub fn encoder<'w>(
     s: &Schedule,
 ) -> Result<Worker<'w>> {
     if settings.hdr() {
-        return crate::hdr::encoder(w, job, settings, "pictures.tmp.mp4");
+        return crate::hdr::encoder(w, job, settings, "pictures.tmp.mp4", track_scale(s)?);
     }
-    let Clock::Fixed { fps, .. } = s.clock else {
-        anyhow::bail!("live frames are encoded by the adapter")
-    };
+    let fps = settings.fps.unwrap_or(crate::timeline::Rate::new(60, 1)?);
+    let scale = track_scale(s)?;
     let dimensions = format!("{}x{}", settings.width, settings.height);
     let mut cmd = ffmpeg(job);
     cmd.args([
@@ -66,7 +84,7 @@ pub fn encoder<'w>(
         "-crf",
         &settings.crf.to_string(),
         "-x264-params",
-        "rc-lookahead=8:sync-lookahead=0:bframes=2:ref=2",
+        "rc-lookahead=8:sync-lookahead=0:bframes=0:ref=2",
         "-color_range",
         "tv",
         "-colorspace",
@@ -76,31 +94,26 @@ pub fn encoder<'w>(
         "-color_trc",
         "iec61966-2-1",
         "-video_track_timescale",
-        &(fps * 1000).to_string(),
+        &scale.to_string(),
         "-fps_mode",
         "passthrough",
         "pictures.tmp.mp4",
     ]);
     w.spawn(&mut cmd, true, false)
 }
-pub fn intermediate(s: &Schedule, settings: &Settings) -> &'static str {
-    match s.clock {
-        Clock::Observed { .. } if settings.hdr() => "pictures.tmp.mp4",
-        Clock::Fixed { .. } => "pictures.tmp.mp4",
-        Clock::Observed { .. } => "pictures.tmp.mkv",
-    }
-}
+pub const INTERMEDIATE: &str = "pictures.tmp.mp4";
 pub fn mux(w: &Workers, job: &Path, s: &Schedule, settings: &Settings) -> Result<()> {
     let mut mux = ffmpeg(job);
-    let temp = intermediate(s, settings);
+    let temp = INTERMEDIATE;
+    let mut light = None;
     if settings.hdr() {
-        let m = crate::hdr::measure::scan(w, job, temp, settings, s, true)?;
-        crate::hdr::tag(&mut mux, settings, &m);
+        let m = scan(w, job, temp, &Plane::from(settings), s.frames, Pass::Master)?;
+        light = Some(m);
     }
     mux.args(["-i", temp]);
     if s.samples != 0 {
         let size = fs::metadata(job.join("audio.f32"))
-            .context("adapter omitted audio.f32")?
+            .context("player omitted audio.f32")?
             .len();
         ensure!(
             size == 4 * s.samples,
@@ -129,9 +142,25 @@ pub fn mux(w: &Workers, job: &Path, s: &Schedule, settings: &Settings) -> Result
     if settings.hdr() {
         mux.args(["-tag:v", "hvc1"]);
     }
-    if let Clock::Observed { duration_us } = s.clock {
+    if let Clock::Fixed {
+        fps,
+        duration: [n, d],
+    } = s.clock
+        && s.rounded_up
+    {
+        let scale = track_scale(s)?;
+        let step = scale / fps.numerator() * fps.denominator();
+        let tail = n * (scale / d) - (s.frames - 1) * step;
+        let timing = format!("setts=duration={tail}");
+        mux.args([
+            "-video_track_timescale",
+            &scale.to_string(),
+            "-bsf:v",
+            &timing,
+        ]);
+    } else if let Clock::Observed { duration_us } = s.clock {
         mux.args(["-video_track_timescale", "1000000"]);
-        if settings.hdr() {
+        {
             let timing = crate::hdr::timing(&crate::review::index(job, s)?, duration_us)?;
             if timing.len() > 96000 {
                 fs::write(job.join("timing.tmp.txt"), timing)?;
@@ -140,6 +169,9 @@ pub fn mux(w: &Workers, job: &Path, s: &Schedule, settings: &Settings) -> Result
                 mux.args(["-bsf:v", &timing]);
             }
         }
+    }
+    if !s.rounded_up && matches!(s.clock, Clock::Fixed { .. }) {
+        mux.args(["-video_track_timescale", &track_scale(s)?.to_string()]);
     }
     mux.args([
         "-c:v",
@@ -152,7 +184,11 @@ pub fn mux(w: &Workers, job: &Path, s: &Schedule, settings: &Settings) -> Result
     ]);
     let result = w.execute(&mut mux);
     let _ = fs::remove_file(job.join("timing.tmp.txt"));
-    result
+    result?;
+    if let Some(light) = light {
+        crate::hdr::metadata::stamp(&job.join("movie.tmp.mp4"), light.max_cll, light.max_fall)?;
+    }
+    Ok(())
 }
 
 fn audio(
@@ -176,6 +212,7 @@ fn audio(
     let mut energy = 0.;
     let mut cross = 0.;
     let mut peak = 0.0f64;
+    let mut decoded_peak = 0.0f64;
     while remaining > 0 {
         let n = remaining.min((a.len() / 4) as u64) as usize;
         pcm.read_exact(&mut a[..n * 4])?;
@@ -192,6 +229,7 @@ fn audio(
             let y = f32::from_le_bytes(*right) as f64;
             ensure!(x.is_finite() && y.is_finite(), "nonfinite audio sample");
             peak = peak.max(x.abs());
+            decoded_peak = decoded_peak.max(y.abs());
             ref_energy += x * x;
             energy += y * y;
             cross += x * y;
@@ -223,7 +261,7 @@ fn audio(
         ensure!(energy < 0.001, "unexpected signal in silent track");
     }
     Ok(
-        json!({"samples":samples,"rate":SAMPLE_RATE,"correlation":corr,"trailingCodecSamples":pad.len()/4,"sourcePeak":peak}),
+        json!({"samples":samples,"rate":SAMPLE_RATE,"correlation":corr,"trailingCodecSamples":pad.len()/4,"sourcePeak":peak,"decodedPeak":decoded_peak}),
     )
 }
 
@@ -251,27 +289,32 @@ pub fn verify(
         "encoded video format or dimensions differ from the request"
     );
     let mut light = Value::Null;
+    let mut range = None;
+    let mut matched = None;
+    let mut info = Value::Null;
     if settings.hdr() {
         crate::hdr::check(video)?;
-        let stats = crate::hdr::validate_stats(job, settings, video)?;
-        if movie == "movie.mp4" {
-            let decoded = crate::hdr::measure::scan(w, job, movie, settings, s, false)?;
+        let stats: Stats = crate::project::read_json(&job.join("luminance.json"))?;
+        info = inspect::signal(w, job, movie, video, &stats)?;
+        {
+            let decoded = scan(
+                w,
+                job,
+                movie,
+                &Plane::from(settings),
+                s.frames,
+                Pass::Verify,
+            )?;
             ensure!(
                 decoded == stats,
                 "decoded HDR frames differ from luminance analysis"
             );
         }
+        range = Some(stats.above_white > 0);
+        matched = Some(stats.comparison.matched());
         light = json!(stats);
     } else {
-        ensure!(
-            video["codec_name"] == "h264"
-                && video["pix_fmt"] == "yuv420p"
-                && video["color_space"] == "bt709"
-                && video["color_primaries"] == "bt709"
-                && video["color_transfer"] == "iec61966-2-1"
-                && video["color_range"] == "tv",
-            "unexpected SDR transform"
-        );
+        inspect::sdr(video)?;
     }
     let scale = video["time_base"]
         .as_str()
@@ -280,12 +323,19 @@ pub fn verify(
         .parse::<u64>()?;
     let frames = crate::review::index(job, s)?;
     let (stride, duration) = match s.clock {
-        Clock::Fixed { fps, .. } => {
+        Clock::Fixed {
+            fps,
+            duration: [n, d],
+        } => {
             ensure!(
-                scale > 0 && scale.is_multiple_of(fps),
+                scale > 0 && scale.is_multiple_of(fps.numerator()),
                 "video time base cannot express exact frames"
             );
-            (scale / fps, s.frames * (scale / fps))
+            {
+                let step = scale / fps.numerator() * fps.denominator();
+                ensure!(scale.is_multiple_of(d), "container rounds duration");
+                (step, n * (scale / d))
+            }
         }
         Clock::Observed { duration_us } => {
             ensure!(scale == 1000000, "expected observed microsecond clock");
@@ -343,7 +393,7 @@ pub fn verify(
         Value::Null
     };
     Ok(
-        json!({"decoded":count,"videoTimeBase":scale,"ptsUnit":stride,"color":if settings.hdr() {"PQ HDR / BT.2020 limited"} else {"sRGB SDR / BT.709 limited"},"luminance":light,"audio":audio}),
+        json!({"mediaInfo":info,"tools":inspect::versions(w,settings.hdr())?,"signalValid":true,"rangeDemonstrated":range,"sourceMatched":matched,"decoded":count,"videoTimeBase":scale,"ptsUnit":stride,"color":if settings.hdr() {"PQ HDR / BT.2020 limited"} else {"sRGB SDR / BT.709 limited"},"luminance":light,"audio":audio}),
     )
 }
 pub fn still(

@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 
-use aion_metal::device::{Blend, Gpu, PipelineDesc, Rate, Texture, TextureDesc, Wrap};
+use aion_metal::device::{Blend, Depth, Gpu, PipelineDesc, Rate, Texture, TextureDesc, Wrap};
 use aion_metal::encode::{Load, Pass, Target};
 use aion_metal::format::Format;
 use aion_metal::present;
@@ -93,7 +93,7 @@ fn draws_samples_resolves_computes_and_reads_back() -> anyhow::Result<()> {
         fragment: "fs_texture",
         format: Format::Rgba8Unorm,
         blend: None,
-        depth: Some(true),
+        depth: Some(Depth::LessEqual),
         samples: 4,
         cull_back: true,
         streams: &[(0, Rate::Vertex)],
@@ -325,7 +325,7 @@ fn bindings_must_cover_what_each_draw_and_dispatch_reads() -> anyhow::Result<()>
         fragment: "fs_texture",
         format: Format::Rgba8Unorm,
         blend: None,
-        depth: Some(true),
+        depth: Some(Depth::LessEqual),
         samples: 4,
         cull_back: true,
         streams,

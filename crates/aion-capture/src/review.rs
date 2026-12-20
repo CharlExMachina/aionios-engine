@@ -25,7 +25,7 @@ fn open(project: &Project, job: &Path) -> Result<ManifestOut> {
         "movie.mp4",
         "frames.jsonl",
         "events.json",
-        "replay.aion",
+        "take.aion",
         "receipt.json",
         "presentation.json",
         "request.json",
@@ -34,8 +34,9 @@ fn open(project: &Project, job: &Path) -> Result<ManifestOut> {
         "audio.f32",
         "luminance.json",
         "heatmap.png",
+        "source.jsonl",
     ] {
-        if matches!(name, "heatmap.png" | "luminance.json") && !m.settings.hdr() {
+        if matches!(name, "heatmap.png" | "luminance.json" | "source.jsonl") && !m.settings.hdr() {
             continue;
         }
         if name == "audio.f32" && m.schedule.samples == 0 {
@@ -56,6 +57,17 @@ fn open(project: &Project, job: &Path) -> Result<ManifestOut> {
         request["settings"] == serde_json::to_value(&m.settings)?,
         "settings differ from the original"
     );
+    let receipt: crate::protocol::Receipt = read_json(&job.join("receipt.json"))?;
+    let take = crate::project::take_file(&job.join("take.aion"))?;
+    receipt.check(&take, &m.settings, &m.schedule)?;
+    let appearance: Value = read_json(&job.join("presentation.json"))?;
+    ensure!(
+        appearance == serde_json::to_value(&receipt.presentation)?
+            && m.checks["digest"] == receipt.digest
+            && m.checks["gameplay"] == json!(receipt.gameplay)
+            && m.checks["expectedSound"] == receipt.expected_sound,
+        "manifest differs from playback receipt"
+    );
     Ok(m)
 }
 pub(crate) fn index(job: &Path, s: &crate::timeline::Schedule) -> Result<Vec<Frame>> {
@@ -66,9 +78,29 @@ pub(crate) fn index(job: &Path, s: &crate::timeline::Schedule) -> Result<Vec<Fra
     s.validate(&frames)?;
     Ok(frames)
 }
-pub fn verify(w: &Workers, project: &Project, id: &str) -> Result<Value> {
-    let job = project.job(id)?;
+pub fn verify(w: &Workers, project: &Project, id: &str, color: Option<&str>) -> Result<Value> {
+    let path = Path::new(id);
+    let job = if path.is_file() {
+        let movie = path.canonicalize()?;
+        if movie.file_name().is_none_or(|f| f != "movie.mp4")
+            || !movie.with_file_name("manifest.json").is_file()
+        {
+            return media::inspect::movie(w, &movie, color);
+        }
+        movie
+            .parent()
+            .context("missing capture directory")?
+            .to_path_buf()
+    } else {
+        project.job(id)?
+    };
     let m = open(project, &job)?;
+    if let Some(color) = color {
+        ensure!(
+            color == m.settings.output.requested,
+            "movie color differs from request"
+        );
+    }
     let frames = index(&job, &m.schedule)?;
     let report = media::verify(
         w,
@@ -121,16 +153,15 @@ pub fn review(
         return Ok(result);
     }
     let (first, end, a, b) = match s.clock {
-        crate::timeline::Clock::Fixed { stride, .. } => {
+        crate::timeline::Clock::Fixed { fps, .. } => {
             let margin = (around_ms * s.hz).div_ceil(1000);
-            let first = (tick - s.first).saturating_sub(margin) / stride;
-            let end = ((tick - s.first + margin).div_ceil(stride) + 1).min(s.frames);
-            (
-                first,
-                end,
-                first * (s.samples / s.frames),
-                end * (s.samples / s.frames),
-            )
+            let first = frames
+                .partition_point(|f| f.tick < tick.saturating_sub(margin))
+                .saturating_sub(1) as u64;
+            let end =
+                ((frames.partition_point(|f| f.tick <= tick + margin) + 1) as u64).min(s.frames);
+            let sample = |i: u64| (i * 48000 * fps.denominator() / fps.numerator()).min(s.samples);
+            (first, end, sample(first), sample(end))
         }
         crate::timeline::Clock::Observed { duration_us } => {
             let (lo, hi) = match match_info {
@@ -140,9 +171,8 @@ pub fn review(
             };
             let first = frames.partition_point(|f| f.pts < lo.saturating_sub(around_ms * 1000));
             let end = frames.partition_point(|f| f.pts <= hi + around_ms * 1000);
-            let sample = |i: usize| {
-                (frames.get(i).map_or(duration_us, |f| f.pts) * 48000 + 500000) / 1000000
-            };
+            let sample =
+                |i: usize| (frames.get(i).map_or(duration_us, |f| f.pts) * 48000) / 1000000;
             (first as u64, end as u64, sample(first), sample(end))
         }
     };
@@ -155,7 +185,9 @@ pub fn review(
     let mut command = media::ffmpeg(&job);
     let clip = format!("{folder}/clip.mp4");
     let time_base = match s.clock {
-        crate::timeline::Clock::Fixed { fps, .. } => format!("1:{fps}"),
+        crate::timeline::Clock::Fixed { fps, .. } => {
+            format!("{}:{}", fps.denominator(), fps.numerator())
+        }
         crate::timeline::Clock::Observed { .. } => "1:1000000".to_string(),
     };
     command.args([
@@ -191,6 +223,27 @@ pub fn review(
         &clip,
     ]);
     w.execute(&mut command)?;
+    if m.settings.hdr() {
+        use crate::hdr::{
+            measure::{Pass, Plane, scan},
+            metadata,
+        };
+        let stats = scan(
+            w,
+            &job,
+            &clip,
+            &Plane::from(&m.settings),
+            end - first,
+            Pass::Inspect,
+        )?;
+        metadata::stamp(&job.join(&clip), stats.max_cll, stats.max_fall)?;
+        let report = media::inspect::movie(w, &job.join(&clip), Some("hdr"))?;
+        ensure!(
+            report["luminance"]["decodedBlake3"] == stats.decoded_blake3,
+            "review pixels changed after tagging"
+        );
+        out.insert("signalValid".into(), report["signalValid"].clone());
+    }
     let indices = match match_info {
         Match::Exact { frame } => vec![frame.index],
         Match::Bracketed { before, after } => vec![before.index, after.index],

@@ -4,6 +4,12 @@
 
 Build on Linux with `pkg-config`, the Wayland development files and `glslc`. The build compiles the native GLSL shaders for Vulkan 1.3. Running requires a Wayland session with xdg-shell, `libvulkan.so.1` and a Vulkan 1.3 device with dynamic rendering, swapchain support, a graphics queue that can present to the window and an sRGB surface format.
 
+## Scene player
+
+`SceneWindow::open` creates a Wayland window. Call `prepare` with the scene assets before switching. A preparation error leaves the active resources usable. Call `wait` with an optional control descriptor, process the returned events and call `present` when `ready` is true. Rebuild resources after device loss.
+
+The live window and `Offscreen::draw` share the scene pass, depth comparison and per-instance geometry. The pass resolves a four-sample linear RGBA16F target. A presentation pass maps it to the SDR swapchain without CPU readback. Development exports read the linear image from the offscreen target in top-to-bottom row order. Values above one reach the [HDR encoder](Capture.md#hdr-output-and-measurement) even on an SDR display.
+
 ## Driving a window
 
 Open `Host` with an application ID, title, initial window size, triangle list and `Lighting`. Use the [shared display interface](../crates/aion-present/src/display.rs) for the following loop.

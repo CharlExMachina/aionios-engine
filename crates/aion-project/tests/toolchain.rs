@@ -295,7 +295,7 @@ impl Scratch {
     fn install_call(&self, package: &str) -> String {
         let partial = self.toolchains().join(format!("{PIN}.partial"));
         let features = match package {
-            "aionios-cli" => " --features capture,profile,experiments",
+            "aionios-cli" => " --features profile,experiments",
             _ => "",
         };
         format!(

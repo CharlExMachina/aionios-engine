@@ -120,6 +120,7 @@ fn a_long_gap_limit_catches_up_a_hitch_and_pauses_past_it() {
         ..Config::of::<Lamp<4096>>()
     };
     let mut s: Edit<Lamp<4096>> = Session::new(
+        scene(),
         World::default(),
         0,
         config,
@@ -263,6 +264,7 @@ fn slow_motion_commits_the_same_ticks() {
             ..Config::of::<Lamp<4096>>()
         };
         let mut s: Live<Lamp<4096>> = Session::new(
+            scene(),
             World::default(),
             0,
             config,

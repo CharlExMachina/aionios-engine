@@ -214,7 +214,7 @@ pub fn host_time_us() -> u64 {
 }
 
 mod player;
-pub use player::{FrameReport, Player};
+pub use player::{FrameReport, Player, Waker};
 
 pub struct Window(Rc<Host>);
 

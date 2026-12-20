@@ -1,7 +1,7 @@
 use crate::common::*;
 use crate::schedule::drive;
-use aion_replay::Recording;
-use aion_session::{Config, Played, RecordError, Session, Untimed};
+use aion_core::replay::Recording;
+use aion_session::{Config, Played, Session, Untimed};
 
 #[test]
 fn the_live_chain_equals_the_replayed_recording_at_every_observed_tick() {
@@ -10,16 +10,17 @@ fn the_live_chain_equals_the_replayed_recording_at_every_observed_tick() {
         assert_eq!(run.recording.digest(*tick), Some(*digest), "tick {tick}");
     }
     assert_eq!(run.recording.final_digest(), run.digest);
-    run.recording.verify::<Lamp<3>>().unwrap();
+    run.recording.verify(&scene::<Lamp<3>>()).unwrap();
 
     let bytes = run.recording.encode().unwrap();
-    let decoded = Recording::<World, Cmd>::decode(&bytes).unwrap();
+    let decoded = Recording::<World, Cmd>::decode(&scene::<Lamp<3>>(), &bytes).unwrap();
     let end = decoded.tape().ticks();
     assert_eq!(decoded.final_digest(), run.digest);
     assert!(decoded.checkpoints().count() >= 1);
-    decoded.replay::<Lamp<3>>(end / 2, end).unwrap();
+    decoded.replay(&scene::<Lamp<3>>(), end / 2, end).unwrap();
 
     let mut playback: Replay<Lamp<3>> = Session::new(
+        scene(),
         World::default(),
         0,
         Config::of::<Lamp<3>>(),
@@ -40,8 +41,15 @@ fn a_truncated_recording_is_refused_while_play_continues() {
         record_limit: 3,
         ..Config::of::<Lamp<4096>>()
     };
-    let mut s: Edit<Lamp<4096>> =
-        Session::new(World::default(), 0, config, Untimed, Stage::default()).unwrap();
+    let mut s: Edit<Lamp<4096>> = Session::new(
+        scene(),
+        World::default(),
+        0,
+        config,
+        Untimed,
+        Stage::default(),
+    )
+    .unwrap();
     for n in 0..3 {
         s.submit(Cmd::Mark(n)).unwrap();
     }
@@ -50,7 +58,10 @@ fn a_truncated_recording_is_refused_while_play_continues() {
     s.submit(Cmd::Mark(9)).unwrap();
     s.step().unwrap();
     assert!(s.truncated());
-    assert_eq!(s.recording().unwrap_err(), RecordError::Truncated);
+    assert_eq!(
+        s.recording().unwrap_err(),
+        aion_core::replay::Error::Truncated { tick: 2 }
+    );
     assert_eq!(s.batches().len(), 1);
     assert_eq!(s.state().marks, 12);
 }

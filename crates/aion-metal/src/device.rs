@@ -132,13 +132,20 @@ pub enum Blend {
     Premultiplied,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Depth {
+    Ignore,
+    Less,
+    LessEqual,
+}
+
 pub struct PipelineDesc<'a> {
     pub library: &'a Library,
     pub vertex: &'a str,
     pub fragment: &'a str,
     pub format: Format,
     pub blend: Option<Blend>,
-    pub depth: Option<bool>,
+    pub depth: Option<Depth>,
     pub samples: u32,
     pub cull_back: bool,
     pub streams: &'a [(usize, Rate)],
@@ -637,9 +644,14 @@ impl Gpu {
             color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         }
         let ds = MTLDepthStencilDescriptor::new();
-        if let Some(write) = p.depth {
+        if let Some(depth) = p.depth {
             d.setDepthAttachmentPixelFormat(Format::Depth32Float.metal());
-            ds.setDepthCompareFunction(MTLCompareFunction::LessEqual);
+            let (compare, write) = match depth {
+                Depth::Ignore => (MTLCompareFunction::Always, false),
+                Depth::Less => (MTLCompareFunction::Less, true),
+                Depth::LessEqual => (MTLCompareFunction::LessEqual, true),
+            };
+            ds.setDepthCompareFunction(compare);
             ds.setDepthWriteEnabled(write);
         }
         let mut reflection = None;

@@ -2,6 +2,8 @@ import {paintToLinearGLSL} from '../../aion-color/web/output.mjs'
 import {vertexBytes, skinBytes, spriteBytes} from './scene.mjs'
 
 const glsl = String.raw
+const background = [.055, .07, .14]
+const linearBackground = background.map(c => c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4)
 const spriteVertex = glsl`#version 300 es
 layout(location=0) in vec4 box;
 layout(location=1) in vec4 source;
@@ -101,25 +103,37 @@ function buffer(gl, target, data, usage) {
   return id
 }
 
-function meshBuffers(gl, mesh) {
+function vertexArray(gl, vertices, {skin, indices}) {
   const vao = gl.createVertexArray()
   gl.bindVertexArray(vao)
   function attribute(slot, size, stride, offset, bytes = false, normalized = false) {
     gl.enableVertexAttribArray(slot)
     gl.vertexAttribPointer(slot, size, bytes ? gl.UNSIGNED_BYTE : gl.FLOAT, normalized, stride, offset)
   }
-  const vertices = buffer(gl, gl.ARRAY_BUFFER, mesh.verticesData, gl.DYNAMIC_DRAW)
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertices)
   attribute(0, 3, vertexBytes, 0)
   attribute(1, 3, vertexBytes, 12)
   attribute(2, 2, vertexBytes, 24)
   attribute(3, 4, vertexBytes, 32, true, true)
-  if (mesh.joints) {
-    buffer(gl, gl.ARRAY_BUFFER, mesh.skinData, gl.STATIC_DRAW)
+  if (skin) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, skin)
     attribute(4, 4, skinBytes, 0, true)
     attribute(5, 4, skinBytes, 4)
   }
-  buffer(gl, gl.ELEMENT_ARRAY_BUFFER, mesh.indicesData, gl.STATIC_DRAW)
-  return {vao, vertices, texture:mesh.texture, count:mesh.indices}
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices)
+  return vao
+}
+
+function meshBuffers(gl, mesh) {
+  gl.bindVertexArray(null)
+  const shared = {
+    source:mesh.verticesData, texture:mesh.texture, count:mesh.indices,
+    skin:mesh.joints ? buffer(gl, gl.ARRAY_BUFFER, mesh.skinData, gl.STATIC_DRAW) : null,
+    indices:buffer(gl, gl.ELEMENT_ARRAY_BUFFER, mesh.indicesData, gl.STATIC_DRAW)
+  }
+  shared.vertices = buffer(gl, gl.ARRAY_BUFFER, mesh.verticesData, gl.STATIC_DRAW)
+  shared.vao = vertexArray(gl, shared.vertices, shared)
+  return shared
 }
 
 function texture(gl, image) {
@@ -161,7 +175,7 @@ export function renderer(gl, assets) {
   const meshes = assets.meshes.map(mesh => meshBuffers(gl, mesh))
   const quads = gl.createVertexArray()
   gl.bindVertexArray(quads)
-  buffer(gl, gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,1]), gl.STATIC_DRAW)
+  const corners = buffer(gl, gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,1]), gl.STATIC_DRAW)
   gl.enableVertexAttribArray(3)
   gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 0, 0)
   const instances = gl.createBuffer()
@@ -172,8 +186,31 @@ export function renderer(gl, assets) {
     gl.vertexAttribDivisor(i, 1)
   }
   gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-  gl.clearColor(.055, .07, .14, 1)
   if (gl.getError() !== gl.NO_ERROR) throw Error('Could not load the scene into graphics memory')
+
+  let posed = meshes.map(() => new Map())
+  function poses({models, full}) {
+    const next = meshes.map(() => new Map())
+    const arrays = models.map(({mesh, instance, patches}) => {
+      let own = full ? undefined : posed[mesh].get(instance)
+      if (!own && patches.length) {
+        const vertices = buffer(gl, gl.ARRAY_BUFFER, meshes[mesh].source, gl.DYNAMIC_DRAW)
+        own = {vertices, vao:vertexArray(gl, vertices, meshes[mesh])}
+      }
+      if (!own) return meshes[mesh].vao
+      gl.bindBuffer(gl.ARRAY_BUFFER, own.vertices)
+      for (const {start, data} of patches) gl.bufferSubData(gl.ARRAY_BUFFER, start * vertexBytes, data)
+      next[mesh].set(instance, own)
+      return own.vao
+    })
+    posed.forEach((table, mesh) => table.forEach((own, instance) => {
+      if (next[mesh].get(instance) === own) return
+      gl.deleteVertexArray(own.vao)
+      gl.deleteBuffer(own.vertices)
+    }))
+    posed = next
+    return arrays
+  }
 
   function batch(list, linear) {
     if (!list.length) return
@@ -190,8 +227,9 @@ export function renderer(gl, assets) {
     }
   }
 
-  function draw(frame, linear) {
+  function draw(frame, arrays, linear) {
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight)
+    gl.clearColor(...(linear ? linearBackground : background), 1)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     batch(frame.before, linear)
     gl.enable(gl.DEPTH_TEST)
@@ -199,12 +237,9 @@ export function renderer(gl, assets) {
     gl.useProgram(models.id)
     gl.uniform1i(models.linearOutput, linear)
     gl.uniform4fv(models.camera, frame.camera)
-    for (const model of frame.models) {
+    for (const [i, model] of frame.models.entries()) {
       const mesh = meshes[model.mesh]
-      gl.bindVertexArray(mesh.vao)
-      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vertices)
-      for (const patch of model.patches)
-        gl.bufferSubData(gl.ARRAY_BUFFER, patch.start * vertexBytes, patch.data)
+      gl.bindVertexArray(arrays[i])
       gl.uniformMatrix4fv(models.model, false, model.transform)
       gl.uniform1i(models.skinned, model.joints > 0)
       if (model.joints) gl.bufferSubData(gl.UNIFORM_BUFFER, 0, model.palette)
@@ -216,6 +251,24 @@ export function renderer(gl, assets) {
 
   let fence
   return {
+    dispose() {
+      if (fence) gl.deleteSync(fence)
+      gl.deleteProgram(sprites.id)
+      gl.deleteProgram(models.id)
+      for (const map of posed) for (const actor of map.values()) {
+        gl.deleteVertexArray(actor.vao)
+        gl.deleteBuffer(actor.vertices)
+      }
+      for (const mesh of meshes) {
+        gl.deleteVertexArray(mesh.vao)
+        gl.deleteBuffer(mesh.vertices)
+        gl.deleteBuffer(mesh.indices)
+        if (mesh.skin) gl.deleteBuffer(mesh.skin)
+      }
+      for (const image of [...textures, white]) gl.deleteTexture(image)
+      gl.deleteVertexArray(quads)
+      for (const id of [pose, corners, instances]) gl.deleteBuffer(id)
+    },
     ready() {
       if (!fence) return true
       const result = gl.clientWaitSync(fence, 0, 0)
@@ -226,7 +279,8 @@ export function renderer(gl, assets) {
       return true
     },
     submit(frame, output) {
-      output.present(linear => draw(frame, linear))
+      const arrays = poses(frame)
+      output.present(linear => draw(frame, arrays, linear))
       if (gl.isContextLost()) return false
       fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
       return true

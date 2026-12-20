@@ -1,6 +1,6 @@
 # Replaying one decision
 
-A game implements `aion_core::Game`. It chooses `TICK_HZ` once, and it must be nonzero. All persistent information belongs to `State`. Tick zero is the initial state. The `Runtime` tick is session time, separate from any scene-local time the game may reset. `Runtime::step` returns the ordered events of that tick, borrowed until the next step; there are no implicit observers.
+A game implements `aion_core::Game`. `Runtime::new(scene, initial)` gives each runtime a shared, immutable `Scene<G>` and independent state. Each call to `step(&self, state, commands, events)` reads the compiled map and tuning through `self`. It chooses `TICK_HZ` once, and it must be nonzero. All persistent information belongs to `State`. Tick zero is the initial state. The `Runtime` tick is session time, separate from any scene-local time the game may reset. `Runtime::step` returns the ordered events of that tick, borrowed until the next step; there are no implicit observers.
 
 The host turns hardware events into semantic commands before stepping. It can call `seal` to order simultaneous events by `Stamp`: tick, then source, then source sequence. A source increments its sequence within a tick. The simulation receives one unambiguous slice per tick. `seal` rejects a stamp outside `1..=last` and duplicate input identities, including identical copies of the same press.
 
@@ -12,15 +12,27 @@ Store every value that a later step reads. This includes evolved random streams,
 
 `random_word` is SplitMix64 over a `u64` state the game stores and checkpoints. Give unrelated systems separate state words so a cosmetic draw cannot change gameplay randomness.
 
-## Evidence
+## Authoring a scene
 
-A `Tape` is a compact, sparse input script: a tick count and strictly increasing, non-empty batches. The batch order within a tick is final. `Tape::after` iterates the borrowed commands of each later tick without cloning or per-tick searches.
+Define reusable actors in `aion_core::world::Prefabs`. A placement accepts a prefab ID, a unique sibling key and an integer position. A playable scene has its own ID and rules. It cannot be placed inside another scene.
 
-`aion_replay::record` accepts the original state, a tape and a checkpoint interval. A zero interval disables checkpoints. The initial BLAKE3 digest commits to the format domain, tick rate and initial state. Each subsequent digest commits to the previous digest, session tick, ordered commands, resulting state and ordered events, serialized with Postcard. `Chain` computes the same digests in constant memory. The rules identifier sits in the recording header and stays out of the chain, so two rule versions that behave identically produce identical digests. A save is also sealed against its tick and chain entry. A separate checksum covers the versioned file. Treat local recordings as trusted data. A checksum cannot authenticate the sender.
+Implement `Actor` to name the actor kinds and allowed field edits. `resolve` validates all definitions, including unused variants. The resolver applies base defaults, named variants in parent order and local edits. Removing a local edit restores inheritance on the next compilation. An explicit value stays fixed even when it originally matched the default. Use `override_child` for a nested property. A local connection between two children stays inside its copy. The [world tests](../crates/aion-core/tests/world.rs) show two racks with independent references, colors and damage.
 
-`Recording::verify` checks the rule identifier and rate, then starts from tick zero. `replay(from, through)` resumes from the closest compatible save at or before `from` and checks the suffix. It does not re-emit events at the restore boundary. Use `from = k - 1` to inspect events at tick k. A suffix check trusts the preceding checkpoint. Use full verification to check the entire prefix.
+Compile the resolved actors into game rules in stable path order. Use explicit slots for order-sensitive gameplay. Serialize all effective gameplay data, including transforms and connections. Keep appearance and source locations outside those fields. `Scene::configured` binds the gameplay fingerprint, target, scene, rules version, rate, seed and start options. `Catalog::resolve` accepts the target default or an exact ID. A suffix only produces suggestions.
 
-A recording has one schema: the state, command and event types of the build that reads it. After a rules change that keeps that schema, use `compare`. It runs the current build from tick zero and never loads the recording's saves. A mismatched tick stops the comparison, even if the worlds later converge. A divergence may be the intended fix, so verify it with a separate gameplay assertion. After a change to the state, command or event layout, record again. The game changes its rules identifier whenever rules, constants or authoritative assets change.
+Use `Actors::update` for dynamic instances. It visits the current actors in key order, then applies queued spawns and removals in request order. The state carries the next spawn number across checkpoints.
+
+## Recording and verification
+
+A `Tape` contains a tick count and strictly increasing nonempty batches. Empty ticks still commit. The batch order within a tick is final. `Tape::after` iterates borrowed commands.
+
+`aion_core::replay::record` takes a scene, initial state, tape and checkpoint interval. Zero disables periodic saves. In an interactive session, `Recorder::step` prepares the next state, command batch, events and digest before publishing the tick. Saving copies the accepted history without executing gameplay.
+
+The initial BLAKE3 digest binds the format, scene identity and state. Later digests bind the previous digest, absolute tick, commands, state and events in Postcard order. A separate checksum covers the complete file. It cannot authenticate the sender.
+
+Open the bounded `Envelope` and resolve its target and scene before choosing a state decoder. `Envelope::decode` checks the entire identity before reading the anchor or commands. A recording's anchor carries the absolute session tick. Commands and checkpoints use offsets from the anchor. The public seek and digest APIs take absolute ticks.
+
+`Recording::verify` checks every tick from the anchor. `seek` uses the closest sealed checkpoint at or before the requested tick. Restoring directly on a checkpoint emits no cue. To inspect an event at tick k, seek to k minus one and call `advance`. Each advance checks the next digest before exposing the result. A failed verification leaves the recording available for diagnosis.
 
 ## Cost and failure
 

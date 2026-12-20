@@ -263,12 +263,7 @@ impl Window {
         }
     }
 
-    pub fn pump(
-        &mut self,
-        worker: BorrowedFd<'_>,
-        external: Option<BorrowedFd<'_>>,
-        wait: bool,
-    ) -> Result<Events, Error> {
+    pub fn pump(&mut self, wake: &[BorrowedFd<'_>], wait: bool) -> Result<Events, Error> {
         let pending = self
             .queue
             .dispatch_pending(&mut self.state)
@@ -282,18 +277,13 @@ impl Window {
                 Err(e) if blocked(&e) => flags |= PollFlags::OUT,
                 Err(e) => return Err(wayland(e)),
             }
-            let user = external.unwrap_or(worker);
-            let mut fds = [
-                PollFd::new(&fd, flags),
-                PollFd::new(&worker, PollFlags::IN),
-                PollFd::new(&user, PollFlags::IN),
-            ];
-            let count = if external.is_some() { 3 } else { 2 };
+            let mut fds = vec![PollFd::new(&fd, flags)];
+            fds.extend(wake.iter().map(|fd| PollFd::new(fd, PollFlags::IN)));
             let zero = Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            match poll(&mut fds[..count], (!wait).then_some(&zero)) {
+            match poll(&mut fds, (!wait).then_some(&zero)) {
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(wayland(e)),

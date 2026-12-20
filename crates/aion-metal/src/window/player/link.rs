@@ -50,10 +50,6 @@ impl Link {
         Self { link, receiver }
     }
 
-    pub(super) fn ready(&self) -> bool {
-        self.receiver.ivars().armed.get().is_none()
-    }
-
     pub(super) fn take(&self, ticket: Ticket) -> Option<Raw<dyn CAMetalDrawable>> {
         let updates = self.receiver.ivars();
         if let Some((received, drawable)) = updates.delivery.take()

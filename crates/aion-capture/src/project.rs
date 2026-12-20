@@ -1,89 +1,45 @@
-use crate::timeline::{Range, Schedule, Source};
+use crate::{
+    process::Workers,
+    protocol::{Inventory, Output, Settings},
+    take::Take,
+    timeline::{Range, Rate, Schedule, Source},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SceneHost {
-    pub adapter: Vec<String>,
-    pub qualities: Vec<String>,
-    pub hdr: bool,
-    #[serde(default)]
-    pub live: bool,
-    #[serde(default)]
-    pub platforms: Vec<String>,
-    #[serde(default)]
-    pub description: String,
-}
-impl SceneHost {
-    fn available(&self) -> bool {
-        self.platforms.is_empty() || self.platforms.iter().any(|s| s == std::env::consts::OS)
-    }
-}
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Module {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub scene_adapters: BTreeMap<String, SceneHost>,
-    pub adapter: Vec<String>,
-    pub scenes: Vec<String>,
-    pub default_scene: String,
-    pub qualities: Vec<String>,
-    #[serde(default)]
-    pub events: Vec<String>,
-    #[serde(default)]
-    pub live: bool,
-    pub hdr: bool,
-}
-impl Module {
-    pub fn host(&self, scene: &str) -> Option<&SceneHost> {
-        self.scene_adapters.get(scene)
-    }
-    fn validate(&self) -> Result<()> {
-        let usable = |args: &Vec<String>, tiers: &Vec<String>| {
-            args.first().is_some_and(|s| !s.trim().is_empty())
-                && !tiers.is_empty()
-                && tiers.iter().all(|q| !q.is_empty())
-        };
-        ensure!(
-            usable(&self.adapter, &self.qualities) && self.scenes.contains(&self.default_scene),
-            "invalid capture adapter, qualities or default scene"
-        );
-        for (scene, host) in &self.scene_adapters {
-            ensure!(
-                self.scenes.contains(scene) && usable(&host.adapter, &host.qualities),
-                "invalid capture adapter or qualities for scene {scene}"
-            );
-        }
-        Ok(())
-    }
-}
 pub struct Project {
     pub root: PathBuf,
     pub name: String,
-    pub module: Module,
+    pub player: aion_project::Player,
     pub build: &'static str,
 }
 impl Project {
     pub fn discover(start: &Path, build: &'static str) -> Result<Self> {
         let project = aion_project::Project::discover(start, build)?;
-        let module: Module = project.module("capture")?;
-        module.validate()?;
+        let player = project.player()?;
         Ok(Self {
             root: project.root,
             name: project.name,
-            module,
+            player,
             build,
         })
     }
+    pub fn inventory(&self, workers: &Workers) -> Result<Inventory> {
+        let mut cmd = self.player.command(&self.root, "scenes");
+        let data = workers.output(cmd.args(["--json", "--probe"]), 4 * 1024 * 1024)?;
+        let inventory: Inventory =
+            serde_json::from_slice(&data).context("player did not return a scene catalog")?;
+        inventory.catalog()?;
+        Ok(inventory)
+    }
+
     fn folder(&self) -> PathBuf {
         self.root.join("artifacts/captures")
     }
@@ -137,34 +93,12 @@ pub fn digest(path: &Path) -> Result<String> {
     Ok(hash.finalize().to_hex().to_string())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Settings {
-    pub scene: String,
-    pub quality: String,
-    pub profile: String,
-    pub width: u32,
-    pub height: u32,
-    pub fit: String,
-    pub crf: u32,
-    pub fps: Option<u64>,
-    pub mode: String,
-    pub overlay: Option<String>,
-    pub output: crate::hdr::Output,
-}
-impl Settings {
-    pub fn hdr(&self) -> bool {
-        self.output.signal == "pq2020"
-    }
-    pub fn frame_bytes(&self) -> usize {
-        (self.width * self.height * if self.hdr() { 3 } else { 4 }) as usize
-    }
-}
 #[derive(Debug)]
 pub struct Request {
     pub settings: Settings,
     pub range: Range,
-    pub replay: Option<PathBuf>,
+    pub take: Option<PathBuf>,
+    pub input: Option<PathBuf>,
     pub parent: Option<String>,
     pub expected_end_digest: Option<String>,
 }
@@ -208,129 +142,144 @@ pub fn finish(args: pico_args::Arguments) -> Result<()> {
     );
     Ok(())
 }
+pub fn parsed(args: Vec<OsString>) -> pico_args::Arguments {
+    pico_args::Arguments::from_vec(args)
+}
+
+pub fn take_file(path: &Path) -> Result<Take> {
+    ensure!(
+        fs::metadata(path)?.len() <= crate::take::MAX_BYTES as u64,
+        "take exceeds byte limit"
+    );
+    Take::decode(&fs::read(path)?)
+}
+
 impl Request {
     pub fn parse(
         project: &Project,
-        parent: Option<String>,
+        inventory: &Inventory,
+        render: Option<String>,
         mut args: pico_args::Arguments,
     ) -> Result<Self> {
+        let (parent, mut take) = match render {
+            Some(path) if Path::new(&path).is_file() => {
+                (None, Some(Path::new(&path).canonicalize()?))
+            }
+            Some(id) => (Some(id), None),
+            None => (None, None),
+        };
         let previous = parent
             .as_ref()
             .map(|id| read_json::<ManifestOut>(&project.job(id)?.join("manifest.json")))
             .transpose()?;
         let prior = previous.as_ref().map(|m| &m.settings);
-        let mut replay = args
-            .opt_value_from_str::<_, PathBuf>("--replay")?
-            .map(|p| p.canonicalize().context("cannot open replay"))
-            .transpose()?;
-        let scene = args.opt_value_from_str::<_, String>("--scene")?;
         if let Some(m) = &previous {
             ensure!(
                 m.project == project.name && m.schema == 1 && Some(&m.id) == parent.as_ref(),
                 "incompatible parent capture"
             );
+            let path = project.job(&m.id)?.join("take.aion");
             ensure!(
-                replay.is_none() && scene.is_none(),
-                "a linked render inherits the source scene and tape"
+                m.files.get("take.aion") == Some(&digest(&path)?),
+                "parent take changed"
             );
-            let path = project.job(&m.id)?.join("replay.aion");
-            ensure!(
-                m.files.get("replay.aion") == Some(&digest(&path)?),
-                "parent replay changed"
-            );
-            replay = Some(path);
+            take = Some(path);
         }
-        let scene = scene
-            .or_else(|| prior.map(|s| s.scene.clone()))
-            .unwrap_or_else(|| project.module.default_scene.clone());
+        let input = args
+            .opt_value_from_str::<_, PathBuf>("--input")?
+            .map(|p| p.canonicalize().context("cannot open command stream"))
+            .transpose()?;
+        let requested = args.opt_value_from_str::<_, String>("--scene")?;
         ensure!(
-            project.module.scenes.contains(&scene),
-            "unknown scene. Available scenes {:?}",
-            project.module.scenes
+            take.is_none() || (input.is_none() && requested.is_none()),
+            "render inherits scenes and input from the take"
         );
-        let host = project.module.host(&scene);
-        if let Some(host) = host {
+        let recorded = take.as_deref().map(take_file).transpose()?;
+        let catalog = inventory.catalog()?;
+        let selected = if let Some(take) = &recorded {
+            for segment in take.segments() {
+                ensure!(
+                    &segment.identity().target == catalog.target(),
+                    "wrong player target"
+                );
+                catalog.resolve(Some(segment.identity().scene.as_str()))?;
+            }
+            take.segments()[0].identity().scene.as_str().to_owned()
+        } else {
+            let entry = catalog.resolve(requested.as_deref())?;
+            let id = &entry.identity.scene;
             ensure!(
-                host.available(),
-                "scene {scene} requires one of {:?}, running on {}",
-                host.platforms,
-                std::env::consts::OS
+                input.is_some() || entry.demo_ticks.is_some(),
+                "scene {id} has no demo. Use aionios play --scene {id} or aionios capture record --scene {id} --drive"
             );
-        }
-        let qualities = host.map_or(&project.module.qualities, |h| &h.qualities);
-        let mode = args
-            .opt_value_from_str::<_, String>("--mode")?
-            .unwrap_or_else(|| "offline".into());
-        ensure!(
-            mode == "offline" || (mode == "live" && host.map_or(project.module.live, |h| h.live)),
-            "unsupported mode. See aionios capture list"
-        );
+            id.as_str().to_owned()
+        };
         let color = args
             .opt_value_from_str::<_, String>("--color")?
-            .unwrap_or_else(|| "auto".into());
+            .unwrap_or_else(|| "hdr".into());
+        let output = Output::requested(&color)?;
         ensure!(
-            matches!(color.as_str(), "auto" | "hdr" | "sdr"),
-            "use --color auto, hdr or sdr"
+            inventory.hdr || color == "sdr",
+            "HDR unavailable on {}. {}. Keep the take for an HDR renderer or use --color sdr",
+            inventory.renderer,
+            inventory.reason.as_deref().unwrap_or("no linear readback")
         );
-        let overlay = args.opt_value_from_str::<_, String>("--overlay")?;
-        ensure!(
-            overlay.is_none() || (mode == "live" && overlay.as_deref() == Some("fps")),
-            "--overlay fps is available only in live mode"
-        );
-        let profile = args.opt_value_from_str::<_, String>("--profile")?;
-        let custom_profile = profile.is_some();
-        let profile = profile
-            .or_else(|| prior.map(|s| s.profile.clone()))
-            .unwrap_or_else(|| "review".into());
-        let (mut size, crf) = match profile.as_str() {
-            "review" => ((1920, 1080), 16),
-            "draft" => ((960, 540), 21),
-            "master" => ((3840, 2160), 12),
-            _ => bail!("use --profile draft, review or master"),
+        let explicit_profile = args.opt_value_from_str::<_, String>("--profile")?;
+        let inherit = prior.filter(|_| explicit_profile.is_none());
+        let profile = explicit_profile
+            .or_else(|| prior.map(|p| p.profile.clone()))
+            .unwrap_or_else(|| "share".into());
+        let (w, h, fps, crf, hud) = match profile.as_str() {
+            "draft" => (960, 540, 30, 21, true),
+            "share" => (1920, 1080, 60, 16, true),
+            "master" => (3840, 2160, 60, 12, false),
+            _ => bail!("use --profile draft, share or master"),
         };
-        if let Some(s) = prior
-            && !custom_profile
-        {
-            size = (s.width, s.height)
-        }
-        if let Some(custom) = args.opt_value_from_str::<_, String>("--size")? {
-            let (w, h) = custom.split_once('x').context("use --size WIDTHxHEIGHT")?;
-            size = (w.parse()?, h.parse()?);
-        }
-        let (width, height): (u32, u32) = size;
-        ensure!(
-            [width, height]
-                .into_iter()
-                .all(|n| (16..=4096).contains(&n) && n.is_multiple_of(2))
-                && width * height <= 4096 * 2160,
-            "use even dimensions between 16 and 4096, up to 4096 × 2160 pixels"
-        );
+        let (width, height) = match args.opt_value_from_str::<_, String>("--size")? {
+            Some(s) => {
+                let (w, h) = s.split_once('x').context("use --size WIDTHxHEIGHT")?;
+                (w.parse()?, h.parse()?)
+            }
+            None => inherit.map_or((w, h), |p| (p.width, p.height)),
+        };
+        let hud = match args.opt_value_from_str::<_, String>("--hud")?.as_deref() {
+            None => inherit.map_or(hud, |s| s.hud),
+            Some("on") => true,
+            Some("off") => false,
+            _ => bail!("use --hud on or off"),
+        };
         let quality = args
             .opt_value_from_str::<_, String>("--quality")?
-            .or_else(|| prior.map(|s| s.quality.clone()))
-            .unwrap_or_else(|| qualities[0].clone());
+            .or_else(|| inherit.map(|s| s.quality.clone()))
+            .unwrap_or_else(|| inventory.qualities[0].clone());
         ensure!(
-            qualities.contains(&quality),
-            "unsupported quality for scene {scene}. Available {qualities:?}"
+            inventory.qualities.contains(&quality),
+            "unsupported quality. Choose from {:?}",
+            inventory.qualities
         );
-        let requested_fps = args.opt_value_from_str::<_, u64>("--fps")?;
-        let fps = if mode == "live" {
-            None
-        } else {
-            Some(
+        let timing = args
+            .opt_value_from_str::<_, String>("--timing")?
+            .unwrap_or_else(|| "fixed".into());
+        let requested_fps = args.opt_value_from_str::<_, Rate>("--fps")?;
+        let fps = match timing.as_str() {
+            "fixed" => Some(
                 requested_fps
-                    .or_else(|| prior.and_then(|s| s.fps))
-                    .unwrap_or(60),
-            )
+                    .or_else(|| inherit.and_then(|p| p.fps))
+                    .unwrap_or(Rate::new(fps, 1)?),
+            ),
+            "observed" => {
+                ensure!(
+                    take.is_some() && requested_fps.is_none(),
+                    "observed timing requires a take with a draw log and no --fps"
+                );
+                None
+            }
+            _ => bail!("use --timing fixed or observed"),
         };
         let fit = args
             .opt_value_from_str::<_, String>("--fit")?
-            .or_else(|| prior.map(|s| s.fit.clone()))
+            .or_else(|| inherit.map(|s| s.fit.clone()))
             .unwrap_or_else(|| "pad".into());
-        ensure!(
-            matches!(fit.as_str(), "pad" | "reframe"),
-            "use --fit pad or reframe"
-        );
         let range = Range {
             first: args
                 .opt_value_from_str("--from-tick")?
@@ -343,17 +292,27 @@ impl Request {
                 .transpose()?,
             end: previous.as_ref().map(|m| m.schedule.end),
         };
-        if mode == "live" {
-            ensure!(
-                requested_fps.is_none()
-                    && replay.is_none()
-                    && parent.is_none()
-                    && range.first.is_none()
-                    && range.frames.is_none()
-                    && range.duration_ms.is_none(),
-                "live observes the game's clock. Choose a scene. Use offline for a replay, rate, or custom range"
-            );
-        }
+        ensure!(
+            fps.is_some()
+                || (range.frames.is_none() && range.first.is_none() && range.duration_ms.is_none()),
+            "observed timing uses the full draw log"
+        );
+        let settings = Settings {
+            renderer: inventory.renderer.clone(),
+            scene: selected,
+            quality,
+            profile,
+            width,
+            height,
+            fit,
+            crf,
+            fps,
+            hud,
+            exact: args.contains("--exact"),
+            restyle: args.contains("--restyle"),
+            output,
+        };
+        settings.validate()?;
         finish(args)?;
         let expected_end_digest = previous
             .as_ref()
@@ -365,98 +324,42 @@ impl Request {
             })
             .transpose()?;
         Ok(Self {
-            expected_end_digest,
-            settings: Settings {
-                scene,
-                quality,
-                profile,
-                width,
-                height,
-                fit,
-                crf,
-                fps,
-                mode,
-                overlay,
-                output: crate::hdr::Output::requested(color),
-            },
+            settings,
             range,
-            replay,
+            take,
+            input,
             parent,
+            expected_end_digest,
         })
     }
 }
-pub fn list(project: &Project) -> Value {
-    let overrides=project.module.scene_adapters.iter().map(|(name,h)|{
-        (name,json!({"available":h.available(),"description":h.description,"platforms":h.platforms,"quality":h.qualities,
-          "modes":if h.live{vec!["offline","live"]}else{vec!["offline"]},"hdr":h.hdr}))
-    }).collect::<BTreeMap<_,_>>();
-    json!({"sceneOverrides":overrides,"schema":1,"project":project.name,"engine":project.build,"scenes":project.module.scenes,
-        "defaultScene":project.module.default_scene,"quality":project.module.qualities,
-        "profiles":["draft","review","master"],"modes":if project.module.live{vec!["offline","live"]}else{vec!["offline"]},"color":{"default":"auto","choices":["auto","hdr","sdr"],"prefer":"pq2020","fallback":"srgb","adapterHdr":project.module.hdr},
-        "events":project.module.events,"input":"named scene or --replay PATH",
-        "actions":["render","review","verify","status","wait","cancel"]})
+
+pub fn list(project: &Project, inventory: &Inventory, workers: &Workers) -> Value {
+    let entries = inventory
+        .scenes
+        .iter()
+        .map(|scene| {
+            json!({
+                "id":scene.identity.scene, "title":scene.title, "hz":scene.identity.hz,
+                "demoTicks":scene.demo_ticks, "input":["live","commands","drive","take"]
+            })
+        })
+        .collect::<Vec<_>>();
+    let hdr = crate::hdr::available(workers, inventory);
+    let (encoder, reason) = match hdr {
+        Ok(name) => (Some(name), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+    json!({"project":project.name, "engine":project.build, "target":inventory.target,
+        "renderer":inventory.renderer, "scenes":entries,"defaultScene":inventory.default_scene,
+        "quality":inventory.qualities,"profiles":["draft","share","master"],
+        "color":{"default":"hdr","choices":["hdr","sdr"],"hdr":encoder.is_some(),"encoder":encoder,"reason":reason},
+        "actions":["record","start","stop","render","review","verify","status","wait","cancel"]})
 }
-pub fn parsed(args: Vec<OsString>) -> pico_args::Arguments {
-    pico_args::Arguments::from_vec(args)
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn scene_adapters_are_opt_in_and_enforce_their_own_capabilities() {
-        let default = json!({"adapter":["render"],"scenes":["first","next"],"defaultScene":"first","qualities":["low","max"],"live":true,"hdr":false});
-        let mut module: Module = serde_json::from_value(default).unwrap();
-        module.validate().unwrap();
-        let h: SceneHost =
-            serde_json::from_value(json!({"adapter":["native"],"qualities":["max"],"hdr":true}))
-                .unwrap();
-        module.scene_adapters.insert("next".to_owned(), h);
-        module.validate().unwrap();
-        let mut p = Project {
-            module,
-            name: "demo".into(),
-            root: ".".into(),
-            build: "1",
-        };
-        let parse = |p: &Project, args: &[&str]| {
-            Request::parse(p, None, parsed(args.iter().map(OsString::from).collect()))
-        };
-        assert_eq!(parse(&p, &[]).unwrap().settings.quality, "low");
-        assert_eq!(
-            parse(&p, &["--scene", "next"]).unwrap().settings.quality,
-            "max"
-        );
-        assert!(parse(&p, &["--scene", "next", "--quality", "low"]).is_err());
-        assert!(parse(&p, &["--scene", "next", "--mode", "live"]).is_err());
-        assert!(parse(&p, &["--mode", "live"]).is_ok());
-        assert_eq!(list(&p)["sceneOverrides"]["next"]["available"], true);
-        p.module.scene_adapters.get_mut("next").unwrap().platforms = vec!["missing".into()];
-        assert!(parse(&p, &["--scene", "next"]).is_err());
-        assert_eq!(list(&p)["sceneOverrides"]["next"]["available"], false);
-        p.module.scenes.pop();
-        assert!(p.module.validate().is_err());
-    }
-    #[test]
-    fn adapters_declare_hdr_explicitly() {
-        let sdr: Module = serde_json::from_value(json!({"adapter":["render"],"scenes":["first"],"defaultScene":"first","qualities":["low"],"hdr":false})).unwrap();
-        assert!(!sdr.hdr);
-        let error = serde_json::from_value::<Module>(
-            json!({"adapter":["render"],"scenes":["first"],"defaultScene":"first","qualities":["low"]}),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("missing field `hdr`"));
-        let error =
-            serde_json::from_value::<SceneHost>(json!({"adapter":["native"],"qualities":["max"]}))
-                .unwrap_err();
-        assert!(error.to_string().contains("missing field `hdr`"));
-    }
-    #[test]
-    fn settings_without_an_output_are_rejected() {
-        let settings = json!({"scene":"first","quality":"low","profile":"draft","width":16,"height":16,
-            "fit":"pad","crf":21,"fps":60,"mode":"offline","overlay":null});
-        let error = serde_json::from_value::<Settings>(settings).unwrap_err();
-        assert!(error.to_string().contains("missing field `output`"));
-    }
     #[test]
     fn exact_duration() {
         assert_eq!(milliseconds("3.1").unwrap(), 3100);

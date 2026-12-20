@@ -12,15 +12,29 @@ pub(super) struct Buffer {
 
 impl Buffer {
     pub fn write<T: Copy>(&mut self, src: &[T]) {
+        self.write_at(0, src);
+    }
+
+    pub fn write_at<T: Copy>(&mut self, offset: usize, src: &[T]) {
         let size = size_of_val(src);
-        assert!(size <= self.bytes);
-        unsafe { ptr::copy_nonoverlapping(src.as_ptr().cast(), self.mapped, size) };
+        assert!(
+            offset
+                .checked_add(size)
+                .is_some_and(|end| end <= self.bytes)
+        );
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr().cast(), self.mapped.add(offset), size) };
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn mapped(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.mapped, self.bytes) }
     }
 
     pub fn rgba(&self, _: Dev, bgra: bool) -> Vec<[u8; 4]> {
-        let pixels =
-            unsafe { std::slice::from_raw_parts(self.mapped.cast::<[u8; 4]>(), self.bytes / 4) };
-        let mut out = pixels.to_owned();
+        let mut out = self.mapped().as_chunks::<4>().0.to_vec();
         if bgra {
             for pixel in &mut out {
                 pixel.swap(0, 2);
@@ -30,7 +44,7 @@ impl Buffer {
     }
 }
 
-pub(super) struct Depth {
+pub(super) struct Image {
     pub view: Owned<VkImageView>,
     pub image: Owned<VkImage>,
     _memory: Owned<VkDeviceMemory>,
@@ -41,14 +55,9 @@ impl Device {
         &self,
         req: VkMemoryRequirements,
         flags: VkMemoryPropertyFlags,
+        prefer: VkMemoryPropertyFlags,
     ) -> Result<Owned<VkDeviceMemory>, Error> {
-        let index = (0..self.memory.memoryTypeCount)
-            .find(|&i| {
-                req.memoryTypeBits & (1 << i) != 0
-                    && self.memory.memoryTypes[i as usize]
-                        .propertyFlags
-                        .contains(flags)
-            })
+        let index = memory_type(&self.memory, req.memoryTypeBits, flags, prefer)
             .ok_or(Error::NoMemoryType)?;
         let alloc = VkMemoryAllocateInfo {
             allocationSize: req.size,
@@ -66,6 +75,23 @@ impl Device {
     }
 
     pub fn host_buffer(&self, bytes: usize, usage: VkBufferUsageFlags) -> Result<Buffer, Error> {
+        self.mapped_buffer(bytes, usage, VkMemoryPropertyFlags::empty())
+    }
+
+    pub fn readback(&self, bytes: usize) -> Result<Buffer, Error> {
+        self.mapped_buffer(
+            bytes,
+            VkBufferUsageFlags::TRANSFER_DST,
+            VkMemoryPropertyFlags::HOST_CACHED,
+        )
+    }
+
+    fn mapped_buffer(
+        &self,
+        bytes: usize,
+        usage: VkBufferUsageFlags,
+        prefer: VkMemoryPropertyFlags,
+    ) -> Result<Buffer, Error> {
         let info = VkBufferCreateInfo {
             size: bytes as u64,
             usage,
@@ -87,6 +113,7 @@ impl Device {
         let memory = self.memory(
             req,
             VkMemoryPropertyFlags::HOST_VISIBLE | VkMemoryPropertyFlags::HOST_COHERENT,
+            prefer,
         )?;
         let mut mapped = ptr::null_mut();
         check(
@@ -114,20 +141,27 @@ impl Device {
         })
     }
 
-    pub fn depth(&self, extent: VkExtent2D) -> Result<Depth, Error> {
+    pub fn image(
+        &self,
+        extent: VkExtent2D,
+        format: VkFormat,
+        usage: VkImageUsageFlags,
+        samples: VkSampleCountFlags,
+        levels: u32,
+    ) -> Result<Image, Error> {
         let info = VkImageCreateInfo {
             imageType: VkImageType::TYPE_2D,
-            format: DEPTH_FORMAT,
+            format,
             extent: VkExtent3D {
                 width: extent.width,
                 height: extent.height,
                 depth: 1,
             },
-            mipLevels: 1,
+            mipLevels: levels,
             arrayLayers: 1,
-            samples: VkSampleCountFlags::COUNT_1,
+            samples,
             tiling: VkImageTiling::OPTIMAL,
-            usage: VkImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            usage,
             sharingMode: VkSharingMode::EXCLUSIVE,
             initialLayout: VkImageLayout::UNDEFINED,
             ..Default::default()
@@ -140,13 +174,26 @@ impl Device {
         let image = self.own(image, vk!(self.d, vkDestroyImage));
         let mut req = VkMemoryRequirements::default();
         unsafe { vk!(self.d, vkGetImageMemoryRequirements)(self.device.raw, image.raw, &mut req) };
-        let memory = self.memory(req, VkMemoryPropertyFlags::DEVICE_LOCAL)?;
+        let memory = self.memory(
+            req,
+            VkMemoryPropertyFlags::DEVICE_LOCAL,
+            VkMemoryPropertyFlags::empty(),
+        )?;
         check(
             unsafe { vk!(self.d, vkBindImageMemory)(self.device.raw, image.raw, memory.raw, 0) },
             "vkBindImageMemory",
         )?;
-        let view = self.view(image.raw, DEPTH_FORMAT, VkImageAspectFlags::DEPTH)?;
-        Ok(Depth {
+        let aspect = if format == DEPTH_FORMAT {
+            VkImageAspectFlags::DEPTH
+        } else {
+            VkImageAspectFlags::COLOR
+        };
+        let subresource = VkImageSubresourceRange {
+            levelCount: levels,
+            ..range(aspect)
+        };
+        let view = self.view(image.raw, format, subresource)?;
+        Ok(Image {
             view,
             image,
             _memory: memory,
@@ -157,13 +204,13 @@ impl Device {
         &self,
         image: VkImage,
         format: VkFormat,
-        aspect: VkImageAspectFlags,
+        subresource: VkImageSubresourceRange,
     ) -> Result<Owned<VkImageView>, Error> {
         let info = VkImageViewCreateInfo {
             image,
             viewType: VkImageViewType::TYPE_2D,
             format,
-            subresourceRange: range(aspect),
+            subresourceRange: subresource,
             ..Default::default()
         };
         let mut view = VkImageView::null();
@@ -183,5 +230,48 @@ pub(super) fn range(aspect: VkImageAspectFlags) -> VkImageSubresourceRange {
         levelCount: 1,
         layerCount: 1,
         ..Default::default()
+    }
+}
+
+fn memory_type(
+    memory: &VkPhysicalDeviceMemoryProperties,
+    bits: u32,
+    flags: VkMemoryPropertyFlags,
+    prefer: VkMemoryPropertyFlags,
+) -> Option<u32> {
+    let has = |i: u32, wanted| {
+        memory.memoryTypes[i as usize]
+            .propertyFlags
+            .contains(wanted)
+    };
+    (0..memory.memoryTypeCount)
+        .filter(|&i| bits & (1 << i) != 0 && has(i, flags))
+        .min_by_key(|&i| !has(i, prefer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_types_prefer_the_requested_flags_and_otherwise_take_the_first_fit() {
+        let local = VkMemoryPropertyFlags::DEVICE_LOCAL;
+        let host = VkMemoryPropertyFlags::HOST_VISIBLE | VkMemoryPropertyFlags::HOST_COHERENT;
+        let cached = VkMemoryPropertyFlags::HOST_CACHED;
+        let none = VkMemoryPropertyFlags::empty();
+        let types = [local, host, local | host, host | cached];
+        let mut memory = VkPhysicalDeviceMemoryProperties {
+            memoryTypeCount: types.len() as u32,
+            ..Default::default()
+        };
+        for (slot, flags) in memory.memoryTypes.iter_mut().zip(types) {
+            slot.propertyFlags = flags;
+        }
+        assert_eq!(memory_type(&memory, !0, host, none), Some(1));
+        assert_eq!(memory_type(&memory, !0, host, cached), Some(3));
+        assert_eq!(memory_type(&memory, 0b0110, host, cached), Some(1));
+        assert_eq!(memory_type(&memory, 0b0100, host, cached), Some(2));
+        assert_eq!(memory_type(&memory, 0b0001, host, cached), None);
+        assert_eq!(memory_type(&memory, !0, local, none), Some(0));
     }
 }

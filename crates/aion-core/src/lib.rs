@@ -1,4 +1,8 @@
+pub mod replay;
+pub mod world;
+
 use std::panic::{RefUnwindSafe, catch_unwind};
+use world::Scene;
 
 pub trait Game {
     const TICK_HZ: u32;
@@ -7,23 +11,29 @@ pub trait Game {
     type Command;
     type Event;
 
-    fn step(state: &mut Self::State, commands: &[Self::Command], events: &mut Vec<Self::Event>);
+    fn step(
+        &self,
+        state: &mut Self::State,
+        commands: &[Self::Command],
+        events: &mut Vec<Self::Event>,
+    );
 }
 
 pub struct Runtime<G: Game> {
+    scene: Scene<G>,
     tick: u64,
     state: G::State,
     events: Vec<G::Event>,
 }
 
 impl<G: Game> Runtime<G> {
-    pub fn new(initial: G::State) -> Self {
-        Self::from_checkpoint(0, initial)
+    pub fn new(scene: Scene<G>, initial: G::State) -> Self {
+        Self::from_checkpoint(scene, 0, initial)
     }
 
-    pub fn from_checkpoint(tick: u64, state: G::State) -> Self {
-        assert!(G::TICK_HZ != 0, "a simulation requires a nonzero tick rate");
+    pub fn from_checkpoint(scene: Scene<G>, tick: u64, state: G::State) -> Self {
         Self {
+            scene,
             tick,
             state,
             events: Vec::new(),
@@ -34,11 +44,16 @@ impl<G: Game> Runtime<G> {
     pub fn step(&mut self, commands: &[G::Command]) -> &[G::Event] {
         let next = self.tick.checked_add(1).expect("session tick overflow");
         self.events.clear();
-        G::step(&mut self.state, commands, &mut self.events);
+        self.scene
+            .game()
+            .step(&mut self.state, commands, &mut self.events);
         self.tick = next;
         &self.events
     }
 
+    pub fn scene(&self) -> &Scene<G> {
+        &self.scene
+    }
     pub fn tick(&self) -> u64 {
         self.tick
     }

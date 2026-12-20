@@ -21,9 +21,15 @@ Run `aionios web build` in the project, or pass `--project DIR`. It prints the d
 
 [The packager](../crates/aion-web/src/package.rs) creates a small Rust library in the cache. It starts dependency resolution from the scene workspace lockfile, enables the scene feature with default features off and references the pinned engine. Builds for this checkout share a Cargo target directory and a file lock. Before publishing it checks the Wasm exports, scans for production-only build violations and checks the HTML. A failed check leaves the published directory intact. A directory containing unrelated files or another game's site is refused.
 
+## Open and record a scene
+
+Use the scene selector or pass `?scene=docks` in the page URL. The player opens the catalog default when no scene is requested. A switch prepares the destination with a fresh simulation and binds its assets before play resumes. A development build lets you record across switches. Stop recording to download a portable [take](Capture.md#record-once).
+
 ## Drawing and input
 
 `assets` supplies controls, images and indexed meshes. `update` receives timestamped key and controller changes, advances simulation or handles a lifecycle event. `frame` prepares the current sealed tick for a specified viewport. It can provide sprite batches before and after depth-tested models. Each model carries a transform, a joint palette and changed vertex ranges. Request a full update on first use and after rebuilding resources.
+
+A version 2 model carries a stable instance number. Two copies of a mesh must have different numbers in a frame. Each copy keeps its own deformation across delta frames. A full frame, absence or recovery clears that history. Supply every deformed span when a copy appears or returns.
 
 The [packet format](../crates/aion-scene/src/packet.rs) begins with a little-endian 32-bit version and 32-bit JSON length. The UTF-8 header describes the aligned binary arrays that follow. Assets have their own copied storage. A frame borrows Wasm memory until the next call. The browser binds new views after each call, including calls that grow memory.
 

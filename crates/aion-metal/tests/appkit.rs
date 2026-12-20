@@ -1420,6 +1420,14 @@ mod appkit {
         ensure!(
             player.draw_if_ready(|_| anyhow::bail!("all drawables held"))? == DrawOutcome::Deferred
         );
+        let waker = player.waker();
+        let woke = std::thread::spawn(move || waker.wake());
+        player.wait()?;
+        woke.join().unwrap();
+        ensure!(
+            !player.ready(),
+            "a held drawable pool left the player ready"
+        );
         let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
         app.postEvent_atStart(
             &key(NSEventType::KeyDown, flags::COMMAND, 10., "q", 0x0C),
@@ -1471,6 +1479,12 @@ mod appkit {
                 player.draw_if_ready(|_| anyhow::bail!("duplicate opportunity"))?
                     == DrawOutcome::Idle
             );
+            player.request_redraw();
+            while !player.ready() {
+                window.poll(|_| {});
+                player.wait()?;
+            }
+            ensure!(player.draw_if_ready(|_| Ok(()))? == DrawOutcome::Submitted);
             if toggle && requested.enabled() {
                 window.display_changed();
                 ns.setContentSize(NSSize::new(363., 209.));
