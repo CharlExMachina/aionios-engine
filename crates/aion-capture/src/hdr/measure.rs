@@ -1,4 +1,4 @@
-use crate::{Settings, media::ffmpeg, process::Workers, project::write_json, timeline::Schedule};
+use crate::{Settings, media::ffmpeg, process::Workers, project::write_json};
 use aion_color::{
     from_pq, rec2020_to_709, to_srgb,
     video::{MASTER_PEAK, REFERENCE_WHITE},
@@ -10,6 +10,34 @@ use std::{
     io::{BufWriter, Read},
     path::Path,
 };
+
+#[derive(Clone, Copy)]
+pub struct Plane {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl From<&Settings> for Plane {
+    fn from(s: &Settings) -> Self {
+        Self {
+            width: s.width,
+            height: s.height,
+        }
+    }
+}
+
+impl Plane {
+    fn frame_bytes(&self) -> Result<usize> {
+        crate::Format::P010.frame_bytes(self.width, self.height)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub enum Pass {
+    Master,
+    Verify,
+    Inspect,
+}
 
 #[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +57,8 @@ pub struct Stats {
     pub bounds_nits: [u32; 7],
     pub colors: [String; 8],
     pub decoded_blake3: String,
+    pub comparison: crate::source::ErrorCounts,
+    pub transform: String,
 }
 const BOUNDS: [u32; 7] = [1, 50, 100, 203, 400, 600, 1000];
 const COLORS: [[u8; 3]; 8] = [
@@ -65,7 +95,7 @@ fn word(data: &[u8], i: usize) -> f32 {
 }
 fn visit(
     bytes: &[u8],
-    s: &Settings,
+    s: &Plane,
     lut: &[f32],
     rows: std::ops::Range<usize>,
     mut pixel: impl FnMut(usize, [f32; 3]),
@@ -98,7 +128,7 @@ struct Light {
     over: u64,
 }
 
-fn analyze(bytes: &[u8], s: &Settings, lut: &[f32], workers: usize) -> Light {
+fn analyze(bytes: &[u8], s: &Plane, lut: &[f32], workers: usize) -> Light {
     let rows = s.height as usize / 2;
     let n = if s.width * s.height < 500_000 { 1 } else { 8 };
     let mut parts: [Light; 8] = Default::default();
@@ -150,7 +180,7 @@ fn analyze(bytes: &[u8], s: &Settings, lut: &[f32], workers: usize) -> Light {
 fn y([r, g, b]: [f32; 3]) -> f32 {
     0.2627 * r + 0.678 * g + 0.0593 * b
 }
-fn png(path: &Path, s: &Settings, pixels: &[u8]) -> Result<()> {
+fn png(path: &Path, s: &Plane, pixels: &[u8]) -> Result<()> {
     let mut enc = png::Encoder::new(BufWriter::new(File::create(path)?), s.width, s.height);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
@@ -164,10 +194,15 @@ pub fn scan(
     w: &Workers,
     job: &Path,
     movie: &str,
-    s: &Settings,
-    schedule: &Schedule,
-    save: bool,
+    s: &Plane,
+    frames: u64,
+    pass: Pass,
 ) -> Result<Stats> {
+    let save = pass == Pass::Master;
+    ensure!(
+        (1..=crate::timeline::MAX_FRAMES).contains(&frames),
+        "invalid frame count"
+    );
     let mut cmd = ffmpeg(job);
     cmd.args([
         "-threads",
@@ -179,6 +214,8 @@ pub fn scan(
         "yuv420p10le",
         "-fps_mode",
         "passthrough",
+        "-enc_time_base:v",
+        "1:1000000",
         "-threads:v",
         "1",
     ]);
@@ -201,23 +238,40 @@ pub fn scan(
     }
     let mut worker = w.spawn(cmd.args(["-f", "rawvideo", "pipe:1"]), false, true)?;
     let mut source = worker.output.take().unwrap();
-    let mut bytes = vec![0; s.frame_bytes()];
+    let mut bytes = vec![0; s.frame_bytes()?];
     let mut peak = Vec::new();
     let mut digest = blake3::Hasher::new();
     let lut = table();
     let mut stat = Stats {
-        frames: schedule.frames,
-        pixels: u64::from(s.width * s.height) * schedule.frames,
+        frames,
+        pixels: u64::from(s.width * s.height) * frames,
         bounds_nits: BOUNDS,
         colors: COLORS.map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
         ..Default::default()
     };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let mut evidence = if pass == Pass::Inspect {
+        None
+    } else {
+        stat.transform = crate::source::TRANSFORM.into();
+        Some(std::io::BufReader::new(File::open(
+            job.join("source.jsonl"),
+        )?))
+    };
     let mut max_rgb = 0f32;
     let mut fall = 0f64;
-    for i in 0..schedule.frames {
+    for i in 0..frames {
         source.read_exact(&mut bytes)?;
         digest.update(&bytes);
+        if let Some(evidence) = &mut evidence {
+            let samples: crate::source::Samples = crate::record::line(evidence, 65536)?;
+            ensure!(
+                samples.index == i,
+                "source sample order differs from the movie"
+            );
+            stat.comparison
+                .combine(samples.decoded(&bytes, s.width, s.height)?);
+        }
         let light = analyze(&bytes, s, &lut, workers);
         max_rgb = max_rgb.max(light.max);
         stat.max_rgb_above_master += light.over;
@@ -242,6 +296,14 @@ pub fn scan(
     }
     ensure!(source.read(&mut [0u8; 1])? == 0, "extra decoded HDR data");
     worker.finish()?;
+    if let Some(mut evidence) = evidence {
+        ensure!(evidence.read(&mut [0u8; 1])? == 0, "extra linear samples");
+        ensure!(
+            stat.comparison.matched(),
+            "decoded HDR differs from the resolved source. Error counts {:?}",
+            stat.comparison
+        );
+    }
     stat.max_cll = max_rgb.ceil() as u32;
     stat.max_fall = fall.ceil() as u32;
     stat.peak_y_nits = (stat.peak_y_nits * 100.).round() / 100.;
@@ -249,7 +311,7 @@ pub fn scan(
     stat.above_master = stat.histogram_y[7];
     stat.decoded_blake3 = digest.finalize().to_hex().to_string();
     if save {
-        let mut map = vec![0; s.frame_bytes()];
+        let mut map = vec![0; s.frame_bytes()?];
         visit(&peak, s, &lut, 0..s.height as usize / 2, |k, rgb| {
             map[3 * k..3 * k + 3].copy_from_slice(&COLORS[band(y(rgb))])
         });
@@ -267,6 +329,7 @@ pub fn still(
     path: &str,
     s: &Settings,
 ) -> Result<()> {
+    let s = &Plane::from(s);
     let mut decoder = w.spawn(
         ffmpeg(job).args([
             "-threads",
@@ -289,7 +352,7 @@ pub fn still(
         false,
         true,
     )?;
-    let mut bytes = vec![0; s.frame_bytes()];
+    let mut bytes = vec![0; s.frame_bytes()?];
     decoder.output.take().unwrap().read_exact(&mut bytes)?;
     decoder.finish()?;
     let mut pixels = vec![0; bytes.len()];
@@ -308,12 +371,10 @@ mod tests {
     use super::*;
     #[test]
     fn worker_count_preserves_all_bands_and_ties() {
-        let s: Settings = serde_json::from_value(serde_json::json!({
-            "width": 1024, "height": 514, "fps": 60, "scene": "ramp", "quality": "high",
-            "profile": "draft", "fit": "pad", "mode": "offline", "crf": 21,
-            "output": crate::hdr::Output::requested("hdr".into())
-        }))
-        .unwrap();
+        let s = Plane {
+            width: 1024,
+            height: 514,
+        };
         let mut data = vec![0u8; s.width as usize * s.height as usize * 3];
         for (i, pair) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let code = if i < (s.width * s.height) as usize {

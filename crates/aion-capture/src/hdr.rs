@@ -2,145 +2,90 @@ use crate::{
     Settings,
     media::{ffmpeg, probe},
     process::{Worker, Workers},
-    project::read_json,
     timeline::Frame,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, io::Write, path::Path, process::Command};
 
 pub mod measure;
+pub mod metadata;
 
 const MASTER: &str = "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1)";
 const COLOR: &str =
     "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=limited";
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Output {
-    pub requested: String,
-    pub signal: String,
-    pub encoder: String,
-    pub reason: Option<String>,
-    pub reference_white_nits: Option<u32>,
-    pub mastering_peak_nits: Option<u32>,
-    pub light_metadata: bool,
-}
-impl Output {
-    pub fn requested(requested: String) -> Self {
-        Self {
-            requested,
-            signal: "pq2020".into(),
-            encoder: String::new(),
-            reason: None,
-            reference_white_nits: Some(aion_color::video::REFERENCE_WHITE as u32),
-            mastering_peak_nits: Some(aion_color::video::MASTER_PEAK as u32),
-            light_metadata: false,
-        }
-    }
-    pub fn fallback(&mut self, reason: String, live: bool) -> Result<()> {
-        ensure!(
-            self.requested != "hdr",
-            "HDR required but unavailable: {reason}"
-        );
-        eprintln!("SDR · {reason}");
-        self.reason = Some(reason);
-        self.signal = "srgb".into();
-        self.encoder = if live { "adapter-h264" } else { "libx264" }.into();
-        self.light_metadata = false;
-        self.reference_white_nits = None;
-        self.mastering_peak_nits = None;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct Unavailable(pub String);
-impl std::fmt::Display for Unavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HDR source unavailable: {}", self.0)
-    }
-}
-impl std::error::Error for Unavailable {}
-
-struct Toolchain {
-    encoders: Vec<String>,
-    light_metadata: bool,
-}
-
 const MAIN10_ENCODERS: [&str; 2] = ["libx265", "hevc_videotoolbox"];
 
-pub fn negotiate(
+pub fn available(
     w: &Workers,
-    job: &Path,
-    settings: &mut Settings,
-    adapter_hdr: bool,
-) -> Result<()> {
-    select(
-        settings,
-        adapter_hdr,
-        || {
-            let listing = w.output(ffmpeg(job).arg("-encoders"), 2_000_000)?;
-            let help = w.output(ffmpeg(job).args(["-h", "full"]), 4_000_000)?;
-            let help = String::from_utf8_lossy(&help);
-            Ok(Toolchain {
-                encoders: String::from_utf8_lossy(&listing)
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect(),
-                light_metadata: help.contains("-content_light")
-                    && help.contains("-mastering_display"),
-            })
-        },
-        |s| {
-            let result = ramp(w, job, s);
-            let _ = fs::remove_file(job.join("probe.tmp.mp4"));
-            ensure!(!w.cancelled(), "capture cancelled");
-            Ok(result)
-        },
-    )
+    inventory: &crate::protocol::Inventory,
+    color: &str,
+) -> Result<String> {
+    ensure!(
+        inventory.hdr || color == "sdr",
+        "{}",
+        inventory
+            .reason
+            .as_deref()
+            .unwrap_or("no linear scene target")
+    );
+    let mut settings = Settings {
+        scene: inventory.default_scene.clone(),
+        renderer: inventory.renderer.clone(),
+        quality: inventory.qualities[0].clone(),
+        profile: "draft".into(),
+        width: 192,
+        height: 108,
+        fit: "pad".into(),
+        crf: 21,
+        fps: Some(crate::timeline::Rate::new(30, 1)?),
+        hud: true,
+        exact: false,
+        restyle: false,
+        output: crate::protocol::Output::requested(color)?,
+    };
+    let path = std::env::temp_dir().join(format!("aionios-{color}-{}", std::process::id()));
+    fs::create_dir(&path)?;
+    let result = negotiate(w, &path, &mut settings);
+    let _ = fs::remove_dir(&path);
+    result?;
+    Ok(settings.output.encoder)
 }
 
-fn select(
-    settings: &mut Settings,
-    adapter_hdr: bool,
-    toolchain: impl FnOnce() -> Result<Toolchain>,
-    mut probe: impl FnMut(&Settings) -> Result<Result<()>>,
-) -> Result<()> {
-    let live = settings.mode == "live";
-    if settings.output.requested == "sdr" {
-        return settings
-            .output
-            .fallback("disabled by --color sdr".into(), live);
+pub fn negotiate(w: &Workers, job: &Path, settings: &mut Settings) -> Result<()> {
+    let listing = w.output(ffmpeg(job).arg("-encoders"), 2_000_000)?;
+    let listing = String::from_utf8_lossy(&listing);
+    ensure!(
+        listing.split_whitespace().any(|name| name == "aac"),
+        "install FFmpeg with the AAC encoder"
+    );
+    if !settings.hdr() {
+        ensure!(
+            listing.split_whitespace().any(|e| e == "libx264"),
+            "SDR requires the libx264 encoder"
+        );
+        return Ok(());
     }
-    if !adapter_hdr {
-        return settings
-            .output
-            .fallback("project adapter only supplies sRGB".into(), live);
-    }
-    let found = toolchain()?;
-    settings.output.light_metadata = found.light_metadata;
-    let mut candidates = MAIN10_ENCODERS;
-    if live {
-        candidates.reverse();
-    }
+    crate::media::inspect::version(w, "mediainfo")?;
     let mut errors = Vec::new();
-    for name in candidates {
-        if !found.encoders.iter().any(|x| x == name) {
+    for name in MAIN10_ENCODERS {
+        if !listing.split_whitespace().any(|e| e == name) {
             continue;
         }
         settings.output.encoder = name.into();
-        match probe(settings)? {
+        let result = ramp(w, job, settings);
+        let _ = fs::remove_file(job.join("probe.tmp.mp4"));
+        ensure!(!w.cancelled(), "capture cancelled");
+        match result {
             Ok(()) => return Ok(()),
-            Err(e) => errors.push(format!("{name}: {e:#}")),
+            Err(e) => errors.push(format!("{name} {e:#}")),
         }
     }
-    let reason = if errors.is_empty() {
-        "no Main 10 encoder available".into()
-    } else {
-        format!("Main 10 output probe failed ({})", errors.join(", "))
-    };
-    settings.output.fallback(reason, live)
+    ensure!(
+        !errors.is_empty(),
+        "HDR requires a Main 10 encoder. Install FFmpeg with libx265 or use --color sdr"
+    );
+    bail!("HDR output probe failed. {}", errors.join(", "))
 }
 
 pub fn codec(cmd: &mut Command, s: &Settings) -> Result<()> {
@@ -173,7 +118,7 @@ pub fn codec(cmd: &mut Command, s: &Settings) -> Result<()> {
                 "-pix_fmt",
                 "p010le",
                 "-realtime",
-                if s.mode == "live" { "1" } else { "0" },
+                "0",
                 "-b:v",
                 &(s.width * s.height * 22).max(2_000_000).to_string(),
             ]);
@@ -201,14 +146,14 @@ pub fn codec(cmd: &mut Command, s: &Settings) -> Result<()> {
     Ok(())
 }
 
-pub fn encoder<'w>(w: &'w Workers, job: &Path, s: &Settings, file: &str) -> Result<Worker<'w>> {
-    let fps = s.fps.unwrap_or(60);
-    let live = s.mode == "live";
-    let filter = if live {
-        format!("trim=start_frame=1,setpts=PTS-STARTPTS,{COLOR}")
-    } else {
-        COLOR.to_owned()
-    };
+pub fn encoder<'w>(
+    w: &'w Workers,
+    job: &Path,
+    s: &Settings,
+    file: &str,
+    scale: u64,
+) -> Result<Worker<'w>> {
+    let fps = s.fps.unwrap_or(crate::timeline::Rate::new(60, 1)?);
     let mut cmd = ffmpeg(job);
     cmd.args([
         "-f",
@@ -223,33 +168,17 @@ pub fn encoder<'w>(w: &'w Workers, job: &Path, s: &Settings, file: &str) -> Resu
         "pipe:0",
         "-an",
         "-vf",
-        &filter,
+        COLOR,
     ]);
     codec(&mut cmd, s)?;
     cmd.args([
         "-video_track_timescale",
-        &if s.mode == "live" {
-            1_000_000
-        } else {
-            fps * 1000
-        }
-        .to_string(),
+        &scale.to_string(),
         "-fps_mode",
         "passthrough",
         file,
     ]);
-    let mut worker = w.spawn(&mut cmd, true, false)?;
-    if live {
-        let mut black = vec![0; s.frame_bytes()];
-        let (y, uv) = black.split_at_mut(s.frame_bytes() / 3 * 2);
-        for (plane, code) in [(y, 64u16), (uv, 512u16)] {
-            for word in plane.as_chunks_mut::<2>().0 {
-                word.copy_from_slice(&(code << 6).to_le_bytes());
-            }
-        }
-        worker.input.as_mut().unwrap().write_all(&black)?;
-    }
-    Ok(worker)
+    w.spawn(&mut cmd, true, false)
 }
 
 pub fn validate_p010(data: &[u8]) -> Result<()> {
@@ -291,8 +220,14 @@ pub fn check(video: &Value) -> Result<()> {
 
 fn ramp(w: &Workers, job: &Path, s: &Settings) -> Result<()> {
     let file = "probe.tmp.mp4";
-    let mut encoder = encoder(w, job, s, file)?;
-    let mut data = vec![0u8; s.frame_bytes()];
+    let mut encoder = encoder(
+        w,
+        job,
+        s,
+        file,
+        s.fps.map_or(1_000_000, |fps| fps.numerator() * 1000),
+    )?;
+    let mut data = vec![0u8; s.frame_bytes()?];
     let count = (s.width * s.height) as usize;
     let codes = [64u16, 509, 573, 723];
     for (i, px) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
@@ -341,47 +276,33 @@ fn ramp(w: &Workers, job: &Path, s: &Settings) -> Result<()> {
     Ok(())
 }
 
-pub fn tag(cmd: &mut Command, s: &Settings, m: &measure::Stats) {
-    if s.output.light_metadata {
-        cmd.args([
-            "-mastering_display",
-            MASTER,
-            "-content_light",
-            &format!("{},{}", m.max_cll, m.max_fall),
-        ]);
-    }
-}
-
-pub fn validate_stats(job: &Path, s: &Settings, video: &Value) -> Result<measure::Stats> {
-    let stats: measure::Stats = read_json(&job.join("luminance.json"))?;
-    if s.output.light_metadata {
-        let tags = video["side_data_list"]
-            .as_array()
-            .context("missing mastering metadata")?;
-        ensure!(
-            tags.iter()
-                .any(|v| v["side_data_type"] == "Mastering display metadata"
-                    && v["max_luminance"] == "10000000/10000"
-                    && v["red_x"] == "35400/50000"
-                    && v["green_x"] == "8500/50000"
-                    && v["blue_x"] == "6550/50000"
-                    && v["red_y"] == "14600/50000"
-                    && v["green_y"] == "39850/50000"
-                    && v["blue_y"] == "2300/50000"
-                    && v["white_point_x"] == "15635/50000"
-                    && v["white_point_y"] == "16450/50000"
-                    && v["min_luminance"] == "1/10000"),
-            "wrong mastering target"
-        );
-        ensure!(
-            tags.iter()
-                .any(|v| v["side_data_type"] == "Content light level metadata"
-                    && v["max_content"] == stats.max_cll
-                    && v["max_average"] == stats.max_fall),
-            "missing or incorrect measured MaxCLL / MaxFALL"
-        );
-    }
-    Ok(stats)
+pub fn validate_stats(stats: &measure::Stats, video: &Value) -> Result<()> {
+    let tags = video["side_data_list"]
+        .as_array()
+        .context("missing mastering metadata")?;
+    ensure!(
+        tags.iter()
+            .any(|v| v["side_data_type"] == "Mastering display metadata"
+                && v["max_luminance"] == "10000000/10000"
+                && v["red_x"] == "35400/50000"
+                && v["green_x"] == "8500/50000"
+                && v["blue_x"] == "6550/50000"
+                && v["red_y"] == "14600/50000"
+                && v["green_y"] == "39850/50000"
+                && v["blue_y"] == "2300/50000"
+                && v["white_point_x"] == "15635/50000"
+                && v["white_point_y"] == "16450/50000"
+                && v["min_luminance"] == "1/10000"),
+        "wrong mastering target"
+    );
+    ensure!(
+        tags.iter()
+            .any(|v| v["side_data_type"] == "Content light level metadata"
+                && v["max_content"] == stats.max_cll
+                && v["max_average"] == stats.max_fall),
+        "missing or incorrect measured MaxCLL / MaxFALL"
+    );
+    Ok(())
 }
 
 pub fn timing(frames: &[Frame], duration: u64) -> Result<String> {
@@ -411,159 +332,39 @@ pub fn timing(frames: &[Frame], duration: u64) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn settings(color: &str, mode: &str) -> Settings {
-        Settings {
-            scene: "orbit".into(),
-            quality: "full".into(),
-            profile: "draft".into(),
-            width: 16,
-            height: 16,
-            fit: "pad".into(),
-            crf: 21,
-            fps: Some(60),
-            mode: mode.into(),
-            overlay: None,
-            output: Output::requested(color.into()),
-        }
-    }
-
-    fn toolchain(encoders: &[&str]) -> Result<Toolchain> {
-        Ok(Toolchain {
-            encoders: encoders.iter().map(|&e| e.to_owned()).collect(),
-            light_metadata: true,
-        })
-    }
-
-    fn unreachable_toolchain() -> Result<Toolchain> {
-        bail!("toolchain queried")
-    }
-
-    fn accept(_: &Settings) -> Result<Result<()>> {
-        Ok(Ok(()))
-    }
-
     #[test]
-    fn sdr_request_skips_the_toolchain() {
-        let mut offline = settings("auto", "offline");
-        offline.output.requested = "sdr".into();
-        select(&mut offline, true, unreachable_toolchain, accept).unwrap();
-        assert_eq!(offline.output.signal, "srgb");
-        assert_eq!(offline.output.encoder, "libx264");
-        assert_eq!(
-            offline.output.reason.as_deref(),
-            Some("disabled by --color sdr")
-        );
-        assert_eq!(offline.output.reference_white_nits, None);
-        let mut live = settings("sdr", "live");
-        select(&mut live, true, unreachable_toolchain, accept).unwrap();
-        assert_eq!(live.output.encoder, "adapter-h264");
-    }
-
-    #[test]
-    fn adapter_without_hdr_falls_back_or_fails_when_required() {
-        let mut auto = settings("auto", "offline");
-        select(&mut auto, false, unreachable_toolchain, accept).unwrap();
-        assert_eq!(auto.output.signal, "srgb");
-        assert_eq!(
-            auto.output.reason.as_deref(),
-            Some("project adapter only supplies sRGB")
-        );
-        assert!(!auto.hdr());
-        let mut required = settings("hdr", "offline");
-        let error = select(&mut required, false, unreachable_toolchain, accept).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "HDR required but unavailable: project adapter only supplies sRGB"
-        );
-    }
-
-    #[test]
-    fn missing_main10_encoder_falls_back() {
-        let mut s = settings("auto", "offline");
-        select(&mut s, true, || toolchain(&["libx264", "aac"]), accept).unwrap();
-        assert_eq!(s.output.signal, "srgb");
-        assert_eq!(
-            s.output.reason.as_deref(),
-            Some("no Main 10 encoder available")
-        );
-        assert!(!s.output.light_metadata);
-        let mut required = settings("hdr", "offline");
-        let error = select(&mut required, true, || toolchain(&["libx264"]), accept).unwrap_err();
-        assert!(error.to_string().contains("no Main 10 encoder available"));
-    }
-
-    #[test]
-    fn offline_prefers_x265_and_live_prefers_videotoolbox() {
-        for (mode, first) in [("offline", "libx265"), ("live", "hevc_videotoolbox")] {
-            let mut s = settings("auto", mode);
-            let mut tried = Vec::new();
-            select(
-                &mut s,
-                true,
-                || toolchain(&["hevc_videotoolbox", "libx265"]),
-                |s| {
-                    tried.push(s.output.encoder.clone());
-                    Ok(Ok(()))
-                },
-            )
-            .unwrap();
-            assert_eq!(tried, [first]);
-            assert_eq!(s.output.encoder, first);
-            assert_eq!(s.output.signal, "pq2020");
-            assert!(s.output.light_metadata && s.hdr());
+    fn strict_signal_rejects_contradictory_color_or_range() {
+        let mut video = serde_json::json!({
+            "codec_name":"hevc","codec_tag_string":"hvc1","profile":"Main 10","pix_fmt":"yuv420p10le",
+            "color_space":"bt2020nc","color_primaries":"bt2020","color_transfer":"smpte2084",
+            "color_range":"tv","chroma_location":"center"
+        });
+        check(&video).unwrap();
+        for field in [
+            "codec_name",
+            "codec_tag_string",
+            "profile",
+            "pix_fmt",
+            "color_space",
+            "color_primaries",
+            "color_transfer",
+            "color_range",
+            "chroma_location",
+        ] {
+            let value = video[field].take();
+            assert!(check(&video).is_err());
+            video[field] = value;
         }
     }
 
     #[test]
-    fn failed_probe_moves_to_the_next_encoder() {
-        let mut s = settings("auto", "offline");
-        select(
-            &mut s,
-            true,
-            || toolchain(&["libx265", "hevc_videotoolbox"]),
-            |s| {
-                Ok(match s.output.encoder.as_str() {
-                    "libx265" => Err(anyhow::anyhow!("PQ probe expected 723 decoded 700")),
-                    _ => Ok(()),
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(s.output.encoder, "hevc_videotoolbox");
-        assert_eq!(s.output.reason, None);
-    }
-
-    #[test]
-    fn every_failed_probe_is_reported_in_the_fallback() {
-        let mut s = settings("auto", "live");
-        select(
-            &mut s,
-            true,
-            || toolchain(&["libx265", "hevc_videotoolbox"]),
-            |s| Ok(Err(anyhow::anyhow!("{} refused", s.output.encoder))),
-        )
-        .unwrap();
-        assert_eq!(s.output.signal, "srgb");
-        assert_eq!(s.output.encoder, "adapter-h264");
-        assert_eq!(
-            s.output.reason.as_deref(),
-            Some(
-                "Main 10 output probe failed (hevc_videotoolbox: hevc_videotoolbox refused, libx265: libx265 refused)"
-            )
-        );
-    }
-
-    #[test]
-    fn cancellation_during_a_probe_aborts_negotiation() {
-        let mut s = settings("auto", "offline");
-        let error = select(
-            &mut s,
-            true,
-            || toolchain(&["libx265", "hevc_videotoolbox"]),
-            |_| bail!("capture cancelled"),
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "capture cancelled");
-        assert_eq!(s.output.signal, "pq2020");
+    fn limited_p010_has_zero_padding_and_centered_chroma() {
+        let mut row = [64u16, 940, 64, 940, 512, 960].map(|v| (v << 6).to_le_bytes());
+        validate_p010(row.as_flattened()).unwrap();
+        row[5] = (961u16 << 6).to_le_bytes();
+        assert!(validate_p010(row.as_flattened()).is_err());
+        row[5] = (512u16 << 6).to_le_bytes();
+        row[0][0] |= 1;
+        assert!(validate_p010(row.as_flattened()).is_err());
     }
 }

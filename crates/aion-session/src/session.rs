@@ -1,11 +1,9 @@
 use crate::input::{Input, Pending, Source, Timed, Untimed};
-use crate::{
-    Config, Controls, Counters, Hooks, Loss, Mapper, Pause, Progress, RecordError, Refused,
-};
-use aion_core::Runtime;
+use crate::{Config, Controls, Counters, Hooks, Loss, Mapper, Pause, Progress, Refused};
+use aion_core::replay::{Digest, Recorder, Recording};
+use aion_core::{Runtime, world::Scene};
 use aion_input::Rejected;
 use aion_recovery::{Epoch, Gate, Phase};
-use aion_replay::{Chain, Digest, Recording, Tape};
 use core::num::NonZeroU32;
 
 const US: u64 = 1_000_000;
@@ -67,7 +65,7 @@ enum Life {
     Running(Clock),
     Paused(Pause),
     Lost(Option<Pause>),
-    Faulted(aion_replay::Error),
+    Faulted(aion_core::replay::Error),
 }
 
 struct View<S, E> {
@@ -77,18 +75,9 @@ struct View<S, E> {
     frozen: bool,
 }
 
-struct Record<C> {
-    batches: Vec<(u64, Vec<C>)>,
-    recorded: usize,
-    truncated: bool,
-}
-
 pub struct Session<G: Controls, I, H> {
     config: Config,
     rate: NonZeroU32,
-    runtime: Runtime<G>,
-    initial: G::State,
-    chain: Chain,
     gate: Gate,
     life: Life,
     input: I,
@@ -97,25 +86,26 @@ pub struct Session<G: Controls, I, H> {
     view: View<G::State, G::Event>,
     spare: Vec<G::Command>,
     events: Vec<(u64, G::Event)>,
-    record: Record<G::Command>,
+    record: Recorder<G>,
     counters: Counters,
     floor_us: u64,
 }
 
 impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
     pub fn new(
+        scene: Scene<G>,
         initial: G::State,
         now_us: u64,
         config: Config,
         mut input: I,
         hooks: H,
-    ) -> Result<Self, aion_replay::Error> {
+    ) -> Result<Self, aion_core::replay::Error> {
         const {
             assert!(G::TICK_HZ != 0, "a session needs a nonzero tick rate");
             assert!(G::PENDING > 0, "a tick must accept at least one command");
         }
-        let runtime = Runtime::<G>::new(initial.clone());
-        let chain = Chain::new(&runtime)?;
+        let runtime = Runtime::<G>::new(scene, initial.clone());
+        let record = Recorder::new(runtime, config.record_limit, config.save_every)?;
         let mut spare = Vec::new();
         if I::LIVE {
             G::rest(&initial, &[], &mut spare);
@@ -127,14 +117,12 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
             config,
             rate: config.rate,
             view: View {
-                state: initial.clone(),
+                state: initial,
                 events: Vec::new(),
                 stale: false,
                 frozen: false,
             },
-            runtime,
-            initial,
-            chain,
+            record,
             gate: Gate::new(),
             life: Life::Running(Clock::new(config.rate, now_us, 0, true)),
             input,
@@ -146,24 +134,19 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
             },
             spare,
             events: Vec::new(),
-            record: Record {
-                batches: Vec::new(),
-                recorded: 0,
-                truncated: false,
-            },
             counters: Counters::default(),
             floor_us: now_us,
         })
     }
 
     pub fn tick(&self) -> u64 {
-        self.runtime.tick()
+        self.record.runtime().tick()
     }
     pub fn state(&self) -> &G::State {
-        self.runtime.state()
+        self.record.runtime().state()
     }
     pub fn digest(&self) -> Digest {
-        self.chain.digest()
+        self.record.digest()
     }
     pub fn pending(&self) -> &[G::Command] {
         &self.pending.list
@@ -171,9 +154,12 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
     pub fn shown(&self) -> (&G::State, &[G::Event]) {
         let live = matches!(self.life, Life::Running(_) | Life::Paused(_));
         if !live || self.view.frozen {
-            (self.runtime.state(), &[])
+            (self.record.runtime().state(), &[])
         } else if self.pending.list.is_empty() {
-            (self.runtime.state(), self.runtime.events())
+            (
+                self.record.runtime().state(),
+                self.record.runtime().events(),
+            )
         } else {
             (&self.view.state, &self.view.events)
         }
@@ -201,10 +187,10 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         &self.counters
     }
     pub fn batches(&self) -> &[(u64, Vec<G::Command>)] {
-        &self.record.batches
+        self.record.batches()
     }
     pub fn truncated(&self) -> bool {
-        self.record.truncated
+        self.record.lost_at().is_some()
     }
     pub fn hooks(&self) -> &H {
         &self.hooks
@@ -214,18 +200,16 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         Ok(&mut self.hooks)
     }
 
-    pub fn recording(&self) -> Result<Recording<G::State, G::Command>, RecordError> {
-        if self.record.truncated {
-            return Err(RecordError::Truncated);
-        }
-        let tape = Tape::new(self.tick(), self.record.batches.clone())?;
-        let recording =
-            aion_replay::record::<G>(self.initial.clone(), tape, self.config.save_every)?;
-        let (live, replayed) = (self.digest(), recording.final_digest());
-        if live != replayed {
-            return Err(RecordError::Mismatch { live, replayed });
-        }
-        Ok(recording)
+    pub fn scene(&self) -> &Scene<G> {
+        self.record.runtime().scene()
+    }
+
+    pub fn begin_recording(&mut self) -> Result<(), aion_core::replay::Error> {
+        self.record.begin()
+    }
+
+    pub fn recording(&self) -> Result<Recording<G::State, G::Command>, aion_core::replay::Error> {
+        self.record.recording().cloned()
     }
 
     pub fn start_clock(&mut self, now_us: u64) -> bool {
@@ -452,7 +436,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         if !self.view.stale {
             return;
         }
-        self.view.state.clone_from(self.runtime.state());
+        self.view.state.clone_from(self.record.runtime().state());
         for command in &self.pending.list {
             self.view.events.clear();
             G::preview(&mut self.view.state, command, &mut self.view.events);
@@ -462,7 +446,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
 
     fn accept(&mut self, command: G::Command) {
         if self.pending.list.is_empty() {
-            self.view.state.clone_from(self.runtime.state());
+            self.view.state.clone_from(self.record.runtime().state());
             self.view.stale = false;
         } else {
             self.sync_view();
@@ -481,7 +465,7 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         self.sync_view();
         let mut commands = std::mem::take(&mut self.spare);
         let state = if self.pending.list.is_empty() {
-            self.runtime.state()
+            self.record.runtime().state()
         } else {
             &self.view.state
         };
@@ -551,42 +535,32 @@ impl<G: Controls, I: Input<G::Command>, H: Hooks<G>> Session<G, I, H> {
         let live = self.pending.list.len();
         self.input.script(tick, &mut self.spare);
         self.pending.list.append(&mut self.spare);
-        let mut next = Runtime::<G>::from_checkpoint(self.tick(), self.runtime.state().clone());
-        next.step(&self.pending.list);
-        if let Err(e) = self.chain.observe(&next, &self.pending.list) {
+        if let Err(e) = self.record.step(&self.pending.list) {
             self.pending.list.truncate(live);
             self.life = Life::Faulted(e.clone());
             return Err(Refused::Fault(e));
         }
-        self.runtime = next;
         self.counters.peak_pending = self.counters.peak_pending.max(self.pending.list.len());
         if first {
             self.events.clear();
         }
-        for event in self.runtime.events() {
+        for event in self.record.runtime().events() {
             self.events.push((tick, event.clone()));
-        }
-        if !self.pending.list.is_empty() && !self.record.truncated {
-            match self.record.recorded.checked_add(self.pending.list.len()) {
-                Some(total) if total <= self.config.record_limit => {
-                    self.record.recorded = total;
-                    self.record.batches.push((tick, self.pending.list.clone()));
-                }
-                _ => self.record.truncated = true,
-            }
         }
         self.pending.list.clear();
         self.pending.sealed = 0;
         self.view.stale = false;
         self.view.frozen = false;
-        self.hooks
-            .committed(tick, self.runtime.state(), self.runtime.events(), last);
+        self.hooks.committed(
+            tick,
+            self.record.runtime().state(),
+            self.record.runtime().events(),
+            last,
+        );
         Ok(())
     }
-}
 
-impl<G: Controls, H: Hooks<G>> Session<G, Untimed, H> {
-    pub fn submit(&mut self, command: G::Command) -> Result<(), Refused> {
+    fn submit_direct(&mut self, command: G::Command) -> Result<(), Refused> {
         self.ready()?;
         if self.pending.list.len() >= G::PENDING {
             return Err(self.overflow(0));
@@ -594,6 +568,20 @@ impl<G: Controls, H: Hooks<G>> Session<G, Untimed, H> {
         self.accept(command);
         self.pending.owed = true;
         Ok(())
+    }
+}
+
+impl<G: Controls, H: Hooks<G>> Session<G, Untimed, H> {
+    pub fn submit(&mut self, command: G::Command) -> Result<(), Refused> {
+        self.submit_direct(command)
+    }
+}
+
+impl<G: Controls, M: Mapper<Command = G::Command>, const Q: usize, const N: usize, H: Hooks<G>>
+    Session<G, Timed<M, Q, N>, H>
+{
+    pub fn submit(&mut self, command: G::Command) -> Result<(), Refused> {
+        self.submit_direct(command)
     }
 }
 

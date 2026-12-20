@@ -30,17 +30,28 @@ pub(super) struct Render<'a> {
     pub vertex_count: u32,
 }
 
-type Access = (VkImageLayout, VkPipelineStageFlags, VkAccessFlags);
+pub(super) type Access = (VkImageLayout, VkPipelineStageFlags, VkAccessFlags);
 
-const COLOR: Access = (
+pub(super) const FRESH: Access = (
+    VkImageLayout::UNDEFINED,
+    VkPipelineStageFlags::TOP_OF_PIPE,
+    VkAccessFlags::empty(),
+);
+
+pub(super) const COLOR: Access = (
     VkImageLayout::COLOR_ATTACHMENT_OPTIMAL,
     VkPipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
     VkAccessFlags::COLOR_ATTACHMENT_WRITE,
 );
-const COPY: Access = (
+pub(super) const COPY: Access = (
     VkImageLayout::TRANSFER_SRC_OPTIMAL,
     VkPipelineStageFlags::TRANSFER,
     VkAccessFlags::TRANSFER_READ,
+);
+pub(super) const SAMPLED: Access = (
+    VkImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    VkPipelineStageFlags::FRAGMENT_SHADER,
+    VkAccessFlags::SHADER_READ,
 );
 const PRESENT: Access = (
     VkImageLayout::PRESENT_SRC_KHR,
@@ -85,7 +96,7 @@ impl Device {
         })
     }
 
-    pub fn frame(&self, pool: VkCommandPool, dev: Option<Dev>) -> Result<Frame, Error> {
+    pub fn command_buffer(&self, pool: VkCommandPool) -> Result<VkCommandBuffer, Error> {
         let info = VkCommandBufferAllocateInfo {
             commandPool: pool,
             level: VkCommandBufferLevel::PRIMARY,
@@ -97,6 +108,11 @@ impl Device {
             unsafe { vk!(self.d, vkAllocateCommandBuffers)(self.device.raw, &info, &mut cmd) },
             "vkAllocateCommandBuffers",
         )?;
+        Ok(cmd)
+    }
+
+    pub fn frame(&self, pool: VkCommandPool, dev: Option<Dev>) -> Result<Frame, Error> {
+        let cmd = self.command_buffer(pool)?;
         let submitted = self.fence(VkFenceCreateFlags::SIGNALED)?;
         let instances = self.host_buffer(
             MAX_INSTANCES * size_of::<Instance>(),
@@ -147,11 +163,11 @@ impl Device {
         )))
     }
 
-    fn barrier(
+    pub fn barrier(
         &self,
         cmd: VkCommandBuffer,
         image: VkImage,
-        aspect: VkImageAspectFlags,
+        subresource: VkImageSubresourceRange,
         from: Access,
         to: Access,
     ) -> Result<(), Error> {
@@ -163,7 +179,7 @@ impl Device {
             srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
             dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
             image,
-            subresourceRange: range(aspect),
+            subresourceRange: subresource,
             ..Default::default()
         };
         unsafe {
@@ -231,7 +247,7 @@ impl Device {
         self.barrier(
             cmd,
             image,
-            VkImageAspectFlags::COLOR,
+            range(VkImageAspectFlags::COLOR),
             (
                 VkImageLayout::UNDEFINED,
                 VkPipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -244,7 +260,7 @@ impl Device {
         self.barrier(
             cmd,
             job.swap.depth.image.raw,
-            VkImageAspectFlags::DEPTH,
+            range(VkImageAspectFlags::DEPTH),
             (
                 VkImageLayout::UNDEFINED,
                 depth_tests,
@@ -341,8 +357,23 @@ impl Device {
                 )
             };
         }
-        let last = if let Some((_, buffer)) = &frame.readback {
-            self.barrier(cmd, image, VkImageAspectFlags::COLOR, COLOR, COPY)?;
+        self.release(
+            cmd,
+            image,
+            extent,
+            frame.readback.as_ref().map(|(_, buffer)| buffer),
+        )
+    }
+
+    pub fn release(
+        &self,
+        cmd: VkCommandBuffer,
+        image: VkImage,
+        extent: VkExtent2D,
+        readback: Option<&Buffer>,
+    ) -> Result<(), Error> {
+        let last = if let Some(buffer) = readback {
+            self.barrier(cmd, image, range(VkImageAspectFlags::COLOR), COLOR, COPY)?;
             let copy = VkBufferImageCopy {
                 imageSubresource: VkImageSubresourceLayers {
                     aspectMask: VkImageAspectFlags::COLOR,
@@ -356,14 +387,38 @@ impl Device {
                 },
                 ..Default::default()
             };
-            unsafe {
-                vk!(self.d, vkCmdCopyImageToBuffer)(cmd, image, COPY.0, buffer.buffer.raw, 1, &copy)
+            let host = VkMemoryBarrier {
+                srcAccessMask: VkAccessFlags::TRANSFER_WRITE,
+                dstAccessMask: VkAccessFlags::HOST_READ,
+                ..Default::default()
             };
+            unsafe {
+                vk!(self.d, vkCmdCopyImageToBuffer)(
+                    cmd,
+                    image,
+                    COPY.0,
+                    buffer.buffer.raw,
+                    1,
+                    &copy,
+                );
+                vk!(self.d, vkCmdPipelineBarrier)(
+                    cmd,
+                    VkPipelineStageFlags::TRANSFER,
+                    VkPipelineStageFlags::HOST,
+                    VkDependencyFlags::empty(),
+                    1,
+                    &host,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                );
+            }
             COPY
         } else {
             COLOR
         };
-        self.barrier(cmd, image, VkImageAspectFlags::COLOR, last, PRESENT)?;
+        self.barrier(cmd, image, range(VkImageAspectFlags::COLOR), last, PRESENT)?;
         check(
             unsafe { vk!(self.d, vkEndCommandBuffer)(cmd) },
             "vkEndCommandBuffer",

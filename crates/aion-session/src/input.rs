@@ -1,5 +1,5 @@
+use aion_core::replay::Tape;
 use aion_input::Queue;
-use aion_replay::Tape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {

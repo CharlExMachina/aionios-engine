@@ -15,7 +15,7 @@ use std::{
 };
 
 const HELP: &str = r#"aionios profile list [--project DIR]
-aionios profile gpu [--target NAME] [--project DIR] [--fps 60]
+aionios profile gpu [--target NAME] [--scene ID] [--project DIR] [--fps 60]
                     [--require-gpu] [--require-budget] [-- ADAPTER-OPTIONS]
 aionios profile inspect ID [--project DIR] [--fps 60] [--require-gpu] [--require-budget]
 
@@ -146,6 +146,7 @@ fn dispatch(mut argv: Vec<OsString>, build: &str) -> Result<Value> {
         let target: String = args
             .opt_value_from_str("--target")?
             .unwrap_or_else(|| default.clone());
+        let scene: Option<String> = args.opt_value_from_str("--scene")?;
         let fps = requested_fps.unwrap_or(60);
         ensure!(
             args.finish().is_empty(),
@@ -169,7 +170,13 @@ fn dispatch(mut argv: Vec<OsString>, build: &str) -> Result<Value> {
         fs::create_dir_all(&folder)?;
         fs::create_dir(&dir)?;
         let log = fs::File::create(dir.join("adapter.log"))?;
-        let status = Command::new(program)
+        let mut command = Command::new(program);
+        if let Some(scene) = scene {
+            command.env("AIONIOS_PROFILE_SCENE", scene);
+        } else {
+            command.env_remove("AIONIOS_PROFILE_SCENE");
+        }
+        let status = command
             .args(&adapter[1..])
             .args(extra)
             .current_dir(&p.root)

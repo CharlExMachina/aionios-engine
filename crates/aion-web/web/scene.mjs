@@ -7,7 +7,7 @@ export const spriteBytes = 48
 
 function packet(bytes) {
   const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
-  if (bytes.length < 8 || header.getUint32(0, true) !== 1) throw Error('Unsupported scene packet')
+  if (bytes.length < 8 || header.getUint32(0, true) !== 2) throw Error('Unsupported scene packet')
   let cursor = 8
   function take(count, stride = 1) {
     const end = cursor + count * stride
@@ -63,9 +63,13 @@ export function bindScene({memory, aion_input, aion_call, aion_output}) {
         batch.data = take(batch.count, spriteBytes)
       }
     }
+    const instances = assets.meshes.map(() => new Set())
     for (const model of data.models) {
       const mesh = assets.meshes[model.mesh]
       if (!mesh || mesh.joints !== model.joints) throw Error('Model and pose do not match')
+      const seen = instances[model.mesh]
+      if (model.instance >>> 0 !== model.instance || seen.has(model.instance)) throw Error('Invalid model instance')
+      seen.add(model.instance)
       model.transform = matrices(1)
       model.palette = matrices(model.joints)
       for (const patch of model.patches) {
@@ -74,10 +78,19 @@ export function bindScene({memory, aion_input, aion_call, aion_output}) {
         patch.data = take(patch.count, vertexBytes)
       }
     }
+    data.full = view.full
     return finish()
   }
   return {
     open, frame,
+    catalog: () => request(10, {}).finish(),
+    select: (scene, now) => request(11, {scene, now}).finish(),
+    file: op => {
+      const {data, take, finish} = request(op, {})
+      const bytes = take(data.bytes).slice()
+      finish()
+      return bytes
+    },
     input: (now, event) => request(2, {now, event}).finish(),
     advance: now => request(3, {now}).finish(),
     suspend: (now, timeUs) => request(5, {now, timeUs}).finish(),

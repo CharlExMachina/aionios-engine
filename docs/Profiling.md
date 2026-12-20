@@ -4,12 +4,12 @@ An agent can ask how much GPU time a game used and recheck the same samples agai
 
 ## Commands
 
-[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. From an engine checkout, `cargo install --locked --path crates/aionios-cli --features profile` builds just this module, and `--features capture,profile` adds recording.
+[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. From an engine checkout, `cargo install --locked --path crates/aionios-cli --features profile` includes GPU profiling. Pass `--scene ID` to select a scene. The tool passes the ID to the game through `AIONIOS_PROFILE_SCENE`.
 
 ```sh
 aionios profile list
 aionios profile gpu --fps 60 --require-gpu
-aionios profile gpu --target desktop --fps 120 --require-budget -- --quality max
+aionios profile gpu --target desktop --scene docks --fps 120 --require-budget -- --quality max
 aionios profile inspect ID --fps 30 --require-budget
 ```
 

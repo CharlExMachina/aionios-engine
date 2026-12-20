@@ -7,7 +7,7 @@ mod support;
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -50,6 +50,10 @@ fn toolchain() -> Result<PathBuf, String> {
         .arg("-version")
         .output()
         .map_err(|e| format!("cannot run ffprobe: {e}"))?;
+    Command::new("mediainfo")
+        .arg("--Version")
+        .output()
+        .map_err(|e| format!("cannot run MediaInfo: {e}"))?;
     let name = format!("ffmpeg{}", env::consts::EXE_SUFFIX);
     Ok(env::split_paths(&env::var_os("PATH").unwrap())
         .map(|dir| dir.join(&name))
@@ -183,7 +187,7 @@ struct Context {
 
 impl Context {
     fn module(&mut self) -> &mut Value {
-        &mut self.config["modules"]["capture"]
+        &mut self.config["modules"]["player"]
     }
 
     fn write(&self) {
@@ -223,24 +227,189 @@ impl Context {
     }
 }
 
-fn a_second_project_lists_its_scenes(c: &mut Context) {
-    c.module()["adapter"] = json!(support::game_program());
+fn a_single_player_lists_all_scenes(c: &mut Context) {
+    c.module()["command"] = json!(support::game_program());
     c.write();
     let list = c.ask(&["list"], "", true);
-    assert_eq!(list["scenes"], json!(["orbit", "silent"]));
-    assert_eq!(list["color"]["adapterHdr"], true);
+    let names: Vec<_> = list["scenes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["orbit", "silent", "lab/orbit"]);
+    assert_eq!(list["defaultScene"], "orbit");
+    assert_eq!(list["color"]["default"], "hdr");
+    assert_eq!(list["color"]["hdr"]["available"], true, "{list}");
+    assert!(list["color"]["hdr"]["encoder"].is_string());
+    assert_eq!(
+        list["color"]["sdr"],
+        json!({"available":true,"encoder":"libx264"})
+    );
+    assert_eq!(list["scenes"][2]["demoTicks"], Value::Null);
+    let scenes = support::aionios(&c.root)
+        .args(["scenes", "--json"])
+        .output()
+        .unwrap();
+    assert!(scenes.status.success());
+    let inventory = support::json(&scenes);
+    assert_eq!(inventory["scenes"][2]["identity"]["scene"], "lab/orbit");
 }
 
-fn a_manifest_without_hdr_is_rejected(c: &mut Context) {
-    c.module().as_object_mut().unwrap().remove("hdr");
-    c.write();
-    assert!(error(&c.ask(&["list"], "", false)).contains("hdr"));
+fn drive_seals_the_same_scene_after_a_failed_switch_and_applies_timing_and_view_edits(
+    c: &mut Context,
+) {
+    let mut child = c
+        .command(&["record", "--scene", "lab/orbit", "--drive"], "")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let requests = [
+        json!({"op":"seal"}),
+        json!({"op":"speed","rate":"1/2"}),
+        json!({"op":"camera","zoom":0.0}),
+        json!({"op":"camera","center":[0.25,0.0],"zoom":2.0}),
+        json!({"op":"hud","visible":false}),
+        json!({"op":"advance","maxTicks":12,"event":"Apex"}),
+        json!({"op":"switch","scene":"missing"}),
+        json!({"op":"state"}),
+        json!({"op":"switch","scene":"silent"}),
+        json!({"op":"advance","ticks":10}),
+        json!({"op":"seal","out":"aionios.json"}),
+        json!({"op":"seal","out":"retrieved.aion"}),
+    ];
+    for (i, request) in requests.iter().enumerate() {
+        if i == 7 {
+            writeln!(input, "malformed").unwrap();
+        }
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut replies: Vec<Value> = String::from_utf8(result.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.remove(7)["ok"], false);
+    assert_eq!(replies.len(), requests.len());
+    for (index, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["ok"], !matches!(index, 0 | 2 | 6 | 10), "{reply}");
+    }
+    assert_eq!(replies[5]["tick"], 10);
+    assert_eq!(replies[5]["reached"], true);
+    assert_eq!(replies[5]["digest"], replies[7]["digest"]);
+    assert_eq!(replies[8]["tick"], 0);
+    assert!(error(&replies[10]).contains("already exists"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(c.root.join("aionios.json")).unwrap()).unwrap(),
+        c.config
+    );
+    let sealed = &replies[11];
+    assert_eq!(path(&sealed["take"]).file_name().unwrap(), "retrieved.aion");
+    assert_eq!(sealed["scenes"], json!(["lab/orbit", "silent"]));
+    let path = sealed["take"].as_str().unwrap();
+    let film = c.ask(
+        &["render", path, "--size", "192x108", "--fps", "60"],
+        "",
+        true,
+    );
+    assert_eq!(film["frames"], 15);
+    assert_eq!(film["audio"]["samples"], 12000);
+    let event = c.ask(&["review", path, "--event", "Apex"], "", true);
+    assert_eq!(event["digest"], replies[5]["digest"]);
+    let check = c.ask(&["verify", path], "", true);
+    assert_eq!(check["segments"][1]["digest"], replies[9]["digest"]);
+    let plain = c.ask(
+        &["record", "--scene", "lab/orbit", "--ticks", "10"],
+        "",
+        true,
+    );
+    let original = c.ask(
+        &["review", plain["take"].as_str().unwrap(), "--event", "Apex"],
+        "",
+        true,
+    );
+    assert_ne!(
+        fs::read(event["still"].as_str().unwrap()).unwrap(),
+        fs::read(original["still"].as_str().unwrap()).unwrap()
+    );
 }
 
-fn an_adapter_declaring_srgb_only_is_listed(c: &mut Context) {
-    c.module()["hdr"] = json!(false);
-    c.write();
-    assert_eq!(c.ask(&["list"], "", true)["color"]["adapterHdr"], false);
+fn an_unscripted_scene_accepts_commands_and_seeks(c: &mut Context) {
+    let refusal = c.ask(&["--scene", "lab/orbit"], "", false);
+    assert!(error(&refusal).contains("no demo"));
+    let input = c.root.join("pilot.json");
+    fs::write(
+        &input,
+        r#"{"ticks":1300,"batches":[{"tick":1,"commands":[5]},{"tick":860,"commands":[-2]}]}"#,
+    )
+    .unwrap();
+    let recorded = c.ask(
+        &[
+            "record",
+            "--scene",
+            "lab/orbit",
+            "--input",
+            input.to_str().unwrap(),
+        ],
+        "",
+        true,
+    );
+    let take = recorded["take"].as_str().unwrap();
+    assert_eq!(recorded["state"], "sealed");
+    let verified = c.ask(&["verify", take], "", true);
+    assert_eq!(verified["state"], "verified");
+    let seek = c.ask(&["verify", take, "--tick", "1217"], "", true);
+    assert_eq!(seek["state"], json!([1217, 3]));
+    assert!(seek["checkpoint"].as_u64().unwrap() > 0);
+    let review = c.ask(&["review", take, "--event", "Apex"], "", true);
+    assert_eq!(review["tick"], 10);
+    assert!(path(&review["still"]).is_file());
+    let movie = c.ask(
+        &[
+            "render",
+            take,
+            "--fps",
+            "24000/1001",
+            "--size",
+            "192x108",
+            "--duration",
+            "500ms",
+        ],
+        "",
+        true,
+    );
+    assert_eq!(movie["frames"], 12);
+    assert_eq!(movie["audio"]["samples"], 24000);
+    assert_eq!(movie["sampling"]["interpolated"], 11);
+    assert_eq!(movie["roundedUp"], true);
+    let streams = probe(&[
+        "-show_streams",
+        "-of",
+        "json",
+        movie["movie"].as_str().unwrap(),
+    ]);
+    assert_eq!(streams["streams"][0]["duration"], "0.500000");
+    let portable = c.root.join("copy.mp4");
+    fs::copy(path(&movie["movie"]), &portable).unwrap();
+    let external = c.ask(
+        &["verify", portable.to_str().unwrap(), "--color", "hdr"],
+        "",
+        true,
+    );
+    assert_eq!(external["signalValid"], true);
+    assert_eq!(external["sourceMatched"], Value::Null);
+    assert_eq!(
+        fs::read(take).unwrap(),
+        fs::read(path(&movie["take"])).unwrap()
+    );
 }
 
 fn a_take_verifies_and_reviews_its_events(c: &mut Context) {
@@ -249,6 +418,9 @@ fn a_take_verifies_and_reviews_its_events(c: &mut Context) {
     let parent = c.original["id"].as_str().unwrap();
     let verified = c.ask(&["verify", parent], "", true);
     assert_eq!(verified["media"]["audio"]["samples"], 48000);
+    assert_eq!(c.original["audio"], verified["media"]["audio"]);
+    assert_eq!(c.original["audio"]["hasSignal"], true);
+    assert!(c.original["audio"]["decodedPeak"].as_f64().unwrap() > 0.);
     let review = c.ask(&["review", parent, "--event", "Apex"], "", true);
     assert_eq!(review["match"], "bracketed");
     let stills = review["stills"].as_array().unwrap();
@@ -297,19 +469,22 @@ fn a_linked_render_starts_at_a_later_tick(c: &mut Context) {
 fn the_silent_scene_records_one_frame(c: &mut Context) {
     let silent = c.basic(&["--scene", "silent", "--frames", "1"], "", true);
     assert_eq!(silent["frames"], 1);
+    assert_eq!(silent["audio"]["hasSignal"], false);
+    assert_eq!(silent["audio"]["decodedPeak"], 0.);
 }
 
-fn stream_faults_fail_without_a_movie(c: &mut Context) {
-    for fault in [
-        "repeat", "missing", "extra", "size", "digest", "order", "silent",
-    ] {
-        let failed = c.basic(&[], fault, false);
-        assert_eq!(failed["state"], "failed", "{fault}");
-        assert!(
-            !path(&failed["directory"]).join("movie.mp4").exists(),
-            "{fault}"
-        );
-    }
+fn appearance_changes_require_explicit_restyling(c: &mut Context) {
+    let take = c.original["take"].as_str().unwrap();
+    let verify = c.ask(&["verify", take], "paint", true);
+    assert_eq!(verify["segments"][0]["appearanceMatched"], false);
+    let args = ["render", take, "--size", "192x108", "--frames", "2"];
+    let failed = c.ask(&args, "paint", false);
+    assert_eq!(failed["state"], "failed");
+    assert!(error(&failed).contains("appearance changed"));
+    assert!(path(&failed["take"]).is_file());
+    assert!(!path(&failed["directory"]).join("movie.mp4").exists());
+    let changed = c.ask(&[&args[..], &["--restyle"]].concat(), "paint", true);
+    assert_eq!(changed["frames"], 2);
 }
 
 fn an_unverified_outcome_completes_but_fails(c: &mut Context) {
@@ -421,26 +596,27 @@ fn invalid_requests_are_refused(c: &mut Context) {
     let calls = support::calls(&c.root);
     let odd = c.ask(&["--size", "191x108"], "", false);
     assert!(error(&odd).contains("use even dimensions"), "{odd}");
-    assert_eq!(support::calls(&c.root), calls);
-    let rate = c.ask(&["--fps", "59"], "", false);
-    assert!(
-        error(&rate).contains("fps must divide 120 Hz exactly"),
-        "{rate}"
-    );
+    assert_eq!(support::calls(&c.root), calls + 1);
+    let rate = c.ask(&["--fps", "0/1"], "", false);
+    assert!(error(&rate).contains("positive"), "{rate}");
     let escape = c.ask(&["review", "../escape", "--event", "Apex"], "", false);
     assert!(error(&escape).contains("invalid capture ID"));
+    let fractional = c.basic(&["--fps", "59", "--frames", "2", "--exact"], "", false);
+    assert!(error(&fractional).contains("exact"));
+    let no_draws = c.ask(
+        &[
+            "render",
+            c.original["take"].as_str().unwrap(),
+            "--timing",
+            "observed",
+        ],
+        "",
+        false,
+    );
+    assert!(error(&no_draws).contains("draw timing"));
 }
 
-fn an_srgb_only_adapter_records_srgb_with_a_reason(c: &mut Context) {
-    assert_eq!(c.original["output"]["signal"], "srgb");
-    assert!(!c.original["output"]["reason"].as_str().unwrap().is_empty());
-    let refused = c.basic(&["--color", "hdr"], "", false);
-    assert!(error(&refused).contains("HDR required"));
-}
-
-fn a_toolchain_without_main_10_falls_back_to_srgb(c: &mut Context) {
-    c.module()["hdr"] = json!(true);
-    c.write();
+fn unavailable_main_10_requires_explicit_sdr(c: &mut Context) {
     program::install(&c.root, "ffmpeg");
     let search = program::search_path_with(&c.root);
     let without = |extra: &[&str], success: bool| {
@@ -449,15 +625,27 @@ fn a_toolchain_without_main_10_falls_back_to_srgb(c: &mut Context) {
         cmd.env("TEST_FFMPEG", &c.ffmpeg).env("PATH", &search);
         c.ask_with(cmd, &args, "", success)
     };
-    let fallback = without(&["--frames", "2"], true);
-    assert_eq!(fallback["output"]["signal"], "srgb");
-    assert_eq!(fallback["output"]["reason"], "no Main 10 encoder available");
-    let refused = without(&["--color", "hdr"], false);
-    assert!(error(&refused).contains("no Main 10 encoder"));
+    let mut cmd = c.command(&["list"], "");
+    cmd.env("TEST_FFMPEG", &c.ffmpeg).env("PATH", &search);
+    let list = c.ask_with(cmd, &["list"], "", true);
+    assert_eq!(list["color"]["hdr"]["available"], false);
+    assert!(
+        list["color"]["hdr"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Main 10")
+    );
+    assert_eq!(list["color"]["sdr"]["available"], true);
+    for profile in ["draft", "share", "master"] {
+        let refused = without(&["--profile", profile, "--frames", "1"], false);
+        assert!(error(&refused).contains("Main 10 encoder"));
+    }
+    let sdr = without(&["--color", "sdr", "--frames", "2"], true);
+    assert_eq!(sdr["output"]["signal"], "srgb");
 }
 
 fn an_hdr_ramp_is_measured(c: &mut Context) {
-    c.hdr = c.basic(&[], "ramp", true);
+    c.hdr = c.basic(&["--fit", "reframe"], "ramp", true);
     assert_eq!(c.hdr["output"]["signal"], "pq2020", "{}", c.hdr);
     let max_cll = c.hdr["maxCll"].as_f64().unwrap();
     let max_fall = c.hdr["maxFall"].as_f64().unwrap();
@@ -488,22 +676,25 @@ fn an_hdr_ramp_is_measured(c: &mut Context) {
     assert_eq!(info["streams"][0]["color_transfer"], "smpte2084");
 }
 
-fn color_requests_and_hdr_faults(c: &mut Context) {
-    let sdr = c.basic(&["--color", "sdr"], "", true);
+fn color_requests_and_unknown_outcomes(c: &mut Context) {
+    let sdr = c.basic(&["--color", "sdr", "--frames", "3"], "unknown", true);
     assert_eq!(sdr["output"]["signal"], "srgb");
-    let unsupported = c.basic(&[], "unsupported", true);
-    assert_eq!(
-        unsupported["output"]["reason"],
-        "float attachment unavailable"
+    assert_eq!(sdr["verified"]["gameplay"], Value::Null);
+    let movie = path(&sdr["movie"]);
+    let loose = c.root.join("delivery.mp4");
+    fs::copy(&movie, &loose).unwrap();
+    let refusal = c.ask(
+        &["verify", loose.to_str().unwrap(), "--color", "hdr"],
+        "",
+        false,
     );
-    let required = c.basic(&["--color", "hdr"], "unsupported", false);
-    assert_eq!(required["state"], "failed");
-    assert_eq!(c.basic(&[], "signal", false)["state"], "failed");
-    assert!(error(&c.basic(&[], "format", false)).contains("P010"));
+    assert!(error(&refusal).contains("found sdr with transfer iec61966-2-1"));
+    assert_eq!(fs::read(loose).unwrap(), fs::read(movie).unwrap());
     let one = c.basic(&["--color", "hdr", "--frames", "1"], "", true);
     assert_eq!(one["output"]["signal"], "pq2020");
+    assert_eq!(one["signalValid"], true);
+    assert_eq!(one["sourceMatched"], true);
     c.basic(&["--color", "unsupported"], "", false);
-    assert_eq!(c.basic(&[], "missing", false)["state"], "failed");
 }
 
 fn a_damaged_heatmap_is_refused(c: &mut Context) {
@@ -512,46 +703,52 @@ fn a_damaged_heatmap_is_refused(c: &mut Context) {
     assert!(error(&c.ask(&["verify", id], "", false)).contains("heatmap.png"));
 }
 
-fn live_hdr_keeps_every_picture_and_its_timestamps(c: &mut Context) {
-    c.module()["live"] = json!(true);
-    c.write();
-    let live = ["--scene", "silent", "--color", "hdr", "--mode", "live"];
-    let movie = c.basic(&live, "live", true);
-    assert_eq!(movie["frames"], 6);
-    c.ask(&["verify", movie["id"].as_str().unwrap()], "", true);
-    let raw = Command::new("ffmpeg")
-        .args(["-v", "error", "-i", movie["movie"].as_str().unwrap()])
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p10le"])
-        .args(["-fps_mode", "passthrough", "pipe:1"])
-        .output()
-        .unwrap();
-    assert!(raw.status.success());
-    let stride = 192 * 108 * 3;
-    assert_eq!(raw.stdout.len(), 6 * stride);
-    for (i, code) in [573, 509, 723, 425, 313, 620].into_iter().enumerate() {
-        let at = i * stride;
-        let first = u16::from_le_bytes([raw.stdout[at], raw.stdout[at + 1]]);
-        assert!(first.abs_diff(code) <= 4, "picture {i}: {first} vs {code}");
-    }
-    let bad = c.basic(&live, "bad-pts", false);
-    assert!(error(&bad).contains("timestamps disagree"));
+fn a_fifteen_fps_preview_can_export_at_sixty(c: &mut Context) {
+    let record = c.ask(&["record", "--preview-fps", "15"], "", true);
+    let preview = &record["preview"];
+    assert_eq!(preview["frames"], 15);
+    assert_eq!(preview["fps"], 15);
+    assert_eq!(preview["size"], json!([640, 360]));
+    assert!(path(&preview["still"]).is_file());
+    let path = record["take"].as_str().unwrap();
+    assert_eq!(
+        record["next"],
+        format!("aionios capture render '{path}' --fps 15 --size 640x360")
+    );
+    let clip = c.ask(
+        &["render", path, "--fps", "15", "--size", "640x360"],
+        "",
+        true,
+    );
+    assert_eq!(clip["frames"], preview["frames"]);
+    assert_eq!(clip["size"], preview["size"]);
+    assert_eq!(clip["fps"], preview["fps"]);
+    let movie = c.ask(
+        &["render", path, "--size", "192x108", "--fps", "60"],
+        "",
+        true,
+    );
+    assert_eq!(movie["frames"], 60);
+    assert_eq!(movie["sampling"]["exact"], 60);
+    assert_eq!(movie["sourceMatched"], true);
+    let observed = c.ask(
+        &["render", path, "--size", "192x108", "--timing", "observed"],
+        "",
+        true,
+    );
+    assert_eq!(observed["frames"], 15);
+    c.ask(&["verify", observed["id"].as_str().unwrap()], "", true);
 }
 
 fn main() {
     if program::invoked_as("ffmpeg") {
         return ffmpeg_without_main_10();
     }
-    if support::fake_game().is_some() {
-        return orbit::adapter();
+    if let Some(args) = support::fake_game() {
+        return orbit::play(args);
     }
     let required = support::required();
-    if !cfg!(feature = "capture") {
-        return support::skip(
-            required,
-            "capture CLI test",
-            "aionios was built without the capture feature",
-        );
-    }
+
     let ffmpeg = match toolchain() {
         Ok(ffmpeg) => ffmpeg,
         Err(reason) => return support::skip(required, "capture CLI test", &reason),
@@ -567,26 +764,25 @@ fn main() {
         "capture",
         &mut context,
         [
-            a_second_project_lists_its_scenes,
-            a_manifest_without_hdr_is_rejected,
-            an_adapter_declaring_srgb_only_is_listed,
+            a_single_player_lists_all_scenes,
+            an_unscripted_scene_accepts_commands_and_seeks,
+            drive_seals_the_same_scene_after_a_failed_switch_and_applies_timing_and_view_edits,
             a_take_verifies_and_reviews_its_events,
             a_linked_render_starts_at_a_later_tick,
             the_silent_scene_records_one_frame,
-            stream_faults_fail_without_a_movie,
+            appearance_changes_require_explicit_restyling,
             an_unverified_outcome_completes_but_fails,
             a_running_take_can_be_cancelled,
             a_take_whose_owner_died_is_reported,
             cancel_refuses_owner_ids_it_must_not_signal,
             cancel_reports_the_final_status_of_an_owner_that_exited,
-            damaged_artifacts_are_refused,
             invalid_requests_are_refused,
-            an_srgb_only_adapter_records_srgb_with_a_reason,
-            a_toolchain_without_main_10_falls_back_to_srgb,
+            unavailable_main_10_requires_explicit_sdr,
             an_hdr_ramp_is_measured,
-            color_requests_and_hdr_faults,
+            color_requests_and_unknown_outcomes,
             a_damaged_heatmap_is_refused,
-            live_hdr_keeps_every_picture_and_its_timestamps,
+            a_fifteen_fps_preview_can_export_at_sixty,
+            damaged_artifacts_are_refused,
         ]
     );
     fs::remove_dir_all(&context.root).unwrap();

@@ -159,6 +159,7 @@ impl Mapper for Glide {
 
 fn glide<const P: usize>() -> Session<Lamp<P>, Timed<Glide, 16, 1>, Stage> {
     Session::new(
+        scene(),
         World::default(),
         0,
         Config::of::<Lamp<P>>(),
@@ -335,7 +336,7 @@ fn timed<const R: bool>(seed: u64) -> Result<Run, String> {
     }
     if s.gate().phase() == Phase::InspectOnly {
         let mut w = s.state().clone();
-        Lamp::<8>::step(&mut w, s.pending(), &mut Vec::new());
+        Lamp::<8>.step(&mut w, s.pending(), &mut Vec::new());
         if w.held || w.axis != 0 {
             return Err(format!("the final loss left {w:?}"));
         }
@@ -424,7 +425,7 @@ fn untimed<const R: bool>(seed: u64) -> Result<Run, String> {
     }
     if s.gate().phase() == Phase::InspectOnly {
         let mut w = s.state().clone();
-        Lamp::<8>::step(&mut w, s.pending(), &mut Vec::new());
+        Lamp::<8>.step(&mut w, s.pending(), &mut Vec::new());
         if w.held || w.axis != 0 {
             return Err(format!("the final loss left {w:?}"));
         }

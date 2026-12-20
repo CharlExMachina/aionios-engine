@@ -14,7 +14,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "aionios web build [--project DIR] [--out DIR]";
+const USAGE: &str = "aionios web build [--dev] [--project DIR] [--out DIR]";
 const TARGET: &str = "wasm32-unknown-unknown";
 const INDEX: &str = include_str!("../web/index.html");
 const ASSETS: &[(&str, &[u8])] = &[
@@ -105,7 +105,7 @@ impl Player {
             .replace("__AION_TITLE__", &title)
     }
 
-    fn wrapper(&self, root: &Path, work: &Path, pin: &str) -> Result<()> {
+    fn wrapper(&self, root: &Path, work: &Path, pin: &str, build: Build) -> Result<()> {
         let source = self.source()?;
         let manifest = root
             .join(&self.manifest)
@@ -125,10 +125,11 @@ impl Player {
         let path = serde_json::to_string(path)?;
         let package = &self.package;
         let feature = &self.feature;
+        let tools = if build == Build::Dev { ", \"dev\"" } else { "" };
         let cargo = format!(
             r#"[workspace]
 [package]
-name = "aion-player"
+name = "aion-web-game"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -139,7 +140,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 aion-web = {{ git = "{REPOSITORY}", rev = "{pin}" }}
-game = {{ package = "{package}", path = {path}, default-features = false, features = ["{feature}"] }}
+game = {{ package = "{package}", path = {path}, default-features = false, features = ["{feature}"{tools}] }}
 
 [profile.release]
 strip = "debuginfo"
@@ -191,7 +192,7 @@ fn compile(work: &Path) -> Result<PathBuf> {
         status.success(),
         "web build failed. The Rust target is installed with `rustup target add {TARGET}`"
     );
-    Ok(target.join(TARGET).join("release/aion_player.wasm"))
+    Ok(target.join(TARGET).join("release/aion_web_game.wasm"))
 }
 
 fn validate(findings: Vec<Finding>) -> Result<()> {
@@ -201,15 +202,19 @@ fn validate(findings: Vec<Finding>) -> Result<()> {
     Ok(())
 }
 
-fn assemble(player: &Player, module: &Path, dir: &Path) -> Result<()> {
+fn assemble(player: &Player, module: &Path, dir: &Path, build: Build) -> Result<()> {
     let wasm = dir.join("game.wasm");
     fs::copy(module, &wasm)?;
     validate(scan_wasm(&wasm)?)?;
-    validate(scan_build(&wasm, Build::Production)?)?;
+    validate(scan_build(&wasm, build)?)?;
     for (name, bytes) in ASSETS {
         let path = dir.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, bytes)?;
+    }
+    if build == Build::Dev {
+        let path = dir.join("aion-web/web/record.mjs");
+        fs::write(path, include_bytes!("../web/record.mjs"))?;
     }
     fs::write(dir.join("index.html"), player.html())?;
     validate(scan_built(dir)?)
@@ -232,6 +237,7 @@ fn owned(dir: &Path, root: &Path) -> Result<()> {
                 kind.is_file()
                     && (relative == Path::new("index.html")
                         || relative == Path::new("game.wasm")
+                        || relative == Path::new("aion-web/web/record.mjs")
                         || ASSETS.iter().any(|(p, _)| Path::new(p) == relative)),
                 "refusing to replace {}",
                 path.display()
@@ -241,13 +247,13 @@ fn owned(dir: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn publish(player: &Player, module: &Path, out: &Path) -> Result<()> {
+fn publish(player: &Player, module: &Path, out: &Path, build: Build) -> Result<()> {
     let parent = out.parent().context("expected a player directory")?;
     let staging = parent.join(format!(".aionios-stage-{}", std::process::id()));
     let previous = parent.join(format!(".aionios-backup-{}", std::process::id()));
     fs::create_dir(&staging)?;
     let result = (|| {
-        assemble(player, module, &staging)?;
+        assemble(player, module, &staging, build)?;
         let replace = out.try_exists()?;
         if replace {
             ensure!(
@@ -308,7 +314,7 @@ fn destination(root: &Path, work: &Path, out: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn build(start: &Path, out: Option<PathBuf>, pin: &str) -> Result<PathBuf> {
+fn build(start: &Path, out: Option<PathBuf>, pin: &str, kind: Build) -> Result<PathBuf> {
     let project = Project::discover(start, pin)?;
     ensure!(
         pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -330,11 +336,11 @@ fn build(start: &Path, out: Option<PathBuf>, pin: &str) -> Result<PathBuf> {
     );
     let lock = fs::File::create(work.join("build.lock"))?;
     lock.lock()?;
-    let out = out.unwrap_or_else(|| work.join("player"));
+    let out = out.unwrap_or_else(|| work.join(if kind == Build::Dev { "dev" } else { "player" }));
     let out = destination(&root, &work, &env::current_dir()?.join(out))?;
-    player.wrapper(&root, &work, pin)?;
+    player.wrapper(&root, &work, pin, kind)?;
     let module = compile(&work)?;
-    publish(&player, &module, &out)?;
+    publish(&player, &module, &out, kind)?;
     Ok(out)
 }
 
@@ -342,9 +348,11 @@ fn command(args: Vec<OsString>, pin: &str) -> Result<()> {
     let mut args = args.into_iter();
     let mut start = PathBuf::from(".");
     let mut out = None;
+    let mut kind = Build::Production;
     ensure!(args.next().is_some_and(|a| a == "build"), "Usage: {USAGE}");
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--dev") => kind = Build::Dev,
             Some("--project") => start = args.next().context("expected project directory")?.into(),
             Some("--out") => {
                 out = Some(PathBuf::from(
@@ -356,7 +364,7 @@ fn command(args: Vec<OsString>, pin: &str) -> Result<()> {
             _ => bail!("Usage: {USAGE}"),
         }
     }
-    let dir = build(&start, out, pin)?;
+    let dir = build(&start, out, pin, kind)?;
     println!("{}", dir.display());
     Ok(())
 }

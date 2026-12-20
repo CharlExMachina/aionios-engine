@@ -331,6 +331,33 @@ fn c10_experiment_records() {
     )
     .unwrap();
     t.expect(&[]);
+    let e = Experiment::open(&t.root, "Bonus", "scoring", "second").unwrap();
+    let linked = &e.decisions()[0].hash;
+    e.decide(
+        &Choice::Promote("flat".into()),
+        &Approval {
+            expected: &e.head().unwrap(),
+            ..approval
+        },
+        &report(7),
+        &report(7).variants[0],
+    )
+    .unwrap();
+    t.expect(&[]);
+    t.plant(
+        &[("docs/a.md", &format!("Decision {linked}.\n"))],
+        &[(Rule::Duplicate, "docs/a.md", 1)],
+    );
+    let other = "experiments/other/decisions/00000002.json";
+    let mut unlinked = e.decisions()[0].clone();
+    unlinked.previous = linked.clone();
+    unlinked.hash = "ab".repeat(32);
+    unlinked.fingerprint = "ac".repeat(32);
+    unlinked.proof = "ad".repeat(32);
+    t.plant(
+        &[(other, &serde_json::to_string_pretty(&unlinked).unwrap())],
+        &[(Rule::Duplicate, other, 2)],
+    );
     let seal = &e.catalog().seal;
     t.plant(
         &[("docs/a.md", &format!("Sealed as {seal}.\n"))],
@@ -1606,7 +1633,7 @@ fn c9_dependencies() {
     for banned in ["wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"] {
         let ident = banned.replace('-', "_");
         let main = format!("use {ident} as _;\nfn main() {{}}\n");
-        for package in ["app", "aion-metal", "aion-capture-gpu", "whisker-metal"] {
+        for package in ["app", "aion-metal", "aion-capture", "whisker-metal"] {
             g.plant(
                 &[
                     (

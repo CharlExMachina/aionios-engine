@@ -6,13 +6,14 @@ mod removal;
 
 use super::*;
 use aion_present::display::{
-    Display, DisplayStatus, DrawOutcome, Driver, Offers, Path, Settings, VSync, resolve,
+    Display, DisplayStatus, DrawOutcome, Driver, Offers, Path, Settings, Ticket, VSync, resolve,
 };
 use feedback::Feedback;
 use link::Link;
 use objc2_metal::MTLTexture;
 use queue::Queue;
 use removal::Removal;
+use std::sync::Arc;
 
 pub(super) use events::ViewEvents;
 pub use feedback::FrameReport;
@@ -25,8 +26,26 @@ pub struct Player {
     revision: u64,
     link: Option<Link>,
     queue: Queue,
+    held: Option<Held>,
+    woken: Arc<AtomicBool>,
     removal: Option<Removal>,
     feedback: aion_build::Slot<Feedback>,
+}
+
+struct Held {
+    drawable: Drawable,
+    acquire_ns: Option<u64>,
+    ticket: Ticket,
+}
+
+#[derive(Clone)]
+pub struct Waker(Arc<AtomicBool>);
+
+impl Waker {
+    pub fn wake(&self) {
+        self.0.store(true, Ordering::SeqCst);
+        DispatchQueue::main().exec_async(|| {});
+    }
 }
 
 impl Window {
@@ -70,6 +89,8 @@ impl Window {
             revision: 0,
             link: None,
             queue: Queue::new(),
+            held: None,
+            woken: Arc::default(),
             removal,
             feedback,
         })
@@ -117,6 +138,7 @@ impl Player {
         ensure!(self.device_lost(), "Metal device is still attached");
         self.link = None;
         self.queue = Queue::new();
+        self.held = None;
         self.driver.invalidate();
         let gpu = Rc::new(self.gpu.replacement()?);
         let removal = Removal::watch(&gpu)?;
@@ -126,28 +148,75 @@ impl Player {
         Ok(gpu)
     }
 
+    pub fn waker(&self) -> Waker {
+        Waker(self.woken.clone())
+    }
+
+    pub fn ready(&self) -> bool {
+        let current = match &*self.host {
+            Host::Screen(s) => {
+                s.is_open()
+                    && !self.device_lost()
+                    && self.revision == s.view_events.revision()
+                    && self
+                        .held
+                        .as_ref()
+                        .is_some_and(|held| held.ticket == self.driver.ticket())
+            }
+            Host::Offscreen(_) => true,
+        };
+        current && self.driver.ready()
+    }
+
     pub fn wait(&mut self) -> Result<()> {
-        let Host::Screen(s) = &*self.host else {
+        let host = self.host.clone();
+        let Host::Screen(s) = &*host else {
             return Ok(());
         };
         objc2::rc::autoreleasepool(|_| {
-            if next_pending_event(&s.app, false).is_some()
-                || self.removal.as_ref().is_some_and(Removal::lost)
-                || !s.is_open()
-                || s.terminator.pending()
-                || self.revision != s.view_events.revision()
-            {
+            if self.device_lost() || !s.is_open() || s.terminator.pending() {
                 return Ok(());
             }
-            if self.driver.needs_redraw()
-                && self.queue.poll()?
-                && (self.driver.status().pending || self.link.as_ref().is_none_or(Link::ready))
-            {
+            let queued = next_pending_event(&s.app, false).is_some();
+            self.prepare(s)?;
+            if queued || self.ready() || self.woken.swap(false, Ordering::SeqCst) {
                 return Ok(());
             }
             wait_for_input();
-            Ok(())
+            self.woken.store(false, Ordering::SeqCst);
+            if self.device_lost() {
+                return Ok(());
+            }
+            self.prepare(s)
         })
+    }
+
+    fn prepare(&mut self, s: &Screen) -> Result<()> {
+        loop {
+            let wanted = self.update(s)?;
+            if self
+                .held
+                .as_ref()
+                .is_some_and(|held| !wanted || held.ticket != self.driver.ticket())
+            {
+                self.held = None;
+            }
+            if !wanted || self.held.is_some() {
+                return Ok(());
+            }
+            match self.frame(s)? {
+                Some((drawable, acquire_ns)) => {
+                    self.held = Some(Held {
+                        drawable,
+                        acquire_ns,
+                        ticket: self.driver.ticket(),
+                    });
+                    return Ok(());
+                }
+                None if self.driver.status().pending => {}
+                None => return Ok(()),
+            }
+        }
     }
 
     fn configure(&mut self, s: &Screen) {
@@ -239,17 +308,15 @@ impl Player {
         let host = self.host.clone();
         let (mut drawable, acquire_ns) = match &*host {
             Host::Screen(s) => {
-                if !self.update(s)? {
+                self.prepare(s)?;
+                let Some(held) = self.held.take() else {
                     return Ok(if self.driver.needs_redraw() {
                         DrawOutcome::Deferred
                     } else {
                         DrawOutcome::Idle
                     });
-                }
-                let Some(frame) = self.frame(s)? else {
-                    return Ok(DrawOutcome::Deferred);
                 };
-                frame
+                (held.drawable, held.acquire_ns)
             }
             Host::Offscreen(o) => {
                 if !self.driver.ready() {
@@ -287,7 +354,7 @@ impl Player {
         }
         drawable.present(&self.gpu)?;
         if let Some(feedback) = self.feedback.get() {
-            feedback.submitted(acquire_ns);
+            feedback.submitted(id.get(), acquire_ns);
         }
         Ok(DrawOutcome::Submitted)
     }

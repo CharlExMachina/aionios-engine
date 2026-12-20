@@ -1,5 +1,5 @@
 use crate::common::*;
-use aion_replay::{Digest, Recording, Tape};
+use aion_core::replay::{Digest, Recording, Tape};
 use aion_session::{
     Commands, Config, Counters, Flow, Mapper, Pause, Played, Progress, Refused, Session, Timed,
 };
@@ -282,6 +282,7 @@ struct Show {
 
 fn scripted(schedule: u64) -> Show {
     let mut s: Scripted = Session::new(
+        scene(),
         World::default(),
         0,
         Config::of::<Lamp<3>>(),

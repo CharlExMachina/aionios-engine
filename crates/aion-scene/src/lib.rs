@@ -1,13 +1,27 @@
 use aion_recovery::{Path, Phase};
 use serde::{Deserialize, Serialize};
 
+pub mod geometry;
 mod packet;
 pub use packet::{FOCUS, FRAME, SUSPEND, VERSION, serve};
 
 pub trait Player {
     fn assets(&self) -> Assets<'_>;
-    fn update(&mut self, command: Command) -> Status;
+    fn update(&mut self, command: Command) -> Result<Status, String>;
+    fn catalog(&self) -> Directory;
+    fn open(&mut self, scene: &str, now: u64) -> Result<Status, String>;
+    fn record(&mut self, begin: bool) -> Result<Vec<u8>, String>;
     fn frame(&mut self, viewport: Viewport) -> Frame<'_>;
+}
+
+#[derive(Serialize)]
+pub struct Directory {
+    pub title: String,
+    pub build: Option<String>,
+    pub bank: String,
+    pub scenes: Vec<(String, String)>,
+    pub active: String,
+    pub recording: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -64,7 +78,7 @@ pub enum Command {
     Resume { now: u64, epoch: u64 },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tone {
     pub hz: f64,
@@ -74,7 +88,7 @@ pub struct Tone {
     pub gain: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Event {
     pub tick: u64,
     pub name: &'static str,
@@ -94,13 +108,15 @@ pub struct Status {
     pub events: Vec<Event>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Role {
     Left,
     Right,
     Pause,
     Restart,
+    Next,
+    Resume,
 }
 
 #[derive(Serialize)]
@@ -117,7 +133,8 @@ pub enum Texture<'a> {
     Jpeg(&'a [u8]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
@@ -163,13 +180,14 @@ pub struct Patch<'a> {
 }
 
 pub struct Model<'a> {
+    pub instance: u32,
     pub mesh: usize,
     pub transform: Matrix,
     pub joints: Vec<Matrix>,
     pub patches: Vec<Patch<'a>>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Hud {
     pub title: String,
     pub stats: String,
@@ -178,6 +196,7 @@ pub struct Hud {
 }
 
 pub struct Frame<'a> {
+    pub full: bool,
     pub tick: u64,
     pub epoch: u64,
     pub camera: [f32; 4],

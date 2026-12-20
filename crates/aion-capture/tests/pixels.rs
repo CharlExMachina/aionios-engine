@@ -1,6 +1,6 @@
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", feature = "metal"))]
 
-use aion_capture_gpu::{ConfirmedTap, Format, Tap};
+use aion_capture::gpu::{ConfirmedTap, Format, Tap};
 use aion_color::{output::View, video};
 use aion_metal::device::{Gpu, Texture, TextureDesc};
 use anyhow::{Result, ensure};

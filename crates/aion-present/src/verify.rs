@@ -282,10 +282,46 @@ pub fn decode(
     Ok(out)
 }
 
+pub fn linear_scene(data: &[u8], width: u32, height: u32) -> Result<Vec<[f32; 4]>, &'static str> {
+    let pitch = width.checked_mul(8).ok_or("Invalid linear frame size")?;
+    let pixels = decode(data, width, height, pitch, PixelFormat::Rgba16Float)
+        .map_err(|_| "Invalid linear frame size")?;
+    if pixels.as_flattened().iter().all(|c| c.is_finite()) {
+        Ok(pixels)
+    } else {
+        Err("The scene resolved to a nonfinite pixel")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use aion_color::output::Signal;
+
+    #[test]
+    fn scene_readback_preserves_finite_half_floats_and_rejects_invalid_light() {
+        let texel = |bits: [u16; 4]| bits.map(u16::to_le_bytes).concat();
+        let top = texel([0x3c00, 0x4200, 0x3800, 0x3c00]);
+        let bottom = texel([0x7bff, 0xc000, 0x0001, 0x8000]);
+        let image = [top.clone(), bottom].concat();
+        let pixels = linear_scene(&image, 1, 2).unwrap();
+        assert_eq!(pixels[0], [1., 3., 0.5, 1.]);
+        assert_eq!(pixels[1], [65504., -2., 1. / 16_777_216., -0.]);
+        assert!(pixels[1][3].is_sign_negative());
+        assert!(linear_scene(&image[..15], 1, 2).is_err());
+        assert!(linear_scene(&image, u32::MAX, 2).is_err());
+        for bad in [0x7c00, 0xfc00, 0x7e00] {
+            for channel in 0..4 {
+                let mut bits = [0x3c00; 4];
+                bits[channel] = bad;
+                let bytes = [top.clone(), texel(bits)].concat();
+                assert_eq!(
+                    linear_scene(&bytes, 2, 1),
+                    Err("The scene resolved to a nonfinite pixel")
+                );
+            }
+        }
+    }
 
     fn edr(peak_relative: f64) -> Reference {
         Reference::from_view(View::hdr(Signal::ScRgb, 203., 203. * peak_relative).unwrap())

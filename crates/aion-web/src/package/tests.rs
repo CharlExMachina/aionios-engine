@@ -43,7 +43,7 @@ fn only_a_complete_release_can_replace_this_games_site() -> Result<()> {
     assert!(destination(&game, &work, &work).is_err());
     let wasm = root.join("module");
     fs::write(&wasm, module())?;
-    publish(&player, &wasm, &out)?;
+    publish(&player, &wasm, &out, Build::Production)?;
     let html = fs::read_to_string(out.join("index.html"))?;
     assert!(html.contains("Wind &amp; &lt;Rain&gt;"));
     assert!(out.join("aion-web/web/player.mjs").is_file());
@@ -54,25 +54,25 @@ fn only_a_complete_release_can_replace_this_games_site() -> Result<()> {
     dev.extend(b"\x00\x0c\x00Debug build");
     fs::write(&wasm, dev)?;
     assert!(
-        publish(&player, &wasm, &out)
+        publish(&player, &wasm, &out, Build::Production)
             .unwrap_err()
             .to_string()
             .contains("C12")
     );
     fs::write(&wasm, b"\0asm\x01\0\0\0")?;
     assert!(
-        publish(&player, &wasm, &out)
+        publish(&player, &wasm, &out, Build::Production)
             .unwrap_err()
             .to_string()
             .contains("C3")
     );
     fs::write(&wasm, module())?;
     fs::write(out.join("save"), "progress")?;
-    assert!(publish(&player, &wasm, &out).is_err());
+    assert!(publish(&player, &wasm, &out, Build::Production).is_err());
     assert_eq!(fs::read_to_string(out.join("save"))?, "progress");
     assert_eq!(fs::read_to_string(out.join("index.html"))?, html);
     fs::remove_file(out.join("save"))?;
-    publish(&player, &wasm, &out)?;
+    publish(&player, &wasm, &out, Build::Production)?;
     assert!(fs::read_to_string(out.join("index.html"))?.contains("Clouds"));
     fs::remove_dir_all(root)?;
     Ok(())

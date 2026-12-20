@@ -27,6 +27,7 @@ fn a_session_that_starts_holding_rests_on_loss_and_pause_before_any_input() {
     let mut s = edit::<Lamp<4>>(0);
     assert_eq!(s.lost(s.gate().epoch(), 0).unwrap().rested, 0);
     let mut held: Edit<Lamp<4>> = Session::new(
+        scene(),
         holding(),
         0,
         Config::of::<Lamp<4>>(),

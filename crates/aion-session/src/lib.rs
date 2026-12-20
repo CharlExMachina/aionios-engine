@@ -6,7 +6,6 @@ pub use session::Session;
 
 use aion_core::Game;
 use aion_recovery::Ticket;
-use aion_replay::Digest;
 use core::num::NonZeroU32;
 use serde::Serialize;
 use std::fmt;
@@ -41,7 +40,7 @@ pub enum Refused {
     Full { discarded: usize },
     OldEpoch,
     InvalidSource,
-    Fault(aion_replay::Error),
+    Fault(aion_core::replay::Error),
 }
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,33 +60,6 @@ impl fmt::Display for Refused {
     }
 }
 impl std::error::Error for Refused {}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecordError {
-    Truncated,
-    Mismatch { live: Digest, replayed: Digest },
-    Replay(aion_replay::Error),
-}
-impl From<aion_replay::Error> for RecordError {
-    fn from(e: aion_replay::Error) -> Self {
-        Self::Replay(e)
-    }
-}
-impl fmt::Display for RecordError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated => f.write_str("recording limit reached"),
-            Self::Mismatch { live, replayed } => write!(
-                f,
-                "live digest {} differs from replayed {}",
-                aion_replay::hex(*live),
-                aion_replay::hex(*replayed)
-            ),
-            Self::Replay(e) => write!(f, "{e}"),
-        }
-    }
-}
-impl std::error::Error for RecordError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -139,3 +111,4 @@ pub struct Loss {
     pub rested: usize,
     pub progress: Progress,
 }
+impl<G: Game> Hooks<G> for () {}

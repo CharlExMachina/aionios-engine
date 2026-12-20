@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const FRAME: u32 = 4;
 pub const SUSPEND: u32 = 5;
 pub const FOCUS: u32 = 6;
@@ -70,7 +70,9 @@ fn dispatch(
             {
                 return Err("Invalid scene viewport".into());
             }
-            frame(out, player.frame(v));
+            let f = player.frame(v);
+            geometry::validate_frame(&f).map_err(str::to_owned)?;
+            frame(out, f);
             return Ok(());
         }
         SUSPEND => {
@@ -90,9 +92,35 @@ fn dispatch(
             let Recovery { epoch, now } = read(args)?;
             Command::Resume { now, epoch }
         }
+        10 => {
+            let Empty {} = read(args)?;
+            header(out, json!(player.catalog()));
+            return Ok(());
+        }
+        11 => {
+            #[derive(Deserialize)]
+            struct Open {
+                scene: String,
+                now: u64,
+            }
+            let Open { scene, now } = read(args)?;
+            let status = player.open(&scene, now)?;
+            return write_status(out, status);
+        }
+        12 | 13 => {
+            let Empty {} = read(args)?;
+            let data = player.record(op == 12)?;
+            header(out, json!({"bytes":data.len()}));
+            out.extend_from_slice(&data);
+            align(out);
+            return Ok(());
+        }
         _ => return Err(format!("Unknown scene operation {op}")),
     };
-    let s = player.update(command);
+    write_status(out, player.update(command)?)
+}
+
+fn write_status(out: &mut Vec<u8>, s: Status) -> Result<(), String> {
     let path = match s.path {
         Path::Preferred => "preferred",
         Path::Reduced => "reduced",
@@ -226,7 +254,7 @@ fn frame(out: &mut Vec<u8>, f: Frame<'_>) {
                 .iter()
                 .map(|p| json!({"start":p.start, "count":p.vertices.len()}))
                 .collect();
-            json!({"mesh":m.mesh, "joints":m.joints.len(), "patches":patches})
+            json!({"mesh":m.mesh, "instance":m.instance, "joints":m.joints.len(), "patches":patches})
         })
         .collect();
     header(

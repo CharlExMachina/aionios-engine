@@ -10,6 +10,8 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub const RULES: &str = env!("AION_MATH_RULES");
+
 pub use calc::Calc;
 pub use fixed::Fx;
 pub use vec3::Vec3;

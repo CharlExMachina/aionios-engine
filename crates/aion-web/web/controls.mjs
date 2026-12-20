@@ -5,6 +5,7 @@ export function bindControls(bindings, {send, toggle, devices, audio}, target = 
   const aliases = new Map()
   const held = new Map()
   const pointers = []
+  const listeners = []
   let padStatus = ''
 
   function edge(code, source, down, timeUs, cancel = false) {
@@ -31,12 +32,18 @@ export function bindControls(bindings, {send, toggle, devices, audio}, target = 
       down: (event, time) => edge(code, event.pointerId, true, time),
       up: (event, time, cancel) => edge(code, event.pointerId, false, time, cancel)
     }))
-    node.addEventListener('contextmenu', event => event.preventDefault())
-    node.addEventListener('click', event => {
+    const menu = event => event.preventDefault()
+    const click = event => {
       if (event.detail !== 0) return
       const time = eventTimeUs(event)
       edge(code, node, true, time)
       edge(code, node, false, time)
+    }
+    node.addEventListener('contextmenu', menu)
+    node.addEventListener('click', click)
+    listeners.push(() => {
+      node.removeEventListener('contextmenu', menu)
+      node.removeEventListener('click', click)
     })
   }
   const keyboard = bindKeyboard({
@@ -56,6 +63,12 @@ export function bindControls(bindings, {send, toggle, devices, audio}, target = 
   })
 
   return {
+    dispose() {
+      keyboard.dispose()
+      pads.dispose()
+      for (const pointer of pointers) pointer.dispose()
+      for (const remove of listeners) remove()
+    },
     clear() {
       held.clear()
       keyboard.reset()

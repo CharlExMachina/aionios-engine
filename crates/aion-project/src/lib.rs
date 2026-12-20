@@ -11,7 +11,7 @@ use std::{
 pub const REPOSITORY: &str = "https://github.com/CharlExMachina/aionios-engine.git";
 const CLI: &str = "aionios";
 const CHECKER: &str = "aion-check";
-const CLI_FEATURES: &str = "capture,profile,experiments";
+const CLI_FEATURES: &str = "profile,experiments";
 const PACKAGES: [(&str, Option<&str>); 2] =
     [("aionios-cli", Some(CLI_FEATURES)), ("aion-check", None)];
 const RUSTUP: &str = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
@@ -28,6 +28,20 @@ struct Manifest {
 #[derive(Deserialize)]
 struct Toolchain {
     revision: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Player {
+    command: Vec<String>,
+}
+
+impl Player {
+    pub fn command(&self, root: &Path, action: &str) -> Command {
+        let mut child = Command::new(&self.command[0]);
+        child.current_dir(root).args(&self.command[1..]).arg(action);
+        child
+    }
 }
 
 pub struct Project {
@@ -48,6 +62,18 @@ impl Project {
             name: manifest.project,
             modules: manifest.modules,
         })
+    }
+
+    pub fn player(&self) -> Result<Player> {
+        let player: Player = self.module("player")?;
+        ensure!(
+            player
+                .command
+                .first()
+                .is_some_and(|name| !name.trim().is_empty()),
+            "modules.player needs a command"
+        );
+        Ok(player)
     }
 
     pub fn module<M: DeserializeOwned>(&self, name: &str) -> Result<M> {

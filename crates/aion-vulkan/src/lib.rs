@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 mod diagnostics;
+mod live;
 mod render;
 mod scene;
 mod schedule;
@@ -19,6 +20,8 @@ use window::Window;
 use worker::{Command, Reply, Worker};
 
 pub use diagnostics::{Metrics, PresentationInterval, Readback};
+pub use live::SceneWindow;
+pub use render::{Offscreen, SceneResources};
 pub use scene::{Instance, Lighting, Material, Target, Vertex};
 pub use window::{Button, HostEvent};
 
@@ -26,6 +29,23 @@ pub use window::{Button, HostEvent};
 pub enum Loss {
     Surface,
     Device,
+}
+
+impl Loss {
+    fn of(error: &Error) -> Option<Self> {
+        match error {
+            Error::SurfaceLost => Some(Self::Surface),
+            Error::DeviceLost => Some(Self::Device),
+            _ => None,
+        }
+    }
+
+    fn error(self) -> Error {
+        match self {
+            Self::Surface => Error::SurfaceLost,
+            Self::Device => Error::DeviceLost,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -42,6 +62,8 @@ pub enum Error {
     DeviceLost,
     SurfaceLost,
     InvalidMesh,
+    Asset(String),
+    Frame(&'static str),
     Capacity,
     Worker,
     Io(std::io::Error),
@@ -74,6 +96,8 @@ impl fmt::Display for Error {
             Self::DeviceLost => f.write_str("the graphics device was lost"),
             Self::SurfaceLost => f.write_str("the presentation surface was lost"),
             Self::InvalidMesh => f.write_str("expected a nonempty triangle list"),
+            Self::Asset(reason) => f.write_str(reason),
+            Self::Frame(reason) => f.write_str(reason),
             Self::Capacity => f.write_str("scene exceeds the frame buffer capacity"),
             Self::Worker => f.write_str("the Vulkan worker stopped"),
             Self::Io(e) => e.fmt(f),
@@ -96,6 +120,43 @@ pub struct Host {
     diagnostics: Diagnostics,
     metrics: Metrics,
     readback: Option<Readback>,
+}
+
+fn surface(
+    app_id: &str,
+    title: &str,
+    size: (u32, u32),
+) -> Result<(Window, Schedule, Settings, Diagnostics), Error> {
+    if size.0 == 0 || size.1 == 0 {
+        return Err(Error::NoExtent);
+    }
+    if app_id.contains('\0') || title.contains('\0') {
+        return Err(Error::Wayland("invalid application ID or title".into()));
+    }
+    let settings = Settings::open(app_id);
+    let diagnostics = Diagnostics::open()?;
+    let debug = diagnostics.dev.map(|dev| aion_build::title(dev, title));
+    let window = Window::open(app_id, debug.as_deref().unwrap_or(title), size)?;
+    let mut schedule = Schedule::new(settings.vsync());
+    schedule.driver.set_visible(window.visible());
+    Ok((window, schedule, settings, diagnostics))
+}
+
+fn toggles(input: &mut Vec<HostEvent>) -> usize {
+    let mut presses = 0;
+    input.retain(|event| match event {
+        HostEvent::Window(WindowEvent::Key {
+            key: TOGGLE_KEY,
+            down,
+            repeat,
+            ..
+        }) => {
+            presses += usize::from(*down && !repeat);
+            false
+        }
+        _ => true,
+    });
+    presses
 }
 
 fn optional(id: &str, selected: Option<&str>, reason: &str) -> Capability {
@@ -122,19 +183,8 @@ impl Host {
         {
             return Err(Error::InvalidMesh);
         }
-        if size.0 == 0 || size.1 == 0 {
-            return Err(Error::NoExtent);
-        }
-        if app_id.contains('\0') || title.contains('\0') {
-            return Err(Error::Wayland("invalid application ID or title".into()));
-        }
-        let settings = Settings::open(app_id);
-        let diagnostics = Diagnostics::open()?;
-        let debug = diagnostics.dev.map(|dev| aion_build::title(dev, title));
-        let window = Window::open(app_id, debug.as_deref().unwrap_or(title), size)?;
+        let (window, schedule, settings, diagnostics) = surface(app_id, title, size)?;
         let worker = Worker::open(window.endpoint(), vertices, lighting, diagnostics)?;
-        let mut schedule = Schedule::new(settings.vsync());
-        schedule.driver.set_visible(window.visible());
         Ok(Self {
             worker,
             size: window.size(),
@@ -187,8 +237,8 @@ impl Host {
     }
 
     fn start(&mut self) -> Result<(), Error> {
-        if let Some(command) = self.schedule.next(self.window.size()) {
-            self.worker.send(command)?;
+        if let Some(step) = self.schedule.next(self.window.size()) {
+            self.worker.send(Command::Step(step))?;
         }
         Ok(())
     }
@@ -323,29 +373,18 @@ impl Host {
 
     pub fn wait(&mut self, external: Option<BorrowedFd<'_>>) -> Result<Vec<HostEvent>, Error> {
         self.start()?;
-        let mut events =
-            self.window
-                .pump(self.worker.wake.as_fd(), external, !self.schedule.ready())?;
+        let wake: Vec<_> = [self.worker.wake.as_fd()]
+            .into_iter()
+            .chain(external)
+            .collect();
+        let mut events = self.window.pump(&wake, !self.schedule.ready())?;
         if events.changed {
             self.schedule.driver.set_visible(self.window.visible());
             self.schedule.driver.invalidate();
         }
-        events.input.retain(|event| {
-            if let HostEvent::Window(WindowEvent::Key {
-                key: TOGGLE_KEY,
-                down,
-                repeat,
-                ..
-            }) = event
-            {
-                if *down && !repeat {
-                    self.set_vsync(self.status().requested.toggled());
-                }
-                false
-            } else {
-                true
-            }
-        });
+        for _ in 0..toggles(&mut events.input) {
+            self.set_vsync(self.status().requested.toggled());
+        }
         self.receive(&mut events.input)?;
         for callback in events.callbacks {
             self.schedule.callback(callback);

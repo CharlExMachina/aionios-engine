@@ -7,6 +7,7 @@ use std::{ptr::NonNull, sync::Arc};
 #[derive(Clone, Debug, Default)]
 pub struct FrameReport {
     pub submitted: u64,
+    pub last_submission: u64,
     pub presented: u64,
     pub discarded: u64,
     pub last_acquire_ns: Option<u64>,
@@ -26,9 +27,10 @@ impl Feedback {
             .clone()
     }
 
-    pub(super) fn submitted(&self, acquire_ns: Option<u64>) {
+    pub(super) fn submitted(&self, frame: u64, acquire_ns: Option<u64>) {
         let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
         report.submitted += 1;
+        report.last_submission = frame;
         report.last_acquire_ns = acquire_ns;
     }
 

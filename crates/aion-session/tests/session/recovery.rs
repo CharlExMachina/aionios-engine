@@ -101,6 +101,7 @@ impl serde::Serialize for Brittle {
         s.serialize_u32(self.0)
     }
 }
+#[derive(serde::Serialize, Default)]
 struct Fragile;
 impl aion_core::Game for Fragile {
     const TICK_HZ: u32 = 60;
@@ -108,7 +109,7 @@ impl aion_core::Game for Fragile {
     type State = Brittle;
     type Command = u32;
     type Event = u32;
-    fn step(state: &mut Brittle, commands: &[u32], events: &mut Vec<u32>) {
+    fn step(&self, state: &mut Brittle, commands: &[u32], events: &mut Vec<u32>) {
         state.0 += commands.iter().sum::<u32>();
         events.push(state.0);
     }
@@ -135,6 +136,7 @@ impl Hooks<Fragile> for Seen {
 
 fn fragile(at: Vec<(u64, u32)>) -> Session<Fragile, Played<Feed>, Seen> {
     Session::new(
+        scene(),
         Brittle(0),
         0,
         Config::of::<Fragile>(),
@@ -146,6 +148,7 @@ fn fragile(at: Vec<(u64, u32)>) -> Session<Fragile, Played<Feed>, Seen> {
 
 fn edits() -> Session<Fragile, Untimed, Seen> {
     Session::new(
+        scene(),
         Brittle(0),
         0,
         Config::of::<Fragile>(),
@@ -191,6 +194,7 @@ fn a_fault_publishes_nothing_and_stops_every_transition() {
     assert_eq!(s.hooks().0, [1, 2]);
     assert!(
         Session::new(
+            scene(),
             Brittle(3),
             0,
             Config::of::<Fragile>(),

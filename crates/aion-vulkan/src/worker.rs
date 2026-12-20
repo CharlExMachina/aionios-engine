@@ -1,19 +1,16 @@
 use crate::diagnostics::Diagnostics;
 use crate::render::{Configuration, Renderer, Submission};
+use crate::schedule::Step;
 use crate::window::Endpoint;
 use crate::{Error, Lighting, Target, Vertex};
-use aion_present::{
-    FrameTime,
-    display::{Ticket, VSync},
-};
+use aion_present::{FrameTime, display::Ticket};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 pub(crate) enum Command {
-    Configure((u32, u32), VSync),
-    Acquire(Ticket, u64),
+    Step(Step),
     Submit(Target, u64, Ticket),
 }
 
@@ -51,10 +48,10 @@ impl Backend {
         }
         let renderer = self.renderer.as_mut().expect("worker owns the renderer");
         match command {
-            Command::Configure(size, request) => {
+            Command::Step(Step::Configure(size, request)) => {
                 Ok(Reply::Configured(renderer.configure(size, request)?))
             }
-            Command::Acquire(ticket, attempt) => {
+            Command::Step(Step::Acquire(ticket, attempt)) => {
                 let (available, span, timing) = renderer.acquire()?;
                 if !available {
                     self.endpoint.capacity(ticket, attempt);
@@ -190,7 +187,7 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aion_present::display::Driver;
+    use aion_present::display::{Driver, VSync};
     use rustix::event::{PollFd, PollFlags, poll};
 
     #[test]
@@ -199,7 +196,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let mut worker = Worker::spawn(move || {
             move |command| {
-                assert!(matches!(command, Command::Acquire(..)));
+                assert!(matches!(command, Command::Step(Step::Acquire(..))));
                 entered.send(()).unwrap();
                 blocked.recv().unwrap();
                 Ok(Reply::Reconfigure)
@@ -207,7 +204,9 @@ mod tests {
         })
         .unwrap();
         let ticket = Driver::new(VSync::Off).ticket();
-        worker.send(Command::Acquire(ticket, 1)).unwrap();
+        worker
+            .send(Command::Step(Step::Acquire(ticket, 1)))
+            .unwrap();
         running.recv().unwrap();
         assert!(worker.receive().unwrap().is_none());
         let (input, mut keyboard) = UnixStream::pair().unwrap();

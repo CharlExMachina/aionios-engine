@@ -65,9 +65,28 @@ impl Player for Example {
         }
     }
 
-    fn update(&mut self, command: Command) -> Status {
+    fn catalog(&self) -> Directory {
+        Directory {
+            bank: "1".into(),
+            title: "Park".into(),
+            build: None,
+            scenes: vec![("park".into(), "Park".into())],
+            active: "park".into(),
+            recording: Some(false),
+        }
+    }
+    fn open(&mut self, scene: &str, now: u64) -> Result<Status, String> {
+        if scene != "park" {
+            return Err("unknown scene".into());
+        }
+        self.update(Command::Advance(now))
+    }
+    fn record(&mut self, begin: bool) -> Result<Vec<u8>, String> {
+        Ok(if begin { Vec::new() } else { vec![1, 2, 3] })
+    }
+    fn update(&mut self, command: Command) -> Result<Status, String> {
         self.last = Some(command);
-        Status {
+        Ok(Status {
             tick: 101,
             epoch: 3,
             path: Path::Reduced,
@@ -87,12 +106,13 @@ impl Player for Example {
                     gain: 0.25,
                 }],
             }],
-        }
+        })
     }
 
     fn frame(&mut self, v: Viewport) -> Frame<'_> {
         assert_eq!((v.top, v.bottom, v.full), (0., 0.25, true));
         Frame {
+            full: false,
             tick: 101,
             epoch: 3,
             camera: [1., 2., v.width as f32, v.height as f32],
@@ -105,6 +125,7 @@ impl Player for Example {
                 sprites: &[[2.; 12]],
             }],
             models: vec![Model {
+                instance: 87,
                 mesh: 0,
                 transform: [3.; 16],
                 joints: vec![[4.; 16], [5.; 16]],
@@ -146,6 +167,8 @@ fn texture_alignment_skin_layout_batch_order_and_patch_stride() {
     assert_eq!(float(&data, skin + 20 + 4), 0.75);
     assert_eq!(&data[skin + 60..], &[0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]);
     let (frame, bytes) = game.call(4, json!({"width":40,"height":20,"full":true,"bottom":0.25}));
+    assert_eq!(VERSION, 2);
+    assert_eq!(frame["models"][0]["instance"], 87);
     assert_eq!(frame["hud"]["title"], "Ready");
     assert_eq!(frame["camera"], json!([1., 2., 40., 20.]));
     assert_eq!(frame["before"][0]["texture"], 0);

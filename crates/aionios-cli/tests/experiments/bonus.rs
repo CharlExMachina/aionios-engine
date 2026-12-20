@@ -3,12 +3,14 @@ use aion_experiments::{Report, Variant};
 use serde_json::{Value, json};
 const RINGS: [bool; 6] = [true, true, true, false, true, true];
 
-struct Bonus;
+#[derive(serde::Serialize)]
+struct Bonus {
+    step: u32,
+}
 #[derive(Default)]
 struct Score {
     total: u32,
     streak: u32,
-    step: u32,
 }
 impl Game for Bonus {
     type State = Score;
@@ -16,9 +18,9 @@ impl Game for Bonus {
     type Event = u32;
     const RULES: &'static str = "bonus/1";
     const TICK_HZ: u32 = 60;
-    fn step(s: &mut Score, commands: &[bool], events: &mut Vec<u32>) {
+    fn step(&self, s: &mut Score, commands: &[bool], events: &mut Vec<u32>) {
         if commands == [true] {
-            let points = 1 + s.streak * s.step;
+            let points = 1 + s.streak * self.step;
             s.total += points;
             s.streak += 1;
             events.push(points)
@@ -33,10 +35,8 @@ fn play(id: &str) -> Variant {
         "streak" => 1,
         _ => panic!("unknown scoring mode"),
     };
-    let mut game = Runtime::<Bonus>::new(Score {
-        step,
-        ..Score::default()
-    });
+    let scene = aion_core::world::Scene::new("experiments", id, Bonus { step }).unwrap();
+    let mut game = Runtime::new(scene, Score::default());
     let mut points = vec![];
     for ring in RINGS {
         points.extend_from_slice(game.step(&[ring]));

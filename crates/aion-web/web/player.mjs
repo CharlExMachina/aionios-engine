@@ -81,10 +81,39 @@ async function open() {
   if (!response.ok) throw Error('Could not load game.wasm (HTTP ' + response.status + ').')
   const {instance} = await WebAssembly.instantiate(await response.arrayBuffer())
   const scene = bindScene(instance.exports)
-  const assets = scene.open()
-  text('title', assets.title)
-  stage.setAttribute('aria-label', assets.title)
-  assets.textures = await Promise.all(assets.textures.map(blob => decodeImage(blob, textureLimit)))
+  const query = new URLSearchParams(location.search).get('scene')
+  if (query !== null && query !== scene.catalog().active) {
+    scene.select(query, clock.now())
+    scene.suspend(clock.now(), clock.now())
+  }
+  let directory = scene.catalog()
+  const picker = element('scene')
+  for (const [id, title] of directory.scenes) picker.add(new Option(title, id))
+  picker.value = directory.active
+  picker.onchange = () => {
+    details.close()
+    visible()
+    try {
+      player.select(picker.value)
+    } catch (error) {
+      text('warning', error.message)
+      element('warning').hidden = false
+    }
+    picker.value = scene.catalog().active
+  }
+  element('scene-picker').hidden = directory.scenes.length < 2
+  if (directory.recording !== null) {
+    const {attach} = await import('./record.mjs')
+    attach(scene, element('tools'), element('warning'))
+  }
+  async function load() {
+    const assets = scene.open()
+    assets.textures = await Promise.all(assets.textures.map(blob => decodeImage(blob, textureLimit)))
+    return assets
+  }
+  let assets = await load()
+  text('title', directory.title)
+  stage.setAttribute('aria-label', directory.title)
 
   const prefs = preference(game.dataset.app, scene.display)
   const vsync = element('vsync')
@@ -125,10 +154,38 @@ async function open() {
     element('audio').hidden = !issue
   })
   element('sound').onclick = audio.toggle
-  const controls = bindControls(assets.controls.map(control), {
-    send: event => player.input(event), toggle, audio, devices: status => text('devices', status)
-  })
-  binding('VSync', 'F8')
+  function bind() {
+    element('keys').replaceChildren()
+    element('bindings').replaceChildren()
+    element('pause').hidden = element('restart').hidden = true
+    const inputs = bindControls(assets.controls.map(control), {
+      send: event => player.input(event), toggle, audio, devices: status => text('devices', status)
+    })
+    binding('VSync', 'F8')
+    return inputs
+  }
+  let inputs = bind()
+  const controls = {
+    clear: () => inputs.clear(),
+    poll: (time, emit) => inputs.poll(time, emit),
+    play: events => inputs.play(events)
+  }
+  let loading = false, currentEpoch
+  async function replace() {
+    loading = true
+    visible()
+    const next = await load()
+    inputs.dispose()
+    for (const texture of assets.textures) texture.close()
+    assets = next
+    inputs = bind()
+    text('title', directory.title)
+    stage.setAttribute('aria-label', directory.title)
+    gpu?.dispose()
+    if (!gl.isContextLost()) gpu = renderer(gl, assets)
+    loading = false
+    resize()
+  }
 
   const high = matchMedia('(dynamic-range: high)'), hdr = element('hdr')
   const output = colorOutput(gl, (mode, reason) => {
@@ -140,7 +197,7 @@ async function open() {
     if (gpu) output.select(high.matches, reduced, hdr.checked)
   }
   function visible(timeUs) {
-    player.visible(focused && intersecting && !document.hidden && !details.open && !!view.width && !!view.height, timeUs)
+    player.visible(!loading && focused && intersecting && !document.hidden && !details.open && !!view.width && !!view.height, timeUs)
   }
   function resize() {
     const width = stage.clientWidth, height = stage.clientHeight
@@ -164,6 +221,13 @@ async function open() {
     select()
   }
   function status(state, lost) {
+    if (state.epoch !== currentEpoch) {
+      currentEpoch = state.epoch
+      const previous = directory
+      directory = scene.catalog()
+      picker.value = directory.active
+      if (directory.bank !== previous.bank) replace().catch(fail)
+    }
     const paused = state.paused
     const pause = element('pause')
     if (pause.getAttribute('aria-pressed') !== String(paused)) {
@@ -201,7 +265,7 @@ async function open() {
     },
     view:() => view,
     configure:() => { if (prefs.pending) configure() },
-    ready:() => !gl.isContextLost() && gpu.ready() && output.ready(),
+    ready:() => !loading && !gl.isContextLost() && gpu.ready() && output.ready(),
     release() {
       gpu = null
       output.release()
