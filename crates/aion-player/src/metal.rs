@@ -7,8 +7,7 @@ use aion_metal::encode::{Encoder, Host, Load, Pass, RenderPass, Target};
 use aion_metal::format::Format;
 use aion_scene::geometry::{Geometry, Source};
 use aion_scene::{Assets, Batch, Frame, Vertex};
-use anyhow::{Context, Result, bail};
-use half::f16;
+use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 
 #[cfg(test)]
@@ -398,25 +397,11 @@ impl Offscreen {
         let mut encoder = scene.encode(gpu, pipelines, canvas, frame)?;
         let texels = encoder.read_texture(&canvas.resolve, readback)?;
         gpu.submit(encoder)?.wait()?;
-        let pixels: Vec<[f32; 4]> = texels
-            .bytes()?
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|texel| {
-                std::array::from_fn(|c| {
-                    f16::from_le_bytes([texel[2 * c], texel[2 * c + 1]]).to_f32()
-                })
-            })
-            .collect();
-        if let Some(at) = pixels.iter().position(|p| !p.iter().all(|c| c.is_finite())) {
-            let width = canvas.resolve.width() as usize;
-            bail!(
-                "The frame drew a non-finite color at column {}, row {}",
-                at % width,
-                at / width
-            );
-        }
-        Ok(pixels)
+        aion_present::verify::linear_scene(
+            texels.bytes()?,
+            canvas.resolve.width(),
+            canvas.resolve.height(),
+        )
+        .map_err(anyhow::Error::msg)
     }
 }

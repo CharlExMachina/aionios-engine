@@ -71,7 +71,7 @@ fn dispatch(
                 return Err("Invalid scene viewport".into());
             }
             let f = player.frame(v);
-            geometry::unique(&f).map_err(str::to_owned)?;
+            geometry::validate_frame(&f).map_err(str::to_owned)?;
             frame(out, f);
             return Ok(());
         }

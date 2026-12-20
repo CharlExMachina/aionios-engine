@@ -38,7 +38,15 @@ fn shape(index: usize, mesh: &Mesh, textures: usize) -> Result<Shape, String> {
     })
 }
 
-pub(crate) fn unique(frame: &Frame<'_>) -> Result<(), &'static str> {
+pub(crate) fn validate_frame(frame: &Frame<'_>) -> Result<(), &'static str> {
+    if frame
+        .before
+        .iter()
+        .chain(&frame.after)
+        .any(|batch| batch.sprites.as_flattened().iter().any(|v| !v.is_finite()))
+    {
+        return Err("Nonfinite sprite value");
+    }
     let mut seen = BTreeSet::new();
     for model in &frame.models {
         if !seen.insert((model.mesh, model.instance)) {
@@ -95,7 +103,7 @@ impl Geometry {
     }
 
     fn validate(&self, frame: &Frame<'_>) -> Result<Layout, &'static str> {
-        unique(frame)?;
+        validate_frame(frame)?;
         let mut sprites = 0usize;
         for batch in frame.before.iter().chain(&frame.after) {
             if batch.texture >= self.textures {

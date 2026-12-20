@@ -320,7 +320,7 @@ fn exercise() -> Result<(), Error> {
     blinding[1][11] = f32::INFINITY;
     assert!(matches!(
         renderer.draw(&frame(&blinding, &still, 2)),
-        Err(Error::Frame("The scene resolved to a nonfinite pixel"))
+        Err(Error::Frame("Nonfinite sprite value"))
     ));
     let mut swapped = frame(&sprites, &still, 2);
     swapped.models.swap(1, 3);

@@ -305,7 +305,7 @@ fn a_sprite_paints_linear_light_from_the_top_row_down() {
         renderer.draw(&missing).unwrap_err().to_string(),
         "Missing sprite texture"
     );
-    let blown: [Sprite; 1] = [[-1., 1., 2., -2., 0., 0., 1., 1., 1e6, 1e6, 1e6, 1.]];
+    let blown: [Sprite; 1] = [[-1., 1., 2., -2., 0., 0., 1., 1., 1., 1., 1., f32::INFINITY]];
     let overflow = Frame {
         before: vec![Batch {
             texture: 0,
@@ -315,7 +315,7 @@ fn a_sprite_paints_linear_light_from_the_top_row_down() {
     };
     assert_eq!(
         renderer.draw(&overflow).unwrap_err().to_string(),
-        "The frame drew a non-finite color at column 0, row 0"
+        "Nonfinite sprite value"
     );
     assert_eq!(renderer.draw(&scene).unwrap(), pixels);
     let blank = renderer.draw(&empty()).unwrap();
