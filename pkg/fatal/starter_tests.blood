@@ -1,0 +1,403 @@
+namespace aion.fatal
+
+const STATE: str = ".local/state"
+const RUNS: str = "$STATE/Aionios/die"
+const PLAYER: str = "tree/libexec/die/player"
+const TOLD: str = "tools/said"
+const SEARCHED: str = "/usr/bin:/bin"
+const DIALOG: str = "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> \"$${0%/*}/said\"\nexit 1\n"
+const STOPPED: str = "--title=die stopped because of an error --warningyesno="
+const REQUESTED: str = "HUP,INT,QUIT,TERM"
+const BUTTONS: str = " --yes-label=Show Log --no-label=Close\n"
+
+@derive(Copy)
+enum Screen { Windows, Bare }
+
+linear struct Den { scratch: Scratch, starter: str, player: str }
+
+fn Den.new(name: str, form: Form) -> Den needs { Running, std.test.Asserts } fails {
+    std.sys.IoError,
+    std.Malformed,
+    aion.helper.Refused,
+} {
+    let starter = aion.helper.built("aion.start_sample.main")?
+    let game = aion.helper.built(form.entry())?
+    let scratch = Scratch.new(name)?
+    errdefer scratch.close()
+    for folder in ["tools", "tree/bin", "tree/libexec/die"] { std.sys.Fs.make_dir_all(scratch.at(folder))? }
+    let _ = std.sys.Fs.copy_file(starter, scratch.at("tree/bin/die"))?
+    let _ = std.sys.Fs.copy_file(game, scratch.at(PLAYER))?
+    {
+        let tool = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(scratch.at("tools/kdialog")), .CreateNew, 0o755)?
+        defer std.sys.Fs.close_quiet(move tool)
+        std.sys.Fs.write_all(tool, DIALOG)?
+    }
+    Den { starter: scratch.at("tree/bin/die"), player: scratch.at(PLAYER), scratch }
+}
+
+fn Den.close(move den: Den) needs { std.sys.Fs } {
+    let Den { scratch, starter: _, player: _ } = den
+    scratch.close()
+}
+
+fn Den.surroundings(den: Den, screen: Screen, more: Vec<str>) -> Vec<str> {
+    let words = more.clone()
+    words.push("PATH=${den.scratch.at("tools")}:$SEARCHED")
+    if screen is .Windows { words.push("WAYLAND_DISPLAY=nowhere") }
+    if !more.any({ word => word.starts_with("HOME=") }) { words.push("HOME=${den.scratch.root}") }
+    words
+}
+
+fn Den.open(
+    den: Den,
+    program: str,
+    words: Vec<str>,
+    screen: Screen,
+    stderr: std.sys.Stream,
+    more: Vec<str>,
+) -> Game needs { Running } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    for word in words { std.sys.arg(mut command, word) }
+    command.env = .Some(den.surroundings(screen, more))
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: stderr.clone()
+        own_group: false
+        reset_sigpipe: false
+    }
+    Game { child: std.sys.spawn_io(command, options)?, said: std.bytes.Bytes.new() }
+}
+
+fn Den.start(den: Den, mode: str, screen: Screen, stderr: std.sys.Stream) -> Game needs { Running } fails { std.sys.IoError } {
+    den.open(den.starter, mode.split(" "), screen, stderr, [])?
+}
+
+fn Den.hearing(den: Den, how: str, mode: str) -> Game needs { Running } fails { std.sys.IoError } {
+    let words: Vec<str> = ["--$how-signal=$REQUESTED", den.starter.clone()]
+    for word in mode.split(" ") { words.push(word.clone()) }
+    den.open("env", words, .Windows, .Null, [])?
+}
+
+fn Den.run(den: Den, mode: str, screen: Screen, stderr: std.sys.Stream) -> Ran needs { Running } fails { std.sys.IoError } {
+    den.start(mode, screen, stderr)?.released()?
+}
+
+fn Den.runs(den: Den) -> Vec<str> needs { std.sys.Fs } {
+    let names: Option<Vec<str>> = try names_in(den.scratch.at(RUNS))
+    names ?? []
+}
+
+fn Den.text_of(den: Den, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(den.scratch.at("$RUNS/$name"))?
+}
+
+fn Den.only(den: Den) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let runs = den.runs()
+    assert runs.len() == 1
+    runs[0].clone()
+}
+
+fn told_in(log: str) -> str {
+    let halves = log.splitn("\n\n", 2)
+    if halves.len() == 2 { halves[1].clone() } else { "no header: $log" }
+}
+
+fn Den.body(den: Den) -> str needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    told_in(den.text_of(den.only())?)
+}
+
+fn Den.told(den: Den) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for name in den.runs() {
+        let log = std.sys.Fs.open(den.scratch.at("$RUNS/$name"), .Read)?
+        defer std.sys.Fs.close_quiet(move log)
+        std.sys.Fs.lock(log, .Exclusive)?
+    }
+    let said = den.scratch.at(TOLD)
+    if !is_there(said) { return "" }
+    let text = std.sys.Fs.read_text(said)?
+    std.sys.Fs.remove(said)?
+    text
+}
+
+fn Den.heard(den: Den, words: Vec<str>) -> str needs { Running, std.test.Asserts } fails { std.sys.IoError } {
+    let said = den.scratch.at(TOLD)
+    let _ = done("mkfifo", [said.clone()])?
+    let ear = den.open("cat", [said.clone()], .Bare, .Null, [])?
+    {
+        errdefer ear.abandon()
+        let ran = den.open(den.starter, ["error"], .Windows, .Null, words)?.released()?
+        assert ran.status == .Code(1)
+    }
+    let heard = ear.finished()?.stdout
+    std.sys.Fs.remove(said)?
+    heard
+}
+
+fn Den.forget(den: Den) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.remove_tree(den.scratch.at(STATE))? }
+
+fn game_of(name: str) -> u32 {
+    let parts = name.replace(".log", "").split("-")
+    pid_named(parts[parts.len() - 1]) ?? 0
+}
+
+fn check_run(log: str, form: Form) needs { std.test.Asserts } {
+    check_lines(log, form, "die", "~/$PLAYER")
+    let lines = log.split("\n")
+    assert lines[5].len() > "machine: ".len()
+    assert lines[6].starts_with("linux: ") && is_digit(lines[6].byte(7)) && lines[6].contains(", ")
+}
+
+@target(os: "linux")
+test "a game behind its starter logs every ending and shows the bad ones" {
+    provide { Desk } {
+        for form in [Form.Production, Form.Development] {
+            let den = Den.new("endings", form)?
+            defer den.close()
+            for (mode, status, whole, holds) in [
+                ("clean", std.sys.Exit.Code(0), "", ""),
+                ("printed", .Code(0), PRINTED, ""),
+                ("exit", .Code(3), "", ""),
+                ("error", .Code(1), REPORT, ""),
+                ("failure", .Code(1), "blood failure: Unloaded\n", ""),
+                ("trap", .Code(101), "", "index 1 out of bounds for len 1"),
+                ("task", .Code(101), "", "index 1 out of bounds for len 1"),
+                ("callback", .Code(101), "", "index 1 out of bounds for len 1"),
+                ("overflow", .Signal(11), "", "possible stack overflow"),
+                ("exception", .Signal(6), "", "SIGABRT"),
+            ] {
+                let ended = match status { .Signal(signal) => "ended: signal $signal\n", .Code(code) => "ended: exit $code\n", _ => "" }
+                let ran = den.run(mode, .Windows, .Null)?
+                assert ran.status == status && ran.stdout == ""
+                let why = if mode == "error" { CAUSED } else { INTERNAL }
+                let message = "$STOPPED$why\n\nThe log is at ~/$RUNS/${den.only()}.$BUTTONS"
+                assert den.told()? == (if status == .Code(0) { "" } else { message })
+                check_run(den.text_of(den.only())?, form)
+                let body = den.body()?
+                if holds == "" { assert body == "$whole$ended" }
+                assert body.contains(holds) && body.ends_with(ended)
+                den.forget()?
+            }
+        }
+    }
+}
+
+@target(os: "linux")
+test "a request to end reaches the game and is no error" {
+    provide { Desk } {
+        let den = Den.new("requested", .Production)?
+        defer den.close()
+        for (signal, to_the_game) in [(TERMINATED, false), (2u8, false), (1, false), (3, false), (TERMINATED, true), (KILLED, true)] {
+            let game = den.hearing("default", "later clean")?
+            {
+                errdefer game.abandon()
+                assert game.held()?
+                kill(if to_the_game { game_of(den.only()) } else { game.pid() }, signal)?
+            }
+            assert game.finished()?.status == .Signal(signal)
+            assert den.told()? == ""
+            assert den.body()? == "ended: signal $signal\n"
+            den.forget()?
+        }
+    }
+}
+
+@target(os: "linux")
+test "a game that was started deaf to requests plays on" {
+    provide { Desk } {
+        let den = Den.new("deaf", .Production)?
+        defer den.close()
+        let game = den.hearing("ignore", "later clean")?
+        {
+            errdefer game.abandon()
+            assert game.held()?
+            for signal in [TERMINATED, 2u8, 1, 3] { kill(game.pid(), signal)? }
+        }
+        assert game.released()?.status == .Code(0)
+        assert den.body()? == "ended: exit 0\n"
+    }
+}
+
+@target(os: "linux")
+test "a game never outlives a starter that is killed" {
+    provide { Desk } {
+        let den = Den.new("orphaned", .Production)?
+        defer den.close()
+        let game = den.start("later clean", .Windows, .Null)?
+        {
+            errdefer game.abandon()
+            assert game.held()?
+            kill(game.pid(), KILLED)?
+            while game.child.read_stdout_some(mut game.said)? > 0 {}
+        }
+        assert game.finished()?.status == .Signal(KILLED)
+        assert den.told()? == ""
+        assert den.body()? == ""
+    }
+}
+
+@target(os: "linux")
+test "standard error and the desktop choose who hears of a run" {
+    provide { Desk } {
+        let den = Den.new("audience", .Production)?
+        defer den.close()
+        assert den.run("error", .Bare, .Null)?.status == .Code(1)
+        assert den.told()? == ""
+        assert den.body()? == "${REPORT}ended: exit 1\n"
+        den.forget()?
+        let ran = den.run("error", .Bare, .Capture)?
+        assert ran.status == .Code(1) && ran.stderr == REPORT
+        assert !is_there(den.scratch.at(STATE)) && den.told()? == ""
+        let kept = den.scratch.at("kept")
+        for stream in [std.sys.Stream.Capture, .File { path: kept.clone() }] {
+            let ran = den.run("error", .Windows, stream)?
+            assert ran.status == .Code(1)
+            assert (if stream is .Capture { ran.stderr } else { std.sys.Fs.read_text(kept)? }) == REPORT
+            assert den.told()?.starts_with("$STOPPED$CAUSED")
+            assert den.body()? == "${REPORT}ended: exit 1\n"
+            den.forget()?
+        }
+    }
+}
+
+@target(os: "linux")
+test "a game that nobody watches is the process that was started" {
+    provide { Desk } {
+        let den = Den.new("itself", .Production)?
+        defer den.close()
+        let game = den.start("later marker", .Bare, .Capture)?
+        {
+            errdefer game.abandon()
+            assert game.held()?
+            assert std.sys.Fs.read_text("/proc/${game.pid()}/comm")? == "player\n"
+        }
+        let ran = game.released()?
+        assert ran.status == .Code(3) && ran.stdout == "waiting\nabsent\n"
+        let ran = den.run("marker", .Bare, .Null)?
+        assert ran.status == .Code(3) && ran.stdout == "absent\n"
+        for stale in ["1", "garbage", "1:1:die", "0:77:die", "99999999999:1:die"] {
+            let game = den.open(den.player, ["marker"], .Bare, .Null, ["$STARTER=$stale"])?
+            let ran = game.released()?
+            assert ran.status == .Code(3) && ran.stdout == "absent\n"
+        }
+        assert den.runs().len() == 1
+    }
+}
+
+@target(os: "linux")
+test "a development build that a test drives keeps its own stream" {
+    provide { Desk } {
+        for form in [Form.Production, Form.Development] {
+            let den = Den.new("driven", form)?
+            defer den.close()
+            let ran = den.open(den.starter, ["error"], .Bare, .Null, ["AIONIOS_OFFSCREEN=${den.player}"])?.released()?
+            assert ran.status == .Code(1)
+            assert den.runs().len() == (if form is .Production { 1u64 } else { 0 })
+        }
+    }
+}
+
+@target(os: "linux")
+test "a reader gets every byte of a flood and the log keeps a bounded tail" {
+    provide { Desk } {
+        let den = Den.new("flood", .Production)?
+        defer den.close()
+        let bare = den.open(den.player, ["flood"], .Windows, .Capture, [])?.released()?
+        assert bare.status == .Code(0) && bare.stderr.len() > CAP
+        let ran = den.run("flood", .Windows, .Capture)?
+        assert ran.status == .Code(0) && ran.stderr == bare.stderr
+        let log = den.text_of(den.only())?
+        assert log.len() <= CAP && log.ends_with("${ALONE}ended: exit 0\n")
+        assert told_in(log).starts_with("[") && told_in(log).split("\n")[0].ends_with(" bytes cut]")
+    }
+}
+
+@target(os: "linux")
+test "a reader that does not read holds back neither the exit nor its bytes" {
+    provide { Desk } {
+        let den = Den.new("unread", .Production)?
+        defer den.close()
+        let bare = den.open(den.player, ["flood"], .Windows, .Capture, [])?.released()?
+        let script = "exec 3>&1; { \"$$0\" flood 2>&1 >&3 3>&-; echo $$? >&3; } | { read -r line; exec 3>&-; : <\"$$1\"; echo \"$$line\"; cat; } >&2"
+        let gate = den.scratch.at("gate")
+        let _ = done("mkfifo", [gate.clone()])?
+        let game = den.open("/bin/sh", ["-c", script, den.starter.clone(), gate.clone()], .Windows, .Capture, [])?
+        {
+            errdefer game.abandon()
+            assert game.hears("\n")? && text_in(game.said) == "0\n"
+            let opened = std.sys.Fs.open(gate, .WriteOnly)?
+            std.sys.Fs.close_quiet(move opened)
+        }
+        assert game.finished()?.stderr == bare.stderr
+    }
+}
+
+@target(os: "linux")
+test "runs at once behind starters keep their own logs and a live one is never pruned" {
+    provide { Desk } {
+        let den = Den.new("together", .Production)?
+        defer den.close()
+        for number in 0..KEPT { let _ = den.scratch.put("$RUNS/$NEWEST$number.log", "$MARK\n\nended: exit 0\n")? }
+        let first = den.start("later clean", .Bare, .Null)?
+        {
+            errdefer first.abandon()
+            assert first.held()?
+            let own = den.runs()[0].clone()
+            assert den.run("error", .Bare, .Null)?.status == .Code(1)
+            let runs = den.runs()
+            assert runs.len() == KEPT + 2 && runs.contains(own)
+            assert den.run("exit", .Bare, .Null)?.status == .Code(3)
+            assert den.runs().len() == KEPT + 2 && den.runs().contains(own)
+        }
+        assert first.released()?.status == .Code(0)
+        assert told_in(den.text_of(den.runs()[0])?) == "ended: exit 0\n"
+    }
+}
+
+@target(os: "linux")
+test "a log that has no place leaves the exit and the message" {
+    provide { Desk } {
+        let den = Den.new("homeless", .Production)?
+        defer den.close()
+        let blocked = den.scratch.put("blocked", "")?
+        for home in ["HOME=", "HOME=$blocked", "XDG_STATE_HOME=$blocked"] {
+            assert den.heard([home.clone()])? == "--title=die stopped because of an error --error=$INTERNAL\n\n$UNSAVED\n"
+        }
+        let state = den.scratch.at("elsewhere")
+        for (home, start) in [(Option.Some("HOME="), den.scratch.root.clone()), (.None, "~")] {
+            let words: Vec<str> = ["XDG_STATE_HOME=$state"]
+            if home is .Some(home) { words.push(home.clone()) }
+            assert den.heard(words)?.starts_with("$STOPPED$CAUSED\n\nThe log is at $start/elsewhere/Aionios/die/run-")
+        }
+    }
+}
+
+@target(os: "linux")
+test "a watched game that cannot start says so once" {
+    provide { Desk } {
+        let den = Den.new("refused", .Production)?
+        defer den.close()
+        std.sys.write_text(den.player, "not a program")?
+        let ran = den.run("clean", .Windows, .Null)?
+        assert ran.status == .Code(1)
+        assert den.runs() == ["start.log"]
+        let why = "The installation is incomplete: ${den.player} is damaged"
+        assert den.told()? == "--title=die cannot start --error=$why\n\nThis message is also in ${den.scratch.at(RUNS)}/start.log\n"
+    }
+}
+
+@target(os: "linux")
+test "a starter that cannot fork leaves the game its own run and says so in the log" {
+    provide { Desk } {
+        let den = Den.new("alone", .Production)?
+        defer den.close()
+        let noted = "$MARK: no watcher, so no ending follows: ${std.os.Errno { code: std.os.EAGAIN }.message()} (os error ${std.os.EAGAIN})\n"
+        for stream in [std.sys.Stream.Null, .Capture] {
+            let ran = den.open("prlimit", ["--nproc=1:1", den.starter.clone(), "error"], .Windows, stream, [])?.released()?
+            assert ran.status == .Code(1)
+            assert ran.stderr == (if stream is .Capture { REPORT } else { "" })
+            assert den.body()? == (if stream is .Capture { noted } else { "$noted$REPORT" })
+            den.forget()?
+        }
+    }
+}

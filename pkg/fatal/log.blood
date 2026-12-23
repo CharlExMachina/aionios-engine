@@ -7,9 +7,9 @@ const HEAD: u64 = 4096
 const CUT: u64 = 64
 
 @derive(Copy, Eq, Show)
-enum Ending { Exit(i32), Signal(i32) }
+enum Ending { Exit(i32), Signal(i32), Starved }
 
-struct Logs { home: str, dir: str }
+struct Logs { home: Option<str>, dir: str }
 
 linear struct Saved { file: std.os.Fd, path: str }
 
@@ -22,7 +22,11 @@ fn Ending.of(status: i32) -> Ending {
 }
 
 fn Ending.line(ending: Ending) -> str {
-    match ending { .Exit(code) => "ended: exit $code\n", .Signal(signal) => "ended: signal $signal\n" }
+    match ending {
+        .Exit(code) => "ended: exit $code\n"
+        .Signal(signal) => "ended: signal $signal\n"
+        .Starved => "ended: signal $KILL, out of memory\n"
+    }
 }
 
 fn shown(home: Option<str>, path: str) -> str {
@@ -35,10 +39,23 @@ fn shown(home: Option<str>, path: str) -> str {
 
 fn utc(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }) }
 
-fn Logs.in_home(home: Option<str>, app: str) -> Option<Logs> {
+fn absolute(home: Option<str>) -> Option<str> {
     let base = home?
-    if !base.starts_with("/") { return .None }
-    .Some(Logs { home: base.clone(), dir: std.path.join(base, "Library/Logs/$app") })
+    if base.starts_with("/") { .Some(base.clone()) } else { .None }
+}
+
+fn Logs.in_home(home: Option<str>, app: str) -> Option<Logs> {
+    let base = absolute(home)?
+    .Some(Logs { home: .Some(base.clone()), dir: std.path.join(base, "Library/Logs/$app") })
+}
+
+fn Logs.in_state(home: Option<str>, state: Option<str>, app: str) -> Option<Logs> {
+    .Some(Logs { home: absolute(home), dir: std.path.join(state?, "Aionios/$app") })
+}
+
+fn Logs.here(app: str) -> Option<Logs> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME")
+    if std.os.target() is .Linux { Logs.in_state(home, std.sys.state_dir(), app) } else { Logs.in_home(home, app) }
 }
 
 fn log_name(started: i64, pid: u32) -> str { "run-${utc(started).replace(":", "")}-$pid.log" }
@@ -48,11 +65,43 @@ fn draft_of(path: str) -> str {
     "${path[..path.len() - name.len()]}.$name"
 }
 
+fn created(draft: str, append: bool) -> std.os.Fd needs { Kernel, std.sys.Fs } fails { std.sys.IoError } {
+    let more = if append { std.os.O_APPEND } else { 0 }
+    try {
+        if !(std.os.target() is .Linux) {
+            return open_file(draft, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | O_EXLOCK | more, 0o666)?
+        }
+        let file = std.sys.Fs.open(draft, .ReadWriteCreateNew)?
+        errdefer std.sys.Fs.close_quiet(move file)
+        let _ = Kernel.control(file.borrow().raw_fd(), F_SETFL, more)?
+        std.sys.Fs.lock(file, .Exclusive)?
+        file
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, draft)
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+fn is_named(file: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let named = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    named.file_id() == std.sys.Fs.stat_fd(file)?.file_id()
+}
+
+fn drafted(path: str, append: bool) -> std.os.Fd needs { Kernel, std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let file = created(path, append)?
+        let named = {
+            errdefer std.sys.Fs.close_quiet(move file)
+            is_named(file, path)?
+        }
+        if named { return file }
+        std.sys.Fs.close_quiet(move file)
+    }
+}
+
 fn place(path: str, bytes: [u8], append: bool) -> std.os.Fd needs { Kernel, std.sys.Fs } fails { std.sys.IoError } {
     let draft = draft_of(path)
-    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | O_EXLOCK
-    let flags = if append { flags | std.os.O_APPEND } else { flags }
-    let file = open_file(draft, flags, 0o666) catch { std.os.Errno { code } => fail std.sys.io_of(code, draft) }
+    let file = drafted(draft, append)?
     errdefer std.sys.Fs.close_quiet(move file)
     errdefer discard(draft)
     std.sys.Fs.write_all(file, bytes)?
@@ -65,16 +114,18 @@ fn discard(path: str) -> bool needs { std.sys.Fs } {
     removed.is_ok()
 }
 
-fn header(home: str, place: Place, engine: str, started: i64) -> str needs { Kernel, aion.build.Kind } {
+fn header(home: Option<str>, place: Place, engine: str, started: i64) -> str needs {
+    Kernel, aion.build.Kind, std.sys.Fs,
+} {
     let build = if aion.build.Kind.dev() { "dev" } else { "production" }
     let lines: Vec<str> = [
         MARK
         "app: ${place.app}"
-        "executable: ${shown(.Some(home.clone()), place.exe)}"
+        "executable: ${shown(home, place.exe)}"
         "build: $build"
         "engine: $engine"
-        "machine: ${system_name(c"hw.model")}"
-        "macos: ${system_name(c"kern.osproductversion")}"
+        "machine: ${machine()}"
+        system()
         "started: ${utc(started)}"
     ]
     "${std.text.join(lines, "\n")}\n\n"
