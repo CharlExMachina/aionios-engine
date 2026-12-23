@@ -1,0 +1,225 @@
+namespace aion.build.debug.run
+
+@derive(Copy, Eq)
+enum Step { Write, Lock, Link, Rotate, Publish, Sync }
+
+priv layer Failing(move step: Step): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if step is .Write {
+            std.sys.Fs.write_all(fd, bytes[..bytes.len() / 2])?
+            fail std.sys.io_of(std.os.EFBIG, "")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if step is .Lock { fail std.sys.io(.Invalid, "") }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if step is .Link { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if step is .Rotate && to.ends_with(PREVIOUS) { fail std.sys.io(.IsDir, to) }
+        if step is .Publish && to.ends_with(LAST) { fail std.sys.io(.NotFound, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if step is .Sync && std.sys.Fs.stat_fd(fd)?.kind is .Dir { fail std.sys.io(.Invalid, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = std.sys.Fs.list(dir)?.map { entry => entry.name.clone() }
+    names.sort()
+    names
+}
+
+priv fn assert_holds(dir: str, last: str, previous: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    assert names(dir)? == [LAST, PREVIOUS]
+    assert std.sys.Fs.read_text(std.path.join(dir, LAST))? == last
+    assert std.sys.Fs.read_text(std.path.join(dir, PREVIOUS))? == previous
+}
+
+priv fn refusal(store: Store, run: str) -> Option<KeepError> needs { aion.build.Dev, std.sys.Fs } {
+    let kept = try store.keep(run)
+    kept.err()
+}
+
+priv fn assert_rotates(store: Store) needs { aion.build.Dev, std.sys.Fs, std.test.Asserts } fails { KeepError, std.sys.IoError, std.Malformed } {
+    let last = std.path.join(store.dir, LAST)
+    let previous = std.path.join(store.dir, PREVIOUS)
+    assert store.keep("first run")? == Kept { last: last.clone(), previous: .None }
+    assert names(store.dir)? == [LAST]
+    assert std.sys.Fs.read_text(last)? == "first run"
+    assert store.keep("second run")? == Kept { last, previous: .Some(previous) }
+    assert_holds(store.dir, "second run", "first run")?
+    let _ = store.keep("third run")?
+    assert_holds(store.dir, "third run", "second run")?
+}
+
+test "two keeps in a folder give last and previous" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let dir = std.r#test.TempDir.with_prefix("run-folder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert_rotates(Store.at(dir.join("Dev")?)?)?
+    }
+}
+
+test "two keeps under a fresh home give last and previous" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let home = std.r#test.TempDir.with_prefix("run-home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let place = folder(.MacOs, home.path(), "Aionios Run Check")?
+        assert place == home.join("Library/Application Support/Aionios Run Check/Dev")?
+        assert_rotates(Store.at(place)?)?
+    }
+}
+
+priv fn off(os: std.os.Os, home: str, app: str) -> Option<Off> {
+    let place = try folder(os, home, app)
+    place.err()
+}
+
+test "without a home, a plain app name or a fixed folder the store is off" {
+    provide { std.sys.MemFs, std.sys.Env.Test, aion.build.debug.Debug } {
+        let homeless = try Store.open("Game")
+        assert homeless.is_err()
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+    assert off(.MacOs, "", "Game") == .Some(.NoHome)
+    assert off(.Linux, "/home/me", "Game") == .Some(.Platform)
+    for app in ["", ".", "..", "a/b", "/abs", "../up"] {
+        assert off(.MacOs, "/Users/me", app) == .Some(.App)
+    }
+}
+
+test "a folder that cannot be made turns the store off" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let base = std.r#test.TempDir.with_prefix("run-blocked")?
+        defer std.r#test.TempDir.close_quiet(move base)
+        std.sys.write_text(base.join("file")?, "")?
+        let place = base.join("file/Dev")?
+        let off = try Store.at(place)
+        assert off is .Err(.Create(_))
+    }
+}
+
+test "an empty replay writes nothing" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let dir = std.r#test.TempDir.with_prefix("run-empty")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.at(dir.path())?
+        assert refusal(store, "") == .Some(.Empty)
+        assert names(dir.path())?.is_empty()
+        let _ = store.keep("kept")?
+        assert refusal(store, "") == .Some(.Empty)
+        assert names(dir.path())? == [LAST]
+        assert std.sys.Fs.read_text(dir.join(LAST)?)? == "kept"
+    }
+}
+
+test "a read-only folder keeps nothing and says it was denied" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let dir = std.r#test.TempDir.with_prefix("run-sealed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.create_dir_mode(dir.join("sealed")?, 0o555)?
+        let sealed = Store.at(dir.join("sealed")?)?
+        assert refusal(sealed, "first run") == .Some(.Write(.Denied))
+        assert names(dir.join("sealed")?)?.is_empty()
+    }
+}
+
+priv fn fault(step: Step, dir: str) -> Option<KeepError> needs { aion.build.Dev, std.sys.Fs } fails { Off } {
+    provide { Failing(step) } { refusal(Store.at(dir)?, "third run") }
+}
+
+test "a keep that fails before it publishes leaves the last run as it was" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let faults: [(Step, KeepError); 5] = [
+            (.Write, .Write(.Other(std.os.EFBIG))),
+            (.Lock, .Lock(.Invalid)),
+            (.Link, .Rotate(.Denied)),
+            (.Rotate, .Rotate(.IsDir)),
+            (.Publish, .Publish(.NotFound)),
+        ]
+        for (step, want) in faults {
+            let dir = std.r#test.TempDir.with_prefix("run-fault")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let store = Store.at(dir.path())?
+            let _ = store.keep("first run")?
+            let _ = store.keep("second run")?
+            assert fault(step, dir.path())? == .Some(want)
+            assert_holds(dir.path(), "second run", if step is .Publish { "second run" } else { "first run" })?
+        }
+    }
+}
+
+test "a folder that cannot be synced reports the run it already replaced" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let dir = std.r#test.TempDir.with_prefix("run-unsynced")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let _ = Store.at(dir.path())?.keep("second run")?
+        assert fault(.Sync, dir.path())? == .Some(.Unsynced(.Invalid))
+        assert_holds(dir.path(), "third run", "second run")?
+    }
+}
+
+test "a taken previous run leaves both names as they were" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let dir = std.r#test.TempDir.with_prefix("run-taken")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.at(dir.path())?
+        let _ = store.keep("first run")?
+        std.sys.Fs.make_dir_all(dir.join(PREVIOUS)?)?
+        std.sys.write_text(std.path.join(dir.join(PREVIOUS)?, "inside"), "")?
+        assert refusal(store, "second run") is .Some(.Rotate(_))
+        assert names(dir.path())? == [LAST, PREVIOUS]
+        assert std.sys.Fs.read_text(dir.join(LAST)?)? == "first run"
+        assert names(dir.join(PREVIOUS)?)? == ["inside"]
+    }
+}
+
+test "a keep after a failed publish leaves no hidden run" {
+    provide { std.sys.Host, aion.build.debug.Debug } {
+        let dir = std.r#test.TempDir.with_prefix("run-relinked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.at(dir.path())?
+        let _ = store.keep("first run")?
+        assert fault(.Publish, dir.path())? == .Some(.Publish(.NotFound))
+        assert_holds(dir.path(), "first run", "first run")?
+        let _ = store.keep("second run")?
+        assert_holds(dir.path(), "second run", "first run")?
+        let _ = store.keep("third run")?
+        assert_holds(dir.path(), "third run", "second run")?
+    }
+}
+
+priv fn keep_at(dir: str, run: str) -> Kept needs { aion.build.Dev, std.sys.Fs } fails { Off, KeepError } {
+    Store.at(dir)?.keep(run)?
+}
+
+test "concurrent keeps keep the two newest runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.debug.Debug } {
+        let dir = std.r#test.TempDir.with_prefix("run-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for _ in 0..50 {
+            let _ = Store.at(dir.path())?.keep("initial")?
+            let place = dir.path()
+            let _ = all { keep_at(place, "AAA")?, keep_at(place, "BBB")? }
+            let runs = [std.sys.Fs.read_text(dir.join(LAST)?)?, std.sys.Fs.read_text(dir.join(PREVIOUS)?)?]
+            assert runs == ["AAA", "BBB"] || runs == ["BBB", "AAA"]
+            assert names(dir.path())? == [LAST, PREVIOUS]
+        }
+    }
+}
+
+test "every reason names what happened to the last run" {
+    let before: [KeepError; 5] = [.Empty, .Write(.Denied), .Lock(.Invalid), .Rotate(.IsDir), .Publish(.NotFound)]
+    for error in before { assert "$error".ends_with("the last run on disk is unchanged") }
+    assert "${KeepError.Unsynced(.Invalid)}".contains("replaced the last run")
+    assert "${Off.Create(.NotDir)}" == "the last-run folder cannot be created: Not a directory"
+    for off in [Off.NoHome, Off.App, Off.Platform] { assert "$off".len() > 0 }
+}
