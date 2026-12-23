@@ -22,7 +22,7 @@ derived from it by `aion.vk.gen` and carries the same license terms.
 3. Review the diff of `pkg/vk/generated/`.
 4. Record the layouts and values of the new C headers in
    `pkg/vk/layout_tests.blood` and `pkg/vkgen/generate_tests.blood`
-   (see [Vulkan bindings](../../../docs/VkSys.md)).
+   (see [Vulkan bindings](../../../docs/VulkanBindings.md)).
 
 The build reads neither the system copy of the registry nor the generator. Only
 the checked-in output is compiled.

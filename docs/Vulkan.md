@@ -12,7 +12,7 @@ Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or
 
 A program that draws is linked to both libraries, as any C program is, and calls their functions by name. So it cannot start without them. The [starter](Player.md#the-starter-on-linux) that a game ships in front of it looks for them first and says what to install.
 
-Building needs their development files: `libvulkan-dev` and `libwayland-dev` on Debian, `vulkan-icd-loader` and `wayland` on Arch, `vulkan-loader-devel` and `wayland-devel` on Fedora. A Vulkan command that the loader does not export by name [cannot be used](VkSys.md#what-is-generated).
+Building needs their development files: `libvulkan-dev` and `libwayland-dev` on Debian, `vulkan-icd-loader` and `wayland` on Arch, `vulkan-loader-devel` and `wayland-devel` on Fedora. A Vulkan command that the loader does not export by name [cannot be used](VulkanBindings.md#what-is-generated).
 
 ## Services
 
@@ -140,18 +140,19 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 ## Tests
 
-`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The [Linux image](../tools/linux/Dockerfile) has what that needs:
+`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
 
 ```sh
-docker build -t aionios-blood-linux tools/linux
-docker run --rm -v "$PWD":/src:ro aionios-blood-linux sh -c \
-    'cp -r /src/pkg /src/workspace.blood /src/package.lock . && blood pkg fetch && blood test pkg/vulkan'
+sudo apt-get install clang lld libvulkan-dev libwayland-dev libasound2-dev \
+    mesa-vulkan-drivers vulkan-validationlayers weston
+blood pkg fetch
+blood test pkg/vulkan
 ```
 
-The build context is the folder with the Dockerfile, so no project data reaches the image builder. The container works on a copy, which keeps the Linux store out of the checkout. `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
+`blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
 The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
 [The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 
-The offscreen test compares digests of five pictures with those of the Rust renderer this package replaces. Digests depend on the driver, so it does so only on the pinned software driver.
+The offscreen test compares digests of five pictures with recorded ones. Digests depend on the driver, so it does so only on Mesa's software driver with LLVM 19.1.7 on an ARM machine, as in Debian 13. On every other driver it checks the colours of chosen pixels.
