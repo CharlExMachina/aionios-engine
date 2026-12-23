@@ -1,0 +1,82 @@
+namespace aion.player.speakers
+
+const EPOCH: u64 = 0
+const SENT: u64 = 1
+const TAKEN: u64 = 2
+const SINK: u64 = 3
+const CELL: u64 = 8
+
+@derive(Copy) pub struct Blocks {}
+
+linear struct Queue { priv blocks: aion.objc.Retained<Blocks> }
+
+pub bundle Sharing = { Memory, aion.objc.Runtime, aion.objc.ClassRuntime, aion.objc.CellRuntime }
+
+pub shareable extern service Memory {
+    priv fn cells(blocks: aion.objc.Ref<Blocks>) -> u64 = "object_getIndexedIvars";
+    priv fn put_words(to: u64, @ptr from: [u64], bytes: u64) -> u64 = "memcpy";
+    priv fn put_samples(to: u64, @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
+    priv fn put_sink(to: u64, from: aion.player.audio.Sink, bytes: u64) -> u64 = "memcpy";
+    priv fn get_block(mut to: aion.player.audio.Block, from: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn get_sink(mut to: aion.player.audio.Sink, from: u64, bytes: u64) -> u64 = "memcpy";
+}
+
+fn sink_cells() -> u64 { std.mem.size_of<aion.player.audio.Sink>() / CELL }
+
+fn block_bytes() -> u64 { std.mem.size_of<aion.player.audio.Block>() }
+
+fn block_at(blocks: aion.objc.Ref<Blocks>, index: u64) -> u64 needs { Memory } {
+    Memory.cells(blocks) + (SINK + sink_cells()) * CELL + index % aion.player.audio.QUEUED * block_bytes()
+}
+
+fn Queue.new() -> Queue needs { Sharing } {
+    let cells = SINK + sink_cells() + aion.player.audio.QUEUED * block_bytes() / CELL
+    Queue { blocks: aion.objc.Class.define(c"AionSpeakerQueue", 0, []).instance<Blocks>(cells) }
+}
+
+fn Queue.release(move q: Queue) needs { Sharing } {
+    let Queue { blocks } = q
+    blocks.release()
+}
+
+fn Queue.blocks(q: Queue) -> aion.objc.Ref<Blocks> { q.blocks.borrow() }
+
+fn turn(blocks: aion.objc.Ref<Blocks>, epoch: u64) needs { aion.objc.CellRuntime } { blocks.cell(EPOCH).set(epoch) }
+
+fn send(
+    blocks: aion.objc.Ref<Blocks>,
+    epoch: u64,
+    samples: [f32],
+) -> bool needs { Memory, aion.objc.CellRuntime } requires samples.len() <= aion.player.audio.BLOCK {
+    let sent = blocks.cell(SENT).get()
+    if sent - blocks.cell(TAKEN).get() == aion.player.audio.QUEUED { return false }
+    let at = block_at(blocks, sent)
+    let _ = Memory.put_words(at, [epoch, samples.len()], 2 * CELL)
+    let _ = Memory.put_samples(at + 2 * CELL, samples, samples.len() * 4)
+    blocks.cell(SENT).set(sent + 1)
+    true
+}
+
+fn take(blocks: aion.objc.Ref<Blocks>, mut block: aion.player.audio.Block) -> bool needs { Memory, aion.objc.CellRuntime } {
+    let taken = blocks.cell(TAKEN).get()
+    if taken == blocks.cell(SENT).get() { return false }
+    let _ = Memory.get_block(mut block, block_at(blocks, taken), block_bytes())
+    blocks.cell(TAKEN).set(taken + 1)
+    true
+}
+
+fn play(blocks: aion.objc.Ref<Blocks>, to: u64, samples: u64) needs { Memory, aion.objc.CellRuntime } {
+    let epoch = blocks.cell(EPOCH).get()
+    let at = Memory.cells(blocks) + SINK * CELL
+    let sink = aion.player.audio.Sink.new()
+    let _ = Memory.get_sink(mut sink, at, std.mem.size_of<aion.player.audio.Sink>())
+    let stereo: [f32; 1024] = [0.0; 1024]
+    let done: u64 = 0
+    while done < samples {
+        let count = std.num.min(samples - done, 1024)
+        let _ = sink.play(epoch, mut stereo[0..count]) { mut block => take(blocks, mut block) }
+        let _ = Memory.put_samples(to + done * 4, stereo[0..count], count * 4)
+        done += count
+    }
+    let _ = Memory.put_sink(at, sink, std.mem.size_of<aion.player.audio.Sink>())
+}

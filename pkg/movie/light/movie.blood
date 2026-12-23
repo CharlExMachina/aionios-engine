@@ -1,0 +1,142 @@
+namespace aion.movie
+
+const MOOV_LIMIT: u64 = 1 << 28
+const SAMPLE_LIMIT: u32 = 1 << 28
+const PIECE: u64 = 1 << 20
+const VIDEO: u32 = kind("vide")
+const TOP: [u32; 7] = [kind("ftyp"), MOOV, MDAT, kind("free"), kind("skip"), kind("wide"), kind("uuid")]
+
+@derive(Copy)
+struct Top {
+    kind: u32,
+    start: u64,
+    header: u64,
+    size: u64,
+}
+
+fn Top.body(t: Top) -> u64 { t.start + t.header }
+
+fn Top.end(t: Top) -> u64 { t.start + t.size }
+
+linear struct Movie {
+    file: std.os.Fd,
+    top: Vec<Top>,
+    moov: Node,
+    tracks: Vec<Track>,
+    traks: Vec<u64>,
+    video: u64,
+}
+
+fn close(move movie: Movie) needs { std.sys.Fs } {
+    let Movie { file, .. } = move movie
+    std.sys.Fs.close_quiet(move file)
+}
+
+fn read_exact(file: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    into.clear()
+    let got = std.sys.Fs.read_at(file, at, len, mut into) catch { e => fail refuse("read $len bytes at byte $at: $e") }
+    require(got == len, "read $len bytes at byte $at: the file ends early")?
+}
+
+priv fn top_boxes(file: std.os.Fd, end: u64) -> Vec<Top> needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let top: Vec<Top> = []
+    let head = std.bytes.Bytes.with_capacity(16)
+    let at: u64 = 0
+    while at < end {
+        read_exact(file, at, std.num.min(end - at, 16), mut head)?
+        let header = BoxHeader.read(head)?
+        let size = if header.size == 0 { end - at } else { header.size }
+        require(size >= header.bytes && size <= end - at, "${named(header.kind)} box at byte $at overruns the file")?
+        require(TOP.any({ known => known == header.kind }), "unsupported top-level ${named(header.kind)} box")?
+        top.push(Top { kind: header.kind, start: at, header: header.bytes, size })
+        at += size
+    }
+    top
+}
+
+priv fn only_moov(top: [Top]) -> Top fails { aion.capture.Refused } {
+    let found: Option<Top> = .None
+    for part in top {
+        if part.kind == MOOV {
+            require(found.is_none(), "movie has several moov boxes")?
+            found = .Some(part)
+        }
+    }
+    let .Some(moov) = found else { fail refuse("movie has no moov box") }
+    require(moov.size - moov.header <= MOOV_LIMIT, "moov box exceeds $MOOV_LIMIT bytes")?
+    moov
+}
+
+@derive(Copy)
+priv struct Span {
+    offset: u64,
+    bytes: u64,
+}
+
+priv fn check_spans(top: [Top], tracks: [Track]) fails { aion.capture.Refused } {
+    let spans: Vec<Span> = []
+    for t in 0..tracks.len() {
+        for chunk in 0..tracks[t].chunks.len() {
+            let offset = tracks[t].chunks[chunk]
+            let bytes = tracks[t].chunk_bytes(chunk)
+            let end = std.u64.checked_add(offset, bytes) catch { std.Overflow => fail refuse("chunk overflows") }
+            require(
+                top.any({ part => part.kind == MDAT && part.body() <= offset && end <= part.end() }),
+                "track $t chunk $chunk lies outside every mdat box",
+            )?
+            spans.push(Span { offset, bytes })
+        }
+    }
+    spans.sort_by({ (a: Span, b: Span) -> std.Ordering => a.offset.cmp(b.offset).then(a.bytes.cmp(b.bytes)) })
+    for i in 1..spans.len() {
+        require(spans[i - 1].offset + spans[i - 1].bytes <= spans[i].offset, "chunks overlap at byte ${spans[i].offset}")?
+    }
+}
+
+fn Movie.open(path: str) -> Movie needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let file = std.sys.Fs.open(path, .Read) catch { e => fail refuse("open $path: $e") }
+    errdefer std.sys.Fs.close_quiet(move file)
+    let end = std.sys.Fs.size(file) catch { e => fail refuse("open $path: $e") }
+    let top = top_boxes(file, end)?
+    let held = only_moov(top)?
+    let body = std.bytes.Bytes.new()
+    read_exact(file, held.body(), held.size - held.header, mut body)?
+    let moov = Node { kind: MOOV, head: [], children: parse_boxes(body, MOOV)? }
+    require(!moov.has(kind("mvex")), "fragmented MP4 is not supported")?
+    let traks: Vec<u64> = []
+    let tracks: Vec<Track> = []
+    let video: Option<u64> = .None
+    for i in 0..moov.children.len() {
+        if moov.children[i].kind == TRAK {
+            let track = Track.read(moov.children[i], end)?
+            if track.handler == VIDEO {
+                require(video.is_none(), "movie has several video tracks")?
+                video = .Some(tracks.len())
+            }
+            tracks.push(move track)
+            traks.push(i)
+        }
+    }
+    let .Some(shown) = video else { fail refuse("movie has no video track") }
+    check_spans(top, tracks)?
+    let _ = sample_entry(moov.children[traks[shown]])?
+    Movie { file, top, moov, tracks, traks, video: shown }
+}
+
+fn sample_entry(trak: Node) -> view Node fails { aion.capture.Refused } {
+    let stsd = trak.child(MDIA)?.child(MINF)?.child(STBL)?.child(STSD)?
+    require(
+        std.bytes.load_u32_be(stsd.head, 4) == 1 && stsd.children.len() == 1,
+        "video track must hold exactly one sample description",
+    )?
+    let described: view Node = stsd.children[0]
+    require(described.kind == HVC1, "video sample entry is ${named(described.kind)}, expected hvc1")?
+    described
+}
+
+fn Movie.entry(m: Movie) -> view Node fails { aion.capture.Refused } { sample_entry(m.moov.children[m.traks[m.video]])? }
+
+fn Movie.load(m: Movie, at: u64, size: u32, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    require(size <= SAMPLE_LIMIT, "sample of $size bytes exceeds $SAMPLE_LIMIT")?
+    read_exact(m.file, at, size.to_u64(), mut into)?
+}

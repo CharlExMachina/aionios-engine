@@ -1,0 +1,220 @@
+namespace aion.movie
+
+@derive(cli.Command)
+struct Look {
+    @cli.Command(help: "Scene to record, the project's default scene when absent", value_name: "ID")
+    scene: Option<str>,
+    @cli.Command(help: "Command stream to play", value_name: "FILE")
+    input: Option<str>,
+    @cli.Command(help: "hdr or sdr", value_name: "SIGNAL")
+    color: Option<str>,
+    @cli.Command(help: "draft, share or master", value_name: "NAME")
+    profile: Option<str>,
+    @cli.Command(help: "Picture size", value_name: "WIDTHxHEIGHT")
+    size: Option<str>,
+    @cli.Command(help: "on or off", value_name: "SWITCH")
+    hud: Option<str>,
+    @cli.Command(help: "Rendering quality of the player", value_name: "NAME")
+    quality: Option<str>,
+    @cli.Command(help: "fixed or observed", value_name: "CLOCK")
+    timing: Option<str>,
+    @cli.Command(help: "Frame rate", value_name: "N|P/Q")
+    fps: Option<str>,
+    @cli.Command(help: "pad or reframe", value_name: "RULE")
+    fit: Option<str>,
+    @cli.Command(help: "First tick", value_name: "T")
+    from_tick: Option<u64>,
+    @cli.Command(help: "Number of frames", value_name: "COUNT")
+    frames: Option<u64>,
+    @cli.Command(help: "Length such as 3.5s or 250ms", value_name: "TIME")
+    duration: Option<str>,
+    @cli.Command(help: "Refuse interpolated and held frames")
+    exact: bool,
+    @cli.Command(help: "Allow another appearance than the recorded one")
+    restyle: bool,
+}
+
+struct Request {
+    settings: aion.capture.Settings,
+    range: aion.capture.Range,
+    take: Option<str>,
+    input: Option<str>,
+    parent: Option<str>,
+    end_digest: Option<str>,
+}
+
+struct Preset {
+    profile: str,
+    width: u32,
+    height: u32,
+    fps: aion.capture.Rate,
+    crf: u32,
+    hud: bool,
+    quality: str,
+    fit: str,
+}
+
+fn milliseconds(text: str) -> u64 fails { aion.capture.Refused } {
+    if text.ends_with("ms") { return aion.capture.whole(text[..text.len() - 2])? }
+    let written = if text.ends_with("s") { text[..text.len() - 1].clone() } else { text.clone() }
+    let parts = std.text.split(written, ".")
+    let whole = parts[0].clone()
+    let fraction = if parts.len() > 1 { written[whole.len() + 1..].clone() } else { "" }
+    let digits: [u8] = fraction
+    require(
+        fraction.len() <= 3 && digits.all({ c => c >= 48 && c <= 57 }) && !whole.is_empty(),
+        "use seconds or integer milliseconds, e.g. 3.25s or 250ms",
+    )?
+    while fraction.len() < 3 { fraction.push("0") }
+    let (seconds, rest) = (aion.capture.whole(whole)?, aion.capture.whole(fraction)?)
+    try { std.u64.checked_add(std.u64.checked_mul(seconds, 1_000)?, rest)? } catch { std.Overflow => fail refuse("duration too large") }
+}
+
+fn Preset.named(profile: str, quality: str) -> Preset fails { aion.capture.Refused } {
+    let (width, height, fps, crf, hud): (u32, u32, u64, u32, bool) = match profile {
+        "draft" => (960, 540, 30, 21, true),
+        "share" => (1920, 1080, 60, 16, true),
+        "master" => (3840, 2160, 60, 12, false),
+        _ => fail refuse("use --profile draft, share or master"),
+    }
+    Preset { profile: profile.clone(), width, height, fps: aion.capture.Rate.new(fps, 1)?, crf, hud, quality: quality.clone(), fit: "pad" }
+}
+
+fn Preset.of(profile: Option<str>, parent: Option<Manifest>, quality: str) -> Preset fails { aion.capture.Refused } {
+    if profile is .Some(name) { return Preset.named(name, quality)? }
+    let .Some(manifest) = parent else { return Preset.named("share", quality)? }
+    let kept: view aion.capture.Settings = manifest.settings
+    let preset = Preset.named(kept.profile, kept.quality)?
+    preset.width = kept.width
+    preset.height = kept.height
+    preset.hud = kept.hud
+    preset.fit = kept.fit.clone()
+    if kept.fps is .Some(fps) { preset.fps = fps }
+    preset
+}
+
+priv fn extent(text: str) -> u32 fails { aion.capture.Refused } {
+    let size = aion.capture.whole(text)?
+    require(size <= std.u32.MAX.to_u64(), "number too large to fit in target type")?
+    size.to_u32()
+}
+
+priv fn sized(text: str) -> (u32, u32) fails { aion.capture.Refused } {
+    let pair = text.split_once("x") catch { _ => fail refuse("use --size WIDTHxHEIGHT") };
+    (extent(pair.before)?, extent(pair.after)?)
+}
+
+priv fn switched(text: str) -> bool fails { aion.capture.Refused } {
+    match text {
+        "on" => true,
+        "off" => false,
+        _ => fail refuse("use --hud on or off"),
+    }
+}
+
+priv fn resolved(path: str, reason: str) -> str needs { std.sys.Fs } fails { aion.capture.Refused } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        std.sys.Fs.resolve(path)?
+    } catch { e => fail within(reason, refuse(e.kind.message())) }
+}
+
+struct Origin {
+    parent: Option<Manifest>,
+    take: Option<str>,
+}
+
+fn Origin.of(project: Project, render: Option<str>) -> Origin needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let .Some(name) = render else { return Origin { parent: .None, take: .None } }
+    if is_file(name) { return Origin { parent: .None, take: .Some(resolved(name, "cannot open the take")?) } }
+    let job = project.job(name)?
+    let manifest: Manifest = read_json(beside(job.place, MANIFEST))?
+    require(manifest.project == project.name && manifest.schema == 1 && manifest.id == name, "incompatible parent capture")?
+    require(manifest.holds(job.place, REPLAY)?, "parent take changed")?
+    Origin { parent: .Some(manifest), take: .Some(beside(job.place, REPLAY)) }
+}
+
+priv fn selected(look: Look, take: Option<str>, inventory: aion.capture.Inventory) -> str needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let catalog = inventory.catalog()?
+    if take is .Some(path) {
+        let recorded = take_file(path)?
+        for segment in recorded.segments() {
+            require(segment.identity().target.text() == inventory.target, "wrong player target")?
+            let _ = catalog.resolve(segment.identity().scene.text()) catch { e => fail refuse("$e") }
+        }
+        return recorded.segments()[0].identity().scene.text().to_owned()
+    }
+    let entry = catalog.resolve(look.scene ?? inventory.default_scene) catch { e => fail refuse("$e") }
+    let id = entry.identity.scene.text()
+    require(
+        look.input.is_some() || entry.demo_ticks.is_some(),
+        "scene $id has no demo. Use aionios play --scene $id or aionios capture record --scene $id --drive",
+    )?
+    id.to_owned()
+}
+
+priv fn paced(look: Look, taken: bool, usual: aion.capture.Rate) -> Option<aion.capture.Rate> fails { aion.capture.Refused } {
+    let asked: Option<aion.capture.Rate> = .None
+    if look.fps is .Some(text) {
+        asked = .Some(aion.capture.Rate.parse(text) catch { cause => fail within("failed to parse '$text'", cause) })
+    }
+    match look.timing ?? "fixed" {
+        "fixed" => .Some(asked ?? usual),
+        "observed" => {
+            require(taken && asked.is_none(), "observed timing requires a take with a draw log and no --fps")?
+            .None
+        },
+        _ => fail refuse("use --timing fixed or observed"),
+    }
+}
+
+fn Request.of(project: Project, inventory: aion.capture.Inventory, render: Option<str>, look: Look) -> Request
+needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let Origin { parent, take } = Origin.of(project, render)?
+    let input: Option<str> = .None
+    if look.input is .Some(path) { input = .Some(resolved(path, "cannot open command stream")?) }
+    require(take.is_none() || (input.is_none() && look.scene.is_none()), "render inherits scenes and input from the take")?
+    let scene = selected(look, take, inventory)?
+    let color = look.color ?? "hdr"
+    let signal = aion.capture.Output.requested(color)?
+    require(
+        inventory.hdr || color == "sdr",
+        "HDR unavailable on ${inventory.renderer}. ${inventory.reason ?? "no linear readback"}. Keep the take for an HDR renderer or use --color sdr",
+    )?
+    let preset = Preset.of(look.profile, parent, inventory.qualities[0])?
+    let (width, height) = if look.size is .Some(text) { sized(text)? } else { (preset.width, preset.height) }
+    let hud = if look.hud is .Some(text) { switched(text)? } else { preset.hud }
+    let quality = look.quality ?? preset.quality
+    let names: Vec<str> = [std.json.encode(name) for name in inventory.qualities]
+    require(inventory.qualities.contains(quality), "unsupported quality. Choose from [${std.text.join(names, ", ")}]")?
+    let fps = paced(look, take.is_some(), preset.fps)?
+    let range = aion.capture.Range { first: look.from_tick, frames: look.frames }
+    if look.duration is .Some(text) { range.duration_ms = .Some(milliseconds(text)?) }
+    if parent is .Some(manifest) {
+        range.first = .Some(look.from_tick ?? manifest.schedule.first)
+        range.end = .Some(manifest.schedule.end)
+    }
+    require(
+        fps.is_some() || (range.frames.is_none() && range.first.is_none() && range.duration_ms.is_none()),
+        "observed timing uses the full draw log",
+    )?
+    let settings = aion.capture.Settings {
+        renderer: inventory.renderer.clone(),
+        scene,
+        quality: quality.clone(),
+        profile: preset.profile.clone(),
+        width,
+        height,
+        fit: (look.fit ?? preset.fit).clone(),
+        crf: preset.crf,
+        fps,
+        hud,
+        exact: look.exact,
+        restyle: look.restyle,
+        output: signal,
+    }
+    settings.check()?
+    let end_digest: Option<str> = .None
+    if parent is .Some(manifest) { end_digest = .Some(spoken(manifest.checks.value, "digest", "missing parent gameplay digest")?) }
+    Request { settings, range, take, input, parent: if parent is .Some(manifest) { .Some(manifest.id.clone()) } else { .None }, end_digest }
+}

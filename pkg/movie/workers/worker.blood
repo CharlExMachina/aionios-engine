@@ -1,0 +1,136 @@
+namespace aion.movie
+
+const CANCELLED: str = "capture cancelled"
+const OVERSIZED: str = "player exited early or sent an oversized record"
+const SHORT: str = "failed to fill whole buffer"
+
+linear struct Worker {
+    label: str,
+    child: std.sys.IoChild,
+    held: std.bytes.Bytes,
+    taken: u64,
+}
+
+fn tool(program: str, args: [str], place: str) -> std.sys.Command {
+    std.sys.Command { program: program.clone(), args: args.to_vec(), cwd: place.clone(), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+}
+
+priv fn begin(command: std.sys.Command, stdin: std.sys.StdinMode, move stdout: std.sys.Stream) -> Worker needs { std.sys.Process } fails { aion.capture.Refused } {
+    require(!std.tasks.scope_cancelled(), CANCELLED)?
+    let options = std.sys.SpawnOptions { stdin, stdout, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch {
+        e => fail within("cannot start ${command.program}. Check the project setup and PATH", refuse(e.kind.message())),
+    }
+    Worker { label: command.program.clone(), child, held: std.bytes.Bytes.new(), taken: 0 }
+}
+
+fn asked(command: std.sys.Command) -> Worker needs { std.sys.Process } fails { aion.capture.Refused } { begin(command, .Pipe, .Capture)? }
+
+fn fed(command: std.sys.Command) -> Worker needs { std.sys.Process } fails { aion.capture.Refused } { begin(command, .Pipe, .Null)? }
+
+fn read(command: std.sys.Command) -> Worker needs { std.sys.Process } fails { aion.capture.Refused } { begin(command, .Null, .Capture)? }
+
+fn closed<T>(move w: Worker, move done: std.Result<T, aion.capture.Refused>) -> T needs { std.sys.Process } fails { aion.capture.Refused } {
+    match move done {
+        .Ok(value) => {
+            finish(move w)?
+            value
+        },
+        .Err(cause) => {
+            let Worker { label: _, child, held: _, taken: _ } = move w
+            std.sys.IoChild.abort(move child)
+            fail cause
+        },
+    }
+}
+
+priv fn finish(move w: Worker) needs { std.sys.Process } fails { aion.capture.Refused } {
+    let Worker { label, child, held: _, taken: _ } = move w
+    child.close_stdin()
+    let status = std.sys.IoChild.wait(move child) catch { e => fail broken(e) }
+    require(status is .Code(0), "$label exited with ${aion.project.ended(status)}. See diagnostics on stderr")?
+}
+
+priv fn broken(cause: std.sys.IoError) -> aion.capture.Refused {
+    refuse(if std.tasks.scope_cancelled() { CANCELLED } else { cause.kind.message() })
+}
+
+fn Worker.write(mut w: Worker, bytes: [u8]) fails { aion.capture.Refused } { w.child.write_all(bytes) catch { e => fail broken(e) } }
+
+fn Worker.send<T: std.Json>(mut w: Worker, value: T) fails { aion.capture.Refused } { w.write("${std.json.encode(value)}\n")? }
+
+fn Worker.end_input(mut w: Worker) needs { std.sys.Process } { w.child.close_stdin() }
+
+priv fn Worker.settle(mut w: Worker) {
+    w.held.consume(w.taken)
+    w.taken = 0
+}
+
+priv fn Worker.more(mut w: Worker) -> bool fails { aion.capture.Refused } {
+    let size = w.child.read_stdout_some(mut w.held) catch { e => fail broken(e) }
+    size > 0
+}
+
+fn Worker.line(mut w: Worker, limit: u64) -> [u8] from { w } fails { aion.capture.Refused } {
+    w.settle()
+    let seen: u64 = 0
+    loop {
+        let at = std.bytes.find_byte(w.held, seen, w.held.len(), 10)
+        if at < w.held.len() {
+            require(at < limit, OVERSIZED)?
+            w.taken = at + 1
+            return w.held.view_range(0, at + 1)
+        }
+        seen = at
+        require(seen <= limit && w.more()?, OVERSIZED)?
+    }
+}
+
+fn Worker.next(mut w: Worker) -> Option<[u8]> from { w } fails { aion.capture.Refused } {
+    w.settle()
+    let seen: u64 = 0
+    loop {
+        let at = std.bytes.find_byte(w.held, seen, w.held.len(), 10)
+        if at == w.held.len() && w.more()? {
+            seen = at
+            continue
+        }
+        if w.held.is_empty() { return .None }
+        w.taken = std.num.min(at + 1, w.held.len())
+        return .Some(w.held.view_range(0, at))
+    }
+}
+
+fn Worker.frame(mut w: Worker, size: u64) -> [u8] from { w } fails { aion.capture.Refused } {
+    w.settle()
+    if w.held.cap() < size + std.sys.READ_CHUNK { w.held.grow(size + std.sys.READ_CHUNK) }
+    while w.held.len() < size { require(w.more()?, SHORT)? }
+    w.taken = size
+    w.held.view_range(0, size)
+}
+
+fn Worker.ended(mut w: Worker) -> bool fails { aion.capture.Refused } {
+    w.settle()
+    w.held.is_empty() && !w.more()?
+}
+
+fn Worker.rest(mut w: Worker, limit: u64) -> u64 fails { aion.capture.Refused } {
+    w.settle()
+    while w.held.len() < limit && w.more()? {}
+    w.taken = std.num.min(w.held.len(), limit)
+    w.taken
+}
+
+priv fn Worker.all(mut w: Worker, limit: u64) -> std.bytes.Bytes fails { aion.capture.Refused } {
+    while w.held.len() <= limit && w.more()? {}
+    require(w.held.len() <= limit, "${w.label} exceeded its $limit-byte response limit")?
+    std.mem.replace(mut w.held, std.bytes.Bytes.new())
+}
+
+fn output(command: std.sys.Command, limit: u64) -> std.bytes.Bytes needs { std.sys.Process } fails { aion.capture.Refused } {
+    let worker = read(command)?
+    let all = try worker.all(limit)
+    closed(move worker, move all)?
+}
+
+fn execute(command: std.sys.Command) needs { std.sys.Process } fails { aion.capture.Refused } { finish(begin(command, .Null, .Null)?)? }

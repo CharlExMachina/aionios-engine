@@ -96,7 +96,7 @@ A mesh host lists these in `status` with the reason for each one that is missing
 
 Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
 
-Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A model that returns to its rest pose is restored with a copy on the GPU.
+Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
 
 Once a scene has been shown, `wait` and `present` allocate nothing on the heap. A test holds this with `@budget(max_heap_allocs: 0)`.
 
@@ -128,5 +128,7 @@ docker run --rm -v "$PWD":/src:ro aionios-blood-linux sh -c \
 The build context is the folder with the Dockerfile, so no project data reaches the image builder. The container works on a copy, which keeps the Linux store out of the checkout. `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
 The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder, go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+
+One test starts itself again with both libraries hidden. The program must still reach its own code, name each library it needs and exit cleanly, so a build that links either library directly fails it.
 
 The offscreen test compares digests of five pictures with those of the Rust renderer this package replaces. Digests depend on the driver, so it does so only on the pinned software driver.
