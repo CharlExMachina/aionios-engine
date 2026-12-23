@@ -140,7 +140,7 @@ Every package is made beside its place, checked and then put there in one step. 
 
 `--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
 
-A game with a program of its own can still package it for macOS. `aion.game.build.bundled` takes the finished executable, more files, texts and the notes of a review build as `Cargo`, and makes the same app with the same checks.
+A game with a program of its own can still package it for macOS. `aion.game.build.bundled` takes the finished executable, more files, texts and the notes of a review build as `Cargo`, and makes the same app with the same checks. `aion.game.build.separate` refuses one that depends on `aion.experiments`, and `reach` lists every package that one depends on.
 
 ## Try all six programs
 
