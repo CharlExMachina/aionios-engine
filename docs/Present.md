@@ -54,7 +54,7 @@ Every backend uses the same rule in [`Preferences.select`](../pkg/present/hdr.bl
 
 `Preferences` is what the game asks of the output: `hdr` (`false` opts out for a deliberate SDR session), `paper_nits` and `peak_nits` in cd/m². The defaults are HDR on, paper 203 and peak 1000.
 
-`prefs.select(headroom, signal, paper_nits)` takes the `aion.color` signal the backend encodes with and the cd/m² paper white is encoded at. macOS EDR passes `prefs.paper_nits`, because the OS rescales relative values. A PQ surface on Wayland passes the compositor's reference white `R`. `select` does not read `prefs.hdr`; the backend checks the opt-out and its surface formats first. It declines, in this order, with:
+`prefs.select(headroom, signal, paper_nits)` takes the `aion.color` signal the backend encodes with and the cd/m² paper white is encoded at. macOS EDR passes `prefs.paper_nits`, because the OS rescales relative values. A PQ surface on Wayland passes the compositor's reference white `R`, or 203 when the compositor takes no reference white. `select` does not read `prefs.hdr`; the backend checks the opt-out and its surface formats first. It declines, in this order, with:
 
 1. `Decline.Unknown` when the output reports no headroom.
 2. `Decline.NoHeadroom(h)` when the headroom is NaN or at or below the threshold.
@@ -76,7 +76,7 @@ A `Selection` carries the headroom it was chosen for, the relative peak, paper a
 - `extended-linear-srgb`: float, extended linear sRGB primaries, 1.0 at reference white. The OS maps values above 1 into the live headroom (macOS EDR).
 - `pq-bt2020`: BT.2020 primaries and SMPTE ST 2084 (PQ), absolute cd/m² with paper white placed at the output's reference white.
 
-`OutputReport` is the record of the choice: output name (`DP-1`, a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs.
+`OutputReport` is the record of the choice on macOS: output name (a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs. On Linux `hdr_output` in the [capability report](#capability-reports) holds the choice and its reason.
 
 ## Capability reports
 
@@ -87,7 +87,7 @@ IDs name the capability, never a platform API, so a game asks for `hdr_output` a
 | ID | Feature, with example paths |
 | --- | --- |
 | `hdr_output` | `pq-bt2020`, `extended-linear-srgb`, fallback `sdr-srgb` |
-| `color_description` | `own_description`, `reduced_description`, `wsi` |
+| `color_description` | `own_description`, fallback `reduced_description` |
 | `present_timing` | `present_timing`, `wp_presentation`, `drawable_presented_time` |
 | `present_wait` | waiting for a previous present before sampling input |
 | `anti_lag` | driver-side low-latency pacing (`VK_AMD_anti_lag`) |
@@ -103,6 +103,9 @@ IDs name the capability, never a platform API, so a game asks for `hdr_output` a
 | `relative_pointer` | pointer capture |
 | `present_fences` | a fence for each present |
 | `readback` | reading a presented frame back |
+| `title_bar` | `zxdg_decoration_manager_v1`, fallback `engine` |
+| `keyboard_layout` | `wl_keyboard.keymap`, fallback `system` |
+| `composed_text` | `xkb_compose` |
 
 A backend records a path that provides the feature with `Capability.select` and a path that only keeps the game running with `Capability.fallback`. Either replaces an earlier selection. `CapabilityReport.record` replaces an earlier record with the same ID in place, so a re-probe after an output change keeps the order. `CapabilityReport.unmet` lists required features that have no path or only a fallback, whatever the fallback is called; a record needs both `satisfied` and a selected path to count. `CapabilityReport.refusal` turns the first of them into one sentence with its reasons, and a player ends with it. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. Every field is required when a record is read from JSON.
 
@@ -116,7 +119,7 @@ A backend records a path that provides the feature with `Capability.select` and 
 
 `WindowEvent` carries key, pointer, focus, full screen and quit events. Each backend translates its native events at the edge: AppKit virtual key codes on macOS, evdev key codes on Wayland, `KeyboardEvent.code` in the browser. New variants may be added, so give a match a last arm for the rest.
 
-- `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty.
+- `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty. On Wayland it follows the keyboard's layout, [dead keys included](Vulkan.md#typed-text).
 - `Pointer` is the primary pointer in logical points from the top left of the content area, with a `PointerPhase`: `Down` (primary button pressed), `Drag` (moved while held) or `Up` (released).
 - `Focus(false)` tells the host to cancel active actions before it accepts new input.
 - `Fullscreen` is the user asking to enter or leave full screen with the shortcut of the platform. It is a request: the window changes only when the host asks for it.

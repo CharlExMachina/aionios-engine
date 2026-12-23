@@ -15,6 +15,7 @@ struct Events {
     callbacks: Vec<Callback>
     feedback: Vec<Feedback>
     changed: bool
+    restyled: bool
 }
 
 @derive(Copy)
@@ -22,6 +23,7 @@ struct Output {
     name: u32
     proxy: Proxy
     entered: bool = false
+    factor: u32 = 1
 }
 
 @derive(Copy)
@@ -35,11 +37,13 @@ enum Request {
     Pong { serial: u32 }
     Acknowledge { serial: u32 }
     HideCursor { pointer: Proxy, serial: u32 }
+    ShapeCursor { device: Proxy, serial: u32, shape: u32 }
+    Move { serial: u32 }
+    Resize { serial: u32, edge: u32 }
     BindOutput(Global)
     BindSeat(Global)
     TakePointer
     TakeKeyboard
-    CloseFile { fd: i32 }
     Retire { proxy: Proxy, opcode: u32, since: u32 }
 }
 
@@ -48,15 +52,24 @@ struct State {
     requests: Vec<Request>
     size: (u32, u32)
     windowed_size: (u32, u32)
+    precise: Option<u32> = .None
+    preferred: Option<u32> = .None
     configured: bool = false
-    suspended: bool = false
-    fullscreen: bool = false
+    asked: Option<Shape> = .None
+    shape: Shape = Shape {}
+    framing: bool
+    framed: bool
+    filling: bool = false
     clock: Option<u32> = .None
     outputs: Vec<Output>
     mapped: bool = false
     focused: bool = false
     seat: Option<Seat> = .None
     pointer: Option<Proxy> = .None
+    shaper: Option<Proxy> = .None
+    grip: Grip = .Picture
+    gripped: Vec<u32>
+    closing: bool = false
     keyboard: Option<Proxy> = .None
     relative: Option<Proxy> = .None
     relatives: Option<Proxy> = .None
@@ -66,21 +79,27 @@ struct State {
     enter_serial: u32 = 0
     last_pointer: Option<(f64, f64)> = .None
     held: Vec<u32>
+    taken: Vec<u32>
 }
 
-fn State.new(size: (u32, u32)) -> State {
+fn State.new(size: (u32, u32), framed: bool) -> State {
     State {
         events: Events {
             input: Vec.with_capacity(ROOM)
             callbacks: Vec.with_capacity(ROOM)
             feedback: Vec.with_capacity(ROOM)
             changed: false
+            restyled: false
         }
         requests: Vec.with_capacity(ROOM)
         size
         windowed_size: size
+        framing: framed
+        framed
         outputs: []
+        gripped: []
         held: []
+        taken: []
     }
 }
 
@@ -89,10 +108,11 @@ fn Events.clear(mut events: Events) {
     events.callbacks.clear()
     events.feedback.clear()
     events.changed = false
+    events.restyled = false
 }
 
 fn State.visible(state: State) -> bool {
-    !state.suspended && (!state.mapped || state.outputs.view_of().any({ o => o.entered })) && state.size.0 > 0 && state.size.1 > 0
+    !state.shape.suspended && (!state.mapped || state.outputs.view_of().any({ o => o.entered })) && state.size.0 > 0 && state.size.1 > 0
 }
 
 fn State.can_lock_pointer(state: State) -> bool { state.constraints.is_some() && state.relative.is_some() }
@@ -103,25 +123,30 @@ fn State.retire(mut state: State, proxy: Option<Proxy>, opcode: u32, since: u32)
 
 fn State.unlock(mut state: State) {
     state.retire(state.locked.take(), 0, 1)
-    state.captured = false
+    if state.captured { state.capture(false) }
 }
 
 fn State.release_pointer(mut state: State) {
     state.unlock()
     state.retire(state.relative.take(), 0, 1)
+    state.retire(state.shaper.take(), 0, 1)
     state.retire(state.pointer.take(), POINTER_RELEASE, 3)
-    state.last_pointer = .None
+    state.leave()
 }
 
 fn State.release_keyboard(mut state: State) {
     state.retire(state.keyboard.take(), 0, 3)
     state.held.clear()
+    state.taken.clear()
     if state.focused { state.focus(false) }
 }
 
 fn State.focus(mut state: State, focused: bool) {
     state.focused = focused
-    if !focused { state.held.clear() }
+    if !focused {
+        state.held.clear()
+        state.taken.clear()
+    }
     state.events.input.push(.Window(.Focus(focused)))
 }
 
@@ -139,7 +164,7 @@ fn State.handle(mut state: State, event: Event) {
             if state.enter(output, true) { state.mapped = true }
         }
         .Departed { output } => { let _ = state.enter(output, false) }
-        .Rescaled => state.events.changed = true,
+        .Rescaled(scale) => state.rescale(scale),
         .Called(callback) => state.events.callbacks.push(callback),
         .Clock(clock) => state.clock = .Some(clock),
         .Presented { frame, shown } => state.events.feedback.push(Feedback.of(state.clock, frame, shown)),
@@ -147,16 +172,15 @@ fn State.handle(mut state: State, event: Event) {
         .Configured { serial } => {
             state.requests.push(.Acknowledge { serial })
             state.configured = true
+            state.settle()
         }
-        .Shaped { width, height, fullscreen, suspended } => {
-            let fallback = if fullscreen { state.size } else { state.windowed_size }
-            state.shape((extent(width, fallback.0), extent(height, fallback.1)), fullscreen, suspended)
-        }
+        .Shaped(shape) => state.asked = .Some(shape),
+        .Framed(framed) => state.framing = framed,
         .Closed => state.events.input.push(.Window(.Quit)),
         .Capable { bits } => state.capable(bits),
         .Focused(focused) => { if state.keyboard.is_some() { state.focus(focused) } }
-        .Typed { code, down } => { if state.keyboard.is_some() { state.key(code, down) } }
-        .Keymap { fd } => state.requests.push(.CloseFile { fd }),
+        .Typed { code, down, text } => { if state.keyboard.is_some() { state.key(code, down, text) } }
+        .Keymap { .. } | .Modified(_) | .Colored(_) => (),
         .Turned { dx, dy } => { if state.captured { state.events.input.push(.Look { dx, dy }) } }
         .Captured(captured) => { if state.locked.is_some() { state.capture(captured) } }
         .PointerEntered { .. } | .PointerLeft | .Moved { .. } | .Clicked { .. } | .Scrolled { .. } => {
@@ -188,16 +212,6 @@ fn State.enter(mut state: State, output: aion.vk.Address, entered: bool) -> bool
     true
 }
 
-fn extent(asked: i32, fallback: u32) -> u32 { if asked > 0 { asked.to_u32() } else { fallback } }
-
-priv fn State.shape(mut state: State, size: (u32, u32), fullscreen: bool, suspended: bool) {
-    if !fullscreen && !suspended { state.windowed_size = size }
-    if state.size != size || state.suspended != suspended || state.fullscreen != fullscreen { state.events.changed = true }
-    state.size = size
-    state.suspended = suspended
-    state.fullscreen = fullscreen
-}
-
 fn State.capable(mut state: State, bits: u32) {
     if bits & HAS_KEYBOARD == 0 { state.release_keyboard() }
     if bits & HAS_POINTER == 0 { state.release_pointer() }
@@ -209,7 +223,9 @@ fn State.capture(mut state: State, captured: bool) {
     state.captured = captured
     if captured && state.pointer is .Some(pointer) {
         state.requests.push(.HideCursor { pointer, serial: state.enter_serial })
+        state.grip = .Picture
     }
+    if !captured { state.show_cursor() }
 }
 
 fn State.point(mut state: State, pointer: Proxy, event: Event) {
@@ -217,42 +233,60 @@ fn State.point(mut state: State, pointer: Proxy, event: Event) {
         .PointerEntered { serial, x, y } => {
             state.enter_serial = serial
             state.last_pointer = .Some((x, y))
-            if state.captured { state.requests.push(.HideCursor { pointer, serial }) }
+            if state.captured { return state.requests.push(.HideCursor { pointer, serial }) }
+            state.hover(x, y)
+            state.show_cursor()
         }
         .Moved { x, y } => {
             if !state.can_lock_pointer() && state.last_pointer is .Some(last) {
                 state.events.input.push(.Look { dx: x - last.0, dy: y - last.1 })
             }
             state.last_pointer = .Some((x, y))
+            state.hover(x, y)
         }
-        .Clicked { code, down } => { if button(code) is .Some(b) { state.events.input.push(.Button { button: b, down }) } }
-        .Scrolled { distance } => state.events.input.push(.Wheel { steps: distance / WHEEL_STEP }),
-        _ => state.last_pointer = .None,
+        .Clicked { serial, code, down } => {
+            if if down { state.press(serial, code) } else { state.lift(code) } { return }
+            if button(code) is .Some(b) { state.events.input.push(.Button { button: b, down }) }
+        }
+        .Scrolled { distance } => { if state.grip == .Picture { state.events.input.push(.Wheel { steps: distance / WHEEL_STEP }) } }
+        _ => state.leave(),
     }
 }
 
 fn button(code: u32) -> Option<Button> {
     match code {
-        272 => .Some(.Left),
+        LEFT_BUTTON => .Some(.Left),
         273 => .Some(.Right),
         274 => .Some(.Middle),
         _ => .None,
     }
 }
 
-fn State.key(mut state: State, native: u32, down: bool) {
+fn State.holds(state: State, left: u32, right: u32) -> bool { state.held.view_of().any({ k => k == left || k == right }) }
+
+fn State.shortcut(state: State, key: aion.present.Key) -> Option<aion.present.WindowEvent> {
+    match key {
+        .F11 => .Some(.Fullscreen),
+        .Enter if state.holds(LEFT_ALT, RIGHT_ALT) => .Some(.Fullscreen),
+        .KeyQ if state.holds(LEFT_CONTROL, RIGHT_CONTROL) => .Some(.Quit),
+        _ => .None,
+    }
+}
+
+fn State.key(mut state: State, native: u32, down: bool, text: str) {
     let held = state.held.view_of().any({ k => k == native })
     if down && !held { state.held.push(native) }
     if !down { state.held.retain({ k => k != native }) }
     let key = key_at(native)
-    let shift = state.held.view_of().any({ k => k == LEFT_SHIFT || k == RIGHT_SHIFT })
-    state.events.input.push(.Window(.Key {
-        key
-        native
-        down
-        repeat: down && held
-        text: if down { key_text(key, shift) } else { "" }
-    }))
+    if down && !held && state.shortcut(key) is .Some(event) {
+        state.taken.push(native)
+        return state.events.input.push(.Window(event))
+    }
+    if state.taken.view_of().any({ k => k == native }) {
+        if !down { state.taken.retain({ k => k != native }) }
+        return
+    }
+    state.events.input.push(.Window(.Key { key, native, down, repeat: down && held, text: text.clone() }))
 }
 
 fn Feedback.of(clock: Option<u32>, frame: u64, shown: Option<Shown>) -> Feedback {

@@ -73,6 +73,36 @@ This abbreviated example deliberately contains too few samples for a gate.
 - Give every required workload a unique section. `draws` includes intentionally unsampled draws. `gpuNs` has one entry for **every scheduled whole-frame query**, including failures. Valid readings are positive integer nanoseconds. Record `null` for disjoint, stale, reversed, lost, dropped or unresolved results. Reject zeroes. Report the reason in context.
 - The host sorts valid samples, linearly interpolates at index `(n - 1) × q` and compares without rounding. A per-section count of samples over budget accompanies p50, p95 and p99. One slow section cannot be hidden by many idle frames.
 
+## Games on the engine's player
+
+A development program with [`aion.player.studio`](Player.md#native-programs) already is an adapter. Its action `profile` plays one scene in the window and writes `measurement.json`, so the manifest needs only a target:
+
+```json
+"profile": {
+  "defaultTarget": "desktop",
+  "targets": { "desktop": { "adapter": ["./player", "profile"], "description": "The game in its window" } }
+}
+```
+
+A game whose program `aionios` [writes](Game.md) has no `./player`. Its adapter is `["aionios", "run", "--dev", "--", "profile"]`.
+
+```sh
+aionios profile gpu --scene docks --fps 120 --require-budget -- --demo --frames 600
+```
+
+| Option after `--` | Effect |
+| --- | --- |
+| `--frames N` | Times N frames. Without it 240 |
+| `--demo` | Plays the scene's demo. Without it nobody gives input. A demo that ends before the last frame is refused |
+
+The run draws 60 frames first, which `draws` counts and `gpuNs` leaves out, then the timed ones, then three more so that the last times arrive. Each frame moves the scene one tick, whatever the speed of the display, so two runs draw the same pictures. Keys, controllers and focus do nothing. A window that is closed early gives no measurement, and a window that is hidden waits until it can be seen.
+
+On Linux the time of a frame runs from its first command to its last one and covers the scene, the output transform and the [title bar](Vulkan.md#title-bar), so its scope is `frame`. On macOS it runs from the start of the first pass to the end of the last one and covers the scene and the output transform, so its scope is `frame` too. A graphics chip without times for each pass gives a report that says `none`, and the verdict is `unavailable`. The capability report then names the reason under `gpu_timestamps`.
+
+`context` holds what is not GPU time. `workP95Ms` is how long the program took from the start of a frame until it handed the picture over, and `intervalP50Ms` and `intervalP95Ms` are the times between two frames. `unresolved` counts the frames without a time and `reasons` names why. `details` holds the size of the picture in pixels and under `window` the machine, the version number of the driver (0 on macOS, where the driver belongs to the system and has no number) and the [capability report](Present.md#capability-reports), with the presentation path, the colours and the reason for each feature that is missing.
+
+## Evidence
+
 The host writes `artifacts/profiles/ID/summary.json`. `inspect` verifies the saved measurement's BLAKE3 digest before recalculating. It never starts a renderer or overwrites the first summary. The digest detects accidental edits to the sample file. It does not authenticate a game or attest to the driver's accuracy.
 
 ## Verify the contract

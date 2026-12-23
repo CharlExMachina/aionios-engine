@@ -1,0 +1,200 @@
+namespace aion.vulkan
+
+const OWN_KEYMAPS_ONLY: u32 = 1
+const KEYMAP_TEXT: u32 = 1
+const EVDEV: u32 = 8
+const SPELLING: u64 = 256
+const IGNORED: i32 = 0
+const PLAIN_KEY: i32 = 0
+const COMPOSED: i32 = 2
+const RUBOUT: u8 = 127
+
+shareable extern service Keymaps {
+    fn open(flags: u32) -> aion.vk.Address = "xkb_context_new";
+    fn close(library: aion.vk.Address) = "xkb_context_unref";
+    fn search(library: aion.vk.Address) -> i32 = "xkb_context_include_path_reset_defaults";
+    fn compile(
+        library: aion.vk.Address, @ptr text: [u8], bytes: std.ffi.CSize, format: u32, flags: u32,
+    ) -> aion.vk.Address = "xkb_keymap_new_from_buffer";
+    fn standard(library: aion.vk.Address, names: aion.vk.Address, flags: u32) -> aion.vk.Address = "xkb_keymap_new_from_names";
+    fn let_go(keymap: aion.vk.Address) = "xkb_keymap_unref";
+    fn board(keymap: aion.vk.Address) -> aion.vk.Address = "xkb_state_new";
+    fn drop_board(board: aion.vk.Address) = "xkb_state_unref";
+    fn hold(
+        board: aion.vk.Address, depressed: u32, latched: u32, locked: u32, pressed_group: u32, latched_group: u32, group: u32,
+    ) -> u32 = "xkb_state_update_mask";
+    fn symbol(board: aion.vk.Address, key: u32) -> u32 = "xkb_state_key_get_one_sym";
+    fn spell(board: aion.vk.Address, key: u32, @ptr mut out: [u8], bytes: std.ffi.CSize) -> i32 = "xkb_state_key_get_utf8";
+    fn table(library: aion.vk.Address, locale: aion.vk.Address, flags: u32) -> aion.vk.Address = "xkb_compose_table_new_from_locale";
+    fn drop_table(table: aion.vk.Address) = "xkb_compose_table_unref";
+    fn sequence(table: aion.vk.Address, flags: u32) -> aion.vk.Address = "xkb_compose_state_new";
+    fn drop_sequence(sequence: aion.vk.Address) = "xkb_compose_state_unref";
+    fn feed(sequence: aion.vk.Address, symbol: u32) -> i32 = "xkb_compose_state_feed";
+    fn reset(sequence: aion.vk.Address) = "xkb_compose_state_reset";
+    fn progress(sequence: aion.vk.Address) -> i32 = "xkb_compose_state_get_status";
+    fn result(sequence: aion.vk.Address, @ptr mut out: [u8], bytes: std.ffi.CSize) -> i32 = "xkb_compose_state_get_utf8";
+}
+
+@derive(Copy, Eq, Show)
+struct Mask {
+    depressed: u32 = 0
+    latched: u32 = 0
+    locked: u32 = 0
+    group: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+enum Origin {
+    Untold
+    Compositor
+    System
+    Missing
+}
+
+linear struct Board { at: aion.vk.Address }
+
+linear struct Sequence { at: aion.vk.Address }
+
+linear struct Letters {
+    file: std.os.Fd
+    format: u32
+    bytes: u64
+}
+
+linear struct Typist {
+    library: aion.vk.Address
+    locale: str
+    origin: Origin
+    news: bool
+    unread: Vec<Letters>
+    boards: Vec<Board>
+    sequences: Vec<Sequence>
+}
+
+fn Board.free(move board: Board) needs { Keymaps } {
+    let Board { at } = board
+    Keymaps.drop_board(at)
+}
+
+fn Sequence.free(move sequence: Sequence) needs { Keymaps } {
+    let Sequence { at } = sequence
+    Keymaps.drop_sequence(at)
+}
+
+fn Letters.close(move letters: Letters) needs { std.sys.Fs } {
+    let Letters { file, .. } = letters
+    std.sys.Fs.close_quiet(move file)
+}
+
+fn Letters.compile(letters: Letters, library: aion.vk.Address) -> aion.vk.Address needs { Keymaps, std.sys.Fs } {
+    if letters.format != KEYMAP_TEXT { return aion.vk.Address {} }
+    let text = std.sys.Fs.read_exact_at(letters.file, 0, letters.bytes) catch {
+        std.sys.IoError { .. } => { return aion.vk.Address {} }
+    }
+    Keymaps.compile(library, text, size(letters.bytes), KEYMAP_TEXT, 0)
+}
+
+fn locale() -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) && !value.is_empty() { return value }
+    }
+    "C"
+}
+
+fn Typist.open(locale: str) -> Typist needs { Keymaps } {
+    Typist {
+        library: Keymaps.open(OWN_KEYMAPS_ONLY)
+        locale: locale.clone()
+        origin: .Untold
+        news: false
+        unread: Vec.new_linear()
+        boards: Vec.new_linear()
+        sequences: Vec.new_linear()
+    }
+}
+
+fn Typist.compose(mut typist: Typist) needs { Keymaps, aion.vk.Memory } {
+    let words = aion.vk.Stack.new(typist.locale.len() + TEXT_BYTES)
+    let table = Keymaps.table(typist.library, words.text(typist.locale), 0)
+    words.free()
+    if table.raw != 0 {
+        typist.sequences.push_linear(Sequence { at: Keymaps.sequence(table, 0) })
+        Keymaps.drop_table(table)
+    }
+}
+
+fn Typist.close(move typist: Typist) needs { Keymaps, std.sys.Fs } {
+    let Typist { library, unread, boards, sequences, .. } = typist
+    unread.drain_with() { move letters => letters.close() }
+    sequences.drain_with() { move sequence => sequence.free() }
+    boards.drain_with() { move board => board.free() }
+    Keymaps.close(library)
+}
+
+fn Typist.follow(mut typist: Typist, move event: Event) -> Event needs { Keymaps, aion.vk.Memory, std.sys.Fs } {
+    match event {
+        .Keymap { fd, format, bytes } => {
+            typist.forget()
+            typist.unread.push_linear(Letters { file: std.os.from_raw(fd), format, bytes: bytes.to_u64() })
+            if typist.origin != .Untold { typist.learn() }
+        }
+        .Modified(mask) => typist.modify(mask),
+        .Focused(focused) => {
+            if focused && typist.origin == .Untold {
+                typist.compose()
+                typist.learn()
+            }
+            typist.rest()
+        }
+        .Typed { code, down: true, .. } => return .Typed { code, down: true, text: typist.text(code) },
+        _ => (),
+    }
+    event
+}
+
+fn Typist.forget(mut typist: Typist) needs { std.sys.Fs } {
+    std.mem.replace(mut typist.unread, Vec.new_linear()).drain_with() { move letters => letters.close() }
+}
+
+fn Typist.learn(mut typist: Typist) needs { Keymaps, std.sys.Fs } {
+    let keymap = aion.vk.Address {}
+    for letters in typist.unread.view_linear() { keymap = letters.compile(typist.library) }
+    typist.forget()
+    typist.origin = .Compositor
+    if keymap.raw == 0 {
+        let _ = Keymaps.search(typist.library)
+        keymap = Keymaps.standard(typist.library, aion.vk.Address {}, 0)
+        typist.origin = if keymap.raw == 0 { .Missing } else { .System }
+    }
+    std.mem.replace(mut typist.boards, Vec.new_linear()).drain_with() { move board => board.free() }
+    if keymap.raw != 0 {
+        typist.boards.push_linear(Board { at: Keymaps.board(keymap) })
+        Keymaps.let_go(keymap)
+    }
+    typist.rest()
+    typist.news = true
+}
+
+fn Typist.modify(typist: Typist, mask: Mask) needs { Keymaps } {
+    for board in typist.boards.view_linear() {
+        let _ = Keymaps.hold(board.at, mask.depressed, mask.latched, mask.locked, 0, 0, mask.group)
+    }
+}
+
+fn Typist.rest(typist: Typist) needs { Keymaps } { for sequence in typist.sequences.view_linear() { Keymaps.reset(sequence.at) } }
+
+fn Typist.text(typist: Typist, code: u32) -> str needs { Keymaps } {
+    let letters: [u8; 256] = [0; 256]
+    for board in typist.boards.view_linear() {
+        let _ = Keymaps.spell(board.at, code + EVDEV, mut letters, size(SPELLING))
+        for sequence in typist.sequences.view_linear() {
+            if Keymaps.feed(sequence.at, Keymaps.symbol(board.at, code + EVDEV)) == IGNORED { continue }
+            let progress = Keymaps.progress(sequence.at)
+            if progress == PLAIN_KEY { continue }
+            letters[0] = 0
+            if progress == COMPOSED { let _ = Keymaps.result(sequence.at, mut letters, size(SPELLING)) }
+        }
+    }
+    if letters[0] < ' ' || letters[0] == RUBOUT { return "" }
+    terminated(letters)
+}

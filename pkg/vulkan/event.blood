@@ -15,9 +15,18 @@ const POINTER: u64 = 12
 const KEYBOARD: u64 = 13
 const RELATIVE: u64 = 14
 const LOCKED: u64 = 15
+const SCALE: u64 = 16
+const DECORATION: u64 = 17
+const COLORS: u64 = 18
+const COLOR_FEEDBACK: u64 = 19
+const PREFERRED: u64 = 20
+const INFORMATION: u64 = 21
+const DESCRIBED: u64 = 22
 const KIND_BITS: u32 = 8
 
+const MAXIMIZED: u32 = 1
 const FULLSCREEN: u32 = 2
+const ACTIVATED: u32 = 4
 const SUSPENDED: u32 = 9
 const WHEEL_STEP: f64 = 15.0
 
@@ -64,6 +73,13 @@ struct Shown {
     flags: u32
 }
 
+@derive(Copy, Eq, Show)
+enum Rescale {
+    Precise(u32)
+    Surface { factor: u32 }
+    Output { name: u32, factor: u32 }
+}
+
 @derive(Eq, Show)
 enum Event {
     Offered { global: Global, interface: str }
@@ -71,25 +87,28 @@ enum Event {
     OutputChanged { name: u32 }
     Entered { output: aion.vk.Address }
     Departed { output: aion.vk.Address }
-    Rescaled
+    Rescaled(Rescale)
     Called(Callback)
     Clock(u32)
     Presented { frame: u64, shown: Option<Shown> }
     Pinged { serial: u32 }
     Configured { serial: u32 }
-    Shaped { width: i32, height: i32, fullscreen: bool, suspended: bool }
+    Shaped(Shape)
+    Framed(bool)
     Closed
     Capable { bits: u32 }
     PointerEntered { serial: u32, x: f64, y: f64 }
     PointerLeft
     Moved { x: f64, y: f64 }
-    Clicked { code: u32, down: bool }
+    Clicked { serial: u32, code: u32, down: bool }
     Scrolled { distance: f64 }
     Turned { dx: f64, dy: f64 }
-    Keymap { fd: i32 }
+    Keymap { fd: i32, format: u32, bytes: u32 }
+    Modified(Mask)
     Focused(bool)
-    Typed { code: u32, down: bool }
+    Typed { code: u32, down: bool, text: str }
     Captured(bool)
+    Colored(Color)
 }
 
 fn Slot.word(slot: Slot, index: u64) -> u32 { (slot.args[index] & 0xFFFF_FFFF).to_u32() }
@@ -110,7 +129,7 @@ fn Slot.states(slot: Slot, wanted: u32) -> bool {
 
 fn Slot.finished(slot: Slot) -> bool {
     let kind = slot.tag & 255
-    kind == DISPLAYED || kind == VACATED || kind == FEEDBACK && slot.opcode != 0
+    kind == DISPLAYED || kind == VACATED || kind == FEEDBACK && slot.opcode != 0 || kind == INFORMATION && slot.opcode == 0
 }
 
 fn Slot.event(slot: Slot) -> Option<Event> {
@@ -122,10 +141,12 @@ fn Slot.event(slot: Slot) -> Option<Event> {
             interface: terminated(slot.text)
         }),
         (REGISTRY, 1) => .Some(.Withdrawn { name: slot.word(0) }),
-        (OUTPUT, 1) | (OUTPUT, 3) => .Some(.OutputChanged { name: about.to_u32() }),
+        (OUTPUT, 1) => .Some(.OutputChanged { name: about.to_u32() }),
+        (OUTPUT, 3) => .Some(.Rescaled(.Output { name: about.to_u32(), factor: slot.word(0) })),
         (SURFACE, 0) => .Some(.Entered { output: object }),
         (SURFACE, 1) => .Some(.Departed { output: object }),
-        (SURFACE, 2) | (SURFACE, 3) => .Some(.Rescaled),
+        (SURFACE, 2) => .Some(.Rescaled(.Surface { factor: slot.word(0) })),
+        (SCALE, _) => .Some(.Rescaled(.Precise(slot.word(0)))),
         (DISPLAYED, _) => .Some(.Called(.Display { frame: about })),
         (VACATED, _) => .Some(.Called(.Capacity { attempt: about })),
         (PRESENTATION, _) => .Some(.Clock(slot.word(0))),
@@ -141,25 +162,52 @@ fn Slot.event(slot: Slot) -> Option<Event> {
         (FEEDBACK, 2) => .Some(.Presented { frame: about, shown: .None }),
         (SHELL, _) => .Some(.Pinged { serial: slot.word(0) }),
         (SHELL_SURFACE, _) => .Some(.Configured { serial: slot.word(0) }),
-        (TOPLEVEL, 0) => .Some(.Shaped {
+        (TOPLEVEL, 0) => .Some(.Shaped(Shape {
             width: slot.signed(0)
             height: slot.signed(1)
             fullscreen: slot.states(FULLSCREEN)
             suspended: slot.states(SUSPENDED)
-        }),
+            maximized: slot.states(MAXIMIZED)
+            active: slot.states(ACTIVATED)
+        })),
         (TOPLEVEL, 1) => .Some(.Closed),
+        (DECORATION, _) => .Some(.Framed(slot.word(0).to_u64() != SERVER_SIDE)),
         (SEAT, 0) => .Some(.Capable { bits: slot.word(0) }),
         (POINTER, 0) => .Some(.PointerEntered { serial: slot.word(0), x: slot.fixed(2), y: slot.fixed(3) }),
         (POINTER, 1) => .Some(.PointerLeft),
         (POINTER, 2) => .Some(.Moved { x: slot.fixed(1), y: slot.fixed(2) }),
-        (POINTER, 3) => .Some(.Clicked { code: slot.word(2), down: slot.word(3) == 1 }),
+        (POINTER, 3) => .Some(.Clicked { serial: slot.word(0), code: slot.word(2), down: slot.word(3) == 1 }),
         (POINTER, 4) => if slot.word(1) == 0 { .Some(.Scrolled { distance: slot.fixed(2) }) } else { .None },
         (RELATIVE, _) => .Some(.Turned { dx: slot.fixed(4), dy: slot.fixed(5) }),
-        (KEYBOARD, 0) => .Some(.Keymap { fd: slot.signed(1) }),
+        (KEYBOARD, 0) => .Some(.Keymap { format: slot.word(0), fd: slot.signed(1), bytes: slot.word(2) }),
         (KEYBOARD, 1) => .Some(.Focused(true)),
         (KEYBOARD, 2) => .Some(.Focused(false)),
-        (KEYBOARD, 3) => .Some(.Typed { code: slot.word(2), down: slot.word(3) == 1 }),
+        (KEYBOARD, 3) => .Some(.Typed { code: slot.word(2), down: slot.word(3) == 1, text: "" }),
+        (KEYBOARD, 4) => .Some(.Modified(Mask {
+            depressed: slot.word(1)
+            latched: slot.word(2)
+            locked: slot.word(3)
+            group: slot.word(4)
+        })),
         (LOCKED, n) => .Some(.Captured(n == 0)),
+        _ => if slot.color(about) is .Some(color) { .Some(.Colored(color)) } else { .None },
+    }
+}
+
+fn Slot.color(slot: Slot, round: u64) -> Option<Color> {
+    match (slot.tag & 255, slot.opcode) {
+        (COLORS, 0) => .Some(.Intent(slot.word(0))),
+        (COLORS, 1) => .Some(.Skill(slot.word(0))),
+        (COLORS, 2) => .Some(.Curve(slot.word(0))),
+        (COLORS, 3) => .Some(.Primaries(slot.word(0))),
+        (COLORS, _) => .Some(.Complete),
+        (COLOR_FEEDBACK, _) => .Some(.Preferred),
+        (PREFERRED, 0) | (DESCRIBED, 0) => .Some(.Failed { round, reason: terminated(slot.text) }),
+        (PREFERRED, _) => .Some(.Ready { round, own: false }),
+        (DESCRIBED, _) => .Some(.Ready { round, own: true }),
+        (INFORMATION, 0) => .Some(.Told { round }),
+        (INFORMATION, 6) => .Some(.White { round, nits: slot.word(2) }),
+        (INFORMATION, 8) => .Some(.Peak { round, nits: slot.word(1) }),
         _ => .None,
     }
 }
