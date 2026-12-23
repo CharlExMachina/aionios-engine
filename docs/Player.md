@@ -71,17 +71,15 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched(theater.windows())` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn(theater.easels())` |
 | `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped(rack)` |
-| `aion.player.screen.Pads` | `aion.player.pads.Held(shelf.pads())` | `aion.player.pads.Held(shelf.pads())` |
+| `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-On macOS one bundle holds them all, apart from the controllers. `aion.player.metal.Stage` is the window, the pictures and the sound. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
+On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the pictures, the sound and the controllers. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
     provide { aion.mac.Live, aion.player.speakers.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, std.tasks.PoolTasks } {
         provide { aion.gamepad.Apple } {
-            let shelf = aion.player.pads.Shelf.new()
-            defer shelf.close()
-            provide { aion.player.metal.Stage, aion.player.pads.Held(shelf.pads()) } { aion.player.native.run(scenes, stage, std.os.args()) }
+            provide { aion.player.metal.Stage } { aion.player.native.run(scenes, stage, std.os.args()) }
         }
     }
 }
@@ -96,8 +94,6 @@ A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs th
 On Linux a layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. The outer block provides `aion.vulkan.Production`, `aion.gamepad.Linux`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
 
 ```blood
-let shelf = aion.player.pads.Shelf.new()
-defer shelf.close()
 let desk = aion.player.speakers.Stream.desk()
 defer aion.player.speakers.Stream.clear(desk)
 scope {
@@ -106,7 +102,7 @@ scope {
     let rack = aion.player.speakers.Rack.new(desk)
     defer rack.close()
     provide {
-        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held(shelf.pads()),
+        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held,
         aion.player.speakers.Piped(rack),
     } { aion.player.native.run(scenes, stage, std.os.args()) }
 }
