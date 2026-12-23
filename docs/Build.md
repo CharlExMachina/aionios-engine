@@ -35,6 +35,14 @@ A dev page of the [web player](WebPlayer.md) appends ` (debug)` to its title and
 
 Its device line is what a browser tells: the memory from `navigator.deviceMemory` as a lower bound, and the renderer from `WEBGL_debug_renderer_info`. The model and the CPU are `unknown`, because a browser never gives them. [label.blood](../pkg/web/label.blood) asks `Kind`, and the packager provides the kind, so a production module holds none of it. The button that records a take is in [record.blood](../pkg/web/record.blood). It needs `Dev`, and only the wrapper of a dev build calls it.
 
+## Native player
+
+A development program with [`aion.player.studio`](Player.md#native-programs) shows the label at the bottom right of the picture: the name of the build, then the machine. On Linux it reads for example `Debug build · my game · X670E Taichi · ≥ 93.37 GB RAM · CPU AMD Ryzen 9 7950X 16-Core Processor · GPU AMD Radeon RX 7900 XTX (RADV NAVI31)`. The model comes from the firmware, the memory from `/proc/meminfo` as a lower bound, because the kernel leaves out what it keeps for itself, the CPU from `/proc/cpuinfo` and the GPU from the driver. A value that the system does not tell is `unknown`.
+
+The label is part of the scene that [aion.player.hud](../pkg/player-hud/label.blood) draws, so it looks the same on every system. It grows with the picture and breaks between words when the window is narrow. Takes, stills and movies do not have it. The machine comes from `aion.player.screen.Watch.gear`, which only the layers of a development build answer. The label names the build alone where `gear` answers `.None`, as on macOS.
+
+A window of [`aion.vulkan.Host`](Vulkan.md) draws a game's own meshes and has no such scene. It prints the label on standard error.
+
 ## Last run
 
 `aion.build.debug.run.Store` keeps the run a developer just played, so an agent can read it later from a fixed path. Every function of it needs `Dev`, so a production build cannot reach it.

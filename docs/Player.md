@@ -51,7 +51,7 @@ The diary is a type parameter of `Scenes`, so a production entry holds no record
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
 
 A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, wishes, job)` is the only function that takes one:
 
@@ -81,14 +81,14 @@ Neither package names a platform. They ask for these services, and the program p
 
 | Service | macOS | Linux |
 | --- | --- | --- |
-| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.player.Vulkan` |
-| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.player.Shown(theater.windows())` |
-| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched(theater.windows())` |
-| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn(theater.easels())` |
-| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped(desk.sink())` |
+| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.layers.Vulkan` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.layers.Shown` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.layers.Watched` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.layers.Drawn` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped` |
 | `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the pictures, the sound and the controllers. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
+One bundle for each system holds them all. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures, the sound and the controllers. A bundle opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
@@ -106,31 +106,27 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
 }
 ```
 
-The outer blocks name the parts of macOS that the bundle calls: AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live`, Game Controller in `aion.gamepad.Apple`. A layer that opens and closes something can only use the system's functions from a block around it. So the bundle stands inside them, and `aion.gamepad.Apple` inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
-
-A development program provides `aion.build.debug.Debug`, `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple` around `aion.player.metal.Studio`, which is `Stage` with the layers for `Watch` and `Easels`.
-
-A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
-
-On Linux a layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. The outer block provides `aion.vulkan.Production`, `aion.gamepad.Linux`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+The same program for Linux:
 
 ```blood
-let desk = aion.player.speakers.Stream.desk()
-defer aion.player.speakers.Stream.clear(desk)
-scope {
-    let sound = fork { aion.player.speakers.Stream.work(desk) }
-    defer sound.join_ok()
-    provide {
-        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held,
-        aion.player.speakers.Piped(desk.sink()),
-    } {
-        let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
-        if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+pub fn main() -> u8 fails { aion.objc.OffMainThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
+        aion.fatal.guard(my.game.ENGINE)
+        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
+            provide { aion.vulkan.player.Stage } {
+                let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
+                if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+            }
+        }
     }
 }
 ```
 
-A development program for Linux provides `aion.build.debug.Debug`, `aion.vulkan.Development` and the layers for `Watch` and `Easels` as well. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` and `blood test` use as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them.
+The outer blocks name the parts of the system that the bundle calls. On macOS these are AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live` and Game Controller in `aion.gamepad.Apple`. On Linux they are Vulkan and Wayland in `aion.vulkan.Production`, the device files of the controllers in `aion.gamepad.Linux` and ALSA in `aion.player.speakers.Wired`. A layer that opens and closes something can only use the system's functions from a block around it, so the bundle stands inside them. `aion.gamepad.Apple` stands inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
+
+A development program provides `aion.build.debug.Debug` and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`.
+
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` and `blood test` use as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a Linux game without sound provides `aion.vulkan.layers.Vulkan`, `aion.vulkan.layers.Shown` and its own `Speakers` instead of the bundle, and then never asks for ALSA.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
@@ -143,7 +139,7 @@ A Linux game ships two programs. The player sees the first and never the second.
 | `bin/<game>` | The starter |
 | `libexec/<game>/player` | The game |
 
-The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
+A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
 1. It decides whether to stay behind the game and [tell how it ended](Fatal.md#linux). A start from a menu or a store launcher does that, and a start from a terminal does not. A starter that stays goes on with the next steps in a child.
 2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
@@ -155,7 +151,7 @@ When a library is missing or too old it names it on standard error, with the sys
 
 It writes the same message to `Aionios/<game>/start.log` in `XDG_STATE_HOME`, or in `~/.local/state` without that variable. The file holds the last failed start. A start that works leaves it alone.
 
-A game that is started from an icon has no terminal, so nobody would read standard error. When standard error is no terminal and `WAYLAND_DISPLAY` or `DISPLAY` is set, the starter shows the message with the path of the file, and exits when the person closes it. It asks `kdialog`, then `zenity`, then `notify-send`, and stops at the first that runs. The first two can fail for the reason that the game does: `kdialog` is linked to `libwayland-client`, and `zenity` to `libvulkan` as well. The starter links neither, so it can always write the file.
+A game that is started from an icon has no terminal, so nobody would read standard error. When standard error is no terminal and `WAYLAND_DISPLAY` or `DISPLAY` is set, the starter shows the message with the path of the file, and exits when the person closes it. It asks `kdialog`, then `zenity`, then `notify-send`, and stops at the first that runs. The first two can fail for the reason that the game does: `kdialog` is linked to `libwayland-client` and `libxkbcommon`, and `zenity` to `libvulkan` as well. The starter links neither, so it can always write the file.
 
 A game has a small package for its starter:
 
@@ -219,7 +215,7 @@ The player goes on without a controller it cannot read. It prints the reason on 
 
 ### Heads-up display
 
-A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Otherwise [aion.player.hud](../pkg/player-hud/page.blood) draws the labels, the touch controls and the recording badge. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
+A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Otherwise [aion.player.hud](../pkg/player-hud/page.blood) draws the labels, the touch controls, the recording badge and the [label of a development build](Build.md#native-player). Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). `Pen` in the same package writes a line at an exact size for the [title bar](Vulkan.md#title-bar) of a Linux window. To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
 
 ### Sound
 
@@ -227,6 +223,6 @@ A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Oth
 
 - On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
 - A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
-- On Linux, a thread of its own writes to ALSA's `default` device and may wait for it. The thread that advances the scene only puts blocks into a queue of 24, so a device that blocks or was suspended never holds up a frame, and a slow frame is bridged by what is queued. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. An underrun is recovered once, and the device then collects those frames again. When the player ends, the thread first plays what is queued. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
+- On Linux, the player hands each block to ALSA's `default` device as soon as the scene has made it, and never waits for the device. What the device has no room for stays in a queue of 24 blocks (256 ms) and goes first the next time. So a device that takes nothing never holds up a frame, and a full queue is reported once. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. After an underrun or a suspend the player prepares the device once, and the device then collects those frames again. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
 - The device opens while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.
 - Without a working device the player prints the reason once and goes on without sound.

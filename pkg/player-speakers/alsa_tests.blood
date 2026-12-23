@@ -1,40 +1,48 @@
 namespace aion.player.speakers
 
 service Deck {
-    fn answer(written: [i64], recovered: i32)
+    fn answer(written: [i64], prepared: i32)
+    fn block(blocked: bool)
     fn heard() -> Vec<f32>
     fn acts() -> Vec<str>
 }
 
 struct Reel {
     answers: Vec<i64>
-    recovered: i32
+    prepared: i32
+    blocked: bool
     heard: Vec<f32>
     acts: Vec<str>
 }
 
 layer Tape: Pcm, Deck {
-    let state: std.sync.Shared<std.sync.Mutex<Reel>> = std.sync.Shared.new_mutex(Reel { answers: [], recovered: 0, heard: [], acts: [] })
-    fn answer(written: [i64], recovered: i32) {
+    let state: std.sync.Shared<std.sync.Mutex<Reel>> = std.sync.Shared.new_mutex(Reel { answers: [], prepared: 0, blocked: false, heard: [], acts: [] })
+    fn answer(written: [i64], prepared: i32) {
         state.with_mutex() { mut r =>
             r.answers = written.to_vec()
-            r.recovered = recovered
+            r.prepared = prepared
         }
     }
+    fn block(blocked: bool) { state.with_mutex() { mut r => r.blocked = blocked } }
     fn heard() -> Vec<f32> { state.with_mutex() { mut r => std.mem.replace(mut r.heard, []) } }
     fn acts() -> Vec<str> { state.with_mutex() { mut r => std.mem.replace(mut r.acts, []) } }
     fn open() -> u64 { 7 }
     fn write(_pcm: u64, stereo: [f32]) -> i64 {
         state.with_mutex() { mut r =>
-            let written = r.answers.remove(0) catch { std.NotFound => (stereo.len() / 2).to_i64() }
-            for i in 0..std.num.max(written, 0).to_u64() { r.heard.push(stereo[2 * i]) }
+            if r.blocked { return BUSY }
+            let frames = (stereo.len() / 2).to_i64()
+            let written = std.num.min(r.answers.remove(0) catch { std.NotFound => frames }, frames)
+            for i in 0..std.num.max(written, 0).to_u64() {
+                assert stereo[2 * i] == stereo[2 * i + 1]
+                r.heard.push(stereo[2 * i])
+            }
             written
         }
     }
-    fn recover(_pcm: u64, code: i32) -> i32 {
+    fn prepare(_pcm: u64) -> i32 {
         state.with_mutex() { mut r =>
-            r.acts.push("recover $code")
-            r.recovered
+            r.acts.push("prepare")
+            r.prepared
         }
     }
     fn close(pcm: u64) { state.with_mutex() { mut r => r.acts.push("close $pcm") } }
@@ -42,184 +50,134 @@ layer Tape: Pcm, Deck {
 
 fn ramp(from: u64, count: u64) -> Vec<f32> { [(from + i).to_f32() for i in 0..count] }
 
-fn played(blocks: [(u64, Vec<f32>)], turned: u64 = 0, pcm: u64 = 7) needs { Pcm } fails { aion.player.audio.Refused } {
-    let epoch = std.sync.Shared.new_atomic<u64>(turned)
-    let stream = Stream { pcm, blocks: std.sync.Channel.new(blocks.len()), epoch }
-    defer stream.close()
-    for (of, samples) in blocks {
-        let block = aion.player.audio.Block { epoch: of, used: samples.len() }
-        for i in 0..samples.len() { block.samples[i] = samples[i] }
-        let _ = stream.blocks.try_send(block)
-    }
-    stream.blocks.close()
-    stream.play()?
+fn swept(samples: [f32]) needs { Pcm } fails { aion.player.audio.Refused } {
+    let backlog = Backlog.new()
+    assert backlog.add(samples)
+    while backlog.held > 0 { backlog.pour(7)? }
 }
 
 test "a device that takes a few frames at a time hears every frame once" {
     provide { Tape } {
-        Deck.answer([100, 300], 0)
-        played([(0, ramp(0, 512)), (0, ramp(512, 34))])?
+        Deck.answer([100, BUSY, 0, 300], 0)
+        swept(ramp(0, 546))?
         assert Deck.heard() == ramp(0, 546)
     }
 }
 
-test "an underrun is recovered once and a device that is gone ends the output" {
+test "frames keep their order when the queue goes round" {
     provide { Tape } {
-        for (written, recovered, reason) in [
-            ([-32i64, 4], 0i32, ""),
-            ([-19, 0], -19, "ALSA function 'snd_pcm_recover' failed with error '"),
-            ([-32, -19], 0, "ALSA function 'snd_pcm_writei' failed with error '"),
-            ([0, 0], 0, "audio device accepted no frames"),
-        ] {
-            Deck.answer(written, recovered)
-            let outcome = try played([(0, ramp(0, 4))])
-            if outcome is .Err(problem) {
-                assert reason != "" && problem.reason.starts_with(reason)
-            } else {
-                assert reason == "" && Deck.heard() == ramp(0, 4) && Deck.acts().contains("recover -32")
-            }
+        let backlog = Backlog.new()
+        for round in 0..5 {
+            Deck.answer([1_000, BUSY], 0)
+            assert backlog.add(ramp(round * 7_000, 7_000))
+            backlog.pour(7)?
+            assert backlog.held == 6_000
+            backlog.pour(7)?
+            assert backlog.held == 0 && Deck.heard() == ramp(round * 7_000, 7_000)
         }
+        assert backlog.add(ramp(0, ROOM)) && !backlog.add(ramp(0, 1))
     }
 }
 
-test "a new scene drops what the old one queued" {
+test "an underrun or a suspended device is prepared once and one that is gone ends the output" {
     provide { Tape } {
-        played([(0, ramp(0, 512)), (1, ramp(9_000, 3)), (0, ramp(0, 7)), (1, ramp(9_003, 2))], 1)?
-        assert Deck.heard() == ramp(9_000, 5)
+        for (written, prepared, acts, reason) in [
+            ([UNDERRUN, 4], 0i32, 1u64, ""),
+            ([SUSPENDED, 4], 0, 1, ""),
+            ([UNDERRUN, BUSY], 0, 1, ""),
+            ([UNDERRUN, 4], -19, 1, "ALSA function 'snd_pcm_prepare' failed with error '"),
+            ([UNDERRUN, UNDERRUN], 0, 1, "ALSA function 'snd_pcm_writei' failed with error '"),
+            ([-19i64, 4], 0, 0, "ALSA function 'snd_pcm_writei' failed with error '"),
+        ] {
+            Deck.answer(written, prepared)
+            let outcome = try swept(ramp(0, 4))
+            assert Deck.acts().len() == acts
+            if outcome is .Err(problem) {
+                assert reason != "" && problem.reason.starts_with(reason) && Deck.heard().is_empty()
+            } else {
+                assert reason == "" && Deck.heard() == ramp(0, 4)
+            }
+        }
     }
 }
 
 test "the game never waits for the device and a full queue is told once" {
     provide { Tape, std.sys.Stdio.Capture } {
-        let desk = Stream.desk()
-        defer Stream.clear(desk)
-        provide { Piped(desk.sink()) } {
+        provide { Piped } {
+            Deck.block(true)
             aion.player.audio.Speakers.open()?
             aion.player.audio.Speakers.commit(24, 120, [])?
             assert std.sys.Stdio.Capture.stderr_text()? == ""
             aion.player.audio.Speakers.commit(120, 120, [])?
+            aion.player.audio.Speakers.commit(140, 120, [])?
+            assert Deck.heard().is_empty() && std.sys.Stdio.Capture.stderr_text()? == FULL
+            Deck.block(false)
+            aion.player.audio.Speakers.commit(141, 120, [])?
+            assert Deck.heard().len() <= ROOM + 400 && std.sys.Stdio.Capture.stderr_text()? == FULL
         }
-        assert Deck.heard().is_empty() && std.sys.Stdio.Capture.stderr_text()? == FULL
     }
 }
 
-service Gate {
-    fn reached()
-    fn free()
-}
-
-layer Stuck: Pcm, Gate {
-    let entered: std.sync.Shared<std.sync.Latch> = std.sync.Shared.new(std.sync.Latch.new(1))
-    let freed: std.sync.Shared<std.sync.Latch> = std.sync.Shared.new(std.sync.Latch.new(1))
-    fn reached() { entered.with() { latch => latch.wait() } }
-    fn free() { freed.with() { latch => latch.count_down() } }
-    fn open() -> u64 { 7 }
-    fn write(_pcm: u64, stereo: [f32]) -> i64 {
-        entered.with() { latch => if !latch.try_wait() { latch.count_down() } }
-        freed.with() { latch => latch.wait() }
-        (stereo.len() / 2).to_i64()
-    }
-    fn recover(_pcm: u64, code: i32) -> i32 { code }
-    fn close(_pcm: u64) {}
-}
-
-test "a device that blocks holds up its own thread and not the game" {
-    provide { Stuck, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
-        let desk = Stream.desk()
-        defer Stream.clear(desk)
-        scope {
-            let sound = fork { Stream.work(desk) }
-            defer sound.join_ok()
-            provide { Piped(desk.sink()) } {
-                aion.player.audio.Speakers.open()?
-                aion.player.audio.Speakers.commit(1, 120, [])?
-                Gate.reached()
-                aion.player.audio.Speakers.commit(20, 120, [])?
-                aion.player.audio.Speakers.reset()
-                aion.player.audio.Speakers.commit(1, 120, [])?
-                Gate.free()
-                aion.player.audio.Speakers.close()
-            }
+test "a new scene drops what the old one queued" {
+    provide { Tape, std.sys.Stdio.Null } {
+        provide { Piped } {
+            Deck.block(true)
+            aion.player.audio.Speakers.open()?
+            aion.player.audio.Speakers.commit(20, 120, [])?
+            aion.player.audio.Speakers.reset()
+            Deck.block(false)
+            aion.player.audio.Speakers.commit(2, 120, [])?
+            assert Deck.heard().len() == 2 * 400
         }
-        assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
-test "a line plays all it was given before its device closes and can open again" {
-    provide { Tape, std.sys.Stdio.Capture } {
-        let desk = Stream.desk()
-        defer Stream.clear(desk)
-        provide { Piped(desk.sink()) } {
+test "the speakers close with their block and can open again within it" {
+    provide { Tape, std.sys.Stdio.Null } {
+        provide { Piped } {
             for _ in 0..2 {
                 aion.player.audio.Speakers.open()?
                 aion.player.audio.Speakers.commit(12, 120, [])?
+                assert Deck.heard().len() == 12 * 400 && Deck.acts().is_empty()
                 aion.player.audio.Speakers.close()
-                let stream = desk.recv()?
-                defer stream.close()
-                stream.play()?
+                assert Deck.acts() == ["close 7"]
             }
+            aion.player.audio.Speakers.open()?
         }
-        assert Deck.heard().len() == 2 * 12 * 400 && Deck.acts() == ["close 7", "close 7"]
+        assert Deck.acts() == ["close 7"]
     }
 }
 
-test "a device that is gone is told by its thread and then to the game" {
+test "the game hears the reason when a device goes away" {
     provide { Tape, std.sys.Stdio.Capture } {
-        let desk = Stream.desk()
-        defer Stream.clear(desk)
-        provide { Piped(desk.sink()) } {
+        provide { Piped } {
             aion.player.audio.Speakers.open()?
             aion.player.audio.Speakers.commit(1, 120, [])?
-            desk.close()
-            Deck.answer([-19], -19)
-            Stream.work(desk)
-            assert Deck.acts() == ["recover -19", "close 7"]
-            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Speaker output failed. ALSA function 'snd_pcm_recover' failed")
+            Deck.answer([-19], 0)
             let outcome: Result<(), aion.player.audio.Refused> = try { aion.player.audio.Speakers.commit(2, 120, [])? }
-            assert outcome is .Err(problem) && problem.reason == "speaker stream closed"
+            assert outcome is .Err(problem) && problem.reason.starts_with("ALSA function 'snd_pcm_writei' failed with error '")
         }
+        assert Deck.acts() == ["close 7"] && std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
 layer Hush: Pcm {
     fn open() -> u64 { 7 }
     fn write(_pcm: u64, stereo: [f32]) -> i64 { std.num.min(stereo.len() / 2, 100).to_i64() }
-    fn recover(_pcm: u64, code: i32) -> i32 { code }
+    fn prepare(_pcm: u64) -> i32 { 0 }
     fn close(_pcm: u64) {}
 }
 
 @budget(max_heap_allocs: 0)
-fn streamed(
-    mut line: Line,
-    stream: Stream,
-    mut sink: aion.player.audio.Sink,
-    mut stereo: [f32],
-) needs { Pcm, std.sys.Stdio } fails { aion.player.audio.Refused } {
-    for tick in 49..249 {
-        line.commit(tick, 120, [])?
-        assert stream.pour(mut sink, mut stereo)?
-    }
+fn streamed(mut line: Line) needs { Pcm, std.sys.Stdio } fails { aion.player.audio.Refused } {
+    for tick in 1..201 { line.commit(tick, 120, [])? }
 }
 
-test "streaming to a device allocates nothing once the queue has grown" {
+test "streaming to a device allocates nothing" {
     provide { Hush, std.sys.Stdio.Capture } {
-        let desk = Stream.desk()
-        defer Stream.clear(desk)
-        let held = Rack.new(desk.sink())
-        defer Rack.close(held)
-        held.with_try() { mut rack => rack.open()? }
-        let stream = desk.recv()?
-        defer stream.close()
-        let sink = aion.player.audio.Sink.new()
-        let stereo: [f32; 1_024] = [0.0; 1_024]
-        held.with_try() { mut rack =>
-            for tick in [24u64, 48] {
-                rack.lines[0].commit(tick, 120, [])?
-                while rack.lines[0].blocks.try_send(aion.player.audio.Block {}).is_ok() {}
-                for _ in 0..aion.player.audio.QUEUED { let _ = stream.blocks.try_recv() }
-            }
-            streamed(mut rack.lines[0], stream, mut sink, mut stereo)?
-        }
-        assert stream.blocks.try_recv().is_err() && std.sys.Stdio.Capture.stderr_text()? == ""
+        let line = Line.open()?
+        defer line.close()
+        streamed(mut line)?
+        assert line.backlog.held == 0 && std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }

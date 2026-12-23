@@ -1,8 +1,10 @@
 namespace aion.vulkan
 
-pub bundle Production = { Windowing, Inspect.Production, Gauge.Production, Camera.Production }
+pub bundle Production = { Desktop, Inspect.Production, Gauge.Production, Camera.Production }
 
-pub bundle Development = { Windowing, Inspect.Development, Gauge.Development, Camera.Development }
+pub bundle Development = { Desktop, Inspect.Development, Gauge.Development, Camera.Development }
+
+const STANDARD: aion.present.Preferences = aion.present.Preferences { hdr: false, paper_nits: 203.0, peak_nits: 1000.0 }
 
 pub linear struct Host {
     priv window: Window
@@ -29,7 +31,7 @@ pub fn Host.open(
     errdefer desk.close()
     if vertices.len() == 0 || vertices.len() % 3 != 0 || vertices.len() > std.u32.MAX.to_u64() { fail Error.InvalidMesh }
     let setup = Inspect.start()?
-    let window = surface(app_id, title, size)?
+    let window = surface(app_id, title, size, STANDARD)?
     errdefer window.close()
     let waker = window.poller.waker(WORKER_TOKEN) catch { std.sys.IoError { kind, .. } => fail Error.Io(kind.message()) }
     let settings = aion.settings.Settings.open(app_id)
@@ -43,6 +45,7 @@ pub fn Host.open(
         replies: link.replies.sink()
         waker
         native: window.native()
+        title: window.title.clone()
         vertices
         lighting: lighting.clone()
         setup
@@ -52,7 +55,7 @@ pub fn Host.open(
         schedule
         settings
         setup
-        size: window.state.size
+        size: window.state.fit().room()
         name: ""
         target: Target.new()
         metrics: Metrics {}
@@ -62,7 +65,7 @@ pub fn Host.open(
     }
 }
 
-pub fn Host.close(move host: Host) needs { Windowing } {
+pub fn Host.close(move host: Host) needs { Windowing, std.sys.Fs } {
     let Host { window, link, .. } = host
     link.close()
     window.close()
@@ -78,10 +81,10 @@ pub fn Host.can_lock_pointer(host: Host) -> bool { host.window.state.can_lock_po
 
 pub fn Host.lock_pointer(mut host: Host, lock: bool) needs { Client, Raw } { host.window.lock_pointer(lock) }
 
-pub fn Host.fullscreen(host: Host) -> bool { host.window.fullscreen }
+pub fn Host.fullscreen(host: Host) -> bool { host.window.state.filling }
 
 pub fn Host.set_fullscreen(mut host: Host, on: bool) needs { Client } {
-    if host.window.fullscreen == on { return }
+    if host.window.state.filling == on { return }
     host.window.set_fullscreen(on)
     host.schedule.driver.invalidate()
 }
@@ -122,8 +125,8 @@ pub fn Host.draw_if_ready(mut host: Host, encode: |mut Target| -> ()) -> aion.pr
     }
     let .Some((frame, span)) = host.schedule.submit() else { return .Deferred }
     if span is .Some(nanoseconds) { host.see(.Acquired { frame, nanoseconds }) }
-    host.window.arm(frame, host.schedule.driver.awaits_callback())
-    host.link.send(.Submit { target: std.mem.replace(mut host.target, Target.new()), frame })?
+    host.window.arm(frame, host.schedule.driver.awaits_callback(), .None)
+    host.link.send(.Submit { target: std.mem.replace(mut host.target, Target.new()), frame, mood: host.window.state.mood() })?
     .Submitted
 }
 
@@ -135,8 +138,10 @@ pub fn Host.wait(
     host.window.state.events.clear()
     host.start()?
     host.window.pump(mut host.slots, external, !host.schedule.ready())?
-    host.schedule.follow(host.window.state)
+    host.schedule.follow(mut host.window)
+    if host.window.state.events.restyled && host.window.state.framed { host.schedule.driver.request_redraw() }
     for _ in 0..toggles(mut host.window.state.events.input) { host.schedule.toggle(mut host.settings) }
+    for _ in 0..turns(mut host.window.state.events.input) { host.set_fullscreen(!host.fullscreen()) }
     let reply = host.link.receive() catch { problem => {
         host.window.disarm()
         fail problem
@@ -148,7 +153,8 @@ pub fn Host.wait(
 }
 
 fn Host.start(mut host: Host) fails { Error } {
-    if host.schedule.next(host.window.state.size) is .Some(step) { host.link.send(.Step(step))? }
+    let fit = host.window.state.fit()
+    if host.schedule.next(fit.pixels()) is .Some(step) { host.link.send(.Step { step, top: fit.top() })? }
 }
 
 fn Host.see(mut host: Host, sight: Sight) needs { Inspect } {
@@ -173,7 +179,7 @@ fn Host.receive(mut host: Host, move reply: Reply) needs { Windowing, Inspect, a
         }
         .Submitted { submission: Submission { reconfigure, readback, timing }, target } => {
             host.target = target
-            host.window.armed = Armed {}
+            host.window.landed()
             host.see(.Submitted { frame: host.schedule.latest })
             if move timing is .Some(time) { host.see(.Timed(time)) }
             if readback.is_some() { host.readback = readback }
@@ -203,42 +209,15 @@ fn Host.notice(mut host: Host) needs { Inspect } {
     }
 }
 
-fn found(feature: aion.present.Feature, selected: str, held: bool, reason: str) -> aion.present.Capability {
-    let capability = aion.present.Capability.new(feature, .Preferred)
-    if held { return capability.select(selected.clone()) }
-    capability.reasons.push(reason.clone())
-    capability
-}
-
-fn timing(clock: Option<u32>) -> aion.present.Capability {
-    let paced = "wp_presentation"
-    let .Some(id) = clock else {
-        return found(.PresentTiming, paced, false, "The compositor does not expose presentation feedback.")
-    }
-    if id == MONOTONIC { return found(.PresentTiming, paced, true, "") }
-    found(
-        .PresentTiming, paced, false,
-        "The compositor clock differs from CLOCK_MONOTONIC. Absolute presentation timestamps are unavailable.",
-    ).fallback(paced)
-}
-
 fn Host.report(mut host: Host, move configuration: Configuration) needs { Inspect, aion.build.Kind, std.sys.Stdio } {
-    let Configuration { size, name, timestamps, present_fences, transfer, .. } = configuration
-    if host.name != name && aion.build.Kind.label(name) is .Some(label) { std.sys.Stdio.eprintln(label) }
-    host.size = size
-    host.name = name.clone()
-    host.schedule.driver.record(timing(host.window.state.clock))
+    if host.name != configuration.name && aion.build.Kind.label(configuration.name) is .Some(label) { std.sys.Stdio.eprintln(label) }
+    host.schedule.report(host.window, configuration, host.setup)
     host.schedule.driver.record(found(
         .RelativePointer, "locked", host.window.state.can_lock_pointer(),
         "A relative pointer and lock are unavailable. Motion is limited to the window.",
     ))
-    host.schedule.driver.record(found(
-        .PresentFences, "swapchain_maintenance1", present_fences,
-        "Presentation fences are unavailable. Reacquiring a presented image retires earlier chains.",
-    ))
-    if host.setup.watched {
-        host.schedule.driver.record(found(.GpuTimestamps, "timestamp_query", timestamps, "GPU timestamps are unavailable."))
-        host.schedule.driver.record(found(.Readback, "transfer_src", transfer, "The surface does not allow readback."))
-    }
+    let Configuration { size, name, .. } = configuration
+    host.size = size
+    host.name = name.clone()
     host.see(.Configured { name, size })
 }
