@@ -47,7 +47,7 @@ The diary is a type parameter of `Scenes`, so a production entry holds no record
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two.
 
 A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, job)` is the only function that takes one:
 
@@ -73,14 +73,18 @@ Neither package names a platform. They ask for these services, and the program p
 A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
 
 ```blood
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
-    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live, std.tasks.PoolTasks } {
-        let theater = aion.player.metal.Theater.new()
-        defer theater.close()
-        let stand = aion.player.speakers.Stand.new()
-        defer stand.close()
-        provide { aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
-            aion.player.native.run(scenes, stage, std.os.args())
+pub fn main() -> u8 fails { aion.objc.OffMainThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
+        aion.fatal.guard(my.game.ENGINE)
+        provide { aion.mac.Live, my.game.release.Baked, aion.player.speakers.Live } {
+            let theater = aion.player.metal.Theater.new()
+            defer theater.close()
+            let stand = aion.player.speakers.Stand.new()
+            defer stand.close()
+            provide { aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
+                let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
+                if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+            }
         }
     }
 }
@@ -99,7 +103,8 @@ scope {
     let rack = aion.player.speakers.Rack.new(desk)
     defer rack.close()
     provide { aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.speakers.Piped(rack) } {
-        aion.player.native.run(scenes, stage, std.os.args())
+        let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
+        if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
     }
 }
 ```
