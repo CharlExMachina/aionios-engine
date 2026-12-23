@@ -23,6 +23,16 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 
 A paint names a [shader](Shaders.md) by its namespace, and each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
 
+Every system can draw a look within these limits, and a look beyond them is refused on all systems alike:
+
+| Part | Limit |
+| --- | --- |
+| A side of a sheet or a fixed picture | 4,096 texels |
+| A block | 1,024 rows of four numbers |
+| Blocks of one paint | 12 |
+| Pictures one paint reads | 16 |
+| Lanes of one paint | 16 cells of four numbers |
+
 `Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
 
 ## What a frame says
@@ -48,6 +58,8 @@ A scene with a look has no models and no sprites behind it. Sprites in front, su
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - An opaque paint of a smooth pass returns an alpha of 1 or more. Stills and movies mix edges inside a mesh by [alpha coverage](Metal.md#pictures-that-repeat), so that one frame gives the same bytes twice. A shader that keeps a distance in alpha scales it until it is at least 1.
 - Every picture has its first row at the top.
+- A picture without a sampler in the paint is only read with `read`, never sampled.
+- `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGL and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
 - `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
 
 A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay.

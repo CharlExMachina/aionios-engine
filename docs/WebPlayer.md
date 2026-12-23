@@ -30,6 +30,8 @@ Models carry an instance number. Two copies of one mesh in a frame need differen
 
 The page shows text as HTML, so it refuses assets that carry a text mask.
 
+[renderer.blood](../pkg/web/renderer.blood) draws a plain scene and [a look](Look.md) into a target of its own with four samples, and resolves it onto the canvas. The canvas itself has no depth and no antialiasing, so nothing is held twice. [state.blood](../pkg/web/state.blood) remembers the program, buffers, pictures and rules that the context holds and leaves out every call that would change nothing.
+
 [Extended output](WebOutput.md) goes to a second canvas when the display and the browser pass the test. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
 
 In a development build, a player that records offers a button that saves a [take](Capture.md#record-once) across scene changes. [record.blood](../pkg/web/record.blood) holds all of it behind `turn_with_recorder`, which needs [`aion.build.Dev`](Build.md#the-dev-token). The generated package calls that function in a development build and `turn` in a production build, so a game does not choose. A service could not carry the recorder, because a service function cannot take the page's own player type. The page keeps no state for it: the button is found by its `id`, and the callback that frees a downloaded take carries its handle.
@@ -66,7 +68,13 @@ BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- web FOLDER CHROMIUM
 
 [aion.web.driver](../pkg/web-driver/driver.blood) is the part that drives the browser, and a game can play its own site with it. `Chromium.open(site, display)` starts the browser on the folder that `aionios build --web` wrote. `expect` waits for the page's answer about a display and refuses a wrong one. `until` waits for words on the page, `until_tick` for a tick of the game and `until_restart` for a tick below the one it is given. `until_stopped` waits for a page that stopped and returns its reason, `stops_before` does the same and gives up when the page shows the given words, and `requests` counts what the page has asked for. `watch` waits for anything else that the page's HTML can tell. Every other wait fails with the page's reason when the page stops. A picture can take longer than the game lets a frame take, so a run that goes on after one may have to be resumed first. `hold`, `release` and `press` send keys, `click` clicks an element by its `id`, `picture` returns a PNG, and `save` clicks a button and returns the file that it downloads. `recorder` tells whether the page of a game that records offers its recorder, and fails when that does not fit the kind of build. `Drawing.Software` gives the same picture on every machine. `Drawing.Hardware` uses the machine's own graphics.
 
-It is not part of `blood test`, because it builds and needs a browser. Run it after a change to the script, the page or the packager.
+The sample of [a look](Look.md#the-sample) has a page of its own, [aion.web_lantern](../pkg/web_lantern/page.blood). It draws the sample with the page's renderer, reads the light back and names every pixel that is wrong:
+
+```sh
+BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- lantern FOLDER CHROMIUM
+```
+
+The trials are not part of `blood test`, because they build and need a browser. Run them after a change to the script, the page or the packager.
 
 ## Tests
 
