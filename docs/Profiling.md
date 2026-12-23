@@ -4,7 +4,7 @@ An agent can ask how much GPU time a game used and recheck the same samples agai
 
 ## Commands
 
-[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. From an engine checkout, `cargo install --locked --path crates/aionios-cli --features profile` includes GPU profiling. Pass `--scene ID` to select a scene. The tool passes the ID to the game through `AIONIOS_PROFILE_SCENE`.
+[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. The commands live in [aion.profile](../pkg/profile/commands.blood). Pass `--scene ID` to select a scene. The tool passes the ID to the game through `AIONIOS_PROFILE_SCENE`.
 
 ```sh
 aionios profile list
@@ -27,7 +27,7 @@ Exit 3 indicates a failed gate. Exit 2 indicates a tool, adapter or evidence err
 
 ## Add a game
 
-Register targets under `modules.profile` in `aionios.json`. Platform keys match Rust's `std::env::consts::OS`. Here a macOS session always selects Metal unless an agent explicitly asks for a different target.
+Register targets under `modules.profile` in `aionios.json`. Platform keys are `macos` and `linux`. Here a macOS session always selects Metal unless an agent explicitly asks for a different target.
 
 ```json
 {
@@ -78,11 +78,10 @@ The host writes `artifacts/profiles/ID/summary.json`. `inspect` verifies the sav
 ## Verify the contract
 
 ```sh
-cargo test --locked -p aion-profile
-cargo test --locked -p aionios-cli --features profile --test profile
+blood test pkg/profile
 ```
 
-The [CLI test](../crates/aionios-cli/tests/profile.rs) runs the `aionios` binary against a scratch project and launches itself as the game adapter. It checks unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. Built without the `profile` feature it prints why it skipped. `AIONIOS_CLI_REQUIRE=1` turns that skip into a failure, and any value other than unset, `0` or `1` fails the test. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
+The [command tests](../pkg/profile/commands_tests.blood) give the commands a scripted adapter in an in-memory project. They check unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. One [adapter test](../pkg/profile/adapter_tests.blood) starts a real process, and a [parity test](../pkg/profile/parity_tests.blood) holds the exact bytes of one analysis. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
 
 ## Native Metal
 
