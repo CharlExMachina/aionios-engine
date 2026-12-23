@@ -1,0 +1,279 @@
+namespace aion.inspect
+
+const THRESHOLD: str = "expected a finite non-negative threshold"
+
+const USAGE: str = "aion-inspect hdr INPUT OUT --encoding srgb|scene709|linear709|linear2020|pq2020|scrgb
+    [--peak VALUE] [--paper VALUE] [--roi X,Y,W,H] [--probe X,Y]...
+    [--max-over COUNT] [--max-outside COUNT] [--max-negative COUNT]
+aion-inspect gi REFERENCE.exr CANDIDATE.exr OUT [--mask MASK.png] [--previous PREVIOUS.exr]
+    [--max-nrmse VALUE] [--max-leak VALUE] [--max-flicker VALUE] [--max-bias VALUE]
+aion-inspect sequence OUT --encoding MODE --frame INPUT [--frame INPUT]...
+    [--peak VALUE] [--max-over COUNT] [--max-frame-average VALUE] [--max-mean-step VALUE]
+aion-inspect compare REFERENCE.png CANDIDATE.png OUT [--max-p95 VALUE] [--max-silhouette FRACTION]
+aion-inspect lab OUT [--size WIDTH] [--reference-spp N] [--candidate-spp N]
+
+Read the capture contract in docs/Inspection.md for signal units and defaults.
+Exit 0 passed, 1 a quality gate failed with saved evidence, 2 bad input or tool failure."
+
+@derive(std.Json)
+struct Verdict<T> {
+    passed: bool
+    failures: Vec<str>
+    metrics: T
+}
+
+fn finish<T: std.Json>(out: str, move metrics: T, move failures: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Refusal, std.sys.IoError } {
+    let passed = failures.is_empty()
+    let verdict = Verdict { passed, failures, metrics }
+    save_json(out, "result.json", verdict)?
+    std.sys.Stdio.write_out("${std.json.encode(verdict)}\n")?
+    passed
+}
+
+fn number(text: str) -> f64 fails { Refusal } { std.num.parse_f64(text) catch { _ => fail refuse("invalid float literal") } }
+
+fn count(text: str) -> u64 fails { Refusal } { std.num.parse_u64(text) catch { _ => fail refuse("invalid digit found in string") } }
+
+fn small(text: str) -> u32 fails { Refusal } { std.num.parse_u32(text) catch { _ => fail refuse("invalid digit found in string") } }
+
+fn limit(text: str, otherwise: str) -> f64 fails { Refusal } {
+    let value = number(text)?
+    if !(value.is_finite() && value >= 0.0) { fail refuse(otherwise) }
+    value
+}
+
+fn coordinates(text: str, size: u64) -> Vec<u32> fails { Refusal } {
+    let out: Vec<u32> = []
+    for part in text.split(",") { out.push(small(part)?) }
+    if out.len() != size { fail refuse("expected $size comma-separated coordinates") }
+    out
+}
+
+fn pairs(args: [str]) -> Vec<(str, str)> fails { Refusal } {
+    if args.len() % 2 != 0 { fail refuse("missing option value") }
+    let out: Vec<(str, str)> = []
+    for i in 0..args.len() / 2 { out.push((args[2 * i].clone(), args[2 * i + 1].clone())) }
+    out
+}
+
+fn encoding(options: [(str, str)]) -> Encoding fails { Refusal } {
+    let named: Option<Encoding> = .None
+    for (key, value) in options {
+        if key != "--encoding" { continue }
+        let found = Encoding.of(value)?
+        if named is .Some(earlier) && earlier != found { fail refuse("conflicting encodings") }
+        named = .Some(found)
+    }
+    let .Some(found) = named else { fail refuse("declare --encoding explicitly") }
+    found
+}
+
+fn attach(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Refusal } { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { e => fail refuse("$e") } }
+
+fn detach(move map: std.ReadMap) fails { std.sys.IoError } { std.ReadMap.close(move map) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") } }
+
+fn plain(value: f64) -> str {
+    let text = "$value"
+    let parts = text.split("e")
+    if parts.len() == 1 { return if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text } }
+    let packed = parts[0].replace(".", "")
+    let power = std.num.parse_i64(parts[1]) ?? 0
+    if power < 0 { "0.${"0".repeat((-power - 1).to_u64())}$packed" } else { "$packed${"0".repeat((power + 1).to_u64() - packed.len())}" }
+}
+
+fn over(mut failures: Vec<str>, label: str, value: u64, most: Option<u64>) { if most is .Some(top) && value > top { failures.push("$label = $value exceeds $top") } }
+
+fn beyond(mut failures: Vec<str>, label: str, value: Option<f64>, most: Option<f64>) {
+    let .Some(top) = most else { return }
+    match value {
+        .None => failures.push("$label requested but unavailable")
+        .Some(found) => { if found > top { failures.push("$label = ${plain(found)} exceeds ${plain(top)}") } }
+    }
+}
+
+fn hdr(input: str, out: str, args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    let options = pairs(args)?
+    let config = aion.inspect.hdr.Config.new(encoding(options)?)
+    let (most_over, most_outside, most_negative): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
+    for (key, value) in options {
+        match key {
+            "--encoding" => {}
+            "--peak" => { config.peak = number(value)? }
+            "--paper" => { config.paper = number(value)? }
+            "--roi" => { config.roi = .Some(coordinates(value, 4)?) }
+            "--probe" => config.probes.push(coordinates(value, 2)?)
+            "--max-over" => { most_over = .Some(count(value)?) }
+            "--max-outside" => { most_outside = .Some(count(value)?) }
+            "--max-negative" => { most_negative = .Some(count(value)?) }
+            _ => fail refuse("unrecognized option $key")
+        }
+    }
+    let kind = config.encoding
+    let file = attach(input)?
+    defer detach(move file)?
+    let analysis = aion.inspect.hdr.analyze(open_signal(file.view_of(), input, kind)?, move config)?
+    analysis.write(out)?
+    let failures: Vec<str> = []
+    let report: view aion.inspect.hdr.Report = analysis.report
+    over(mut failures, "invalid samples", report.invalid, .Some(0))
+    over(mut failures, "over-peak components (pixels)", report.above_peak_rgb, most_over)
+    over(mut failures, "outside Rec.2020", report.gamut_709_p3_2020_outside[3], most_outside)
+    over(mut failures, "negative RGB", report.negative, most_negative)
+    finish(out, analysis.report, failures)?
+}
+
+fn gi(reference: str, candidate: str, out: str, args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    let (mask, previous): (Option<str>, Option<str>) = (.None, .None)
+    let (most_error, most_leak, most_flicker, most_bias): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) = (.None, .None, .None, .None)
+    let scale: f64 = 0.15
+    for (key, value) in pairs(args)? {
+        match key {
+            "--mask" => { mask = .Some(value.clone()) }
+            "--previous" => { previous = .Some(value.clone()) }
+            "--max-nrmse" => { most_error = .Some(limit(value, "invalid threshold")?) }
+            "--max-leak" => { most_leak = .Some(limit(value, "invalid threshold")?) }
+            "--max-flicker" => { most_flicker = .Some(limit(value, "invalid threshold")?) }
+            "--max-bias" => { most_bias = .Some(limit(value, "invalid threshold")?) }
+            "--heat-scale" => { scale = limit(value, "invalid threshold")? }
+            _ => fail refuse("unrecognized option $key")
+        }
+    }
+    let before = attach(reference)?
+    defer detach(move before)?
+    let after = attach(candidate)?
+    defer detach(move after)?
+    let guard = if mask is .Some(path) { attach(path)? } else { std.ReadMap.empty() }
+    defer detach(move guard)?
+    let past = if previous is .Some(path) { attach(path)? } else { std.ReadMap.empty() }
+    defer detach(move past)?
+    let comparison = aion.inspect.gi.compare(
+        open_signal(before.view_of(), reference, .Scene709)?,
+        open_signal(after.view_of(), candidate, .Scene709)?,
+        if mask is .Some(path) { .Some(open(guard.view_of(), path)?) } else { .None },
+        if previous is .Some(path) { .Some(open_signal(past.view_of(), path, .Scene709)?) } else { .None },
+        scale,
+    )?
+    comparison.write(out)?
+    let failures: Vec<str> = []
+    let report: view aion.inspect.gi.Report = comparison.report
+    beyond(mut failures, "relative RMSE", report.relative_rmse, most_error)
+    beyond(mut failures, "masked light leak", report.max_leak_y, most_leak)
+    beyond(mut failures, "temporal RMSE", report.temporal_rmse, most_flicker)
+    beyond(mut failures, "absolute bias", .Some(report.signed_bias_y.abs()), most_bias)
+    over(mut failures, "invalid pixels", report.invalid, .Some(0))
+    over(mut failures, "negative pixels", report.negative, .Some(0))
+    finish(out, comparison.report, failures)?
+}
+
+fn sequence(out: str, args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    let options = pairs(args)?
+    let kind = encoding(options)?
+    let peak = aion.inspect.hdr.Config.new(kind).peak
+    let most_over: Option<u64> = .None
+    let (most_average, most_step): (Option<f64>, Option<f64>) = (.None, .None)
+    let frames: Vec<str> = []
+    for (key, value) in options {
+        match key {
+            "--encoding" => {}
+            "--peak" => { peak = limit(value, THRESHOLD)? }
+            "--frame" => frames.push(value.clone())
+            "--max-over" => { most_over = .Some(count(value)?) }
+            "--max-frame-average" => { most_average = .Some(limit(value, THRESHOLD)?) }
+            "--max-mean-step" => { most_step = .Some(limit(value, THRESHOLD)?) }
+            _ => fail refuse("unknown sequence argument $key")
+        }
+    }
+    if most_step is .Some(_) && frames.len() < 2 { fail refuse("mean step requires at least two frames") }
+    let analyzer = aion.inspect.sequence.Analyzer.new(kind, peak)?
+    for path in frames {
+        let file = attach(path)?
+        defer detach(move file)?
+        analyzer.push(path.clone(), open_signal(file.view_of(), path, kind)?)?
+    }
+    let (report, map) = aion.inspect.sequence.Analyzer.finish(move analyzer)?
+    save(out, [map])?
+    let failures: Vec<str> = []
+    if report.invalid > 0 { failures.push("non-finite or invalid signal") }
+    if most_over is .Some(top) && report.over_peak_samples > top { failures.push("peak pixel budget") }
+    if most_average is .Some(top) && report.max_average_max_rgb.value > top { failures.push("frame average maxRGB budget") }
+    if most_step is .Some(top) && report.largest_mean_y_change is .Some(change) && change.value > top { failures.push("mean Y change budget") }
+    finish(out, report, failures)?
+}
+
+fn open_display(file: [u8], path: str, separate: bool) -> aion.raster.Frame fails { Refusal } {
+    let frame = open(file, path)?
+    if frame.layout != .Rgb8 && frame.layout != .Rgba8 { fail refuse("compare accepts 8-bit RGB or RGBA sRGB only") }
+    if separate && !frame.layout.has_alpha() { fail refuse("silhouette test requires a separate alpha channel") }
+    frame
+}
+
+fn compare(reference: str, candidate: str, out: str, args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    let (most_color, most_shape): (Option<f64>, Option<f64>) = (.None, .None)
+    for (key, value) in pairs(args)? {
+        match key {
+            "--max-p95" => { most_color = .Some(limit(value, THRESHOLD)?) }
+            "--max-silhouette" => {
+                let share = limit(value, THRESHOLD)?
+                if share > 1.0 { fail refuse("use fraction of silhouette union") }
+                most_shape = .Some(share)
+            }
+            _ => fail refuse("unknown SDR comparison option $key")
+        }
+    }
+    let separate = most_shape is .Some(_)
+    let before = attach(reference)?
+    defer detach(move before)?
+    let after = attach(candidate)?
+    defer detach(move after)?
+    let comparison = aion.inspect.compare.compare(open_display(before.view_of(), reference, separate)?, open_display(after.view_of(), candidate, separate)?)?
+    comparison.write(out)?
+    let failures: Vec<str> = []
+    if most_color is .Some(top) && comparison.report.p95_de00 > top { failures.push("SDR color budget") }
+    if most_shape is .Some(top) && comparison.report.silhouette_error > top { failures.push("silhouette budget") }
+    finish(out, comparison.report, failures)?
+}
+
+fn lab(out: str, args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    let (size, high, low): (u32, u32, u32) = (192, 512, 64)
+    for (key, value) in pairs(args)? {
+        match key {
+            "--size" => { size = small(value)? }
+            "--reference-spp" => { high = small(value)? }
+            "--candidate-spp" => { low = small(value)? }
+            _ => fail refuse("unrecognized option $key")
+        }
+    }
+    let results = aion.inspect.scene.lab(out, size, high, low)?
+    let failures: Vec<str> = []
+    if results.max_leak_y > 0.000001 || results.injected_leak_y < 0.1 { failures.push("sealed light test failed") }
+    if results.max_pq_code_error > 1 || results.over_peak_pixels > 0 { failures.push("signal test failed") }
+    finish(out, results, failures)?
+}
+
+fn run(args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return true
+    }
+    let command: str = if args.is_empty() { "" } else { args[0] }
+    if command == "sequence" && args.len() >= 2 { return sequence(args[1], args[2..])? }
+    if command == "lab" && args.len() >= 2 { return lab(args[1], args[2..])? }
+    if command == "hdr" && args.len() >= 3 { return hdr(args[1], args[2], args[3..])? }
+    if command == "gi" && args.len() >= 4 { return gi(args[1], args[2], args[3], args[4..])? }
+    if command == "compare" && args.len() >= 4 { return compare(args[1], args[2], args[3], args[4..])? }
+    fail refuse(USAGE)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        let passed = run(args) catch {
+            Refusal { reason } => {
+                std.sys.Stdio.write_err_bytes("$reason\n")?
+                return 2
+            }
+            _ => ?
+        }
+        if passed { 0 } else { 1 }
+    }
+}

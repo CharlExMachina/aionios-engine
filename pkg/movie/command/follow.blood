@@ -1,0 +1,57 @@
+namespace aion.movie
+
+const SIGTERM: i32 = 15
+
+@derive(Copy)
+enum Follow { Status, Wait, Cancel }
+
+@derive(std.Json)
+struct Cancelling {
+    id: str,
+    state: str,
+}
+
+fn interrupt(owner: u64) -> bool needs { std.sys.Process } fails { aion.capture.Refused } {
+    require(owner > 1 && owner <= std.i32.MAX.to_u64(), "$owner is not a process ID that can be signalled")?
+    std.sys.Process.kill(owner, SIGTERM) catch {
+        e => {
+            if e.code == std.os.ESRCH { return false }
+            fail within("cannot signal the capture owner", refuse(e.message()))
+        },
+    }
+    true
+}
+
+priv fn reported(status: aion.json.Canonical) -> aion.project.Answer {
+    let refused = status.value.get_view("ok") is .Some(held) && held.as_bool() is .Some(false)
+    aion.project.Answer { ok: !refused, text: status.text() }
+}
+
+priv fn awaited(job: Job, how: Follow, status: aion.json.Canonical, owner: std.os.Fd) -> Option<aion.project.Answer>
+needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { aion.capture.Refused } {
+    if how is .Cancel {
+        let taken = try std.sys.Fs.lock(owner, .SharedNonBlocking)
+        match taken {
+            .Ok(_) => return .None,
+            .Err(e) => if e.kind != .WouldBlock { fail refuse("$e") },
+        }
+        let .Some(held) = status.value.get_view("pid") else { fail refuse("status has no owner pid") }
+        let .Some(pid) = held.as_u64() else { fail refuse("status has no owner pid") }
+        if interrupt(pid)? { return .Some(replied(Cancelling { id: job.id.clone(), state: "cancelling" })?) }
+        std.sys.Stdio.eprintln("capture owner $pid has exited. Reading its final status")
+    }
+    std.sys.Fs.lock(owner, .Shared) catch { e => fail refuse("$e") }
+    .None
+}
+
+fn followed(job: Job, how: Follow) -> aion.project.Answer needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { aion.capture.Refused } {
+    let path = beside(job.place, STATUS)
+    let status: aion.json.Canonical = read_json(path)?
+    if !says(status.value, "state", "running") || how is .Status { return reported(status) }
+    let owner = std.sys.Fs.open(beside(job.place, OWNER), .Read) catch { e => fail refuse("$e") }
+    defer std.sys.Fs.close_quiet(move owner)
+    if awaited(job, how, status, owner)? is .Some(answer) { return answer }
+    let last: aion.json.Canonical = read_json(path)?
+    require(!says(last.value, "state", "running"), "capture owner stopped before it finished. Check its process and preserved tape")?
+    reported(last)
+}

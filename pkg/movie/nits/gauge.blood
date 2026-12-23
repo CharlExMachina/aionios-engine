@@ -1,0 +1,100 @@
+namespace aion.movie
+
+const STEPS: u64 = 65536
+const LANES: u64 = 8
+const PARTS: u64 = 8
+const DIVIDED: u64 = 500_000
+const BOUNDS: [u32; 7] = [1, 50, 100, 203, 400, 600, 1000]
+const COLORS: [[u8; 3]; 8] = [
+    [11, 12, 27],
+    [46, 60, 108],
+    [71, 123, 185],
+    [100, 204, 218],
+    [106, 222, 141],
+    [255, 208, 79],
+    [255, 122, 55],
+    [247, 35, 93],
+]
+
+@derive(Copy, Eq, Show)
+struct Plane {
+    width: u64,
+    height: u64,
+}
+
+struct Gauge { nits: Vec<f32> }
+
+struct Nits {
+    red: simd<f32, 8>,
+    green: simd<f32, 8>,
+    blue: simd<f32, 8>,
+}
+
+fn Plane.of(settings: aion.capture.Settings) -> Plane { Plane { width: settings.width.to_u64(), height: settings.height.to_u64() } }
+
+fn Plane.pixels(p: Plane) -> u64 { p.width * p.height }
+
+fn Plane.frame_bytes(p: Plane) -> u64 fails { aion.capture.Refused } {
+    aion.capture.Format.P010.frame_bytes(p.width.to_u32(), p.height.to_u32())?
+}
+
+fn Plane.columns(p: Plane, x: u64) -> u64 { std.num.min(p.width - x, LANES) }
+
+fn band(luminance: f32) -> u64 {
+    let at: u64 = 0
+    for bound in BOUNDS { if luminance > bound.to_f32() { at += 1 } }
+    at
+}
+
+fn Nits.luminance(n: Nits) -> simd<f32, 8> {
+    std.simd.f32x8.splat(0.2627) * n.red + std.simd.f32x8.splat(0.678) * n.green + std.simd.f32x8.splat(0.0593) * n.blue
+}
+
+fn Nits.color(n: Nits, lane: u64) -> [f32; 3] { [n.red.lane(lane), n.green.lane(lane), n.blue.lane(lane)] }
+
+fn Gauge.new() -> Gauge {
+    Gauge { nits: [aion.color.from_pq(i.to_f64() / STEPS.to_f64()).to_f32() for i in 0..=STEPS] }
+}
+
+@inline(always)
+priv fn Gauge.read(g: Gauge, share: simd<f32, 8>) -> simd<f32, 8> {
+    let steps = (share * std.simd.f32x8.splat(65536.0) + std.simd.f32x8.splat(0.5)).to_u32()
+    let at = std.simd.u32x8.min(steps, std.simd.u32x8.splat(65536)).to_array()
+    let table: [f32] = g.nits
+    std.simd.f32x8.from_array([
+        table[at[0].to_u64()], table[at[1].to_u64()], table[at[2].to_u64()], table[at[3].to_u64()],
+        table[at[4].to_u64()], table[at[5].to_u64()], table[at[6].to_u64()], table[at[7].to_u64()],
+    ])
+}
+
+@inline(always)
+priv fn cell(plane: [u8], at: u64) -> f32 { std.bytes.load_u16_le(plane, at * 2).to_f32() }
+
+@inline(always)
+priv fn paired(plane: [u8], from: u64, x: u64, last: u64) -> simd<f32, 8> {
+    let at = x / 2
+    let a = cell(plane, from + at)
+    let b = cell(plane, from + std.num.min(at + 1, last))
+    let c = cell(plane, from + std.num.min(at + 2, last))
+    let d = cell(plane, from + std.num.min(at + 3, last))
+    std.simd.f32x8.from_array([a, a, b, b, c, c, d, d]) - std.simd.f32x8.splat(512.0)
+}
+
+@inline(always)
+priv fn Gauge.row(g: Gauge, bytes: [u8], at: u64, tint: Nits) -> Nits {
+    let codes = std.simd.i32x8.widen_i16(std.simd.i16x8.load(bytes, at * 2)).to_f32()
+    let luma = (codes - std.simd.f32x8.splat(64.0)) / std.simd.f32x8.splat(876.0)
+    Nits { red: g.read(luma + tint.red), green: g.read(luma + tint.green), blue: g.read(luma + tint.blue) }
+}
+
+@inline(always)
+fn Gauge.strip(g: Gauge, bytes: [u8], plane: Plane, row: u64, x: u64) -> (Nits, Nits) {
+    let pixels = plane.pixels()
+    let half = plane.width / 2
+    let blue = paired(bytes, pixels + row * half, x, half - 1) * std.simd.f32x8.splat(0.9407 / 448.0)
+    let red = paired(bytes, pixels + pixels / 4 + row * half, x, half - 1) * std.simd.f32x8.splat(0.7373 / 448.0)
+    let green = -(std.simd.f32x8.splat(0.2627) * red + std.simd.f32x8.splat(0.0593) * blue) / std.simd.f32x8.splat(0.678)
+    let tint = Nits { red, green, blue }
+    let at = row * 2 * plane.width + x;
+    (g.row(bytes, at, tint), g.row(bytes, at + plane.width, tint))
+}

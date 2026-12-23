@@ -1,0 +1,188 @@
+namespace aion.movie
+
+@derive(cli.Command)
+enum Action {
+    @cli.Command(root: true, help: "Play a scene and make its movie")
+    Film { look: Look },
+    @cli.Command(help: "List scenes, colours, sessions and saved takes")
+    List {
+        @cli.Command(help: "Accepted for symmetry, the answer is always JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Make a movie from a take or an earlier capture")
+    Render {
+        @cli.Command(positional: true, value_name: "TAKE_OR_ID")
+        take: str,
+        look: Look,
+    },
+    @cli.Command(help: "Cut a clip and stills around an event")
+    Review {
+        @cli.Command(positional: true)
+        id: str,
+        @cli.Command(value_name: "NAME")
+        event: str,
+        @cli.Command(default: "1", value_name: "N")
+        occurrence: u64,
+        @cli.Command(default: "250ms", value_name: "TIME")
+        around: str,
+    },
+    @cli.Command(help: "Check a movie or a capture")
+    Verify {
+        @cli.Command(positional: true, value_name: "MOVIE_OR_ID")
+        id: str,
+        @cli.Command(value_name: "SIGNAL")
+        color: Option<str>,
+    },
+    @cli.Command(help: "Print the state of a capture")
+    Status {
+        @cli.Command(positional: true)
+        id: str,
+    },
+    @cli.Command(help: "Wait until a capture ends and print its result")
+    Wait {
+        @cli.Command(positional: true)
+        id: str,
+    },
+    @cli.Command(help: "Stop a capture")
+    Cancel {
+        @cli.Command(positional: true)
+        id: str,
+    },
+}
+
+@derive(cli.Command)
+@cli.Command(name: "aionios capture")
+struct Invocation {
+    @cli.Command(default: ".", value_name: "DIR", help: "Project directory")
+    project: str,
+    action: Action,
+}
+
+enum Work {
+    Film { project: Project, take: Option<str>, look: Look },
+    List { project: Project },
+    Review { project: Project, asked: Asked },
+    Confirm { project: Project, id: str, color: Option<str> },
+    Examine { path: str, color: Option<str> },
+}
+
+fn replied<T: std.Json>(value: T) -> aion.project.Answer fails { aion.capture.Refused } {
+    aion.project.Answer { ok: true, text: canonical(value)?.text() }
+}
+
+fn perform(work: Work, temporary: str) -> aion.project.Answer
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { aion.capture.Refused } {
+    match work {
+        .Film { project, take, look } => {
+            let request = Request.of(project, project.inventory()?, take, look)?
+            capture(project, mut request)?
+        },
+        .List { project } => replied(list(project, temporary)?)?,
+        .Review { project, asked } => review(project, asked)?,
+        .Confirm { project, id, color } => replied(confirm(project, id, color)?)?,
+        .Examine { path, color } => replied(examine(path, color)?)?,
+    }
+}
+
+priv fn dispatch(args: [str], engine: str) -> aion.project.Answer
+needs {
+    aion.project.Handover, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} fails { aion.capture.Refused } {
+    let named = args.is_empty() || args[0].starts_with("-") || cli.describe<Invocation>("").find_child(cli.ROOT_CMD, args[0]).is_some()
+    require(named, "unknown capture action ${args[0]}. Use aionios capture --help")?
+    let read = aion.project.request<Invocation>(args) catch { aion.project.Refused { reason } => fail refuse(reason) }
+    let Invocation { project: start, action } = match read {
+        .Ok(asked) => asked,
+        .Err(help) => return help,
+    }
+    if action is .Verify { id, color } && standalone(id) { return supervised(.Examine { path: id.clone(), color: color.clone() })? }
+    let project = Project.discover(start, engine)?
+    match action {
+        .Film { look } => supervised(.Film { project, take: .None, look })?,
+        .Render { take, look } => supervised(.Film { project, take: .Some(take), look })?,
+        .List { json: _ } => supervised(.List { project })?,
+        .Review { id, event, occurrence, around } => {
+            supervised(.Review { project, asked: Asked { id, event, occurrence, around_ms: milliseconds(around)? } })?
+        },
+        .Verify { id, color } => supervised(.Confirm { project, id, color })?,
+        .Status { id } => followed(project.job(id)?, .Status)?,
+        .Wait { id } => followed(project.job(id)?, .Wait)?,
+        .Cancel { id } => followed(project.job(id)?, .Cancel)?,
+    }
+}
+
+@derive(std.Json)
+struct Refusal {
+    error: str,
+    ok: bool,
+}
+
+priv fn say(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    let printed = try std.sys.Stdio.write_out("$text\n")
+    if printed.is_ok() { code } else { 1 }
+}
+
+priv fn say_refused(cause: aion.capture.Refused) -> u8 needs { std.sys.Stdio } {
+    say(std.json.encode(Refusal { error: shortened(cause.reason), ok: false }), 2)
+}
+
+priv fn asks_help(args: [str]) -> bool { args.any({ word => word == "--help" || word == "-h" }) }
+
+priv fn is_take(args: [str]) -> bool { args.len() > 1 && args[1].ends_with(".aion") && !args[1].ends_with("/.aion") && args[1] != ".aion" }
+
+pub fn run(args: [str], engine: str) -> u8
+needs {
+    aion.project.Handover, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} {
+    if asks_help(args) { return say(HELP, 0) }
+    if !args.is_empty() {
+        let direct = match args[0] {
+            "record" | "start" | "stop" => true,
+            "verify" | "review" => is_take(args),
+            _ => false,
+        }
+        if direct { return player(args[0], args[1..], engine) }
+    }
+    let answer = try dispatch(args, engine)
+    match answer {
+        .Ok(answer) => say(answer.text, if answer.ok { 0 } else { 1 }),
+        .Err(cause) => say_refused(cause),
+    }
+}
+
+priv fn forwarded(args: [str]) -> Vec<str> {
+    let kept: Vec<str> = []
+    let at: u64 = 0
+    let found = false
+    while at < args.len() {
+        if !found && args[at] == "--project" {
+            found = true
+            at += 2
+            continue
+        }
+        if !found && args[at].starts_with("--project=") { found = true } else { kept.push(args[at].clone()) }
+        at += 1
+    }
+    kept
+}
+
+priv fn played_by(action: str, args: [str], engine: str) -> std.sys.Exit
+needs { aion.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { aion.capture.Refused } {
+    let project = Project.discover(aion.project.start(args), engine)?
+    let open = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    try {
+        std.sys.IoChild.wait(std.sys.spawn_io(project.launch(action, forwarded(args)), open)?)?
+    } catch {
+        e => fail within("cannot launch project player", refuse(e.kind.message())),
+    }
+}
+
+pub fn player(action: str, args: [str], engine: str) -> u8
+needs { aion.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if asks_help(args) { return say(PLAYER_HELP, 0) }
+    let ended = try played_by(action, args, engine)
+    match ended {
+        .Ok(status) => if status is .Code(0) { 0 } else { 1 },
+        .Err(cause) => say_refused(cause),
+    }
+}

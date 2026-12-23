@@ -1,0 +1,201 @@
+namespace aion.movie
+
+const PREFIX_SEI: u8 = 39
+const VCL: u8 = 32
+const CONFIG_HEADER: u64 = 23
+
+@derive(Eq)
+enum Change {
+    Keep,
+    Drop,
+    Put(Vec<u8>),
+}
+
+struct Splice {
+    from: u64,
+    to: u64,
+    put: Vec<u8>,
+}
+
+struct Unit {
+    splices: Vec<Splice>,
+    faults: Vec<Fault>,
+    irap: bool,
+}
+
+struct Config {
+    record: Option<Vec<u8>>,
+    faults: Vec<Fault>,
+    length: u64,
+}
+
+priv fn unit_kind(first: u8) -> u8 { first >> 1 & 63 }
+
+fn check_unit(nal: [u8]) fails { aion.capture.Refused } {
+    require(
+        nal.len() >= 2 && nal[0] & 0x81 == 0 && nal[1] >> 3 == 0 && nal[1] & 7 != 0,
+        "NAL unit header is malformed or outside the base layer",
+    )?
+}
+
+fn next_unit(data: [u8], length: u64, mut at: u64) -> [u8] from { data } fails { aion.capture.Refused } {
+    require(data.len() - at >= length, "truncated NAL unit length")?
+    let size: u64 = 0
+    for i in 0..length { size = size << 8 | data[at + i].to_u64() }
+    let from = at + length
+    require(size <= data.len() - from, "NAL unit of $size bytes overruns its sample")?
+    at = from + size
+    check_unit(data[from..at])?
+    data[from..at]
+}
+
+priv fn put_length(mut out: Vec<u8>, size: u64, length: u64) fails { aion.capture.Refused } {
+    require(length >= 4 || size >> (8 * length).to_u32() == 0, "NAL unit of $size bytes exceeds its $length-byte length field")?
+    for i in 0..length { out.push((size >> (8 * (length - 1 - i)).to_u32()).to_u8()) }
+}
+
+priv fn tag_of(kind: u32) -> Option<Tag> {
+    for tag in TAGS { if tag.sei() == kind { return .Some(tag) } }
+    .None
+}
+
+priv fn relight(nal: [u8], levels: Levels, mut faults: Vec<Fault>, mut seen: Vec<Tag>) -> Change fails { aion.capture.Refused } {
+    let found = messages(nal)?
+    let stale = false
+    for message in mut found {
+        if tag_of(message.kind) is .Some(tag) {
+            seen.push(tag)
+            let wanted = levels.payload(tag)
+            if !std.bytes.eq(message.payload, wanted) {
+                faults.push(.Stale { tag, found: std.mem.replace(mut message.payload, wanted.to_vec()) })
+                stale = true
+            }
+        }
+    }
+    if stale { .Put(sei_unit(nal[0], nal[1], found)) } else { .Keep }
+}
+
+priv fn unlight(nal: [u8]) -> Change fails { aion.capture.Refused } {
+    let all = messages(nal)?
+    let count = all.len()
+    let kept = all.filter({ message => tag_of(message.kind).is_none() })
+    if kept.len() == count {
+        .Keep
+    } else if kept.is_empty() {
+        .Drop
+    } else {
+        .Put(sei_unit(nal[0], nal[1], kept))
+    }
+}
+
+fn stamp_unit(data: [u8], length: u64, levels: Levels) -> Unit fails { aion.capture.Refused } {
+    let unit = Unit { splices: [], faults: [], irap: false }
+    let seen: Vec<Tag> = []
+    let sliced = false
+    let at: u64 = 0
+    while at < data.len() {
+        let from = at
+        let nal = next_unit(data, length, mut at)?
+        let kind = unit_kind(nal[0])
+        if kind < VCL && !sliced {
+            sliced = true
+            unit.irap = kind >= 16 && kind <= 23
+            let absent: Vec<Message> = []
+            for tag in TAGS {
+                if unit.irap && !seen.contains(tag) {
+                    absent.push(Message { kind: tag.sei(), payload: levels.payload(tag).to_vec() })
+                    unit.faults.push(.Absent(tag))
+                }
+            }
+            if !absent.is_empty() {
+                let put: Vec<u8> = []
+                let added = sei_unit(PREFIX_SEI << 1, nal[1], absent)
+                put_length(mut put, added.len(), length)?
+                put.push_bytes(added)
+                unit.splices.push(Splice { from, to: from, put })
+            }
+        }
+        if kind == PREFIX_SEI && relight(nal, levels, mut unit.faults, mut seen)? is .Put(fixed) {
+            let put: Vec<u8> = []
+            put_length(mut put, fixed.len(), length)?
+            put.push_bytes(fixed)
+            unit.splices.push(Splice { from, to: at, put })
+        }
+    }
+    require(sliced, "access unit holds no coded slice")?
+    unit
+}
+
+fn strip_unit(data: [u8], length: u64, mut out: Vec<u8>) fails { aion.capture.Refused } {
+    out.clear()
+    let at: u64 = 0
+    while at < data.len() {
+        let nal = next_unit(data, length, mut at)?
+        let change = if unit_kind(nal[0]) == PREFIX_SEI { unlight(nal)? } else { Change.Keep }
+        put_change(mut out, nal, change, 4)?
+    }
+}
+
+priv fn put_change(mut out: Vec<u8>, nal: [u8], change: Change, length: u64) fails { aion.capture.Refused } {
+    let put: [u8] = match change {
+        .Keep => nal,
+        .Drop => return,
+        .Put(bytes) => bytes,
+    }
+    put_length(mut out, put.len(), length)?
+    out.push_bytes(put)
+}
+
+priv fn rewrite_config(hvcc: [u8], levels: Option<view Levels>, mut faults: Vec<Fault>) -> Vec<u8> fails { aion.capture.Refused } {
+    require(hvcc.len() >= CONFIG_HEADER && hvcc[0] == 1, "hvcC is not configuration version 1")?
+    let out = hvcc[..CONFIG_HEADER].to_vec()
+    let seen: Vec<Tag> = []
+    let at = CONFIG_HEADER
+    for _ in 0..hvcc[CONFIG_HEADER - 1].to_u64() {
+        require(hvcc.len() - at >= 3, "truncated hvcC array")?
+        let head = hvcc[at]
+        let units = std.bytes.load_u16_be(hvcc, at + 1)
+        at += 3
+        out.push(head)
+        let counted = out.len()
+        out.push_u16_be(0)
+        let kept: u16 = 0
+        for _ in 0..units.to_u64() {
+            require(hvcc.len() - at >= 2, "truncated hvcC NAL unit length")?
+            let size = std.bytes.load_u16_be(hvcc, at).to_u64()
+            at += 2
+            require(hvcc.len() - at >= size, "truncated hvcC NAL unit")?
+            let nal = hvcc[at..at + size]
+            at += size
+            check_unit(nal)?
+            let kind = unit_kind(nal[0])
+            require(kind == head & 63, "hvcC array of NAL unit type ${head & 63} holds type $kind")?
+            let made = if kind != PREFIX_SEI {
+                Change.Keep
+            } else if levels is .Some(target) {
+                relight(nal, target, mut faults, mut seen)?
+            } else {
+                unlight(nal)?
+            }
+            if made is .Put(bytes) { require(bytes.len() <= 0xffff, "hvcC NAL unit exceeds 65535 bytes")? }
+            if !(made is .Drop) { kept += 1 }
+            put_change(mut out, nal, made, 2)?
+        }
+        out.put_u16_be(counted, kept)
+    }
+    require(at == hvcc.len(), "trailing bytes after the hvcC arrays")?
+    out
+}
+
+fn stamp_config(hvcc: [u8], levels: Levels) -> Config fails { aion.capture.Refused } {
+    let faults: Vec<Fault> = []
+    let record = rewrite_config(hvcc, .Some(levels), mut faults)?
+    let length = (hvcc[21] & 3).to_u64() + 1
+    require(length != 3, "hvcC declares 3-byte NAL unit lengths")?
+    Config { record: if faults.is_empty() { .None } else { .Some(record) }, faults, length }
+}
+
+fn strip_config(hvcc: [u8]) -> Vec<u8> fails { aion.capture.Refused } {
+    let faults: Vec<Fault> = []
+    rewrite_config(hvcc, .None, mut faults)?
+}

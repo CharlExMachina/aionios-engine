@@ -1,0 +1,123 @@
+namespace aion.movie
+
+const HDR_COLOR: str = "PQ HDR / BT.2020 limited"
+const SDR_COLOR: str = "sRGB SDR / BT.709 limited"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Report {
+    media_info: Option<Signal>,
+    tools: Versions,
+    signal_valid: bool,
+    range_demonstrated: Option<bool>,
+    source_matched: Option<bool>,
+    decoded: u64,
+    video_time_base: u64,
+    pts_unit: u64,
+    color: str,
+    luminance: Option<Stats>,
+    audio: Option<Heard>,
+}
+
+@derive(Copy)
+struct Ticks {
+    scale: u64,
+    stride: u64,
+    length: u64,
+}
+
+fn ticks(video: std.json.Value, clock: aion.capture.Clock) -> Ticks fails { aion.capture.Refused } {
+    let base = if video.get_view("time_base") is .Some(held) { held.as_str() ?? "" } else { "" }
+    require(base.starts_with("1/"), "unexpected time_base")?
+    let scale = aion.capture.whole(base[2..])?
+    match clock {
+        .Fixed { fps, duration } => {
+            require(scale > 0 && scale % fps.numerator() == 0, "video time base cannot express exact frames")?
+            require(scale % duration[1] == 0, "container rounds duration")?
+            Ticks { scale, stride: scale / fps.numerator() * fps.denominator(), length: duration[0] * (scale / duration[1]) }
+        },
+        .Observed { duration_us } => {
+            require(scale == 1_000_000, "expected observed microsecond clock")?
+            Ticks { scale, stride: 1, length: duration_us }
+        },
+    }
+}
+
+priv fn presented(mut probing: Worker, frames: [aion.capture.Frame], stride: u64) fails { aion.capture.Refused } {
+    let count: u64 = 0
+    while probing.next()? is .Some(line) {
+        if !std.bytes.starts_with(line, "pts=") { continue }
+        require(count < frames.len() && aion.capture.whole(std.text.from_utf8_lossy(line[4..]))? == frames[count].pts * stride, "invalid presentation timestamp on frame $count")?
+        count += 1
+    }
+    require(count == frames.len(), "decoded $count of ${frames.len()} frames")?
+}
+
+priv fn check_sound(track: std.json.Value, samples: u64) fails { aion.capture.Refused } {
+    require(
+        says(track, "codec_name", "aac")
+            && says(track, "sample_rate", "48000")
+            && counts(track, "channels", 1)
+            && counts(track, "start_pts", 0)
+            && says(track, "time_base", "1/48000")
+            && counts(track, "duration_ts", samples),
+        "unexpected audio duration, priming or format (${printed(track, "duration_ts")})",
+    )?
+}
+
+fn verify(place: str, movie: str, settings: aion.capture.Settings, schedule: aion.capture.Schedule, expected: bool) -> Report
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.capture.Refused } {
+    let document = probed(place, movie)?
+    let streams = listed(document, "streams", "no media streams")?
+    let wanted: u64 = if schedule.samples > 0 { 2 } else { 1 }
+    require(streams.len() == wanted, "incorrect number of streams")?
+    let video = streams.at(0) ?? .Null
+    require(
+        counts(video, "width", settings.width.to_u64()) && counts(video, "height", settings.height.to_u64()),
+        "encoded video format or dimensions differ from the request",
+    )?
+    let (light, info): (Option<Stats>, Option<Signal>) = (.None, .None)
+    if settings.hdr() {
+        check_hdr(video)?
+        let stats: Stats = read_json(beside(place, "luminance.json"))?
+        info = .Some(signal(place, movie, video, stats)?)
+        require(scan(place, movie, Plane.of(settings), schedule.frames, .Verify)? == stats, "decoded HDR frames differ from luminance analysis")?
+        light = .Some(stats)
+    } else {
+        check_sdr(video)?
+    }
+    let clock = ticks(video, schedule.clock)?
+    let frames = index(place, schedule)?
+    require(counts(video, "duration_ts", clock.length), "wrong video duration ${printed(video, "duration_ts")} expected ${clock.length}")?
+    let probing = read(ffprobe(place, [
+        "-threads", "4", "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=pts", "-of", "default=nw=1:nk=0", movie.clone(),
+    ]))?
+    let done = try presented(mut probing, frames, clock.stride)
+    closed(move probing, move done)?
+    let audio: Option<Heard> = .None
+    if schedule.samples > 0 {
+        check_sound(streams.at(1) ?? .Null, schedule.samples)?
+        audio = .Some(hear(place, movie, schedule.samples, expected)?)
+    }
+    Report {
+        media_info: info,
+        tools: versions(settings.hdr())?,
+        signal_valid: true,
+        range_demonstrated: if light is .Some(stats) { .Some(stats.above_white > 0) } else { .None },
+        source_matched: if light is .Some(stats) { .Some(stats.matched()) } else { .None },
+        decoded: schedule.frames,
+        video_time_base: clock.scale,
+        pts_unit: clock.stride,
+        color: if settings.hdr() { HDR_COLOR } else { SDR_COLOR },
+        luminance: light,
+        audio,
+    }
+}
+
+fn picture(place: str, movie: str, index: u64, file: str, settings: aion.capture.Settings) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+fails { aion.capture.Refused } {
+    if settings.hdr() { return still(place, movie, index, file, Plane.of(settings))? }
+    execute(ffmpeg(place, ["-i", movie.clone(), "-vf", "select=eq(n\\,$index)", "-frames:v", "1", "-an", file.clone()]))?
+    let made = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(beside(place, file))) catch { e => fail refuse(e.kind.message()) }
+    require(made.len > 0, "empty picture")?
+}

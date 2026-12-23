@@ -1,0 +1,278 @@
+namespace aion.capture
+
+const MAGIC: str = "AIONTAK\u{1}"
+pub const MAX_SEGMENTS: u64 = 1024
+pub const MAX_BYTES: u64 = 512 * 1024 * 1024
+pub const MAX_PAYLOAD: u64 = MAX_BYTES - 8 - aion.core.Digest.LEN
+
+@derive(Copy, Eq)
+struct Span {
+    segment: u64,
+    start: u64,
+    end: u64,
+    local: u64,
+    units: u64,
+}
+
+pub struct Take {
+    priv segments: Vec<Segment>,
+    priv spans: Vec<Span>,
+    priv hz: u64,
+    priv end: u64,
+}
+
+@derive(Copy, Eq)
+pub struct Position {
+    pub segment: u64,
+    pub local: Moment,
+}
+
+@derive(Copy)
+priv struct Part {
+    segment: u64,
+    from: u64,
+    through: u64,
+    scale: u64,
+    denominator: u64,
+}
+
+priv struct Plan {
+    hz: u64,
+    parts: Vec<Part>,
+}
+
+priv fn Plan.add(mut p: Plan, segment: u64, from: u64, through: u64, hz: u32, rate: Rate) fails { Refused } {
+    let units = hz.to_u64() * rate.numerator()
+    let shared = divisor(units, rate.denominator())
+    let scale = units / shared
+    let combined = std.u64.checked_mul(p.hz / divisor(p.hz, scale), scale) ?? std.u64.MAX
+    require(combined <= FASTEST, "combined take clock exceeds 1 MHz")?
+    p.hz = combined
+    p.parts.push(Part { segment, from, through, scale, denominator: rate.denominator() / shared })
+}
+
+priv fn Plan.of(segments: [Segment]) -> Plan fails { Refused } {
+    let plan = Plan { hz: 1, parts: [] }
+    for index in 0..segments.len() {
+        let segment: view Segment = segments[index]
+        require(segment.identity.target == segments[0].identity.target, "a take must use one player target")?
+        let rate = Rate.ONE
+        let local = segment.edit.first
+        for marker in segment.edit.history.markers {
+            let .Speed { rate: next } = marker.action else { continue }
+            if marker.tick >= segment.edit.end { continue }
+            if marker.tick > local {
+                plan.add(index, local, marker.tick, segment.identity.hz, rate)?
+                local = marker.tick
+            }
+            rate = next
+        }
+        plan.add(index, local, segment.edit.end, segment.identity.hz, rate)?
+    }
+    plan
+}
+
+pub fn Take.new(mut segments: Vec<Segment>) -> Take fails { Refused } {
+    require(!segments.is_empty() && segments.len() <= MAX_SEGMENTS, "take needs 1 to $MAX_SEGMENTS segments")?
+    let plan = Plan.of(segments)?
+    let spans: Vec<Span> = Vec.with_capacity(plan.parts.len())
+    let start: u64 = 1
+    for part in plan.parts {
+        let units = plan.hz / part.scale * part.denominator
+        let end = try {
+            std.u64.checked_add(std.u64.checked_mul(part.through - part.from, units)?, start)?
+        } catch {
+            std.Overflow => fail refuse("take duration overflow"),
+        }
+        spans.push(Span { segment: part.segment, start, end, local: part.from, units })
+        start = end
+    }
+    Take { segments: std.mem.take(mut segments), spans, hz: plan.hz, end: start }
+}
+
+pub fn Take.into_segments(move t: Take) -> Vec<Segment> { t.segments }
+
+@inline
+pub fn Take.segments(t: Take) -> [Segment] { t.segments.view_of() }
+
+@inline
+pub fn Take.end(t: Take) -> u64 { t.end }
+
+@inline
+pub fn Take.hz(t: Take) -> u64 { t.hz }
+
+@derive(std.Json)
+priv struct SceneRecord {
+    appearance: str,
+    build: str,
+    end: u64,
+    first: u64,
+    gameplay: str,
+    hz: u32,
+    renderer: str,
+    scene: aion.core.SceneId,
+}
+
+@derive(std.Json)
+priv struct TakeRecord {
+    segments: Vec<SceneRecord>,
+    target: aion.core.TargetId,
+}
+
+pub fn Take.source(t: Take, audio: bool) -> Source fails { Refused } {
+    let segments = [SceneRecord {
+        appearance: "${segment.edit.appearance.digest}",
+        build: segment.edit.appearance.build.clone(),
+        end: segment.edit.end,
+        first: segment.edit.first,
+        gameplay: "${segment.identity.gameplay}",
+        hz: segment.identity.hz,
+        renderer: segment.edit.appearance.renderer.clone(),
+        scene: segment.identity.scene.clone(),
+    } for segment in t.segments]
+    let record = TakeRecord { segments, target: t.segments[0].identity.target.clone() }
+    let identity = aion.json.Canonical.of(record) catch { bad => fail refuse("$bad") }
+    Source { schema: 1, hz: t.hz, first: 1, end: t.end, audio, identity }
+}
+
+@derive(Eq, Default)
+pub struct DrawLog {
+    pub points: Vec<(u64, u64)> = [],
+    pub discarded: u64 = 0,
+    pub unconfirmed: u64 = 0,
+    pub duration_us: u64 = 0,
+}
+
+priv fn DrawLog.append(mut log: DrawLog, t: Take, index: u64) fails { Refused } {
+    let segment: view Segment = t.segments[index]
+    let .Some(through) = segment.edit.history.through_us else {
+        fail refuse("missing measured draw timing. Record with a live window or --preview-fps, or select fixed timing")
+    }
+    let origin: Option<u64> = .None
+    let end = through
+    for draw in segment.edit.history.draws {
+        if draw.tick >= segment.edit.end {
+            end = draw.submitted_us
+            break
+        }
+        let .Some(tick) = t.absolute(index, draw.tick) else { continue }
+        if draw.delivery is .Discarded {
+            log.discarded += 1
+            continue
+        }
+        let first = origin ?? draw.submitted_us
+        origin = .Some(first)
+        let at = std.u64.checked_add(log.duration_us, draw.submitted_us - first) catch {
+            std.Overflow => fail refuse("draw timing overflow"),
+        }
+        if draw.delivery is .Unconfirmed { log.unconfirmed += 1 }
+        log.points.push((tick, at))
+    }
+    let .Some(first) = origin else { fail refuse("no submitted draws in a selected scene. Use fixed timing") }
+    log.duration_us = std.u64.checked_add(log.duration_us, end - first) catch {
+        std.Overflow => fail refuse("observation too long"),
+    }
+}
+
+pub fn Take.observation(t: Take) -> DrawLog fails { Refused } {
+    let log = DrawLog.default()
+    for index in 0..t.segments.len() { log.append(t, index)? }
+    log
+}
+
+pub fn Take.position(t: Take, moment: Moment) -> Position fails { Refused } {
+    require(
+        moment.tick > 0 && moment.tick < t.end && moment.fraction < moment.denominator,
+        "sample outside take",
+    )?
+    let span = t.spans[t.spans.view_of().partition_point { span => span.end <= moment.tick }]
+    let elapsed = moment.tick - span.start
+    let denominator = std.u64.checked_mul(span.units, moment.denominator) catch {
+        std.Overflow => fail refuse("sample precision overflow"),
+    }
+    Position {
+        segment: span.segment,
+        local: Moment {
+            tick: span.local + elapsed / span.units,
+            fraction: elapsed % span.units * moment.denominator + moment.fraction,
+            denominator,
+        },
+    }
+}
+
+pub fn Take.absolute(t: Take, segment: u64, tick: u64) -> Option<u64> {
+    let next = t.spans.view_of().partition_point { span =>
+        span.segment < segment || (span.segment == segment && span.local <= tick)
+    }
+    if next == 0 || t.spans[next - 1].segment != segment { return .None }
+    let span = t.spans[next - 1]
+    let units = std.u64.checked_mul(tick - span.local, span.units) ?? std.u64.MAX
+    let at = std.u64.saturating_add(span.start, units)
+    if at < span.end { .Some(at) } else { .None }
+}
+
+pub fn Take.events(t: Take) -> Vec<Event> {
+    let events: Vec<Event> = []
+    for index in 0..t.segments.len() {
+        for event in t.segments[index].edit.history.events {
+            if t.absolute(index, event.tick) is .Some(tick) { events.push(Event { tick, ..event.clone() }) }
+        }
+    }
+    events
+}
+
+fn append(mut out: buf<u8>, bytes: [u8]) {
+    let at = out.len()
+    out.copy_from_slice(at, bytes, 0, bytes.len())
+}
+
+priv fn put_block(mut out: buf<u8>, block: [u8]) {
+    out.push_le(block.len(), 4)
+    append(mut out, block)
+}
+
+pub fn Take.encode(t: Take) -> Vec<u8> fails { Refused } {
+    let size = MAGIC.len()
+    for segment in t.segments {
+        size += segment.encoded_size()?
+        require(size + aion.core.Digest.LEN <= MAX_BYTES, "take exceeds byte limit")?
+    }
+    let out: buf<u8> = std.buf.new()
+    out.reserve(size + aion.core.Digest.LEN)
+    out.push_str(MAGIC)
+    for segment in t.segments {
+        put_block(mut out, std.json.encode(segment.edit))
+        put_block(mut out, segment.recording)
+    }
+    let checksum = aion.hash.blake3(out.view_of())
+    append(mut out, checksum)
+    Vec { items: out }
+}
+
+priv fn take_block(bytes: [u8], mut at: u64, limit: u64) -> [u8] from { bytes } fails { Refused } {
+    require(bytes.len() - at >= 4, "incomplete take")?
+    let size = std.bytes.load_u32_le(bytes, at).to_u64()
+    let from = at + 4
+    require(size <= limit && size <= bytes.len() - from, "invalid take block length")?
+    at = from + size
+    bytes[from..at]
+}
+
+pub fn Take.decode(bytes: [u8]) -> Take fails { Refused } {
+    require(
+        bytes.len() <= MAX_BYTES && bytes.len() >= MAGIC.len() + aion.core.Digest.LEN && bytes.starts_with(MAGIC),
+        "unsupported take schema or size",
+    )?
+    let body = bytes[..bytes.len() - aion.core.Digest.LEN]
+    require(aion.hash.blake3(body) == bytes[body.len()..], "take checksum mismatch")?
+    let segments: Vec<Segment> = []
+    let at = MAGIC.len()
+    while at < body.len() {
+        require(segments.len() < MAX_SEGMENTS, "too many segments")?
+        let written = take_block(body, mut at, MAX_HISTORY)?
+        let edit: Edit = aion.json.decode(written) catch { bad => fail refuse(bad.format_in(written)) }
+        let recording = take_block(body, mut at, aion.core.MAX_FILE_BYTES)?
+        segments.push(Segment.open(recording.to_vec(), move edit)?)
+    }
+    Take.new(mut segments)?
+}
