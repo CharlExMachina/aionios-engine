@@ -1,0 +1,300 @@
+namespace aion.session
+
+const WALKS: u64 = 400
+const MOVES: u64 = 120
+
+const SPEEDS: [aion.core.Hertz; 6] = [30, 60, 120, 144, 240, 1_000]
+const REASONS: [Pause; 3] = [.Player, .Focus, .Stall]
+
+@derive(Copy)
+struct Walk {
+    rng: Rng
+    now: u64
+    hash: u64
+}
+
+fn mixed(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23) }
+
+fn Walk.mix(mut w: Walk, v: u64) { w.hash = mixed(w.hash, v) }
+
+fn Walk.mix_digest(mut w: Walk, digest: aion.core.Digest) {
+    let bytes = digest.bytes()
+    for word in 0..4 {
+        let value: u64 = 0
+        for i in 0..8 { value |= bytes[word * 8 + i].to_u64() << (i * 8) }
+        w.mix(value)
+    }
+}
+
+fn Walk.mix_world(mut w: Walk, world: World) {
+    w.mix(flag(world.held) + 2 * (world.axis.value + 1).to_u64())
+    w.mix(world.x.cast_unsigned())
+    w.mix(world.presses.to_u64())
+    w.mix(world.releases.to_u64())
+    w.mix(world.cancels.to_u64())
+    w.mix(world.marks.cast_unsigned())
+}
+
+fn flag(set: bool) -> u64 { if set { 1 } else { 0 } }
+
+fn command_code(c: Cmd) -> u64 {
+    match c {
+        .Press => 0,
+        .Release => 1,
+        .Cancel => 2,
+        .Clear => 3,
+        .Steer(axis) => 4 + 8 * (axis.value + 1).to_u64(),
+        .Mark(n) => 5 + 8 * n.to_u64(),
+    }
+}
+
+fn event_code(e: Ev) -> u64 {
+    match e {
+        .Pressed => 0,
+        .Released => 1,
+        .Cancelled => 2,
+        .Moved(x) => 3 + 8 * (x + 1_000_000).to_u64(),
+    }
+}
+
+fn pause_code(p: Option<Pause>) -> u64 {
+    match p {
+        .None => 0,
+        .Some(.Player) => 1,
+        .Some(.Focus) => 2,
+        .Some(.Stall) => 3,
+    }
+}
+
+fn refused_code(r: Refused) -> u64 {
+    match r {
+        .Suspended => 100,
+        .Paused(reason) => 100 + pause_code(.Some(reason)),
+        .Full(discarded) => 1_000 + discarded,
+        .OldEpoch => 104,
+        .InvalidSource => 105,
+        .Fault(_) => 106,
+    }
+}
+
+fn progress_code(p: Progress) -> u64 {
+    let stopped: u64 = if p.stopped is .Some(at) { at + 1 } else { 0 }
+    2_000 + p.ticks * 65_536 + p.dropped * 256 + stopped * 16_777_216
+}
+
+fn moved_code(r: Result<Progress, Refused>) -> u64 {
+    match r { .Ok(progress) => progress_code(progress), .Err(refused) => refused_code(refused) }
+}
+
+fn unit_code(r: Result<(), Refused>) -> u64 {
+    match r { .Ok(_) => 1, .Err(refused) => refused_code(refused) }
+}
+
+fn path_code(p: aion.recovery.Path) -> u64 {
+    match p { .Preferred => 0, .Reduced => 1, .InspectOnly => 2 }
+}
+
+fn phase_code(p: aion.recovery.Phase) -> u64 {
+    match p { .Live => 0, .WaitingForFrame => 1, .WaitingForResume => 2, .InspectOnly => 3 }
+}
+
+fn loss_code(r: Result<Loss, Refused>) -> u64 {
+    match r {
+        .Ok(loss) => {
+            let ticket = loss.ticket
+            progress_code(loss.progress) + 7 * loss.rested + 131 * ticket.sealed_tick + 1_009 * flag(ticket.reconcile_input)
+                + 5_003 * ticket.epoch.id + 70_001 * path_code(ticket.path)
+        }
+        .Err(refused) => refused_code(refused),
+    }
+}
+
+fn choose(mut rng: Rng) -> Cmd {
+    match rng.below(6) {
+        0 | 1 => .Press,
+        2 => .Release,
+        3 | 4 => steer(rng.below(3).to_i8() - 1),
+        _ => .Mark(rng.below(100).to_i32()),
+    }
+}
+
+fn change_of(mut rng: Rng, key: u8) -> Key { if rng.below(2) == 0 { .Down(key) } else { .Up(key) } }
+
+fn act_common<I: Input<Cmd>>(mut s: Session<Lamp, World, Cmd, Ev, I, Stage>, op: u64, mut w: Walk) -> u64 {
+    let epoch = s.gate().epoch()
+    match op {
+        7 | 8 | 9 | 10 => {
+            w.now += w.rng.below(30_000)
+            moved_code(try s.advance(w.now))
+        }
+        11 => moved_code(try s.step()),
+        12 => {
+            let reason = REASONS[w.rng.below(3)]
+            let early = w.now.saturating_sub(w.rng.below(5_000))
+            moved_code(try s.pause(reason, early + w.rng.below(9_000)))
+        }
+        13 => flag(s.unpause(w.now)),
+        15 => {
+            w.now += if w.rng.below(4) != 0 { 31_000_000 } else { w.rng.below(9_000) }
+            loss_code(try s.lost(epoch, w.now))
+        }
+        16 => {
+            let tick = s.tick() + w.rng.below(8) / 7
+            flag(s.frame_ready(epoch, tick))
+        }
+        17 => flag(s.resume(epoch, w.now)),
+        18 => {
+            let rate = SPEEDS[w.rng.below(6)]
+            moved_code(try s.set_rate(rate, w.now))
+        }
+        _ => match w.rng.below(6) {
+            0 => flag(s.start_clock(w.now)),
+            1 | 2 => if (try s.begin_recording()) is .Ok(_) { 2 } else { 99 },
+            3 => if w.rng.below(6) == 0 { flag(s.exhausted(epoch)) + 4 } else { 3 },
+            _ => {
+                w.now += 100_000 + w.rng.below(100_000)
+                moved_code(try s.advance(w.now))
+            }
+        },
+    }
+}
+
+fn observe<I: Input<Cmd>>(s: Session<Lamp, World, Cmd, Ev, I, Stage>, mut w: Walk) {
+    w.mix(s.tick())
+    w.mix_digest(s.digest())
+    w.mix(s.pending().len())
+    for command in s.pending() { w.mix(command_code(command)) }
+    w.mix_world(s.state())
+    w.mix_world(s.shown())
+    w.mix(s.shown_events().len())
+    for event in s.shown_events() { w.mix(event_code(event)) }
+    w.mix(s.events().len())
+    for (tick, event) in s.events() { w.mix((tick * 64) ^ event_code(event)) }
+    w.mix(pause_code(s.paused()))
+    w.mix(s.alpha().to_u64())
+    let n = s.counters()
+    for v in [n.samples, n.clamps, n.late, n.overflows, n.discarded, n.rests, n.stalls, n.peak_queue, n.peak_pending] { w.mix(v) }
+    let gate = s.gate()
+    w.mix(gate.epoch().id * 16 + phase_code(gate.phase()) * 4 + path_code(gate.path()))
+    w.mix(Input.floor_us(s.input))
+    if (try s.recording()) is .Ok(recording) {
+        w.mix(recording.start() * 4 + flag(s.truncated()))
+        w.mix(recording.end())
+        w.mix_digest(recording.final_digest())
+        w.mix(recording.checkpoints().len())
+    } else if s.record.lost_at() is .Some(tick) {
+        w.mix(tick * 4 + 2 + flag(s.truncated()))
+    }
+    w.mix(s.tape().batches())
+    let last: u64 = 0
+    s.tape().for_each_batch() { tick, _ => { last = tick } }
+    if last > 0 {
+        w.mix(last)
+        for command in s.tape().at(last) { w.mix(command_code(command)) }
+    }
+    let seen = s.hooks().seen.view_of()
+    w.mix(seen.len())
+    if !seen.is_empty() {
+        let end = seen[seen.len() - 1]
+        w.mix(end.tick * 1_024 + end.events * 2 + flag(end.last))
+        w.mix(end.x.cast_unsigned())
+    }
+}
+
+fn sealed_file<I>(s: Session<Lamp, World, Cmd, Ev, I, Stage>) -> u64 fails { aion.core.Error } {
+    if s.truncated() { return 0 }
+    let walk = Walk { rng: Rng { state: 0 }, now: 0, hash: 0 }
+    walk.mix_digest(aion.core.Digest.of(s.recording()?.encode()?))
+    walk.hash
+}
+
+fn walk<I: Input<Cmd>>(
+    mut s: Session<Lamp, World, Cmd, Ev, I, Stage>,
+    seed: u64,
+    input: |mut Session<Lamp, World, Cmd, Ev, I, Stage>, u64, mut Walk| -> u64,
+) -> u64 fails { aion.core.Error } {
+    let w = Walk { rng: Rng { state: seed }, now: 0, hash: seed }
+    for _ in 0..MOVES {
+        let op = w.rng.below(20)
+        let code = if op < 7 || op == 14 { input(mut s, op, mut w) } else { act_common(mut s, op, mut w) }
+        w.mix(code)
+        observe(s, mut w)
+    }
+    w.mix(sealed_file(s)?)
+    w.hash
+}
+
+fn act_edit(mut s: Session<Lamp, World, Cmd, Ev, Untimed<Cmd>, Stage>, op: u64, mut w: Walk) -> u64 {
+    if op == 14 { return 0 }
+    if op < 6 { return unit_code(try s.submit(choose(mut w.rng))) }
+    let h: u64 = 0
+    for _ in 0..5 { h = mixed(h, unit_code(try s.submit(choose(mut w.rng)))) }
+    h
+}
+
+fn act_samples<P: Input<Cmd>>(
+    mut s: Session<Lamp, World, Cmd, Ev, Timed<Keys, Key, Cmd, P>, Stage>,
+    op: u64,
+    mut w: Walk,
+) -> u64 {
+    if op == 14 {
+        w.now += if w.rng.below(8) == 0 { 400_000 } else { w.rng.below(10_000) }
+        let at = w.now.saturating_sub(w.rng.below(8_000))
+        return moved_code(try s.interrupt(at, w.now))
+    }
+    if op == 6 {
+        let h: u64 = 0
+        for _ in 0..12 {
+            let key = 1 + w.rng.below(2).to_u8()
+            let change = change_of(mut w.rng, key)
+            h = mixed(h, unit_code(try s.push(key.to_u64(), w.now, w.now, change)))
+        }
+        return h
+    }
+    let key = w.rng.below(4).to_u8()
+    let source: u64 = if w.rng.below(33) == 0 { 9 } else { key.to_u64() }
+    let at: u64 = if w.rng.below(4) == 0 { w.now + w.rng.below(5_000) } else { w.now.saturating_sub(w.rng.below(20_000)) }
+    let change = change_of(mut w.rng, key)
+    unit_code(try s.push(source, at, w.now, change))
+}
+
+fn act_live(mut s: Session<Lamp, World, Cmd, Ev, Timed<Keys, Key, Cmd, Untimed<Cmd>>, Stage>, op: u64, mut w: Walk) -> u64 {
+    if op < 6 && w.rng.below(3) == 0 { return unit_code(try s.submit(choose(mut w.rng))) }
+    act_samples(mut s, op, mut w)
+}
+
+fn script_for(seed: u64) -> aion.core.Tape<Cmd> fails { aion.core.Error } {
+    let rng = Rng { state: seed ^ 0x5c71 }
+    let script: aion.core.Tape<Cmd> = aion.core.Tape.new(80)?
+    for tick in 1..=80 {
+        if rng.below(3) != 0 { continue }
+        let batch: Vec<Cmd> = []
+        for _ in 0..1 + rng.below(4) { batch.push(choose(mut rng)) }
+        script.push(tick, batch)?
+    }
+    script
+}
+
+const TIGHT: Config = Config { rate: 120, max_gap_us: 150_000, record_limit: 40, save_every: 7 }
+
+fn walks(game: Lamp, first: u64) -> u64 fails { aion.core.Invalid, aion.core.Error } {
+    let h = first
+    for seed in 0..WALKS {
+        let start = World { held: seed % 3 == 1, axis: aion.core.I8 { value: (seed % 3).to_i8() - 1 }, ..World.default() }
+        let edits = Session.new(scene(game)?, start, 0, TIGHT, Untimed<Cmd> {}, Stage.default())?
+        let lives = Session.new(scene(game)?, start, 0, TIGHT, Timed.new<Keys, Key, Cmd>(Keys.default(), 8, 4), Stage.default())?
+        let plays = Session.new(scene(game)?, start, 0, TIGHT, Played.new<Cmd, aion.core.Tape<Cmd>>(script_for(seed)?), Stage.default())?
+        let demos = Session.new(scene(game)?, start, 0, TIGHT, Timed.played<Keys, Key, Cmd, aion.core.Tape<Cmd>>(Keys.default(), 8, 4, script_for(seed)?), Stage.default())?
+        h = mixed(h, walk(mut edits, seed * 4) { mut s, op, mut w => act_edit(mut s, op, mut w) }?)
+        h = mixed(h, walk(mut lives, seed * 4 + 1) { mut s, op, mut w => act_live(mut s, op, mut w) }?)
+        h = mixed(h, walk(mut plays, seed * 4 + 2) { mut _s, _op, mut _w => 0 }?)
+        h = mixed(h, walk(mut demos, seed * 4 + 3) { mut s, op, mut w => act_samples(mut s, op, mut w) }?)
+    }
+    h
+}
+
+test "a session with previewed controls walks as the Rust session walks" { assert walks(lamp(3), 1)? == 0x840c_f69d_b0dd_4a62 }
+
+test "a session whose rests end nothing walks as the Rust session walks" { assert walks(careless(3), 2)? == 0x3f83_853a_a72e_0ec1 }
+
+test "a session with blanket rests walks as the Rust session walks" { assert walks(plain(3), 3)? == 0x174e_a7e4_82d3_a7dd }

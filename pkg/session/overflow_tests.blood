@@ -1,0 +1,157 @@
+namespace aion.session
+
+test "a full tick refuses the input and rests every held control once" {
+    let s = edit(lamp(8))?
+    s.submit(.Press)?
+    s.submit(steer(1))?
+    for n in 0i32..6 { s.submit(.Mark(n))? }
+    assert refusal(try s.submit(.Mark(99))) == .Some(.Full(0))
+    assert s.pending() == [.Press, steer(1), .Mark(0), .Mark(1), .Mark(2), .Mark(3), .Mark(4), .Mark(5), .Cancel, steer(0)]
+    assert neutral(s.shown())
+    for late in [Cmd.Release, steer(0), .Press] { assert refusal(try s.submit(late)) == .Some(.Full(0)) }
+    assert s.pending().len() == 10
+    let counters = s.counters()
+    assert counters.overflows == 4 && counters.rests == 1 && counters.peak_pending == 10
+    let _ = s.step()?
+    assert s.state() == World { presses: 1, cancels: 1, marks: 15, ..World.default() }
+    s.submit(.Press)?
+    let _ = s.step()?
+    assert s.state().held
+}
+
+test "a refused press is refused whole and overwrites nothing" {
+    let s = edit(lamp(8))?
+    for n in 0i32..8 { s.submit(.Mark(n))? }
+    assert refusal(try s.submit(.Press)) == .Some(.Full(0))
+    assert s.pending() == [.Mark(0), .Mark(1), .Mark(2), .Mark(3), .Mark(4), .Mark(5), .Mark(6), .Mark(7)]
+    assert s.counters().rests == 0
+    let _ = s.step()?
+    assert s.state().presses == 0
+}
+
+test "a full timed queue ends the epoch and cancels the committed hold" {
+    let s = live(lamp(8), 16, World.default())?
+    s.push(0, 100, 100, .Down(0))?
+    assert s.advance(TICK_US + 1)?.ticks == 1
+    assert s.state().held
+    let base = TICK_US + 10
+    s.push(0, base, base, .Up(0))?
+    for i in 1..16 { s.push(1, base + i, base + i, if i % 2 == 1 { .Down(1) } else { .Up(1) })? }
+    let overflow = base + 20
+    assert refusal(try s.push(2, overflow, overflow, .Down(2))) == .Some(.Full(16))
+    assert s.input_epoch_us() == overflow
+    assert s.pending() == [.Cancel]
+    assert s.counters().discarded == 16
+    assert refusal(try s.push(0, overflow - 1, overflow, .Up(0))) == .Some(.OldEpoch)
+    s.push(0, overflow + 1, overflow + 1, .Up(0))?
+    assert s.advance(2 * TICK_US + 1)?.ticks == 1
+    assert s.state() == World { presses: 1, cancels: 1, ..World.default() }
+}
+
+test "a mapping overflow isolates its tick and reports the dropped samples" {
+    let s = live(lamp(8), 16, World.default())?
+    s.push(0, 10, 10, .Down(0))?
+    for i in 0..11 { s.push(1, 20 + i, 20 + i, if i % 2 == 0 { .Down(1) } else { .Up(1) })? }
+    s.push(2, TICK_US + 5, TICK_US + 5, .Down(2))?
+    assert s.advance(TICK_US + 6)? == Progress { ticks: 1, dropped: 4, stopped: .None }
+    assert s.counters().overflows == 1
+    assert s.input_epoch_us() == TICK_US + 1
+    assert s.tape().at(1).len() == 10
+    assert s.tape().at(1)[8..] == [.Cancel, steer(0)]
+    assert refusal(try s.push(0, TICK_US, TICK_US + 7, .Up(0))) == .Some(.OldEpoch)
+    let _ = s.advance(2 * TICK_US + 1)?
+    assert s.tape().at(2) == [steer(1)]
+}
+
+test "scripted commands are sealed and never capped" {
+    let rows: Vec<Row> = [Row { tick: 1, command: .Mark(n) } for n in 0i32..20]
+    let s = replay(lamp(8), tape(1, rows)?)?
+    let _ = s.step()?
+    assert s.state().marks == 190
+    assert s.counters().overflows == 0
+}
+
+test "no-op samples do not rearm the rest or break the bound" {
+    let s = live(plain(1), 16, World.default())?
+    s.push(0, 10, 10, .Down(0))?
+    let _ = s.advance(TICK_US + 1)?
+    let _ = s.pause(.Player, TICK_US + 2)?
+    assert s.pending() == [.Clear]
+    assert s.unpause(TICK_US + 3)
+    s.push(0, TICK_US + 4, TICK_US + 4, .Up(3))?
+    s.push(0, TICK_US + 5, TICK_US + 5, .Down(0))?
+    assert s.advance(2 * TICK_US + 4)? == Progress { ticks: 1, dropped: 1, stopped: .None }
+    assert s.tape().at(2) == [.Clear]
+    assert s.counters().rests == 1
+    assert s.counters().peak_pending <= 2
+    let _ = s.pause(.Player, 2 * TICK_US + 5)?
+    assert s.pending().is_empty()
+}
+
+@derive(Copy)
+struct Glide {}
+
+impl Mapper<Cmd, Cmd> for Glide {
+    fn map(mut _m: Self, move change: Cmd, mut commands: Commands<Cmd>) -> Flow {
+        match (change, commands.last()) {
+            (.Steer(_), .Some(.Steer(_))) => commands.amend(change),
+            (.Mark(n), .Some(.Mark(m))) => {
+                commands.amend(.Mark(m + n))
+                commands.push(.Mark(0))
+            }
+            _ => commands.push(change),
+        }
+        .Continue
+    }
+    fn clear(mut _m: Self) {}
+}
+
+fn glide(limit: Limit) -> Session<Lamp, World, Cmd, Ev, Timed<Glide, Cmd, Cmd, Untimed<Cmd>>, Stage> fails { aion.core.Invalid, aion.core.Error } {
+    Session.new(scene(lamp(limit))?, World.default(), 0, Config.at(120), Timed.new(Glide {}, 16, 1), Stage.default())?
+}
+
+test "a coalescing mapper cannot amend the rest" {
+    let s = glide(1)?
+    s.push(0, 10, 10, steer(1))?
+    let _ = s.advance(TICK_US + 1)?
+    let _ = s.pause(.Player, TICK_US + 2)?
+    assert s.pending() == [steer(0)]
+    assert s.unpause(TICK_US + 3)
+    s.push(0, TICK_US + 4, TICK_US + 4, steer(1))?
+    assert s.advance(2 * TICK_US + 4)?.dropped == 1
+    assert s.tape().at(2) == [steer(0)]
+    assert s.state().axis.value == 0
+}
+
+test "coalescing mappers see the tick and are undone whole" {
+    let s = glide(2)?
+    let at: u64 = 10
+    for command in [Cmd.Press, steer(1), steer(-1), steer(1)] {
+        s.push(0, at, 20, command)?
+        at += 1
+    }
+    s.push(0, 20, 20, .Mark(3))?
+    let _ = s.advance(TICK_US + 1)?
+    assert s.tape().at(1) == [.Press, steer(1), .Cancel, steer(0)]
+    s.push(0, 2 * TICK_US - 9, 2 * TICK_US - 9, .Mark(1))?
+    s.push(0, 2 * TICK_US - 8, 2 * TICK_US - 8, .Mark(2))?
+    let _ = s.advance(2 * TICK_US + 1)?
+    assert s.tape().at(2) == [.Mark(3), .Mark(0)]
+    s.push(0, 3 * TICK_US - 9, 3 * TICK_US - 9, .Mark(1))?
+    s.push(0, 3 * TICK_US - 8, 3 * TICK_US - 8, .Mark(1))?
+    s.push(0, 3 * TICK_US - 7, 3 * TICK_US - 7, .Mark(5))?
+    let _ = s.advance(3 * TICK_US + 1)?
+    assert s.tape().at(3) == [.Mark(2), .Mark(0)]
+}
+
+test "a mapper fed outside the session reaches no tick" {
+    let s = live(lamp(8), 16, World.default())?
+    let _ = s.pause(.Player, 0)?
+    let ignored: Commands<Cmd> = Commands.new()
+    let _ = s.with_mapper() { mut mapper => Mapper.map(mut mapper, Key.Down(0), mut ignored) }?
+    assert ignored.view_of() == [.Press]
+    assert s.unpause(10)
+    s.push(0, 20, 20, .Up(0))?
+    let _ = s.advance(TICK_US + 11)?
+    assert s.tape().batches() == 0
+}

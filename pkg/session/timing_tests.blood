@@ -1,0 +1,234 @@
+namespace aion.session
+
+struct Focus {
+    ticks: u64
+    tape: aion.core.Tape<Cmd>
+    x: i64
+}
+
+fn focus(at: u64, sample: u64) -> Focus fails { aion.core.Invalid, aion.core.Error, Refused } {
+    let s = live(lamp(4096), 16, World.default())?
+    s.push(1, sample, sample, .Down(1))?
+    let ticks = s.interrupt(at, at)?.ticks
+    if s.paused() != .Some(.Focus) { fail .Suspended }
+    Focus { ticks, tape: s.tape().to_owned(), x: s.state().x }
+}
+
+test "focus loss on an exact boundary commits no extra tick" {
+    let on = focus(25_000, 20_000)?
+    assert on.ticks == 3 && on.x == 0
+    assert on.tape == tape(3, [Row { tick: 3, command: steer(-1) }, Row { tick: 3, command: steer(0) }])?
+}
+
+test "focus loss on either side of a boundary" {
+    let before = focus(24_999, 20_000)?
+    assert before.ticks == 3
+    assert before.tape == tape(3, [Row { tick: 3, command: steer(-1) }, Row { tick: 3, command: steer(0) }])?
+    let after = focus(25_001, 20_000)?
+    assert after.ticks == 4 && after.x == -1
+    assert after.tape == tape(4, [Row { tick: 3, command: steer(-1) }, Row { tick: 4, command: steer(0) }])?
+}
+
+test "focus loss takes samples stamped at its instant and none after" {
+    let on = focus(25_000, 25_000)?
+    assert on.ticks == 3
+    assert on.tape == tape(3, [Row { tick: 3, command: steer(-1) }, Row { tick: 3, command: steer(0) }])?
+    let after = focus(20_000, 20_001)?
+    assert after.ticks == 3 && after.tape.batches() == 0
+}
+
+test "focus loss at zero and after a sealed boundary uses the next open tick" {
+    let zero = focus(0, 0)?
+    assert zero.ticks == 1
+    assert zero.tape == tape(1, [Row { tick: 1, command: steer(-1) }, Row { tick: 1, command: steer(0) }])?
+    let s = live(lamp(4096), 16, World.default())?
+    s.push(1, 20_000, 20_000, .Down(1))?
+    assert s.advance(25_000)?.ticks == 3
+    assert s.interrupt(25_000, 25_000)?.ticks == 1
+    assert s.tape().at(4) == [steer(0)]
+    assert s.state().x == -1
+}
+
+test "a retired focus callback is refused after resume and after overflow" {
+    let s = live(lamp(4096), 16, World.default())?
+    let _ = s.pause(.Player, 100)?
+    assert s.unpause(200)
+    assert refusal(try s.interrupt(150, 201)) == .Some(.OldEpoch)
+    assert s.paused() == .None
+    s.push(0, 200, 200, .Down(0))?
+    assert s.interrupt(200, 300)?.ticks == 1
+
+    let t = live(lamp(1), 16, World.default())?
+    t.push(0, 10, 10, .Down(0))?
+    t.push(0, 20, 20, .Up(0))?
+    assert t.advance(9_000)?.dropped == 1
+    assert refusal(try t.interrupt(8_000, 9_000)) == .Some(.OldEpoch)
+    assert t.tick() == 1
+}
+
+test "a delayed focus loss takes nothing stamped after it" {
+    let s = live(lamp(4096), 16, World.default())?
+    let _ = s.advance(6_000)?
+    s.push(1, 5_000, 6_000, .Down(1))?
+    assert s.interrupt(4_000, 6_001)?.ticks == 1
+    assert s.tape().batches() == 0
+    assert s.counters().discarded == 1
+}
+
+test "focus loss after a stall only pauses" {
+    let s = live(lamp(4096), 16, World.default())?
+    s.push(1, 10, 10, .Down(1))?
+    assert s.interrupt(500_000, 500_000)? == Progress.default()
+    assert s.paused() == .Some(.Focus)
+    assert s.tick() == 0
+    assert s.counters().discarded == 1
+}
+
+test "a stall pauses instead of catching up and step ignores it" {
+    let s = live(lamp(4096), 16, World.default())?
+    assert s.advance(100_000)?.ticks == 12
+    assert s.advance(400_000)? == Progress.default()
+    assert s.paused() == .Some(.Stall)
+    assert s.tick() == 12 && s.counters().stalls == 1
+    let _ = s.step()?
+    assert s.tick() == 13
+    assert s.unpause(400_000)
+    assert s.advance(400_000 + TICK_US + 1)?.ticks == 1
+}
+
+test "a long gap limit catches up a hitch and pauses past it" {
+    let config = Config { max_gap_us: 1_000_000, ..Config.at(120) }
+    let s = Session.new(scene(lamp(4096))?, World.default(), 0, config, Untimed<Cmd> {}, Stage.default())?
+    assert s.advance(200_000)?.ticks == 24
+    assert s.advance(1_200_001)? == Progress.default()
+    assert s.paused() == .Some(.Stall)
+}
+
+test "the clock starts at the first frame and samples are conditioned" {
+    let s = live(lamp(4096), 16, World.default())?
+    s.push(0, 50, 50, .Down(0))?
+    assert s.start_clock(1_000_000)
+    assert s.advance(1_000_000 + TICK_US + 1)?.ticks == 1
+    assert s.state().held
+    assert !s.start_clock(2_000_000)
+    s.push(1, 1_020_000, 1_010_000, .Down(1))?
+    s.push(1, 1_005_000, 1_011_000, .Up(1))?
+    assert s.counters().clamps == 2
+    s.push(2, 1_000_100, 1_011_000, .Down(2))?
+    assert s.counters().late == 2
+    assert s.advance(1_000_000 + 2 * TICK_US + 1)?.ticks == 1
+    assert s.tape().at(2) == [steer(1), steer(-1), steer(1)]
+}
+
+test "a rate change near the origin keeps the exact phase" {
+    let s = live(lamp(4096), 16, World.default())?
+    let _ = s.advance(4_000)?
+    assert s.alpha() == 480_000
+    assert s.set_rate(60, 4_000)?.ticks == 0
+    assert s.alpha() == 480_000
+    assert s.advance(12_666)?.ticks == 0
+    assert s.advance(12_667)?.ticks == 1
+    assert s.alpha() == 20
+}
+
+test "setting the same rate changes no timing" {
+    let s = live(lamp(4096), 16, World.default())?
+    for frame in 1..=101 { let _ = s.advance(frame * 10_000)? }
+    assert s.alpha() == 200_000
+    let _ = s.set_rate(120, 1_010_000)?
+    assert s.alpha() == 200_000
+    let _ = s.advance(1_025_000)?
+    assert s.tick() == 123
+}
+
+const RATES: [aion.core.Hertz; 8] = [1, 7, 30, 60, 90, 120, 144, 240]
+
+test "repeated rate changes track the exact elapsed ticks" {
+    for seed in 0..64 {
+        let rng = Rng { state: seed }
+        let s = edit(lamp(4096))?
+        let same = edit(lamp(4096))?
+        let rate: aion.core.Hertz = 120
+        let now: u64 = 0
+        let units: u64 = 0
+        for _ in 0..200 {
+            let elapsed = rng.below(20_000)
+            now += elapsed
+            units += elapsed * rate.to_u64()
+            if rng.below(3) == 0 {
+                rate = RATES[rng.below(8)]
+                let _ = s.set_rate(rate, now)?
+                let _ = same.set_rate(120, now)?
+            } else {
+                let _ = s.advance(now)?
+                let _ = same.advance(now)?
+            }
+            assert s.tick() == units / 1_000_000
+            assert s.alpha().to_u64() == units % 1_000_000
+            assert same.tick() == now * HZ / 1_000_000
+        }
+    }
+}
+
+test "input on an exact boundary after a rate change joins that tick" {
+    for (stamp, tick) in [(9_000u64, 1u64), (9_001, 2)] {
+        let s = live(lamp(4096), 16, World.default())?
+        let _ = s.set_rate(100, 5_000)?
+        s.push(1, stamp, stamp, .Down(1))?
+        let _ = s.advance(9_000)?
+        let _ = s.advance(30_000)?
+        assert s.tape().at(tick) == [steer(-1)]
+    }
+}
+
+test "a sample at an already sealed cutoff is late" {
+    for sealed in [false, true] {
+        let s = live(lamp(4096), 16, World.default())?
+        if sealed { let _ = s.advance(25_000)? }
+        s.push(0, 25_000, 25_000, .Down(0))?
+        let _ = s.advance(25_000)?
+        let _ = s.advance(35_000)?
+        assert s.tape().at(if sealed { 4 } else { 3 }) == [.Press]
+        assert s.counters().late == (if sealed { 1u64 } else { 0 })
+    }
+    let s = live(lamp(4096), 16, World.default())?
+    let _ = s.pause(.Player, 25_000)?
+    assert s.unpause(30_000)
+    s.push(0, 30_000, 30_000, .Down(0))?
+    assert s.counters().late == 0
+}
+
+test "a rate change while paused applies from the unpause" {
+    let s = live(lamp(4096), 16, World.default())?
+    let _ = s.pause(.Player, 0)?
+    assert s.set_rate(30, 10)? == Progress.default()
+    assert s.unpause(100)
+    assert s.advance(100 + 33_333)?.ticks == 0
+    assert s.advance(100 + 33_334)?.ticks == 1
+}
+
+fn slowed(rate: aion.core.Hertz) -> aion.core.Digest fails { aion.core.Invalid, aion.core.Error, Refused } {
+    let config = Config { rate, ..Config.at(120) }
+    let s = Session.new(scene(lamp(4096))?, World.default(), 0, config, Timed.new<Keys, Key, Cmd>(Keys.default(), 16, 4), Stage.default())?
+    let period = 1_000_000 / rate.to_u64()
+    s.push(1, period / 2, period / 2, .Down(1))?
+    s.push(1, 5 * period + 1, 5 * period + 1, .Up(1))?
+    for frame in 1..=10 { let _ = s.advance(frame * period)? }
+    s.digest()
+}
+
+test "slow motion commits the same ticks" { assert slowed(120)? == slowed(60)? }
+
+test "every committed tick says whether it is the last of its call" {
+    let s = edit(lamp(4096))?
+    s.submit(steer(1))?
+    assert s.advance(3 * TICK_US + 3)?.ticks == 3
+    let _ = s.step()?
+    assert s.hooks().seen == [
+        Seen { tick: 1, x: 1, events: 1, last: false },
+        Seen { tick: 2, x: 2, events: 1, last: false },
+        Seen { tick: 3, x: 3, events: 1, last: true },
+        Seen { tick: 4, x: 4, events: 1, last: true },
+    ]
+    assert s.events() == [(4, .Moved(4))]
+}
