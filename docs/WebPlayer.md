@@ -1,40 +1,96 @@
 # Browser player
 
-A game supplies one ordinary Rust type that implements [aion_scene::Player](../crates/aion-scene/src/lib.rs) and `Default`. The engine owns the [Wasm boundary](Wasm.md), browser code, renderer and packaging. The game keeps its simulation, input mapping, camera, assets, poses and HUD content. No browser crate, JavaScript, HTML, Wasm or platform-specific conditional belongs in the game's source tree.
+A game gives the engine one type that implements [aion.scene.Player](../pkg/scene/scene.blood). The engine owns the page, the [Wasm boundary](Wasm.md), the renderer and the packaging. The game keeps its simulation, input mapping, camera, assets, poses and the text of its display. It holds no browser package, no page and no case for a browser.
 
 ## Build
 
-Install the Rust target with `rustup target add wasm32-unknown-unknown`. Add a `web` entry under `modules` in the project's `aionios.json`. The package's `scene` feature should enable `aion-scene` from the same engine revision as the project.
+Add a `web` module to the project's `aionios.json`:
 
 ```json
 {
   "appId": "canopy",
   "title": "Canopy",
-  "manifest": "platform/Cargo.toml",
-  "package": "canopy-platform",
-  "feature": "scene",
-  "entry": "canopy_platform::scene::Player"
+  "package": "canopy.scene",
+  "entry": "canopy.scene.browser",
+  "devEntry": "canopy.scene.browser.debug",
+  "files": ["art/leaf.png", "art/sky.png"]
 }
 ```
 
-Run `aionios web build` in the project, or pass `--project DIR`. It prints the directory of a static site. The default location is under `$XDG_CACHE_HOME/aionios/web` or `~/.cache/aionios/web`. Use `--out DIR` for an external deployment directory. Serve that directory over HTTP or HTTPS with JavaScript modules served as JavaScript and `game.wasm` as `application/wasm`. The page uses relative URLs. It never contacts an engine service.
+| Field | Meaning |
+| --- | --- |
+| `appId` | Names the site. It keys the player's saved settings and stops one game from replacing another's site. |
+| `title` | The page's title. |
+| `package` | The package that holds the entry. |
+| `entry` | A namespace with the two functions below. |
+| `devEntry` | Optional. The namespace a development build uses. |
+| `files` | Files the entry reads, each a path in the project. The page fetches them by their last name. |
 
-[The packager](../crates/aion-web/src/package.rs) creates a small Rust library in the cache. It starts dependency resolution from the scene workspace lockfile, enables the scene feature with default features off and references the pinned engine. Builds for this checkout share a Cargo target directory and a file lock. Before publishing it checks the Wasm exports, scans for production-only build violations and checks the HTML. A failed check leaves the published directory intact. A directory containing unrelated files or another game's site is refused.
+The entry opens the player and takes it back:
 
-## Open and record a scene
+```blood
+namespace canopy.scene.browser
 
-Use the scene selector or pass `?scene=docks` in the page URL. The player opens the catalog default when no scene is requested. A switch prepares the destination with a fresh simulation and binds its assets before play resumes. A development build lets you record across switches. Stop recording to download a portable [take](Capture.md#record-once).
+pub fn open(mut files: aion.scene.Files) -> Page fails { aion.scene.Error } {
+    let stage = canopy.stage.open(files.take("leaf.png")?, files.take("sky.png")?)?
+    canopy.play.begin(move stage)?
+}
 
-## Drawing and input
+pub fn close(move page: Page) { page.close().release() }
+```
 
-`assets` supplies controls, images and indexed meshes. `update` receives timestamped key and controller changes, advances simulation or handles a lifecycle event. `frame` prepares the current sealed tick for a specified viewport. It can provide sprite batches before and after depth-tested models. Each model carries a transform, a joint palette and changed vertex ranges. Request a full update on first use and after rebuilding resources.
+The player may be linear, so it can own files. The engine calls `close` whenever the page ends: a frame that failed, a scene that refused to open, a browser that lost what the page needs. The compiler refuses an entry that could drop a linear player.
 
-A version 2 model carries a stable instance number. Two copies of a mesh must have different numbers in a frame. Each copy keeps its own deformation across delta frames. A full frame, absence or recovery clears that history. Supply every deformed span when a copy appears or returns.
+Run `aionios web build` in the project, or pass `--project DIR`. It prints the folder of a static site. The default is under `$XDG_CACHE_HOME/aionios/web` or `~/.cache/aionios/web`. `--out DIR` writes elsewhere, outside the project. `--dev` builds the development entry with the [debug label](Build.md#browser).
 
-The [packet format](../crates/aion-scene/src/packet.rs) begins with a little-endian 32-bit version and 32-bit JSON length. The UTF-8 header describes the aligned binary arrays that follow. Assets have their own copied storage. A frame borrows Wasm memory until the next call. The browser binds new views after each call, including calls that grow memory.
+Serve the folder over HTTP or HTTPS, with `player.mjs` served as JavaScript. Every address in the page is relative, and the page contacts nothing but its own folder.
 
-The WebGL 2 renderer draws the SDR scene. [Extended output](WebOutput.md) requires a successful WebGPU probe and a direct transfer to a separate canvas. If that path fails, SDR stays visible and the display panel explains why. The browser controls synchronization. F8 and the VSync button change the [saved request](Present.md#vsync), with Off as the default. Browser-managed delivery remains visible for either setting. Fullscreen has its own button.
+## What the packager does
 
-The driver keeps one outstanding animation callback and one dirty scene. The simulation clock starts after the first frame's GPU fence. Subsequent busy frames can defer drawing while simulation and input continue. Hiding the page cancels callbacks and releases held controls. Showing it reanchors the clock. Context loss seals a recovery tick. The driver uploads a fresh full frame for that epoch, waits for completion and then offers Resume. A stale frame cannot resume play. A prior manual pause is preserved. If recovery is exhausted the player stops rendering and reports the condition.
+[aion.web.build](../pkg/web-build/commands.blood) copies the project's `.blood` files into a workspace in the cache and adds one generated package. It names the engine packages at the revision in the project's `package.lock`, which must be the revision `aionios.json` pins. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md), so the shipped module holds no translator. Then it builds with `--release` for `wasm32-unknown-unknown`.
 
-Run `cargo test --locked -p aion-scene -p aion-web` with Node installed for the protocol, lifecycle, renderer, input and publication checks. These tests use small fixtures. The packaging command checks the actual shipped artifacts.
+The workspace stays, so a second build compiles only what changed. A file lock keeps two builds of one project apart.
+
+The site is made beside its destination: `index.html`, `style.css`, `player.mjs`, `game.wasm` and the project's files. The page's head asks for the module and the files at once, so they load side by side. [The checker](Check.md) reads the module's imports and exports, looks for development strings and looks for comments. Only a site that passes is put in place, and it is exchanged with the old one in one step, so a visitor never sees half a site. A folder that holds anything the packager did not write, or another game's site, is refused and left alone.
+
+## A page
+
+[page.blood](../pkg/web/page.blood) turns browser events into the calls of `aion.scene.Player`. It works out of one animation callback and one box of state.
+
+- **Load.** The files arrive, the entry opens the player, the images are decoded by the browser and go to the GPU. No decoded copy stays in memory.
+- **Start.** The clock starts after the GPU has finished the first frame.
+- **Play.** `update` gets each key, touch and controller change with its time, then the time of the callback. `frame` prepares one tick for the size of the view. A frame that changes nothing is not drawn, and a steady frame allocates nothing.
+- **Leave.** A hidden page, a stage scrolled out of view, a lost focus and an open settings window stop the callback and release what is held. Coming back starts the clock again at that moment.
+- **Lost graphics.** The page seals a recovery tick, uploads everything again, waits for one full frame of that epoch and offers Resume. A frame from before cannot resume play, and a pause the player chose stays. When recovery is used up, the page says so and stops.
+
+`?scene=docks` in the address opens a scene, and the settings window has a menu of them. A scene that shares the art of the one before keeps it on the GPU.
+
+Models carry an instance number. Two copies of one mesh in a frame need different numbers, and each keeps its own deformation from frame to frame. Send every deformed range when a copy appears, comes back or is asked for in full.
+
+The page shows text as HTML, so it refuses assets that carry a text mask.
+
+[Extended output](WebOutput.md) goes to a second canvas when the display and the browser pass the test. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
+
+A development player that records offers a button that saves a [take](Capture.md#record-once) across scene changes.
+
+## Input
+
+A key is a `KeyboardEvent.code`. The page consumes a key only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes, and ignores its repeats. Each on-screen control captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
+
+Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
+
+Controllers are read once per callback, before time advances. Each of four slots reports a connection, changes and a loss. A new controller in a slot ends the old one's holds first. After the page was away, a slot must be read again before it counts. A controller without the standard layout is counted and not used, and the settings window says so, as it does when the browser gives no access.
+
+## Play a packaged game in Chromium
+
+```sh
+BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.web.trial.main -- CHROMIUM FOLDER
+```
+
+[aion.web.trial](../pkg/web-trial/main.blood) copies [the sample](../pkg/web-sample/sample.blood) into a new project in `FOLDER`, points it at this repository's last commit and packages it, in production and in development. It then plays both scenes in the headless Chromium at `CHROMIUM`, on a plain and on a bright display. It waits for the first frame, reads the page's words, presses a key, waits until the game counted it and saves a picture. It opens no port: the browser is driven over a pipe, which also hands it the site's files. An error in the page's console fails the run.
+
+It is not part of `blood test`, because it builds and needs a browser. Run it after a change to the script, the page or the packager.
+
+## Tests
+
+`blood test pkg/web pkg/web-build pkg/web-page pkg/wasm pkg/scene` needs no browser. [A small browser written in Blood](../pkg/web/fake_tests.blood) stands behind the bridge: it has elements, promises, a WebGL context and a WebGPU device that a test can break. The packager runs against a file system in memory and a fake `blood` command.

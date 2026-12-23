@@ -27,34 +27,7 @@ A `pad::Source` poll reports changes in order within each slot, not across slots
 
 ## Browser hosts
 
-`aion-input` ships an ES module alongside its Rust library. Resolve the installed module at build time using the same Cargo lockfile that selects the crate. For example, in an esbuild script run from the host's Cargo workspace,
-
-```js
-import {execFileSync} from 'node:child_process'
-import {dirname, resolve} from 'node:path'
-
-const metadata = JSON.parse(execFileSync('cargo',
-  ['metadata', '--locked', '--format-version=1'], {maxBuffer:64 << 20}))
-const input = metadata.packages.find(p => p.name === 'aion-input')
-const alias = {'aionios/input': resolve(dirname(input.manifest_path),
-  input.metadata.aionios['web-input'])}
-```
-
-Pass `alias` to esbuild's build options. Bundle the chosen exports into the page for offline play. There is no runtime download. Importing the module registers no listeners and touches no DOM. The Rust library gains no JavaScript dependencies.
-
-```js
-import {BrowserGamepads, bindKeyboard, bindPointer, onFocusLoss} from 'aionios/input'
-
-const pads = new BrowserGamepads({slots:4})
-pads.poll(Math.round(performance.now() * 1000), sample => enqueuePad(sample))
-```
-
-- Call `poll(timeUs, emit)` once at the start of each host update, before advancing the tick clock, even when several ticks are due. It emits `connected` on first observation, `changed` only for changes and `disconnected` on removal or lost access. Each sample has a browser index `slot` and `timeUs`, and owns its values because browsers can mutate live `Gamepad` objects. Connected and changed samples include `x`, `y` and a `buttons` bitmask for the first 16 standard buttons. Pass them to `Pad::new` and use `Axis::RAW`. Browsers report snapshots and can miss a tap between polls. A disconnect event breaks ownership even if the replacement in the same slot has the same model ID.
-- Read `pads.access` (`available`, `blocked` or `unavailable`), `pads.connected` and `pads.unsupported` after polling. Nonstandard mappings are counted and skipped. Keep keyboard and touch active if the host denies controller access.
-- `eventTimeUs(event)` is the event's time in microseconds in the page's `performance.now()` domain. A missing stamp, or one in the future by more than a millisecond such as an epoch-based stamp, gives the observation time instead.
-- `bindKeyboard({down, up})` supplies the original event and its time. Return `true` from `down` to consume the press and receive the matching `up` even if focus, modifiers or the binding context change. Held keys suppress repeats. The game chooses the meaning of each `event.code`.
-- `bindPointer(element, {accept, down, move, up})` captures one pointer per element. Bind each control separately for simultaneous touches and set `touch-action: none` on the game controls. Optional `accept(event)` can reject a press. The optional `move` receives coalesced samples followed by the current event. `up(event, timeUs, cancelled)` distinguishes a lift from a cancellation or lost capture.
-- `onFocusLoss((event, timeUs) => ...)` observes blur and hidden documents. Both can fire for one interruption, so make suspension idempotent. Call `reset()` on each binding when clearing the host's controls. Reset clears key and pointer ownership silently and requests fresh pad snapshots on the next poll, keeping enough identity to report a pad that vanished meanwhile. The host owns cancellation and the neutral gate. On teardown call the function returned by `onFocusLoss` and each binding's `dispose()`.
+The [web player](WebPlayer.md#input) reads keys, touches and controllers itself and hands a game `aion.scene.Sample` values, so a game registers nothing. Its rules are the ones of the adapter contract: one owner per press, no repeats, a cancelled hold is not a release, and a controller must be seen again after an interruption before it counts.
 
 ## Interruptions
 
@@ -71,7 +44,6 @@ The AppKit window maps virtual key codes with the ANSI table in `aion_metal::key
 ## Verification
 
 ```sh
-node --test crates/aion-input/tests/web.test.mjs
 cargo test --locked -p aion-input --all-features -- --nocapture
 cargo build --locked --release -p aion-input --target wasm32-unknown-unknown
 ```
