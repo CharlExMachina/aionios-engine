@@ -1,0 +1,339 @@
+namespace aion.shade
+
+@derive(Copy, Eq)
+pub enum Dialect { Metal, Glsl, Wgsl }
+
+struct Pen {
+    dialect: Dialect
+    out: str
+    depth: u64
+}
+
+fn Pen.line(mut p: Pen, text: str) {
+    for _ in 0..p.depth { p.out.push("    ") }
+    p.out.push(text)
+    p.out.push("\n")
+}
+
+fn Pen.open(mut p: Pen, text: str) {
+    p.line(text)
+    p.depth += 1
+}
+
+fn Pen.close(mut p: Pen, text: str) {
+    p.depth -= 1
+    p.line(text)
+}
+
+priv fn Dialect.lanes(d: Dialect, lane: Lane, width: u32) -> str {
+    match d {
+        .Metal => {
+            let root = match lane {
+                .F32 => "float"
+                .Bool => "bool"
+                _ => "uint"
+            }
+            if width == 1 { root } else { "$root$width" }
+        }
+        .Glsl => {
+            let (root, many) = match lane {
+                .F32 => ("float", "vec")
+                .Bool => ("bool", "bvec")
+                _ => ("uint", "uvec")
+            }
+            if width == 1 { root } else { "$many$width" }
+        }
+        .Wgsl => {
+            let root = match lane {
+                .F32 => "f32"
+                .Bool => "bool"
+                _ => "u32"
+            }
+            if width == 1 { root } else { "vec$width<$root>" }
+        }
+    }
+}
+
+fn Dialect.type(d: Dialect, u: Unit, type: Type) -> str {
+    match type {
+        .Unit => "void"
+        .Lanes { lane, width } => d.lanes(lane, width)
+        .Packed { lane, width } => match (d, lane) {
+            (.Metal, .U8) => "uchar$width"
+            (.Metal, _) => "packed_float$width"
+            _ => d.lanes(lane, width)
+        }
+        .Matrix(n) => match d {
+            .Metal => "float${n}x$n"
+            .Glsl => "mat$n"
+            .Wgsl => "mat${n}x$n<f32>"
+        }
+        .Record(r) => "${u.records[r].name}_$r"
+        .Texture => "texture2d<float>"
+        .Sampler => "sampler"
+        .Flag => "device atomic_uint*"
+        .Array { element, .. } => d.type(u, u.nested[element])
+        .Slice { element, writable } => {
+            let inner = u.nested[element]
+            if writable { "device ${d.type(u, inner)}*" } else if inner is .Matrix(_) { "constant ${d.type(u, inner)}*" } else { "device const ${d.type(u, inner)}*" }
+        }
+    }
+}
+
+fn Dialect.field(d: Dialect, u: Unit, m: Member) -> str {
+    let suffix = if m.type is .Array { length, .. } { "[$length]" } else { "" }
+    "${d.type(u, m.type)} ${m.name}_$suffix"
+}
+
+priv fn glsl_compare(op: Op) -> str {
+    match op {
+        .Lt => "lessThan"
+        .Le => "lessThanEqual"
+        .Gt => "greaterThan"
+        .Ge => "greaterThanEqual"
+        .Eq => "equal"
+        _ => "notEqual"
+    }
+}
+
+priv fn Op.text(op: Op) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .Shl => "<<"
+        .Shr => ">>"
+        .BitAnd => "&"
+        .BitXor => "^"
+        .BitOr => "|"
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .Eq => "=="
+        .Ne => "!="
+        .And => "&&"
+        .Or => "||"
+    }
+}
+
+priv fn fill(template: str, slots: Vec<str>, result: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < template.len() {
+        let hit = template.byte(i) == '%' && i + 1 < template.len()
+        if !hit {
+            out.push(template[i..i + 1])
+        } else if template.byte(i + 1) == 'R' {
+            out.push(result)
+        } else {
+            out.push(slots[(template.byte(i + 1) - '0').to_u64()])
+        }
+        i += if hit { 2u64 } else { 1u64 }
+    }
+    out
+}
+
+pub fn Word.template(w: Word, d: Dialect) -> str {
+    let own = match d {
+        .Metal => w.metal
+        .Glsl => w.glsl
+        .Wgsl => w.wgsl
+    }
+    if own == "" { w.metal.clone() } else { own.clone() }
+}
+
+fn resource(type: Type) -> bool { type is .Texture | .Sampler | .Flag | .Slice { .. } }
+
+priv fn wide(tree: Tree, unit: Unit, m: Marks, d: Dialect, e: u64, width: u32) -> str fails { Refusal } {
+    let text = text(tree, unit, m, d, e)?
+    if m.type(e) is .Lanes { lane, width: 1 } && width > 1 { "${d.lanes(lane, width)}($text)" } else { text }
+}
+
+priv fn text(tree: Tree, unit: Unit, m: Marks, d: Dialect, e: u64) -> str fails { Refusal } {
+    let at = tree.places[e]
+    match tree.nodes[e] {
+        .Float(digits) => digits.replace("_", "")
+        .Int(n) => "${n}u"
+        .Truth(yes) => if yes { "true" } else { "false" }
+        .Name(name) => if m.sense(e) is .Const(k) { constant_name(tree, unit, k) } else { "${name}_" }
+        .Field { base, name } => {
+            if m.sense(e) is .Const(k) { return constant_name(tree, unit, k) }
+            let owner = text(tree, unit, m, d, base)?
+            if m.type(base) is .Matrix(_) { "$owner[${column(name) ?? 0}]" } else { "$owner.${name}_" }
+        }
+        .Index { base, index } => {
+            if d == .Glsl && m.sense(base) is .Input(i) && m.type(base) is .Slice { element, .. } && !(unit.nested[element] is .Matrix(_)) {
+                return attribute(tree, unit, i, unit.nested[element], index)?
+            }
+            "${text(tree, unit, m, d, base)?}[${text(tree, unit, m, d, index)?}]"
+        }
+        .Minus(inner) => "(-${text(tree, unit, m, d, inner)?})"
+        .Not(inner) => "(!${text(tree, unit, m, d, inner)?})"
+        .Binary { op, left, right } => binary(tree, unit, m, d, op, left, right)?
+        .If { cond, yes, no } => {
+            let other = no ?? refuse<u64>(at, "an `if` used as a value needs an `else`")?
+            let (c, a, b) = (text(tree, unit, m, d, cond)?, text(tree, unit, m, d, yes)?, text(tree, unit, m, d, other)?)
+            if d == .Wgsl { "select($b, $a, $c)" } else { "($c ? $a : $b)" }
+        }
+        .Block(steps) => if steps.len() == 1 { text(tree, unit, m, d, steps[0])? } else { refuse<str>(at, "a branch used as a value holds one expression")? }
+        .Make { fields, .. } => {
+            let parts: Vec<str> = []
+            let .Record(r) = m.type(e) else { return "" }
+            for member in unit.records[r].fields {
+                for f in fields {
+                    if f.name == member.name { parts.push(text(tree, unit, m, d, f.value)?) }
+                }
+            }
+            let inner = std.text.join(parts, ", ")
+            if d == .Metal { "${d.type(unit, m.type(e))}{$inner}" } else { "${d.type(unit, m.type(e))}($inner)" }
+        }
+        .List(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(text(tree, unit, m, d, item)?) }
+            let inner = std.text.join(parts, ", ")
+            match d {
+                .Metal => "{$inner}"
+                .Glsl => "${d.type(unit, m.type(e))}[${items.len()}]($inner)"
+                .Wgsl => "array<${d.type(unit, m.type(e))}, ${items.len()}>($inner)"
+            }
+        }
+        .Call { base, args, .. } => {
+            if m.sense(e) is .Swizzle && base is .Some(b) && tree.nodes[e] is .Call { name, .. } { return "${text(tree, unit, m, d, b)?}.$name" }
+            let given: Vec<u64> = []
+            if base is .Some(b) && m.type(b) != .Unit { given.push(b) }
+            given.append_copy(args)
+            if m.sense(e) is .Body(k) { return applied(tree, unit, m, d, k, given)? }
+            let .Word(w) = m.sense(e) else { return "" }
+            spoken(tree, unit, m, d, w, given, m.type(e), at)?
+        }
+        _ => refuse<str>(at, "this is a statement, not a value")?
+    }
+}
+
+priv fn constant_name(tree: Tree, unit: Unit, k: u32) -> str { "${tree.consts[unit.globals[k].decl].name}_$k" }
+
+priv fn applied(tree: Tree, unit: Unit, m: Marks, d: Dialect, k: u32, given: Vec<u64>) -> str fails { Refusal } {
+    let parts: Vec<str> = []
+    let b = unit.bodies[k]
+    for i in 0..given.len() {
+        if b.params[i].passed(d) { parts.push(text(tree, unit, m, d, given[i])?) }
+    }
+    "${tree.fns[b.decl].name.replace(".", "_")}_$k(${std.text.join(parts, ", ")})"
+}
+
+priv fn Local.passed(l: Local, d: Dialect) -> bool { d == .Metal || !(l.origin is .Input(_)) && !resource(l.type) }
+
+priv fn spoken(tree: Tree, unit: Unit, m: Marks, d: Dialect, w: u32, given: Vec<u64>, result: Type, at: At) -> str fails { Refusal } {
+    let word = WORDS[w]
+    let template = word.template(d)
+    if template == "?" { refuse<()>(at, "`${word.name}` has no counterpart on this target")? }
+    let slots: Vec<str> = []
+    let width = if given.len() > 0 && m.type(given[0]) is .Lanes { width, .. } { width } else { 1 }
+    for i in 0..given.len() {
+        let each = i > 0 && word.takes[i - 1] is .Each
+        slots.push(wide(tree, unit, m, d, given[i], if each { width } else { 1 })?)
+    }
+    fill(template, slots, d.type(unit, result))
+}
+
+priv fn binary(tree: Tree, unit: Unit, m: Marks, d: Dialect, op: Op, left: u64, right: u64) -> str fails { Refusal } {
+    let width = if m.type(left) is .Lanes { width, .. } { width } else { 1 }
+    let other = if m.type(right) is .Lanes { width, .. } { width } else { 1 }
+    let most = if width > other { width } else { other }
+    let level = if compares(op) || whole(op) { most } else { 1 }
+    let (a, b) = (wide(tree, unit, m, d, left, level)?, wide(tree, unit, m, d, right, level)?)
+    if d == .Glsl && compares(op) && most > 1 { "${glsl_compare(op)}($a, $b)" } else { "($a ${op.text()} $b)" }
+}
+
+priv fn attribute(tree: Tree, unit: Unit, input: u32, type: Type, index: u64) -> str fails { Refusal } {
+    let known = tree.nodes[index] is .Name(name) && (name == "vertex_index" || name == "instance_index")
+    if !known { refuse<()>(tree.places[index], "a vertex buffer is read at `vertex_index` or `instance_index` on this target")? }
+    let root = unit.entries[0].inputs[input].name.clone()
+    let .Record(r) = type else { return "${root}_" }
+    let parts = ["${root}_${f.name}" for f in unit.records[r].fields]
+    "${Dialect.Glsl.type(unit, type)}(${std.text.join(parts, ", ")})"
+}
+
+fn steps(tree: Tree, unit: Unit, m: Marks, mut p: Pen, block: u64, gives: bool) fails { Refusal } {
+    let .Block(steps) = tree.nodes[block] else { return step(tree, unit, m, mut p, block, gives)? }
+    for i in 0..steps.len() { step(tree, unit, m, mut p, steps[i], gives && i + 1 == steps.len())? }
+}
+
+priv fn step(tree: Tree, unit: Unit, m: Marks, mut p: Pen, e: u64, gives: bool) fails { Refusal } {
+    let d = p.dialect
+    match tree.nodes[e] {
+        .Let { name, value } => {
+            let type = m.type(value)
+            let text = text(tree, unit, m, d, value)?
+            let suffix = if type is .Array { length, .. } { "[$length]" } else { "" }
+            p.line(if d == .Wgsl { "var ${name}_ = $text;" } else { "${d.type(unit, type)} ${name}_$suffix = $text;" })
+        }
+        .Assign { op, place, value } => {
+            let sign = if op is .Some(o) { o.text() } else { "" }
+            p.line("${text(tree, unit, m, d, place)?} $sign= ${text(tree, unit, m, d, value)?};")
+        }
+        .For { name, from, to, body } => {
+            let head = if d == .Wgsl { "var ${name}_" } else { "uint ${name}_" }
+            p.open("for ($head = ${text(tree, unit, m, d, from)?}; ${name}_ < ${text(tree, unit, m, d, to)?}; ${name}_++) {")
+            steps(tree, unit, m, mut p, body, false)?
+            p.close("}")
+        }
+        .Return(value) => p.line("return ${text(tree, unit, m, d, value)?};")
+        .If { cond, yes, no } => {
+            let tail = gives && m.type(e) != .Unit
+            p.open("if (${text(tree, unit, m, d, cond)?}) {")
+            steps(tree, unit, m, mut p, yes, tail)?
+            if no is .Some(other) {
+                p.close("} else {")
+                p.depth += 1
+                steps(tree, unit, m, mut p, other, tail)?
+            }
+            p.close("}")
+        }
+        _ => {
+            let text = text(tree, unit, m, d, e)?
+            p.line(if gives && m.type(e) != .Unit { "return $text;" } else { "$text;" })
+        }
+    }
+}
+
+fn globals(tree: Tree, unit: Unit, mut p: Pen) fails { Refusal } {
+    let d = p.dialect
+    for k in 0..unit.globals.len() {
+        let g = unit.globals[k]
+        let name = constant_name(tree, unit, k.to_u32())
+        let value = text(tree, unit, g.marks, d, tree.consts[g.decl].value)?
+        let suffix = if g.type is .Array { length, .. } { "[$length]" } else { "" }
+        match (d, g.type) {
+            (.Metal, .Sampler) => p.line("constexpr sampler $name$value;")
+            (_, .Sampler) => {}
+            (.Metal, _) => p.line("constant ${d.type(unit, g.type)} $name$suffix = $value;")
+            (.Glsl, _) => p.line("const ${d.type(unit, g.type)} $name$suffix = $value;")
+            (.Wgsl, _) => p.line("const $name = $value;")
+        }
+    }
+}
+
+fn function(tree: Tree, unit: Unit, mut p: Pen, k: u64) fails { Refusal } {
+    let d = p.dialect
+    let b = unit.bodies[k]
+    let f = tree.fns[b.decl]
+    let parts: Vec<str> = []
+    for l in b.params {
+        if !l.passed(d) { continue }
+        let type = d.type(unit, l.type)
+        parts.push(match d {
+            .Wgsl => "${l.name}_: $type"
+            .Metal => if l.origin != .Value && !resource(l.type) { "constant $type& ${l.name}_" } else { "$type ${l.name}_" }
+            .Glsl => "$type ${l.name}_"
+        })
+    }
+    let name = "${f.name.replace(".", "_")}_$k(${std.text.join(parts, ", ")})"
+    let result = d.type(unit, b.result)
+    p.open(if d == .Wgsl { "fn $name -> $result {" } else if d == .Metal { "static $result $name {" } else { "$result $name {" })
+    steps(tree, unit, b.marks, mut p, f.body, true)?
+    p.close("}")
+}

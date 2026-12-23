@@ -1,0 +1,134 @@
+namespace aion.metal
+
+pub struct Upload {
+    priv staging: Store
+    priv shape: Shape
+    priv levels: Vec<Level>
+}
+
+@derive(Copy)
+struct Level {
+    offset: u64
+    stride: u64
+    row: u64
+    rows: u32
+    written: u32 = 0
+}
+
+pub fn Gpu.upload(
+    mut gpu: Gpu,
+    shape: Shape,
+    body: (mut Upload) -> () fails E,
+) -> Texture needs { Live } fails { E, Error } {
+    let upload = Upload.stage(gpu, shape)?
+    defer Mtl.release(upload.staging.raw.any())
+    body(mut upload)?
+    upload.check()?
+    let painter = gpu.painter(shape.format)?
+    let texture = Texture.allocate(gpu, shape, PRIVATE)?
+    errdefer texture.release()
+    let _ = gpu.encode() { mut encoder =>
+        for i in 0..upload.levels.len() { encoder.paint(painter, upload, texture, i)? }
+    }?
+    texture
+}
+
+pub fn Upload.rows(mut upload: Upload, level: u32, first: u32, pixels: [u8]) needs { Live } fails { Error } {
+    if level >= upload.shape.mips {
+        fail Error { text: "level ${level} of a texture with ${upload.shape.mips} levels" }
+    }
+    let i = level.to_u64()
+    let to = upload.levels[i]
+    let count = pixels.len() / to.row
+    if pixels.len() % to.row != 0 || first > to.rows || count > (to.rows - first).to_u64() {
+        fail Error {
+            text: "${pixels.len()} bytes from row ${first} do not fit level ${level} of a ${upload.shape} texture"
+        }
+    }
+    let base = upload.staging.base + to.offset + first.to_u64() * to.stride
+    if to.stride == to.row {
+        let _ = Mtl.put_bytes(base, pixels, pixels.len())
+    } else {
+        for y in 0..count {
+            let _ = Mtl.put_bytes(base + y * to.stride, pixels[y * to.row..(y + 1) * to.row], to.row)
+        }
+    }
+    upload.levels[i].written = to.written + count.to_u32()
+}
+
+fn Upload.stage(gpu: Gpu, shape: Shape) -> Upload needs { Live } fails { Error } {
+    shape.check()?
+    if !shape.is_readable() { fail Error { text: "only single-sample color textures take pixels" } }
+    let align = Mtl.row_alignment(gpu.device.borrow(), shape.format.native())
+    let levels: Vec<Level> = Vec.with_capacity(shape.mips.to_u64())
+    let bytes: u64 = 0
+    for i in 0..shape.mips {
+        let (width, height) = shape.level(i)
+        let row = width.to_u64() * shape.format.bytes_per_pixel()
+        let stride = (row + align - 1) / align * align
+        levels.push(Level { offset: bytes, stride, row, rows: height })
+        bytes += stride * height.to_u64()
+    }
+    Upload { staging: Store.allocate(gpu, bytes)?, shape, levels }
+}
+
+fn Upload.check(upload: Upload) fails { Error } {
+    for i in 0..upload.levels.len() {
+        let level = upload.levels[i]
+        if level.written != level.rows {
+            fail Error {
+                text: "level ${i} of a ${upload.shape} texture has ${level.written} of its ${level.rows} rows"
+            }
+        }
+    }
+}
+
+fn Gpu.painter(
+    mut gpu: Gpu,
+    format: Format,
+) -> aion.objc.Ref<MTLRenderPipelineState> needs { Live } fails { Error } {
+    for painter in gpu.painters.view_linear() { if painter.target.format == format { return painter.raw.borrow() } }
+    let library = gpu.library(gpu.shaders.upload)?
+    defer library.release()
+    let recipe = Recipe { library, vertex: "vs", fragment: "fs", format, streams: [] }
+    let painter = gpu.render_pipeline(recipe)?
+    let raw = painter.raw.borrow()
+    gpu.painters.push_linear(painter)
+    raw
+}
+
+fn Encoder.paint(
+    mut encoder: Encoder,
+    painter: aion.objc.Ref<MTLRenderPipelineState>,
+    upload: Upload,
+    texture: Texture,
+    i: u64,
+) needs { Live } fails { Error } {
+    let level = upload.levels[i]
+    let (width, height) = upload.shape.level(i.to_u32())
+    let descriptor = Mtl.new_descriptor(Mtl.texture_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    let flat = Shape { width, height, mips: 1, ..upload.shape }
+    flat.describe(d, READ)
+    Mtl.set_storage(d, SHARED)
+    let .Some(source) = Mtl.new_linear_texture(upload.staging.raw, d, level.offset, level.stride) else {
+        fail Error { text: "Metal refused a view of ${level.rows} staged rows" }
+    }
+    defer source.release()
+    aion.objc.pooled() {
+        let d = Mtl.pass(Mtl.pass_class())
+        let color = Mtl.attachment_at(Mtl.colors(d), 0)
+        Mtl.set_target(color, texture.raw.borrow())
+        Mtl.set_level(color, i)
+        Mtl.set_load(color, DISCARD)
+        Mtl.set_store(color, STORE)
+        let .Some(raw) = Mtl.render_encoder(encoder.commands, d) else {
+            fail Error { text: "Metal refused an upload pass" }
+        }
+        Mtl.use_render_pipeline(raw, painter)
+        Mtl.fragment_texture(raw, source.borrow(), 0)
+        Mtl.draw(raw, TRIANGLES, 0, 3, 1)
+        Mtl.end_render(raw)
+    }
+}
