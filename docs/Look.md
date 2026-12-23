@@ -54,7 +54,7 @@ A movie may show a moment between two ticks. The player blends the numbers in bl
 
 ## Words of the game's own
 
-The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud`. A game with letters and buttons of its own draws them in the overlay and sets `out.hud.drawn`. The engine then adds only the recording badge. `Viewport` says what such a display has to show:
+The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud`. A game with letters and buttons of its own draws them in the overlay and sets `Assets.own_words`. The engine then draws no words but the recording badge of a development program, and a shipped game never loads the letters for them. `Viewport` says what such a display has to show:
 
 | Field | Says |
 | --- | --- |
