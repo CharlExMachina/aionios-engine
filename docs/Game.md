@@ -115,7 +115,7 @@ The Vulkan host reports more of them, as its [guide](Vulkan.md) says. For any ot
 
 ## What the engine writes
 
-[aion.game.build](../pkg/game-build/commands.blood) copies the project's `.blood` files into a workspace in the cache and adds a small package for each program. The project itself stays as it is.
+[aion.game.build](../pkg/game-build/commands.blood) makes a workspace in the cache. It holds the game's library, the packages of the project that the library depends on, and a small package for each program. Tests, and packages that the library does not reach, stay out. So a program of your own for one system does not get in the way of the others. The project itself stays as it is.
 
 | Part | Where it is decided |
 | --- | --- |
