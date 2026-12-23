@@ -18,19 +18,16 @@ The first two commands run without graphics dependencies. `cargo test --locked` 
 
 ## Install the tools
 
-Install the command line once per machine. It is the only manual tool step.
+Install the launcher once per machine. It is the only manual tool step, and it needs Git and [Blood](https://github.com/anomalyco/blood).
 
 ```sh
-cargo install --locked --force --root "$HOME/.local" \
-  --git https://github.com/CharlExMachina/aionios-engine.git \
-  --features profile,experiments aionios-cli
-command -v aionios
-aionios toolchain path
+git clone --depth 1 https://github.com/CharlExMachina/aionios-engine.git
+cd aionios-engine
+blood pkg fetch
+blood run aion.install.main
 ```
 
-This puts the launcher in `~/.local/bin`, which must be on PATH. `--force` replaces whatever launcher is already there, a symlink into an installed toolchain included. `command -v aionios` must print `~/.local/bin/aionios`; if it names another file, that older launcher comes first on PATH and must be removed. Run in a game checkout, `aionios toolchain path` must print a directory. A launcher from before this command existed answers `Unknown or disabled module` instead.
-
-In a game checkout `aionios` reads the engine revision that the game's `aionios.json` pins. When that revision is missing, the launcher installs it with `aion-check` under `~/.local/share/aionios/toolchains/` and then runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts and tests reach the pinned tools through `aionios toolchain path`, which prints the pinned `bin` directory, as in `"$(aionios toolchain path)/aion-check"`. [Install the tools](docs/Capture.md#install-the-tools) gives the details.
+The launcher goes to `~/.local/bin/aionios`, and `~/.local/bin` must be on PATH. In a game checkout it reads the engine revision that the game's `aionios.json` pins, installs that revision with `aion-check` when it is missing and runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts and tests reach the pinned tools through `aionios toolchain path`, as in `"$(aionios toolchain path)/aion-check"`. [The aionios tool](docs/Tool.md) covers the pin, the version, exit codes and what a script can rely on.
 
 ## Compose the game
 
@@ -58,7 +55,7 @@ Depend directly on the crates your game uses. A 2D game can use simulation and r
 
 ## Run an experiment
 
-Enable `experiments` on `aionios-cli` and register a game adapter. Run `aionios experiments list`, then `aionios experiments open NAME` for a playable experiment or `aionios experiments verify NAME` for headless checks. A personal pick never changes a shipped build. The [guide and working example](docs/Experiments.md) cover offline playtesting, promotion and rollback.
+Register a game adapter in `aionios.json`. Run `aionios experiments list`, then `aionios experiments open NAME` for a playable experiment or `aionios experiments verify NAME` for headless checks. A personal pick never changes a shipped build. The [guide and working example](docs/Experiments.md) cover offline playtesting, promotion and rollback.
 
 ## Record a take
 
@@ -73,7 +70,7 @@ Press F9 to start and again to save. Pass the saved file to `aionios capture ver
 
 ## Profile a game
 
-Enable the CLI's `profile` feature and run `aionios profile list` in a game project. Use `aionios profile gpu --fps 60 --require-budget` to test every scene the game adapter registers. A missing timer, partial frame or software device cannot pass that gate. [Profiling](docs/Profiling.md) explains the adapter and timing contract.
+Run `aionios profile list` in a game project. Use `aionios profile gpu --fps 60 --require-budget` to test every scene the game adapter registers. A missing timer, partial frame or software device cannot pass that gate. [Profiling](docs/Profiling.md) explains the adapter and timing contract.
 
 ## Verification
 
