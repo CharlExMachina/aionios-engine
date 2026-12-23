@@ -1,0 +1,198 @@
+namespace aion.player.studio
+
+service Backstage {
+    fn spoil(flaw: str)
+    fn spoiled(flaw: str) -> bool
+    fn note(line: str)
+    fn notes() -> Vec<str>
+    fn draw() -> u64
+}
+
+struct Boards {
+    flaws: Vec<str>
+    notes: Vec<str>
+    draws: u64
+}
+
+layer Wings: Backstage {
+    let state: std.sync.Shared<std.sync.Mutex<Boards>> = std.sync.Shared.new_mutex(Boards { flaws: [], notes: [], draws: 0 })
+    fn spoil(flaw: str) { state.with_mutex() { mut b => b.flaws.push(flaw.clone()) } }
+    fn spoiled(flaw: str) -> bool { state.with_mutex() { mut b => b.flaws.contains(flaw) } }
+    fn note(line: str) { state.with_mutex() { mut b => b.notes.push(line.clone()) } }
+    fn notes() -> Vec<str> { state.with_mutex() { mut b => std.mem.replace(mut b.notes, []) } }
+    fn draw() -> u64 {
+        state.with_mutex() { mut b =>
+            b.draws += 1
+            b.draws
+        }
+    }
+}
+
+layer Crayon: aion.player.screen.Easels needs { Backstage } {
+    fn open(assets: aion.scene.Assets, width: u32, height: u32) fails { aion.scene.Error } {
+        if Backstage.spoiled("canvas") { fail refuse("no canvas") }
+        Backstage.note("${assets.title} ${width}x$height, ${assets.paints()} paints")
+    }
+    fn draw(frame: aion.scene.Frame, mut light: Vec<u8>) fails { aion.scene.Error } {
+        let draws = Backstage.draw()
+        let tint: [f32; 4] = if frame.sprites.is_empty() { [0.0, 0.0, 0.0, 1.0] } else { frame.sprites[0].tint }
+        let shade = frame.tick.to_f32() / 1_024.0 + if Backstage.spoiled("draw") { draws.to_f32() } else { 0.0 }
+        let halves: Vec<u8> = []
+        for i in 0u64..3 { halves.push_u16_le((aion.color.from_srgb(tint[i].to_f64()).to_f32() + shade).to_f16().to_bits()) }
+        halves.push_u16_le((1.0f32).to_f16().to_bits())
+        for at in 0..light.len() { light[at] = halves[at % 8] }
+    }
+    fn close() { Backstage.note("closed") }
+}
+
+layer Inked: aion.player.screen.Renderer {
+    fn name() -> str { "metal" }
+}
+
+service Exchange {
+    fn ring(turn: u64, message: str)
+    fn answer(message: str)
+    fn tick() fails { std.sys.IoError }
+    fn heard() -> Vec<str>
+    fn close()
+}
+
+struct Call {
+    turn: u64
+    message: str
+}
+
+struct Desks {
+    turn: u64
+    calls: Vec<Call>
+    answer: str
+    bell: Option<i32>
+    waiting: Vec<i32>
+    lines: Vec<i32>
+}
+
+fn lent<T>(raw: i32, use: |std.os.Fd| -> T) -> T {
+    let line = std.os.from_raw(raw)
+    let made = use(line)
+    let _ = std.os.into_raw(move line)
+    made
+}
+
+fn Desks.link(mut d: Desks, message: str) -> i32 needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let raw = std.os.into_raw(move near)
+    d.lines.push(raw)
+    let sent = lent(raw) { line => try std.sys.Net.send(line, message) }
+    let other = std.os.into_raw(move far)
+    sent?
+    other
+}
+
+fn Desks.listen(mut d: Desks) -> i32 needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    d.bell = .Some(std.os.into_raw(move near))
+    std.os.into_raw(move far)
+}
+
+fn Desks.tick(mut d: Desks) needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    d.turn += 1
+    let due: Vec<str> = [call.message.clone() for call in d.calls if call.turn == d.turn]
+    for message in due {
+        d.waiting.push(d.link(message)?)
+        if d.bell is .Some(raw) { lent(raw) { bell => try std.sys.Net.send(bell, "!") }? }
+    }
+}
+
+fn Desks.take(mut d: Desks, listener: std.os.Fd) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let rings = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(listener, mut rings, 1)?
+    d.waiting.remove(0) catch { std.NotFound => fail std.sys.io_of(std.os.EAGAIN, "") }
+}
+
+fn Desks.heard(d: Desks) -> Vec<str> needs { std.sys.Net } {
+    let replies: Vec<str> = []
+    for raw in d.lines {
+        let words = std.bytes.Bytes.new()
+        let _ = lent(raw) { line => try std.sys.Net.recv_upto(line, mut words, 65_536) }
+        replies.push(std.text.from_utf8_lossy(words.view_of()))
+    }
+    replies
+}
+
+fn Desks.close(mut d: Desks) needs { std.sys.Net } {
+    for raw in d.lines { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    for raw in d.waiting { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    if d.bell is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    d.lines.clear()
+    d.waiting.clear()
+    d.bell = .None
+}
+
+layer Switchboard: Exchange, std.sys.Unix needs { std.sys.Net, std.sys.Unix } {
+    let state: std.sync.Shared<std.sync.Mutex<Desks>> = std.sync.Shared.new_mutex(Desks {
+        turn: 0, calls: [], answer: "", bell: .None, waiting: [], lines: [],
+    })
+    fn ring(turn: u64, message: str) { state.with_mutex() { mut d => d.calls.push(Call { turn, message: message.clone() }) } }
+    fn answer(message: str) { state.with_mutex() { mut d => d.answer = message.clone() } }
+    fn tick() fails { std.sys.IoError } { state.with_mutex() { mut d => d.tick()? } }
+    fn heard() -> Vec<str> { state.with_mutex() { mut d => d.heard() } }
+    fn close() { state.with_mutex() { mut d => d.close() } }
+    fn listen(_path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(state.with_mutex() { mut d => d.listen()? })
+    }
+    fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(state.with_mutex() { mut d =>
+            let words = d.answer.clone()
+            d.link(words)?
+        })
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(state.with_mutex() { mut d => d.take(listener)? })
+    }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+}
+
+layer Turns: aion.player.screen.Windows needs { aion.player.screen.Windows, Exchange } {
+    fn open(app_id: str, title: str, width: u32, height: u32) fails { aion.scene.Error } { aion.player.screen.Windows.open(app_id, title, width, height)? }
+    fn prepare(assets: aion.scene.Assets) fails { aion.scene.Error } { aion.player.screen.Windows.prepare(assets)? }
+    fn wait(external: Option<i32>, mut events: Vec<aion.present.WindowEvent>) fails { aion.scene.Error } {
+        Exchange.tick() catch { problem => fail told(problem) }
+        aion.player.screen.Windows.wait(external, mut events)?
+    }
+    fn ready() -> bool { aion.player.screen.Windows.ready() }
+    fn size() -> (u32, u32) { aion.player.screen.Windows.size() }
+    fn lost() -> bool { aion.player.screen.Windows.lost() }
+    fn present(frame: aion.scene.Frame) -> bool fails { aion.scene.Error } { aion.player.screen.Windows.present(frame)? }
+    fn close() { aion.player.screen.Windows.close() }
+}
+
+bundle Props = {
+    aion.build.debug.Debug, aion.player.sample.Rig, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Process.Test,
+    std.sys.Unix.Live, std.tasks.PoolTasks, Wings, Crayon, Inked,
+}
+
+fn between(text: str, before: str, after: str, put: str) -> str {
+    let out = ""
+    for part in text.split(before) {
+        if out.is_empty() && !text.starts_with(before) {
+            out.push(part)
+            continue
+        }
+        out.push(before)
+        out.push(put)
+        out.push(part[part.find(after) ?? 0..])
+    }
+    out
+}
+
+fn said(words: [str]) -> str needs { Development, std.sys.Stdio.CaptureControl } fails { std.Malformed, aion.core.Invalid, aion.core.Error } {
+    std.sys.Stdio.Capture.clear_stdout()
+    let scenes = aion.player.sample.fair<aion.player.sample.Fairground, aion.player.sample.Fair, aion.player.Notes<aion.player.sample.Beat>>()?
+    let stage = aion.player.sample.Fairground.new()
+    let code = develop(scenes, stage, "try", [word.clone() for word in words])
+    "${between(std.sys.Stdio.Capture.stdout_text()?, "\"still\":\"", "\"", "S")}exit $code\n"
+}
+
+fn sum(bytes: [u8]) -> str { "${aion.core.Digest.of(bytes)}" }
