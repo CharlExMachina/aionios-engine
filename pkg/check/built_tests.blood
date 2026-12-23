@@ -1,0 +1,135 @@
+namespace aion.check
+
+priv fn built(path: str, text: str) -> str fails { Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        put("/t/dist", path, text)?
+        let out = ""
+        for f in scan_built("/t/dist")? { out.push("${written(f)};") }
+        out
+    }
+}
+
+test "C2 a comment in a built page, script or style is found" {
+    for (path, text, line) in [
+        ("index.html", "<script>/*APP*/</script>\n", 1u32),
+        ("index.html", "<p>\n<!-- a -->\n", 2),
+        ("index.html", "<style>\np { color: red } /* a */\n</style>\n", 2),
+        ("index.html", "<script>let s=x`\nvoid main(){\n// a\n}`</script>\n", 3),
+        ("index.html", "<script>let s=`\nvoid main(){\n/* a */}`</script>\n", 3),
+        ("index.html", "<script>let w=y`@vertex fn v(){\n/* a /* b */ c */}`</script>\n", 2),
+        ("player/main.js", "let x = 1\n/* a\n b */\n", 2),
+        ("main.js", "let r = /a\\/\\/b[/]/g // c\n", 1),
+        ("main.js", "let s = `a$${ /* b */ 1 }c`\n", 1),
+        ("main.js", "let s = `a$${`b$${1 // c\n}`}`\n", 1),
+        ("main.mjs", "let x = 1\n// a\n", 2),
+        ("page.css", "p { color: red }\n/* a */\n", 2),
+    ] { assert built(path, text)? == "C2 $path:$line;" }
+}
+
+test "C2 what only looks like a comment in a built page is not one" {
+    for (path, text) in [
+        ("index.html", "<script>let a = 1</script>\n"),
+        ("index.html", "<script>let s=x`void main(){}`,w=y`@vertex fn v(){}`</script>\n"),
+        ("index.html", "<script type=\"application/json\">{\"a\": \"// b\"}</script>\n"),
+        ("main.js", "let a = 'http://x'\nlet b = \"/* no */\"\n"),
+        ("main.js", "let s = `a//b$${1/2}/*c*/`\n"),
+        ("main.js", "let s = `a$${`b$${'//'}`}c`\n"),
+        ("main.js", "let r = /[/]/.test(x) ? /\\/\\//g : a / b / c\n"),
+        ("main.js", "let r = x.replace(/\\/*/g, '')\n"),
+        ("page.css", "p { content: \"/* no */\" }\n"),
+        ("notes.txt", "// a\n"),
+    ] { assert built(path, text)? == "" }
+}
+
+priv fn section(id: u8, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(id)
+    out.push_byte((body.len() & 127 | 128).to_u8())
+    out.push_byte((body.len() >> 7).to_u8())
+    out.push_bytes(body)
+}
+
+priv fn export_table(entries: [(str, u8, u8)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(entries.len().to_u8())
+    for (name, kind, index) in entries {
+        out.push_byte(name.len().to_u8())
+        out.push_bytes(name)
+        out.push_byte(kind)
+        out.push_byte(index)
+    }
+    out
+}
+
+priv fn module(bodies: u8, table: [u8], memory_last: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x00asm\x01\x00\x00\x00")
+    section(1, b"\x01\x60\x00\x00", mut out)
+    section(3, b"\x07\x00\x00\x00\x00\x00\x00\x00", mut out)
+    if !memory_last { section(5, b"\x01\x00\x01", mut out) }
+    section(7, table, mut out)
+    let code = std.bytes.Bytes.new()
+    code.push_byte(bodies)
+    for _ in 0..bodies { code.push_bytes(b"\x02\x00\x0b") }
+    section(10, code, mut out)
+    if memory_last { section(5, b"\x01\x00\x01", mut out) }
+    out
+}
+
+priv fn wasm_verdict(bytes: [u8]) -> str fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        put("/t", "player.wasm", bytes)?
+        let found = scan_wasm("/t/player.wasm") catch { e => return "$e" }
+        if found.is_empty() { "clean" } else { written(found[0]) }
+    }
+}
+
+priv fn player() -> Vec<(str, u8, u8)> {
+    let functions: u8 = 0
+    let out: Vec<(str, u8, u8)> = []
+    for (name, kind) in WASM_EXPORTS {
+        out.push((name.clone(), kind, if kind == 0 { functions } else { 0 }))
+        if kind == 0 { functions += 1 }
+    }
+    out
+}
+
+priv fn exporting(entries: [(str, u8, u8)]) -> std.bytes.Bytes { module(7, export_table(entries), false) }
+
+test "C3 a browser module exports the fixed names and nothing else" {
+    let flagged = "C3 /t/player.wasm:0"
+    assert wasm_verdict(exporting(player()))? == "clean"
+    let turned = player()
+    turned.reverse()
+    assert wasm_verdict(exporting(turned))? == "clean"
+    let extra = player()
+    extra.push(("key_edge", 0, 0))
+    assert wasm_verdict(exporting(extra))? == flagged
+    assert wasm_verdict(exporting(player().view_of()[1..]))? == flagged
+    let hidden = player()
+    hidden[7] = ("memory", 0, 0)
+    assert wasm_verdict(exporting(hidden))? == flagged
+}
+
+test "a browser module that is malformed is refused" {
+    let refused = "/t/player.wasm is not a Wasm module"
+    assert wasm_verdict(b"\x00asm\x01\x00\x00\x00\x07\x09")? == refused
+    assert wasm_verdict(b"plain text")? == refused
+    let beyond = player()
+    beyond[6] = ("blood_free", 0, 7)
+    assert wasm_verdict(exporting(beyond))? == refused
+    let twice = player()
+    twice[6] = ("aion_call", 0, 6)
+    assert wasm_verdict(exporting(twice))? == refused
+    assert wasm_verdict(module(6, export_table(player()), false))? == refused
+    assert wasm_verdict(module(7, export_table(player()), true))? == refused
+    let trailing = export_table(player())
+    trailing.push_byte(0)
+    assert wasm_verdict(module(7, trailing, false))? == refused
+}
+
+test "a test that builds is named and one that runs a built program is not" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        plant(">> pkg/a/a_tests.blood\nnamespace a\ntest \"a\" {\n    let cmd = std.sys.command(\"blood\")\n    run([\"cargo\", \"test\"])\n    std.sys.arg(mut cmd, \"--release\")\n}\n>> pkg/a/a.blood\nnamespace a\nfn f() { std.sys.command(\"blood\") }\n>> pkg/b/b_tests.blood\nnamespace b\ntest \"b\" {\n    let cmd = std.sys.command(tool(\"aionios\"))\n    assert mode() == \"release\" && name(\"blood\") == \"cargo\"\n}\n")?
+        assert building_tests("/t")? == ["pkg/a/a_tests.blood:3", "pkg/a/a_tests.blood:4", "pkg/a/a_tests.blood:5"]
+    }
+}

@@ -1,0 +1,64 @@
+# The rule checker
+
+[aion.check](../pkg/check/check.blood) reads every tracked file of a repository and reports each place that breaks one of the [engine rules](../AGENTS.md) or the game's own. It is a library that a test calls and the program `aion-check`.
+
+## Run it
+
+```sh
+aion-check <root> <engine|game> [built-dir]
+```
+
+Each finding is one line with the check, the path and the line, separated by tabs. A line of 0 means the whole file. A count for each check follows. The exit code is 0 without findings, 1 with findings and 2 when the scan could not finish, for example because a file does not lex. `built-dir` adds the comment scan of a packaged page.
+
+The files are what `git ls-files` names, tracked and new, without the ignored ones. A folder that is no repository is walked instead.
+
+## Call it from a test
+
+```blood
+test "every tracked file follows the rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = aion.check.scan(aion.check.repository()?, .Game)?
+        for f in found { std.sys.Stdio.eprintln("$f") }
+        assert found.is_empty()
+    }
+}
+```
+
+`repository()` is the folder above the test that holds `.git`. The package that owns the test lists the checker under `test_deps` and gives it, and its own tests, the capabilities `.Env`, `.Fs`, `.Process`, `.Scheduler` and `.Stdio`.
+
+| Function | Reports |
+| --- | --- |
+| `scan(root, repo)` | every finding in a repository, sorted by check, path and line |
+| `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
+| `scan_wasm(module)` | a browser module whose export table is not the fixed one |
+| `building_tests(root)` | each line of a test file that starts a build |
+
+## How it reads files
+
+Blood sources, `package.blood`, `workspace.blood` and `package.lock` go through one lexer. It knows plain, raw, byte and block strings and lexes the code inside `${}`, so a rule about names never fires on text and a comment inside a hole is still a comment. JSON, YAML, shell, Markdown, markup, scripts and styles each have a small reader of their own. In a workflow the shell reader sees exactly what the runner would run, whichever way the `run` value is quoted or folded.
+
+A file is mapped, not copied, and files are examined in parallel. Only the lengths decide which files are hashed for duplicates.
+
+## Reach of foreign code
+
+C4 answers one question about the packages that may hold foreign code. Does a test get to every foreign function and every unsafe block?
+
+It starts at each `test` in those packages and follows names. A function, a layer, a bundle or a constant that is named counts as reached, and so does everything it names. A callback counts as reached when a test reaches the `c_symbol` that hands its address out. An `impl` counts as reached from the start, because the language calls it.
+
+The walk joins functions that share a last name, so it can call a function reached when it is not. It never calls a function unreached that a test does call by name. A finding is therefore certain and silence is not proof.
+
+## What the language already refuses
+
+These need no check, because the code does not compile or `blood lint` fails.
+
+| Mistake | Refused by |
+| --- | --- |
+| A foreign service wired in a package without an `ffi` field | `blood check`, `service_wiring` |
+| A production entry that reaches dev-only code | `blood check`, `service_wiring` |
+| A package that uses the file system, a process or the network without saying so | `blood check`, from `caps` |
+| A linear value that is dropped, such as a file or a GPU object | `blood check` |
+| An unused local or a failure that is dropped without a name | `blood lint` |
+| A definition that nothing calls | `blood lint --dead` |
+| Two packages with one name | `blood check` |
+
+A test marked `@skip` passes `blood test`, and an entry in `blood-lint.json` silences a lint, so C5 rejects both.

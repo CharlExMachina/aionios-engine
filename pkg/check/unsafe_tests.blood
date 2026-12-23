@@ -1,0 +1,93 @@
+namespace aion.check
+
+priv const UNSAFE_CODE: [str; 5] = [
+    "fn f() needs { std.Unsafe } {}",
+    "fn f() { provide { std.os.Libc } { g() } }",
+    "extern service C { fn g() = \"g\" }",
+    "@export(\"g\") fn g() {}",
+    "@c_fn fn g() {}",
+]
+
+test "C3 foreign code outside the boundary packages is found" {
+    for code in UNSAFE_CODE {
+        assert flaws(.Engine, "pkg/core/a.blood", "namespace a\n\n$code\n")? == "C3:3"
+        assert flaws(.Engine, "pkg/core/a_tests.blood", "namespace a\n\n$code\n")? == "C3:3"
+        assert flaws(.Engine, "pkg/input/linux.blood", "namespace a\n\n$code\n")? == "C3:3"
+        assert flaws(.Game, "pkg/vulkan/a.blood", "namespace a\n\n$code\n")? == "C3:3"
+    }
+    for name in UNSAFE_ATTRIBUTES { assert flaws(.Engine, "pkg/core/a.blood", "namespace a\n@$name\nfn g() {}\n")? == "C3:2" }
+}
+
+test "C3 a boundary package holds foreign code and a safe file only names it" {
+    for code in UNSAFE_CODE {
+        for path in ["pkg/vulkan/a.blood", "pkg/metal/b/a.blood", "pkg/input/apple.blood"] {
+            assert flaws(.Engine, path, "namespace a\n\n$code\ntest \"a\" { C.g() }\n")? == ""
+        }
+    }
+    assert flaws(.Engine, "pkg/core/a.blood", "namespace a\nconst A: str = \"std.Unsafe @export extern service\"\nstruct UnsafeName { export: bool, external: bool }\nenum Site { Unsafe, Libc }\nfn f() -> Site { .Unsafe }\nservice Clock { fn at() }\n@derive(Eq)\nstruct B {}\n")? == ""
+}
+
+test "C3 a manifest names foreign symbols and trust only in a boundary package" {
+    let manifest: fn(str) -> str = { field => "Package {\n    name: \"a\"\n    $field\n}\n" }
+    for field in ["ffi: Ffi { libs: [\"z\"] }", "trust: [\"z\"]", "allow_callbacks: true"] {
+        assert flaws(.Engine, "pkg/a/package.blood", manifest(field))? == "C3:3"
+        assert flaws(.Engine, "pkg/vulkan/package.blood", manifest(field))? == ""
+    }
+    assert flaws(.Engine, "pkg/a/package.blood", manifest("caps: [.Fs]"))? == ""
+    assert flaws(.Game, "pkg/a/package.blood", manifest("deps: [Dep { name: \"other\", allow_ffi: true }]"))? == "C3:3, C9:3"
+    for dep in ["name: \"aion.metal\", allow_ffi: true", "name: \"uint\", source: .Blood, allow_ffi: true"] {
+        assert planted(.Game, ">> pkg/a/package.blood\n${manifest("deps: [Dep { $dep }]")}>> pkg/a/a.blood\nnamespace a\nfn f() { aion.metal.run(); uint.add() }\n")? == ""
+    }
+}
+
+test "C3 only the Vulkan backend depends on the raw Vulkan package" {
+    let tree: fn(str) -> str = { name =>
+        ">> pkg/$name/package.blood\nPackage {\n    name: \"aion.$name\"\n    deps: [Dep { name: \"aion.vk\" }]\n}\n>> pkg/$name/a.blood\nnamespace aion.$name\nfn f() { aion.vk.call() }\n"
+    }
+    assert planted(.Engine, tree("vulkan"))? == ""
+    assert planted(.Engine, tree("metal"))? == "C3 pkg/metal/package.blood:3"
+    assert planted(.Game, tree("vulkan"))? == "C3 pkg/vulkan/package.blood:3"
+}
+
+test "C4 a reported reason needs a test that holds the same text" {
+    let p = "pkg/core/a.blood"
+    for code in ["pick(.Hdr).fallback(\"no HDR\")", "c = Capability.fallback(move c, \"no HDR\")"] {
+        let source = "namespace a\nfn f() {\n    $code\n}\n"
+        assert flaws(.Engine, p, source)? == "C4:3"
+        assert flaws(.Game, p, source)? == "C4:3"
+        let tested = ">> $p\n$source>> pkg/core/a_tests.blood\ntest \"a\" { assert g() == \"no HDR\" }\n"
+        assert planted(.Engine, tested)? == ""
+        assert planted(.Engine, tested.replace("== \"no HDR\"", "== \"no HDR here\""))? == "C4 $p:3"
+        assert flaws(.Engine, p, "$source\ntest \"a\" { assert g() == \"no HDR\" }\n")? == ""
+        assert flaws(.Engine, "pkg/core/a_tests.blood", source)? == ""
+    }
+    for code in ["fallback(reason)", "fallback(\"no $$name\")", "fallbacks(\"no HDR\")", "Report { fallback: \"no HDR\" }"] {
+        assert flaws(.Engine, p, "namespace a\nfn f() {\n    $code\n}\n")? == ""
+    }
+}
+
+test "C4 a test reaches every foreign function and unsafe block of a boundary package" {
+    let p = "pkg/vulkan/a.blood"
+    let source = "namespace a\nextern service C {\n    fn direct() = \"d\"\n    fn through() = \"t\"\n    @c_symbol(\"a_back\") fn back() -> CFn\n    fn late() = \"l\"\n}\nfn f() {\n    g()\n}\nfn g() {\n    provide { std.Unsafe } { C.through() }\n    h(C.back())\n}\n@c_fn(\"a_back\")\nfn called() { C.late() }\n"
+    let entry = "test \"a\" { C.direct(); f() }\n"
+    assert flaws(.Engine, p, "$source$entry")? == ""
+    assert planted(.Engine, ">> $p\n$source>> pkg/vulkan/a_tests.blood\n$entry")? == ""
+    assert flaws(.Engine, p, source)? == "C4:3, C4:4, C4:5, C4:6, C4:12"
+    assert flaws(.Engine, p, "$source${entry.replace("C.direct()", "D.direct()")}")? == "C4:3"
+    assert flaws(.Engine, p, "$source${entry.replace("; f()", "")}")? == "C4:4, C4:5, C4:6, C4:12"
+    assert flaws(.Engine, p, "${source.replace("h(C.back())", "h()")}$entry")? == "C4:5, C4:6"
+}
+
+test "C4 a layer, a constant and a bundle carry a test to the foreign functions behind them" {
+    let head = "namespace a\nextern service C {\n    fn open() = \"o\"\n}\nfn start() -> u64 { C.open() }\n"
+    for (code, entry) in [
+        ("layer Live: S {\n    let at = start()\n    fn go() {}\n}", "provide { Live } { S.go() }"),
+        ("layer Live: S {\n    fn go() { start() }\n}", "provide { Live } { S.go() }"),
+        ("const TABLE: [Fn; 1] = [start]", "assert TABLE[0]() == 1"),
+        ("layer Live: S {\n    let at = start()\n}\nbundle Kit = { Live }", "provide { Kit } { g() }"),
+        ("impl std.Show for A {\n    fn show(a: Self, mut out: str) { start() }\n}", "g()"),
+    ] {
+        assert flaws(.Engine, "pkg/metal/a.blood", "$head$code\ntest \"a\" { $entry }\n")? == ""
+        assert flaws(.Engine, "pkg/metal/a.blood", "$head${code.replace("start", "stop")}\ntest \"a\" { $entry }\n")? == "C4:3"
+    }
+}
