@@ -15,6 +15,8 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 
 `Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A restart also keeps the art that the window or the page has already loaded.
 
+`Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
+
 `Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
 
 ## Scenes and runs
@@ -47,14 +49,14 @@ The diary is a type parameter of `Scenes`, so a production entry holds no record
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
 
-A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, job)` is the only function that takes one:
+A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, wishes, job)` is the only function that takes one:
 
 ```blood
 match aion.player.studio.ask(scenes, std.os.args()) {
     .Answered(code) => code,
-    .Stage(job) => aion.player.studio.develop(scenes, my.game.Stage.open()?, "my game", move job),
+    .Stage(job) => aion.player.studio.develop(scenes, my.game.Stage.open()?, "my game", wishes, move job),
 }
 ```
 
@@ -79,7 +81,7 @@ On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
     provide { aion.mac.Live, aion.player.speakers.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, std.tasks.PoolTasks } {
         provide { aion.gamepad.Apple } {
-            provide { aion.player.metal.Stage } { aion.player.native.run(scenes, stage, std.os.args()) }
+            provide { aion.player.metal.Stage } { aion.player.native.run(scenes, stage, wishes, std.os.args()) }
         }
     }
 }
@@ -104,11 +106,11 @@ scope {
     provide {
         aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held,
         aion.player.speakers.Piped(rack),
-    } { aion.player.native.run(scenes, stage, std.os.args()) }
+    } { aion.player.native.run(scenes, stage, wishes, std.os.args()) }
 }
 ```
 
-A development program for Linux provides `aion.build.debug.Debug`, `aion.vulkan.Development` and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+A development program for Linux provides `aion.build.debug.Debug`, `aion.vulkan.Development` and the layers for `Watch` and `Easels` as well. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` and `blood test` use as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 

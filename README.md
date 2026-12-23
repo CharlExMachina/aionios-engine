@@ -36,7 +36,7 @@ The launcher goes to `~/.local/bin/aionios`, and `~/.local/bin` must be on PATH.
 
 ## Compose the game
 
-A game depends on the packages it uses and on nothing else. A 2D game can use simulation and replay without any graphics package. Bounds, actions, the tick order, asset bindings and the choice of a physics solver belong to the game. [Taking the engine by Git](docs/Packages.md) shows what a game's manifest holds.
+A game depends on the packages it uses and on nothing else. A 2D game can use simulation and replay without any graphics package. Bounds, actions, the tick order, asset bindings and the choice of a physics solver belong to the game. [Make a game](docs/Game.md) shows how one library becomes a game for macOS, Linux and the browser, and [Taking the engine by Git](docs/Packages.md) what a manifest holds.
 
 ### Simulation
 
@@ -55,13 +55,14 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | Package | Use it for |
 | --- | --- |
 | [aion.player](docs/Player.md) | Playing one scene catalog in a native window or a browser. A game binds its assets, input, poses, HUD and sound once |
+| [aion.game](docs/Game.md) | What a game says about itself and which optional features it wishes for. `aionios run` and `aionios build` write its program for macOS, Linux and the browser |
 | [aion.input](docs/Input.md) | Timestamp queues, axis calibration and button ownership |
 | [aion.gamepad](docs/Input.md) | Controllers on macOS and Linux |
 | [aion.present](docs/Present.md) | VSync, redraw scheduling, HDR output selection, window events, key codes, capability reports and frame timing, with no GPU or window dependency |
 | [aion.metal and aion.mac](docs/Metal.md) | The AppKit window and the Metal renderer on macOS, in HDR and SDR |
 | [aion.vulkan](docs/Vulkan.md) | The Wayland window and the Vulkan renderer on Linux |
 | [aion.start](docs/Player.md#the-starter-on-linux) | The small program that a Linux game ships in front of itself. It says which library is missing and what to install |
-| [aion.web](docs/WebPlayer.md) | The browser player for WebGPU and WebGL. `aionios web build` packages a game for it |
+| [aion.web](docs/WebPlayer.md) | The browser player for WebGPU and WebGL. |
 | [aion.wasm](docs/Wasm.md) | The one boundary between a browser build and the page |
 | [aion.shade](docs/Shaders.md) | Shaders written in Blood and translated for each GPU |
 | [aion.glyphs](docs/Glyphs.md) | Text shaping and glyph pictures |
@@ -86,7 +87,7 @@ Register a game adapter in `aionios.json`. Run `aionios experiments list`, then 
 
 ## Record a take
 
-Build your game's development player and run these commands in the game checkout.
+Run these commands in the game checkout.
 
 ```sh
 aionios scenes --json
