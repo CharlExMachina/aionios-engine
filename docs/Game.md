@@ -122,7 +122,7 @@ fn answered(mut p: Self, report: aion.present.CapabilityReport) {
 
 An answer can change while the game runs, because a window moves to another display or the player turns a setting off. The presenter then gets a new report. A required feature is only checked at the start, so a game that plays is never ended by a display. A movie has no answers.
 
-The player decides about VSync, with F8 or the page's button. A wish for it changes nothing.
+The player decides about VSync, with F8 or the page's button. A wish for it changes nothing. F10 turns HDR off and on again in a game that wishes for it, and the game gets a new report. [`brightness`](Present.md#capability-reports) in the report holds the light of white and the brightest light while HDR is on.
 
 These features are answered today:
 

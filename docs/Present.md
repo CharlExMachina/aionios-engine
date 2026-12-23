@@ -78,6 +78,10 @@ A `Selection` carries the headroom it was chosen for, the relative peak, paper a
 - `extended-linear-srgb`: float, extended linear sRGB primaries, 1.0 at reference white. The OS maps values above 1 into the live headroom (macOS EDR).
 - `pq-bt2020`: BT.2020 primaries and SMPTE ST 2084 (PQ), absolute cd/m² with paper white placed at the output's reference white.
 
+Scenes are linear Rec.709 light, and a colour outside Rec.709 has a channel below zero. An HDR signal keeps it: `extended-linear-srgb` carries the negative channel and `pq-bt2020` turns it into a BT.2020 colour. In standard colours the channel ends at 0. A saturated BT.2020 colour has a Rec.709 channel that is higher than its own light, and the shoulder works on that channel, so such a colour reaches the peak of the display sooner than white does.
+
+F10 turns HDR off and on again while a game runs, in a native window and in the browser. The game sees neither the press nor the release. The choice lasts until the game ends. In a game that wishes for no HDR the key does nothing.
+
 `OutputReport` is the record of the choice on macOS: output name (a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs. On Linux `hdr_output` in the [capability report](#capability-reports) holds the choice and its reason.
 
 ## Capability reports
@@ -111,10 +115,13 @@ IDs name the capability, never a platform API, so a game asks for `hdr_output` a
 
 A backend records a path that provides the feature with `Capability.select` and a path that only keeps the game running with `Capability.fallback`. Either replaces an earlier selection. `CapabilityReport.record` replaces an earlier record with the same ID in place, so a re-probe after an output change keeps the order. `CapabilityReport.unmet` lists required features that have no path or only a fallback, whatever the fallback is called; a record needs both `satisfied` and a selected path to count. `CapabilityReport.refusal` turns the first of them into one sentence with its reasons, and a player ends with it. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. Every field is required when a record is read from JSON.
 
+`CapabilityReport.brightness` says how bright the picture is while HDR is on: `white` is the light of reference white and `peak` the brightest light that the output shows, both in cd/m². It is `.None` in standard colours. A game that has to hit a certain brightness divides by `white`. On macOS and in the browser the system hides the real light, so both numbers are relative to a white of 203 cd/m².
+
 ```json
 {"backend":"vulkan","features":[
   {"feature":"descriptor_heap","wanted":"preferred","selected":"descriptor_indexing",
-   "satisfied":false,"reasons":["VK_EXT_descriptor_heap not supported"]}]}
+   "satisfied":false,"reasons":["VK_EXT_descriptor_heap not supported"]}],
+ "brightness":{"white":110.0,"peak":541.87}}
 ```
 
 ## Window and input events
@@ -159,7 +166,7 @@ The checks run on every core, so they live in their own package, [aion.present.v
 
 `aion.present.verify.check` compares the presented image with the CPU transform of the scene readback and an optional RGBA8 overlay. It passes within 1 code for 8-bit SDR, 4 half-float steps for extended linear output (a GPU's `pow` and divide may differ from f64 by a few ulps before quantisation) and 1 code of 1023 for PQ. A pixel's error is the largest error of its three components in that unit, and `mean_error` averages those. It also reports the worst pixel (zero-based, row-major, the first with the largest error), the peak relative to reference white and how many pixels exceed it. For SDR and extended linear a pixel exceeds white when a component is above 1.0001, compared in f32. For PQ a pixel exceeds white when its stored code is above the code nearest to paper white, so quantised paper white is never counted as a highlight; the peak is decoded from the stored code, rounding included.
 
-The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths fail with `BadReadback`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite or negative scene values still count as 0. On macOS the reference is that of the window's selected output.
+The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths fail with `BadReadback`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite scene values still count as 0. On macOS the reference is that of the window's selected output.
 
 ## Verification
 
@@ -169,3 +176,63 @@ blood test pkg/present-verify
 ```
 
 The tests cover device lines with known, unknown and lower-bound fields, their rounding and the record's JSON, the HDR rule in the table above, the 1.001 threshold and degenerate inputs, invalid preferences, report and capability JSON, the refusal of capability records without `satisfied`, fallbacks against required features, present-time ordering, span errors, wrapping input stamps, key name uniqueness and round trips, HID usage fixtures, readback decoding and checks against PQ, extended linear and SDR references with negative controls for empty, malformed and non-finite readbacks and for quantised PQ paper white.
+
+## The HDR chart
+
+[aion.chart](../pkg/chart/chart.blood) is a game with two still scenes. `lamps` has four squares with a hidden word, patches at 0, 1, 10, 100, 203, 400 and 1000 cd/m² and at the peak, and a ramp over all 1024 codes. `bars` is the PQ full range test pattern of [ITU-R BT.2111-3](https://www.itu.int/rec/R-REC-BT.2111) (May 2025).
+
+### Judge it by eye
+
+Switch HDR on in the settings of the desktop. Then run this on Linux, in the engine's folder:
+
+```sh
+blood run aion.chart.vulkan.main
+```
+
+F10 switches between HDR and standard colours, and the picture says which of the two is showing. While HDR is on you can read the word HDR in the four squares. In standard colours they are empty. N shows the bars, F11 fills the display and Control and Q ends the program.
+
+### Prove the codes
+
+This program reads back what the window presented. It takes one word per line:
+
+```sh
+blood run --dev aion.chart.vulkan.debug.main -- FOLDER
+```
+
+| Word | Effect |
+| --- | --- |
+| `bars`, `steps` | Shows the bars, or the patches and the ramp |
+| `full` | Fills the display, and returns to the window |
+| `quit` | Ends the program |
+| Any other word | Writes the picture to `FOLDER/WORD.rgb16` and its patches to `FOLDER/WORD.json`, and prints the largest error in codes of 1023 |
+
+It prints a `report` line with the capability report at the start and after each change of the display. `FOLDER standard` starts it as a game that wishes for no HDR. `WAYLAND_DEBUG=client` shows what the window tells the compositor.
+
+`WORD.rgb16` holds three little-endian 16-bit codes per pixel, row by row. `WORD.json` holds the size, the report and each patch as left, top, right and bottom on a picture of 3840 by 2160 and its BT.2020 light in cd/m². So the codes can be held against another implementation, here colour-science:
+
+```python
+import json, sys
+import numpy as np
+from colour.models import eotf_inverse_ST2084
+
+name = sys.argv[1]
+told = json.load(open(name + ".json"))
+width, height = told["size"]
+peak = told["report"]["brightness"]["peak"]
+codes = np.fromfile(name + ".rgb16", "<u2").reshape(height, width, 3).astype(int)
+worst = 0
+for left, top, right, bottom, *light in told["patches"]:
+    x0, x1 = ((x * width + 1920) // 3840 for x in (left, right))
+    y0, y1 = ((y * height + 1080) // 2160 for y in (top, bottom))
+    if x0 == x1 or max(light) >= peak:
+        continue
+    wanted = np.round(eotf_inverse_ST2084(np.array(light), 10000) * 1023)
+    worst = max(worst, np.abs(codes[y0:y1, x0:x1] - wanted).max())
+print("largest error", int(worst), "of 1023")
+```
+
+Patches that are brighter than the display are left out here. The program holds the grey ones among them to the peak.
+
+A colour channel that should be black next to a bright one can be a few codes above 0. The scene lies in half floats of Rec.709 light, and a pure BT.2020 colour is the small difference of large numbers there. With white at 110 cd/m² the largest such error is 14 codes, which is 0.004 cd/m².
+
+No program can measure the light that leaves the panel. That takes an instrument.
