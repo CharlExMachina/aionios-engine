@@ -125,7 +125,9 @@ The window answers these keys itself. The game sees neither the press nor the re
 
 The compositor hands over its keymap, and `libxkbcommon` turns each press into text with it, with Shift, AltGr and Caps Lock. Another layout chosen while the game runs counts from the next key on. Keys that write nothing, such as Return, Escape or a letter with Control, have an empty `text`.
 
-The window reads the keymap and the Compose table when it first gets the keyboard, so neither delays the first picture. Until then the reports for `KeyboardLayout` and `ComposedText` say so.
+The window reads the keymap and the Compose table when it first gets the keyboard, so neither delays the first picture. Until then the reports for `KeyboardLayout`, `ComposedText` and `KeyRepeat` say so.
+
+A held key types again and again, after the delay and at the rate that the desktop is set to. The compositor sends each repeat itself from version 10 of `wl_seat` on, so the window keeps no clock. KWin 6.8 and mutter 51 do that. An older compositor names the rate in `wl_keyboard.repeat_info` and leaves the timing to each program. The [rules](../AGENTS.md) let nothing wait on a clock, so a held key types once there, and `KeyRepeat` gives the reason. Keys for movement need no repeat, because the game knows that they are held.
 
 Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC_CTYPE` or `LANG` names, or the person's own `~/.XCompose`. The keys of a sequence have an empty `text`, and the last one carries the character. A sequence ends when the window loses the focus.
 
@@ -134,6 +136,7 @@ Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC
 | A keymap from the compositor that can be read | The system's default layout types |
 | That one too | Keys type no text. Their places still arrive |
 | A Compose table for the locale | Dead keys type nothing. The letter after one arrives without its accent |
+| A compositor that repeats held keys | A held key types once |
 
 ## Mesh host
 
@@ -187,6 +190,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
 | A Compose table for the locale | Dead keys type nothing |
+| Version 10 of `wl_seat` | A held key [types once](#typed-text) |
 | A display, a compositor and a driver with HDR | [Standard colours](#high-dynamic-range) |
 
 Both windows list these in `status` with the reason for each one that is missing. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
