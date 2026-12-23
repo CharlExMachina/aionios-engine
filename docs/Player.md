@@ -121,7 +121,7 @@ A Linux game ships two programs. The player sees the first and never the second.
 | `bin/<game>` | The starter |
 | `libexec/<game>/player` | The game |
 
-The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
+A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
 1. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
 2. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
@@ -132,7 +132,7 @@ When a library is missing or too old it names it on standard error, with the sys
 
 It writes the same message to `Aionios/<game>/start.log` in `XDG_STATE_HOME`, or in `~/.local/state` without that variable. The file holds the last failed start. A start that works leaves it alone.
 
-A game that is started from an icon has no terminal, so nobody would read standard error. When standard error is no terminal and `WAYLAND_DISPLAY` or `DISPLAY` is set, the starter shows the message with the path of the file, and exits when the person closes it. It asks `kdialog`, then `zenity`, then `notify-send`, and stops at the first that runs. The first two can fail for the reason that the game does: `kdialog` is linked to `libwayland-client`, and `zenity` to `libvulkan` as well. The starter links neither, so it can always write the file.
+A game that is started from an icon has no terminal, so nobody would read standard error. When standard error is no terminal and `WAYLAND_DISPLAY` or `DISPLAY` is set, the starter shows the message with the path of the file, and exits when the person closes it. It asks `kdialog`, then `zenity`, then `notify-send`, and stops at the first that runs. The first two can fail for the reason that the game does: `kdialog` is linked to `libwayland-client` and `libxkbcommon`, and `zenity` to `libvulkan` as well. The starter links neither, so it can always write the file.
 
 A game has a small package for its starter:
 

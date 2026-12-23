@@ -8,11 +8,11 @@
 | [`Host`](../pkg/vulkan/host.blood) | A window for a game that draws one triangle mesh with many instances. Its GPU work runs on a worker |
 | [`Offscreen`](../pkg/vulkan/offscreen.blood) | Development builds only. It draws a scene frame without a window and returns linear light |
 
-Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
+Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libxkbcommon.so.0`, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
 
-A program that draws is linked to both libraries, as any C program is, and calls their functions by name. So it cannot start without them. The [starter](Player.md#the-starter-on-linux) that a game ships in front of it looks for them first and says what to install.
+A program that draws is linked to these libraries, as any C program is, and calls their functions by name. So it cannot start without them. The [starter](Player.md#the-starter-on-linux) that a game ships in front of it looks for them first and says what to install.
 
-Building needs their development files: `libvulkan-dev` and `libwayland-dev` on Debian, `vulkan-icd-loader` and `wayland` on Arch, `vulkan-loader-devel` and `wayland-devel` on Fedora. A Vulkan command that the loader does not export by name [cannot be used](VulkanBindings.md#what-is-generated).
+Building needs their development files: `libvulkan-dev`, `libwayland-dev` and `libxkbcommon-dev` on Debian, `vulkan-icd-loader`, `wayland` and `libxkbcommon` on Arch, `vulkan-loader-devel`, `wayland-devel` and `libxkbcommon-devel` on Fedora. A Vulkan command that the loader does not export by name [cannot be used](VulkanBindings.md#what-is-generated).
 
 ## Services
 
@@ -93,6 +93,20 @@ The window answers these keys itself. The game sees neither the press nor the re
 
 `SceneWindow` passes full screen on as `WindowEvent.Fullscreen` and the player answers with `Windows.toggle_fullscreen`. `Host` does it alone, and `set_fullscreen` lets the game ask for it as well. When the desktop fills the display or ends it, the next press does the opposite.
 
+## Typed text
+
+`WindowEvent.Key` says which key was pressed and what it typed. `key` is the place on the keyboard and does not depend on the layout, so movement keys stay where they are. `text` follows the person's layout: the key that is `KeyZ` types "y" on a German keyboard.
+
+The compositor hands over its keymap, and `libxkbcommon` turns each press into text with it, with Shift, AltGr and Caps Lock. Another layout chosen while the game runs counts from the next key on. Keys that write nothing, such as Return, Escape or a letter with Control, have an empty `text`.
+
+Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC_CTYPE` or `LANG` names, or the person's own `~/.XCompose`. The keys of a sequence have an empty `text`, and the last one carries the character. A sequence ends when the window loses the focus.
+
+| Missing | What happens |
+| --- | --- |
+| A keymap from the compositor that can be read | The system's default layout types |
+| That one too | Keys type no text. Their places still arrive |
+| A Compose table for the locale | Dead keys type nothing. The letter after one arrives without its accent |
+
 ## Mesh host
 
 `Host` keeps the game loop free while the driver works. The GPU objects live on one task and the loop talks to it through a channel. The caller owns that task.
@@ -142,6 +156,8 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
+| The compositor's keymap | Text follows the [system's default layout](#typed-text) |
+| A Compose table for the locale | Dead keys type nothing |
 
 Both windows list these in `status` with the reason for each one that is missing. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
 
@@ -189,7 +205,7 @@ When no image is free, the renderer commits the surface once more to get a callb
 `blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
 
 ```sh
-sudo apt-get install clang lld libvulkan-dev libwayland-dev libasound2-dev \
+sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev \
     mesa-vulkan-drivers vulkan-validationlayers weston
 blood pkg fetch
 blood test pkg/vulkan
@@ -197,7 +213,7 @@ blood test pkg/vulkan
 
 `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
-The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. Each Wayland protocol is also tested against [a small compositor](../pkg/vulkan/fake_tests.blood) in Blood, which speaks the protocol to the real `libwayland-client`, offers what a test names and writes down what the window asks for. It shows nothing. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. Each Wayland protocol is also tested against [a small compositor](../pkg/vulkan/fake_tests.blood) in Blood, which speaks the protocol to the real `libwayland-client`, offers what a test names and writes down what the window asks for. It shows nothing. The tests of typed text bring small German, French and US keymaps and a Compose table of their own, so they do not depend on what the machine has installed. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
 [The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 

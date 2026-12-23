@@ -104,6 +104,8 @@ IDs name the capability, never a platform API, so a game asks for `upscale` and 
 | `present_fences` | a fence for each present |
 | `readback` | reading a presented frame back |
 | `title_bar` | `zxdg_decoration_manager_v1`, fallback `engine` |
+| `keyboard_layout` | `wl_keyboard.keymap`, fallback `system` |
+| `composed_text` | `xkb_compose` |
 
 A backend records a path that provides the feature with `Capability.select` and a path that only keeps the game running with `Capability.fallback`. Either replaces an earlier selection. `CapabilityReport.record` replaces an earlier record with the same ID in place, so a re-probe after an output change keeps the order. `CapabilityReport.unmet` lists required features that have no path or only a fallback, whatever the fallback is called; a record needs both `satisfied` and a selected path to count. A host exits cleanly with their reasons. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. Every field is required when a record is read from JSON.
 
@@ -117,7 +119,7 @@ A backend records a path that provides the feature with `Capability.select` and 
 
 `WindowEvent` carries key, pointer, focus, full screen and quit events. Each backend translates its native events at the edge: AppKit virtual key codes on macOS, evdev key codes on Wayland, `KeyboardEvent.code` in the browser. New variants may be added, so give a match a last arm for the rest.
 
-- `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty.
+- `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty. On Wayland it follows the keyboard's layout, [dead keys included](Vulkan.md#typed-text).
 - `Pointer` is the primary pointer in logical points from the top left of the content area, with a `PointerPhase`: `Down` (primary button pressed), `Drag` (moved while held) or `Up` (released).
 - `Focus(false)` tells the host to cancel active actions before it accepts new input.
 - `Fullscreen` is the user asking to enter or leave full screen with the shortcut of the platform. It is a request: the window changes only when the host asks for it.
