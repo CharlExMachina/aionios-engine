@@ -48,6 +48,8 @@ A command file uses the game's serialized commands. The following input fits a g
 {"ticks":120,"batches":[{"tick":1,"commands":[1]},{"tick":75,"commands":[0]}]}
 ```
 
+A command that is an enum names its variant. An unnamed field is written as its value and several as a list, at any depth: `"Flip"`, `{"Move":127}`, `{"Swap":["Hook","Crate"]}`, `{"Lift":{"load":"Crate"}}`. States and events are printed in the same form.
+
 For a live conversation over standard input and output, run `aionios capture record --scene lab/docks --drive`. Each JSON line gets one reply. Simulation time stands still between requests. The following sequence makes a slow-motion cut, draws a still and switches scenes.
 
 ```json
@@ -132,7 +134,7 @@ Declare one command under `modules.player` in `aionios.json`. It runs relative t
 {"player":{"command":["target/game-dev"]}}
 ```
 
-The command is the game's [development program](Player.md#native-programs), which calls `aion.player.studio.develop(scenes, stage, build, words)`. `scenes` is the game's catalog: each entry has a typed [scene](Replay.md), initial state, title, optional command tape and the presenter that its stage makes. The stage supplies assets, and the presenter supplies event names, sounds, a frame and an optional gameplay outcome. The same catalog serves [web builds](WebPlayer.md).
+The command is the game's [development program](Player.md#native-programs), which calls `aion.player.studio.ask(scenes, words)` and, for an action that needs the stage, `aion.player.studio.develop(scenes, stage, build, job)`. `scenes` is the game's catalog: each entry has a typed [scene](Replay.md), initial state, title, optional command tape and the presenter that its stage makes. The stage supplies assets, and the presenter supplies event names, sounds, a frame and an optional gameplay outcome. The same catalog serves [web builds](WebPlayer.md).
 
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 

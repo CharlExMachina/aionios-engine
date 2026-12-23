@@ -20,22 +20,52 @@ pub fn Gpu.upload(
     shape: Shape,
     body: (mut Upload) -> () fails E,
 ) -> Texture needs { Live } fails { E, Error } {
-    let upload = Upload.stage(gpu, shape)?
+    gpu.fill(shape, shape.mips, body)?
+}
+
+pub fn Gpu.upload_halved(
+    mut gpu: Gpu,
+    shape: Shape,
+    body: (mut Upload) -> () fails E,
+) -> Texture needs { Live } fails { E, Error } {
+    if shape.format == Format.Rgba16Float || shape.format == Format.R16Float || !shape.halves() {
+        fail Error { text: "the levels of a ${shape.line()} texture are not halves in whole bytes" }
+    }
+    gpu.fill(shape, 1, body)?
+}
+
+fn Shape.halves(shape: Shape) -> bool {
+    for level in 1..shape.mips {
+        let (width, height) = shape.level(level - 1)
+        if width > 1 && width % 2 == 1 || height > 1 && height % 2 == 1 { return false }
+    }
+    true
+}
+
+fn Gpu.fill(
+    mut gpu: Gpu,
+    shape: Shape,
+    given: u32,
+    body: (mut Upload) -> () fails E,
+) -> Texture needs { Live } fails { E, Error } {
+    let upload = Upload.stage(gpu, shape, given)?
     defer Mtl.release(upload.staging.raw.any())
     body(mut upload)?
     upload.check()?
-    let painter = gpu.painter(shape.format)?
+    let painter = gpu.painter(shape.format, false)?
+    let halver = if given < shape.mips { gpu.painter(shape.format, true)? } else { painter }
     let texture = Texture.allocate(gpu, shape, PRIVATE)?
     errdefer texture.release()
     let _ = gpu.encode() { mut encoder =>
         for i in 0..upload.levels.len() { encoder.paint(painter, upload, texture, i)? }
+        for i in upload.levels.len()..shape.mips.to_u64() { encoder.halve(halver, texture, i)? }
     }?
     texture
 }
 
 pub fn Upload.rows(mut upload: Upload, level: u32, first: u32, pixels: [u8]) needs { Live } fails { Error } {
-    if level >= upload.shape.mips {
-        fail Error { text: "level ${level} of a texture with ${upload.shape.mips} levels" }
+    if level.to_u64() >= upload.levels.len() {
+        fail Error { text: "level ${level} of a texture with ${upload.levels.len()} levels" }
     }
     let i = level.to_u64()
     let to = upload.levels[i]
@@ -56,13 +86,13 @@ pub fn Upload.rows(mut upload: Upload, level: u32, first: u32, pixels: [u8]) nee
     upload.levels[i].written = to.written + count.to_u32()
 }
 
-fn Upload.stage(gpu: Gpu, shape: Shape) -> Upload needs { Live } fails { Error } {
+fn Upload.stage(gpu: Gpu, shape: Shape, given: u32) -> Upload needs { Live } fails { Error } {
     shape.check()?
     if !shape.is_readable() { fail Error { text: "only single-sample color textures take pixels" } }
     let align = Mtl.row_alignment(gpu.device.borrow(), shape.format.native())
-    let levels: Vec<Level> = Vec.with_capacity(shape.mips.to_u64())
+    let levels: Vec<Level> = Vec.with_capacity(given.to_u64())
     let bytes: u64 = 0
-    for i in 0..shape.mips {
+    for i in 0..given {
         let (width, height) = shape.level(i)
         let row = width.to_u64() * shape.format.bytes_per_pixel()
         let stride = (row + align - 1) / align * align
@@ -86,14 +116,18 @@ fn Upload.check(upload: Upload) fails { Error } {
 fn Gpu.painter(
     mut gpu: Gpu,
     format: Format,
+    halves: bool,
 ) -> aion.objc.Ref<MTLRenderPipelineState> needs { Live } fails { Error } {
-    for painter in gpu.painters.view_linear() { if painter.target.format == format { return painter.raw.borrow() } }
+    for painter in gpu.painters.view_linear() {
+        if painter.pipeline.target.format == format && painter.halves == halves { return painter.pipeline.raw.borrow() }
+    }
     let library = gpu.library(gpu.upload)?
     defer library.release()
-    let recipe = Recipe { library, vertex: "upload_vertex", fragment: "upload_fragment", format, streams: [] }
-    let painter = gpu.render_pipeline(recipe)?
-    let raw = painter.raw.borrow()
-    gpu.painters.push_linear(painter)
+    let fragment = if halves { "halve_fragment" } else { "upload_fragment" }
+    let recipe = Recipe { library, vertex: "upload_vertex", fragment, format, streams: [] }
+    let pipeline = gpu.render_pipeline(recipe)?
+    let raw = pipeline.raw.borrow()
+    gpu.painters.push_linear(Painter { halves, pipeline })
     raw
 }
 
@@ -116,6 +150,27 @@ fn Encoder.paint(
         fail Error { text: "Metal refused a view of ${level.rows} staged rows" }
     }
     defer source.release()
+    encoder.cover(painter, source.borrow(), texture, i)?
+}
+
+fn Encoder.halve(
+    mut encoder: Encoder,
+    halver: aion.objc.Ref<MTLRenderPipelineState>,
+    texture: Texture,
+    i: u64,
+) needs { Live } fails { Error } {
+    let above = texture.level((i - 1).to_u32())?
+    defer above.release()
+    encoder.cover(halver, above.raw.borrow(), texture, i)?
+}
+
+fn Encoder.cover(
+    mut encoder: Encoder,
+    painter: aion.objc.Ref<MTLRenderPipelineState>,
+    source: aion.objc.Ref<MTLTexture>,
+    texture: Texture,
+    i: u64,
+) needs { Live } fails { Error } {
     aion.objc.pooled() {
         let d = Mtl.pass(Mtl.pass_class())
         let color = Mtl.attachment_at(Mtl.colors(d), 0)
@@ -127,7 +182,7 @@ fn Encoder.paint(
             fail Error { text: "Metal refused an upload pass" }
         }
         Mtl.use_render_pipeline(raw, painter)
-        Mtl.fragment_texture(raw, source.borrow(), 0)
+        Mtl.fragment_texture(raw, source, 0)
         Mtl.draw(raw, TRIANGLES, 0, 3, 1)
         Mtl.end_render(raw)
     }
