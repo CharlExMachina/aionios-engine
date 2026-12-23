@@ -1,0 +1,185 @@
+namespace aion.inspect.scene
+
+@derive(Eq, Show, std.Json)
+pub struct Results {
+    pub size: u32
+    pub reference_spp: u32
+    pub candidate_spp: u32
+    pub guarded_pixels: u64
+    pub relative_rmse: Option<f64>
+    pub temporal_rmse: Option<f64>
+    pub max_leak_y: f64
+    pub injected_leak_y: f64
+    pub pq_codes: Vec<u16>
+    pub max_pq_code_error: u16
+    pub max_signal_y: f64
+    pub over_peak_pixels: u64
+}
+
+const PATCHES: [(f64, u16); 9] = [(0.0, 0), (1.0, 153), (10.0, 307), (100.0, 520), (203.0, 594), (400.0, 668), (1000.0, 769), (4000.0, 923), (10_000.0, 1023)]
+
+struct Passes {
+    direct: Vec<f32>
+    indirect: Vec<f32>
+    albedo: Vec<f32>
+    normals: Vec<f32>
+    depth: Vec<f32>
+    visibility: Vec<u8>
+    guard: Vec<u8>
+}
+
+@inline
+fn put(mut plate: Vec<f32>, color: [f32; 3]) { for c in 0u64..3 { plate.push(color[c]) } }
+
+fn passes(size: u32, count: u32, seed: u32) -> Passes needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let pixels = size.to_u64() * size.to_u64()
+    let out = Passes {
+        direct: Vec.with_capacity(3 * pixels),
+        indirect: Vec.with_capacity(3 * pixels),
+        albedo: Vec.with_capacity(3 * pixels),
+        normals: Vec.with_capacity(3 * pixels),
+        depth: Vec.with_capacity(3 * pixels),
+        visibility: Vec.with_capacity(pixels),
+        guard: Vec.with_capacity(pixels),
+    }
+    render(size, count, seed) { band =>
+        for pixel in band {
+            put(mut out.direct, pixel.direct)
+            put(mut out.indirect, pixel.indirect)
+            put(mut out.albedo, pixel.albedo)
+            put(mut out.normals, pixel.normal)
+            put(mut out.depth, [pixel.depth, pixel.depth, pixel.depth])
+            out.visibility.push(aion.inspect.byte(pixel.visibility.to_f64()))
+            out.guard.push(if pixel.guard { 255 } else { 0 })
+        }
+    }?
+    out
+}
+
+fn bounced(size: u32, count: u32, seed: u32) -> Vec<f32> needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let out: Vec<f32> = Vec.with_capacity(size.to_u64() * size.to_u64() * 3)
+    render(size, count, seed) { pixels => for pixel in pixels { put(mut out, pixel.indirect) } }?
+    out
+}
+
+@derive(Copy)
+enum Tone {
+    Exposure(f64)
+    Direction
+    Depth
+}
+
+fn Tone.shade(tone: Tone, value: f64) -> u8 {
+    aion.inspect.byte(match tone {
+        .Exposure(gain) => aion.color.to_srgb(value * gain / (1.0 + value * gain))
+        .Direction => value * 0.5 + 0.5
+        .Depth => (value - 2.0) / 2.5
+    })
+}
+
+struct Folder {
+    path: str
+    size: u32
+}
+
+fn Folder.show(folder: Folder, name: str, samples: [f32], tone: Tone) needs { std.sys.Fs, std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let out = Vec.zeroed_u8(samples.len())
+    std.tasks.par_for_chunks_mut(mut out[0..], folder.size.to_u64() * 3) { y, mut row => for i in 0..row.len() { row[i] = tone.shade(samples[y * row.len() + i].to_f64()) } }
+    aion.inspect.store(folder.path, "$name.png", aion.raster.png.encode(folder.size, folder.size, 3, out))?
+}
+
+fn Folder.keep(folder: Folder, name: str, samples: [f32]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let file = aion.raster.exr.encode(folder.size, folder.size, 3, samples)
+    aion.inspect.store(folder.path, "$name.exr", file)?
+    file
+}
+
+fn Folder.pass(folder: Folder, name: str, samples: [f32], tone: Tone) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    folder.show(name, samples, tone)?
+    folder.keep(name, samples)?
+}
+
+fn Folder.mask(folder: Folder, name: str, levels: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { aion.inspect.Refusal } {
+    let file = aion.raster.png.encode(folder.size, folder.size, 1, levels)
+    aion.inspect.store(folder.path, "$name.png", file)?
+    file
+}
+
+fn mastered(rgb: [f32]) -> [f32; 3] {
+    let light = aion.color.rec709_to_2020(aion.inspect.wide(rgb))
+    let strongest = light[0].max(0.0).max(light[1]).max(light[2])
+    let out: [f32; 3] = [0.0; 3]
+    for c in 0u64..3 { out[c] = (light[c] * 203.0 / (1.0 + strongest * 203.0 / 1000.0)).to_f32() }
+    out
+}
+
+pub fn lab(path: str, size: u32, reference_spp: u32, candidate_spp: u32) -> Results needs { std.sys.Fs, std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    if reference_spp <= candidate_spp { fail aion.inspect.refuse("reference must use more samples than candidate") }
+    std.sys.Fs.make_dir_all(path) catch { e => fail aion.inspect.refuse("$e") }
+    let folder = Folder { path: path.clone(), size }
+    let Passes { direct, indirect, albedo, normals, depth, visibility, guard } = passes(size, reference_spp, 7)?
+    let _ = folder.mask("visibility", visibility)?
+    let shield = folder.mask("guard", guard)?
+    let _ = folder.pass("albedo", albedo, .Exposure(1.0))?
+    let _ = move albedo
+    let _ = folder.pass("normals", normals, .Direction)?
+    let _ = move normals
+    let _ = folder.pass("depth", depth, .Depth)?
+    let _ = move depth
+    let _ = folder.pass("direct", direct, .Exposure(1.0))?
+    let reference = folder.pass("indirect", indirect, .Exposure(4.0))?
+    let light = move direct
+    for i in 0..light.len() { light[i] += indirect[i] }
+    let _ = folder.pass("beauty", light, .Exposure(1.0))?
+    for i in 0..guard.len() {
+        let mapped = mastered(light[3 * i..3 * i + 3])
+        for c in 0u64..3 { light[3 * i + c] = mapped[c] }
+    }
+    let display = folder.keep("display-2020", light)?
+    let signal = aion.inspect.hdr.analyze(aion.inspect.open(display, "display-2020.exr")?, aion.inspect.hdr.Config.new(.Linear2020))?
+    signal.write(std.path.join(path, "hdr"))?
+    let _ = move display
+    let center = (size / 2).to_u64() * (size.to_u64() + 1) * 3
+    let _ = std.slice.copy_from(mut light[center..center + 3], [1400.0, 1250.0, 1100.0])
+    let _ = folder.keep("over-peak", light)?
+    let _ = move light
+    let previous = folder.keep("previous", bounced(size, candidate_spp, 929)?)?
+    let broken = bounced(size, candidate_spp, 73)?
+    let candidate = folder.pass("candidate", broken, .Exposure(4.0))?
+    for i in 0..guard.len() { if guard[i] == 255 { let _ = std.slice.copy_from(mut broken[3 * i..3 * i + 3], [0.25, 0.1, 0.03]) } }
+    let leak = folder.pass("leak", broken, .Exposure(4.0))?
+    let _ = move broken
+    let truth = aion.inspect.open(reference, "indirect.exr")?
+    let mask = aion.inspect.open(shield, "guard.png")?
+    let comparison = aion.inspect.gi.compare(truth, aion.inspect.open(candidate, "candidate.exr")?, .Some(move mask), .Some(aion.inspect.open(previous, "previous.exr")?), 0.15)?
+    comparison.write(std.path.join(path, "gi"))?
+    let again = aion.inspect.open(shield, "guard.png")?
+    let fault = aion.inspect.gi.compare(truth, aion.inspect.open(leak, "leak.exr")?, .Some(move again), .None, 0.15)?
+    fault.write(std.path.join(path, "fault"))?
+    let codes: Vec<u16> = []
+    let error: u16 = 0
+    for (nits, code) in PATCHES {
+        let got = (aion.color.to_pq(nits) * 1023.0).round().to_u16()
+        error = std.num.max(error, std.num.max(got, code) - std.num.min(got, code))
+        codes.push(got)
+    }
+    let ramp: Vec<f32> = []
+    for _ in 0u32..32 { for x in 0u32..1024 { for _ in 0u32..3 { ramp.push(x.to_f32() / 1023.0) } } }
+    aion.inspect.store(path, "pq-ramp.exr", aion.raster.exr.encode(1024, 32, 3, ramp))?
+    let results = Results {
+        size,
+        reference_spp,
+        candidate_spp,
+        guarded_pixels: comparison.report.guarded_pixels,
+        relative_rmse: comparison.report.relative_rmse,
+        temporal_rmse: comparison.report.temporal_rmse,
+        max_leak_y: comparison.report.max_leak_y ?? 0.0,
+        injected_leak_y: fault.report.max_leak_y ?? 0.0,
+        pq_codes: codes,
+        max_pq_code_error: error,
+        max_signal_y: signal.report.max_y,
+        over_peak_pixels: signal.report.above_peak_rgb,
+    }
+    aion.inspect.save_json(path, "lab.json", results)?
+    results
+}
