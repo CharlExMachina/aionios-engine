@@ -6,9 +6,11 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | --- | --- |
 | macOS, in the window, in stills and in movies | Yes |
 | Linux | Not yet. `Assets.plain` refuses it with a reason when the scene opens |
-| Browser | Not yet, in the same way |
+| Browser | Yes, where WebGL 2 has what a look needs. Elsewhere the page says why and shows the plain scene |
 
-A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. A renderer answers through `aion.player.screen.Renderer.plain()`, and `System.looks` in [aion.game.build](../pkg/game-build/program.blood) says for which system a build translates them.
+A browser needs half-float colour targets, four samples in them and pictures of 4,096 pixels a side. [The page](WebPlayer.md#a-page) asks for these before it fetches the art, so it never loads the files of a look that it cannot draw. A browser without an anisotropic filter draws the look with a softer ground and says so.
+
+A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. A renderer answers through `aion.player.screen.Renderer.plain()`, and `System.paints` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
 
 ## What a look holds
 

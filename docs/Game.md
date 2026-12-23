@@ -94,8 +94,8 @@ let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.web
 let type = files.font({ font => try Type.read(font) }) ?? Type.own()
 ```
 
-- `draws_look` is true on macOS. Elsewhere the game shows a plain scene, and the player can read why: in the terminal, or in the settings window of the page.
-- The shaders and the files of the look are in the Mac app only. Linux and the browser carry nothing that they do not draw. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
+- `draws_look` is true on macOS and in a browser that has [what a look needs](Look.md). Elsewhere the game shows a plain scene, and the player can read why: in the terminal, or in the settings window of the page.
+- The Mac app and the site hold the shaders and the files of the look, and the Linux program does not. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
 - `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 
 ## Wishes and answers
