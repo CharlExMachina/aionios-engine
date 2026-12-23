@@ -1,0 +1,110 @@
+namespace aion.metal
+
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    Standard
+    Extended { peak: f64 }
+}
+
+pub linear struct PresentPass {
+    priv pipeline: RenderPipeline
+    priv params: Buffer<aion.shaders.present.Params>
+    priv blank: Texture
+    priv format: Format
+}
+
+const LEAST_SPAN: f64 = 0.000001
+
+pub fn Gpu.present_pass(
+    mut gpu: Gpu,
+    format: Format,
+    signal: Signal,
+    overlay: aion.present.Overlay,
+) -> PresentPass needs { Live, aion.shade.Shaders } fails { Error } {
+    let library = gpu.library(shader("aion.shaders.present")?)?
+    defer library.release()
+    let recipe = Recipe { library, vertex: "present_vertex", fragment: "present_fragment", format, streams: [] }
+    let pipeline = gpu.render_pipeline(recipe)?
+    errdefer pipeline.release()
+    let blank = gpu.texture(Shape { width: 1, height: 1, format: .Rgba8Unorm })?
+    errdefer blank.release()
+    let params = gpu.buffer_of<aion.shaders.present.Params, u32>(params_of(signal, overlay))?
+    PresentPass { pipeline, params, blank, format }
+}
+
+pub fn PresentPass.release(move pass: PresentPass) needs { Live } {
+    let PresentPass { pipeline, params, blank, .. } = pass
+    pipeline.release()
+    params.release()
+    blank.release()
+}
+
+pub fn PresentPass.format(pass: PresentPass) -> Format { pass.format }
+
+pub fn PresentPass.configure(
+    mut pass: PresentPass,
+    mut gpu: Gpu,
+    signal: Signal,
+    overlay: aion.present.Overlay,
+) needs { Live } fails { Error } {
+    pass.params.write(mut gpu, 0, params_of(signal, overlay))?
+}
+
+pub fn PresentPass.draw(
+    pass: PresentPass,
+    mut encoder: Encoder,
+    target: Texture,
+    scene: Texture,
+    hud: Option<view Texture>,
+    timed: Option<Timed>,
+) needs { Live } fails { Error } {
+    if target.shape.format != pass.format || target.shape.samples != 1 {
+        fail Error {
+            text: "present pass built for single-sample ${pass.format.name()} cannot draw into ${target.shape.format.name()} at ${target.shape.samples} samples"
+        }
+    }
+    covers("scene", scene, target)?
+    if hud is .Some(layer) { covers("HUD", layer, target)? }
+    encoder.render(Pass { color: target.stored(.Clear([0.0, 0.0, 0.0, 1.0])), timed }) { mut open =>
+        open.pipeline(pass.pipeline)?
+        open.fragment_texture(aion.shaders.present.SCENE, scene)?
+        match hud {
+            .Some(layer) => open.fragment_texture(aion.shaders.present.HUD, layer)?
+            .None => open.fragment_texture(aion.shaders.present.HUD, pass.blank)?
+        }
+        open.fragment_buffer(aion.shaders.present.PARAMS, pass.params, if hud is .Some(_) { 0 } else { 1 })?
+        open.draw(3, 1)?
+    }?
+}
+
+fn covers(name: str, layer: Texture, target: Texture) fails { Error } {
+    let (from, to) = (layer.shape, target.shape)
+    if from.width != to.width || from.height != to.height {
+        fail Error {
+            text: "${name} of ${from.width}x${from.height} does not match the ${to.width}x${to.height} target"
+        }
+    }
+}
+
+fn params_of(signal: Signal, overlay: aion.present.Overlay) -> [u32; 8] {
+    let (mode, peak) = match signal { .Standard => (0u32, 1.0f64), .Extended { peak } => (1u32, peak) }
+    let span = (peak - 1.0).max(LEAST_SPAN).to_f32().to_bits()
+    [mode, span, overlay.code(), 0, mode, span, aion.present.Overlay.None.code(), 0]
+}
+
+pub fn Gpu.read(mut gpu: Gpu, texture: Texture) -> Vec<[f32; 4]> needs { Live } fails { Error } {
+    let shape = texture.shape
+    let .Some(format) = shape.format.readback() else {
+        fail Error { text: "unsupported readback format ${shape.format.name()}" }
+    }
+    let pitch = shape.width * shape.format.bytes_per_pixel().to_u32()
+    let bytes = pitch.to_u64() * shape.height.to_u64()
+    let host = gpu.zeroed<u8>(bytes)?
+    defer host.release()
+    gpu.wait(gpu.encode() { mut encoder => encoder.read(texture, host)? }?)?
+    let data: Vec<u8> = Vec.filled(bytes, 0)
+    host.read(mut gpu, 0, mut data)?
+    try { format.decode(data, shape.width, shape.height, pitch)? } catch {
+        aion.present.BadLayout {} => fail Error { text: aion.present.BadLayout {}.message() }
+    }
+}
