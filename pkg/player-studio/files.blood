@@ -1,0 +1,141 @@
+namespace aion.player.studio
+
+const SRGB: [u8; 13] = [0, 0, 0, 1, 115, 82, 71, 66, 0, 174, 206, 28, 233]
+const HEADER_END: u64 = 33
+
+fn refuse(reason: str) -> aion.scene.Error { aion.scene.Error { reason: reason.clone() } }
+
+@inline
+fn require(held: bool, reason: str) fails { aion.scene.Error } { if !held { fail refuse(reason) } }
+
+fn capture(problem: aion.capture.Refused) -> aion.scene.Error { refuse(problem.reason) }
+
+fn core(problem: aion.core.Error) -> aion.scene.Error { refuse("$problem") }
+
+fn told(problem: std.sys.IoError) -> aion.scene.Error {
+    let code: i32 = match problem.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .Invalid => std.os.EINVAL,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .UnexpectedEof => return refuse(problem.kind.message()),
+        .Other(code) => code,
+    }
+    refuse("${problem.kind.message()} (os error $code)")
+}
+
+fn within(what: str, cause: aion.scene.Error) -> aion.scene.Error { refuse("$what: ${cause.reason}") }
+
+fn canonical<T: std.Json>(value: T) -> aion.json.Canonical fails { aion.scene.Error } {
+    aion.json.Canonical.of(value) catch { bad => fail refuse("$bad") }
+}
+
+fn decoded<T: std.Json>(bytes: [u8]) -> T fails { aion.scene.Error } { aion.json.decode<T>(bytes) catch { bad => fail refuse("$bad") } }
+
+fn contents(path: str, longest: u64, oversized: str) -> Vec<u8> needs { std.sys.Fs } fails { aion.scene.Error } {
+    let length = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { problem => fail told(problem) }
+    require(length.len <= longest, oversized)?
+    std.sys.Fs.read(path) catch { problem => fail told(problem) }
+}
+
+fn load(path: str) -> aion.capture.Take needs { std.sys.Fs } fails { aion.scene.Error } {
+    let bytes = contents(path, aion.capture.MAX_BYTES, "take exceeds byte limit")?
+    aion.capture.Take.decode(bytes) catch { problem => fail capture(problem) }
+}
+
+fn discard(path: str) -> bool needs { std.sys.Fs } {
+    let removed = try std.sys.Fs.remove(path)
+    removed.is_ok()
+}
+
+fn place(path: str, bytes: [u8]) needs { std.sys.Fs } fails { aion.scene.Error } {
+    filled(std.sys.Fs.open(path, .CreateNew) catch { problem => fail told(problem) }, bytes)?
+}
+
+priv fn filled(move file: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { aion.scene.Error } {
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(file, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move file)
+    if written is .Err(problem) { fail told(problem) }
+}
+
+fn fresh(folder: str, extension: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { aion.scene.Error } {
+    let directory = "artifacts/$folder"
+    let place = try {
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.Fs.resolve(directory)?
+    } catch { problem => fail told(problem) }
+    let moment = aion.player.native.hexed(std.sys.Clock.wall().ns.to_u64())
+    "$place/t$moment-${aion.player.native.hexed(std.sys.Process.pid().to_u64())}.$extension"
+}
+
+@derive(std.Json)
+struct Saved {
+    events: u64
+    hash: str
+    hz: u64
+    next: str
+    ok: bool
+    scene: str
+    scenes: Vec<str>
+    state: str
+    take: str
+    ticks: u64
+}
+
+priv fn publish(bytes: [u8], part: str, path: str) needs { std.sys.Fs } fails { aion.scene.Error } {
+    let file = std.sys.Fs.open(part, .CreateNew) catch { problem => fail within("cannot create $part", told(problem)) }
+    defer discard(part)
+    filled(move file, bytes)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(path)) catch { problem =>
+        fail within("cannot create $path. Choose a new file", told(problem))
+    }
+}
+
+fn save(take: aion.capture.Take, path: str) -> Saved needs { std.sys.Fs, std.sys.Process } fails { aion.scene.Error } {
+    let bytes = take.encode() catch { problem => fail capture(problem) }
+    let .Some(name) = std.path.file_name_view(path) else { fail refuse("take needs a filename") }
+    let folder = std.path.parent_view(path) ?? ""
+    let part = "${folder}${if folder.is_empty() || folder.ends_with("/") { "" } else { "/" }}.$name.${std.sys.Process.pid()}.part"
+    publish(bytes, part, path)?
+    let place = std.sys.Fs.resolve(path) catch { problem => fail told(problem) }
+    let scenes: Vec<str> = [segment.identity().scene.text().to_owned() for segment in take.segments()]
+    Saved {
+        events: take.events().len(),
+        hash: "${aion.core.Digest.of(bytes)}",
+        hz: take.hz(),
+        next: "aionios capture render '${std.text.replace(place, "'", "'\\''")}'",
+        ok: true,
+        scene: scenes[0].clone(),
+        scenes,
+        state: "sealed",
+        take: place,
+        ticks: take.end() - 1,
+    }
+}
+
+fn still(light: aion.capture.Light, width: u32, height: u32) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} fails { aion.scene.Error } {
+    let path = fresh("stills", "png")?
+    let pixels = try {
+        let pixels: Vec<u8> = Vec.filled(aion.capture.Format.Rgba.frame_bytes(width, height)?, 0)
+        aion.capture.pixels.Packer.new(.Rgba).pack(light, mut pixels)?
+        pixels
+    } catch { problem => fail capture(problem) }
+    let plain = aion.raster.png.encode(width, height, 4, pixels)
+    let picture: Vec<u8> = Vec.with_capacity(plain.len() + SRGB.len())
+    picture.push_bytes(plain[..HEADER_END])
+    picture.push_bytes(SRGB)
+    picture.push_bytes(plain[HEADER_END..])
+    place(path, picture)?
+    path
+}
