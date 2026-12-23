@@ -35,7 +35,7 @@ blood run aion.git_game.main
 | System | Program | How it runs |
 | --- | --- | --- |
 | macOS | [aion.git_client.debug](../pkg/git_client_debug/main.blood), which also arms the fatal path and polls controllers | Offscreen |
-| Linux | [aion.git_client.vulkan.debug](../pkg/git_client_vulkan_debug/main.blood), behind [the starter](../pkg/start_sample/main.blood) in the folders that a game ships | In Weston without a screen |
+| Linux | [aion.git_client.vulkan.debug](../pkg/git_client_vulkan_debug/main.blood), behind [the starter](../pkg/start_sample/main.blood) in the folders that a game ships | In Weston without a screen, with a `PATH` that holds no program, so that a starter that refuses ends with its reason and not with a window that nobody can close |
 
 It prints what it proved and exits with 0, or prints Blood's refusal and exits with 1. The game's manifest has no `ffi` block, as [a real one](#what-a-game-writes). Nothing uses the network: the source is a local repository, and the same tree always gives the same revision. The folder stays warm between runs. macOS needs Xcode's `git`, and Linux needs Weston and what [building for Vulkan](Vulkan.md) needs.
 
