@@ -31,7 +31,9 @@ There is no runtime build kind, environment variable or URL setting. `blood buil
 
 ## Browser
 
-`web/dev.mjs` (package metadata `web-dev`) is the browser half, for dev pages only. `probe({navigator, gl})` returns the device record the page can know, with a reason for each part a browser withholds: the model and the CPU are never exposed, the memory is `navigator.deviceMemory` as a lower bound when the browser has it, and the GPU is the `WEBGL_debug_renderer_info` renderer of the WebGL context the page passes. `line(device)` gives the same text as `Device::line`. `mount({document, device})` appends ` (debug)` to `document.title` and adds one fixed element at the bottom right, 8 pixels from both edges, with `Debug build · ` and the line. Like the native label it is never wider than the viewport less 8 pixels on each side and wraps between words, so the start of the text stays on screen in a narrow page. It takes no pointer input and carries `aionios-build=dev`. A production page never imports the module, so its strings stay out; the page builder's production scan proves it. `tests/web.test.mjs` runs under Node through `tests/web.rs`.
+A dev page of the [web player](WebPlayer.md) appends ` (debug)` to its title and shows the label at the bottom right, 8 pixels from both edges. The label is never wider than the page less 8 pixels on each side. It wraps between words, and inside a word only when the word alone is too wide, so its start stays on screen in a narrow page, and it fits itself again when the window changes. It takes no pointer input and carries `data-build="aionios-build=dev"`.
+
+Its device line is what a browser tells: the memory from `navigator.deviceMemory` as a lower bound, and the renderer from `WEBGL_debug_renderer_info`. The model and the CPU are `unknown`, because a browser never gives them. [label.blood](../pkg/web/label.blood) asks `Kind`, and the packager provides the kind, so a production module holds none of it.
 
 ## Last run
 
@@ -54,7 +56,7 @@ Every rename is in one folder, so `last-run.aion` is at every instant either the
 
 The game decides what the run is and when to keep it. It calls `keep` once, when the interactive loop ends for any reason, including an error or a panic, and never in proof, profile, capture or tape modes. At tick zero, or when the recording was truncated past its limit, it does not call `keep`, so the last run stays, and prints the reason. Quit delivery in [Native Metal](Metal.md) gives the loop that chance for Dock Quit, logout, SIGINT and SIGTERM. SIGKILL, a forced quit and power loss before the write still lose the run.
 
-A page cannot write to a fixed path that an agent can read, so the browser keeps no last run. `web/dev.mjs` exports `lastRun`, a capability record for `last_run` whose selected path is `manual_export`, the game's own replay download, and which is not satisfied, with that reason.
+A page cannot write to a fixed path that an agent can read, so the browser keeps no last run. A [take](Capture.md#record-once) saved from a development page is the way to hand over a browser session.
 
 ## Wiring a game
 
@@ -94,7 +96,7 @@ blood test pkg/build pkg/build-debug pkg/build-scan
 
 The tests cover both kinds of title and label, the store and the scan. The store's tests keep real files: two keeps give `last-run.aion` and `previous-run.aion` and a third rotates them, an empty replay writes nothing, a read-only folder is reported, and two tasks that keep at once leave the two newest runs, in either order, for 50 rounds. A layer over the file system then fails each step of a keep in turn, including a write that stops halfway, and the test checks that `last-run.aion` is byte for byte what it was and that no hidden file is left.
 
-What a binary holds is a claim about a built file, so the packaging path checks it. The smallest pair shows both answers, with `--dev`, without it and with `--target wasm32`:
+What a binary holds is a claim about a built file, so the packaging path checks it. The smallest pair shows both answers, one per kind:
 
 ```sh
 blood build aion.build.title.main -o target/title

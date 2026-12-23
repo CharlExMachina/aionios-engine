@@ -1,0 +1,133 @@
+namespace aion.capture.pixels
+
+const PEAK_SHARE: f64 = aion.color.video.MASTER_PEAK / 10_000.0
+const WHITE_SHARE: f64 = aion.color.video.REFERENCE_WHITE / 10_000.0
+const RANGE: f64 = aion.color.video.MASTER_PEAK / aion.color.video.REFERENCE_WHITE - 1.0
+const CB: f64 = 448.0 / (1.0 - 0.0593)
+const CR: f64 = 448.0 / (1.0 - 0.2627)
+const DOUBT: f64 = 0.0001
+const BLOCK_ROWS: u64 = 8
+
+pub struct Packer {
+    priv format: aion.capture.Format,
+    priv srgb: Vec<u8>,
+    priv curve: Curve,
+}
+
+priv fn srgb_code(half: u16) -> u8 {
+    let light = std.f16.from_bits(half).to_f64()
+    if !(light > 0.0) { return 0 }
+    (255.0 * aion.color.to_srgb(light.min(1.0))).round().to_u8()
+}
+
+pub fn Packer.new(format: aion.capture.Format) -> Packer {
+    match format {
+        .P010 => Packer { format, srgb: [], curve: Curve.new() },
+        .Rgba => Packer { format, srgb: [srgb_code(half.to_u16()) for half in 0u64..0x10000], curve: Curve { pieces: [] } },
+    }
+}
+
+@inline
+priv fn rounded(value: f64) -> u16 {
+    let lifted = value + 0.5
+    let code = lifted.floor()
+    let part = lifted - code
+    if part > DOUBT && part < 1.0 - DOUBT { code.to_u16() } else { std.u16.MAX }
+}
+
+@inline
+fn Packer.codes(p: Packer, color: [f16; 3]) -> [f64; 3] {
+    let (red, green, blue) = (color[0].to_f64(), color[1].to_f64(), color[2].to_f64())
+    let high = red.max(1.0).max(green).max(blue)
+    let excess = high - 1.0
+    let gain = if excess > 0.0 { (1.0 + RANGE * (excess / (excess + RANGE))) / high * WHITE_SHARE } else { WHITE_SHARE }
+    let wide = aion.color.rec709_to_2020([red * gain, green * gain, blue * gain])
+    let c: [f64; 3] = [
+        p.curve.pq(wide[0].clamp(0.0, PEAK_SHARE)),
+        p.curve.pq(wide[1].clamp(0.0, PEAK_SHARE)),
+        p.curve.pq(wide[2].clamp(0.0, PEAK_SHARE)),
+    ]
+    let y = aion.color.y2020(c);
+    [64.0 + 876.0 * y, 512.0 + CB * (c[2] - y), 512.0 + CR * (c[0] - y)]
+}
+
+@inline(never)
+priv fn exact(color: [f16; 3]) -> [f64; 3] {
+    aion.color.video.pq_codes([color[0].to_f64(), color[1].to_f64(), color[2].to_f64()])
+}
+
+@inline
+priv fn put(mut out: [u8], at: u64, code: u16) {
+    let word = code << 6
+    out[at] = word.to_u8()
+    out[at + 1] = (word >> 8).to_u8()
+}
+
+fn Packer.luma(p: Packer, light: aion.capture.Light, y: u64, mut out: [u8]) {
+    for x in 0..light.width {
+        let color = light.color(x, y)
+        let code = rounded(p.codes(color)[0])
+        put(mut out, x * 2, if code == std.u16.MAX { exact(color)[0].round().to_u16() } else { code })
+    }
+}
+
+fn Packer.chroma(p: Packer, light: aion.capture.Light, y: u64, mut out: [u8]) {
+    for x in 0..light.width / 2 {
+        let (cb, cr): (f64, f64) = (0.0, 0.0)
+        for i in 0u64..4 {
+            let codes = p.codes(light.color(x * 2 + i % 2, y * 2 + i / 2))
+            cb += codes[1]
+            cr += codes[2]
+        }
+        let (blue, red) = (rounded(cb * 0.25), rounded(cr * 0.25))
+        if blue == std.u16.MAX || red == std.u16.MAX {
+            cb = 0.0
+            cr = 0.0
+            for i in 0u64..4 {
+                let codes = exact(light.color(x * 2 + i % 2, y * 2 + i / 2))
+                cb += codes[1]
+                cr += codes[2]
+            }
+            blue = (cb * 0.25).round().to_u16()
+            red = (cr * 0.25).round().to_u16()
+        }
+        put(mut out, x * 4, blue)
+        put(mut out, x * 4 + 2, red)
+    }
+}
+
+fn Packer.colors(p: Packer, light: aion.capture.Light, y: u64, mut out: [u8]) {
+    for x in 0..light.width {
+        let color = light.color(x, y)
+        out[x * 4] = p.srgb[color[0].to_bits().to_u64()]
+        out[x * 4 + 1] = p.srgb[color[1].to_bits().to_u64()]
+        out[x * 4 + 2] = p.srgb[color[2].to_bits().to_u64()]
+        out[x * 4 + 3] = 255
+    }
+}
+
+pub fn Packer.pack(p: Packer, light: aion.capture.Light, mut out: [u8]) needs { std.tasks.Tasks } fails { aion.capture.Refused } {
+    let size = p.format.frame_bytes(light.width.to_u32(), light.height.to_u32())?
+    if out.len() != size { fail aion.capture.Refused { reason: "video frame has incorrect dimensions" } }
+    if !light.finite() { fail aion.capture.Refused { reason: "nonfinite light in capture source" } }
+    let pixels = light.width * light.height
+    match p.format {
+        .Rgba => std.tasks.par_for_chunks_mut(mut out, light.width * 4 * BLOCK_ROWS) { block, mut rows =>
+            for y in 0..rows.len() / (light.width * 4) {
+                p.colors(light, block * BLOCK_ROWS + y, mut rows[y * light.width * 4..(y + 1) * light.width * 4])
+            }
+        },
+        .P010 => {
+            std.tasks.par_for_chunks_mut(mut out[..pixels * 2], light.width * 2 * BLOCK_ROWS) { block, mut rows =>
+                for y in 0..rows.len() / (light.width * 2) {
+                    p.luma(light, block * BLOCK_ROWS + y, mut rows[y * light.width * 2..(y + 1) * light.width * 2])
+                }
+            }
+            std.tasks.par_for_chunks_mut(mut out[pixels * 2..], light.width * 2 * BLOCK_ROWS) { block, mut rows =>
+                for y in 0..rows.len() / (light.width * 2) {
+                    p.chroma(light, block * BLOCK_ROWS + y, mut rows[y * light.width * 2..(y + 1) * light.width * 2])
+                }
+            }
+        },
+    }
+}

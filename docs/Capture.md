@@ -123,7 +123,7 @@ The lock ties cancellation to the active job. A failed export preserves a sealed
 
 To check a standalone delivery without changing it, run `aionios capture verify delivery.mp4 --color hdr > measurement.json`. A mismatch rejects the file. For a passing HDR10 delivery, read `luminance.peakYNits`, `luminance.maxCll` and `luminance.maxFall`. A movie without its source reports `sourceMatched` as `null`.
 
-The native player reads resolved, linear Rec. 709 scene pixels before the monitor transform. It confirms that a repeat draw is identical. HDR maps 203 nits of reference white to a 1,000 nit master, then sends limited-range P010 to the encoder. An index binds each frame's time, pose, byte count and digest. Independent linear samples check the input plane and the decoded result.
+The native player reads resolved, linear Rec. 709 scene pixels before the monitor transform. It confirms that a repeat draw is identical. HDR maps 203 nits of reference white to a 1,000 nit master, then sends limited-range P010 to the encoder. An index binds each frame's time, pose, byte count and digest. Independent linear samples check the input plane and the decoded result. [aion.capture.pixels](../pkg/capture-pixels/package.blood) packs the P010 and RGBA planes on every core. It is a separate package, so a game that only records and replays takes needs no scheduler.
 
 | Field | What it establishes |
 | --- | --- |
@@ -151,13 +151,14 @@ Run `AIONIOS_CLI_REQUIRE=1 cargo test --locked -p aionios-cli --test capture` wi
 
 | Package | What it holds | What it reaches |
 | --- | --- | --- |
-| [aion.capture](../pkg/capture/take.blood) | Takes, journals, schedules, the player protocol, linear samples and CPU packing to P010 or RGBA | Nothing. Packing runs on the caller's thread pool |
+| [aion.capture](../pkg/capture/take.blood) | Takes, journals, schedules, the player protocol and linear samples | Nothing |
+| [aion.capture.pixels](../pkg/capture-pixels/packer.blood) | CPU packing to P010 or RGBA | The thread pool |
 | [aion.movie](../pkg/movie/command/command.blood) | The commands of `aionios capture`: record a scene, encode, tag, measure, verify and review | Files, processes, the clock and the thread pool |
 | [aion.tap](../pkg/tap/tap.blood) | Conversion of a linear Metal picture to the same bytes on the GPU | The [Metal package](Metal.md) |
 
 The host program calls `aion.movie.run(args, engine)` for `aionios capture` and `aion.movie.player(action, args, engine)` for the actions that go straight to the player. Both print their answer and return the exit code. It is 0 for success, 1 for an answer with `ok` false and 2 for a refused request.
 
-FFmpeg, FFprobe, MediaInfo and the player are child processes in a scope. An interrupt, a hangup or a termination signal cancels the scope, which ends every child and its process group.
+FFmpeg, FFprobe, MediaInfo and the player are child processes in a scope. An interrupt, a hangup or a termination signal cancels the scope, which ends every child and its process group. A child has finished when its standard output ends, so a tool must keep that output open until it exits.
 
 ### Memory
 
