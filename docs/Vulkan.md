@@ -129,4 +129,6 @@ The build context is the folder with the Dockerfile, so no project data reaches 
 
 The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder, go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
+One test starts itself again with both libraries hidden. The program must still reach its own code, name each library it needs and exit cleanly, so a build that links either library directly fails it.
+
 The offscreen test compares digests of five pictures with those of the Rust renderer this package replaces. Digests depend on the driver, so it does so only on the pinned software driver.
