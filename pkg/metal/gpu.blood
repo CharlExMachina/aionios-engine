@@ -1,0 +1,223 @@
+namespace aion.metal
+
+@derive(Eq, Show)
+pub struct Info {
+    pub name: str
+    pub registry_id: u64
+    pub unified_memory: bool
+    pub low_power: bool
+    pub removable: bool
+}
+
+pub struct Shaders {
+    upload: str
+    present: str
+}
+
+@derive(Copy)
+struct Work {
+    serial: u64
+    commands: Option<aion.objc.Ref<MTLCommandBuffer>>
+}
+
+struct Failure {
+    serial: u64
+    reason: str
+}
+
+pub linear struct Gpu {
+    priv device: aion.objc.Retained<MTLDevice>
+    priv queue: aion.objc.Retained<MTLCommandQueue>
+    priv id: u64
+    priv info: Info
+    priv limit: u64
+    priv timestamps: bool
+    priv shaders: Shaders
+    priv painters: Vec<RenderPipeline>
+    priv issued: u64
+    priv live: Vec<Work>
+    priv failures: Vec<Failure>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ticket {
+    priv owner: u64
+    priv serial: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Progress { Running, Done, Failed }
+
+const COMPLETED: u64 = 4
+const FAILED: u64 = 5
+const STAGE_BOUNDARY: u64 = 0
+
+pub fn Gpu.open(move shaders: Shaders) -> Gpu needs { Live } fails { Error } {
+    let .Some(device) = Mtl.default_device() else { fail Error { text: "no Metal device" } }
+    Gpu.on(move device, move shaders)?
+}
+
+pub fn Gpu.replacement(gpu: Gpu) -> Gpu needs { Live } fails { Error } {
+    let devices = Mtl.all_devices()
+    defer devices.release()
+    let all = devices.borrow()
+    for i in 0..Mtl.count(all) {
+        let device = Mtl.device_at(all, i)
+        if Mtl.registry_id(device) != gpu.info.registry_id {
+            return Gpu.on(device.retain(), gpu.shaders.clone())?
+        }
+    }
+    fail Error { text: "no replacement Metal device" }
+}
+
+fn Gpu.on(
+    move device: aion.objc.Retained<MTLDevice>,
+    move shaders: Shaders,
+) -> Gpu needs { Live } fails { Error } {
+    let raw = device.borrow()
+    let .Some(queue) = Mtl.new_queue(raw) else {
+        device.release()
+        fail Error { text: "no Metal command queue" }
+    }
+    let info = aion.objc.pooled() {
+        Info {
+            name: text(Mtl.device_name(raw))
+            registry_id: Mtl.registry_id(raw)
+            unified_memory: Mtl.unified_memory(raw)
+            low_power: Mtl.low_power(raw)
+            removable: Mtl.removable(raw)
+        }
+    }
+    Gpu {
+        device
+        queue
+        id: std.sync.next_unique_id()
+        info
+        limit: Mtl.buffer_limit(raw)
+        timestamps: Mtl.samples_at(raw, STAGE_BOUNDARY) && has_timestamps(raw)
+        shaders
+        painters: Vec.new_linear()
+        issued: 0
+        live: []
+        failures: []
+    }
+}
+
+pub fn Gpu.close(move gpu: Gpu) needs { Live } {
+    let Gpu { device, queue, live, painters, .. } = gpu
+    painters.drain_with() { move painter => painter.release() }
+    for work in live { if work.commands is .Some(commands) { Mtl.release(commands.any()) } }
+    queue.release()
+    device.release()
+}
+
+pub fn Gpu.info(gpu: Gpu) -> view Info { gpu.info }
+
+pub fn Gpu.device(gpu: Gpu) -> aion.objc.Ref<MTLDevice> { gpu.device.borrow() }
+
+pub fn Gpu.encoder(mut gpu: Gpu) -> Encoder needs { Live } fails { Error } {
+    let commands = aion.objc.pooled() {
+        let .Some(commands) = Mtl.command_buffer(gpu.queue.borrow()) else {
+            fail Error { text: "Metal refused a command buffer" }
+        }
+        let _ = Mtl.retain(commands.any())
+        commands
+    }
+    gpu.issued = gpu.issued + 1
+    gpu.live.push(Work { serial: gpu.issued, commands: .None })
+    Encoder { commands, owner: gpu.id, serial: gpu.issued }
+}
+
+pub fn Gpu.submit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } fails { Error } {
+    if encoder.owner != gpu.id {
+        encoder.abandon()
+        fail foreign()
+    }
+    gpu.commit(encoder)
+}
+
+fn Gpu.commit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
+    let Encoder { commands, serial, .. } = encoder
+    Mtl.commit(commands)
+    for i in 0..gpu.live.len() {
+        if gpu.live[i].serial == serial { gpu.live[i].commands = .Some(commands) }
+    }
+    Ticket { owner: gpu.id, serial }
+}
+
+pub fn Gpu.discard(mut gpu: Gpu, move encoder: Encoder) needs { Live } {
+    let serial = encoder.serial
+    encoder.abandon()
+    gpu.live.retain() { work => work.serial != serial }
+    gpu.failures.push(Failure { serial, reason: "the work was discarded before it was submitted" })
+}
+
+pub fn Gpu.encode(
+    mut gpu: Gpu,
+    body: (mut Encoder) -> () fails E,
+) -> Ticket needs { Live } fails { E, Error } {
+    let encoder = gpu.encoder()?
+    errdefer gpu.discard(move encoder)
+    body(mut encoder)?
+    gpu.commit(encoder)
+}
+
+pub fn Gpu.progress(mut gpu: Gpu, ticket: Ticket) -> Progress needs { Live } fails { Error } {
+    gpu.owns(ticket.owner)?
+    gpu.settle()
+    for work in gpu.live { if work.serial == ticket.serial { return .Running } }
+    for failure in gpu.failures { if failure.serial == ticket.serial { return .Failed } }
+    .Done
+}
+
+pub fn Gpu.wait(mut gpu: Gpu, ticket: Ticket) needs { Live } fails { Error } {
+    gpu.owns(ticket.owner)?
+    for work in gpu.live {
+        if work.serial == ticket.serial && work.commands is .Some(commands) { Mtl.wait(commands) }
+    }
+    gpu.settle()
+    for failure in gpu.failures {
+        if failure.serial == ticket.serial {
+            fail Error { text: "Metal command buffer failed: ${failure.reason}" }
+        }
+    }
+}
+
+pub fn Gpu.finish(mut gpu: Gpu) needs { Live } fails { Error } {
+    let encoder = gpu.encoder()?
+    let ticket = gpu.submit(encoder)?
+    gpu.wait(ticket)?
+}
+
+fn foreign() -> Error { Error { text: "a Metal object of one Gpu was used with another" } }
+
+fn Gpu.owns(gpu: Gpu, owner: u64) fails { Error } { if owner != gpu.id { fail foreign() } }
+
+fn Gpu.settle(mut gpu: Gpu) needs { Live } {
+    let kept: u64 = 0
+    for i in 0..gpu.live.len() {
+        let work = gpu.live[i]
+        let status = match work.commands { .Some(commands) => Mtl.status(commands), .None => 0 }
+        if status == FAILED && work.commands is .Some(commands) {
+            let reason = aion.objc.pooled() { reason(Mtl.error(commands)) }
+            gpu.failures.push(Failure { serial: work.serial, reason })
+        }
+        if status == COMPLETED || status == FAILED {
+            if work.commands is .Some(commands) { Mtl.release(commands.any()) }
+        } else {
+            gpu.live[kept] = work
+            kept += 1
+        }
+    }
+    gpu.live.truncate(kept)
+}
+
+fn Gpu.oldest(gpu: Gpu) -> u64 {
+    if gpu.live.len() == 0 { gpu.issued + 1 } else { gpu.live[0].serial }
+}
+
+fn Gpu.is_done(mut gpu: Gpu, serial: u64) -> bool needs { Live } {
+    if serial < gpu.oldest() { return true }
+    gpu.settle()
+    serial < gpu.oldest()
+}
