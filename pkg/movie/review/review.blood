@@ -1,0 +1,183 @@
+namespace aion.movie
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Reviewed {
+    ok: bool,
+    id: str,
+    event: str,
+    occurrence: u64,
+    tick: u64,
+    sample: Option<u64>,
+    @std.Json(rename: "match") kind: str,
+    @std.Json(omit_empty: true) frame: Option<aion.capture.Point>,
+    @std.Json(omit_empty: true) before: Option<aion.capture.Point>,
+    @std.Json(omit_empty: true) after: Option<aion.capture.Point>,
+    @std.Json(omit_empty: true) signal_valid: Option<bool>,
+    @std.Json(omit_empty: true) source_frames: Option<Vec<u64>>,
+    @std.Json(omit_empty: true) review: Option<str>,
+    @std.Json(omit_empty: true) clip: Option<str>,
+    @std.Json(omit_empty: true) stills: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+struct Notes {
+    source: str,
+    result: Reviewed,
+    event: aion.capture.Event,
+    frames: Vec<aion.capture.Frame>,
+}
+
+struct Asked {
+    id: str,
+    event: str,
+    occurrence: u64,
+    around_ms: u64,
+}
+
+@derive(Copy)
+struct Cut {
+    first: u64,
+    end: u64,
+    from_sample: u64,
+    to_sample: u64,
+}
+
+fn count_while(frames: [aion.capture.Frame], held: |view aion.capture.Frame| -> bool) -> u64 {
+    let (low, high): (u64, u64) = (0, frames.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if held(frames[middle]) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn window(s: aion.capture.Schedule, frames: [aion.capture.Frame], tick: u64, points: [aion.capture.Point], around_ms: u64) -> Cut {
+    match s.clock {
+        .Fixed { fps, .. } => {
+            let margin = (around_ms * s.hz + 999) / 1_000
+            let earliest = std.u64.saturating_sub(tick, margin)
+            let first = std.u64.saturating_sub(count_while(frames, { f => f.tick < earliest }), 1)
+            let end = std.num.min(count_while(frames, { f => f.tick <= tick + margin }) + 1, s.frames)
+            let (n, d) = (fps.numerator(), fps.denominator())
+            Cut {
+                first,
+                end,
+                from_sample: std.num.min(first * aion.capture.SAMPLE_RATE * d / n, s.samples),
+                to_sample: std.num.min(end * aion.capture.SAMPLE_RATE * d / n, s.samples),
+            }
+        },
+        .Observed { duration_us } => {
+            let (low, high) = (points[0].pts, points[points.len() - 1].pts)
+            let earliest = std.u64.saturating_sub(low, around_ms * 1_000)
+            let first = count_while(frames, { f => f.pts < earliest })
+            let end = count_while(frames, { f => f.pts <= high + around_ms * 1_000 })
+            let start = if first < frames.len() { frames[first].pts } else { duration_us }
+            let stop = if end < frames.len() { frames[end].pts } else { duration_us }
+            Cut {
+                first,
+                end,
+                from_sample: start * aion.capture.SAMPLE_RATE / 1_000_000,
+                to_sample: stop * aion.capture.SAMPLE_RATE / 1_000_000,
+            }
+        },
+    }
+}
+
+fn clip_args(m: Manifest, cut: Cut, clip: str) -> Vec<str> fails { aion.capture.Refused } {
+    let base = if m.schedule.clock is .Fixed { fps, .. } { "${fps.denominator()}:${fps.numerator()}" } else { "1:1000000" }
+    let args: Vec<str> = ["-i", "movie.mp4", "-vf", "trim=start_frame=${cut.first}:end_frame=${cut.end},setpts=PTS-STARTPTS"]
+    if m.settings.hdr() {
+        put_codec(mut args, m.settings)?
+    } else {
+        put_args(mut args, ["-c:v", "libx264", "-crf", "14", "-preset", "veryfast"])
+    }
+    put_args(mut args, ["-fps_mode", "passthrough", "-enc_time_base:v", base])
+    if m.schedule.samples > 0 {
+        put_args(mut args, [
+            "-af", "atrim=start_sample=${cut.from_sample}:end_sample=${cut.to_sample},asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "160k",
+        ])
+    }
+    put_args(mut args, ["-movie_timescale", "6000000", "-movflags", "+faststart", clip.clone()])
+    args
+}
+
+priv fn tagged(job: Job, m: Manifest, clip: str, frames: u64) -> bool
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.capture.Refused } {
+    let path = beside(job.place, clip)
+    let stats = scan(job.place, clip, Plane.of(m.settings), frames, .Inspect)?
+    stamp(path, stats.max_cll, stats.max_fall)?
+    let report = examine(path, .Some("hdr"))?
+    require(report.luminance is .Some(light) && light.decoded_blake3 == stats.decoded_blake3, "review pixels changed after tagging")?
+    report.signal_valid
+}
+
+fn review(project: Project, asked: Asked) -> aion.project.Answer
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.capture.Refused } {
+    require(
+        asked.occurrence > 0 && asked.around_ms <= 60_000,
+        "occurrence starts at 1, review window is at most 60 seconds per side",
+    )?
+    let job = project.job(asked.id)?
+    let m = opened(project, job)?
+    let s: view aion.capture.Schedule = m.schedule
+    let frames = index(job.place, s)?
+    let events: Vec<aion.capture.Event> = read_json(beside(job.place, "events.json"))?
+    events.retain({ e => e.name == asked.event && e.tick >= s.first && e.tick < s.end })
+    require(events.len() >= asked.occurrence, "no ${asked.event} #${asked.occurrence} in shot [${s.first}, ${s.end})")?
+    let event = events[asked.occurrence - 1].clone()
+    let found = Reviewed {
+        ok: true,
+        id: asked.id.clone(),
+        event: asked.event.clone(),
+        occurrence: asked.occurrence,
+        tick: event.tick,
+        sample: s.sample(event.tick),
+        kind: "unavailable",
+        frame: .None,
+        before: .None,
+        after: .None,
+        signal_valid: .None,
+        source_frames: .None,
+        review: .None,
+        clip: .None,
+        stills: .None,
+    }
+    let points: Vec<aion.capture.Point> = []
+    match aion.capture.locate(frames, event.tick) {
+        .Exact { frame } => {
+            found.kind = "exact"
+            found.frame = .Some(frame)
+            points.push(frame)
+        },
+        .Bracketed { before, after } => {
+            found.kind = "bracketed"
+            found.before = .Some(before)
+            found.after = .Some(after)
+            points.push(before)
+            points.push(after)
+        },
+        .Unavailable => return aion.project.Answer { ok: true, text: canonical(found)?.text() },
+    }
+    let cut = window(s, frames, event.tick, points, asked.around_ms)
+    let folder = "reviews/${stamp_name("r")}"
+    let place = beside(job.place, folder)
+    std.sys.Fs.make_dir_all(place) catch { e => fail refuse("$e") }
+    let clip = "$folder/clip.mp4"
+    execute(ffmpeg(job.place, clip_args(m, cut, clip)?))?
+    if m.settings.hdr() { found.signal_valid = .Some(tagged(job, m, clip, cut.end - cut.first)?) }
+    let stills: Vec<str> = []
+    for point in points {
+        let name = "$folder/frame-${point.index}.png"
+        picture(job.place, "movie.mp4", point.index, name, m.settings)?
+        stills.push(beside(job.place, name))
+    }
+    found.source_frames = .Some([cut.first, cut.end])
+    found.review = .Some(beside(place, "review.json"))
+    found.clip = .Some(beside(job.place, clip))
+    found.stills = .Some(stills)
+    let answer = aion.project.Answer { ok: true, text: canonical(found)?.text() }
+    let notes = Notes { source: asked.id.clone(), result: found, event, frames: frames[cut.first..cut.end].to_vec() }
+    write_json(beside(place, "review.json"), canonical(notes)?)?
+    answer
+}
