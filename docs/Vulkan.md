@@ -136,7 +136,7 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 ## Tests
 
-`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input, swapchain choices and errors, and checks that opening a window gives a reason. On Linux it also draws, with a software driver if there is no GPU. On Debian or Ubuntu these packages have what that needs:
+`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input, swapchain choices and errors, and checks that opening a window gives a reason. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
 
 ```sh
 sudo apt-get install clang lld libvulkan-dev libwayland-dev libasound2-dev \
