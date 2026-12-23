@@ -71,11 +71,11 @@ When the scale changes or the window moves to a display with another one, the ne
 
 `SceneWindow.open` takes the game's [wishes](Game.md#wishes-and-answers). It asks for HDR unless the wish for `HdrOutput` is `.Off`. `Host` stays in standard colours. With HDR, light above the reference white of the desktop looks brighter than white, up to what the display can show.
 
-The window talks to the compositor through `wp_color_management_v1`. It asks which range the display has, applies the [common rule](Present.md#hdr-output-selection) and describes its own picture: PQ codes with BT.2020 primaries, the desktop's reference white, the primaries of sRGB as the colours that occur, and the brightest light of the picture. The Vulkan surface uses `VK_COLOR_SPACE_PASS_THROUGH_EXT`, so the driver adds no description of its own. The picture has ten bits per colour then, and eight in standard colours. The engine's title bar goes through the same encoding.
+The window talks to the compositor through `wp_color_management_v1`. It asks which range the display has, applies the [common rule](Present.md#hdr-output-selection) and describes its own picture: PQ codes with BT.2020 primaries, the desktop's reference white and the brightest light of the picture. The Vulkan surface uses `VK_COLOR_SPACE_PASS_THROUGH_EXT`, so the driver adds no description of its own. The picture has ten bits per colour then, and eight in standard colours. The shader rounds to the ten-bit code itself, because a graphics card can turn the value into a half float first and cut it there, which makes some bright codes one too low. The engine's title bar goes through the same encoding.
 
 A compositor that is not told the brightest light has to expect 10,000 cd/m² and can darken the picture to make room for it. The driver's own path, a swapchain in `HDR10_ST2084`, needs `vkSetHdrMetadataEXT` to tell it. The Vulkan loader exports no such function, and the [rules](../AGENTS.md) allow no call through an address. The window therefore does not use that path.
 
-The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
+The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. F10 changes the wish of the game while it runs. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
 
 The window makes its swapchain when it knows the range, so the first picture is already right and a game that requires HDR stops before it draws. The range and the size both come with the compositor's first messages.
 
@@ -84,10 +84,13 @@ The window makes its swapchain when it knows the range, so the first picture is 
 | `wp_color_management_v1`, or PQ and BT.2020 in it | Standard colours |
 | A ten-bit and an eight-bit format with `VK_COLOR_SPACE_PASS_THROUGH_EXT` | Standard colours |
 | A display with more range than its reference white | Standard colours |
+| A wish for HDR, or F10 took it back | Standard colours, and the window sends no description |
 | `set_luminances` in the compositor | HDR with a reference white of 203 cd/m², which PQ implies |
 | `set_mastering_display_primaries` in the compositor | HDR. The compositor learns only the brightest light |
 
-The tests cover the negotiation and compare the codes that the GPU writes with the reference transform. The window has also run in a private GNOME 51 whose debug switch turned HDR on and off, without a message from the validation layer or the compositor. Nobody has looked at it on an HDR display yet.
+The tests cover the negotiation and compare the codes that the GPU writes with the reference transform. [The HDR chart](Present.md#the-hdr-chart) repeats the comparison in a window on a real display, and lets a person judge the picture.
+
+In KDE Plasma 6.8 on two HDR displays, every patch of the chart had the exact ten-bit code, apart from [channels that should be black](Present.md#prove-the-codes). KWin converts the picture for the display itself, so an HDR window is never scanned out directly there.
 
 ## Title bar
 
@@ -112,6 +115,7 @@ The window answers these keys itself. The game sees neither the press nor the re
 | F11, or Alt and Return | Fills the display, and returns to the window |
 | Control and Q | Quits, as the close button does |
 | F8 | Changes [VSync](#display-schedule) |
+| F10 | Turns [HDR](#high-dynamic-range) off and on again |
 
 `SceneWindow` passes full screen on as `WindowEvent.Fullscreen` and the player answers with `Windows.toggle_fullscreen`. `Host` does it alone, and `set_fullscreen` lets the game ask for it as well. When the desktop fills the display or ends it, the next press does the opposite.
 

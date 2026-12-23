@@ -1,0 +1,153 @@
+namespace aion.chart.vulkan.debug
+
+const TITLE: str = "HDR chart proof"
+const OPENING: (u32, u32) = (1_280, 720)
+
+bundle Machine = {
+    aion.vk.Live, aion.vulkan.Windowing, aion.vulkan.Inspect, aion.vulkan.Gauge, aion.shade.Shaders, aion.build.Kind, aion.build.Dev,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+}
+
+fn refuse(problem: aion.vulkan.Error) -> aion.scene.Error { aion.scene.Error { reason: problem.format() } }
+
+struct Bench {
+    art: aion.chart.Art
+    bars: bool
+    seen: u64
+    output: aion.chart.Output
+    report: str
+    drawn: bool
+    from: Option<(u32, u32)>
+    folder: str
+    ends: bool
+}
+
+fn load(mut window: aion.vulkan.SceneWindow, art: aion.chart.Art) -> aion.vulkan.SceneResources needs { Machine } fails { aion.scene.Error } {
+    let made: Result<aion.vulkan.SceneResources, aion.scene.Error> = .Err(aion.scene.Error { reason: "no pictures" })
+    art.lend() { assets => made = try {
+        let ready = std.sync.Channel.new(1)
+        defer ready.release()
+        scope {
+            let loading = fork { aion.scene.texture.deliver(assets, false, ready) }
+            defer loading.join_ok()
+            defer ready.close()
+            window.prepare(assets, ready) catch { problem => fail refuse(problem) }
+        }
+    } }
+    made?
+}
+
+fn Bench.learn(mut b: Bench, window: aion.vulkan.SceneWindow) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(report) = window.answers(mut b.seen) else { return }
+    b.output = aion.chart.Output.of(report.brightness)
+    b.report = std.json.encode(report)
+    b.drawn = false
+    std.sys.Stdio.write_out("report ${b.report}\n")?
+}
+
+fn Bench.picture(b: Bench, window: aion.vulkan.SceneWindow, mut frame: aion.scene.Frame) {
+    let (width, height) = window.size()
+    frame.begin(true, 0, 1, [0.0, 0.0, 1.0, 1.0])
+    b.art.paint(b.bars, b.output, aion.scene.Viewport { width, height, full: true }, mut frame)
+}
+
+fn listed(p: aion.chart.Patch) -> str { "[${p.left},${p.top},${p.right},${p.bottom},${p.nits[0]},${p.nits[1]},${p.nits[2]}]" }
+
+fn Bench.read(b: Bench, picture: aion.vulkan.Readback, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let patches = if b.bars { b.art.bars.view_of() } else { b.art.steps.view_of() }
+    let judged = Verdict.of(picture, patches, b.output)
+    let bytes: Vec<u8> = Vec.with_capacity(picture.rgba.len() * 6)
+    for pixel in picture.rgba { for i in 0u64..3 { bytes.push_u16_le((pixel[i].to_f64() * aion.chart.CODES).round().to_u16()) } }
+    std.sys.Fs.write("${b.folder}/$name.rgb16", bytes)?
+    std.sys.write_text("${b.folder}/$name.json", "{\"size\":[${picture.size.0},${picture.size.1}],\"report\":${b.report},\"patches\":[${std.text.join([listed(patch) for patch in patches], ",")}]}\n")?
+    std.sys.Stdio.write_out("read $name ${picture.size.0}x${picture.size.1} ${judged.told()}\n")?
+}
+
+fn Bench.turn(mut b: Bench, bars: bool) {
+    b.bars = bars
+    b.drawn = false
+}
+
+fn Bench.obey(
+    mut b: Bench,
+    mut window: aion.vulkan.SceneWindow,
+    resources: aion.vulkan.SceneResources,
+    mut frame: aion.scene.Frame,
+    mut orders: Orders,
+) needs { Machine } fails { aion.vulkan.Error, std.sys.IoError } {
+    if b.from == .Some(window.size()) || !window.ready() || !b.drawn { return }
+    b.from = .None
+    let .Some(order) = orders.next() else { return }
+    match order {
+        "bars" => b.turn(true)
+        "steps" => b.turn(false)
+        "full" => {
+            b.from = .Some(window.size())
+            window.toggle_fullscreen()
+        }
+        "quit" => b.ends = true
+        name => {
+            b.picture(window, mut frame)
+            let .Some(picture) = window.capture(resources, frame)? else { return }
+            b.read(picture, name)?
+        }
+    }
+    orders.done += 1
+}
+
+fn show(mut window: aion.vulkan.SceneWindow, move art: aion.chart.Art, move folder: str, mut poller: std.sys.Poller) needs { Machine } fails {
+    aion.scene.Error, aion.vulkan.Error, std.Malformed, std.sys.IoError,
+} {
+    let resources = load(mut window, art)?
+    let bench = Bench { art, bars: true, seen: 0, output: aion.chart.Output.of(.None), report: "null", drawn: false, from: .None, folder, ends: false }
+    let frame = aion.scene.Frame.new()
+    let orders = Orders.new()
+    while !bench.ends {
+        window.wait([0]) { move event => if event is .Quit { bench.ends = true } }?
+        bench.learn(window)?
+        orders.hear(mut poller)?
+        bench.obey(mut window, resources, mut frame, mut orders)?
+        if window.ready() {
+            bench.picture(window, mut frame)
+            if window.present(resources, frame)? { bench.drawn = true }
+        }
+    }
+}
+
+fn prove(move folder: str, wishes: aion.present.Wishes) needs { Machine } fails { aion.scene.Error, aion.vulkan.Error, std.Malformed, std.sys.IoError } {
+    let art = aion.chart.Art.new()?
+    std.sys.Fs.make_dir_all(folder)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, 0, TYPED, .of(.Readable))?
+    let window = aion.vulkan.SceneWindow.open("aion-chart", TITLE, OPENING, wishes)?
+    defer window.close()
+    show(mut window, move art, move folder, mut poller)?
+}
+
+fn wished(words: [str]) -> aion.present.Wishes fails { aion.scene.Error } {
+    if words.len() == 1 { return aion.chart.options().wishes().to_owned() }
+    if words.len() == 2 && words[1] == "standard" { return aion.chart.options().wish(.HdrOutput, .Off).wishes().to_owned() }
+    fail aion.scene.Error { reason: "usage: aion.chart.vulkan.debug.main FOLDER [standard]" }
+}
+
+pub fn main() -> u8 fails { aion.shade.Error, std.Malformed, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.debug.Debug } {
+        let shaders = aion.bake.read(["pkg/shaders"])?
+        let words = std.os.args()
+        provide { aion.vulkan.Development, aion.shade.Shaders.Source(shaders) } {
+            let fault = try {
+                let wishes = wished(words)?
+                prove(words[0].clone(), wishes)?
+                return 0
+            } catch {
+                aion.scene.Error { reason } => reason
+                std.sys.IoError { kind, path, .. } => "$path: $kind"
+                std.Malformed { .. } => "a word is not UTF-8"
+                problem => problem.format()
+            }
+            std.sys.Stdio.eprintln(fault)
+        }
+    }
+    1
+}
