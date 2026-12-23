@@ -6,12 +6,12 @@ A flaky test passes on one run and fails on another with the same code. [Rule 10
 
 - **C5** rejects the ways to hide a flake in the tree. These are `@skip` on a test, a `retries` or `retry` argument or call in a test file, the `--retries` and `--test-retries` flags and every flag that starts with `--rerun` in a workflow `run` value (block, quoted, plain and multi-line), the `--failed`, `--last` and `--skip-tag` flags of a `blood` command there, and a `continue-on-error` key in a workflow. A test file is any `*_tests.blood` file and any file under a `tests` folder. A reason does not make a skip legal: a capability a host lacks gets a layer that stands in for it. A name or a text that only mentions a retry stays legal.
 - **The rerun guard.** The first step of each job in [checks](../.github/workflows/checks.yml) and [repeat](../.github/workflows/repeat.yml) fails when `GITHUB_RUN_ATTEMPT` is not 1. A red check turns green only through a new commit, and that commit has to fix the cause.
-- **The nightly repeat.** [repeat](../.github/workflows/repeat.yml) runs every day at 05:17 UTC on `main`. It runs `blood test` ten times on Linux and ten times on macOS, with no retries and with Blood's stored verdicts off, so every test runs every time. It is not a required check. Each round that fails records the name of every failed test and the first failure's text. One `report` job then files them, so the two runners never race. It opens one issue labelled `flaky` per failure, or comments on the open issue with the same title:
+- **The nightly repeat.** [repeat](../.github/workflows/repeat.yml) runs every day at 05:17 UTC on `main`. It runs `blood test` ten times on Linux, with no retries and with Blood's stored verdicts off, so every test runs every time. It is not a required check. Each round that fails records the name of every failed test and the first failure's text. The `report` job then files them. It opens one issue labelled `flaky` per failure, or comments on the open issue with the same title:
   - `Flaky test: <test>` for a test that failed, with its full name
   - `Flaky command: blood test` for a round that failed without naming a test, for example because the compiler stopped
   - `Flaky command: blood test (did not finish)` for a round that was running when the step stopped
 
-  The issue lists the failed rounds per runner, shows the first failure and links the run. The repository is public, so the minutes are free.
+  The issue lists the failed rounds, shows the first failure and links the run. The repository is public, so the minutes are free.
 
 ## Acting on a flaky issue
 
