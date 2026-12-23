@@ -50,19 +50,19 @@ linear struct Chain {
     acquired: Acquired
 }
 
-fn Swapchain.release(move chain: Swapchain, display: Display) needs { Live } {
+fn Swapchain.release(move chain: Swapchain, gpu: Gpu) needs { Live } {
     let Swapchain { raw } = chain
-    display.chains.destroy_swapchain(raw)
+    gpu.device.destroy_swapchain(raw)
 }
 
-fn Retired.release(move retired: Retired, gpu: Gpu, display: Display) needs { Live } {
+fn Retired.release(move retired: Retired, gpu: Gpu) needs { Live } {
     let Retired { handle, waits } = retired
     waits.drain_with() { move done => done.release(gpu) }
-    handle.release(display)
+    handle.release(gpu)
 }
 
-fn drain(move retired: Vec<Retired>, gpu: Gpu, display: Display) needs { Live } {
-    retired.drain_with() { move old => old.release(gpu, display) }
+fn drain(move retired: Vec<Retired>, gpu: Gpu) needs { Live } {
+    retired.drain_with() { move old => old.release(gpu) }
 }
 
 fn Attachment.strip(move attachment: Attachment, gpu: Gpu) -> Semaphore needs { Live } {
@@ -76,7 +76,7 @@ fn release_attachments(move attachments: Vec<Attachment>, gpu: Gpu) needs { Live
     attachments.drain_with() { move attachment => attachment.strip(gpu).release(gpu) }
 }
 
-fn Swap.retire(move swap: Swap, gpu: Gpu, display: Display) -> Option<Retired> needs { Live } {
+fn Swap.retire(move swap: Swap, gpu: Gpu) -> Option<Retired> needs { Live } {
     let Swap { handle, attachments, pending, .. } = swap
     let waits: Vec<Semaphore> = Vec.new_linear()
     let i: u64 = 0
@@ -87,7 +87,7 @@ fn Swap.retire(move swap: Swap, gpu: Gpu, display: Display) -> Option<Retired> n
     } }
     let retired = Retired { handle, waits }
     if retired.waits.is_empty() {
-        retired.release(gpu, display)
+        retired.release(gpu)
         return .None
     }
     .Some(retired)
@@ -137,7 +137,7 @@ fn mode(path: aion.present.Path) -> aion.vk.PresentMode {
 }
 
 fn Gpu.chain(gpu: Gpu, move display: Display) -> Chain needs { Live } fails { aion.vk.Refused } {
-    errdefer display.close()
+    errdefer display.close(gpu)
     let available = gpu.fence(aion.vk.FenceCreateFlags {})?
     Chain {
         display
@@ -159,10 +159,10 @@ fn Gpu.chain(gpu: Gpu, move display: Display) -> Chain needs { Live } fails { ai
 fn Chain.release(move chain: Chain, gpu: Gpu) needs { Live } {
     let _ = chain.quiet(gpu)
     let Chain { display, available, swap, retired, .. } = chain
-    if move swap.retire(gpu, display) is .Some(last) { last.release(gpu, display) }
-    drain(retired, gpu, display)
+    if move swap.retire(gpu) is .Some(last) { last.release(gpu) }
+    drain(retired, gpu)
     available.release(gpu)
-    display.close()
+    display.close(gpu)
 }
 
 fn Chain.quiet(mut chain: Chain, gpu: Gpu) -> bool needs { Live } {
@@ -173,7 +173,7 @@ fn Chain.quiet(mut chain: Chain, gpu: Gpu) -> bool needs { Live } {
 }
 
 fn Chain.settle(mut chain: Chain, gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
-    gpu.api.device_wait_idle()?
+    gpu.device.wait_idle()?
     for i in 0..chain.swap.pending.len() { chain.swap.collect(gpu, i)? }
 }
 
@@ -195,12 +195,12 @@ fn Chain.configure(
 ) -> aion.present.Plan needs { Live } fails { aion.vk.Refused, Error } {
     chain.settle(gpu)?
     let (swap, plan) = chain.display.swap(gpu, size, request, setup, chain.swap.handle.raw)?
-    if move std.mem.replace(mut chain.swap, swap).retire(gpu, chain.display) is .Some(old) { chain.retired.push_linear(old) }
+    if move std.mem.replace(mut chain.swap, swap).retire(gpu) is .Some(old) { chain.retired.push_linear(old) }
     plan
 }
 
 fn Chain.acquire(mut chain: Chain, gpu: Gpu) -> bool needs { Live } fails { aion.vk.Refused } {
-    let (status, index) = chain.display.chains.acquire_next_image(
+    let (status, index) = gpu.device.acquire_next_image(
         chain.swap.handle.raw, 0, aion.vk.Semaphore {}, chain.available.raw,
     )?
     let .Some(acquired) = acquisition(status, index) else { return false }
@@ -210,7 +210,7 @@ fn Chain.acquire(mut chain: Chain, gpu: Gpu) -> bool needs { Live } fails { aion
     if chain.swap.pending[i] {
         chain.swap.collect(gpu, i)?
         chain.swap.pending[i] = false
-        drain(std.mem.replace(mut chain.retired, Vec.new_linear()), gpu, chain.display)
+        drain(std.mem.replace(mut chain.retired, Vec.new_linear()), gpu)
     }
     chain.acquired = acquired
     true
@@ -243,10 +243,10 @@ fn Chain.present(
         image_indices: gpu.stack.words([chain.acquired.index])
     }
     let armed = endpoint.arm(frame, chain.swap.callback)
-    let status = chain.display.chains.queue_present(gpu.queue, info) catch { aion.vk.Refused { status, .. } => status }
+    let status = gpu.queue.present(info) catch { aion.vk.Refused { status, .. } => status }
     chain.swap.pending[i] = queued(status)
     if status.raw < 0 {
-        endpoint.cancel(armed)
+        armed.cancel()
         fail Error.refused("vkQueuePresentKHR", status)
     }
     chain.acquired.suboptimal || status == aion.vk.Status.SUBOPTIMAL_KHR
@@ -260,10 +260,10 @@ fn Display.swap(
     setup: Setup,
     old: aion.vk.Swapchain,
 ) -> (Swap, aion.present.Plan) needs { Live } fails { aion.vk.Refused, Error } {
-    let (surfaces, surface) = (display.surfaces, display.surface)
-    let format = color_format(surfaces.get_physical_device_surface_formats(gpu.physical, surface)?)?
-    let plan = setup.negotiate(request, surfaces.get_physical_device_surface_present_modes(gpu.physical, surface)?)
-    let caps = surfaces.get_physical_device_surface_capabilities(gpu.physical, surface)?
+    let surface = display.surface
+    let format = color_format(gpu.physical.get_surface_formats(surface)?)?
+    let plan = setup.negotiate(request, gpu.physical.get_surface_present_modes(surface)?)
+    let caps = gpu.physical.get_surface_capabilities(surface)?
     let extent = dimensions(caps, size)?
     let count = caps.min_image_count + 1
     if caps.max_image_count != 0 { count = std.num.min(count, caps.max_image_count) }
@@ -271,7 +271,7 @@ fn Display.swap(
     let usage = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT
     if transfer { usage = usage.with(aion.vk.ImageUsageFlags.TRANSFER_SRC) }
     let handle = Swapchain {
-        raw: display.chains.create_swapchain(aion.vk.SwapchainCreateInfo {
+        raw: gpu.device.create_swapchain(aion.vk.SwapchainCreateInfo {
             surface
             min_image_count: count
             image_format: format
@@ -287,11 +287,11 @@ fn Display.swap(
             old_swapchain: old
         })?
     }
-    errdefer handle.release(display)
+    errdefer handle.release(gpu)
     let attachments: Vec<Attachment> = Vec.new_linear()
     errdefer release_attachments(attachments, gpu)
     let pending: Vec<bool> = []
-    for image in display.chains.get_swapchain_images(handle.raw)? {
+    for image in gpu.device.get_swapchain_images(handle.raw)? {
         attachments.push_linear(gpu.attachment(image, format, display.present_fences)?)
         pending.push(false)
     }
@@ -306,7 +306,7 @@ fn opaque(offered: aion.vk.CompositeAlphaFlags) -> aion.vk.CompositeAlphaFlags f
 fn Gpu.attachment(gpu: Gpu, image: aion.vk.Image, format: aion.vk.Format, fenced: bool) -> Attachment needs { Live } fails { aion.vk.Refused } {
     let view = View { raw: gpu.view(image, format, mips(aion.vk.ImageAspectFlags.COLOR, 0, 1))? }
     errdefer view.release(gpu)
-    let done = Semaphore { raw: gpu.api.create_semaphore(aion.vk.SemaphoreCreateInfo {})? }
+    let done = Semaphore { raw: gpu.device.create_semaphore(aion.vk.SemaphoreCreateInfo {})? }
     errdefer done.release(gpu)
     let shown: Option<Fence> = if fenced { .Some(gpu.fence(aion.vk.FenceCreateFlags {})?) } else { .None }
     Attachment { image, view, done, shown }

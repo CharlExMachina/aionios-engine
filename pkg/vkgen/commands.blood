@@ -33,16 +33,10 @@ struct Command {
     params: Vec<Param>
 }
 
-struct Table {
-    name: str
-    owner: str
-    commands: Vec<Command>
-}
-
 fn Selection.commands_file(s: Selection) -> str fails { Error } {
-    let tables = s.tables()?
-    let out = "$HEAD\npub shareable extern service Command {\n    @indirect fn find(fp: u64, owner: u64, name: std.ffi.CStr) -> u64;\n"
-    for table in tables { for c in table.commands { c.extern_op(mut out) } }
+    let commands = [s.command(name)? for name in s.roots.commands]
+    let out = "$HEAD\npub shareable extern service Command {\n"
+    for c in commands { c.extern_op(mut out) }
     out.push("}\n\npub shareable extern service Memory {\n")
     out.push("    fn allocate(mut at: Address, align: std.ffi.CSize, bytes: std.ffi.CSize) -> i32 = \"posix_memalign\";\n")
     out.push("    fn free(at: Address) = \"free\";\n")
@@ -56,53 +50,19 @@ fn Selection.commands_file(s: Selection) -> str fails { Error } {
         out.push("    fn put_${snake(short)}(at: Address, @ptr xs: [$short], bytes: std.ffi.CSize) -> Address = \"memcpy\";\n")
         if s.roots.chained.contains(name) { out.push("    fn get_${snake(short)}(mut out: $short, at: Address, bytes: std.ffi.CSize) = \"memcpy\";\n") }
     }
-    out.push("}\n")
-    for table in tables { table.write(mut out) }
+    out.push("}\n\npub bundle Live = { Command, Memory }\n")
+    for c in commands { c.wrapper(mut out) }
     out
 }
 
-fn Selection.tables(s: Selection) -> Vec<Table> fails { Error } {
-    let r = s.registry
-    let list: Vec<Table> = []
-    for name in s.roots.commands {
-        let node = r.command(name)?
-        let first = r.tree.decl(r.tree.named(node, "param")[0])?.base
-        let owner = match first {
-            "VkInstance" | "VkPhysicalDevice" => "Instance",
-            "VkDevice" | "VkQueue" | "VkCommandBuffer" => "Device",
-            _ => "",
-        }
-        let group = s.group(name)?
-        if group == "" { group = if owner == "" { "Entry" } else { owner.clone() } }
-        let title = "${group}Api"
-        let at = match list.find_index({ t => t.name == title }) {
-            .Some(i) => i,
-            .None => {
-                list.push(Table { name: title, owner, commands: [] })
-                list.len() - 1
-            }
-        }
-        list[at].commands.push(s.command(name, node)?)
-    }
-    list
-}
-
-fn Selection.group(s: Selection, name: str) -> str fails { Error } {
-    let r = s.registry
+fn Registry.offers(r: Registry, name: str) -> bool fails { Error } {
     for feature in r.features {
-        if r.requires(feature, name) { return "" }
+        if r.requires(feature, name) { return true }
     }
     for extension in r.allowed {
-        if !r.requires(r.extension(extension)?, name) { continue }
-        let out = ""
-        let parts = extension.split("_")
-        for part in parts.slice(2, parts.len()) {
-            out.push(std.text.upper(part[..1]))
-            out.push(part[1..])
-        }
-        return out
+        if r.requires(r.extension(extension)?, name) { return true }
     }
-    fail Error { reason: "$name is in no core version and no allowed extension" }
+    false
 }
 
 fn Registry.requires(r: Registry, owner: u64, name: str) -> bool {
@@ -115,8 +75,10 @@ fn Registry.requires(r: Registry, owner: u64, name: str) -> bool {
     false
 }
 
-fn Selection.command(s: Selection, name: str, node: u64) -> Command fails { Error } {
+fn Selection.command(s: Selection, name: str) -> Command fails { Error } {
     let r = s.registry
+    if !r.offers(name)? { fail Error { reason: "$name is in no core version and no allowed extension" } }
+    let node = r.command(name)?
     let result = r.tree.decl(r.tree.named(node, "proto")[0])?
     if result.pointers != 0 || !(result.base == "void" || result.base == "VkResult") { fail Error { reason: "$name returns ${result.base}" } }
     let nodes = r.tree.named(node, "param").filter { p => r.tree.enabled(p) }
@@ -130,7 +92,7 @@ fn Selection.command(s: Selection, name: str, node: u64) -> Command fails { Erro
         let counter = decls.find_index { c => c.name == length }
         let type = s.param_type(name, d)?
         let role: Role = if d.base == "VkAllocationCallbacks" { .Allocator } else if d.pointers == 0 {
-            if i == 0 && (d.base == "VkInstance" || d.base == "VkDevice") { .Owner } else { .Value }
+            if i == 0 { .Owner } else { .Value }
         } else if d.base == "char" { .Text } else if d.constant {
             if length == "" { .Info } else { .List }
         } else if counter is .Some(at) {
@@ -187,39 +149,26 @@ fn Command.extern_op(c: Command, mut out: str) {
 }
 
 fn Command.extern_form(c: Command, mut out: str, count: bool) {
-    out.push("    @indirect fn ${c.short}${if count { "_count" } else { "" }}(fp: u64")
+    let params: Vec<str> = []
     for p in c.params {
-        out.push(match p.role {
-            .Owner | .Value | .Count | .Room => ", ${p.name}: ${p.type}",
-            .Allocator | .Text => ", ${p.name}: Address",
-            .List => ", @ptr ${p.name}: [${p.type}]",
-            .Info | .Fill | .Out | .Counted => ", mut ${p.name}: ${p.type}",
-            .Found => if count { ", ${p.name}: Address" } else { ", @ptr mut ${p.name}: [${p.type}]" },
-            .Many | .Into => ", @ptr mut ${p.name}: [${p.type}]",
+        params.push(match p.role {
+            .Owner | .Value | .Count | .Room => "${p.name}: ${p.type}",
+            .Allocator | .Text => "${p.name}: Address",
+            .List => "@ptr ${p.name}: [${p.type}]",
+            .Info | .Fill | .Out | .Counted => "mut ${p.name}: ${p.type}",
+            .Found => if count { "${p.name}: Address" } else { "@ptr mut ${p.name}: [${p.type}]" },
+            .Many | .Into => "@ptr mut ${p.name}: [${p.type}]",
         })
     }
-    out.push(if c.status { ") -> Status;\n" } else { ");\n" })
+    out.push("    fn ${c.short}${if count { "_count" } else { "" }}(${std.text.join(params, ", ")})${if c.status { " -> Status" } else { "" }} = \"${c.name}\";\n")
 }
 
-fn Table.write(t: Table, mut out: str) {
-    let words = t.commands.len() + (if t.owner == "" { 0 } else { 1 })
-    out.push("\n${if words <= 8 { "@derive(Copy)\n" } else { "" }}pub struct ${t.name} {\n")
-    if t.owner != "" { out.push("    pub ${snake(t.owner)}: ${t.owner}\n") }
-    for c in t.commands { out.push("    priv ${c.short}: u64\n") }
-    let owner = if t.owner == "" { "" } else { "${snake(t.owner)}: ${t.owner}, " }
-    let handle = if t.owner == "" { "0" } else { "${snake(t.owner)}.raw" }
-    out.push("}\n\npub fn ${t.name}.load(${owner}resolver: u64) -> ${t.name} needs { Command } fails { Missing } {\n    ${t.name} {\n")
-    if t.owner != "" { out.push("        ${snake(t.owner)},\n") }
-    for c in t.commands { out.push("        ${c.short}: resolve(resolver, $handle, c\"${c.name}\")?,\n") }
-    out.push("    }\n}\n")
-    for c in t.commands { c.wrapper(mut out, t) }
-}
-
-fn Command.wrapper(c: Command, mut out: str, t: Table) {
-    out.push("\npub fn ${t.name}.${c.short}(a: ${t.name}")
+fn Command.wrapper(c: Command, mut out: str) {
+    let owner = ""
+    let takes: Vec<str> = []
+    let args: Vec<str> = []
+    let counting: Vec<str> = []
     let before = ""
-    let args = "a.${c.short}"
-    let counting = "a.${c.short}"
     let results: Vec<str> = []
     let gives: Vec<str> = []
     let found = ""
@@ -230,11 +179,15 @@ fn Command.wrapper(c: Command, mut out: str, t: Table) {
     for p in c.params {
         let n = p.name.clone()
         match p.role {
-            .Value | .Text => out.push(", $n: ${p.type}"),
-            .List => out.push(", $n: [${p.type}]"),
-            .Info => out.push(", move $n: ${p.type}"),
-            .Fill => out.push(", mut $n: ${p.type}"),
-            .Into => out.push(", mut $n: [${p.type}]"),
+            .Owner => {
+                owner = p.type.clone()
+                takes.push("$n: ${p.type}")
+            }
+            .Value | .Text => takes.push("$n: ${p.type}"),
+            .List => takes.push("$n: [${p.type}]"),
+            .Info => takes.push("move $n: ${p.type}"),
+            .Fill => takes.push("mut $n: ${p.type}"),
+            .Into => takes.push("mut $n: [${p.type}]"),
             .Out => {
                 before.push("    let $n: ${p.type} = ${if p.type.starts_with("u") { "0" } else { "${p.type} {}" }}\n")
                 gives.push(p.type.clone())
@@ -249,8 +202,7 @@ fn Command.wrapper(c: Command, mut out: str, t: Table) {
             _ => {}
         }
         let arg = match p.role {
-            .Owner => "a.${snake(t.owner)}",
-            .Value | .List | .Text => n.clone(),
+            .Owner | .Value | .List | .Text => n.clone(),
             .Count { list } => {
                 let width = if c.params[list].decl.base == "void" { " * std.mem.size_of<${c.params[list].type}>()" } else { "" }
                 if width == "" { "${c.params[list].name}.len().to_u32()" } else { "(${c.params[list].name}.len()$width).to_u32()" }
@@ -260,16 +212,18 @@ fn Command.wrapper(c: Command, mut out: str, t: Table) {
             .Info | .Fill | .Out | .Into | .Counted => "mut $n",
             .Many | .Found => "mut $n.slice_mut(0, $n.len())",
         }
-        args.push(", $arg")
-        counting.push(if p.role is .Found { ", Address {}" } else { ", $arg" })
+        counting.push(if p.role is .Found { "Address {}" } else { arg.clone() })
+        args.push(arg)
     }
     let given = if found != "" { "Vec<$found>" } else if gives.len() > 1 { "(${std.text.join(gives, ", ")})" } else { std.text.join(gives, "") }
-    out.push(")${if given == "" { "" } else { " -> $given" }} needs { Command }${if c.status { " fails { Refused }" } else { "" }} {\n$before")
+    let name = if owner == "" { c.short.clone() } else { "$owner.${method(c.short, snake(owner))}" }
+    let refusal = if c.status { " fails { Refused }" } else { "" }
+    out.push("\npub fn $name(${std.text.join(takes, ", ")})${if given == "" { "" } else { " -> $given" }} needs { Command }$refusal {\n$before")
     if found != "" {
-        c.enumerate(mut out, args, counting)
+        c.enumerate(mut out, std.text.join(args, ", "), std.text.join(counting, ", "))
         return
     }
-    let call = "Command.${c.short}($args)"
+    let call = "Command.${c.short}(${std.text.join(args, ", ")})"
     if c.status { call = "${if c.outcomes { "accept" } else { "check" }}(\"${c.name}\", $call)?" }
     let alone = c.outcomes && results.len() == 1
     out.push(if c.outcomes && !alone { "    let status = $call\n" } else { "    $call\n" })
