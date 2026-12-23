@@ -89,7 +89,7 @@ F8 changes the saved VSync choice, which is off at first. `status` separates the
 
 A window that is hidden or has no size draws nothing and keeps the request. Moving to another output, a new size, full screen and resume make the renderer ask the surface again what it supports.
 
-The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps until that arrives. Each callback carries a ticket, so a late one cannot start a frame after a change. A compositor that stands still for longer than the session's [longest gap](Session.md) therefore interrupts play: the missed time is dropped and the player continues with a key. KWin 6.8.3 stands still for 0.3 to 1 second when it maximises any window under an Aurorae decoration made of SVG files.
+The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps until that arrives. Each callback carries a ticket, so a late one cannot start a frame after a change. A compositor that stands still for longer than the session's [longest gap](Session.md) therefore interrupts play: the missed time is dropped and the player continues with a key. KWin 6.8.3 did so with an Aurorae window decoration made of SVG files: most runs had a stop of 0.3 to 1 second when a window was maximised or restored, whatever program owned the window.
 
 | Feature | Without it |
 | --- | --- |
