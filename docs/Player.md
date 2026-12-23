@@ -47,7 +47,18 @@ The diary is a type parameter of `Scenes`, so a production entry holds no record
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: `develop(scenes, stage, build, words)` also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+
+A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, job)` is the only function that takes one:
+
+```blood
+match aion.player.studio.ask(scenes, std.os.args()) {
+    .Answered(code) => code,
+    .Stage(job) => aion.player.studio.develop(scenes, my.game.Stage.open()?, "my game", move job),
+}
+```
+
+`verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
