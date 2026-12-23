@@ -101,6 +101,18 @@ On Linux the time of a frame runs from its first command to its last one and cov
 
 `context` holds what is not GPU time. `workP95Ms` is how long the program took from the start of a frame until it handed the picture over, and `intervalP50Ms` and `intervalP95Ms` are the times between two frames. `unresolved` counts the frames without a time and `reasons` names why. `details` holds the size of the picture in pixels and under `window` the machine, the version number of the driver (0 on macOS, where the driver belongs to the system and has no number) and the [capability report](Present.md#capability-reports), with the presentation path, the colours and the reason for each feature that is missing.
 
+## In the browser
+
+A page built with `aionios build --web --dev` times each picture with `EXT_disjoint_timer_query_webgl2`. The last line of the settings window sums up sixty frames, for example `Graphics: 2.43 ms a frame, 4.58 ms at most, from 60 of the last 60 frames.` An agent reads the newest time, in nanoseconds, from `data-gpu` on the element `#game`. The commands above do not run a page.
+
+- The time covers every WebGL command of the frame. [Extended output](WebOutput.md) copies the picture to a second canvas with WebGPU, and that part is not in it. The browser's own work to put the page together is not in it either.
+- There are no times for single passes. One timer runs around the whole frame.
+- A time comes one or two frames later. At most eight frames wait for theirs, and those in between go untimed and are counted. A clock that the system disturbed gives no time.
+- Without the extension the line gives the reason, and so does the game's [answer](Game.md#wishes-and-answers) for `GpuTimestamps`. Not every browser has it.
+- In software drawing the numbers mean nothing. The label in the corner names `SwiftShader` then.
+
+A production page asks for no timer and holds none of this code.
+
 ## Evidence
 
 The host writes `artifacts/profiles/ID/summary.json`. `inspect` verifies the saved measurement's BLAKE3 digest before recalculating. It never starts a renderer or overwrites the first summary. The digest detects accidental edits to the sample file. It does not authenticate a game or attest to the driver's accuracy.
