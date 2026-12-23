@@ -1,23 +1,24 @@
 namespace aion.check
 
-priv fn chain(c: Code, from: u64) -> str {
-    let k = from
-    while c.kind(k, .Ident) && c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { k += 2 }
-    if k >= c.len() || !c.kind(k, .Ident) { return "" }
-    owned(c.text[c.tokens[from].lo.to_u64()..c.tokens[k].hi.to_u64()])
+pub struct Body {
+    name: u64
+    root: bool
+    calls: Vec<u64>
 }
 
-priv fn container(c: Code, from: u64) -> str {
-    if !c.ident(from, "impl") { return chain(c, from + 1) }
-    let k = from + 1
-    while k < c.len() && !c.punct(k, '{') {
-        if c.ident(k, "for") { return chain(c, k + 1) }
-        k += 1
+priv fn paired(owner: [u8], name: [u8]) -> u64 { hash_of(name) ^ std.hash.xxh64(owner, 1) }
+
+priv fn calls_in(c: Code, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in from..to {
+        if !c.kind(k, .Ident) { continue }
+        out.push(hash_of(c.spelling(k)))
+        if k > 1 && is_member(c, k) && c.kind(k - 2, .Ident) { out.push(paired(c.spelling(k - 2), c.spelling(k))) }
     }
-    ""
+    out.sort()
+    out.dedup()
+    out
 }
-
-priv fn site_name(outer: str, name: str) -> str { if outer.len() == 0 { name.clone() } else { "$outer.$name" } }
 
 priv fn body_start(t: Tree, from: u64, to: u64) -> Option<u64> {
     let k = from
@@ -30,55 +31,82 @@ priv fn body_start(t: Tree, from: u64, to: u64) -> Option<u64> {
     .None
 }
 
-priv fn local_sites(t: Tree, from: u64, to: u64, name: str, mut out: Vec<Named>) {
-    let lines: Vec<u32> = []
-    for k in from..to {
-        if !t.code.ident(k, "provide") || !t.code.punct(k + 1, '{') { continue }
-        for j in k + 2..t.close(k + 1) {
-            if t.code.ident(j, "Unsafe") {
-                lines.push(t.code.line(k))
-                break
-            }
-        }
-    }
-    for n in 0..lines.len() {
-        out.push(Named { text: if lines.len() == 1 { name.clone() } else { "$name#${n + 1}" }, line: lines[n] })
+priv fn last_name(c: Code, from: u64) -> u64 {
+    let k = from
+    while c.punct(k + 1, '.') && c.kind(k + 2, .Ident) { k += 2 }
+    k
+}
+
+priv fn first_fn(t: Tree, open: u64) -> u64 {
+    let k = open + 1
+    while k < t.close(open) && !t.code.ident(k, "fn") { k = t.after(k) }
+    k
+}
+
+priv fn names_symbol(c: Code, k: u64, attribute: str) -> bool { c.ident(k, attribute) && c.punct(k + 1, '(') && c.kind(k + 2, .Text) }
+
+priv fn map_foreign(t: Tree, service: u64, open: u64, mut facts: Facts) {
+    let c = t.code
+    let symbol: Option<u64> = .None
+    for k in open..t.close(open) {
+        if names_symbol(c, k, "c_symbol") { symbol = .Some(hash_of(c.literal(k + 2))) }
+        if !c.ident(k, "fn") || !c.kind(k + 1, .Ident) { continue }
+        let name = paired(c.spelling(service), c.spelling(k + 1))
+        facts.foreign.push(Digest { hash: name, line: c.line(k), attested: false })
+        if symbol is .Some(exported) { facts.bodies.push(Body { name, root: false, calls: [exported] }) }
+        symbol = .None
     }
 }
 
-priv fn map_items(t: Tree, from: u64, to: u64, outer: str, mut out: Vec<Named>) {
+priv fn map_unsafe(t: Tree, open: u64, mut body: Body, mut facts: Facts) {
+    for k in open..t.close(open) {
+        if !t.code.ident(k, "provide") || !t.code.punct(k + 1, '{') { continue }
+        for j in k + 2..t.close(k + 1) {
+            if !t.code.ident(j, "Unsafe") { continue }
+            let site = std.hash.xxh64(t.code.text, 2 + k)
+            body.calls.push(site)
+            facts.foreign.push(Digest { hash: site, line: t.code.line(k), attested: false })
+        }
+    }
+}
+
+priv fn map_bodies(t: Tree, from: u64, to: u64, implied: bool, mut facts: Facts) {
     let c = t.code
+    let exported: Option<u64> = .None
     let k = from
     while k < to {
+        if names_symbol(c, k, "c_fn") || names_symbol(c, k, "export") { exported = .Some(hash_of(c.literal(k + 2))) }
+        let named = c.kind(k + 1, .Ident)
         if c.ident(k, "test") && c.kind(k + 1, .Text) {
-            k = body_start(t, k + 1, to) ?? k
-        } else if c.ident(k, "layer") || c.ident(k, "impl") || c.ident(k, "trait") || c.ident(k, "service") {
-            let name = container(c, k)
             if body_start(t, k + 1, to) is .Some(open) {
-                map_items(t, open + 1, t.close(open), name, mut out)
+                facts.bodies.push(Body { name: 0, root: true, calls: calls_in(c, open, t.close(open)) })
                 k = open
             }
-        } else if c.ident(k, "fn") && c.kind(k + 1, .Ident) {
+        } else if c.ident(k, "extern") && c.ident(k + 1, "service") {
+            if body_start(t, k + 2, to) is .Some(open) {
+                map_foreign(t, k + 2, open, mut facts)
+                k = open
+            }
+        } else if named && (c.ident(k, "layer") || c.ident(k, "impl") || c.ident(k, "trait") || c.ident(k, "service")) {
             if body_start(t, k + 1, to) is .Some(open) {
-                local_sites(t, open, t.close(open), site_name(outer, chain(c, k + 1)), mut out)
+                if c.ident(k, "layer") { facts.bodies.push(Body { name: hash_of(c.spelling(last_name(c, k + 1))), root: false, calls: calls_in(c, open, first_fn(t, open)) }) }
+                map_bodies(t, open + 1, t.close(open), c.ident(k, "impl"), mut facts)
+                k = open
+            }
+        } else if named && (c.ident(k, "const") || c.ident(k, "bundle")) {
+            let end = statement_end(t, k + 1)
+            facts.bodies.push(Body { name: hash_of(c.spelling(k + 1)), root: false, calls: calls_in(c, k + 2, end) })
+        } else if named && c.ident(k, "fn") {
+            let name = hash_of(c.spelling(last_name(c, k + 1)))
+            if exported is .Some(symbol) { facts.bodies.push(Body { name: symbol, root: false, calls: [name] }) }
+            exported = .None
+            if body_start(t, k + 1, to) is .Some(open) {
+                let body = Body { name, root: implied, calls: calls_in(c, open, t.close(open)) }
+                map_unsafe(t, open, mut body, mut facts)
+                facts.bodies.push(body)
                 k = open
             }
         }
         k = t.after(k)
-    }
-}
-
-priv fn map_sites(s: Source, t: Tree, mut facts: Facts) {
-    let c = t.code
-    if base_name(s.path).eq(REACH_FILE) {
-        for k in 0..c.len() {
-            let shape = c.punct(k, '(') && c.kind(k + 1, .Text) && c.punct(k + 2, ',') && c.kind(k + 3, .Text) && c.punct(k + 4, ',') && c.kind(k + 5, .Text)
-            if !shape { continue }
-            let file = owned(c.literal(k + 1))
-            let site = owned(c.literal(k + 3))
-            facts.reached.push(Reached { site: "$file:$site", title: owned(c.literal(k + 5)), line: c.line(k + 1) })
-        }
-    } else if !s.tests {
-        map_items(t, 0, c.len(), "", mut facts.sites)
     }
 }
