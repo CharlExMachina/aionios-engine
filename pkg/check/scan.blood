@@ -1,0 +1,291 @@
+namespace aion.check
+
+priv const FROZEN_NAME: str = "base|line"
+priv const SAVED_NAME: str = "or|ig"
+
+@derive(Copy, Eq, Ord)
+priv struct Holder {
+    hash: u64
+    file: u64
+    line: u32
+    attested: bool
+}
+
+priv fn load_packages(files: Files) -> Vec<Package> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Package> = []
+    for file in files.files {
+        if !base_name(file.path).eq("package.blood") { continue }
+        let full = joined(files.root, file.path)
+        let text = std.sys.Fs.read(full) catch { e => fail io(full, e) }
+        let lexed = lex(text) catch { Unlexed { line } => fail .Lex { path: file.path.clone(), line } }
+        let code = Code { text, tokens: lexed.tokens }
+        let partners = pairs(code)
+        if package(file.path, Tree { code, pairs: partners }) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+priv fn add(mut out: Vec<Finding>, rule: Rule, path: str, line: u32) {
+    out.push(Finding { rule, path: path.clone(), line })
+}
+
+priv fn repeats(rule: Rule) -> bool { !(rule is .Marker | .Dev) }
+
+priv fn conclude_files(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    for k in 0..facts.len() {
+        let hits = facts[k].hits.clone()
+        hits.sort()
+        for n in 0..hits.len() {
+            if n > 0 && hits[n] == hits[n - 1] && !repeats(hits[n].rule) { continue }
+            add(mut out, hits[n].rule, world.files.files[k].path, hits[n].line)
+        }
+    }
+    for path in world.files.refused { add(mut out, .Classify, path, 0) }
+}
+
+priv fn conclude_twins(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    let seen: Vec<(str, u64)> = []
+    for k in 0..facts.len() {
+        if facts[k].content is .Some(hash) { seen.push((hash.clone(), k)) }
+    }
+    seen.sort()
+    for n in 0..seen.len() {
+        let same = n > 0 && seen[n].0 == seen[n - 1].0 || n + 1 < seen.len() && seen[n].0 == seen[n + 1].0
+        if same { add(mut out, .Duplicate, world.files.files[seen[n].1].path, 0) }
+    }
+}
+
+priv fn attests_link(world: World, facts: Vec<Facts>, file: u64, d: Digest) -> bool {
+    let .Some(own) = facts[file].decision else { return false }
+    let dir = directory(world.files.files[file].path)
+    for k in 0..facts.len() {
+        let .Some(other) = facts[k].decision else { continue }
+        if directory(world.files.files[k].path) != dir { continue }
+        let (later, earlier) = if own.number == other.number + 1 { (own, other) } else if other.number == own.number + 1 { (other, own) } else { continue }
+        let .Some(previous) = later.previous else { continue }
+        let .Some(hash) = earlier.hash else { continue }
+        if previous.hash == hash.hash && d.hash == hash.hash && d.line == if own.number > other.number { previous.line } else { hash.line } { return true }
+    }
+    false
+}
+
+priv fn is_pin(facts: Facts, d: Digest) -> bool {
+    for pin in facts.pins {
+        if pin.line == d.line && hash_of(pin.text) == d.hash { return true }
+    }
+    false
+}
+
+priv fn digest_holders(world: World, facts: Vec<Facts>) -> Vec<Holder> {
+    let all: Vec<Holder> = []
+    for k in 0..facts.len() {
+        for d in facts[k].digests {
+            if is_pin(facts[k], d) { continue }
+            all.push(Holder { hash: d.hash, file: k, line: d.line, attested: d.attested || attests_link(world, facts, k, d) })
+        }
+    }
+    all.sort()
+    let out: Vec<Holder> = []
+    for h in all {
+        let n = out.len()
+        if n > 0 && out[n - 1].hash == h.hash && out[n - 1].file == h.file { out[n - 1].attested = out[n - 1].attested && h.attested } else { out.push(h) }
+    }
+    out
+}
+
+priv fn is_generated_pair(world: World, a: str, b: str) -> bool {
+    if !(world.repo is .Engine) { return false }
+    for source in VK_GENERATORS {
+        if a.starts_with(VK_GENERATED) && b.starts_with(source) || b.starts_with(VK_GENERATED) && a.starts_with(source) { return true }
+    }
+    false
+}
+
+priv fn conclude_digests(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    let all = digest_holders(world, facts)
+    let from: u64 = 0
+    while from < all.len() {
+        let to = from + 1
+        while to < all.len() && all[to].hash == all[from].hash { to += 1 }
+        let paired = to - from == 2 && is_generated_pair(world, world.files.files[all[from].file].path, world.files.files[all[from + 1].file].path)
+        if to - from > 1 && !paired {
+            for h in all.view_of()[from..to] {
+                if !h.attested { add(mut out, .Duplicate, world.files.files[h.file].path, h.line) }
+            }
+        }
+        from = to
+    }
+}
+
+priv fn conclude_reasons(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    let shown: Set<u64> = []
+    for f in facts {
+        for hash in f.literals { shown.insert(hash) }
+    }
+    for k in 0..facts.len() {
+        for reason in facts[k].reasons {
+            if !shown.contains(reason.hash) { add(mut out, .Fallback, world.files.files[k].path, reason.line) }
+        }
+    }
+}
+
+priv fn package_path(world: World, owner: Option<u64>, path: str) -> str {
+    if owner is .Some(p) { path[world.packages[p].dir.len()..].clone() } else { path.clone() }
+}
+
+priv fn conclude_reach(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    let owners: Vec<Option<u64>> = [longest(world.packages, f.path) for f in world.files.files]
+    for k in 0..facts.len() {
+        for site in facts[k].sites {
+            let key = "${package_path(world, owners[k], world.files.files[k].path)}:${site.text}"
+            let mapped = false
+            for j in 0..facts.len() {
+                if owners[j] == owners[k] && facts[j].reached.any({ r => r.site == key }) { mapped = true }
+            }
+            if !mapped { add(mut out, .Fallback, world.files.files[k].path, site.line) }
+        }
+        for entry in facts[k].reached {
+            let found = false
+            let tested = false
+            for j in 0..facts.len() {
+                if owners[j] != owners[k] { continue }
+                if facts[j].titles.contains(entry.title) { tested = true }
+                let file = package_path(world, owners[j], world.files.files[j].path)
+                if facts[j].sites.any({ s => "$file:${s.text}" == entry.site }) { found = true }
+            }
+            if !found || !tested { add(mut out, .Fallback, world.files.files[k].path, entry.line) }
+        }
+    }
+}
+
+priv fn conclude_uses(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    for p in 0..world.packages.len() {
+        for d in 0..world.packages[p].deps.len() {
+            let used = false
+            for k in 0..facts.len() {
+                if facts[k].uses.contains(d) && longest(world.packages, world.files.files[k].path) == .Some(p) { used = true }
+            }
+            if !used { add(mut out, .Dependency, world.packages[p].path, world.packages[p].deps[d].line) }
+        }
+    }
+}
+
+priv fn conclude_pins(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) {
+    let first: Option<str> = .None
+    let split = false
+    for f in facts {
+        for pin in f.pins {
+            if first is .Some(rev) { if rev != pin.text { split = true } } else { first = .Some(pin.text.clone()) }
+        }
+    }
+    if !split { return }
+    for k in 0..facts.len() {
+        for pin in facts[k].pins { add(mut out, .Dependency, world.files.files[k].path, pin.line) }
+    }
+}
+
+priv fn is_grave_name(entry: str) -> bool {
+    let name = base_name(entry)
+    let stem = name[..last_dot(name) ?? name.len()]
+    let found: Vec<u32> = []
+    each_phrase(stem, 0, NAMED_PHRASES, mut found)
+    if !found.is_empty() { return true }
+    let from: u64 = 0
+    let last: [u8] = stem[..0]
+    while run_after(stem, from, 0) is .Some(run) {
+        let lo = run.lo
+        while lo < run.hi {
+            let hi = part_end(stem, Span { lo, hi: run.hi, line: 0 })
+            last = stem[lo..hi]
+            if spells(FROZEN_NAME, last) { return true }
+            lo = hi
+        }
+        from = run.hi
+    }
+    last.len() > 0 && spells(SAVED_NAME, last) && last_dot(name) is .Some(_)
+}
+
+priv fn holds_directory(path: str, dir: str) -> bool { path.len() > dir.len() && path.byte(dir.len()) == '/' && path.starts_with(dir) }
+
+priv fn conclude_names(world: World, mut out: Vec<Finding>) {
+    let previous = ""
+    for path in world.files.names {
+        let raw: [u8] = path
+        for k in 0..raw.len() {
+            if raw[k] != '/' { continue }
+            let dir = path[..k].clone()
+            if !holds_directory(previous, dir) && is_grave_name(dir) { add(mut out, .Gravestone, dir, 0) }
+        }
+        if is_grave_name(path) { add(mut out, .Gravestone, path, 0) }
+        previous = path.clone()
+    }
+}
+
+priv fn squeezed(raw: [u8], mut out: std.bytes.Bytes) {
+    for c in raw {
+        if c != '_' { out.push_byte(if is(c, UPPER) { c | 32 } else { c }) }
+    }
+}
+
+priv fn registry_names(xml: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(xml.len() / 8)
+    let k: u64 = 0
+    while k < xml.len() {
+        k = std.bytes.find(xml, k, xml.len(), "name")
+        if k + 5 >= xml.len() { break }
+        k += 4
+        let quoted = xml[k] == '=' && xml[k + 1] == '"'
+        if quoted || xml[k] == '>' {
+            let from = k + if quoted { 2u64 } else { 1 }
+            let to = std.bytes.find_byte(xml, from, xml.len(), if quoted { '"' } else { '<' })
+            squeezed(xml[from..to], mut out)
+            out.push_byte('\n')
+            k = to
+        }
+    }
+    out
+}
+
+priv fn conclude_borrowed(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) needs { std.sys.Fs } fails { Error } {
+    let any = false
+    for f in facts {
+        if !f.borrowed.is_empty() { any = true }
+    }
+    if !any { return }
+    let full = joined(world.files.root, VK_XML)
+    let xml = std.sys.Fs.read(full) catch { e => fail io(full, e) }
+    let names = registry_names(xml)
+    for k in 0..facts.len() {
+        for b in facts[k].borrowed {
+            let word = std.bytes.Bytes.new()
+            squeezed(b.text, mut word)
+            if !holds(names, word) { add(mut out, .Gravestone, world.files.files[k].path, b.line) }
+        }
+    }
+}
+
+priv fn conclude(world: World, facts: Vec<Facts>) -> Vec<Finding> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Finding> = []
+    conclude_files(world, facts, mut out)
+    conclude_twins(world, facts, mut out)
+    conclude_digests(world, facts, mut out)
+    conclude_reasons(world, facts, mut out)
+    conclude_reach(world, facts, mut out)
+    conclude_uses(world, facts, mut out)
+    if world.repo is .Game { conclude_pins(world, facts, mut out) }
+    conclude_names(world, mut out)
+    conclude_borrowed(world, facts, mut out)?
+    out.sort_by { a, b => a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.line.cmp(b.line)) }
+    out
+}
+
+pub fn scan(root: str, repo: Repo) -> Vec<Finding> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let files = list_files(root)?
+    let packages = load_packages(files)?
+    let world = World { repo, files, packages }
+    let facts = std.tasks.par_map_dynamic(world.files.files, 1) { file => examine(world, file) }
+    for f in facts {
+        if f.error is .Some(e) { fail e.clone() }
+    }
+    conclude(world, facts)?
+}

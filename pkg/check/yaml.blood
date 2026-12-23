@@ -1,0 +1,220 @@
+namespace aion.check
+
+pub struct Yaml {
+    faults: Vec<Fault> = []
+    keys: Vec<Span> = []
+    flow: u64 = 0
+}
+
+priv struct Row {
+    at: u64
+    line: u32
+    last: u64
+    scalar: Option<Span> = .None
+    run: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Header {
+    key: Span
+    indent: u64
+}
+
+@derive(Copy)
+priv struct Block {
+    end: u64
+    rows: u32
+    next: u64
+}
+
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' }
+
+priv fn scalar_end(text: [u8], from: u64) -> u64 {
+    let quote = text[from]
+    let k = from + 1
+    while k < text.len() {
+        if quote == '"' && text[k] == '\\' {
+            k += 2
+        } else if text[k] == quote {
+            if quote == '"' || at(text, k + 1) != '\'' { return k + 1 }
+            k += 2
+        } else {
+            k += 1
+        }
+    }
+    text.len()
+}
+
+priv fn indent_of(text: [u8], from: u64) -> u64 {
+    let k = from
+    while k < text.len() && text[k] == ' ' { k += 1 }
+    k - from
+}
+
+priv fn is_blank(text: [u8], from: u64, to: u64) -> bool { skip_space(text, from, to) == to }
+
+priv fn deeper(text: [u8], from: u64, indent: u64) -> Block {
+    let block = Block { end: from, rows: 0, next: from }
+    while block.next < text.len() {
+        let end = line_end(text, block.next)
+        if !is_blank(text, block.next, end) && indent_of(text, block.next) <= indent { break }
+        block.end = end
+        block.rows += 1
+        block.next = if end < text.len() { end + 1 } else { end }
+    }
+    block
+}
+
+priv fn is_indicator(word: [u8]) -> bool {
+    if word.len() == 0 || word.len() > 3 || word[0] != '|' && word[0] != '>' { return false }
+    let chomps: u64 = 0
+    let widths: u64 = 0
+    for c in word[1..] {
+        if c == '+' || c == '-' { chomps += 1 } else if c >= '1' && c <= '9' { widths += 1 } else { return false }
+    }
+    chomps <= 1 && widths <= 1
+}
+
+priv fn unquoted(text: [u8], from: u64, to: u64, line: u32) -> Span {
+    let lo = from
+    let hi = to
+    while lo < hi && is_quote(text[lo]) { lo += 1 }
+    while hi > lo && is_quote(text[hi - 1]) { hi -= 1 }
+    Span { lo, hi, line }
+}
+
+priv fn block_header(text: [u8], from: u64, last: u64, line: u32) -> Option<Header> {
+    let to = space_before(text, from, last)
+    let word = to
+    while word > from && text[word - 1] != ' ' && text[word - 1] != '\t' { word -= 1 }
+    if !is_indicator(text[word..to]) { return .None }
+    let lo = skip_space(text, from, word)
+    let indent = lo - from
+    while lo < word && text[lo] == '-' && is(at(text, lo + 1), SPACE) {
+        indent = lo - from
+        lo = skip_space(text, lo + 1, word)
+    }
+    if lo == word { return .Some(Header { key: Span { lo, hi: lo, line }, indent }) }
+    let hi = space_before(text, lo, word)
+    if text[hi - 1] != ':' { return .None }
+    .Some(Header { key: unquoted(text, lo, space_before(text, lo, hi - 1), line), indent: lo - from })
+}
+
+priv fn unescape_scalar(text: [u8], from: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let quote = text[from]
+    let end = scalar_end(text, from)
+    let close = if end > from + 1 && text[end - 1] == quote { end - 1 } else { end }
+    let k = from + 1
+    while k < close {
+        if quote == '"' && text[k] == '\\' {
+            let e = at(text, k + 1)
+            out.push_byte(if e == '"' || e == '\\' || e == '/' || e == '\n' { e } else { ' ' })
+            k += 2
+        } else {
+            out.push_byte(text[k])
+            k += if text[k] == '\'' && quote == '\'' { 2 } else { 1 }
+        }
+    }
+    out
+}
+
+priv fn Yaml.run(mut y: Yaml, code: [u8], line: u32) { y.faults.append_move(shell(code, line)) }
+
+priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Option<u64>) -> Row {
+    let row = Row { at: start, line: first, last: start, run: carried }
+    let fresh = true
+    while row.at < text.len() && text[row.at] != '\n' {
+        let i = row.at
+        let c = text[i]
+        if c == ' ' || c == '\t' {
+            row.at += 1
+            continue
+        }
+        if c == '#' && (i == start || is(text[i - 1], SPACE)) {
+            y.faults.push(Fault { flaw: .Comment, line: row.line })
+            row.at = line_end(text, i)
+            break
+        }
+        if fresh && is_quote(c) {
+            row.scalar = .Some(Span { lo: i, hi: i, line: row.line })
+            row.at = scalar_end(text, i)
+            row.line += newlines(text, i, row.at)
+            row.last = row.at
+            fresh = false
+            continue
+        }
+        let next = at(text, i + 1)
+        let gap = i + 1 >= text.len() || is(next, SPACE) || y.flow > 0 && (next == ',' || next == ']' || next == '}')
+        if gap && c == ':' {
+            if row.scalar is .Some(scalar) {
+                let key = unquoted(text, scalar.lo, space_before(text, scalar.lo, i), scalar.line)
+                row.run = if y.flow == 0 && text[key.lo..key.hi].eq("run") { .Some(scalar.lo - start) } else { .None }
+                y.keys.push(key)
+                row.scalar = .None
+            }
+            fresh = true
+        } else if gap && fresh && (c == '-' || c == '?') {
+            fresh = true
+        } else if fresh && (c == '[' || c == '{') {
+            y.flow += 1
+        } else if y.flow > 0 && c == ',' {
+            fresh = true
+        } else if y.flow > 0 && (c == ']' || c == '}') {
+            y.flow -= 1
+            fresh = false
+        } else {
+            if fresh { row.scalar = .Some(Span { lo: i, hi: i, line: row.line }) }
+            fresh = false
+        }
+        row.at += 1
+        row.last = row.at
+    }
+    row
+}
+
+priv fn yaml(text: [u8]) -> Yaml {
+    let y = Yaml {}
+    let i: u64 = 0
+    let line: u32 = 1
+    let carry: Option<u64> = .None
+    while i < text.len() {
+        let end = line_end(text, i)
+        if is_blank(text, i, end) {
+            line += 1
+            i = end + 1
+            continue
+        }
+        let carried: Option<u64> = if carry is .Some(col) && indent_of(text, i) > col { carry } else { .None }
+        carry = .None
+        let row = y.row(text, i, line, carried)
+        line = row.line
+        let next = if row.at < text.len() { row.at + 1 } else { row.at }
+        let header: Option<Header> = if y.flow == 0 { block_header(text, i, row.last, line) } else { .None }
+        if header is .Some(h) {
+            let block = deeper(text, next, h.indent)
+            if block.rows > 0 && text[h.key.lo..h.key.hi].eq("run") { y.run(text[next..block.end], line + 1) }
+            line += block.rows
+            next = block.next
+        } else if row.run is .Some(col) && y.flow == 0 {
+            if row.scalar is .Some(scalar) {
+                if is_quote(text[scalar.lo]) {
+                    y.run(unescape_scalar(text, scalar.lo).view_of(), scalar.line)
+                } else {
+                    let block = deeper(text, next, col)
+                    let code = std.bytes.Bytes.new()
+                    code.push_bytes(text[scalar.lo..row.last])
+                    if block.rows > 0 { code.push_bytes(text[line_end(text, row.last)..block.end]) }
+                    y.run(code.view_of(), scalar.line)
+                    line += block.rows
+                    next = block.next
+                }
+            } else {
+                carry = .Some(col)
+            }
+        }
+        line += 1
+        i = next
+    }
+    y
+}

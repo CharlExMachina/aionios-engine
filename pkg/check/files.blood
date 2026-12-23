@@ -1,0 +1,157 @@
+namespace aion.check
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Blood, Yaml, Json, Markdown, Markup, Text, Rows, Data }
+
+pub struct File {
+    path: str
+    kind: Kind
+    len: u64
+    twin: bool = false
+}
+
+pub struct Files {
+    root: str
+    files: Vec<File> = []
+    names: Vec<str> = []
+    refused: Vec<str> = []
+}
+
+priv const DATA: [str; 8] = ["bin", "webp", "png", "csv", "glb", "ttf", "motion", "f64"]
+priv const FOREIGN: [str; 41] = [
+    "bash", "c", "cc", "cjs", "cpp", "css", "frag", "fs", "glsl", "go", "gradle", "h", "hlsl", "hpp",
+    "html", "java", "js", "jsx", "kt", "lua", "m", "metal", "mjs", "mm", "php", "pl", "ps1", "py", "rb",
+    "rs", "s", "sh", "spv", "swift", "toml", "ts", "tsx", "vert", "wat", "wgsl", "zsh",
+]
+priv const FOREIGN_NAMES: [str; 2] = ["package.json", "package-lock.json"]
+priv const SKIPPED: [str; 2] = [".git", ".blood"]
+
+priv fn kind_of(extension: [u8]) -> Option<Kind> {
+    if extension.eq("blood") { return .Some(.Blood) }
+    if extension.eq("yml") || extension.eq("yaml") { return .Some(.Yaml) }
+    if extension.eq("json") { return .Some(.Json) }
+    if extension.eq("md") { return .Some(.Markdown) }
+    if extension.eq("xml") || extension.eq("svg") { return .Some(.Markup) }
+    if extension.eq("txt") { return .Some(.Text) }
+    if among(DATA, extension) { .Some(.Data) } else { .None }
+}
+
+priv fn last_dot(name: [u8]) -> Option<u64> {
+    let k = name.len()
+    while k > 0 {
+        k -= 1
+        if name[k] == '.' { return .Some(k) }
+    }
+    .None
+}
+
+priv fn classify(path: str) -> Option<Kind> {
+    let name = base_name(path)
+    if among(FOREIGN_NAMES, name) { return .None }
+    if name.eq(LOCK_FILE) { return .Some(.Blood) }
+    if name.eq(".gitignore") || name.eq(".gitattributes") { return .Some(.Rows) }
+    let .Some(dot) = last_dot(name) else { return .None }
+    if dot == 0 { return .None }
+    let kind = kind_of(name[dot + 1..])
+    if kind is .Some(.Text) && last_dot(name[..dot]) is .Some(inner) {
+        let wrapped = std.text.ascii_lower_str(owned(name[inner + 1..dot]))
+        if among(FOREIGN, wrapped) { return .None }
+        if kind_of(wrapped) is .Some(k) && !(k is .Data) { return .Some(k) }
+    }
+    kind
+}
+
+priv fn is_test_path(path: str) -> bool {
+    path.ends_with("_tests.blood") || path.starts_with("tests/") || holds(path, "/tests/")
+}
+
+priv fn joined(root: str, path: str) -> str { if path.len() == 0 { root.clone() } else { "$root/$path" } }
+
+priv fn io(path: str, e: std.sys.IoError) -> Error { .Io { path: path.clone(), kind: e.kind } }
+
+priv fn tracked(root: str) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", root.clone(), "ls-files", "-z", "--cached", "--others", "--exclude-standard"] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.run_bytes(cmd, 0) catch { e => fail io(root, e) }
+    if out.status != std.sys.Exit.Code(0) {
+        let detail = std.text.from_utf8_lossy(out.stderr)
+        fail .Git { root: root.clone(), detail: detail.trim() }
+    }
+    let paths: Vec<str> = []
+    let from: u64 = 0
+    while from < out.stdout.len() {
+        let to = std.bytes.find_byte(out.stdout, from, out.stdout.len(), 0)
+        paths.push(owned(out.stdout.view_of()[from..to]))
+        from = to + 1
+    }
+    paths
+}
+
+priv fn walk(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let at = joined(root, dir)
+    let entries = std.sys.Fs.list(at) catch { e => fail io(at, e) }
+    for entry in entries {
+        if among(SKIPPED, entry.name) { continue }
+        let path = if dir.len() == 0 { entry.name.clone() } else { "$dir/${entry.name}" }
+        if entry.kind is .Dir { walk(root, path, mut out)? } else { out.push(path) }
+    }
+}
+
+priv fn escapes(root: str, full: str) -> bool needs { std.sys.Fs } {
+    let target = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => return true }
+    let stands = std.sys.Fs.exists(target) ?? false
+    !stands || !(target == root || target.starts_with(root) && at(target, root.len()) == '/')
+}
+
+priv fn mark_twins(mut files: Vec<File>) {
+    let lengths: Vec<(u64, u64)> = [(files[k].len, k) for k in 0..files.len()]
+    lengths.sort()
+    for k in 1..lengths.len() {
+        if lengths[k].0 == lengths[k - 1].0 {
+            files[lengths[k].1].twin = true
+            files[lengths[k - 1].1].twin = true
+        }
+    }
+}
+
+priv fn list_files(at: str) -> Files needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let root = std.sys.Fs.resolve(at) catch { e => fail io(at, e) }
+    let paths: Vec<str> = []
+    let repository = std.sys.Fs.exists(joined(root, ".git")) catch { e => fail io(root, e) }
+    if repository { paths = tracked(root)? } else { walk(root, "", mut paths)? }
+    paths.sort()
+    paths.dedup()
+    let out = Files { root }
+    for path in move paths {
+        let full = joined(out.root, path)
+        let stat = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            e => fail io(full, e),
+        }
+        if stat.kind is .Dir { continue }
+        out.names.push(path.clone())
+        if stat.kind is .Symlink {
+            if escapes(out.root, full) { out.refused.push(path) }
+        } else if classify(path) is .Some(kind) {
+            out.files.push(File { path, kind, len: stat.len })
+        } else {
+            out.refused.push(path)
+        }
+    }
+    mark_twins(mut out.files)
+    out
+}
+
+priv fn holds_entry(names: [str], path: str) -> bool {
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if names[mid] < path { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < names.len() && names[lo].starts_with(path) {
+        if names[lo].len() == path.len() || names[lo].byte(path.len()) == '/' { return true }
+        lo += 1
+    }
+    false
+}
