@@ -24,7 +24,7 @@ Both keep Metal's reflection of what each function uses: every buffer slot with 
 
 ## Buffers
 
-A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it with zeros, `Gpu.buffer` copies a slice into it, and `Gpu.buffer_of` copies a slice of one element type into a buffer of another, such as rows into a uniform struct. Sizes and write offsets are multiples of 4 bytes. A size above the device's `maxBufferLength` is refused. `Gpu.indices` makes an immutable buffer of `u32` indices for a stated vertex count and checks every index against that count.
+A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it with zeros, `Gpu.buffer` copies a slice into it, and `Gpu.buffer_of` copies a slice of one element type into a buffer of another, such as rows into a uniform struct. Sizes and write offsets are multiples of 4 bytes. A size above the device's `maxBufferLength` is refused. `Gpu.indices` makes an immutable buffer of `u32` indices for a stated vertex count and checks every index against that count. `Gpu.write_indices` is for indices that a program makes as it goes. Its body pushes them in pieces straight into the buffer, each piece is checked the same way, and a buffer that got too few or too many is an error. No list of all the indices is ever needed.
 
 `Buffer.write` changes the contents at once. When the GPU may still read them, the write goes to another copy of the buffer, and the bytes outside the written range come along. A draw therefore sees the contents as they were when it bound the buffer. A buffer keeps as many copies as there are frames in flight, and no more. `Gpu.encode` borrows the `Gpu` while its body runs, so write the frame's buffers before you encode it.
 
@@ -70,6 +70,18 @@ The rest is up to the game:
 blood build --release aion.metal_measure.main -o target/metal_measure
 /usr/bin/time -l target/metal_measure memory
 ```
+
+### Freed memory
+
+macOS keeps the pages of a freed block of more than 2 MiB with the process, so that the next block of that size starts faster. They stay in its footprint. `malloc_zone_pressure_relief` does not return them, and a waiting process does not lose them. A picture of 4096 by 4096 texels, decoded once, costs 64 MiB until the program ends.
+
+The environment variable `MallocLargeCache=0` makes `malloc` return such a block at once. It is read before `main`, so a program cannot set it for itself. An app declares it in its `Info.plist`, and Finder, the Dock and `open` pass it on:
+
+```xml
+<key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
+```
+
+Apple documents `LSEnvironment` but not this variable. A macOS that no longer knows it ignores it, and the app then uses the memory it would use without the line. A program started from a terminal needs the variable in its environment.
 
 ## Layer
 
