@@ -67,6 +67,20 @@ Without the exact scale, the compositor names the whole one from version 6 of `w
 
 When the scale changes or the window moves to a display with another one, the next picture has the new size. The compositor learns the scale in the same commit as that picture.
 
+## Title bar
+
+KDE Plasma and most compositors draw the title bar. GNOME and Weston draw none, so there the window draws a plain one itself, with the title and a button that closes. It is 32 points high and stands above the picture of the game, which keeps the size that the game asked for. In full screen the bar is gone.
+
+| Pointer | Effect |
+| --- | --- |
+| Pressed on the bar | Moves the window |
+| Pressed within 6 points of an edge, or near a corner | Resizes the window. A maximised window has no such edges |
+| Pressed and released on the cross | Quits, as `WindowEvent.Quit` |
+
+The compositor carries out the move and the resize. The game sees none of these presses. Where the compositor offers `wp_cursor_shape_v1`, the pointer shows the direction at an edge.
+
+`zxdg_decoration_manager_v1` decides who draws. The window asks for the compositor's bar and draws its own when the protocol is missing or the compositor answers that the window must do it, also while the game runs. The bar is a picture made on the CPU when its size, the focus or the state of the button changes, and one more draw for each frame. A window that the compositor frames makes neither.
+
 ## Keys of the window
 
 The window answers these keys itself. The game sees neither the press nor the release, and holding a key does nothing more.
@@ -127,9 +141,9 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
-| Server-side decoration | The compositor's default |
+| Server-side decoration | The window draws its own [title bar](#title-bar) |
 
-Both windows list these in `status` with the reason for each one that is missing, except for decoration. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
+Both windows list these in `status` with the reason for each one that is missing. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
 
 ## Ownership
 

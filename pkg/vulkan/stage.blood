@@ -1,6 +1,7 @@
 namespace aion.vulkan
 
 const KEPT: u64 = 2
+const OUTPUT_BYTES: u32 = 4
 const DEFINED: Use = Use { layout: aion.vk.ImageLayout.UNDEFINED, stages: COLOR.stages, access: aion.vk.AccessFlags.NONE }
 
 linear struct Composite {
@@ -23,6 +24,8 @@ linear struct Stage {
     chain: Chain
     target: Canvas
     composite: Composite
+    headers: Vec<Header>
+    top: u32
     runner: Runner
     drawing: bool
     scenes: Vec<Prepared>
@@ -32,7 +35,7 @@ fn Gpu.composite(mut gpu: Gpu) -> Composite needs { Live } fails { aion.vk.Refus
     let kind = aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
     let sets = gpu.set_layout(aion.shaders.vulkan.SCENE, kind, aion.vk.ShaderStageFlags.FRAGMENT)?
     errdefer sets.release(gpu)
-    let layout = gpu.layout([sets.raw], aion.vk.PushConstantRange {})?
+    let layout = gpu.layout([sets.raw], aion.vk.PushConstantRange { stage_flags: aion.vk.ShaderStageFlags.FRAGMENT, size: OUTPUT_BYTES })?
     errdefer layout.release(gpu)
     let pool = gpu.pool(1, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: 1 }])?
     errdefer pool.release(gpu)
@@ -58,27 +61,51 @@ fn Composite.release(move composite: Composite, gpu: Gpu) needs { Live } {
     sampler.release(gpu)
 }
 
-fn Composite.configure(
+fn Composite.adapt(
     mut composite: Composite,
     mut gpu: Gpu,
     format: aion.vk.Format,
-    scene: aion.vk.ImageView,
 ) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
-    if composite.format != format {
-        let pipeline = gpu.pipeline(composite.layout, "aion.shaders.present.present_vertex", "aion.shaders.vulkan.present_fragment", Raster {
-            inputs: []
-            attributes: []
-            constants: []
-            topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
-            depth: .Absent
-            blend: false
-            samples: aion.vk.SampleCountFlags.COUNT_1
-            format
-        })?
-        std.mem.replace(mut composite.pipeline, pipeline).release(gpu)
-        composite.format = format
-    }
-    gpu.bind_image(composite.set, composite.sampler, scene)
+    if composite.format == format { return }
+    let pipeline = gpu.pipeline(composite.layout, "aion.shaders.present.present_vertex", "aion.shaders.vulkan.present_fragment", Raster {
+        inputs: []
+        attributes: []
+        constants: []
+        topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
+        depth: .Absent
+        blend: false
+        samples: aion.vk.SampleCountFlags.COUNT_1
+        format
+    })?
+    std.mem.replace(mut composite.pipeline, pipeline).release(gpu)
+    composite.format = format
+}
+
+fn Composite.paint(
+    composite: Composite,
+    mut gpu: Gpu,
+    move work: Recording,
+    view: aion.vk.ImageView,
+    area: aion.vk.Rect2D,
+) -> Recording needs { Live } {
+    let output = aion.vk.RenderingAttachmentInfo.place([aion.vk.RenderingAttachmentInfo {
+        image_view: view
+        image_layout: COLOR.layout
+        load_op: aion.vk.AttachmentLoadOp.DONT_CARE
+        store_op: aion.vk.AttachmentStoreOp.STORE
+    }], mut gpu.stack)
+    let pass = work.begin(composite.layout, area, output, aion.vk.RenderingAttachmentInfo.Ref {})
+    pass.view(aion.vk.Viewport {
+        y: area.offset.y.to_f32()
+        width: area.extent.width.to_f32()
+        height: area.extent.height.to_f32()
+        max_depth: 1.0
+    })
+    pass.use(composite.pipeline)
+    pass.show(composite.set)
+    pass.push(aion.vk.ShaderStageFlags.FRAGMENT, [area.offset.y.to_u32()])
+    pass.draw(3, 1, 0)
+    pass.end()
 }
 
 fn Stage.open(native: Native) -> Stage needs { Live, aion.build.Kind, std.sys.Stdio } fails { Error } {
@@ -94,13 +121,14 @@ fn Gpu.stage(move gpu: Gpu, move display: Display) -> Stage needs { Live } fails
     let composite = gpu.composite()?
     errdefer composite.release(gpu)
     let runner = gpu.runner()?
-    Stage { chain, target: Canvas.empty(), composite, runner, drawing: false, scenes: Vec.new_linear(), gpu }
+    Stage { chain, target: Canvas.empty(), composite, headers: Vec.new_linear(), top: 0, runner, drawing: false, scenes: Vec.new_linear(), gpu }
 }
 
 fn Stage.release(move stage: Stage) needs { Live } {
-    let Stage { gpu, chain, target, composite, runner, scenes, .. } = stage
+    let Stage { gpu, chain, target, composite, headers, runner, scenes, .. } = stage
     let _ = gpu.idle()
     scenes.drain_with() { move old => old.release(gpu) }
+    headers.drain_with() { move header => header.release(gpu) }
     composite.release(gpu)
     target.release(gpu)
     chain.release(gpu)
@@ -144,17 +172,25 @@ fn Stage.adopt(mut stage: Stage, serial: u64) needs { Live } fails { aion.vk.Ref
 fn Stage.configure(
     mut stage: Stage,
     size: (u32, u32),
+    top: u32,
     request: aion.present.VSync,
     setup: Setup,
 ) -> Configuration needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
     let plan = stage.chain.configure(mut stage.gpu, size, request, setup)?
-    let extent = stage.chain.swap.extent
+    let format = stage.chain.swap.format
+    stage.top = std.num.min(top, stage.chain.swap.extent.height - 1)
+    let extent = below(stage.chain.swap.extent, stage.top).extent
     if stage.target.extent.width != extent.width || stage.target.extent.height != extent.height {
         std.mem.replace(mut stage.target, Canvas.empty()).release(stage.gpu)
         let target = stage.gpu.target(extent, aion.vk.ImageUsageFlags.SAMPLED)?
         std.mem.replace(mut stage.target, target).release(stage.gpu)
     }
-    stage.composite.configure(mut stage.gpu, stage.chain.swap.format, stage.target.resolve.view)?
+    stage.composite.adapt(mut stage.gpu, format)?
+    stage.gpu.bind_image(stage.composite.set, stage.composite.sampler, stage.target.resolve.view)
+    if stage.top > 0 {
+        if stage.headers.len() == 0 { stage.headers.push_linear(stage.gpu.header()?) }
+        stage.headers[0].composite.adapt(mut stage.gpu, format)?
+    }
     Configuration {
         size: stage.extent()
         plan
@@ -173,7 +209,13 @@ fn Stage.upload(mut stage: Stage, serial: u64, frame: aion.scene.Frame) needs { 
     stage.scenes[0].scene.upload(mut stage.gpu, frame)?
 }
 
-fn Stage.extent(stage: Stage) -> (u32, u32) { (stage.chain.swap.extent.width, stage.chain.swap.extent.height) }
+fn Stage.extent(stage: Stage) -> (u32, u32) { (stage.target.extent.width, stage.target.extent.height) }
+
+fn Stage.head(mut stage: Stage, title: str, mood: Mood) needs { Live } fails { aion.vk.Refused, Error } {
+    if stage.top == 0 { return }
+    let size = (stage.chain.swap.extent.width, stage.top)
+    if !stage.headers.view_linear()[0].holds(size, mood) { stage.headers[0].write(mut stage.gpu, title, size, mood)? }
+}
 
 fn Stage.picture(stage: Stage) -> aion.vk.Image { stage.chain.swap.attachments.view_linear()[stage.chain.acquired.index.to_u64()].image }
 
@@ -184,18 +226,10 @@ fn Stage.paint(mut stage: Stage, frame: aion.scene.Frame) -> Recording needs { L
     work.barrier(stage.target.resolve.raw, color, COLOR, SAMPLED)
     work.barrier(stage.picture(), color, DEFINED, COLOR)
     let extent = stage.chain.swap.extent
-    let output = aion.vk.RenderingAttachmentInfo.place([aion.vk.RenderingAttachmentInfo {
-        image_view: stage.chain.swap.attachments.view_linear()[stage.chain.acquired.index.to_u64()].view.raw
-        image_layout: COLOR.layout
-        load_op: aion.vk.AttachmentLoadOp.DONT_CARE
-        store_op: aion.vk.AttachmentStoreOp.STORE
-    }], mut stage.gpu.stack)
-    let pass = work.begin(stage.composite.layout, extent, output, aion.vk.RenderingAttachmentInfo.Ref {})
-    pass.view(aion.vk.Viewport { width: extent.width.to_f32(), height: extent.height.to_f32(), max_depth: 1.0 })
-    pass.use(stage.composite.pipeline)
-    pass.show(stage.composite.set)
-    pass.draw(3, 1, 0)
-    pass.end()
+    let view = stage.chain.swap.attachments.view_linear()[stage.chain.acquired.index.to_u64()].view.raw
+    work = stage.composite.paint(mut stage.gpu, work, view, below(extent, stage.top))
+    if stage.top == 0 { return work }
+    stage.headers.view_linear()[0].composite.paint(mut stage.gpu, work, view, above(extent, stage.top))
 }
 
 fn Stage.submit(mut stage: Stage, move work: Recording, from: Use) needs { Live } fails { aion.vk.Refused } {

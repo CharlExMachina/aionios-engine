@@ -103,6 +103,7 @@ IDs name the capability, never a platform API, so a game asks for `upscale` and 
 | `relative_pointer` | pointer capture |
 | `present_fences` | a fence for each present |
 | `readback` | reading a presented frame back |
+| `title_bar` | `zxdg_decoration_manager_v1`, fallback `engine` |
 
 A backend records a path that provides the feature with `Capability.select` and a path that only keeps the game running with `Capability.fallback`. Either replaces an earlier selection. `CapabilityReport.record` replaces an earlier record with the same ID in place, so a re-probe after an output change keeps the order. `CapabilityReport.unmet` lists required features that have no path or only a fallback, whatever the fallback is called; a record needs both `satisfied` and a selected path to count. A host exits cleanly with their reasons. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. Every field is required when a record is read from JSON.
 
