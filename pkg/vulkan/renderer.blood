@@ -33,15 +33,9 @@ linear struct Renderer {
     commands: Commands
     slates: Vec<Slate>
     current: u64
-}
-
-struct Configuration {
-    size: (u32, u32)
-    plan: aion.present.Plan
-    name: str
-    timestamps: bool
-    present_fences: bool
-    transfer: bool
+    title: str
+    headers: Vec<Header>
+    top: u32
 }
 
 struct Offered {
@@ -58,11 +52,12 @@ struct Submission {
 
 fn Renderer.open(
     native: Native,
+    title: str,
     vertices: [Vertex],
     lighting: Lighting,
 ) -> Renderer needs { Live, Gauge } fails { Error } {
     let (gpu, display) = Display.open(native)?
-    try { gpu.renderer(display, vertices, lighting)? } catch {
+    try { gpu.renderer(display, title, vertices, lighting)? } catch {
         aion.vk.Refused { command, status } => fail Error.refused(command, status),
         _ => ?,
     }
@@ -71,6 +66,7 @@ fn Renderer.open(
 fn Gpu.renderer(
     move gpu: Gpu,
     move display: Display,
+    title: str,
     vertices: [Vertex],
     lighting: Lighting,
 ) -> Renderer needs { Live, Gauge } fails { aion.vk.Refused, Error } {
@@ -100,6 +96,9 @@ fn Gpu.renderer(
         commands
         slates
         current: 0
+        title: title.clone()
+        headers: Vec.new_linear()
+        top: 0
         gpu
     }
 }
@@ -124,8 +123,9 @@ fn wipe(move slates: Vec<Slate>, gpu: Gpu) needs { Live } {
 }
 
 fn Renderer.release(move renderer: Renderer) needs { Live } {
-    let Renderer { gpu, chain, depth, pipeline, layout, mesh, commands, slates, .. } = renderer
+    let Renderer { gpu, chain, depth, pipeline, layout, mesh, commands, slates, headers, .. } = renderer
     let _ = gpu.idle()
+    headers.drain_with() { move header => header.release(gpu) }
     wipe(slates, gpu)
     commands.release(gpu)
     mesh.release(gpu)
@@ -139,10 +139,11 @@ fn Renderer.release(move renderer: Renderer) needs { Live } {
 fn Renderer.configure(
     mut r: Renderer,
     size: (u32, u32),
+    top: u32,
     request: aion.present.VSync,
     setup: Setup,
 ) -> Configuration needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
-    let plan = r.chain.configure(mut r.gpu, size, request, setup)?
+    let plan = r.chain.configure(mut r.gpu, size, request, setup, .Standard)?
     let extent = r.chain.swap.extent
     if r.extent.width != extent.width || r.extent.height != extent.height {
         std.mem.replace(mut r.depth, Image.empty()).release(r.gpu)
@@ -153,19 +154,25 @@ fn Renderer.configure(
         std.mem.replace(mut r.depth, depth).release(r.gpu)
         r.extent = extent
     }
-    let format = r.chain.swap.format
+    let format = r.chain.swap.palette.format
     if r.format != format {
         let pipeline = r.gpu.meshes(r.layout, r.lighting, format)?
         std.mem.replace(mut r.pipeline, pipeline).release(r.gpu)
         r.format = format
     }
+    r.top = std.num.min(top, extent.height - 1)
+    if r.top > 0 {
+        if r.headers.len() == 0 { r.headers.push_linear(r.gpu.header()?) }
+        r.headers[0].composite.adapt(mut r.gpu, format)?
+    }
     Configuration {
-        size: (extent.width, extent.height)
+        size: (extent.width, extent.height - r.top)
         plan
         name: r.gpu.name.clone()
         timestamps: r.slates.view_linear().all({ s => s.queries.raw != 0 })
         present_fences: r.chain.display.present_fences
         transfer: r.chain.swap.transfer
+        deep: r.chain.swap.palette.deep
     }
 }
 
@@ -215,11 +222,19 @@ fn Renderer.timing(mut r: Renderer) -> Option<aion.present.FrameTime> needs { Li
     let (queries, timed) = (slate.queries, slate.timed)
     r.slates[r.current].timed = .None
     let .Some(frame) = timed else { return .None }
-    Gauge.read(r.gpu, queries, frame)?
+    let time = aion.present.FrameTime.new()
+    if Gauge.read(r.gpu, queries, frame, mut time)? { .Some(time) } else { .None }
 }
 
 fn Renderer.picture(r: Renderer) -> aion.vk.Image {
     r.chain.swap.attachments.view_linear()[r.chain.acquired.index.to_u64()].image
+}
+
+fn Renderer.head(mut r: Renderer, mood: Mood) needs { Live } fails { aion.vk.Refused, Error } {
+    let size = (r.extent.width, r.top)
+    if r.top == 0 || r.headers.view_linear()[0].holds(size, mood) { return }
+    let _ = r.gpu.idle()
+    r.headers[0].write(mut r.gpu, r.title, size, mood)?
 }
 
 fn Renderer.paint(mut r: Renderer, target: Target) -> Recording needs { Live, Gauge } fails { aion.vk.Refused, Error } {
@@ -232,17 +247,18 @@ fn Renderer.paint(mut r: Renderer, target: Target) -> Recording needs { Live, Ga
     Gauge.start(work, queries)
     work.barrier(r.picture(), mips(aion.vk.ImageAspectFlags.COLOR, 0, 1), DEFINED, COLOR)
     work.barrier(r.depth.raw, mips(aion.vk.ImageAspectFlags.DEPTH, 0, 1), REUSED_DEPTH, DEPTH_USE)
-    let extent = r.extent
+    let area = below(r.extent, r.top)
+    let view = r.chain.swap.attachments.view_linear()[r.chain.acquired.index.to_u64()].view.raw
     let light = aion.vk.RenderingAttachmentInfo.place([aion.vk.RenderingAttachmentInfo {
-        image_view: r.chain.swap.attachments.view_linear()[r.chain.acquired.index.to_u64()].view.raw
+        image_view: view
         image_layout: COLOR.layout
         load_op: aion.vk.AttachmentLoadOp.CLEAR
         store_op: aion.vk.AttachmentStoreOp.STORE
         clear_value: clear_color(target.clear)
     }], mut r.gpu.stack)
     let depth = r.depth.cleared(mut r.gpu.stack)
-    let pass = work.begin(r.layout, extent, light, depth)
-    pass.view(upward(extent))
+    let pass = work.begin(r.layout, area, light, depth)
+    pass.view(upward(area))
     pass.use(r.pipeline)
     pass.stream(0, r.mesh.raw, 0)
     pass.stream(1, stream, 0)
@@ -252,6 +268,7 @@ fn Renderer.paint(mut r: Renderer, target: Target) -> Recording needs { Live, Ga
         pass.draw(corners, draw.count, draw.first)
     }
     work = pass.end()
+    if r.top > 0 { work = r.headers.view_linear()[0].composite.paint(mut r.gpu, work, view, above(r.extent, r.top), aion.color.View.SDR) }
     Gauge.stop(work, queries)
     work
 }
@@ -274,7 +291,9 @@ fn Renderer.draw(
     mut r: Renderer,
     target: Target,
     frame: u64,
+    mood: Mood,
 ) -> Submission needs { Live, Gauge } fails { aion.vk.Refused, Error } {
+    r.head(mood)?
     let work = r.paint(target)?
     let reconfigure = r.show(work, COLOR, frame)?
     r.turn()
@@ -285,8 +304,11 @@ fn Renderer.film(
     mut r: Renderer,
     target: Target,
     frame: u64,
+    mood: Mood,
+    top: u32,
 ) -> Submission needs { Live, Gauge, aion.build.Dev } fails { aion.vk.Refused, Error } {
     aion.build.Dev.only()
+    r.head(mood)?
     if !r.chain.swap.transfer { fail Error.ReadbackUnavailable }
     let pixels = r.gpu.readback(r.extent.width.to_u64() * r.extent.height.to_u64() * 4)?
     defer pixels.release(r.gpu)
@@ -299,6 +321,6 @@ fn Renderer.film(
     r.gpu.wait(r.slates.view_linear()[r.current].done)?
     let timing = r.timing()?
     r.turn()
-    let rgba = pixels.rgba(r.format)
-    Submission { reconfigure, readback: .Some(Readback { frame, size: (r.extent.width, r.extent.height), rgba }), timing }
+    let readback = pixels.picture(frame, r.format, below(r.extent, top), aion.color.View.SDR)
+    Submission { reconfigure, readback: .Some(readback), timing }
 }

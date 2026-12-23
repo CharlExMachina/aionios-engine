@@ -128,10 +128,16 @@ These features are answered today:
 
 | Feature | macOS | Linux | Browser |
 | --- | --- | --- | --- |
-| `HdrOutput` | Yes | Always SDR, with the reason | Yes |
+| `HdrOutput` | Yes | Yes, with a [desktop and a driver](Vulkan.md#high-dynamic-range) that offer it | Yes |
 | `Vsync` | Reported | Reported | Reported |
+| `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
+| `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
+| `KeyboardLayout`, `ComposedText` | Not offered | Reported | Not offered |
+| `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
-The Vulkan host reports more of them, as its [guide](Vulkan.md) says. For any other feature the answer is that the player does not offer it.
+"Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `Readback` and `GpuTimestamps`, which [aionios profile](Profiling.md#games-on-the-engines-player) needs.
+
+The two for the keyboard are known when the window first has the keyboard, which is after the start. So a game can prefer them and read the answer, but not require them.
 
 ## What the engine writes
 

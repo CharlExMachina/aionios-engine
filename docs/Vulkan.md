@@ -8,15 +8,15 @@
 | [`Host`](../pkg/vulkan/host.blood) | A window for a game that draws one triangle mesh with many instances. Its GPU work runs on a worker |
 | [`Offscreen`](../pkg/vulkan/offscreen.blood) | Development builds only. It draws a scene frame without a window and returns linear light |
 
-Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
+Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libxkbcommon.so.0`, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
 
-A program that draws is linked to both libraries, as any C program is, and calls their functions by name. So it cannot start without them. The [starter](Player.md#the-starter-on-linux) that a game ships in front of it looks for them first and says what to install.
+A program that draws is linked to these libraries, as any C program is, and calls their functions by name. So it cannot start without them. The [starter](Player.md#the-starter-on-linux) that a game ships in front of it looks for them first and says what to install.
 
-Building needs their development files: `libvulkan-dev` and `libwayland-dev` on Debian, `vulkan-icd-loader` and `wayland` on Arch, `vulkan-loader-devel` and `wayland-devel` on Fedora. A Vulkan command that the loader does not export by name [cannot be used](VulkanBindings.md#what-is-generated).
+Building needs their development files: `libvulkan-dev`, `libwayland-dev` and `libxkbcommon-dev` on Debian, `vulkan-icd-loader`, `wayland` and `libxkbcommon` on Arch, `vulkan-loader-devel`, `wayland-devel` and `libxkbcommon-devel` on Fedora. A Vulkan command that the loader does not export by name [cannot be used](VulkanBindings.md#what-is-generated).
 
 ## Services
 
-A window reaches the system through the bundle `Windowing`. The entry provides it, along with the layers that differ between builds.
+The entry provides one of two bundles. Each holds the libraries of the system and the layers that differ between builds. A window also waits with `std.sys.Poll`, which the entry provides from the standard library. A game on [the engine's player](Player.md#native-programs) puts `aion.vulkan.player.Stage` inside it and opens no window itself.
 
 | Bundle | For |
 | --- | --- |
@@ -28,7 +28,7 @@ The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Sh
 ## Scene window
 
 ```blood
-let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720))?
+let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720), aion.present.Preferences.default())?
 defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
@@ -50,9 +50,86 @@ while running {
 
 When the device or the surface is lost, `wait` or `present` fails with `DeviceLost` or `SurfaceLost` and the tokens are spent. Call `prepare` again to rebuild. The window stays open.
 
-The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's SDR image. The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
+The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's image in [standard colours or in HDR](#high-dynamic-range). The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
 
-A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the layers of [`aion.vulkan.player`](../pkg/vulkan/player.blood), which put the window and the offscreen stage behind the player's services.
+A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the bundle `aion.vulkan.player.Stage`. The [layers](../pkg/vulkan/layers.blood) in it put the window and the offscreen stage behind the player's services.
+
+## Scaled displays
+
+A window is opened with a size in points, and the desktop's scale says how many pixels a point has. The picture always has the pixels that its place on the display covers, so nothing stretches it. `size` returns pixels. At a scale of 1.25 a window of 1280 by 720 points draws 1600 by 900 pixels.
+
+| The compositor offers | Scale of the picture |
+| --- | --- |
+| `wp_fractional_scale_v1` and `wp_viewporter` | The display's exact scale |
+| Neither, or only one of them | The next whole scale, through `wl_surface.set_buffer_scale`. The compositor shrinks the picture when the display's scale lies between two whole ones |
+
+Without the exact scale, the compositor names the whole one from version 6 of `wl_compositor` on. An older compositor does not, and the window takes the largest scale of the displays it is on.
+
+When the scale changes or the window moves to a display with another one, the next picture has the new size. The compositor learns the scale in the same commit as that picture.
+
+## High dynamic range
+
+`SceneWindow.open` takes the game's [wishes](Game.md#wishes-and-answers). It asks for HDR unless the wish for `HdrOutput` is `.Off`. `Host` stays in standard colours. With HDR, light above the reference white of the desktop looks brighter than white, up to what the display can show.
+
+The window talks to the compositor through `wp_color_management_v1`. It asks which range the display has, applies the [common rule](Present.md#hdr-output-selection) and describes its own picture: PQ codes with BT.2020 primaries, the desktop's reference white, the primaries of sRGB as the colours that occur, and the brightest light of the picture. The Vulkan surface uses `VK_COLOR_SPACE_PASS_THROUGH_EXT`, so the driver adds no description of its own. The picture has ten bits per colour then, and eight in standard colours. The engine's title bar goes through the same encoding.
+
+A compositor that is not told the brightest light has to expect 10,000 cd/m² and can darken the picture to make room for it. The driver's own path, a swapchain in `HDR10_ST2084`, needs `vkSetHdrMetadataEXT` to tell it. The Vulkan loader exports no such function, and the [rules](../AGENTS.md) allow no call through an address. The window therefore does not use that path.
+
+The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
+
+The window makes its swapchain when it knows the range, so the first picture is already right and a game that requires HDR stops before it draws. The range and the size both come with the compositor's first messages.
+
+| Missing | What happens |
+| --- | --- |
+| `wp_color_management_v1`, or PQ and BT.2020 in it | Standard colours |
+| A ten-bit and an eight-bit format with `VK_COLOR_SPACE_PASS_THROUGH_EXT` | Standard colours |
+| A display with more range than its reference white | Standard colours |
+| `set_luminances` in the compositor | HDR with a reference white of 203 cd/m², which PQ implies |
+| `set_mastering_display_primaries` in the compositor | HDR. The compositor learns only the brightest light |
+
+The tests cover the negotiation and compare the codes that the GPU writes with the reference transform. The window has also run in a private GNOME 51 whose debug switch turned HDR on and off, without a message from the validation layer or the compositor. Nobody has looked at it on an HDR display yet.
+
+## Title bar
+
+KDE Plasma and most compositors draw the title bar. GNOME and Weston draw none, so there the window draws a plain one itself, with the title and a button that closes. It is 32 points high and stands above the picture of the game, which keeps the size that the game asked for. In full screen the bar is gone.
+
+| Pointer | Effect |
+| --- | --- |
+| Pressed on the bar | Moves the window |
+| Pressed within 6 points of an edge, or near a corner | Resizes the window. A maximised window has no such edges |
+| Pressed and released on the cross | Quits, as `WindowEvent.Quit` |
+
+The compositor carries out the move and the resize. The game sees none of these presses. Where the compositor offers `wp_cursor_shape_v1`, the pointer shows the direction at an edge.
+
+`zxdg_decoration_manager_v1` decides who draws. The window asks for the compositor's bar and draws its own when the protocol is missing or the compositor answers that the window must do it, also while the game runs. The bar is a picture made on the CPU when its size, the focus or the state of the button changes, and one more draw for each frame. A window that the compositor frames makes neither.
+
+## Keys of the window
+
+The window answers these keys itself. The game sees neither the press nor the release, and holding a key does nothing more.
+
+| Key | Effect |
+| --- | --- |
+| F11, or Alt and Return | Fills the display, and returns to the window |
+| Control and Q | Quits, as the close button does |
+| F8 | Changes [VSync](#display-schedule) |
+
+`SceneWindow` passes full screen on as `WindowEvent.Fullscreen` and the player answers with `Windows.toggle_fullscreen`. `Host` does it alone, and `set_fullscreen` lets the game ask for it as well. When the desktop fills the display or ends it, the next press does the opposite.
+
+## Typed text
+
+`WindowEvent.Key` says which key was pressed and what it typed. `key` is the place on the keyboard and does not depend on the layout, so movement keys stay where they are. `text` follows the person's layout: the key that is `KeyZ` types "y" on a German keyboard.
+
+The compositor hands over its keymap, and `libxkbcommon` turns each press into text with it, with Shift, AltGr and Caps Lock. Another layout chosen while the game runs counts from the next key on. Keys that write nothing, such as Return, Escape or a letter with Control, have an empty `text`.
+
+The window reads the keymap and the Compose table when it first gets the keyboard, so neither delays the first picture. Until then the reports for `KeyboardLayout` and `ComposedText` say so.
+
+Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC_CTYPE` or `LANG` names, or the person's own `~/.XCompose`. The keys of a sequence have an empty `text`, and the last one carries the character. A sequence ends when the window loses the focus.
+
+| Missing | What happens |
+| --- | --- |
+| A keymap from the compositor that can be read | The system's default layout types |
+| That one too | Keys type no text. Their places still arrive |
+| A Compose table for the locale | Dead keys type nothing. The letter after one arrives without its accent |
 
 ## Mesh host
 
@@ -101,9 +178,14 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | A monotonic presentation clock | Intervals are measured, absolute times are left out |
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
-| Server-side decoration | The compositor's default |
+| Fractional scales with a viewport | The next whole scale |
+| Timestamps on the graphics queue, development | Frames have no GPU time |
+| Server-side decoration | The window draws its own [title bar](#title-bar) |
+| The compositor's keymap | Text follows the [system's default layout](#typed-text) |
+| A Compose table for the locale | Dead keys type nothing |
+| A display, a compositor and a driver with HDR | [Standard colours](#high-dynamic-range) |
 
-A mesh host lists these in `status` with the reason for each one that is missing, except for decoration.
+Both windows list these in `status` with the reason for each one that is missing. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
 
 ## Ownership
 
@@ -130,7 +212,7 @@ These need the `Development` bundle.
 | `AION_VULKAN_PROBE=fifo` | VSync on uses FIFO alone, which no schedule chooses |
 | `AION_VULKAN_PROBE=callback-fifo` | VSync on uses FIFO and waits for a frame callback, as it does without Mailbox |
 
-`Host.metrics` returns counters and the last samples. `Target.readback` asks for the pixels of a frame and `Host.take_readback` returns them. `SceneWindow.capture` presents a frame and returns its pixels. Leave readback off while comparing pacing.
+`Host.metrics` returns counters and the last samples. `Target.readback` asks for the pixels of a frame and `Host.take_readback` returns them. `SceneWindow.capture` presents a frame and returns its pixels. Leave readback off while comparing pacing. Both windows time each frame on the GPU. The player's window gives the times to [`aionios profile`](Profiling.md#games-on-the-engines-player).
 
 To compare settings, use the same scene and inputs and match records by frame number. [Timing](Present.md#timing) explains the fields. The interval between two shown frames comes from the compositor's clock, and a change of output or size starts a new series. A callback, a submission count or a fence does not prove that a frame reached the screen.
 
@@ -149,7 +231,7 @@ When no image is free, the renderer commits the surface once more to get a callb
 `blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
 
 ```sh
-sudo apt-get install clang lld libvulkan-dev libwayland-dev libasound2-dev \
+sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev \
     mesa-vulkan-drivers vulkan-validationlayers weston
 blood pkg fetch
 blood test pkg/vulkan
@@ -157,7 +239,7 @@ blood test pkg/vulkan
 
 `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
-The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. Each Wayland protocol is also tested against [a small compositor](../pkg/vulkan/fake_tests.blood) in Blood, which speaks the protocol to the real `libwayland-client`, offers what a test names and writes down what the window asks for. It shows nothing. The tests of typed text bring small German, French and US keymaps and a Compose table of their own, so they do not depend on what the machine has installed. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. Weston without a screen tells its times in `CLOCK_MONOTONIC_RAW`, but Mesa asks it to show each picture at a time in `CLOCK_MONOTONIC`. The two drift apart while a machine stays on, so each picture would wait for the difference. The tests set `MESA_VK_WSI_DEBUG=nowlts`, and Mesa then asks for no times. GNOME and KDE tell their times in `CLOCK_MONOTONIC`. Weston also forgets a request to leave full screen that comes before the first full screen picture is on the display, so the tests wait until it is shown. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
 [The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 
