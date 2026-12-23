@@ -57,7 +57,7 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.screen.Windows` | `aion.player.metal.Shown(theater.windows())` | `aion.vulkan.player.Shown(theater.windows())` |
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched(theater.windows())` | `aion.vulkan.player.Watched(theater.windows())` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
-| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack.lines())` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack)` |
 
 A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
 
@@ -75,7 +75,23 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
 }
 ```
 
-On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, and `aion.player.speakers.Wired`. `aion.vulkan.player.Theater` and `aion.player.speakers.Rack` are the holders. A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, `std.tasks.PoolTasks`, and the layers for `Renderer`, `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+
+```blood
+let desk = aion.player.speakers.Stream.desk()
+defer aion.player.speakers.Stream.clear(desk)
+scope {
+    let sound = fork { aion.player.speakers.Stream.work(desk) }
+    defer sound.join_ok()
+    let rack = aion.player.speakers.Rack.new(desk)
+    defer rack.close()
+    provide { aion.vulkan.player.Shown(theater.windows()), aion.player.speakers.Piped(rack) } {
+        aion.player.native.run(scenes, stage, std.os.args())
+    }
+}
+```
+
+A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, `std.tasks.PoolTasks`, and the layers for `Renderer`, `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
@@ -93,5 +109,5 @@ A turn waits for input, the display or a control connection, applies the input, 
 
 - On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
 - A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
-- On Linux, the thread that advances the scene also writes to ALSA's `default` device, which never makes it wait. Samples that do not fit stay in a queue of 24 blocks until the next tick. An underrun is recovered once. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
+- On Linux, a thread of its own writes to ALSA's `default` device and may wait for it. The thread that advances the scene only puts blocks into a queue of 24, so a device that blocks or was suspended never holds up a frame, and a slow frame is bridged by what is queued. An underrun is recovered once. When the player ends, the thread first plays what is queued. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
 - Without a working device the player prints the reason once and goes on without sound.
