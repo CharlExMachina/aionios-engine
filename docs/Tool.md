@@ -1,10 +1,10 @@
 # The aionios tool
 
-`aionios` is the one program a person installs. It packages a game for the browser, runs experiments, opens scenes, records and renders takes and measures GPU budgets. `aionios --help` lists the commands, and each module has its own `--help`.
+`aionios` is the one program a person installs. It writes, builds and packages a game for macOS, Linux and the browser, runs experiments, opens scenes, records and renders takes and measures GPU budgets. `aionios --help` lists the commands, and each module has its own `--help`.
 
 | Command | Module | Guide |
 | --- | --- | --- |
-| `aionios web build` | `aion.web.build` | [Browser player](WebPlayer.md) |
+| `aionios run`, `aionios build` | `aion.game.build` | [Make a game](Game.md) |
 | `aionios experiments` | `aion.experiments` | [Experiments](Experiments.md) |
 | `aionios scenes`, `aionios play`, `aionios capture` | `aion.movie` | [Record and render gameplay](Capture.md) |
 | `aionios profile` | `aion.profile` | [GPU frame budgets](Profiling.md) |

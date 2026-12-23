@@ -1,6 +1,6 @@
 # Fatal path
 
-When a game that a player launched dies, the player sees why and the developer gets a log. [aion.fatal](../pkg/fatal/package.blood) does this on macOS and on Linux, and [the page](WebPlayer.md#when-the-game-stops) does it in a browser, the way a crash reporter in a commercial engine does. A native game calls it in two places in its `main`, and the lines are the same on both systems:
+When a game that a player launched dies, the player sees why and the developer gets a log. [aion.fatal](../pkg/fatal/package.blood) does this on macOS and on Linux, and [the page](WebPlayer.md#when-the-game-stops) does it in a browser, the way a crash reporter in a commercial engine does. [The program that `aionios` writes](Game.md#what-the-engine-writes) calls it in two places in its `main`. A program of your own does the same, and the lines are equal on both systems:
 
 ```blood
 pub fn main() -> u8 needs { Machine } fails { aion.objc.OffMainThread } {
@@ -14,7 +14,7 @@ pub fn main() -> u8 needs { Machine } fails { aion.objc.OffMainThread } {
 
 `guard` comes before any other line of the game, because nothing of the engine runs before a Blood `main`. So asset loading is covered too, and [the packaging scan](#guard) refuses a player that never calls it. `stopped` writes a failure as `Error: <its text>` on standard error and gives exit code 1. A failure that leaves `main` by itself also exits 1, but Blood prints the value's structure and not its text, so the player gets no cause. A development build provides `aion.fatal.Debug` instead of `aion.fatal.Live`. [Taking the engine by Git](Packages.md#what-a-game-writes) lists what the game's manifest grants. `Debug` also provides the watch that recognises a driven offscreen run, through the service `aion.build.Driver`; `Live` provides `Driver.Off`.
 
-A game for the browser writes nothing. It has no `main`: the engine's packager writes the program, and the page's script is what stays when the program is gone.
+A game that is [one library](Game.md) writes nothing, on any system. In a browser no program has a `main`, and the page's script is what stays when the program is gone.
 
 ## What each platform gives
 
