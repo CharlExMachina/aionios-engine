@@ -1,0 +1,301 @@
+namespace aion.project
+
+const PIN: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const BUILD: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const TOOLCHAINS: str = "/home/me/.local/share/aionios/toolchains"
+const LOG: str = "/calls.log"
+
+@derive(Copy, Eq)
+enum Fault { None, Build, Old }
+
+priv fn note(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move log)
+    std.sys.Fs.write_all(log, "$line\n")?
+}
+
+priv layer Machine(fault: Fault, me: str, log: str): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        note(log, "${std.path.file_name(command.program) ?? ""} ${std.text.join(command.args, " ")}")?
+        let code: u8 = 0
+        let first = command.args[0]
+        if first == "checkout" && !(fault is .Old) {
+            std.sys.Fs.make_dir_all(std.path.join(command.cwd, "pkg/project"))?
+            std.sys.write_text(std.path.join(command.cwd, "workspace.blood"), "")?
+        }
+        if first == "build" {
+            let stamp = std.sys.Fs.read(std.path.join(command.cwd, STAMP))?
+            std.sys.Fs.write(command.args[command.args.len() - 1], stamp)?
+            if fault is .Build { code = 101 }
+        }
+        std.sys.Output { status: .Code(code), stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { me.clone() }
+    fn pid() -> u32 { 7 }
+    fn kill(_pid: u64, _signal: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv layer Watched: Handover needs { std.sys.Fs } {
+    fn replace(program: str) -> std.os.Errno {
+        let noted = try note(LOG, "pinned $program")
+        std.os.Errno { code: if noted.is_ok() { std.os.EACCES } else { std.os.EIO } }
+    }
+}
+
+priv fn program(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    std.sys.Fs.close(move file)?
+}
+
+priv fn pinned(bin: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in bin { program("$TOOLCHAINS/$PIN/bin/$name")? }
+}
+
+priv fn manifest_of(project: str, pin: str) -> str {
+    "{\"schema\": 1, \"project\": \"$project\", \"modules\": {}, \"toolchain\": {\"revision\": \"$pin\"}}"
+}
+
+priv fn game(tools: [str]) needs { std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/me")
+    std.sys.Env.Test.set("PATH", "/tools")
+    for path in tools { program(path)? }
+    std.sys.Fs.make_dir_all("/game/subdir")?
+    std.sys.write_text("/game/aionios.json", manifest_of("Pinned", PIN))?
+    std.sys.write_text(LOG, "")?
+}
+
+priv fn calls() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(LOG)?.lines()
+}
+
+priv fn built() -> Vec<str> {
+    let bin = "$TOOLCHAINS/$PIN.partial/bin"
+    [
+        "git init --quiet",
+        "git fetch --quiet --depth 1 $REPOSITORY $PIN",
+        "git checkout --quiet --detach FETCH_HEAD",
+        "blood pkg fetch",
+        "blood build aion.cli.main --release -o $bin/aionios",
+        "blood build aion.check.main --release -o $bin/aion-check",
+    ]
+}
+
+priv fn announcement() -> str { "aionios: installing the pinned Aionios $PIN into $TOOLCHAINS/$PIN\n" }
+
+priv fn refusal(start: str) -> str needs { Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let opened = try Project.discover(start, BUILD)
+    match opened {
+        .Ok(project) => "ran ${project.name} in place",
+        .Err(refused) => refused.reason,
+    }
+}
+
+priv fn assert_no_partial() needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    assert !std.sys.Fs.exists("$TOOLCHAINS/$PIN.partial")?
+}
+
+const BOTH: [str; 2] = ["/tools/git", "/tools/blood"]
+
+test "a missing pin installs both tools and then takes over" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game(BOTH)?
+        provide { Machine(.None, "/bin/aionios", LOG), Watched } { let _ = refusal("/game/subdir") }
+        let expected = built()
+        expected.push("pinned $TOOLCHAINS/$PIN/bin/aionios")
+        assert calls()? == expected
+        assert std.sys.Stdio.Capture.stderr_text()? == announcement()
+        for name in [CLI, CHECKER] {
+            assert std.sys.Fs.read_text("$TOOLCHAINS/$PIN/bin/$name")? == stamped(PIN)
+        }
+        assert !std.sys.Fs.exists("$TOOLCHAINS/$PIN/source")?
+        assert_no_partial()?
+    }
+}
+
+test "the installer stamps the same file this package reads its revision from" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text(STAMP)? == stamped(REVISION)
+    }
+}
+
+test "a pin that is present takes over without an install" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game([])?
+        pinned([CLI, CHECKER])?
+        let refused = provide { Machine(.None, "/bin/aionios", LOG), Watched } { refusal("/game/subdir") }
+        assert refused.starts_with("cannot start the installed Aionios revision: ")
+        assert calls()? == ["pinned $TOOLCHAINS/$PIN/bin/aionios"]
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "a pin that is this build runs in place" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game([])?
+        provide { Machine(.None, "/bin/aionios", LOG), Watched } {
+            assert Project.discover("/game/subdir", PIN)?.root == "/game"
+        }
+        assert calls()?.is_empty()
+    }
+}
+
+test "a failed install leaves no toolchain" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game(BOTH)?
+        let refused = provide { Machine(.Build, "/bin/aionios", LOG), Watched } { refusal("/game/subdir") }
+        assert refused == "installing Aionios $PIN failed: `/tools/blood build aion.cli.main --release -o $TOOLCHAINS/$PIN.partial/bin/aionios` exited with exit status: 101"
+        assert calls()? == built().slice(0, 5)
+        assert !std.sys.Fs.exists("$TOOLCHAINS/$PIN")?
+        assert_no_partial()?
+    }
+}
+
+test "without Blood or Git the refusal says how to install them" {
+    for (tools, needle) in [
+        (["/tools/git"], "needs Blood, which is neither on PATH nor in /home/me/.blood/bin. Install Blood with `$SETUP`"),
+        (["/tools/blood"], "needs Git, which is not on PATH. Install Git"),
+    ] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            game(tools)?
+            let refused = provide { Machine(.None, "/bin/aionios", LOG), Watched } { refusal("/game/subdir") }
+            assert refused.contains(needle)
+            assert calls()?.is_empty()
+            assert !std.sys.Fs.exists("$TOOLCHAINS/$PIN")?
+            assert_no_partial()?
+        }
+    }
+}
+
+test "Blood in the home folder serves when PATH has none" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game(["/tools/git", "/home/me/.blood/bin/blood"])?
+        provide { Machine(.None, "/bin/aionios", LOG), Watched } { let _ = refusal("/game/subdir") }
+        assert is_file("$TOOLCHAINS/$PIN/bin/$CLI")
+    }
+}
+
+test "a revision from before Blood is refused by name" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game(BOTH)?
+        let refused = provide { Machine(.Old, "/bin/aionios", LOG), Watched } { refusal("/game/subdir") }
+        assert refused.starts_with("Aionios $PIN is from before the engine was written in Blood")
+        assert calls()? == built().slice(0, 3)
+        assert !std.sys.Fs.exists("$TOOLCHAINS/$PIN")?
+        assert_no_partial()?
+    }
+}
+
+test "an installed tool of another revision never takes over from itself" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game([])?
+        pinned([CLI, CHECKER])?
+        let me = "$TOOLCHAINS/$PIN/bin/aionios"
+        let refused = provide { Machine(.None, me, LOG), Watched } { refusal("/game/subdir") }
+        assert refused == "$me is Aionios $BUILD, not the pinned $PIN. Remove $TOOLCHAINS/$PIN and run the command again to reinstall the pin"
+        assert calls()?.is_empty()
+    }
+}
+
+test "a pin without the checker still takes over" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game([])?
+        pinned([CLI])?
+        provide { Machine(.None, "/bin/aionios", LOG), Watched } { let _ = refusal("/game/subdir") }
+        assert calls()? == ["pinned $TOOLCHAINS/$PIN/bin/aionios"]
+        assert !is_file("$TOOLCHAINS/$PIN/bin/$CHECKER")
+    }
+}
+
+test "asking for the tools completes a pin without the checker" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game(BOTH)?
+        pinned([CLI])?
+        provide { Machine(.None, "/bin/aionios", LOG) } { assert tools("/game/subdir")? == "$TOOLCHAINS/$PIN/bin" }
+        assert calls()? == built()
+        for name in [CLI, CHECKER] { assert is_file("$TOOLCHAINS/$PIN/bin/$name") }
+        assert_no_partial()?
+    }
+}
+
+test "an interrupted install is cleared before the next" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game(BOTH)?
+        program("$TOOLCHAINS/$PIN.partial/bin/aionios")?
+        std.sys.write_text("$TOOLCHAINS/$PIN.partial/interrupted", "")?
+        provide { Machine(.None, "/bin/aionios", LOG), Watched } { let _ = refusal("/game/subdir") }
+        assert is_file("$TOOLCHAINS/$PIN/bin/$CLI")
+        assert !std.sys.Fs.exists("$TOOLCHAINS/$PIN/interrupted")?
+        assert_no_partial()?
+    }
+}
+
+test "unknown commands go to the pin of the project they name" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game([])?
+        pinned([CLI, CHECKER])?
+        provide { Machine(.None, "/bin/aionios", LOG), Watched } {
+            for args in [["later-command", "--project", "/game/subdir"], ["later-command", "--project=/game", "x"]] {
+                let left = try forward(args, BUILD)
+                assert left.is_err()
+            }
+            assert calls()?.len() == 2
+            forward(["later-command", "--project", "/home"], BUILD)?
+            assert calls()?.len() == 2
+        }
+    }
+}
+
+test "the tools of a project come only from a pin" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        game([])?
+        std.sys.write_text("/game/aionios.json", "{\"schema\": 1, \"project\": \"Loose\", \"modules\": {}}")?
+        provide { Machine(.None, "/bin/aionios", LOG) } {
+            for (place, needle) in [("/game", "/game/aionios.json pins no Aionios revision"), ("/tools", "Use --project DIR")] {
+                std.sys.Fs.make_dir_all(place)?
+                let found = try tools(place)
+                assert found is .Err(refused) && refused.reason.contains(needle)
+            }
+        }
+    }
+}
+
+priv layer Bell(announced: std.sync.Latch): std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(_line: str) { announced.count_down() }
+    ..
+}
+
+priv fn ask(place: str, env: std.sys.EnvMap, announced: std.sync.Latch) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    provide { std.sys.Env.Fixed(env.clone()), Machine(.None, "/bin/aionios", std.path.join(place, "calls.log")), Bell(announced) } {
+        tools(std.path.join(place, "game"))?
+    }
+}
+
+priv fn release(held: std.os.Fd, announced: std.sync.Latch) needs { std.sys.Fs } fails { std.sys.IoError } {
+    announced.wait()
+    std.sys.Fs.lock(held, .Unlock)?
+}
+
+test "concurrent requests for one pin install it once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("toolchain-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let place = std.sys.Fs.resolve(dir.path())?
+        for name in ["git", "blood"] { program(std.path.join(place, "tools/$name"))? }
+        std.sys.Fs.make_dir_all(std.path.join(place, "game"))?
+        std.sys.write_text(std.path.join(place, "game/aionios.json"), manifest_of("Pinned", PIN))?
+        let toolchains = std.path.join(place, ".local/share/aionios/toolchains")
+        std.sys.Fs.make_dir_all(toolchains)?
+        let env = std.sys.EnvMap.from([("HOME", place.clone()), ("PATH", std.path.join(place, "tools"))])?
+        let announced = std.sync.Latch.new(2)
+        let held = std.sys.Fs.open(std.path.join(toolchains, "$PIN.lock"), .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move held)
+        std.sys.Fs.lock(held, .Exclusive)?
+        let (first, second, _) = all { ask(place, env, announced)?, ask(place, env, announced)?, release(held, announced)? }
+        assert [first, second] == [std.path.join(toolchains, "$PIN/bin"), std.path.join(toolchains, "$PIN/bin")]
+        assert std.sys.Fs.read_text(std.path.join(place, "calls.log"))?.lines().len() == built().len()
+        assert !std.sys.Fs.exists(std.path.join(toolchains, "$PIN.partial"))?
+    }
+}
