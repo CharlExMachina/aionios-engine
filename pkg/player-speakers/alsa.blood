@@ -2,10 +2,10 @@ namespace aion.player.speakers
 
 const PLAYBACK: i32 = 0
 const NEVER_WAIT: i32 = 1
+const WAIT: i32 = 0
 const INTERLEAVED: i32 = 3
 const FLOAT: i32 = 14
 const QUIET: i32 = 1
-const NO_ROOM: i64 = -11
 const BUFFER: u64 = 4 * aion.player.audio.BLOCK
 
 fn failing(act: str, code: i32) -> aion.player.audio.Refused {
@@ -36,10 +36,11 @@ fn opened(name: std.ffi.CStr) -> u64 needs { Alsa } fails { aion.player.audio.Re
     granted(Alsa.open(mut pcm, name, PLAYBACK, NEVER_WAIT), "snd_pcm_open")?
     errdefer { let _ = Alsa.close(pcm) }
     configure(pcm)?
+    granted(Alsa.set_waiting(pcm, WAIT), "snd_pcm_nonblock")?
     pcm
 }
 
-pub service Pcm {
+pub shareable service Pcm {
     priv fn open() -> u64 fails { aion.player.audio.Refused }
     priv fn write(pcm: u64, stereo: [f32]) -> i64
     priv fn recover(pcm: u64, code: i32) -> i32
@@ -57,118 +58,11 @@ pub bundle Wired = { Alsa, Pcm.Default }
 
 fn poured(pcm: u64, stereo: [f32]) -> u64 needs { Pcm } fails { aion.player.audio.Refused } {
     let written = Pcm.write(pcm, stereo)
-    if written < 0 && written != NO_ROOM {
+    if written < 0 {
         granted(Pcm.recover(pcm, written.to_i32()), "snd_pcm_recover")?
         written = Pcm.write(pcm, stereo)
     }
-    if written == NO_ROOM { return 0 }
     granted(std.num.min(written, 0).to_i32(), "snd_pcm_writei")?
     if written == 0 { fail aion.player.audio.Refused { reason: "audio device accepted no frames" } }
     written.to_u64()
-}
-
-struct Backlog {
-    blocks: Vec<aion.player.audio.Block>
-    sent: u64
-    taken: u64
-    epoch: u64
-    sink: aion.player.audio.Sink
-    stereo: Vec<f32>
-    from: u64
-    until: u64
-}
-
-fn Backlog.new() -> Backlog {
-    Backlog {
-        blocks: [aion.player.audio.Block {} for _ in 0..aion.player.audio.QUEUED],
-        sent: 0,
-        taken: 0,
-        epoch: 0,
-        sink: aion.player.audio.Sink.new(),
-        stereo: Vec.filled(2 * aion.player.audio.BLOCK, 0.0),
-        from: 0,
-        until: 0,
-    }
-}
-
-fn Backlog.full(b: Backlog) -> bool { b.sent - b.taken == aion.player.audio.QUEUED }
-
-fn Backlog.send(mut b: Backlog, epoch: u64, samples: [f32]) {
-    let at = b.sent % aion.player.audio.QUEUED
-    b.blocks[at].epoch = epoch
-    b.blocks[at].used = samples.len()
-    for i in 0..samples.len() { b.blocks[at].samples[i] = samples[i] }
-    b.sent += 1
-}
-
-fn Backlog.turn(mut b: Backlog, epoch: u64) {
-    b.epoch = epoch
-    b.taken = b.sent
-    b.from = b.until
-}
-
-fn Backlog.fill(mut b: Backlog) -> bool {
-    if b.from < b.until { return true }
-    let (epoch, sent) = (b.epoch, b.sent)
-    let blocks: view Vec<aion.player.audio.Block> = b.blocks
-    let taken = b.taken
-    let frames = b.sink.play(epoch, mut b.stereo) { mut block =>
-        if taken == sent { return false }
-        block = blocks[taken % aion.player.audio.QUEUED]
-        taken += 1
-        true
-    }
-    b.taken = taken
-    b.from = 0
-    b.until = 2 * frames
-    frames > 0
-}
-
-fn Backlog.drain(mut b: Backlog, pcm: u64) needs { Pcm } fails { aion.player.audio.Refused } {
-    while b.fill() {
-        let written = poured(pcm, b.stereo.view_of()[b.from..b.until])?
-        if written == 0 { return }
-        b.from += 2 * written
-    }
-}
-
-pub linear struct Line {
-    priv pcm: u64
-    priv backlog: Backlog
-    priv voice: Voice
-}
-
-pub fn Line.open() -> Line needs { Pcm } fails { aion.player.audio.Refused } {
-    let pcm = Pcm.open() catch { problem => fail aion.player.audio.Refused { reason: "open 48 kHz stereo output: ${problem.reason}" } }
-    Line { pcm, backlog: Backlog.new(), voice: Voice.new() }
-}
-
-pub fn Line.close(move l: Line) needs { Pcm } {
-    let Line { pcm, backlog: _backlog, voice: _voice } = move l
-    Pcm.close(pcm)
-}
-
-pub fn Line.reset(mut l: Line) { l.backlog.turn(l.voice.feed.reset()) }
-
-fn Voice.stream(
-    mut v: Voice,
-    mut backlog: Backlog,
-    pcm: u64,
-    tick: u64,
-    hz: u32,
-    events: [aion.scene.Event],
-) needs { Pcm, std.sys.Stdio } fails { aion.player.audio.Refused } {
-    let broken: Option<aion.player.audio.Refused> = .None
-    v.commit(tick, hz, events) { epoch, samples =>
-        if backlog.full() { backlog.drain(pcm) catch { problem => { broken = .Some(problem) } } }
-        if backlog.full() { return false }
-        backlog.send(epoch, samples)
-        true
-    }?
-    if broken is .Some(problem) { fail problem.clone() }
-    backlog.drain(pcm)?
-}
-
-pub fn Line.commit(mut l: Line, tick: u64, hz: u32, events: [aion.scene.Event]) needs { Pcm, std.sys.Stdio } fails { aion.player.audio.Refused } {
-    l.voice.stream(mut l.backlog, l.pcm, tick, hz, events)?
 }

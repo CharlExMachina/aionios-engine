@@ -47,7 +47,18 @@ The diary is a type parameter of `Scenes`, so a production entry holds no record
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: `develop(scenes, stage, build, words)` also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+
+A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, job)` is the only function that takes one:
+
+```blood
+match aion.player.studio.ask(scenes, std.os.args()) {
+    .Answered(code) => code,
+    .Stage(job) => aion.player.studio.develop(scenes, my.game.Stage.open()?, "my game", move job),
+}
+```
+
+`verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
@@ -57,27 +68,51 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.screen.Windows` | `aion.player.metal.Shown(theater.windows())` | `aion.vulkan.player.Shown(theater.windows())` |
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched(theater.windows())` | `aion.vulkan.player.Watched(theater.windows())` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
-| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack.lines())` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack)` |
 
 A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
-    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live } {
+    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live, std.tasks.PoolTasks } {
         let theater = aion.player.metal.Theater.new()
         defer theater.close()
         let stand = aion.player.speakers.Stand.new()
         defer stand.close()
-        provide { aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
+        provide { aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
             aion.player.native.run(scenes, stage, std.os.args())
         }
     }
 }
 ```
 
-On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, and `aion.player.speakers.Wired`. `aion.vulkan.player.Theater` and `aion.player.speakers.Rack` are the holders. A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, `std.tasks.PoolTasks`, and the layers for `Renderer`, `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
+
+On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+
+```blood
+let desk = aion.player.speakers.Stream.desk()
+defer aion.player.speakers.Stream.clear(desk)
+scope {
+    let sound = fork { aion.player.speakers.Stream.work(desk) }
+    defer sound.join_ok()
+    let rack = aion.player.speakers.Rack.new(desk)
+    defer rack.close()
+    provide { aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.speakers.Piped(rack) } {
+        aion.player.native.run(scenes, stage, std.os.args())
+    }
+}
+```
+
+A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
+
+### How a scene loads
+
+The time to open a scene goes into decoding its pictures, and one PNG cannot be split. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would. At most four pictures exist at a time, counting those the renderer still holds, and together they take at most 80 MiB. A larger one is decoded alone. macOS keeps the memory of large freed buffers with the process, so more pictures at a time would raise the peak for good.
+
+`Renderer.shrinks` says who makes the smaller levels of a texture. Vulkan answers false and scales each level from the one above on the GPU. Metal answers true: its levels hold the average of the texels they cover, rounded to a whole byte. When every side halves evenly down to one texel, [`Gpu.upload_halved`](Metal.md#textures) computes that on the GPU. For any other size the pool computes it, because the weights are fractions there and the GPU could round differently. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
 ### What a window does each turn
 
@@ -92,5 +127,6 @@ A turn waits for input, the display or a control connection, applies the input, 
 [aion.player.audio](../pkg/player-audio/mixer.blood) turns the tones of a scene's events into 48 kHz samples. The same ticks give the same samples on every system, and a movie's sound track comes from the same mixer.
 
 - On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
-- On Linux, the thread that advances the scene also writes to ALSA's `default` device, which never makes it wait. Samples that do not fit stay in a queue of 24 blocks until the next tick. An underrun is recovered once. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
+- A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
+- On Linux, a thread of its own writes to ALSA's `default` device and may wait for it. The thread that advances the scene only puts blocks into a queue of 24, so a device that blocks or was suspended never holds up a frame, and a slow frame is bridged by what is queued. An underrun is recovered once. When the player ends, the thread first plays what is queued. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
 - Without a working device the player prints the reason once and goes on without sound.
