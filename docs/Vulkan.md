@@ -129,7 +129,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | Fractional scales with a viewport | The next whole scale |
 | Server-side decoration | The compositor's default |
 
-A mesh host lists these in `status` with the reason for each one that is missing, except for decoration.
+Both windows list these in `status` with the reason for each one that is missing, except for decoration. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
 
 ## Ownership
 
