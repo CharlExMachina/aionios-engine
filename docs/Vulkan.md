@@ -69,13 +69,15 @@ When the scale changes or the window moves to a display with another one, the ne
 
 ## High dynamic range
 
-`SceneWindow.open` takes the game's wish as [`Preferences`](Present.md#hdr-output-selection). The player asks for HDR. `Host` stays in standard colours. With HDR, light above the reference white of the desktop looks brighter than white, up to what the display can show.
+`SceneWindow.open` takes the game's [wishes](Game.md#wishes-and-answers). It asks for HDR unless the wish for `HdrOutput` is `.Off`. `Host` stays in standard colours. With HDR, light above the reference white of the desktop looks brighter than white, up to what the display can show.
 
 The window talks to the compositor through `wp_color_management_v1`. It asks which range the display has, applies the [common rule](Present.md#hdr-output-selection) and describes its own picture: PQ codes with BT.2020 primaries, the desktop's reference white, the primaries of sRGB as the colours that occur, and the brightest light of the picture. The Vulkan surface uses `VK_COLOR_SPACE_PASS_THROUGH_EXT`, so the driver adds no description of its own. The picture has ten bits per colour then, and eight in standard colours. The engine's title bar goes through the same encoding.
 
 A compositor that is not told the brightest light has to expect 10,000 cd/m² and can darken the picture to make room for it. The driver's own path, a swapchain in `HDR10_ST2084`, needs `vkSetHdrMetadataEXT` to tell it. The Vulkan loader exports no such function, and the [rules](../AGENTS.md) allow no call through an address. The window therefore does not use that path.
 
-The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again.
+The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
+
+The window makes its swapchain when it knows the range, so the first picture is already right and a game that requires HDR stops before it draws. The range and the size both come with the compositor's first messages.
 
 | Missing | What happens |
 | --- | --- |
