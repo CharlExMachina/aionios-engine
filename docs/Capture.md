@@ -161,11 +161,11 @@ FFmpeg, FFprobe, MediaInfo and the player are child processes in a scope. An int
 
 ### Memory
 
-Recording passes each picture from the player to the encoder in pieces of 64 KiB. The digest, the P010 check and the linear samples read the same pieces. Measuring a movie holds one decoded picture, and the heat map keeps four bits for each pixel. The capture process therefore peaks near one and a half decoded pictures. That is about 38 MB at 3840 × 2160 and 126 MB at 7680 × 4320, on top of the encoder's and the player's own memory.
+Recording passes each picture from the player to the encoder in pieces of 64 KiB. The digest, the P010 check and the linear samples read the same pieces. Measuring a movie holds one decoded picture, and the heat map keeps four bits for each pixel. The capture process therefore peaks at about 38 MB for 3840 × 2160 and 126 MB for 7680 × 4320. The encoder and the player use their own memory beside it.
 
 ### Pictures from the GPU
 
-`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws again until two pictures in a row have equal bytes, five times at most. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md).
+`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws again until two pictures in a row have equal bytes, five times at most. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md#memory).
 
 ```blood
 let tap = aion.tap.Tap.new(gpu, scene, .P010)?
