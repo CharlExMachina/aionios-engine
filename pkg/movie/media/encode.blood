@@ -1,0 +1,62 @@
+namespace aion.movie
+
+const PICTURES: str = "pictures.tmp.mp4"
+const FALLBACK_RATE: aion.capture.Rate = aion.capture.Rate.new(60, 1) ?? aion.capture.Rate.ONE
+const TAGS_2020: str = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=limited"
+const TO_709: str =
+    "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709:range=limited"
+
+fn put_args(mut args: Vec<str>, more: [str]) { for arg in more { args.push(arg.clone()) } }
+
+fn time_scale(clock: aion.capture.Clock) -> u64 fails { aion.capture.Refused } {
+    let .Fixed { fps, duration } = clock else { return 1_000_000 }
+    let scale = fps.numerator() / aion.capture.divisor(fps.numerator(), duration[1]) * duration[1]
+    let limit = std.i32.MAX.to_u64()
+    require(scale <= limit, "MP4 time base cannot express this duration and frame rate")?
+    scale * std.num.min(1_000u64, limit / scale)
+}
+
+fn put_codec(mut args: Vec<str>, settings: aion.capture.Settings) fails { aion.capture.Refused } {
+    match settings.output.encoder {
+        "libx265" => put_args(mut args, [
+            "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-crf", "${settings.crf + 1}", "-x265-params",
+            "log-level=error:pools=4:frame-threads=3:bframes=0:rc-lookahead=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:chromaloc=1:master-display=$MASTER",
+        ]),
+        "hevc_videotoolbox" => put_args(mut args, [
+            "-c:v", "hevc_videotoolbox", "-bsf:v", "hevc_metadata=chroma_sample_loc_type=1", "-pix_fmt", "p010le", "-realtime", "0", "-b:v",
+            "${std.num.max(settings.width * settings.height * 22, 2_000_000)}",
+        ]),
+        _ => fail refuse("unknown HDR encoder"),
+    }
+    put_args(mut args, [
+        "-bf", "0", "-profile:v", "main10", "-tag:v", "hvc1", "-color_range", "tv", "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+        "-colorspace", "bt2020nc", "-chroma_sample_location", "center",
+    ])
+}
+
+priv fn raw_input(pixels: str, settings: aion.capture.Settings, filter: str) -> Vec<str> {
+    let rate = settings.fps ?? FALLBACK_RATE;
+    [
+        "-f", "rawvideo", "-pixel_format", pixels.clone(), "-video_size", "${settings.width}x${settings.height}", "-framerate", "$rate", "-i",
+        "pipe:0", "-an", "-vf", filter.clone(),
+    ]
+}
+
+fn hdr_encoder(place: str, settings: aion.capture.Settings, file: str, scale: u64) -> Worker needs { std.sys.Process } fails { aion.capture.Refused } {
+    let args = raw_input("p010le", settings, TAGS_2020)
+    put_codec(mut args, settings)?
+    put_args(mut args, ["-video_track_timescale", "$scale", "-fps_mode", "passthrough", file.clone()])
+    fed(ffmpeg(place, args))?
+}
+
+fn encoder(place: str, settings: aion.capture.Settings, clock: aion.capture.Clock) -> Worker needs { std.sys.Process } fails { aion.capture.Refused } {
+    let scale = time_scale(clock)?
+    if settings.hdr() { return hdr_encoder(place, settings, PICTURES, scale)? }
+    let args = raw_input("rgba", settings, TO_709)
+    put_args(mut args, [
+        "-c:v", "libx264", "-threads", "5", "-preset", "veryfast", "-crf", "${settings.crf}", "-x264-params",
+        "rc-lookahead=8:sync-lookahead=0:bframes=0:ref=2", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc",
+        "iec61966-2-1", "-video_track_timescale", "$scale", "-fps_mode", "passthrough", PICTURES,
+    ])
+    fed(ffmpeg(place, args))?
+}

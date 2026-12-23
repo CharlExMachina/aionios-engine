@@ -1,0 +1,61 @@
+namespace aion.movie
+
+const MAIN10_ENCODERS: [str; 2] = ["libx265", "hevc_videotoolbox"]
+const LISTING: u64 = 2_000_000
+const PROBE: str = "probe.tmp.mp4"
+const STEPS_10: [u16; 4] = [64, 509, 573, 723]
+
+fn ramp(width: u64, height: u64) -> Vec<u8> {
+    let pixels = width * height
+    let frame: Vec<u8> = Vec.with_capacity(pixels * 3)
+    for i in 0..pixels { frame.push_u16_le(STEPS_10[i * 4 / pixels] << 6) }
+    for _ in 0..pixels / 2 { frame.push_u16_le(512 << 6) }
+    frame
+}
+
+priv fn twice(mut encoding: Worker, frame: [u8]) fails { aion.capture.Refused } { for _ in 0u64..2 { encoding.write(frame)? } }
+
+priv fn probe_ramp(place: str, settings: aion.capture.Settings) needs { std.sys.Process } fails { aion.capture.Refused } {
+    let scale = if settings.fps is .Some(rate) { rate.numerator() * 1000 } else { 1_000_000 }
+    let encoding = hdr_encoder(place, settings, PROBE, scale)?
+    let (width, height) = (settings.width.to_u64(), settings.height.to_u64())
+    let frame = ramp(width, height)
+    let done = try twice(mut encoding, frame)
+    closed(move encoding, move done)?
+    let document = probed(place, PROBE)?
+    let video = listed(document, "streams", "expected HEVC Main 10 / hvc1")?.at(0) ?? .Null
+    check_hdr(video)?
+    require(says(video, "nb_frames", "2") && counts(video, "start_pts", 0), "unexpected HDR pre-roll or timestamps")?
+    let raw = output(
+        ffmpeg(place, ["-i", PROBE, "-frames:v", "1", "-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"]),
+        frame.len(),
+    )?
+    require(raw.len() == frame.len(), "short Main 10 probe")?
+    for i in 0u64..4 {
+        let expected = STEPS_10[i]
+        let code = std.bytes.load_u16_le(raw, ((2 * i + 1) * height / 8 * width + width / 2) * 2)
+        let gap = if code > expected { code - expected } else { expected - code }
+        require(gap <= 5, "PQ probe expected $expected decoded $code")?
+    }
+}
+
+fn negotiate(place: str, mut settings: aion.capture.Settings) needs { std.sys.Fs, std.sys.Process } fails { aion.capture.Refused } {
+    let names = std.text.split_whitespace(output(ffmpeg(place, ["-encoders"]), LISTING)?.into_str_lossy())
+    require(names.contains("aac"), "install FFmpeg with the AAC encoder")?
+    if !settings.hdr() { return require(names.contains("libx264"), "SDR requires the libx264 encoder")? }
+    let _ = version("mediainfo")?
+    let errors: Vec<str> = []
+    for name in MAIN10_ENCODERS {
+        if !names.contains(name) { continue }
+        settings.output.encoder = name.clone()
+        let tried = try probe_ramp(place, settings)
+        discard(beside(place, PROBE))?
+        require(!std.tasks.scope_cancelled(), CANCELLED)?
+        match tried {
+            .Ok(_) => return,
+            .Err(cause) => errors.push("$name ${cause.reason}"),
+        }
+    }
+    require(!errors.is_empty(), "HDR requires a Main 10 encoder. Install FFmpeg with libx265 or use --color sdr")?
+    fail refuse("HDR output probe failed. ${std.text.join(errors, ", ")}")
+}

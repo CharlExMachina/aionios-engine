@@ -1,0 +1,384 @@
+namespace aion.movie
+
+const LIGHT_BOXES: [u32; 4] = [kind("mdcv"), kind("clli"), kind("SmDm"), kind("CoLL")]
+const SHOWN: u64 = 4
+
+@derive(Copy)
+enum Place {
+    Config,
+    Entry,
+    Sample(u64),
+}
+
+struct Found {
+    place: Place,
+    fault: Fault,
+}
+
+struct Audit {
+    entry: Option<Node>,
+    length: u64,
+    sizes: Vec<u32>,
+    splices: Vec<Splice>,
+    faults: Vec<Found>,
+}
+
+struct Layout {
+    sizes: Vec<u64>,
+    offsets: Vec<Vec<u64>>,
+}
+
+priv fn is_light(kind: u32) -> bool { LIGHT_BOXES.any({ light => light == kind }) }
+
+fn Place.text(p: Place) -> str {
+    match p {
+        .Config => "hvcC",
+        .Entry => "sample entry",
+        .Sample(index) => "video sample $index",
+    }
+}
+
+priv fn entry_faults(entry: Node, levels: Levels) -> Vec<Fault> {
+    let faults: Vec<Fault> = []
+    for tag in TAGS {
+        let held: Option<u64> = .None
+        let count: u64 = 0
+        for i in 0..entry.children.len() {
+            if entry.children[i].kind == tag.label() {
+                held = .Some(i)
+                count += 1
+            }
+        }
+        match held {
+            .None => faults.push(.Absent(tag)),
+            .Some(at) => {
+                let head: [u8] = entry.children[at].head
+                if count > 1 {
+                    faults.push(.Repeated(tag))
+                } else if !std.bytes.eq(head, levels.payload(tag)) {
+                    faults.push(.Stale { tag, found: head.to_vec() })
+                }
+            },
+        }
+    }
+    for child in entry.children {
+        if child.kind == kind("SmDm") || child.kind == kind("CoLL") { faults.push(.Foreign(child.kind)) }
+    }
+    faults
+}
+
+priv fn after(boxes: [Node], kind: u32) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..boxes.len() { if boxes[i].kind == kind { at = .Some(i + 1) } }
+    at
+}
+
+priv fn relit_entry(entry: Node, record: Option<Vec<u8>>, levels: Levels) -> Node fails { aion.capture.Refused } {
+    let kept: Vec<Node> = []
+    let place: Option<u64> = .None
+    for child in entry.children {
+        if is_light(child.kind) {
+            if place.is_none() { place = .Some(kept.len()) }
+        } else if child.kind == HVCC && record is .Some(bytes) {
+            kept.push(Node.leaf(HVCC, bytes.clone()))
+        } else {
+            kept.push(child.clone())
+        }
+    }
+    if place.is_none() { place = after(kept, kind("colr")) }
+    if place.is_none() { place = after(kept, HVCC) }
+    let .Some(at) = place else { fail refuse("hvc1 sample entry lacks hvcC") }
+    let children: Vec<Node> = []
+    for i in 0..=kept.len() {
+        if i == at {
+            for tag in [Tag.Content, Tag.Mastering] { children.push(Node.leaf(tag.label(), levels.payload(tag).to_vec())) }
+        }
+        if i < kept.len() { children.push(kept[i].clone()) }
+    }
+    Node { kind: entry.kind, head: entry.head.clone(), children }
+}
+
+priv fn audit(movie: Movie, levels: Levels) -> Audit needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let entry = movie.entry()?
+    let config = stamp_config(entry.child(HVCC)?.head, levels)?
+    let faults: Vec<Found> = []
+    for fault in move config.faults { faults.push(Found { place: .Config, fault }) }
+    for fault in move entry_faults(entry, levels) { faults.push(Found { place: .Entry, fault }) }
+    let relit: Option<Node> = if faults.is_empty() { .None } else { .Some(relit_entry(entry, config.record, levels)?) }
+    let track: view Track = movie.tracks[movie.video]
+    let places = track.places()
+    require(!places.is_empty(), "video track holds no samples")?
+    let sizes: Vec<u32> = Vec.with_capacity(places.len())
+    let splices: Vec<Splice> = []
+    let data = std.bytes.Bytes.new()
+    for i in 0..places.len() {
+        movie.load(places[i], track.sizes[i], mut data)?
+        let unit = stamp_unit(data, config.length, levels) catch { cause => fail within("video sample $i", cause) }
+        require(i > 0 || unit.irap, "video sample 0 is not an IRAP picture")?
+        let size = data.len()
+        for splice in move unit.splices {
+            size = size + splice.put.len() - (splice.to - splice.from)
+            splices.push(Splice { from: places[i] + splice.from, to: places[i] + splice.to, put: splice.put })
+        }
+        require(size <= std.u32.MAX.to_u64(), "stamped video sample $i exceeds 4 GiB")?
+        sizes.push(size.to_u32())
+        for fault in move unit.faults { faults.push(Found { place: .Sample(i), fault }) }
+    }
+    splices.sort_by({ (a: Splice, b: Splice) -> std.Ordering => a.from.cmp(b.from) })
+    Audit { entry: relit, length: config.length, sizes, splices, faults }
+}
+
+priv fn report(faults: [Found], levels: Levels) fails { aion.capture.Refused } {
+    if faults.is_empty() { return }
+    let shown = std.text.join([("${found.place.text()} ${found.fault.text()}") for found in faults[..std.num.min(faults.len(), SHOWN)]], "; ")
+    let more = if faults.len() > SHOWN { "; …" } else { "" }
+    fail refuse(
+        "HDR metadata disagrees with ${describe(.Content, levels.content)} and mastering ${describe(.Mastering, levels.mastering)} in ${faults.len()} places: $shown$more",
+    )
+}
+
+priv fn table_path(moov: Node, trak: u64) -> (u64, u64, u64) fails { aion.capture.Refused } {
+    let mdia = moov.children[trak].only(MDIA)?
+    let minf = moov.children[trak].children[mdia].only(MINF)?;
+    (mdia, minf, moov.children[trak].children[mdia].children[minf].only(STBL)?)
+}
+
+priv fn put_table(mut moov: Node, trak: u64, kind: u32, move table: Node) fails { aion.capture.Refused } {
+    let (mdia, minf, stbl) = table_path(moov, trak)?
+    let at = moov.children[trak].children[mdia].children[minf].children[stbl].only(kind)?
+    moov.children[trak].children[mdia].children[minf].children[stbl].children[at] = table
+}
+
+priv fn put_entry(mut moov: Node, trak: u64, move entry: Node) fails { aion.capture.Refused } {
+    let (mdia, minf, stbl) = table_path(moov, trak)?
+    let stsd = moov.children[trak].children[mdia].children[minf].children[stbl].only(STSD)?
+    moov.children[trak].children[mdia].children[minf].children[stbl].children[stsd].children[0] = entry
+}
+
+fn settled(mut wide: Vec<bool>, place: |[bool]| -> Layout) -> Layout {
+    loop {
+        let placed = place(wide)
+        let grew = false
+        for t in 0..wide.len() {
+            if !wide[t] && placed.offsets[t].any({ offset => offset > std.u32.MAX.to_u64() }) {
+                wide[t] = true
+                grew = true
+            }
+        }
+        if !grew { break placed }
+    }
+}
+
+priv fn moved(movie: Movie, splices: [Splice], moov: u64) -> Layout {
+    let shift: Vec<[u64; 2]> = Vec.with_capacity(splices.len() + 1)
+    let total: [u64; 2] = [0, 0]
+    shift.push(total)
+    for splice in splices {
+        total = [total[0] + splice.put.len(), total[1] + splice.to - splice.from]
+        shift.push(total)
+    }
+    let layout = Layout { sizes: [], offsets: [Vec.filled(track.chunks.len(), 0) for track in movie.tracks] }
+    let start: u64 = 0
+    for part in movie.top {
+        let before = shift[earlier(splices, part.start)]
+        let size = if part.kind == MOOV {
+            moov
+        } else if part.kind == MDAT {
+            let after = shift[earlier(splices, part.end())]
+            let body = part.size - part.header + (after[0] - before[0]) - (after[1] - before[1])
+            boxed(body)
+        } else {
+            part.size
+        }
+        if part.kind == MDAT {
+            for t in 0..movie.tracks.len() {
+                for chunk in 0..movie.tracks[t].chunks.len() {
+                    let offset = movie.tracks[t].chunks[chunk]
+                    if offset >= part.body() && offset + movie.tracks[t].chunk_bytes(chunk) <= part.end() {
+                        let here = shift[earlier(splices, offset)]
+                        let after = shift[earlier(splices, part.end())]
+                        let rest = part.end() - offset + (after[0] - here[0]) - (after[1] - here[1])
+                        layout.offsets[t][chunk] = start + size - rest
+                    }
+                }
+            }
+        }
+        layout.sizes.push(size)
+        start += size
+    }
+    layout
+}
+
+priv fn earlier(splices: [Splice], offset: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, splices.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if splices[middle].from < offset { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn copy(from: std.os.Fd, at: u64, end: u64, mut piece: std.bytes.Bytes, to: std.os.Fd) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let next = at
+    while next < end {
+        let size = std.num.min(end - next, PIECE)
+        read_exact(from, next, size, mut piece)?
+        put_all(to, piece)?
+        next += size
+    }
+}
+
+priv fn put_all(to: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    std.sys.Fs.write_all(to, bytes) catch { e => fail refuse("write the stamped movie: $e") }
+}
+
+priv fn write(movie: Movie, audit: Audit, staged: str) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let moov = movie.moov.clone()
+    put_table(mut moov, movie.traks[movie.video], STSZ, sizes_box(audit.sizes))?
+    if audit.entry is .Some(entry) {
+        put_entry(mut moov, movie.traks[movie.video], entry.clone())?
+    }
+    let bytes = moov.len()
+    let wide = [track.wide for track in movie.tracks]
+    let layout = settled(mut wide) { wide =>
+        let size = bytes
+        for t in 0..wide.len() { if wide[t] != movie.tracks[t].wide { size += 4 * movie.tracks[t].chunks.len() } }
+        moved(movie, audit.splices, size)
+    }
+    for t in 0..movie.tracks.len() {
+        let was = if movie.tracks[t].wide { CO64 } else { STCO }
+        put_table(mut moov, movie.traks[t], was, offsets_box(layout.offsets[t], wide[t])?)?
+    }
+    let to = std.sys.Fs.open(staged, .Truncate) catch { e => fail refuse("create $staged: $e") }
+    defer std.sys.Fs.close_quiet(move to)
+    let piece = std.bytes.Bytes.new()
+    for i in 0..movie.top.len() {
+        let part = movie.top[i]
+        if part.kind == MOOV {
+            put_all(to, moov.encode())?
+        } else if part.kind == MDAT {
+            let header: Vec<u8> = []
+            put_header(mut header, MDAT, layout.sizes[i])
+            put_all(to, header)?
+            let at = part.body()
+            for splice in audit.splices[earlier(audit.splices, part.start)..earlier(audit.splices, part.end())] {
+                copy(movie.file, at, splice.from, mut piece, to)?
+                put_all(to, splice.put)?
+                at = splice.to
+            }
+            copy(movie.file, at, part.end(), mut piece, to)?
+        } else {
+            copy(movie.file, part.start, part.end(), mut piece, to)?
+        }
+    }
+    std.sys.Fs.sync(to, .Stable) catch { e => fail refuse("flush $staged: $e") }
+}
+
+priv fn unlit_entry(entry: Node) -> Node fails { aion.capture.Refused } {
+    let children: Vec<Node> = []
+    for part in entry.children {
+        if part.kind == HVCC {
+            children.push(Node.leaf(HVCC, strip_config(part.head)?))
+        } else if !is_light(part.kind) {
+            children.push(part.clone())
+        }
+    }
+    Node { kind: entry.kind, head: entry.head.clone(), children }
+}
+
+priv fn drop_places(mut stbl: Node, sizes: bool) {
+    stbl.children.retain({ table => table.kind != STCO && table.kind != CO64 && !(sizes && table.kind == STSZ) })
+}
+
+priv fn skeleton(movie: Movie) -> Vec<u8> fails { aion.capture.Refused } {
+    let moov = movie.moov.clone()
+    let shown = movie.traks[movie.video]
+    put_entry(mut moov, shown, unlit_entry(movie.entry()?)?)?
+    for trak in movie.traks {
+        let (mdia, minf, stbl) = table_path(moov, trak)?
+        drop_places(mut moov.children[trak].children[mdia].children[minf].children[stbl], trak == shown)
+    }
+    moov.encode()
+}
+
+struct Pair {
+    mine: std.bytes.Bytes,
+    theirs: std.bytes.Bytes,
+}
+
+priv fn same(source: Movie, at: u64, copy: Movie, copy_at: u64, len: u64, mut pair: Pair) -> bool needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let done: u64 = 0
+    while done < len {
+        let size = std.num.min(len - done, PIECE)
+        read_exact(source.file, at + done, size, mut pair.mine)?
+        read_exact(copy.file, copy_at + done, size, mut pair.theirs)?
+        if !std.bytes.eq(pair.mine, pair.theirs) { return false }
+        done += size
+    }
+    true
+}
+
+priv fn check_copy(source: Movie, staged: str, levels: Levels) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let copy = Movie.open(staged)?
+    defer close(move copy)
+    let audited = audit(copy, levels)?
+    report(audited.faults, levels)?
+    require(skeleton(source)? == skeleton(copy)?, "stamping changed boxes beyond light metadata, sample sizes and chunk offsets")?
+    let pair = Pair { mine: std.bytes.Bytes.new(), theirs: std.bytes.Bytes.new() }
+    require(source.top.len() == copy.top.len(), "stamping reordered the top-level boxes")?
+    for i in 0..source.top.len() {
+        let (was, now) = (source.top[i], copy.top[i])
+        require(was.kind == now.kind, "stamping reordered the top-level boxes")?
+        if was.kind != MOOV && was.kind != MDAT {
+            require(
+                was.size == now.size && same(source, was.start, copy, now.start, was.size, mut pair)?,
+                "stamping changed the top-level ${named(was.kind)} box",
+            )?
+        }
+    }
+    let (mine, theirs): (Vec<u8>, Vec<u8>) = ([], [])
+    for t in 0..source.tracks.len() {
+        let (was, now): (view Track, view Track) = (source.tracks[t], copy.tracks[t])
+        let (from, to) = (was.places(), now.places())
+        require(from.len() == to.len(), "stamping changed the sample count of track $t")?
+        for i in 0..from.len() {
+            let kept = if t == source.video {
+                source.load(from[i], was.sizes[i], mut pair.mine)?
+                copy.load(to[i], now.sizes[i], mut pair.theirs)?
+                strip_unit(pair.mine, audited.length, mut mine)?
+                strip_unit(pair.theirs, audited.length, mut theirs)?
+                mine == theirs
+            } else {
+                was.sizes[i] == now.sizes[i] && same(source, from[i], copy, to[i], was.sizes[i].to_u64(), mut pair)?
+            }
+            require(kept, "stamping changed sample $i of track $t beyond light metadata")?
+        }
+    }
+}
+
+fn stamp(path: str, max_cll: u32, max_fall: u32) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let levels = Levels.new(max_cll, max_fall)?
+    let movie = Movie.open(path)?
+    defer close(move movie)
+    let found = audit(movie, levels)?
+    if found.faults.is_empty() { return }
+    let staged = "$path.stamp"
+    try {
+        write(movie, found, staged)?
+        check_copy(movie, staged, levels)?
+        std.sys.Fs.rename(staged, path) catch { e => fail refuse("publish: $e") }
+    } catch {
+        cause => fail within("stamp HDR metadata into $path", cleared(staged, move cause)),
+    }
+}
+
+fn check_stamp(path: str, max_cll: u32, max_fall: u32) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let levels = Levels.new(max_cll, max_fall)?
+    try {
+        let movie = Movie.open(path)?
+        defer close(move movie)
+        report(audit(movie, levels)?.faults, levels)?
+    } catch {
+        cause => fail within("verify HDR metadata of $path", cause),
+    }
+}
