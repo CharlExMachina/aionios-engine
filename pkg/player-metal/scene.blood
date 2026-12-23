@@ -21,6 +21,7 @@ linear struct Meshes {
 
 linear struct Pipelines {
     sprite: aion.metal.RenderPipeline
+    caption: aion.metal.RenderPipeline
     rigid: aion.metal.RenderPipeline
     skinned: aion.metal.RenderPipeline
     sampler: aion.metal.Sampler
@@ -41,6 +42,7 @@ pub linear struct SceneResources {
     priv placements: aion.metal.Buffer<aion.shaders.scene.Placement>
     priv rows: Vec<aion.metal.Row>
     priv textures: Vec<aion.metal.Texture>
+    priv look: Vec<Look>
 }
 
 fn Meshes.new(
@@ -104,16 +106,17 @@ fn Pipelines.new(
     defer library.release()
     let points = aion.metal.Stream { slot: aion.shaders.scene.POINTS, rate: .Vertex }
     let weights = aion.metal.Stream { slot: aion.shaders.scene.WEIGHTS, rate: .Vertex }
-    let sprite = gpu.render_pipeline(aion.metal.Recipe {
+    let flat = aion.metal.Recipe {
         library
         vertex: "sprite_vertex"
         fragment: "sprite_fragment"
         format: .Rgba16Float
         blend: .Some(.Normal)
-        depth: .Some(.Ignore)
-        samples: 4
         streams: [aion.metal.Stream { slot: aion.shaders.scene.SPRITES, rate: .Instance }]
-    })?
+    }
+    let caption = gpu.render_pipeline(flat)?
+    errdefer caption.release()
+    let sprite = gpu.render_pipeline(aion.metal.Recipe { depth: .Some(.Ignore), samples: 4, ..flat })?
     errdefer sprite.release()
     let model = aion.metal.Recipe {
         library
@@ -129,12 +132,13 @@ fn Pipelines.new(
     errdefer rigid.release()
     let skinned = gpu.render_pipeline(aion.metal.Recipe { vertex: "skinned_vertex", streams: [points, weights], ..model })?
     errdefer skinned.release()
-    Pipelines { sprite, rigid, skinned, sampler: gpu.sampler(.Clamp, 1)? }
+    Pipelines { sprite, caption, rigid, skinned, sampler: gpu.sampler(.Clamp, 1)? }
 }
 
 fn Pipelines.release(move pipelines: Pipelines) needs { aion.metal.Live } {
-    let Pipelines { sprite, rigid, skinned, sampler } = pipelines
+    let Pipelines { sprite, caption, rigid, skinned, sampler } = pipelines
     sprite.release()
+    caption.release()
     rigid.release()
     skinned.release()
     sampler.release()
@@ -174,11 +178,22 @@ fn SceneResources.new(
     let joints = gpu.zeroed<shade.Mat4>(FIRST)?
     errdefer joints.release()
     let placements = gpu.zeroed<aion.shaders.scene.Placement>(FIRST)?
-    SceneResources { geometry, meshes, poses: Vec.new_linear(), sprites, joints, placements, rows: [], textures }
+    SceneResources { geometry, meshes, poses: Vec.new_linear(), sprites, joints, placements, rows: [], textures, look: Vec.new_linear() }
+}
+
+fn SceneResources.wear(
+    mut resources: SceneResources,
+    mut gpu: aion.metal.Gpu,
+    assets: aion.scene.Assets,
+    size: (u32, u32),
+    repeats: bool,
+) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error, aion.scene.Error } {
+    if assets.look is .Some(look) { resources.look.push_linear(Look.new(mut gpu, look, assets.textures.len(), size, repeats)?) }
 }
 
 pub fn SceneResources.release(move resources: SceneResources) needs { aion.metal.Live } {
-    let SceneResources { meshes, poses, sprites, joints, placements, textures, .. } = resources
+    let SceneResources { meshes, poses, sprites, joints, placements, textures, look, .. } = resources
+    look.drain_with() { move each => each.release() }
     meshes.release()
     poses.drain_with() { move pose => pose.release() }
     sprites.release()
@@ -205,6 +220,10 @@ fn SceneResources.write(
     resources.geometry.update(frame)?
     fit(mut resources.sprites, gpu, frame.sprites.len())?
     resources.sprites.write(mut gpu, 0, frame.sprites.view_of())?
+    if resources.look.len_linear() == 1 {
+        resources.look[0].write(mut gpu, mut resources.textures, frame)?
+        return
+    }
     fit(mut resources.joints, gpu, frame.joints.len())?
     resources.joints.write(mut gpu, 0, frame.joints.view_of())?
     resources.rows.clear()
@@ -248,6 +267,10 @@ fn SceneResources.draw(
     canvas: Canvas,
     frame: aion.scene.Frame,
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if resources.look.len_linear() == 1 {
+        resources.look[0].draw(mut encoder, canvas, resources.textures, frame)?
+        return resources.caption(mut encoder, pipelines, canvas, frame)?
+    }
     let light = [
         aion.color.from_srgb(BACKDROP[0]), aion.color.from_srgb(BACKDROP[1]), aion.color.from_srgb(BACKDROP[2]), 1.0
     ]
@@ -256,19 +279,33 @@ fn SceneResources.draw(
         depth: .Some(canvas.depth)
     }) { mut pass =>
         pass.fragment_sampler(aion.shaders.scene.BILINEAR, pipelines.sampler)?
-        resources.paint(mut pass, pipelines, frame.before)?
+        resources.paint(mut pass, pipelines.sprite, frame.before)?
         for i in 0..frame.models.len() { resources.model(mut pass, pipelines, frame.models[i], i)? }
-        resources.paint(mut pass, pipelines, frame.after)?
+        resources.paint(mut pass, pipelines.sprite, frame.after)?
+    }?
+}
+
+fn SceneResources.caption(
+    resources: SceneResources,
+    mut encoder: aion.metal.Encoder,
+    pipelines: Pipelines,
+    canvas: Canvas,
+    frame: aion.scene.Frame,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if frame.after.is_empty() { return }
+    encoder.render(aion.metal.Pass { color: canvas.resolve.stored(.Keep) }) { mut pass =>
+        pass.fragment_sampler(aion.shaders.scene.BILINEAR, pipelines.sampler)?
+        resources.paint(mut pass, pipelines.caption, frame.after)?
     }?
 }
 
 fn SceneResources.paint(
     resources: SceneResources,
     mut pass: aion.metal.RenderPass,
-    pipelines: Pipelines,
+    pipeline: aion.metal.RenderPipeline,
     batches: Vec<aion.scene.Batch>,
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
-    pass.pipeline(pipelines.sprite)?
+    pass.pipeline(pipeline)?
     for batch in batches {
         if batch.sprites.count == 0 { continue }
         pass.vertex_buffer(aion.shaders.scene.SPRITES, resources.sprites, batch.sprites.start)?
