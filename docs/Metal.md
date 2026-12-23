@@ -87,7 +87,7 @@ The environment variable `MallocLargeCache=0` makes `malloc` return such a block
 <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
 ```
 
-Apple documents `LSEnvironment` but not this variable. A macOS version that does not know it ignores it, and the app then uses the memory it would use without the line. A program started from a terminal needs the variable in its environment.
+Apple documents `LSEnvironment` but not this variable. A macOS version that does not know it ignores it, and the app then uses the memory it would use without the line. A program started from a terminal needs the variable in its environment. On Linux [the starter sets the variable of the C library](Player.md#freed-memory-on-linux).
 
 ## Layer
 
