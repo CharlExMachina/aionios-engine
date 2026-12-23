@@ -132,7 +132,7 @@ A watcher killed after LaunchServices accepted the instance and before it wrote 
 
 The logs are `~/Library/Logs/<App>/run-<start>-<pid>.log`, the five newest runs and any run still going. Console.app lists them under Log Reports. They stay on the player's disk. A log grows without a bound while its game runs and is cut to 256 KiB when the game ends.
 
-Fatal means a non-zero exit, whatever caused it. Recoverable faults are values and never exit: device loss stays on the session and [aion-recovery](../crates/aion-recovery/src/lib.rs).
+Fatal means a non-zero exit, whatever caused it. Recoverable faults are values and never exit: device loss stays on the session and [aion.recovery](../pkg/recovery/gate.blood).
 
 `blood build aion.fatal_die.main` builds a game that ends in the way its first argument names. Copy it into `Die.app/Contents/MacOS/`, run it with `2>/dev/null` and read `~/Library/Logs/Die`. Its `overflow` and `exception` modes die by a signal, so macOS also writes a crash report in `~/Library/Logs/DiagnosticReports` and can show its own dialog. No test runs them for that reason.
 

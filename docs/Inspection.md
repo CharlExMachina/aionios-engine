@@ -18,7 +18,7 @@ The thresholds above are example policies for this room. Every project must decl
 
 ## Choosing and testing output
 
-Keep lighting in a floating-point target until the final transform. Offscreen tests request [`View::hdr`](../crates/aion-color/src/output.rs) explicitly without making a claim about the monitor; the platform host picks the view for a surface.
+Keep lighting in a floating-point target until the final transform. Offscreen tests ask for [`View.hdr`](../pkg/color/output.blood) explicitly and make no claim about the monitor. The platform host picks the view for a surface.
 
 `View` transforms resolved, linear Rec.709 values. For artwork calibrated to SDR, the transform treats 1 as paper white and preserves linear values through that point. Above it, a shared RGB gain compresses highlights toward the selected peak. PQ converts primaries to Rec.2020 and limits components to the target range. scRGB retains negative values for downstream gamut handling. SDR preserves the original sRGB appearance and clips excess highlights. This calibration is a starting point for painted materials. Other content may need a different rendering transform before the display conversion.
 
@@ -30,13 +30,13 @@ The display host must handle encoding exactly once. A GPU that can render floati
 
 ### Reference functions
 
-`aion-color` holds CPU reference functions for display, capture and inspection. The simulation never uses them.
+`aion.color` holds CPU reference functions for display, capture and inspection. The simulation never uses them.
 
 - `to_srgb` and `from_srgb` follow IEC 61966-2-1. The linear segment extends below zero so negative diagnostic values survive a round trip.
 - `from_pq` is the BT.2100 PQ EOTF in cd/m². It returns NaN for a code outside `[0,1]`, infinities included, so a malformed signal never passes a check. `to_pq` does the same for light outside 0–10,000 cd/m².
 - The Rec.709, P3 and Rec.2020 matrices share a D65 white. `gamut_2020` names the smallest of the three triangles that contains a Rec.2020 colour and allows for matrix round-off at the primaries. Brightness limits are a separate check.
-- `output::Signal::Srgb` is encoded sRGB, meant for a plain UNORM attachment so nothing encodes twice. `Signal::Pq2020` is full-range PQ with Rec.2020 primaries. `Signal::ScRgb` is linear Rec.709 with 1.0 at 80 cd/m².
-- `View::SDR` keeps SDR code values unchanged up to 1. Its levels are relative, since the nits of an SDR display are unknown. `View::hdr` rejects an sRGB signal, a paper white below 1, a peak above 10,000 cd/m², non-finite levels and any peak that is not above paper white after narrowing to `f32`, so a GPU shoulder never divides by zero.
+- `Signal.Srgb` is encoded sRGB, meant for a plain UNORM attachment so nothing encodes twice. `Signal.Pq2020` is full-range PQ with Rec.2020 primaries. `Signal.ScRgb` is linear Rec.709 with 1.0 at 80 cd/m².
+- `View.SDR` keeps SDR code values unchanged up to 1. Its levels are relative, because the nits of an SDR display are unknown. `View.hdr` returns `.None` for an sRGB signal, a paper white below 1, a peak above 10,000 cd/m², non-finite levels and any peak that is not above paper white after narrowing to `f32`, so a GPU shoulder never divides by zero.
 - `video` converts to BT.2100 non-constant-luminance Y′CbCr, ten-bit limited range, D65. Chroma is averaged over each 2×2 cell in nonlinear code space before quantization, for centered 4:2:0. Decoding keeps the overshoot that legal-range PQ can produce at chroma edges. The mastering target is a creative choice, independent of the display's brightness.
 - `difference` computes D65 CIELAB and CIEDE2000 with unit weights for matched SDR images. Both inputs are encoded sRGB in `[0,1]` with the same white; no D50 or chromatic adaptation is applied. Hue angles are in degrees, including the discontinuity at 180°. HDR signals are compared in their original luminance domain instead.
 
