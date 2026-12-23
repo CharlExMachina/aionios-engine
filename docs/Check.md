@@ -6,9 +6,12 @@
 
 ```sh
 aion-check <root> <engine|game> [built-dir]
+aion-check build <artifact> <dev|production|review>
 ```
 
 Each finding is one line with the check, the path and the line, separated by tabs. A line of 0 means the whole file. A count for each check follows. The exit code is 0 without findings, 1 with findings and 2 when the scan could not finish, for example because a file does not lex. `built-dir` adds the comment scan of a packaged page.
+
+The second form reads one built file and reports what [Check C12](Build.md#check-c12) finds in it.
 
 The files are what `git ls-files` names, tracked and new, without the ignored ones. A folder that is no repository is walked instead.
 
@@ -30,6 +33,7 @@ test "every tracked file follows the rules" {
 | --- | --- |
 | `scan(root, repo)` | every finding in a repository, sorted by check, path and line |
 | `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
+| `scan_build(artifact, build)` | the dev strings an executable, a Wasm module or a page holds or lacks |
 | `scan_wasm(module)` | a browser module whose export table is not the fixed one |
 | `building_tests(root)` | each line of a test file that starts a build |
 
