@@ -109,6 +109,8 @@ The Linux tests need no controller. [aion.gamepad.sample](../pkg/gamepad-sample/
 | Keyboard and power button | The descriptions in `/sys/class/input` of a PC |
 | Mouse and typing pad | Made up |
 
+[One test of the web page](../pkg/web/pads_tests.blood) plays the DualSense's stream through this adapter and through the browser's Gamepad API at once, and both report the same sticks and buttons at every step.
+
 [Other tests](../pkg/gamepad/kernel_tests.blood) call the kernel on what needs no rights: a pipe instead of a device, and inotify on a scratch folder.
 
 [The system test](../pkg/gamepad/system_tests.blood) polls once and waits for nothing. Game Controller reports a real controller only to a process whose main run loop runs. To test a real controller on either system, set `AION_INPUT_CONTROLLER_REQUIRE=1`:
