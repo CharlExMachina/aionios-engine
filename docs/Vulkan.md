@@ -54,6 +54,19 @@ The scene is drawn with four samples per pixel into a half-float image, resolved
 
 A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the layers of [`aion.vulkan.player`](../pkg/vulkan/player.blood), which put the window and the offscreen stage behind the player's services.
 
+## Scaled displays
+
+A window is opened with a size in points, and the desktop's scale says how many pixels a point has. The picture always has the pixels that its place on the display covers, so nothing stretches it. `size` returns pixels. At a scale of 1.25 a window of 1280 by 720 points draws 1600 by 900 pixels.
+
+| The compositor offers | Scale of the picture |
+| --- | --- |
+| `wp_fractional_scale_v1` and `wp_viewporter` | The display's exact scale |
+| Neither, or only one of them | The next whole scale, through `wl_surface.set_buffer_scale`. The compositor shrinks the picture when the display's scale lies between two whole ones |
+
+Without the exact scale, the compositor names the whole one from version 6 of `wl_compositor` on. An older compositor does not, and the window takes the largest scale of the displays it is on.
+
+When the scale changes or the window moves to a display with another one, the next picture has the new size. The compositor learns the scale in the same commit as that picture.
+
 ## Mesh host
 
 `Host` keeps the game loop free while the driver works. The GPU objects live on one task and the loop talks to it through a channel. The caller owns that task.
@@ -101,6 +114,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | A monotonic presentation clock | Intervals are measured, absolute times are left out |
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
+| Fractional scales with a viewport | The next whole scale |
 | Server-side decoration | The compositor's default |
 
 A mesh host lists these in `status` with the reason for each one that is missing, except for decoration.
@@ -157,7 +171,7 @@ blood test pkg/vulkan
 
 `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
-The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. Each Wayland protocol is also tested against [a small compositor](../pkg/vulkan/fake_tests.blood) in Blood, which speaks the protocol to the real `libwayland-client`, offers what a test names and writes down what the window asks for. It shows nothing. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
 [The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 
