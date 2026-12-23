@@ -146,3 +146,30 @@ Use [aion-player](../crates/aion-player/src/lib.rs) with the `native` feature fo
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 
 Run `AIONIOS_CLI_REQUIRE=1 cargo test --locked -p aionios-cli --test capture` with the media tools and a working native renderer to exercise the command path. The [example game](../crates/aionios-cli/tests/capture/orbit.rs) includes an unscripted scene.
+
+## Packages
+
+| Package | What it holds | What it reaches |
+| --- | --- | --- |
+| [aion.capture](../pkg/capture/take.blood) | Takes, journals, schedules, the player protocol, linear samples and CPU packing to P010 or RGBA | Nothing. Packing runs on the caller's thread pool |
+| [aion.movie](../pkg/movie/command/command.blood) | The commands of `aionios capture`: record a scene, encode, tag, measure, verify and review | Files, processes, the clock and the thread pool |
+| [aion.tap](../pkg/tap/tap.blood) | Conversion of a linear Metal picture to the same bytes on the GPU | The [Metal package](Metal.md) |
+
+The host program calls `aion.movie.run(args, engine)` for `aionios capture` and `aion.movie.player(action, args, engine)` for the actions that go straight to the player. Both print their answer and return the exit code. It is 0 for success, 1 for an answer with `ok` false and 2 for a refused request.
+
+FFmpeg, FFprobe, MediaInfo and the player are child processes in a scope. An interrupt, a hangup or a termination signal cancels the scope, which ends every child and its process group.
+
+### Memory
+
+Recording passes each picture from the player to the encoder in pieces of 64 KiB. The digest, the P010 check and the linear samples read the same pieces. Measuring a movie holds one decoded picture, and the heat map keeps four bits for each pixel. The capture process therefore peaks near one and a half decoded pictures. That is about 38 MB at 3840 × 2160 and 126 MB at 7680 × 4320, on top of the encoder's and the player's own memory.
+
+### Pictures from the GPU
+
+`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws again until two pictures in a row have equal bytes, five times at most. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md).
+
+```blood
+let tap = aion.tap.Tap.new(gpu, scene, .P010)?
+defer tap.release()
+let shown = tap.confirm(mut gpu, scene) { mut encoder => draw(mut encoder)? }?
+tap.pour(mut gpu) { piece => encoder_input.write(piece)? }?
+```
