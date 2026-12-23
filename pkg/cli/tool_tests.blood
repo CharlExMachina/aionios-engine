@@ -1,0 +1,220 @@
+namespace aion.cli
+
+const PIN: str = "cccccccccccccccccccccccccccccccccccccccc"
+const LOOSE: str = "{\"schema\": 1, \"project\": \"Loose\", \"modules\": {}}"
+const PINNED: str = "{\"schema\": 1, \"project\": \"Pinned\", \"modules\": {}, \"toolchain\": {\"revision\": \"$PIN\"}}"
+const RINGS: str = "\"experiments\": {\"targets\": {\"scoring\": {\"description\": \"Rings\", \"edition\": \"v1\", \"adapter\": [GAME, \"rings\"], \"players\": [\"web\"]}}}"
+const METER: str = "\"profile\": {\"defaultTarget\": \"here\", \"targets\": {\"here\": {\"adapter\": [GAME, \"meter\"], \"description\": \"Fixture\"}}}"
+
+bundle Shop = { std.sys.Env, std.sys.Fs, std.sys.Process }
+
+linear struct Room {
+    scratch: std.r#test.TempDir,
+    place: str,
+    tool: str,
+    game: str,
+}
+
+struct Said {
+    pid: u32,
+    exit: std.sys.Exit,
+    out: str,
+    err: str,
+}
+
+fn Room.open(name: str, manifest: str) -> Room
+    needs { Shop, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, aion.helper.Refused }
+{
+    let tool = std.sys.Fs.resolve(aion.helper.built("aion.cli.main")?)?
+    let game = std.sys.Fs.resolve(aion.helper.built("aion.cli_game.main")?)?
+    let scratch = std.r#test.TempDir.with_prefix("aionios-$name")?
+    errdefer std.r#test.TempDir.close_quiet(move scratch)
+    let place = std.sys.Fs.resolve(scratch.path())?
+    std.sys.Fs.make_dir_all("$place/game/inside")?
+    std.sys.write_text("$place/game/aionios.json", manifest.replace("GAME", std.json.encode(game)))?
+    Room { scratch, place, tool, game }
+}
+
+fn Room.close(move room: Room) needs { std.sys.Fs } {
+    let Room { scratch, .. } = room
+    std.r#test.TempDir.close_quiet(move scratch)
+}
+
+fn Room.bin(room: Room) -> str { "${room.place}/home/.local/share/aionios/toolchains/$PIN/bin" }
+
+fn Room.pin(room: Room) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(room.bin())?
+    for name in ["aionios", "aion-check"] { let _ = std.sys.Fs.copy_file(room.game, "${room.bin()}/$name")? }
+}
+
+fn Room.ask(room: Room, at: str, words: Vec<str>, typed: str) -> Said needs { Shop } fails { std.sys.IoError } {
+    let command = std.sys.command(room.tool)
+    command.args = words.clone()
+    command.cwd = "${room.place}/$at"
+    command.env = .Some(aion.project.environment([], [("HOME", "${room.place}/home")]))
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let pid = child.pid()
+    let _ = try child.write_all(std.bytes.of_str(typed))
+    let output = child.close()?
+    Said { pid, exit: output.status, out: output.stdout, err: output.stderr }
+}
+
+fn Room.tell(room: Room, at: str, line: str) -> Said needs { Shop } fails { std.sys.IoError } {
+    room.ask(at, line.split(" ").map({ word => word.replace("_", " ") }), "")?
+}
+
+fn Said.answer(said: Said) -> std.json.Value needs { std.test.Asserts } fails { std.json.Bad } {
+    assert said.out.lines().len() == 1
+    std.json.Value.parse(said.out)?
+}
+
+fn word(value: std.json.Value, key: str) -> str { std.json.decode<str>((value.get(key) ?? .Null).encode()) ?? "absent" }
+
+test "help and the version go to standard output" {
+    provide { std.sys.Host } {
+        let room = Room.open("help", LOOSE)?
+        defer room.close()
+        let asked: Vec<Vec<str>> = [[], ["help"], ["--help"], ["-h"]]
+        for words in move asked {
+            let said = room.ask("game", words, "")?
+            assert (said.exit, said.out, said.err) == (.Code(0), "$HELP\n", "")
+        }
+        for flag in ["--version", "-V"] {
+            let said = room.tell("game", flag)?
+            assert (said.exit, said.out, said.err) == (.Code(0), "aionios $VERSION local\n", "")
+        }
+    }
+}
+
+test "a word nobody knows is refused on standard error" {
+    provide { std.sys.Host } {
+        let room = Room.open("unknown", LOOSE)?
+        defer room.close()
+        for at in ["game", "."] {
+            let said = room.tell(at, "later-command")?
+            assert (said.exit, said.out, said.err) == (.Code(2), "", "$UNKNOWN\n")
+        }
+    }
+}
+
+test "an argument that is not text is refused before any command reads it" {
+    provide { std.sys.Host } {
+        let room = Room.open("odd", LOOSE)?
+        defer room.close()
+        let words: Vec<std.bytes.Bytes> = [.from_vec(std.bytes.of_str(room.tool)), .from_vec([0xff])]
+        let said = std.sys.run_bytes_batch([std.sys.RawCommand.new(move words)], 1)?
+        assert said[0].status == .Code(2)
+        assert std.bytes.to_str(said[0].stderr)? == "$ODD\n"
+    }
+}
+
+test "every module answers for its own word" {
+    provide { std.sys.Host } {
+        let room = Room.open("modules", LOOSE)?
+        defer room.close()
+        for (line, disabled) in [
+            ("experiments list", "experiments"),
+            ("profile list", "profile"),
+            ("capture list", "player"),
+            ("scenes --json", "player"),
+            ("play --scene orbit", "player"),
+        ] {
+            let said = room.tell("game", line)?
+            assert said.exit == .Code(2)
+            assert said.err == ""
+            assert word(said.answer()?, "error").starts_with("$disabled is disabled in this project")
+        }
+        let web = room.tell("game", "web build")?
+        assert (web.exit, web.out, web.err) == (.Code(1), "", "aionios web: use a pinned Aionios toolchain\n")
+    }
+}
+
+test "a pinned tool becomes this process and takes its words, input and exit code" {
+    provide { std.sys.Host } {
+        let room = Room.open("pinned", PINNED)?
+        defer room.close()
+        room.pin()?
+        let asked: Vec<Vec<str>> = [
+            ["later-command", "two words", ""],
+            ["scenes", "--json"],
+            ["experiments", "list"],
+            ["profile", "list"],
+        ]
+        for words in move asked {
+            let said = room.ask("game/inside", words, "typed\n")?
+            assert said.out == "${said.pid} ${std.text.join(words, "|")}\ntyped\n"
+            assert (said.exit, said.err) == (.Code(7), "")
+        }
+    }
+}
+
+test "the tools of a pin are found from anywhere in the project" {
+    provide { std.sys.Host } {
+        let room = Room.open("path", PINNED)?
+        defer room.close()
+        room.pin()?
+        for (at, line) in [
+            ("game/inside", "toolchain path"),
+            (".", "toolchain path --project game"),
+            (".", "toolchain path --project=game/inside"),
+        ] {
+            let said = room.tell(at, line)?
+            assert (said.exit, said.out, said.err) == (.Code(0), "${room.bin()}\n", "")
+        }
+        let outside = room.tell(".", "toolchain path")?
+        assert (outside.exit, outside.out) == (.Code(1), "")
+        assert outside.err.contains("Use --project DIR")
+    }
+}
+
+test "scenes and play hand the terminal to the player of the game" {
+    provide { std.sys.Host } {
+        let room = Room.open("player", LOOSE.replace("{}", "{\"player\": {\"command\": [GAME, \"player\"]}}"))?
+        defer room.close()
+        let said = room.ask("game", ["scenes", "--json"], "typed\n")?
+        assert said.out.ends_with(" player|scenes|--json\ntyped\n")
+        assert said.exit == .Code(1)
+    }
+}
+
+test "a profile measures through a real adapter and keeps what it says out of the answer" {
+    provide { std.sys.Host } {
+        let room = Room.open("profile", LOOSE.replace("{}", "{$METER}"))?
+        defer room.close()
+        let good = room.tell("game", "profile gpu --require-budget -- valid")?
+        assert good.exit == .Code(0)
+        assert good.err == ""
+        let report = good.answer()?
+        assert word(report, "verdict") == "within-budget"
+        assert room.tell("game", "profile gpu --require-budget -- slow")?.exit == .Code(3)
+        let again = room.tell("game", "profile inspect ${word(report, "id")} --fps 120 --require-budget")?
+        assert again.exit == .Code(3)
+        assert word(again.answer()?, "verdict") == "over-budget"
+    }
+}
+
+fn git(at: str, words: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, aion.helper.Refused } {
+    let line: Vec<str> = ["git", "-c", "user.name=Tester", "-c", "user.email=tester@example.invalid", "-c", "commit.gpgSign=false"]
+    line.append_move(words.clone())
+    aion.helper.run(at, line)?
+}
+
+test "an experiment and its feedback travel through Git to a second checkout" {
+    provide { std.sys.Host } {
+        let room = Room.open("rings", LOOSE.replace("{}", "{$RINGS}"))?
+        defer room.close()
+        let game = "${room.place}/game"
+        assert word(room.tell("game", "experiments freeze scoring")?.answer()?, "reference") == "flat"
+        assert room.tell("game", "experiments record scoring streak --by Kit --note Carried_by_Git")?.exit == .Code(0)
+        std.sys.write_text("$game/.gitignore", "/artifacts/\n")?
+        let steps: Vec<Vec<str>> = [["init", "-q"], ["add", "."], ["commit", "-qm", "game"], ["clone", "-q", "--no-local", ".", "../second"]]
+        for step in move steps { let _ = git(game, step)? }
+        let here = room.tell("game", "experiments open scoring --prepare")?.answer()?
+        let there = room.tell("second", "experiments open scoring --prepare")?.answer()?
+        assert word(here, "session") == word(there, "session")
+        assert word(there, "path") == "${room.place}/second/artifacts/rings.html"
+        assert std.sys.Fs.read_text(word(there, "path"))?.contains("Carried by Git")
+        assert git("${room.place}/second", ["status", "--porcelain"])? == ""
+    }
+}

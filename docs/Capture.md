@@ -6,16 +6,7 @@ A take is a single `.aion` file containing the committed simulation history and 
 
 ## Install the tools
 
-Install the launcher once per machine. Add `$HOME/.local/bin` to PATH.
-
-```sh
-cargo install --locked --force --root "$HOME/.local" \
-  --git https://github.com/CharlExMachina/aionios-engine.git \
-  --features profile,experiments aionios-cli
-aionios toolchain path
-```
-
-In a game checkout the launcher reads `toolchain.revision` from `aionios.json`. It installs the matching tools into the user's Aionios data directory and forwards commands to them. The project supplies one built player executable. See [Connect a game](#connect-a-game).
+[Install the launcher](Tool.md#install-the-launcher) once per machine. In a game checkout it installs and runs the revision the game pins. The project supplies one built player executable. See [Connect a game](#connect-a-game).
 
 Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tests libx265 and then VideoToolbox when available. For SDR install libx264. On Linux the native build needs the Vulkan loader, a Vulkan 1.3 driver, Wayland client and ALSA development files, pkg-config and glslc. Linux windowed play needs a Wayland compositor. Offscreen export runs without a window. macOS uses Metal and AppKit.
 

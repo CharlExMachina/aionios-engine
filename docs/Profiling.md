@@ -4,7 +4,7 @@ An agent can ask how much GPU time a game used and recheck the same samples agai
 
 ## Commands
 
-[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. The commands live in [aion.profile](../pkg/profile/commands.blood). Pass `--scene ID` to select a scene. The tool passes the ID to the game through `AIONIOS_PROFILE_SCENE`.
+[Install the launcher](Tool.md#install-the-launcher) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. The commands live in [aion.profile](../pkg/profile/commands.blood). Pass `--scene ID` to select a scene. The tool passes the ID to the game through `AIONIOS_PROFILE_SCENE`.
 
 ```sh
 aionios profile list
