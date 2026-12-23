@@ -57,6 +57,13 @@ A key is a `KeyboardEvent.code`. The page consumes a key only when the player to
 
 Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
 
+Typed text comes from `KeyboardEvent.key`, so it follows the layout of the person's keyboard, with Shift, AltGr and Option. It reaches a game as [`Input.Text`](Player.md#typed-text), and the page consumes a letter only when the game took it.
+
+- A held key types again each time the browser repeats it.
+- A dead key types nothing: the browser calls it `Dead`. The next key types what the browser then says it means. That is the letter with its accent where the browser composes outside a text field, and the plain letter where it does not.
+- An input method, as for Chinese or Japanese, writes only into a text field. The page has none, so its keys type nothing, and a phone shows no keyboard.
+- A key with Control or Command types nothing, unless `AltGraph` is held too. Windows reports AltGr as Control and Alt together.
+
 A game with [words of its own](Look.md#words-of-the-games-own) draws its letters and buttons in the picture, and the page makes room for them:
 
 - The page's score, banner and hint leave the picture. They stay in the page for a screen reader, with the text of `Frame.hud`.

@@ -200,6 +200,27 @@ A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into de
 
 A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
 
+### Typed text
+
+`aion.scene.Input.Text` holds the characters that a key typed, by the layout of the person's keyboard. `Key` stays what it is: the place on the keyboard, for controls. A scene gets text only when its bindings accept it, so a game without a text field changes nothing:
+
+```blood
+fn accepts(_b: Self, input: aion.scene.Input) -> bool {
+    match input {
+        .Text(_) => true,
+        other => is_mine(other),
+    }
+}
+```
+
+The text comes right after the press that typed it. A held key types again without a new press, at the rate of the system. Keys that write nothing, such as Return, Escape or a letter with Control or Command, give no text, and neither does a key that the player uses itself, such as the one for the sound. While play is paused the text is dropped.
+
+| | Where the text comes from | A dead key |
+| --- | --- | --- |
+| macOS | `NSEvent.charactersIgnoringModifiers`. Option is one of the ignored modifiers | Types nothing, and the next letter has no accent |
+| Linux | [`libxkbcommon`](Vulkan.md#typed-text) with the desktop's keymap | Types nothing, and the next letter has the accent |
+| Browser | [`KeyboardEvent.key`](WebPlayer.md#input) | Types nothing, and the browser decides about the next letter |
+
 ### Controllers
 
 The player hands a game up to four controllers as `aion.scene.Input` values, with the slots of [aion.gamepad](Input.md#gamepads). The [web page](WebPlayer.md#input) hands over the same values by the same rules, so a game binds its controls once:
