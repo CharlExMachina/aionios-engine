@@ -50,9 +50,25 @@ A file is mapped, not copied, and files are examined in parallel. Only the lengt
 
 When `workspace.blood` moves to another toolchain, copy the skill again from `share/skill` in that toolchain's folder under `~/.blood/toolchains`, leave out `.version` and the `.sig` indexes, and write the new digests.
 
+## Unsafe code
+
+C3 refuses three things in every Blood file of the engine and of a game, tests included. There is no list of exceptions.
+
+- `std.Unsafe`, wherever a function needs it or provides it
+- `@indirect`, on a foreign function or among the symbols of a manifest
+- the calls that need `std.Unsafe` and name a raw pointer type, such as `Ptr.from_raw`, `MutPtr.write` and `CFn.from_raw`
+
+A call such as `p.read()` does not show the type of `p`. It needs no rule: the compiler accepts it only in a function that names `std.Unsafe`.
+
+Foreign functions are not unsafe code, and the packages in `BOUNDARY` in [policy.blood](../pkg/check/policy.blood) may declare them. Everywhere else C3 refuses them as well.
+
+### Raw Vulkan
+
+Any program that draws on Linux lists `aion.vk` in its manifest, because Blood gives foreign functions only to a program that depends on their package directly. C3 lets such a program name `aion.vk.Live` and nothing else of the package. Only the engine's `pkg/vulkan` calls it.
+
 ## Reach of foreign code
 
-C4 answers one question about the packages that may hold foreign code. Does a test get to every foreign function and every unsafe block?
+C4 answers one question about the packages that may hold foreign code. Does a test get to every foreign function?
 
 It starts at each `test` in those packages and follows names. A function, a layer, a bundle or a constant that is named counts as reached, and so does everything it names. A callback counts as reached when a test reaches the `c_symbol` that hands its address out. An `impl` counts as reached from the start, because the language calls it.
 

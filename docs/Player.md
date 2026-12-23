@@ -75,9 +75,48 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
 }
 ```
 
-On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, and `aion.player.speakers.Wired`. `aion.vulkan.player.Theater` and `aion.player.speakers.Rack` are the holders. A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, `std.tasks.PoolTasks`, and the layers for `Renderer`, `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+On Linux the outer block provides `aion.vulkan.Production` and `aion.player.speakers.Wired`. `aion.vulkan.player.Theater` and `aion.player.speakers.Rack` are the holders. A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, `std.tasks.PoolTasks`, and the layers for `Renderer`, `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
+
+### The starter on Linux
+
+A Linux game ships two programs. The player sees the first and never the second.
+
+| File | Program |
+| --- | --- |
+| `bin/<game>` | The starter |
+| `libexec/<game>/player` | The game |
+
+The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
+
+1. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
+2. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
+3. It becomes the game, with the same arguments byte for byte, the same environment and the same process ID. The game's exit code is the exit code.
+
+When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
+
+A game has a small package for its starter:
+
+```blood
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { aion.start.Live } { aion.start.run() }
+}
+```
+
+[The starter that the tests use](../pkg/start_sample/main.blood) is this program, with [its manifest](../pkg/start_sample/package.blood). It has to be the entry of a package of the game's own, because Blood lets only the program itself provide foreign functions.
+
+A packaging tool asks for the two paths and does not spell them:
+
+```blood
+let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
+```
+
+`layout.starter` is `$stage/usr/bin/whisker-crackers` and `layout.player` is `$stage/usr/libexec/whisker-crackers/player`. Everything above the prefix can move, because the starter works out the game's place from its own. The files that a game reads at run time belong next to `player`, where its own path leads.
+
+The game also works when it is started directly. Then the system's own message is all there is for a missing library. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
+
+`blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. A test also requires the install advice for every library that an engine package links on Linux.
 
 ### What a window does each turn
 
