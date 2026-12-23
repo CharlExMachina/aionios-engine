@@ -1,0 +1,138 @@
+namespace aion.player
+
+pub struct Interactive<R> {
+    pub run: R
+    priv at: u64
+    priv hidden: bool
+    priv dirty: bool
+    priv full: bool
+    priv opened: bool
+    priv base: u64
+    priv status: aion.scene.Status
+    priv recovery: Option<(u64, u64)>
+}
+
+pub enum Turn {
+    Played(aion.scene.Status)
+    Switch { at: u64, now: u64 }
+}
+
+priv fn fresh(epoch: u64) -> aion.scene.Status {
+    aion.scene.Status { tick: 0, epoch, path: .Preferred, phase: .Live, paused: false, changed: true, accepted: true, events: [] }
+}
+
+pub fn Interactive.new<R>(move run: R, at: u64) -> Interactive<R> {
+    Interactive {
+        run,
+        at,
+        hidden: false,
+        dirty: true,
+        full: true,
+        opened: false,
+        base: 0,
+        status: fresh(0),
+        recovery: .None,
+    }
+}
+
+pub fn Interactive.at<R>(i: Interactive<R>) -> u64 { i.at }
+
+pub fn Interactive.status<R>(i: Interactive<R>) -> view aion.scene.Status { i.status }
+
+pub fn Interactive.check_switch<R>(i: Interactive<R>) fails { aion.scene.Error } {
+    require(!i.hidden && i.status.phase is .Live, "resume play before changing scenes")?
+}
+
+pub fn Interactive.switch<R: Running>(mut i: Interactive<R>, move run: R, at: u64, now: u64) -> aion.scene.Status fails { aion.scene.Error } {
+    i.check_switch()?
+    let base = std.u64.checked_add(i.status.epoch, 1) catch { std.Overflow => fail refuse("scene activation overflow") }
+    Running.start_clock(mut run, now)
+    i = Interactive { opened: true, base, status: fresh(base), ..Interactive.new(move run, at) }
+    fresh(base)
+}
+
+priv fn Interactive.unchanged<R>(i: Interactive<R>, accepted: bool) -> Turn {
+    .Played(aion.scene.Status { accepted, changed: false, events: [], ..i.status })
+}
+
+priv fn Interactive.denies<R>(i: Interactive<R>, command: aion.scene.Command) -> bool {
+    match command {
+        .FrameReady { epoch, tick } => i.hidden || epoch != i.status.epoch || i.recovery != .Some((epoch, tick)),
+        .Resume { epoch, .. } => i.hidden || epoch != i.status.epoch,
+        .Lost { epoch, .. } => epoch != i.status.epoch,
+        .Input { .. } => i.hidden,
+        _ => false,
+    }
+}
+
+priv fn Interactive.localized<R>(i: Interactive<R>, move command: aion.scene.Command) -> aion.scene.Command {
+    match move command {
+        .FrameReady { epoch, tick } => .FrameReady { epoch: epoch - i.base, tick },
+        .Resume { now, epoch } => .Resume { now, epoch: epoch - i.base },
+        .Lost { now, epoch } => .Lost { now, epoch: epoch - i.base },
+        other => other,
+    }
+}
+
+pub fn Interactive.update<X: ?Discard, R: Running + Playing<X>>(
+    mut i: Interactive<R>,
+    stage: X,
+    scenes: u64,
+    move command: aion.scene.Command,
+) -> Turn fails { aion.scene.Error } {
+    if i.denies(command) { return i.unchanged(false) }
+    let now: u64 = 0
+    let advancing = false
+    match command {
+        .Input { now: at, event } => { now = std.num.min(event.time_us, at) }
+        .Advance { now: at } => {
+            if i.hidden { return i.unchanged(i.status.accepted) }
+            now = at
+            advancing = true
+        }
+        .Suspend { .. } => {
+            i.hidden = true
+            i.recovery = .None
+        }
+        .Focus { .. } => {
+            i.hidden = false
+            i.dirty = true
+        }
+        _ => {}
+    }
+    let played: (aion.scene.Status, Option<Shortcut>) = Playing.update(mut i.run, stage, i.localized(move command))?
+    let (status, shortcut) = move played
+    if shortcut is .Some(edge) { return .Switch { at: if edge is .Next { (i.at + 1) % scenes } else { i.at }, now } }
+    if advancing && std.mem.replace(mut i.opened, false) {
+        if Running.opened(i.run) is .Some(opened) {
+            let heard: Vec<aion.scene.Event> = [opened]
+            for event in move status.events { heard.push(event) }
+            status.events = heard
+        }
+    }
+    status.epoch = std.u64.checked_add(i.base, status.epoch) catch { std.Overflow => fail refuse("surface epoch overflow") }
+    if i.status.epoch != status.epoch {
+        i.full = true
+        i.recovery = .None
+    }
+    i.dirty = i.dirty || status.changed
+    status.changed = i.dirty
+    i.status = aion.scene.Status { events: [], ..status }
+    .Played(status)
+}
+
+pub fn Interactive.frame<X: ?Discard, R: Shown<X>>(
+    mut i: Interactive<R>,
+    stage: X,
+    view: aion.scene.Viewport,
+    mut out: aion.scene.Frame,
+) {
+    if !i.hidden && i.status.phase is .WaitingForFrame {
+        i.recovery = .Some((i.status.epoch, i.status.tick))
+        i.full = true
+    }
+    let full = view.full || std.mem.replace(mut i.full, false)
+    i.dirty = false
+    Shown.frame(mut i.run, stage, aion.scene.Viewport { full, ..view }, mut out)
+    out.epoch = i.status.epoch
+}
