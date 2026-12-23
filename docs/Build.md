@@ -33,7 +33,7 @@ There is no runtime build kind, environment variable or URL setting. `blood buil
 
 A dev page of the [web player](WebPlayer.md) appends ` (debug)` to its title and shows the label at the bottom right, 8 pixels from both edges. The label is never wider than the page less 8 pixels on each side. It wraps between words, and inside a word only when the word alone is too wide, so its start stays on screen in a narrow page, and it fits itself again when the window changes. It takes no pointer input and carries `data-build="aionios-build=dev"`.
 
-Its device line is what a browser tells: the memory from `navigator.deviceMemory` as a lower bound, and the renderer from `WEBGL_debug_renderer_info`. The model and the CPU are `unknown`, because a browser never gives them. [label.blood](../pkg/web/label.blood) asks `Kind`, and the packager provides the kind, so a production module holds none of it.
+Its device line is what a browser tells: the memory from `navigator.deviceMemory` as a lower bound, and the renderer from `WEBGL_debug_renderer_info`. The model and the CPU are `unknown`, because a browser never gives them. [label.blood](../pkg/web/label.blood) asks `Kind`, and the packager provides the kind, so a production module holds none of it. The button that records a take is in [record.blood](../pkg/web/record.blood). It needs `Dev`, and only the wrapper of a dev build calls it.
 
 ## Last run
 

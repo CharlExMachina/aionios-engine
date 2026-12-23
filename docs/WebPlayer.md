@@ -71,7 +71,7 @@ The page shows text as HTML, so it refuses assets that carry a text mask.
 
 [Extended output](WebOutput.md) goes to a second canvas when the display and the browser pass the test. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
 
-A development player that records offers a button that saves a [take](Capture.md#record-once) across scene changes.
+In a development build, a player that records offers a button that saves a [take](Capture.md#record-once) across scene changes. [record.blood](../pkg/web/record.blood) holds all of it behind `turn_with_recorder`, which needs [`aion.build.Dev`](Build.md#the-dev-token). The packager's wrapper calls that function in a development build and `turn` in a production build, so a game's entries do not choose. A service could not carry the recorder, because a service function cannot take the page's own player type. The page keeps no state for it: the button is found by its `id`, and the callback that frees a downloaded take carries its handle.
 
 ## Input
 
