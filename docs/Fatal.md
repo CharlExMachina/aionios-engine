@@ -143,12 +143,27 @@ Fatal means a non-zero exit, whatever caused it. Recoverable faults are values a
 ## Tests
 
 ```sh
+blood run aion.helper.main
 blood test pkg/fatal
 ```
 
+The first line builds the [helper programs](#helper-programs) that the second one runs.
+
 - The unit tests hold every rule above on real files in a scratch folder: who a run reports to, the bundle lookup, the marker, the log's name, header, pruning and snapshot, the alert's texts, the claim, the applet's record, the sweep and the order of the three ways with a fake for each. One builds the `NSAlert` without running it and checks with `CGWindowListCopyWindowInfo` that the process owns no window. One asks LaunchServices for a bundle that does not exist and gets no process, and one for a background applet that says its pid and its environment.
-- The process tests build `aion.fatal_die` once as a production build and once as a development build, copy it into a `Die.app` in a scratch home and run it with each ending that leaves no crash report. They wait on a pipe's end or on a kqueue `NOTE_EXIT` event and never on time. Each run gets its own `HOME` and `TMPDIR`, so no test touches the user's logs or sweeps the user's records.
+- The process tests copy a helper program, `aion.fatal_die` for a production build and `aion.fatal_die.debug` for a development build, into a `Die.app` in a scratch home and run it with each ending that leaves no crash report. They wait on a pipe's end or on a kqueue `NOTE_EXIT` event and never on time. Each run gets its own `HOME` and `TMPDIR`, so no test touches the user's logs or sweeps the user's records.
 - No test runs a bundle with an `Info.plist` and a discarded standard error, because its watcher could show the alert. The launcher tests run one with a piped standard error only for endings that never alert.
 - [aion.mac](Metal.md#debug-label)'s client test checks that the window client and `aion.fatal_die` hold the fatal path's marks and pass the player scan inside a bundle.
 
 The alert's `runModal`, Show Log, whether the alert takes focus after a death before a window, after one, in full screen and after its bundle moved, the applet after the bundle was deleted and for a bundle that declares a launcher, the notice when `TMPDIR` cannot be written, whether a failed exit with an alert up past 31 seconds shows a background notice, two instances dying side by side and a store launcher that reads standard error need one hand check on a packaged build with a missing asset.
+
+### Helper programs
+
+```sh
+blood run aion.helper.main
+```
+
+[aion.helper](../pkg/helper/main.blood) builds every program that a test of the engine runs into the ignored folder `.blood/helpers`. Run it before `blood test`, and again after an edit to a source of one of those programs. It builds only the ones whose sources changed and removes the old ones.
+
+A helper program is a package's `entry` that a test file names in quotes, where the test's package has `aion.helper` in its `test_deps`. No list names them, so a new one needs nothing more.
+
+A test asks `aion.helper.built(entry)` for the path of a program, and that call never builds. `blood test` stops a case after 30 seconds, and a build takes as long as the machine is busy, so a test that built would pass on one run and fail on the next. The file name of a built program ends in a digest of its sources: `workspace.blood`, `package.lock` and every file except the tests in each package it is made of. `built` computes the digest of the sources as they are and looks for the program with that name. Without one the test fails at once and names the command, so a test never runs an old program.

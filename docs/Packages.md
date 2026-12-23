@@ -11,28 +11,30 @@ A game depends on engine packages with a `.Git` source and one pinned revision. 
 ## What a game writes
 
 - The program lists each engine package it names, with that package's `caps` and `allow_ffi: true` when the package has an `ffi` block.
-- It also lists each package whose foreign services it wires through a layer. A window needs `aion.mac`, `aion.metal` and `aion.objc`.
+- It also lists each package whose foreign services it wires through a layer. A window needs `aion.mac`, `aion.metal` and `aion.objc`, and the program names `aion.metal.Live` in the needs of the function that shows it.
 - A package that arrives only through another one gets a grant in `workspace.blood`, for example `Grant { via: ["aion.mac", "aion.settings"], caps: [.Env, .Fs] }`. `blood pkg lock` prints the exact line when one is missing.
-- `aion.fatal` needs `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]`. It forks and watches processes through `std.os.Libc`, `std.os.KqueueSys` and `std.sys.ProcSys`, and Blood lets only a program with foreign authority provide those, so the program that calls `guard` carries `ffi: Ffi {}` and `std.os.Libc` in the needs of its `main`.
+- `aion.fatal` needs `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]` and `allow_ffi: true`.
+- A game never has an `ffi` block and never names `std.os.Libc`. An engine package that makes system calls declares each one in an extern service of its own, as `Kernel` in [aion.fatal](../pkg/fatal/kernel.blood) does, because Blood lets only a program with foreign authority provide the ones of the standard library.
 - `aion.gamepad.Live` and `aion.mac.Live` each provide `aion.objc.Runtime`, so a program gives each a `provide` block of its own. `aion.player.speakers.Live` takes the runtime from the block around it: a player with a window provides it beside `aion.mac.Live`.
 
 ## The Git game
 
 ```sh
-blood test pkg/git_client_debug
+blood run aion.git_game.main
 ```
 
-The tests of [aion.git_client.debug](../pkg/git_client_debug/fetched_tests.blood) commit the working tree to a private repository in the ignored folder `target/git_games`, write games that take the packages from it by Git, and hold four games against the engine:
+[aion.git_game](../pkg/git_game/game.blood) commits the working tree to a private repository in the ignored folder `target`, writes a game that takes the engine from it by Git, and holds that game against the engine in three steps:
 
-- One is the program [main.blood](../pkg/git_client_debug/main.blood) with every macOS package. It is built, its symbols must hold every callback that the packages define, and it runs offscreen: it arms the fatal path, polls controllers, plays a silent tone and presents one frame.
-- Three take the remaining packages: play, tools and browser. Blood checks every definition of each fetched library, including those no game reaches yet.
+1. The game depends on every library package of the engine, so a new package is in it from its first day. Blood checks every definition of each one, including those no game reaches yet.
+2. It builds the program [aion.git_client.debug](../pkg/git_client_debug/main.blood) with those packages. The symbols must hold every callback that the packages define.
+3. It runs the program offscreen. The program arms the fatal path, polls controllers, plays a silent tone and presents one frame.
 
-A last test fails when a package of the engine is in none of the games, so a new package cannot stay out by accident. Nothing uses the network: the source is a local repository, and the same tree always gives the same revision.
+It prints what it proved and exits with 0, or prints Blood's refusal and exits with 1. The game's manifest has no `ffi` block, as [a real one](#what-a-game-writes). Nothing uses the network: the source is a local repository, and the same tree always gives the same revision. The folder stays warm between runs. It needs macOS and Xcode's `git`.
 
-The check is a test and not a CI step because the fault exists only in a separately built program, and a test also sees edits that are not committed yet, on every Mac that runs the tests. It builds once, into a folder that stays warm. It needs macOS and Xcode's `git`.
+It is a program and not a test. `blood test` stops a case after 30 seconds, and fetching and building a whole game takes as long as the machine is busy, so a test of it would pass on one run and fail on the next. No clock stops a program.
 
 Three kinds of package stand apart:
 
 - `aion.bake` and `aion.check` are programs as well as libraries. A game calls a few of their functions, so they are judged by what the game reaches.
-- `aion.helper` builds programs for tests, and no game takes it.
+- `aion.helper` builds programs for the engine's own tools and tests, and no game takes it.
 - `aion.vk` and `aion.vulkan` are refused in every game today: their services need `.Unsafe`, and no manifest can grant that to a fetched package.
