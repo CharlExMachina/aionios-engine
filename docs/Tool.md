@@ -71,9 +71,11 @@ An argument that is not UTF-8 is refused with exit code 2 before any command rea
 
 ## Test the tool
 
-The behaviour of each module is tested in its own package. The tests of `pkg/cli` run the built tool as a process, against a real pin, a real adapter and a real Git clone. They build nothing, so build the programs first:
+The behaviour of each module is tested in its own package. The tests of `pkg/cli` run the built tool as a process, against a real pin, a real adapter, a real Git clone and [a real player](Capture.md#test-the-command-path). They build nothing, so build the programs first:
 
 ```sh
 blood run aion.helper.main
 blood test pkg/cli
 ```
+
+They need the [media tools](Capture.md#test-the-command-path).
