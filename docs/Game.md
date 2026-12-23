@@ -152,7 +152,7 @@ BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- SYSTEM FOLDER [CHROMIU
 
 For the system of this computer it packages both. The shipped game must refuse a development command with its reason, and the development one must record and verify the demo of each scene. It opens no window on macOS, and no [message](Fatal.md) on either system.
 
-For `web` it builds both sites. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
+For `web` it builds both sites and checks that a web server may read every file. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
 
 It is not part of `blood test`, because it builds. Run it after a change to a player, a bundle of layers or the generator.
 
