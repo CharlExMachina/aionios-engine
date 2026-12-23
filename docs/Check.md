@@ -1,6 +1,6 @@
 # The rule checker
 
-[aion.check](../pkg/check/check.blood) reads every tracked file of a repository and reports each place that breaks one of the [engine rules](../AGENTS.md) or the game's own. It is a library that a test calls and the program `aion-check`.
+[aion.check](../pkg/check/check.blood) reads every tracked file of a repository and reports each place that breaks one of the [engine rules](../AGENTS.md) or the game's own. It is a library that a test calls. [aion.check_tool](../pkg/check_tool/main.blood) is the program `aion-check`.
 
 ## Run it
 
