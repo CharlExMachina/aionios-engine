@@ -63,19 +63,21 @@ A layer that holds a GPU object borrows it from a linear holder, so the program 
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
-    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live } {
+    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live, std.tasks.PoolTasks } {
         let theater = aion.player.metal.Theater.new()
         defer theater.close()
         let stand = aion.player.speakers.Stand.new()
         defer stand.close()
-        provide { aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
+        provide { aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
             aion.player.native.run(scenes, stage, std.os.args())
         }
     }
 }
 ```
 
-On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
+
+On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
 
 ```blood
 let desk = aion.player.speakers.Stream.desk()
@@ -85,15 +87,21 @@ scope {
     defer sound.join_ok()
     let rack = aion.player.speakers.Rack.new(desk)
     defer rack.close()
-    provide { aion.vulkan.player.Shown(theater.windows()), aion.player.speakers.Piped(rack) } {
+    provide { aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.speakers.Piped(rack) } {
         aion.player.native.run(scenes, stage, std.os.args())
     }
 }
 ```
 
-A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, `std.tasks.PoolTasks`, and the layers for `Renderer`, `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
+
+### How a scene loads
+
+The time to open a scene goes into decoding its pictures, and one PNG cannot be split. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would. At most four pictures exist at a time, counting those the renderer still holds, and together they take at most 80 MiB. A larger one is decoded alone. macOS keeps the memory of large freed buffers with the process, so more pictures at a time would raise the peak for good.
+
+`Renderer.shrinks` says who makes the smaller levels of a texture. Vulkan answers false and scales each level from the one above on the GPU. Metal answers true: its levels hold the average of the texels they cover, rounded to a whole byte. When every side halves evenly down to one texel, [`Gpu.upload_halved`](Metal.md#textures) computes that on the GPU. For any other size the pool computes it, because the weights are fractions there and the GPU could round differently. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
 ### What a window does each turn
 

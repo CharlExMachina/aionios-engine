@@ -1,0 +1,117 @@
+namespace aion.scene.texture
+
+const SIZES: [(u32, u32); 4] = [(64, 32), (37, 21), (2, 1), (6, 4)]
+
+struct Wall {
+    files: Vec<Vec<u8>>
+    coverage: Vec<u8>
+    keys: Vec<aion.scene.Control>
+}
+
+fn Wall.new() -> Wall fails { image.Error } {
+    let files: Vec<Vec<u8>> = []
+    for size in SIZES { files.push(image.png_encode(image.Image { w: size.0, h: size.1, pixels: painted(size) })?) }
+    Wall { files, coverage: noise(36), keys: [] }
+}
+
+fn Wall.texture(w: Wall, i: u64) -> aion.scene.Texture from { w } { .Png(w.files[i]) }
+
+fn Wall.assets(w: Wall) -> aion.scene.Assets from { w } {
+    aion.scene.Assets {
+        title: "wall"
+        controls: w.keys[0..0]
+        textures: [w.texture(i) for i in 0..w.files.len()]
+        meshes: []
+        mask: .Some(aion.scene.Mask { side: 6, coverage: w.coverage })
+    }
+}
+
+fn painted(size: (u32, u32)) -> Vec<u8> { noise(size.0.to_u64() * size.1.to_u64() * 4) }
+
+fn received(assets: aion.scene.Assets, shrinks: bool) -> Vec<Result<Picture, aion.scene.Error>> needs { std.tasks.Tasks } {
+    let ready = std.sync.Channel.new(1)
+    defer ready.release()
+    let seen: Vec<Result<Picture, aion.scene.Error>> = []
+    scope {
+        let loading = fork { deliver(assets, shrinks, ready) }
+        defer loading.join_ok()
+        while true {
+            let picture = next(ready) catch { problem => {
+                seen.push(.Err(problem))
+                continue
+            } }
+            seen.push(.Ok(picture ?? break))
+        }
+    }
+    seen
+}
+
+test "pictures arrive in order with the levels the renderer cannot make, the text mask last" {
+    let wall = Wall.new()?
+    provide { std.tasks.PoolTasks } {
+        for shrinks in [true, false] {
+            let seen = received(wall.assets(), shrinks)
+            assert seen.len() == SIZES.len() + 1
+            for i in 0..seen.len() {
+                let .Ok(picture) = seen[i] else { assert false }
+                let mask = i == SIZES.len()
+                let size: (u32, u32) = if mask { (6, 6) } else { SIZES[i] }
+                assert picture.size == size
+                assert if mask { picture.levels[0] == wall.coverage } else { picture.levels[0] == painted(size) }
+                let below: Vec<Vec<u8>> = if shrinks && !halves_evenly(size) { smaller(picture.levels[0], size, if mask { 1 } else { 4 }) } else { [] }
+                assert picture.levels[1..].to_vec() == below
+            }
+        }
+    }
+}
+
+test "a damaged picture is reported in its turn" {
+    let wall = Wall.new()?
+    wall.files[1].truncate(50)
+    provide { std.tasks.PoolTasks } {
+        let seen = received(wall.assets(), true)
+        assert seen.len() == SIZES.len() + 1
+        for i in 0..seen.len() {
+            let refusal = match seen[i] { .Ok(_) => "", .Err(problem) => problem.reason }
+            assert refusal == (if i == 1 { "Invalid texture 1: the data is damaged" } else { "" })
+        }
+    }
+}
+
+test "loading ends when nobody takes the pictures" {
+    let wall = Wall.new()?
+    provide { std.tasks.PoolTasks } {
+        let ready = std.sync.Channel.new(1)
+        defer ready.release()
+        ready.close()
+        deliver(wall.assets(), true, ready)
+        assert ready.len() == 0
+    }
+}
+
+fn most_at_once(weights: [u64]) -> u64 {
+    let window = Window {}
+    let most = 0u64
+    while window.sent < weights.len() {
+        while window.may_begin(weights) { window.begun += 1 }
+        let held = 0u64
+        for weight in weights[window.freed..window.begun] { held += weight }
+        assert held <= HELD || window.begun - window.freed == 1
+        most = std.num.max(most, window.begun - window.freed)
+        window.sends(std.num.min(window.begun - window.sent, 1))
+    }
+    most
+}
+
+test "pictures decode at the same time only while those the renderer still holds fit beside them" {
+    assert most_at_once([HELD]) == 1
+    assert most_at_once([HELD, HELD, HELD * 3, HELD]) == 1
+    assert most_at_once([HELD * 4 / 5, HELD / 10, HELD * 4 / 5, HELD / 10]) == 3
+    assert most_at_once([HELD / 2; 40]) == 2
+    assert most_at_once([HELD / 8; 40]) == AT_ONCE
+}
+
+test "only sides that halve down to one texel leave the levels to the graphics card" {
+    for size in [(1u32, 1u32), (4096, 4096), (2048, 1024), (1, 8), (64, 32)] { assert halves_evenly(size) }
+    for size in [(3u32, 1u32), (6, 4), (1023, 1024), (1672, 941), (12, 12)] { assert !halves_evenly(size) }
+}

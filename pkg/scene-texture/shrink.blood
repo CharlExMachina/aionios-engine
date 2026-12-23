@@ -2,55 +2,93 @@ namespace aion.scene.texture
 
 const EVEN: u32 = 0x00ff_00ff
 const HALF: u32 = 0x0002_0002
+const SHARE: u64 = 1 << 16
 
 @derive(Copy)
-struct Tap { low: u64, high: u64, far: f32 }
+struct Tap { low: u64, high: u64, near: f32, far: f32 }
+
+struct Step {
+    above: (u32, u32)
+    below: (u32, u32)
+    lanes: u64
+    row: u64
+    across: Vec<Tap>
+}
 
 pub fn levels(size: (u32, u32)) -> u32 { 32 - std.num.max(size.0, size.1).leading_zeros() }
 
-pub fn shrink(mut texels: Vec<u8>, size: (u32, u32), lanes: u64) -> (u32, u32) requires texels.len() >= size.0.to_u64() * size.1.to_u64() * lanes {
-    let (width, height) = size
-    let (w, h) = (std.num.max(width / 2, 1), std.num.max(height / 2, 1))
-    if halves(width) && halves(height) {
-        if lanes == 4 { average_colors(mut texels, w.to_u64(), h.to_u64()) } else { average(mut texels, w.to_u64(), h.to_u64(), lanes) }
-    } else {
-        for y in 0..h {
-            let down = tap(y, height, h)
-            for x in 0..w { blend(mut texels, width.to_u64(), tap(x, width, w), down, (y.to_u64() * w.to_u64() + x.to_u64()) * lanes, lanes) }
+fn halved(size: (u32, u32)) -> (u32, u32) { (std.num.max(size.0 / 2, 1), std.num.max(size.1 / 2, 1)) }
+
+pub fn smaller(texels: [u8], size: (u32, u32), lanes: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } requires texels.len() >= size.0.to_u64() * size.1.to_u64() * lanes {
+    let all: Vec<Vec<u8>> = []
+    let above = size
+    for i in 1..levels(size).to_u64() {
+        let step = Step.new(above, lanes)
+        let source: [u8] = if i == 1 { texels } else { all[i - 2] }
+        let out: Vec<u8> = Vec.filled(step.bytes(), 0)
+        let rows = std.num.max(SHARE / step.row, 1)
+        std.tasks.par_for_chunks_mut(mut out, rows * step.row) { part, mut texels => step.draw(source, part * rows, mut texels) }
+        all.push(out)
+        above = step.below
+    }
+    all
+}
+
+fn Step.new(above: (u32, u32), lanes: u64) -> Step {
+    let below = halved(above)
+    let halves = halves(above.0) && halves(above.1)
+    Step { above, below, lanes, row: below.0.to_u64() * lanes, across: if halves { [] } else { [tap(x, above.0, below.0) for x in 0..below.0] } }
+}
+
+fn Step.bytes(step: Step) -> u64 { step.row * step.below.1.to_u64() }
+
+fn Step.draw(step: Step, texels: [u8], first: u64, mut part: [u8]) {
+    let wide = step.above.0.to_u64() * step.lanes
+    for y in 0..part.len() / step.row {
+        let (from, to) = (y * step.row, (y + 1) * step.row)
+        if step.across.is_empty() {
+            let at = (first + y) * wide * 2
+            let (top, bottom) = (texels[at..at + wide], texels[at + wide..at + wide * 2])
+            if step.lanes == 4 { average_colors(top, bottom, mut part[from..to]) } else { average_lanes(top, bottom, step.lanes, mut part[from..to]) }
+        } else {
+            let down = tap((first + y).to_u32(), step.above.1, step.below.1)
+            let (top, bottom) = (texels[down.low * wide..(down.low + 1) * wide], texels[down.high * wide..(down.high + 1) * wide])
+            if step.lanes == 4 { blend_colors(top, bottom, step.across, down, mut part[from..to]) } else { blend_lanes(top, bottom, step.across, down, step.lanes, mut part[from..to]) }
         }
     }
-    (w, h)
 }
 
-fn halves(size: u32) -> bool {
-    size % 2 == 0 && (size >> size.trailing_zeros()).to_u64() * size.to_u64() < 1 << 24
+fn halves(side: u32) -> bool {
+    side % 2 == 0 && (side >> side.trailing_zeros()).to_u64() * side.to_u64() < 1 << 24
 }
 
-fn average_colors(mut texels: Vec<u8>, w: u64, h: u64) {
-    for y in 0..h {
-        let (top, bottom, out) = (y * w * 16, y * w * 16 + w * 8, y * w * 4)
-        for x in 0..w {
-            let a = std.bytes.load_u32_le(texels, top + x * 8)
-            let b = std.bytes.load_u32_le(texels, top + x * 8 + 4)
-            let c = std.bytes.load_u32_le(texels, bottom + x * 8)
-            let d = std.bytes.load_u32_le(texels, bottom + x * 8 + 4)
-            let even = (a & EVEN) + (b & EVEN) + (c & EVEN) + (d & EVEN) + HALF
-            let odd = (a >> 8 & EVEN) + (b >> 8 & EVEN) + (c >> 8 & EVEN) + (d >> 8 & EVEN) + HALF
-            texels.put_u32_le(out + x * 4, even >> 2 & EVEN | (odd >> 2 & EVEN) << 8)
-        }
+fn halves_evenly(size: (u32, u32)) -> bool {
+    let above = size
+    while above != (1, 1) {
+        if above.0 > 1 && !halves(above.0) || above.1 > 1 && !halves(above.1) { return false }
+        above = halved(above)
+    }
+    true
+}
+
+fn average_colors(top: [u8], bottom: [u8], mut out: [u8]) {
+    for x in 0..out.len() / 4 {
+        let a = std.bytes.load_u32_le(top, x * 8)
+        let b = std.bytes.load_u32_le(top, x * 8 + 4)
+        let c = std.bytes.load_u32_le(bottom, x * 8)
+        let d = std.bytes.load_u32_le(bottom, x * 8 + 4)
+        let even = (a & EVEN) + (b & EVEN) + (c & EVEN) + (d & EVEN) + HALF
+        let odd = (a >> 8 & EVEN) + (b >> 8 & EVEN) + (c >> 8 & EVEN) + (d >> 8 & EVEN) + HALF
+        std.bytes.store_u32_le_slice(mut out, x * 4, even >> 2 & EVEN | (odd >> 2 & EVEN) << 8)
     }
 }
 
-fn average(mut texels: Vec<u8>, w: u64, h: u64, lanes: u64) {
-    for y in 0..h {
-        let (top, bottom) = (y * w * lanes * 4, y * w * lanes * 4 + w * lanes * 2)
-        for x in 0..w {
-            for lane in 0..lanes {
-                let at = x * lanes * 2 + lane
-                let sum = texels[top + at].to_u32() + texels[top + at + lanes].to_u32()
-                    + texels[bottom + at].to_u32() + texels[bottom + at + lanes].to_u32()
-                texels[(y * w + x) * lanes + lane] = ((sum + 2) >> 2).to_u8()
-            }
+fn average_lanes(top: [u8], bottom: [u8], lanes: u64, mut out: [u8]) {
+    for x in 0..out.len() / lanes {
+        for lane in 0..lanes {
+            let at = x * lanes * 2 + lane
+            let sum = top[at].to_u32() + top[at + lanes].to_u32() + bottom[at].to_u32() + bottom[at + lanes].to_u32()
+            out[x * lanes + lane] = ((sum + 2) >> 2).to_u8()
         }
     }
 }
@@ -60,18 +98,38 @@ fn tap(i: u32, from: u32, to: u32) -> Tap {
     let low = at.floor()
     let near = low.to_u64()
     let last = from.to_u64() - 1
-    Tap { low: std.num.min(near, last), high: std.num.min(near + 1, last), far: at - low }
+    let far = at - low
+    Tap { low: std.num.min(near, last), high: std.num.min(near + 1, last), near: 1.0 - far, far }
 }
 
-fn blend(mut texels: Vec<u8>, width: u64, across: Tap, down: Tap, out: u64, lanes: u64) {
-    let (top, bottom) = (down.low * width, down.high * width)
-    let (left, right) = (1.0 - across.far, across.far)
-    let (upper, lower) = (1.0 - down.far, down.far)
-    for lane in 0..lanes {
-        let sum = texels[(top + across.low) * lanes + lane].to_f32() * left * upper
-        sum += texels[(top + across.high) * lanes + lane].to_f32() * right * upper
-        sum += texels[(bottom + across.low) * lanes + lane].to_f32() * left * lower
-        sum += texels[(bottom + across.high) * lanes + lane].to_f32() * right * lower
-        texels[out + lane] = sum.round().to_u8()
+fn color(row: [u8], x: u64) -> simd<f32, 4> {
+    let word = std.simd.u32x4.splat(std.bytes.load_u32_le(row, x * 4))
+    (word >> std.simd.u32x4.from_array([0, 8, 16, 24]) & std.simd.u32x4.splat(255)).to_f32()
+}
+
+fn blend_colors(top: [u8], bottom: [u8], across: [Tap], down: Tap, mut out: [u8]) {
+    let (upper, lower) = (std.simd.f32x4.splat(down.near), std.simd.f32x4.splat(down.far))
+    let (half, one) = (std.simd.f32x4.splat(0.5), std.simd.u32x4.splat(1))
+    for x in 0..across.len() {
+        let tap = across[x]
+        let (left, right) = (std.simd.f32x4.splat(tap.near), std.simd.f32x4.splat(tap.far))
+        let sum = color(top, tap.low) * left * upper + color(top, tap.high) * right * upper
+            + color(bottom, tap.low) * left * lower + color(bottom, tap.high) * right * lower
+        let whole = sum.to_u32()
+        let near = std.simd.u32x4.select(sum - whole.to_f32() >= half, whole + one, whole)
+        let word = std.simd.u32x4.reduce_add(near << std.simd.u32x4.from_array([0, 8, 16, 24]))
+        std.bytes.store_u32_le_slice(mut out, x * 4, word)
+    }
+}
+
+fn blend_lanes(top: [u8], bottom: [u8], across: [Tap], down: Tap, lanes: u64, mut out: [u8]) {
+    for x in 0..across.len() {
+        let tap = across[x]
+        for lane in 0..lanes {
+            let (low, high) = (tap.low * lanes + lane, tap.high * lanes + lane)
+            let sum = top[low].to_f32() * tap.near * down.near + top[high].to_f32() * tap.far * down.near
+                + bottom[low].to_f32() * tap.near * down.far + bottom[high].to_f32() * tap.far * down.far
+            out[x * lanes + lane] = sum.round().to_u8()
+        }
     }
 }
