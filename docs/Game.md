@@ -150,7 +150,7 @@ BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- SYSTEM FOLDER [CHROMIU
 
 [aion.game.trial](../pkg/game-trial/main.blood) copies the sample into a new project in `FOLDER` and points it at this repository's last commit. `SYSTEM` is `mac`, `linux` or `web`. It writes the shipped and the development program for that system and holds both against `blood check`, on any computer.
 
-For the system of this computer it packages both. The shipped game must refuse a development command with its reason, and the development one must record and verify the demo of each scene. It opens no window on macOS.
+For the system of this computer it packages both. The shipped game must refuse a development command with its reason, and the development one must record and verify the demo of each scene. It opens no window on macOS, and no [message](Fatal.md) on either system.
 
 For `web` it builds both sites. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
 
