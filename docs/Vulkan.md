@@ -100,7 +100,7 @@ Every Vulkan object that must be destroyed is a `linear` value, so a path that f
 
 Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
 
-Once a scene has been shown, `wait` and `present` allocate nothing on the heap. A test holds this with `@budget(max_heap_allocs: 0)`.
+Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.
 
 ## Measurement
 
