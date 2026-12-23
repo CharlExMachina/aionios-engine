@@ -39,9 +39,15 @@ test "every tracked file follows the rules" {
 
 ## How it reads files
 
-Blood sources, `package.blood`, `workspace.blood` and `package.lock` go through one lexer. It knows plain, raw, byte and block strings and lexes the code inside `${}`, so a rule about names never fires on text and a comment inside a hole is still a comment. JSON, YAML, shell, Markdown, markup, scripts and styles each have a small reader of their own. In a workflow the shell reader sees exactly what the runner would run, whichever way the `run` value is quoted or folded.
+Blood sources, `package.blood`, `workspace.blood` and `package.lock` go through one lexer. It knows plain, raw, byte and block strings and lexes the code inside `${}`, so a rule about names never fires on text and a comment inside a hole is still a comment. JSON, YAML, shell, Markdown, markup, scripts and styles each have a small reader of their own. In a Dockerfile, a line that starts with `#` is a comment, parser directives included. In a workflow the shell reader sees exactly what the runner would run, whichever way the `run` value is quoted or folded.
 
 A file is mapped, not copied, and files are examined in parallel. Only the lengths decide which files are hashed for duplicates.
+
+## The pinned Blood skill
+
+`.agents/skills/blood` is Blood's own guide for coding agents. Its examples carry comments, so C2 and the other text rules skip those files while their bytes match the digests in [pinned.blood](../pkg/check/pinned.blood). A changed file is a C2 finding.
+
+When `workspace.blood` moves to another toolchain, copy the skill again from `share/skill` in that toolchain's folder under `~/.blood/toolchains`, leave out `.version` and the `.sig` indexes, and write the new digests.
 
 ## Reach of foreign code
 

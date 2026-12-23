@@ -1,0 +1,338 @@
+namespace aion.inspect.scene
+
+const LANES: u64 = 8
+const ALL: simd<bool, 8> = std.simd.boolx8.splat(true)
+const EPSILON: f32 = 0.0001
+const EMISSION: [f32; 3] = [23.0, 21.0, 18.0]
+const LIGHT: [f32; 3] = [-0.20, 1.998, 0.21]
+const LIGHT_X: f32 = 0.35
+const LIGHT_Z: f32 = 0.31
+const CAMERA: [f32; 3] = [0.0, 1.0, 3.25]
+const SHADOW_SAMPLES: u32 = 32
+const FORM: f32 = 4.0 * LIGHT_X * LIGHT_Z / std.f32.PI
+const CEILING: u64 = 1
+
+@derive(Copy)
+struct Block {
+    lo: [f32; 3]
+    hi: [f32; 3]
+    albedo: [f32; 3]
+}
+
+const GREY: [f32; 3] = [0.72, 0.73, 0.75]
+const SCENE: [Block; 8] = [
+    Block { lo: [-1.1, -0.05, -1.0], hi: [1.1, 0.0, 1.0], albedo: GREY },
+    Block { lo: [-1.1, 2.0, -1.0], hi: [1.1, 2.05, 1.0], albedo: GREY },
+    Block { lo: [-1.1, 0.0, -1.05], hi: [1.1, 2.0, -1.0], albedo: [0.76, 0.73, 0.68] },
+    Block { lo: [-1.15, 0.0, -1.0], hi: [-1.1, 2.0, 1.0], albedo: [0.79, 0.077, 0.045] },
+    Block { lo: [1.1, 0.0, -1.0], hi: [1.15, 2.0, 1.0], albedo: GREY },
+    Block { lo: [-0.85, 0.0, -0.64], hi: [-0.31, 1.13, 0.035], albedo: [0.71, 0.65, 0.53] },
+    Block { lo: [-0.12, 0.0, -0.04], hi: [0.46, 0.52, 0.56], albedo: GREY },
+    Block { lo: [0.715, 0.0, -1.0], hi: [0.76, 2.0, 1.0], albedo: [0.04, 0.54, 0.42] },
+]
+
+const ZERO: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+const ONE: simd<f32, 8> = std.simd.f32x8.splat(1.0)
+
+struct Rays {
+    x: simd<f32, 8>
+    y: simd<f32, 8>
+    z: simd<f32, 8>
+}
+
+@inline
+fn Rays.splat(v: [f32; 3]) -> Rays { Rays { x: std.simd.f32x8.splat(v[0]), y: std.simd.f32x8.splat(v[1]), z: std.simd.f32x8.splat(v[2]) } }
+
+@inline
+fn Rays.add(a: Rays, b: Rays) -> Rays { Rays { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline
+fn Rays.sub(a: Rays, b: Rays) -> Rays { Rays { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline
+fn Rays.mul(a: Rays, b: Rays) -> Rays { Rays { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+
+@inline
+fn Rays.scale(a: Rays, k: simd<f32, 8>) -> Rays { Rays { x: a.x * k, y: a.y * k, z: a.z * k } }
+
+@inline
+fn Rays.dot(a: Rays, b: Rays) -> simd<f32, 8> { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline
+fn Rays.keep(a: Rays, mask: simd<bool, 8>) -> Rays { Rays { x: std.simd.f32x8.select(mask, a.x, ZERO), y: std.simd.f32x8.select(mask, a.y, ZERO), z: std.simd.f32x8.select(mask, a.z, ZERO) } }
+
+@inline
+fn Rays.recip(a: Rays) -> Rays { Rays { x: ONE / a.x, y: ONE / a.y, z: ONE / a.z } }
+
+struct Hits {
+    found: simd<bool, 8>
+    emitter: simd<bool, 8>
+    at: Rays
+    normal: Rays
+    albedo: Rays
+    distance: simd<f32, 8>
+}
+
+struct Slab {
+    near: Rays
+    enter: simd<f32, 8>
+    struck: simd<bool, 8>
+}
+
+@inline
+fn slab(block: u64, origin: Rays, inverse: Rays, far: simd<f32, 8>) -> Slab {
+    let a = Rays.splat(SCENE[block].lo).sub(origin).mul(inverse)
+    let z = Rays.splat(SCENE[block].hi).sub(origin).mul(inverse)
+    let near = Rays { x: std.simd.f32x8.min(a.x, z.x), y: std.simd.f32x8.min(a.y, z.y), z: std.simd.f32x8.min(a.z, z.z) }
+    let enter = std.simd.f32x8.max(near.x, std.simd.f32x8.max(near.y, near.z))
+    let exit = std.simd.f32x8.min(std.simd.f32x8.max(a.x, z.x), std.simd.f32x8.min(std.simd.f32x8.max(a.y, z.y), std.simd.f32x8.max(a.z, z.z)))
+    Slab { near, enter, struck: ((enter <= ZERO) | (enter >= far) | (enter > exit)) ^ ALL }
+}
+
+@inline
+fn choose(mask: simd<bool, 8>, yes: simd<bool, 8>, no: simd<bool, 8>) -> simd<bool, 8> { (mask & yes) | ((mask ^ ALL) & no) }
+
+fn cast(origin: Rays, dir: Rays, far: f32) -> Hits {
+    let inverse = dir.recip()
+    let closest = std.simd.f32x8.splat(far)
+    let found = std.simd.boolx8.splat(false)
+    let ceiling = found
+    let on_x = found
+    let on_y = found
+    let albedo = Rays.splat([0.0, 0.0, 0.0])
+    for block in 0..SCENE.len() {
+        let hit = slab(block, origin, inverse, closest)
+        let paint = Rays.splat(SCENE[block].albedo)
+        closest = std.simd.f32x8.select(hit.struck, hit.enter, closest)
+        found = found | hit.struck
+        ceiling = if block == CEILING { ceiling | hit.struck } else { ceiling & (hit.struck ^ ALL) }
+        on_x = choose(hit.struck, hit.enter == hit.near.x, on_x)
+        on_y = choose(hit.struck, hit.enter == hit.near.y, on_y)
+        albedo = Rays {
+            x: std.simd.f32x8.select(hit.struck, paint.x, albedo.x),
+            y: std.simd.f32x8.select(hit.struck, paint.y, albedo.y),
+            z: std.simd.f32x8.select(hit.struck, paint.z, albedo.z),
+        }
+    }
+    let across = std.simd.f32x8.select(on_x, dir.x, std.simd.f32x8.select(on_y, dir.y, dir.z))
+    let facing = std.simd.f32x8.select(across < ZERO, ONE, -ONE)
+    let normal = Rays {
+        x: facing * std.simd.f32x8.select(on_x, ONE, ZERO),
+        y: facing * std.simd.f32x8.select(on_y & (on_x ^ ALL), ONE, ZERO),
+        z: facing * std.simd.f32x8.select(on_x | on_y, ZERO, ONE),
+    }
+    let at = origin.add(dir.scale(closest))
+    let under = std.simd.f32x8.abs(at.x - std.simd.f32x8.splat(LIGHT[0])) < std.simd.f32x8.splat(LIGHT_X)
+    let over = std.simd.f32x8.abs(at.z - std.simd.f32x8.splat(LIGHT[2])) < std.simd.f32x8.splat(LIGHT_Z)
+    Hits { found, emitter: ceiling & (normal.y < ZERO) & under & over, at, normal, albedo, distance: closest }
+}
+
+@inline
+fn blocked(origin: Rays, line: Rays) -> simd<bool, 8> {
+    let inverse = line.recip()
+    let hidden = std.simd.boolx8.splat(false)
+    for block in 0..SCENE.len() { hidden = hidden | slab(block, origin, inverse, ONE).struck }
+    hidden
+}
+
+fn light(hits: Hits, u: simd<f32, 8>, w: simd<f32, 8>) -> Rays {
+    let two = ONE + ONE
+    let lamp = Rays {
+        x: std.simd.f32x8.splat(LIGHT[0]) + (two * u - ONE) * std.simd.f32x8.splat(LIGHT_X),
+        y: std.simd.f32x8.splat(LIGHT[1]),
+        z: std.simd.f32x8.splat(LIGHT[2]) + (two * w - ONE) * std.simd.f32x8.splat(LIGHT_Z),
+    }
+    let origin = hits.at.add(hits.normal.scale(std.simd.f32x8.splat(EPSILON)))
+    let line = lamp.sub(origin)
+    let square = line.dot(line)
+    let weight = hits.normal.dot(line) * line.y
+    let dark = (hits.normal.y < std.simd.f32x8.splat(-0.5)) | (weight <= ZERO)
+    if std.simd.boolx8.all(dark) { return Rays.splat([0.0, 0.0, 0.0]) }
+    let lit = (dark | blocked(origin, line)) ^ ALL
+    hits.albedo.mul(Rays.splat(EMISSION)).scale(weight * std.simd.f32x8.splat(FORM) / (square * square)).keep(lit)
+}
+
+@overflow(wrap)
+fn hash(seed: u32) -> u32 {
+    let x = (seed ^ (seed >> 16)) * 0x7feb_352d
+    x = (x ^ (x >> 15)) * 0x846c_a68b
+    x ^ (x >> 16)
+}
+
+@inline
+fn unit(x: u32) -> f32 { ((x >> 8).to_f32() + 0.5) * (1.0 / 16_777_216.0) }
+
+fn radical(number: u32, base: u32) -> f32 {
+    let inverse = 1.0 / base.to_f32()
+    let sum: f32 = 0.0
+    let part = inverse
+    let index = number
+    while index != 0 {
+        sum += (index % base).to_f32() * part
+        index /= base
+        part *= inverse
+    }
+    sum
+}
+
+@inline
+fn fract(x: simd<f32, 8>) -> simd<f32, 8> { x - std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(x)) }
+
+fn sin_cos(angles: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let theta = std.simd.f32x8.to_array(angles)
+    let sines: [f32; 8] = [0.0; 8]
+    let cosines: [f32; 8] = [0.0; 8]
+    for i in 0..LANES {
+        let (sine, cosine) = aion.libm.sin_cosf(theta[i])
+        sines[i] = sine
+        cosines[i] = cosine
+    };
+    (std.simd.f32x8.from_array(sines), std.simd.f32x8.from_array(cosines))
+}
+
+struct Packet {
+    a: simd<f32, 8>
+    b: simd<f32, 8>
+    c: simd<f32, 8>
+    d: simd<f32, 8>
+    real: simd<bool, 8>
+}
+
+fn packets(count: u32) -> Vec<Packet> {
+    let out: Vec<Packet> = []
+    let first: u32 = 0
+    while first < count {
+        let lanes: [[f32; 8]; 4] = [[0.0; 8]; 4]
+        let real: [bool; 8] = [false; 8]
+        for lane in 0..std.num.min(count - first, LANES.to_u32()) {
+            let i = first + lane
+            let k = lane.to_u64()
+            lanes[0][k] = (i.to_f32() + 0.5) / count.to_f32()
+            lanes[1][k] = unit(i.reverse_bits())
+            lanes[2][k] = radical(i, 3)
+            lanes[3][k] = radical(i, 5)
+            real[k] = true
+        }
+        out.push(Packet {
+            a: std.simd.f32x8.from_array(lanes[0]),
+            b: std.simd.f32x8.from_array(lanes[1]),
+            c: std.simd.f32x8.from_array(lanes[2]),
+            d: std.simd.f32x8.from_array(lanes[3]),
+            real: std.simd.boolx8.from_array(real),
+        })
+        first += LANES.to_u32()
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pixel {
+    pub albedo: [f32; 3]
+    pub normal: [f32; 3]
+    pub depth: f32
+    pub direct: [f32; 3]
+    pub indirect: [f32; 3]
+    pub visibility: f32
+    pub guard: bool
+}
+
+const DARK: Pixel = Pixel {
+    albedo: [0.0, 0.0, 0.0],
+    normal: [0.0, 0.0, 0.0],
+    depth: 0.0,
+    direct: [0.0, 0.0, 0.0],
+    indirect: [0.0, 0.0, 0.0],
+    visibility: 0.0,
+    guard: false,
+}
+
+@inline
+fn Rays.lane(a: Rays, i: u64) -> [f32; 3] { [std.simd.f32x8.lane(a.x, i), std.simd.f32x8.lane(a.y, i), std.simd.f32x8.lane(a.z, i)] }
+
+@inline
+fn gather(mut sum: [f32; 3], part: Rays) {
+    let x = std.simd.f32x8.to_array(part.x)
+    let y = std.simd.f32x8.to_array(part.y)
+    let z = std.simd.f32x8.to_array(part.z)
+    for i in 0..LANES {
+        sum[0] += x[i]
+        sum[1] += y[i]
+        sum[2] += z[i]
+    }
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - b[1] * a[2], a[2] * b[0] - b[2] * a[0], a[0] * b[1] - b[0] * a[1]] }
+
+fn trace(x: u32, y: u32, size: u32, samples: [Packet], count: u32, seed: u32) -> Pixel {
+    let pixel = DARK
+    let a = 2.0 * (x.to_f32() + 0.5) / size.to_f32() - 1.0
+    let b = 1.0 - 2.0 * (y.to_f32() + 0.5) / size.to_f32()
+    let toward = [1.1 * a, 1.1 * b, -2.25]
+    let shorten = 1.0 / (toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]).sqrt()
+    let eye = Rays.splat(toward).scale(std.simd.f32x8.splat(shorten))
+    let hit = cast(Rays.splat(CAMERA), eye, 10.0)
+    if !std.simd.boolx8.lane(hit.found, 0) { return pixel }
+    let at = hit.at.lane(0)
+    let normal = hit.normal.lane(0)
+    pixel.albedo = hit.albedo.lane(0)
+    pixel.normal = normal
+    pixel.depth = std.simd.f32x8.lane(hit.distance, 0)
+    pixel.guard = at[0] > 0.77 && at[2] < 0.95
+    if std.simd.boolx8.lane(hit.emitter, 0) {
+        pixel.direct = EMISSION
+        return pixel
+    }
+    let key = hash((x + y * size) ^ seed)
+    let shift: [f32; 4] = [0.0; 4]
+    for i in 0u32..4 { shift[i.to_u64()] = unit(hash(key ^ i.wrapping_mul(0x9e37_79b9))) }
+    let basis: [f32; 3] = if normal[1].abs() > 0.5 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let tangent = cross(basis, normal)
+    let bitangent = cross(normal, tangent)
+    let (up, along, beside) = (Rays.splat(normal), Rays.splat(tangent), Rays.splat(bitangent))
+    let origin = Rays.splat(at).add(up.scale(std.simd.f32x8.splat(EPSILON)))
+    for sample in samples {
+        let u = fract(sample.a + std.simd.f32x8.splat(shift[0]))
+        let theta = fract(sample.b + std.simd.f32x8.splat(shift[1])) * std.simd.f32x8.splat(2.0 * std.f32.PI)
+        let (sine, cosine) = sin_cos(theta)
+        let level = along.scale(cosine).add(beside.scale(sine)).scale(std.simd.f32x8.sqrt(u))
+        let bounce = cast(origin, up.scale(std.simd.f32x8.sqrt(ONE - u)).add(level), 10.0)
+        let live = bounce.found & (bounce.emitter ^ ALL) & sample.real
+        if !std.simd.boolx8.any(live) { continue }
+        gather(mut pixel.indirect, light(bounce, fract(sample.c + std.simd.f32x8.splat(shift[2])), fract(sample.d + std.simd.f32x8.splat(shift[3]))).keep(live))
+    }
+    for c in 0u64..3 { pixel.indirect[c] *= pixel.albedo[c] / count.to_f32() }
+    let first: u32 = 0
+    while first < SHADOW_SAMPLES {
+        let u: [f32; 8] = [0.0; 8]
+        let w = u
+        for lane in 0..LANES.to_u32() {
+            let i = first + lane
+            u[lane.to_u64()] = (i.to_f32() + 0.5) / SHADOW_SAMPLES.to_f32()
+            w[lane.to_u64()] = unit((i ^ key).reverse_bits())
+        }
+        let part = light(hit, std.simd.f32x8.from_array(u), std.simd.f32x8.from_array(w))
+        gather(mut pixel.direct, part)
+        let seen = (part.x > ZERO) | (part.y > ZERO) | (part.z > ZERO)
+        pixel.visibility += std.simd.boolx8.bitmask(seen).popcount().to_f32()
+        first += LANES.to_u32()
+    }
+    pixel.visibility /= SHADOW_SAMPLES.to_f32()
+    for c in 0u64..3 { pixel.direct[c] /= SHADOW_SAMPLES.to_f32() }
+    pixel
+}
+
+pub fn render(size: u32, count: u32, seed: u32, use: |[Pixel]|) needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    if size < 16 || size > 2048 || count < 1 || count > 65_536 { fail aion.inspect.refuse("size must be 16..2048 and spp 1..65536") }
+    let samples = packets(count)
+    let across = size.to_u64()
+    let band: Vec<Pixel> = Vec.filled(across * std.num.min(size, aion.inspect.BAND).to_u64(), DARK)
+    let first: u32 = 0
+    while first < size {
+        let height = std.num.min(aion.inspect.BAND, size - first)
+        std.tasks.par_for_chunks_mut(mut band[0..height.to_u64() * across], across) { y, mut row =>
+            for x in 0..size { row[x.to_u64()] = trace(x, first + y.to_u32(), size, samples, count, seed) }
+        }
+        use(band[0..height.to_u64() * across])
+        first += height
+    }
+}
