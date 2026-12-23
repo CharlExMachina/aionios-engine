@@ -47,7 +47,7 @@ The diary is a type parameter of `Scenes`, so a production entry holds no record
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two.
 
 A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, job)` is the only function that takes one:
 
@@ -76,10 +76,16 @@ Neither package names a platform. They ask for these services, and the program p
 On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the pictures, the sound and the controllers. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
-    provide { aion.mac.Live, aion.player.speakers.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, std.tasks.PoolTasks } {
-        provide { aion.gamepad.Apple } {
-            provide { aion.player.metal.Stage } { aion.player.native.run(scenes, stage, std.os.args()) }
+pub fn main() -> u8 fails { aion.objc.OffMainThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
+        aion.fatal.guard(my.game.ENGINE)
+        provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
+            provide { aion.gamepad.Apple } {
+                provide { aion.player.metal.Stage } {
+                    let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
+                    if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+                }
+            }
         }
     }
 }
@@ -104,7 +110,10 @@ scope {
     provide {
         aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held,
         aion.player.speakers.Piped(rack),
-    } { aion.player.native.run(scenes, stage, std.os.args()) }
+    } {
+        let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
+        if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+    }
 }
 ```
 
@@ -123,10 +132,11 @@ A Linux game ships two programs. The player sees the first and never the second.
 
 A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
-1. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
-2. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
-3. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
-4. It becomes the game, with the same arguments byte for byte, the rest of the environment as it was and the same process ID. The game's exit code is the exit code.
+1. It decides whether to stay behind the game and [tell how it ended](Fatal.md#linux). A start from a menu or a store launcher does that, and a start from a terminal does not. A starter that stays goes on with the next steps in a child.
+2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
+3. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
+4. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
+5. It becomes the game, with the same arguments byte for byte and the rest of the environment as it was. A starter that did not stay has the same process ID as the game. A starter that stays passes requests to end on to the game, and ends as the game does: with its exit code or by the same signal.
 
 When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
 
@@ -138,7 +148,7 @@ A game has a small package for its starter:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    provide { aion.start.Live } { aion.start.run() }
+    provide { aion.fatal.Starting, aion.start.Live } { aion.start.run() }
 }
 ```
 
@@ -152,7 +162,7 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 
 `layout.starter` is `$stage/usr/bin/whisker-crackers` and `layout.player` is `$stage/usr/libexec/whisker-crackers/player`. Everything above the prefix can move, because the starter works out the game's place from its own. The files that a game reads at run time belong next to `player`, where its own path leads.
 
-The game also works when it is started directly. Then the system's own message is all there is for a missing library. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
+The game also works when it is started directly. Then the system's own message is all there is for a missing library, and nobody tells how it ended. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
 
 `blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
 
