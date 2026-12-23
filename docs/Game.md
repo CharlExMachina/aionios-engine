@@ -75,8 +75,28 @@ The manifest of the library lists the engine packages that the game names, such 
 | `devPackage` | Optional. A library with the same three functions for development, for example with more scenes. |
 | `icon` | A square PNG. The engine makes every size that a system wants. |
 | `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
+| `look` | Optional. What only a system that draws [looks](Look.md) needs. `shaders` lists folders of the project with the game's own shaders, and `files` lists files that `stage` takes there. |
 
 A game that registers `modules.game` and no `modules.player` needs nothing else for `aionios scenes`, `aionios play` and [`aionios capture`](Capture.md). They use the development program that `aionios run --dev` builds.
+
+## A look of the game's own
+
+A game can bring its own shadow, glow, fur or metal as a [look](Look.md). The project names what it needs:
+
+```json
+"look": { "shaders": ["pkg/shaders"], "files": ["art/brush.webp"] }
+```
+
+`stage` asks whether this system draws it:
+
+```blood
+let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.webp")?) } else { .None }
+let type = files.font({ font => try Type.read(font) }) ?? Type.own()
+```
+
+- `draws_look` is true on macOS. Elsewhere the game shows a plain scene, and the player can read why: in the terminal, or in the settings window of the page.
+- The shaders and the files of the look are in the Mac app only. Linux and the browser carry nothing that they do not draw. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
+- `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 
 ## Wishes and answers
 
