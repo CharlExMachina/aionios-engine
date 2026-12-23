@@ -15,7 +15,7 @@ A game that uses [aion.session](Session.md) gets this contract from its host. Re
 
 ## Gamepads
 
-`Pad` holds the primary stick, with right and down positive, and a button mask in the standard layout. A standard web mapping passes its first sixteen pressed bits directly. `Pad.new` rounds each axis to ±32767 and reads a broken value as rest.
+`Pad` holds the primary stick, with right and down positive, and a button mask in the standard layout. A standard web mapping passes its first sixteen pressed bits directly. The mask has a bit for the four face buttons, the shoulders `L1` and `R1`, the triggers `L2` and `R2`, `SELECT`, `START`, the stick clicks `L3` and `R3`, and the direction pad. A trigger is a button here, pressed or not. There is no field for the right stick or for how far a trigger is pulled. `Pad.new` rounds each axis to ±32767 and reads a broken value as rest.
 
 `PadEvent` reports one change on a stable slot:
 
@@ -43,7 +43,7 @@ A program that uses [the player](Player.md#controllers) calls none of this.
 
 ### Game Controller on macOS
 
-On macOS 14 and later, `poll` drains up to 64 queued states from each controller whose profile names a left stick, a direction pad and button A, and a longer backlog carries over to the next poll. A queued state without a change list reports `Resync`. An empty queue is idle. Each queued controller registers an empty input-state handler. Game Controller runs that handler on the main queue, so a host that sleeps in the main run loop wakes when a state arrives. Older systems and other extended gamepads, Apple's simulated ones included, are sampled once per poll.
+On macOS 14 and later, `poll` drains up to 64 queued states from each controller whose profile names a left stick, a direction pad and button A, and a longer backlog carries over to the next poll. A queued state without a change list reports `Resync`. An empty queue is idle. Each queued controller registers an empty input-state handler. Game Controller runs that handler on the main queue, so a host that sleeps in the main run loop wakes when a state arrives. Older systems and other extended gamepads, Apple's simulated ones included, are sampled once per poll. `SELECT`, `L3` and `R3` stay released on a controller that lacks them.
 
 ### Event devices on Linux
 
@@ -51,7 +51,7 @@ The adapter reads the kernel's [event devices](https://docs.kernel.org/input/inp
 
 **Which devices.** It decides from the description of a device in `/sys/class/input`, before it opens anything. A gamepad has the south button, a left stick or a direction pad, no letter key and no mouse button. So it never opens a keyboard or a mouse, nor the motion sensors, the touchpad and the headphone jack that a DualSense shows as devices of their own. A flight stick or an old joystick without a south button is no gamepad, as on macOS.
 
-**Buttons.** The names come from the kernel's [gamepad convention](https://docs.kernel.org/input/gamepad.html), which names the four action buttons by their place. Two of them need more care: the drivers `xpad` and `hid-steam` and pads without a driver of their own send the code of the north button for the left one and that of the west button for the top one. The drivers `playstation`, `sony`, `nintendo` and `wiimote` follow the convention. The adapter reads the driver's name from the description and tells the two groups apart by it, so `Pad.WEST` is the left button on each. Only the controls that `Pad` names are reported: triggers, stick clicks and the select button are not. The kernel's own dead zone for a stick (`flat`) is not applied, because [`Axis`](#adapter-contract) conditions it.
+**Buttons.** The names come from the kernel's [gamepad convention](https://docs.kernel.org/input/gamepad.html), which names the four action buttons by their place. Two of them need more care: the drivers `xpad` and `hid-steam` and pads without a driver of their own send the code of the north button for the left one and that of the west button for the top one. The drivers `playstation`, `sony`, `nintendo` and `wiimote` follow the convention. The adapter reads the driver's name from the description and tells the two groups apart by it, so `Pad.WEST` is the left button on each. The triggers, the stick clicks and the select button are not reported: `L2`, `R2`, `L3`, `R3` and `SELECT` stay released on Linux. The kernel's own dead zone for a stick (`flat`) is not applied, because [`Axis`](#adapter-contract) conditions it.
 
 **Plugging in and out.** The adapter watches `/dev/input` with inotify and lists the folder again only after a change in it. The first poll lists it once.
 

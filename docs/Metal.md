@@ -131,9 +131,11 @@ Proof and profile paths can use `Window.acquire` when no player owns the window.
 
 A test or a proof that needs its window seen cannot leave that to the desktop. In development builds `Window.keep_in_front` puts the window above other applications' windows and menus on every space, and holds an activity that keeps the display on until `Front.release`. It fails when the display is already asleep. An offscreen window needs nothing. `Window.wait_until_occluded(wanted)` then waits for the window to be covered or seen, drops the input that arrives meanwhile and returns when the window closes.
 
+`Window.toggle_fullscreen` sends the window `toggleFullScreen:`, so it enters or leaves the full screen of macOS, on a space of its own. AppKit animates the change and `Window.display_changed` reports it. An offscreen window has no screen to fill, so the call does nothing.
+
 `Window.poll` drains pending AppKit events without blocking and gives each to its closure as an `aion.present.Timed` window event:
 
-- Key events carry the physical `Key` from the [key codes](#key-codes), the virtual key code as `native`, OS auto-repeat on down edges and the characters produced without modifiers. Key events are consumed: forwarding them would make AppKit beep for unhandled keys. Command-Q and Command-W are reported as `Quit`.
+- Key events carry the physical `Key` from the [key codes](#key-codes), the virtual key code as `native`, OS auto-repeat on down edges and the characters produced without modifiers. Key events are consumed: forwarding them would make AppKit beep for unhandled keys. Command-Q and Command-W are reported as `Quit`. Control-Command-F is reported as one `Fullscreen` for each press, however long it is held. The release of F still arrives as a key event.
 - Every `flagsChanged` event is translated by `Modifiers`, so left and right Shift, Control, Option and Command each report their own press and release.
 - The left mouse button reports `Pointer` with `Down`, `Drag` and `Up` in view points from the top left.
 - `Focus` reports each change of the window being active, key and visible. On focus loss the held modifiers are forgotten without releases: the host cancels its active actions, and keys still held on return are reported by their next `flagsChanged`.

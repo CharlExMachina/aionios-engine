@@ -60,47 +60,40 @@ match aion.player.studio.ask(scenes, std.os.args()) {
 
 `verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
 
+Both answer the window's `Fullscreen` event with `aion.player.screen.Windows.toggle_fullscreen`. When the window system refuses, they print the reason and play goes on. Both end play at `Quit`, so a take in progress is still sealed.
+
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
 | Service | macOS | Linux |
 | --- | --- | --- |
 | `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.player.Vulkan` |
-| `aion.player.screen.Windows` | `aion.player.metal.Shown(theater.windows())` | `aion.vulkan.player.Shown(theater.windows())` |
-| `aion.player.screen.Watch`, development | `aion.player.metal.Watched(theater.windows())` | `aion.vulkan.player.Watched(theater.windows())` |
-| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
-| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack)` |
-| `aion.player.screen.Pads` | `aion.player.pads.Held(shelf.pads())` | `aion.player.pads.Held(shelf.pads())` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.player.Shown(theater.windows())` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched(theater.windows())` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn(theater.easels())` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped(rack)` |
+| `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-A layer that holds a GPU object, the speakers or the controllers borrows them from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
+On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the pictures, the sound and the controllers. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
-    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live, std.tasks.PoolTasks } {
-        let theater = aion.player.metal.Theater.new()
-        defer theater.close()
-        let stand = aion.player.speakers.Stand.new()
-        defer stand.close()
+    provide { aion.mac.Live, aion.player.speakers.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, std.tasks.PoolTasks } {
         provide { aion.gamepad.Apple } {
-            let shelf = aion.player.pads.Shelf.new()
-            defer shelf.close()
-            provide {
-                aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.pads.Held(shelf.pads()),
-                aion.player.speakers.Loud(stand.speakers()),
-            } { aion.player.native.run(scenes, stage, std.os.args()) }
+            provide { aion.player.metal.Stage } { aion.player.native.run(scenes, stage, std.os.args()) }
         }
     }
 }
 ```
 
+The outer blocks name the parts of macOS that the bundle calls: AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live`, Game Controller in `aion.gamepad.Apple`. A layer that opens and closes something can only use the system's functions from a block around it. So the bundle stands inside them, and `aion.gamepad.Apple` inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
+
+A development program provides `aion.build.debug.Debug`, `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple` around `aion.player.metal.Studio`, which is `Stage` with the layers for `Watch` and `Easels`.
+
 A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
 
-`aion.gamepad.Apple` has a block of its own because it takes the Objective-C runtime from `aion.mac.Live` around it.
-
-On Linux the outer block provides `aion.vulkan.Production`, `aion.gamepad.Linux`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+On Linux a layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. The outer block provides `aion.vulkan.Production`, `aion.gamepad.Linux`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
 
 ```blood
-let shelf = aion.player.pads.Shelf.new()
-defer shelf.close()
 let desk = aion.player.speakers.Stream.desk()
 defer aion.player.speakers.Stream.clear(desk)
 scope {
@@ -109,13 +102,13 @@ scope {
     let rack = aion.player.speakers.Rack.new(desk)
     defer rack.close()
     provide {
-        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held(shelf.pads()),
+        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held,
         aion.player.speakers.Piped(rack),
     } { aion.player.native.run(scenes, stage, std.os.args()) }
 }
 ```
 
-A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+A development program for Linux provides `aion.build.debug.Debug`, `aion.vulkan.Development` and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
