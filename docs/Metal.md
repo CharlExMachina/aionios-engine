@@ -22,6 +22,12 @@ Both keep Metal's reflection of what each function uses: every buffer slot with 
 
 `Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
 
+### Pictures that repeat
+
+Where two triangles of one draw share a pixel of a multisampled target, a Mac GPU may shade that pixel once, from either triangle, or once for each. Which one happens depends on what else the GPU is doing, so two draws of the same frame can differ in a few pixels along edges inside a mesh. Set `repeats` in the `Recipe` to always shade both and mix them by coverage. It turns on Metal's alpha to coverage, so the fragment function must return an alpha of 1, and only an opaque pipeline with 4 samples takes it.
+
+It costs GPU time on every pixel a model covers. The offscreen player uses it for movies, stills and checks. The window does not, because nothing compares its frames.
+
 ## Buffers
 
 A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it with zeros, `Gpu.buffer` copies a slice into it, and `Gpu.buffer_of` copies a slice of one element type into a buffer of another, such as rows into a uniform struct. Sizes and write offsets are multiples of 4 bytes. A size above the device's `maxBufferLength` is refused. `Gpu.indices` makes an immutable buffer of `u32` indices for a stated vertex count and checks every index against that count. `Gpu.write_indices` is for indices that a program makes as it goes. Its body pushes them in pieces straight into the buffer, each piece is checked the same way, and a buffer that got too few or too many is an error. No list of all the indices is ever needed.
