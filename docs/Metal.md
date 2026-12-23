@@ -64,7 +64,7 @@ The rest is up to the game:
 - Upload with `Gpu.upload` and `Buffer.write`. Neither uses the blit engine. `Encoder.read` does, so keep it out of play.
 - Dispatch compute only when it saves more than the memory it costs.
 
-- Hand decoded pictures over with `Upload.take`, and pass any other large list of bytes you no longer need to `aion.metal.give_back`.
+- Hand decoded pictures over with `Upload.take`, and pass any other large list of bytes to `aion.metal.give_back` after its last use.
 
 `aion.metal_measure` runs a frame of that size with a 4096 by 4096 texture. Its peak footprint is about 480 MB, and it is the same after 120 frames as after 3000.
 
