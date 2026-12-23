@@ -124,10 +124,11 @@ A Linux game ships two programs. The player sees the first and never the second.
 
 The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
-1. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
-2. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
-3. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
-4. It becomes the game, with the same arguments byte for byte, the rest of the environment as it was and the same process ID. The game's exit code is the exit code.
+1. It decides whether to stay behind the game and [tell how it ended](Fatal.md#linux). A start from a menu or a store launcher does that, and a start from a terminal does not. A starter that stays goes on with the next steps in a child.
+2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
+3. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
+4. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
+5. It becomes the game, with the same arguments byte for byte and the rest of the environment as it was. A starter that did not stay has the same process ID as the game. A starter that stays passes requests to end on to the game, and ends as the game does: with its exit code or by the same signal.
 
 When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
 
@@ -139,7 +140,7 @@ A game has a small package for its starter:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    provide { aion.start.Live } { aion.start.run() }
+    provide { aion.fatal.Starting, aion.start.Live } { aion.start.run() }
 }
 ```
 
@@ -153,7 +154,7 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 
 `layout.starter` is `$stage/usr/bin/whisker-crackers` and `layout.player` is `$stage/usr/libexec/whisker-crackers/player`. Everything above the prefix can move, because the starter works out the game's place from its own. The files that a game reads at run time belong next to `player`, where its own path leads.
 
-The game also works when it is started directly. Then the system's own message is all there is for a missing library. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
+The game also works when it is started directly. Then the system's own message is all there is for a missing library, and nobody tells how it ended. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
 
 `blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
 

@@ -60,13 +60,13 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.present](docs/Present.md) | VSync, redraw scheduling, HDR output selection, window events, key codes, capability reports and frame timing, with no GPU or window dependency |
 | [aion.metal and aion.mac](docs/Metal.md) | The AppKit window and the Metal renderer on macOS, in HDR and SDR |
 | [aion.vulkan](docs/Vulkan.md) | The Wayland window and the Vulkan renderer on Linux |
-| [aion.start](docs/Player.md#the-starter-on-linux) | The small program that a Linux game ships in front of itself. It says which library is missing and what to install |
+| [aion.start](docs/Player.md#the-starter-on-linux) | The small program that a Linux game ships in front of itself. It says which library is missing and what to install, and tells how the game ended |
 | [aion.web](docs/WebPlayer.md) | The browser player for WebGPU and WebGL. `aionios web build` packages a game for it |
 | [aion.wasm](docs/Wasm.md) | The one boundary between a browser build and the page |
 | [aion.shade](docs/Shaders.md) | Shaders written in Blood and translated for each GPU |
 | [aion.glyphs](docs/Glyphs.md) | Text shaping and glyph pictures |
 | [aion.settings](pkg/settings/settings.blood) | A player's saved settings |
-| [aion.fatal](docs/Fatal.md) | An alert and a log when a launched game dies on macOS |
+| [aion.fatal](docs/Fatal.md) | A message for the player and a log for the developer when a launched game dies, on macOS, on Linux and in the browser |
 
 ### Development
 
