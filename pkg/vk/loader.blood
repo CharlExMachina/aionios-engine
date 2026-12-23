@@ -1,0 +1,89 @@
+namespace aion.vk
+
+const LIBRARY: std.ffi.CStr = c"libvulkan.so.1"
+const NOW: i32 = 2
+const REASON: u64 = 512
+
+pub shareable extern service Loader {
+    fn open(library: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn symbol(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn error() -> u64 = "dlerror";
+    fn copy(@ptr mut out: [u8], text: u64, bytes: std.ffi.CSize) = "strncpy";
+    fn close(library: u64) -> i32 = "dlclose";
+}
+
+pub bundle Live = { Loader, Command, Memory }
+
+@derive(Eq, Show)
+pub enum LoadError {
+    LibraryNotFound { library: str, reason: str }
+    MissingEntryPoint { library: str }
+    UnsupportedPlatform
+}
+
+pub fn LoadError.format(e: LoadError) -> str {
+    match e {
+        .LibraryNotFound { library, reason } => "Vulkan loader `$library` could not be opened ($reason); install the Vulkan ICD loader (Arch: `vulkan-icd-loader`, Debian: `libvulkan1`)",
+        .MissingEntryPoint(library) => "`$library` does not export vkGetInstanceProcAddr; it is not a Vulkan loader",
+        .UnsupportedPlatform => "aion.vk only loads Vulkan at runtime on Linux",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Missing { pub command: str }
+
+@derive(Eq, Show)
+pub struct Refused {
+    pub command: str
+    pub status: Status
+}
+
+pub fn Refused.format(e: Refused) -> str { "${e.command} returned ${e.status.format()}" }
+
+pub fn Status.format(s: Status) -> str { s.name() ?? "VkResult(${s.raw})" }
+
+@derive(Copy)
+pub struct Library { pub resolver: u64 }
+
+pub fn Library.open() -> Library needs { Loader } fails { LoadError } { load(LIBRARY)? }
+
+fn load(library: std.ffi.CStr) -> Library needs { Loader } fails { LoadError } {
+    if !(std.os.target() is .Linux) { fail .UnsupportedPlatform }
+    let handle = try { open(library)? } catch { Unopened { reason } => fail .LibraryNotFound { library: text(library), reason } }
+    let resolver = Loader.symbol(handle, c"vkGetInstanceProcAddr")
+    if resolver == 0 {
+        Loader.close(handle)
+        fail .MissingEntryPoint(text(library))
+    }
+    Library { resolver }
+}
+
+pub fn Library.device_resolver(l: Library, instance: Instance) -> u64 needs { Command } fails { Missing } {
+    resolve(l.resolver, instance.raw, c"vkGetDeviceProcAddr")?
+}
+
+pub struct Unopened { pub reason: str }
+
+pub fn open(library: std.ffi.CStr) -> u64 needs { Loader } fails { Unopened } {
+    let reason: Vec<u8> = Vec.filled(REASON, 0)
+    let handle = Loader.open(library, NOW)
+    if handle != 0 { return handle }
+    Loader.copy(mut reason.slice_mut(0, REASON - 1), Loader.error(), std.ffi.CSize.from_u64(REASON - 1))
+    reason.truncate(std.bytes.find_byte(reason, 0, REASON, 0))
+    fail Unopened { reason: std.text.from_utf8_lossy(reason) }
+}
+
+fn text(s: std.ffi.CStr) -> str { s.to_str() ?? "" }
+
+fn resolve(resolver: u64, owner: u64, name: std.ffi.CStr) -> u64 needs { Command } fails { Missing } {
+    let at = Command.find(resolver, owner, name)
+    if at == 0 { fail Missing { command: text(name) } }
+    at
+}
+
+fn check(command: str, status: Status) fails { Refused } { let _ = accept(command, status)? }
+
+fn accept(command: str, status: Status) -> Status fails { Refused } {
+    if status.raw < 0 { fail Refused { command: command.clone(), status } }
+    status
+}

@@ -1,91 +1,53 @@
-# Raw Vulkan bindings
+# Vulkan bindings
 
-`aion-vk-sys` holds raw Vulkan 1.4 bindings generated in-tree from the pinned Khronos registry (`crates/aion-vk-sys/registry/vk.xml`, Vulkan 1.4.363). It has no runtime dependencies and no link-time dependency on Vulkan. `VulkanLibrary::load` opens `libvulkan.so.1` with `dlopen`, and every command is reached through a dispatch table (`VkEntryFn`, `VkInstanceFn`, `VkDeviceFn`). The public API is raw `unsafe`. Only [aion-vulkan](Vulkan.md) depends on this raw API. Games use the safe host. Building, testing and updating the registry are described in the crate [README](../crates/aion-vk-sys/README.md) and the [registry README](../crates/aion-vk-sys/registry/README.md).
+[`aion.vk`](../pkg/vk/loader.blood) holds the Vulkan calls and records the Linux renderer uses. [`aion.vk.gen`](../pkg/vkgen/main.blood) writes them from the pinned Khronos registry, Vulkan 1.4.363. Nothing links to Vulkan: `Library.open` loads `libvulkan.so.1` at run time and looks up every command by name. Only [aion.vulkan](Vulkan.md) depends on this package, and games use the safe host above it.
+
+| Path | Holds |
+| --- | --- |
+| `pkg/vkgen/registry/vk.xml` | The registry, byte for byte. Its [README](../pkg/vkgen/registry/README.md) has the licence and the steps to update it |
+| `pkg/vkgen/roots.blood` | The commands, extensions and chained records the renderer asks for |
+| `pkg/vk/generated/` | The generator's output |
+| `pkg/vk/loader.blood` | Loading, lookup and the errors |
+| `pkg/vk/stack.blood` | The memory that holds arrays and chained records during a call |
 
 ## What is generated
 
-The bindings cover every `<feature>` of the `vulkan` API (1.0 to 1.4) plus the extension allowlist in `gen/mod.rs` (`EXTENSION_ALLOWLIST`), listed at run time in `GENERATED_EXTENSIONS`. The allowlist groups:
+The generator starts from the names in `roots.blood` and follows every type they mention. Today that is 85 commands and 86 records. To use another command, add its name to `COMMANDS` and run `blood run pkg/vkgen` from the repository root. A record that is only reached through a `pNext` chain goes in `CHAINED`.
 
-- Wayland WSI and HDR output: surface, Wayland surface, swapchain, surface capabilities 2, surface and swapchain maintenance 1 (KHR and EXT), swapchain colour space, HDR metadata.
-- Pacing and timing: present id and present wait, present id 2 and present wait 2, present timing, calibrated timestamps (KHR and EXT), AMD anti-lag. Present id and present wait are the fallback when the `2` versions are missing.
-- Descriptor heap, unified image layouts, pipeline binary.
-- GPU selection, diagnostics and interop: physical-device DRM, debug utils, external memory fd, dma-buf, DRM format modifiers, external semaphore fd.
+Wayland is the only window system. A test fails when the output names X11, XCB, Win32, Android, Metal or another platform.
 
-An extension that was promoted to core keeps some `<require depends="...">` blocks in its own entry. The generator takes each such block whose `depends` holds for core plus the allowlist but not for core alone. For the pinned registry these are the tool purpose bits that `VK_EXT_tooling_info` adds with `VK_EXT_debug_utils`. Blocks that core alone satisfies only repeat core items under extension names and are skipped.
+The generator refuses what it cannot represent and names the item: a command that no core version or listed extension provides, an opaque platform type, a list without a count, a bit field, untyped memory without an entry in `UNTYPED`, or two Vulkan names that would get the same Blood name.
 
-Window-system code exists for Wayland only. No X11, Xlib, XCB, Win32, Android, Metal, DirectFB, QNX, Fuchsia, GGP or OHOS type, struct, command or extension is generated. The only exceptions are core enum values that name another platform's handle or driver as a plain number. They import nothing from that platform:
+## Names
 
-- `VkExternalMemoryHandleTypeFlags::{OPAQUE_WIN32, OPAQUE_WIN32_KMT, D3D11_TEXTURE, D3D11_TEXTURE_KMT, D3D12_HEAP, D3D12_RESOURCE}` (core 1.1)
-- `VkExternalSemaphoreHandleTypeFlags::{OPAQUE_WIN32, OPAQUE_WIN32_KMT, D3D12_FENCE}` and its `D3D11_FENCE` alias (core 1.1)
-- `VkExternalFenceHandleTypeFlags::{OPAQUE_WIN32, OPAQUE_WIN32_KMT}` (core 1.1)
-- `VkDriverId::GGP_PROPRIETARY` (core 1.2)
+- Types lose `Vk` and the vendor tag: `VkSwapchainCreateInfoKHR` is `SwapchainCreateInfo`. `VkResult` is `Status`, because Blood has a `Result`.
+- Fields and commands are snake case without the pointer marks: `ppEnabledLayerNames` is `enabled_layer_names` and `vkQueuePresentKHR` is `queue_present`.
+- Values lose the prefix of their type and a trailing `_BIT`: `VK_FORMAT_R8G8B8A8_UNORM` is `Format.R8G8B8A8_UNORM`. A name that would start with a digit keeps the last prefix word, as in `ImageType.TYPE_2D`.
+- A `FlagBits` type and its `Flags` type are one type with `with` and `contains`.
+- Every field has a default of zero, and `s_type` has the value of its record. `SubmitInfo {}` is a valid empty submission.
 
-## Naming
+## Calls
 
-- Types, struct fields, commands and constants keep their C names (`VkInstanceCreateInfo::ppEnabledExtensionNames`, `PFN_vkCreateInstance`, `VK_WHOLE_SIZE`). A field named after a Rust keyword uses a raw identifier (`r#type`).
-- Enum and bitmask values are associated constants. The type prefix, the type's own vendor suffix and a trailing `_BIT` are removed: `VK_FORMAT_R8G8B8A8_UNORM` is `VkFormat::R8G8B8A8_UNORM`, `VK_PRESENT_MODE_FIFO_KHR` is `VkPresentModeKHR::FIFO`, `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` is `VkImageUsageFlags::TRANSFER_SRC`. A name that would start with a digit keeps the last prefix word (`VkImageType::TYPE_2D`, `VkSampleCountFlags::COUNT_1`).
-- An enum's `name()` returns the C name of a known value, the first name for aliased values. `Debug` prints that name, or the type and the number for an unknown value.
-- Enums are `#[repr(transparent)]` newtypes over `i32`. Bitmasks are `#[repr(transparent)]` newtypes over `VkFlags` or `VkFlags64` with `|`, `&`, `^`, `!`, `contains` and `intersects`.
-- `VkFooFlagBits` is a type alias of `VkFooFlags`, so a single bit and a mask are the same Rust type.
-- Type aliases from promoted extensions stay (`VkFooKHR` is `VkFoo`). Each command alias has its own dispatch slot.
-- Struct members and parameters of callback type are `Option<PFN_...>`, because C allows them to be null.
-- `wl_display` and `wl_surface` are opaque types, used only behind a pointer.
+`InstanceApi`, `DeviceApi`, `SwapchainApi` and the smaller tables hold one looked-up address per command. Loading a table fails with `Missing`, which names the command, so an unavailable command is found before the first call and not during a frame.
 
-## Defaults
+A command that returns a `VkResult` fails with `Refused { command, status }` when the status is negative. A positive status, such as `SUBOPTIMAL_KHR` or `NOT_READY`, is an outcome and comes back as a value.
 
-`Default` zeroes every field and sets `sType`, also in a tagged struct embedded by value: `VkComputePipelineCreateInfo::stage` starts as `PIPELINE_SHADER_STAGE_CREATE_INFO`. A union's `Default` is all zeros. When a union variant is a tagged struct, pick the variant and set its `sType` yourself. The generator refuses an untagged struct that embeds a struct whose `Default` sets an `sType`, because such a struct can only get an all-zero `Default`. The pinned registry has none.
+A record with pointers needs its targets at a fixed address. `T.place(items, mut stack)` copies items onto a `Stack` and returns a `T.Ref`, which only fits a field that points to `T`. The renderer clears the stack before each group of calls and reuses its 16 KB, so recording a frame allocates nothing.
 
-## Loading
+`LoadError` tells a missing library, which names the package to install, from a file that is not a Vulkan loader and from a platform other than Linux.
 
-- `VulkanLibrary::load` opens `libvulkan.so.1`. `VulkanLibrary::load_from` opens a given soname or path. Both resolve the global commands into `entry`.
-- After a successful load the wrapper keeps its loader handle and never closes it. That is the only lifetime it extends. Vulkan objects keep their own lifetimes, and code inside drivers and layers is mapped and unmapped by the loader as instances and devices come and go.
-- A library without `vkGetInstanceProcAddr` fails with `LoadError::MissingEntryPoint` and is closed again before the call returns.
-- A missing library fails with `LoadError::LibraryNotFound`, which names the library, the `dlerror` text and the packages to install.
-- Off Linux, loading fails with `LoadError::UnsupportedPlatform`.
-- `load_instance` resolves the instance table through `vkGetInstanceProcAddr(instance, name)`. `load_device` resolves the device table through `vkGetDeviceProcAddr(device, name)` and returns `None` when the instance table has no `vkGetDeviceProcAddr`.
+## Layout facts
 
-A dispatch slot is `None` when the loader or driver returned NULL for that exact name. Each alias is looked up by its own name, so a driver that exposes only the EXT spelling fills only the EXT slot. A `Some` slot means only that the lookup succeeded. The loader returns pointers for commands whose extension was not enabled, for example instance-level lookups of device-extension commands. Before calling a command, check that the API version, extension (supported and enabled) and feature bits it needs are present, and that the instance or device the table was loaded for is alive.
+Blood lays out a `@repr(C)` record, and the C compiler lays out the same record in the Khronos headers. The tests compare the two through facts that were read from the C headers of tag `v1.4.363` once and are recorded as constants. They need no C compiler and no headers.
 
-## Chains
+| Test | Recorded fact |
+| --- | --- |
+| `layout_tests.blood` in `pkg/vk` | Size, alignment and member offsets of each record, on one line per record |
+| `C_MEMBERS` in `pkg/vkgen/generate_tests.blood` | SHA-256 of one line `VkRecord.member offset size` for each member, in output order |
+| `C_VALUES` in the same file | SHA-256 of one line `VK_NAME number` for each enum value and flag, in output order |
 
-`vk_push_next(base, next)` links one detached structure in front of `base`'s `pNext` chain. Afterwards `base.pNext` points at `next`, and `next.pNext` holds the value `base.pNext` had. Only the two structures passed by `&mut` are written. No pointer found in a chain is written through, so a chain of shared or read-only structures is never modified. Several pushes prepend in call order: pushing `a`, then `b`, gives `base -> b -> a`. Before writing anything it panics when `next.pNext` is not null, and when `next` is already the head of `base`'s chain.
-
-Each public unsafe function and trait states its contract in its `# Safety` doc section.
-
-## Unsafe code inside the crate
-
-- The dispatch tables convert each `PFN_vkVoidFunction` to the command's own `PFN_*` type. Every `PFN_*` is a non-null function pointer of the same size, and the caller of `load` guarantees each name resolves to its own signature.
-- `vk_push_next` reads and writes the `pNext` of the two structures it holds by `&mut`. `VkTaggedStructure` guarantees both start with the `VkBaseOutStructure` header.
-- `Default` for a generated struct or union starts from `core::mem::zeroed()`. Their fields are integers, floats, raw pointers, `Option` of function pointers, handles, enum and bitmask newtypes, or arrays, structs and unions of those. All-zero bytes are a valid value of each.
-- Dispatchable handles are `Send` and `Sync`. A handle is an opaque identifier, and Vulkan's external synchronisation rules apply to calls, not to moving the value.
-- The loader calls `dlopen`, `dlsym`, `dlerror` and `dlclose`, which glibc and musl provide in libc and which are thread-safe there.
-
-`tests/reach.rs` lists every unsafe block and unsafe function in the crate, with the test that reaches it.
-
-## Generator
-
-`gen/` reads `registry/vk.xml` and returns the text of every generated file. `examples/generate.rs` writes the files and `tests/regenerate.rs` fails when the committed files differ. Only elements whose `api` attribute is absent or lists `vulkan` are read, so Vulkan SC variants never reach the output. The generated files carry no comments. A generated file imports `crate::*` only when it names an item defined in another module.
-
-The generator fails, and names the item, when:
-
-- an allowlisted extension is missing from `vk.xml`, is not for the `vulkan` API, belongs to a platform other than Wayland, or has a `depends` that core 1.4 plus the allowlist does not satisfy;
-- a promoted extension whose interaction block is taken belongs to a platform;
-- a required type comes from a system header other than `vk_platform` and `wayland-client.h`, or is an opaque platform base type;
-- a feature has a `<remove>` block for `vulkan`;
-- a constant uses an expression other than a number, a float or `(~N)` with a C integer suffix;
-- a constant alias has no defined target, or aliases form a cycle;
-- two values of one enum map to the same Rust name with different values;
-- a selected struct has a C bitfield member;
-- an untagged struct embeds a struct whose `Default` sets an `sType`.
-
-A required type may name an `sType` or object-type value that only a non-allowlisted extension adds. `VK_EXT_descriptor_heap` requires `VkTensorARM`, whose object type comes from `VK_ARM_tensors`. The generator pulls exactly those values from wherever the registry defines them.
+After a registry update or a new root, record the facts again. Print the same lines from a C program that includes `vulkan/vulkan_core.h` and `vulkan/vulkan_wayland.h` of the matching tag and uses `sizeof`, `_Alignof` and `offsetof`, then compare them with what the tests compute. Never copy the values the Blood code prints: they would agree with themselves.
 
 ## Tests
 
-- `regenerate` compares the committed files with the generator output, checks that every promoted-extension interaction item is generated (an independent walk of `vk.xml`), that every embedded tagged member gets its own `Default`, and the generator's parsing and rejection rules.
-- `abi` compiles C against the system Vulkan headers of exactly the registry's version and compares struct and union sizes and alignments, every member's offset, size and type, every `PFN_*` signature, and every enum value and constant (floats by bit pattern). An `i8` may be C `char` or `signed char`, and an array parameter is compared as the pointer it decays to.
-- `platform_gate` scans every file of the crate except `registry/` and `tests/gate_data/` for X11 tokens, for Vulkan item names that contain another platform's name, and for extensions `vk.xml` assigns to a platform other than Wayland. Markdown is skipped and any other unknown file type is reported. `smoke` scans its own binary with `nm` and `ldd` for X11 symbols and libraries.
-- `loader` checks dispatch-table resolution with signature-correct fake commands, the load errors, and that a rejected library is unmapped again (a shared library built at test time from C).
-- `smoke` creates a Vulkan 1.4 instance with the validation layer and a debug-utils messenger, lists every device with its driver and allowlisted extensions, reads features through a `pNext` chain, creates a device with a timeline semaphore, and requires zero validation messages.
-
-Smoke mode comes from two variables, read when each test starts. `AION_VK_SMOKE_REQUIRE` is off when unset or `0` and on when `1`. Any other value, the empty string included, fails the test. `AION_VK_SMOKE_PROFILE` is unset, `default` or `radv-reference`, and any other value fails the test. In the default mode a host that cannot run the smoke test skips it with the reason: no loader, a loader older than 1.4 (a loader without `vkEnumerateInstanceVersion` is Vulkan 1.0), no validation layer, no debug utils, no compatible driver (`VK_ERROR_INCOMPATIBLE_DRIVER` from `vkCreateInstance`), no physical device, or a device older than Vulkan 1.3. With `AION_VK_SMOKE_REQUIRE=1` or the `radv-reference` profile each of these fails. Other errors and validation messages fail in every mode. `radv-reference` also requires at least one RADV device and, on every RADV device, the ten extensions the Linux backend is built around.
+`blood test pkg/vk pkg/vkgen` runs on every host. The generator's tests compare the committed files with a fresh run, check the recorded facts and feed it registries it must refuse. The binding tests check loading errors, placed memory and flags. Calls to a real driver are covered by the [renderer's tests](Vulkan.md#tests).

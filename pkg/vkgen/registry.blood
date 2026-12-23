@@ -1,0 +1,194 @@
+namespace aion.vk.gen
+
+pub struct Registry {
+    priv tree: Tree
+    priv types: Map<str, u64>
+    priv enums: Map<str, u64>
+    priv commands: Map<str, u64>
+    priv constants: Map<str, u64>
+    priv extensions: Map<str, u64>
+    priv features: Vec<u64>
+    priv tags: Vec<str>
+    priv allowed: Vec<str>
+}
+
+@derive(Eq)
+struct Decl {
+    name: str
+    base: str
+    constant: bool
+    pointers: u64
+    arrays: Vec<str>
+}
+
+struct Value {
+    name: str
+    number: i64
+}
+
+pub fn Registry.parse(text: str, move allowed: Vec<str>) -> Registry fails { Error } {
+    let r = Registry {
+        tree: Tree.parse(text)?,
+        types: Map.new(),
+        enums: Map.new(),
+        commands: Map.new(),
+        constants: Map.new(),
+        extensions: Map.new(),
+        features: [],
+        tags: [],
+        allowed: move allowed,
+    }
+    let root: u64 = 0
+    while root < r.tree.len() && !r.tree.is(root, "registry") { root += 1 }
+    if root == r.tree.len() { fail Error { reason: "vk.xml: no <registry> element" } }
+    for section in r.tree.children(root) { r.index(section)? }
+    r
+}
+
+fn Registry.index(mut r: Registry, section: u64) fails { Error } {
+    match r.tree.name(section) {
+        "tags" => for tag in r.tree.named(section, "tag") { r.tags.push(r.tree.need(tag, "name")?) },
+        "types" => for node in r.tree.named(section, "type") {
+            let named = r.tree.attr(node, "name")
+            if named.is_none() { named = r.tree.inner(node, "name") }
+            if named is .Some(name) && r.tree.enabled(node) && !r.types.contains(name) { r.types.insert(name, node) }
+        },
+        "commands" => for node in r.tree.named(section, "command") {
+            if !r.tree.enabled(node) { continue }
+            let named = r.tree.attr(node, "name")
+            if named.is_none() {
+                let proto = r.tree.named(node, "proto")
+                if proto.len() == 1 { named = r.tree.inner(proto[0], "name") }
+            }
+            let .Some(name) = named else { fail Error { reason: "a command has no name" } }
+            r.commands.insert(name, node)
+        },
+        "enums" => {
+            if r.tree.attr(section, "type") == .Some("constants") {
+                for node in r.tree.named(section, "enum") {
+                    if r.tree.enabled(node) { r.constants.insert(r.tree.need(node, "name")?, node) }
+                }
+            } else if r.tree.attr(section, "name") is .Some(name) {
+                r.enums.insert(name, section)
+            }
+        }
+        "feature" => if r.tree.enabled(section) { r.features.push(section) },
+        "extensions" => for node in r.tree.named(section, "extension") {
+            r.extensions.insert(r.tree.need(node, "name")?, node)
+        },
+        _ => {}
+    }
+}
+
+fn Tree.need(t: Tree, at: u64, name: str) -> str fails { Error } {
+    let .Some(value) = t.attr(at, name) else { fail Error { reason: "<${t.name(at)}> has no `$name`" } }
+    value
+}
+
+pub fn number(text: str) -> i64 fails { Error } {
+    let digits = text.trim()
+    let negative = digits.starts_with("-")
+    if negative { digits = digits[1..].clone() }
+    let hex = digits.starts_with("0x") || digits.starts_with("0X")
+    let value = try {
+        if hex { std.num.parse_i64_radix(digits[2..], 16)? } else { std.num.parse_i64(digits)? }
+    } catch { _ => fail Error { reason: "bad integer `$text`" } }
+    if negative { -value } else { value }
+}
+
+fn Tree.decl(t: Tree, at: u64) -> Decl fails { Error } {
+    let base: Option<str> = .None
+    let name: Option<str> = .None
+    let before = ""
+    let between = ""
+    let after = ""
+    for child in t.children(at) {
+        match t.name(child) {
+            "" => if base.is_none() { before.push(t.text(child)) } else if name.is_none() { between.push(t.text(child)) } else { after.push(t.text(child)) },
+            "type" => base = .Some(t.text(child).trim()),
+            "name" => name = .Some(t.text(child).trim()),
+            "enum" => after.push(t.text(child)),
+            "comment" => {}
+            other => fail Error { reason: "unexpected <$other> in a declaration" },
+        }
+    }
+    let .Some(base) = base else { fail Error { reason: "a declaration has no <type>" } }
+    let .Some(name) = name else { fail Error { reason: "a declaration has no <name>" } }
+    let pointers = between.count("*")
+    if between.replace("const", "").replace("*", "").trim() != "" {
+        fail Error { reason: "cannot parse declarator `$between` for $name" }
+    }
+    let arrays: Vec<str> = []
+    let rest = after.trim()
+    while rest != "" {
+        if !rest.starts_with("[") { fail Error { reason: "cannot parse suffix `$after` for $name" } }
+        let close = try { rest.find("]")? } catch { _ => fail Error { reason: "unclosed [ in $name" } }
+        arrays.push(rest[1..close].trim())
+        rest = rest[close + 1..].trim()
+    }
+    Decl { name, base, constant: before.split_whitespace().contains("const"), pointers, arrays: move arrays }
+}
+
+fn Registry.alias(r: Registry, map: Map<str, u64>, name: str) -> str {
+    let at = name.clone()
+    loop {
+        let .Some(node) = map.get_cloned(at) else { break at }
+        let .Some(next) = r.tree.attr(node, "alias") else { break at }
+        at = next
+    }
+}
+
+fn Registry.length(r: Registry, text: str) -> u64 fails { Error } {
+    let digits = text.clone()
+    if r.constants.get_cloned(text) is .Some(node) { digits = r.tree.need(node, "value")? }
+    number(digits)?.to_u64()
+}
+
+fn Registry.values(r: Registry, target: str, extensions: Vec<str>) -> Vec<Value> fails { Error } {
+    let list: Vec<Value> = []
+    if r.enums.get_cloned(target) is .Some(block) {
+        for node in r.tree.named(block, "enum") {
+            if r.tree.enabled(node) && r.tree.value(node, 0)? is .Some(number) {
+                list.push(Value { name: r.tree.need(node, "name")?, number })
+            }
+        }
+    }
+    for feature in r.features { r.added(target, feature, 0, mut list)? }
+    for name in extensions {
+        let node = r.extension(name)?
+        r.added(target, node, number(r.tree.need(node, "number")?)?, mut list)?
+    }
+    list
+}
+
+fn Registry.extension(r: Registry, name: str) -> u64 fails { Error } {
+    let .Some(node) = r.extensions.get_cloned(name) else { fail Error { reason: "vk.xml has no extension $name" } }
+    node
+}
+
+fn Registry.added(r: Registry, target: str, owner: u64, extension: i64, mut list: Vec<Value>) fails { Error } {
+    for block in r.tree.named(owner, "require") {
+        if !r.tree.enabled(block) { continue }
+        for node in r.tree.named(block, "enum") {
+            if r.tree.attr(node, "extends") != .Some(target.clone()) || !r.tree.enabled(node) { continue }
+            let name = r.tree.need(node, "name")?
+            if r.tree.value(node, extension)? is .Some(number) && !list.view_of().any({ v => v.name == name }) {
+                list.push(Value { name, number })
+            }
+        }
+    }
+}
+
+fn Tree.value(t: Tree, at: u64, extension: i64) -> Option<i64> fails { Error } {
+    if t.attr(at, "protect").is_some() { return .None }
+    if t.attr(at, "value") is .Some(text) { return .Some(number(text)?) }
+    if t.attr(at, "bitpos") is .Some(text) {
+        let one: i64 = 1
+        return .Some(one << number(text)?)
+    }
+    let .Some(text) = t.attr(at, "offset") else { return .None }
+    let block = if t.attr(at, "extnumber") is .Some(other) { number(other)? } else { extension }
+    if block < 1 { fail Error { reason: "${t.need(at, "name")?} has an offset and no extension number" } }
+    let value = 1_000_000_000 + (block - 1) * 1000 + number(text)?
+    .Some(if t.attr(at, "dir") == .Some("-") { -value } else { value })
+}

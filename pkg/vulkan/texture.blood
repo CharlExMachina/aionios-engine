@@ -1,0 +1,94 @@
+namespace aion.vulkan
+
+const TEXEL: aion.vk.Format = aion.vk.Format.R8G8B8A8_UNORM
+const TEXTURE: aion.vk.ImageUsageFlags = aion.vk.ImageUsageFlags.TRANSFER_SRC
+    .with(aion.vk.ImageUsageFlags.TRANSFER_DST)
+    .with(aion.vk.ImageUsageFlags.SAMPLED)
+const CAPS: image.Caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+
+fn unreadable(index: u64, problem: image.Error) -> Error {
+    let reason = match problem {
+        .Malformed => "the data is damaged",
+        .Unsupported => "the format is not supported",
+        .PixelLimit { w, h } => "${w}x$h pixels are too many",
+    }
+    .Asset("Invalid texture $index: $reason")
+}
+
+fn encoded(texture: aion.scene.Texture) -> ([u8], image.Format) from { texture } {
+    match texture { .Png(bytes) => (bytes, .Png), .Jpeg(bytes) => (bytes, .Jpeg) }
+}
+
+fn measure(index: u64, texture: aion.scene.Texture) -> image.Header fails { Error } {
+    let (bytes, format) = encoded(texture)
+    let header = image.inspect(bytes, CAPS) catch { problem => fail unreadable(index, problem) }
+    if header.format != format { fail unreadable(index, .Unsupported) }
+    header
+}
+
+fn decode(index: u64, texture: aion.scene.Texture, mut texels: Vec<u8>) fails { Error } {
+    let (bytes, _) = encoded(texture)
+    texels.clear()
+    let _ = image.decode_into(bytes, CAPS, mut texels) catch { problem => fail unreadable(index, problem) }
+}
+
+fn levels(extent: aion.vk.Extent2D) -> u32 { 32 - std.num.max(extent.width, extent.height).leading_zeros() }
+
+fn corner(extent: aion.vk.Extent2D, level: u32) -> aion.vk.Offset3D {
+    aion.vk.Offset3D {
+        x: std.num.max(extent.width >> level, 1).to_i32()
+        y: std.num.max(extent.height >> level, 1).to_i32()
+        z: 1
+    }
+}
+
+fn shrink(extent: aion.vk.Extent2D, level: u32) -> aion.vk.ImageBlit {
+    aion.vk.ImageBlit {
+        src_subresource: layer(level - 1)
+        src_offsets: [aion.vk.Offset3D {}, corner(extent, level - 1)]
+        dst_subresource: layer(level)
+        dst_offsets: [aion.vk.Offset3D {}, corner(extent, level)]
+    }
+}
+
+fn Gpu.sampler(gpu: Gpu) -> Sampler needs { Live } fails { aion.vk.Refused } {
+    Sampler {
+        raw: gpu.api.create_sampler(aion.vk.SamplerCreateInfo {
+            mag_filter: aion.vk.Filter.LINEAR
+            min_filter: aion.vk.Filter.LINEAR
+            mipmap_mode: aion.vk.SamplerMipmapMode.LINEAR
+            address_mode_u: aion.vk.SamplerAddressMode.CLAMP_TO_EDGE
+            address_mode_v: aion.vk.SamplerAddressMode.CLAMP_TO_EDGE
+            address_mode_w: aion.vk.SamplerAddressMode.CLAMP_TO_EDGE
+            max_lod: aion.vk.LOD_CLAMP_NONE
+        })?
+    }
+}
+
+fn Gpu.texture(
+    mut gpu: Gpu,
+    runner: Runner,
+    staging: Mapped,
+    texels: [u8],
+    extent: aion.vk.Extent2D,
+) -> Image needs { Live } fails { aion.vk.Refused, Error } {
+    aion.vk.Memory.put_bytes(staging.room(0, texels.len), texels, std.ffi.CSize.from_u64(texels.len))
+    let count = levels(extent)
+    let texture = gpu.image(extent, TEXEL, TEXTURE, aion.vk.SampleCountFlags.COUNT_1, count)?
+    errdefer texture.release(gpu)
+    let work = gpu.record(runner.raw)?
+    let raw = texture.raw
+    let color = aion.vk.ImageAspectFlags.COLOR
+    work.barrier(gpu, raw, mips(color, 0, count), FRESH, FILL)
+    gpu.api.cmd_copy_buffer_to_image(work.raw, staging.raw, raw, FILL.layout, [whole(extent, 0)])
+    for level in 1..count {
+        work.barrier(gpu, raw, mips(color, level - 1, 1), FILL, COPY)
+        gpu.api.cmd_blit_image(
+            work.raw, raw, COPY.layout, raw, FILL.layout, [shrink(extent, level)], aion.vk.Filter.LINEAR,
+        )
+    }
+    if count > 1 { work.barrier(gpu, raw, mips(color, 0, count - 1), COPY, SAMPLED) }
+    work.barrier(gpu, raw, mips(color, count - 1, 1), FILL, SAMPLED)
+    runner.run(mut gpu, work.finish(gpu)?)?
+    texture
+}

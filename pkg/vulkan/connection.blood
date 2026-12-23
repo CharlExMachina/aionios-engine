@@ -1,0 +1,138 @@
+namespace aion.vulkan
+
+const WAYLAND: std.ffi.CStr = c"libwayland-client.so.0"
+const ROOM: u64 = 64
+const TABLES: u64 = 16_384
+const DESTROY: u32 = 1
+const EPROTO: i32 = 71
+
+@derive(Copy, Eq, Show)
+struct Proxy {
+    at: aion.vk.Address = aion.vk.Address {}
+    version: u32 = 0
+}
+
+@derive(Copy)
+struct Wire {
+    marshal: u64
+    listen: u64
+    destroy: u64
+    ring: aion.vk.Address
+}
+
+struct Calls {
+    disconnect: u64
+    descriptor: u64
+    dispatch: u64
+    prepare: u64
+    cancel: u64
+    read: u64
+    flush: u64
+    roundtrip: u64
+    block: u64
+    error: u64
+    blame: u64
+}
+
+linear struct Connection {
+    display: aion.vk.Address
+    wire: Wire
+    calls: Calls
+    interfaces: Interfaces
+    tables: aion.vk.Stack
+}
+
+fn Wire.ask(wire: Wire, proxy: Proxy, opcode: u32, args: [u64]) needs { Client } {
+    let _ = Client.marshal(wire.marshal, proxy.at, opcode, aion.vk.Address {}, proxy.version, 0, args)
+}
+
+fn Wire.obtain(wire: Wire, parent: Proxy, opcode: u32, interface: Interface, args: [u64], tag: u64) -> Proxy needs { Client, Raw } {
+    let made = Client.marshal(wire.marshal, parent.at, opcode, interface.table, parent.version, 0, args)
+    if tag != SILENT { let _ = Client.listen(wire.listen, made, Raw.receiver(), wire.ring, tag) }
+    Proxy { at: made, version: parent.version }
+}
+
+fn Wire.bind(wire: Wire, registry: Proxy, interface: Interface, global: Global, newest: u32, tag: u64) -> Proxy needs { Client, Raw } {
+    let version = std.num.min(global.version, newest)
+    wire.obtain(Proxy { at: registry.at, version }, REGISTRY_BIND, interface, [
+        global.name.to_u64(), interface.name.raw, version.to_u64(), 0,
+    ], tag)
+}
+
+fn Wire.retire(wire: Wire, proxy: Proxy, opcode: u32, since: u32) needs { Client } {
+    if proxy.version < since { return wire.forget(proxy.at) }
+    let _ = Client.marshal(wire.marshal, proxy.at, opcode, aion.vk.Address {}, proxy.version, DESTROY, [])
+}
+
+fn Wire.forget(wire: Wire, proxy: aion.vk.Address) needs { Client } { Client.quiet(wire.destroy, proxy) }
+
+fn Connection.open() -> Connection needs { Client, Raw, aion.vk.Live } fails { Error } {
+    let library = try { aion.vk.open(WAYLAND)? } catch {
+        aion.vk.Unopened { reason } => fail Error.Wayland("The wayland library could not be loaded ($reason)"),
+    }
+    let display = Client.connect(symbol(library, c"wl_display_connect")?, aion.vk.Address {})
+    if display.raw == 0 { fail Error.Wayland("Could not find wayland compositor") }
+    let disconnect = symbol(library, c"wl_display_disconnect")?
+    errdefer Client.quiet(disconnect, display)
+    let calls = Calls {
+        disconnect
+        descriptor: symbol(library, c"wl_display_get_fd")?
+        dispatch: symbol(library, c"wl_display_dispatch_pending")?
+        prepare: symbol(library, c"wl_display_prepare_read")?
+        cancel: symbol(library, c"wl_display_cancel_read")?
+        read: symbol(library, c"wl_display_read_events")?
+        flush: symbol(library, c"wl_display_flush")?
+        roundtrip: symbol(library, c"wl_display_roundtrip")?
+        block: symbol(library, c"wl_display_dispatch")?
+        error: symbol(library, c"wl_display_get_error")?
+        blame: symbol(library, c"wl_display_get_protocol_error")?
+    }
+    let tables = aion.vk.Stack.new(TABLES)
+    errdefer tables.free()
+    let interfaces = Interfaces.new(library, mut tables)?
+    let ring = tables.addresses([aion.vk.Address {}; 4])
+    let wire = Wire {
+        marshal: symbol(library, c"wl_proxy_marshal_array_flags")?
+        listen: symbol(library, c"wl_proxy_add_dispatcher")?
+        destroy: symbol(library, c"wl_proxy_destroy")?
+        ring
+    }
+    Raw.save_ring(ring, Ring {
+        slots: Raw.resize(aion.vk.Address {}, size(ROOM * SLOT_BYTES))
+        room: ROOM
+        count: 0
+        identify: symbol(library, c"wl_proxy_get_user_data")?
+    }, size(RING_BYTES))
+    Connection { display, wire, calls, interfaces, tables }
+}
+
+fn symbol(library: u64, name: std.ffi.CStr) -> u64 needs { aion.vk.Loader } fails { Error } {
+    let at = aion.vk.Loader.symbol(library, name)
+    if at == 0 { fail Error.Wayland("The wayland library does not provide ${name.to_str() ?? ""}") }
+    at
+}
+
+fn Connection.close(move connection: Connection) needs { Client, Raw, aion.vk.Memory } {
+    let _ = Client.number(connection.calls.flush, connection.display)
+    let Connection { display, wire, calls, tables, .. } = connection
+    let ring = Ring {}
+    Raw.load_ring(mut ring, wire.ring, size(RING_BYTES))
+    Client.quiet(calls.disconnect, display)
+    Raw.release(ring.slots)
+    tables.free()
+}
+
+fn Connection.fault(connection: Connection) -> Error needs { Client, Raw } {
+    let code = Client.number(connection.calls.error, connection.display)
+    if code != EPROTO { return Error.Wayland("Io error: ${std.os.Errno { code }.message()} (os error $code)") }
+    let interface = aion.vk.Address {}
+    let id: u32 = 0
+    let reason = Client.blame(connection.calls.blame, connection.display, mut interface, mut id)
+    let name: [u8; 64] = [0; 64]
+    if interface.raw != 0 {
+        let first: [u64; 1] = [0]
+        Raw.load_words(mut first, interface, size(8))
+        Raw.load_text(mut name, aion.vk.Address { raw: first[0] }, size(TEXT_BYTES))
+    }
+    Error.Wayland("Protocol error $reason on object ${terminated(name)}@$id")
+}

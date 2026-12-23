@@ -1,0 +1,131 @@
+namespace aion.vk.gen
+
+const HEAD: str = "namespace aion.vk\n"
+
+fn Selection.types_file(s: Selection) -> str fails { Error } {
+    let r = s.registry
+    let out = "$HEAD"
+    for name in s.roots.constants {
+        let .Some(node) = r.constants.get_cloned(name) else { fail Error { reason: "vk.xml has no constant $name" } }
+        let kind = r.kind(r.tree.need(node, "type")?)?
+        let .Scalar { name: type, .. } = kind else { fail Error { reason: "$name is not a number" } }
+        out.push("\npub const ${name[3..]}: $type = ${constant(r.tree.need(node, "value")?)?}\n")
+    }
+    out.push("\n")
+    for name in r.allowed {
+        r.extension(name)?
+        out.push("pub const ${std.text.upper(name[3..])}: std.ffi.CStr = c\"$name\"\n")
+    }
+    for name in s.types {
+        let short = r.type_name(name)
+        match r.kind(name)? {
+            .Handle => out.push("\n@derive(Copy, Eq, Show, abi.C)\n@repr(transparent)\npub struct $short { pub raw: u64 = 0 }\n"),
+            .Enum => s.values(mut out, name, name, "i32")?,
+            .Flags { target, wide } => {
+                s.values(mut out, name, target, if wide { "u64" } else { "u32" })?
+                out.push("\npub fn $short.with(a: $short, b: $short) -> $short { $short { raw: a.raw | b.raw } }\n")
+                out.push("\npub fn $short.contains(a: $short, b: $short) -> bool { a.raw & b.raw == b.raw }\n")
+            }
+            .Struct => s.fields(mut out, name)?,
+            .Union => {
+                let l = r.size(name)?
+                if l.align != 4 { fail Error { reason: "$name is not a union of words" } }
+                out.push("\n@derive(Copy, abi.C)\n@repr(C)\npub struct $short { pub words: [u32; ${l.bytes / 4}] = [0; ${l.bytes / 4}] }\n")
+            }
+            .Scalar => fail Error { reason: "$name was selected as a type" },
+        }
+        if s.pointees.contains(name) { s.pointer(mut out, short) }
+        if s.roots.chained.contains(name) {
+            out.push("\npub fn $short.read(mut out: $short, at: $short.Ref) needs { Memory } {\n")
+            out.push("    Memory.get_${snake(short)}(mut out, Address { raw: at.raw }, std.ffi.CSize.from_u64(std.mem.size_of<$short>()))\n}\n")
+        }
+    }
+    out
+}
+
+fn Selection.values(s: Selection, mut out: str, name: str, target: str, base: str) fails { Error } {
+    let r = s.registry
+    let short = r.type_name(name)
+    out.push("\n@derive(Copy, Eq, Show, abi.C)\n@repr(transparent)\npub struct $short { pub raw: $base = 0 }\n\n")
+    let list = r.values(target, r.allowed)?
+    if name == "VkStructureType" { list = s.tags()? }
+    let seen: Map<str, i64> = Map.new()
+    for v in list {
+        let label = r.value_name(target, v.name, target != name)
+        if seen.get_cloned(label) is .Some(number) {
+            if number != v.number { fail Error { reason: "$target holds two values called $label" } }
+            continue
+        }
+        seen.insert(label.clone(), v.number)
+        out.push("pub const $short.$label: $short = $short { raw: ${v.number} }\n")
+    }
+    if !s.roots.named.contains(name) { return }
+    out.push("\npub fn $short.name(v: $short) -> Option<str> {\n    .Some(match v.raw {\n")
+    let numbers: Set<u64> = Set.new()
+    for v in list {
+        if numbers.insert(v.number.to_u64()) { out.push("        ${v.number} => \"${v.name}\",\n") }
+    }
+    out.push("        _ => return .None,\n    })\n}\n")
+}
+
+fn Selection.tags(s: Selection) -> Vec<Value> fails { Error } {
+    let r = s.registry
+    let every: Vec<str> = r.extensions.keys()
+    let all: Map<str, i64> = Map.new()
+    for v in r.values("VkStructureType", every)? { all.insert(v.name.clone(), v.number) }
+    let list: Vec<Value> = []
+    for name in s.types {
+        for m in r.members(name) {
+            if r.tree.attr(m, "values") is .Some(tag) {
+                let .Some(number) = all.get_cloned(tag) else { fail Error { reason: "$tag is not defined" } }
+                list.push(Value { name: tag, number })
+            }
+        }
+    }
+    list
+}
+
+fn Selection.fields(s: Selection, mut out: str, name: str) fails { Error } {
+    let r = s.registry
+    let small = r.size(name)?.bytes <= 64
+    out.push("\n@derive(${if small { "Copy, " } else { "" }}abi.C)\n@repr(C)\npub struct ${r.type_name(name)} {\n")
+    for m in r.members(name) {
+        let d = r.tree.decl(m)?
+        let type = s.type(d)?
+        let value = s.zero(d)?
+        if r.tree.attr(m, "values") is .Some(tag) { value = "StructureType.${r.value_name("VkStructureType", tag, false)}" }
+        let rest = d.arrays.clone()
+        rest.reverse()
+        for text in rest {
+            let n = r.length(text)?
+            type = "[$type; $n]"
+            value = "[$value; $n]"
+        }
+        out.push("    pub ${bare(d.name, d.pointers)}: $type = $value\n")
+    }
+    out.push("}\n")
+}
+
+fn Selection.type(s: Selection, d: Decl) -> str fails { Error } {
+    if d.pointers == 0 {
+        if s.registry.kind(d.base)? is .Scalar { name, .. } { return name }
+        return s.registry.type_name(s.registry.canonical(d.base)?)
+    }
+    if d.pointers == 1 && s.registry.types.contains(d.base) {
+        let name = s.registry.canonical(d.base)?
+        if s.pointees.contains(name) { return "${s.registry.type_name(name)}.Ref" }
+    }
+    "Address"
+}
+
+fn Selection.zero(s: Selection, d: Decl) -> str fails { Error } {
+    if d.pointers == 0 && s.registry.kind(d.base)? is .Scalar { name, .. } { return if name.starts_with("f") { "0.0" } else { "0" } }
+    "${s.type(d)?} {}"
+}
+
+fn Selection.pointer(s: Selection, mut out: str, short: str) {
+    out.push("\n@derive(Copy, abi.C)\n@repr(transparent)\npub struct $short.Ref { pub raw: u64 = 0 }\n")
+    out.push("\npub fn $short.place(xs: [$short], mut stack: Stack) -> $short.Ref needs { Memory } {\n")
+    out.push("    let at = stack.take(xs.len() * std.mem.size_of<$short>())\n")
+    out.push("    $short.Ref { raw: Memory.put_${snake(short)}(at, xs, std.ffi.CSize.from_u64(xs.len() * std.mem.size_of<$short>())).raw }\n}\n")
+}

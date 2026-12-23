@@ -1,0 +1,286 @@
+namespace aion.vulkan
+
+pub bundle Live = { aion.vk.Live, Upload }
+
+const VULKAN_1_3: u32 = 4_206_592
+const ON: u32 = 1
+const STACK: u64 = 16_384
+const DEPTH: aion.vk.Format = aion.vk.Format.D32_SFLOAT
+
+linear struct Gpu {
+    api: aion.vk.DeviceApi
+    instance: aion.vk.InstanceApi
+    stack: aion.vk.Stack
+    physical: aion.vk.PhysicalDevice
+    queue: aion.vk.Queue
+    family: u32
+    name: str
+    timestamp_period: Option<f64>
+    max_dimension: u32
+    uniform_alignment: u64
+    memory: aion.vk.PhysicalDeviceMemoryProperties
+}
+
+@derive(Copy)
+struct Native {
+    display: aion.vk.Address
+    surface: aion.vk.Address
+}
+
+linear struct Display {
+    surfaces: aion.vk.SurfaceApi
+    chains: aion.vk.SwapchainApi
+    surface: aion.vk.Surface
+    present_fences: bool
+}
+
+linear struct Start {
+    resolver: aion.vk.Library
+    stack: aion.vk.Stack
+    instance: aion.vk.InstanceApi
+    fences: Vec<std.ffi.CStr>
+}
+
+@derive(Copy)
+struct Seen {
+    surfaces: aion.vk.SurfaceApi
+    surface: aion.vk.Surface
+}
+
+struct Adapter {
+    physical: aion.vk.PhysicalDevice
+    family: u32
+    properties: aion.vk.PhysicalDeviceProperties
+    timestamp_period: Option<f64>
+    fences: Option<std.ffi.CStr>
+}
+
+struct Requests {
+    instance: Vec<std.ffi.CStr>
+    fences: Vec<std.ffi.CStr>
+}
+
+fn Gpu.open() -> Gpu needs { Live } fails { Error } {
+    try { Gpu.headless()? } catch {
+        aion.vk.Missing { command } => fail Error.Missing(command),
+        aion.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn Display.open(native: Native) -> (Gpu, Display) needs { Live } fails { Error } {
+    try { native.present()? } catch {
+        aion.vk.Missing { command } => fail Error.Missing(command),
+        aion.vk.Refused { command, status } => fail Error.refused(command, status),
+        _ => ?,
+    }
+}
+
+fn Gpu.headless() -> Gpu needs { Live } fails { aion.vk.Missing, aion.vk.Refused, Error } {
+    let start = Start.new({ _ => Requests { instance: [], fences: [] } })?
+    errdefer start.close()
+    let adapter = start.adapter(.None)?
+    let api = start.device(adapter, [])?
+    start.finish(adapter, api)
+}
+
+fn Native.present(native: Native) -> (Gpu, Display) needs { Live } fails { aion.vk.Missing, aion.vk.Refused, Error } {
+    let start = Start.new({ available => Requests.windowed(available) })?
+    errdefer start.close()
+    let seen = start.seen(native)?
+    errdefer seen.close()
+    let adapter = start.adapter(.Some(seen))?
+    let api = start.device(adapter, [aion.vk.KHR_SWAPCHAIN])?
+    errdefer api.destroy_device()
+    let chains = aion.vk.SwapchainApi.load(api.device, start.resolver.device_resolver(start.instance.instance)?)?
+    let present_fences = adapter.fences.is_some()
+    let Seen { surfaces, surface } = seen
+    (start.finish(adapter, api), Display { surfaces, chains, surface, present_fences })
+}
+
+fn Display.close(move display: Display) needs { Live } {
+    let Display { surfaces, surface, .. } = display
+    surfaces.destroy_surface(surface)
+}
+
+fn Gpu.close(move gpu: Gpu) needs { Live } {
+    let Gpu { api, instance, stack, .. } = gpu
+    api.destroy_device()
+    instance.destroy_instance()
+    stack.free()
+}
+
+fn Start.new(request: Vec<aion.vk.ExtensionProperties> -> Requests) -> Start needs { Live } fails { aion.vk.Missing, aion.vk.Refused, Error } {
+    let library = try { aion.vk.Library.open()? } catch { reason => fail Error.Loader(reason.format()) }
+    let stack = aion.vk.Stack.new(STACK)
+    errdefer stack.free()
+    let entry = aion.vk.EntryApi.load(library.resolver)?
+    let requests = request(entry.enumerate_instance_extension_properties(aion.vk.Address {})?)
+    let engine = stack.text("aionios")
+    let application = aion.vk.ApplicationInfo.place([aion.vk.ApplicationInfo {
+        application_name: engine
+        engine_name: engine
+        api_version: VULKAN_1_3
+    }], mut stack)
+    let handle = entry.create_instance(aion.vk.InstanceCreateInfo {
+        application_info: application
+        enabled_extension_count: requests.instance.len().to_u32()
+        enabled_extension_names: stack.names(requests.instance)
+    })?
+    Start { instance: aion.vk.InstanceApi.load(handle, library.resolver)?, resolver: library, stack, fences: move requests.fences }
+}
+
+fn Start.close(move start: Start) needs { Live } {
+    let Start { stack, instance, .. } = start
+    instance.destroy_instance()
+    stack.free()
+}
+
+fn Start.seen(start: Start, native: Native) -> Seen needs { Live } fails { aion.vk.Missing, aion.vk.Refused } {
+    let (instance, resolver) = (start.instance.instance, start.resolver.resolver)
+    let surfaces = aion.vk.SurfaceApi.load(instance, resolver)?
+    let surface = aion.vk.WaylandSurfaceApi.load(instance, resolver)?.create_wayland_surface(aion.vk.WaylandSurfaceCreateInfo {
+        display: native.display
+        surface: native.surface
+    })?
+    Seen { surfaces, surface }
+}
+
+fn Seen.close(seen: Seen) needs { Live } { seen.surfaces.destroy_surface(seen.surface) }
+
+fn Start.device(mut start: Start, adapter: Adapter, required: Vec<std.ffi.CStr>) -> aion.vk.DeviceApi needs { Live } fails { aion.vk.Missing, aion.vk.Refused } {
+    let queues = aion.vk.DeviceQueueCreateInfo.place([aion.vk.DeviceQueueCreateInfo {
+        queue_family_index: adapter.family
+        queue_count: 1
+        queue_priorities: start.stack.floats([1.0])
+    }], mut start.stack)
+    let extensions = required.clone()
+    let next = aion.vk.Address {}
+    if adapter.fences is .Some(name) {
+        extensions.push(name)
+        next.raw = aion.vk.PhysicalDeviceSwapchainMaintenance1Features.place([aion.vk.PhysicalDeviceSwapchainMaintenance1Features {
+            swapchain_maintenance1: ON
+        }], mut start.stack).raw
+    }
+    let features = aion.vk.PhysicalDeviceVulkan13Features.place([aion.vk.PhysicalDeviceVulkan13Features {
+        next
+        dynamic_rendering: ON
+    }], mut start.stack)
+    let device = start.instance.create_device(adapter.physical, aion.vk.DeviceCreateInfo {
+        next: aion.vk.Address { raw: features.raw }
+        queue_create_info_count: 1
+        queue_create_infos: queues
+        enabled_extension_count: extensions.len().to_u32()
+        enabled_extension_names: start.stack.names(extensions)
+    })?
+    aion.vk.DeviceApi.load(device, start.resolver.device_resolver(start.instance.instance)?)?
+}
+
+fn Start.finish(move start: Start, adapter: Adapter, move api: aion.vk.DeviceApi) -> Gpu needs { Live } {
+    let Start { stack, instance, .. } = start
+    stack.clear()
+    Gpu {
+        queue: api.get_device_queue(adapter.family, 0)
+        memory: instance.get_physical_device_memory_properties(adapter.physical)
+        name: terminated(adapter.properties.device_name)
+        max_dimension: adapter.properties.limits.max_image_dimension2d
+        uniform_alignment: adapter.properties.limits.min_uniform_buffer_offset_alignment
+        timestamp_period: adapter.timestamp_period
+        physical: adapter.physical
+        family: adapter.family
+        api
+        instance
+        stack
+    }
+}
+
+fn Requests.windowed(available: Vec<aion.vk.ExtensionProperties>) -> Requests {
+    let requests = Requests { instance: [aion.vk.KHR_SURFACE, aion.vk.KHR_WAYLAND_SURFACE], fences: [] }
+    if !supports(available, aion.vk.KHR_GET_SURFACE_CAPABILITIES2) { return requests }
+    let pairs = [
+        (aion.vk.KHR_SURFACE_MAINTENANCE1, aion.vk.KHR_SWAPCHAIN_MAINTENANCE1),
+        (aion.vk.EXT_SURFACE_MAINTENANCE1, aion.vk.EXT_SWAPCHAIN_MAINTENANCE1),
+    ]
+    for (surface, chain) in pairs {
+        if supports(available, surface) {
+            requests.instance.push(surface)
+            requests.fences.push(chain)
+        }
+    }
+    if requests.fences.len() > 0 { requests.instance.push(aion.vk.KHR_GET_SURFACE_CAPABILITIES2) }
+    requests
+}
+
+fn Start.adapter(mut start: Start, seen: Option<view Seen>) -> Adapter needs { Live } fails { aion.vk.Refused, Error } {
+    let first: Option<Adapter> = .None
+    for physical in start.instance.enumerate_physical_devices()? {
+        let found = start.examine(physical, seen)?
+        let .Some(adapter) = move found else { continue }
+        if adapter.properties.device_type == aion.vk.PhysicalDeviceType.DISCRETE_GPU { return adapter }
+        if first.is_none() { first = .Some(adapter) }
+    }
+    first ?? fail Error.NoDevice
+}
+
+fn Start.examine(
+    mut start: Start,
+    physical: aion.vk.PhysicalDevice,
+    seen: Option<view Seen>,
+) -> Option<Adapter> needs { Live } fails { aion.vk.Refused } {
+    let properties = start.instance.get_physical_device_properties(physical)
+    if properties.api_version < VULKAN_1_3 { return .None }
+    let extensions = start.instance.enumerate_device_extension_properties(physical, aion.vk.Address {})?
+    if seen.is_some() && !supports(extensions, aion.vk.KHR_SWAPCHAIN) { return .None }
+    let offered: Option<std.ffi.CStr> = .None
+    for name in start.fences { if offered.is_none() && supports(extensions, name) { offered = .Some(name) } }
+    let maintenance = aion.vk.PhysicalDeviceSwapchainMaintenance1Features.place(
+        [aion.vk.PhysicalDeviceSwapchainMaintenance1Features {}], mut start.stack,
+    )
+    let modern = aion.vk.PhysicalDeviceVulkan13Features.place([aion.vk.PhysicalDeviceVulkan13Features {
+        next: aion.vk.Address { raw: if offered.is_some() { maintenance.raw } else { 0 } }
+    }], mut start.stack)
+    let features = aion.vk.PhysicalDeviceFeatures2 { next: aion.vk.Address { raw: modern.raw } }
+    start.instance.get_physical_device_features2(physical, mut features)
+    let core = aion.vk.PhysicalDeviceVulkan13Features {}
+    aion.vk.PhysicalDeviceVulkan13Features.read(mut core, modern)
+    if core.dynamic_rendering != ON { return .None }
+    let fences = aion.vk.PhysicalDeviceSwapchainMaintenance1Features {}
+    aion.vk.PhysicalDeviceSwapchainMaintenance1Features.read(mut fences, maintenance)
+    let families = start.instance.get_physical_device_queue_family_properties(physical)
+    for i in 0..families.len() {
+        if !families[i].queue_flags.contains(aion.vk.QueueFlags.GRAPHICS) { continue }
+        if seen is .Some(s) {
+            if s.surfaces.get_physical_device_surface_support(physical, i.to_u32(), s.surface)? != ON { continue }
+        }
+        let period = properties.limits.timestamp_period.to_f64()
+        return .Some(Adapter {
+            physical
+            family: i.to_u32()
+            timestamp_period: if families[i].timestamp_valid_bits > 0 { .Some(period) } else { .None }
+            fences: if fences.swapchain_maintenance1 == ON { offered } else { .None }
+            properties
+        })
+    }
+    .None
+}
+
+fn supports(extensions: Vec<aion.vk.ExtensionProperties>, name: std.ffi.CStr) -> bool {
+    let wanted = name.to_str() ?? ""
+    extensions.view_of().any({ e => terminated(e.extension_name) == wanted })
+}
+
+fn terminated(name: [u8]) -> str {
+    let text: Vec<u8> = []
+    for c in name {
+        if c == 0 { break }
+        text.push(c)
+    }
+    std.text.from_utf8_lossy(text)
+}
+
+fn Gpu.idle(gpu: Gpu) -> bool needs { Live } {
+    try {
+        gpu.api.device_wait_idle()?
+        true
+    } catch { aion.vk.Refused { .. } => false }
+}

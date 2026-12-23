@@ -1,0 +1,338 @@
+namespace aion.vulkan
+
+const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+const PROBES: [str; 3] = ["native", "fifo", "callback-fifo"]
+const BLUE: [u8; 4] = [0, 0, 255, 255]
+const LIT_RED: [u8; 4] = [255, 0, 0, 255]
+const FLAT_GREEN: [u8; 4] = [0, 255, 0, 255]
+
+fn noon() -> Lighting {
+    let dark: [f32; 3] = [0.0; 3]
+    Lighting {
+        sun_direction: [0.0, 0.0, 1.0]
+        sun_color: [1.0, 0.0, 0.0]
+        sun_strength: 1.0
+        ground: dark
+        sky: dark
+        ambient_strength: 0.0
+        fog_color: dark
+        fog_density: 0.0
+        fog_strength: 0.0
+    }
+}
+
+fn triangle() -> [Vertex; 3] {
+    let normal: [f32; 3] = [0.0, 0.0, 1.0]
+    [
+        Vertex { position: [-0.9, -0.9, 0.5], normal },
+        Vertex { position: [0.9, -0.9, 0.5], normal },
+        Vertex { position: [0.0, 0.9, 0.5], normal },
+    ]
+}
+
+fn shape() -> Instance { Instance { model: IDENTITY, color: [1.0; 4], grid: 0.0 } }
+
+fn sunlit() -> Material { Material { projection: IDENTITY, depth_offset: 0.0, depth_scale: 1.0, lit: true, atmosphere: false } }
+
+fn compose(mut target: Target) needs { aion.build.Dev } {
+    target.clear([0.0, 0.0, 1.0])
+    target.draw(sunlit(), [shape()])
+    let small = IDENTITY
+    small[0] = 0.25
+    small[5] = 0.25
+    target.draw(Material { lit: false, depth_scale: 0.0, ..sunlit() }, [Instance { model: small, color: [0.0, 1.0, 0.0, 1.0], grid: 0.0 }])
+    target.readback()
+}
+
+fn Readback.at(shot: Readback, x: u32, y: u32) -> [u8; 4] { shot.rgba[y.to_u64() * shot.size.0.to_u64() + x.to_u64()] }
+
+fn composed(host: Host, shot: Readback) needs { aion.build.Dev } {
+    let metrics = host.metrics()
+    assert match metrics.acquire_ns {
+        .Some((frame, _)) => frame == shot.frame,
+        .None => false,
+    }
+    assert match metrics.gpu {
+        .Some(time) => time.frame == shot.frame,
+        .None => false,
+    }
+    let (w, h) = shot.size
+    assert shot.at(w / 2, h / 2) == FLAT_GREEN
+    assert shot.at(w / 3, 2 * h / 3) == LIT_RED
+    assert shot.at(0, 0) == BLUE
+}
+
+fn Host.film(mut host: Host) -> Readback needs {
+    Windowing, Inspect, aion.build.Kind, aion.build.Dev, std.sys.Fs, std.sys.Stdio
+} fails { Error } {
+    for _ in 0..10 { host.request_redraw() }
+    let submitted = false
+    let shot: Option<Readback> = .None
+    while shot.is_none() {
+        host.wait(.None, { move _ => () })?
+        shot = host.take_readback()
+        if !submitted { submitted = host.draw_if_ready({ target => compose(mut target) })? is .Submitted }
+    }
+    let taken = shot ?? fail Error.ReadbackUnavailable
+    composed(host, taken)
+    taken
+}
+
+fn Host.film_at(mut host: Host, size: (u32, u32)) -> Readback needs {
+    Windowing, Inspect, aion.build.Kind, aion.build.Dev, std.sys.Fs, std.sys.Stdio
+} fails { Error } {
+    let shot = host.film()?
+    while shot.size != size { shot = host.film()? }
+    shot
+}
+
+fn Host.settle(mut host: Host) needs { Windowing, Inspect, aion.build.Kind, aion.build.Dev, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    while host.metrics().displayed + host.metrics().discarded < host.metrics().submitted { host.wait(.None, { move _ => () })? }
+}
+
+fn runs(host: Host, path: aion.present.Path, pacing: aion.present.Pacing) {
+    assert match host.status().active {
+        .Some(applied) => applied.path == path && applied.pacing == pacing,
+        .None => false,
+    }
+}
+
+fn reports(host: Host) {
+    let recorded: Vec<(aion.present.Feature, bool)> = []
+    if host.status().active is .Some(applied) {
+        for c in applied.capabilities.features { recorded.push((c.feature, c.satisfied)) }
+    }
+    let wanted: [(aion.present.Feature, bool); 4] = [(.PresentTiming, false), (.RelativePointer, false), (.GpuTimestamps, true), (.Readback, true)]
+    for entry in wanted { assert recorded.view_of().any({ r => r == entry }) }
+    assert recorded.view_of().any({ r => r.0 is .PresentFences })
+}
+
+fn overfills(mut host: Host) needs { Windowing, Inspect, aion.build.Kind, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let crowd = Vec.filled(MAX_INSTANCES + 1, shape())
+    host.request_redraw()
+    let problem: Option<Error> = .None
+    while problem.is_none() {
+        host.wait(.None, { move _ => () })?
+        problem = try {
+            assert host.draw_if_ready({ target => target.draw(sunlit(), crowd) })? is .Deferred
+            .None
+        } catch { found => .Some(found) }
+    }
+    assert problem == .Some(Error.Capacity)
+}
+
+fn keeps_the_pointer_free(mut host: Host) needs { Client, Raw } {
+    assert !host.focused() && !host.can_lock_pointer()
+    host.lock_pointer(true)
+    assert !host.pointer_locked()
+    host.lock_pointer(false)
+    assert !host.pointer_locked()
+}
+
+fn exercise_host(mut host: Host, probe: str) needs {
+    Windowing, Inspect, aion.build.Kind, aion.build.Dev, std.sys.Fs, std.sys.Stdio
+} fails { Error } {
+    assert host.status().requested is .Off
+    let off = host.film()?
+    assert off.size == (320, 240) && host.size() == (320, 240)
+    runs(host, .Immediate, .OnDemand)
+    reports(host)
+    keeps_the_pointer_free(mut host)
+    host.set_vsync(.On)
+    assert host.status().pending
+    let on = host.film()?
+    assert off.rgba == on.rgba
+    match probe {
+        "native" => runs(host, .Mailbox, .DisplayCallback),
+        "fifo" => runs(host, .Fifo, .Backpressure),
+        _ => runs(host, .Fifo, .DisplayCallback),
+    }
+    host.settle()?
+    assert host.film()?.rgba == on.rgba
+    host.settle()?
+    overfills(mut host)?
+    assert host.film()?.rgba == on.rgba
+    host.set_fullscreen(true)
+    let _ = host.film_at((640, 480))?
+    assert host.fullscreen()
+    host.set_fullscreen(false)
+    host.set_vsync(.Off)
+    assert host.film_at((320, 240))?.rgba == off.rgba
+    runs(host, .Immediate, .OnDemand)
+    host.settle()?
+    let m = host.metrics()
+    assert m.displayed > 0 && m.submitted == m.displayed + m.discarded
+    assert host.warning() is .None
+    assert host.device_name().len() > 0
+}
+
+test "a mesh window draws, reads back and settles under every pacing" {
+    let shaders = provide { std.sys.SystemFs } { aion.bake.read(["pkg/shaders"])? }
+    if std.os.target() is .Linux {
+        for probe in PROBES {
+            let role = provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } { aion.vulkan.child.windowed("off", probe)? }
+            if role is .Parent { output } { aion.vulkan.child.clean(output) } else {
+                provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live } {
+                    provide { aion.build.debug.Debug } {
+                        provide { Development, aion.shade.Shaders.Source(shaders) } {
+                            let own = std.sys.Env.var("AION_VULKAN_PROBE") ?? ""
+                            hosted(own)?
+                        }
+                    }
+                    aion.vulkan.child.passed()?
+                }
+                return
+            }
+        }
+    }
+    let corners = triangle()
+    let refusals: Vec<Option<Error>> = []
+    provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        provide { Production, aion.build.Kind.Production } {
+            for vertices in [corners[0..0], corners[0..2]] { refusals.push(unopened_mesh(vertices)) }
+        }
+    }
+    assert refusals == [.Some(Error.InvalidMesh), .Some(Error.InvalidMesh)]
+}
+
+fn hosted(probe: str) needs {
+    Windowing, Inspect, Gauge, Camera, aion.shade.Shaders, aion.build.Kind, aion.build.Dev, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    std.tasks.Tasks
+} fails { Error } {
+    let desk = Painter.desk()
+    defer Painter.clear(desk)
+    scope {
+        let painting = fork { Painter.work(desk) }
+        defer painting.join_ok()
+        let host = Host.open("aion-wsi", "Aionios", (320, 240), triangle().to_vec(), noon(), desk)?
+        defer host.close()
+        exercise_host(mut host, probe)?
+    }
+}
+
+fn unopened_mesh(vertices: [Vertex]) -> Option<Error> needs { Windowing, Inspect, aion.build.Kind, std.sys.Env, std.sys.Fs } {
+    let desk = Painter.desk()
+    defer Painter.clear(desk)
+    let host = Host.open("aion-wsi", "Aionios", (320, 240), vertices.to_vec(), noon(), desk) catch { problem => { return .Some(problem) } }
+    host.close()
+    .None
+}
+
+fn withhold(orders: std.sync.Channel<Order>, replies: std.sync.Sink<std.Result<Reply, Error>>, waker: std.sys.Waker, entered: std.sync.Channel<bool>, freed: std.sync.Channel<bool>) {
+    let order = orders.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let _ = entered.send(order is .Step(.Acquire { .. }))
+    let _ = freed.recv() catch { std.sync.ChannelClosed { .. } => false }
+    let _ = replies.send(.Ok(.Reconfigure))
+    waker.wake()
+}
+
+fn silent(mut link: Link) fails { Error } {
+    assert link.pending && link.receive()? is .None
+}
+
+fn answered(mut link: Link) fails { Error } {
+    assert link.receive()? is .Some(.Reconfigure)
+    assert !link.pending
+}
+
+fn woken(mut poller: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let seen: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poller, mut seen, .None)?
+    assert seen.len() == 1 && seen[0].token == WORKER_TOKEN
+}
+
+fn serves_input(
+    mut link: Link,
+    mut poller: std.sys.Poller,
+    input: std.sys.Waker,
+    entered: std.sync.Channel<bool>,
+    freed: std.sync.Channel<bool>,
+) needs { std.sys.Poll } fails { Error, std.sys.IoError } {
+    link.send(.Step(.Acquire { attempt: 1 }))?
+    acquiring(entered)
+    silent(mut link)?
+    input.wake()
+    woken(mut poller)?
+    silent(mut link)?
+    let _ = freed.send(true)
+    woken(mut poller)?
+    answered(mut link)?
+}
+
+fn withheld(mut poller: std.sys.Poller) needs { std.sys.Poll, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let waker = poller.waker(WORKER_TOKEN)?
+    defer waker.release()
+    let orders: std.sync.Channel<Order> = std.sync.Channel.new(1)
+    defer orders.release()
+    let entered: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer entered.release()
+    let freed: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer freed.release()
+    let link = Link { orders: orders.sink(), replies: std.sync.Channel.new(1), pending: false }
+    defer link.close()
+    let replies = link.replies.sink()
+    defer replies.release()
+    scope {
+        let worker = fork { withhold(orders, replies, waker, entered, freed) }
+        defer worker.join_ok()
+        serves_input(mut link, mut poller, waker, entered, freed)?
+    }
+}
+
+test "a withheld image does not block the input loop" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live } {
+        let poller = std.sys.Poll.open()?
+        withheld(mut poller)?
+        std.sys.Poll.close(mut poller)?
+    }
+}
+
+fn acquiring(entered: std.sync.Channel<bool>) { assert entered.recv() catch { std.sync.ChannelClosed { .. } => false } }
+
+fn refusals(mut backend: Backend) needs { Live } {
+    assert backend.refuse(.NoExtent) is .Ok(.Dormant)
+    assert backend.refuse(.OutOfDate) is .Ok(.Reconfigure)
+    assert backend.refuse(.SurfaceLost) is .Ok(.Lost(.Surface))
+    assert backend.refuse(.DeviceLost) is .Err(.DeviceLost)
+    backend.recovering = false
+    assert backend.refuse(.DeviceLost) is .Ok(.Lost(.Device))
+    assert backend.refuse(.NoDevice) is .Err(.NoDevice)
+}
+
+test "a loss is reported once until a frame is drawn again" {
+    provide { std.Unsafe } {
+        provide { Live } {
+            let backend = Backend { renderers: Vec.new_linear(), recovering: false }
+            refusals(mut backend)
+            backend.release()
+        }
+    }
+}
+
+test "intervals never cross outputs or clock domains" {
+    let m = Metrics {}
+    m.shown(1, .Some(4), .Some(12))
+    m.shown(3, .Some(4), .Some(25))
+    assert m.interval == .Some(PresentationInterval { from: 1, to: 3, clock_id: 4, nanoseconds: 13 })
+    m.shown(4, .Some(1), .Some(30))
+    assert m.interval.is_none()
+    m.shown(5, .Some(1), .Some(28))
+    assert m.interval.is_none()
+    m.see(.Configured { name: "", size: (1, 1) })
+    m.shown(6, .Some(1), .Some(35))
+    assert m.interval.is_none()
+    m.shown(7, .Some(1), .None)
+    m.shown(8, .Some(1), .Some(40))
+    assert m.interval.is_none()
+}
+
+test "a target refuses more instances than a frame holds and keeps the rest" {
+    let target = Target.new()
+    target.draw(sunlit(), [shape()])
+    target.draw(sunlit(), Vec.filled(MAX_INSTANCES, shape()))
+    assert target.full && target.instances.len() == 1 && target.draws.len() == 1
+    target.reset()
+    target.draw(sunlit(), Vec.filled(MAX_INSTANCES, shape()))
+    assert !target.full && target.instances.len() == MAX_INSTANCES
+    assert target.draws.view_of().all({ d => d.first == 0 && d.count == 16_384 })
+}

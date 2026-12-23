@@ -1,0 +1,553 @@
+namespace aion.vulkan
+
+const COLOR_FORMAT: aion.vk.Format = aion.vk.Format.R16G16B16A16_SFLOAT
+const SAMPLES: aion.vk.SampleCountFlags = aion.vk.SampleCountFlags.COUNT_4
+const SPRITE_BYTES: u64 = 48
+const MATRIX_BYTES: u64 = 64
+const VERTEX_BYTES: u64 = 36
+const INFLUENCE_BYTES: u64 = 20
+const POSE_BYTES: u64 = 256 * MATRIX_BYTES
+const PLACEMENT_BYTES: u32 = 80
+const PAGE: u64 = 1 << 14
+const WHITE: [u8; 4] = [255; 4]
+const BACKDROP: [f64; 3] = [0.055, 0.07, 0.14]
+const GEOMETRY: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.VERTEX_BUFFER
+    .with(aion.vk.BufferUsageFlags.INDEX_BUFFER)
+    .with(aion.vk.BufferUsageFlags.TRANSFER_SRC)
+    .with(aion.vk.BufferUsageFlags.TRANSFER_DST)
+const POSED: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.VERTEX_BUFFER.with(aion.vk.BufferUsageFlags.TRANSFER_DST)
+const DEPTH_TESTS: aion.vk.PipelineStageFlags = aion.vk.PipelineStageFlags.EARLY_FRAGMENT_TESTS
+    .with(aion.vk.PipelineStageFlags.LATE_FRAGMENT_TESTS)
+const DEPTH_USE: Use = Use {
+    layout: aion.vk.ImageLayout.DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    stages: DEPTH_TESTS
+    access: aion.vk.AccessFlags.DEPTH_STENCIL_ATTACHMENT_READ.with(aion.vk.AccessFlags.DEPTH_STENCIL_ATTACHMENT_WRITE)
+}
+
+linear struct Canvas {
+    extent: aion.vk.Extent2D
+    color: Image
+    resolve: Image
+    depth: Image
+}
+
+@derive(Copy)
+struct Drawn {
+    vertices: u64
+    influences: Option<u64>
+    indices: u32
+    count: u32
+    texture: u64
+}
+
+linear struct Pipelines {
+    sprite: Pipeline
+    rigid: Pipeline
+    skinned: Pipeline
+    layout: Layout
+    art: SetLayout
+    pose: SetLayout
+}
+
+linear struct Scene {
+    geometry: aion.scene.Geometry
+    meshes: Vec<Drawn>
+    store: Buffer
+    poses: Vec<Buffer>
+    sprites: Mapped
+    joints: Mapped
+    changes: Mapped
+    bones: Vec<u32>
+    images: Vec<Image>
+    sampler: Sampler
+    pool: Pool
+    art: Vec<aion.vk.DescriptorSet>
+    pose: aion.vk.DescriptorSet
+    pipelines: Pipelines
+}
+
+fn Gpu.target(gpu: Gpu, extent: aion.vk.Extent2D, resolve: aion.vk.ImageUsageFlags) -> Canvas needs { Live } fails { aion.vk.Refused, Error } {
+    let attachment = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT
+    let color = gpu.image(extent, COLOR_FORMAT, attachment, SAMPLES, 1)?
+    errdefer color.release(gpu)
+    let flat = gpu.image(extent, COLOR_FORMAT, attachment.with(resolve), aion.vk.SampleCountFlags.COUNT_1, 1)?
+    errdefer flat.release(gpu)
+    let depth = gpu.image(extent, DEPTH, aion.vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT, SAMPLES, 1)?
+    Canvas { extent, color, resolve: flat, depth }
+}
+
+fn Canvas.empty() -> Canvas {
+    Canvas { extent: aion.vk.Extent2D {}, color: Image.empty(), resolve: Image.empty(), depth: Image.empty() }
+}
+
+fn Canvas.release(move target: Canvas, gpu: Gpu) needs { Live } {
+    let Canvas { color, resolve, depth, .. } = target
+    color.release(gpu)
+    resolve.release(gpu)
+    depth.release(gpu)
+}
+
+fn Gpu.set_layout(
+    mut gpu: Gpu,
+    binding: u64,
+    kind: aion.vk.DescriptorType,
+    stage: aion.vk.ShaderStageFlags,
+) -> SetLayout needs { Live } fails { aion.vk.Refused } {
+    let entry = aion.vk.DescriptorSetLayoutBinding.place([aion.vk.DescriptorSetLayoutBinding {
+        binding: binding.to_u32()
+        descriptor_type: kind
+        descriptor_count: 1
+        stage_flags: stage
+    }], mut gpu.stack)
+    SetLayout {
+        raw: gpu.api.create_descriptor_set_layout(aion.vk.DescriptorSetLayoutCreateInfo { binding_count: 1, bindings: entry })?
+    }
+}
+
+fn Gpu.pool(mut gpu: Gpu, sets: u32, sizes: [aion.vk.DescriptorPoolSize]) -> Pool needs { Live } fails { aion.vk.Refused } {
+    Pool {
+        raw: gpu.api.create_descriptor_pool(aion.vk.DescriptorPoolCreateInfo {
+            max_sets: sets
+            pool_size_count: sizes.len.to_u32()
+            pool_sizes: aion.vk.DescriptorPoolSize.place(sizes, mut gpu.stack)
+        })?
+    }
+}
+
+fn Pool.set(pool: Pool, mut gpu: Gpu, layout: SetLayout) -> aion.vk.DescriptorSet needs { Live } fails { aion.vk.Refused } {
+    gpu.stack.clear()
+    gpu.api.allocate_descriptor_sets(aion.vk.DescriptorSetAllocateInfo {
+        descriptor_pool: pool.raw
+        descriptor_set_count: 1
+        set_layouts: aion.vk.DescriptorSetLayout.place([layout.raw], mut gpu.stack)
+    })?[0]
+}
+
+fn Gpu.bind_image(mut gpu: Gpu, set: aion.vk.DescriptorSet, sampler: Sampler, view: aion.vk.ImageView) needs { Live } {
+    gpu.stack.clear()
+    gpu.api.update_descriptor_sets([aion.vk.WriteDescriptorSet {
+        dst_set: set
+        descriptor_count: 1
+        descriptor_type: aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
+        image_info: aion.vk.DescriptorImageInfo.place([aion.vk.DescriptorImageInfo {
+            sampler: sampler.raw
+            image_view: view
+            image_layout: SAMPLED.layout
+        }], mut gpu.stack)
+    }], [])
+}
+
+fn Gpu.bind_pose(mut gpu: Gpu, set: aion.vk.DescriptorSet, joints: Mapped) needs { Live } {
+    gpu.stack.clear()
+    gpu.api.update_descriptor_sets([aion.vk.WriteDescriptorSet {
+        dst_set: set
+        dst_binding: aion.shaders.scene.BONE.to_u32()
+        descriptor_count: 1
+        descriptor_type: aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC
+        buffer_info: aion.vk.DescriptorBufferInfo.place([aion.vk.DescriptorBufferInfo {
+            buffer: joints.raw
+            range: POSE_BYTES
+        }], mut gpu.stack)
+    }], [])
+}
+
+fn Gpu.pipelines(mut gpu: Gpu) -> Pipelines needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let art = gpu.set_layout(aion.shaders.scene.ART, aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, aion.vk.ShaderStageFlags.FRAGMENT)?
+    errdefer art.release(gpu)
+    let pose = gpu.set_layout(aion.shaders.scene.BONE, aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, aion.vk.ShaderStageFlags.VERTEX)?
+    errdefer pose.release(gpu)
+    let layout = gpu.layout([art.raw, pose.raw], aion.vk.PushConstantRange {
+        stage_flags: aion.vk.ShaderStageFlags.VERTEX
+        size: PLACEMENT_BYTES
+    })?
+    errdefer layout.release(gpu)
+    let four = aion.vk.Format.R32G32B32A32_SFLOAT
+    let three = aion.vk.Format.R32G32B32_SFLOAT
+    let sprite = gpu.pipeline(layout, "aion.shaders.vulkan.sprite_vertex", "aion.shaders.scene.sprite_fragment", Raster {
+        inputs: [stream(0, SPRITE_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE)]
+        attributes: [attribute(0, 0, four, 0), attribute(1, 0, four, 16), attribute(2, 0, four, 32)]
+        constants: []
+        topology: aion.vk.PrimitiveTopology.TRIANGLE_STRIP
+        depth: .Attached
+        blend: true
+        samples: SAMPLES
+        format: COLOR_FORMAT
+    })?
+    errdefer sprite.release(gpu)
+    let streams = [
+        stream(0, VERTEX_BYTES.to_u32(), aion.vk.VertexInputRate.VERTEX),
+        stream(1, INFLUENCE_BYTES.to_u32(), aion.vk.VertexInputRate.VERTEX),
+    ]
+    let surface = [
+        attribute(0, 0, three, 0),
+        attribute(1, 0, three, 12),
+        attribute(2, 0, aion.vk.Format.R32G32_SFLOAT, 24),
+        attribute(3, 0, aion.vk.Format.R8G8B8A8_UINT, 32),
+        attribute(4, 1, aion.vk.Format.R8G8B8A8_UINT, 0),
+        attribute(5, 1, four, 4),
+    ]
+    let rigid = gpu.model(layout, "aion.shaders.scene.rigid_vertex", streams[0..1], surface[0..4])?
+    errdefer rigid.release(gpu)
+    let skinned = gpu.model(layout, "aion.shaders.scene.skinned_vertex", streams, surface)?
+    Pipelines { sprite, rigid, skinned, layout, art, pose }
+}
+
+fn Gpu.model(
+    mut gpu: Gpu,
+    layout: Layout,
+    vertex: str,
+    inputs: [aion.vk.VertexInputBindingDescription],
+    attributes: [aion.vk.VertexInputAttributeDescription],
+) -> Pipeline needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    gpu.pipeline(layout, vertex, "aion.shaders.scene.model_fragment", Raster {
+        inputs
+        attributes
+        constants: []
+        topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
+        depth: .Tested(aion.vk.CompareOp.LESS)
+        blend: false
+        samples: SAMPLES
+        format: COLOR_FORMAT
+    })?
+}
+
+fn Pipelines.release(move pipelines: Pipelines, gpu: Gpu) needs { Live } {
+    let Pipelines { sprite, rigid, skinned, layout, art, pose } = pipelines
+    sprite.release(gpu)
+    rigid.release(gpu)
+    skinned.release(gpu)
+    layout.release(gpu)
+    art.release(gpu)
+    pose.release(gpu)
+}
+
+struct Plan {
+    meshes: Vec<Drawn>
+    geometry: u64
+    staging: u64
+    extents: Vec<aion.vk.Extent2D>
+}
+
+fn Plan.new(assets: aion.scene.Assets, limit: u32) -> Plan fails { Error } {
+    let plan = Plan { meshes: [], geometry: 0, staging: WHITE.len, extents: [] }
+    for i in 0..assets.textures.len() {
+        let header = measure(i, assets.textures[i])?
+        if std.num.max(header.w, header.h) > limit { fail Error.Asset("Texture $i exceeds the device image limit") }
+        plan.extents.push(aion.vk.Extent2D { width: header.w, height: header.h })
+        plan.staging = std.num.max(plan.staging, header.w.to_u64() * header.h.to_u64() * 4)
+    }
+    for i in 0..assets.meshes.len() {
+        let vertices = plan.take(assets.meshes[i].vertices.len * VERTEX_BYTES)
+        let influences: Option<u64> = match assets.meshes[i].skin {
+            .Some(skin) => .Some(plan.take(skin.influences.len * INFLUENCE_BYTES)),
+            .None => .None,
+        }
+        plan.meshes.push(Drawn {
+            vertices
+            influences
+            indices: (plan.take(assets.meshes[i].indices.len * 4) / 4).to_u32()
+            count: assets.meshes[i].indices.len.to_u32()
+            texture: match assets.meshes[i].texture { .Some(t) => t.to_u64(), .None => assets.textures.len() }
+        })
+    }
+    plan.geometry = std.num.max(plan.geometry, 4)
+    plan.staging = std.num.max(plan.staging, plan.geometry)
+    plan
+}
+
+fn Plan.take(mut plan: Plan, bytes: u64) -> u64 {
+    let at = plan.geometry
+    plan.geometry += bytes
+    at
+}
+
+fn Gpu.scene(mut gpu: Gpu, runner: Runner, assets: aion.scene.Assets) -> Scene needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let geometry = aion.scene.Geometry.new(assets) catch { aion.scene.Error { reason } => fail Error.Asset(reason) }
+    let plan = Plan.new(assets, gpu.max_dimension)?
+    let staging = gpu.stream(plan.staging, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+    defer staging.release(gpu)
+    let store = gpu.geometry(runner, staging, plan, assets)?
+    errdefer store.release(gpu)
+    let images: Vec<Image> = Vec.new_linear()
+    errdefer release_images(images, gpu)
+    let texels: Vec<u8> = []
+    for i in 0..assets.textures.len() {
+        decode(i, assets.textures[i], mut texels)?
+        images.push_linear(gpu.texture(runner, staging, texels, plan.extents[i])?)
+    }
+    images.push_linear(gpu.texture(runner, staging, WHITE, aion.vk.Extent2D { width: 1, height: 1 })?)
+    let sampler = gpu.sampler()?
+    errdefer sampler.release(gpu)
+    let pipelines = gpu.pipelines()?
+    errdefer pipelines.release(gpu)
+    let count = images.len().to_u32()
+    let pool = gpu.pool(count + 1, [
+        aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, descriptor_count: count },
+        aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, descriptor_count: 1 },
+    ])?
+    errdefer pool.release(gpu)
+    let art: Vec<aion.vk.DescriptorSet> = []
+    for picture in images.view_linear() {
+        let set = pool.set(mut gpu, pipelines.art)?
+        gpu.bind_image(set, sampler, picture.view)
+        art.push(set)
+    }
+    let pose = pool.set(mut gpu, pipelines.pose)?
+    let sprites = gpu.stream(PAGE, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    errdefer sprites.release(gpu)
+    let joints = gpu.stream(POSE_BYTES, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)?
+    errdefer joints.release(gpu)
+    let changes = gpu.stream(PAGE, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+    gpu.bind_pose(pose, joints)
+    Scene {
+        geometry
+        meshes: move plan.meshes
+        store
+        poses: Vec.new_linear()
+        sprites
+        joints
+        changes
+        bones: []
+        images
+        sampler
+        pool
+        art
+        pose
+        pipelines
+    }
+}
+
+fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
+    images.drain_with() { move picture => picture.release(gpu) }
+}
+
+fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
+    let Scene { store, poses, sprites, joints, changes, images, sampler, pool, pipelines, .. } = scene
+    store.release(gpu)
+    poses.drain_with() { move pose => pose.release(gpu) }
+    sprites.release(gpu)
+    joints.release(gpu)
+    changes.release(gpu)
+    release_images(images, gpu)
+    sampler.release(gpu)
+    pool.release(gpu)
+    pipelines.release(gpu)
+}
+
+fn size(bytes: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(bytes) }
+
+fn Gpu.geometry(
+    mut gpu: Gpu,
+    runner: Runner,
+    staging: Mapped,
+    plan: Plan,
+    assets: aion.scene.Assets,
+) -> Buffer needs { Live } fails { aion.vk.Refused, Error } {
+    for i in 0..assets.meshes.len() {
+        let place = plan.meshes[i]
+        let vertices = assets.meshes[i].vertices.len * VERTEX_BYTES
+        Upload.vertices(staging.room(place.vertices, vertices), assets.meshes[i].vertices, size(vertices))
+        let indices = assets.meshes[i].indices.len * 4
+        aion.vk.Memory.put_words(staging.room(place.indices.to_u64() * 4, indices), assets.meshes[i].indices, size(indices))
+        if assets.meshes[i].skin is .Some(skin) && place.influences is .Some(at) {
+            let bytes = skin.influences.len * INFLUENCE_BYTES
+            Upload.influences(staging.room(at, bytes), skin.influences, size(bytes))
+        }
+    }
+    let store = gpu.buffer(plan.geometry, GEOMETRY)?
+    errdefer store.release(gpu)
+    let work = gpu.record(runner.raw)?
+    gpu.api.cmd_copy_buffer(work.raw, staging.raw, store.raw, [aion.vk.BufferCopy { size: plan.geometry }])
+    work.settle(
+        gpu,
+        aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.TRANSFER),
+        aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ.with(aion.vk.AccessFlags.INDEX_READ).with(aion.vk.AccessFlags.TRANSFER_READ),
+    )
+    runner.run(mut gpu, work.finish(gpu)?)?
+    store
+}
+
+fn Scene.upload(mut scene: Scene, mut gpu: Gpu, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused, Error } {
+    scene.geometry.update(frame) catch { aion.scene.Error { reason } => fail Error.Frame(reason) }
+    let sprites = frame.sprites.len() * SPRITE_BYTES
+    let _ = scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    Upload.sprites(scene.sprites.room(0, sprites), frame.sprites, size(sprites))
+    let changes = frame.vertices.len() * VERTEX_BYTES
+    let _ = scene.changes.grow(gpu, changes, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+    Upload.vertices(scene.changes.room(0, changes), frame.vertices, size(changes))
+    let joints = scene.lay_bones(frame, gpu.uniform_alignment)
+    if scene.joints.grow(gpu, joints + POSE_BYTES, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? {
+        gpu.bind_pose(scene.pose, scene.joints)
+    }
+    for i in 0..frame.models.len() {
+        let bytes = frame.models[i].joints.count * MATRIX_BYTES
+        Upload.joints(scene.joints.room(scene.bones[i].to_u64(), bytes), frame.models[i].joints.of(frame.joints), size(bytes))
+        if scene.geometry.sources()[i] is .Pose { slot, .. } && slot.to_u64() == scene.poses.len() {
+            let mesh = frame.models[i].mesh.to_u64()
+            scene.poses.push_linear(gpu.buffer(scene.geometry.shapes()[mesh].vertices * VERTEX_BYTES, POSED)?)
+        }
+    }
+}
+
+fn Scene.lay_bones(mut scene: Scene, frame: aion.scene.Frame, alignment: u64) -> u64 {
+    let end: u64 = 0
+    scene.bones.clear()
+    for model in frame.models {
+        scene.bones.push(end.to_u32())
+        end = (end + model.joints.count * MATRIX_BYTES + alignment - 1) / alignment * alignment
+    }
+    end
+}
+
+fn Scene.pose_models(scene: Scene, gpu: Gpu, work: Recording, frame: aion.scene.Frame) needs { Live } {
+    let restarted = false
+    let posed = false
+    for i in 0..frame.models.len() {
+        let .Pose { slot, restart } = scene.geometry.sources()[i] else { continue }
+        posed = true
+        if !restart { continue }
+        restarted = true
+        let mesh = frame.models[i].mesh.to_u64()
+        gpu.api.cmd_copy_buffer(work.raw, scene.store.raw, scene.poses.view_linear()[slot.to_u64()].raw, [aion.vk.BufferCopy {
+            src_offset: scene.meshes[mesh].vertices
+            size: scene.geometry.shapes()[mesh].vertices * VERTEX_BYTES
+        }])
+    }
+    if !posed { return }
+    if restarted { work.settle(gpu, FILL.stages, FILL.access) }
+    for i in 0..frame.models.len() {
+        let .Pose { slot, .. } = scene.geometry.sources()[i] else { continue }
+        let end: u64 = 0
+        for patch in frame.models[i].patches.of(frame.patches) {
+            if patch.vertices.count == 0 { continue }
+            if patch.start < end { work.settle(gpu, FILL.stages, FILL.access) }
+            end = patch.start + patch.vertices.count
+            gpu.api.cmd_copy_buffer(work.raw, scene.changes.raw, scene.poses.view_linear()[slot.to_u64()].raw, [aion.vk.BufferCopy {
+                src_offset: patch.vertices.start * VERTEX_BYTES
+                dst_offset: patch.start * VERTEX_BYTES
+                size: patch.vertices.count * VERTEX_BYTES
+            }])
+        }
+    }
+    work.settle(gpu, aion.vk.PipelineStageFlags.VERTEX_INPUT, aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ)
+}
+
+fn Scene.pass(
+    scene: Scene,
+    mut gpu: Gpu,
+    work: Recording,
+    frame: aion.scene.Frame,
+    target: Canvas,
+) needs { Live } {
+    scene.pose_models(gpu, work, frame)
+    let color = aion.vk.ImageAspectFlags.COLOR
+    work.barrier(gpu, target.color.raw, mips(color, 0, 1), FRESH, COLOR)
+    work.barrier(gpu, target.resolve.raw, mips(color, 0, 1), FRESH, COLOR)
+    work.barrier(gpu, target.depth.raw, mips(aion.vk.ImageAspectFlags.DEPTH, 0, 1), FRESH, DEPTH_USE)
+    let light = aion.vk.RenderingAttachmentInfo.place([aion.vk.RenderingAttachmentInfo {
+        image_view: target.color.view
+        image_layout: COLOR.layout
+        resolve_mode: aion.vk.ResolveModeFlags.AVERAGE
+        resolve_image_view: target.resolve.view
+        resolve_image_layout: COLOR.layout
+        load_op: aion.vk.AttachmentLoadOp.CLEAR
+        store_op: aion.vk.AttachmentStoreOp.DONT_CARE
+        clear_value: clear_color([
+            aion.color.from_srgb(BACKDROP[0]).to_f32(),
+            aion.color.from_srgb(BACKDROP[1]).to_f32(),
+            aion.color.from_srgb(BACKDROP[2]).to_f32(),
+        ])
+    }], mut gpu.stack)
+    let depth = target.depth.cleared(mut gpu.stack)
+    work.begin(gpu, target.extent, light, depth)
+    gpu.api.cmd_set_viewport(work.raw, 0, [upward(target.extent)])
+    scene.paint(gpu, work, frame.before)
+    scene.models(gpu, work, frame)
+    scene.paint(gpu, work, frame.after)
+    gpu.api.cmd_end_rendering(work.raw)
+}
+
+fn Image.cleared(image: Image, mut stack: aion.vk.Stack) -> aion.vk.RenderingAttachmentInfo.Ref needs { Live } {
+    aion.vk.RenderingAttachmentInfo.place([aion.vk.RenderingAttachmentInfo {
+        image_view: image.view
+        image_layout: DEPTH_USE.layout
+        load_op: aion.vk.AttachmentLoadOp.CLEAR
+        store_op: aion.vk.AttachmentStoreOp.DONT_CARE
+        clear_value: aion.vk.ClearValue { words: [(1.0f32).to_bits(), 0, 0, 0] }
+    }], mut stack)
+}
+
+fn clear_color(light: [f32; 3]) -> aion.vk.ClearValue {
+    aion.vk.ClearValue { words: [light[0].to_bits(), light[1].to_bits(), light[2].to_bits(), (1.0f32).to_bits()] }
+}
+
+fn upward(extent: aion.vk.Extent2D) -> aion.vk.Viewport {
+    aion.vk.Viewport {
+        y: extent.height.to_f32()
+        width: extent.width.to_f32()
+        height: -extent.height.to_f32()
+        max_depth: 1.0
+    }
+}
+
+fn Recording.begin(
+    work: Recording,
+    gpu: Gpu,
+    extent: aion.vk.Extent2D,
+    color: aion.vk.RenderingAttachmentInfo.Ref,
+    depth: aion.vk.RenderingAttachmentInfo.Ref,
+) needs { Live } {
+    let area = aion.vk.Rect2D { extent }
+    gpu.api.cmd_begin_rendering(work.raw, aion.vk.RenderingInfo {
+        render_area: area
+        layer_count: 1
+        color_attachment_count: 1
+        color_attachments: color
+        depth_attachment: depth
+    })
+    gpu.api.cmd_set_scissor(work.raw, 0, [area])
+}
+
+fn Scene.paint(scene: Scene, gpu: Gpu, work: Recording, batches: Vec<aion.scene.Batch>) needs { Live } {
+    if batches.len() == 0 { return }
+    let graphics = aion.vk.PipelineBindPoint.GRAPHICS
+    gpu.api.cmd_bind_pipeline(work.raw, graphics, scene.pipelines.sprite.raw)
+    gpu.api.cmd_bind_vertex_buffers(work.raw, 0, [scene.sprites.raw], [0])
+    for batch in batches {
+        gpu.api.cmd_bind_descriptor_sets(
+            work.raw, graphics, scene.pipelines.layout.raw, 0, [scene.art[batch.texture.to_u64()]], [],
+        )
+        gpu.api.cmd_draw(work.raw, 4, batch.sprites.count.to_u32(), 0, batch.sprites.start.to_u32())
+    }
+}
+
+fn Scene.models(scene: Scene, gpu: Gpu, work: Recording, frame: aion.scene.Frame) needs { Live } {
+    if frame.models.len() == 0 { return }
+    let graphics = aion.vk.PipelineBindPoint.GRAPHICS
+    let layout = scene.pipelines.layout.raw
+    gpu.api.cmd_bind_index_buffer(work.raw, scene.store.raw, 0, aion.vk.IndexType.UINT32)
+    let placement: [u32; 20] = [0; 20]
+    for k in 0..4 { placement[16 + k] = frame.camera[k].to_bits() }
+    for i in 0..frame.models.len() {
+        let model = frame.models[i]
+        let mesh = scene.meshes[model.mesh.to_u64()]
+        if mesh.count == 0 { continue }
+        for k in 0..16 { placement[k] = model.transform.cells[k].to_bits() }
+        let (vertices, offset) = match scene.geometry.sources()[i] {
+            .Pose { slot, .. } => (scene.poses.view_linear()[slot.to_u64()].raw, 0u64),
+            .Mesh => (scene.store.raw, mesh.vertices),
+        }
+        let skinned = mesh.influences is .Some(_)
+        gpu.api.cmd_bind_pipeline(
+            work.raw, graphics, if skinned { scene.pipelines.skinned.raw } else { scene.pipelines.rigid.raw },
+        )
+        gpu.api.cmd_push_constants(work.raw, layout, aion.vk.ShaderStageFlags.VERTEX, 0, placement)
+        gpu.api.cmd_bind_descriptor_sets(work.raw, graphics, layout, 0, [scene.art[mesh.texture]], [])
+        gpu.api.cmd_bind_vertex_buffers(work.raw, 0, [vertices], [offset])
+        if mesh.influences is .Some(at) {
+            gpu.api.cmd_bind_descriptor_sets(work.raw, graphics, layout, 1, [scene.pose], [scene.bones[i]])
+            gpu.api.cmd_bind_vertex_buffers(work.raw, 1, [scene.store.raw], [at])
+        }
+        gpu.api.cmd_draw_indexed(work.raw, mesh.count, 1, mesh.indices, 0, 0)
+    }
+}
