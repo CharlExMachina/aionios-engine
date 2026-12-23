@@ -1,0 +1,129 @@
+namespace aion.player.speakers
+
+service Deck {
+    fn answer(written: [i64], recovered: i32)
+    fn heard() -> Vec<f32>
+    fn acts() -> Vec<str>
+}
+
+struct Reel {
+    answers: Vec<i64>
+    recovered: i32
+    heard: Vec<f32>
+    acts: Vec<str>
+}
+
+layer Tape: Pcm, Deck {
+    let state: std.sync.Shared<std.sync.Mutex<Reel>> = std.sync.Shared.new_mutex(Reel { answers: [], recovered: 0, heard: [], acts: [] })
+    fn answer(written: [i64], recovered: i32) {
+        state.with_mutex() { mut r =>
+            r.answers = written.to_vec()
+            r.recovered = recovered
+        }
+    }
+    fn heard() -> Vec<f32> { state.with_mutex() { mut r => std.mem.replace(mut r.heard, []) } }
+    fn acts() -> Vec<str> { state.with_mutex() { mut r => std.mem.replace(mut r.acts, []) } }
+    fn open() -> u64 { 7 }
+    fn write(_pcm: u64, stereo: [f32]) -> i64 {
+        state.with_mutex() { mut r =>
+            let written = r.answers.remove(0) catch { std.NotFound => (stereo.len() / 2).to_i64() }
+            for i in 0..std.num.max(written, 0).to_u64() { r.heard.push(stereo[2 * i]) }
+            written
+        }
+    }
+    fn recover(_pcm: u64, code: i32) -> i32 {
+        state.with_mutex() { mut r =>
+            r.acts.push("recover $code")
+            r.recovered
+        }
+    }
+    fn close(pcm: u64) { state.with_mutex() { mut r => r.acts.push("close $pcm") } }
+}
+
+fn ramp(from: u64, count: u64) -> Vec<f32> { [(from + i).to_f32() for i in 0..count] }
+
+test "a device that takes a few frames at a time hears every frame once" {
+    provide { Tape } {
+        Deck.answer([100, NO_ROOM, 300, NO_ROOM], 0)
+        let backlog = Backlog.new()
+        backlog.send(0, ramp(0, 512))
+        backlog.send(0, ramp(512, 34))
+        backlog.drain(7)?
+        assert Deck.heard() == ramp(0, 100)
+        backlog.drain(7)?
+        assert Deck.heard() == ramp(100, 300)
+        backlog.drain(7)?
+        assert Deck.heard() == ramp(400, 146)
+    }
+}
+
+test "an underrun is recovered once and a device that is gone ends the output" {
+    provide { Tape } {
+        let backlog = Backlog.new()
+        backlog.send(0, ramp(0, 4))
+        Deck.answer([-32], 0)
+        backlog.drain(7)?
+        assert Deck.heard() == ramp(0, 4) && Deck.acts() == ["recover -32"]
+        for (written, recovered, reason) in [
+            ([-19i64, 0], -19i32, "ALSA function 'snd_pcm_recover' failed with error '"),
+            ([-32, -19], 0, "ALSA function 'snd_pcm_writei' failed with error '"),
+            ([0, 0], 0, "audio device accepted no frames"),
+        ] {
+            backlog.send(0, ramp(0, 4))
+            Deck.answer(written, recovered)
+            let failed = try backlog.drain(7)
+            assert failed is .Err(problem) && problem.reason.starts_with(reason)
+        }
+    }
+}
+
+test "a new scene drops what the old one queued" {
+    provide { Tape } {
+        let backlog = Backlog.new()
+        backlog.send(0, ramp(0, 512))
+        backlog.send(0, ramp(512, 512))
+        Deck.answer([10, NO_ROOM], 0)
+        backlog.drain(7)?
+        backlog.turn(1)
+        backlog.send(1, ramp(9_000, 3))
+        backlog.drain(7)?
+        let heard = Deck.heard()
+        assert heard[..10] == ramp(0, 10) && heard[10..] == ramp(9_000, 3)
+    }
+}
+
+test "a line says once that its queue is full and stays open until it is closed" {
+    provide { Tape, std.sys.Stdio.Capture } {
+        let line = Line.open()?
+        defer line.close()
+        line.commit(120, 120, [])?
+        assert Deck.heard().len() == 48_000 && std.sys.Stdio.Capture.stderr_text()? == ""
+        line.reset()
+        Deck.answer(Vec.filled(100, NO_ROOM), 0)
+        line.commit(120, 120, [])?
+        assert Deck.heard().is_empty() && std.sys.Stdio.Capture.stderr_text()? == FULL
+    }
+}
+
+layer Hush: Pcm {
+    fn open() -> u64 { 7 }
+    fn write(_pcm: u64, stereo: [f32]) -> i64 { std.num.min(stereo.len() / 2, 100).to_i64() }
+    fn recover(_pcm: u64, code: i32) -> i32 { code }
+    fn close(_pcm: u64) {}
+}
+
+@budget(max_heap_allocs: 0)
+fn streamed(mut backlog: Backlog, samples: [f32]) needs { Pcm } fails { aion.player.audio.Refused } {
+    for _ in 0..200 {
+        backlog.send(0, samples)
+        backlog.drain(7)?
+    }
+}
+
+test "streaming to a device allocates nothing" {
+    provide { Hush } {
+        let backlog = Backlog.new()
+        streamed(mut backlog, [0.5f32; 512])?
+        assert !backlog.fill()
+    }
+}

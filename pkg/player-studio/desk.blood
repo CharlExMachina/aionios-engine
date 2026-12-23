@@ -1,0 +1,236 @@
+namespace aion.player.studio
+
+const LONGEST_ADVANCE: u64 = 1_000_000
+
+struct Desk<R> {
+    run: R
+    at: u64
+    bank: aion.core.Digest
+    reel: aion.player.Reel
+    out: Option<str>
+}
+
+@derive(std.Json)
+struct Ready {
+    ok: bool
+    @std.Json(flatten: true)
+    state: aion.player.State
+}
+
+@derive(std.Json)
+struct Advanced {
+    events: Vec<aion.capture.Event>
+    ok: bool
+    reached: bool
+    @std.Json(flatten: true)
+    state: aion.player.State
+}
+
+@derive(Copy, std.Json)
+struct Marked {
+    ok: bool
+    tick: u64
+}
+
+@derive(std.Json)
+struct Started {
+    ok: bool
+    state: str
+    tick: u64
+}
+
+@derive(std.Json)
+struct Shot {
+    ok: bool
+    still: str
+    tick: u64
+}
+
+fn text(request: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = request.get_view(key) else { return .None }
+    value.as_str()
+}
+
+fn number(request: std.json.Value, key: str) -> Option<u64> {
+    let .Some(value) = request.get_view(key) else { return .None }
+    value.as_u64()
+}
+
+fn truth(request: std.json.Value, key: str) -> Option<bool> {
+    let .Some(value) = request.get_view(key) else { return .None }
+    value.as_bool()
+}
+
+priv fn part<T: std.Json>(request: std.json.Value, key: str) -> T fails { aion.scene.Error } {
+    decoded<T>(std.json.encode(request.get(key) ?? .Null))?
+}
+
+priv fn rate(request: std.json.Value) -> aion.capture.Rate fails { aion.scene.Error } {
+    aion.json.decode<aion.capture.Rate>(std.json.encode(request.get("rate") ?? .Null)) catch { bad => fail refuse(bad.expected) }
+}
+
+priv fn center(request: std.json.Value) -> [f32; 2] fails { aion.scene.Error } {
+    if request.get_view("center").is_none() { return [0.0, 0.0] }
+    let given: Vec<f32> = part(request, "center")?
+    require(given.len() == 2, "invalid length ${given.len()}, expected an array of length 2")?
+    [given[0], given[1]]
+}
+
+fn action(op: str, request: std.json.Value) -> aion.capture.Action fails { aion.scene.Error } {
+    let asked: aion.capture.Action = match op {
+        "camera" => .Camera { center: center(request)?, zoom: part(request, "zoom")? },
+        "hud" => {
+            let .Some(visible) = truth(request, "visible") else { fail refuse("HUD requires visible true or false") }
+            .Hud { visible }
+        },
+        _ => .Speed { rate: rate(request)? },
+    }
+    asked.check() catch { problem => fail capture(problem) }
+    asked
+}
+
+fn destination(request: std.json.Value, usual: Option<str>) -> Option<str> fails { aion.scene.Error } {
+    if request.get_view("out").is_none() { return usual.clone() }
+    let .Some(path) = text(request, "out") else { fail refuse("out must be a path") }
+    .Some(path)
+}
+
+fn keep<X: ?Discard, R: aion.player.Running + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    mut reel: aion.player.Reel,
+    scenes: T,
+    at: u64,
+    stage: X,
+    bank: aion.core.Digest,
+    run: R,
+    out: Option<str>,
+) -> Saved needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { aion.scene.Error } {
+    let path = out ?? fresh("takes", "aion")?
+    require(!(std.sys.Fs.exists(path) ?? false), "$path already exists. Choose a new file")?
+    reel.finish(scenes, at, stage, bank, run) { take => try { save(take, path)? } }?
+}
+
+fn target(request: std.json.Value, op: str, current: aion.capture.Playable) -> str fails { aion.scene.Error } {
+    if op == "restart" { return current.identity.scene.text().to_owned() }
+    let .Some(scene) = text(request, "scene") else { fail refuse("missing scene") }
+    scene
+}
+
+priv fn Desk.ready<X: ?Discard, R: aion.player.Kept<X>>(d: Desk<R>, _stage: X) -> aion.json.Canonical fails { aion.scene.Error } {
+    canonical(Ready { ok: true, state: aion.player.Kept.state(d.run)? })?
+}
+
+priv fn rang(cues: [aion.scene.Event], event: Option<str>) -> bool {
+    let .Some(name) = event else { return true }
+    cues.any() { cue => cue.name == name }
+}
+
+priv fn Desk.advance<X: ?Discard, R: aion.player.Running + aion.player.Kept<X>>(
+    mut d: Desk<R>,
+    stage: X,
+    request: std.json.Value,
+) -> aion.json.Canonical fails { aion.scene.Error } {
+    let tick = aion.player.Running.tick(d.run)
+    let ticks = number(request, "ticks") ?? 1
+    let to = number(request, "to")
+    let event = text(request, "event")
+    let limit = number(request, "maxTicks") ?? (if to is .Some(end) { end.saturating_sub(tick) } else { ticks })
+    require(limit >= 1 && limit <= LONGEST_ADVANCE, "choose maxTicks from 1 to 1000000")?
+    let end = to ?? tick.saturating_add(if event.is_some() { limit } else { ticks })
+    require(end > tick && end - tick <= limit, "advance exceeds maxTicks")?
+    let commands: Vec<aion.json.Canonical> = []
+    if request.get_view("commands") is .Some(listed) {
+        let .List { items } = listed else { fail refuse("commands must be an array") }
+        for item in items.view_of() { commands.push(canonical(item)?) }
+    }
+    let heard = aion.player.Kept.history(d.run).events.len()
+    for step in 0..end - tick {
+        if step == 1 { commands.clear() }
+        aion.player.Kept.step(mut d.run, stage, commands)?
+        if event.is_some() && rang(aion.player.Running.cues(d.run), event) { break }
+    }
+    canonical(Advanced {
+        events: aion.player.Kept.history(d.run).events[heard..].to_vec(),
+        ok: true,
+        reached: rang(aion.player.Running.cues(d.run), event),
+        state: aion.player.Kept.state(d.run)?,
+    })?
+}
+
+priv fn Desk.enter<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, T: aion.player.Roster<X, R>>(
+    mut d: Desk<R>,
+    scenes: T,
+    stage: X,
+    scene: str,
+    mode: aion.player.Mode,
+) needs { aion.player.screen.Easels } fails { aion.scene.Error } {
+    let at = aion.player.Roster.find(scenes, .Some(scene))?
+    let next: R = aion.player.Roster.open(scenes, at, stage, mode)?
+    canvas<X, R, T, ()>(scenes, at, stage, TRIAL) { mut surface =>
+        let picture = Picture.new()
+        surface.freeze(mut next, stage, mut picture)
+        try surface.render(picture, true)
+    }?
+    d.reel.follow(d.reel.part(scenes, d.at, stage, d.bank, d.run)?, next)
+    d.run = next
+    if at != d.at { d.bank = aion.player.Roster.bank(scenes, at, stage) }
+    d.at = at
+}
+
+fn Desk.act<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, T: aion.player.Roster<X, R>>(
+    mut d: Desk<R>,
+    scenes: T,
+    stage: X,
+    request: std.json.Value,
+) -> aion.json.Canonical needs {
+    aion.player.screen.Easels, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} fails { aion.scene.Error } {
+    let .Some(op) = text(request, "op") else { fail refuse("missing op") }
+    match op {
+        "camera" | "hud" | "speed" => {
+            aion.player.Kept.mark(mut d.run, action(op, request)?)
+            canonical(Marked { ok: true, tick: aion.player.Running.tick(d.run) })?
+        }
+        "start" => {
+            d.reel.begin(stage, mut d.run)?
+            canonical(Started { ok: true, state: "recording", tick: aion.player.Running.tick(d.run) })?
+        }
+        "stop" | "seal" => {
+            let saved = keep(mut d.reel, scenes, d.at, stage, d.bank, d.run, destination(request, d.out)?)?
+            d.out = .None
+            canonical(saved)?
+        }
+        "switch" | "restart" => {
+            let scene = target(request, op, aion.player.Roster.info(scenes, d.at))?
+            d.enter(scenes, stage, scene, if truth(request, "demo") == .Some(true) { .Demo } else { .Live })?
+            d.ready(stage)?
+        }
+        "advance" | "step" => d.advance(stage, request)?,
+        "state" | "quit" => d.ready(stage)?,
+        "still" => {
+            let shown = pictured(scenes, d.at, stage, mut d.run, aion.player.Kept.history(d.run).to_owned(), STILL)?
+            canonical(Shot { ok: true, still: shown, tick: aion.player.Running.tick(d.run) })?
+        }
+        other => fail refuse("unknown drive operation $other"),
+    }
+}
+
+fn pictured<X: ?Discard, R: aion.player.Shown<X>, S, T: aion.player.Roster<X, S>>(
+    scenes: T,
+    at: u64,
+    stage: X,
+    mut run: R,
+    history: aion.capture.History,
+    sheet: Sheet,
+) -> str needs {
+    aion.player.screen.Easels, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} fails { aion.scene.Error } {
+    canvas<X, S, T, str>(scenes, at, stage, sheet) { mut surface =>
+        let picture = Picture.new()
+        surface.freeze(mut run, stage, mut picture)
+        picture.direct(history)
+        try {
+            surface.render(picture, true)?
+            still(surface.light()?, sheet.width, sheet.height)?
+        }
+    }?
+}

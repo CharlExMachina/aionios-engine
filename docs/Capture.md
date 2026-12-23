@@ -129,14 +129,14 @@ The exporter measures MaxCLL and MaxFALL on the encoded stream, writes the value
 Declare one command under `modules.player` in `aionios.json`. It runs relative to the project root. This example assumes the development executable has been built.
 
 ```json
-{"player":{"command":["platform/target/release/game"]}}
+{"player":{"command":["target/game-dev"]}}
 ```
 
-Use [aion-player](../crates/aion-player/src/lib.rs) with the `native` feature for desktop targets. [Enable `aion-build/dev`](Build.md) in the development build. Pass a `Catalog<Entry>`, a build label and `aion_build::dev()` to `aion_player::run`. Each entry has a typed [scene](Replay.md), initial state, title, optional command tape and a presenter factory. The presenter supplies assets, bindings, event names, sounds, a frame and an optional gameplay outcome. Use the same catalog through `aion_player::Browser` for [web builds](WebPlayer.md).
+The command is the game's [development program](Player.md#native-programs), which calls `aion.player.studio.develop(scenes, stage, build, words)`. `scenes` is the game's catalog: each entry has a typed [scene](Replay.md), initial state, title, optional command tape and the presenter that its stage makes. The stage supplies assets, and the presenter supplies event names, sounds, a frame and an optional gameplay outcome. The same catalog serves [web builds](WebPlayer.md).
 
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 
-Run `AIONIOS_CLI_REQUIRE=1 cargo test --locked -p aionios-cli --test capture` with the media tools and a working native renderer to exercise the command path. The [example game](../crates/aionios-cli/tests/capture/orbit.rs) includes an unscripted scene.
+The tests of [aion.player.studio](../pkg/player-studio/movie_tests.blood) drive every action with a small game and a test layer that paints in place of the GPU. They hold answers, takes and movie streams to recorded digests, so a change to any byte fails a test.
 
 ## Packages
 

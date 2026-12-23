@@ -39,6 +39,8 @@ A canvas that accepts `srgb-linear` gets linear values. One that only accepts `s
 
 The page asks for the next frame only after the queue reports that this one is done.
 
+The browser compiles the linear shaders while the display is being tested. Where it offers `KHR_parallel_shader_compile`, the plain picture stays until they are ready, so a run that has begun is not held up. Without it, the first extended frame waits for them.
+
 The copy is tested once per negotiation, on two rows of one pixel. It may differ from the source by two binary16 steps in each channel.
 
 ## Validation

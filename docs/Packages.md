@@ -4,7 +4,7 @@ A game depends on engine packages with a `.Git` source and one pinned revision. 
 
 ## What a fetched package may do
 
-- **C callbacks.** A `@c_fn` provides nothing. It may only name `needs { ... }` with extern services of its own package. So each package declares the few system functions its callbacks call, in a small service of its own: `Inbox` in [aion.mac](../pkg/mac/inbox.blood) and `Memory` in [aion.player.speakers](../pkg/player-speakers/core_audio.blood). The repeated declarations are the price of the rule, and a callback does nothing more than hand a value over and wake a waiter. The audio and display-link callbacks allocate nothing and take no lock.
+- **C callbacks.** A `@c_fn` provides nothing. It may only name `needs { ... }` with extern services of its own package. So each package declares the few system functions its callbacks call, in a small service of its own: `Inbox` in [aion.mac](../pkg/mac/inbox.blood) and `Memory` in [aion.player.speakers](../pkg/player-speakers/foreign.blood). The repeated declarations are the price of the rule, and a callback does nothing more than hand a value over and wake a waiter. The audio and display-link callbacks allocate nothing and take no lock.
 - **Capabilities.** The `caps` of a package cover everything its functions reach, and each `Dep` that names a package carries the same `caps` and `allow_ffi` in every manifest of the engine. A game's lock file has room for one grant per package, so two edges that differ make the lock impossible.
 - **Layers of the standard library.** A library does not wire `std.tasks.PoolTasks` or another root layer. It names the service and the program provides it.
 
@@ -15,7 +15,7 @@ A game depends on engine packages with a `.Git` source and one pinned revision. 
 - A package that arrives only through another one gets a grant in `workspace.blood`, for example `Grant { via: ["aion.mac", "aion.settings"], caps: [.Env, .Fs] }`. `blood pkg lock` prints the exact line when one is missing.
 - `aion.fatal` needs `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]` and `allow_ffi: true`.
 - A game never has an `ffi` block and never names `std.os.Libc`. An engine package that makes system calls declares each one in an extern service of its own, as `Kernel` in [aion.fatal](../pkg/fatal/kernel.blood) does, because Blood lets only a program with foreign authority provide the ones of the standard library.
-- `aion.gamepad.Live`, `aion.mac.Live` and `aion.player.speakers.Live` each provide `aion.objc.Runtime`. A program gives each a `provide` block of its own.
+- `aion.gamepad.Live` and `aion.mac.Live` each provide `aion.objc.Runtime`, so a program gives each a `provide` block of its own. `aion.player.speakers.Live` takes the runtime from the block around it: a player with a window provides it beside `aion.mac.Live`.
 
 ## The Git game
 

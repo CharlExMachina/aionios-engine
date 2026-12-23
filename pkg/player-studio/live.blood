@@ -1,0 +1,212 @@
+namespace aion.player.studio
+
+struct Booth {
+    reel: aion.player.Reel
+    bank: aion.core.Digest
+    label: str
+    out: Option<str>
+    timings: Vec<aion.present.Timing>
+}
+
+bundle Stage = {
+    aion.build.Dev, aion.build.Kind,
+    aion.player.audio.Speakers, aion.player.screen.Renderer, aion.player.screen.Watch, aion.player.screen.Windows,
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix,
+}
+
+@derive(std.Json)
+struct Standing {
+    ok: bool
+    paused: bool
+    scene: str
+    state: str
+    tick: u64
+}
+
+priv fn enter<X: ?Discard, R: aion.player.Running + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    mut show: aion.player.native.Show<R>,
+    mut booth: Booth,
+    scenes: T,
+    stage: X,
+    at: u64,
+) needs { Stage } fails { aion.scene.Error } {
+    let next: R = aion.player.Roster.open(scenes, at, stage, .Live)?
+    let left = show.play.at()
+    let part = booth.reel.part(scenes, left, stage, booth.bank, show.play.run)?
+    if at != left {
+        show.prepare(scenes, stage, at) catch { problem => {
+            show.prepare(scenes, stage, left)?
+            fail problem
+        } }
+        booth.bank = aion.player.Roster.bank(scenes, at, stage)
+    }
+    booth.reel.follow(move part, next)
+    show.enter(move next, at)?
+}
+
+priv fn follow<X: ?Discard, R: aion.player.Running + aion.player.Playing<X> + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    mut show: aion.player.native.Show<R>,
+    mut booth: Booth,
+    scenes: T,
+    stage: X,
+    move command: aion.scene.Command,
+) needs { Stage } fails { aion.scene.Error } {
+    if show.update(scenes, stage, move command)? is .Switch { at, .. } {
+        show.play.check_switch()?
+        enter(mut show, mut booth, scenes, stage, at)?
+    }
+    if booth.reel.recording() && aion.player.Kept.truncated(show.play.run) {
+        booth.reel.cancel()
+        std.sys.Stdio.eprintln("Recording exceeded the history limit. Press F9 to start a new take.")
+    }
+}
+
+priv fn stop<X: ?Discard, R: aion.player.Running + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    show: aion.player.native.Show<R>,
+    mut booth: Booth,
+    scenes: T,
+    stage: X,
+) -> aion.json.Canonical needs { Stage } fails { aion.scene.Error } {
+    let saved = keep(mut booth.reel, scenes, show.play.at(), stage, booth.bank, show.play.run, booth.out)?
+    booth.out = .None
+    canonical(saved)?
+}
+
+priv fn control<X: ?Discard, R: aion.player.Running + aion.player.Playing<X> + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    mut show: aion.player.native.Show<R>,
+    mut booth: Booth,
+    scenes: T,
+    stage: X,
+    request: std.json.Value,
+) -> aion.json.Canonical needs { Stage } fails { aion.scene.Error } {
+    let .Some(op) = text(request, "op") else { fail refuse("missing op") }
+    match op {
+        "start" => booth.reel.begin(stage, mut show.play.run)?,
+        "stop" => return stop(show, mut booth, scenes, stage)?,
+        "switch" | "restart" => {
+            let scene = target(request, op, aion.player.Roster.info(scenes, show.play.at()))?
+            show.play.check_switch()?
+            enter(mut show, mut booth, scenes, stage, aion.player.Roster.find(scenes, .Some(scene))?)?
+        }
+        "state" | "quit" => {}
+        other => fail refuse("unknown window control $other"),
+    }
+    canonical(Standing {
+        ok: true,
+        paused: show.play.status().paused,
+        scene: aion.player.Running.identity(show.play.run).scene.text().to_owned(),
+        state: if booth.reel.recording() { "recording" } else { "playing" },
+        tick: aion.player.Running.tick(show.play.run),
+    })?
+}
+
+priv fn toggle<X: ?Discard, R: aion.player.Running + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    mut show: aion.player.native.Show<R>,
+    mut booth: Booth,
+    scenes: T,
+    stage: X,
+) needs { Stage } fails { aion.scene.Error } {
+    if !booth.reel.recording() {
+        booth.reel.begin(stage, mut show.play.run) catch { problem => std.sys.Stdio.eprintln("Cannot record. ${problem.reason}") }
+        return
+    }
+    let saved = stop(show, mut booth, scenes, stage) catch { problem => {
+        std.sys.Stdio.eprintln("Cannot save recording. ${problem.reason}")
+        return
+    } }
+    aion.player.native.say(saved)?
+}
+
+priv fn paint<X: ?Discard, R: aion.player.Running + aion.player.Playing<X> + aion.player.Shown<X> + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    mut show: aion.player.native.Show<R>,
+    booth: Booth,
+    scenes: T,
+    stage: X,
+) needs { Stage } fails { aion.scene.Error } {
+    let recording = booth.reel.recording()
+    let .Some(painted) = show.paint(stage, if recording { "REC · ${booth.label}" } else { booth.label.clone() })? else { return }
+    if recording && painted.tick != 0 && aion.player.screen.Watch.last_submission() is .Some(id) {
+        let draw = aion.capture.Draw.submitted(id, painted.tick, painted.submitted_us)
+        aion.player.Kept.draw(mut show.play.run, draw, show.now())
+    }
+    show.settle(scenes, stage)?
+}
+
+priv fn turn<X: ?Discard, R: aion.player.Running + aion.player.Playing<X> + aion.player.Shown<X> + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    mut show: aion.player.native.Show<R>,
+    mut booth: Booth,
+    mut server: Server,
+    scenes: T,
+    stage: X,
+    mut events: Vec<aion.present.WindowEvent>,
+) -> bool needs { Stage } fails { aion.scene.Error } {
+    events.clear()
+    aion.player.screen.Windows.wait(server.fd(), mut events)?
+    if booth.reel.recording() {
+        booth.timings.clear()
+        aion.player.screen.Watch.feedback(mut booth.timings)
+        for time in booth.timings { aion.player.Kept.feedback(mut show.play.run, time) }
+    }
+    let asked = server.receive() catch { problem => {
+        std.sys.Stdio.eprintln("Control connection failed. ${problem.reason}")
+        .None
+    } }
+    if asked is .Some(request) {
+        let reply = control(mut show, mut booth, scenes, stage, request) catch { problem => refusal(problem)? }
+        server.reply(reply)
+        if (text(request, "op") ?? "") == "quit" { return false }
+    }
+    for event in events {
+        let now = show.now()
+        match move aion.player.native.asked(event, now) {
+            .Quit => return false,
+            .Order(command) => follow(mut show, mut booth, scenes, stage, move command)?,
+            .Record => toggle(mut show, mut booth, scenes, stage)?,
+            .Nothing => {}
+        }
+    }
+    follow(mut show, mut booth, scenes, stage, .Advance { now: show.now() })?
+    if aion.player.screen.Windows.ready() { paint(mut show, booth, scenes, stage)? }
+    true
+}
+
+priv fn reachable() -> Server needs { Stage } {
+    let server = Server.open() catch { problem => {
+        std.sys.Stdio.eprintln("Remote control unavailable. ${told(problem).reason}")
+        return Server.shut()
+    } }
+    std.sys.Stdio.eprintln("Player session ${std.sys.Process.pid()}. Press F9 to start or stop recording.")
+    server
+}
+
+fn live<X: ?Discard, R: aion.player.Running + aion.player.Playing<X> + aion.player.Shown<X> + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    stage: X,
+    build: str,
+    move session: Session,
+) needs { Stage } fails { aion.scene.Error } {
+    let show: aion.player.native.Show<R> = aion.player.native.Show.open(scenes, stage, aion.player.native.named(session.scene))?
+    defer show.close()
+    let server = reachable()
+    defer server.close()
+    let booth = Booth {
+        reel: aion.player.Reel.new(aion.player.screen.Renderer.name(), build),
+        bank: aion.player.Roster.bank(scenes, show.play.at(), stage),
+        label: aion.build.Kind.label(build) ?? "",
+        out: session.out,
+        timings: [],
+    }
+    let events: Vec<aion.present.WindowEvent> = []
+    let ending: Result<(), aion.scene.Error> = try {
+        follow(mut show, mut booth, scenes, stage, .Advance { now: 0 })?
+        loop {
+            let going = turn(mut show, mut booth, mut server, scenes, stage, mut events) catch { problem => {
+                show.recover(scenes, stage, move problem)?
+                true
+            } }
+            if !going { break }
+        }
+    }
+    if booth.reel.recording() { aion.player.native.say(stop(show, mut booth, scenes, stage)?)? }
+    ending?
+}
