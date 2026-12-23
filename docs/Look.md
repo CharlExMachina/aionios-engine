@@ -8,7 +8,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | Linux | Not yet. `Assets.plain` refuses it with a reason when the scene opens |
 | Browser | Not yet, in the same way |
 
-`aion.player.screen.Renderer.plain()` answers `.None` where looks are drawn and otherwise the reason. A game asks before it loads its art, prints the reason and shows a plain scene there. No system pays memory for both.
+A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. A renderer answers through `aion.player.screen.Renderer.plain()`, and `System.looks` in [aion.game.build](../pkg/game-build/program.blood) says for which system a build translates them.
 
 ## What a look holds
 
