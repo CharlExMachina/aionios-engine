@@ -10,7 +10,7 @@ The [Bonus Run adapter](../pkg/experiments/commands_tests.blood) plays the same 
 blood test pkg/experiments
 ```
 
-For a game, [install the launcher](Capture.md#install-the-tools) once. It installs the game's pinned revision on first use. The commands live in [aion.experiments](../pkg/experiments/commands.blood). `aionios --version` prints the engine revision the CLI was built from, or `local` for one the launcher did not install. Reading a catalog needs no game, device, renderer or clock. Register `modules.experiments` in the game's `aionios.json`, as `manifest` in the [command tests](../pkg/experiments/commands_tests.blood) does. Each target has a description, edition and adapter argument vector. The CLI launches this trusted code in the project root directly, without a shell. Review unfamiliar adapters before running them.
+For a game, [install the launcher](Tool.md#install-the-launcher) once. It installs the game's pinned revision on first use. The commands live in [aion.experiments](../pkg/experiments/commands.blood). `aionios --version` prints the engine revision the CLI was built from, or `local` for one the launcher did not install. Reading a catalog needs no game, device, renderer or clock. Register `modules.experiments` in the game's `aionios.json`, as `manifest` in the [command tests](../pkg/experiments/commands_tests.blood) does. Each target has a description, edition and adapter argument vector. The CLI launches this trusted code in the project root directly, without a shell. Review unfamiliar adapters before running them.
 
 ```sh
 aionios experiments list
