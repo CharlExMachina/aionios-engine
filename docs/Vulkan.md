@@ -1,56 +1,132 @@
 # Vulkan on Wayland
 
-[aion-vulkan](../crates/aion-vulkan/src/lib.rs) owns the native Linux window, input, graphics queue, swapchain and final composite. Only this boundary uses the [raw Vulkan bindings](VkSys.md). A game supplies a triangle mesh, lighting parameters and an ordered list of instanced draws. It never receives a queue, image or surface handle.
+[`aion.vulkan`](../pkg/vulkan/live.blood) opens the Linux window, reads its input and draws with Vulkan 1.3. It has three entry points.
 
-Build on Linux with `pkg-config`, the Wayland development files and `glslc`. The build compiles the native GLSL shaders for Vulkan 1.3. Running requires a Wayland session with xdg-shell, `libvulkan.so.1` and a Vulkan 1.3 device with dynamic rendering, swapchain support, a graphics queue that can present to the window and an sRGB surface format.
+| Type | Use |
+| --- | --- |
+| [`SceneWindow`](../pkg/vulkan/live.blood) | The [scene player](Present.md)'s window. It draws the frames of `aion.scene` |
+| [`Host`](../pkg/vulkan/host.blood) | A window for a game that draws one triangle mesh with many instances. Its GPU work runs on a worker |
+| [`Offscreen`](../pkg/vulkan/offscreen.blood) | Development builds only. It draws a scene frame without a window and returns linear light |
 
-## Scene player
+Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. Both libraries load at run time. When something is missing, `open` fails with an `Error` whose `format` names it. Building needs none of them.
 
-`SceneWindow::open` creates a Wayland window. Call `prepare` with the scene assets before switching. A preparation error leaves the active resources usable. Call `wait` with an optional control descriptor, process the returned events and call `present` when `ready` is true. Rebuild resources after device loss.
+## Services
 
-The live window and `Offscreen::draw` share the scene pass, depth comparison and per-instance geometry. The pass resolves a four-sample linear RGBA16F target. A presentation pass maps it to the SDR swapchain without CPU readback. Development exports read the linear image from the offscreen target in top-to-bottom row order. Values above one reach the [HDR encoder](Capture.md#hdr-output-and-measurement) even on an SDR display.
+A window reaches the system through the bundle `Windowing`. The entry provides it, along with the layers that differ between builds.
 
-## Driving a window
+| Bundle | For |
+| --- | --- |
+| `Production` | Shipped builds. Measurement layers do nothing |
+| `Development` | [Development builds](Build.md). Adds the probes, traces, GPU timing and readback |
 
-Open `Host` with an application ID, title, initial window size, triangle list and `Lighting`. Use the [shared display interface](../crates/aion-present/src/display.rs) for the following loop.
+The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Shaders` with the translated words in shipped builds, or with the translator in development.
 
-1. Call `Host::wait` with an optional borrowed file descriptor for game work. The host dispatches input, display events and GPU worker replies. A game drains its own descriptor and services simulation and networking even if drawing is unavailable.
-2. Mark scene changes with `request_redraw`. Pass the latest scene to `draw_if_ready`. The closure runs only when the host has both a drawing opportunity and an image. A deferred redraw remains pending. Multiple requests coalesce.
-3. Inside the closure set the linear clear color, then issue `Target::draw` calls in scene order. `Material` supplies projection, depth range, lighting and atmosphere. `Instance` supplies a model transform, linear color and a grid flag. The limit is 16,384 instances per frame. A failed encode retires the reservation before the next draw.
+## Scene window
 
-`HostEvent::Window` supplies keys, focus and quit. Mouse buttons, wheel and look deltas are separate events. `can_lock_pointer` reports support for pointer constraints and relative motion. `lock_pointer` requests capture and `pointer_locked` changes on compositor confirmation. Without both protocols, look deltas come from motion inside the window. Fullscreen is independent of VSync. Leaving fullscreen restores the windowed extent when the compositor lets the client choose its size.
+```blood
+let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720))?
+defer live.close()
+let resources = live.prepare(assets)?
+while running {
+    live.wait(.None, { move event => events.push(event) })?
+    if live.ready() { let _ = live.present(resources, frame)? }
+}
+```
 
-F8 changes the saved preference once per key press. `set_vsync` offers the same action programmatically. The default is Off. Check `warning()` for settings errors. `status()` distinguishes the requested value from the active mechanism, delivery, fallback reasons and pending changes. `DisplayChanged` reports an applied configuration. Output enter and leave, size changes, fullscreen and resume trigger another surface probe. Suspended surfaces retain the scene request.
+`wait` sleeps until the compositor, the display schedule or the optional file descriptor has news, then passes on the input. `present` returns false when no image was available.
 
-| Preference | First available path | Fallback |
+`prepare` uploads a scene and returns a token. The old scene stays usable until the first `present` with the new token, so a scene that fails to load leaves the current one on screen. The window holds at most two scenes.
+
+When the device or the surface is lost, `wait` or `present` fails with `DeviceLost` or `SurfaceLost` and the tokens are spent. Call `prepare` again to rebuild. The window stays open.
+
+The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's SDR image. The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
+
+## Mesh host
+
+`Host` keeps the game loop free while the driver works. The GPU objects live on one task and the loop talks to it through a channel. The caller owns that task.
+
+```blood
+let desk = aion.vulkan.Painter.desk()
+defer aion.vulkan.Painter.clear(desk)
+scope {
+    let painting = fork { aion.vulkan.Painter.work(desk) }
+    defer painting.join_ok()
+    let host = aion.vulkan.Host.open("my-game", "My game", (1280, 720), vertices, lighting, desk)?
+    defer host.close()
+    while running {
+        host.wait(.None, { move event => events.push(event) })?
+        let _ = host.draw_if_ready({ target => {
+            target.clear([0.0, 0.0, 0.0])
+            target.draw(material, instances)
+        } })?
+    }
+}
+```
+
+`draw_if_ready` calls the closure only when a redraw is wanted and an image is free. Otherwise it returns `Idle` or `Deferred` and keeps the request. Several calls to `request_redraw` make one frame. A frame holds at most 16,384 instances. A frame with more fails with `Capacity`, and the next one starts empty.
+
+`close` waits for the driver call in progress and then ends the worker. A lost device arrives as one `HostEvent.Lost`, and the worker rebuilds from the mesh and lighting it was given. The game keeps its own state.
+
+`can_lock_pointer` says whether the compositor supports pointer locking and relative motion. `lock_pointer` asks for it, and `pointer_locked` changes when the compositor confirms. Without both protocols, look motion comes from the pointer inside the window.
+
+## Display schedule
+
+F8 changes the saved VSync choice, which is off at first. `status` separates the choice from what the display does, with the reason for each fallback.
+
+| VSync | First choice | Fallback |
 | --- | --- | --- |
-| Off | Immediate with possible tearing | Mailbox on demand with synchronized delivery, then FIFO with backpressure |
-| On | Mailbox paced by Wayland frame callbacks | FIFO with backpressure |
+| Off | Immediate, which can tear | Mailbox on demand, then FIFO |
+| On | Mailbox, paced by the compositor's frame callback | FIFO |
 
-## Surface and queue ownership
+A window that is hidden or has no size draws nothing and keeps the request. Moving to another output, a new size, full screen and resume make the renderer ask the surface again what it supports.
 
-A single worker owns the Vulkan objects. A command channel and wake descriptor connect it to the input loop. The worker keeps references to the display and surface until its Vulkan resources are destroyed. Quit can release the input loop while a driver call is pending.
+The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps until that arrives. Each callback carries a ticket, so a late one cannot start a frame after a change.
 
-After configuration the host grants one initial opportunity. For callback pacing the worker arms the next callback just before presentation. Optional [Wayland presentation feedback](https://wayland.app/protocols/presentation-time) is attached to the same frame. [Vulkan commits the image](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html). The worker cancels the requests on failed presentation. Each callback carries a generation ticket so a stale callback cannot draw after reconfiguration.
+| Feature | Without it |
+| --- | --- |
+| Presentation feedback | Frames are not timed |
+| A monotonic presentation clock | Intervals are measured, absolute times are left out |
+| `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
+| Pointer lock and relative motion | Motion inside the window |
+| Server-side decoration | The compositor's default |
 
-[Image acquisition](https://docs.vulkan.org/refpages/latest/refpages/source/vkAcquireNextImageKHR.html) uses a zero timeout. The worker waits for the acquisition fence only after Vulkan returns an image. If no image is available it commits a callback request without attaching a buffer. The scheduler parks until that callback or a configuration change. A suboptimal image can be used once before a fresh probe. An out-of-date chain triggers reconfiguration. Device or surface loss sends one `Lost` event and rebuilds from the retained mesh and lighting. The game keeps its own match state.
+A mesh host lists these in `status` with the reason for each one that is missing, except for decoration.
 
-Two submission slots own command buffers, upload storage and fences. [Present semaphores belong to swapchain images](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html). The worker drains device work before replacing the chain and waits for [present fences](https://docs.vulkan.org/refpages/latest/refpages/source/VkSwapchainPresentFenceInfoKHR.html) when swapchain maintenance is available. On devices without those fences it [retains the previous chain and its pending semaphores](https://docs.vulkan.org/samples/latest/samples/api/swapchain_recreation/README.html) until an image presented on the new chain is reacquired. During shutdown those devices provide only the [device idle fallback](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html). The worker passes the previous handle to [swapchain creation](https://docs.vulkan.org/refpages/latest/refpages/source/VkSwapchainCreateInfoKHR.html) and keeps the previous resources alive through the call.
+## Ownership
+
+Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
+
+Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A model that returns to its rest pose is restored with a copy on the GPU.
+
+Once a scene has been shown, `wait` and `present` allocate nothing on the heap. A test holds this with `@budget(max_heap_allocs: 0)`.
 
 ## Measurement
 
-Build the game with `cargo build --release --locked --features aion-vulkan/dev`. A [development build](Build.md) marks the window title and prints its device label. Set `AION_VULKAN_TRACE=1` to record device, extent, display status, driver overrides, acquisition spans, GPU query results, submissions and presentation feedback. `Host::metrics` keeps counters and the latest samples. `Target::readback` requests a development readback for `Host::take_readback` when the surface supports transfers. Leave readback off during a pacing comparison.
+These need the `Development` bundle.
 
-Use the same scene and inputs for each run on the affected RADV system. Record the graphics driver, compositor, output, refresh settings and overrides. Test each output in windowed and fullscreen mode. Keep an Off sample, then select On and compare these settings in separate runs.
-
-| `AION_VULKAN_PROBE` | On path |
+| Variable | Effect |
 | --- | --- |
-| `native` | The resolved path, normally callback-paced Mailbox |
-| `fifo` | FIFO backpressure alone |
-| `callback-fifo` | FIFO plus a callback before the next frame |
+| `AION_VULKAN_TRACE` | When set, prints the device, extent, schedule, acquire spans, GPU times and feedback |
+| `AION_VULKAN_PROBE=native` | The normal choice |
+| `AION_VULKAN_PROBE=fifo` | VSync on uses FIFO alone |
+| `AION_VULKAN_PROBE=callback-fifo` | VSync on uses FIFO and waits for a frame callback |
 
-Match records by frame ID. [PresentTime](Present.md#timing) carries compositor evidence. Only `CLOCK_MONOTONIC` timestamps populate its absolute time field. Development traces also record a `PresentationInterval` between successive displayed frames in a single compositor clock domain. Configuration changes start a new series. Unknown values stay absent. Compare presentation intervals and discarded counts separately from acquisition and GPU durations. A callback, submission count or fence cannot establish physical scanout. The reported RADV slowdown remains open pending measurements on the affected machine.
+`Host.metrics` returns counters and the last samples. `Target.readback` asks for the pixels of a frame and `Host.take_readback` returns them. `SceneWindow.capture` presents a frame and returns its pixels. Leave readback off while comparing pacing.
 
-## Verification
+To compare settings, use the same scene and inputs and match records by frame number. [Timing](Present.md#timing) explains the fields. The interval between two shown frames comes from the compositor's clock, and a change of output or size starts a new series. A callback, a submission count or a fence does not prove that a frame reached the screen. The reported slowdown on RADV stays open until it is measured on that machine.
 
-`cargo test --locked -p aion-vulkan` exercises scheduling and error handling. `cargo test --locked -p aion-vulkan --features wsi --test wsi` also needs Weston with its headless backend and systemd notification module, the Khronos validation layer and a Vulkan driver such as Mesa lavapipe. The test creates an isolated runtime directory, waits for compositor readiness, runs the built test executable, then reaps Weston. It exercises all three probe settings, samples scene, foreground and background pixels across VSync and fullscreen transitions and checks feedback and recovery from an encoding error. [The reach map](../crates/aion-vulkan/tests/reach.rs) connects Vulkan calls to this scene.
+## Tests
+
+`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input, swapchain choices and errors, and checks that opening a window gives a reason. On Linux it also draws, with a software driver if there is no GPU. The [Linux image](../tools/linux/Dockerfile) has what that needs:
+
+```sh
+docker build -t aionios-blood-linux tools/linux
+docker run --rm -v "$PWD":/src:ro aionios-blood-linux sh -c \
+    'cp -r /src/pkg /src/workspace.blood /src/package.lock . && blood pkg fetch && blood test pkg/vulkan'
+```
+
+The build context is the folder with the Dockerfile, so no project data reaches the image builder. The container works on a copy, which keeps the Linux store out of the checkout. `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
+
+The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder, go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+
+The offscreen test compares digests of five pictures with those of the Rust renderer this package replaces. Digests depend on the driver, so it does so only on the pinned software driver.
