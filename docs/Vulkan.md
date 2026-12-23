@@ -85,7 +85,7 @@ F8 changes the saved VSync choice, which is off at first. `status` separates the
 | VSync | First choice | Fallback |
 | --- | --- | --- |
 | Off | Immediate, which can tear | Mailbox on demand, then FIFO |
-| On | Mailbox, paced by the compositor's frame callback | FIFO |
+| On | Mailbox, paced by the compositor's frame callback | FIFO, paced the same way |
 
 A window that is hidden or has no size draws nothing and keeps the request. Moving to another output, a new size, full screen and resume make the renderer ask the surface again what it supports.
 
@@ -107,7 +107,7 @@ Every Vulkan object that must be destroyed is a `linear` value, so a path that f
 
 Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
 
-Once a scene has been shown, `wait` and `present` allocate nothing on the heap. A test holds this with `@budget(max_heap_allocs: 0)`.
+Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.
 
 ## Measurement
 
@@ -117,12 +117,22 @@ These need the `Development` bundle.
 | --- | --- |
 | `AION_VULKAN_TRACE` | When set, prints the device, extent, schedule, acquire spans, GPU times and feedback |
 | `AION_VULKAN_PROBE=native` | The normal choice |
-| `AION_VULKAN_PROBE=fifo` | VSync on uses FIFO alone |
-| `AION_VULKAN_PROBE=callback-fifo` | VSync on uses FIFO and waits for a frame callback |
+| `AION_VULKAN_PROBE=fifo` | VSync on uses FIFO alone, which no schedule chooses |
+| `AION_VULKAN_PROBE=callback-fifo` | VSync on uses FIFO and waits for a frame callback, as it does without Mailbox |
 
 `Host.metrics` returns counters and the last samples. `Target.readback` asks for the pixels of a frame and `Host.take_readback` returns them. `SceneWindow.capture` presents a frame and returns its pixels. Leave readback off while comparing pacing.
 
-To compare settings, use the same scene and inputs and match records by frame number. [Timing](Present.md#timing) explains the fields. The interval between two shown frames comes from the compositor's clock, and a change of output or size starts a new series. A callback, a submission count or a fence does not prove that a frame reached the screen. The reported slowdown on RADV stays open until it is measured on that machine.
+To compare settings, use the same scene and inputs and match records by frame number. [Timing](Present.md#timing) explains the fields. The interval between two shown frames comes from the compositor's clock, and a change of output or size starts a new series. A callback, a submission count or a fence does not prove that a frame reached the screen.
+
+FIFO alone is slow on RADV. Measured on a Radeon RX 7900 XTX with Mesa 26.3.1 and KWin 6.8.3 at 240 Hz, for eight seconds each, twice, in a window and full screen:
+
+| VSync on | Shown each second | Longest interval |
+| --- | --- | --- |
+| Mailbox with callbacks | 239.9 | 4.17 ms |
+| FIFO with callbacks | 239.9 | 4.17 ms |
+| FIFO alone | 103 to 118 | 20.84 ms |
+
+When no image is free, the renderer commits the surface once more to get a callback. That commit carries no FIFO barrier, and the compositor then drops the pictures still queued before it. Without the commit FIFO alone also showed 239.9. With callbacks nothing is queued when the renderer asks, so no picture is lost.
 
 ## Tests
 
@@ -136,7 +146,7 @@ docker run --rm -v "$PWD":/src:ro aionios-blood-linux sh -c \
 
 The build context is the folder with the Dockerfile, so no project data reaches the image builder. The container works on a copy, which keeps the Linux store out of the checkout. `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
-The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder, go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
 One test starts itself again with both libraries hidden. The program must still reach its own code, name each library it needs and exit cleanly, so a build that links either library directly fails it.
 
