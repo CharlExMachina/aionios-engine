@@ -4,7 +4,15 @@ const KEPT: u64 = 2
 const OUTPUT_BYTES: u32 = 12
 const DEFINED: Use = Use { layout: aion.vk.ImageLayout.UNDEFINED, stages: COLOR.stages, access: aion.vk.AccessFlags.NONE }
 
+struct Finish {
+    fragment: str
+    art: Vec<u64>
+    push: u32
+    blend: Blend
+}
+
 linear struct Composite {
+    finish: Finish
     pipeline: Pipeline
     format: aion.vk.Format
     layout: Layout
@@ -24,6 +32,7 @@ linear struct Stage {
     chain: Chain
     target: Canvas
     composite: Composite
+    joined: Vec<Composite>
     headers: Vec<Header>
     top: u32
     runner: Runner
@@ -35,17 +44,31 @@ linear struct Stage {
     timed: bool
 }
 
-fn Gpu.composite(mut gpu: Gpu) -> Composite needs { Live } fails { aion.vk.Refused } {
+fn shown() -> Finish {
+    Finish { fragment: "aion.shaders.vulkan.present_fragment", art: [aion.shaders.vulkan.SCENE], push: OUTPUT_BYTES, blend: .Off }
+}
+
+fn joined() -> Finish {
+    Finish {
+        fragment: "aion.shaders.vulkan.joined_fragment"
+        art: [aion.shaders.vulkan.SCENE, aion.shaders.vulkan.HUD]
+        push: OUTPUT_BYTES
+        blend: .Off
+    }
+}
+
+fn Gpu.composite(mut gpu: Gpu, move finish: Finish) -> Composite needs { Live } fails { aion.vk.Refused } {
     let kind = aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
-    let sets = gpu.set_layout(aion.shaders.vulkan.SCENE, kind, aion.vk.ShaderStageFlags.FRAGMENT)?
+    let sets = gpu.set_layout(finish.art, kind, aion.vk.ShaderStageFlags.FRAGMENT)?
     errdefer sets.release(gpu)
-    let layout = gpu.layout([sets.raw], aion.vk.PushConstantRange { stage_flags: aion.vk.ShaderStageFlags.FRAGMENT, size: OUTPUT_BYTES })?
+    let layout = gpu.layout([sets.raw], aion.vk.PushConstantRange { stage_flags: aion.vk.ShaderStageFlags.FRAGMENT, size: finish.push })?
     errdefer layout.release(gpu)
-    let pool = gpu.pool(1, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: 1 }])?
+    let pool = gpu.pool(1, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: finish.art.len().to_u32() }])?
     errdefer pool.release(gpu)
     let set = pool.set(mut gpu, sets)?
-    let sampler = gpu.sampler()?
+    let sampler = gpu.sampler(.Clamp, 1)?
     Composite {
+        finish
         pipeline: Pipeline.empty()
         format: aion.vk.Format.UNDEFINED
         layout
@@ -65,19 +88,23 @@ fn Composite.release(move composite: Composite, gpu: Gpu) needs { Live } {
     sampler.release(gpu)
 }
 
+fn Composite.hang(composite: Composite, mut gpu: Gpu, slot: u64, view: aion.vk.ImageView) needs { Live } {
+    gpu.bind_image(composite.set, slot, composite.sampler.raw, view)
+}
+
 fn Composite.adapt(
     mut composite: Composite,
     mut gpu: Gpu,
     format: aion.vk.Format,
 ) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
     if composite.format == format { return }
-    let pipeline = gpu.pipeline(composite.layout, "aion.shaders.present.present_vertex", "aion.shaders.vulkan.present_fragment", Raster {
+    let pipeline = gpu.pipeline(composite.layout, module("aion.shaders.present.present_vertex")?, module(composite.finish.fragment)?, Raster {
         inputs: []
         attributes: []
         constants: []
         topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
         depth: .Absent
-        blend: false
+        blend: composite.finish.blend
         samples: aion.vk.SampleCountFlags.COUNT_1
         format
     })?
@@ -100,12 +127,7 @@ fn Composite.paint(
         store_op: aion.vk.AttachmentStoreOp.STORE
     }], mut gpu.stack)
     let pass = work.begin(composite.layout, area, output, aion.vk.RenderingAttachmentInfo.Ref {})
-    pass.view(aion.vk.Viewport {
-        y: area.offset.y.to_f32()
-        width: area.extent.width.to_f32()
-        height: area.extent.height.to_f32()
-        max_depth: 1.0
-    })
+    pass.view(level(area))
     pass.use(composite.pipeline)
     pass.show(composite.set)
     pass.push(aion.vk.ShaderStageFlags.FRAGMENT, [
@@ -124,13 +146,14 @@ fn Gpu.stage(move gpu: Gpu, move display: Display) -> Stage needs { Live, Gauge 
     errdefer gpu.close()
     let chain = gpu.chain(display)?
     errdefer chain.release(gpu)
-    let composite = gpu.composite()?
+    let composite = gpu.composite(shown())?
     errdefer composite.release(gpu)
     let runner = gpu.runner()?
     Stage {
         chain
         target: Canvas.empty()
         composite
+        joined: Vec.new_linear()
         headers: Vec.new_linear()
         top: 0
         runner
@@ -145,12 +168,13 @@ fn Gpu.stage(move gpu: Gpu, move display: Display) -> Stage needs { Live, Gauge 
 }
 
 fn Stage.release(move stage: Stage) needs { Live } {
-    let Stage { gpu, chain, target, composite, headers, runner, scenes, queries, .. } = stage
+    let Stage { gpu, chain, target, composite, joined, headers, runner, scenes, queries, .. } = stage
     let _ = gpu.idle()
     gpu.device.destroy_query_pool(queries)
     scenes.drain_with() { move old => old.release(gpu) }
     headers.drain_with() { move header => header.release(gpu) }
     composite.release(gpu)
+    joined.drain_with() { move each => each.release(gpu) }
     target.release(gpu)
     chain.release(gpu)
     runner.release(gpu)
@@ -177,6 +201,11 @@ fn Stage.prepare(
 ) needs { Live, Gauge, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
     stage.rest()?
     let scene = stage.gpu.scene(stage.runner, assets, ready)?
+    errdefer scene.release(stage.gpu)
+    if scene.overlaid() && stage.joined.len() == 0 {
+        stage.joined.push_linear(stage.gpu.composite(joined())?)
+        stage.finish(stage.composite.format)?
+    }
     let next = Prepared { serial, scene }
     if stage.scenes.len() < KEPT { return stage.scenes.push_linear(next) }
     std.mem.replace(mut stage.scenes[KEPT - 1], next).release(stage.gpu)
@@ -209,7 +238,8 @@ fn Stage.configure(
         std.mem.replace(mut stage.target, target).release(stage.gpu)
     }
     stage.composite.adapt(mut stage.gpu, format)?
-    stage.gpu.bind_image(stage.composite.set, stage.composite.sampler, stage.target.resolve.view)
+    stage.composite.hang(mut stage.gpu, aion.shaders.vulkan.SCENE, stage.target.resolve.view)
+    stage.finish(format)?
     if stage.top > 0 {
         if stage.headers.len() == 0 { stage.headers.push_linear(stage.gpu.header()?) }
         stage.headers[0].composite.adapt(mut stage.gpu, format)?
@@ -225,12 +255,20 @@ fn Stage.configure(
     }
 }
 
+fn Stage.finish(mut stage: Stage, format: aion.vk.Format) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    if stage.joined.len() == 0 || format == aion.vk.Format.UNDEFINED { return }
+    stage.joined[0].adapt(mut stage.gpu, format)?
+    stage.joined[0].hang(mut stage.gpu, aion.shaders.vulkan.SCENE, stage.target.resolve.view)
+}
+
 fn Stage.acquire(mut stage: Stage) -> bool needs { Live } fails { aion.vk.Refused } { stage.chain.acquire(stage.gpu)? }
 
 fn Stage.upload(mut stage: Stage, serial: u64, frame: aion.scene.Frame) needs { Live, Gauge } fails { aion.vk.Refused, Error } {
     stage.adopt(serial)?
     stage.rest()?
-    stage.scenes[0].scene.upload(mut stage.gpu, frame)?
+    if stage.scenes[0].scene.upload(mut stage.gpu, frame, stage.target.extent)? is .Some(overlay) {
+        stage.joined[0].hang(mut stage.gpu, aion.shaders.vulkan.HUD, overlay)
+    }
 }
 
 fn Stage.extent(stage: Stage) -> (u32, u32) { (stage.target.extent.width, stage.target.extent.height) }
@@ -252,7 +290,12 @@ fn Stage.paint(mut stage: Stage, frame: aion.scene.Frame, light: aion.color.View
     work.barrier(stage.picture(), color, DEFINED, COLOR)
     let extent = stage.chain.swap.extent
     let view = stage.chain.swap.attachments.view_linear()[stage.chain.acquired.index.to_u64()].view.raw
-    work = stage.composite.paint(mut stage.gpu, work, view, below(extent, stage.top), light)
+    let below = below(extent, stage.top)
+    work = if stage.scenes.view_linear()[0].scene.overlaid() {
+        stage.joined.view_linear()[0].paint(mut stage.gpu, work, view, below, light)
+    } else {
+        stage.composite.paint(mut stage.gpu, work, view, below, light)
+    }
     if stage.top > 0 {
         work = stage.headers.view_linear()[0].composite.paint(mut stage.gpu, work, view, above(extent, stage.top), light)
     }

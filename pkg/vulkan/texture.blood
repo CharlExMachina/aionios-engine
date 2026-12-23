@@ -1,10 +1,22 @@
 namespace aion.vulkan
 
-const TEXEL: aion.vk.Format = aion.vk.Format.R8G8B8A8_UNORM
-const MASK: aion.vk.Format = aion.vk.Format.R8_UNORM
+@derive(Copy)
+struct Paper {
+    format: aion.vk.Format
+    channels: aion.vk.ComponentMapping = aion.vk.ComponentMapping {}
+    shrinks: bool = true
+}
+
+const PRINT: Paper = Paper { format: aion.vk.Format.R8G8B8A8_UNORM }
+const MASK: Paper = Paper { format: aion.vk.Format.R8_UNORM, channels: COVERAGE }
+const COVER: Paper = Paper { format: aion.vk.Format.R8_UNORM, shrinks: false }
 const TEXTURE: aion.vk.ImageUsageFlags = aion.vk.ImageUsageFlags.TRANSFER_SRC
     .with(aion.vk.ImageUsageFlags.TRANSFER_DST)
     .with(aion.vk.ImageUsageFlags.SAMPLED)
+
+fn Paper.levels(paper: Paper, extent: aion.vk.Extent2D) -> u32 {
+    if paper.shrinks { aion.scene.texture.levels((extent.width, extent.height)) } else { 1 }
+}
 
 fn corner(extent: aion.vk.Extent2D, level: u32) -> aion.vk.Offset3D {
     aion.vk.Offset3D {
@@ -23,15 +35,19 @@ fn shrink(extent: aion.vk.Extent2D, level: u32) -> aion.vk.ImageBlit {
     }
 }
 
-fn Gpu.sampler(gpu: Gpu) -> Sampler needs { Live } fails { aion.vk.Refused } {
+fn Gpu.sampler(gpu: Gpu, wrap: aion.scene.Wrap, sharpness: u32) -> Sampler needs { Live } fails { aion.vk.Refused } {
+    let mode = match wrap { .Clamp => aion.vk.SamplerAddressMode.CLAMP_TO_EDGE, .Repeat => aion.vk.SamplerAddressMode.REPEAT }
+    let most = std.num.min(sharpness.to_f32(), gpu.limits.sharpness)
     Sampler {
         raw: gpu.device.create_sampler(aion.vk.SamplerCreateInfo {
             mag_filter: aion.vk.Filter.LINEAR
             min_filter: aion.vk.Filter.LINEAR
             mipmap_mode: aion.vk.SamplerMipmapMode.LINEAR
-            address_mode_u: aion.vk.SamplerAddressMode.CLAMP_TO_EDGE
-            address_mode_v: aion.vk.SamplerAddressMode.CLAMP_TO_EDGE
-            address_mode_w: aion.vk.SamplerAddressMode.CLAMP_TO_EDGE
+            address_mode_u: mode
+            address_mode_v: mode
+            address_mode_w: mode
+            anisotropy_enable: if most > 1.0 { ON } else { 0 }
+            max_anisotropy: most
             max_lod: aion.vk.LOD_CLAMP_NONE
         })?
     }
@@ -43,25 +59,36 @@ fn Gpu.texture(
     staging: Mapped,
     texels: [u8],
     extent: aion.vk.Extent2D,
-    format: aion.vk.Format,
+    paper: Paper,
 ) -> Image needs { Live } fails { aion.vk.Refused, Error } {
     aion.vk.Memory.put_bytes(staging.room(0, texels.len), texels, std.ffi.CSize.from_u64(texels.len))
-    let count = aion.scene.texture.levels((extent.width, extent.height))
-    let texture = gpu.image(extent, format, TEXTURE, aion.vk.SampleCountFlags.COUNT_1, count)?
+    let levels = paper.levels(extent)
+    let texture = gpu.image(extent, Make { format: paper.format, usage: TEXTURE, levels, channels: paper.channels })?
     errdefer texture.release(gpu)
     let work = gpu.record(runner.raw)?
-    let raw = texture.raw
-    let color = aion.vk.ImageAspectFlags.COLOR
-    work.barrier(raw, mips(color, 0, count), FRESH, FILL)
-    work.raw.copy_buffer_to_image(staging.raw, raw, FILL.layout, [whole(extent, 0)])
-    for level in 1..count {
-        work.barrier(raw, mips(color, level - 1, 1), FILL, COPY)
-        work.raw.blit_image(
-            raw, COPY.layout, raw, FILL.layout, [shrink(extent, level)], aion.vk.Filter.LINEAR,
-        )
-    }
-    if count > 1 { work.barrier(raw, mips(color, 0, count - 1), COPY, SAMPLED) }
-    work.barrier(raw, mips(color, count - 1, 1), FILL, SAMPLED)
+    work.print(texture.raw, extent, levels, FRESH, staging, 0)
     runner.run(mut gpu, work.finish()?)?
     texture
+}
+
+fn Recording.print(
+    work: Recording,
+    image: aion.vk.Image,
+    extent: aion.vk.Extent2D,
+    levels: u32,
+    from: Use,
+    texels: Mapped,
+    at: u64,
+) needs { Live } {
+    let color = aion.vk.ImageAspectFlags.COLOR
+    work.barrier(image, mips(color, 0, levels), from, FILL)
+    work.raw.copy_buffer_to_image(texels.raw, image, FILL.layout, [aion.vk.BufferImageCopy { buffer_offset: at, ..whole(extent, 0) }])
+    for level in 1..levels {
+        work.barrier(image, mips(color, level - 1, 1), FILL, COPY)
+        work.raw.blit_image(
+            image, COPY.layout, image, FILL.layout, [shrink(extent, level)], aion.vk.Filter.LINEAR,
+        )
+    }
+    if levels > 1 { work.barrier(image, mips(color, 0, levels - 1), COPY, SAMPLED) }
+    work.barrier(image, mips(color, levels - 1, 1), FILL, SAMPLED)
 }

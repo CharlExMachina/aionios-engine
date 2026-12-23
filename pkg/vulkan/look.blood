@@ -1,0 +1,584 @@
+namespace aion.vulkan
+
+const PUSHED: u32 = 128
+const ROW_BYTES: u64 = 16
+const HEIGHT_FORMAT: aion.vk.Format = aion.vk.Format.R16_SFLOAT
+const DRAWN_THEN_SEEN: aion.vk.ImageUsageFlags = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT.with(aion.vk.ImageUsageFlags.SAMPLED)
+const REUSED: Use = Use {
+    layout: aion.vk.ImageLayout.UNDEFINED
+    stages: COLOR.stages.with(SAMPLED.stages)
+    access: COLOR.access
+}
+
+@derive(Copy)
+struct Strip {
+    at: u64
+    stride: u64
+}
+
+struct Laid {
+    outline: aion.scene.Outline
+    strips: Vec<Strip>
+    nets: Vec<u32>
+}
+
+@derive(Copy)
+struct Rows {
+    count: u64
+    pushed: bool
+    bound: Option<u64>
+}
+
+@derive(Copy)
+struct Hanging {
+    slot: u64
+    from: aion.scene.From
+    glass: aion.vk.Sampler
+}
+
+struct Brush {
+    pass: u64
+    lanes: Vec<u64>
+    rows: Vec<Rows>
+    art: Vec<Hanging>
+    wall: aion.vk.DescriptorSet
+}
+
+struct Suit {
+    vertex: Vec<u32>
+    fragment: Vec<u32>
+    pushed: Option<str>
+    bound: Vec<u32>
+}
+
+linear struct Plate {
+    size: (u32, u32)
+    image: Image
+}
+
+linear struct Glasses {
+    kinds: Vec<(aion.scene.Wrap, u32)>
+    each: Vec<Sampler>
+}
+
+@derive(Copy)
+struct Berth {
+    at: u64 = 0
+    rows: u64 = 0
+}
+
+@derive(Copy)
+struct Bound {
+    slot: u64
+    bytes: u64
+}
+
+linear struct Look {
+    laid: Laid
+    plans: Vec<aion.scene.Picture>
+    passes: Vec<aion.scene.Pass>
+    brushes: Vec<Brush>
+    pipelines: Vec<Pipeline>
+    layout: Layout
+    walls: SetLayout
+    tables: SetLayout
+    pool: Pool
+    table: aion.vk.DescriptorSet
+    bounds: Vec<Bound>
+    berths: Vec<Berth>
+    glasses: Glasses
+    sheets: Vec<(aion.vk.Extent2D, u32)>
+    textures: u64
+    pictures: Vec<Plate>
+    depths: Vec<Plate>
+    overlay: Plate
+    overlaid: bool
+    size: (u32, u32)
+}
+
+fn Plate.empty() -> Plate { Plate { size: (0, 0), image: Image.empty() } }
+
+fn Plate.release(move plate: Plate, gpu: Gpu) needs { Live } {
+    let Plate { image, .. } = plate
+    image.release(gpu)
+}
+
+fn Plate.fit(mut plate: Plate, gpu: Gpu, size: (u32, u32), make: Make) needs { Live } fails { aion.vk.Refused, Error } {
+    if plate.size == size { return }
+    plate.size = (0, 0)
+    std.mem.replace(mut plate.image, Image.empty()).release(gpu)
+    let image = gpu.image(aion.vk.Extent2D { width: size.0, height: size.1 }, make)?
+    std.mem.replace(mut plate.image, image).release(gpu)
+    plate.size = size
+}
+
+fn Plate.held(plate: Plate) -> (aion.vk.Image, aion.vk.ImageView, aion.vk.Extent2D) {
+    (plate.image.raw, plate.image.view, aion.vk.Extent2D { width: plate.size.0, height: plate.size.1 })
+}
+
+fn release_plates(move plates: Vec<Plate>, gpu: Gpu) needs { Live } {
+    plates.drain_with() { move plate => plate.release(gpu) }
+}
+
+fn Glasses.release(move glasses: Glasses, gpu: Gpu) needs { Live } {
+    let Glasses { each, .. } = glasses
+    each.drain_with() { move glass => glass.release(gpu) }
+}
+
+fn Glasses.find(mut glasses: Glasses, gpu: Gpu, wanted: Option<aion.scene.Sampler>) -> aion.vk.Sampler needs { Live } fails { aion.vk.Refused } {
+    let kind: (aion.scene.Wrap, u32) = match wanted { .Some(s) => (s.wrap, s.sharpness), .None => (.Clamp, 1) }
+    let at = glasses.kinds.find_index({ k => k == kind }) ?? glasses.kinds.len()
+    if at == glasses.kinds.len() {
+        glasses.each.push_linear(gpu.sampler(kind.0, kind.1)?)
+        glasses.kinds.push(kind)
+    }
+    glasses.each.view_linear()[at].raw
+}
+
+fn lane(cell: aion.scene.Cell) -> aion.vk.Format {
+    match cell {
+        .F32 => aion.vk.Format.R32_SFLOAT,
+        .F32x2 => aion.vk.Format.R32G32_SFLOAT,
+        .F32x3 => aion.vk.Format.R32G32B32_SFLOAT,
+        .F32x4 => aion.vk.Format.R32G32B32A32_SFLOAT,
+        .U8x4 => aion.vk.Format.R8G8B8A8_UINT,
+    }
+}
+
+fn native(format: aion.scene.Format) -> aion.vk.Format {
+    match format { .Light => COLOR_FORMAT, .Height => HEIGHT_FORMAT, .Color => PRINT.format }
+}
+
+fn place(data: aion.scene.Data, staging: Mapped, at: u64) needs { Live } {
+    let bytes = data.bytes()
+    let (to, count) = (staging.room(at, bytes), size(bytes))
+    let _ = match data {
+        .U8(v) => aion.vk.Memory.put_bytes(to, v, count),
+        .F32x2(v) => Upload.pairs(to, v, count),
+        .F32x3(v) => Upload.triples(to, v, count),
+        .F32x4(v) => Upload.rows(to, v, count),
+        .U8x4(v) => Upload.colors(to, v, count),
+    }
+}
+
+fn Laid.new(mut plan: Plan, look: aion.scene.Look, textures: u64, limits: Limits) -> Laid fails { Error } {
+    let outline = look.outline(textures) catch { problem => fail Error.asset(problem) }
+    for sheet in look.sheets {
+        if std.num.max(sheet.width, sheet.height) > limits.side { fail Error.Asset("A sheet of the look exceeds the device image limit") }
+        plan.staging = std.num.max(plan.staging, sheet.bytes().len())
+    }
+    for picture in look.pictures {
+        let (width, height) = picture.size.on((1, 1))
+        if std.num.max(width, height) > limits.side { fail Error.Asset("A picture of the look exceeds the device image limit") }
+    }
+    let strips: Vec<Strip> = []
+    for stream in look.streams { strips.push(Strip { at: plan.take(stream.data.bytes()), stride: stream.words() * 4 }) }
+    let nets: Vec<u32> = []
+    for net in look.nets { nets.push((plan.take(net.len() * 4) / 4).to_u32()) }
+    Laid { outline, strips, nets }
+}
+
+fn Laid.fill(laid: Laid, look: aion.scene.Look, staging: Mapped) needs { Live } {
+    for i in 0..look.streams.len() { place(look.streams[i].data, staging, laid.strips[i].at) }
+    for i in 0..look.nets.len() {
+        let bytes = look.nets[i].len() * 4
+        aion.vk.Memory.put_words(staging.room(laid.nets[i].to_u64() * 4, bytes), look.nets[i], size(bytes))
+    }
+}
+
+fn hangs(paint: aion.scene.Paint, slot: u32) -> bool { paint.art.any({ piece => piece.slot == slot.to_u64() }) }
+
+fn tells(paint: aion.scene.Paint, slot: u32) -> bool { paint.blocks.any({ block => block.slot == slot.to_u64() }) }
+
+fn unlisted(paint: u64) -> Error { Error.Asset("Paint $paint of the look lists other slots than its shaders read") }
+
+fn Suit.of(look: aion.scene.Look, index: u64) -> Suit needs { aion.shade.Shaders } fails { Error } {
+    let paint = look.paints[index]
+    let vertex = module("${paint.shaders}.${paint.vertex}")?
+    let fragment = module("${paint.shaders}.${paint.fragment}")?
+    let first = aion.shade.Face.of(vertex)
+    let second = aion.shade.Face.of(fragment)
+    if first.pushed.is_some() && second.pushed is .Some(name) && first.pushed != second.pushed {
+        let at = paint.blocks.find_index({ b => b.name == name }) ?? { fail unlisted(index) }
+        fragment = aion.shade.unpushed(fragment, paint.blocks[at].slot.to_u32())
+        second = aion.shade.Face.of(fragment)
+    }
+    let pushed: Option<str> = if first.pushed is .Some(name) { .Some(name.clone()) } else { second.pushed.clone() }
+    let bound = first.blocks.clone()
+    bound.append_copy(second.blocks)
+    let cells: u64 = 0
+    for lane in paint.lanes { cells += look.streams[lane.stream.to_u64()].cells.len() }
+    let listed = first.art.is_empty() && first.inputs == cells
+    for slot in second.art { listed = listed && hangs(paint, slot) }
+    for slot in bound { listed = listed && tells(paint, slot) }
+    if pushed is .Some(name) { listed = listed && paint.blocks.any({ b => b.name == name }) }
+    if !listed { fail unlisted(index) }
+    Suit { vertex, fragment, pushed, bound }
+}
+
+fn Suit.reads(suit: Suit, block: aion.scene.Block) -> bool { suit.bound.contains(block.slot.to_u32()) }
+
+fn slots(look: aion.scene.Look) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for paint in look.paints { for piece in paint.art { if !slots.contains(piece.slot) { slots.push(piece.slot) } } }
+    slots
+}
+
+fn bounds(look: aion.scene.Look, suits: Vec<Suit>) -> Vec<Bound> {
+    let bounds: Vec<Bound> = []
+    for i in 0..suits.len() {
+        for block in look.paints[i].blocks {
+            if !suits[i].reads(block) { continue }
+            let bytes = block.rows.to_u64() * ROW_BYTES
+            match bounds.find_index({ b => b.slot == block.slot }) {
+                .Some(at) => bounds[at].bytes = std.num.max(bounds[at].bytes, bytes),
+                .None => bounds.push(Bound { slot: block.slot, bytes }),
+            }
+        }
+    }
+    bounds.sort_by({ a, b => a.slot.cmp(b.slot) })
+    bounds
+}
+
+fn within(what: str, wanted: u64, most: u64) fails { Error } {
+    if wanted > most { fail Error.Asset("The look takes $wanted $what, and this graphics card takes $most") }
+}
+
+fn Limits.hold(limits: Limits, look: aion.scene.Look, slots: Vec<u64>, bounds: Vec<Bound>) fails { Error } {
+    within("pictures at once", slots.len(), limits.art)?
+    within("blocks at once", bounds.len(), limits.blocks)?
+    for bound in bounds { within("bytes in one block", bound.bytes, limits.block)? }
+    for paint in look.paints {
+        within("vertex streams in one paint", paint.lanes.len(), STREAMS)?
+        let cells: u64 = 0
+        for lane in paint.lanes { cells += look.streams[lane.stream.to_u64()].cells.len() }
+        within("vertex values in one paint", cells, limits.cells)?
+    }
+}
+
+fn Raster.of(
+    look: aion.scene.Look,
+    paint: aion.scene.Paint,
+    mut inputs: Vec<aion.vk.VertexInputBindingDescription>,
+    mut attributes: Vec<aion.vk.VertexInputAttributeDescription>,
+) -> Raster from { inputs, attributes } {
+    for k in 0..paint.lanes.len() {
+        let stream = look.streams[paint.lanes[k].stream.to_u64()]
+        inputs.push(aion.vulkan.stream(k.to_u32(), stream.words().to_u32() * 4, aion.vk.VertexInputRate.VERTEX))
+        let offset: u32 = 0
+        for cell in stream.cells {
+            attributes.push(attribute(attributes.len().to_u32(), k.to_u32(), lane(cell), offset))
+            offset += cell.words().to_u32() * 4
+        }
+    }
+    let pass = look.passes[paint.pass.to_u64()]
+    Raster {
+        inputs: inputs.view_of()
+        attributes: attributes.view_of()
+        constants: []
+        topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
+        depth: if !pass.depth { .Absent } else if paint.depth { .Tested(aion.vk.CompareOp.LESS_OR_EQUAL) } else { .Attached }
+        blend: if paint.blend { .Premultiplied } else { .Off }
+        samples: if pass.smooth { SAMPLES } else { aion.vk.SampleCountFlags.COUNT_1 }
+        format: match pass.into { .Screen => COLOR_FORMAT, .Overlay => PRINT.format, .Picture(i) => native(look.pictures[i.to_u64()].format) }
+        cull_back: paint.cull_back
+    }
+}
+
+fn Look.new(
+    mut gpu: Gpu,
+    look: aion.scene.Look,
+    move laid: Laid,
+    textures: u64,
+) -> Look needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let suits: Vec<Suit> = []
+    for i in 0..look.paints.len() { suits.push(Suit.of(look, i)?) }
+    let slots = slots(look)
+    let bounds = bounds(look, suits)
+    gpu.limits.hold(look, slots, bounds)?
+    let walls = gpu.set_layout(slots, aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, aion.vk.ShaderStageFlags.FRAGMENT)?
+    errdefer walls.release(gpu)
+    let tables = gpu.set_layout([b.slot for b in bounds], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, BOTH_STAGES)?
+    errdefer tables.release(gpu)
+    let layout = gpu.layout([walls.raw, tables.raw], aion.vk.PushConstantRange { stage_flags: BOTH_STAGES, size: PUSHED })?
+    errdefer layout.release(gpu)
+    let paints = look.paints.len().to_u32()
+    let pool = gpu.pool(paints + 1, [
+        aion.vk.DescriptorPoolSize {
+            r#type: aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
+            descriptor_count: std.num.max(paints * slots.len().to_u32(), 1)
+        },
+        aion.vk.DescriptorPoolSize {
+            r#type: aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC
+            descriptor_count: std.num.max(bounds.len().to_u32(), 1)
+        },
+    ])?
+    errdefer pool.release(gpu)
+    let glasses = Glasses { kinds: [], each: Vec.new_linear() }
+    errdefer glasses.release(gpu)
+    let pipelines: Vec<Pipeline> = Vec.new_linear()
+    errdefer pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
+    let brushes: Vec<Brush> = []
+    for i in 0..suits.len() {
+        let paint = look.paints[i]
+        let (inputs, attributes): (Vec<aion.vk.VertexInputBindingDescription>, Vec<aion.vk.VertexInputAttributeDescription>) = ([], [])
+        pipelines.push_linear(gpu.pipeline(layout, suits[i].vertex, suits[i].fragment, Raster.of(look, paint, mut inputs, mut attributes))?)
+        let rows: Vec<Rows> = []
+        for block in paint.blocks {
+            let bound: Option<u64> = if suits[i].reads(block) { bounds.find_index({ b => b.slot == block.slot }) } else { .None }
+            rows.push(Rows { count: block.rows.to_u64(), pushed: suits[i].pushed is .Some(name) && name == block.name, bound })
+        }
+        let art: Vec<Hanging> = []
+        for piece in paint.art { art.push(Hanging { slot: piece.slot, from: piece.from, glass: glasses.find(gpu, piece.sampler)? }) }
+        brushes.push(Brush { pass: paint.pass.to_u64(), lanes: [lane.stream.to_u64() for lane in paint.lanes], rows, art, wall: pool.set(mut gpu, walls)? })
+    }
+    let table = pool.set(mut gpu, tables)?
+    let sheets: Vec<(aion.vk.Extent2D, u32)> = []
+    for sheet in look.sheets {
+        let extent = aion.vk.Extent2D { width: sheet.width, height: sheet.height }
+        sheets.push((extent, paper(sheet).levels(extent)))
+    }
+    let (pictures, depths): (Vec<Plate>, Vec<Plate>) = (Vec.new_linear(), Vec.new_linear())
+    for _ in look.pictures { pictures.push_linear(Plate.empty()) }
+    for _ in look.passes { depths.push_linear(Plate.empty()) }
+    Look {
+        laid
+        plans: look.pictures.clone()
+        passes: look.passes.clone()
+        brushes
+        pipelines
+        layout
+        walls
+        tables
+        pool
+        table
+        bounds
+        berths: []
+        glasses
+        sheets
+        textures
+        pictures
+        depths
+        overlay: Plate.empty()
+        overlaid: look.passes.any({ pass => pass.into is .Overlay })
+        size: (0, 0)
+    }
+}
+
+fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
+    let Look { pipelines, layout, walls, tables, pool, glasses, pictures, depths, overlay, .. } = look
+    pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
+    layout.release(gpu)
+    walls.release(gpu)
+    tables.release(gpu)
+    pool.release(gpu)
+    glasses.release(gpu)
+    release_plates(pictures, gpu)
+    release_plates(depths, gpu)
+    overlay.release(gpu)
+}
+
+fn paper(sheet: aion.scene.Sheet) -> Paper { match sheet.texels { .Color(_) => PRINT, .Cover(_) => COVER } }
+
+fn Look.widest(look: Look) -> u64 {
+    let most = ROW_BYTES
+    for bound in look.bounds { most = std.num.max(most, bound.bytes) }
+    most
+}
+
+fn Look.table(look: Look, mut gpu: Gpu, numbers: Mapped) needs { Live } {
+    for bound in look.bounds { gpu.bind_numbers(look.table, bound.slot, numbers, bound.bytes) }
+}
+
+fn Look.fit(
+    mut look: Look,
+    mut gpu: Gpu,
+    images: Vec<Image>,
+    extent: aion.vk.Extent2D,
+) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
+    let size = (extent.width, extent.height)
+    if look.size == size { return .None }
+    look.size = (0, 0)
+    for i in 0..look.plans.len() {
+        let plan = look.plans[i]
+        look.pictures[i].fit(gpu, plan.size.on(size), Make { format: native(plan.format), usage: DRAWN_THEN_SEEN })?
+    }
+    for i in 0..look.passes.len() {
+        let pass = look.passes[i]
+        if !pass.depth || pass.smooth { continue }
+        let side = if pass.into is .Picture(k) { look.plans[k.to_u64()].size.on(size) } else { size }
+        look.depths[i].fit(gpu, side, Make { format: DEPTH, usage: DEPTH_ONLY })?
+    }
+    for brush in look.brushes { for piece in brush.art { gpu.bind_image(brush.wall, piece.slot, piece.glass, look.hung(images, piece.from)) } }
+    if look.overlaid { look.overlay.fit(gpu, size, Make { format: PRINT.format, usage: DRAWN_THEN_SEEN })? }
+    look.size = size
+    if look.overlaid { .Some(look.overlay.image.view) } else { .None }
+}
+
+fn Look.hung(look: Look, images: Vec<Image>, from: aion.scene.From) -> aion.vk.ImageView {
+    match from {
+        .Texture(i) => images.view_linear()[i.to_u64()].view,
+        .Sheet(i) => images.view_linear()[look.textures + i.to_u64()].view,
+        .Picture(i) => look.pictures.view_linear()[i.to_u64()].image.view,
+    }
+}
+
+fn Look.lay(mut look: Look, frame: aion.scene.Frame, alignment: u64) -> u64 {
+    look.berths.clear()
+    for _ in 0..frame.rows.len() { look.berths.push(Berth {}) }
+    for draw in frame.draws {
+        let brush = look.brushes[draw.paint.to_u64()]
+        for k in 0..brush.rows.len() {
+            if brush.rows[k].bound.is_none() { continue }
+            let first = frame.blocks[draw.blocks.start + k].to_u64()
+            look.berths[first].rows = std.num.max(look.berths[first].rows, brush.rows[k].count)
+        }
+    }
+    let end: u64 = 0
+    for berth in mut look.berths {
+        if berth.rows == 0 { continue }
+        berth.at = end
+        end = (end + berth.rows * ROW_BYTES + alignment - 1) / alignment * alignment
+    }
+    end
+}
+
+fn Look.tell(look: Look, frame: aion.scene.Frame, numbers: Mapped) needs { Live } {
+    for first in 0..look.berths.len() {
+        let berth = look.berths[first]
+        if berth.rows == 0 { continue }
+        let bytes = berth.rows * ROW_BYTES
+        Upload.rows(numbers.room(berth.at, bytes), frame.rows[first..first + berth.rows], size(bytes))
+    }
+}
+
+fn inked(end: u64, texels: aion.scene.Span) -> u64 { (end + texels.count + 3) / 4 * 4 }
+
+fn Look.fetch(look: Look, mut changes: Mapped, gpu: Gpu, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused, Error } {
+    let words = frame.words.len() * 4
+    let end = words
+    for repaint in frame.repaints { end = inked(end, repaint.texels) }
+    let _ = changes.grow(gpu, end, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+    aion.vk.Memory.put_words(changes.room(0, words), frame.words, size(words))
+    end = words
+    for repaint in frame.repaints {
+        aion.vk.Memory.put_bytes(changes.room(end, repaint.texels.count), repaint.texels.of(frame.texels), size(repaint.texels.count))
+        end = inked(end, repaint.texels)
+    }
+}
+
+fn Look.fed(look: Look, feed: aion.scene.Feed) -> aion.scene.Span {
+    let strip = look.laid.strips[feed.stream.to_u64()]
+    aion.scene.Span { start: strip.at + feed.first.to_u64() * strip.stride, count: feed.words.count * 4 }
+}
+
+fn meets(a: aion.scene.Span, b: aion.scene.Span) -> bool { a.start < b.start + b.count && b.start < a.start + a.count }
+
+fn Look.refresh(look: Look, work: Recording, store: Buffer, changes: Mapped, images: Vec<Image>, frame: aion.scene.Frame) needs { Live } {
+    for i in 0..frame.feeds.len() {
+        let to = look.fed(frame.feeds[i])
+        if to.count == 0 { continue }
+        if frame.feeds[0..i].any({ earlier => meets(look.fed(earlier), to) }) { work.settle(FILL.stages, FILL.access) }
+        work.raw.copy_buffer(changes.raw, store.raw, [aion.vk.BufferCopy {
+            src_offset: frame.feeds[i].words.start * 4
+            dst_offset: to.start
+            size: to.count
+        }])
+    }
+    if frame.feeds.len() > 0 { work.settle(aion.vk.PipelineStageFlags.VERTEX_INPUT, aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ) }
+    let at = frame.words.len() * 4
+    for repaint in frame.repaints {
+        let (extent, levels) = look.sheets[repaint.sheet.to_u64()]
+        let image = images.view_linear()[look.textures + repaint.sheet.to_u64()].raw
+        work.print(image, extent, levels, SAMPLED, changes, at)
+        at = inked(at, repaint.texels)
+    }
+}
+
+fn Look.draw(
+    look: Look,
+    mut gpu: Gpu,
+    move work: Recording,
+    store: Buffer,
+    frame: aion.scene.Frame,
+    target: Canvas,
+) -> Recording needs { Live } {
+    let first: u64 = 0
+    let smoothed = false
+    let color = mips(aion.vk.ImageAspectFlags.COLOR, 0, 1)
+    let depth = mips(aion.vk.ImageAspectFlags.DEPTH, 0, 1)
+    for i in 0..look.passes.len() {
+        gpu.stack.clear()
+        let pass = look.passes[i]
+        let (image, view, extent) = look.target(target, pass.into)
+        let again = look.passes[0..i].any({ earlier => earlier.into == pass.into })
+        work.barrier(image, color, if again { REUSED } else { FRESH }, COLOR)
+        let light = aion.vk.RenderingAttachmentInfo {
+            image_view: view
+            image_layout: COLOR.layout
+            load_op: aion.vk.AttachmentLoadOp.CLEAR
+            store_op: aion.vk.AttachmentStoreOp.STORE
+            clear_value: clear_to(pass.clear)
+        }
+        if pass.smooth {
+            work.barrier(target.color.raw, color, if smoothed { REUSED } else { FRESH }, COLOR)
+            light.image_view = target.color.view
+            light.resolve_mode = aion.vk.ResolveModeFlags.AVERAGE
+            light.resolve_image_view = view
+            light.resolve_image_layout = COLOR.layout
+            light.store_op = aion.vk.AttachmentStoreOp.DONT_CARE
+        }
+        let ground = aion.vk.RenderingAttachmentInfo.Ref {}
+        if pass.depth {
+            let plate = if pass.smooth { target.depth.raw } else { look.depths.view_linear()[i].image.raw }
+            work.barrier(plate, depth, if pass.smooth && smoothed { REUSED_DEPTH } else { FRESH }, DEPTH_USE)
+            ground = if pass.smooth { target.depth.cleared(mut gpu.stack) } else { look.depths.view_linear()[i].image.cleared(mut gpu.stack) }
+        }
+        smoothed = smoothed || pass.smooth
+        let end = first
+        while end < frame.draws.len() && look.brushes[frame.draws[end].paint.to_u64()].pass == i { end += 1 }
+        let area = below(extent, 0)
+        let on = work.begin(look.layout, area, aion.vk.RenderingAttachmentInfo.place([light], mut gpu.stack), ground)
+        on.view(upward(area))
+        for k in first..end { look.paint(mut on, store, frame, frame.draws[k]) }
+        work = on.end()
+        first = end
+        if pass.into is .Screen { continue }
+        work.barrier(image, color, COLOR, SAMPLED)
+    }
+    work
+}
+
+fn Look.target(look: Look, target: Canvas, into: aion.scene.Into) -> (aion.vk.Image, aion.vk.ImageView, aion.vk.Extent2D) {
+    match into {
+        .Screen => (target.resolve.raw, target.resolve.view, target.extent),
+        .Overlay => look.overlay.held(),
+        .Picture(i) => look.pictures.view_linear()[i.to_u64()].held(),
+    }
+}
+
+fn Look.paint(look: Look, mut on: Pass, store: Buffer, frame: aion.scene.Frame, draw: aion.scene.Draw) needs { Live } {
+    let paint = draw.paint.to_u64()
+    let brush = look.brushes[paint]
+    let from: u64 = if draw.part is .Loose { first, .. } { first.to_u64() } else { 0 }
+    on.use(look.pipelines.view_linear()[paint])
+    if brush.art.len() > 0 { on.show(brush.wall) }
+    for k in 0..brush.lanes.len() {
+        let strip = look.laid.strips[brush.lanes[k]]
+        on.stream(k.to_u32(), store.raw, strip.at + from * strip.stride)
+    }
+    for k in 0..brush.rows.len() {
+        let rows = brush.rows[k]
+        let first = frame.blocks[draw.blocks.start + k].to_u64()
+        if rows.pushed { on.tell(BOTH_STAGES, first, frame.rows[first..first + rows.count]) }
+        if rows.bound is .Some(at) { on.place(at, look.berths[first].at.to_u32()) }
+    }
+    if look.bounds.len() > 0 { on.numbers(look.table, look.bounds.len()) }
+    match draw.part {
+        .Loose { count, .. } => on.draw(count, 1, 0),
+        .Net { net, first, count } => {
+            on.indices(store.raw)
+            on.draw_indexed(count, look.laid.nets[net.to_u64()] + first)
+        }
+    }
+}
