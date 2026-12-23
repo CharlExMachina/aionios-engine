@@ -1,0 +1,194 @@
+namespace aion.objc
+
+@derive(Copy)
+struct Counter {}
+
+@derive(Copy)
+struct Center {}
+
+@derive(Copy)
+struct Text {}
+
+@derive(Copy)
+struct Token {}
+
+@derive(Copy)
+struct Loop {}
+
+@derive(Copy)
+struct Date {}
+
+@derive(Copy)
+@repr(C)
+struct Tally { seen: u64, step: u64 }
+
+extern service Probe {
+    @objc_class("NSNotificationCenter")
+    fn center_class() -> Class;
+    @objc_class("NSString")
+    fn text_class() -> Class;
+    @objc_class("NSRunLoop")
+    fn loop_class() -> Class;
+    @objc_class("NSDate")
+    fn date_class() -> Class;
+    @objc("defaultCenter")
+    fn center(class: Class) -> Ref<Center>;
+    @objc("stringWithUTF8String:")
+    fn text(class: Class, value: std.ffi.CStr) -> Ref<Text>;
+    @objc("addObserver:selector:name:object:")
+    fn observe(center: Ref<Center>, by: Ref<Counter>, call: Selector, name: Ref<Text>, from: Option<Ref<Object>>);
+    @objc("addObserverForName:object:queue:usingBlock:")
+    fn observe_block(
+        center: Ref<Center>,
+        name: Ref<Text>,
+        from: Option<Ref<Object>>,
+        queue: Option<Ref<Object>>,
+        block: Block,
+    ) -> Ref<Token>;
+    @objc("postNotificationName:object:")
+    fn post(center: Ref<Center>, name: Ref<Text>, from: Option<Ref<Object>>);
+    @objc("removeObserver:")
+    fn forget(center: Ref<Center>, token: Ref<Object>);
+    @objc("retainCount")
+    fn count(object: Ref<Counter>) -> u64;
+    @objc("mainRunLoop")
+    fn main_loop(class: Class) -> Ref<Loop>;
+    @objc("distantFuture")
+    fn future(class: Class) -> Ref<Date>;
+    @objc("runMode:beforeDate:")
+    fn run(main: Ref<Loop>, mode: Ref<Text>, until: Ref<Date>) -> bool;
+    fn start(
+        mut thread: u64,
+        attributes: Option<std.ffi.Ptr<u8>>,
+        body: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> u64>,
+        context: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "pthread_create";
+    fn join(thread: u64, mut result: u64) -> i32 = "pthread_join";
+    @c_symbol("aion_objc_test_admit")
+    fn admit_imp() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> u64>;
+    @c_symbol("aion_objc_test_count")
+    fn count_imp() -> std.ffi.CFn<fn(Ref<Counter>, Selector, Ref<Object>) -> ()>;
+    @c_symbol("aion_objc_test_count_block")
+    fn count_block_imp() -> std.ffi.CFn<fn(std.ffi.Ptr<Block>, Ref<Object>) -> ()>;
+}
+
+fn advance(counter: Ref<Counter>) needs { ClassRuntime, std.Unsafe } {
+    let state = counter.state<Counter, Tally>()
+    let tally = state.read()
+    state.write(Tally { seen: tally.seen + tally.step, ..tally })
+}
+
+@c_fn("aion_objc_test_count")
+pub fn count(this: Ref<Counter>, _: Selector, _: Ref<Object>) {
+    provide { ClassRuntime, std.Unsafe } { advance(this) }
+}
+
+@c_fn("aion_objc_test_count_block")
+pub fn count_block(block: std.ffi.Ptr<Block>, _: Ref<Object>) {
+    provide { ClassRuntime, std.Unsafe } { advance(Block.owner<Counter>(block)) }
+}
+
+fn counter(step: u64) -> Retained<Counter> needs { Runtime, ClassRuntime, Probe, std.Unsafe } {
+    let class = Class.define<u64>(c"AionTestCounter", [
+        Method { selector: c"count:", imp: Imp.of(Probe.count_imp()), types: c"v@:@" },
+    ], 7)
+    class.instance<Counter, Tally>(Tally { seen: 0, step })
+}
+
+test "a class is defined once and keeps its shared state" {
+    provide { Runtime, ClassRuntime, std.Unsafe } {
+        let first = Class.define<u64>(c"AionTestShared", [], 7)
+        first.state<u64>().write(9)
+        let again = Class.define<u64>(c"AionTestShared", [], 7)
+        assert again.state<u64>().read() == 9
+    }
+}
+
+test "each instance answers its selector with its own state" {
+    provide { Runtime, ClassRuntime, Probe, std.Unsafe } {
+        let one = counter(1)
+        defer one.release()
+        let ten = counter(10)
+        defer ten.release()
+        pooled() {
+            let center = Probe.center(Probe.center_class())
+            let name = Probe.text(Probe.text_class(), c"aion.objc.selector")
+            Probe.observe(center, one.borrow(), Runtime.selector(c"count:"), name, .None)
+            Probe.observe(center, ten.borrow(), Runtime.selector(c"count:"), name, .None)
+            Probe.post(center, name, .None)
+            Probe.forget(center, one.borrow().any())
+            Probe.post(center, name, .None)
+            Probe.forget(center, ten.borrow().any())
+        }
+        assert one.borrow().state<Counter, Tally>().read().seen == 1
+        assert ten.borrow().state<Counter, Tally>().read().seen == 20
+    }
+}
+
+test "a copied block keeps its owner alive until the copy is released" {
+    provide { Runtime, ClassRuntime, BlockRuntime, Probe, std.Unsafe } {
+        let owner = counter(3)
+        defer owner.release()
+        let held = pooled() {
+            let center = Probe.center(Probe.center_class())
+            let name = Probe.text(Probe.text_class(), c"aion.objc.block")
+            let block = Block.on(owner.borrow(), Imp.of(Probe.count_block_imp()))
+            let token = Probe.observe_block(center, name, .None, .None, block)
+            let held = Probe.count(owner.borrow())
+            Probe.post(center, name, .None)
+            Probe.forget(center, token.any())
+            Probe.post(center, name, .None)
+            held
+        }
+        assert held > 1
+        assert Probe.count(owner.borrow()) == 1
+        assert owner.borrow().state<Counter, Tally>().read().seen == 3
+    }
+}
+
+test "a raised flag is taken once" {
+    provide { Runtime, ClassRuntime, FlagRuntime, std.Unsafe } {
+        let flag = Class.define<u32>(c"AionTestFlag", [], 0).state<u32>()
+        assert !is_raised(flag)
+        raise(flag)
+        raise(flag)
+        assert is_raised(flag)
+        assert take(flag)
+        assert !take(flag) && !is_raised(flag)
+    }
+}
+
+test "waking the main queue ends a run loop wait" {
+    provide { Runtime, MainQueueRuntime, Probe } {
+        let ran = pooled() {
+            let mode = Probe.text(Probe.text_class(), c"kCFRunLoopDefaultMode")
+            wake_main()
+            Probe.run(Probe.main_loop(Probe.loop_class()), mode, Probe.future(Probe.date_class()))
+        }
+        assert ran
+    }
+}
+
+fn enter_main() needs { Runtime } fails { OffMainThread } {
+    provide { Main.Live } { let _ = Main.seal() }
+}
+
+fn admitted() -> bool needs { Runtime } {
+    try { enter_main()?; true } catch { OffMainThread {} => false }
+}
+
+@c_fn("aion_objc_test_admit")
+pub fn admit(_: Option<std.ffi.Ptr<u8>>) -> u64 {
+    provide { Runtime } { if admitted() { 1 } else { 0 } }
+}
+
+test "only the main thread is admitted to AppKit" {
+    provide { Runtime, Probe } {
+        assert admitted()
+        let thread: u64 = 0
+        let result: u64 = 1
+        assert Probe.start(mut thread, .None, Probe.admit_imp(), .None) == 0
+        assert Probe.join(thread, mut result) == 0
+        assert result == 0
+    }
+}
