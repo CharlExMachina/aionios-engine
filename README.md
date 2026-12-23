@@ -105,7 +105,7 @@ Run `aionios profile list` in a game project. Use `aionios profile gpu --fps 60 
 Install what the tests need first.
 
 - On macOS: `brew install ffmpeg media-info`. The tests of `pkg/mac` need an unlocked session on the console.
-- On Debian 13: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libasound2-dev mesa-vulkan-drivers vulkan-validationlayers weston ffmpeg mediainfo`. The window tests need Weston 14 or later, which Ubuntu 24.04 does not have.
+- On Debian 13: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers vulkan-validationlayers weston ffmpeg mediainfo`. The window tests need Weston 14 or later, which Ubuntu 24.04 does not have.
 
 GitHub tests on Linux only, in the [checks workflow](.github/workflows/checks.yml). Before a merge, run the same commands on a Mac.
 
