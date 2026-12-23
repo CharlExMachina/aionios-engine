@@ -1,30 +1,81 @@
 # Native Metal
 
-[aion-metal](../crates/aion-metal/src/lib.rs) is the macOS presentation layer: a safe API over Metal itself through `objc2-metal`, an AppKit window whose content view is backed by a `CAMetalLayer`, EDR negotiation, the final present pass and GPU pass timing. No browser, WebView or GL context is involved. API-neutral records (timing, HDR selection, output reports, portable events, the CPU reference and pixel checks) live in [aion-present](Present.md), and games use them from there. Simulation crates never import aion-metal. Presentation consumes sealed views of a tick and may be omitted, recreated or fail.
+[aion.metal](../pkg/metal/package.blood) drives Metal from Blood: devices, buffers, textures, pipelines, passes, GPU timestamps, the present pass and the `CAMetalLayer`. The AppKit window, its player, EDR negotiation and the fatal path belong to the window sections below. No browser, WebView or GL context is involved. API-neutral records (timing, HDR selection, output reports, portable events, the CPU reference and pixel checks) live in [aion-present](Present.md), and games use them from there. Simulation code never imports aion.metal. Presentation consumes sealed views of a tick and may be omitted, recreated or fail.
 
 ## Device
 
-`device::Gpu::new` takes the system default Metal device and one command queue. There is no other API to fall back to. `Gpu::info` names the device. `device::describe(dev, &gpu)` fills the [device record](Present.md#device-record) of a dev build and takes the `aion_build::Dev` token, so production code cannot call it: the model from `sysctl hw.model`, the CPU from `sysctl machdep.cpu.brand_string`, the memory from `NSProcessInfo.physicalMemory` (always `Exact`) and the GPU from `Gpu::info`. A sysctl that returns no name gives `Unknown` with `MODEL_UNREAD` or `CPU_UNREAD`. `Gpu::timestamps` says whether the device samples the `timestamp` counter set at stage boundaries. Shaders are Metal Shading Language source compiled at run time by `Gpu::library` with relaxed math (`MTLMathMode::Relaxed`). The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with those functions or with the exponent bits. Setting a math mode needs macOS 15, and `Gpu::library` refuses to compile on older systems. No offline `metal` compiler and no shader translator is involved.
+`Gpu.open` takes the system default Metal device and makes one command queue. There is no other API to fall back to. `Gpu.info` names the device. `Gpu.describe` fills the [device record](Present.md#device-record): the model from `sysctl hw.model`, the CPU from `sysctl machdep.cpu.brand_string`, the memory from `NSProcessInfo.physicalMemory` (always `Exact`) and the GPU from `Gpu.info`. A sysctl that returns no name gives `Unknown` with the sysctl's name in the reason.
 
-A live player observes Metal disconnect and removal requests by device registry ID. A loss wakes the event pump and blocks presentation from that device. Seal the session when `Player::device_lost` becomes true. `Player::replace_gpu` detaches the display link and acquisition queue and selects another connected GPU. Reconfigure the window, compositor and scene resources before drawing the sealed view. Only a new submission for that session epoch can unlock the resume control. With no replacement, keep the session frozen and use the native window for status and quit. Offscreen hosts do not register for device notifications.
+A live player observes Metal disconnect and removal requests by device registry ID. A loss wakes the event pump and blocks presentation from that device. Seal the session when the player reports the loss. `Gpu.replacement` opens another connected GPU, or fails when there is none. Reconfigure the window, compositor and scene resources before drawing the sealed view. Only a new submission for that session epoch can unlock the resume control. With no replacement, keep the session frozen and use the native window for status and quit. Offscreen hosts do not register for device notifications.
 
-Resources are created from the `Gpu` and belong to it. Every buffer, texture, sampler, library, pipeline, encoder and drawable records the `Gpu` that made it, and using it with another `Gpu`, whose command queue is not ordered with its own, is an error. Resources are cheap to clone:
+Every `Gpu`, buffer, texture, sampler, library, pipeline, encoder and drawable is a linear value. A program that forgets to release one, releases it twice or uses it afterwards does not compile. Each value records the `Gpu` that made it, and using it with another `Gpu`, whose command queue is not ordered with its own, is an error.
 
-- `buffer` and `buffer_with` make private-storage buffers. Sizes, write offsets and write lengths are multiples of 4, so `buffer_with` takes whole words. A size above the device's `maxBufferLength` is refused.
-- `texture` makes a private 2D texture from a `TextureDesc` (size, `format::Format`, mip levels, 1 or 4 samples) that can be sampled and rendered to. Shapes outside 1 to 16384 pixels, other sample counts or more levels than the size allows are refused before Metal sees them.
-- `sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
-- `index_buffer` makes an immutable buffer of `u32` indices for a stated vertex count. Every index is checked against that count before upload, and nothing writes the buffer afterwards.
-- `render_pipeline` builds a pipeline from a `PipelineDesc`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Blend::Normal` is straight alpha, `Blend::Premultiplied` premultiplied), an optional `Depth32Float` test (less-or-equal, with or without writes), the sample count, back-face culling with counter-clockwise front faces and the vertex function's streams: the buffer slots it reads once per vertex or once per instance (`Rate`). `compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread. Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, depth, array or writable texture, is refused.
+All calls to Metal go through one private service in [native.blood](../pkg/metal/native.blood). The package lists its symbols in its manifest, uses no `std.Unsafe` and hands out no raw object except the layer, the device and the drawable that the window package needs.
 
-New buffers read as zero. Every mip level of a new color texture is cleared to transparent black, all four components zero, so an unwritten overlay composites as nothing. `write` and `write_texture` copy bytes into a staging buffer at once and apply them on the GPU before the next submitted command buffer, so a write is ordered after all earlier submissions and before all later ones, whenever its encoder was created. A write whose range runs past its buffer, computed without overflow, is refused, and so is one that would grow the pending staging bytes past `maxBufferLength`. `write_texture` fills one whole mip level with tightly packed rows. When `submit` cannot allocate the staging buffer or a command buffer for the pending writes, it fails and keeps them for the next submission. `Gpu::pending` is the number of staged bytes waiting for the next submission, so a host can check that work it skips (an occluded frame) stages nothing. The `Completion` of the submitted work also covers the command buffer that applied its writes, so a failed upload fails the work that depends on it.
+## Shaders and pipelines
 
-`Gpu::encoder` starts a command buffer. `Encoder::render` opens a pass from a `Pass`: one color `Target` (a color texture, an optional resolve texture of the same size and format for a multisampled target, clear or keep, store or not), an optional depth texture of the target's size and sample count that is cleared to 1 and not stored, and optional `timing::Timestamps`. The pass binds a pipeline whose format, sample count and depth match the pass, buffers at word-aligned offsets inside the buffer, single-sample color textures and samplers by Metal index, sets a viewport with a matching scissor inside the target and draws triangles, from an `IndexBuffer` or not. Vertex data is fetched by the shaders from buffers, so there are no vertex descriptors. `Encoder::compute` dispatches a kernel over an exact grid of threads in threadgroups the kernel accepts. `Encoder::fill` sets a buffer's leading whole words.
+Shaders are written in Blood and translated by `aion.shade`. `Gpu.library` compiles the Metal Shading Language text at run time with relaxed math (`MTLMathMode.relaxed`). The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with the exponent bits.
 
-Every draw and dispatch is checked before Metal sees it. A pipeline is bound, and every buffer, texture and sampler slot its functions use is bound. Each bound buffer offset is a multiple of the slot's alignment, and the bytes from the offset to the end of the buffer hold the slot's element, or for a stream one element per vertex, instance or grid thread of this draw or dispatch. An indexed draw counts the vertices its index buffer was checked against. A pass guard dropped without running its `Drop`, by `std::mem::forget`, leaves the encoder marked open: no other pass, copy, fill or submission of that encoder starts, and dropping the encoder ends the Metal encoder.
+`Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
 
-`Gpu::host` allocates shared memory for readback. `read_buffer` and `read_texture` copy into a host buffer that the returned `Readback` borrows, so it is reused from copy to copy and nothing else touches it meanwhile. `Readback::bytes` waits for the command buffer, fails when it failed, and then lends the copied bytes. `Gpu::submit` returns a `Completion` that reports `Running`, `Done` or `Failed` and can wait. `Gpu::wait` blocks until all submitted work finishes and is for capture, tests and teardown only.
+Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, depth, array or writable texture, is refused.
 
-A stream access indexes its slot by `vertex_id`, `instance_id` or the thread's position in the grid, row by row. Any other access to a buffer reads a fixed element. Bounding other variable-length accesses, such as a joint index into a palette, is the shader's and its data's contract: the game validates such data once when it loads.
+`Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
+
+## Buffers
+
+A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it with zeros, `Gpu.buffer` copies a slice into it, and `Gpu.buffer_of` copies a slice of one element type into a buffer of another, such as rows into a uniform struct. Sizes and write offsets are multiples of 4 bytes. A size above the device's `maxBufferLength` is refused. `Gpu.indices` makes an immutable buffer of `u32` indices for a stated vertex count and checks every index against that count.
+
+`Buffer.write` changes the contents at once. When the GPU may still read them, the write goes to another copy of the buffer, and the bytes outside the written range come along. A draw therefore sees the contents as they were when it bound the buffer. A buffer keeps as many copies as there are frames in flight, and no more. `Gpu.encode` borrows the `Gpu` while its body runs, so write the frame's buffers before you encode it.
+
+`Buffer.read` copies bytes back. Reading a buffer that submitted work still uses is an error, and so is touching a buffer that a kernel may still write. Call `Gpu.wait` on that work first.
+
+## Textures
+
+`Gpu.texture` makes a private 2D texture from a `Shape` (size, format, mip levels, 1 or 4 samples). Every level starts as transparent black, so an unwritten overlay composites as nothing. Shapes outside 1 to 16384 pixels, other sample counts and more levels than the size allows are refused before Metal sees them.
+
+`Gpu.upload` makes a private texture from pixels. Its body calls `Upload.rows` until every row of every level is written. A row left unwritten is an error and makes no texture. The rows go straight into one staging buffer, a render pass draws them into the texture, and the staging buffer is freed when that pass completes. A caller can decode an image a few rows at a time and never hold it whole. The pass keeps every number and both infinities of a half-float texture. A NaN arrives as a NaN, but its payload may change.
+
+`Gpu.transient` makes a 4x multisampled color target and `Gpu.depth` a depth target. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
+
+## Passes
+
+`Gpu.encode` opens an encoder, runs its body and submits the work. When the body fails, the encoder is discarded and nothing reaches the GPU. `Gpu.encoder`, `Gpu.submit` and `Gpu.discard` are the same steps apart. An encoder that is neither submitted nor discarded does not compile.
+
+`Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve four samples into a single-sample texture of the same size and format.
+
+The body binds a pipeline whose format, sample count and depth match the pass, buffers by element, single-sample color textures and samplers by slot. It can set a viewport with a matching scissor inside the target. It draws triangles, from `Indices` or not. Vertex data is fetched by the shaders from buffers, so there are no vertex descriptors. `Encoder.compute` dispatches a kernel over an exact grid of threads in threadgroups the kernel accepts. `Encoder.read` copies a texture into a buffer.
+
+A slot number is a type with a range, `Slot` below 31 and `SamplerSlot` below 16, so a literal outside the range does not compile. Every draw and dispatch is checked before Metal sees it. A pipeline is bound, and every buffer, texture and sampler slot its functions use is bound. Each bound buffer offset is a multiple of the slot's alignment. The bytes from the offset to the end of the buffer hold the slot's element, or for a stream one element per vertex, instance or grid thread. An indexed draw counts the vertices its indices were checked against.
+
+A stream access indexes its slot by the vertex index, the instance index or the thread's position in the grid, row by row. Any other access to a buffer reads a fixed element. Bounding other variable-length accesses, such as a joint index into a palette, is the shader's and its data's contract: the game validates such data once when it loads.
+
+A submission returns a `Ticket`. `Gpu.progress` reports `Running`, `Done` or `Failed` for it, and `Gpu.wait` blocks until it completes and fails when it failed. `Gpu.finish` waits for all earlier work. Waiting is for uploads, captures, tests and teardown, never for the interactive loop. Work that nobody asks about is forgotten once it completes.
+
+A frame that writes buffers, draws and dispatches allocates no heap memory. A test holds it to that.
+
+## Memory
+
+A Metal process pays for the driver before it pays for the game. On an Apple M4 Max with macOS 27.2, the first completed render pass adds about 228 MiB to the process's footprint, whatever its size. The first blit or compute dispatch adds about 160 MiB more. The process cannot free either while it keeps drawing.
+
+The rest is up to the game:
+
+- Draw with `transient` and `depth` targets. At 3456 by 2234, a stored 4x half-float target costs about 250 MB. A transient one costs nothing.
+- Upload with `Gpu.upload` and `Buffer.write`. Neither uses the blit engine. `Encoder.read` does, so keep it out of play.
+- Dispatch compute only when it saves more than the memory it costs.
+
+`aion.metal_measure` runs a frame of that size with a 4096 by 4096 texture. Its peak footprint is about 480 MB, and it is the same after 120 frames as after 3000.
+
+```sh
+blood build --release aion.metal_measure.main -o target/metal_measure
+/usr/bin/time -l target/metal_measure memory
+```
+
+## Layer
+
+`Layer.new` makes a `CAMetalLayer` for the window package to attach. `Layer.configure` sets its device, size, format, color space and EDR flag from a `Surface`. `Layer.next_drawable` blocks for the next `Drawable` and says why when the layer gives none. A player that acquires drawables on its own thread calls `acquire` there and hands the result to `Layer.adopt`, which drops a drawable whose size or format is out of date. `Gpu.present` takes the drawable, so it is presented once.
+
+`Offscreen` gives the same frames without a layer: one texture of the configured `Surface`, one live frame at a time, and each new frame waits for the work of the last one.
 
 ## Window
 
@@ -107,17 +158,37 @@ AppKit reports modifier keys only as `flagsChanged` events carrying the changed 
 
 ## Present pass
 
-`present::PresentPass` is the final output transform. The scene is relative linear Rec.709 light where 1.0 is reference white, in an RGBA16Float texture of the drawable's size. An optional sRGB-encoded overlay of the same size, with straight or premultiplied alpha (`aion_present::Overlay`), is composited in linear light. Without an overlay the pass binds a parameter record with compositing off, so the scene reaches the display unchanged. The shader tests each channel's exponent bits and maps NaN and both infinities to 0 before it clamps negative light to 0, so neither reaches the display. For SDR the pass writes sRGB codes. For EDR it writes extended linear sRGB with the shared-gain shoulder from `aion-color` up to the negotiated peak. The shader is [present.metal](../crates/aion-metal/src/present.metal). `PresentPass::draw` draws into a drawable or any single-sample texture of the output format, and refuses a scene or overlay whose size differs from the target's. `present::read` copies a single-sample texture back to the CPU and blocks. It is for offline capture and verification, never the interactive loop.
+`Gpu.present_pass` builds the final output transform. The scene is relative linear Rec.709 light where 1.0 is reference white, in an RGBA16Float texture of the drawable's size. An optional sRGB-encoded overlay of the same size, with straight or premultiplied alpha (`aion.present.Overlay`), is composited in linear light. Without an overlay the scene reaches the display unchanged. The shader tests each channel's exponent bits and maps NaN and both infinities to 0 before it clamps negative light to 0, so neither reaches the display.
+
+For `Signal.Standard` the pass writes sRGB codes. For `Signal.Extended` it writes extended linear sRGB with the shared-gain shoulder from `aion.color` up to the negotiated peak. The shader is written in Blood and belongs to `aion.shade`. `PresentPass.draw` draws into a drawable or any single-sample texture of the output format, and refuses a scene or overlay whose size differs from the target's. `PresentPass.configure` changes the signal and the overlay when the display is negotiated again. `Gpu.read` copies a single-sample texture back to the CPU and blocks. It is for offline capture and verification, never the interactive loop.
 
 ## Timing
 
-`timing::GpuTimer` records GPU pass timestamps without stalling the frame loop. `GpuTimer::new` returns a `timing::Off` reason instead of a timer when the device lacks stage-boundary timestamps (`Unsupported`), the pass count is zero or above `MAX_PASSES` (`Passes`) or Metal refuses a counter sample buffer (`Allocation`); the caller records it and draws untimed. Each frame takes one of 16 counter sample buffers. A burst of eleven present submissions can precede the first readback on a ProMotion display, and 16 slots bound that backlog. When no slot is free, `begin` returns false and the frame is skipped. `pass` lends `Timestamps` for one render pass. A pair of samples, the start of the pass's vertex stage and the end of its fragment stage, is registered only when `Encoder::render` attaches it to a pass Metal accepted, together with that encoder's command buffer, so a frame split over several submissions (`finish_isolated_pass`) tracks every one. A pass beyond the declared count gets no timestamps and marks its frame incomplete. `resolve` closes the frame. Calling `begin` again without `resolve` abandons the open frame. A slot is free again only after every command buffer that wrote to it has completed, failed or been dropped without a commit. Counters are read on the CPU only then, because Metal's end-of-fragment counter can still hold the previous sample when read inside the same command buffer. `collect_with` reports every frame whose command buffers all completed, even when several finish between polls, and reads only the pairs that frame registered, so a reused slot never reports an older sample. A frame with a failed or dropped command buffer, or an abandoned frame, is never reported, so a missing frame ID is a gap. A sample with all bits set (`MTLCounterErrorValue`) gives its pass no interval and the frame an invalid counter. Timestamps are nanoseconds on Apple GPUs; Intel GPUs tick every 83.333 ns. `drain` waits for the GPU and is for tests and capture teardown. `finish_isolated_pass` submits one pass at a time for diagnostics, so no other pass's work overlaps its interval. It is not a frame-pacing benchmark. `examples/timing.rs` checks that a known fragment load is measured. See [Profiling](Profiling.md#native-metal) for how a player uses the records.
+`GpuTimer` records GPU pass timestamps without stalling the frame loop. `Gpu.timer` fails with an `Off` reason when the device lacks stage-boundary timestamps (`Unsupported`), the pass count is zero or above `MAX_PASSES` (`Passes`) or Metal refuses a counter sample buffer (`Allocation`). The caller records `Off.message` and draws untimed.
+
+Each frame takes one of 16 counter sample buffers. A burst of eleven present submissions can precede the first readback on a ProMotion display, and 16 slots bound that backlog. When no slot is free, `begin` returns false and the frame is skipped. `pass` gives the timestamps for one render pass: the start of its vertex stage and the end of its fragment stage. It also records the encoder that will write them, so a frame split over several submissions tracks every one. A pass beyond the declared count gets no timestamps and marks its frame incomplete. `resolve` closes the frame. Calling `begin` again without `resolve` abandons the open frame.
+
+A slot is free again only after every submission that wrote to it has completed, failed or been discarded. Counters are read on the CPU only then, because Metal's end-of-fragment counter can still hold the previous sample when read inside the same command buffer. `collect` reports every frame whose submissions all completed, even when several finish between polls, and reads only the pairs that frame registered, so a reused slot never reports an older sample. A frame with a failed or discarded submission, or an abandoned frame, is never reported, so a missing frame ID is a gap. A sample with all bits set (`MTLCounterErrorValue`) gives its pass no interval and the frame an invalid counter. Timestamps are nanoseconds on Apple GPUs. Intel GPUs tick every 83.333 ns.
+
+`drain` waits for the GPU and is for tests and capture teardown. To keep other work out of a pass's interval, encode that pass alone and wait for its ticket. That is a diagnostic, not a frame-pacing benchmark. See [Profiling](Profiling.md#native-metal) for how a player uses the records.
 
 ## Verification
+
+```sh
+blood test -k aion.metal
+blood run --release aion.metal_measure.main -- timing
+blood run --release aion.metal_measure.main -- cost
+```
+
+The tests need a Mac and open no window. The timer's slot rules are tested with injected submission states and counter memory: an earlier failed or discarded submission before a final success, a reused slot, an abandoned frame, a failed counter and a full ring. The test that reads real timestamps needs stage-boundary sampling. On a device without it, the test checks the `Off` reason.
+
+`aion.metal_measure` draws a mesh, sprites, a compute kernel and every present signal. Its test holds the digest of each image to the one recorded on an Apple M4 Max. On another GPU, whose rounding may differ, it checks that a second run draws the same bytes. `timing` checks that the timer sees a known fragment load. `cost` reports the CPU time and the heap allocations of a frame.
+
+The window tests run with the Rust crate:
 
 ```sh
 cargo test --locked -p aion-metal
 cargo check --locked --target aarch64-apple-darwin -p aion-metal -p aion-input --all-features --all-targets
 ```
 
-On Linux the display selection, configuration, format, key-code and modifier tests run. These run only on a Mac: the `appkit` test target (opens a small window), the `offscreen`, `fatal` and `alert` tests (open none), the `render` test, the device, encoder and timer unit tests. The timer's slot rules are tested with injected command buffer states and counter memory: an earlier failed or dropped submission before a final success, a reused slot, an abandoned frame, a failed counter and a full ring. `timing_is_off_with_a_reason` checks the `Off` reasons. `metal_timestamps_cover_split_submissions_and_a_full_ring` needs stage-boundary timestamps; on a device without them it prints that the run was unsupported and checks nothing.
+On Linux the display selection, configuration, format, key-code and modifier tests run. These run only on a Mac: the `appkit` test target (opens a small window) and the `offscreen`, `fatal` and `alert` tests (open none).
