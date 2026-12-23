@@ -1,0 +1,129 @@
+namespace aion.fatal
+
+const CLAIM: str = "aionios-fatal-alert 1"
+const OWNER: str = "aionios-fatal-notice 1"
+const CLAIMED: str = "aionios-alert-"
+const STAGED: str = "aionios-notice-"
+const OWNED: str = ".owner"
+const UNLAUNCHED: str = "0000000000"
+
+linear struct Stake { path: str, file: std.os.Fd, slot: u64 }
+
+linear struct Stage { owner: Stake, dir: str }
+
+fn padded(number: u64, width: u64) -> str {
+    let digits = ""
+    std.text.push_pad_start(mut digits, "$number", width, std.text.Char('0'))
+    digits
+}
+
+fn Stake.settle(stake: Stake, launched: Option<u32>) -> bool needs { std.sys.Fs } {
+    let .Some(pid) = launched else {
+        let _ = discard(stake.path)
+        return false
+    }
+    let written = try std.sys.Fs.write_at(stake.file, stake.slot, padded(pid.to_u64(), UNLAUNCHED.len()))
+    let _ = written.is_ok()
+    true
+}
+
+fn Stake.release(move stake: Stake) needs { std.sys.Fs } {
+    let Stake { path: _, file, slot: _ } = stake
+    let unlocked = try std.sys.Fs.lock(file, .Unlock)
+    let _ = unlocked.is_ok()
+    std.sys.Fs.close_quiet(move file)
+}
+
+fn stake(path: str, mark: str, payload: str) -> Stake needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | O_EXLOCK
+    let file = std.os.open(path, flags, 0o600) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    errdefer std.sys.Fs.close_quiet(move file)
+    errdefer discard(path)
+    std.sys.Fs.write_all(file, "$mark\n$UNLAUNCHED\n$payload")?
+    Stake { path: path.clone(), file, slot: mark.len() + 1 }
+}
+
+fn nonce() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    std.text.to_hex(bytes)
+}
+
+fn addressed(recipient: std.sys.FileId) -> str { "${recipient.dev}:${recipient.low}" }
+
+fn claim(dir: str, recipient: std.sys.FileId, notice: Notice) -> Stake needs {
+    std.os.Libc, std.sys.Fs, std.sys.Random,
+} fails { std.sys.IoError } {
+    let payload = "${addressed(recipient)}\n${notice.title}\0${notice.reveal ?? ""}\0${notice.body}"
+    stake(std.path.join(dir, "$CLAIMED${nonce()?}"), CLAIM, payload)?
+}
+
+fn owner_of(stage: str) -> str { "$stage$OWNED" }
+
+fn staged(dir: str) -> Stage needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let stage = std.path.join(dir, "$STAGED${nonce()?}")
+    Stage { owner: stake(owner_of(stage), OWNER, "")?, dir: stage }
+}
+
+fn is_nonce(text: str) -> bool {
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if !is_digit(byte) && !(byte >= 'a' && byte <= 'f') { return false }
+    }
+    text.len() == 32
+}
+
+fn nonce_in(name: str, prefix: str, suffix: str) -> Option<str> {
+    if !name.starts_with(prefix) || !name.ends_with(suffix) { return .None }
+    if name.len() < prefix.len() + suffix.len() { return .None }
+    let nonce = name[prefix.len()..name.len() - suffix.len()]
+    if is_nonce(nonce) { .Some(nonce.clone()) } else { .None }
+}
+
+fn claimed(path: str, own: std.sys.FileId) -> Option<Notice> needs { std.sys.Fs } {
+    let _ = nonce_in(file_name(path)?.to_owned(), CLAIMED, "")?
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let lines = text?.splitn("\n", 4)
+    if lines.len() != 4 || lines[0] != CLAIM || lines[2] != addressed(own) { return .None }
+    let fields = lines[3].splitn("\0", 3)
+    if fields.len() != 3 || !discard(path) { return .None }
+    let reveal: Option<str> = if fields[1].len() == 0 { .None } else { .Some(fields[1].clone()) }
+    .Some(Notice { title: fields[0].clone(), body: fields[2].clone(), reveal })
+}
+
+fn recorded(file: std.os.Fd, mark: str) -> Option<u32> needs { std.sys.Fs } {
+    let pid: Option<str> = try {
+        let head = std.sys.Fs.read_exact_at(file, 0, mark.len() + UNLAUNCHED.len() + 2)?
+        std.bytes.to_str(head)?.strip_prefix("$mark\n")?.strip_suffix("\n")?
+    }
+    pid_named(pid?)
+}
+
+fn alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    try { std.sys.Process.kill(pid.to_u64(), 0)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
+}
+
+fn sweep_one(path: str, mark: str, stage: Option<str>) needs { std.sys.Fs, std.sys.Process } {
+    let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move file)
+    if !try_lock(file) { return }
+    let .Some(pid) = recorded(file, mark) else { return }
+    if alive(pid) { return }
+    if stage is .Some(tree) { clear(tree) }
+    let _ = discard(path)
+}
+
+fn clear(tree: str) needs { std.sys.Fs } {
+    let removed = try std.sys.Fs.remove_tree(tree)
+    let _ = removed.is_ok()
+}
+
+fn sweep(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    for name in files_in(dir) {
+        let path = std.path.join(dir, name)
+        if nonce_in(name, CLAIMED, "") is .Some(_) { sweep_one(path, CLAIM, .None) }
+        if nonce_in(name, STAGED, OWNED) is .Some(nonce) {
+            sweep_one(path, OWNER, .Some(std.path.join(dir, "$STAGED$nonce")))
+        }
+    }
+}
