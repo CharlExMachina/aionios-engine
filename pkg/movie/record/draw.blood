@@ -48,11 +48,37 @@ priv fn Reel.check(r: Reel, i: u64, item: aion.capture.Picture) fails { aion.cap
     )?
 }
 
-priv fn Reel.check_light(mut r: Reel, i: u64, item: aion.capture.Picture, raster: [u8]) fails { aion.capture.Refused } {
-    check_p010(raster)?
+struct Pour {
+    at: u64,
+    seal: std.hash.Blake3,
+    index: u64,
+    tick: u64,
+}
+
+priv fn Pour.run(mut p: Pour, end: u64, mut player: Worker, mut encoding: Worker, sound: |u64, [u8]| -> bool) fails { aion.capture.Refused } {
+    while p.at < end {
+        let piece = player.piece(end - p.at) catch { cause => fail within("short raster frame ${p.index} at tick ${p.tick}", cause) }
+        require(sound(p.at, piece), "invalid P010 alignment or limited-range codes")?
+        p.seal.update(piece)
+        encoding.write(piece) catch { cause => fail within("encoder rejected frame ${p.index}", cause) }
+        p.at += piece.len()
+    }
+}
+
+priv fn Reel.linear(mut r: Reel, i: u64, item: aion.capture.Picture, mut pour: Pour, mut player: Worker, mut encoding: Worker) fails { aion.capture.Refused } {
     let .Some(linear) = item.linear else { fail refuse("missing linear HDR reference") }
     require(linear.index == i, "wrong linear reference frame")?
-    linear.check_plane(raster, r.settings.width, r.settings.height)?
+    let seen = linear.witness(.P010, r.settings.width, r.settings.height)?
+    let luma = r.bytes / 3 * 2
+    pour.run(luma, mut player, mut encoding) { at, piece =>
+        seen.see(at, piece)
+        limited(piece, LUMA_TOP)
+    }?
+    pour.run(r.bytes, mut player, mut encoding) { at, piece =>
+        seen.see(at, piece)
+        limited(piece, CHROMA_TOP)
+    }?
+    linear.check_source(seen)?
     r.sample_lines.push_str(std.json.encode(linear))
     r.sample_lines.push_byte(10)
 }
@@ -66,12 +92,15 @@ priv fn Reel.draw(mut r: Reel, i: u64, mut player: Worker, mut encoding: Worker)
         .Interpolated => { r.counts.interpolated += 1 },
         .Held => { r.counts.held += 1 },
     }
-    let raster = player.frame(r.bytes) catch { cause => fail within("short raster frame $i at tick ${item.tick}", cause) }
+    let pour = Pour { at: 0, seal: std.hash.Blake3.new(), index: i, tick: item.tick }
     let hdr = r.settings.hdr()
-    if hdr { r.check_light(i, item, raster)? }
-    let hash = std.enc.hex_32(std.hash.blake3(raster))
+    if hdr {
+        r.linear(i, item, mut pour, mut player, mut encoding)?
+    } else {
+        pour.run(r.bytes, mut player, mut encoding) { _, _ => true }?
+    }
+    let hash = std.enc.hex_32(pour.seal.finish())
     require(hash == item.hash, "picture digest mismatch at frame $i")?
-    encoding.write(raster) catch { cause => fail within("encoder rejected frame $i", cause) }
     let frame = aion.capture.Frame {
         index: i,
         tick: item.tick,

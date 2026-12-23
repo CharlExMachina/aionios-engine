@@ -15,6 +15,7 @@ test "workers report their exit and their output" {
         assert reason(try execute(shell("exit 3"))) == "sh exited with exit status: 3. See diagnostics on stderr"
         assert output(shell("printf ready"), 5)?.view_of() == b"ready"
         assert reason(try output(shell("printf toolong"), 5)) == "sh exceeded its 5-byte response limit"
+        execute(shell("printf unread"))?
         assert reason(try execute(tool("aionios-no-such-tool", [], ""))) == "cannot start aionios-no-such-tool. Check the project setup and PATH: No such file or directory"
     }
 }
@@ -46,5 +47,80 @@ test "unsealed records are refused" {
             assert (try closed(move worker, move said)).is_err()
         }
         assert reason(try decoded<std.json.Value>(b"{\"error\":\"no GPU\"}\n")) == "player: no GPU"
+    }
+}
+
+fn echoed(mut worker: Worker, started: std.sync.Channel<u64>) fails { aion.capture.Refused } {
+    worker.send<u64>(7)?
+    assert worker.line(8)? == b"7\n"
+    let _ = started.try_send(1)
+    let _ = worker.line(8)?
+}
+
+fn lingered(started: std.sync.Channel<u64>, said: std.sync.Mutex<Vec<str>>) needs { std.sys.Process } {
+    let begun = try asked(shell("echo up; kill -STOP $$$$"))
+    let worker = match move begun {
+        .Ok(worker) => worker,
+        .Err(_) => { assert false },
+    }
+    let up = try greeted(mut worker)
+    let _ = started.try_send(1)
+    let ended = reason(try closed(move worker, move up))
+    said.with { mut lines => lines.push(ended.clone()) }
+}
+
+fn greeted(mut worker: Worker) fails { aion.capture.Refused } { require(worker.line(8)? == b"up\n", "not up")? }
+
+test "cancelling ends the wait for a worker that does not leave" {
+    provide { std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let started: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        let said: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        scope {
+            let job = fork { lingered(started, said) }
+            let begun = try started.recv()
+            std.tasks.Task.cancel(move job)
+            assert begun == .Ok(1)
+        }
+        std.sync.Channel.release(move started)
+        assert std.sync.Mutex.into_inner(move said) == [CANCELLED]
+    }
+}
+
+fn held_up(started: std.sync.Channel<u64>, said: std.sync.Mutex<Vec<str>>) needs { std.sys.Process } {
+    let begun = try asked(tool("cat", [], ""))
+    let worker = match move begun {
+        .Ok(worker) => worker,
+        .Err(_) => { assert false },
+    }
+    let done = try echoed(mut worker, started)
+    let blocked = reason(try closed(move worker, move done))
+    let refused = reason(try execute(shell("exit 0")))
+    said.with { mut lines =>
+        lines.push(blocked.clone())
+        lines.push(refused.clone())
+    }
+}
+
+test "cancelling kills a live worker, starts no other and leaves the next capture free" {
+    provide { std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let started: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        let said: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        scope {
+            let job = fork { held_up(started, said) }
+            let begun = try started.recv()
+            std.tasks.Task.cancel(move job)
+            assert begun == .Ok(1)
+        }
+        std.sync.Channel.release(move started)
+        assert std.sync.Mutex.into_inner(move said) == [CANCELLED, CANCELLED]
+        execute(shell("exit 0"))?
+    }
+}
+
+test "owner ids that signal a group or init are refused" {
+    provide { std.sys.SystemProcess } {
+        for id in [0u64, 1, 4_294_967_295, std.u64.MAX] {
+            assert reason(try interrupt(id)) == "$id is not a process ID that can be signalled"
+        }
     }
 }
