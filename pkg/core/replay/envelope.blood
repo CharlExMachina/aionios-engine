@@ -1,0 +1,101 @@
+namespace aion.core
+
+const PREFIX: u64 = 10
+
+pub struct Envelope {
+    priv identity: Identity
+    priv start: u64
+    priv ticks: u64
+    priv payload: [u8]
+}
+
+pub fn Envelope.open(bytes: [u8]) -> Envelope from { bytes } fails { Error } {
+    let size = bytes.len()
+    if size > MAX_FILE_BYTES || size < PREFIX + Digest.LEN || !bytes.starts_with(MAGIC) {
+        fail .BadFile("size or schema")
+    }
+    let end = size - Digest.LEN
+    if bytes[end..] != Digest.of(bytes[..end]).bytes { fail .BadFile("checksum mismatch") }
+    let length = bytes[8].to_u64() | (bytes[9].to_u64() << 8)
+    if length > MAX_HEADER || length > end - PREFIX { fail .BadFile("header size") }
+    let header = bytes[PREFIX..PREFIX + length]
+    let r = reader(header)
+    let identity: Identity = unpack(header, mut r)?
+    let start: u64 = unpack(header, mut r)?
+    let ticks: u64 = unpack(header, mut r)?
+    if ticks > MAX_TICKS || start > std.u64.MAX - ticks { fail .BadFile("invalid tick count") }
+    if r.at != length || !is_valid(identity) { fail .BadFile("invalid scene identity") }
+    Envelope { identity, start, ticks, payload: bytes[PREFIX + length..end] }
+}
+
+@inline
+pub fn Envelope.start(e: Envelope) -> u64 { e.start }
+
+@inline
+pub fn Envelope.end(e: Envelope) -> u64 { e.start + e.ticks }
+
+@inline
+pub fn Envelope.identity(e: Envelope) -> view Identity { e.identity }
+
+priv fn Envelope.marks(e: Envelope, mut r: bind.Reader) -> [u8] from { e } fails { Error } {
+    let count: u64 = unpack(e.payload, mut r)?
+    let from = r.at
+    if count != e.ticks + 1 || count > (e.payload.len() - from) / Digest.LEN {
+        fail .BadFile("invalid digest count")
+    }
+    r.at = from + count * Digest.LEN
+    e.payload[from..r.at]
+}
+
+pub fn Envelope.digest(e: Envelope, tick: u64) -> Digest fails { Error } {
+    let r = reader(e.payload)
+    let marks = e.marks(mut r)?
+    if tick < e.start || tick > e.end() { fail .BadFile("digest outside recording") }
+    let at = bind.reader_with_budget((tick - e.start) * Digest.LEN, 0, 0)
+    unpack(marks, mut at)?
+}
+
+pub fn Envelope.decode<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E>(e: Envelope, scene: Scene<G>) -> Recording<S, C> fails { Error } {
+    check_identity(e.identity, scene.identity)?
+    let payload = e.payload
+    let r = reader(payload)
+    let out: Recording<S, C> = Recording.empty(e.identity.clone(), e.start, e.ticks)
+    push_bytes(mut out.marks, e.marks(mut r)?)
+    out.read_point(0, payload, mut r)?
+    let batches: u64 = unpack(payload, mut r)?
+    if batches > e.ticks { fail .BadFile("too many batches") }
+    for _ in 0..batches {
+        let tick: u64 = unpack(payload, mut r)?
+        let count: u64 = unpack(payload, mut r)?
+        if count > MAX_COMMANDS - out.tape.commands.len() { fail .BadFile("command limit") }
+        if count == 0 || tick <= out.tape.last_tick() || tick > e.ticks { fail .InputOrder(tick) }
+        for _ in 0..count { out.tape.commands.push(unpack(payload, mut r)?) }
+        out.tape.batches.push(Batch { tick, end: out.tape.commands.len() })
+    }
+    let saves: u64 = unpack(payload, mut r)?
+    if saves > e.ticks || saves > (payload.len() - r.at) / 33 { fail .BadFile("checkpoint count") }
+    let previous: u64 = 0
+    for _ in 0..saves {
+        let offset: u64 = unpack(payload, mut r)?
+        if offset <= previous || offset > e.ticks { fail .BadFile("checkpoint order") }
+        out.read_point(offset, payload, mut r)?
+        previous = offset
+    }
+    if r.at != payload.len() { fail .BadFile("trailing data") }
+    let sealer = Sealer.new(out.identity)
+    for point in 0..out.points.len() { out.check_seal(point, mut sealer)? }
+    out
+}
+
+priv fn Recording.read_point<S: bind.Pack, C>(
+    mut out: Recording<S, C>,
+    offset: u64,
+    payload: [u8],
+    mut r: bind.Reader,
+) fails { Error } {
+    let from = r.at
+    let _: S = unpack(payload, mut r)?
+    let end = r.at
+    let seal: Digest = unpack(payload, mut r)?
+    out.push_point(offset, payload[from..end], seal)
+}
