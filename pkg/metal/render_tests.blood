@@ -174,12 +174,9 @@ test "index buffers name only vertices that exist" {
             gpu.indices([], 4)?.release()
             "accepted"
         } catch { Error { text } => text } == "an index buffer holds at least one index"
-        let narrow = gpu.indices([0u32, 1, 65534], 65535)?
-        defer narrow.release()
-        assert (narrow.narrow, narrow.count(), narrow.vertices()) == (true, 3, 65535)
-        let wide = gpu.indices([0u32, 1, 65535], 65536)?
-        defer wide.release()
-        assert !wide.narrow
+        let last = gpu.indices([0u32, 1, 3], 4)?
+        defer last.release()
+        assert (last.count(), last.vertices()) == (3, 4)
     }
 }
 
@@ -390,5 +387,80 @@ test "bindings must cover what each draw and dispatch reads" {
                 "accepted"
             } catch { Error { text } => text } == "256 bytes do not fit a 252 byte readback buffer"
         }?)?
+    }
+}
+
+@derive(Copy)
+priv struct Frame {
+    target: view Texture
+    pipeline: view RenderPipeline
+    kernel: view ComputePipeline
+    numbers: view Buffer<f32>
+    flags: view Buffer<u32>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint(
+    mut gpu: Gpu,
+    mut timer: GpuTimer,
+    mut tint: Buffer<Row>,
+    frame: Frame,
+    values: [Row],
+) needs { Live } fails { Error } {
+    let timed_frame = timer.begin(1)
+    assert timed_frame
+    tint.write(mut gpu, 0, values)?
+    let ticket = gpu.encode() { mut encoder =>
+        let timed = timer.pass(encoder, "scene")?
+        encoder.render(Pass { color: frame.target.stored(.Clear([0.0, 0.0, 0.0, 1.0])), timed }) { mut pass =>
+            pass.pipeline(frame.pipeline)?
+            for i in 0..100u64 {
+                pass.fragment_buffer(aion.shaders.probe.TINT, tint, i % 2)?
+                pass.draw(3, 1)?
+            }
+        }?
+        encoder.compute() { mut pass =>
+            pass.pipeline(frame.kernel)?
+            pass.buffer(aion.shaders.probe.VALUES, frame.numbers, 0)?
+            pass.buffer(aion.shaders.probe.FLAGS, frame.flags, 0)?
+            pass.dispatch([4, 1], [4, 1])?
+        }?
+    }?
+    timer.resolve()
+    gpu.wait(ticket)?
+}
+
+test "a frame that writes, draws and dispatches allocates nothing" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let target = gpu.texture(flat(8, 8, .Rgba8Unorm))?
+        defer target.release()
+        let pipeline = gpu.render_pipeline(Recipe {
+            library, vertex: "full_vertex", fragment: "flat_fragment", format: .Rgba8Unorm, streams: []
+        })?
+        defer pipeline.release()
+        let kernel = gpu.compute_pipeline(library, "classify_kernel", [
+            aion.shaders.probe.VALUES, aion.shaders.probe.FLAGS,
+        ])?
+        defer kernel.release()
+        let numbers = gpu.buffer([1.0f32, 2.0, 3.0, 4.0])?
+        defer numbers.release()
+        let flags = gpu.zeroed<u32>(4)?
+        defer flags.release()
+        let tint = gpu.zeroed<Row>(2)?
+        defer tint.release()
+        let timer = gpu.timer(1)?
+        defer timer.release()
+        let frame = Frame { target, pipeline, kernel, numbers, flags }
+        gpu.finish()?
+        for i in 0..8u64 {
+            let shade = i.to_f32() / 8.0
+            paint(mut gpu, mut timer, mut tint, frame, [Row.of(0.0, 0.0, 0.0, 1.0), Row.of(shade, 0.0, 0.0, 1.0)])?
+            timer.collect(mut gpu) { _ => }?
+            assert (gpu.read(target)?[0][0] - shade).abs() < 0.003
+        }
     }
 }

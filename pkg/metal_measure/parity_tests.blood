@@ -1,0 +1,134 @@
+namespace aion.metal_measure
+
+const RECORDED_ON: str = "Apple M4 Max"
+
+fn size(format: aion.metal.Format) -> aion.metal.Shape {
+    aion.metal.Shape { width: WIDTH, height: HEIGHT, format }
+}
+
+fn digest_of(
+    mut gpu: aion.metal.Gpu,
+    texture: aion.metal.Texture,
+) -> u64 needs { aion.metal.Live } fails { aion.metal.Error } {
+    let shape = texture.shape()
+    let bytes = shape.width.to_u64() * shape.height.to_u64() * shape.format.bytes_per_pixel()
+    let host = gpu.zeroed<u8>(bytes)?
+    defer host.release()
+    gpu.wait(gpu.encode() { mut encoder => encoder.read(texture, host)? }?)?
+    let out: Vec<u8> = Vec.filled(bytes, 0)
+    host.read(mut gpu, 0, mut out)?
+    digest(out)
+}
+
+fn drawn(
+    mut gpu: aion.metal.Gpu,
+    world: World,
+    scene: aion.metal.Texture,
+    hud: aion.metal.Texture,
+    plane: aion.metal.Buffer<u32>,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let msaa = gpu.transient(scene.shape().width, scene.shape().height, .Rgba16Float)?
+    defer msaa.release()
+    let depth = gpu.depth(scene.shape().width, scene.shape().height, 4)?
+    defer depth.release()
+    let fault = gpu.zeroed<u32>(1)?
+    defer fault.release()
+    gpu.wait(gpu.encode() { mut encoder =>
+        encoder.render(aion.metal.Pass {
+            color: msaa.resolved([3.0, 0.2, 0.3, 1.0], scene)
+            depth: .Some(depth)
+        }) { mut pass =>
+            pass.pipeline(world.models)?
+            pass.vertex_buffer(aion.shaders.scene.POINTS, world.points, 0)?
+            pass.fragment_texture(aion.shaders.scene.ART, world.art)?
+            pass.fragment_sampler(aion.shaders.scene.BILINEAR, world.sampler)?
+            for i in 0..5u64 {
+                pass.vertex_buffer(aion.shaders.scene.PLACEMENT, world.placement, i)?
+                pass.draw_indexed(world.index)?
+            }
+        }?
+        encoder.render(aion.metal.Pass { color: hud.stored(.Clear([0.0, 0.0, 0.0, 0.0])) }) { mut pass =>
+            pass.pipeline(world.normal)?
+            pass.vertex_buffer(aion.shaders.scene.SPRITES, world.sprites, 0)?
+            pass.fragment_texture(aion.shaders.scene.ART, world.art)?
+            pass.fragment_sampler(aion.shaders.scene.BILINEAR, world.sampler)?
+            pass.draw(6, 150)?
+        }?
+        encoder.render(aion.metal.Pass { color: hud.stored(.Keep) }) { mut pass =>
+            pass.pipeline(world.premultiplied)?
+            pass.vertex_buffer(aion.shaders.scene.SPRITES, world.sprites, 150)?
+            pass.fragment_texture(aion.shaders.scene.ART, world.art)?
+            pass.fragment_sampler(aion.shaders.scene.BILINEAR, world.sampler)?
+            pass.draw(6, 150)?
+        }?
+        encoder.compute() { mut pass =>
+            pass.pipeline(world.kernel)?
+            pass.texture(aion.shaders.video.SCENE, scene)?
+            pass.buffer(aion.shaders.video.PLANE, plane, 0)?
+            pass.buffer(aion.shaders.video.FAULT, fault, 0)?
+            pass.dispatch([scene.shape().width, scene.shape().height], [8, 8])?
+        }?
+    }?)?
+}
+
+fn digests(
+    mut gpu: aion.metal.Gpu,
+    tree: aion.shade.Tree,
+) -> [u64; 9] needs { aion.metal.Live } fails { aion.metal.Error, aion.shade.Error } {
+    let world = World.new(mut gpu, tree)?
+    defer world.release()
+    let scene = gpu.texture(size(.Rgba16Float))?
+    defer scene.release()
+    let hud = gpu.texture(size(.Rgba8Unorm))?
+    defer hud.release()
+    let plane = gpu.zeroed<u32>((WIDTH * HEIGHT).to_u64())?
+    defer plane.release()
+    drawn(mut gpu, world, scene, hud, plane)?
+    let packed: Vec<u8> = Vec.filled(plane.bytes(), 0)
+    plane.read(mut gpu, 0, mut packed)?
+    let out: [u64; 9] = [0; 9]
+    out[0] = digest_of(mut gpu, scene)?
+    out[1] = digest_of(mut gpu, hud)?
+    out[2] = digest(packed)
+    let at: u64 = 3
+    for (format, signal) in [
+        (aion.metal.Format.Bgra8Unorm, aion.metal.Signal.Standard)
+        (aion.metal.Format.Rgba16Float, aion.metal.Signal.Extended { peak: 4.0 })
+    ] {
+        let pass = provide { aion.shade.Shaders.Source(tree) } { gpu.present_pass(format, signal, .None)? }
+        defer pass.release()
+        let target = gpu.texture(size(format))?
+        defer target.release()
+        for overlay in [aion.present.Overlay.None, aion.present.Overlay.Straight, aion.present.Overlay.Premultiplied] {
+            pass.configure(mut gpu, signal, overlay)?
+            let shown: Option<view aion.metal.Texture> = if overlay is .None { .None } else { .Some(hud) }
+            gpu.wait(gpu.encode() { mut encoder => pass.draw(mut encoder, target, scene, shown, .None)? }?)?
+            out[at] = digest_of(mut gpu, target)?
+            at += 1
+        }
+    }
+    out
+}
+
+const EXPECTED: [u64; 9] = [
+    0xdcc1_9cf0_2007_7fe0,
+    0xef50_5293_66dc_7bd9,
+    0x05af_83a1_0fb5_5a33,
+    0x7348_87fd_7a64_323b,
+    0x322a_c3fb_7ab0_a512,
+    0xcc8b_3a78_638d_a11e,
+    0xcc38_afa8_a081_a201,
+    0xae58_2245_a672_8df9,
+    0xd302_639f_4793_203f,
+]
+
+test "every pixel equals what the Rust crate draws on the recorded GPU, and every GPU repeats itself" {
+    provide { aion.objc.Runtime, aion.metal.Mtl, std.sys.SystemFs } {
+        let tree = aion.shade.read(["pkg"])?
+        let gpu = provide { aion.shade.Shaders.Source(tree) } { aion.metal.Gpu.open()? }
+        defer gpu.close()
+        let first = digests(mut gpu, tree)?
+        assert digests(mut gpu, tree)? == first
+        if gpu.info().name == RECORDED_ON { for i in 0..9u64 { assert first[i] == EXPECTED[i] } }
+    }
+}
