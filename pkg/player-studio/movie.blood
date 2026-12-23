@@ -1,0 +1,284 @@
+namespace aion.player.studio
+
+@derive(Copy)
+struct Shown {
+    index: u64
+    pts: u64
+    tick: u64
+    at: aion.capture.Position
+}
+
+fn planned(
+    take: aion.capture.Take,
+    s: aion.capture.Schedule,
+    log: Option<aion.capture.DrawLog>,
+) -> Vec<Shown> fails { aion.scene.Error } {
+    let frames: Vec<Shown> = Vec.with_capacity(s.frames)
+    for index in 0..s.frames {
+        let pts = index
+        let when: aion.capture.Moment = if log is .Some(drawn) {
+            pts = drawn.points[index].1
+            aion.capture.Moment.at(drawn.points[index].0)
+        } else {
+            let .Some(moment) = s.moment(index) else { fail refuse("invalid picture time") }
+            moment
+        }
+        let at = take.position(when) catch { problem => fail capture(problem) }
+        frames.push(Shown { index, pts, tick: when.tick, at })
+    }
+    frames
+}
+
+struct Projector {
+    settings: aion.capture.Settings
+    frames: Vec<Shown>
+    next: u64
+    packer: aion.capture.pixels.Packer
+    bytes: Vec<u8>
+}
+
+bundle Lamp = { aion.player.screen.Easels, std.sys.Stdio, std.tasks.Tasks }
+
+fn Projector.new(settings: aion.capture.Settings, move frames: Vec<Shown>) -> Projector fails { aion.scene.Error } {
+    let size = settings.frame_bytes() catch { problem => fail capture(problem) }
+    Projector {
+        settings: settings.clone(),
+        frames,
+        next: 0,
+        packer: aion.capture.pixels.Packer.new(settings.format()),
+        bytes: Vec.filled(size, 0),
+    }
+}
+
+fn Projector.finished(p: Projector) -> bool { p.next == p.frames.len() }
+
+priv fn Projector.due(p: Projector, part: u64, tick: u64) -> bool {
+    !p.finished() && p.frames[p.next].at.segment == part && p.frames[p.next].at.local.tick == tick
+}
+
+priv fn Projector.emit(
+    mut p: Projector,
+    mut surface: Surface,
+    picture: Picture,
+    sample: aion.capture.Sampling,
+) needs { Lamp } fails { aion.scene.Error } {
+    let shown = p.frames[p.next]
+    require(
+        !p.settings.exact || sample is .Exact,
+        "frame ${shown.index} is between ticks. Omit --exact or choose a tick-aligned rate",
+    )?
+    surface.render(picture, true)?
+    let light = surface.light()?
+    let header = try {
+        let linear: Option<aion.capture.Samples> = if p.settings.hdr() { .Some(aion.capture.Samples.of(shown.index, light)?) } else { .None }
+        p.packer.pack(light, mut p.bytes)?
+        aion.capture.Picture {
+            index: shown.index,
+            tick: shown.tick,
+            bytes: p.bytes.len(),
+            format: p.settings.format().name().clone(),
+            hash: "${aion.core.Digest.of(p.bytes)}",
+            pose: .Some(picture.pose()),
+            pts: shown.pts,
+            sample,
+            linear,
+        }
+    } catch { problem => fail capture(problem) }
+    aion.player.native.say(header)?
+    std.sys.Stdio.write_out(p.bytes) catch { problem => fail told(problem) }
+    p.next += 1
+}
+
+priv fn Projector.gaps(
+    mut p: Projector,
+    mut surface: Surface,
+    before: Picture,
+    current: Picture,
+    mut between: Picture,
+    part: u64,
+    cut: bool,
+) needs { Lamp } fails { aion.scene.Error } {
+    while p.due(part, before.frame.tick) {
+        let moment = p.frames[p.next].at.local
+        let weight = moment.fraction.to_f32() / moment.denominator.to_f32()
+        if !cut && between.blend(before, current, weight) {
+            p.emit(mut surface, between, .Interpolated)?
+        } else {
+            p.emit(mut surface, before, .Held)?
+        }
+    }
+}
+
+priv fn Projector.exact(
+    mut p: Projector,
+    mut surface: Surface,
+    current: Picture,
+    part: u64,
+    last: u64,
+) -> bool needs { Lamp } fails { aion.scene.Error } {
+    let tick = current.frame.tick
+    while p.due(part, tick) {
+        if p.frames[p.next].at.local.fraction == 0 {
+            p.emit(mut surface, current, .Exact)?
+        } else if tick == last {
+            p.emit(mut surface, current, .Held)?
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Projector.segment<X: ?Discard, R, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R>>(
+    mut p: Projector,
+    scenes: T,
+    at: u64,
+    stage: X,
+    mut film: F,
+    part: u64,
+    last: u64,
+    history: aion.capture.History,
+) needs { Lamp } fails { aion.scene.Error } {
+    while aion.player.Running.tick(film) < last && !p.due(part, aion.player.Running.tick(film) + 1) {
+        aion.player.Filmed.step(mut film, stage)?
+    }
+    if aion.player.Running.tick(film) < last {
+        let sheet = Sheet { width: p.settings.width, height: p.settings.height, pad: p.settings.fit == "pad", hud: p.settings.hud }
+        canvas<X, R, T, ()>(scenes, at, stage, sheet) { mut surface =>
+            let (before, current, between) = (Picture.new(), Picture.new(), Picture.new())
+            let held = false
+            try {
+                while aion.player.Running.tick(film) < last {
+                    aion.player.Filmed.step(mut film, stage)?
+                    if !held && !p.due(part, aion.player.Running.tick(film)) { continue }
+                    surface.freeze(mut film, stage, mut current)
+                    current.direct(history)
+                    if held { p.gaps(mut surface, before, current, mut between, part, aion.player.Running.cut(film))? }
+                    held = p.exact(mut surface, current, part, last)?
+                    if held { std.mem.swap(mut before, mut current) }
+                }
+            }
+        }?
+    }
+    require(p.finished() || p.frames[p.next].at.segment > part, "unrendered picture in segment $part")?
+}
+
+priv fn soundtrack(
+    take: aion.capture.Take,
+    s: aion.capture.Schedule,
+    log: Option<aion.capture.DrawLog>,
+    path: str,
+) -> bool needs { std.sys.Fs } fails { aion.scene.Error } {
+    if s.samples == 0 { return false }
+    let file = std.sys.Fs.open(path, .CreateNew) catch { problem => fail told(problem) }
+    let audible = try score(take, s, log) { bytes => (try std.sys.Fs.write_all(file, bytes)).map_err({ move problem => told(problem) }) }
+    std.sys.Fs.close_quiet(move file)
+    audible?
+}
+
+priv fn supplied<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    stage: X,
+    build: str,
+    order: aion.capture.Render,
+) -> aion.capture.Take needs { Room } fails { aion.scene.Error } {
+    let path = std.path.join(order.directory, "take.aion")
+    let .Some(given) = order.take else {
+        let at = aion.player.Roster.find(scenes, .Some(order.settings.scene))?
+        let demo = Order { input: order.input.clone(), ticks: .None, preview: .None, record: true }
+        let performance = perform<X, R, T>(scenes, at, stage, demo)?
+        let take = sealed(scenes, at, stage, performance.run, build)?
+        let _ = save(take, path)?
+        return take
+    }
+    require(order.input.is_none(), "take already contains accepted commands")?
+    let bytes = contents(given, aion.capture.MAX_BYTES, "take exceeds byte limit")?
+    let take = aion.capture.Take.decode(bytes) catch { problem => fail capture(problem) }
+    place(path, bytes)?
+    take
+}
+
+fn movie<
+    X: ?Discard,
+    R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>,
+    F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>,
+    T: aion.player.Roster<X, R> + aion.player.Archive<X, F>,
+>(scenes: T, stage: X, build: str) needs { Room } fails { aion.scene.Error } {
+    let intake = Intake.new()
+    let order: aion.capture.Render = decoded(intake.line({ mut into => typed(mut into) })?)?
+    let settings: view aion.capture.Settings = order.settings
+    settings.check() catch { problem => fail capture(problem) }
+    require(settings.quality == "max", "unknown scene quality")?
+    let renderer = aion.player.screen.Renderer.name()
+    require(settings.renderer == renderer, "renderer differs from selected player")?
+    let take = supplied<X, R, T>(scenes, stage, build, order)?
+    require(take.segments()[0].identity().scene.text() == settings.scene, "scene differs from the selected take")?
+    let log: Option<aion.capture.DrawLog> = .None
+    let source = take.source(true) catch { problem => fail capture(problem) }
+    if settings.fps.is_none() {
+        let drawn = take.observation() catch { problem => fail capture(problem) }
+        source.observed = .Some(aion.capture.Observation { frames: drawn.points.len(), duration_us: drawn.duration_us })
+        log = .Some(drawn)
+    }
+    aion.player.native.say(source)?
+    let s: aion.capture.Schedule = decoded(intake.line({ mut into => typed(mut into) })?)?
+    s.check_source(source, settings.fps) catch { problem => fail capture(problem) }
+    let projector = Projector.new(settings, planned(take, s, log)?)?
+    let end = take.position(.at(s.end - 1)) catch { problem => fail capture(problem) }
+    let parts: Vec<aion.capture.RenderedScene> = []
+    let gameplay: Option<bool> = .None
+    for index in 0..end.segment + 1 {
+        let segment: view aion.capture.Segment = take.segments()[index]
+        let scene = segment.identity().scene.text().to_owned()
+        let at = aion.player.Roster.find(scenes, .Some(scene))?
+        let film: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+        let appearance = looks<X, R, T>(scenes, at, stage)
+        let matched = segment.appearance().digest == appearance
+        require(
+            matched || settings.restyle,
+            "appearance changed for $scene. Restore the original assets or use --restyle",
+        )?
+        let last = if index == end.segment { end.local.tick } else { segment.end() - 1 }
+        let history: view aion.capture.History = segment.history()
+        projector.segment<X, R, F, T>(scenes, at, stage, mut film, index, last, history)?
+        let expected = history.events[..history.events.view_of().partition_point { event => event.tick <= last }]
+        require(aion.player.Filmed.history(film).events.view_of() == expected, "event history differs for $scene")?
+        let outcome = aion.player.Running.outcome(film)
+        if outcome is .Some(won) { gameplay = .Some((gameplay ?? true) && won) }
+        parts.push(aion.capture.RenderedScene {
+            scene,
+            tick: last,
+            digest: "${aion.player.Running.digest(film)}",
+            appearance: "$appearance",
+            recorded_appearance: "${segment.appearance().digest}",
+            appearance_matched: matched,
+            recorded_renderer: segment.appearance().renderer.clone(),
+            renderer_changed: segment.appearance().renderer != renderer,
+            recorded_build: segment.appearance().build.clone(),
+            outcome,
+        })
+    }
+    require(projector.finished(), "missing scheduled frames")?
+    let expected_sound = soundtrack(take, s, log, std.path.join(order.directory, "audio.f32"))?
+    let observation: Option<aion.capture.Timing> = if log is .Some(drawn) {
+        .Some(aion.capture.Timing { clock: "submitted", unconfirmed: drawn.unconfirmed, discarded: drawn.discarded })
+    } else {
+        .None
+    }
+    aion.player.native.say(aion.capture.Receipt {
+        through: s.end - 1,
+        digest: parts[parts.len() - 1].digest.clone(),
+        expected_sound,
+        presentation: aion.capture.Presentation {
+            segments: parts,
+            renderer,
+            build: build.clone(),
+            restyle: settings.restyle,
+            observation,
+            fit: settings.fit.clone(),
+            hud: settings.hud,
+            quality: settings.quality.clone(),
+        },
+        gameplay,
+    })?
+}
