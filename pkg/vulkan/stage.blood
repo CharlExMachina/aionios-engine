@@ -29,6 +29,10 @@ linear struct Stage {
     runner: Runner
     drawing: bool
     scenes: Vec<Prepared>
+    queries: aion.vk.QueryPool
+    drawn: u64
+    time: aion.present.FrameTime
+    timed: bool
 }
 
 fn Gpu.composite(mut gpu: Gpu) -> Composite needs { Live } fails { aion.vk.Refused } {
@@ -111,25 +115,40 @@ fn Composite.paint(
     pass.end()
 }
 
-fn Stage.open(native: Native) -> Stage needs { Live, aion.build.Kind, std.sys.Stdio } fails { Error } {
+fn Stage.open(native: Native) -> Stage needs { Live, Gauge, aion.build.Kind, std.sys.Stdio } fails { Error } {
     let (gpu, display) = Display.open(native)?
     if aion.build.Kind.label(gpu.name) is .Some(label) { std.sys.Stdio.eprintln(label) }
     try { gpu.stage(display)? } catch { aion.vk.Refused { command, status } => fail Error.refused(command, status) }
 }
 
-fn Gpu.stage(move gpu: Gpu, move display: Display) -> Stage needs { Live } fails { aion.vk.Refused } {
+fn Gpu.stage(move gpu: Gpu, move display: Display) -> Stage needs { Live, Gauge } fails { aion.vk.Refused } {
     errdefer gpu.close()
     let chain = gpu.chain(display)?
     errdefer chain.release(gpu)
     let composite = gpu.composite()?
     errdefer composite.release(gpu)
     let runner = gpu.runner()?
-    Stage { chain, target: Canvas.empty(), composite, headers: Vec.new_linear(), top: 0, runner, drawing: false, scenes: Vec.new_linear(), gpu }
+    Stage {
+        chain
+        target: Canvas.empty()
+        composite
+        headers: Vec.new_linear()
+        top: 0
+        runner
+        drawing: false
+        scenes: Vec.new_linear()
+        queries: Gauge.queries(gpu)
+        drawn: 0
+        time: aion.present.FrameTime.new()
+        timed: false
+        gpu
+    }
 }
 
 fn Stage.release(move stage: Stage) needs { Live } {
-    let Stage { gpu, chain, target, composite, headers, runner, scenes, .. } = stage
+    let Stage { gpu, chain, target, composite, headers, runner, scenes, queries, .. } = stage
     let _ = gpu.idle()
+    gpu.device.destroy_query_pool(queries)
     scenes.drain_with() { move old => old.release(gpu) }
     headers.drain_with() { move header => header.release(gpu) }
     composite.release(gpu)
@@ -144,10 +163,11 @@ fn Prepared.release(move prepared: Prepared, gpu: Gpu) needs { Live } {
     scene.release(gpu)
 }
 
-fn Stage.rest(mut stage: Stage) needs { Live } fails { aion.vk.Refused } {
+fn Stage.rest(mut stage: Stage) needs { Live, Gauge } fails { aion.vk.Refused } {
     if !stage.drawing { return }
     stage.gpu.wait(stage.runner.done)?
     stage.drawing = false
+    stage.timed = stage.queries.raw != 0 && Gauge.read(stage.gpu, stage.queries, stage.drawn, mut stage.time)?
 }
 
 fn Stage.prepare(
@@ -155,7 +175,7 @@ fn Stage.prepare(
     serial: u64,
     assets: aion.scene.Assets,
     ready: std.sync.Channel<aion.scene.texture.Delivery>,
-) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+) needs { Live, Gauge, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
     stage.rest()?
     let scene = stage.gpu.scene(stage.runner, assets, ready)?
     let next = Prepared { serial, scene }
@@ -165,7 +185,7 @@ fn Stage.prepare(
 
 fn Stage.holds(stage: Stage, serial: u64) -> bool { stage.scenes.view_linear().any({ s => s.serial == serial }) }
 
-fn Stage.adopt(mut stage: Stage, serial: u64) needs { Live } fails { aion.vk.Refused } {
+fn Stage.adopt(mut stage: Stage, serial: u64) needs { Live, Gauge } fails { aion.vk.Refused } {
     if stage.scenes.view_linear()[0].serial == serial { return }
     stage.rest()?
     let older = stage.scenes.swap_remove(0) ?? { return }
@@ -199,7 +219,7 @@ fn Stage.configure(
         size: stage.extent()
         plan
         name: stage.gpu.name.clone()
-        timestamps: false
+        timestamps: stage.queries.raw != 0
         present_fences: stage.chain.display.present_fences
         transfer: stage.chain.swap.transfer
         deep: stage.chain.swap.palette.deep
@@ -208,7 +228,7 @@ fn Stage.configure(
 
 fn Stage.acquire(mut stage: Stage) -> bool needs { Live } fails { aion.vk.Refused } { stage.chain.acquire(stage.gpu)? }
 
-fn Stage.upload(mut stage: Stage, serial: u64, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused, Error } {
+fn Stage.upload(mut stage: Stage, serial: u64, frame: aion.scene.Frame) needs { Live, Gauge } fails { aion.vk.Refused, Error } {
     stage.adopt(serial)?
     stage.rest()?
     stage.scenes[0].scene.upload(mut stage.gpu, frame)?
@@ -224,8 +244,9 @@ fn Stage.head(mut stage: Stage, title: str, mood: Mood) needs { Live } fails { a
 
 fn Stage.picture(stage: Stage) -> aion.vk.Image { stage.chain.swap.attachments.view_linear()[stage.chain.acquired.index.to_u64()].image }
 
-fn Stage.paint(mut stage: Stage, frame: aion.scene.Frame, light: aion.color.View) -> Recording needs { Live } fails { aion.vk.Refused } {
+fn Stage.paint(mut stage: Stage, frame: aion.scene.Frame, light: aion.color.View) -> Recording needs { Live, Gauge } fails { aion.vk.Refused } {
     let work = stage.gpu.record(stage.runner.raw)?
+    Gauge.start(work, stage.queries)
     work = stage.scenes.view_linear()[0].scene.pass(mut stage.gpu, work, frame, stage.target)
     let color = mips(aion.vk.ImageAspectFlags.COLOR, 0, 1)
     work.barrier(stage.target.resolve.raw, color, COLOR, SAMPLED)
@@ -233,18 +254,27 @@ fn Stage.paint(mut stage: Stage, frame: aion.scene.Frame, light: aion.color.View
     let extent = stage.chain.swap.extent
     let view = stage.chain.swap.attachments.view_linear()[stage.chain.acquired.index.to_u64()].view.raw
     work = stage.composite.paint(mut stage.gpu, work, view, below(extent, stage.top), light)
-    if stage.top == 0 { return work }
-    stage.headers.view_linear()[0].composite.paint(mut stage.gpu, work, view, above(extent, stage.top), light)
+    if stage.top > 0 {
+        work = stage.headers.view_linear()[0].composite.paint(mut stage.gpu, work, view, above(extent, stage.top), light)
+    }
+    Gauge.stop(work, stage.queries)
+    work
 }
 
-fn Stage.submit(mut stage: Stage, move work: Recording, from: Use) needs { Live } fails { aion.vk.Refused } {
+fn Stage.submit(mut stage: Stage, move work: Recording, id: u64, from: Use) needs { Live } fails { aion.vk.Refused } {
     work.barrier(stage.picture(), mips(aion.vk.ImageAspectFlags.COLOR, 0, 1), from, PRESENT)
     stage.chain.submit(mut stage.gpu, work.finish()?, stage.runner.done)?
     stage.drawing = true
+    stage.drawn = id
 }
 
-fn Stage.show(mut stage: Stage, frame: aion.scene.Frame, light: aion.color.View) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+fn Stage.show(
+    mut stage: Stage,
+    frame: aion.scene.Frame,
+    id: u64,
+    light: aion.color.View,
+) -> bool needs { Live, Gauge } fails { aion.vk.Refused, Error } {
     let work = stage.paint(frame, light)?
-    stage.submit(work, COLOR)?
+    stage.submit(work, id, COLOR)?
     stage.chain.present(mut stage.gpu)?
 }

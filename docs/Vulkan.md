@@ -175,6 +175,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
+| Timestamps on the graphics queue, development | Frames have no GPU time |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
 | A Compose table for the locale | Dead keys type nothing |
@@ -207,7 +208,7 @@ These need the `Development` bundle.
 | `AION_VULKAN_PROBE=fifo` | VSync on uses FIFO alone, which no schedule chooses |
 | `AION_VULKAN_PROBE=callback-fifo` | VSync on uses FIFO and waits for a frame callback, as it does without Mailbox |
 
-`Host.metrics` returns counters and the last samples. `Target.readback` asks for the pixels of a frame and `Host.take_readback` returns them. `SceneWindow.capture` presents a frame and returns its pixels. Leave readback off while comparing pacing.
+`Host.metrics` returns counters and the last samples. `Target.readback` asks for the pixels of a frame and `Host.take_readback` returns them. `SceneWindow.capture` presents a frame and returns its pixels. Leave readback off while comparing pacing. Both windows time each frame on the GPU. The player's window gives the times to [`aionios profile`](Profiling.md#games-on-the-engines-player).
 
 To compare settings, use the same scene and inputs and match records by frame number. [Timing](Present.md#timing) explains the fields. The interval between two shown frames comes from the compositor's clock, and a change of output or size starts a new series. A callback, a submission count or a fence does not prove that a frame reached the screen.
 
