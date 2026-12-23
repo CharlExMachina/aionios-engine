@@ -82,7 +82,7 @@ The host fills the same `@repr(C)` struct the shader reads. The Metal library as
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
 - Development and tests provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
-- A release provides `aion.shade.Shaders.Baked`. Packaging writes that layer into an untracked Blood file before it builds, so the shipped program holds the translated text and no translator.
+- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. Its package needs only `aion.shade`, with no capabilities.
 
 ```sh
 blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
