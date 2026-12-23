@@ -1,0 +1,202 @@
+namespace aion.metal
+
+fn range_fault(start: u64, bytes: u64, size: u64) -> str {
+    try {
+        let _ = written(start, bytes, size)?
+        ""
+    } catch { Error { text } => text }
+}
+
+fn bytes_of<T>(buffer: Buffer<T>, mut gpu: Gpu) -> Vec<u8> needs { Live } fails { Error } {
+    let out: Vec<u8> = Vec.filled(buffer.bytes(), 0)
+    buffer.read(mut gpu, 0, mut out)?
+    out
+}
+
+test "write ranges use checked arithmetic" {
+    assert range_fault(12, 4, 16) == ""
+    assert range_fault(16, 0, 16) == ""
+    assert range_fault(12, 8, 16) == "write of 8 bytes at 12 runs past a 16 byte buffer"
+    assert range_fault(20, 0, 16) == "write of 0 bytes at 20 runs past a 16 byte buffer"
+    assert range_fault(std.u64.MAX - 3, 8, 16).ends_with("runs past a 16 byte buffer")
+    assert range_fault(std.u64.MAX - 3, 8, std.u64.MAX).contains("runs past")
+    assert range_fault(2, 4, 16) == "write of 4 bytes at 2 is not word aligned"
+    assert range_fault(0, 6, 16) == "write of 6 bytes at 0 is not word aligned"
+}
+
+test "writes land up to the exact end and reject overruns" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let buffer = gpu.zeroed<u32>(4)?
+        defer buffer.release()
+        let quad = [1u8, 2, 3, 4]
+        let long = [9u8; 8]
+        buffer.write(mut gpu, 3, quad)?
+        assert try {
+            buffer.write(mut gpu, 3, long)?
+            "accepted"
+        } catch { Error { text } => text } == "write of 8 bytes at 12 runs past a 16 byte buffer"
+        assert try {
+            buffer.write(mut gpu, std.u64.MAX, long)?
+            "accepted"
+        } catch { Error { text } => text } == "write of 8 bytes at 18446744073709551615 is not word aligned"
+        buffer.write(mut gpu, 4, quad[0..0])?
+        let limit = gpu.limit / 4 + 1
+        assert try {
+            gpu.zeroed<u32>(limit)?.release()
+            "accepted"
+        } catch { Error { text } => text }.contains("byte device limit")
+        assert bytes_of(buffer, mut gpu)? == [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]
+    }
+}
+
+test "buffers from bytes take whole words and whole elements" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8]
+        for size in [0u64, 1, 2, 3, 5] {
+            assert try {
+                gpu.buffer(data[0..size])?.release()
+                "accepted"
+            } catch { Error { text } => text } == "buffer size ${size} is not a positive multiple of 4"
+        }
+        let words = gpu.buffer(data[0..4])?
+        defer words.release()
+        assert bytes_of(words, mut gpu)? == [1u8, 2, 3, 4]
+        let pair = gpu.buffer_of<[f32; 2], u8>(data)?
+        defer pair.release()
+        assert (pair.count(), pair.bytes()) == (1, 8)
+        assert try {
+            gpu.buffer_of<[f32; 2], u8>(data[0..4])?.release()
+            "accepted"
+        } catch { Error { text } => text } == "4 bytes are not whole elements of 8 bytes"
+    }
+}
+
+test "a write to a buffer in flight leaves the drawn contents alone" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let recipe = Recipe {
+            library, vertex: "full_vertex", fragment: "flat_fragment", format: .Rgba8Unorm, streams: []
+        }
+        let pipeline = gpu.render_pipeline(recipe)?
+        defer pipeline.release()
+        let tint = gpu.buffer([Row.of(1.0, 0.0, 0.0, 1.0), Row.of(0.0, 0.0, 0.0, 1.0)])?
+        defer tint.release()
+        let shape = flat(1, 1, .Rgba8Unorm)
+        let first = gpu.texture(shape)?
+        defer first.release()
+        let second = gpu.texture(shape)?
+        defer second.release()
+        let held = gpu.encoder()?
+        {
+            errdefer gpu.discard(move held)
+            held.render(Pass { color: first.stored(.Keep) }) { mut pass =>
+                pass.pipeline(pipeline)?
+                pass.fragment_buffer(0, tint, 0)?
+                pass.draw(3, 1)?
+            }?
+            tint.write(mut gpu, 0, [Row.of(0.0, 1.0, 0.0, 1.0)])?
+            held.render(Pass { color: second.stored(.Keep) }) { mut pass =>
+                pass.pipeline(pipeline)?
+                pass.fragment_buffer(0, tint, 0)?
+                pass.draw(3, 1)?
+            }?
+        }
+        gpu.wait(gpu.submit(held)?)?
+        assert pixels(mut gpu, first)? == [255u8, 0, 0, 255]
+        assert pixels(mut gpu, second)? == [0u8, 255, 0, 255]
+        assert tint.spare.len() == 1
+        assert bytes_of(tint, mut gpu)?[16..32] == [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3f]
+    }
+}
+
+test "a buffer in flight settles on as many copies as frames in flight" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let buffer = gpu.buffer([0u32, 1, 2, 3])?
+        defer buffer.release()
+        let want = [0u32, 1, 2, 3]
+        let last: Option<Ticket> = .None
+        for frame in 0..24u64 {
+            if frame % 3 == 0 && last is .Some(ticket) { gpu.wait(ticket)? }
+            let slot = frame % 4
+            want[slot] = 100 + frame.to_u32()
+            buffer.write(mut gpu, slot, [want[slot]])?
+            buffer.used.set(gpu.issued + 1)
+            last = .Some(gpu.encode() { mut _ => }?)
+        }
+        gpu.finish()?
+        assert buffer.spare.len() <= 3
+        let bytes = bytes_of(buffer, mut gpu)?
+        let read = std.bytes.Reader.new(bytes)
+        for value in want { assert read.u32_le() == .Some(value) }
+    }
+}
+
+test "the processor waits before it touches what a kernel writes" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let kernel = gpu.compute_pipeline_of("classify_kernel")?
+        defer kernel.release()
+        let values = gpu.buffer([0.0f32])?
+        defer values.release()
+        let flags = gpu.zeroed<u32>(1)?
+        defer flags.release()
+        let encoder = gpu.encoder()?
+        {
+            errdefer gpu.discard(move encoder)
+            encoder.compute() { mut pass =>
+                pass.pipeline(kernel)?
+                pass.buffer(0, values, 0)?
+                pass.buffer(1, flags, 0)?
+                pass.dispatch([1, 1], [1, 1])?
+            }?
+            let word = [0u8; 4]
+            assert try {
+                flags.read(mut gpu, 0, mut word)?
+                "accepted"
+            } catch { Error { text } => text } == "the GPU may still use this buffer: wait for its work first"
+            assert try {
+                flags.write(mut gpu, 0, [1u32])?
+                "accepted"
+            } catch { Error { text } => text } == "the GPU may still write this buffer: wait for its work first"
+        }
+        gpu.wait(gpu.submit(encoder)?)?
+        assert bytes_of(flags, mut gpu)? == [36u8, 0, 0, 0]
+        flags.write(mut gpu, 0, [7u32])?
+        assert bytes_of(flags, mut gpu)? == [7u8, 0, 0, 0]
+    }
+}
+
+test "libraries keep NaN and infinity through arithmetic" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let kernel = gpu.compute_pipeline(library, "classify_kernel", [0, 1])?
+        defer kernel.release()
+        let infinity = std.f32.from_bits(0x7f800000)
+        let values = gpu.buffer([std.f32.from_bits(0x7fc00000), infinity, 0.0 - infinity, -1.0, 0.0])?
+        defer values.release()
+        let flags = gpu.zeroed<u32>(5)?
+        defer flags.release()
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.compute() { mut pass =>
+                pass.pipeline(kernel)?
+                pass.buffer(0, values, 0)?
+                pass.buffer(1, flags, 0)?
+                pass.dispatch([5, 1], [5, 1])?
+            }?
+        }?)?
+        assert bytes_of(flags, mut gpu)? == [9u8, 0, 0, 0, 10, 0, 0, 0, 10, 0, 0, 0, 36, 0, 0, 0, 36, 0, 0, 0]
+    }
+}
