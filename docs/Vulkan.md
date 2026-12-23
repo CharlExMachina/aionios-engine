@@ -109,6 +109,12 @@ A mesh host lists these in `status` with the reason for each one that is missing
 
 Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
 
+Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, texture and vertex buffers that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
+
+The compositor's events arrive in a list in C memory that belongs to the `Window`. Nothing outside the `Window` knows its address: the stage or worker that draws only presents, and the `Window` asks for the frame callback and the feedback before that. If there is no memory for an event, the list keeps what it holds and the window fails with a reason.
+
+Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
+
 Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
 
 Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.

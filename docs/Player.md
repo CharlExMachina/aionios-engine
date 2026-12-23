@@ -121,9 +121,14 @@ The system refuses to start a program when a library it is linked to is missing,
 
 1. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
 2. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
-3. It becomes the game, with the same arguments byte for byte, the same environment and the same process ID. The game's exit code is the exit code.
+3. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
+4. It becomes the game, with the same arguments byte for byte, the rest of the environment as it was and the same process ID. The game's exit code is the exit code.
 
 When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
+
+It writes the same message to `Aionios/<game>/start.log` in `XDG_STATE_HOME`, or in `~/.local/state` without that variable. The file holds the last failed start. A start that works leaves it alone.
+
+A game that is started from an icon has no terminal, so nobody would read standard error. When standard error is no terminal and `WAYLAND_DISPLAY` or `DISPLAY` is set, the starter shows the message with the path of the file, and exits when the person closes it. It asks `kdialog`, then `zenity`, then `notify-send`, and stops at the first that runs. The first two can fail for the reason that the game does: `kdialog` is linked to `libwayland-client`, and `zenity` to `libvulkan` as well. The starter links neither, so it can always write the file.
 
 A game has a small package for its starter:
 
@@ -145,7 +150,22 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 
 The game also works when it is started directly. Then the system's own message is all there is for a missing library. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
 
-`blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. A test also requires the install advice for every library that an engine package links on Linux.
+`blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
+
+#### Freed memory on Linux
+
+The C library gives a freed block back to the system at once when the block came from `mmap`, and keeps it in the heap otherwise. A block of 128 KiB or more comes from `mmap` at first, but each time such a block is freed the limit rises to its size, up to 32 MiB. After the pictures of a scene are decoded, large blocks come from the heap, and the heap keeps their pages for as long as anything above them is in use.
+
+`MALLOC_MMAP_THRESHOLD_` fixes the limit. With 1048576, every block of 1 MiB or more goes back when it is freed, and smaller ones stay in the heap, where a frame can take them again without a system call. The C library reads the variable before `main`, so the game cannot set it for itself. [macOS has its own variable](Metal.md#freed-memory).
+
+| Six seconds after the start, 1920 by 1080, median of 8 runs | Without | With |
+| --- | --- | --- |
+| Whisker Crackers, resident memory | 87.7 MiB | 66.4 MiB |
+| Whisker Crackers, of which anonymous | 33.1 MiB | 11.8 MiB |
+| Orbit scene, resident memory | 55.0 MiB | 47.0 MiB |
+| Orbit scene, of which anonymous | 13.9 MiB | 5.9 MiB |
+
+In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
 
 ### How a scene loads
 
