@@ -1,0 +1,142 @@
+namespace aion.vulkan
+
+const SMALL: (u32, u32) = (10, 10)
+const REFRESH: Option<u64> = .Some(16_666_666)
+
+fn plan(request: aion.present.VSync) -> aion.present.Plan {
+    aion.present.Plan.resolve(request, .Wayland { immediate: true, mailbox: true, callbacks: true })
+}
+
+fn setup(request: aion.present.VSync) -> Schedule {
+    let s = Schedule.new(request)
+    assert s.next(SMALL) == .Some(.Configure { size: SMALL, request })
+    assert s.configured(plan(request))
+    s
+}
+
+fn Schedule.acquire(mut s: Schedule) -> Callback {
+    let attempt = s.attempt + 1
+    assert s.next(SMALL) == .Some(.Acquire { attempt })
+    .Capacity { attempt }
+}
+
+fn Schedule.present(mut s: Schedule) -> Callback {
+    let _ = s.acquire()
+    s.capacity(true, .None)
+    let frame = s.latest + 1
+    assert s.submit() == .Some((frame, .None))
+    .Display { frame }
+}
+
+test "withheld images wait for one capacity wake and encode the latest scene" {
+    for request in [aion.present.VSync.Off, aion.present.VSync.On] {
+        let s = setup(request)
+        let wake = s.acquire()
+        s.capacity(false, .None)
+        for _ in 0..10 {
+            s.driver.request_redraw()
+            assert s.next(SMALL).is_none() && !s.ready()
+        }
+        s.callback(wake)
+        let next = s.acquire()
+        s.callback(wake)
+        s.capacity(false, .None)
+        assert s.next(SMALL).is_none()
+        s.callback(next)
+        let early = s.acquire()
+        s.callback(early)
+        s.capacity(false, .None)
+        let _ = s.acquire()
+        s.capacity(true, .Some(12))
+        assert s.ready()
+        assert s.submit() == .Some((1, .Some(12)))
+        assert !s.ready() && s.submit().is_none()
+        s.retire(false)
+        assert s.next(SMALL).is_none()
+    }
+}
+
+test "a presented frame releases capacity without a second surface callback" {
+    for before_reply in [false, true] {
+        let s = setup(.Off)
+        let _ = s.present()
+        let frame = s.latest
+        s.retire(false)
+        s.driver.request_redraw()
+        let stale = s.acquire()
+        if before_reply { assert s.shown(frame, REFRESH) }
+        s.capacity(false, .None)
+        if !before_reply { assert s.shown(frame, REFRESH) }
+        let current = s.acquire()
+        s.capacity(false, .None)
+        s.callback(stale)
+        assert !s.shown(frame, .None)
+        assert s.next(SMALL).is_none()
+        s.callback(current)
+        let _ = s.acquire()
+    }
+}
+
+test "stale acquisition and configuration are retired before new work" {
+    let s = setup(.Off)
+    let wake = s.acquire()
+    for request in [aion.present.VSync.On, aion.present.VSync.Off, aion.present.VSync.On] { s.driver.set_vsync(request) }
+    s.capacity(true, .None)
+    assert !s.ready()
+    assert s.next((30, 20)) == .Some(.Configure { size: (30, 20), request: .On })
+    s.driver.invalidate()
+    assert !s.configured(plan(.On))
+    s.callback(wake)
+    assert s.next((40, 20)) == .Some(.Configure { size: (40, 20), request: .On })
+    assert s.configured(plan(.On)) && s.driver.ready()
+    let shown = s.present()
+    s.driver.request_redraw()
+    s.retire(false)
+    assert s.next((40, 20)).is_none()
+    s.callback(shown)
+    let _ = s.present()
+    s.retire(false)
+    s.driver.request_redraw()
+    s.callback(shown)
+    assert s.next((40, 20)).is_none()
+}
+
+test "late feedback cannot restore a previous refresh period" {
+    let s = setup(.Off)
+    for _ in 0..3 {
+        s.driver.request_redraw()
+        let _ = s.present()
+        s.retire(false)
+    }
+    assert s.shown(2, .Some(12))
+    assert !s.shown(1, .Some(15))
+    assert s.refresh() == .Some(12)
+    s.driver.invalidate()
+    assert !s.shown(3, .Some(13))
+    assert s.next(SMALL).is_some()
+    assert s.configured(plan(.Off))
+    assert !s.shown(3, .Some(13))
+    assert s.refresh().is_none()
+}
+
+fn Schedule.refresh(s: Schedule) -> Option<u64> {
+    if s.driver.status().active is .Some(active) { active.refresh_ns } else { .None }
+}
+
+test "hiding and recovery preserve the request and require fresh images" {
+    let s = setup(.On)
+    let stale = s.present()
+    s.driver.set_visible(false)
+    s.retire(true)
+    assert s.next((40, 20)).is_none()
+    s.driver.set_visible(true)
+    assert s.next((40, 20)) == .Some(.Configure { size: (40, 20), request: .On })
+    s.dormant()
+    s.callback(stale)
+    assert s.next((40, 20)).is_none()
+    s.driver.invalidate()
+    assert s.next((40, 20)).is_some()
+    assert s.configured(plan(.On))
+    let _ = s.present()
+    assert s.latest == 2
+}
