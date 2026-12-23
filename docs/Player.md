@@ -75,7 +75,7 @@ A control with a role is a key that the player answers itself:
 | `Sound` | Turns the sound off and on, and tries the speakers again if there were none. The hint, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
 | `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
 
-The page has its own switches for sound and bright display.
+The page has its own switches for sound and bright display. The keys of these two roles work them, and the hint or `Viewport.notice` says the same words as in a window.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
