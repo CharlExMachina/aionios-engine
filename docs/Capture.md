@@ -145,7 +145,7 @@ The command is the game's [development program](Player.md#native-programs), whic
 
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 
-The tests of [aion.player.studio](../pkg/player-studio/movie_tests.blood) drive every action with a small game and a stand-in for the GPU. They compare answers, takes and movie streams with digests of the Rust player this package replaces.
+The tests of [aion.player.studio](../pkg/player-studio/movie_tests.blood) drive every action with a small game and a test layer that paints in place of the GPU. They hold answers, takes and movie streams to recorded digests, so a change to any byte fails a test.
 
 ## Packages
 
