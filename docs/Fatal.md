@@ -12,7 +12,7 @@ pub fn main() -> u8 needs { Machine } fails { aion.objc.OffMainThread } {
 }
 ```
 
-`guard` comes before any other line of the game, because nothing of the engine runs before a Blood `main`. So asset loading is covered too, and [the packaging scan](#guard) refuses a player that never calls it. `stopped` writes a failure as `Error: <its text>` on standard error and gives exit code 1. A failure that leaves `main` by itself also exits 1, but Blood prints the value's structure and not its text, so the player gets no cause. A development build provides `aion.fatal.Debug` instead of `aion.fatal.Live`.
+`guard` comes before any other line of the game, because nothing of the engine runs before a Blood `main`. So asset loading is covered too, and [the packaging scan](#guard) refuses a player that never calls it. `stopped` writes a failure as `Error: <its text>` on standard error and gives exit code 1. A failure that leaves `main` by itself also exits 1, but Blood prints the value's structure and not its text, so the player gets no cause. A development build provides `aion.fatal.Debug` instead of `aion.fatal.Live`. [Taking the engine by Git](Packages.md#what-a-game-writes) lists what the game's manifest grants. `Debug` also provides the watch that recognises a driven offscreen run, through the service `aion.build.Driver`; `Live` provides `Driver.Off`.
 
 ## What arms it
 

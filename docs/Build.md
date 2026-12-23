@@ -4,7 +4,7 @@ A dev build is the one a developer plays: it is labelled and keeps diagnostics s
 
 | Package | Holds | Who depends on it |
 | --- | --- | --- |
-| [aion.build](../pkg/build/kind.blood) | the services `Dev` and `Kind`, and the layer `Kind.Production` | engine and game libraries, production entries |
+| [aion.build](../pkg/build/kind.blood) | the services `Dev`, `Kind` and `Driver`, and the layers `Kind.Production` and `Driver.Off` | engine and game libraries, production entries |
 | [aion.build.debug](../pkg/build-debug/debug.blood) | the only layer for `Dev`, the layer `Kind.Debug` and the [last-run store](#last-run) | dev entries and tests, nothing else |
 | [aion.build.scan](../pkg/build-scan/scan.blood) | the [artifact scan](#check-c12) | `aion-check` and the packaging tools |
 
@@ -77,6 +77,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 ```
 
 `Debug` is a bundle of the layers for `Dev` and `Kind`. [aion.build.title](../pkg/build-title/title.blood) and [aion.build.title.debug](../pkg/build-title-debug/title.blood) are the smallest working pair. The two entries give two binaries with two names, so building or testing one never rewrites the other, and a production packaging path builds the production entry by name. A library never depends on `aion.build.debug`. Its tests that need `Dev` list the package under `test_deps`.
+
+A game that takes the engine from its repository grants each package what it needs, as [Taking the engine by Git](Packages.md) describes.
 
 ## Check C12
 
