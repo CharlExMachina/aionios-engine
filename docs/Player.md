@@ -60,6 +60,8 @@ match aion.player.studio.ask(scenes, std.os.args()) {
 
 `verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
 
+Both answer the window's `Fullscreen` event with `aion.player.screen.Windows.toggle_fullscreen`. When the window system refuses, they print the reason and play goes on. Both end play at `Quit`, so a take in progress is still sealed.
+
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
 | Service | macOS | Linux |
