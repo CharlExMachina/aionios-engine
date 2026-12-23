@@ -1,0 +1,344 @@
+namespace aion.fatal
+
+const KEPT_OPEN: i32 = 3
+const LAST: u32 = 0xffffffff
+const NOTHING: i32 = -1
+
+pub bundle Starting = { Kernel, Linux }
+
+bundle Keeping = { Starting, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+struct Keeper {
+    game: u32
+    own: u32
+    app: str
+    audience: Audience
+    groups: Cgroups
+    group: str
+    kills: u64
+    signals: i32
+    post: i32
+    told: std.bytes.Bytes
+    notes: i32
+    created: i32
+    peopled: i32
+    grown: i32
+    log: i32
+    more: bool
+    block: std.bytes.Bytes
+}
+
+fn close(file: i32) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.os.from_raw(file)) }
+
+fn is_ready(file: i32, event: i16) -> bool needs { Linux } {
+    let asked: [std.os.PollFd; 1] = [std.os.PollFd { fd: file, events: event, revents: 0 }]
+    Linux.poll(mut asked[..], 1, 0) > 0
+}
+
+fn next_block(file: i32, mut into: std.bytes.Bytes) -> bool needs { Kernel } {
+    let bytes: [u8; 4096] = [0; 4096]
+    let count = Kernel.read(file, mut bytes[..]) catch { std.os.Errno { .. } => return false }
+    into.push_bytes(bytes[..count.to_u64()])
+    count > 0
+}
+
+fn Keeper.watch(k: Keeper, path: str, events: u32) -> i32 needs { Keeping } {
+    if k.notes == NOTHING { return NOTHING }
+    let watching: Option<i32> = try { provide { Arena } { Linux.watch(k.notes, c_string(path)?, events)? } }
+    watching ?? NOTHING
+}
+
+fn Keeper.apps(k: Keeper) -> Option<str> { .Some("${k.groups.tree}${apps_beside(k.group)?}") }
+
+fn Keeper.scope(k: Keeper) -> str { "-${k.own}.scope" }
+
+fn Keeper.follow(mut k: Keeper, scope: str) needs { Keeping } {
+    let .Some(apps) = k.apps() else { return }
+    k.peopled = k.watch("$apps/$scope/cgroup.events", MODIFIED)
+    k.groups.gather(k.game)
+}
+
+fn Keeper.settle(mut k: Keeper) needs { Keeping } {
+    let .Some(apps) = k.apps() else { return }
+    k.created = k.watch(apps, CREATED)
+    let entries = std.sys.Fs.list(apps) catch { std.sys.IoError { .. } => return }
+    for entry in entries { if entry.name.ends_with(k.scope()) { k.follow(entry.name) } }
+}
+
+fn Keeper.heed(k: Keeper) needs { Keeping } {
+    let info: [u8; 128] = [0; 128]
+    let read = try Kernel.read(k.signals, mut info[..])
+    if read.is_err() { return }
+    let signal = word(info[..], 0).to_i32()
+    let from_a_process = word(info[..], 8) == 0 || word(info[..], 8) > std.i32.MAX.to_u32()
+    if signal == std.os.SIGCHLD || !from_a_process { return }
+    let passed = try std.sys.Process.kill(k.game.to_u64(), signal)
+    let _ = passed.is_ok()
+}
+
+fn Keeper.open_log(mut k: Keeper) needs { Keeping } {
+    let path: Option<str> = try k.told.to_str()
+    let .Some(path) = path else { return }
+    if !path.starts_with("/") { return }
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+    let .Some(file) = move opened else { return }
+    k.log = std.os.into_raw(move file)
+    if !(k.audience is .Launcher) { return }
+    k.grown = k.watch(path, MODIFIED)
+    let first = std.bytes.Bytes.new()
+    k.more = next_block(k.log, mut first)
+    k.block.push_bytes(first.view_of()[header_len(first.view_of())..])
+}
+
+fn Keeper.hear(mut k: Keeper) needs { Keeping } {
+    if next_block(k.post, mut k.told) { return }
+    close(k.post)
+    k.post = NOTHING
+    k.open_log()
+}
+
+fn Keeper.note(mut k: Keeper) needs { Keeping } {
+    let events = std.bytes.Bytes.new()
+    if !next_block(k.notes, mut events) { return }
+    let bytes = events.view_of()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let about = word(bytes, at).to_i32()
+        let end = at + NOTE_HEAD + word(bytes, at + 12).to_u64()
+        if about == k.grown { k.more = true }
+        if about == k.peopled { k.groups.gather(k.game) }
+        if about == k.created {
+            let name = text_before_nul(bytes[at + NOTE_HEAD..end]) ?? ""
+            if name.ends_with(k.scope()) { k.follow(name) }
+        }
+        at = end
+    }
+}
+
+fn Keeper.fetch(mut k: Keeper) needs { Keeping } {
+    if !k.more || !k.block.is_empty() { return }
+    k.more = next_block(k.log, mut k.block)
+}
+
+fn Keeper.pass(mut k: Keeper) needs { Keeping } {
+    let sent = try Linux.write(STDERR, k.block.view_of())
+    let rest = std.bytes.Bytes.new()
+    match sent {
+        .Ok(count) => rest.push_bytes(k.block.view_of()[count.to_u64()..])
+        .Err(_) => {
+            k.grown = NOTHING
+            k.more = false
+        }
+    }
+    k.block = rest
+}
+
+fn Keeper.ended(k: Keeper) -> Option<i32> needs { Keeping } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let waited: Option<i32> = try Kernel.wait(k.game.to_i32(), mut status, WITHOUT_WAITING)
+    if waited? == 0 { .None } else { .Some(status.value) }
+}
+
+fn Keeper.attend(mut k: Keeper) -> i32 needs { Keeping } {
+    loop {
+        if k.ended() is .Some(status) { return status }
+        k.fetch()
+        let asked: [std.os.PollFd; 4] = [
+            std.os.PollFd { fd: k.signals, events: std.os.POLLIN, revents: 0 },
+            std.os.PollFd { fd: k.post, events: std.os.POLLIN, revents: 0 },
+            std.os.PollFd { fd: k.notes, events: std.os.POLLIN, revents: 0 },
+            std.os.PollFd {
+                fd: if k.block.is_empty() { NOTHING } else { STDERR }
+                events: std.os.POLLOUT
+                revents: 0
+            },
+        ]
+        let _ = Linux.poll(mut asked[..], 4, NOTHING)
+        if asked[0].revents != 0 { k.heed() }
+        if asked[1].revents != 0 { k.hear() }
+        if asked[2].revents != 0 { k.note() }
+        if asked[3].revents != 0 { k.pass() }
+    }
+}
+
+fn Keeper.catch_up(mut k: Keeper) needs { Keeping } {
+    while k.post != NOTHING && is_ready(k.post, std.os.POLLIN) { k.hear() }
+    k.more = k.grown != NOTHING
+    k.fetch()
+    while !k.block.is_empty() && is_ready(STDERR, std.os.POLLOUT) {
+        k.pass()
+        k.fetch()
+    }
+}
+
+fn Keeper.pass_the_rest(mut k: Keeper) needs { Keeping } {
+    while !k.block.is_empty() {
+        k.pass()
+        k.fetch()
+    }
+}
+
+fn Keeper.ending(k: Keeper, status: i32) -> Ending needs { Keeping } {
+    let ending = Ending.of(status)
+    if ending != .Signal(KILL) { return ending }
+    let group = k.groups.of("self") ?? k.group
+    let before = if group == k.group { k.kills } else { 0 }
+    if k.groups.kills(group) > before { .Starved } else { ending }
+}
+
+fn unmask() needs { Linux } { let _ = Linux.mask(std.sys.SIG_SETMASK, SignalSet.of([]), .None) }
+
+fn apart(keep: i32) -> bool needs { Keeping } {
+    let forked = try Kernel.fork()
+    if !(forked is .Ok(0)) { return false }
+    let _ = Linux.new_session()
+    let first = if keep == NOTHING {
+        KEPT_OPEN
+    } else {
+        let kept = try {
+            point(keep, KEPT_OPEN)?
+            let _ = Kernel.control(KEPT_OPEN, F_SETFD, FD_CLOEXEC)?
+        }
+        let _ = kept.is_ok()
+        KEPT_OPEN + 1
+    }
+    let _ = Linux.close_range(first.to_u32(), LAST, 0)
+    for stream in [STDIN, STDOUT] { discard_stream(stream) }
+    true
+}
+
+fn die(signal: i32) needs { Keeping } {
+    let _ = Linux.process(DUMPABLE, 0)
+    let _ = Linux.on(signal, std.os.SIG_DFL)
+    let _ = Linux.mask(std.os.SIG_UNBLOCK, SignalSet.of([signal]), .None)
+    let sent = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal)
+    let _ = sent.is_ok()
+    Kernel.exit(128 + signal)
+}
+
+fn end_as(status: i32) needs { Keeping } {
+    match Ending.of(status) {
+        .Exit(code) => Kernel.exit(code)
+        .Signal(signal) => die(signal)
+        .Starved => die(KILL)
+    }
+}
+
+fn Keeper.report(mut k: Keeper, status: i32) needs { Keeping } {
+    let told: Option<str> = try k.told.to_str()
+    let path = told ?? ""
+    if path == QUIET { return }
+    let ending = k.ending(status)
+    if !k.block.is_empty() {
+        if apart(k.log) {
+            unmask()
+            k.log = KEPT_OPEN
+            k.pass_the_rest()
+            Kernel.exit(0)
+        }
+    }
+    let saved: Option<Saved> = if k.log == NOTHING { .None } else { .Some(Saved { file: std.os.from_raw(k.log), path }) }
+    let Conclusion { notice, published } = conclude(k.app, ending, saved, absolute(std.sys.Env.var("HOME")))
+    drop_saved(move saved)
+    if k.audience.alerts() {
+        if notice is .Some(notice) {
+            let log = if published is .Some(file) { file.borrow().raw_fd() } else { NOTHING }
+            if apart(log) {
+                discard_stream(STDERR)
+                let _ = Linux.on(std.os.SIGPIPE, std.os.SIG_DFL)
+                if ending is .Starved { let _ = Linux.on(std.os.SIGTERM, std.os.SIG_IGN) }
+                unmask()
+                notice.show(k.app, ending)
+                Kernel.exit(0)
+            }
+        }
+    }
+    drop_file(move published)
+}
+
+fn follow(starter: u32) needs { Keeping } {
+    let _ = Linux.process(PARENT_DEATH, KILL.to_u64())
+    if Linux.parent() != starter.to_i32() { Kernel.exit(128 + KILL) }
+}
+
+fn hand_tether(tether: str) needs { Keeping } {
+    let handed: Option<i32> = try {
+        provide { Arena } { Linux.setenv(c"AIONIOS_FATAL_STARTER", c_string(std.bytes.of_str(tether))?, 1) }
+    }
+    let _ = handed
+}
+
+fn heeded() -> SignalSet {
+    let signals = REQUESTS.to_vec()
+    signals.push(std.os.SIGCHLD)
+    SignalSet.of(signals)
+}
+
+fn Keeper.keep(mut k: Keeper) needs { Keeping } {
+    std.sys.Process.ignore_sigpipe()
+    let _ = Linux.mask(std.sys.SIG_BLOCK, heeded(), .None)
+    k.settle()
+    let status = k.attend()
+    k.catch_up()
+    k.report(status)
+    end_as(status)
+}
+
+fn begin(app: str, audience: Audience) needs { Keeping } fails { std.os.Errno } {
+    let signals = Linux.signals(NOTHING, heeded(), std.os.O_CLOEXEC)?
+    let Ready { ready, signal } = Ready.pipe() catch {
+        std.os.Errno { code } => {
+            close(signals)
+            fail std.os.Errno { code }
+        }
+    }
+    let post = std.os.into_raw(move ready)
+    let words = std.os.into_raw(move signal)
+    let pipe = pipe_of(words) ?? 0
+    let own = std.sys.Process.pid()
+    let groups = Cgroups.live()
+    let group = groups.of("self") ?? ""
+    let kills = groups.kills(group)
+    let game = Kernel.fork() catch {
+        std.os.Errno { code } => {
+            for file in [signals, post, words] { close(file) }
+            fail std.os.Errno { code }
+        }
+    }
+    if game == 0 {
+        for file in [signals, post] { close(file) }
+        follow(own)
+        let _ = Kernel.control(words, F_SETFD, 0)?
+        hand_tether(watched(words, pipe, app))
+        return
+    }
+    close(words)
+    let notes: Option<i32> = try Linux.notes(std.os.O_CLOEXEC)
+    let keeper = Keeper {
+        game: game.to_u32()
+        own
+        app: app.clone()
+        audience
+        groups
+        group
+        kills
+        signals
+        post
+        told: std.bytes.Bytes.new()
+        notes: notes ?? NOTHING
+        created: NOTHING
+        peopled: NOTHING
+        grown: NOTHING
+        log: NOTHING
+        more: false
+        block: std.bytes.Bytes.new()
+    }
+    keeper.keep()
+}
+
+pub fn attend(app: str) needs { Keeping } {
+    let audience = audience_here()
+    if audience is .Stderr { return }
+    let _ = Linux.on(std.os.SIGCHLD, std.os.SIG_DFL)
+    begin(app, audience) catch { std.os.Errno { code } => hand_tether(unwatched(code, app)) }
+}
