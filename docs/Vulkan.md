@@ -52,7 +52,29 @@ When the device or the surface is lost, `wait` or `present` fails with `DeviceLo
 
 The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's image in [standard colours or in HDR](#high-dynamic-range). The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
 
-A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the bundle `aion.vulkan.player.Stage`. The [layers](../pkg/vulkan/layers.blood) in it put the window and the offscreen stage behind the player's services.
+A scene with a [look](#looks) is drawn by the game's own shaders into the same image. A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the bundle `aion.vulkan.player.Stage`. The [layers](../pkg/vulkan/layers.blood) in it put the window and the offscreen stage behind the player's services.
+
+## Looks
+
+[look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built.
+
+| In the look | In Vulkan |
+| --- | --- |
+| A pass | One dynamic rendering. A smooth pass has four samples that live only while it draws, in tile memory where the card has it |
+| A picture | An image of its own, made again when the size of the screen changes |
+| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens |
+| A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
+| Streams and nets | One buffer in the card's memory with everything that keeps still. What a frame feeds is copied into it before the first pass |
+| The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
+
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
+
+| Missing | What happens |
+| --- | --- |
+| Anisotropic filtering | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so |
+| `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+
+The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
 ## Scaled displays
 
@@ -75,7 +97,7 @@ The window talks to the compositor through `wp_color_management_v1`. It asks whi
 
 A compositor that is not told the brightest light has to expect 10,000 cd/m² and can darken the picture to make room for it. The driver's own path, a swapchain in `HDR10_ST2084`, needs `vkSetHdrMetadataEXT` to tell it. The Vulkan loader exports no such function, and the [rules](../AGENTS.md) allow no call through an address. The window therefore does not use that path.
 
-The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. F10 changes the wish of the game while it runs. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
+The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. F10, or the game's own `Bright` [control](Player.md#native-programs), changes the wish of the game while it runs. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
 
 The window makes its swapchain when it knows the range, so the first picture is already right and a game that requires HDR stops before it draws. The range and the size both come with the compositor's first messages.
 
@@ -186,6 +208,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
+| Anisotropic filtering, and small pictures without compression | [Softer slopes, and a few points that differ between two draws](#looks) |
 | Timestamps on the graphics queue, development | Frames have no GPU time |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
@@ -199,7 +222,7 @@ Both windows list these in `status` with the reason for each one that is missing
 
 Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
 
-Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, texture and vertex buffers that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
+Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, pictures, vertex buffers, indices, blocks and push constants that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
 
 The compositor's events arrive in a list in C memory that belongs to the `Window`. Nothing outside the `Window` knows its address: the stage or worker that draws only presents, and the `Window` asks for the frame callback and the feedback before that. If there is no memory for an event, the list keeps what it holds and the window fails with a reason.
 

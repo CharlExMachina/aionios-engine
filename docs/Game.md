@@ -94,8 +94,8 @@ let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.web
 let type = files.font({ font => try Type.read(font) }) ?? Type.own()
 ```
 
-- `draws_look` is true on macOS. Elsewhere the game shows a plain scene, and the player can read why: in the terminal, or in the settings window of the page.
-- The shaders and the files of the look are in the Mac app only. Linux and the browser carry nothing that they do not draw. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
+- `draws_look` is true on macOS and on Linux. In the browser the game shows a plain scene, and the player can read why in the settings window of the page.
+- The shaders and the files of the look are in the Mac app and in the Linux program. The browser carries nothing that it does not draw. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
 - `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 
 ## Wishes and answers
@@ -132,6 +132,8 @@ These features are answered today:
 | `Vsync` | Reported | Reported | Reported |
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
+| `AnisotropicFiltering` | Reported | Reported | Not offered |
+| `ExactPictures` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 

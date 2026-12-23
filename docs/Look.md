@@ -4,9 +4,8 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 
 | System | Draws a look |
 | --- | --- |
-| macOS, in the window, in stills and in movies | Yes |
-| Linux | Not yet. `Assets.plain` refuses it with a reason when the scene opens |
-| Browser | Not yet, in the same way |
+| macOS and Linux, in the window, in stills and in movies | Yes |
+| Browser | Not yet. `Assets.plain` refuses it with a reason when the scene opens |
 
 A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. A renderer answers through `aion.player.screen.Renderer.plain()`, and `System.looks` in [aion.game.build](../pkg/game-build/program.blood) says for which system a build translates them.
 
@@ -28,7 +27,7 @@ A paint names a [shader](Shaders.md) by its namespace, and each slot by the cons
 ## What a frame says
 
 ```blood
-let lamp = out.block([glow, haze])
+let lamp = out.block([haze, glow])
 out.draw(FLOOR, [lamp], .Net { net: 0, first: 0, count: 6 })
 out.draw(FINISH, [], .Loose { first: 0, count: 3 })
 ```
@@ -42,12 +41,27 @@ A frame with `full` set stands alone: it feeds every live stream and repaints ev
 
 A scene with a look has no models and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
 
+## What fits everywhere
+
+A look has to stay within what every graphics card promises. A larger one does not open on Linux, and the error names the part and the limit.
+
+| Part | Most |
+| --- | --- |
+| Different picture slots in all paints | 16 |
+| Different block slots in all paints | 8 |
+| One block | 1,024 rows, which are 16 KiB |
+| Streams in one paint | 16 |
+| Cells of all streams in one paint | 16 |
+
+The first block of a shader, up to 8 rows, is the cheapest to change between draws. Put what differs from object to object there.
+
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - An opaque paint of a smooth pass returns an alpha of 1 or more. Stills and movies mix edges inside a mesh by [alpha coverage](Metal.md#pictures-that-repeat), so that one frame gives the same bytes twice. A shader that keeps a distance in alpha scales it until it is at least 1.
 - Every picture has its first row at the top.
+- Read a picture with `sample` before a branch that depends on the pixel, not inside it. A graphics card finds the right mip level from the neighbouring pixels, and where only some of them take the branch the level is undefined: one card draws what you meant and another draws dots. `sample_level` and `read` work anywhere.
 - `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
 
 A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay.
@@ -69,4 +83,4 @@ A game that has no font of its own takes the engine's letters: `aion.player.hud.
 
 ## The sample
 
-[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The Mac renderer is tested with it, and a renderer that learns to draw looks starts there.
+[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.
