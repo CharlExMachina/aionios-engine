@@ -1,0 +1,116 @@
+namespace aion.movie
+
+const FRAMES: str = "frames.jsonl"
+const FLUSH: u64 = 60
+
+struct Shot {
+    source: aion.capture.Source,
+    schedule: aion.capture.Schedule,
+    replay: aion.capture.Take,
+    seal: str,
+    frames: Vec<aion.capture.Frame>,
+    counts: Counts,
+    picture_ns: u64,
+    receipt: aion.capture.Receipt,
+}
+
+struct Reel {
+    settings: aion.capture.Settings,
+    schedule: aion.capture.Schedule,
+    draws: Option<aion.capture.DrawLog>,
+    bytes: u64,
+    counts: Counts,
+    frames: Vec<aion.capture.Frame>,
+    index_lines: std.bytes.Bytes,
+    sample_lines: std.bytes.Bytes,
+}
+
+fn seconds_of(ns: u64) -> f64 { ns.to_f64() / 1e9 }
+
+priv fn placed(r: Reel, i: u64, item: aion.capture.Picture) -> bool {
+    if r.draws is .Some(log) { return i < log.points.len() && log.points[i].0 == item.tick && log.points[i].1 == item.pts }
+    r.schedule.tick(i) == .Some(item.tick) && item.pts == i
+}
+
+priv fn Reel.check(r: Reel, i: u64, item: aion.capture.Picture) fails { aion.capture.Refused } {
+    require(
+        item.index == i
+            && item.bytes == r.bytes
+            && item.format == r.settings.format().name()
+            && item.tick >= r.schedule.first
+            && item.tick < r.schedule.end
+            && placed(r, i, item),
+        "incorrect frame sequence, tick, format or plane size at frame $i",
+    )?
+    require(
+        !r.settings.exact || item.sample is .Exact,
+        "frame $i needs interpolation or a hold. Omit --exact or choose a tick-aligned frame rate",
+    )?
+}
+
+priv fn Reel.check_light(mut r: Reel, i: u64, item: aion.capture.Picture, raster: [u8]) fails { aion.capture.Refused } {
+    check_p010(raster)?
+    let .Some(linear) = item.linear else { fail refuse("missing linear HDR reference") }
+    require(linear.index == i, "wrong linear reference frame")?
+    linear.check_plane(raster, r.settings.width, r.settings.height)?
+    r.sample_lines.push_str(std.json.encode(linear))
+    r.sample_lines.push_byte(10)
+}
+
+priv fn Reel.draw(mut r: Reel, i: u64, mut player: Worker, mut encoding: Worker) fails { aion.capture.Refused } {
+    let line = player.line(RECORD) catch { cause => fail within("missing frame $i", cause) }
+    let item: aion.capture.Picture = decoded(line) catch { cause => fail within("missing frame $i", cause) }
+    r.check(i, item)?
+    match item.sample {
+        .Exact => { r.counts.exact += 1 },
+        .Interpolated => { r.counts.interpolated += 1 },
+        .Held => { r.counts.held += 1 },
+    }
+    let raster = player.frame(r.bytes) catch { cause => fail within("short raster frame $i at tick ${item.tick}", cause) }
+    let hdr = r.settings.hdr()
+    if hdr { r.check_light(i, item, raster)? }
+    let hash = std.enc.hex_32(std.hash.blake3(raster))
+    require(hash == item.hash, "picture digest mismatch at frame $i")?
+    encoding.write(raster) catch { cause => fail within("encoder rejected frame $i", cause) }
+    let frame = aion.capture.Frame {
+        index: i,
+        tick: item.tick,
+        pts: item.pts,
+        pending: false,
+        interpolated: item.sample is .Interpolated,
+        held: item.sample is .Held,
+        rgba: if hdr { .None } else { .Some(hash.clone()) },
+        p010: if hdr { .Some(hash.clone()) } else { .None },
+        pose: item.pose.clone(),
+    }
+    r.index_lines.push_str(std.json.encode(frame))
+    r.index_lines.push_byte(10)
+    r.frames.push(frame)
+}
+
+priv fn append(file: std.os.Fd, mut lines: std.bytes.Bytes) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    std.sys.Fs.write_all(file, lines) catch { e => fail refuse("$e") }
+    lines.clear()
+}
+
+priv fn created(path: str) -> std.os.Fd needs { std.sys.Fs } fails { aion.capture.Refused } {
+    std.sys.Fs.open(path, .Truncate) catch { e => fail refuse("$e") }
+}
+
+fn Reel.roll(mut r: Reel, job: Job, mut player: Worker, mut encoding: Worker) needs { std.sys.Fs, std.sys.Process } fails { aion.capture.Refused } {
+    let index_file = created(beside(job.place, FRAMES))?
+    defer std.sys.Fs.close_quiet(move index_file)
+    let sample_file: Option<std.os.Fd> = if r.settings.hdr() { .Some(created(beside(job.place, SOURCE))?) } else { .None }
+    defer { if move sample_file is .Some(file) { std.sys.Fs.close_quiet(move file) } }
+    for i in 0..r.schedule.frames {
+        r.draw(i, mut player, mut encoding)?
+        if i % FLUSH == 0 {
+            append(index_file, mut r.index_lines)?
+            if sample_file is .Some(file) { append(file, mut r.sample_lines)? }
+            job.report("rendering", i + 1, r.schedule.frames)?
+        }
+    }
+    append(index_file, mut r.index_lines)?
+    if sample_file is .Some(file) { append(file, mut r.sample_lines)? }
+    r.schedule.check(r.frames)?
+}
