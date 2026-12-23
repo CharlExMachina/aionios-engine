@@ -114,11 +114,12 @@ A backend records a path that provides the feature with `Capability.select` and 
 
 ## Window and input events
 
-`WindowEvent` carries key, pointer, focus and quit events. Each backend translates its native events at the edge: AppKit virtual key codes on macOS, evdev key codes on Wayland, `KeyboardEvent.code` in the browser. New variants may be added, so give a match a last arm for the rest.
+`WindowEvent` carries key, pointer, focus, full screen and quit events. Each backend translates its native events at the edge: AppKit virtual key codes on macOS, evdev key codes on Wayland, `KeyboardEvent.code` in the browser. New variants may be added, so give a match a last arm for the rest.
 
 - `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty.
 - `Pointer` is the primary pointer in logical points from the top left of the content area, with a `PointerPhase`: `Down` (primary button pressed), `Drag` (moved while held) or `Up` (released).
 - `Focus(false)` tells the host to cancel active actions before it accepts new input.
+- `Fullscreen` is the user asking to enter or leave full screen with the shortcut of the platform. It is a request: the window changes only when the host asks for it.
 - `Quit` is the user or the system asking to close the window or end the application. The process keeps running until the host returns, so it can save first.
 
 `Key` names a physical key position. The names of its variants are the W3C `KeyboardEvent.code` values, and `Key.hid_usage` gives the USB HID keyboard usage (page 0x07) that defines each position. The browser reports these strings directly, and every OS documents a mapping from its scan codes to HID usages, so each backend needs one table. The names are layout-independent: `KeyW` is the same key on QWERTY, AZERTY and Dvorak. A binding table keyed by `Key` therefore serves native and web players. Characters produced by a key travel separately as `text`, because they depend on the layout. `Key.Unidentified` stands for a native code without a mapping. `Unidentified` and `Fn` have no HID usage; `Fn` is handled in keyboard firmware on most hardware. On Mac keyboards `AltLeft` is Option, `MetaLeft` is Command, `Insert` is labelled Help on older models, `NumLock` is Clear on the keypad, `IntlBackslash` is the ISO § key, and `Lang1` and `Lang2` are Kana and Eisu on JIS layouts.

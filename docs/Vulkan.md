@@ -39,12 +39,12 @@ let resources = scope {
     live.prepare(assets, ready)?
 }
 while running {
-    live.wait(.None, { move event => events.push(event) })?
+    live.wait([], { move event => events.push(event) })?
     if live.ready() { let _ = live.present(resources, frame)? }
 }
 ```
 
-`wait` sleeps until the compositor, the display schedule or the optional file descriptor has news, then passes on the input. `present` returns false when no image was available.
+`wait` sleeps until the compositor, the display schedule or one of the file descriptors in the list has news, then passes on the input. It does not read them, so the caller reads each one that it lists, [a controller's](Input.md#gamepads) for example, or the next `wait` returns at once. `present` returns false when no image was available.
 
 `prepare` uploads a scene and returns a token. It takes the pictures from the channel while another thread [decodes them](Player.md#how-a-scene-loads). The old scene stays usable until the first `present` with the new token, so a scene that fails to load leaves the current one on screen. The window holds at most two scenes.
 
@@ -67,7 +67,7 @@ scope {
     let host = aion.vulkan.Host.open("my-game", "My game", (1280, 720), vertices, lighting, desk)?
     defer host.close()
     while running {
-        host.wait(.None, { move event => events.push(event) })?
+        host.wait([], { move event => events.push(event) })?
         let _ = host.draw_if_ready({ target => {
             target.clear([0.0, 0.0, 0.0])
             target.draw(material, instances)

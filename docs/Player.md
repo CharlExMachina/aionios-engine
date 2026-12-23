@@ -60,39 +60,44 @@ match aion.player.studio.ask(scenes, std.os.args()) {
 
 `verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
 
+Both answer the window's `Fullscreen` event with `aion.player.screen.Windows.toggle_fullscreen`. When the window system refuses, they print the reason and play goes on. Both end play at `Quit`, so a take in progress is still sealed.
+
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
 | Service | macOS | Linux |
 | --- | --- | --- |
 | `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.player.Vulkan` |
-| `aion.player.screen.Windows` | `aion.player.metal.Shown(theater.windows())` | `aion.vulkan.player.Shown(theater.windows())` |
-| `aion.player.screen.Watch`, development | `aion.player.metal.Watched(theater.windows())` | `aion.vulkan.player.Watched(theater.windows())` |
-| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
-| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack)` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.player.Shown(theater.windows())` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched(theater.windows())` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn(theater.easels())` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped(rack)` |
+| `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
+On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the pictures, the sound and the controllers. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.mac.Live, my.game.release.Baked, aion.player.speakers.Live } {
-            let theater = aion.player.metal.Theater.new()
-            defer theater.close()
-            let stand = aion.player.speakers.Stand.new()
-            defer stand.close()
-            provide { aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
-                let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
-                if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+        provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
+            provide { aion.gamepad.Apple } {
+                provide { aion.player.metal.Stage } {
+                    let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
+                    if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+                }
             }
         }
     }
 }
 ```
 
+The outer blocks name the parts of macOS that the bundle calls: AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live`, Game Controller in `aion.gamepad.Apple`. A layer that opens and closes something can only use the system's functions from a block around it. So the bundle stands inside them, and `aion.gamepad.Apple` inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
+
+A development program provides `aion.build.debug.Debug`, `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple` around `aion.player.metal.Studio`, which is `Stage` with the layers for `Watch` and `Easels`.
+
 A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
 
-On Linux the outer block provides `aion.vulkan.Production`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+On Linux a layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. The outer block provides `aion.vulkan.Production`, `aion.gamepad.Linux`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
 
 ```blood
 let desk = aion.player.speakers.Stream.desk()
@@ -102,14 +107,17 @@ scope {
     defer sound.join_ok()
     let rack = aion.player.speakers.Rack.new(desk)
     defer rack.close()
-    provide { aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.speakers.Piped(rack) } {
+    provide {
+        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held,
+        aion.player.speakers.Piped(rack),
+    } {
         let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
         if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
     }
 }
 ```
 
-A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+A development program for Linux provides `aion.build.debug.Debug`, `aion.vulkan.Development` and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
@@ -181,7 +189,20 @@ The time to open a scene goes into decoding its pictures, and one PNG cannot be 
 
 ### What a window does each turn
 
-A turn waits for input, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+
+### Controllers
+
+The player hands a game up to four controllers as `aion.scene.Input` values, with the slots of [aion.gamepad](Input.md#gamepads). The [web page](WebPlayer.md#input) hands over the same values by the same rules, so a game binds its controls once:
+
+- `Connected` is a controller to start afresh with. The bindings must see each of its buttons and its stick at rest before they count. `Changed` is a state to play, stamped with the time the system gave it. `Disconnected` ends the slot.
+- The player reads controllers only while its window has the focus and its scene is live. Linux sends the events of a controller to every program that has it open, whichever window is in front, so the player neither reads them nor wakes for them while another window has the focus.
+- When the focus returns, and after each pause, resume, scene change or lost device, the player gives each controller once as `Connected` with its present state. Presses from before are never played.
+- A turn that sleeps wakes for a controller that has the focus. On Linux the window waits for its file descriptor beside the display's, and on macOS the main run loop wakes.
+
+A window has the focus when the system says that keys go to it: `wl_keyboard.enter` on Wayland, the key window on macOS.
+
+The player goes on without a controller it cannot read. It prints the reason on standard error after its first look at the controllers, and once more when it ends if the reason is another one by then. A controller plugged in later is unreadable for a moment, until the system has set its permissions, so the player does not report that at once.
 
 ### Heads-up display
 
