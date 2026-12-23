@@ -115,7 +115,7 @@ blood run aion.git_game.main
 blood run aion.check_tool.main -- . engine
 ```
 
-`aion.helper.main` builds the programs that some tests start. Run it again after an edit to one of them. `aion.git_game.main` builds a game that takes the engine by Git. `aion.check_tool.main` checks the rules in [AGENTS.md](AGENTS.md).
+`aion.helper.main` builds the programs that some tests start. Run it again after an edit to one of them. One test expects a write to a read-only folder to fail, and root may write there. In a container that runs as root, start the tests with `setpriv --bounding-set=-dac_override blood test`. `aion.git_game.main` builds a game that takes the engine by Git. `aion.check_tool.main` checks the rules in [AGENTS.md](AGENTS.md).
 
 - [Playback and checkpoints](docs/Replay.md) define which bytes have to agree, including ordered events.
 - [Fixed-point math](docs/Math.md) defines how simulation arithmetic rounds and fails.
