@@ -1,0 +1,412 @@
+namespace aion.inspect.hdr
+
+const FLOOR: i32 = -12
+const BINS: u64 = 96
+const LEVELS: u64 = 256
+const PLANES: u64 = 4
+const COLUMNS: u32 = 1024
+
+const REGIONS: [[u8; 3]; 4] = [[50, 188, 124], [64, 144, 255], [251, 154, 39], [244, 44, 67]]
+
+@derive(Eq, Show, std.Json)
+pub struct Config {
+    pub encoding: aion.inspect.Encoding
+    pub paper: f64
+    pub peak: f64
+    pub roi: Option<Vec<u32>>
+    pub probes: Vec<Vec<u32>>
+}
+
+pub fn Config.new(encoding: aion.inspect.Encoding) -> Config {
+    let (paper, peak): (f64, f64) = match encoding {
+        .Srgb => (1.0, 1.0)
+        .Scene709 => (1.0, 16.0)
+        _ => (203.0, 1000.0)
+    }
+    Config { encoding, paper, peak, roi: .None, probes: [] }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Sample {
+    pub xy: Vec<u32>
+    pub encoded: Vec<f64>
+    pub linear: Vec<f64>
+    pub luminance: f64
+    pub stops_from_paper: Option<f64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub config: Config
+    pub units: str
+    pub source_size: Vec<u32>
+    pub pixels: u64
+    pub invalid: u64
+    pub negative: u64
+    pub mean_y: f64
+    pub min_y: f64
+    pub max_y: f64
+    pub p01: f64
+    pub p50: f64
+    pub p95: f64
+    pub p99: f64
+    pub p999: f64
+    pub brightest: Sample
+    pub max_rgb: f64
+    pub max_rgb_xy: Vec<u32>
+    pub above_paper: u64
+    pub above_peak_y: u64
+    pub above_peak_rgb: u64
+    pub above_90_percent_peak_y: u64
+    pub at_ceiling: Vec<u64>
+    pub at_ceiling_all: u64
+    pub at_zero_all: u64
+    pub gamut_709_p3_2020_outside: Vec<u64>
+    pub histogram_floor_ev: i32
+    pub histogram_bins_per_stop: u32
+    pub histogram: Vec<u64>
+    pub probes: Vec<Sample>
+}
+
+pub struct Analysis {
+    pub report: Report
+    pub maps: Vec<aion.inspect.Map>
+}
+
+pub fn Analysis.write(analysis: Analysis, folder: str) needs { std.sys.Fs } fails { aion.inspect.Refusal } {
+    aion.inspect.save(folder, analysis.maps)?
+    aion.inspect.save_json(folder, "metrics.json", analysis.report)?
+}
+
+@derive(Copy)
+struct Scale {
+    encoding: aion.inspect.Encoding
+    paper: f64
+    peak: f64
+    stops: f64
+    range: f64
+}
+
+fn Scale.of(config: Config) -> Scale {
+    let ratio = config.peak / config.paper
+    Scale { encoding: config.encoding, paper: config.paper, peak: config.peak, stops: aion.libm.log2(ratio) + 2.0 - FLOOR.to_f64(), range: aion.libm.ln(ratio) }
+}
+
+@inline
+fn Scale.stop(scale: Scale, y: f64) -> f64 { aion.libm.log2(y.max(0.0) / scale.paper) - FLOOR.to_f64() }
+
+@inline
+fn Scale.level(scale: Scale, stop: f64) -> u8 { ((1.0 - (stop.max(0.0) / scale.stops).min(1.0)) * 255.0).round().to_u8() }
+
+@inline
+fn Scale.false_color(scale: Scale, y: f64) -> [u8; 3] {
+    if y < 0.0 { return [130, 35, 210] }
+    if y > scale.peak { return aion.inspect.OVER }
+    if y <= scale.paper { return aion.inspect.heat(0.6 * (y / scale.paper).sqrt()) }
+    aion.inspect.heat(0.6 + 0.4 * aion.libm.ln(y / scale.paper) / scale.range)
+}
+
+fn Scale.sample(scale: Scale, xy: [u32; 2], code: [f64; 3]) -> Sample {
+    let linear = scale.encoding.decode(code)
+    let luminance = scale.encoding.luminance(linear)
+    Sample { xy: xy.to_vec(), encoded: code.to_vec(), linear: linear.to_vec(), luminance, stops_from_paper: if luminance > 0.0 { .Some(aion.libm.log2(luminance / scale.paper)) } else { .None } }
+}
+
+struct Tally {
+    negative: u64
+    above_paper: u64
+    above_peak_y: u64
+    above_peak_rgb: u64
+    above_90_percent_peak_y: u64
+    at_ceiling: [u64; 3]
+    at_ceiling_all: u64
+    at_zero_all: u64
+    regions: [u64; 4]
+    histogram: [u64; 96]
+    brightest: Peak
+    strongest: Peak
+}
+
+@derive(Copy)
+struct Peak {
+    value: f64
+    xy: [u32; 2]
+    code: [f64; 3]
+}
+
+const LOWEST: Peak = Peak { value: -std.f64.INFINITY, xy: [0, 0], code: [0.0, 0.0, 0.0] }
+const EMPTY: Tally = Tally {
+    negative: 0,
+    above_paper: 0,
+    above_peak_y: 0,
+    above_peak_rgb: 0,
+    above_90_percent_peak_y: 0,
+    at_ceiling: [0, 0, 0],
+    at_ceiling_all: 0,
+    at_zero_all: 0,
+    regions: [0, 0, 0, 0],
+    histogram: [0; 96],
+    brightest: LOWEST,
+    strongest: LOWEST,
+}
+
+@inline
+fn Peak.raise(mut peak: Peak, rival: Peak) { if rival.value > peak.value { peak = rival } }
+
+@inline
+fn one(hit: bool) -> u64 { if hit { 1 } else { 0 } }
+
+struct Line {
+    luminance: Vec<f64>
+    levels: Vec<[u8; 4]>
+    heat: Vec<u8>
+    gamut: Vec<u8>
+    limits: Vec<u8>
+    proof: Vec<u8>
+    tally: Tally
+}
+
+fn Line.new(width: u64) -> Line {
+    Line {
+        luminance: Vec.filled(width, 0.0),
+        levels: Vec.filled(width, [0, 0, 0, 0]),
+        heat: Vec.zeroed_u8(width * 3),
+        gamut: Vec.zeroed_u8(width * 3),
+        limits: Vec.zeroed_u8(width * 3),
+        proof: Vec.zeroed_u8(width * 3),
+        tally: EMPTY,
+    }
+}
+
+fn Line.measure(mut line: Line, row: [f32], corner: [u32; 2], scale: Scale) {
+    for x in 0..line.luminance.len() {
+        let code = aion.inspect.wide(row[3 * x..3 * x + 3])
+        let rgb = scale.encoding.decode(code)
+        if !scale.encoding.valid(code, rgb) {
+            line.luminance[x] = std.f64.NAN
+            aion.inspect.paint(mut line.heat, x, aion.inspect.INVALID)
+            aion.inspect.paint(mut line.gamut, x, aion.inspect.INVALID)
+            aion.inspect.paint(mut line.limits, x, aion.inspect.INVALID)
+            aion.inspect.paint(mut line.proof, x, aion.inspect.INVALID)
+            continue
+        }
+        let xy = [corner[0] + x.to_u32(), corner[1]]
+        let lum = scale.encoding.luminance(rgb)
+        let high = rgb[0].max(rgb[1]).max(rgb[2])
+        line.luminance[x] = lum
+        line.tally.brightest.raise(Peak { value: lum, xy, code })
+        line.tally.strongest.raise(Peak { value: high, xy, code })
+        line.tally.negative += one(rgb[0] < 0.0 || rgb[1] < 0.0 || rgb[2] < 0.0)
+        line.tally.above_paper += one(lum > scale.paper)
+        line.tally.above_peak_y += one(lum > scale.peak)
+        line.tally.above_peak_rgb += one(high > scale.peak)
+        line.tally.above_90_percent_peak_y += one(lum > scale.peak * 0.90)
+        line.tally.at_zero_all += one(rgb[0] == 0.0 && rgb[1] == 0.0 && rgb[2] == 0.0)
+        line.tally.at_ceiling_all += one(rgb[0] >= scale.peak && rgb[1] >= scale.peak && rgb[2] >= scale.peak)
+        let wide = if scale.encoding.wide() { rgb } else { aion.color.rec709_to_2020(rgb) }
+        let area: u64 = match aion.color.gamut_2020(wide) {
+            .Rec709 => 0
+            .DisplayP3 => 1
+            .Rec2020 => 2
+            .Outside => 3
+        }
+        line.tally.regions[area] += 1
+        let lit = lum.max(0.0)
+        aion.inspect.paint(mut line.gamut, x, aion.inspect.mix([7, 12, 28], REGIONS[area], 0.32 + 0.68 * (lit / scale.paper).sqrt()))
+        aion.inspect.paint(mut line.heat, x, scale.false_color(lum))
+        let narrow = if scale.encoding.wide() { aion.color.rec2020_to_709(rgb) } else { rgb }
+        let exposure = if scale.encoding == .Srgb { 1.0 } else { scale.paper + lit }
+        let stop = scale.stop(lum)
+        line.tally.histogram[std.num.min((stop * 4.0).to_u64(), BINS - 1)] += 1
+        line.levels[x][0] = scale.level(stop)
+        for c in 0u64..3 {
+            let hit = rgb[c] >= scale.peak
+            line.tally.at_ceiling[c] += one(hit)
+            line.limits[3 * x + c] = if hit { 255 } else { 0 }
+            line.proof[3 * x + c] = aion.inspect.byte(aion.color.to_srgb(narrow[c] / exposure))
+            line.levels[x][c + 1] = scale.level(scale.stop(rgb[c]))
+        }
+    }
+}
+
+fn Tally.add(mut total: Tally, part: Tally) {
+    total.negative += part.negative
+    total.above_paper += part.above_paper
+    total.above_peak_y += part.above_peak_y
+    total.above_peak_rgb += part.above_peak_rgb
+    total.above_90_percent_peak_y += part.above_90_percent_peak_y
+    total.at_ceiling_all += part.at_ceiling_all
+    total.at_zero_all += part.at_zero_all
+    for c in 0u64..3 { total.at_ceiling[c] += part.at_ceiling[c] }
+    for c in 0u64..4 { total.regions[c] += part.regions[c] }
+    for i in 0..BINS { total.histogram[i] += part.histogram[i] }
+    total.brightest.raise(part.brightest)
+    total.strongest.raise(part.strongest)
+}
+
+struct Scope {
+    columns: u32
+    counts: Vec<u32>
+}
+
+fn Scope.new(width: u32) -> Scope {
+    let columns = std.num.min(width, COLUMNS)
+    Scope { columns, counts: Vec.filled(columns.to_u64() * PLANES * LEVELS, 0) }
+}
+
+fn Scope.add(mut scope: Scope, lines: [Line]) needs { std.tasks.Tasks } {
+    let columns = scope.columns.to_u64()
+    std.tasks.par_for_chunks_mut(mut scope.counts[0..], PLANES * LEVELS) { column, mut counts =>
+        for line in lines {
+            let width = line.luminance.len()
+            for x in (column * width + columns - 1) / columns..((column + 1) * width + columns - 1) / columns {
+                if line.luminance[x].is_nan() { continue }
+                for plane in 0..PLANES { counts[plane * LEVELS + line.levels[x][plane].to_u64()] += 1 }
+            }
+        }
+    }
+}
+
+fn Scope.draw(scope: Scope, scale: Scale, parade: bool) -> Vec<u8> {
+    let paper = scale.level(scale.stop(scale.paper)).to_u64()
+    let peak = scale.level(scale.stop(scale.peak)).to_u64()
+    let columns = scope.columns.to_u64()
+    let width = if parade { columns * 3 } else { columns }
+    let encoder = aion.raster.png.Encoder.new(width.to_u32(), LEVELS.to_u32(), 3)
+    let row = Vec.zeroed_u8(width * 3)
+    for y in 0..LEVELS {
+        for x in 0..width {
+            let base: [u8; 3] = if y == paper {
+                [110, 91, 32]
+            } else if y == peak {
+                [125, 47, 32]
+            } else if y % 32 == 0 || x % 64 == 0 {
+                [30, 38, 57]
+            } else {
+                [9, 13, 26]
+            }
+            let plane = if parade { x / columns + 1 } else { 0 }
+            let count = scope.counts[((x % columns) * PLANES + plane) * LEVELS + y]
+            let glow = 95.0 * aion.libm.ln(1.0 + count.to_f64())
+            for c in 0u64..3 { row[3 * x + c] = if !parade || c + 1 == plane { (base[c].to_f64() + glow).min(255.0).to_u8() } else { base[c] } }
+        }
+        encoder.push(row)
+    }
+    aion.raster.png.Encoder.finish(move encoder)
+}
+
+fn check(config: Config, area: [u32], frame: aion.raster.Frame) fails { aion.inspect.Refusal } {
+    if area.len() != 4 { fail aion.inspect.refuse("invalid region of interest") }
+    let (left, top, width, height) = (area[0], area[1], area[2], area[3])
+    if width == 0 || height == 0 || left.to_u64() + width.to_u64() > frame.width.to_u64() || top.to_u64() + height.to_u64() > frame.height.to_u64() { fail aion.inspect.refuse("invalid region of interest") }
+    if !(config.paper > 0.0 && config.peak >= config.paper && config.peak.is_finite() && (config.peak / config.paper).is_finite()) { fail aion.inspect.refuse("require a finite peak >= paper > 0") }
+    if config.encoding == .Srgb && (config.paper != 1.0 || config.peak != 1.0) { fail aion.inspect.refuse("sRGB is relative. Use paper and peak of 1") }
+    for xy in config.probes { if xy.len() != 2 || xy[0] >= frame.width || xy[1] >= frame.height { fail aion.inspect.refuse("probe outside source frame") } }
+}
+
+fn probe(frame: aion.raster.Frame, mut band: aion.inspect.Band, scale: Scale, xy: [u32; 2]) -> Sample needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let first = xy[1] / aion.inspect.BAND * aion.inspect.BAND
+    let at = ((xy[1] - first).to_u64() * frame.width.to_u64() + xy[0].to_u64()) * 3
+    let values = band.load(frame, first)?
+    scale.sample(xy, aion.inspect.wide(values[at..at + 3]))
+}
+
+pub fn analyze(frame: aion.raster.Frame, move config: Config) -> Analysis needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let area = config.roi.clone() ?? [0, 0, frame.width, frame.height]
+    check(config, area, frame)?
+    let (left, top, width, height) = (area[0], area[1], area[2], area[3])
+    let scale = Scale.of(config)
+    let band = aion.inspect.Band.default()
+    let probes: Vec<Sample> = []
+    for xy in config.probes { probes.push(probe(frame, mut band, scale, [xy[0], xy[1]])?) }
+    let pixels = width.to_u64() * height.to_u64()
+    let values: Vec<f64> = Vec.with_capacity(pixels)
+    let lines: Vec<Line> = []
+    for _ in 0..aion.inspect.BAND { lines.push(Line.new(width.to_u64())) }
+    let encoders: Vec<aion.raster.png.Encoder> = []
+    for _ in 0u32..4 { encoders.push(aion.raster.png.Encoder.new(width, height, 3)) }
+    let total = EMPTY
+    let sum: f64 = 0.0
+    let scope = Scope.new(width)
+    let y = top
+    while y < top + height {
+        let first = y / aion.inspect.BAND * aion.inspect.BAND
+        let end = std.num.min(first + aion.inspect.BAND, top + height)
+        let stride = frame.width.to_u64() * 3
+        let rows = band.load(frame, first)?
+        let count = (end - y).to_u64()
+        std.tasks.par_for_chunks_mut(mut lines[0..count], 1) { i, mut line =>
+            let from = ((y - first).to_u64() + i) * stride + left.to_u64() * 3
+            line[0].tally = EMPTY
+            line[0].measure(rows[from..from + width.to_u64() * 3], [left, y + i.to_u32()], scale)
+        }
+        let done: [Line] = lines[0..count]
+        std.tasks.par_for_chunks_mut(mut encoders[0..], 1) { map, mut encoder =>
+            for line in done {
+                encoder[0].push(match map {
+                    0 => line.heat
+                    1 => line.gamut
+                    2 => line.limits
+                    _ => line.proof
+                })
+            }
+        }
+        scope.add(done)
+        for line in done {
+            total.add(line.tally)
+            for value in line.luminance {
+                if value.is_nan() { continue }
+                sum += value
+                values.push(value)
+            }
+        }
+        y = end
+    }
+    if values.is_empty() { fail aion.inspect.refuse("capture has no finite valid pixels") }
+    let valid = values.len()
+    let ranked = aion.inspect.percentiles(mut values, [0.0, 0.01, 0.5, 0.95, 0.99, 0.999])
+    let maps: Vec<aion.inspect.Map> = []
+    let names = ["luminance", "gamut", "limits", "proof"]
+    let at: u64 = 0
+    for encoder in move encoders {
+        maps.push(aion.inspect.Map { name: names[at].clone(), file: aion.raster.png.Encoder.finish(move encoder) })
+        at += 1
+    }
+    maps.push(aion.inspect.Map { name: "waveform", file: scope.draw(scale, false) })
+    maps.push(aion.inspect.Map { name: "parade", file: scope.draw(scale, true) })
+    let units = config.encoding.units().clone()
+    Analysis {
+        report: Report {
+            config: move config,
+            units,
+            source_size: [frame.width, frame.height].to_vec(),
+            pixels,
+            invalid: pixels - valid,
+            negative: total.negative,
+            mean_y: sum / valid.to_f64(),
+            min_y: ranked[0],
+            max_y: total.brightest.value,
+            p01: ranked[1],
+            p50: ranked[2],
+            p95: ranked[3],
+            p99: ranked[4],
+            p999: ranked[5],
+            brightest: scale.sample(total.brightest.xy, total.brightest.code),
+            max_rgb: total.strongest.value,
+            max_rgb_xy: total.strongest.xy.to_vec(),
+            above_paper: total.above_paper,
+            above_peak_y: total.above_peak_y,
+            above_peak_rgb: total.above_peak_rgb,
+            above_90_percent_peak_y: total.above_90_percent_peak_y,
+            at_ceiling: total.at_ceiling.to_vec(),
+            at_ceiling_all: total.at_ceiling_all,
+            at_zero_all: total.at_zero_all,
+            gamut_709_p3_2020_outside: total.regions.to_vec(),
+            histogram_floor_ev: FLOOR,
+            histogram_bins_per_stop: 4,
+            histogram: total.histogram.to_vec(),
+            probes,
+        },
+        maps,
+    }
+}

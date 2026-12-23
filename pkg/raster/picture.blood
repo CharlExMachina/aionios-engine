@@ -1,0 +1,248 @@
+namespace aion.raster.png
+
+@derive(Copy)
+struct Header {
+    width: u32
+    height: u32
+    bits: u32
+    color: u8
+    interlaced: bool
+}
+
+struct Picture {
+    head: Header
+    layout: aion.raster.Layout
+    plain: bool
+    stride: u64
+    palette: Vec<[u8; 4]>
+    key: Option<[u32; 3]>
+    raw: Vec<u8>
+}
+
+@derive(Copy)
+struct Pass {
+    x: u32
+    y: u32
+    across: u32
+    down: u32
+}
+
+const PASSES: [Pass; 7] = [
+    Pass { x: 0, y: 0, across: 8, down: 8 },
+    Pass { x: 4, y: 0, across: 8, down: 8 },
+    Pass { x: 0, y: 4, across: 4, down: 8 },
+    Pass { x: 2, y: 0, across: 4, down: 4 },
+    Pass { x: 0, y: 2, across: 2, down: 4 },
+    Pass { x: 1, y: 0, across: 2, down: 2 },
+    Pass { x: 0, y: 1, across: 1, down: 2 },
+]
+const WHOLE: Pass = Pass { x: 0, y: 0, across: 1, down: 1 }
+
+fn Pass.width(pass: Pass, head: Header) -> u32 { if head.width > pass.x { (head.width - pass.x - 1) / pass.across + 1 } else { 0 } }
+
+fn Pass.height(pass: Pass, head: Header) -> u32 { if head.height > pass.y { (head.height - pass.y - 1) / pass.down + 1 } else { 0 } }
+
+fn Header.samples(head: Header) -> u32 {
+    match head.color {
+        0 | 3 => 1
+        4 => 2
+        2 => 3
+        _ => 4
+    }
+}
+
+fn Header.pixel_bits(head: Header) -> u64 { (head.samples() * head.bits).to_u64() }
+
+fn Header.stride(head: Header, width: u32) -> u64 { (width.to_u64() * head.pixel_bits() + 7) / 8 }
+
+fn Header.size(head: Header, pass: Pass) -> u64 {
+    let width = pass.width(head)
+    if width == 0 { 0 } else { (head.stride(width) + 1) * pass.height(head).to_u64() }
+}
+
+fn Header.read(body: [u8]) -> Header fails { aion.raster.Error } {
+    if body.len() != 13 || body[10] != 0 || body[11] != 0 || body[12] > 1 { fail .Malformed }
+    let bits = body[8].to_u32()
+    let color = body[9]
+    let allowed = match color {
+        0 => bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16
+        3 => bits == 1 || bits == 2 || bits == 4 || bits == 8
+        2 | 4 | 6 => bits == 8 || bits == 16
+        _ => false
+    }
+    if !allowed { fail .Malformed }
+    Header { width: std.bytes.load_u32_be(body, 0), height: std.bytes.load_u32_be(body, 4), bits, color, interlaced: body[12] == 1 }
+}
+
+fn Header.layout(head: Header, transparent: bool) -> aion.raster.Layout {
+    let wide = head.bits == 16
+    match head.color {
+        0 if transparent => if wide { .La16 } else { .La8 }
+        0 => if wide { .L16 } else { .L8 }
+        2 if transparent => if wide { .Rgba16 } else { .Rgba8 }
+        2 => if wide { .Rgb16 } else { .Rgb8 }
+        3 => if transparent { .Rgba8 } else { .Rgb8 }
+        4 => if wide { .La16 } else { .La8 }
+        _ => if wide { .Rgba16 } else { .Rgba8 }
+    }
+}
+
+fn is_png(file: [u8]) -> bool { file.len() >= 8 && file[0..8].eq(SIGNATURE) }
+
+fn key(head: Header, body: [u8]) -> Option<[u32; 3]> {
+    if head.color == 0 && body.len() == 2 {
+        let gray = std.bytes.load_u16_be(body, 0).to_u32()
+        return .Some([gray, gray, gray])
+    }
+    if head.color == 2 && body.len() == 6 {
+        return .Some([
+            std.bytes.load_u16_be(body, 0).to_u32(),
+            std.bytes.load_u16_be(body, 2).to_u32(),
+            std.bytes.load_u16_be(body, 4).to_u32(),
+        ])
+    }
+    .None
+}
+
+fn open(file: [u8], limits: aion.raster.Limits) -> Picture fails { aion.raster.Error } {
+    let head: Option<Header> = .None
+    let colors: [u8] = []
+    let alpha: [u8] = []
+    let data: [u8] = []
+    let joined: Vec<u8> = []
+    let at: u64 = 8
+    loop {
+        if file.len() - at < 12 { fail .Malformed }
+        let size = std.bytes.load_u32_be(file, at).to_u64()
+        if size > file.len() - at - 12 { fail .Malformed }
+        let body: [u8] = file[at + 8..at + 8 + size]
+        let intact = std.hash.crc32(file[at + 4..at + 8 + size]) == std.bytes.load_u32_be(file, at + 8 + size)
+        let kind = std.bytes.load_u32_be(file, at + 4)
+        if !intact && kind & 0x2000_0000 == 0 { fail .Malformed }
+        match kind {
+            0x4948_4452 => { head = .Some(Header.read(body)?) }
+            0x504c_5445 => { colors = body }
+            0x7452_4e53 if intact => { alpha = body }
+            0x4944_4154 => {
+                if data.len() == 0 {
+                    data = body
+                } else {
+                    if joined.len() == 0 { joined.push_bytes(data) }
+                    joined.push_bytes(body)
+                }
+            }
+            0x4945_4e44 => break
+            _ => {}
+        }
+        at += size + 12
+    }
+    let .Some(found) = head else { fail .Malformed }
+    let palette: Vec<[u8; 4]> = []
+    if found.color == 3 {
+        if colors.len() == 0 || colors.len() % 3 != 0 || colors.len() > 768 { fail .Malformed }
+        for i in 0..colors.len() / 3 {
+            palette.push([colors[3 * i], colors[3 * i + 1], colors[3 * i + 2], if alpha.len() * 3 <= colors.len() && i < alpha.len() { alpha[i] } else { 255 }])
+        }
+    }
+    let masked = key(found, alpha)
+    let layout = found.layout(masked is .Some(_) || (found.color == 3 && alpha.len() > 0))
+    limits.admit(found.width, found.height, layout)?
+    let size = found.size(WHOLE)
+    if found.interlaced {
+        size = 0
+        for pass in PASSES { size += found.size(pass) }
+    }
+    if joined.len() > 0 { data = joined }
+    let raw = inflate(data, size)?
+    if found.interlaced { raw = woven(found, move raw)? } else { settle(found, WHOLE, mut raw, 0)? }
+    let plain = found.bits >= 8 && found.color != 3 && masked is .None
+    let stride = found.stride(found.width)
+    Picture { head: found, layout, plain, stride, palette, key: masked, raw }
+}
+
+fn inflate(data: [u8], size: u64) -> Vec<u8> fails { aion.raster.Error } {
+    let out: Vec<u8> = Vec.with_capacity(size + LANE)
+    let _ = std.compress.deflate.inflate_zlib_into(data, std.compress.deflate.Options { max_out: size, size_hint: size }, mut out) catch { _ => fail .Malformed }
+    if out.len() != size { fail .Malformed }
+    out.resize_u8(size + LANE, 0)
+    out
+}
+
+fn settle(head: Header, pass: Pass, mut raw: Vec<u8>, from: u64) fails { aion.raster.Error } {
+    let stride = head.stride(pass.width(head))
+    let step = std.num.max(1, head.pixel_bits() / 8)
+    let band = raw.view_of_mut()
+    for y in 0..pass.height(head).to_u64() {
+        if !undo(mut band[from..], y * (stride + 1), stride, step) { fail .Malformed }
+    }
+}
+
+fn woven(head: Header, move raw: Vec<u8>) -> Vec<u8> fails { aion.raster.Error } {
+    let stride = head.stride(head.width) + 1
+    let bits = head.pixel_bits()
+    let out: Vec<u8> = Vec.zeroed_u8(stride * head.height.to_u64())
+    let from: u64 = 0
+    for pass in PASSES {
+        let width = pass.width(head)
+        if width == 0 { continue }
+        settle(head, pass, mut raw, from)?
+        for row in 0..pass.height(head) {
+            let into = (pass.y + row * pass.down).to_u64() * stride + 1
+            for column in 0..width {
+                let x = (pass.x + column * pass.across).to_u64() * bits
+                let source = column.to_u64() * bits
+                if bits >= 8 {
+                    out.copy_from_slice(into + x / 8, raw, from + 1 + source / 8, bits / 8)
+                } else {
+                    let sample = (raw[from + 1 + source / 8] << (source % 8).to_u8()) & ~(255 >> bits.to_u8())
+                    out[into + x / 8] = out[into + x / 8] | (sample >> (x % 8).to_u8())
+                }
+            }
+            from += head.stride(width) + 1
+        }
+    }
+    out
+}
+
+fn Picture.packed(p: Picture, y: u64) -> [u8] {
+    let from = y * (p.stride + 1) + 1
+    p.raw[from..from + p.stride]
+}
+
+fn Picture.sample(p: Picture, row: [u8], at: u64) -> u32 {
+    let bits = p.head.bits.to_u64()
+    if bits == 16 { return std.bytes.load_u16_be(row, at * 2).to_u32() }
+    let shift = 8 - bits - at * bits % 8;
+    (row[at * bits / 8].to_u32() >> shift.to_u32()) & ((1u32 << p.head.bits) - 1)
+}
+
+fn Picture.expand(p: Picture, y: u64, mut out: Vec<u8>) {
+    out.clear()
+    let row = p.packed(y)
+    let samples = p.head.samples().to_u64()
+    let gain: u32 = if p.head.bits < 8 { 255 / ((1u32 << p.head.bits) - 1) } else { 1 }
+    for x in 0..p.head.width.to_u64() {
+        if p.head.color == 3 {
+            let index = p.sample(row, x).to_u64()
+            let shade: [u8; 4] = if index < p.palette.len() { p.palette[index] } else { [0, 0, 0, 255] }
+            out.push_bytes(shade[0..p.layout.channels().to_u64()])
+            continue
+        }
+        let hidden = p.key is .Some(_)
+        for c in 0..samples {
+            let value = p.sample(row, x * samples + c)
+            if p.key is .Some(shade) && shade[c] != value { hidden = false }
+            if p.head.bits == 16 { out.push_u16_be(value.to_u16()) } else { out.push_byte((value * gain).to_u8()) }
+        }
+        if p.key is .None { continue }
+        let alpha: u8 = if hidden { 0 } else { 255 }
+        out.push_byte(alpha)
+        if p.head.bits == 16 { out.push_byte(alpha) }
+    }
+}
+
+fn Picture.row(p: Picture, y: u64, mut scratch: Vec<u8>) -> [u8] {
+    if p.plain { return p.packed(y) }
+    p.expand(y, mut scratch)
+    scratch.view_of()
+}
