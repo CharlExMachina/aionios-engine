@@ -1,0 +1,182 @@
+namespace aion.player.native
+
+const OPENING: (u32, u32) = (1_280, 720)
+
+pub struct Show<R> {
+    pub play: aion.player.Interactive<R>
+    priv page: aion.player.hud.Page
+    priv texture: u32
+    priv frame: aion.scene.Frame
+    priv origin: u64
+    priv full: bool
+    priv audible: bool
+}
+
+@derive(Copy)
+pub struct Painted {
+    pub tick: u64
+    pub submitted_us: u64
+}
+
+pub enum Asked {
+    Quit
+    Nothing
+    Record
+    Order(aion.scene.Command)
+}
+
+struct Loaded {
+    page: aion.player.hud.Page
+    texture: u32
+}
+
+priv fn load<X: ?Discard, R, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    at: u64,
+    stage: X,
+) -> Loaded needs { aion.player.screen.Windows } fails { aion.scene.Error } {
+    let coverage: Vec<u8> = Vec.filled(aion.player.hud.SIDE * aion.player.hud.SIDE, 0)
+    let page = aion.player.hud.Page.draw(mut coverage)
+    let texture: u32 = 0
+    let shown: Result<(), aion.scene.Error> = .Ok(())
+    aion.player.Roster.lend(scenes, at, stage) { assets =>
+        texture = assets.textures.len().to_u32()
+        shown = try aion.player.screen.Windows.prepare(aion.player.hud.covered(assets, coverage))
+    }
+    shown?
+    Loaded { page, texture }
+}
+
+pub fn Show.open<X: ?Discard, R, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    stage: X,
+    scene: Option<view str>,
+) -> Show<R> needs {
+    aion.player.audio.Speakers, aion.player.screen.Windows, std.sys.Clock, std.sys.Stdio,
+} fails { aion.scene.Error } {
+    let play: aion.player.Interactive<R> = aion.player.Interactive.open(scenes, stage, scene)?
+    let target = aion.player.Roster.info(scenes, play.at()).identity.target.text().to_owned()
+    let title = aion.player.Roster.title(scenes, play.at(), stage).to_owned()
+    aion.player.screen.Windows.open(target, title, OPENING.0, OPENING.1)?
+    errdefer aion.player.screen.Windows.close()
+    let Loaded { page, texture } = load<X, R, T>(scenes, play.at(), stage)?
+    let audible = true
+    aion.player.audio.Speakers.open() catch { problem => {
+        std.sys.Stdio.eprintln("Speaker output unavailable. ${problem.reason}")
+        audible = false
+    } }
+    Show {
+        play,
+        page,
+        texture,
+        frame: aion.scene.Frame.new(),
+        origin: std.sys.Clock.now(),
+        full: true,
+        audible,
+    }
+}
+
+pub fn Show.close<R>(s: Show<R>) needs { aion.player.audio.Speakers, aion.player.screen.Windows } {
+    if s.audible { aion.player.audio.Speakers.close() }
+    aion.player.screen.Windows.close()
+}
+
+pub fn Show.now<R>(s: Show<R>) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - s.origin) / 1_000 }
+
+pub fn Show.update<X: ?Discard, R: aion.player.Running + aion.player.Playing<X>, T: aion.player.Roster<X, R>>(
+    mut s: Show<R>,
+    scenes: T,
+    stage: X,
+    move command: aion.scene.Command,
+) -> aion.player.Turn needs { aion.player.audio.Speakers, std.sys.Stdio } fails { aion.scene.Error } {
+    let turn = s.play.update(stage, aion.player.Roster.scenes(scenes), move command)?
+    if s.audible && turn is .Played(status) {
+        let hz = aion.player.Running.identity(s.play.run).hz
+        aion.player.audio.Speakers.commit(status.tick, hz, status.events) catch { problem => {
+            std.sys.Stdio.eprintln("Speaker output unavailable. ${problem.reason}")
+            s.audible = false
+            aion.player.audio.Speakers.close()
+        } }
+    }
+    turn
+}
+
+pub fn Show.prepare<X: ?Discard, R, T: aion.player.Roster<X, R>>(
+    mut s: Show<R>,
+    scenes: T,
+    stage: X,
+    at: u64,
+) needs { aion.player.screen.Windows } fails { aion.scene.Error } {
+    let Loaded { page, texture } = load<X, R, T>(scenes, at, stage)?
+    s.page = page
+    s.texture = texture
+    s.full = true
+}
+
+pub fn Show.enter<R: aion.player.Running>(
+    mut s: Show<R>,
+    move run: R,
+    at: u64,
+) needs { aion.player.audio.Speakers, std.sys.Clock } fails { aion.scene.Error } {
+    let now = s.now()
+    let _ = s.play.switch(move run, at, now)?
+    if s.audible { aion.player.audio.Speakers.reset() }
+}
+
+pub fn asked(event: aion.present.WindowEvent, now: u64) -> Asked {
+    match event {
+        .Quit => .Quit,
+        .Focus(true) => .Order(.Focus { now }),
+        .Focus(false) => .Order(.Suspend { now, time_us: now }),
+        .Key { key: .F9, down: true, repeat: false, .. } => .Record,
+        .Key { key, down, repeat: false, .. } => .Order(pressed(key, down, now)),
+        _ => .Nothing,
+    }
+}
+
+pub fn pressed(key: aion.present.Key, down: bool, now: u64) -> aion.scene.Command {
+    .Input { now, event: aion.scene.Sample { time_us: now, input: .Key { code: key.name().clone(), down } } }
+}
+
+pub fn Show.paint<X: ?Discard, R: aion.player.Shown<X>>(
+    mut s: Show<R>,
+    stage: X,
+    badge: str,
+) -> Option<Painted> needs { aion.player.screen.Windows, std.sys.Clock } fails { aion.scene.Error } {
+    let (width, height) = aion.player.screen.Windows.size()
+    s.play.frame(stage, aion.scene.Viewport { width, height, full: s.full }, mut s.frame)
+    s.page.paint(mut s.frame, s.texture, width, height, badge)
+    let submitted_us = s.now()
+    s.full = !aion.player.screen.Windows.present(s.frame)?
+    if s.full { .None } else { .Some(Painted { tick: s.frame.tick, submitted_us }) }
+}
+
+pub fn Show.settle<X: ?Discard, R: aion.player.Running + aion.player.Playing<X>, T: aion.player.Roster<X, R>>(
+    mut s: Show<R>,
+    scenes: T,
+    stage: X,
+) needs { aion.player.audio.Speakers, std.sys.Clock, std.sys.Stdio } fails { aion.scene.Error } {
+    if s.play.status().phase is .WaitingForFrame {
+        let _ = s.update(scenes, stage, .FrameReady { epoch: s.frame.epoch, tick: s.frame.tick })?
+    }
+    if s.play.status().phase is .WaitingForResume {
+        let now = s.now()
+        let _ = s.update(scenes, stage, .Resume { epoch: s.frame.epoch, now })?
+    }
+}
+
+pub fn Show.recover<X: ?Discard, R: aion.player.Running + aion.player.Playing<X>, T: aion.player.Roster<X, R>>(
+    mut s: Show<R>,
+    scenes: T,
+    stage: X,
+    move problem: aion.scene.Error,
+) needs {
+    aion.player.audio.Speakers, aion.player.screen.Windows, std.sys.Clock, std.sys.Stdio,
+} fails { aion.scene.Error } {
+    if !aion.player.screen.Windows.lost() { fail problem }
+    let now = s.now()
+    let _ = s.update(scenes, stage, .Lost { epoch: s.play.status().epoch, now })?
+    if !(s.play.status().phase is .WaitingForFrame) { fail refuse("graphics device unavailable. ${problem.reason}") }
+    std.sys.Stdio.eprintln("Restoring the scene at tick ${s.play.status().tick}. ${problem.reason}")
+    s.prepare(scenes, stage, s.play.at())?
+}

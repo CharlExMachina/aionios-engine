@@ -1,0 +1,143 @@
+namespace aion.player.studio
+
+const LONGEST_MESSAGE: u64 = 4_096
+const WAITING: i32 = 128
+
+linear struct Post {
+    listener: std.os.Fd
+    lock: std.os.Fd
+    place: str
+}
+
+linear struct Server {
+    post: Option<Post>
+    peer: Option<std.os.Fd>
+    packet: std.bytes.Bytes
+}
+
+bundle Wire = { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Unix }
+
+fn sessions() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("artifacts/sessions")?
+    "artifacts/sessions"
+}
+
+fn Server.shut() -> Server { Server { post: .None, peer: .None, packet: std.bytes.Bytes.new() } }
+
+fn Server.open() -> Server needs { Wire } fails { std.sys.IoError } {
+    let place = "${sessions()?}/${std.sys.Process.pid()}"
+    let lock = std.sys.Fs.open("$place.lock", .Truncate)?
+    errdefer std.sys.Fs.close_quiet(lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    if std.sys.Fs.exists("$place.sock")? { std.sys.Fs.remove("$place.sock")? }
+    let listener = std.sys.Unix.listen("$place.sock", WAITING)?
+    errdefer std.sys.Net.close_quiet(listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    Server { post: .Some(Post { listener, lock, place }), peer: .None, packet: std.bytes.Bytes.new() }
+}
+
+fn Server.fd(s: Server) -> Option<i32> {
+    if s.peer is .Some(peer) { return .Some(peer.borrow().raw_fd()) }
+    let .Some(post) = s.post else { return .None }
+    .Some(post.listener.borrow().raw_fd())
+}
+
+priv fn Server.hold(mut s: Server, move next: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move std.mem.replace(mut s.peer, next) is .Some(peer) { std.sys.Net.close_quiet(move peer) }
+}
+
+fn Server.hang_up(mut s: Server) needs { std.sys.Net } { s.hold(.None) }
+
+fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Net } {
+    let Server { post, peer, .. } = s
+    if move peer is .Some(left) { std.sys.Net.close_quiet(move left) }
+    if move post is .Some(open) {
+        let Post { listener, lock, place } = open
+        for name in ["$place.sock", "$place.lock"] { let _ = discard(name) }
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Fs.close_quiet(move lock)
+    }
+}
+
+priv fn Server.answer_call(mut s: Server) -> bool needs { Wire } fails { std.sys.IoError } {
+    if s.peer is .Some(_) { return true }
+    let .Some(post) = s.post else { return false }
+    let client = std.sys.Unix.accept(post.listener) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false,
+        problem => fail problem,
+    }
+    errdefer std.sys.Net.close_quiet(client)
+    std.sys.Net.set_nonblocking(client, true)?
+    s.packet.clear()
+    s.hold(.Some(client))
+    true
+}
+
+priv fn Server.listen(mut s: Server) -> bool needs { Wire } fails { std.sys.IoError } {
+    let .Some(peer) = s.peer else { return false }
+    let count = std.sys.Net.recv_upto(peer, mut s.packet, LONGEST_MESSAGE) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true,
+        problem => fail problem,
+    }
+    count > 0
+}
+
+fn Server.receive(mut s: Server) -> Option<std.json.Value> needs { Wire } fails { aion.scene.Error } {
+    errdefer s.hang_up()
+    let held = try { s.answer_call()? && s.listen()? } catch { problem => fail told(problem) }
+    if !held {
+        s.hang_up()
+        return .None
+    }
+    require(s.packet.len() <= LONGEST_MESSAGE, "control message too long")?
+    if std.bytes.find_byte_opt(s.packet.view_of(), 10) is .None { return .None }
+    .Some(decoded<std.json.Value>(s.packet)?)
+}
+
+fn Server.reply<T: std.Json>(mut s: Server, value: T) needs { Wire, std.sys.Stdio } {
+    let .Some(peer) = s.peer else { return }
+    std.sys.Net.send(peer, "${std.json.encode(value)}\n") catch { problem =>
+        std.sys.Stdio.eprintln("Reply failed. ${told(problem).reason}")
+    }
+    s.hang_up()
+}
+
+@derive(std.Json)
+struct Wish { op: str }
+
+fn remote(action: str, session: Option<str>) -> aion.json.Canonical needs { Wire } fails { aion.scene.Error } {
+    let active: Vec<str> = []
+    let folder = try {
+        let folder = sessions()?
+        for entry in std.sys.Fs.list(folder)? {
+            let key = entry.name.strip_suffix(".sock") catch { std.NotFound => continue }
+            if locked("$folder/$key.lock")? { active.push(key) }
+        }
+        folder
+    } catch { problem => fail told(problem) }
+    active.sort()
+    if action == "sessions" { return canonical(active)? }
+    let chosen = session ?? (if active.len() == 1 { active[0].clone() } else { "" })
+    require(active.contains(chosen), "select an active player with --session ID. Open sessions ${aion.player.native.listed(active)}")?
+    let peer = std.sys.Unix.connect("$folder/$chosen.sock") catch { problem => fail told(problem) }
+    let reply: Result<Vec<u8>, aion.scene.Error> = try {
+        std.sys.Net.send(peer, "${std.json.encode(Wish { op: action.clone() })}\n") catch { problem => fail told(problem) }
+        let intake = Intake.new()
+        intake.line() { mut into => counted(try std.sys.Net.recv_upto(peer, mut into, CHUNK)) }?
+    }
+    std.sys.Net.close_quiet(move peer)
+    decoded(reply?)?
+}
+
+priv fn locked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        problem => fail problem,
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .SharedNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true,
+        problem => fail problem,
+    }
+    false
+}

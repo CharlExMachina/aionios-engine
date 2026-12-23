@@ -1,0 +1,142 @@
+namespace aion.player.studio
+
+const FLAT: f32 = 1e-8
+
+@derive(Copy, Eq)
+struct Crop {
+    center: [f32; 2]
+    zoom: f32
+}
+
+struct Picture {
+    frame: aion.scene.Frame
+    crop: Option<Crop>
+    show_hud: bool
+}
+
+fn Picture.new() -> Picture { Picture { frame: aion.scene.Frame.new(), crop: .None, show_hud: true } }
+
+fn Picture.direct(mut p: Picture, history: aion.capture.History) {
+    let tick = p.frame.tick
+    let markers = history.markers[..history.markers.view_of().partition_point { marker => marker.tick <= tick }]
+    let shown: Option<bool> = .None
+    p.crop = .None
+    for back in 0..markers.len() {
+        match markers[markers.len() - 1 - back].action {
+            .Hud { visible } => if shown.is_none() { shown = .Some(visible) },
+            .Camera { center, zoom } => if p.crop.is_none() { p.crop = .Some(Crop { center, zoom }) },
+            _ => {}
+        }
+        if shown.is_some() && p.crop.is_some() { break }
+    }
+    p.show_hud = shown ?? true
+    let .Some(crop) = p.crop else { return }
+    for i in 0u64..2 {
+        p.frame.camera[i] += crop.center[i] * p.frame.camera[i + 2] * 0.5
+        p.frame.camera[i + 2] /= crop.zoom
+        for sprite in mut p.frame.sprites {
+            sprite.area[i] = (sprite.area[i] - crop.center[i]) * crop.zoom
+            sprite.area[i + 2] *= crop.zoom
+        }
+    }
+}
+
+priv fn put(mut out: buf<u8>, numbers: [f32]) { for number in numbers { number.pack(mut out) } }
+
+fn Picture.pose(p: Picture) -> str {
+    let f: view aion.scene.Frame = p.frame
+    let out: buf<u8> = std.buf.new()
+    f.tick.pack(mut out)
+    put(mut out, f.camera)
+    f.models.len().pack(mut out)
+    for model in f.models {
+        model.mesh.pack(mut out)
+        model.instance.pack(mut out)
+        put(mut out, model.transform.cells)
+        model.joints.count.pack(mut out)
+        for joint in model.joints.of(f.joints) { put(mut out, joint.cells) }
+        model.patches.count.pack(mut out)
+        for patch in model.patches.of(f.patches) {
+            patch.start.pack(mut out)
+            patch.vertices.count.pack(mut out)
+            for corner in patch.vertices.of(f.vertices) {
+                put(mut out, corner.position)
+                put(mut out, corner.normal)
+                put(mut out, corner.uv)
+                for shade in corner.tint { out.push(shade) }
+            }
+        }
+    }
+    "${aion.core.Digest.of(out.view_of())}"
+}
+
+priv fn lerp(mut from: [f32], to: [f32], weight: f32) { for i in 0..from.len() { from[i] += (to[i] - from[i]) * weight } }
+
+priv fn turned(mut from: aion.scene.Matrix, to: aion.scene.Matrix, weight: f32) {
+    let (a, b) = (aion.linear.mat4.from_array(from.cells), aion.linear.mat4.from_array(to.cells))
+    if std.f32.abs(aion.linear.mat4.determinant(a)) < FLAT || std.f32.abs(aion.linear.mat4.determinant(b)) < FLAT { return }
+    let (start, end) = (aion.linear.mat4.parts(a), aion.linear.mat4.parts(b))
+    from.cells = aion.linear.mat4.to_array(aion.linear.mat4.from_parts(aion.linear.mat4.Parts {
+        scale: aion.linear.vec3.lerp(start.scale, end.scale, weight),
+        rotation: aion.linear.quat.slerp(
+            aion.linear.quat.normalize(start.rotation),
+            aion.linear.quat.normalize(end.rotation),
+            weight,
+        ),
+        translation: aion.linear.vec3.lerp(start.translation, end.translation, weight),
+    }))
+}
+
+priv fn follows(from: Picture, next: Picture) -> bool {
+    let (a, b): (view aion.scene.Frame, view aion.scene.Frame) = (from.frame, next.frame)
+    if from.crop != next.crop || a.epoch != b.epoch || a.tick + 1 != b.tick || a.models.len() != b.models.len() { return false }
+    for i in 0..a.models.len() {
+        let here: view aion.scene.Model = a.models[i]
+        let there: view aion.scene.Model = b.models[i]
+        if here.mesh != there.mesh || here.instance != there.instance || here.joints.count != there.joints.count { return false }
+    }
+    true
+}
+
+priv fn moved(mut corner: aion.scene.Vertex, to: aion.scene.Vertex, weight: f32) {
+    lerp(mut corner.position, to.position, weight)
+    lerp(mut corner.normal, to.normal, weight)
+    corner.normal = aion.linear.vec3.to_array(aion.linear.vec3.normalize_or_zero(aion.linear.vec3.from_array(corner.normal)))
+}
+
+priv fn Picture.layers(mut p: Picture, here: [aion.scene.Batch], next: aion.scene.Frame, there: [aion.scene.Batch], weight: f32) {
+    for i in 0..std.num.min(here.len(), there.len()) {
+        let (from, to) = (here[i], there[i])
+        if from.texture != to.texture || from.sprites.count != to.sprites.count { continue }
+        for j in 0..from.sprites.count {
+            let end = next.sprites[to.sprites.start + j]
+            let at = from.sprites.start + j
+            if p.frame.sprites[at].source != end.source { continue }
+            lerp(mut p.frame.sprites[at].area, end.area, weight)
+            lerp(mut p.frame.sprites[at].tint, end.tint, weight)
+        }
+    }
+}
+
+fn Picture.blend(mut p: Picture, from: Picture, next: Picture, weight: f32) -> bool {
+    if !follows(from, next) { return false }
+    let to: view aion.scene.Frame = next.frame
+    p.frame.repeat(from.frame)
+    p.crop = from.crop
+    p.show_hud = from.show_hud
+    lerp(mut p.frame.camera, to.camera, weight)
+    for i in 0..p.frame.models.len() {
+        let here: view aion.scene.Model = from.frame.models[i]
+        let there: view aion.scene.Model = to.models[i]
+        turned(mut p.frame.models[i].transform, there.transform, weight)
+        for j in 0..here.joints.count { turned(mut p.frame.joints[here.joints.start + j], to.joints[there.joints.start + j], weight) }
+        for j in 0..std.num.min(here.patches.count, there.patches.count) {
+            let (old, new) = (p.frame.patches[here.patches.start + j], to.patches[there.patches.start + j])
+            if old.start != new.start || old.vertices.count != new.vertices.count { continue }
+            for k in 0..old.vertices.count { moved(mut p.frame.vertices[old.vertices.start + k], to.vertices[new.vertices.start + k], weight) }
+        }
+    }
+    p.layers(from.frame.before, to, to.before, weight)
+    p.layers(from.frame.after, to, to.after, weight)
+    true
+}
