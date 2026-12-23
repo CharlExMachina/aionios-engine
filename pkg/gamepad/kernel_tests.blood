@@ -1,0 +1,130 @@
+namespace aion.gamepad
+
+const UNNUMBERED: u64 = 4_000_000
+
+extern service Wire {
+    fn pipe(mut ends: std.sys.PipePair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn write(file: i32, @ptr events: [InputEvent], bytes: u64) -> i64 fails { std.os.Errno } = "write";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+bundle Bench = { std.sys.Host, Evdev, Wire, Nodes.Kernel }
+
+fn code_of<T>(outcome: Result<T, std.os.Errno>) -> i32 { if outcome is .Err(problem) { problem.code } else { 0 } }
+
+fn watching_refusal(folder: str) -> i32 needs { Evdev } {
+    let file = followed(folder) catch {
+        std.os.Errno { code } => return code
+        std.Malformed { .. } => return std.os.EINVAL
+    }
+    shut(move file)
+    0
+}
+
+fn reading_refusal(path: str) -> i32 needs { Evdev } {
+    let file = opened(path) catch {
+        std.os.Errno { code } => return code
+        std.Malformed { .. } => return std.os.EINVAL
+    }
+    shut(move file)
+    0
+}
+
+fn key_down(code: u16) -> InputEvent { InputEvent { seconds: 3, micros: 4, kind: 1, code, value: 1 } }
+
+@target(os: "linux")
+test "events cross a pipe whole, and the group tells when there are some" {
+    provide { Bench } {
+        let ends = std.sys.PipePair { read: 0, write: 0 }
+        let _ = Wire.pipe(mut ends, BLOCKLESS | CLOSE_ON_EXEC)?
+        let (reading, writing) = (std.os.from_raw(ends.read), std.os.from_raw(ends.write))
+        defer Nodes.close(move reading)
+        defer Nodes.close(move writing)
+        let group = Nodes.gather()?
+        defer Nodes.close(move group)
+        Nodes.join(group, reading)?
+        assert !Nodes.is_stirred(group)
+        let batch: Vec<InputEvent> = Vec.filled(2, key_down(0))
+        assert code_of(try Nodes.read(reading, mut batch)) == std.os.EAGAIN
+        let sent = [key_down(0x130), key_down(0x131), key_down(0x134)]
+        assert Wire.write(ends.write, sent, 3 * std.mem.size_of<InputEvent>())? == 72
+        assert Nodes.is_stirred(group)
+        assert Nodes.read(reading, mut batch)? == 2 && batch[0].code == 0x130 && batch[1].code == 0x131
+        assert Nodes.is_stirred(group)
+        assert Nodes.read(reading, mut batch)? == 1 && batch[0].code == 0x134 && batch[0].micros == 4
+        assert !Nodes.is_stirred(group)
+    }
+}
+
+const UNREACHED: u64 = 1 << 40
+
+fn report_at(seconds: u64) -> InputEvent { InputEvent { seconds, micros: 0, kind: EV_SYN, code: 0, value: 0 } }
+
+fn age_of(events: Vec<aion.input.PadEvent>) -> Option<u64> {
+    if events.len() == 1 && events[0] is .Changed { age_us, .. } { .Some(age_us) } else { .None }
+}
+
+@target(os: "linux")
+test "a report is as old as the kernel's clock says, and never from the future" {
+    provide { Bench } {
+        let ends = std.sys.PipePair { read: 0, write: 0 }
+        let _ = Wire.pipe(mut ends, BLOCKLESS | CLOSE_ON_EXEC)?
+        let writing = std.os.from_raw(ends.write)
+        defer Nodes.close(move writing)
+        let node = Node {
+            file: std.os.from_raw(ends.read), number: 0, has_axes: false, by_position: true, axes: [AT_REST; 4], pressed: 0,
+            lost: false, state: aion.input.Pad.default(),
+        }
+        defer node.close()
+        let batch: Vec<InputEvent> = Vec.filled(8, key_down(0))
+        let events: Vec<aion.input.PadEvent> = []
+        let _ = Wire.write(ends.write, [key_down(0x130), report_at(UNREACHED)], 2 * std.mem.size_of<InputEvent>())?
+        node.drain(1, mut batch, mut events)?
+        assert age_of(events) == .Some(0)
+        events.clear()
+        let _ = Wire.write(ends.write, [key_down(0x131), report_at(0)], 2 * std.mem.size_of<InputEvent>())?
+        node.drain(1, mut batch, mut events)?
+        assert age_of(events).get()? / 1_000_000 != 0
+    }
+}
+
+@target(os: "linux")
+test "a file that comes, changes its permissions or goes is noticed once" {
+    provide { Bench } {
+        let dir = std.r#test.TempDir.with_prefix("aion-gamepad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = followed(dir.path())?
+        defer Nodes.close(move folder)
+        let group = Nodes.gather()?
+        defer Nodes.close(move group)
+        Nodes.join(group, folder)?
+        let node = std.path.join(dir.path(), "event7")
+        assert !Nodes.is_noticed(folder) && !Nodes.is_stirred(group)
+        std.sys.Fs.write(node, [])?
+        assert Nodes.is_stirred(group) && Nodes.is_noticed(folder)
+        assert !Nodes.is_stirred(group) && !Nodes.is_noticed(folder)
+        provide { std.mem.Arena } { let _ = Wire.chmod(std.ffi.CStr.from_str(node)?, 0o600)? }
+        assert Nodes.is_noticed(folder) && !Nodes.is_noticed(folder)
+        std.sys.Fs.remove(node)?
+        assert Nodes.is_noticed(folder) && !Nodes.is_noticed(folder)
+    }
+}
+
+@target(os: "linux")
+test "what is not there or is no input device is refused with the reason of the system" {
+    provide { Bench } {
+        assert reading_refusal("$FOLDER/event$UNNUMBERED") == std.os.ENOENT && reading_refusal("/dev/null") == std.os.ENOTTY
+        assert watching_refusal("$FOLDER/none") == std.os.ENOENT && watching_refusal("/dev/null\0") == std.os.EINVAL
+        let nothing = std.os.from_raw(Evdev.open(c"/dev/null", CLOSE_ON_EXEC)?)
+        defer Nodes.close(move nothing)
+        assert code_of(try Nodes.keys(nothing)) == std.os.ENOTTY && code_of(try Nodes.axis(nothing, 0)) == std.os.ENOTTY
+    }
+}
+
+test "the requests have the numbers of the kernel's header" {
+    assert request(FROM_KERNEL, std.mem.size_of<KeyBits>(), KEYS_HELD) == 0x80604518
+    assert request(FROM_KERNEL, std.mem.size_of<AxisState>(), AXIS) == 0x80184540
+    assert request(FROM_KERNEL, std.mem.size_of<AxisState>(), AXIS + 17) == 0x80184551
+    assert request(TO_KERNEL, std.mem.size_of<i32>(), CLOCK) == 0x400445a0
+    assert std.mem.size_of<InputEvent>() == 24
+}
