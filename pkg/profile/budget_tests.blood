@@ -1,0 +1,107 @@
+namespace aion.profile
+
+const FITS: Option<u64> = .Some(16_666_666)
+const MISSES: Option<u64> = .Some(16_666_667)
+
+priv fn section(name: str, samples: [Option<u64>]) -> Section {
+    Section { name: name.clone(), draws: 200, gpu_ns: samples.to_vec(), context: .None }
+}
+
+priv fn steady(count: u64) -> Vec<Option<u64>> {
+    let samples: Vec<Option<u64>> = []
+    for _ in 0..count { samples.push(FITS) }
+    samples
+}
+
+priv fn sample(samples: [Option<u64>]) -> Measurement fails { std.json.Bad } {
+    Measurement {
+        schema: 1,
+        target: "test",
+        backend: "fixture",
+        device: "fixture",
+        device_kind: "hardware",
+        timer: "elapsed",
+        scope: "frame",
+        sections: [section("scene", samples)],
+        details: aion.json.decode("{}")?,
+    }
+}
+
+priv fn refused(move measurement: Measurement, fps: u32) -> str {
+    let analyzed = try (move measurement).analyze(fps)
+    match analyzed {
+        .Ok(_) => "accepted",
+        .Err(refusal) => refusal.reason,
+    }
+}
+
+test "a budget is never met by rounding" {
+    let samples = steady(100)
+    assert sample(samples)?.analyze(60)?.verdict == .WithinBudget
+    for i in 94..100 { samples[i] = MISSES }
+    let slow = sample(samples)?.analyze(60)?
+    assert slow.verdict == .OverBudget
+    assert slow.sections[0].samples_over_budget == 6
+    assert sample(samples)?.analyze(30)?.verdict == .WithinBudget
+    assert sample([.Some(std.u64.MAX)])?.analyze(1000)?.sections[0].samples_over_budget == 1
+}
+
+test "missing samples are never made up" {
+    let samples = steady(100)
+    for i in 0..5 { samples[i] = .None }
+    let enough = sample(samples)?.analyze(60)?
+    assert enough.verdict == .WithinBudget
+    assert enough.sections[0].attempted == 100
+    assert enough.sections[0].valid == 95
+    samples[5] = .None
+    assert sample(samples)?.analyze(60)?.verdict == .Insufficient
+    assert sample(steady(30))?.analyze(60)?.verdict == .WithinBudget
+    assert sample(steady(29))?.analyze(60)?.verdict == .Insufficient
+}
+
+test "a report names what it could not measure" {
+    let untimed = Measurement { timer: "none", ..sample([])? }.analyze(60)?
+    assert untimed.verdict == .Unavailable
+    assert untimed.sections[0].gpu_ms.p95.is_none()
+    let partial = Measurement { scope: "partial", ..sample(steady(100))? }.analyze(60)?
+    assert partial.verdict == .Partial
+    assert partial.hardware_measured
+    for (kind, verdict) in [("software", Verdict.Software), ("unknown", .UnidentifiedDevice)] {
+        let analysis = Measurement { device_kind: kind.clone(), ..sample(steady(100))? }.analyze(60)?
+        assert analysis.verdict == verdict
+        assert !analysis.hardware_measured
+    }
+}
+
+test "a measurement that contradicts itself is refused" {
+    let good = steady(100)
+    assert refused(sample(good)?, 0) == "fps must be between 1 and 1000"
+    assert refused(sample(good)?, 1001) == "fps must be between 1 and 1000"
+    let headers: Vec<Measurement> = [
+        Measurement { schema: 2, ..sample(good)? },
+        Measurement { target: "", ..sample(good)? },
+        Measurement { backend: "", ..sample(good)? },
+        Measurement { device: "", ..sample(good)? },
+        Measurement { sections: [], ..sample(good)? },
+    ]
+    for broken in move headers {
+        assert refused(move broken, 60) == "invalid GPU measurement header"
+    }
+    assert refused(Measurement { device_kind: "gpu", ..sample(good)? }, 60) == "invalid device kind"
+    assert refused(Measurement { timer: "clock", ..sample(good)? }, 60) == "invalid GPU timer"
+    assert refused(Measurement { scope: "all", ..sample(good)? }, 60) == "invalid GPU scope"
+    for names in [["scene", "scene"], ["scene", "\u{3000}"]] {
+        let sections: Vec<Section> = []
+        for name in names { sections.push(section(name, good)) }
+        assert refused(Measurement { sections, ..sample(good)? }, 60) == "invalid or duplicate section"
+    }
+    assert refused(sample(steady(201))?, 60) == "more GPU attempts than draws in scene"
+    let sections: Vec<Measurement> = [
+        Measurement { timer: "none", ..sample(good)? },
+        Measurement { scope: "none", ..sample(good)? },
+        sample([FITS, .Some(0)])?,
+    ]
+    for broken in move sections {
+        assert refused(move broken, 60) == "invalid GPU samples in scene"
+    }
+}
