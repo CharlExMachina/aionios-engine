@@ -18,7 +18,8 @@ A game depends on engine packages with a `.Git` source and one pinned revision. 
 - `aion.fatal` needs `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]` and `allow_ffi: true`.
 - A game never has an `ffi` block and never names `std.os.Libc`. An engine package that makes system calls declares each one in an extern service of its own, as `Kernel` in [aion.fatal](../pkg/fatal/kernel.blood) does, because Blood lets only a program with foreign authority provide the ones of the standard library.
 - A game for Linux has a second small package, [the starter](Player.md#the-starter-on-linux), that depends on `aion.start` with `caps: [.Env, .Fs, .Process, .Stdio]` and `allow_ffi: true`.
-- `aion.gamepad.Live` and `aion.mac.Live` each provide `aion.objc.Runtime`, so a program gives each a `provide` block of its own. `aion.player.speakers.Live` takes the runtime from the block around it: a player with a window provides it beside `aion.mac.Live`.
+- A player on macOS provides `aion.player.metal.Live`, which holds `aion.mac.Live` and `aion.player.speakers.Live`. A program with a window of its own provides those two side by side, because `aion.player.speakers.Live` takes `aion.objc.Runtime` from the block around it.
+- `aion.gamepad.Live` and `aion.mac.Live` each provide `aion.objc.Runtime`, so a program gives each a `provide` block of its own.
 
 ## The Git game
 

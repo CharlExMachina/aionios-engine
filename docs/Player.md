@@ -65,30 +65,28 @@ Neither package names a platform. They ask for these services, and the program p
 | Service | macOS | Linux |
 | --- | --- | --- |
 | `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.player.Vulkan` |
-| `aion.player.screen.Windows` | `aion.player.metal.Shown(theater.windows())` | `aion.vulkan.player.Shown(theater.windows())` |
-| `aion.player.screen.Watch`, development | `aion.player.metal.Watched(theater.windows())` | `aion.vulkan.player.Watched(theater.windows())` |
-| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
-| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack)` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.player.Shown(theater.windows())` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched(theater.windows())` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn(theater.easels())` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped(rack)` |
 
-A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
+On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the pictures and the sound. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
-    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live, std.tasks.PoolTasks } {
-        let theater = aion.player.metal.Theater.new()
-        defer theater.close()
-        let stand = aion.player.speakers.Stand.new()
-        defer stand.close()
-        provide { aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
-            aion.player.native.run(scenes, stage, std.os.args())
-        }
+    provide { aion.player.metal.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, std.tasks.PoolTasks } {
+        provide { aion.player.metal.Stage } { aion.player.native.run(scenes, stage, std.os.args()) }
     }
 }
 ```
 
+`aion.player.metal.Live` is the part of macOS that the bundle calls: AppKit, Metal and Core Audio. It stands in a block of its own because a layer that opens and closes something can only use services from a block around it.
+
+A development program provides `aion.player.metal.Debug` and `aion.player.metal.Studio` in their places. `Debug` puts Metal's validation in, and `Studio` is `Stage` with the layers for `Watch` and `Easels`.
+
 A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
 
-On Linux the outer block provides `aion.vulkan.Production`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+On Linux a layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. The outer block provides `aion.vulkan.Production`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
 
 ```blood
 let desk = aion.player.speakers.Stream.desk()
@@ -104,7 +102,7 @@ scope {
 }
 ```
 
-A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+A development program for Linux provides `aion.build.debug.Debug`, `aion.vulkan.Development` and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
