@@ -1,0 +1,168 @@
+namespace aion.present.verify
+
+@derive(Copy, Eq, Show)
+pub struct SignalCheck {
+    pub pixels: u64
+    pub max_error: f64
+    pub mean_error: f64
+    pub worst: (u32, u32)
+    pub peak: f64
+    pub above_white: u64
+    pub pass: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadReadback {
+    Mismatch
+    Empty
+    ZeroWidth
+    IncompleteRows { pixels: u64, width: u32 }
+}
+
+pub fn BadReadback.message(b: BadReadback) -> str {
+    match b {
+        .Mismatch => "mismatched readbacks",
+        .Empty => "empty readbacks",
+        .ZeroWidth => "readback width is 0",
+        .IncompleteRows { pixels, width } => "$pixels pixels do not fill rows of $width",
+    }
+}
+
+const SDR_CODES: f64 = 255.0
+const PQ_CODES: f64 = 1023.0
+const LINEAR_WHITE: f32 = 1.0001
+const STRIP: u64 = 1 << 17
+const CHUNK: u64 = 1 << 11
+const FULL_LIGHT: [f64; 256] = full_light()
+
+fn full_light() -> [f64; 256] {
+    let table: [f64; 256] = [0.0; 256]
+    for code in 0..256 { table[code] = aion.color.from_srgb(code.to_f64() / 255.0) }
+    table
+}
+
+@derive(Copy)
+struct Reading {
+    error: f64
+    high: f32
+    above: bool
+}
+
+@inline
+fn overlay_light(code: u8, alpha: u8, overlay: aion.present.Overlay) -> f64 {
+    if overlay is .Premultiplied && alpha != 255 {
+        return aion.color.from_srgb(code.to_f64() / 255.0 / (alpha.to_f64() / 255.0))
+    }
+    FULL_LIGHT[code.to_u64()]
+}
+
+pub fn expected(
+    r: aion.present.Reference,
+    scene: [f32; 4],
+    hud: [u8; 4],
+    overlay: aion.present.Overlay,
+) -> [f64; 3] {
+    let rgb: [f64; 3] = [0.0; 3]
+    let alpha = if overlay is .None { 0 } else { hud[3] }
+    let weight = alpha.to_f64() / 255.0
+    for k in 0..3 {
+        let light = if scene[k].is_finite() { scene[k].to_f64().max(0.0) } else { 0.0 }
+        if alpha > 0 { light += (overlay_light(hud[k], alpha, overlay) - light) * weight }
+        rgb[k] = light
+    }
+    r.encode(rgb)
+}
+
+@inline
+fn half_spacing(v: f64) -> f64 {
+    let exponent = v.abs().max(6.103515625e-5).to_bits() >> 52
+    std.f64.from_bits((exponent - 10) << 52)
+}
+
+@inline
+fn code_error(actual: f64, expected: f64, codes: f64) -> f64 {
+    ((actual * codes).round() - (expected * codes).round()).abs()
+}
+
+fn measure(encoding: aion.present.Encoding, white_code: f64, shown: [f64; 3], drawn: [f32; 4]) -> Reading {
+    let reading = Reading { error: 0.0, high: 0.0, above: false }
+    for k in 0..3 {
+        let actual = drawn[k].to_f64()
+        let coded = !(encoding is .Pq) || actual >= 0.0 && actual <= 1.0
+        if !(actual.is_finite() && shown[k].is_finite() && coded) {
+            reading.error = std.f64.INFINITY
+            continue
+        }
+        let error = match encoding {
+            .Sdr => code_error(actual, shown[k], SDR_CODES),
+            .ExtendedLinear => (actual - shown[k]).abs() / half_spacing(shown[k]),
+            .Pq => code_error(actual, shown[k], PQ_CODES),
+        }
+        reading.error = reading.error.max(error)
+        reading.high = reading.high.max(drawn[k])
+        let above = if encoding is .Pq { (actual * PQ_CODES).round() > white_code } else { drawn[k] > LINEAR_WHITE }
+        reading.above = reading.above || above
+    }
+    reading
+}
+
+fn relative(r: aion.present.Reference, high: f32) -> f64 {
+    let v = high.to_f64()
+    if r.encoding() is .Pq { aion.color.from_pq(v) / r.view().paper() } else { v }
+}
+
+pub fn check(
+    r: aion.present.Reference,
+    width: u32,
+    scene: [[f32; 4]],
+    hud: [[u8; 4]],
+    overlay: aion.present.Overlay,
+    image: [[f32; 4]],
+) -> SignalCheck needs { std.tasks.Tasks } fails { BadReadback } {
+    let covered = overlay is .None || hud.len == scene.len
+    if scene.len != image.len || !covered { fail BadReadback.Mismatch }
+    if scene.len == 0 { fail BadReadback.Empty }
+    if width == 0 { fail BadReadback.ZeroWidth }
+    let columns = width.to_u64()
+    if scene.len % columns != 0 { fail BadReadback.IncompleteRows { pixels: scene.len, width } }
+    let encoding = r.encoding()
+    let white_code = (aion.color.to_pq(r.view().paper()) * PQ_CODES).round()
+    let readings: Vec<Reading> = std.Vec.filled(std.num.min(STRIP, scene.len), Reading { error: 0.0, high: 0.0, above: false })
+    let sum: f64 = 0.0
+    let worst: u64 = 0
+    let max_error: f64 = 0.0
+    let high: f32 = 0.0
+    let above_white: u64 = 0
+    let from: u64 = 0
+    while from < scene.len {
+        let count = std.num.min(STRIP, scene.len - from)
+        std.tasks.par_for_chunks_mut(mut readings[0..count], CHUNK) { chunk, mut out =>
+            let first = from + chunk * CHUNK
+            for i in 0..out.len {
+                let at = first + i
+                let cover: [u8; 4] = if overlay is .None { [0; 4] } else { hud[at] }
+                out[i] = measure(encoding, white_code, expected(r, scene[at], cover, overlay), image[at])
+            }
+        }
+        for i in 0..count {
+            let reading = readings[i]
+            sum += reading.error
+            if reading.error > max_error {
+                max_error = reading.error
+                worst = from + i
+            }
+            high = high.max(reading.high)
+            if reading.above { above_white += 1 }
+        }
+        from += count
+    }
+    SignalCheck {
+        pixels: scene.len,
+        max_error,
+        mean_error: sum / scene.len.to_f64(),
+        worst: ((worst % columns).to_u32(), (worst / columns).to_u32()),
+        peak: relative(r, high),
+        above_white,
+        pass: max_error <= (if encoding is .ExtendedLinear { 4.0 } else { 1.0 }),
+    }
+}
