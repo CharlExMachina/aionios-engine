@@ -8,7 +8,11 @@
 | [`Host`](../pkg/vulkan/host.blood) | A window for a game that draws one triangle mesh with many instances. Its GPU work runs on a worker |
 | [`Offscreen`](../pkg/vulkan/offscreen.blood) | Development builds only. It draws a scene frame without a window and returns linear light |
 
-Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. Both libraries load at run time. When something is missing, `open` fails with an `Error` whose `format` names it. Building needs none of them.
+Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
+
+A program that draws is linked to both libraries, as any C program is, and calls their functions by name. So it cannot start without them. The [starter](Player.md#the-starter-on-linux) that a game ships in front of it looks for them first and says what to install.
+
+Building needs their development files: `libvulkan-dev` and `libwayland-dev` on Debian, `vulkan-icd-loader` and `wayland` on Arch, `vulkan-loader-devel` and `wayland-devel` on Fedora. A Vulkan command that the loader does not export by name [cannot be used](VulkanBindings.md#what-is-generated).
 
 ## Services
 
@@ -136,7 +140,7 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 ## Tests
 
-`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input, swapchain choices and errors, and checks that opening a window gives a reason. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
+`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
 
 ```sh
 sudo apt-get install clang lld libvulkan-dev libwayland-dev libasound2-dev \
@@ -149,6 +153,6 @@ blood test pkg/vulkan
 
 The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
-One test starts itself again with both libraries hidden. The program must still reach its own code, name each library it needs and exit cleanly, so a build that links either library directly fails it.
+[The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 
 The offscreen test compares digests of five pictures with recorded ones. Digests depend on the driver, so it does so only on Mesa's software driver with LLVM 19.1.7 on an ARM machine, as in Debian 13. On every other driver it checks the colours of chosen pixels.

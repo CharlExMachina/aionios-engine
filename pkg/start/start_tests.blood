@@ -1,0 +1,187 @@
+namespace aion.start
+
+const VULKAN: str = "libvulkan.so.1"
+const WAYLAND: str = "libwayland-client.so.0"
+const SOUND: str = "libasound.so.2"
+const LOUD: str = "aion.orbit.vulkan.debug.main"
+const QUIET: str = "aion.start_quiet.main"
+const MANIFEST: str = "package.blood"
+
+bundle Shop = { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts }
+
+linear struct Place {
+    scratch: std.r#test.TempDir
+    libraries: str
+    layout: Layout
+}
+
+fn Place.open() -> Place needs { Shop } fails { std.sys.IoError, std.Malformed, aion.helper.Refused } {
+    let starter = aion.helper.built("aion.start_sample.main")?
+    let scratch = std.r#test.TempDir.with_prefix("aion-start")?
+    errdefer std.r#test.TempDir.close_quiet(move scratch)
+    let root = scratch.path()
+    let layout = Layout.of("$root/a game", "whiskers")
+    let libraries = "$root/libraries"
+    for folder in ["$root/a game/bin", "$root/a game/libexec/whiskers", libraries.clone()] { std.sys.Fs.make_dir_all(folder)? }
+    let _ = std.sys.Fs.copy_file(starter, layout.starter)?
+    Place { scratch, libraries, layout }
+}
+
+fn Place.close(move place: Place) needs { std.sys.Fs } {
+    let Place { scratch, .. } = place
+    std.r#test.TempDir.close_quiet(move scratch)
+}
+
+fn Place.play(place: Place, game: str) needs { Shop } fails { std.sys.IoError, std.Malformed, aion.helper.Refused } {
+    let _ = std.sys.Fs.copy_file(aion.helper.built(game)?, place.layout.player)?
+}
+
+fn Place.hide(place: Place, library: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("${place.libraries}/$library", [])?
+}
+
+fn Place.show(place: Place, library: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove("${place.libraries}/$library")?
+}
+
+fn Place.age(place: Place, library: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let maps = std.sys.Fs.read_text("/proc/self/maps")?
+    for line in maps.lines() {
+        if line.ends_with("/libc.so.6") {
+            let words = std.text.split_whitespace(line)
+            return std.sys.Fs.symlink(words[words.len() - 1], "${place.libraries}/$library")?
+        }
+    }
+}
+
+fn Place.run(place: Place, words: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("env")
+    command.args = ["LD_LIBRARY_PATH=${place.libraries}", "LANG=meow"]
+    command.args.append_move(words.clone())
+    std.sys.Process.run_status(command)?
+}
+
+fn Place.refused(place: Place) -> str needs { Shop } fails { std.sys.IoError } {
+    let ended = place.run([place.layout.starter.clone()])?
+    assert ended.status == .Code(1)
+    assert ended.stdout == ""
+    ended.stderr
+}
+
+fn linked(manifest: str) -> Vec<str> {
+    let listed = aion.helper.within(manifest, "linux: Link { libs: [", "]")
+    [aion.helper.within(name, "\"", "\"") for name in listed.split(",") if !listed.is_empty()]
+}
+
+@target(os: "linux")
+test "the starter hands the game its arguments, environment and exit code" {
+    provide { std.sys.Host } {
+        let place = Place.open()?
+        defer place.close()
+        place.play(QUIET)?
+        let own = std.bytes.of_str(place.layout.starter)
+        let words: Vec<Vec<u8>> = [std.bytes.of_str("env"), std.bytes.of_str("LANG=meow"), own.clone(), [0xff, 0x20], [], [0x61]]
+        let ended = std.sys.run_bytes_batch([std.sys.RawCommand.new([std.bytes.Bytes.from_vec(word.clone()) for word in words])], 1)?
+        assert std.bytes.to_str(ended[0].stderr)? == ""
+        assert std.bytes.to_str(ended[0].stdout)? == "meow ${std.text.to_hex(own)} ff20  61\n"
+        assert ended[0].status == .Code(4)
+    }
+}
+
+@target(os: "linux")
+test "the starter names every library that is missing, and only those the game needs" {
+    provide { std.sys.Host } {
+        let place = Place.open()?
+        defer place.close()
+        place.play(LOUD)?
+        for library in [VULKAN, WAYLAND, SOUND] {
+            place.hide(library)?
+            let said = place.refused()?
+            let .Some(known) = advice(library) else { assert false }
+            assert said.starts_with("$library cannot be loaded: ${place.libraries}/$library: ")
+            assert said.contains("\n  Arch Linux: install ${known.arch}\n")
+            assert said.contains("\n  Debian and Ubuntu: install ${known.debian}\n")
+            assert said.ends_with("\n  Fedora: install ${known.fedora}\n")
+            assert said.lines().len() == 4
+            place.show(library)?
+        }
+        for library in [VULKAN, WAYLAND, SOUND] { place.hide(library)? }
+        let said = place.refused()?
+        for library in [VULKAN, WAYLAND, SOUND] { assert said.contains("$library cannot be loaded: ") }
+        place.show(VULKAN)?
+        place.show(WAYLAND)?
+        place.play(QUIET)?
+        assert place.run([place.layout.starter.clone()])?.stdout.starts_with("meow ")
+    }
+}
+
+@target(os: "linux")
+test "the starter names what a library is too old for" {
+    provide { std.sys.Host } {
+        let place = Place.open()?
+        defer place.close()
+        place.play(LOUD)?
+        for (library, name) in [
+            (VULKAN, "vkCreateInstance"), (WAYLAND, "wl_display_connect"), (SOUND, "snd_pcm_open"),
+        ] {
+            place.age(library)?
+            let said = place.refused()?
+            assert said.starts_with("$library is too old: it lacks ")
+            assert said.lines()[0].contains(" $name")
+            assert said.lines()[1].starts_with("  Arch Linux: update ")
+            assert said.lines().len() == 4
+            place.show(library)?
+        }
+    }
+}
+
+@target(os: "linux")
+test "a game file that is missing, damaged or not executable is an incomplete installation" {
+    provide { std.sys.Host } {
+        let place = Place.open()?
+        defer place.close()
+        let player = place.layout.player
+        let start = "The installation is incomplete: $player"
+        assert place.refused()? == "$start: No such file or directory\n"
+        std.sys.Fs.write(player, std.bytes.of_str("not a program"))?
+        assert place.refused()? == "$start is damaged\n"
+        std.sys.Fs.write(player, std.sys.Fs.read(aion.helper.built(QUIET)?)?)?
+        assert place.refused()? == "$start: Permission denied\n"
+    }
+}
+
+@target(os: "linux")
+test "the Vulkan loader exports every command that the engine names" {
+    let image = Image { libraries: [VULKAN], names: aion.vk.gen.COMMANDS.to_vec() }
+    assert provide { Loader } { faults(image)? } == []
+    image.names.push("vkMeow")
+    assert provide { Loader } { faults(image)? } == [Fault.Old { library: VULKAN, names: ["vkMeow"] }]
+}
+
+test "a game without a known library is told what is missing and nothing more" {
+    let fault: Fault = .Absent { library: "libwhiskers.so.1", reason: "no such file" }
+    assert fault.told() == "libwhiskers.so.1 cannot be loaded: no such file"
+    assert speaks("libwhiskers.so.1", "purr")
+    assert !speaks("libwhiskers.so.1", "vkCreateDevice")
+    assert !speaks(VULKAN, "purr")
+}
+
+test "the starter finds the game from the place of its own file" {
+    let layout = Layout.of("/opt/a game", "whiskers")
+    assert layout == Layout { starter: "/opt/a game/bin/whiskers", player: "/opt/a game/libexec/whiskers/player" }
+    assert Layout.around(layout.starter)? == layout
+    assert (try Layout.around("/whiskers")).is_err()
+}
+
+test "every library that an engine package links on Linux has its install advice" {
+    provide { std.sys.Host } {
+        let found: Set<str> = Set.new()
+        for package in aion.helper.packages()? {
+            for name in linked(std.sys.Fs.read_text("${package.folder}/$MANIFEST")?) {
+                assert ADVICE.any({ known => known.library.starts_with("lib$name.so.") })
+                found.insert(name.clone())
+            }
+        }
+        assert found.len() == ADVICE.len()
+    }
+}

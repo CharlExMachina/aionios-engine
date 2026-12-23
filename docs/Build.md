@@ -76,7 +76,11 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 ```
 
-`Debug` is a bundle of the layers for `Dev` and `Kind`. [aion.build.title](../pkg/build-title/title.blood) and [aion.build.title.debug](../pkg/build-title-debug/title.blood) are the smallest working pair. The two entries give two binaries with two names, so building or testing one never rewrites the other, and a production packaging path builds the production entry by name. A library never depends on `aion.build.debug`. Its tests that need `Dev` list the package under `test_deps`.
+`Debug` is a bundle of the layers for `Dev` and `Kind`. [aion.build.title](../pkg/build-title/title.blood) and [aion.build.title.debug](../pkg/build-title-debug/title.blood) are the smallest working pair. A game for Linux adds one more entry package, [the starter](Player.md#the-starter-on-linux), which is the same for both kinds. `aion.start.Layout.of(prefix, game)` says where a packaging tool puts it and where it puts the game. The production scan reads the game's file, `layout.player`.
+
+The two entries give two binaries with two names, so building or testing one never rewrites the other, and a production packaging path builds the production entry by name. A library never depends on `aion.build.debug`. Its tests that need `Dev` list the package under `test_deps`.
+
+On Linux, building a game needs the development files of the libraries it links: [Vulkan and Wayland](Vulkan.md) for a window and [ALSA](Player.md#sound) for sound. The starter needs none of them.
 
 A game that takes the engine from its repository grants each package what it needs, as [Taking the engine by Git](Packages.md) describes.
 
