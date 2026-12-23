@@ -66,10 +66,10 @@ Neither package names a platform. They ask for these services, and the program p
 
 | Service | macOS | Linux |
 | --- | --- | --- |
-| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.player.Vulkan` |
-| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.player.Shown` |
-| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched` |
-| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn` |
+| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.layers.Vulkan` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.layers.Shown` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.layers.Watched` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.layers.Drawn` |
 | `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped` |
 | `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
@@ -111,7 +111,7 @@ The outer blocks name the parts of the system that the bundle calls. On macOS th
 
 A development program provides `aion.build.debug.Debug` and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`.
 
-A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs, because a program links the libraries of every layer it provides.
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs, because a program links the libraries of every package it reaches. For the same reason a Linux game without sound provides `aion.vulkan.layers.Vulkan`, `aion.vulkan.layers.Shown` and its own `Speakers` instead of the bundle, and then never asks for ALSA.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
