@@ -87,7 +87,7 @@ The environment variable `MallocLargeCache=0` makes `malloc` return such a block
 <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
 ```
 
-Apple documents `LSEnvironment` but not this variable. A macOS version that does not know it ignores it, and the app then uses the memory it would use without the line. A program started from a terminal needs the variable in its environment.
+Apple documents `LSEnvironment` but not this variable. A macOS version that does not know it ignores it, and the app then uses the memory it would use without the line. A program started from a terminal needs the variable in its environment. On Linux [the starter sets the variable of the C library](Player.md#freed-memory-on-linux).
 
 ## Layer
 
@@ -119,7 +119,7 @@ match move player.next_turn(mut window, mut gpu)? {
 }
 ```
 
-A `Frame` is linear, so a turn ends in `present` or `abandon`, once. `player.wait(window)` asks for the next drawable and runs the main run loop until a drawable, input, a wake or Quit arrives. `player.wait_or_hear(window, fd)` also returns when that descriptor has bytes to read, and leaves them unread. `player.ready(window)` says whether a frame can be drawn now. `player.waker()` gives a copyable `Waker` that another thread may call. A display change drops the held drawable, and the next turn sees the new size. The window's subtitle shows F8, the setting and any storage warning. F8 toggles the setting and is not passed on to the game. `Player.release` gives the window back.
+A `Frame` is linear, so a turn ends in `present` or `abandon`, once. `player.wait(window)` asks for the next drawable and runs the main run loop until a drawable, input, a wake or Quit arrives. `player.wait_or_hear(window, fds)` also returns when one of these descriptors has bytes to read, and leaves them unread. `player.ready(window)` says whether a frame can be drawn now. `player.waker()` gives a copyable `Waker` that another thread may call. A display change drops the held drawable, and the next turn sees the new size. The window's subtitle shows F8, the setting and any storage warning. F8 toggles the setting and is not passed on to the game. `Player.release` gives the window back.
 
 With sync Off, a serial dispatch queue calls `nextDrawable`. The only objects that cross threads are a retained layer used for that one acquisition and the retained drawable handed to the main thread once. The queue admits one request at a time. A player that is released while a request is blocked does not wait for it: the late drawable is dropped by the queue. With sync On, a `CAMetalDisplayLink` supplies a drawable with each armed update, and pauses when nothing is asked. A mode or display change stops the link. A drawable that arrives for an old request, or in an old size or format, is dropped before anything is drawn. No timer runs and no wait has a deadline. A frame of an unchanged window allocates nothing on Blood's heap in either mode.
 

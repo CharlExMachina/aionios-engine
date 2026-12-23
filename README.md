@@ -56,7 +56,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | --- | --- |
 | [aion.player](docs/Player.md) | Playing one scene catalog in a native window or a browser. A game binds its assets, input, poses, HUD and sound once |
 | [aion.input](docs/Input.md) | Timestamp queues, axis calibration and button ownership |
-| [aion.gamepad](docs/Input.md) | Controllers on macOS |
+| [aion.gamepad](docs/Input.md) | Controllers on macOS and Linux |
 | [aion.present](docs/Present.md) | VSync, redraw scheduling, HDR output selection, window events, key codes, capability reports and frame timing, with no GPU or window dependency |
 | [aion.metal and aion.mac](docs/Metal.md) | The AppKit window and the Metal renderer on macOS, in HDR and SDR |
 | [aion.vulkan](docs/Vulkan.md) | The Wayland window and the Vulkan renderer on Linux |
