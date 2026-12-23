@@ -16,8 +16,7 @@ struct Picture {
 
 fn Picture.new() -> Picture { Picture { frame: aion.scene.Frame.new(), crop: .None, show_hud: true } }
 
-fn Picture.direct(mut p: Picture, history: aion.capture.History) {
-    let tick = p.frame.tick
+fn Picture.direct(mut p: Picture, history: aion.capture.History, tick: u64) {
     let markers = history.markers[..history.markers.view_of().partition_point { marker => marker.tick <= tick }]
     let shown: Option<bool> = .None
     p.crop = .None
@@ -30,6 +29,14 @@ fn Picture.direct(mut p: Picture, history: aion.capture.History) {
         if shown.is_some() && p.crop.is_some() { break }
     }
     p.show_hud = shown ?? true
+}
+
+fn Picture.view(p: Picture, screen: aion.scene.Viewport) -> aion.scene.Viewport {
+    let Crop { center, zoom } = p.crop ?? Crop { center: [0.0, 0.0], zoom: 1.0 }
+    aion.scene.Viewport { words: screen.words && p.show_hud, center, zoom, ..screen }
+}
+
+fn Picture.trim(mut p: Picture) {
     let .Some(crop) = p.crop else { return }
     for i in 0u64..2 {
         p.frame.camera[i] += crop.center[i] * p.frame.camera[i + 2] * 0.5
@@ -67,6 +74,21 @@ fn Picture.pose(p: Picture) -> str {
             }
         }
     }
+    for draw in f.draws {
+        draw.paint.pack(mut out)
+        match draw.part {
+            .Loose { first, count } => for number in [first, count] { number.pack(mut out) },
+            .Net { net, first, count } => for number in [net, first, count] { number.pack(mut out) },
+        }
+        for block in draw.blocks.of(f.blocks) { block.pack(mut out) }
+    }
+    for row in f.rows { put(mut out, row) }
+    for feed in f.feeds {
+        feed.stream.pack(mut out)
+        feed.first.pack(mut out)
+        for word in feed.words.of(f.words) { word.pack(mut out) }
+    }
+    for texel in f.texels { out.push(texel) }
     "${aion.core.Digest.of(out.view_of())}"
 }
 
@@ -95,7 +117,51 @@ priv fn follows(from: Picture, next: Picture) -> bool {
         let there: view aion.scene.Model = b.models[i]
         if here.mesh != there.mesh || here.instance != there.instance || here.joints.count != there.joints.count { return false }
     }
-    true
+    a.draws == b.draws && a.blocks == b.blocks && a.rows.len() == b.rows.len()
+}
+
+struct Strand {
+    cells: Vec<aion.scene.Cell>
+    words: u64
+    moves: bool
+}
+
+fn strung(assets: aion.scene.Assets) -> Vec<Strand> {
+    let .Some(look) = assets.look else { return [] }
+    let made: Vec<Strand> = []
+    for i in 0..look.streams.len() {
+        let stream = look.streams[i]
+        let worded = look.paints.any { paint =>
+            look.passes[paint.pass.to_u64()].into is .Overlay && paint.lanes.any({ lane => lane.stream.to_u64() == i })
+        }
+        made.push(Strand { cells: stream.cells.clone(), words: stream.words(), moves: !worded })
+    }
+    made
+}
+
+fn Strand.drift(s: Strand, mut from: [u32], to: [u32], weight: f32) {
+    let at: u64 = 0
+    while at < from.len() {
+        for cell in s.cells {
+            for i in at..at + cell.words() {
+                if cell is .U8x4 { continue }
+                let (a, b) = (std.f32.from_bits(from[i]), std.f32.from_bits(to[i]))
+                from[i] = (a + (b - a) * weight).to_bits()
+            }
+            at += cell.words()
+        }
+    }
+}
+
+priv fn Picture.flow(mut p: Picture, next: aion.scene.Frame, strands: [Strand], weight: f32) {
+    for i in 0..p.frame.rows.len() { lerp(mut p.frame.rows[i], next.rows[i], weight) }
+    for i in 0..std.num.min(p.frame.feeds.len(), next.feeds.len()) {
+        let (here, there) = (p.frame.feeds[i], next.feeds[i])
+        let strand = strands[here.stream.to_u64()]
+        if !strand.moves || here.stream != there.stream || here.first != there.first || here.words.count != there.words.count { continue }
+        let end = here.words.start + here.words.count
+        strand.drift(mut p.frame.words[here.words.start..end], there.words.of(next.words), weight)
+    }
 }
 
 priv fn moved(mut corner: aion.scene.Vertex, to: aion.scene.Vertex, weight: f32) {
@@ -118,7 +184,7 @@ priv fn Picture.layers(mut p: Picture, here: [aion.scene.Batch], next: aion.scen
     }
 }
 
-fn Picture.blend(mut p: Picture, from: Picture, next: Picture, weight: f32) -> bool {
+fn Picture.blend(mut p: Picture, from: Picture, next: Picture, strands: [Strand], weight: f32) -> bool {
     if !follows(from, next) { return false }
     let to: view aion.scene.Frame = next.frame
     p.frame.repeat(from.frame)
@@ -138,5 +204,6 @@ fn Picture.blend(mut p: Picture, from: Picture, next: Picture, weight: f32) -> b
     }
     p.layers(from.frame.before, to, to.before, weight)
     p.layers(from.frame.after, to, to.after, weight)
+    p.flow(to, strands, weight)
     true
 }
