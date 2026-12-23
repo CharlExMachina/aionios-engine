@@ -52,11 +52,14 @@ When `workspace.blood` moves to another toolchain, copy the skill again from `sh
 
 ## Unsafe code
 
-C3 refuses three things in every Blood file of the engine and of a game, tests included. There is no list of exceptions.
+C3 refuses four things in every Blood file of the engine and of a game, tests included. There is no list of exceptions.
 
 - `std.Unsafe`, wherever a function needs it or provides it
 - `@indirect`, on a foreign function or among the symbols of a manifest
 - the calls that need `std.Unsafe` and name a raw pointer type, such as `Ptr.from_raw`, `MutPtr.write` and `CFn.from_raw`
+- `mmap`, `munmap`, `mremap`, `mprotect`, `madvise` and every name that starts with `mach_vm_` or `vm_`, as a foreign function or among the symbols of a manifest
+
+The last group can take away or replace the memory behind a value that Blood holds, and the compiler sees a call with two numbers. `std.sys.Fs.mmap_ro_os`, which maps a file to read, stays allowed: the standard library ties the bytes to the map that lends them.
 
 A call such as `p.read()` does not show the type of `p`. It needs no rule: the compiler accepts it only in a function that names `std.Unsafe`.
 
