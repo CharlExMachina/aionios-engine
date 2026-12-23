@@ -20,8 +20,12 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 ```blood
 let catalog = aion.core.Catalog.new("carousel", "carousel")?
 catalog.add(aion.player.Entry.new(move scene, "Carousel", initial, .None))?
-let page = aion.player.Browser.open(aion.player.Scenes.new(move catalog), move stage, .None)?
+let scenes = aion.player.Scenes.new(move catalog)
+let play = aion.player.Interactive.open(scenes, stage, .None)?
+let page = aion.player.Browser.new(move scenes, move stage, move play)
 ```
+
+`Browser` and `Studio` are linear because a stage may be. `page.close()` returns the stage, so the entry that opened it closes it. `Interactive.open` only borrows the stage, so a first scene that fails to open leaves the caller holding it. `Studio.new(move page, build)` wraps a `Browser`.
 
 `Roster.open(scenes, at, stage, mode)` returns a run. `.Live` takes input. `.Demo` steps the entry's tape and refuses live input. A replay is another type: `Archive.film(scenes, at, stage, bytes)` returns a `Film` that can only step and draw, so nothing can record over it. `Archive.seek` replays to one tick and returns its state, events and digest as JSON.
 
@@ -36,4 +40,4 @@ let page = aion.player.Browser.open(aion.player.Scenes.new(move catalog), move s
 | Session record | none | up to the session's `record_limit` |
 | Take | `recording unavailable` | `Reel` |
 
-The diary is a type parameter of `Scenes`, so a production entry holds no recording code and its memory does not grow with play time. `Studio.open` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
+The diary is a type parameter of `Scenes`, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.

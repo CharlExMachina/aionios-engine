@@ -1,0 +1,56 @@
+namespace aion.movie
+
+const MOVIE: str = "movie.tmp.mp4"
+const SOUND: str = "audio.f32"
+const TIMING: str = "timing.tmp.txt"
+const LONGEST_ARGUMENT: u64 = 96000
+
+priv fn put_clock(mut args: Vec<str>, place: str, schedule: aion.capture.Schedule) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    match schedule.clock {
+        .Observed { duration_us } => {
+            put_args(mut args, ["-video_track_timescale", "1000000"])
+            let filter = timing(index(place, schedule)?, duration_us)?
+            if filter.len() > LONGEST_ARGUMENT {
+                std.sys.Fs.write(beside(place, TIMING), std.bytes.of_str(filter)) catch { e => fail refuse("$e") }
+                put_args(mut args, ["-/bsf:v", TIMING])
+            } else {
+                put_args(mut args, ["-bsf:v", filter])
+            }
+        },
+        .Fixed { fps, duration } => {
+            let scale = time_scale(schedule.clock)?
+            put_args(mut args, ["-video_track_timescale", "$scale"])
+            if schedule.rounded_up {
+                let step = scale / fps.numerator() * fps.denominator()
+                let tail = duration[0] * (scale / duration[1]) - (schedule.frames - 1) * step
+                put_args(mut args, ["-bsf:v", "setts=duration=$tail"])
+            }
+        },
+    }
+}
+
+priv fn mux_args(place: str, schedule: aion.capture.Schedule, settings: aion.capture.Settings) -> Vec<str> needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let args: Vec<str> = ["-i", PICTURES]
+    if schedule.samples > 0 {
+        let found = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(beside(place, SOUND))) catch {
+            e => fail within("player omitted audio.f32", refuse(e.kind.message())),
+        }
+        require(found.len == 4 * schedule.samples, "PCM length ${found.len} B, expected ${4 * schedule.samples} B")?
+        put_args(mut args, [
+            "-f", "f32le", "-ar", "48000", "-ac", "1", "-i", SOUND, "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k",
+        ])
+    }
+    if settings.hdr() { put_args(mut args, ["-tag:v", "hvc1"]) }
+    put_clock(mut args, place, schedule)?
+    put_args(mut args, ["-c:v", "copy", "-movie_timescale", "6000000", "-movflags", "+faststart", MOVIE])
+    args
+}
+
+fn mux(place: str, schedule: aion.capture.Schedule, settings: aion.capture.Settings) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.capture.Refused } {
+    let light: Option<Stats> = if settings.hdr() { .Some(scan(place, PICTURES, Plane.of(settings), schedule.frames, .Master)?) } else { .None }
+    let args = mux_args(place, schedule, settings)?
+    let done = try execute(ffmpeg(place, args))
+    discard(beside(place, TIMING))?
+    if done is .Err(cause) { fail cause }
+    if light is .Some(stats) { stamp(beside(place, MOVIE), stats.max_cll, stats.max_fall)? }
+}

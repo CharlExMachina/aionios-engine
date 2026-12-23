@@ -1,0 +1,144 @@
+namespace aion.movie
+
+const MOOV: u32 = kind("moov")
+const MDAT: u32 = kind("mdat")
+const TRAK: u32 = kind("trak")
+const MDIA: u32 = kind("mdia")
+const MINF: u32 = kind("minf")
+const STBL: u32 = kind("stbl")
+const STSD: u32 = kind("stsd")
+const STSZ: u32 = kind("stsz")
+const STSC: u32 = kind("stsc")
+const STCO: u32 = kind("stco")
+const CO64: u32 = kind("co64")
+const HVC1: u32 = kind("hvc1")
+const HVCC: u32 = kind("hvcC")
+
+@derive(Eq)
+struct Node {
+    kind: u32,
+    head: Vec<u8>,
+    children: Vec<Node>,
+}
+
+@derive(Copy)
+struct BoxHeader {
+    kind: u32,
+    bytes: u64,
+    size: u64,
+}
+
+fn kind(text: str) -> u32 { std.bytes.load_u32_be(text, 0) }
+
+fn named(kind: u32) -> str {
+    let out = ""
+    for shift in [24u32, 16, 8, 0] {
+        let byte = (kind >> shift).to_u8()
+        let letter = std.text.from_utf8_lossy([byte])
+        if byte == '\t' {
+            out.push("\\t")
+        } else if byte == '\n' {
+            out.push("\\n")
+        } else if byte == '\r' {
+            out.push("\\r")
+        } else if byte == '\'' || byte == '"' || byte == '\\' {
+            out.push("\\")
+            out.push(letter)
+        } else if byte >= 0x20 && byte < 0x7f {
+            out.push(letter)
+        } else {
+            out.push("\\x")
+            out.push_hex_u64(byte.to_u64(), 2)
+        }
+    }
+    out
+}
+
+fn boxed(body: u64) -> u64 { body + if body + 8 > std.u32.MAX.to_u64() { 16 } else { 8 } }
+
+fn put_header(mut out: Vec<u8>, kind: u32, size: u64) {
+    if size <= std.u32.MAX.to_u64() {
+        out.push_u32_be(size.to_u32())
+        out.push_u32_be(kind)
+    } else {
+        out.push_u32_be(1)
+        out.push_u32_be(kind)
+        out.push_u64_be(size)
+    }
+}
+
+fn BoxHeader.read(bytes: [u8]) -> BoxHeader fails { aion.capture.Refused } {
+    require(bytes.len() >= 8, "truncated box header")?
+    let size = std.bytes.load_u32_be(bytes, 0)
+    let kind = std.bytes.load_u32_be(bytes, 4)
+    if size != 1 { return BoxHeader { kind, bytes: 8, size: size.to_u64() } }
+    require(bytes.len() >= 16, "truncated 64-bit box header")?
+    BoxHeader { kind, bytes: 16, size: std.bytes.load_u64_be(bytes, 8) }
+}
+
+fn Node.leaf(kind: u32, move head: Vec<u8>) -> Node { Node { kind, head, children: [] } }
+
+fn Node.len(n: Node) -> u64 {
+    let body = n.head.len()
+    for child in n.children { body += child.len() }
+    boxed(body)
+}
+
+fn Node.put(n: Node, mut out: Vec<u8>) {
+    put_header(mut out, n.kind, n.len())
+    out.push_bytes(n.head)
+    for child in n.children { child.put(mut out) }
+}
+
+fn Node.encode(n: Node) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n.len())
+    n.put(mut out)
+    out
+}
+
+fn Node.has(n: Node, kind: u32) -> bool { n.children.any({ child => child.kind == kind }) }
+
+fn Node.only(n: Node, kind: u32) -> u64 fails { aion.capture.Refused } {
+    let found: Option<u64> = .None
+    for i in 0..n.children.len() {
+        if n.children[i].kind == kind {
+            require(found.is_none(), "${named(n.kind)} box holds several ${named(kind)} boxes")?
+            found = .Some(i)
+        }
+    }
+    let .Some(at) = found else { fail refuse("${named(n.kind)} box lacks a ${named(kind)} box") }
+    at
+}
+
+fn Node.child(n: Node, kind: u32) -> view Node fails { aion.capture.Refused } { n.children[n.only(kind)?] }
+
+priv fn opening(parent: u32, kind: u32) -> Option<u64> {
+    if (parent == MOOV && kind == TRAK) || (parent == TRAK && kind == MDIA) || (parent == MDIA && kind == MINF)
+        || (parent == MINF && kind == STBL)
+    {
+        return .Some(0)
+    }
+    if parent == STBL && kind == STSD { return .Some(8) }
+    if parent == STSD && kind == HVC1 { return .Some(78) }
+    .None
+}
+
+fn parse_boxes(data: [u8], parent: u32) -> Vec<Node> fails { aion.capture.Refused } {
+    let nodes: Vec<Node> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let header = BoxHeader.read(data[at..])?
+        let kind = header.kind
+        require(header.size >= header.bytes && header.size <= data.len() - at, "${named(kind)} box overruns its ${named(parent)} box")?
+        let body = data[at + header.bytes..at + header.size]
+        nodes.push(match opening(parent, kind) {
+            .Some(size) => {
+                require(body.len() >= size, "truncated ${named(kind)} box")?
+                Node { kind, head: body[..size].to_vec(), children: parse_boxes(body[size..], kind)? }
+            },
+            .None => Node.leaf(kind, body.to_vec()),
+        })
+        at += header.size
+    }
+    nodes
+}

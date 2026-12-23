@@ -1,0 +1,140 @@
+namespace aion.raster.exr
+
+const SIDE: u64 = 64
+const LONGEST: u64 = 127
+
+struct Block {
+    raw: Vec<u8>
+    coded: Vec<u8>
+    packed: Vec<u8>
+}
+
+fn attribute(mut out: Vec<u8>, name: str, kind: str, body: [u8]) {
+    out.push_str(name)
+    out.push_byte(0)
+    out.push_str(kind)
+    out.push_byte(0)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+fn layers(channels: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for name in b"ABGR"[4 - channels..4] {
+        out.push_bytes([name, 0])
+        out.push_u32_le(2)
+        out.push_u32_le(if name == b"A"[0] { 1 } else { 0 })
+        out.push_u32_le(1)
+        out.push_u32_le(1)
+    }
+    out.push_byte(0)
+    out
+}
+
+fn header(width: u32, height: u32, channels: u64, tiles: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(TILED | 2)
+    let bounds: Vec<u8> = Vec.zeroed_u8(8)
+    bounds.push_u32_le(width - 1)
+    bounds.push_u32_le(height - 1)
+    let one: [u8; 4] = [0, 0, 128, 63]
+    let count: Vec<u8> = []
+    count.push_u32_le(tiles.to_u32())
+    attribute(mut out, "chunkCount", "int", count)
+    attribute(mut out, "channels", "chlist", layers(channels))
+    attribute(mut out, "compression", "compression", [1])
+    attribute(mut out, "lineOrder", "lineOrder", [2])
+    attribute(mut out, "displayWindow", "box2i", bounds)
+    attribute(mut out, "pixelAspectRatio", "float", one)
+    attribute(mut out, "screenWindowCenter", "v2f", [0, 0, 0, 0, 0, 0, 0, 0])
+    attribute(mut out, "screenWindowWidth", "float", one)
+    attribute(mut out, "dataWindow", "box2i", bounds)
+    attribute(mut out, "type", "string", b"tiledimage")
+    attribute(mut out, "tiles", "tiledesc", [64, 0, 0, 0, 64, 0, 0, 0, 0])
+    out.push_byte(0)
+    out
+}
+
+fn pack_runs(data: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let from: u64 = 0
+    let to: u64 = 1
+    let size = data.len()
+    while from < size {
+        while to < size && data[from] == data[to] && to - from <= LONGEST { to += 1 }
+        if to - from >= 3 {
+            out.push_byte((to - from - 1).to_u8())
+            out.push_byte(data[from])
+            from = to
+        } else {
+            while to < size && to - from < LONGEST && (to + 2 >= size || data[to] != data[to + 1] || data[to + 1] != data[to + 2]) { to += 1 }
+            out.push_byte((256 - (to - from)).to_u8())
+            out.push_bytes(data[from..to])
+            from = to
+            to += 1
+        }
+    }
+}
+
+@overflow(wrap)
+fn predict(raw: [u8], mut coded: Vec<u8>) {
+    let half = raw.len() / 2
+    coded.resize_u8(raw.len(), 0)
+    let even: u8 = 128
+    let odd: u8 = raw[raw.len() - 2]
+    for i in 0..half {
+        let low = raw[2 * i]
+        let high = raw[2 * i + 1]
+        coded[i] = low - even + 128
+        coded[half + i] = high - odd + 128
+        even = low
+        odd = high
+    }
+}
+
+fn Block.encode(mut block: Block, samples: [f32], stride: u64, channels: u64, width: u64, height: u64) {
+    block.raw.resize_u8(width * height * channels * 4, 0)
+    let at: u64 = 0
+    for y in 0..height {
+        for c in 0..channels {
+            let from = y * stride + channels - 1 - c
+            for x in 0..width {
+                std.bytes.store_u32_le_slice(mut block.raw, at, samples[from + x * channels].to_bits())
+                at += 4
+            }
+        }
+    }
+    predict(block.raw, mut block.coded)
+    pack_runs(block.coded, mut block.packed)
+}
+
+pub fn encode(width: u32, height: u32, channels: u32, samples: [f32]) -> Vec<u8> needs { std.tasks.Tasks } requires width > 0 && height > 0 && (channels == 3 || channels == 4) && samples.len() == width.to_u64() * height.to_u64() * channels.to_u64() {
+    let depth = channels.to_u64()
+    let stride = width.to_u64() * depth
+    let columns = (width.to_u64() - 1) / SIDE + 1
+    let lines = (height.to_u64() - 1) / SIDE + 1
+    let out = header(width, height, depth, columns * lines)
+    let table = out.len()
+    out.resize_u8(table + columns * lines * 8, 0)
+    let row: Vec<Block> = Vec.with_capacity(columns)
+    for _ in 0..columns { row.push(Block { raw: [], coded: [], packed: [] }) }
+    for line in 0..lines {
+        let tall = std.num.min(SIDE, height.to_u64() - line * SIDE)
+        std.tasks.par_for_chunks_mut(mut row[0..], 1) { column, mut chunk =>
+            let left = column * SIDE
+            chunk[0].encode(samples[line * SIDE * stride + left * depth..], stride, depth, std.num.min(SIDE, width.to_u64() - left), tall)
+        }
+        for column in 0..columns {
+            let block = row[column]
+            let body: [u8] = if block.packed.len() < block.raw.len() { block.packed } else { block.raw }
+            out.put_u64_le(table + (line * columns + column) * 8, out.len())
+            out.push_u32_le(column.to_u32())
+            out.push_u32_le(line.to_u32())
+            out.push_u64_le(0)
+            out.push_u32_le(body.len().to_u32())
+            out.push_bytes(body)
+        }
+    }
+    out
+}

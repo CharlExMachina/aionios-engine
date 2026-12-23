@@ -1,0 +1,111 @@
+namespace aion.movie
+
+const LARGE: u64 = 1_000_000
+const RECORD: u64 = 65536
+const SOURCE: str = "source.jsonl"
+
+@derive(Copy, Eq)
+enum Pass { Master, Verify, Inspect }
+
+fn major(version: str) -> Option<u64> {
+    let words = std.text.split_whitespace(version)
+    if words.len() < 3 { return .None }
+    let parts = std.text.split(std.text.trim_matches(words[2], "n"), ".")
+    let number = std.text.parse_u64(parts[0]) catch { std.Malformed | std.Overflow => return .None }
+    .Some(number)
+}
+
+fn told(counts: aion.capture.ErrorCounts) -> str {
+    "ErrorCounts { values: ${counts.values}, maximum: ${counts.maximum}, total: ${counts.total}, large: ${counts.large} }"
+}
+
+priv fn decoder(place: str, movie: str, plane: Plane) -> std.sys.Command needs { std.sys.Process } fails { aion.capture.Refused } {
+    let args: Vec<str> = [
+        "-threads", "3", "-i", movie.clone(), "-an", "-pix_fmt", "yuv420p10le", "-fps_mode", "passthrough", "-enc_time_base:v", "1:1000000",
+        "-threads:v", "1",
+    ]
+    if plane.pixels() >= LARGE && (major(output(ffmpeg(place, ["-version"]), RECORD)?.into_str_lossy()) ?? 0) >= 6 {
+        args.push("-thread_queue_size")
+        args.push("1")
+    }
+    for arg in ["-f", "rawvideo", "pipe:1"] { args.push(arg.clone()) }
+    ffmpeg(place, args)
+}
+
+struct Reading {
+    gauge: Gauge,
+    tally: Tally,
+    seal: std.hash.Blake3,
+    pass: Pass,
+    brightest: std.bytes.Bytes,
+}
+
+priv fn Reading.add(mut r: Reading, index: u64, bytes: [u8]) needs { std.tasks.Tasks } {
+    r.seal.update(bytes)
+    if r.tally.add(index, r.gauge.measure(bytes, r.tally.plane)) && r.pass is .Master {
+        r.brightest.clear()
+        r.brightest.push_bytes(bytes)
+    }
+}
+
+priv fn Reading.inspect(mut r: Reading, mut frames: Worker) needs { std.tasks.Tasks } fails { aion.capture.Refused } {
+    let size = r.tally.plane.frame_bytes()?
+    for i in 0..r.tally.stats.frames { r.add(i, frames.frame(size)?) }
+    require(frames.ended()?, "extra decoded HDR data")?
+}
+
+priv fn Reading.compare(mut r: Reading, mut frames: Worker, place: str) needs { std.sys.Fs, std.tasks.Tasks } fails { aion.capture.Refused } {
+    let plane = r.tally.plane
+    let size = plane.frame_bytes()?
+    let records = lines(beside(place, SOURCE), RECORD)?
+    defer std.io.FdLineReader.close_quiet(move records)
+    let counts = aion.capture.ErrorCounts.default()
+    for i in 0..r.tally.stats.frames {
+        let bytes = frames.frame(size)?
+        let .Some(line) = next_line(mut records)? else { fail refuse(OVERSIZED) }
+        let samples: aion.capture.Samples = decoded(line)?
+        require(samples.index == i, "source sample order differs from the movie")?
+        counts.combine(samples.decoded(bytes, plane.width.to_u32(), plane.height.to_u32())?)
+        r.add(i, bytes)
+    }
+    require(frames.ended()?, "extra decoded HDR data")?
+    require(next_line(mut records)?.is_none(), "extra linear samples")?
+    require(counts.matched(), "decoded HDR differs from the resolved source. Error counts ${told(counts)}")?
+    r.tally.stats.comparison = .Some(counts)
+    r.tally.stats.transform = .Some(aion.capture.TRANSFORM)
+}
+
+fn scan(place: str, movie: str, plane: Plane, frames: u64, pass: Pass) -> Stats
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.capture.Refused } {
+    require(frames >= 1 && frames <= aion.capture.MAX_FRAMES, "invalid frame count")?
+    let decoding = read(decoder(place, movie, plane)?)?
+    let reading = Reading {
+        gauge: Gauge.new(),
+        tally: Tally.new(plane, frames),
+        seal: std.hash.Blake3.new(),
+        pass,
+        brightest: std.bytes.Bytes.new(),
+    }
+    let done = if pass is .Inspect { try reading.inspect(mut decoding) } else { try reading.compare(mut decoding, place) }
+    closed(move decoding, move done)?
+    let stats = reading.tally.close(reading.seal.finish())
+    if pass is .Master {
+        put_picture(beside(place, "heatmap.png"), reading.gauge.picture(reading.brightest, plane, .Bands))?
+        write_json(beside(place, "luminance.json"), stats)?
+    }
+    stats
+}
+
+priv fn developed(mut decoding: Worker, plane: Plane) -> Vec<u8> needs { std.tasks.Tasks } fails { aion.capture.Refused } {
+    Gauge.new().picture(decoding.frame(plane.frame_bytes()?)?, plane, .Shown)
+}
+
+fn still(place: str, movie: str, index: u64, picture: str, plane: Plane) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.capture.Refused } {
+    let decoding = read(ffmpeg(place, [
+        "-threads", "3", "-i", movie.clone(), "-vf", "select=eq(n\\,$index)", "-frames:v", "1", "-an", "-pix_fmt", "yuv420p10le", "-threads:v", "1",
+        "-f", "rawvideo", "pipe:1",
+    ]))?
+    let done = try developed(mut decoding, plane)
+    let file = closed(move decoding, move done)?
+    put_picture(beside(place, picture), file)?
+}
