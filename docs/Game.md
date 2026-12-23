@@ -115,7 +115,7 @@ These features are answered today:
 | `KeyboardLayout`, `ComposedText` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
-"Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `GpuTimestamps` and `Readback`, which [aionios profile](Profiling.md) and takes use.
+"Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `Readback` and `GpuTimestamps`, which [aionios profile](Profiling.md#games-on-the-engines-player) needs.
 
 The two for the keyboard are known when the window first has the keyboard, which is after the start. So a game can prefer them and read the answer, but not require them.
 

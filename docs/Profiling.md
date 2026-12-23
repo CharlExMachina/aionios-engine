@@ -84,6 +84,8 @@ A development program with [`aion.player.studio`](Player.md#native-programs) alr
 }
 ```
 
+A game whose program `aionios` [writes](Game.md) has no `./player`. Its adapter is `["aionios", "run", "--dev", "--", "profile"]`.
+
 ```sh
 aionios profile gpu --scene docks --fps 120 --require-budget -- --demo --frames 600
 ```
