@@ -140,7 +140,7 @@ Every package is made beside its place, checked and then put there in one step. 
 
 `--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
 
-A game with a program of its own can still package it for macOS. `aion.project.Project.at` opens the project and `aion.game.build.Game.read` reads its `modules.game`. `aion.game.build.bundled` takes the finished executable, more files, texts and the notes of a review build as `Cargo`, and makes the same app with the same checks. `aion.game.build.separate` refuses one that depends on `aion.experiments`, and `reach` lists every package that one depends on.
+A game with a program of its own can still package it for macOS. `aion.project.Project.at` opens the project and `Game.read` in [aion.game.pack](../pkg/game-pack/app.blood) reads its `modules.game`. `bundled` takes the finished executable, more files, texts and the notes of a review build as `Cargo`, and makes the same app with the same checks. `separate` refuses one that depends on `aion.experiments`, and `reach` lists every package that one depends on. This package brings nothing of a player or a browser into the game's lock.
 
 ## Try all six programs
 
@@ -158,4 +158,4 @@ It is not part of `blood test`, because it builds. Run it after a change to a pl
 
 ## Tests
 
-`blood test pkg/game pkg/game-build pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.
+`blood test pkg/game pkg/game-build pkg/game-pack pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.
