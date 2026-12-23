@@ -1,0 +1,40 @@
+# Taking the engine by Git
+
+A game depends on engine packages with a `.Git` source and one pinned revision. Blood holds a fetched package to rules that it does not apply inside this workspace. So a green `blood check` here says nothing about a game, and `blood check` in a game skips what the game does not reach. The [Git game](#the-git-game) closes that gap.
+
+## What a fetched package may do
+
+- **C callbacks.** A `@c_fn` provides nothing. It may only name `needs { ... }` with extern services of its own package. So each package declares the few system functions its callbacks call, in a small service of its own: `Inbox` in [aion.mac](../pkg/mac/inbox.blood) and `Memory` in [aion.player.speakers](../pkg/player-speakers/core_audio.blood). The repeated declarations are the price of the rule, and a callback does nothing more than hand a value over and wake a waiter. The audio and display-link callbacks allocate nothing and take no lock.
+- **Capabilities.** The `caps` of a package cover everything its functions reach, and each `Dep` that names a package carries the same `caps` and `allow_ffi` in every manifest of the engine. A game's lock file has room for one grant per package, so two edges that differ make the lock impossible.
+- **Layers of the standard library.** A library does not wire `std.tasks.PoolTasks` or another root layer. It names the service and the program provides it.
+
+## What a game writes
+
+- The program lists each engine package it names, with that package's `caps` and `allow_ffi: true` when the package has an `ffi` block.
+- It also lists each package whose foreign services it wires through a layer. A window needs `aion.mac`, `aion.metal` and `aion.objc`, and the program names `aion.metal.Live` in the needs of the function that shows it.
+- A package that arrives only through another one gets a grant in `workspace.blood`, for example `Grant { via: ["aion.mac", "aion.settings"], caps: [.Env, .Fs] }`. `blood pkg lock` prints the exact line when one is missing.
+- `aion.fatal` needs `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]` and `allow_ffi: true`.
+- A game never has an `ffi` block and never names `std.os.Libc`. An engine package that makes system calls declares each one in an extern service of its own, as `Kernel` in [aion.fatal](../pkg/fatal/kernel.blood) does, because Blood lets only a program with foreign authority provide the ones of the standard library.
+- `aion.gamepad.Live`, `aion.mac.Live` and `aion.player.speakers.Live` each provide `aion.objc.Runtime`. A program gives each a `provide` block of its own.
+
+## The Git game
+
+```sh
+blood run aion.git_game.main
+```
+
+[aion.git_game](../pkg/git_game/game.blood) commits the working tree to a private repository in the ignored folder `target`, writes a game that takes the engine from it by Git, and holds that game against the engine in three steps:
+
+1. The game depends on every library package of the engine, so a new package is in it from its first day. Blood checks every definition of each one, including those no game reaches yet.
+2. It builds the program [aion.git_client.debug](../pkg/git_client_debug/main.blood) with those packages. The symbols must hold every callback that the packages define.
+3. It runs the program offscreen. The program arms the fatal path, polls controllers, plays a silent tone and presents one frame.
+
+It prints what it proved and exits with 0, or prints Blood's refusal and exits with 1. The game's manifest has no `ffi` block, as [a real one](#what-a-game-writes). Nothing uses the network: the source is a local repository, and the same tree always gives the same revision. The folder stays warm between runs. It needs macOS and Xcode's `git`.
+
+It is a program and not a test. `blood test` stops a case after 30 seconds, and fetching and building a whole game takes as long as the machine is busy, so a test of it would pass on one run and fail on the next. No clock stops a program.
+
+Three kinds of package stand apart:
+
+- `aion.bake` and `aion.check` are programs as well as libraries. A game calls a few of their functions, so they are judged by what the game reaches.
+- `aion.helper` builds programs for the engine's own tools and tests, and no game takes it.
+- `aion.vk` and `aion.vulkan` are refused in every game today: their services need `.Unsafe`, and no manifest can grant that to a fetched package.
