@@ -1,0 +1,389 @@
+namespace aion.scene
+
+pub const VERSION: u32 = 2
+pub const FRAME: u32 = 4
+pub const SUSPEND: u32 = 5
+pub const FOCUS: u32 = 6
+const VERTEX_BYTES: u64 = 36
+const INFLUENCE_BYTES: u64 = 20
+
+@derive(Copy, std.Json)
+struct Nothing {}
+
+@derive(Copy, std.Json)
+struct Clock { now: u64 }
+
+@derive(std.Json)
+struct Occurrence {
+    now: u64
+    @std.Json(raw: true) event: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Stamp { time_us: u64 }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "camelCase")
+enum Heard {
+    Key {
+        code: str
+        down: bool
+        @std.Json(default: true) cancel: bool
+    }
+    Connected { slot: u32, x: f64, y: f64, buttons: u32 }
+    Changed { slot: u32, x: f64, y: f64, buttons: u32 }
+    Disconnected { slot: u32 }
+}
+
+@derive(Copy, std.Json)
+struct View {
+    width: u32
+    height: u32
+    @std.Json(default: true) top: f64
+    @std.Json(default: true) bottom: f64
+    full: bool
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Suspension {
+    now: u64
+    time_us: u64
+}
+
+@derive(Copy, std.Json)
+struct Recovery {
+    epoch: u64
+    now: u64
+}
+
+@derive(Copy, std.Json)
+struct Ready {
+    epoch: u64
+    tick: u64
+}
+
+@derive(std.Json)
+struct Opening {
+    scene: str
+    now: u64
+}
+
+pub struct Link {
+    pub reply: std.bytes.Bytes
+    priv frame: Frame
+    priv seen: Vec<u64>
+}
+
+pub fn Link.new() -> Link {
+    Link { reply: std.bytes.Bytes.new(), frame: Frame.new(), seen: [] }
+}
+
+pub fn Link.serve<P: Player>(mut l: Link, mut player: P, op: u32, args: [u8]) {
+    l.reply.clear()
+    try { l.answer(mut player, op, args)? } catch {
+        Error { reason } => {
+            l.reply.clear()
+            header(mut l.reply) { w => w.field_str("error", reason) }
+        }
+    }
+}
+
+fn Link.answer<P: Player>(mut l: Link, mut player: P, op: u32, args: [u8]) fails { Error } {
+    let command: Command = match op {
+        1 => {
+            read<Nothing>(args)?
+            return assets(mut l.reply, player.assets())?
+        }
+        2 => {
+            let heard = read<Occurrence>(args)?
+            .Input { now: heard.now, event: sample(heard.event)? }
+        }
+        3 => .Advance(read<Clock>(args)?.now),
+        FRAME => return l.draw(mut player, read<View>(args)?)?,
+        SUSPEND => {
+            let at = read<Suspension>(args)?
+            .Suspend { now: at.now, time_us: at.time_us }
+        }
+        FOCUS => .Focus(read<Clock>(args)?.now),
+        7 => {
+            let at = read<Recovery>(args)?
+            .Lost { now: at.now, epoch: at.epoch }
+        }
+        8 => {
+            let at = read<Ready>(args)?
+            .FrameReady { epoch: at.epoch, tick: at.tick }
+        }
+        9 => {
+            let at = read<Recovery>(args)?
+            .Resume { now: at.now, epoch: at.epoch }
+        }
+        10 => {
+            read<Nothing>(args)?
+            return directory(mut l.reply, player.catalog())
+        }
+        11 => {
+            let opening = read<Opening>(args)?
+            return status(mut l.reply, player.open(opening.scene, opening.now)?)
+        }
+        12 | 13 => {
+            read<Nothing>(args)?
+            return recording(mut l.reply, player.record(op == 12)?)
+        }
+        _ => fail Error { reason: "Unknown scene operation $op" },
+    }
+    status(mut l.reply, player.update(move command)?)
+}
+
+fn read<T: std.Json>(args: [u8]) -> T fails { Error } {
+    try { std.json.decode_bytes<T>(args)? } catch {
+        bad => fail Error { reason: bad.format() }
+    }
+}
+
+fn sample(event: str) -> Sample fails { Error } {
+    let time_us = read<Stamp>(event)?.time_us
+    let input: Input = match read<Heard>(event)? {
+        .Key { code, down, cancel } => .Key { code, down, cancel },
+        .Connected { slot, x, y, buttons } => .Connected(Controller { slot, x: x.to_f32(), y: y.to_f32(), buttons }),
+        .Changed { slot, x, y, buttons } => .Changed(Controller { slot, x: x.to_f32(), y: y.to_f32(), buttons }),
+        .Disconnected(slot) => .Disconnected { slot },
+    }
+    Sample { time_us, input: move input }
+}
+
+@inline
+fn header(mut out: std.bytes.Bytes, body: (mut std.json.Writer) -> ()) {
+    let start = out.len()
+    out.push_u32_le(VERSION)
+    out.push_u32_le(0)
+    let w = std.json.Writer.from_bytes(std.mem.replace(mut out, std.bytes.Bytes.new()))
+    w.object(body)
+    out = w.finish_bytes()
+    out.put_u32_le(start + 4, (out.len() - start - 8).to_u32())
+    align(mut out)
+}
+
+fn align(mut out: std.bytes.Bytes) { out.resize((out.len() + 3) / 4 * 4, 0) }
+
+fn status(mut out: std.bytes.Bytes, s: Status) {
+    header(mut out) { w =>
+        w.field_bool("accepted", s.accepted)
+        w.field_bool("changed", s.changed)
+        w.field_u64("epoch", s.epoch)
+        w.field_array("events") { w => for event in s.events { event.write(mut w) } }
+        w.field_str("path", match s.path {
+            .Preferred => "preferred",
+            .Reduced => "reduced",
+            .InspectOnly => "inspectOnly",
+        })
+        w.field_bool("paused", s.paused)
+        w.field_str("phase", match s.phase {
+            .Live => "live",
+            .WaitingForFrame => "waitingForFrame",
+            .WaitingForResume => "waitingForResume",
+            .InspectOnly => "inspectOnly",
+        })
+        w.field_u64("tick", s.tick)
+    }
+}
+
+fn Event.write(e: Event, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_str("name", e.name)
+        w.field("target", e.target)
+        w.field_u64("tick", e.tick)
+        w.field_array("tones") { w =>
+            for tone in e.tones {
+                w.object { w =>
+                    w.field_u64("delayMs", tone.delay_ms)
+                    w.field_f64("endHz", tone.end_hz)
+                    w.field_f64("gain", tone.gain)
+                    w.field_f64("hz", tone.hz)
+                    w.field_u64("ms", tone.ms)
+                }
+            }
+        }
+    }
+}
+
+fn directory(mut out: std.bytes.Bytes, d: Directory) {
+    header(mut out) { w =>
+        w.field_str("active", d.active)
+        w.field_str("bank", d.bank)
+        w.field("build", d.build)
+        w.field("recording", d.recording)
+        w.field_array("scenes") { w =>
+            for scene in d.scenes {
+                w.array { w =>
+                    w.str(scene.0)
+                    w.str(scene.1)
+                }
+            }
+        }
+        w.field_str("title", d.title)
+    }
+}
+
+fn recording(mut out: std.bytes.Bytes, data: [u8]) {
+    header(mut out) { w => w.field_u64("bytes", data.len()) }
+    out.push_bytes(data)
+    align(mut out)
+}
+
+fn assets(mut out: std.bytes.Bytes, a: Assets) fails { Error } {
+    let textures = a.textures.len()
+    let shapes: Vec<Shape> = []
+    let payload: u64 = 0
+    for i in 0..a.meshes.len() {
+        let shape = a.meshes[i].shape(i, textures)?
+        let skin = if shape.joints == 0 { 0 } else { INFLUENCE_BYTES }
+        payload += shape.vertices * (VERTEX_BYTES + skin) + a.meshes[i].indices.len() * 4
+        shapes.push(shape)
+    }
+    for texture in a.textures { payload += texture.data().len() + 3 }
+    header(mut out) { w =>
+        w.field_array("controls") { w => for control in a.controls { control.write(mut w) } }
+        w.field_array("meshes") { w =>
+            for i in 0..shapes.len() {
+                w.object { w =>
+                    w.field_u64("indices", a.meshes[i].indices.len())
+                    w.field_u64("joints", shapes[i].joints.to_u64())
+                    w.field("texture", a.meshes[i].texture)
+                    w.field_u64("vertices", shapes[i].vertices)
+                }
+            }
+        }
+        w.field_array("textures") { w =>
+            for texture in a.textures {
+                w.object { w =>
+                    w.field_u64("bytes", texture.data().len())
+                    w.field_str("mime", texture.mime())
+                }
+            }
+        }
+        w.field_str("title", a.title)
+    }
+    out.reserve(payload)
+    for texture in a.textures {
+        out.push_bytes(texture.data())
+        align(mut out)
+    }
+    for mesh in a.meshes {
+        vertices(mut out, mesh.vertices)
+        if mesh.skin is .Some(skin) {
+            for influence in skin.influences {
+                out.push_bytes(influence.joints)
+                floats(mut out, influence.weights)
+            }
+        }
+        for index in mesh.indices { out.push_u32_le(index) }
+    }
+}
+
+fn Texture.data(t: Texture) -> [u8] {
+    match t {
+        .Png(data) => data,
+        .Jpeg(data) => data,
+    }
+}
+
+fn Texture.mime(t: Texture) -> str {
+    match t {
+        .Png(_) => "image/png",
+        .Jpeg(_) => "image/jpeg",
+    }
+}
+
+fn Control.write(c: Control, mut w: std.json.Writer) {
+    w.object { w =>
+        w.field_str("code", c.code)
+        w.field("keys", c.keys)
+        w.field_str("label", c.label)
+        w.field("role", c.role)
+        w.field_bool("touch", c.touch)
+    }
+}
+
+fn Link.draw<P: Player>(mut l: Link, mut player: P, v: View) fails { Error } {
+    let top = v.top.to_f32()
+    let bottom = v.bottom.to_f32()
+    if v.width == 0 || v.height == 0 || !unit(top) || !unit(bottom) { fail Error { reason: "Invalid scene viewport" } }
+    player.frame(Viewport { width: v.width, height: v.height, top, bottom, full: v.full }, mut l.frame)
+    l.frame.validate(mut l.seen)?
+    frame(mut l.reply, l.frame)
+}
+
+fn unit(x: f32) -> bool { x >= 0.0 && x <= 1.0 }
+
+fn frame(mut out: std.bytes.Bytes, f: Frame) {
+    header(mut out) { w =>
+        w.field_array("after") { w => batches(mut w, f.after) }
+        w.field_array("before") { w => batches(mut w, f.before) }
+        w.field_array("camera") { w => for x in f.camera { w.f64(x.to_f64()) } }
+        w.field_u64("epoch", f.epoch)
+        w.field_object("hud") { w =>
+            w.field_str("banner", f.hud.banner)
+            w.field_str("hint", f.hud.hint)
+            w.field_str("stats", f.hud.stats)
+            w.field_str("title", f.hud.title)
+        }
+        w.field_array("models") { w =>
+            for model in f.models {
+                w.object { w =>
+                    w.field_u64("instance", model.instance.to_u64())
+                    w.field_u64("joints", model.joints.count)
+                    w.field_u64("mesh", model.mesh.to_u64())
+                    w.field_array("patches") { w =>
+                        for patch in model.patches.of(f.patches) {
+                            w.object { w =>
+                                w.field_u64("count", patch.vertices.count)
+                                w.field_u64("start", patch.start)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        w.field_u64("tick", f.tick)
+    }
+    for batch in f.before { sprites(mut out, batch.sprites.of(f.sprites)) }
+    for batch in f.after { sprites(mut out, batch.sprites.of(f.sprites)) }
+    for model in f.models {
+        floats(mut out, model.transform.cells)
+        for joint in model.joints.of(f.joints) { floats(mut out, joint.cells) }
+        for patch in model.patches.of(f.patches) { vertices(mut out, patch.vertices.of(f.vertices)) }
+    }
+}
+
+fn batches(mut w: std.json.Writer, list: [Batch]) {
+    for batch in list {
+        w.object { w =>
+            w.field_u64("count", batch.sprites.count)
+            w.field_u64("texture", batch.texture.to_u64())
+        }
+    }
+}
+
+fn sprites(mut out: std.bytes.Bytes, list: [Sprite]) {
+    for s in list {
+        floats(mut out, s.area)
+        floats(mut out, s.source)
+        floats(mut out, s.tint)
+    }
+}
+
+fn vertices(mut out: std.bytes.Bytes, list: [Vertex]) {
+    out.reserve(list.len() * VERTEX_BYTES)
+    for v in list {
+        floats(mut out, v.position)
+        floats(mut out, v.normal)
+        floats(mut out, v.uv)
+        out.push_bytes(v.tint)
+    }
+}
+
+fn floats(mut out: std.bytes.Bytes, values: [f32]) {
+    for x in values { out.push_u32_le(x.to_bits()) }
+}
