@@ -179,9 +179,11 @@ For `Signal.Standard` the pass writes sRGB codes. For `Signal.Extended` it write
 
 ## Timing
 
-`GpuTimer` records GPU pass timestamps without stalling the frame loop. `Gpu.timer` fails with an `Off` reason when the device lacks stage-boundary timestamps (`Unsupported`), the pass count is zero or above `MAX_PASSES` (`Passes`) or Metal refuses a counter sample buffer (`Allocation`). The caller records `Off.message` and draws untimed.
+`GpuTimer` records GPU pass timestamps without stalling the frame loop. `Gpu.timer` fails with an `Off` reason when the device lacks stage-boundary timestamps (`Unsupported`), the pass count is zero or above `MAX_PASSES` (`Passes`) or Metal refuses a counter sample buffer (`Allocation`) or a fence (`Fence`). The caller records `Off.message` and draws untimed.
 
 Each frame takes one of 16 counter sample buffers. A burst of eleven present submissions can precede the first readback on a ProMotion display, and 16 slots bound that backlog. When no slot is free, `begin` returns false and the frame is skipped. `pass` gives the timestamps for one render pass: the start of its vertex stage and the end of its fragment stage. It also records the encoder that will write them, so a frame split over several submissions tracks every one. A pass beyond the declared count gets no timestamps and marks its frame incomplete. `resolve` closes the frame. Calling `begin` again without `resolve` abandons the open frame.
+
+A frame's total runs from the start of its first timed pass to the latest end of any pass. Metal orders two passes only when they share a tracked resource, so without more the GPU may start an independent later pass first, and the total then has no valid start. Each timer therefore owns one `MTLFence`. The frame's first timed pass updates it after its vertex stage, and every later timed pass waits for it before its own vertex stage. Fragment work still overlaps.
 
 A slot is free again only after every submission that wrote to it has completed, failed or been discarded. Counters are read on the CPU only then, because Metal's end-of-fragment counter can still hold the previous sample when read inside the same command buffer. `collect` reports every frame whose submissions all completed, even when several finish between polls, and reads only the pairs that frame registered, so a reused slot never reports an older sample. A frame with a failed or discarded submission, or an abandoned frame, is never reported, so a missing frame ID is a gap. A sample with all bits set (`MTLCounterErrorValue`) gives its pass no interval and the frame an invalid counter. Timestamps are nanoseconds on Apple GPUs. Intel GPUs tick every 83.333 ns.
 
@@ -195,7 +197,7 @@ blood run --release aion.metal_measure.main -- timing
 blood run --release aion.metal_measure.main -- cost
 ```
 
-The tests need a Mac and open no window. The timer's slot rules are tested with injected submission states and counter memory: an earlier failed or discarded submission before a final success, a reused slot, an abandoned frame, a failed counter and a full ring. The test that reads real timestamps needs stage-boundary sampling. On a device without it, the test checks the `Off` reason.
+The tests need a Mac and open no window. The timer's slot rules are tested with injected submission states and counter memory: an earlier failed or discarded submission before a final success, a reused slot, an abandoned frame, a failed counter and a full ring. A table of passes, each with the time it was submitted and the time its work is ready, plays through a model of the GPU and checks that every frame keeps its total whichever pass could start first. Two tests use the real GPU: one puts other work ahead of a frame whose later passes are independent of its first, and one discards the first pass or submits it last. The test that reads real timestamps needs stage-boundary sampling. On a device without it, the test checks the `Off` reason.
 
 `aion.metal_measure` draws a mesh, sprites, a compute kernel and every present signal. Its test holds the digest of each image to the one recorded on an Apple M4 Max. On another GPU, whose rounding may differ, it checks that a second run draws the same bytes. `timing` checks that the timer sees a known fragment load. `cost` reports the CPU time and the heap allocations of a frame.
 
