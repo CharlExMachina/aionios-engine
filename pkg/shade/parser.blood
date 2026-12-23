@@ -1,0 +1,439 @@
+namespace aion.shade
+
+priv struct Parser {
+    file: u32
+    tokens: Vec<Token>
+    next: u64
+    space: str
+    tree: Tree
+    headed: bool
+}
+
+pub struct Error { pub path: str, pub line: u64, pub column: u64, pub message: str }
+
+pub fn Error.text(e: Error) -> str { "${e.path}:${e.line}:${e.column}: ${e.message}" }
+
+pub fn locate(files: Vec<Source>, r: Refusal) -> Error {
+    let source = files[r.at.file]
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..r.at.offset.to_u64() {
+        column += 1
+        if source.text.byte(i) == '\n' {
+            line += 1
+            column = 1
+        }
+    }
+    Error { path: source.path.clone(), line, column, message: r.message.clone() }
+}
+
+pub fn parse(move files: Vec<Source>) -> Tree fails { Error } {
+    let tree = Tree { files: [], nodes: [], places: [], spelled: [], records: [], consts: [], fns: [] }
+    for i in 0..files.len() {
+        tree = try {
+            let p = Parser { file: i.to_u32(), tokens: tokens(files[i].text, i.to_u32())?, next: 0, space: "", tree: move tree, headed: false }
+            while p.peek().kind != .End { p.item()? }
+            p.tree
+        } catch { Refusal { at, message } => fail locate(files, Refusal { at, message }) }
+    }
+    tree.files = files
+    tree
+}
+
+priv fn Parser.peek(p: Parser) -> view Token { p.tokens[p.next] }
+
+priv fn Parser.at(p: Parser) -> At { At { file: p.file, offset: p.tokens[p.next].offset } }
+
+priv fn Parser.sees(p: Parser, text: str) -> bool { p.tokens[p.next].text == text }
+
+priv fn Parser.refuse<T>(p: Parser, message: str) -> T fails { Refusal } { fail Refusal { at: p.at(), message: message.clone() } }
+
+priv fn Parser.takes(mut p: Parser, text: str) -> bool {
+    let hit = p.sees(text)
+    if hit { p.next += 1 }
+    hit
+}
+
+priv fn Parser.expect(mut p: Parser, text: str) fails { Refusal } {
+    if !p.takes(text) { p.refuse<()>("expected `$text`, found `${p.peek().text}`")? }
+}
+
+priv fn Parser.name(mut p: Parser) -> str fails { Refusal } {
+    if p.peek().kind != .Name { p.refuse<()>("expected a name, found `${p.peek().text}`")? }
+    p.next += 1
+    p.tokens[p.next - 1].text.clone()
+}
+
+priv fn Parser.path(mut p: Parser) -> str fails { Refusal } {
+    let path = p.name()?
+    while p.takes(".") { path.push(".${p.name()?}") }
+    path
+}
+
+priv fn Parser.whole(mut p: Parser) -> u32 fails { Refusal } {
+    let digits = p.tokens[p.next].text.replace("_", "").replace("u32", "")
+    let base = if digits.starts_with("0x") { 16u64 } else { 10u64 }
+    let from = if base == 16 { 2u64 } else { 0u64 }
+    let value: u64 = 0
+    for i in from..digits.len() {
+        let c = digits.byte(i)
+        let digit = if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }
+        value = value * base + digit.to_u64()
+        if digit.to_u64() >= base || value > std.u32.MAX.to_u64() { p.refuse<()>("`$digits` is not a whole number a shader can hold")? }
+    }
+    p.next += 1
+    value.to_u32()
+}
+
+priv fn Parser.node(mut p: Parser, at: At, move node: Node) -> u64 {
+    p.tree.nodes.push(node)
+    p.tree.places.push(at)
+    p.tree.nodes.len() - 1
+}
+
+priv fn Parser.spelling(mut p: Parser, move s: Spelled) -> u64 {
+    p.tree.spelled.push(s)
+    p.tree.spelled.len() - 1
+}
+
+priv fn Parser.shape(mut p: Parser) -> u64 fails { Refusal } {
+    if p.takes("[") {
+        let element = p.shape()?
+        if !p.takes(";") {
+            p.expect("]")?
+            return p.spelling(.Slice(element))
+        }
+        let length = p.whole()?
+        p.expect("]")?
+        return p.spelling(.Fixed { element, length })
+    }
+    let path = p.path()?
+    if path != "simd" { return p.spelling(.Named(path)) }
+    p.expect("<")?
+    let lane = p.name()?
+    p.expect(",")?
+    let width = p.whole()?
+    p.expect(">")?
+    p.spelling(.Lanes { lane, width })
+}
+
+priv fn Parser.balanced(mut p: Parser) fails { Refusal } {
+    let depth: u64 = 1
+    p.expect("(")?
+    while depth > 0 {
+        if p.sees("(") { depth += 1 }
+        if p.sees(")") { depth -= 1 }
+        if p.peek().kind == .End { p.refuse<()>("this attribute never closes")? }
+        p.next += 1
+    }
+}
+
+@derive(Copy)
+priv struct Marked { varying: bool, fixed: bool, centroid: bool, flat: bool }
+
+priv fn Parser.attributes(mut p: Parser) -> Marked fails { Refusal } {
+    let marked = Marked { varying: false, fixed: false, centroid: false, flat: false }
+    while p.takes("@") {
+        let from = p.next
+        let name = p.path()?
+        if p.sees("(") { p.balanced()? }
+        for i in from..p.next {
+            let word = p.tokens[i].text
+            if name == "derive" && word == "Varying" { marked.varying = true }
+            if name == "derive" && word == "Fixed" { marked.fixed = true }
+            if name == "shade.Varying" && word == "centroid" { marked.centroid = p.tokens[i + 2].text == "true" }
+            if name == "shade.Varying" && word == "flat" { marked.flat = p.tokens[i + 2].text == "true" }
+        }
+    }
+    marked
+}
+
+priv fn Parser.item(mut p: Parser) fails { Refusal } {
+    let marked = p.attributes()?
+    if !p.takes("pub") { p.takes("priv") }
+    let at = p.at()
+    match p.name()? {
+        "namespace" => {
+            p.space = p.path()?
+            let _ = p.takes(";")
+        }
+        "struct" => p.record(at, marked)?
+        "const" => p.constant(at)?
+        "fn" => p.function(at)?
+        other => fail Refusal { at, message: "a shader file holds structs, constants and functions, not `$other`" }
+    }
+}
+
+priv fn Parser.record(mut p: Parser, at: At, marked: Marked) fails { Refusal } {
+    let name = p.path()?
+    let fields: Vec<FieldDecl> = []
+    p.expect("{")?
+    while !p.takes("}") {
+        let own = p.attributes()?
+        if !p.takes("pub") { p.takes("priv") }
+        let here = p.at()
+        let field = p.name()?
+        p.expect(":")?
+        fields.push(FieldDecl { name: field, spelled: p.shape()?, centroid: own.centroid, flat: own.flat, at: here })
+        p.takes(",")
+    }
+    p.tree.records.push(RecordDecl { space: p.space.clone(), path: "${p.space}.$name", name, fields, varying: marked.varying, fixed: marked.fixed, at })
+}
+
+priv fn Parser.constant(mut p: Parser, at: At) fails { Refusal } {
+    let name = p.path()?
+    p.expect(":")?
+    let spelled = p.shape()?
+    p.expect("=")?
+    let first = p.tree.nodes.len()
+    let value = p.expression(0)?
+    p.tree.consts.push(ConstDecl { space: p.space.clone(), path: "${p.space}.$name", name, spelled, value, first, end: p.tree.nodes.len(), at })
+}
+
+priv fn Parser.function(mut p: Parser, at: At) fails { Refusal } {
+    let name = p.path()?
+    let params: Vec<ParamDecl> = []
+    p.expect("(")?
+    while !p.takes(")") {
+        let here = p.at()
+        let writable = p.takes("mut")
+        let param = p.name()?
+        p.expect(":")?
+        params.push(ParamDecl { name: param, spelled: p.shape()?, writable, at: here })
+        p.takes(",")
+    }
+    if p.takes("->") { p.shape()? }
+    let first = p.tree.nodes.len()
+    let body = p.block()?
+    p.tree.fns.push(FnDecl { space: p.space.clone(), path: "${p.space}.$name", name, params, body, first, end: p.tree.nodes.len(), at })
+}
+
+priv fn Parser.block(mut p: Parser) -> u64 fails { Refusal } {
+    let at = p.at()
+    let headed = p.headed
+    p.headed = false
+    let steps: Vec<u64> = []
+    p.expect("{")?
+    while !p.takes("}") {
+        steps.push(p.statement()?)
+        p.takes(";")
+    }
+    p.headed = headed
+    p.node(at, .Block(steps))
+}
+
+priv fn Parser.header(mut p: Parser) -> u64 fails { Refusal } {
+    p.headed = true
+    let e = p.expression(0)?
+    p.headed = false
+    e
+}
+
+priv fn Parser.branch(mut p: Parser) -> u64 fails { Refusal } {
+    let at = p.at()
+    p.expect("if")?
+    let outer = p.headed
+    let cond = p.header()?
+    let yes = p.block()?
+    let no: Option<u64> = .None
+    if p.takes("else") { no = .Some(if p.sees("if") { p.branch()? } else { p.block()? }) }
+    p.headed = outer
+    p.node(at, .If { cond, yes, no })
+}
+
+priv fn Parser.statement(mut p: Parser) -> u64 fails { Refusal } {
+    let at = p.at()
+    if p.takes("let") {
+        let name = p.name()?
+        if p.takes(":") { p.shape()? }
+        p.expect("=")?
+        let value = p.expression(0)?
+        return p.node(at, .Let { name, value })
+    }
+    if p.takes("for") {
+        let name = p.name()?
+        p.expect("in")?
+        let from = p.header()?
+        p.expect("..")?
+        let to = p.header()?
+        let body = p.block()?
+        return p.node(at, .For { name, from, to, body })
+    }
+    if p.takes("return") {
+        let value = p.expression(0)?
+        return p.node(at, .Return(value))
+    }
+    let place = p.expression(0)?
+    let op = assigns(p.peek().text)
+    if op is .Some(_) || p.sees("=") {
+        p.next += 1
+        let value = p.expression(0)?
+        return p.node(at, .Assign { op, place, value })
+    }
+    place
+}
+
+priv fn assigns(text: str) -> Option<Op> {
+    match text {
+        "+=" => .Some(.Add)
+        "-=" => .Some(.Sub)
+        "*=" => .Some(.Mul)
+        "/=" => .Some(.Div)
+        "%=" => .Some(.Rem)
+        "&=" => .Some(.BitAnd)
+        "|=" => .Some(.BitOr)
+        "^=" => .Some(.BitXor)
+        _ => .None
+    }
+}
+
+priv fn infix(text: str) -> Option<(Op, u64)> {
+    match text {
+        "||" => .Some((.Or, 1))
+        "&&" => .Some((.And, 2))
+        "==" => .Some((.Eq, 3))
+        "!=" => .Some((.Ne, 3))
+        "<" => .Some((.Lt, 4))
+        "<=" => .Some((.Le, 4))
+        ">" => .Some((.Gt, 4))
+        ">=" => .Some((.Ge, 4))
+        "|" => .Some((.BitOr, 5))
+        "^" => .Some((.BitXor, 6))
+        "&" => .Some((.BitAnd, 7))
+        "<<" => .Some((.Shl, 8))
+        ">>" => .Some((.Shr, 8))
+        "+" => .Some((.Add, 9))
+        "-" => .Some((.Sub, 9))
+        "*" => .Some((.Mul, 10))
+        "/" => .Some((.Div, 10))
+        "%" => .Some((.Rem, 10))
+        _ => .None
+    }
+}
+
+priv fn Parser.expression(mut p: Parser, least: u64) -> u64 fails { Refusal } {
+    let left = p.unary()?
+    loop {
+        let .Some((op, level)) = infix(p.peek().text) else { return left }
+        let restarts = p.peek().leads && p.peek().tight && p.sees("-")
+        if level <= least || restarts { return left }
+        let at = p.at()
+        p.next += 1
+        let right = p.expression(level)?
+        left = p.node(at, .Binary { op, left, right })
+    }
+}
+
+priv fn Parser.unary(mut p: Parser) -> u64 fails { Refusal } {
+    let at = p.at()
+    if p.takes("-") {
+        let e = p.unary()?
+        return p.node(at, .Minus(e))
+    }
+    if p.takes("!") {
+        let e = p.unary()?
+        return p.node(at, .Not(e))
+    }
+    let e = p.primary()?
+    loop {
+        let here = p.at()
+        if p.takes(".") {
+            let name = p.name()?
+            if p.sees("(") {
+                let args = p.arguments()?
+                e = p.node(here, .Call { base: .Some(e), name, args })
+            } else if p.sees("{") && !p.headed && std.text.is_ascii_upper(name.byte(0)) {
+                e = p.literal(at, "${p.flat(e)?}.$name")?
+            } else {
+                e = p.node(here, .Field { base: e, name })
+            }
+        } else if p.sees("[") && !p.peek().leads {
+            p.next += 1
+            let index = p.expression(0)?
+            p.expect("]")?
+            e = p.node(here, .Index { base: e, index })
+        } else {
+            return e
+        }
+    }
+}
+
+priv fn Parser.flat(p: Parser, e: u64) -> str fails { Refusal } {
+    path_of(p.tree.nodes, e) ?? p.refuse<str>("this is not the name of a struct")?
+}
+
+pub fn path_of(nodes: Vec<Node>, e: u64) -> Option<str> {
+    match nodes[e] {
+        .Name(name) => .Some(name.clone())
+        .Field { base, name } => {
+            let .Some(root) = path_of(nodes, base) else { return .None }
+            .Some("$root.$name")
+        }
+        _ => .None
+    }
+}
+
+priv fn Parser.arguments(mut p: Parser) -> Vec<u64> fails { Refusal } {
+    let args: Vec<u64> = []
+    let headed = p.headed
+    p.headed = false
+    p.expect("(")?
+    while !p.takes(")") {
+        p.takes("mut")
+        args.push(p.expression(0)?)
+        p.takes(",")
+    }
+    p.headed = headed
+    args
+}
+
+priv fn Parser.literal(mut p: Parser, at: At, name: str) -> u64 fails { Refusal } {
+    let fields: Vec<Init> = []
+    p.expect("{")?
+    while !p.takes("}") {
+        let here = p.at()
+        let field = p.name()?
+        let value = if p.takes(":") { p.expression(0)? } else { p.node(here, .Name(field.clone())) }
+        fields.push(Init { name: field, value })
+        p.takes(",")
+    }
+    p.node(at, .Make { name: name.clone(), fields })
+}
+
+priv fn Parser.primary(mut p: Parser) -> u64 fails { Refusal } {
+    let at = p.at()
+    if p.sees("if") { return p.branch()? }
+    if p.takes("(") {
+        let headed = p.headed
+        p.headed = false
+        let e = p.expression(0)?
+        p.expect(")")?
+        p.headed = headed
+        return e
+    }
+    if p.takes("[") {
+        let items: Vec<u64> = []
+        while !p.takes("]") {
+            items.push(p.expression(0)?)
+            p.takes(",")
+        }
+        return p.node(at, .List(items))
+    }
+    if p.peek().kind == .Number {
+        let text = p.peek().text.clone()
+        if text.contains(".") && !text.starts_with("0x") {
+            p.next += 1
+            return p.node(at, .Float(text))
+        }
+        let value = p.whole()?
+        return p.node(at, .Int(value))
+    }
+    let name = p.name()?
+    if name == "true" || name == "false" { return p.node(at, .Truth(name == "true")) }
+    if p.sees("(") && !p.peek().leads {
+        let args = p.arguments()?
+        return p.node(at, .Call { base: .None, name, args })
+    }
+    if p.sees("{") && !p.headed && std.text.is_ascii_upper(name.byte(0)) { return p.literal(at, name)? }
+    p.node(at, .Name(name))
+}

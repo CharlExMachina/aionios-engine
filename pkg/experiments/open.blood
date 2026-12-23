@@ -1,0 +1,150 @@
+namespace aion.experiments
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Prepared {
+    player: str,
+    session: str,
+    path: str,
+    inline: Option<str>,
+}
+
+@derive(std.Json)
+struct Preparation {
+    schema: u32,
+    identity: Identity,
+    engine: str,
+    head: str,
+    session: str,
+    selected: Option<str>,
+    evaluations: Vec<Evaluation>,
+}
+
+@derive(std.Json)
+struct Drifted {
+    @std.Json(flatten: true)
+    standing: Standing,
+    launched: bool,
+    changes: Differences,
+}
+
+@derive(std.Json)
+struct Opened {
+    @std.Json(flatten: true)
+    standing: Standing,
+    player: str,
+    launched: bool,
+    path: str,
+    inline: Option<str>,
+    reproduced: u64,
+    evaluations: u64,
+    session: str,
+}
+
+fn Experiment.selected(experiment: Experiment) -> Option<str> {
+    if experiment.selection() is .Some(variant) { .Some(variant.id.clone()) } else { .None }
+}
+
+struct Session {
+    id: str,
+    evaluations: Vec<Evaluation>,
+}
+
+fn Experiment.session(experiment: Experiment, engine: str) -> Session needs { std.sys.Fs } fails { aion.project.Refused } {
+    let identity = experiment.catalog.identity
+    let evaluations: Vec<Evaluation> = []
+    let keys: Vec<str> = []
+    let all = experiment.evaluations()?
+    for evaluation in move all {
+        if evaluation.identity == identity {
+            keys.push(evaluation.id.clone())
+            evaluations.push(move evaluation)
+        }
+    }
+    let id = seal_list("open", [std.json.encode(engine), exact(identity)?, std.json.encode(experiment.head()), std.json.encode(keys)])
+    Session { id, evaluations }
+}
+
+struct Entry {
+    path: str,
+    folder: bool,
+}
+
+fn Entry.of(root: str, path: str) -> Entry needs { std.sys.Fs } fails { aion.project.Refused } {
+    let resolved = std.sys.Fs.resolve(std.path.join(root, path)) catch { e => fail refuse("player is missing: $e") }
+    let found = std.sys.Fs.stat(resolved) catch { e => fail refuse("player is missing: $e") }
+    if !std.path.is_under_in(std.path.host_flavor(), resolved, root) { fail refuse("player must be inside this project") }
+    let folder = found.kind is .Dir
+    if !(found.kind is .File) && !(folder && resolved.ends_with(".app")) { fail refuse("expected a player file or application") }
+    Entry { path: resolved, folder }
+}
+
+fn Entry.launch(entry: Entry) needs { std.sys.Process } fails { aion.project.Refused } {
+    let program = match std.os.target() {
+        .MacOs => "open",
+        .Linux => "xdg-open",
+        _ => fail refuse("no default opener on this platform. Use --prepare"),
+    }
+    let args: Vec<str> = []
+    if entry.folder { args.push("-n") }
+    args.push(entry.path.clone())
+    let command = std.sys.Command { program, args, cwd: "", stdout: .Null, stderr: .Inherit, timeout_ns: 0 }
+    let output = std.sys.Process.run_status(command) catch {
+        e => fail refuse("starting the system opener. Use --prepare to get the player path: $e"),
+    }
+    if output.status != .Code(0) { fail refuse("system opener failed. Use --prepare to get the player path") }
+}
+
+fn Case.play(case: Case, player: Option<str>, prepare: bool) -> aion.project.Answer
+    needs { Adapter, aion.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { aion.project.Refused }
+{
+    let players: [str] = case.target.players
+    let experiment = case.experiment
+    let catalog = experiment.catalog
+    if players.is_empty() { fail refuse("no player for this experiment. Use experiments run for headless results") }
+    if player is .Some(id) && !players.any({ known => known == id }) {
+        fail refuse("unknown player. Available players: ${std.text.join(case.target.players, ", ")}")
+    }
+    let report: Report = case.target.ask(case.root, ["report"], .None)?
+    let changes = catalog.compare(report)?
+    if !changes.matches() {
+        return aion.project.Answer.of(false, Drifted { standing: case.standing(false), launched: false, changes })?
+    }
+    let Session { id: session, evaluations } = experiment.session(case.engine)?
+    let count = evaluations.len()
+    let settled = aion.json.Canonical.of(Preparation {
+        schema: 1,
+        identity: catalog.identity.clone(),
+        engine: case.engine.clone(),
+        head: experiment.head(),
+        session: session.clone(),
+        selected: experiment.selected(),
+        evaluations,
+    }) catch { bad => fail refuse("$bad") }
+    let preparation = settled.text()
+    if preparation.len() > LARGEST { fail refuse("active feedback exceeds the 16 MiB player limit") }
+    let built: Prepared = case.target.ask(case.root, ["prepare", player.clone() ?? "auto"], .Some(preparation))?
+    if !players.any({ known => known == built.player }) || (player is .Some(id) && id != built.player) {
+        fail refuse("adapter prepared an unexpected player")
+    }
+    if built.session != session { fail refuse("adapter returned a stale session") }
+    let entry = Entry.of(case.root, built.path)?
+    let inline: Option<str> = if built.inline is .Some(path) { .Some(Entry.of(case.root, path)?.path) } else { .None }
+    if !case.same()? { fail refuse("project changed while preparing") }
+    if case.reopen()?.session(case.engine)?.id != session {
+        fail refuse("experiment or feedback changed while preparing. Open it again")
+    }
+    if !prepare { entry.launch()? }
+    let opened = Opened {
+        standing: case.standing(true),
+        player: built.player.clone(),
+        launched: !prepare,
+        path: entry.path.clone(),
+        inline,
+        reproduced: report.variants.len(),
+        evaluations: count,
+        session,
+    }
+    aion.project.Answer.of(true, opened)?
+}

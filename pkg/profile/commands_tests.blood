@@ -1,0 +1,246 @@
+namespace aion.profile
+
+const NAMED: u64 = std.u64.MAX
+
+priv fn repeated(ns: u64, count: u64, first: str) -> str {
+    let samples: Vec<str> = []
+    for i in 0..count { samples.push(if i < 6 { first.clone() } else { "$ns" }) }
+    "[${std.text.join(samples, ",")}]"
+}
+
+priv fn measured(name: str, target: str) -> str {
+    let (kind, timer, scope) = match name {
+        "unavailable" => ("hardware", "none", "none"),
+        "partial" => ("hardware", "timestamp", "partial"),
+        "unknown" => ("unknown", "timestamp", "frame"),
+        "software" => ("software", "timestamp", "frame"),
+        _ => ("hardware", "timestamp", "frame"),
+    }
+    let end = match name {
+        "missing" => "null",
+        "slow" => "18000000",
+        _ => "12000000",
+    }
+    let (first, second) = if name == "unavailable" { ("[]", "[]") } else { (repeated(8_000_000, 100, "8000000"), repeated(12_000_000, 100, end)) }
+    "{\"schema\":1,\"target\":\"$target\",\"backend\":\"fixture\",\"device\":\"fixture\",\"deviceKind\":\"$kind\",\"timer\":\"$timer\",\"scope\":\"$scope\",\"details\":{\"synthetic\":true},\"sections\":[{\"name\":\"start\",\"draws\":100,\"gpuNs\":$first},{\"name\":\"end\",\"draws\":100,\"gpuNs\":$second}]}"
+}
+
+priv fn setting(command: std.sys.Command, name: str) -> str {
+    for entry in command.env ?? [] {
+        if entry.starts_with("$name=") { return entry[name.len() + 1..].clone() }
+    }
+    "unset"
+}
+
+priv layer Desk: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let folder = setting(command, "AIONIOS_PROFILE_DIR")
+        let log = std.sys.Fs.open("${command.cwd}/calls.log", .Append)?
+        defer std.sys.Fs.close_quiet(move log)
+        std.sys.Fs.write_all(log, "${command.program} ${std.text.join(command.args, " ")} fps=${setting(command, "AIONIOS_PROFILE_FPS")} scene=${setting(command, "AIONIOS_PROFILE_SCENE")}\n")?
+        let name = command.args[command.args.len() - 1]
+        let target = if name == "wrong" { "other" } else { setting(command, "AIONIOS_PROFILE_TARGET") }
+        std.sys.write_text("$folder/measurement.json", measured(name, target))?
+        std.sys.Output { status: if name == "reject" { .Code(1) } else { .Code(0) }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/aionios" }
+    fn pid() -> u32 { 31 }
+    fn kill(_pid: u64, _signal: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv layer Stay: aion.project.Handover {
+    fn replace(_program: str) -> std.os.Errno { std.os.Errno { code: std.os.EACCES } }
+}
+
+struct Reply {
+    code: u8,
+    value: std.json.Value,
+}
+
+fn Reply.at(reply: Reply, path: str) -> str {
+    let value = reply.value.clone()
+    for key in path.split(".") {
+        let place = std.num.parse_u64(key) ?? NAMED
+        let next = if place == NAMED { try value.get(key) } else { try value.at(place) }
+        let .Ok(found) = next else { return "absent" }
+        value = found
+    }
+    value.encode()
+}
+
+fn Reply.word(reply: Reply, path: str) -> str { std.json.decode<str>(reply.at(path)) ?? "not text" }
+
+priv fn ask(line: str) -> Reply needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Env, std.sys.Fs } fails { std.json.Bad } {
+    provide { std.sys.Stdio.Capture, Desk, Stay } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        let args: Vec<str> = []
+        for word in line.split(" ") { args.push(word.clone()) }
+        let code = run(args, "engine")
+        let text = std.sys.Stdio.Capture.stdout_text() ?? ""
+        Reply { code, value: std.json.Value.parse(text)? }
+    }
+}
+
+const TARGET: str = "\"profile\":{\"defaultTarget\":\"test\",\"targets\":{\"test\":{\"adapter\":[\"gauge\",\"go\"],\"description\":\"Synthetic fixture\"}}}"
+
+priv fn game(modules: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/game/sub")?
+    std.sys.write_text("/game/aionios.json", "{\"schema\":1,\"project\":\"Sample\",\"modules\":{$modules}}")?
+    if !std.sys.Fs.exists("/game/calls.log")? { std.sys.write_text("/game/calls.log", "")? }
+}
+
+priv fn calls() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("/game/calls.log")?.lines()
+}
+
+test "listing names the targets and never runs one" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        game("")?
+        let disabled = ask("list --project /game")?
+        assert disabled.code == 2
+        assert disabled.word("error") == "profile is disabled in this project. Register modules.profile in aionios.json"
+        game(TARGET)?
+        let listed = ask("list --project /game/sub")?
+        assert listed.code == 0
+        assert listed.value.encode() == "{\"defaultTarget\":\"test\",\"engine\":\"engine\",\"project\":\"Sample\",\"schema\":1,\"targets\":{\"test\":\"Synthetic fixture\"}}"
+        assert calls()?.is_empty()
+    }
+}
+
+test "a platform can choose its own default target" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let platforms = "\"platforms\":{\"${aion.project.system()}\":\"NAME\",\"other\":\"test\"},\"targets\":{\"own\":{\"adapter\":[\"own\"],\"description\":\"Own\"},"
+        let chosen = TARGET.replace("\"targets\":{", platforms)
+        game(chosen.replace("NAME", "own"))?
+        assert ask("list --project /game")?.word("defaultTarget") == "own"
+        game(chosen.replace("NAME", "absent"))?
+        assert ask("list --project /game")?.word("error") == "invalid default target in modules.profile"
+        game(TARGET.replace("Target\":\"test\"", "Target\":\"absent\""))?
+        assert ask("list --project /game")?.word("error") == "invalid default target in modules.profile"
+    }
+}
+
+test "a bad request never reaches the adapter" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        game(TARGET)?
+        for (line, needle) in [
+            ("gpu --target absent --project /game", "unknown target. Run aionios profile list"),
+            ("gpu --fps 0 --project /game", "fps must be between 1 and 1000"),
+            ("gpu --fps 1001 --project /game", "fps must be between 1 and 1000"),
+            ("gpu fast --project /game", "unexpected argument 'fast'"),
+            ("list --project /game -- fast", "adapter arguments require profile gpu"),
+            ("inspect ../bad --project /game", "invalid profile ID"),
+            ("inspect p1-/ --project /game", "invalid profile ID"),
+            ("inspect q1 --project /game", "invalid profile ID"),
+            ("inspect p1 --project /game", "missing /game/artifacts/profiles/p1/summary.json: "),
+        ] {
+            let refused = ask(line)?
+            assert refused.code == 2
+            assert refused.word("error").starts_with(needle)
+        }
+        game(TARGET.replace("[\"gauge\",\"go\"]", "[]"))?
+        assert ask("gpu --project /game")?.word("error") == "empty profile adapter"
+        assert calls()?.is_empty()
+        assert !std.sys.Fs.exists("/game/artifacts")?
+    }
+}
+
+test "the adapter gets the budget, the scene and its own options" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        game(TARGET)?
+        std.sys.Env.Test.set("AIONIOS_PROFILE_SCENE", "leftover")
+        assert ask("gpu --project /game -- --fps valid")?.code == 0
+        assert ask("gpu --project /game --scene attic --fps 120 -- valid")?.at("fps") == "120"
+        assert calls()? == ["gauge go --fps valid fps=60 scene=unset", "gauge go valid fps=120 scene=attic"]
+    }
+}
+
+test "a failed or mistaken adapter leaves no summary" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        game(TARGET)?
+        let failed = ask("gpu --project /game -- reject")?
+        assert failed.code == 2
+        assert failed.word("error").starts_with("test adapter failed (exit status: 1). Evidence at /game/artifacts/profiles/p")
+        assert ask("gpu --project /game -- wrong")?.word("error") == "renderer reported a different target"
+        let runs = std.sys.Fs.list("/game/artifacts/profiles")?
+        assert runs.len() == 2
+        for taken in runs { assert !std.sys.Fs.exists("/game/artifacts/profiles/${taken.name}/summary.json")? }
+    }
+}
+
+test "a new profile never writes into an older one" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        game(TARGET)?
+        let project = provide { Desk, Stay, std.sys.Stdio.Capture } { aion.project.Project.discover("/game", "engine")? }
+        let setup = Setup { target: .None, scene: .None, fps: 60, options: ["valid"] }
+        provide { Desk } {
+            let first = measure(project, "engine", setup)?
+            assert first.folder == "/game/artifacts/profiles/${first.id}"
+            let second = try measure(project, "engine", setup)
+            assert second is .Err(refused) && refused.reason.starts_with("cannot create ${first.folder}: ")
+        }
+        assert calls()?.len() == 1
+    }
+}
+
+test "a gate passes only on the evidence it asks for" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        game(TARGET)?
+        for (line, code, verdict) in [
+            ("--require-gpu --project /game -- missing", 3u8, "insufficient"),
+            ("--require-gpu --project /game -- unavailable", 3, "unavailable"),
+            ("--require-gpu --project /game -- software", 3, "software"),
+            ("--require-gpu --project /game -- unknown", 3, "unidentified-device"),
+            ("--require-gpu --project /game -- partial", 0, "partial"),
+            ("--require-budget --project /game -- partial", 3, "partial"),
+            ("--require-budget --project /game -- slow", 3, "over-budget"),
+            ("--require-gpu --project /game -- slow", 0, "over-budget"),
+            ("--project /game -- slow", 0, "over-budget"),
+            ("--require-budget --project /game -- valid", 0, "within-budget"),
+        ] {
+            let answer = ask("gpu $line")?
+            assert answer.code == code
+            assert answer.at("ok") == "${code == 0}"
+            assert answer.word("verdict") == verdict
+            assert (answer.at("sections.1.gpuMs.p95") == "null") == (verdict == "unavailable")
+        }
+    }
+}
+
+test "an inspection reads the saved evidence again without the module" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        game(TARGET)?
+        let good = ask("gpu --require-budget --project /game -- valid")?
+        let id = good.word("id")
+        let folder = good.word("artifacts")
+        assert folder == "/game/artifacts/profiles/$id"
+        let summary = std.sys.Fs.read_text("$folder/summary.json")?
+        assert std.json.Value.parse(summary)? == good.value
+        game("")?
+        let strict = ask("inspect $id --fps 120 --require-budget --project /game")?
+        assert strict.code == 3
+        assert strict.word("verdict") == "over-budget"
+        assert strict.at("sections.1.samplesOverBudget") == "100"
+        let same = ask("inspect $id --require-budget --project /game")?
+        assert same.value == good.value
+        assert std.sys.Fs.read_text("$folder/summary.json")? == summary
+        std.sys.write_text("$folder/summary.json", summary.replace("Sample", "Other"))?
+        assert ask("inspect $id --project /game")?.word("error") == "mismatched profile"
+        std.sys.write_text("$folder/summary.json", summary)?
+        let evidence = std.sys.Fs.read_text("$folder/measurement.json")?
+        std.sys.write_text("$folder/measurement.json", "$evidence ")?
+        assert ask("inspect $id --project /game")?.word("error") == "measurement.json changed since the profile was recorded"
+    }
+}
+
+test "evidence past the size limit is refused" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.write_text("/large", " ".repeat(LARGEST))?
+        assert read("/large")?.len() == LARGEST
+        std.sys.write_text("/large", " ".repeat(LARGEST + 1))?
+        let refusal = try read("/large")
+        assert refusal is .Err(refused) && refused.reason == "profile evidence exceeds 32 MiB"
+    }
+}

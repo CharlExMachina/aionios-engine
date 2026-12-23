@@ -1,0 +1,186 @@
+namespace aion.fatal
+
+pub const MARK: str = "aionios-fatal 1"
+const KEPT: u64 = 5
+const CAP: u64 = 262144
+const HEAD: u64 = 4096
+const CUT: u64 = 64
+
+@derive(Copy, Eq, Show)
+enum Ending { Exit(i32), Signal(i32) }
+
+struct Logs { home: str, dir: str }
+
+linear struct Saved { file: std.os.Fd, path: str }
+
+@derive(Copy)
+enum Leftover { Run, Draft }
+
+fn Ending.of(status: i32) -> Ending {
+    let signal = status & 0x7f
+    if signal == 0 { .Exit(status >> 8 & 0xff) } else { .Signal(signal) }
+}
+
+fn Ending.line(ending: Ending) -> str {
+    match ending { .Exit(code) => "ended: exit $code\n", .Signal(signal) => "ended: signal $signal\n" }
+}
+
+fn shown(home: Option<str>, path: str) -> str {
+    if home is .Some(base) {
+        let rest = try path.strip_prefix("$base/")
+        if rest is .Ok(rest) { return "~/$rest" }
+    }
+    path.clone()
+}
+
+fn utc(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }) }
+
+fn Logs.in_home(home: Option<str>, app: str) -> Option<Logs> {
+    let base = home?
+    if !base.starts_with("/") { return .None }
+    .Some(Logs { home: base.clone(), dir: std.path.join(base, "Library/Logs/$app") })
+}
+
+fn log_name(started: i64, pid: u32) -> str { "run-${utc(started).replace(":", "")}-$pid.log" }
+
+fn draft_of(path: str) -> str {
+    let name = file_name(path) ?? ""
+    "${path[..path.len() - name.len()]}.$name"
+}
+
+fn place(path: str, bytes: [u8], append: bool) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let draft = draft_of(path)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | O_EXLOCK
+    let flags = if append { flags | std.os.O_APPEND } else { flags }
+    let file = std.os.open(draft, flags, 0o666) catch { std.os.Errno { code } => fail std.sys.io_of(code, draft) }
+    errdefer std.sys.Fs.close_quiet(move file)
+    errdefer discard(draft)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.Fs.rename(draft, path)?
+    file
+}
+
+fn discard(path: str) -> bool needs { std.sys.Fs } {
+    let removed = try std.sys.Fs.remove(path)
+    removed.is_ok()
+}
+
+fn header(home: str, place: Place, engine: str, started: i64) -> str needs { Kernel, aion.build.Kind } {
+    let build = if aion.build.Kind.dev() { "dev" } else { "production" }
+    let lines: Vec<str> = [
+        MARK
+        "app: ${place.app}"
+        "executable: ${shown(.Some(home.clone()), place.exe)}"
+        "build: $build"
+        "engine: $engine"
+        "machine: ${system_name(c"hw.model")}"
+        "macos: ${system_name(c"kern.osproductversion")}"
+        "started: ${utc(started)}"
+    ]
+    "${std.text.join(lines, "\n")}\n\n"
+}
+
+fn Logs.start(logs: Logs, name: str, header: str) -> Saved needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(logs.dir)?
+    let path = std.path.join(logs.dir, name)
+    let file = place(path, header, true)?
+    logs.prune()
+    Saved { file, path }
+}
+
+fn generated(name: str) -> bool {
+    let stamp: Option<str> = try { name.strip_prefix("run-")?.strip_suffix(".log")? }
+    let .Some(stamp) = stamp else { return false }
+    let parts = stamp.split("Z-")
+    if parts.len() != 2 || parts[0].len() != 17 || pid_named(parts[1]).is_none() { return false }
+    let time = parts[0]
+    for at in 0..time.len() {
+        let byte = time.byte(at)
+        let right = match at {
+            4 | 7 => byte == '-'
+            10 => byte == 'T'
+            _ => is_digit(byte)
+        }
+        if !right { return false }
+    }
+    true
+}
+
+fn ours(file: std.os.Fd, leftover: Leftover) -> bool needs { std.sys.Fs } {
+    let mark: str = "$MARK\n"
+    let first = std.bytes.Bytes.new()
+    let read = try std.sys.Fs.read_at(file, 0, mark.len(), mut first)
+    if read.is_err() { return false }
+    match leftover {
+        .Run => std.slice.eq(first.view_of(), mark)
+        .Draft => std.slice.eq(first.view_of(), mark[..first.len()])
+    }
+}
+
+fn is_ours(path: str, leftover: Leftover) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move file)
+    ours(file, leftover)
+}
+
+fn try_lock(file: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let locked = try std.sys.Fs.lock(file, .ExclusiveNonBlocking)
+    locked.is_ok()
+}
+
+fn Logs.remove(logs: Logs, name: str, leftover: Leftover) needs { std.sys.Fs } {
+    let path = std.path.join(logs.dir, name)
+    let file = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move file)
+    if try_lock(file) && ours(file, leftover) { let _ = discard(path) }
+}
+
+fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    entries.filter { entry => entry.kind is .File }.map { entry => entry.name.clone() }
+}
+
+fn Logs.prune(logs: Logs) needs { std.sys.Fs } {
+    let names = files_in(logs.dir)
+    let runs = names.filter { name => generated(name) && is_ours(std.path.join(logs.dir, name), .Run) }
+    runs.sort()
+    if runs.len() > KEPT { for name in runs[..runs.len() - KEPT] { logs.remove(name, .Run) } }
+    for name in names { if name.starts_with(".") && generated(name[1..]) { logs.remove(name, .Draft) } }
+}
+
+fn read_range(file: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if len == 0 { return [] }
+    std.sys.Fs.read_exact_at(file, at, len)?
+}
+
+fn header_len(head: [u8]) -> u64 {
+    for at in 1..head.len() { if head[at] == '\n' && head[at - 1] == '\n' { return at + 1 } }
+    0
+}
+
+fn character_start(bytes: [u8]) -> u64 {
+    for at in 0..4 { if bytes[at] & 0xc0 != 0x80 { return at } }
+    0
+}
+
+fn snapshot(live: std.os.Fd, ending: Ending) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = std.sys.Fs.size(live)?
+    let closed = len == 0 || read_range(live, len - 1, 1)?[0] == '\n'
+    let ended = if closed { ending.line() } else { "\n${ending.line()}" }
+    let text = std.bytes.Bytes.with_capacity(CAP)
+    if len + ended.len() <= CAP {
+        text.push_bytes(read_range(live, 0, len)?)
+        text.push_str(ended)
+        return text
+    }
+    let head = read_range(live, 0, HEAD)?
+    let header = header_len(head)
+    let keep = CAP - header - CUT - ended.len()
+    let tail = read_range(live, len - keep, keep)?
+    let start = character_start(tail)
+    text.push_bytes(head[..header])
+    text.push_str("[${len - header - keep + start} bytes cut]\n")
+    text.push_bytes(tail[start..])
+    text.push_str(ended)
+    text
+}

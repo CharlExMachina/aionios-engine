@@ -1,0 +1,207 @@
+namespace aion.present.verify
+
+fn hdr(signal: aion.color.Signal, paper: f64, peak: f64) -> aion.present.Reference {
+    aion.present.Reference.of(aion.color.View.hdr(signal, paper, peak) ?? aion.color.View.SDR)
+}
+
+fn edr(peak_relative: f64) -> aion.present.Reference { hdr(.ScRgb, 203.0, 203.0 * peak_relative) }
+
+fn pq(paper: f64, peak: f64) -> aion.present.Reference { hdr(.Pq2020, paper, peak) }
+
+fn references() -> [aion.present.Reference; 3] {
+    [aion.present.Reference.SDR, edr(3.0), pq(54.0, 54.0 * 1000.0 / 203.0)]
+}
+
+fn plain(r: aion.present.Reference, scene: [f32; 4]) -> [f64; 3] { expected(r, scene, [0; 4], .None) }
+
+fn stored(r: aion.present.Reference, v: f64) -> f32 {
+    match r.encoding() {
+        .Sdr => ((v * 255.0).round() / 255.0).to_f32(),
+        .Pq => ((v * 1023.0).round() / 1023.0).to_f32(),
+        .ExtendedLinear => v.to_f16().to_f32(),
+    }
+}
+
+fn written(r: aion.present.Reference, scene: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let image: Vec<[f32; 4]> = []
+    for px in scene {
+        let e = plain(r, px)
+        image.push([stored(r, e[0]), stored(r, e[1]), stored(r, e[2]), 1.0])
+    }
+    image
+}
+
+fn bare(r: aion.present.Reference, width: u32, scene: [[f32; 4]], image: [[f32; 4]]) -> SignalCheck needs { std.tasks.Tasks } fails { BadReadback } {
+    check(r, width, scene, [], .None, image)?
+}
+
+fn refusal(r: aion.present.Reference, width: u32, scene: [[f32; 4]], image: [[f32; 4]]) -> str needs { std.tasks.Tasks } {
+    try { bare(r, width, scene, image)?; "accepted" } catch { b => b.message() }
+}
+
+test "the EDR reference is relative scRGB with a capped shoulder" {
+    let out = edr(3.0)
+    let below: [f64; 4] = [0.0, 0.18, 0.5, 1.0]
+    for v in below {
+        let r = out.encode([v, v * 0.5, v * 0.25])
+        assert (r[0] - v).abs() < 1e-12
+        assert (r[1] - v * 0.5).abs() < 1e-12
+    }
+    let last = 1.0
+    for i in 1..200 {
+        let v = 1.0 + i.to_f64() * 0.25
+        let r = out.encode([v, v * 0.42, 0.1])
+        assert r[0] > last && r[0] < 3.0
+        assert (r[1] / r[0] - 0.42).abs() < 1e-12
+        last = r[0]
+    }
+    assert out.encode([std.f64.NAN, -1.0, 0.5])[0] == 0.0
+}
+
+test "a check accepts the reference and rejects an offset" {
+    let scene: Vec<[f32; 4]> = []
+    for i in 0..64 {
+        let v = i.to_f32() / 8.0
+        scene.push([v, v * 0.5, 0.1, 1.0])
+    }
+    provide { std.tasks.PoolTasks } {
+        for r in references() {
+            let image = written(r, scene)
+            let ok = bare(r, 8, scene, image)?
+            assert ok.pass
+            assert ok.pixels == 64
+            assert (ok.above_white == 0) == (r.encoding() is .Sdr)
+            assert (ok.peak > 1.5) == !(r.encoding() is .Sdr)
+            image[13] = [image[13][0], image[13][1] + 0.05, image[13][2], 1.0]
+            let bad = bare(r, 8, scene, image)?
+            assert !bad.pass
+            assert bad.worst == (5, 1)
+        }
+    }
+}
+
+test "malformed layouts are refused with a reason" {
+    let px: Vec<[f32; 4]> = [[0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0], [0.5, 0.5, 0.5, 1.0]]
+    provide { std.tasks.PoolTasks } {
+        for r in references() {
+            let image = written(r, px)
+            assert refusal(r, 2, px, image) == "accepted"
+            assert refusal(r, 2, [], []) == "empty readbacks"
+            assert refusal(r, 0, px, image) == "readback width is 0"
+            assert refusal(r, 3, px, image) == "4 pixels do not fill rows of 3"
+            assert refusal(r, 2, px[0..1], image[0..1]) == "1 pixels do not fill rows of 2"
+            assert refusal(r, 2, px, image[1..4]) == "mismatched readbacks"
+            assert try { check(r, 2, px, [[0; 4]], .Straight, image)?; false } catch { b => b == BadReadback.Mismatch }
+        }
+    }
+}
+
+test "a nonfinite output fails instead of vanishing" {
+    let scene: Vec<[f32; 4]> = []
+    for i in 0..4 { scene.push([0.25 * i.to_f32(), 0.5, 0.1, 1.0]) }
+    let broken: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY]
+    provide { std.tasks.PoolTasks } {
+        for r in references() {
+            for v in broken {
+                let image = written(r, scene)
+                image[3] = [image[3][0], v, image[3][2], 1.0]
+                let c = bare(r, 2, scene, image)?
+                assert !c.pass
+                assert c.max_error == std.f64.INFINITY
+                assert c.worst == (1, 1)
+            }
+            let lost: Vec<[f32; 4]> = std.Vec.filled(4, [std.f32.NAN; 4])
+            let c = bare(r, 2, scene, lost)?
+            assert !c.pass && c.max_error == std.f64.INFINITY
+            assert c.worst == (0, 0)
+        }
+        let c = bare(aion.present.Reference.SDR, 1, [[std.f32.NAN, std.f32.INFINITY, -1.0, 1.0]], [[0.0, 0.0, 0.0, 1.0]])?
+        assert c.pass && c.max_error == 0.0
+    }
+}
+
+test "PQ values outside the code range fail" {
+    provide { std.tasks.PoolTasks } {
+        let r = pq(203.0, 1000.0)
+        assert bare(r, 1, [[0.0, 0.0, 0.0, 1.0]], [[0.0, 0.0, 0.0, 1.0]])?.pass
+        let low = bare(r, 1, [[0.0, 0.0, 0.0, 1.0]], [[-0.0004, 0.0, 0.0, 1.0]])?
+        assert !low.pass && low.max_error == std.f64.INFINITY
+        let top = pq(203.0, 10_000.0)
+        let bright: [f32; 4] = [1e30, 1e30, 1e30, 1.0]
+        assert (plain(top, bright)[0] * 1023.0).round() == 1023.0
+        assert bare(top, 1, [bright], [[1.0; 4]])?.pass
+        let high = bare(top, 1, [bright], [[1.0004, 1.0, 1.0, 1.0]])?
+        assert !high.pass && high.max_error == std.f64.INFINITY
+    }
+}
+
+fn at_code(code: f64) -> Vec<[f32; 4]> {
+    let v = (code / 1023.0).to_f32()
+    std.Vec.filled(4, [v, v, v, 1.0])
+}
+
+test "PQ paper white is not a highlight" {
+    let papers: [f64; 3] = [54.0, 100.0, 200.0]
+    let scene: Vec<[f32; 4]> = std.Vec.filled(4, [1.0; 4])
+    provide { std.tasks.PoolTasks } {
+        for paper in papers {
+            let r = pq(paper, paper * 1000.0 / 203.0)
+            let code = (aion.color.to_pq(paper) * 1023.0).round()
+            let at = bare(r, 2, scene, at_code(code))?
+            assert at.pass && at.above_white == 0
+            let decoded = aion.color.from_pq((code / 1023.0).to_f32().to_f64()) / paper
+            assert at.peak == decoded
+            let over = bare(r, 2, scene, at_code(code + 1.0))?
+            assert over.pass && over.above_white == 4
+            assert bare(r, 2, scene, at_code(code - 1.0))?.above_white == 0
+        }
+    }
+}
+
+fn highlights(r: aion.present.Reference, bits: u32) -> u64 needs { std.tasks.Tasks } fails { BadReadback } {
+    bare(r, 1, [[0.0; 4]], [[std.f32.from_bits(bits), 0.0, 0.0, 1.0]])?.above_white
+}
+
+test "above white is compared at the precision the image has" {
+    let limit = LINEAR_WHITE.to_bits()
+    let refs: [aion.present.Reference; 2] = [aion.present.Reference.SDR, edr(3.0)]
+    provide { std.tasks.PoolTasks } {
+        for r in refs {
+            assert highlights(r, limit - 1)? == 0
+            assert highlights(r, limit)? == 0
+            assert highlights(r, limit + 1)? == 1
+        }
+    }
+}
+
+test "a reference takes its encoding from the view" {
+    assert aion.present.Reference.SDR.encoding() is .Sdr
+    assert aion.present.Reference.SDR.view() == aion.color.View.SDR
+    let signals: [(aion.color.Signal, aion.present.Encoding); 2] = [(.ScRgb, .ExtendedLinear), (.Pq2020, .Pq)]
+    for (signal, encoding) in signals {
+        let r = hdr(signal, 203.0, 1000.0)
+        assert r.encoding() == encoding
+        assert r.encoding().color_signal() == signal
+        assert r.view().signal() == signal
+        assert r.view().paper() == 203.0
+        assert r.view().peak() == 1000.0
+    }
+    let code = ((aion.color.to_pq(203.0) * 1023.0).round() / 1023.0).to_f32()
+    provide { std.tasks.PoolTasks } {
+        let r = pq(203.0, 1000.0)
+        assert bare(r, 1, [[1.0; 4]], [[code, code, code, 1.0]])?.pass
+        assert !bare(r, 1, [[1.0; 4]], [[2.5375; 4]])?.pass
+    }
+}
+
+test "an overlay composites in linear light" {
+    let r = aion.present.Reference.SDR
+    let e = expected(r, [0.0, 0.0, 0.0, 1.0], [255, 0, 0, 255], .Straight)
+    assert (e[0] - 1.0).abs() < 1e-12 && e[1] == 0.0
+    assert expected(r, [0.5; 4], [255; 4], .None) == plain(r, [0.5; 4])
+    assert overlay_light(64, 128, .Premultiplied) == aion.color.from_srgb(0.5)
+    assert overlay_light(64, 128, .Straight) == aion.color.from_srgb(64.0 / 255.0)
+    assert aion.present.Overlay.default() is .None
+    let codes: [aion.present.Overlay; 3] = [.None, .Straight, .Premultiplied]
+    for i in 0..3 { assert codes[i].code().to_u64() == i }
+}

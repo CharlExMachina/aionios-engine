@@ -1,0 +1,361 @@
+namespace aion.mac
+
+const F8: u16 = 0x64
+
+bundle Rig = { Set, Playing }
+
+bundle Rigged = { Debug, Stage, aion.build.debug.Debug, aion.fatal.Driver.Off, aion.fatal.Kernel }
+
+layer Shaderless: aion.shade.Shaders {
+    fn text(_target: aion.shade.Target, _name: str) -> str { "" }
+    fn words(_name: str) -> Vec<u32> { [] }
+}
+
+fn open_gpu() -> aion.metal.Gpu needs { Kit } fails { aion.metal.Error } {
+    provide { Shaderless } { aion.metal.Gpu.open()? }
+}
+
+fn configure_sdr(mut window: Window, gpu: aion.metal.Gpu) needs { Kit } {
+    let (width, height) = window.pixels()
+    window.configure(gpu, aion.metal.Surface {
+        width, height, format: .Bgra8Unorm, edr: false, color_space: "kCGColorSpaceSRGB"
+    })
+}
+
+fn open_stage(title: str, gpu: aion.metal.Gpu) -> Window needs { Rig } fails { OpenError } {
+    let window = Window.open(title, 320.0, 200.0)?
+    Stage.set_level(shown_on(window), ABOVE_ORDINARY_WINDOWS)
+    wait_until_occluded(mut window, false)
+    configure_sdr(mut window, gpu)
+    window
+}
+
+fn try_frame(
+    mut player: Player,
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+) -> aion.present.DrawOutcome needs { Playing } fails { aion.metal.Error } {
+    match move player.next_turn(mut window, mut gpu)? {
+        .Draw(frame) => player.present(mut window, mut gpu, frame)?
+        .Deferred => .Deferred
+        .Idle => .Idle
+    }
+}
+
+fn wait_until_ready(mut player: Player, mut window: Window) needs { Rig } fails { aion.metal.Error } {
+    while !player.ready(window) {
+        window.poll() { move _ => () }
+        player.wait(mut window)?
+    }
+}
+
+fn type_key(key: u16) needs { Rig } {
+    aion.objc.pooled() { post(key_input(KEY_DOWN, 0, key, "")) }
+}
+
+fn draw_one(
+    mut player: Player,
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+) -> (u32, u32) needs { Rig } fails { aion.metal.Error } {
+    player.request_redraw()
+    wait_until_ready(mut player, mut window)?
+    match move player.next_turn(mut window, mut gpu)? {
+        .Draw(frame) => {
+            let shape = frame.target().shape()
+            assert player.present(mut window, mut gpu, frame)? == .Submitted
+            (shape.width, shape.height)
+        }
+        .Deferred | .Idle => (0, 0)
+    }
+}
+
+fn is_settled(player: Player, window: Window) -> bool needs { Rig } {
+    player.is_current(window) && !player.status().pending
+}
+
+fn refusal_of_player(mut window: Window, gpu: aion.metal.Gpu) -> str needs { Rig, std.sys.Env } {
+    try {
+        window.player("other", gpu)?.release(mut window)
+        ""
+    } catch { aion.metal.Error { text } => text }
+}
+
+fn refusal_of_acquire(mut window: Window, mut gpu: aion.metal.Gpu) -> str needs { Rig } {
+    try {
+        match move window.acquire(mut gpu)? {
+            .Ready(canvas) => window.put_back(canvas)
+            .Occluded => {}
+        }
+        ""
+    } catch { aion.metal.Error { text } => text }
+}
+
+test "a player paces frames in both modes and follows F8" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test } {
+        assert_session_is_visible()
+        std.sys.Env.Test.set("HOME", "/home/player")
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player", gpu)?
+        defer window.close()
+        assert window.layer_state().display_sync == .Some(false)
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        assert refusal_of_player(mut window, gpu) == "a player already owns this window"
+        assert refusal_of_acquire(mut window, mut gpu) == "a player owns this window"
+        for (toggle, requested) in [
+            (false, aion.present.VSync.Off), (true, .On), (false, .On), (true, .Off),
+        ] {
+            if toggle {
+                type_key(F8)
+                assert drain_to_mark(mut window) == []
+            }
+            assert draw_one(mut player, mut window, mut gpu)? == window.pixels()
+            let status = player.status()
+            assert status.requested == requested && !status.pending
+            assert window.layer_state().display_sync == .Some(requested.enabled())
+            let .Some(active) = status.active else { assert false }
+            assert active.path == if requested.enabled() { aion.present.Path.DisplayLink } else { .Layer }
+            assert try_frame(mut player, mut window, mut gpu)? == .Idle
+            if toggle {
+                let saved = std.sys.Fs.read_text("/home/player/Library/Application Support/Aionios/cats/vsync")?
+                assert saved == if requested.enabled() { "on\n" } else { "off\n" }
+            }
+        }
+    }
+}
+
+test "a resize while VSync is on gives frames of the new size" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test } {
+        assert_session_is_visible()
+        std.sys.Env.Test.set("HOME", "/home/player")
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player resize", gpu)?
+        defer window.close()
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        player.set_vsync(.On)
+        assert draw_one(mut player, mut window, mut gpu)? == window.pixels()
+        let _ = window.display_changed()
+        Stage.set_content_size(shown_on(window), CgSize { width: 363.0, height: 209.0 })
+        window.poll() { move _ => () }
+        assert window.display_changed()
+        configure_sdr(mut window, gpu)
+        assert window.layer_state().display_sync == .Some(true)
+        assert draw_one(mut player, mut window, mut gpu)? == window.pixels()
+    }
+}
+
+test "a wake from another thread ends the wait without a frame" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test, std.tasks.PoolTasks } {
+        assert_session_is_visible()
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player wake", gpu)?
+        defer window.close()
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        let waker = player.waker()
+        let undisturbed: u64 = 0
+        while undisturbed < 8 {
+            let _ = draw_one(mut player, mut window, mut gpu)?
+            let revision = player.revision
+            scope {
+                let woke = fork { waker.wake() }
+                let waited = try player.wait(mut window)
+                woke.join_ok()
+                assert waited is .Ok
+            }
+            if player.revision == revision && is_settled(player, window) {
+                assert !player.ready(window)
+                assert try_frame(mut player, mut window, mut gpu)? == .Idle
+                undisturbed += 1
+            }
+        }
+    }
+}
+
+test "a wake before the wait ends it at once" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test } {
+        assert_session_is_visible()
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player early wake", gpu)?
+        defer window.close()
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        let _ = draw_one(mut player, mut window, mut gpu)?
+        let main = AppKit.main_run_loop(AppKit.run_loop_class())
+        for _ in 0..64 {
+            player.waker().wake()
+            window.poll() { move _ => () }
+            let _ = aion.objc.pooled() { AppKit.run_mode(main, window.waits.mode.borrow(), window.waits.past.borrow()) }
+            player.wait(mut window)?
+        }
+    }
+}
+
+test "a drawable of an old size is dropped and asked for again" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test } {
+        assert_session_is_visible()
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player old size", gpu)?
+        defer window.close()
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        player.prepare(mut window)?
+        assert player.asked.is_some()
+        while !player.queue.idle() { aion.objc.pooled() { wait_for_input(window) } }
+        let (width, height) = window.pixels()
+        window.layer.configure(gpu, aion.metal.Surface {
+            width: width - 2, height: height - 2, format: .Bgra8Unorm, edr: false, color_space: "kCGColorSpaceSRGB"
+        })
+        player.prepare(mut window)?
+        assert player.held.is_none() && player.asked.is_some() && !player.status().pending
+        assert draw_one(mut player, mut window, mut gpu)? == (width - 2, height - 2)
+    }
+}
+
+fn hold_every_drawable(
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+) -> Vec<Canvas> needs { Rig } fails { aion.metal.Error } {
+    let held: Vec<Canvas> = Vec.new_linear()
+    errdefer let_go(move held)
+    for _ in 0..3 {
+        match move window.acquire(mut gpu)? {
+            .Ready(canvas) => held.push(canvas)
+            .Occluded => {}
+        }
+    }
+    held
+}
+
+fn let_go(move held: Vec<Canvas>) needs { Rig } {
+    held.drain_with() { move canvas =>
+        match move canvas { .Screen(drawable) => drawable.release(), .Offscreen(texture) => texture.release() }
+    }
+}
+
+test "input still arrives while every drawable is held" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test } {
+        assert_session_is_visible()
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player blocked", gpu)?
+        defer window.close()
+        let held = hold_every_drawable(mut window, mut gpu)?
+        {
+            errdefer let_go(move held)
+            assert held.len() == 3
+            let player = window.player("cats", gpu)?
+            defer player.release(mut window)
+            assert try_frame(mut player, mut window, mut gpu)? == .Deferred
+            assert !player.ready(window)
+            aion.objc.pooled() { post(key_input(KEY_DOWN, COMMAND, 0x0c, "q")) }
+            assert drain_to_mark(mut window) == [aion.present.Timed { event: .Quit, at_us: 12500000 }]
+        }
+        let_go(held)
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        assert draw_one(mut player, mut window, mut gpu)? == window.pixels()
+    }
+}
+
+test "the frame report counts frames and carries the compositor's time" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test } {
+        assert_session_is_visible()
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player report", gpu)?
+        defer window.close()
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        assert FrameWatch.report() == .Some(FrameReport {
+            submitted: 0, last_submission: 0, presented: 0, discarded: 0, last_acquire_ns: .None, last_feedback: .None
+        })
+        let drawn: u64 = 0
+        let feedback: Option<aion.present.Timing> = .None
+        while feedback is .None {
+            let _ = draw_one(mut player, mut window, mut gpu)?
+            drawn += 1
+            let .Some(report) = FrameWatch.report() else { assert false }
+            assert report.submitted == drawn && report.last_submission == drawn
+            assert report.last_acquire_ns.is_some()
+            assert report.presented + report.discarded <= drawn
+            feedback = report.last_feedback
+        }
+        let .Some(timing) = feedback else { assert false }
+        assert timing.ordered(.None)
+        assert timing.frame >= 1 && timing.frame <= drawn
+        assert timing.domain == .MachAbsolute && timing.source == .Compositor
+    }
+}
+
+fn step(
+    mut player: Player,
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+) -> aion.present.DrawOutcome needs { Playing } fails { aion.metal.Error } {
+    player.request_redraw()
+    window.poll() { move _ => () }
+    player.wait(mut window)?
+    try_frame(mut player, mut window, mut gpu)?
+}
+
+test "a frame of an unchanged window allocates nothing on Blood's heap" {
+    provide { Live, Stage, std.sys.MemFs, std.sys.Env.Test } {
+        assert_session_is_visible()
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let window = open_stage("aion.mac player steady", gpu)?
+        defer window.close()
+        let player = window.player("cats", gpu)?
+        defer player.release(mut window)
+        for vsync in [aion.present.VSync.Off, .On] {
+            player.set_vsync(vsync)
+            for _ in 0..4 { let _ = draw_one(mut player, mut window, mut gpu)? }
+            let steady: u64 = 0
+            while steady < 8 {
+                let unchanged = is_settled(player, window)
+                let revision = player.revision
+                let allocated = std.perf.heap_allocs()
+                let outcome = step(mut player, mut window, mut gpu)?
+                let spent = std.perf.heap_allocs() - allocated
+                if unchanged && outcome == .Submitted && player.revision == revision {
+                    assert spent == 0
+                    steady += 1
+                }
+            }
+        }
+        assert FrameWatch.report() is .None
+    }
+}
+
+test "a removal marks only the attached device lost" {
+    provide { Live } {
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let active = Removal.watch(gpu)?
+        defer active.release()
+        let attached = active.attached.borrow()
+        let registry = gpu.info().registry_id
+        let .Some(requested) = system_name(Removals.removal_requested()) else { assert false }
+        let .Some(removed) = system_name(Removals.was_removed()) else { assert false }
+        let other = aion.objc.string("other")
+        defer other.release()
+        assert !active.lost()
+        note_removal(attached, registry + 1, removed)
+        note_removal(attached, registry, other.borrow())
+        assert !active.lost()
+        note_removal(attached, registry, requested)
+        assert active.lost()
+        let replacement = Removal.watch(gpu)?
+        defer replacement.release()
+        note_removal(attached, registry, removed)
+        assert !replacement.lost()
+    }
+}

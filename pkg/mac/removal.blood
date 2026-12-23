@@ -1,0 +1,104 @@
+namespace aion.mac
+
+@derive(Copy) pub struct Attachment {}
+@derive(Copy) pub struct DeviceObserver {}
+@derive(Copy) pub struct DeviceList {}
+
+const REGISTRY: u64 = 0
+const REMOVED: u64 = 1
+
+pub extern service Removals {
+    priv fn watch_devices(
+        mut observer: Option<aion.objc.Ref<DeviceObserver>>,
+        notice: aion.objc.Block,
+    ) -> aion.objc.Retained<DeviceList> = "MTLCopyAllDevicesWithObserver";
+    priv fn stop_watching(observer: aion.objc.Ref<DeviceObserver>) = "MTLRemoveDeviceObserver";
+    priv fn release(observer: aion.objc.Ref<DeviceObserver>) = "objc_release";
+    @objc("count") priv fn count(devices: aion.objc.Ref<DeviceList>) -> u64;
+    @objc("objectAtIndex:") priv fn device_at(
+        devices: aion.objc.Ref<DeviceList>,
+        index: u64,
+    ) -> aion.objc.Ref<aion.metal.MTLDevice>;
+    @objc("registryID") priv fn registry_id(device: aion.objc.Ref<aion.metal.MTLDevice>) -> u64;
+    @objc("isEqual:") priv fn same_text(a: aion.objc.Ref<aion.objc.NsString>, b: aion.objc.Ref<aion.objc.NsString>) -> bool;
+    @c_symbol("MTLDeviceRemovalRequestedNotification")
+    priv fn removal_requested() -> std.ffi.Ptr<Name>;
+    @c_symbol("MTLDeviceWasRemovedNotification")
+    priv fn was_removed() -> std.ffi.Ptr<Name>;
+    priv fn read_name(mut to: Option<aion.objc.Ref<aion.objc.NsString>>, from: std.ffi.Ptr<Name>, bytes: u64) -> u64 = "memcpy";
+    @c_symbol("aion_mac_device_notice")
+    priv fn notice_imp() -> std.ffi.CFn<
+        fn(aion.objc.Block, aion.objc.Ref<aion.metal.MTLDevice>, aion.objc.Ref<aion.objc.NsString>) -> ()
+    >;
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Name { priv raw: u64 }
+
+fn system_name(constant: std.ffi.Ptr<Name>) -> Option<aion.objc.Ref<aion.objc.NsString>> needs { Removals } {
+    let name: Option<aion.objc.Ref<aion.objc.NsString>> = .None
+    let _ = Removals.read_name(mut name, constant, std.mem.size_of<Name>())
+    name
+}
+
+fn is_named(name: aion.objc.Ref<aion.objc.NsString>, constant: std.ffi.Ptr<Name>) -> bool needs { Removals } {
+    if system_name(constant) is .Some(known) { Removals.same_text(name, known) } else { false }
+}
+
+fn note_removal(
+    attached: aion.objc.Ref<Attachment>,
+    registry: u64,
+    name: aion.objc.Ref<aion.objc.NsString>,
+) needs { Removals, aion.objc.CellRuntime, aion.objc.MainQueueRuntime } {
+    if registry != attached.cell(REGISTRY).get() { return }
+    if !is_named(name, Removals.removal_requested()) && !is_named(name, Removals.was_removed()) { return }
+    if attached.cell(REMOVED).swap(1) == 0 { aion.objc.wake_main() }
+}
+
+@c_fn("aion_mac_device_notice")
+pub fn device_notice(
+    work: aion.objc.Block,
+    device: aion.objc.Ref<aion.metal.MTLDevice>,
+    name: aion.objc.Ref<aion.objc.NsString>,
+) {
+    provide { Removals, aion.objc.CellRuntime, aion.objc.MainQueueRuntime } {
+        note_removal(work.owner<Attachment>(), Removals.registry_id(device), name)
+    }
+}
+
+linear struct Removal {
+    observer: aion.objc.Ref<DeviceObserver>
+    attached: aion.objc.Retained<Attachment>
+}
+
+fn Removal.watch(gpu: aion.metal.Gpu) -> Removal needs { Kit } fails { aion.metal.Error } {
+    let class = aion.objc.Class.define(c"AionAttachment", 0, [])
+    let attached = class.instance<Attachment>(2)
+    let registry = gpu.info().registry_id
+    attached.borrow().cell(REGISTRY).set(registry)
+    let observer: Option<aion.objc.Ref<DeviceObserver>> = .None
+    let notice = aion.objc.Block.on(attached.borrow(), aion.objc.Imp.of(Removals.notice_imp()))
+    let devices = Removals.watch_devices(mut observer, notice)
+    defer devices.release()
+    let .Some(observer) = observer else {
+        attached.release()
+        fail aion.metal.Error { text: "Metal did not register the device observer" }
+    }
+    let all = devices.borrow()
+    let present = false
+    for i in 0..Removals.count(all) {
+        if Removals.registry_id(Removals.device_at(all, i)) == registry { present = true }
+    }
+    if !present { attached.borrow().cell(REMOVED).set(1) }
+    Removal { observer, attached }
+}
+
+fn Removal.lost(removal: Removal) -> bool needs { Kit } { removal.attached.borrow().cell(REMOVED).get() != 0 }
+
+fn Removal.release(move removal: Removal) needs { Kit } {
+    let Removal { observer, attached } = removal
+    Removals.stop_watching(observer)
+    Removals.release(observer)
+    attached.release()
+}

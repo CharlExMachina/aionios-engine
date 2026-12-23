@@ -4,7 +4,7 @@ An agent can ask how much GPU time a game used and recheck the same samples agai
 
 ## Commands
 
-[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. From an engine checkout, `cargo install --locked --path crates/aionios-cli --features profile` includes GPU profiling. Pass `--scene ID` to select a scene. The tool passes the ID to the game through `AIONIOS_PROFILE_SCENE`.
+[Install the launcher](Capture.md#install-the-tools) once. A game pins the tool revision in its manifest, and the launcher installs that revision on first use. The commands live in [aion.profile](../pkg/profile/commands.blood). Pass `--scene ID` to select a scene. The tool passes the ID to the game through `AIONIOS_PROFILE_SCENE`.
 
 ```sh
 aionios profile list
@@ -27,7 +27,7 @@ Exit 3 indicates a failed gate. Exit 2 indicates a tool, adapter or evidence err
 
 ## Add a game
 
-Register targets under `modules.profile` in `aionios.json`. Platform keys match Rust's `std::env::consts::OS`. Here a macOS session always selects Metal unless an agent explicitly asks for a different target.
+Register targets under `modules.profile` in `aionios.json`. Platform keys are `macos` and `linux`. Here a macOS session always selects Metal unless an agent explicitly asks for a different target.
 
 ```json
 {
@@ -78,35 +78,34 @@ The host writes `artifacts/profiles/ID/summary.json`. `inspect` verifies the sav
 ## Verify the contract
 
 ```sh
-cargo test --locked -p aion-profile
-cargo test --locked -p aionios-cli --features profile --test profile
+blood test pkg/profile
 ```
 
-The [CLI test](../crates/aionios-cli/tests/profile.rs) runs the `aionios` binary against a scratch project and launches itself as the game adapter. It checks unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. Built without the `profile` feature it prints why it skipped. `AIONIOS_CLI_REQUIRE=1` turns that skip into a failure, and any value other than unset, `0` or `1` fails the test. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
+The [command tests](../pkg/profile/commands_tests.blood) give the commands a scripted adapter in an in-memory project. They check unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. One [adapter test](../pkg/profile/adapter_tests.blood) starts a real process, and a [parity test](../pkg/profile/parity_tests.blood) holds the exact bytes of one analysis. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
 
 ## Native Metal
 
-Only the macOS player needs [aion-metal](Metal.md). It drives Metal directly. Its AppKit window supplies the layer, focus events, the current drawable size and per-screen EDR information. On focus loss stop interactive input, cancel held actions and suspend interactive time. A standalone headless replay can continue.
+Only the macOS player needs [aion.metal](Metal.md). It drives Metal directly. Its AppKit window supplies the layer, focus events, the current drawable size and per-screen EDR information. On focus loss stop interactive input, cancel held actions and suspend interactive time. A standalone headless replay can continue.
 
-Negotiate the display at launch and again when screens or available HDR headroom change. The default output is extended linear sRGB on a half-float EDR drawable. The SDR fallback records its reason. `Output::report` returns the API-neutral [output report](Present.md#hdr-output-selection). The [drawable check](Present.md#drawable-checks) compares the presented drawable, read back with `aion_metal::present::read`, with the CPU reference from `Output::target` before the OS composites it, so other backends are accepted by the same arithmetic. Physical panel luminance needs independent measurement.
+Negotiate the display at launch and again when screens or available HDR headroom change. The default output is extended linear sRGB on a half-float EDR drawable. The SDR fallback records its reason. `Output::report` returns the API-neutral [output report](Present.md#hdr-output-selection). The [drawable check](Present.md#drawable-checks) compares the presented drawable, read back with `Gpu.read`, with the CPU reference from `Output::target` before the OS composites it, so other backends are accepted by the same arithmetic. Physical panel luminance needs independent measurement.
 
-Create a [GpuTimer](../crates/aion-metal/src/timing.rs) only when profiling. For each draw:
+Create a [GpuTimer](../pkg/metal/timing.blood) only when profiling. For each draw:
 
 1. Call `begin` with a unique frame ID. If the ring is full, draw normally and record a missing sample.
 2. Supply `pass` timestamps to every render pass in submission order, then call `resolve` and submit the frame's encoders.
-3. Poll `collect_with` asynchronously. Join results to frames by ID. At the end call `drain`. A failed command buffer, incomplete coverage or invalid counter cannot yield a successful frame budget.
+3. Poll `collect` once per frame. Join results to frames by ID. At the end call `drain`. A failed command buffer, incomplete coverage or invalid counter cannot yield a successful frame budget.
 
-`GpuTimer::new` returns why timing is off (`timing::Off`: no stage-boundary timestamps, a pass count outside 1 to `MAX_PASSES`, or a counter sample buffer Metal refused). Record the reason and keep drawing untimed.
+`Gpu.timer` fails with why timing is off (`Off`: no stage-boundary timestamps, a pass count outside 1 to `MAX_PASSES`, or a counter sample buffer Metal refused). Record the reason and keep drawing untimed.
 
-The total spans the first GPU start and last GPU end. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, repeat the same commands with `finish_isolated_pass` after each pass. Keep this second run out of the frame budget. Each in-flight slot owns its own counter sample buffer. Counters are read only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
+The total spans the first GPU start and last GPU end. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, encode the same passes one at a time and call `Gpu.wait` on each ticket. Keep this second run out of the frame budget. Each in-flight slot owns its own counter sample buffer. Counters are read only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
 
 `FrameTime`, `PassTime` and `SpanError` are defined in [aion-present](Present.md#timing). If a query returns a frame without a usable interval, persist `FrameTime.span_error.map(SpanError::code)` with its submission ID. A `nonEnclosingStart` or `nonEnclosingEnd` means the first or last stamp fell inside the measured work. Individual durations may remain useful. Keep the total null. A pass omitted from the query reports `incomplete`, and invalid counters, periods and unrepresentable durations have separate codes. Track absent submissions (no returned ID) and unavailable timers independently. Missing samples count against coverage.
 
 Run the hardware control on a Mac with GPU timestamp support.
 
 ```sh
-cargo run --locked --release -p aion-metal --example timing
-cargo run --locked --release -p aion-metal --example timing -- --isolate
+blood run --release aion.metal_measure.main -- timing
+blood run --release aion.metal_measure.main -- timing --isolate
 ```
 
 The first pass has a variable shader workload. The second stays fixed. Both commands validate every interval and increasing workload. The isolated run additionally checks that a heavier first pass does not inflate the second one. Report the device and driver with results.

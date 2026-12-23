@@ -1,0 +1,207 @@
+namespace aion.experiments
+
+const ROOT: str = "/game"
+const BONUS: str = "{\"rules\":\"bonus/1\",\"fixture\":{\"levels\":2},\"reference\":\"flat\",\"variants\":[{\"id\":\"flat\",\"settings\":{\"bonus\":1},\"evidence\":{\"score\":7}},{\"id\":\"double\",\"settings\":{\"bonus\":2},\"evidence\":{\"score\":14}}]}"
+
+priv fn bonus() -> Report fails { std.json.Bad } { aion.json.decode(BONUS)? }
+
+priv fn install(name: str, engine: str, move report: Report) needs { std.sys.Fs } fails { aion.project.Refused } {
+    Catalog.freeze(edition("Bonus", name), engine, move report)?.install(ROOT)?
+}
+
+priv fn open(name: str) -> Experiment needs { std.sys.Fs } fails { aion.project.Refused } {
+    Experiment.open(ROOT, edition("Bonus", name))?
+}
+
+priv fn approval(expected: str, reason: str) -> Approval {
+    Approval { expected: expected.clone(), by: "Mae", reason: reason.clone(), engine: "engine" }
+}
+
+priv fn reason<T>(move result: Result<T, aion.project.Refused>) -> str {
+    match move result {
+        .Ok(_) => "",
+        .Err(refused) => refused.reason,
+    }
+}
+
+test "each edition freezes once and opens only its own catalog" {
+    provide { std.sys.MemFs } {
+        install("first", "engine", bonus()?)?
+        let again = try install("first", "engine", bonus()?)
+        assert reason(again) == "edition already exists. Freeze a new edition"
+        let other = bonus()?
+        other.variants[1].settings = json("{\"bonus\":3}")?
+        install("second", "engine", other)?
+        assert open("first")?.catalog.variant("double")?.settings == json("{\"bonus\":2}")?
+        assert open("second")?.catalog.variant("double")?.settings == json("{\"bonus\":3}")?
+        let outside = try Experiment.open(ROOT, Edition { project: "Bonus", experiment: "../scoring", name: "first" })
+        assert reason(outside) == "expected a short lowercase identifier, got \"../scoring\""
+        let foreign = try Experiment.open(ROOT, edition("Wrong", "first"))
+        assert reason(foreign) == "wrong catalog at /game/experiments/scoring/catalogs/first.json"
+        let missing = try open("third")
+        assert reason(missing) == "missing catalog scoring@third. Run aionios experiments freeze scoring"
+        std.sys.Fs.rename("/game/experiments/scoring/catalogs/second.json", "/game/experiments/scoring/catalogs/third.json")?
+        let renamed = try open("third")
+        assert reason(renamed) == "wrong catalog at /game/experiments/scoring/catalogs/third.json"
+        assert std.sys.Fs.list("/game/experiments/scoring/catalogs")?.len() == 2
+    }
+}
+
+test "production needs current evidence and a rollback preserves the comparison" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        install("first", "engine", bonus()?)?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_900_000_000 })
+        let experiment = open("first")?
+        let first = experiment.head()
+        assert experiment.selection().is_none()
+        assert experiment.production()?.id == "flat"
+        let flat = bonus()?.variants[0].clone()
+        let double = bonus()?.variants[1].clone()
+        let choice = Choice.Promote { id: "double" }
+        let early = try experiment.decide(.Rollback, approval(first, "Too quiet"), bonus()?, flat)
+        assert reason(early) == "nothing to roll back"
+        let wrong = try experiment.decide(choice, approval(first, "Too quiet"), bonus()?, flat)
+        assert reason(wrong) == "single-variant proof does not match lab evidence for double"
+        let stale = bonus()?
+        stale.variants[1].settings = json("{\"bonus\":9}")?
+        let drifted = try experiment.decide(choice, approval(first, "Too quiet"), stale, double)
+        assert reason(drifted).starts_with("live catalog changed: ")
+        let silent = try experiment.decide(choice, approval(first, " "), bonus()?, double)
+        assert reason(silent) == "expected an author and decision reason"
+        assert open("first")?.head() == first
+        let made = experiment.decide(choice, approval(first, "Found both hidden coins"), bonus()?, double)?
+        assert made.unix_seconds == 1_700_000_000
+        let raced = try experiment.decide(choice, approval(first, "Found both hidden coins"), bonus()?, double)
+        assert reason(raced) == "experiment changed while verifying"
+        let after = open("first")?
+        assert after.decisions == [made]
+        assert after.selection() is .Some(selected) && selected.id == "double"
+        let twice = try after.decide(choice, approval(after.head(), "Again"), bonus()?, double)
+        assert reason(twice) == "that choice is already active"
+        let late = try after.decide(.Rollback, approval(first, "Back"), bonus()?, flat)
+        assert reason(late) == "stale decision. Inspect the current head"
+        let _ = after.decide(.Rollback, approval(after.head(), "Back"), bonus()?, flat)?
+        let rollback = open("first")?
+        assert rollback.selection().is_none()
+        assert rollback.decisions.len() == 2
+        assert rollback.head() != first
+        assert rollback.catalog.report.reference == "flat"
+        let path = "/game/experiments/scoring/decisions/00000001.json"
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("Mae", "Una"))?
+        let forged = try open("first")
+        assert reason(forged) == "decision integrity failed at $path"
+        std.sys.Fs.remove(path)?
+        let gap = try open("first")
+        assert reason(gap) == "gap or fork in decision history"
+    }
+}
+
+test "a decision whose proof belongs to another variant is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        install("first", "engine", bonus()?)?
+        let experiment = open("first")?
+        let made = experiment.decide(.Promote { id: "double" }, approval(experiment.head(), "Louder"), bonus()?, bonus()?.variants[1])?
+        for forged in [
+            Decision { variant: .Some("flat"), ..made.clone() },
+            Decision { variant: .None, ..made.clone() },
+            Decision { seal: "0", ..made.clone() },
+            Decision { proof: "0", ..made.clone() },
+            Decision { previous: "0", ..made.clone() },
+        ] {
+            let decision = Decision { hash: "", ..forged.clone() }
+            decision.hash = digest("decision", decision)?
+            std.sys.write_text("/game/experiments/scoring/decisions/00000001.json", std.json.encode(decision))?
+            let opened = try open("first")
+            assert reason(opened).starts_with("decision integrity failed at ")
+        }
+    }
+}
+
+test "repeated evaluations are one record and never promote a pick" {
+    provide { std.sys.MemFs } {
+        install("first", "engine", bonus()?)?
+        let experiment = open("first")?
+        let before = experiment.head()
+        let book = Notebook.new("flat", "double")
+        book.pick = .Some("double")
+        book.blind = true
+        let first = experiment.record("Alex", "turn felt good", book)?
+        assert experiment.record("Alex", "turn felt good", book)?.id == first.id
+        book.pick = .Some("flat")
+        assert experiment.record("Alex", "prefer this", book)?.id != first.id
+        let after = open("first")?
+        let all = after.evaluations()?
+        assert all.len() == 2
+        assert all.any({ evaluation => evaluation.id == first.id && evaluation.book.pick == .Some("double") })
+        assert after.head() == before
+        assert after.selection().is_none()
+        let path = "/game/experiments/scoring/evaluations/${first.id}.json"
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("Alex", "Alma"))?
+        let damaged = try after.evaluations()
+        assert reason(damaged) == "damaged evaluation at $path"
+    }
+}
+
+test "a new edition needs fresh proof even when the label is the same" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        install("first", "engine", bonus()?)?
+        let experiment = open("first")?
+        let choice = Choice.Promote { id: "double" }
+        let _ = experiment.decide(choice, approval(experiment.head(), "Two coins"), bonus()?, bonus()?.variants[1])?
+        let review = experiment.record("Lee", "Two coins", Notebook.new("flat", "double"))?
+        let report = bonus()?
+        report.variants[1].evidence = json("{\"score\":18}")?
+        install("next", "new", report.clone())?
+        let next = open("next")?
+        let production = try next.production()
+        assert production is .Err(refused) && refused.reason.starts_with("production choice belongs to another edition")
+        assert next.selection().is_none()
+        assert next.decisions[0].variant == .Some("double")
+        let back = try next.candidate(.Rollback)
+        assert back is .Err(refused) && refused.reason.starts_with("the original reference belongs to another edition")
+        assert next.evaluations()?[0].id == review.id
+        let _ = next.decide(choice, approval(next.head(), "Two coins"), report, report.variants[1])?
+        assert open("next")?.production()?.evidence == json("{\"score\":18}")?
+    }
+}
+
+test "a record keeps just two of a hundred observations" {
+    provide { std.sys.MemFs } {
+        let report = bonus()?
+        report.reference = "v01"
+        report.variants = []
+        let book = Notebook.new("v35", "v01")
+        book.blind = true
+        book.seed = 35673210
+        book.pick = .Some("v35")
+        let _ = book.saved.insert("v97")
+        for i in 1u64..101 {
+            let id = "v"
+            id.push_u64_pad_start(i, 2, std.text.Char('0'))
+            report.variants.push(Variant { id: id.clone(), settings: json("{\"bonus\":$i}")?, evidence: json("{\"score\":$i}")? })
+            let _ = book.notes.insert(id, "Feedback number $i.")
+        }
+        install("first", "engine", report)?
+        let experiment = open("first")?
+        let catalog = experiment.catalog
+        let before = experiment.head()
+        let none = try catalog.only_notes(book, [])
+        assert reason(none) == "choose at least one observation"
+        let unknown = try catalog.only_notes(book, ["v02", "unknown"])
+        assert reason(unknown) == "no observation on unknown"
+        let repeated = try catalog.only_notes(book, ["v23", "v23"])
+        assert reason(repeated) == "repeated variant v23"
+        assert experiment.evaluations()?.is_empty()
+        let made = experiment.record("Lee", "", catalog.only_notes(book, ["v81", "v03"])?)?
+        assert experiment.record("Lee", "", catalog.only_notes(book, ["v03", "v81"])?)?.id == made.id
+        let saved = open("first")?.evaluations()?
+        assert saved.len() == 1
+        let clean = Notebook.new("v03", "v81")
+        let _ = clean.notes.insert("v03", "Feedback number 3.")
+        let _ = clean.notes.insert("v81", "Feedback number 81.")
+        assert saved[0].book == clean
+        assert book.notes.keys.len() == 100
+        assert experiment.head() == before
+        assert catalog.only_notes(book, ["v81"])?.pair == Pair { first: "v81", second: "v01" }
+    }
+}

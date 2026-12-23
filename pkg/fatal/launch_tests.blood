@@ -1,0 +1,167 @@
+namespace aion.fatal
+
+fn stream_of(file: std.os.Fd) -> Stream needs { std.os.Libc } { stream(file.borrow().raw_fd()) }
+
+fn is_place(found: Option<Place>, exe: str, app: str) -> bool {
+    if found is .Some(place) { place.exe == exe && place.app == app } else { false }
+}
+
+fn pipe_at(file: std.os.Fd) -> Option<u64> needs { std.os.Libc } { pipe_of(file.borrow().raw_fd()) }
+
+test "only a bundle arms and its standard error and description choose the audience" {
+    for bundled in [false, true] {
+        for described in [false, true] {
+            for stderr in [Stream.Discarded, Stream.Read, Stream.Kept] {
+                let want = match (bundled, stderr, described) {
+                    (true, .Discarded, true) => Audience.Player
+                    (true, .Discarded, false) => Audience.Log
+                    (true, .Read, true) => Audience.Launcher
+                    _ => Audience.Stderr
+                }
+                assert Launch { bundled, described, stderr }.audience() == want
+            }
+        }
+    }
+}
+
+test "each audience gets its duties and an alert needs no log" {
+    assert !Audience.Stderr.watched(true) && !Audience.Stderr.watched(false) && !Audience.Stderr.alerts()
+    assert Audience.Log.watched(true) && !Audience.Log.watched(false) && !Audience.Log.alerts()
+    for alerting in [Audience.Player, Audience.Launcher] {
+        assert alerting.watched(true) && alerting.watched(false) && alerting.alerts()
+    }
+    assert Audience.Log.outlet(true) == .Shared
+    assert Audience.Player.outlet(true) == .Discarded
+    assert Audience.Launcher.outlet(true) == .Relayed
+    assert Audience.Launcher.outlet(false) == .Discarded
+}
+
+test "a stream is discarded on the null device and read on a pipe or socket" {
+    provide { Desk } {
+        let scratch = Scratch.new("stream")?
+        defer scratch.close()
+        let null = std.sys.Fs.open("/dev/null", .Read)?
+        defer std.sys.Fs.close_quiet(move null)
+        let zero = std.sys.Fs.open("/dev/zero", .Read)?
+        defer std.sys.Fs.close_quiet(move zero)
+        let file = std.sys.Fs.open(scratch.put("file", "")?, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let Ready { ready, signal } = Ready.pipe()?
+        defer std.sys.Fs.close_quiet(move ready)
+        defer std.sys.Fs.close_quiet(move signal)
+        let Ready { ready: other, signal: another } = Ready.pipe()?
+        defer std.sys.Fs.close_quiet(move other)
+        defer std.sys.Fs.close_quiet(move another)
+        let socket = std.os.tcp_listen(0x7f000001, 0, 1)?
+        defer std.sys.Fs.close_quiet(move socket)
+        assert stream_of(null) == .Discarded
+        assert stream_of(zero) == .Kept
+        assert stream_of(file) == .Kept
+        assert stream_of(ready) == .Read
+        assert stream_of(signal) == .Read
+        assert stream_of(socket) == .Read
+        assert stream(1000) == .Kept
+        assert pipe_at(signal) == .Some(std.sys.stat_ino(signal.fstat()?))
+        assert pipe_at(ready) == .Some(std.sys.stat_ino(ready.fstat()?))
+        assert pipe_at(signal) != pipe_at(another)
+        for file in [pipe_at(null), pipe_at(file), pipe_at(socket), pipe_of(1000)] { assert file.is_none() }
+    }
+}
+
+test "only a marker naming the inherited pipe makes a watcher" {
+    assert marker(4821, 77, .Player, .Instance) == "4821:77:player:instance"
+    for audience in [Audience.Log, Audience.Player, Audience.Launcher] {
+        for first in [First.Instance, First.Applet] {
+            let text = marker(4821, 77, audience, first)
+            assert role(text, .Some(77)) == .Watcher(Watch { game: 4821, audience, first })
+            assert role(text, .Some(78)) == .Stale
+            assert role(text, .None) == .Stale
+        }
+    }
+    for stale in [
+        "", "4821", "4821:77", "4821:77:log", "x:77:log:instance", "4821:x:log:instance", "-1:77:log:instance",
+        "4821:77:stderr:instance", "4821:77:Log:instance", "4821:77:log:notice", "4821:77:log:Applet",
+        "4821:77:log:applet:1", "4294967296:77:log:applet",
+    ] {
+        assert role(stale, .Some(77)) == .Stale
+    }
+}
+
+test "a bundle executable names its app" {
+    for (exe, app) in [
+        ("/Applications/Die.app/Contents/MacOS/die", "Die"),
+        ("Die.app/Contents/MacOS/die", "Die"),
+        ("/a/Whisker Crackers.app/Contents/MacOS/city", "Whisker Crackers"),
+    ] {
+        assert is_place(bundled(exe), exe, app)
+    }
+    for exe in [
+        "/a/.app/Contents/MacOS/die", "/a/Die/Contents/MacOS/die", "/a/Die.app/Contents/Resources/die",
+        "/a/Die.app/Stuff/MacOS/die", "/a/Die.app/Contents/MacOS", "/a/target/release/die", "die",
+    ] {
+        assert bundled(exe).is_none()
+    }
+}
+
+test "only an Info.plist file in Contents describes a bundle" {
+    provide { Desk } {
+        let scratch = Scratch.new("described")?
+        defer scratch.close()
+        for app in ["Listed", "Bare", "Folder", "Inside"] { let _ = scratch.put("$app.app/Contents/MacOS/die", "")? }
+        let _ = scratch.put("Listed.app/Contents/Info.plist", "<plist/>")?
+        let _ = scratch.put("Inside.app/Contents/MacOS/Info.plist", "<plist/>")?
+        std.sys.Fs.make_dir_all(scratch.at("Folder.app/Contents/Info.plist"))?
+        assert has_description(scratch.at("Listed.app/Contents/MacOS/die"))
+        for app in ["Bare", "Folder", "Inside"] { assert !has_description(scratch.at("$app.app/Contents/MacOS/die")) }
+        assert !has_description("die")
+    }
+}
+
+test "a bundle is found through its launch path, its resolved folder or its resolved file" {
+    provide { Desk } {
+        let scratch = Scratch.new("located")?
+        defer scratch.close()
+        let exe = scratch.put("Die.app/Contents/MacOS/die", "")?
+        let loose = scratch.put("elsewhere/die", "")?
+        let macos = scratch.at("Die.app/Contents/MacOS")
+        let outgoing = std.path.join(macos, "outgoing")
+        for folder in ["Pointed", "Other"] { std.sys.Fs.make_dir_all(scratch.at("$folder.app/Contents/MacOS"))? }
+        let pointed = scratch.at("Pointed.app/Contents/MacOS/die")
+        let other = scratch.at("Other.app/Contents/MacOS/die")
+        std.sys.Fs.symlink(loose, pointed)?
+        std.sys.Fs.symlink(loose, outgoing)?
+        std.sys.Fs.symlink(macos, scratch.at("link"))?
+        std.sys.Fs.symlink(exe, scratch.at("shortcut"))?
+        std.sys.Fs.symlink(exe, other)?
+        assert is_place(located(exe), exe, "Die")
+        assert is_place(located(scratch.at("link/die")), exe, "Die")
+        assert is_place(located(scratch.at("shortcut")), exe, "Die")
+        assert is_place(located(scratch.at("link/outgoing")), outgoing, "Die")
+        assert is_place(located(pointed), pointed, "Pointed")
+        assert is_place(located(other), other, "Other")
+        assert located(loose).is_none()
+        assert located(scratch.at("missing/die")).is_none()
+        for (cased, found) in [("die", exe), ("outgoing", outgoing)] {
+            let cased = scratch.at("die.app/contents/macos/$cased")
+            assert !is_there(cased) || is_place(located(cased), found, "Die")
+        }
+    }
+}
+
+test "only a development build started by a test that names its executable is driven" {
+    provide { Desk } {
+        let scratch = Scratch.new("driven")?
+        defer scratch.close()
+        let exe = scratch.put("die", "")?
+        let other = scratch.put("other", "")?
+        std.sys.Fs.symlink(exe, scratch.at("alias"))?
+        for (named, want) in [(exe.clone(), true), (scratch.at("./alias"), true), (other, false), (scratch.at("gone"), false)] {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("AIONIOS_OFFSCREEN", named)
+                provide { aion.build.debug.Debug, Driver.Live } { assert Driver.started(exe) == want }
+                provide { Driver.Off } { assert !Driver.started(exe) }
+            }
+        }
+        provide { std.sys.Env.Test, aion.build.debug.Debug, Driver.Live } { assert !Driver.started(exe) }
+    }
+}

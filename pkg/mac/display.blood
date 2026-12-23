@@ -1,0 +1,152 @@
+namespace aion.mac
+
+const LARGEST_DRAWABLE: u32 = 16384
+
+@derive(Eq, Show)
+pub struct ScreenEdr {
+    pub current: f64
+    pub potential: f64
+    pub reference: f64
+    pub name: Option<str>
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct Headroom {
+    pub current: Option<f32>
+    pub potential: Option<f32>
+    pub reference: Option<f32>
+}
+
+@derive(Copy, Eq, Show, std.Name)
+pub enum ColorSpace {
+    @std.Name(text: "Srgb") Srgb
+    @std.Name(text: "ExtendedLinearSrgb") ExtendedLinearSrgb
+}
+
+@derive(Eq, Show)
+pub struct Output {
+    pub view: aion.color.View
+    pub headroom: Headroom
+    pub peak_relative: f64
+    pub reason: str
+    pub screen: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct DrawableSize { width: u32, height: u32 }
+
+pub fn DrawableSize.message(size: DrawableSize) -> str {
+    "drawable size ${size.width}x${size.height} outside 1..=$LARGEST_DRAWABLE"
+}
+
+pub fn ColorSpace.quartz(space: ColorSpace) -> str {
+    match space {
+        .Srgb => "kCGColorSpaceSRGB"
+        .ExtendedLinearSrgb => "kCGColorSpaceExtendedLinearSRGB"
+    }
+}
+
+fn finite(value: f64) -> Option<f32> { if value.is_finite() { .Some(value.to_f32()) } else { .None } }
+
+pub fn Headroom.of(screen: ScreenEdr) -> Headroom {
+    let reference = finite(screen.reference) ?? 0.0
+    Headroom {
+        current: finite(screen.current)
+        potential: finite(screen.potential)
+        reference: if reference > 0.0 { .Some(reference) } else { .None }
+    }
+}
+
+fn decimal(value: f64, places: u8) -> str requires places <= 18 {
+    let text = ""
+    std.text.push_f64_ties_even(mut text, value, places)
+    text
+}
+
+fn declined(why: aion.present.Decline) -> str {
+    match why {
+        .Unknown => "display reports no EDR headroom"
+        .NoHeadroom(room) => "display headroom ${decimal(room, 3)}x: this screen cannot show values above reference white"
+        .InvalidLevels => "invalid paper/peak configuration"
+    }
+}
+
+fn chosen(selection: aion.present.Selection, current: Option<f32>, paper_nits: f64) -> str {
+    let now = if current is .Some(value) { "${decimal(value.to_f64(), 3)}x" } else { "unknown" }
+    let (room, peak) = (decimal(selection.headroom, 3), decimal(selection.peak_relative, 3))
+    "EDR potential ${room}x, current $now, shoulder to ${peak}x of ${decimal(paper_nits, 0)} cd/m² white"
+}
+
+fn standard(headroom: Headroom, move reason: str, screen: Option<str>) -> Output {
+    Output { view: aion.color.View.SDR, headroom, peak_relative: 1.0, reason, screen: screen.clone() }
+}
+
+pub fn Output.negotiate(screen: Option<ScreenEdr>, preferences: aion.present.Preferences) -> Output {
+    let headroom = if screen is .Some(edr) { Headroom.of(edr) } else { Headroom.default() }
+    let name: Option<str> = if screen is .Some(edr) { edr.name.clone() } else { .None }
+    if !preferences.hdr { return standard(headroom, "HDR disabled by option", name) }
+    let potential: Option<f64> = if headroom.potential is .Some(room) { .Some(room.to_f64()) } else { .None }
+    let selection = try { preferences.select(potential, .ScRgb, preferences.paper_nits)? } catch {
+        why => return standard(headroom, declined(why), name)
+    }
+    Output {
+        view: selection.view
+        headroom
+        peak_relative: selection.peak_relative
+        reason: chosen(selection, headroom.current, preferences.paper_nits)
+        screen: name
+    }
+}
+
+pub fn Output.is_edr(output: Output) -> bool { output.view.signal() is .ScRgb }
+
+pub fn Output.format(output: Output) -> aion.metal.Format {
+    if output.is_edr() { .Rgba16Float } else { .Bgra8Unorm }
+}
+
+pub fn Output.color_space(output: Output) -> ColorSpace {
+    if output.is_edr() { .ExtendedLinearSrgb } else { .Srgb }
+}
+
+pub fn Output.signal(output: Output) -> aion.metal.Signal {
+    if output.is_edr() { .Extended { peak: output.peak_relative } } else { .Standard }
+}
+
+pub fn Output.target(output: Output) -> aion.present.Reference { aion.present.Reference.of(output.view) }
+
+pub fn Output.report(output: Output) -> aion.present.OutputReport {
+    let potential = output.headroom.potential
+    aion.present.OutputReport {
+        output: output.screen.clone()
+        signal: output.target().encoding()
+        reference_nits: .None
+        target_peak_nits: .None
+        headroom: if potential is .Some(room) { .Some(room.to_f64()) } else { .None }
+        paper_nits: if output.is_edr() { output.view.paper() } else { 1.0 }
+        peak_relative: output.peak_relative
+        reasons: [output.reason.clone()]
+    }
+}
+
+pub fn Output.surface(output: Output, width: u32, height: u32) -> aion.metal.Surface fails { DrawableSize } {
+    let fits = width >= 1 && width <= LARGEST_DRAWABLE && height >= 1 && height <= LARGEST_DRAWABLE
+    if !fits { fail DrawableSize { width, height } }
+    aion.metal.Surface {
+        width
+        height
+        format: output.format()
+        edr: output.is_edr()
+        color_space: output.color_space().quartz().clone()
+    }
+}
+
+pub fn Window.screen_edr(window: Window) -> Option<ScreenEdr> needs { Kit } {
+    let .Some(native) = window.screen else { return Backstage.screen() }
+    let .Some(screen) = AppKit.screen(native.window.borrow()) else { return .None }
+    .Some(ScreenEdr {
+        current: AppKit.current_edr(screen)
+        potential: AppKit.potential_edr(screen)
+        reference: AppKit.reference_edr(screen)
+        name: .None
+    })
+}

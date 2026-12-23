@@ -1,0 +1,205 @@
+namespace aion.mac_client
+
+pub const ENGINE: str = "0123456789abcdef0123456789abcdef01234567"
+const FRAMES: u64 = 3
+const TOLERANCE: f64 = 2.0 / 255.0
+
+pub enum Failed { Reason { text: str } }
+
+@derive(Copy) pub struct NsRunLoop {}
+@derive(Copy) pub struct NsDate {}
+
+pub extern service Loop {
+    @objc_class("NSRunLoop") priv fn class() -> aion.objc.Class;
+    @objc_class("NSDate") priv fn dates() -> aion.objc.Class;
+    @objc("mainRunLoop") priv fn main(class: aion.objc.Class) -> aion.objc.Ref<NsRunLoop>;
+    @objc("distantFuture") priv fn never(class: aion.objc.Class) -> aion.objc.Ref<NsDate>;
+    @objc("runMode:beforeDate:") priv fn run(
+        of: aion.objc.Ref<NsRunLoop>,
+        mode: aion.objc.Ref<aion.objc.NsString>,
+        until: aion.objc.Ref<NsDate>,
+    ) -> bool;
+}
+
+pub bundle Game = { aion.mac.Playing, aion.build.Kind, Loop, std.sys.Env, std.sys.Process, std.sys.Stdio }
+
+impl std.Show for Failed { fn show(failed: Self, mut s: str) { match failed { .Reason { text } => s.push(text) } } }
+
+fn failed(why: str) -> Failed { .Reason { text: why.clone() } }
+
+fn say(line: str) needs { std.sys.Stdio } fails { Failed } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => fail failed("nobody reads what the client says") }
+}
+
+fn step(name: str) needs { std.sys.Stdio } fails { Failed } {
+    say(name)?
+    let answer = std.bytes.Bytes.new()
+    let read = std.sys.Stdio.read_in_max(mut answer, 1) catch { std.sys.IoError { .. } => fail failed("no answer") }
+    if read != 1 || !std.slice.eq(answer.view_of(), "\n") { fail failed("after $name the watcher left") }
+}
+
+fn drive() needs { std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail failed("no path of its own") }
+    let command = std.sys.command(own)
+    std.sys.arg(mut command, "steps")
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false
+    }
+    let run = std.sys.spawn_io(command, options) catch {
+        std.sys.IoError { .. } => fail failed("the driven run did not start")
+    }
+    let said = try say("driving ${run.pid()}")
+    let ended = run.wait() catch { std.sys.IoError { .. } => fail failed("the driven run cannot be awaited") }
+    said?
+    if ended != .Code(0) { fail failed("the driven run failed") }
+}
+
+fn quit_on_signal(mut window: aion.mac.Window) needs { Game } fails { Failed } {
+    say("waiting")?
+    loop {
+        aion.objc.pooled() {
+            let mode = aion.objc.string("kCFRunLoopDefaultMode")
+            let _ = Loop.run(Loop.main(Loop.class()), mode.borrow(), Loop.never(Loop.dates()))
+            mode.release()
+        }
+        let quits: u64 = 0
+        window.poll() { move timed => if timed.event is .Quit { quits += 1 } }
+        if quits > 0 { return say("quit $quits")? }
+    }
+}
+
+fn cover() needs { Game } fails { Failed } {
+    let window = aion.mac.Window.open("aion.mac cover", 336.0, 216.0) catch {
+        error => fail .Reason { text: error.message() }
+    }
+    defer window.close()
+    while !window.focused() || window.occluded() {
+        window.wait_for_event()
+        window.poll() { move _ => () }
+    }
+    step("covering ${std.sys.Process.pid()}")?
+}
+
+fn unmet(error: aion.metal.Error) -> Failed { .Reason { text: error.text.clone() } }
+
+fn grey(mut gpu: aion.metal.Gpu, width: u32, height: u32) -> aion.metal.Texture needs { Game } fails { Failed } {
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 8)
+    for _ in 0..width.to_u64() * height.to_u64() {
+        for byte in [0x00u8, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c] { pixels.push(byte) }
+    }
+    let shape = aion.metal.Shape { width, height, format: .Rgba16Float }
+    gpu.upload(shape) { mut upload => upload.rows(0, 0, pixels)? } catch { error => fail unmet(error) }
+}
+
+fn is_near(shown: [[f32; 4]], wanted: [f64; 3]) -> bool {
+    for pixel in shown {
+        for c in 0..3 { if (pixel[c].to_f64() - wanted[c]).abs() >= TOLERANCE { return false } }
+        if pixel[3] != 1.0 { return false }
+    }
+    true
+}
+
+fn open(title: str) -> aion.mac.Window needs { Game } fails { Failed } {
+    aion.mac.Window.open(title, 320.0, 200.0) catch { error => fail .Reason { text: error.message() } }
+}
+
+fn show_frame(
+    mut window: aion.mac.Window,
+    mut gpu: aion.metal.Gpu,
+    pass: aion.metal.PresentPass,
+    scene: aion.metal.Texture,
+    wanted: [f64; 3],
+) -> bool needs { Game } fails { aion.metal.Error } {
+    match move window.acquire(mut gpu)? {
+        .Occluded => false
+        .Ready(canvas) => {
+            let near = {
+                errdefer window.put_back(canvas)
+                let _ = gpu.encode() { mut encoder => pass.draw(mut encoder, canvas.target(), scene, .None, .None)? }?
+                is_near(gpu.read(canvas.target())?, wanted)
+            }
+            let _ = window.present(mut gpu, canvas)?
+            near
+        }
+    }
+}
+
+fn show_output(mut window: aion.mac.Window, mut gpu: aion.metal.Gpu, hdr: bool, name: str) needs {
+    Game, aion.shade.Shaders,
+} fails { Failed, aion.metal.Error } {
+    let preferences = aion.present.Preferences { hdr, paper_nits: 203.0, peak_nits: 1000.0 }
+    let output = aion.mac.Output.negotiate(window.screen_edr(), preferences)
+    if output.is_edr() != hdr || output.report().output != .Some("offscreen") { fail failed("$name: another output") }
+    let (width, height) = window.pixels()
+    window.configure(gpu, output.surface(width, height) catch { size => fail .Reason { text: size.message() } })
+    let scene = grey(mut gpu, width, height)?
+    defer scene.release()
+    let pass = gpu.present_pass(output.format(), output.signal(), .None)?
+    defer pass.release()
+    for _ in 0..FRAMES {
+        let events: u64 = 0
+        window.poll() { move _ => events += 1 }
+        window.wait_while_occluded()
+        let near = show_frame(mut window, mut gpu, pass, scene, output.target().encode([0.5; 3]))?
+        if events != 0 || !near { fail failed("$name: $events events, and the frame was wrong or missing") }
+    }
+    step(name)?
+}
+
+fn step_through() needs { Game } fails { Failed, aion.metal.Error } {
+    let window = open("aion.mac offscreen proof")?
+    {
+        errdefer window.close()
+        step("opened")?
+        let read: Option<aion.shade.Tree> = try aion.bake.read(["pkg/shaders"])
+        let .Some(shaders) = read else { fail failed("the shaders cannot be read from pkg") }
+        provide { aion.shade.Shaders.Source(shaders) } {
+            let gpu = aion.metal.Gpu.open()?
+            defer gpu.close()
+            for (hdr, name) in [(true, "edr"), (false, "sdr")] { show_output(mut window, mut gpu, hdr, name)? }
+        }
+    }
+    window.close()
+    step("closed")?
+}
+
+fn show_label() needs { Game } fails { Failed, aion.metal.Error } {
+    let window = open(aion.build.Kind.title("aion.mac label client"))?
+    defer window.close()
+    let gpu = open_gpu()?
+    defer gpu.close()
+    aion.mac.Label.show(window, gpu.describe().line())
+    window.poll() { move _ => () }
+    let text = if aion.mac.Label.state(window) is .Some(label) { label.text.clone() } else { "no label" }
+    say(text)?
+}
+
+layer NoShaders: aion.shade.Shaders {
+    fn text(_target: aion.shade.Target, _name: str) -> str { "" }
+    fn words(_name: str) -> Vec<u32> { [] }
+}
+
+fn open_gpu() -> aion.metal.Gpu needs { Game } fails { aion.metal.Error } {
+    provide { NoShaders } { aion.metal.Gpu.open()? }
+}
+
+fn run() needs { Game } fails { Failed, aion.metal.Error } {
+    match std.sys.Env.arg(0) ?? "" {
+        "drive" => drive()?
+        "steps" => step_through()?
+        "cover" => cover()?
+        "quit" => {
+            let window = open("aion.mac offscreen proof")?
+            defer window.close()
+            quit_on_signal(mut window)?
+        }
+        _ => show_label()?
+    }
+}
+
+pub fn play() -> u8 needs { Game } {
+    try { run()?; 0 } catch {
+        Failed.Reason { text } => aion.fatal.stopped(text)
+        aion.metal.Error { text } => aion.fatal.stopped(text)
+    }
+}

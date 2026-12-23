@@ -1,0 +1,166 @@
+namespace aion.fatal
+
+const ARMED: std.sys.FileId = std.sys.FileId { dev: 1, low: 10, high: 0 }
+const OTHER: std.sys.FileId = std.sys.FileId { dev: 1, low: 11, high: 0 }
+const HEX: str = "07e5c3a18f6d4b2907e5c3a18f6d4b29"
+const DEAD: u32 = 2147483647
+
+fn plain_notice() -> Notice { Notice { title: TITLE, body: CAUSED, reveal: .None } }
+
+fn record_at(path: str, mark: str) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    recorded(file, mark)
+}
+
+fn settled_claim(dir: str, launched: Option<u32>) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails {
+    std.sys.IoError,
+} {
+    let staked = claim(dir, ARMED, plain_notice())?
+    let path = staked.path.clone()
+    if launched is .Some(_) { let _ = staked.settle(launched) }
+    staked.release()
+    path
+}
+
+fn settled_stage(scratch: Scratch, launched: Option<u32>) -> str needs {
+    std.os.Libc, std.sys.Fs, std.sys.Random,
+} fails { std.sys.IoError } {
+    let Stage { owner, dir } = staged(scratch.root)?
+    if launched is .Some(_) { let _ = owner.settle(launched) }
+    owner.release()
+    let name = std.path.file_name(dir) ?? ""
+    let _ = scratch.put("$name/Die.app/Contents/Info.plist", "<plist/>")?
+    dir
+}
+
+test "a claim carries the notice once to its recipient" {
+    provide { Desk } {
+        let scratch = Scratch.new("claim")?
+        defer scratch.close()
+        for reveal in [Option.Some("/Users/p/Library/Logs/Die/$RUN_LOG"), .None] {
+            let notice = Notice { title: TITLE, body: "$CAUSED é😀\n\nThe log is at ~/run.log.", reveal: reveal.clone() }
+            let path = {
+                let staked = claim(scratch.root, ARMED, notice)?
+                defer staked.release()
+                assert !is_free(staked.path)?
+                assert record_at(staked.path, CLAIM)? == .Some(0)
+                assert staked.settle(.Some(4821))
+                assert !is_free(staked.path)?
+                assert record_at(staked.path, CLAIM)? == .Some(4821)
+                staked.path.clone()
+            }
+            let name = std.path.file_name(path)?
+            assert nonce_in(name, CLAIMED, "").is_some()
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+            assert is_free(path)?
+            let log = reveal ?? ""
+            assert std.sys.Fs.read_text(path)? == "$CLAIM\n0000004821\n1:10\n$TITLE\0$log\0${notice.body}"
+            assert claimed(path, OTHER).is_none()
+            assert is_there(path)
+            assert claimed(path, ARMED) == .Some(notice)
+            assert !is_there(path)
+            assert claimed(path, ARMED).is_none()
+        }
+        let refused = claim(scratch.root, ARMED, plain_notice())?
+        let settled = refused.settle(.None)
+        refused.release()
+        assert !settled
+        assert names_in(scratch.root)?.is_empty()
+    }
+}
+
+test "only an engine claim is taken" {
+    provide { Desk } {
+        let scratch = Scratch.new("foreign")?
+        defer scratch.close()
+        let engine = "$CLAIM\n$UNLAUNCHED\n1:10\n$TITLE\0\0$CAUSED"
+        for (name, text) in [
+            ("$CLAIMED$HEX", "another program's\0file\0with fields"),
+            ("$CLAIMED$HEX", "$CLAIM\n$TITLE\0\0$CAUSED"),
+            ("$CLAIMED$HEX", "$CLAIM\n$UNLAUNCHED\n1:10\n$TITLE\0$CAUSED"),
+            ("$CLAIMED${HEX}0", engine.clone()),
+            ("$CLAIMED${std.text.repeat("3E", 16)}", engine.clone()),
+            ("$CLAIMED${HEX[1..]}", engine.clone()),
+            ("aionios-other-$HEX", engine.clone()),
+        ] {
+            let path = scratch.put(name, text)?
+            assert claimed(path, ARMED).is_none()
+            assert std.sys.Fs.read_text(path)? == text
+        }
+        let folder = scratch.at("$CLAIMED${std.text.repeat("ab", 16)}")
+        std.sys.Fs.make_dir_all(folder)?
+        assert claimed(folder, ARMED).is_none()
+        assert is_there(folder)
+        assert claimed(scratch.at("$CLAIMED${std.text.repeat("f", 32)}"), ARMED).is_none()
+    }
+}
+
+test "an owner keeps its lock until its launch is written" {
+    provide { Desk } {
+        let scratch = Scratch.new("owner")?
+        defer scratch.close()
+        let Stage { owner, dir } = staged(scratch.root)?
+        {
+            defer owner.release()
+            assert owner.path == "$dir.owner"
+            assert owner.settle(.Some(4821))
+            assert !is_free(owner.path)?
+        }
+        assert is_free("$dir.owner")?
+        assert std.sys.Fs.read_text("$dir.owner")? == "aionios-fatal-notice 1\n0000004821\n"
+        assert std.sys.Fs.stat("$dir.owner")?.mode & 0o777 == 0o600
+    }
+}
+
+test "a sweep removes only hand-offs whose watcher and launch are gone" {
+    provide { Desk } {
+        let scratch = Scratch.new("sweep")?
+        defer scratch.close()
+        let live = std.sys.Process.pid()
+        assert alive(live) && alive(1) && !alive(DEAD) && !alive(0)
+        let killed = settled_claim(scratch.root, .None)?
+        let ended = settled_claim(scratch.root, .Some(DEAD))?
+        let running = settled_claim(scratch.root, .Some(live))?
+        let showing = settled_stage(scratch, .Some(live))?
+        let shown = settled_stage(scratch, .Some(DEAD))?
+        let abandoned = settled_stage(scratch, .None)?
+        let ours = "$CLAIM\n$DEAD\n1:10\n$TITLE\0\0$CAUSED"
+        for (name, text) in [
+            ("$CLAIMED$HEX", "another program's file\n"),
+            ("$CLAIMED${std.text.repeat("3E", 16)}", ours.clone()),
+            ("$CLAIMED${std.text.repeat("1a", 16)}", ours.replace("alert 1", "alert 2")),
+            ("$CLAIMED${HEX}0", ours.clone()),
+            ("$CLAIMED$HEX$OWNED", ours.clone()),
+            ("$STAGED$HEX$OWNED", "$OWNER\n4821\n"),
+            ("$STAGED$HEX.other", "$OWNER\n$DEAD\n"),
+        ] {
+            let _ = scratch.put(name, text)?
+        }
+        for folder in ["$STAGED$HEX", "$CLAIMED${std.text.repeat("cd", 16)}", "$STAGED${std.text.repeat("cd", 16)}"] {
+            std.sys.Fs.make_dir_all(scratch.at(folder))?
+        }
+        let want = names_in(scratch.root)?
+        for gone in [killed, ended, shown, "$shown.owner", abandoned, "$abandoned.owner"] {
+            let name = std.path.file_name(gone)?
+            assert want.contains(name)
+            want.retain { kept => kept != name }
+        }
+        {
+            let watching = claim(scratch.root, ARMED, plain_notice())?
+            defer watching.release()
+            let Stage { owner: compiling, dir } = staged(scratch.root)?
+            defer compiling.release()
+            std.sys.Fs.make_dir_all(std.path.join(dir, "Die.app"))?
+            sweep(scratch.root)
+            let kept: Vec<str> = want.clone()
+            for path in [watching.path.clone(), dir.clone(), "$dir.owner"] { kept.push(std.path.file_name(path)?) }
+            kept.sort()
+            assert names_in(scratch.root)? == kept
+        }
+        assert is_there(running) && is_there(std.path.join(showing, "Die.app/Contents/Info.plist"))
+        sweep(scratch.root)
+        assert names_in(scratch.root)? == want
+        sweep(scratch.at("missing"))
+    }
+}

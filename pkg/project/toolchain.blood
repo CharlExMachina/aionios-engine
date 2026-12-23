@@ -1,0 +1,183 @@
+namespace aion.project
+
+pub const REPOSITORY: str = "https://github.com/CharlExMachina/aionios-engine.git"
+const CLI: str = "aionios"
+const CHECKER: str = "aion-check"
+const TOOLS: [(str, str); 2] = [(CLI, "aion.cli.main"), (CHECKER, "aion.check.main")]
+const STAMP: str = "pkg/project/revision.blood"
+const SETUP: str = "curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh"
+const OUTER_REPOSITORY: [str; 7] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_WORK_TREE",
+]
+
+pub service Handover default Handover.Exec {
+    fn replace(program: str) -> std.os.Errno;
+}
+
+pub layer Handover.Exec: Handover needs { std.sys.Env, std.sys.ProcSys } {
+    fn replace(program: str) -> std.os.Errno {
+        let argv: Vec<str> = [program.clone()]
+        argv.append_move(std.os.args())
+        let stopped = try std.sys.exec_replace(program, argv, std.sys.Env.snapshot())
+        stopped.err() ?? std.os.Errno { code: 0 }
+    }
+}
+
+priv fn refuse(what: str, cause: std.sys.IoError) -> Refused { Refused { reason: "$what: $cause" } }
+
+struct Install {
+    pin: str,
+    home: str,
+    toolchains: str,
+    dir: str,
+    partial: str,
+}
+
+priv fn Install.of(pin: str) -> Install needs { std.sys.Env } fails { Refused } {
+    let .Some(home) = std.sys.home_dir() else {
+        fail Refused { reason: "cannot locate the home directory that holds the installed toolchains" }
+    }
+    let toolchains = std.path.join(home, ".local/share/aionios/toolchains")
+    let dir = std.path.join(toolchains, pin)
+    Install { pin: pin.clone(), home, toolchains, partial: "$dir.partial", dir }
+}
+
+priv fn Install.holds(install: Install, names: [str]) -> bool needs { std.sys.Fs } {
+    names.all({ name => is_file(std.path.join(install.dir, "bin/$name")) })
+}
+
+priv fn Install.program(install: Install, name: str) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { Refused }
+{
+    if std.sys.which(name, .BinaryOnly) is .Some(found) { return found }
+    if name == "git" {
+        fail Refused { reason: "installing Aionios ${install.pin} needs Git, which is not on PATH. Install Git, then run this command again" }
+    }
+    let own = std.path.join(install.home, ".blood/bin/blood")
+    if !is_file(own) {
+        fail Refused { reason: "installing Aionios ${install.pin} needs Blood, which is neither on PATH nor in ${install.home}/.blood/bin. Install Blood with `$SETUP`, then run this command again" }
+    }
+    own
+}
+
+priv fn Install.run(install: Install, program: str, args: Vec<str>, cwd: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    let shown = "$program ${std.text.join(args, " ")}"
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(environment(OUTER_REPOSITORY, [])),
+        stdout: .Capture,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let output = std.sys.Process.run_status(command) catch { e => fail refuse("cannot run `$shown`", e) }
+    std.sys.Stdio.write_err_bytes(output.stdout) catch { e => fail refuse("cannot report on `$shown`", e) }
+    if output.status != .Code(0) {
+        fail Refused { reason: "installing Aionios ${install.pin} failed: `$shown` exited with ${ended(output.status)}" }
+    }
+}
+
+priv fn Install.build(install: Install)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    let git = install.program("git")?
+    let blood = install.program("blood")?
+    let source = std.path.join(install.partial, "source")
+    let bin = std.path.join(install.partial, "bin")
+    std.sys.Fs.make_dir_all(source) catch { e => fail Refused { reason: "cannot create $e" } }
+    std.sys.Fs.make_dir_all(bin) catch { e => fail Refused { reason: "cannot create $e" } }
+    install.run(git, ["init", "--quiet"], source)?
+    install.run(git, ["fetch", "--quiet", "--depth", "1", REPOSITORY, install.pin.clone()], source)?
+    install.run(git, ["checkout", "--quiet", "--detach", "FETCH_HEAD"], source)?
+    if !is_file(std.path.join(source, "workspace.blood")) {
+        fail Refused { reason: "Aionios ${install.pin} is from before the engine was written in Blood, so this aionios cannot build it. Pin a newer revision in aionios.json" }
+    }
+    let stamp = std.path.join(source, STAMP)
+    std.sys.write_text(stamp, stamped(install.pin)) catch { e => fail refuse("cannot stamp the revision", e) }
+    install.run(blood, ["pkg", "fetch"], source)?
+    for (name, entry) in TOOLS {
+        install.run(blood, ["build", entry.clone(), "--release", "-o", std.path.join(bin, name)], source)?
+    }
+    clear(source)?
+}
+
+priv fn stamped(pin: str) -> str { "namespace aion.project\n\npub const REVISION: str = \"$pin\"\n" }
+
+priv fn clear(path: str) needs { std.sys.Fs } fails { Refused } {
+    std.sys.Fs.remove_tree(path) catch { e => fail Refused { reason: "cannot remove $e" } }
+}
+
+priv fn Install.publish(install: Install)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    install.build()?
+    clear(install.dir)?
+    std.sys.Fs.rename(install.partial, install.dir) catch { e => fail refuse("cannot create ${install.dir}", e) }
+}
+
+priv fn installed(pin: str, needed: [str]) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    let install = Install.of(pin)?
+    if install.holds(needed) { return install.dir }
+    std.sys.Stdio.eprintln("aionios: installing the pinned Aionios $pin into ${install.dir}")
+    std.sys.Fs.make_dir_all(install.toolchains) catch { e => fail Refused { reason: "cannot create $e" } }
+    let lock = std.sys.Fs.open("${install.dir}.lock", .ReadWriteCreate) catch { e => fail refuse("cannot create the toolchain install lock", e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) catch { e => fail refuse("cannot take the toolchain install lock", e) }
+    if install.holds(needed) { return install.dir }
+    clear(install.partial)?
+    let published = try install.publish()
+    if published.is_err() { clear(install.partial)? }
+    published?
+    install.dir
+}
+
+priv fn select(pin: str, build: str)
+    needs { Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    if pin == build { return }
+    let dir = installed(pin, [CLI])?
+    let program = std.path.join(dir, "bin/$CLI")
+    let (current, chosen) = try {
+        (std.sys.Fs.resolve(std.sys.Process.self_path()?)?, std.sys.Fs.resolve(program)?)
+    } catch { e => fail refuse("cannot locate this Aionios executable", e) }
+    if current == chosen {
+        fail Refused { reason: "$program is Aionios $build, not the pinned $pin. Remove $dir and run the command again to reinstall the pin" }
+    }
+    fail Refused { reason: "cannot start the installed Aionios revision: ${Handover.replace(program)}" }
+}
+
+pub fn tools(start: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    let .Some(found) = root(start)? else { fail Refused { reason: NO_PROJECT } }
+    let .Some(pinned) = manifest(found)?.toolchain else {
+        fail Refused { reason: "${std.path.join(found, FILE)} pins no Aionios revision. Add \"toolchain\": {\"revision\": \"<40 hex digits>\"}" }
+    }
+    std.path.join(installed(pinned.revision, [CLI, CHECKER])?, "bin")
+}
+
+pub fn forward(args: [str], build: str)
+    needs { Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    let .Some(found) = root(start(args))? else { return }
+    if manifest(found)?.toolchain is .Some(pinned) { select(pinned.revision, build)? }
+}

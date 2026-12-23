@@ -1,0 +1,213 @@
+namespace aion.metal
+
+struct Lab {
+    ring: Ring
+    states: Vec<Progress>
+    memory: Vec<u64>
+    time: aion.present.FrameTime
+}
+
+fn Lab.new(slots: u64, pairs: u64) -> Lab {
+    Lab { ring: Ring.new(slots, pairs), states: [], memory: Vec.filled(slots * pairs * 2, 0), time: .new() }
+}
+
+fn Lab.writer(mut lab: Lab) -> u64 {
+    lab.states.push(.Running)
+    lab.states.len() - 1
+}
+
+fn Lab.pass(mut lab: Lab, label: str, writer: u64, start: u64, end: u64) -> bool {
+    let .Some((slot, pair)) = lab.ring.next(label, writer) else { return false }
+    let at = (slot * lab.ring.pairs + pair) * 2
+    lab.memory[at] = start
+    lab.memory[at + 1] = end
+    true
+}
+
+fn Lab.collect(mut lab: Lab) -> Vec<aion.present.FrameTime> {
+    let out: Vec<aion.present.FrameTime> = []
+    for i in 0..lab.ring.slots.len() {
+        let verdict = lab.ring.verdict(i) { writer => lab.states[writer] }
+        if verdict == Verdict.Wait { continue }
+        if verdict == Verdict.Read {
+            let timing = lab.ring.slots[i]
+            let bytes = std.bytes.Writer.new()
+            for k in 0..timing.labels.len() * 2 { bytes.push_u64_le(lab.memory[i * lab.ring.pairs * 2 + k]) }
+            lab.time.decode(timing.frame, timing.labels, bytes.view_of(), 1.0, timing.complete)
+            out.push(lab.time.clone())
+        }
+        lab.ring.slots[i].clear()
+    }
+    out
+}
+
+test "a frame waits for every submission and drops on any failure" {
+    let lab = Lab.new(1, 2)
+    for (first, want) in [(Progress.Failed, 0u64), (Progress.Done, 1u64)] {
+        let (a, b) = (lab.writer(), lab.writer())
+        assert lab.ring.begin(7)
+        assert lab.pass("scene", a, 100, 140)
+        assert lab.pass("present", b, 150, 160)
+        lab.ring.resolve()
+        lab.states[a] = first
+        assert lab.collect().len() == 0
+        assert !lab.ring.begin(8)
+        lab.states[b] = .Done
+        let records = lab.collect()
+        assert records.len() == want
+        if want == 1 {
+            assert (records[0].frame, records[0].span_ns) == (7, .Some(60))
+            assert records[0].passes.len() == 2
+        }
+    }
+}
+
+test "a reused slot reports only its own frame" {
+    let lab = Lab.new(1, 2)
+    let a = lab.writer()
+    assert lab.ring.begin(1)
+    assert lab.pass("scene", a, 100, 140)
+    assert lab.pass("present", a, 150, 160)
+    lab.ring.resolve()
+    lab.states[a] = .Done
+    assert lab.collect()[0].passes.len() == 2
+    let b = lab.writer()
+    assert lab.ring.begin(2)
+    assert lab.pass("scene", b, 300, 320)
+    lab.ring.resolve()
+    lab.states[b] = .Done
+    let records = lab.collect()
+    assert records.len() == 1
+    assert (records[0].frame, records[0].span_ns, records[0].passes.len()) == (2, .Some(20), 1)
+}
+
+test "an abandoned frame frees its slot once its writers settle" {
+    let lab = Lab.new(1, 1)
+    let a = lab.writer()
+    assert lab.ring.begin(1)
+    assert lab.pass("scene", a, 100, 140)
+    assert !lab.ring.begin(2)
+    lab.states[a] = .Done
+    assert lab.collect().len() == 0
+    assert lab.ring.begin(3)
+    lab.ring.resolve()
+    assert lab.ring.begin(4)
+}
+
+test "a failed counter and an extra pass are reported" {
+    let lab = Lab.new(1, 1)
+    let a = lab.writer()
+    assert lab.ring.begin(5)
+    assert lab.pass("scene", a, 1 << 50, std.u64.MAX)
+    assert !lab.pass("extra", a, 1, 2)
+    lab.ring.resolve()
+    lab.states[a] = .Done
+    let records = lab.collect()
+    assert records[0].passes[0].nanoseconds is .None
+    assert records[0].span_error == .Some(.Incomplete)
+    let b = lab.writer()
+    assert lab.ring.begin(6)
+    assert lab.pass("scene", b, 1 << 50, std.u64.MAX)
+    lab.ring.resolve()
+    lab.states[b] = .Done
+    assert lab.collect()[0].span_error == .Some(.InvalidCounter)
+}
+
+test "a full ring skips frames until a slot settles" {
+    let lab = Lab.new(2, 1)
+    let writers = [lab.writer(), lab.writer()]
+    for i in 0..2u64 {
+        assert lab.ring.begin(i)
+        assert lab.pass("scene", writers[i], 10, 20)
+        lab.ring.resolve()
+    }
+    assert !lab.ring.begin(2)
+    assert !lab.pass("scene", writers[0], 1, 2)
+    lab.ring.resolve()
+    lab.states[writers[1]] = .Done
+    assert lab.collect()[0].frame == 1
+    assert lab.ring.begin(3)
+    assert lab.ring.current == .Some(1)
+}
+
+fn off(gpu: Gpu, passes: u32) -> str needs { Live } {
+    try {
+        gpu.timer(passes)?.release()
+        "on"
+    } catch {
+        Off.Unsupported => Off.Unsupported.message()
+        Off.Passes(n) => Off.Passes(n).message()
+        Off.Allocation(text) => Off.Allocation(text).message()
+    }
+}
+
+test "timing is off with a reason" {
+    assert period_ns("Intel(R) Iris(TM) Plus Graphics") == 83.333
+    assert period_ns("Apple M4 Max") == 1.0
+    assert Off.Allocation("full").message() == "Metal refused a counter sample buffer: full"
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        assert off(gpu, 0) == "0 timed passes is outside 1 to 2048"
+        assert off(gpu, 2049) == "2049 timed passes is outside 1 to 2048"
+        gpu.timestamps = false
+        assert off(gpu, 1) == "the device samples no timestamps at stage boundaries"
+    }
+}
+
+test "Metal timestamps cover split submissions and a full ring" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        if !gpu.timestamps {
+            assert off(gpu, 2) == Off.Unsupported.message()
+            return
+        }
+        let timer = gpu.timer(2)?
+        defer timer.release()
+        let view = gpu.texture(flat(4, 4, .Rgba8Unorm))?
+        defer view.release()
+        let clear = view.stored(.Clear([0.0, 0.0, 0.0, 1.0]))
+        let records: Vec<aion.present.FrameTime> = []
+        assert timer.begin(0)
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.render(Pass { color: clear, timed: timer.pass(encoder, "first")? }) { mut _ => }?
+        }?)?
+        let _ = gpu.encode() { mut encoder =>
+            encoder.render(Pass { color: clear, timed: timer.pass(encoder, "second")? }) { mut _ => }?
+            encoder.render(Pass { color: clear, timed: timer.pass(encoder, "extra")? }) { mut _ => }?
+        }?
+        timer.resolve()
+        timer.drain(mut gpu) { time => records.push(time.clone()) }?
+        assert records.len() == 1
+        assert [pass.name.clone() for pass in records[0].passes] == ["first", "second"]
+        for pass in records[0].passes { assert pass.nanoseconds is .Some(_) }
+        assert records[0].span_error == .Some(.Incomplete)
+        let held: Vec<Encoder> = Vec.new_linear()
+        {
+            errdefer held.drain_with() { move encoder => gpu.discard(encoder) }
+            for frame in 1..RING + 1 {
+                assert timer.begin(frame)
+                let encoder = gpu.encoder()?
+                {
+                    errdefer gpu.discard(move encoder)
+                    encoder.render(Pass { color: clear, timed: timer.pass(encoder, "held")? }) { mut _ => }?
+                }
+                timer.resolve()
+                held.push_linear(encoder)
+            }
+            assert !timer.begin(RING + 1)
+            timer.collect(mut gpu) { time => records.push(time.clone()) }?
+            assert records.len() == 1
+        }
+        let left = RING
+        held.drain_with() { move encoder =>
+            left -= 1
+            if left == 0 { gpu.discard(encoder) } else { let _ = gpu.commit(encoder) }
+        }
+        timer.drain(mut gpu) { time => records.push(time.clone()) }?
+        assert records.len() == RING
+        for record in records.view_of()[1..RING] { assert record.span_ns is .Some(_) }
+        assert timer.begin(RING + 2)
+    }
+}

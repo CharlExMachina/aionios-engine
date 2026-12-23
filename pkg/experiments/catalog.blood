@@ -1,0 +1,186 @@
+namespace aion.experiments
+
+const MOST_VARIANTS: u64 = 4096
+const LARGEST: u64 = 16 * 1024 * 1024
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Variant {
+    id: str,
+    settings: aion.json.Canonical,
+    evidence: aion.json.Canonical,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Report {
+    rules: str,
+    fixture: aion.json.Canonical,
+    reference: str,
+    variants: Vec<Variant>,
+}
+
+pub struct Edition {
+    project: str,
+    experiment: str,
+    name: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Identity {
+    project: str,
+    experiment: str,
+    edition: str,
+    catalog: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Catalog {
+    schema: u32,
+    identity: Identity,
+    engine: str,
+    report: Report,
+    seal: str,
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct Differences {
+    rules: bool,
+    fixture: bool,
+    reference: bool,
+    added: Vec<str>,
+    removed: Vec<str>,
+    settings: Vec<str>,
+    evidence: Vec<str>,
+}
+
+pub fn Differences.matches(differences: Differences) -> bool { differences == Differences.default() }
+
+priv fn slug(name: str) fails { aion.project.Refused } {
+    let bytes: [u8] = name
+    let short = bytes.len() >= 1 && bytes.len() <= 64
+    let plain = bytes.all({ byte => (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' })
+    if !short || !plain || bytes[0] == '-' || bytes[0] == '_' {
+        fail refuse("expected a short lowercase identifier, got ${std.json.encode(name)}")
+    }
+}
+
+priv fn filled(value: std.json.Value) -> bool { value is .Object { keys, .. } && keys.len() > 0 }
+
+priv fn Report.order(report: Report) -> Vec<u64> fails { aion.project.Refused } {
+    if aion.project.blank(report.rules) || report.fixture.value.is_null() { fail refuse("missing rules or fixture") }
+    let variants = report.variants
+    if variants.is_empty() || variants.len() > MOST_VARIANTS { fail refuse("expected 1 to $MOST_VARIANTS variants") }
+    for variant in variants {
+        slug(variant.id)?
+        if variant.id == "production" || variant.id == "reference" { fail refuse("reserved variant ID ${variant.id}") }
+        if !filled(variant.settings.value) || !filled(variant.evidence.value) {
+            fail refuse("missing settings or evidence for ${variant.id}")
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(variants.len())
+    for i in 0..variants.len() { order.push(i) }
+    order.sort_by({ a, b => std.Ord.cmp(variants[a].id, variants[b].id) })
+    for i in 1..order.len() {
+        if variants[order[i - 1]].id == variants[order[i]].id { fail refuse("duplicate variant ${variants[order[i]].id}") }
+    }
+    if !variants.any({ variant => variant.id == report.reference }) { fail refuse("reference variant not found") }
+    order
+}
+
+priv fn Identity.check(identity: Identity, engine: str) fails { aion.project.Refused } {
+    slug(identity.experiment)?
+    slug(identity.edition)?
+    if aion.project.blank(identity.project) || engine.is_empty() { fail refuse("missing project or engine") }
+}
+
+priv fn Identity.lock(identity: Identity, engine: str) -> str fails { aion.project.Refused } {
+    seal_list("lock", [exact(identity)?, std.json.encode(engine)])
+}
+
+pub fn Catalog.freeze(move edition: Edition, engine: str, move report: Report) -> Catalog fails { aion.project.Refused } {
+    let Edition { project, experiment, name } = move edition
+    let identity = Identity { project, experiment, edition: name, catalog: "" }
+    identity.check(engine)?
+    let _ = report.order()?
+    report.variants.sort_by({ a, b => std.Ord.cmp(a.id, b.id) })
+    identity.catalog = digest("catalog", report)?
+    let seal = identity.lock(engine)?
+    Catalog { schema: 1, identity, engine: engine.clone(), report, seal }
+}
+
+pub fn Catalog.decode(bytes: [u8]) -> Catalog fails { aion.project.Refused } {
+    if bytes.len() > LARGEST { fail refuse("catalog exceeds 16 MiB") }
+    let catalog: Catalog = aion.json.decode(bytes) catch { bad => fail refuse(bad.format_in(bytes)) }
+    let identity = catalog.identity
+    identity.check(catalog.engine)?
+    let order = catalog.report.order()?
+    let sorted = true
+    for i in 0..order.len() { sorted = sorted && order[i] == i }
+    let genuine = catalog.schema == 1
+        && sorted
+        && identity.catalog == digest("catalog", catalog.report)?
+        && catalog.seal == identity.lock(catalog.engine)?
+    if !genuine { fail refuse("catalog integrity failed for ${identity.experiment}@${identity.edition}") }
+    catalog
+}
+
+fn Catalog.place(catalog: Catalog, id: str) -> Option<u64> {
+    let variants: [Variant] = catalog.report.variants
+    variants.find_index({ variant => variant.id == id })
+}
+
+pub fn Catalog.variant(catalog: Catalog, id: str) -> view Variant fails { aion.project.Refused } {
+    let .Some(at) = catalog.place(id) else { fail refuse("unknown variant ${std.json.encode(id)}") }
+    catalog.report.variants[at]
+}
+
+pub fn Catalog.fingerprint(catalog: Catalog, id: str) -> str fails { aion.project.Refused } {
+    let settings = catalog.variant(id)?.settings
+    seal_list("variant", [std.json.encode(catalog.report.rules), exact(catalog.report.fixture)?, exact(settings)?])
+}
+
+pub fn Catalog.compare(catalog: Catalog, actual: Report) -> Differences fails { aion.project.Refused } {
+    let before = catalog.report.order()?
+    let after = actual.order()?
+    let old = catalog.report.variants
+    let new = actual.variants
+    let differences = Differences {
+        rules: catalog.report.rules != actual.rules,
+        fixture: catalog.report.fixture != actual.fixture,
+        reference: catalog.report.reference != actual.reference,
+        ..Differences.default()
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < before.len() || b < after.len() {
+        let side = if a == before.len() {
+            std.Ordering.Greater
+        } else if b == after.len() {
+            std.Ordering.Less
+        } else {
+            std.Ord.cmp(old[before[a]].id, new[after[b]].id)
+        }
+        match side {
+            .Less => {
+                differences.removed.push(old[before[a]].id.clone())
+                a += 1
+            },
+            .Greater => {
+                differences.added.push(new[after[b]].id.clone())
+                b += 1
+            },
+            .Equal => {
+                let was = old[before[a]]
+                let is = new[after[b]]
+                if was.settings != is.settings { differences.settings.push(was.id.clone()) }
+                if was.evidence != is.evidence { differences.evidence.push(was.id.clone()) }
+                a += 1
+                b += 1
+            },
+        }
+    }
+    differences
+}
