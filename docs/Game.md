@@ -115,7 +115,7 @@ These features are answered today:
 | `KeyboardLayout`, `ComposedText` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
-"Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `GpuTimestamps` and `Readback`, which [aionios profile](Profiling.md) and takes use.
+"Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `Readback` and `GpuTimestamps`, which [aionios profile](Profiling.md#games-on-the-engines-player) needs.
 
 The two for the keyboard are known when the window first has the keyboard, which is after the start. So a game can prefer them and read the answer, but not require them.
 
@@ -158,7 +158,7 @@ BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- SYSTEM FOLDER [CHROMIU
 
 For the system of this computer it packages both. The shipped game must refuse a development command with its reason, and the development one must record and verify the demo of each scene. It opens no window on macOS, and no [message](Fatal.md) on either system.
 
-For `web` it builds both sites. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
+For `web` it builds both sites and checks that a web server may read every file. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
 
 It is not part of `blood test`, because it builds. Run it after a change to a player, a bundle of layers or the generator.
 

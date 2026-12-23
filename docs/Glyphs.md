@@ -10,7 +10,7 @@ A `Font` answers `glyph(code)`, `advance(glyph)`, `kern(left, right)` and `units
 
 ## Draw a glyph
 
-`Raster.trace(font, glyph)` takes the outline from a font. `begin(units)` and `dot(point)` take it from anywhere else, such as the player HUD's committed points. After either one, `draw(em)` gives the `Metrics` at one pixel size and `coverage` calls a closure with each pixel, row by row. The same trace can be drawn at many sizes. A `Raster` keeps its buffers, so a glyph no larger than an earlier one allocates nothing.
+`Raster.trace(font, glyph)` takes the outline from a font. `begin(units)` and `dot(point)` take it from anywhere else, such as the player HUD's committed points. After either one, `draw(em)` gives the `Metrics` at one pixel size and `coverage` calls a closure with the column, the row and the value of each pixel, row by row. The same trace can be drawn at many sizes. A `Raster` keeps its buffers, so a glyph no larger than an earlier one allocates nothing.
 
 ## What it reads
 
