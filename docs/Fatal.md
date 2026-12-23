@@ -221,6 +221,19 @@ The message goes to the first of these that is installed and works:
 
 Show Log opens the log's folder with `xdg-open`. While a dialog is open it holds its log's lock, so newer runs do not delete the file. The dialogs get the text as it is, and a notification with `&` and `<` escaped, so no name or reason can turn into markup. Without any of the three, and without windows, the log is all there is.
 
+### What it costs
+
+Whisker Crackers on a Ryzen 9 7950X with a Radeon RX 7900 XTX, in a KWin of its own, 24 starts each, taken in turn. Unarmed means that standard error is a terminal, so the starter becomes the game.
+
+| | Unarmed | Armed |
+| --- | --- | --- |
+| Start to first picture, median | 142.1 ms | 142.2 ms |
+| Start to first picture, half of the starts | 141.9 to 142.3 ms | 142.0 to 142.3 ms |
+| Memory of all its processes, shared pages divided (PSS) | 32.6 MiB | 33.4 MiB |
+| Memory that only it holds (private dirty) | 13.9 MiB | 14.0 MiB |
+
+The starter itself holds 0.2 MiB, sleeps while the game runs and used no measurable processor time. A program that ends at once shows the price of the watch alone, from start to exit: 0.6 ms unarmed and 1.3 ms armed.
+
 ### What Linux cannot tell
 
 - A kill of the whole control group ends the starter with the game. Its log then has no last line.
