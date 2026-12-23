@@ -48,6 +48,8 @@ A command file uses the game's serialized commands. The following input fits a g
 {"ticks":120,"batches":[{"tick":1,"commands":[1]},{"tick":75,"commands":[0]}]}
 ```
 
+A command that is an enum names its variant. An unnamed field is written as its value and several as a list, at any depth: `"Flip"`, `{"Move":127}`, `{"Swap":["Hook","Crate"]}`, `{"Lift":{"load":"Crate"}}`. States and events are printed in the same form.
+
 For a live conversation over standard input and output, run `aionios capture record --scene lab/docks --drive`. Each JSON line gets one reply. Simulation time stands still between requests. The following sequence makes a slow-motion cut, draws a still and switches scenes.
 
 ```json
