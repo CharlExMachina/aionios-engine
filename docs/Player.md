@@ -76,15 +76,15 @@ On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
-    provide { aion.player.metal.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, std.tasks.PoolTasks } {
+    provide { aion.mac.Live, aion.player.speakers.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, std.tasks.PoolTasks } {
         provide { aion.player.metal.Stage } { aion.player.native.run(scenes, stage, std.os.args()) }
     }
 }
 ```
 
-`aion.player.metal.Live` is the part of macOS that the bundle calls: AppKit, Metal and Core Audio. It stands in a block of its own because a layer that opens and closes something can only use services from a block around it.
+The outer block names the parts of macOS that the bundle calls: AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live`. They get a block of their own because a layer that opens and closes something can only use services from a block around it.
 
-A development program provides `aion.player.metal.Debug` and `aion.player.metal.Studio` in their places. `Debug` puts Metal's validation in, and `Studio` is `Stage` with the layers for `Watch` and `Easels`.
+A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` and `aion.player.speakers.Live` around `aion.player.metal.Studio`, which is `Stage` with the layers for `Watch` and `Easels`.
 
 A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
 
