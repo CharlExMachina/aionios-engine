@@ -1,0 +1,252 @@
+namespace aion.capture
+
+@derive(Copy, Eq)
+pub enum Clock {
+    Fixed { fps: Rate, duration: [u64; 2] },
+    Observed { duration_us: u64 },
+}
+
+@derive(Eq)
+pub struct Schedule {
+    pub hz: u64,
+    pub first: u64,
+    pub end: u64,
+    pub frames: u64,
+    pub clock: Clock,
+    pub samples: u64,
+    pub rounded_up: bool,
+}
+
+priv fn up(units: u64, scale: u64) -> u64 { units / scale + if units % scale > 0 { 1 } else { 0 } }
+
+priv fn heard(first: u64, duration: [u64; 2], hz: u64) -> u64 fails { Refused } {
+    let phase = (first - 1) % hz
+    sample_boundary(phase * duration[1] + duration[0] * hz, duration[1] * hz)? - sample_boundary(phase, hz)?
+}
+
+priv fn within(frames: u64) -> bool { frames >= 1 && frames <= MAX_FRAMES }
+
+pub fn Schedule.new(source: Source, fps: Rate, range: Range) -> Schedule fails { Refused } {
+    require(source.valid(), "invalid source schema, tick rate or range")?
+    fps.check_frames()?
+    let first = range.first ?? source.first
+    let limit = range.end ?? source.end
+    require(
+        first >= source.first && first < limit && limit <= source.end,
+        "selection outside available ticks [${source.first}, ${source.end})",
+    )?
+    let (units, scale) = match (range.frames, range.duration_ms) {
+        (.Some(frames), .None) => (
+            std.u64.checked_mul(frames, fps.denominator) catch { std.Overflow => fail refuse("frame range overflow") },
+            fps.numerator,
+        ),
+        (.None, .Some(ms)) => (ms, 1_000u64),
+        (.None, .None) => (limit - first, source.hz),
+        _ => fail refuse("choose --frames or --duration"),
+    }
+    require(units > 0 && units <= 3_600 * scale, "duration must fit within one hour")?
+    let shared = divisor(units, scale)
+    let duration = [units / shared, scale / shared]
+    let ticks = up(duration[0] * source.hz, duration[1])
+    let room = limit - first
+    if ticks > room {
+        let (whole, part) = (room / source.hz, room % source.hz)
+        let fit = (whole * fps.numerator * source.hz + part * fps.numerator) / (source.hz * fps.denominator)
+        fail refuse("selected time exceeds the available range. At most $fit whole frames fit")
+    }
+    let (picture_units, picture_scale) = (duration[0] * fps.numerator, duration[1] * fps.denominator)
+    let frames = up(picture_units, picture_scale)
+    require(within(frames), "frame count must be in 1..=$MAX_FRAMES")?
+    Schedule {
+        hz: source.hz,
+        first,
+        end: first + ticks,
+        frames,
+        clock: .Fixed { fps, duration },
+        samples: if source.audio { heard(first, duration, source.hz)? } else { 0 },
+        rounded_up: picture_units % picture_scale > 0,
+    }
+}
+
+pub fn Schedule.observed(source: Source) -> Schedule fails { Refused } {
+    let .Some(seen) = source.observed else { fail refuse("missing observed timeline") }
+    require(
+        source.valid() && seen.frames >= 2 && within(seen.frames) && seen.duration_us >= 1 && seen.duration_us <= LONGEST_US,
+        "invalid live observation",
+    )?
+    Schedule {
+        hz: source.hz,
+        first: source.first,
+        end: source.end,
+        frames: seen.frames,
+        clock: .Observed { duration_us: seen.duration_us },
+        samples: if source.audio { sample_boundary(seen.duration_us, 1_000_000)? } else { 0 },
+        rounded_up: false,
+    }
+}
+
+pub fn Schedule.moment(s: Schedule, index: u64) -> Option<Moment> {
+    let .Fixed { fps, .. } = s.clock else { return .None }
+    if index >= s.frames { return .None }
+    let placed: Result<Moment, std.Overflow> = try {
+        let units = std.u64.checked_mul(std.u64.checked_mul(index, s.hz)?, fps.denominator)?
+        let tick = std.u64.checked_add(s.first, units / fps.numerator)?
+        Moment { tick, fraction: units % fps.numerator, denominator: fps.numerator }
+    }
+    match placed {
+        .Ok(moment) if moment.tick < s.end => .Some(moment),
+        _ => .None,
+    }
+}
+
+pub fn Schedule.tick(s: Schedule, index: u64) -> Option<u64> {
+    match s.moment(index) {
+        .Some(moment) => .Some(moment.tick),
+        .None => .None,
+    }
+}
+
+pub fn Schedule.check_clock(s: Schedule) fails { Refused } {
+    require(within(s.frames) && s.first > 0 && s.first < s.end && s.hz >= 1 && s.hz <= FASTEST, "incorrect index length")?
+    match s.clock {
+        .Fixed { fps, duration } => {
+            fps.check_frames()?
+            let (units, scale) = (duration[0], duration[1])
+            require(
+                scale > 0
+                    && scale <= FASTEST
+                    && units > 0
+                    && units <= 3_600 * scale
+                    && up(units * fps.numerator, scale * fps.denominator) == s.frames
+                    && up(units * s.hz, scale) == s.end - s.first
+                    && s.rounded_up == (units * fps.numerator % (scale * fps.denominator) > 0),
+                "invalid fixed-rate clock",
+            )?
+        },
+        .Observed { duration_us } => require(
+            s.frames >= 2 && duration_us >= 1 && duration_us <= LONGEST_US,
+            "invalid observed clock",
+        )?,
+    }
+}
+
+pub fn Schedule.check_source(s: Schedule, source: Source, rate: Option<Rate>) fails { Refused } {
+    s.check_clock()?
+    require(s.first >= source.first && s.end <= source.end && s.hz == source.hz, "schedule outside take")?
+    match s.clock {
+        .Fixed { fps, duration } => {
+            require(rate == .Some(fps), "schedule differs from requested rate")?
+            let samples = if source.audio { heard(s.first, duration, s.hz)? } else { 0 }
+            require(s.samples == samples, "audio schedule differs from picture duration")?
+        },
+        .Observed { .. } => require(
+            rate.is_none() && s == Schedule.observed(source)?,
+            "schedule differs from observation",
+        )?,
+    }
+}
+
+pub fn Schedule.check(s: Schedule, frames: [Frame]) fails { Refused } {
+    s.check_clock()?
+    require(frames.len() == s.frames, "incorrect index length")?
+    for i in 0..frames.len() {
+        let frame: view Frame = frames[i]
+        if frame.index != i || frame.tick < s.first || frame.tick >= s.end { fail refuse("invalid source index or tick at $i") }
+        match s.clock {
+            .Fixed { .. } => {
+                let .Some(moment) = s.moment(i) else { fail refuse("invalid frame index") }
+                if frame.pts != i || frame.tick != moment.tick || frame.pending || (frame.held && frame.interpolated) {
+                    fail refuse("incorrect fixed frame $i")
+                }
+            },
+            .Observed { duration_us } => {
+                let follows = if i == 0 {
+                    frame.pts == 0
+                } else {
+                    frame.pts > frames[i - 1].pts && frame.tick >= frames[i - 1].tick
+                }
+                if frame.pts >= duration_us || !follows { fail refuse("invalid live timestamp or tick at $i") }
+            },
+        }
+    }
+}
+
+pub fn Schedule.sample(s: Schedule, tick: u64) -> Option<u64> {
+    if !(s.clock is .Fixed) || s.samples == 0 || tick < s.first || tick >= s.end { return .None }
+    let place: Result<u64, Refused> = try { sample_boundary(tick - 1, s.hz)? - sample_boundary(s.first - 1, s.hz)? }
+    match place {
+        .Ok(sample) => .Some(sample),
+        .Err(_) => .None,
+    }
+}
+
+@derive(Copy)
+struct Pair { items: [u64; 2] }
+
+impl std.Json for Pair {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { aion.json.put_list(mut out, mut at, x.items) }
+    fn from_json(bytes: [u8], mut at: u64) -> Pair fails { std.json.Bad } { std.Json.from_json_at<Pair>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Pair fails { std.json.Bad } {
+        let pair = Pair { items: [0; 2] }
+        aion.json.read_list(bytes, mut at, depth, mut pair.items)?
+        pair
+    }
+    fn absent() -> Pair fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a pair", found: .Missing } }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ScheduleRecord {
+    hz: u64,
+    first: u64,
+    end: u64,
+    frames: u64,
+    clock: str,
+    @std.Json(omit_empty: true) fps: Option<Rate>,
+    @std.Json(omit_empty: true) duration: Option<Pair>,
+    @std.Json(omit_empty: true) duration_us: Option<u64>,
+    samples: u64,
+    rounded_up: bool,
+}
+
+impl std.Json for Schedule {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let (clock, fps, duration, duration_us): (str, Option<Rate>, Option<Pair>, Option<u64>) = match x.clock {
+            .Fixed { fps, duration } => ("fixed", .Some(fps), .Some(Pair { items: duration }), .None),
+            .Observed { duration_us } => ("observed", .None, .None, .Some(duration_us)),
+        }
+        let record = ScheduleRecord {
+            hz: x.hz,
+            first: x.first,
+            end: x.end,
+            frames: x.frames,
+            clock,
+            fps,
+            duration,
+            duration_us,
+            samples: x.samples,
+            rounded_up: x.rounded_up,
+        }
+        std.Json.to_json(record, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Schedule fails { std.json.Bad } { std.Json.from_json_at<Schedule>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Schedule fails { std.json.Bad } {
+        let from = at
+        let record: ScheduleRecord = std.Json.from_json_at(bytes, mut at, depth)?
+        let clock: Clock = match (record.clock, record.fps, record.duration, record.duration_us) {
+            ("fixed", .Some(fps), .Some(duration), _) => .Fixed { fps, duration: duration.items },
+            ("observed", _, _, .Some(duration_us)) => .Observed { duration_us },
+            _ => fail std.json.Bad { at: from, field: .Some("clock"), expected: "a fixed or observed clock", found: .Other },
+        }
+        Schedule {
+            hz: record.hz,
+            first: record.first,
+            end: record.end,
+            frames: record.frames,
+            clock,
+            samples: record.samples,
+            rounded_up: record.rounded_up,
+        }
+    }
+    fn absent() -> Schedule fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a schedule", found: .Missing } }
+}
