@@ -1,0 +1,161 @@
+namespace aion.input.parity_tests
+
+struct Rng {
+    state: u64
+}
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+fn Rng.spread(mut r: Rng) -> u64 {
+    let v = r.next()
+    v >> r.next() % 64
+}
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 { ((h ^ v) * 0x9fb2_1c65_1e98_df25).rotate_left(29) }
+
+const CADENCES: [u64; 8] = [30, 50, 60, 90, 120, 144, 165, 240]
+const MINUTE_US: u64 = 60_000_000
+
+fn interval(schedule: u64, frame: u64) -> u64 {
+    let stride = 1_000_000 / CADENCES[schedule % 8]
+    let group = schedule / 8
+    let beat = frame % 137
+    if (group == 2 || group == 4) && beat == 7 { return 40_000 }
+    if group >= 3 && beat == 23 { return 149_000 }
+    if group == 0 { return stride }
+    stride + ((frame + 17) * 1217 + schedule * 6991) % (1 + stride / 3) - stride / 6
+}
+
+fn edges() -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..1000 {
+        let at = 1 + i * 60_000 + i * 17_539 % 19_991
+        all.push((at, i % 3))
+        all.push((at + i % 17 * 1200, i % 3))
+    }
+    all
+}
+
+fn tape(edges: [(u64, u64)], schedule: u64, stamped: bool) -> u64 fails { aion.input.Rejected } {
+    let line = aion.input.Timeline.new(120, 0, 0)
+    let q = aion.input.Queue.new<u64>(64, 3)
+    let (next, now, step, frame, taken) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let h: u64 = 0
+    while now < MINUTE_US {
+        now = std.num.min(now + interval(schedule, frame), MINUTE_US)
+        while next < edges.len && edges[next].0 <= now {
+            let _ = q.push(edges[next].1, if stamped { edges[next].0 } else { 0 }, next)?
+            next += 1
+        }
+        while step < line.through(now) {
+            step += 1
+            while q.pop_through(line.cutoff(step)) is .Some(sample) {
+                let due = (edges[sample.change].0 * 120 + 999_999) / 1_000_000
+                assert !stamped || step == due
+                h = mix(mix(h, step), sample.change)
+                taken += 1
+            }
+        }
+        frame += 1
+    }
+    assert step == 7200
+    assert taken == 2000
+    h
+}
+
+test "forty-eight schedules make one stamped tape and the recorded unstamped ones" {
+    let all = edges()
+    let unstamped: u64 = 0
+    for schedule in 0..48 {
+        assert tape(all, schedule, true)? == 0x7a80_def2_f727_6a8f
+        unstamped = mix(unstamped, tape(all, schedule, false)?)
+    }
+    assert unstamped == 0x80d7_a450_b3e5_4351
+}
+
+fn reading(mut a: aion.input.Axis, signed: i64) -> u64 { (a.sample(signed.to_i16()).to_i64() & 0xff).to_u64() }
+
+test "every axis reading in both directions matches the recorded digest" {
+    let axes: [aion.input.Axis; 3] = [aion.input.Axis.RAW, aion.input.Axis.FILTERED, aion.input.Axis.new(100, 100, 101)]
+    let h: u64 = 0
+    for preset in axes {
+        let a = preset
+        for i in 0..65536 { h = mix(h, reading(mut a, i.to_i64() - 32768)) }
+        for i in 0..65536 { h = mix(h, reading(mut a, 32767 - i.to_i64())) }
+        let rng = Rng { state: 5 }
+        for _ in 0..50_000 {
+            let v = (rng.next() & 0xffff ^ 0x8000).to_i64() - 32768
+            h = mix(h, reading(mut a, v >> (rng.next() % 6).to_i64()))
+        }
+    }
+    assert h == 0x0708_64e5_9e63_02f3
+}
+
+fn stick(mut rng: Rng, raw: bool) -> f32 {
+    if raw { return std.f32.from_bits((rng.next() & 0xffff_ffff).to_u32()) }
+    (rng.next() >> 40).to_f32() / 8_388_608.0 - 1.0
+}
+
+test "quantised sticks match the recorded digest for any bit pattern" {
+    let rng = Rng { state: 6 }
+    let h: u64 = 0
+    for i in 0..200_000 {
+        let x = stick(mut rng, i % 3 == 0)
+        let p = aion.input.Pad.new(x, stick(mut rng, i % 3 == 0), 0)
+        h = mix(mix(h, (p.x.to_i64() & 0xffff).to_u64()), (p.y.to_i64() & 0xffff).to_u64())
+    }
+    assert h == 0xa083_7ffd_2d6d_5efe
+}
+
+fn answer(mut q: aion.input.Queue<u64>, source: u64, at_us: u64, change: u64) -> u64 {
+    try { if q.push(source, at_us, change)? { 3 } else { 2 } } catch {
+        aion.input.Rejected.OldEpoch => 4,
+        aion.input.Rejected.InvalidSource => 5,
+        aion.input.Rejected.Full => 6,
+    }
+}
+
+test "a queue under random use matches the recorded digest" {
+    let rng = Rng { state: 7 }
+    let q = aion.input.Queue.new<u64>(7, 3)
+    let h: u64 = 0
+    for i in 0..200_000 {
+        let choice = rng.next() % 64
+        let seen: u64 = 1
+        if choice == 0 {
+            q.reset(rng.next() % 1000)
+        } else if choice < 36 {
+            let source = rng.next() % 4
+            seen = answer(mut q, source, rng.next() % 2000, i)
+        } else if q.pop_through(rng.next() % 2500) is .Some(s) {
+            seen = mix(mix(s.at_us, s.source), s.change)
+        } else {
+            seen = 7
+        }
+        h = mix(mix(h, seen), q.len())
+    }
+    assert h == 0xb7ed_be54_9f91_26e4
+}
+
+test "timeline boundaries match the recorded digest up to saturation" {
+    let rng = Rng { state: 8 }
+    let h: u64 = 0
+    for _ in 0..100_000 {
+        let hz = 1 + (rng.spread() & 0xffff_ffff) % 1000
+        let origin = rng.spread()
+        let t = aion.input.Timeline.new(hz.to_u32(), origin, rng.spread())
+        let now = rng.spread()
+        let tick = rng.spread()
+        let late = rng.spread()
+        h = mix(mix(mix(h, t.through(now)), t.cutoff(tick)), t.fraction(late).to_u64())
+    }
+    assert h == 0xa7a9_1bcb_22a2_f346
+}
