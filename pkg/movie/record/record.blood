@@ -1,0 +1,231 @@
+namespace aion.movie
+
+const RECEIPT: u64 = 1024 * 1024
+const PREVIEW: str = "preview.png"
+const SEALED: [str; 8] = [
+    FRAMES, REPLAY, "events.json", "presentation.json", "request.json", "receipt.json", PREVIEW, "schedule.json",
+]
+const MEASURED: [str; 3] = ["heatmap.png", "luminance.json", SOURCE]
+
+priv fn planned(request: Request, source: aion.capture.Source, replay: aion.capture.Take) -> (aion.capture.Schedule, Option<aion.capture.DrawLog>)
+fails { aion.capture.Refused } {
+    let sealed = replay.source(source.audio)?
+    require(
+        source.first == sealed.first && source.end == sealed.end && source.hz == sealed.hz && source.identity == sealed.identity,
+        "player timeline differs from the sealed take",
+    )?
+    let draws: Option<aion.capture.DrawLog> = .None
+    if request.settings.fps.is_none() { draws = .Some(replay.observation()?) }
+    if source.observed is .Some(reported) && draws is .Some(expected) {
+        require(
+            reported.frames == expected.points.len() && reported.duration_us == expected.duration_us,
+            "player timing differs from sealed draw history",
+        )?
+    }
+    require(source.observed.is_some() == draws.is_some(), "player used the wrong clock")?
+    let schedule = if request.settings.fps is .Some(fps) {
+        aion.capture.Schedule.new(source, fps, request.range)?
+    } else {
+        aion.capture.Schedule.observed(source)?
+    };
+    (schedule, draws)
+}
+
+priv fn played(mut player: Worker, request: Request, job: Job) -> Shot
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { aion.capture.Refused } {
+    let render = aion.capture.Render {
+        directory: job.place.clone(),
+        settings: request.settings.clone(),
+        take: request.take.clone(),
+        input: request.input.clone(),
+    }
+    write_json(beside(job.place, "request.json"), render)?
+    player.send(render)?
+    let line = player.line(RECEIPT) catch { cause => fail within("opening scene history", cause) }
+    let source: aion.capture.Source = decoded(line) catch { cause => fail within("opening scene history", cause) }
+    let path = beside(job.place, REPLAY)
+    let replay = take_file(path)?
+    let (schedule, draws) = planned(request, source, replay)?
+    let seal = digest(path)?
+    if request.take is .Some(input) { require(digest(input)? == seal, "render changed the selected take")? }
+    write_json(beside(job.place, "schedule.json"), schedule)?
+    job.report("starting", 0, schedule.frames)?
+    player.send(schedule)?
+    player.end_input()
+    let events = replay.events()
+    events.retain({ event => event.tick >= schedule.first && event.tick < schedule.end })
+    write_json(beside(job.place, "events.json"), events)?
+    let started = std.sys.Clock.now()
+    let reel = Reel {
+        settings: request.settings.clone(),
+        schedule: schedule.clone(),
+        draws,
+        bytes: request.settings.frame_bytes()?,
+        counts: Counts { exact: 0, interpolated: 0, held: 0 },
+        frames: Vec.with_capacity(schedule.frames),
+        index_lines: std.bytes.Bytes.new(),
+        sample_lines: std.bytes.Bytes.new(),
+    }
+    let encoding = encoder(job.place, request.settings, schedule.clock)?
+    let done = try reel.roll(job, mut player, mut encoding)
+    closed(move encoding, move done)?
+    let picture_ns = std.sys.Clock.now() - started
+    let last = player.line(RECEIPT) catch { cause => fail within("player did not finish the take", cause) }
+    let receipt: aion.capture.Receipt = decoded(last) catch { cause => fail within("player did not finish the take", cause) }
+    write_json(beside(job.place, "receipt.json"), receipt)?
+    require(player.ended()?, "player wrote extra frames or output")?
+    Shot { source, schedule, replay, seal, frames: reel.frames, counts: reel.counts, picture_ns, receipt }
+}
+
+priv fn Shot.check(s: Shot, request: Request, job: Job) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    s.receipt.check(s.replay, request.settings, s.schedule)?
+    if request.range.end == .Some(s.schedule.end) {
+        require(request.end_digest is .Some(expected) && expected == s.receipt.digest, "gameplay digest changed at parent end")?
+    }
+    write_json(beside(job.place, "presentation.json"), s.receipt.presentation)?
+    require(digest(beside(job.place, REPLAY))? == s.seal, "player modified the verified replay")?
+    require(s.source.audio || !s.receipt.expected_sound, "silent project reported expected audio")?
+}
+
+priv fn seals(job: Job, settings: aion.capture.Settings, sound: bool) -> aion.json.Table<str> needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let files: aion.json.Table<str> = aion.json.Table { keys: [], values: [] }
+    for name in SEALED { let _ = files.insert(name.clone(), digest(beside(job.place, name))?) }
+    if settings.hdr() { for name in MEASURED { let _ = files.insert(name.clone(), digest(beside(job.place, name))?) } }
+    if sound { let _ = files.insert(SOUND.clone(), digest(beside(job.place, SOUND))?) }
+    let _ = files.insert("movie.mp4", digest(beside(job.place, MOVIE))?)
+    files
+}
+
+priv fn Shot.pace(s: Shot, settings: aion.capture.Settings, total_ns: u64) -> aion.json.Canonical fails { aion.capture.Refused } {
+    let pace = Pace {
+        picture_seconds: seconds_of(s.picture_ns),
+        host_raster_bytes: settings.frame_bytes()?,
+        sampling: s.counts,
+        total_seconds: seconds_of(total_ns),
+    }
+    if settings.fps.is_some() { return canonical(pace)? }
+    canonical(LivePace { drawn: aion.capture.statistics(s.frames, s.schedule.hz), pace })?
+}
+
+priv fn Shot.outcome(s: Shot, settings: aion.capture.Settings, report: Report, job: Job) -> Outcome {
+    let schedule: view aion.capture.Schedule = s.schedule
+    let outcome = Outcome {
+        ok: s.receipt.gameplay != .Some(false),
+        id: job.id.clone(),
+        state: "complete",
+        take: beside(job.place, REPLAY),
+        renderer: settings.renderer.clone(),
+        next: "aionios capture verify ${job.id}",
+        sampling: s.counts,
+        audio: report.audio,
+        hud: settings.hud,
+        scene: settings.scene.clone(),
+        size: [settings.width, settings.height],
+        quality: settings.quality.clone(),
+        fps: settings.fps,
+        frames: schedule.frames,
+        ticks: [schedule.first, schedule.end],
+        rounded_up: schedule.rounded_up,
+        verified: Verified { media: true, replay: true, presentation: true, gameplay: s.receipt.gameplay },
+        movie: beside(job.place, "movie.mp4"),
+        manifest: beside(job.place, MANIFEST),
+        preview: beside(job.place, PREVIEW),
+        output: settings.output.clone(),
+        signal_valid: .None,
+        source_matched: .None,
+        range_demonstrated: .None,
+        heatmap: .None,
+        luminance: .None,
+        max_cll: .None,
+        max_fall: .None,
+        draw_fps: .None,
+        long_intervals: .None,
+    }
+    if report.luminance is .Some(light) {
+        outcome.signal_valid = .Some(report.signal_valid)
+        outcome.source_matched = report.source_matched
+        outcome.range_demonstrated = report.range_demonstrated
+        outcome.heatmap = .Some(beside(job.place, "heatmap.png"))
+        outcome.luminance = .Some(beside(job.place, "luminance.json"))
+        outcome.max_cll = .Some(light.max_cll)
+        outcome.max_fall = .Some(light.max_fall)
+    }
+    if settings.fps.is_none() {
+        let drawn = aion.capture.statistics(s.frames, schedule.hz)
+        outcome.draw_fps = .Some(drawn.observed_fps)
+        outcome.long_intervals = .Some(drawn.long_intervals)
+    }
+    outcome
+}
+
+priv fn renamed(job: Job, from: str, to: str) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    std.sys.Fs.rename(beside(job.place, from), beside(job.place, to)) catch { e => fail refuse("$e") }
+}
+
+fn film(project: Project, request: Request, job: Job) -> aion.project.Answer
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { aion.capture.Refused } {
+    let started = std.sys.Clock.now()
+    let settings: view aion.capture.Settings = request.settings
+    let player = asked(project.launch("render", []))?
+    let done = try played(mut player, request, job)
+    let shot = closed(move player, move done)?
+    shot.check(request, job)?
+    let schedule: view aion.capture.Schedule = shot.schedule
+    job.report("verifying", schedule.frames, schedule.frames)?
+    mux(job.place, schedule, settings)?
+    discard(beside(job.place, PICTURES))?
+    let report = verify(job.place, MOVIE, settings, schedule, shot.receipt.expected_sound)?
+    let preview_index = schedule.frames / 3
+    picture(job.place, MOVIE, preview_index, PREVIEW, settings)?
+    let files = seals(job, settings, schedule.samples > 0)?
+    let outcome = shot.outcome(settings, report, job)
+    let (ok, result) = (outcome.ok, canonical(outcome)?)
+    let checks = Checks {
+        media: report,
+        digest: shot.receipt.digest.clone(),
+        replay: true,
+        presentation: true,
+        gameplay: shot.receipt.gameplay,
+        timing: shot.pace(settings, std.sys.Clock.now() - started)?,
+        expected_sound: shot.receipt.expected_sound,
+        preview_index,
+    }
+    let manifest = Manifest {
+        schema: 1,
+        id: job.id.clone(),
+        project: project.name.clone(),
+        engine: project.build.clone(),
+        parent: request.parent.clone(),
+        source: shot.source.clone(),
+        schedule: shot.schedule.clone(),
+        settings: request.settings.clone(),
+        checks: canonical(checks)?,
+        files,
+        result: result.clone(),
+    }
+    require(!std.tasks.scope_cancelled(), CANCELLED)?
+    write_json(beside(job.place, "manifest.tmp.json"), manifest)?
+    renamed(job, MOVIE, "movie.mp4")?
+    renamed(job, "manifest.tmp.json", MANIFEST)?
+    aion.project.Answer { ok, text: result.text() }
+}
+
+fn capture(project: Project, mut request: Request) -> aion.project.Answer
+needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { aion.capture.Refused } {
+    let job = project.new_job()?
+    let owner = std.sys.Fs.open(beside(job.place, OWNER), .Truncate) catch { e => fail refuse("$e") }
+    defer std.sys.Fs.close_quiet(move owner)
+    std.sys.Fs.lock(owner, .Exclusive) catch { e => fail refuse("$e") }
+    job.report("preparing", 0, 0)?
+    std.sys.Stdio.eprintln("capture ${job.id} · ${job.place}")
+    let made: Result<aion.project.Answer, aion.capture.Refused> = try {
+        negotiate(job.place, mut request.settings)?
+        film(project, request, job)?
+    }
+    let answer = match made {
+        .Ok(answer) => answer,
+        .Err(cause) => aion.project.Answer { ok: false, text: canonical(job.stopped(cause, std.tasks.scope_cancelled())?)?.text() },
+    }
+    std.sys.Fs.write_durable(beside(job.place, STATUS), answer.text, .Stable) catch { e => fail refuse("$e") }
+    answer
+}
