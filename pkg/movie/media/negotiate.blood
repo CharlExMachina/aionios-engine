@@ -5,38 +5,88 @@ const LISTING: u64 = 2_000_000
 const PROBE: str = "probe.tmp.mp4"
 const STEPS_10: [u16; 4] = [64, 509, 573, 723]
 
-fn ramp(width: u64, height: u64) -> Vec<u8> {
-    let pixels = width * height
-    let frame: Vec<u8> = Vec.with_capacity(pixels * 3)
-    for i in 0..pixels { frame.push_u16_le(STEPS_10[i * 4 / pixels] << 6) }
-    for _ in 0..pixels / 2 { frame.push_u16_le(512 << 6) }
-    frame
+const NEUTRAL_10: u16 = 512
+const SWATCH: u64 = 65536
+
+@derive(Copy)
+struct Ladder {
+    width: u64,
+    height: u64,
+    codes: [u16; 4],
+    length: u64,
 }
 
-priv fn twice(mut encoding: Worker, frame: [u8]) fails { aion.capture.Refused } { for _ in 0u64..2 { encoding.write(frame)? } }
+fn Ladder.new(settings: aion.capture.Settings) -> Ladder {
+    Ladder { width: settings.width.to_u64(), height: settings.height.to_u64(), codes: [0; 4], length: 0 }
+}
+
+fn Ladder.size(l: Ladder) -> u64 { l.width * l.height * 3 }
+
+fn Ladder.place(l: Ladder, step: u64) -> u64 { ((2 * step + 1) * l.height / 8 * l.width + l.width / 2) * 2 }
+
+fn Ladder.see(mut l: Ladder, part: [u8]) {
+    for step in 0u64..4 {
+        for half in 0u64..2 {
+            let at = l.place(step) + half
+            if at >= l.length && at < l.length + part.len() { l.codes[step] |= part[at - l.length].to_u16() << (8 * half).to_u16() }
+        }
+    }
+    l.length += part.len()
+}
+
+fn Ladder.check(l: Ladder) fails { aion.capture.Refused } {
+    require(l.length == l.size(), "short Main 10 probe")?
+    for step in 0u64..4 {
+        let (expected, code) = (STEPS_10[step], l.codes[step])
+        let gap = if code > expected { code - expected } else { expected - code }
+        require(gap <= 5, "PQ probe expected $expected decoded $code")?
+    }
+}
+
+priv fn flood(mut encoding: Worker, mut swatch: Vec<u8>, code: u16, size: u64) fails { aion.capture.Refused } {
+    swatch.clear()
+    for _ in 0..std.num.min(size, SWATCH) / 2 { swatch.push_u16_le(code << 6) }
+    let left = size
+    while left > 0 {
+        let count = std.num.min(left, SWATCH)
+        encoding.write(swatch[..count])?
+        left -= count
+    }
+}
+
+priv fn Ladder.draw(l: Ladder, mut encoding: Worker) fails { aion.capture.Refused } {
+    let swatch: Vec<u8> = Vec.with_capacity(SWATCH)
+    for _ in 0u64..2 {
+        for code in STEPS_10 { flood(mut encoding, mut swatch, code, l.width * l.height / 2)? }
+        flood(mut encoding, mut swatch, NEUTRAL_10, l.width * l.height)?
+    }
+}
+
+priv fn Ladder.watch(mut l: Ladder, mut decoding: Worker) fails { aion.capture.Refused } {
+    loop {
+        let part = decoding.some()?
+        if part.is_empty() { return }
+        l.see(part)
+        require(l.length <= l.size(), "ffmpeg exceeded its ${l.size()}-byte response limit")?
+    }
+}
 
 priv fn probe_ramp(place: str, settings: aion.capture.Settings) needs { std.sys.Process } fails { aion.capture.Refused } {
     let scale = if settings.fps is .Some(rate) { rate.numerator() * 1000 } else { 1_000_000 }
     let encoding = hdr_encoder(place, settings, PROBE, scale)?
-    let (width, height) = (settings.width.to_u64(), settings.height.to_u64())
-    let frame = ramp(width, height)
-    let done = try twice(mut encoding, frame)
+    let ladder = Ladder.new(settings)
+    let done = try ladder.draw(mut encoding)
     closed(move encoding, move done)?
     let document = probed(place, PROBE)?
     let video = listed(document, "streams", "expected HEVC Main 10 / hvc1")?.at(0) ?? .Null
     check_hdr(video)?
     require(says(video, "nb_frames", "2") && counts(video, "start_pts", 0), "unexpected HDR pre-roll or timestamps")?
-    let raw = output(
-        ffmpeg(place, ["-i", PROBE, "-frames:v", "1", "-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"]),
-        frame.len(),
-    )?
-    require(raw.len() == frame.len(), "short Main 10 probe")?
-    for i in 0u64..4 {
-        let expected = STEPS_10[i]
-        let code = std.bytes.load_u16_le(raw, ((2 * i + 1) * height / 8 * width + width / 2) * 2)
-        let gap = if code > expected { code - expected } else { expected - code }
-        require(gap <= 5, "PQ probe expected $expected decoded $code")?
-    }
+    let decoding = read(ffmpeg(place, [
+        "-i", PROBE, "-frames:v", "1", "-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1",
+    ]))?
+    let seen = try ladder.watch(mut decoding)
+    closed(move decoding, move seen)?
+    ladder.check()?
 }
 
 fn negotiate(place: str, mut settings: aion.capture.Settings) needs { std.sys.Fs, std.sys.Process } fails { aion.capture.Refused } {
