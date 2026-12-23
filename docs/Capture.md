@@ -116,7 +116,7 @@ The lock ties cancellation to the active job. A failed export preserves a sealed
 
 To check a standalone delivery without changing it, run `aionios capture verify delivery.mp4 --color hdr > measurement.json`. A mismatch rejects the file. For a passing HDR10 delivery, read `luminance.peakYNits`, `luminance.maxCll` and `luminance.maxFall`. A movie without its source reports `sourceMatched` as `null`.
 
-The native player reads resolved, linear Rec. 709 scene pixels before the monitor transform. It confirms that a repeat draw is identical. HDR maps 203 nits of reference white to a 1,000 nit master, then sends limited-range P010 to the encoder. An index binds each frame's time, pose, byte count and digest. Independent linear samples check the input plane and the decoded result. [aion.capture.pixels](../pkg/capture-pixels/package.blood) packs the P010 and RGBA planes on every core. It is a separate package, so a game that only records and replays takes needs no scheduler.
+The native player reads resolved, linear Rec. 709 scene pixels before the monitor transform. It draws each picture twice and refuses a movie whose second draw differs. Its models use pipelines that [repeat](Metal.md#pictures-that-repeat). HDR maps 203 nits of reference white to a 1,000 nit master, then sends limited-range P010 to the encoder. An index binds each frame's time, pose, byte count and digest. Independent linear samples check the input plane and the decoded result. [aion.capture.pixels](../pkg/capture-pixels/package.blood) packs the P010 and RGBA planes on every core. It is a separate package, so a game that only records and replays takes needs no scheduler.
 
 | Field | What it establishes |
 | --- | --- |
@@ -170,7 +170,7 @@ Recording passes each picture from the player to the encoder in pieces of 64 KiB
 
 ### Pictures from the GPU
 
-`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws again until two pictures in a row have equal bytes, five times at most. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md#memory).
+`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws twice, refuses a second picture with other bytes and returns the digest. An opaque multisampled pipeline needs [`repeats`](Metal.md#pictures-that-repeat) to pass. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md#memory).
 
 ```blood
 let tap = aion.tap.Tap.new(gpu, scene, .P010)?
