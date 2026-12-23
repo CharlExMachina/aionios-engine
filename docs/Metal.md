@@ -24,7 +24,7 @@ Both keep Metal's reflection of what each function uses: every buffer slot with 
 
 ## Buffers
 
-A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it with zeros, `Gpu.buffer` copies a slice into it, and `Gpu.buffer_of` copies a slice of one element type into a buffer of another, such as rows into a uniform struct. Sizes and write offsets are multiples of 4 bytes. A size above the device's `maxBufferLength` is refused. `Gpu.indices` makes an immutable buffer of `u32` indices for a stated vertex count and checks every index against that count.
+A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it with zeros, `Gpu.buffer` copies a slice into it, and `Gpu.buffer_of` copies a slice of one element type into a buffer of another, such as rows into a uniform struct. Sizes and write offsets are multiples of 4 bytes. A size above the device's `maxBufferLength` is refused. `Gpu.indices` makes an immutable buffer of `u32` indices for a stated vertex count and checks every index against that count. `Gpu.write_indices` is for indices that a program makes as it goes. Its body pushes them in pieces straight into the buffer, each piece is checked the same way, and a buffer that got too few or too many is an error. No list of all the indices is ever needed.
 
 `Buffer.write` changes the contents at once. When the GPU may still read them, the write goes to another copy of the buffer, and the bytes outside the written range come along. A draw therefore sees the contents as they were when it bound the buffer. A buffer keeps as many copies as there are frames in flight, and no more. `Gpu.encode` borrows the `Gpu` while its body runs, so write the frame's buffers before you encode it.
 
@@ -34,7 +34,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Gpu.texture` makes a private 2D texture from a `Shape` (size, format, mip levels, 1 or 4 samples). Every level starts as transparent black, so an unwritten overlay composites as nothing. Shapes outside 1 to 16384 pixels, other sample counts and more levels than the size allows are refused before Metal sees them.
 
-`Gpu.upload` makes a private texture from pixels. Its body calls `Upload.rows` until every row of every level is written. A row left unwritten is an error and makes no texture. The rows go straight into one staging buffer, a render pass draws them into the texture, and the staging buffer is freed when that pass completes. A caller can decode an image a few rows at a time and never hold it whole. The pass keeps every number and both infinities of a half-float texture. A NaN arrives as a NaN, but its payload may change. `Gpu.upload_halved` takes only the rows of level 0 and draws each smaller level from the one above it, as the average of four texels rounded to a whole byte. It accepts byte formats whose sides are even at every level or 1. `Texture.as_mask` turns an `R8Unorm` texture into one that samples as white with its red texel as alpha.
+`Gpu.upload` makes a private texture from pixels. Its body calls `Upload.rows` until every row of every level is written. A row left unwritten is an error and makes no texture. The rows go straight into one staging buffer, a render pass draws them into the texture, and the staging buffer is freed when that pass completes. A caller can decode an image a few rows at a time and never hold it whole. A caller that already holds a whole decoded level hands it over with `Upload.take`, which copies it in pieces of 1 MiB and [gives each piece back to the system](#freed-memory) as soon as it is copied. The pass keeps every number and both infinities of a half-float texture. A NaN arrives as a NaN, but its payload may change. `Gpu.upload_halved` takes only the rows of level 0 and draws each smaller level from the one above it, as the average of four texels rounded to a whole byte. It accepts byte formats whose sides are even at every level or 1. `Texture.as_mask` turns an `R8Unorm` texture into one that samples as white with its red texel as alpha.
 
 `Gpu.transient` makes a 4x multisampled color target and `Gpu.depth` a depth target. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
 
@@ -64,12 +64,20 @@ The rest is up to the game:
 - Upload with `Gpu.upload` and `Buffer.write`. Neither uses the blit engine. `Encoder.read` does, so keep it out of play.
 - Dispatch compute only when it saves more than the memory it costs.
 
+- Hand decoded pictures over with `Upload.take`, and pass any other large list of bytes you no longer need to `aion.metal.give_back`.
+
 `aion.metal_measure` runs a frame of that size with a 4096 by 4096 texture. Its peak footprint is about 480 MB, and it is the same after 120 frames as after 3000.
 
 ```sh
 blood build --release aion.metal_measure.main -o target/metal_measure
 /usr/bin/time -l target/metal_measure memory
 ```
+
+### Freed memory
+
+macOS keeps the pages of a freed block of more than 2 MiB with the process, so that the next block of that size starts faster. They stay in its footprint without a limit. `malloc_zone_pressure_relief` does not return them, a waiting process does not lose them, and the only switch is an environment variable that an app started from the Finder never gets. A picture of 4096 by 4096 texels, decoded once, would cost 64 MiB until the program ends.
+
+`Upload.take` and `aion.metal.give_back` therefore map fresh, empty pages over the whole pages of the list with `mmap` before it is freed. The old pages leave the footprint at once, and the block stays valid: whoever gets it next reads zeros until they write. This takes about 0.3 ms for 64 MiB. Lists below 2 MiB are left alone, because macOS keeps those blocks together and uses them again.
 
 ## Layer
 
