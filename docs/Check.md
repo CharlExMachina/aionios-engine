@@ -34,7 +34,8 @@ test "every tracked file follows the rules" {
 | `scan(root, repo)` | every finding in a repository, sorted by check, path and line |
 | `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
 | `scan_build(artifact, build)` | the dev strings an executable, a Wasm module or a page holds or lacks |
-| `scan_wasm(module)` | a browser module whose export table is not the fixed one |
+| `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the [bridge](Wasm.md) |
+| `paths(root)` | the files Git tracks or would track, or every file when `root` is no repository |
 | `building_tests(root)` | each line of a test file that starts a build |
 
 ## How it reads files

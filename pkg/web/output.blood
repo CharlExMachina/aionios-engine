@@ -1,0 +1,147 @@
+namespace aion.web
+
+@derive(Copy)
+enum Phase { Off, Asking, Live { hidden: bool } }
+
+pub struct Output {
+    priv gl: Gl
+    priv token: u32
+    priv phase: Phase
+    priv screen: Screen
+    priv busy: bool
+    priv redraw: bool
+}
+
+pub fn Output.new(gl: Gl) -> Output { Output { gl, token: 0, phase: .Off, screen: Screen.default(), busy: false, redraw: false } }
+
+pub fn Output.wants_redraw(mut o: Output) -> bool { std.mem.replace(mut o.redraw, false) }
+
+pub fn Output.ready(o: Output) -> bool { !o.busy }
+
+fn announce(dom: Dom, mode: str, reason: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    dom.words(.Signal, mode)?
+    dom.words(.Color, "$mode · $reason")?
+    dom.at(.Signal).set(.title, text(reason))?
+}
+
+@overflow(wrap)
+pub fn Output.release(mut o: Output) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    o.token += 1
+    o.phase = .Off
+    o.busy = false
+    o.screen.close(o.gl)?
+}
+
+fn Output.fallback(mut o: Output, dom: Dom, reason: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    o.release()?
+    announce(dom, "SDR", reason)?
+    o.redraw = true
+}
+
+@derive(Copy)
+pub struct Wish { pub high: bool, pub reduced: bool, pub enabled: bool }
+
+fn refusal(gl: Gl, wish: Wish) -> Option<str> needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if !wish.enabled { return .Some("Extended output is disabled.") }
+    if wish.reduced { return .Some("Reduced graphics mode uses SDR.") }
+    if !wish.high { return .Some("The browser reports a standard dynamic range display.") }
+    if !gl.has_float_color()? { return .Some("Floating-point color is unavailable.") }
+    .None
+}
+
+pub fn Output.select(mut o: Output, dom: Dom, wish: Wish) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    o.release()?
+    if refusal(o.gl, wish)? is .Some(reason) { return o.fallback(dom, reason)? }
+    announce(dom, "SDR", "Checking extended color support.")?
+    o.redraw = true
+    o.phase = .Asking
+    o.ask() catch { aion.wasm.Thrown { error } => o.fallback(dom, aion.wasm.Thrown { error }.reason())? }
+}
+
+fn Output.ask(o: Output) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let gpu = aion.wasm.GLOBAL.get(.navigator)?.get(.gpu)?
+    if gpu.is_none() { fail aion.wasm.thrown("WebGPU unavailable for extended output") }
+    settle(gpu.call(.requestAdapter, [])?, .Adapter, .Refused, o.token)?
+}
+
+pub fn Output.event(mut o: Output, dom: Dom, topic: Topic, token: u32, value: aion.wasm.Ref) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if token != o.token {
+        if topic is .Device { let _ = value.call(.destroy, [])? }
+        return
+    }
+    o.advance(dom, topic, value) catch { aion.wasm.Thrown { error } => o.fallback(dom, aion.wasm.Thrown { error }.reason())? }
+}
+
+fn Output.advance(mut o: Output, dom: Dom, topic: Topic, value: aion.wasm.Ref) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    match topic {
+        .Adapter => {
+            if value.is_none() { fail aion.wasm.thrown("No WebGPU display adapter") }
+            settle(value.call(.requestDevice, [])?, .Device, .Refused, o.token)?
+        }
+        .Device => o.screen.open(dom, value)?
+        .Refused => fail aion.wasm.Thrown { error: value }
+        .Retired => {
+            let message = value.get(.message)?.text()
+            fail aion.wasm.thrown(if message == "" { "display device lost" } else { message })
+        }
+        .Faulted => fail aion.wasm.Thrown { error: value.get(.error)? }
+        .Presented => o.busy = false
+        _ => {}
+    }
+    if !o.screen.is_open() { return }
+    match topic {
+        .Device => o.screen.negotiate(o.token)?
+        .Pipeline => o.screen.prove(o.gl, value, o.token)?
+        .Surface => {
+            let words: [u8; 256] = [0; 256]
+            o.screen.words(mut words)?
+            o.screen.proved = o.screen.matches_surface(words)
+            o.screen.settled(.Checked, o.token)?
+        }
+        .Checked => {
+            if !value.is_none() { fail aion.wasm.Thrown { error: value } }
+            if !o.screen.proved { fail aion.wasm.thrown("Surface failed extended-range readback") }
+            o.screen.try_copy(o.gl, dom, o.token)?
+        }
+        .Copied => {
+            let words: [u8; 512] = [0; 512]
+            o.screen.words(mut words)?
+            if !matches_row(words, BRIGHT) || !matches_row(words[ROW..], DIM) {
+                fail aion.wasm.thrown("Float copy failed range, gamma or orientation probe")
+            }
+            o.screen.end_trial()?
+            o.screen.settled(.CopyChecked, o.token)?
+        }
+        .CopyChecked => {
+            if !value.is_none() { fail aion.wasm.Thrown { error: value } }
+            o.screen.canvas.set(.hidden, flag(true))?
+            attribute(o.screen.canvas, "aria-hidden", "true")?
+            let _ = dom.at(.World).call(.after, [.Of(o.screen.canvas)])?
+            o.phase = .Live(true)
+            o.redraw = true
+        }
+        _ => {}
+    }
+}
+
+pub fn Output.present(mut o: Output, dom: Dom, mut r: Renderer, frame: aion.scene.Frame, width: f64, height: f64) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let .Live(hidden) = o.phase else { return r.draw(frame, width, height, false)? }
+    o.extend(dom, mut r, frame, width, height, hidden) catch {
+        aion.wasm.Thrown { error } => {
+            o.fallback(dom, aion.wasm.Thrown { error }.reason())?
+            r.draw(frame, width, height, false)?
+        }
+    }
+}
+
+fn Output.extend(mut o: Output, dom: Dom, mut r: Renderer, frame: aion.scene.Frame, width: f64, height: f64, hidden: bool) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    o.screen.prepare(o.gl, width, height)?
+    r.draw(frame, width, height, true)?
+    o.screen.show(o.gl, width, height, o.token)?
+    o.busy = true
+    if hidden {
+        o.screen.canvas.set(.hidden, flag(false))?
+        o.phase = .Live(false)
+        announce(dom, "HDR", "Extended WebGPU output with linear color transfer.")?
+    }
+}

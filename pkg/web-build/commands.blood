@@ -1,0 +1,121 @@
+namespace aion.web.build
+
+const USAGE: str = "aionios web build [--dev] [--project DIR] [--out DIR]"
+const HELP: str = "Package the project's portable scene as a static website outside the game repository."
+const TARGET: str = "wasm32-unknown-unknown"
+
+@derive(cli.Command)
+enum Web {
+    Build {
+        dev: bool
+        @cli.Command(default: ".", value_name: "DIR")
+        project: str
+        @cli.Command(value_name: "DIR")
+        out: Option<str>
+    }
+}
+
+priv fn blood(folder: str, args: [str]) needs { std.sys.Process } fails { aion.project.Refused, std.sys.IoError } {
+    let ran = std.sys.Process.run_status(std.sys.Command {
+        program: "blood",
+        args: [a.clone() for a in args],
+        cwd: folder.clone(),
+        stdout: .Capture,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    })?
+    if ran.status != .Code(0) { fail refuse("web build failed. ${ran.stdout.trim()}") }
+}
+
+priv fn cache(root: str, app_id: str) -> str needs { std.sys.Env } fails { aion.project.Refused } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(folder) if folder.starts_with("/") => folder
+        _ => "${std.sys.Env.var("HOME") ?? fail refuse("cannot find a cache directory")}/.cache"
+    }
+    "$base/aionios/web/$app_id-${std.text.fmt_hex_u64(std.hash.xxh64(root, 0), 16)}"
+}
+
+priv fn bake(source: str) -> str needs { std.sys.Fs } fails { aion.project.Refused, std.sys.IoError } {
+    let wants: Vec<aion.shade.Want> = [.Text(.Glsl, name.clone()) for name in aion.web.page.GLSL]
+    for name in aion.web.page.WGSL { wants.push(.Text(.Wgsl, name.clone())) }
+    try {
+        let folder = aion.bake.folder(std.sys.Fs.read_text("$source/$LOCK")?, "aion.shaders")?
+        aion.bake.read(["$source/$folder"])?.bake(PLAYER, wants)?
+    } catch {
+        aion.shade.Error { path, line, column, message } => fail refuse(aion.shade.Error { path, line, column, message }.text())
+        std.NotFound => fail refuse("the engine's shaders are not in package.lock")
+        std.Malformed { .. } => fail refuse("an engine shader is not UTF-8")
+        _ => ?
+    }
+}
+
+priv fn Game.compile(game: Game, root: str, work: str, pin: str, build: aion.build.scan.Build) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { aion.project.Refused, std.sys.IoError }
+{
+    let source = "$work/$SOURCE"
+    let wrapper = "$source/$FOLDER"
+    std.sys.Fs.make_dir_all(wrapper)?
+    let lock = relock(root, work)?
+    let engine = Engine.locked(lock) catch { std.NotFound => fail refuse("the project's package.lock has no aion.scene") }
+    if engine.commit != pin { fail refuse("package.lock takes Aionios ${engine.commit}, but the toolchain is $pin") }
+    mirror(root, source)?
+    let members = std.sys.Fs.read_text("$root/$WORKSPACE") catch { _ => fail refuse("the project needs a workspace.blood") }
+    update("$source/$WORKSPACE", std.bytes.of_str(workspace(members)?))?
+    update("$wrapper/package.blood", std.bytes.of_str(manifest(game, engine, build)))?
+    update("$wrapper/player.blood", std.bytes.of_str(player(game, build)))?
+    blood(source, ["pkg", "lock"])?
+    update("$wrapper/baked.blood", std.bytes.of_str(bake(source)?))?
+    let module = "$work/game.wasm"
+    blood(source, ["build", PLAYER, "--target", TARGET, "--emit", "cdylib", "--release", "-o", module.clone()])?
+    module
+}
+
+pub fn build(start: str, out: Option<str>, pin: str, kind: aion.build.scan.Build) -> str
+    needs { aion.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { aion.project.Refused, std.sys.IoError }
+{
+    let project = aion.project.Project.discover(start, pin)?
+    if pin.len() != 40 || !std.bytes.of_str(pin).all({ c => std.enc.hex_nibble(c).is_some() }) { fail refuse("use a pinned Aionios toolchain") }
+    let game: Game = project.module("web")?
+    game.check()?
+    let work = std.sys.Fs.resolve(cache(project.root, game.app_id)?)?
+    if within(work, project.root) { fail refuse("the browser cache must be outside the game project") }
+    std.sys.Fs.make_dir_all(work)?
+    std.sys.Fs.with_lock("$work/build.lock", .Exclusive) {
+        let asked = out ?? "$work/${if kind is .Dev { "dev" } else { "player" }}"
+        let place = destination(project.root, work, std.path.join(std.sys.Fs.resolve(".")?, asked))?
+        let module = game.compile(project.root, work, pin, kind)?
+        Release { game, root: project.root, module, build: kind }.publish(place)?
+        place
+    }?
+}
+
+priv fn print(text: str) -> u8 needs { std.sys.Stdio } {
+    let printed = try std.sys.Stdio.write_out("$text\n")
+    if printed.is_ok() { 0 } else { 1 }
+}
+
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("aionios web: $reason")
+    1
+}
+
+priv fn attempt(args: Vec<str>, engine: str) -> str
+    needs { aion.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { aion.project.Refused, std.sys.IoError }
+{
+    let Web.Build { dev, project, out } = cli.parse<Web>(args) catch { _ => fail refuse("Usage: $USAGE") }
+    build(project, out, engine, if dev { .Dev } else { .Production })?
+}
+
+pub fn run(args: Vec<str>, engine: str) -> u8 needs { aion.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.any({ word => word == "-h" || word == "--help" }) { return print("$USAGE\n$HELP") }
+    let made = try {
+        attempt(args, engine) catch {
+            aion.project.Refused { reason } => return complain(reason)
+            _ => ?
+        }
+    } catch { broken => return complain("$broken") }
+    print(made)
+}

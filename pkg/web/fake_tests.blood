@@ -1,0 +1,596 @@
+namespace aion.web
+
+@derive(Eq, Show)
+enum Value {
+    Nil
+    Num(f64)
+    Text(str)
+    Bytes(Vec<u8>)
+    Thing(u64)
+    Listener { topic: u32, detail: u32 }
+}
+
+struct Raised { error: Value }
+
+struct Thing {
+    class: str
+    fields: Map<str, Value>
+    items: Vec<Value>
+}
+
+struct Job { listener: Value, value: Value }
+
+struct Call { ticket: f64, listener: Value }
+
+struct World {
+    things: Vec<Thing>
+    held: Vec<Value>
+    spare: Vec<u64>
+    lent: Vec<Value>
+    jobs: Vec<Job>
+    calls: Vec<Call>
+    issued: f64
+    clock: f64
+    log: Vec<str>
+    unknown: Vec<str>
+    drawn: Vec<str>
+    delayed: Vec<str>
+}
+
+priv const REFLECT: u64 = 0
+priv const WINDOW: u64 = 1
+
+fn World.new() -> World {
+    let w = World {
+        things: [],
+        held: [.Nil],
+        spare: [],
+        lent: [],
+        jobs: [],
+        calls: [],
+        issued: 0.0,
+        clock: 1.0,
+        log: [],
+        unknown: [],
+        drawn: [],
+        delayed: [],
+    }
+    for class in ["Reflect", "Window", "Object", "Array"] {
+        let made = w.make(class, [])
+        w.held.push(made)
+    }
+    let window = Value.Thing(WINDOW)
+    w.put(window, "document", w.make("Document", [("fullscreenEnabled", .Num(1.0)), ("title", .Text("Play"))]))
+    w.put(window, "performance", w.make("Performance", []))
+    w.put(window, "navigator", w.make("Navigator", []))
+    w.put(window, "location", w.make("Location", [("search", .Text(""))]))
+    w.put(window, "localStorage", w.make("Storage", []))
+    w.put(window, "URL", w.make("UrlClass", []))
+    w.put(window, "devicePixelRatio", .Num(1.0))
+    for class in ["AudioContext", "Blob", "IntersectionObserver", "ResizeObserver", "Option", "URLSearchParams"] {
+        w.put(window, class, w.make("Class", [("name", .Text(class.clone()))]))
+    }
+    let root = w.make("Element", [("clientWidth", .Num(1280.0))])
+    let body = w.make("Element", [])
+    let document = w.get(window, "document")
+    w.put(document, "documentElement", root)
+    w.put(document, "body", body)
+    for id in aion.web.page.Id.values() {
+        let node = w.element(id.name())
+        w.put(document, "node ${id.name()}", node)
+    }
+    w
+}
+
+fn World.make(mut w: World, class: str, fields: [(str, Value)]) -> Value {
+    let map: Map<str, Value> = Map.new()
+    for (name, value) in fields { let _ = map.put(name.clone(), value.clone()) }
+    w.things.push(Thing { class: class.clone(), fields: map, items: [] })
+    .Thing(w.things.len() - 1)
+}
+
+fn World.get(w: World, of: Value, name: str) -> Value {
+    let .Thing(i) = of else { return .Nil }
+    let index: Option<u64> = try std.text.parse_u64(name)
+    if index is .Some(at) { return w.things[i].items.get_cloned(at) ?? .Nil }
+    if name == "length" && w.things[i].class == "Array" { return .Num(w.things[i].items.len().to_f64()) }
+    w.things[i].fields.get_cloned(name) ?? .Nil
+}
+
+fn World.put(mut w: World, of: Value, name: str, value: Value) {
+    let .Thing(i) = of else { return }
+    let _ = w.things[i].fields.put(name.clone(), value.clone())
+}
+
+fn World.number(w: World, of: Value, name: str) -> f64 { w.plain(w.get(of, name)) }
+
+fn World.plain(w: World, value: Value) -> f64 {
+    match value {
+        .Num(n) => n
+        .Text(text) => if text == "" { 0.0 } else { 1.0 }
+        _ => std.f64.NAN
+    }
+}
+
+fn World.class(w: World, of: Value) -> str {
+    match of {
+        .Thing(i) => w.things[i].class.clone()
+        .Text(_) => "Text"
+        .Nil => "Nil"
+        _ => "Primitive"
+    }
+}
+
+fn World.lend(mut w: World, value: Value) -> i32 {
+    if value is .Nil { return 0 }
+    w.lent.push(value.clone())
+    -w.lent.len().to_i32()
+}
+
+fn World.value(mut w: World, id: i32) -> Value {
+    if id >= 0 { return w.held.get_cloned(id.to_u64()) ?? w.stale() }
+    w.lent.get_cloned((-1 - id).to_u64()) ?? w.stale()
+}
+
+fn World.stale(mut w: World) -> Value {
+    w.unknown.push("a value outlived its event")
+    .Nil
+}
+
+fn World.error(mut w: World, message: str) -> Raised { Raised { error: w.make("Error", [("message", .Text(message.clone()))]) } }
+
+fn World.promise(mut w: World, source: str, value: Value) -> Value {
+    w.make("Promise", [("source", .Text(source.clone())), ("value", value.clone())])
+}
+
+fn World.refusal(mut w: World, source: str, reason: str) -> Value {
+    let error = w.error(reason).error
+    w.make("Promise", [("source", .Text(source.clone())), ("value", error), ("broken", .Num(1.0))])
+}
+
+fn World.react(mut w: World, promise: Value, kept: Value, broken: Value) {
+    let source = w.get(promise, "source")
+    if source is .Text(name) && w.delayed.contains(name) {
+        w.put(promise, "kept", kept)
+        w.put(promise, "refused", broken)
+        return
+    }
+    let listener = if w.get(promise, "broken") is .Nil { kept } else { broken }
+    if !(listener is .Nil) { w.jobs.push(Job { listener: listener.clone(), value: w.get(promise, "value") }) }
+}
+
+fn World.settle(mut w: World, source: str, broken: Value) {
+    for i in 0..w.things.len() {
+        let promise = Value.Thing(i)
+        if w.things[i].class != "Promise" || w.get(promise, "source") != .Text(source.clone()) || w.get(promise, "kept") is .Nil { continue }
+        let job = if broken is .Nil {
+            Job { listener: w.get(promise, "kept"), value: w.get(promise, "value") }
+        } else {
+            Job { listener: w.get(promise, "refused"), value: broken.clone() }
+        }
+        w.put(promise, "kept", .Nil)
+        w.jobs.push(job)
+    }
+}
+
+fn World.invoke(mut w: World, on: Value, name: str, args: [Value]) -> Value fails { Raised } {
+    match w.class(on) {
+        "Reflect" => w.reflect(name, args)?
+        "Object" => w.object(name, args)?
+        "Array" => if name == "of" {
+            let list = w.make("Array", [])
+            w.fill(list, args)
+            list
+        } else {
+            w.strange(on, name)?
+        }
+        "Window" => w.window(on, name, args)?
+        "Document" | "Element" | "ClassList" | "Event" => w.page(on, name, args)?
+        "Audio" | "Gain" | "Voice" | "Param" => w.audio(on, name, args)?
+        "WebGL" => w.webgl(on, name, args)?
+        "Gpu" | "Adapter" | "Device" | "Queue" | "Screen" | "Encoder" | "Pass" | "GpuBuffer" | "GpuTexture" | "Pipeline" => w.webgpu(on, name, args)?
+        _ => w.other(on, name, args)?
+    }
+}
+
+fn World.strange(mut w: World, on: Value, name: str) -> Value fails { Raised } {
+    let what = "${w.class(on)}.$name is unknown"
+    w.unknown.push(what.clone())
+    fail w.error(what)
+}
+
+fn World.fill(mut w: World, of: Value, items: [Value]) {
+    if of is .Thing(i) { w.things[i].items = [item.clone() for item in items] }
+}
+
+fn World.items(w: World, of: Value) -> Vec<Value> {
+    let .Thing(i) = of else { return [] }
+    w.things[i].items.clone()
+}
+
+fn words(value: Value) -> str {
+    match value {
+        .Text(text) => text.clone()
+        .Num(n) => if n == n.round() { "${n.to_i64()}" } else { "$n" }
+        _ => ""
+    }
+}
+
+fn World.reflect(mut w: World, name: str, args: [Value]) -> Value fails { Raised } {
+    match name {
+        "get" => {
+            if !(args[0] is .Thing(_)) { fail w.error("Reflect.get called on non-object") }
+            let traps = w.get(args[0], "throws")
+            if traps is .Text(key) && key == words(args[1]) { fail w.error("$key is blocked") }
+            w.get(args[0], words(args[1]))
+        }
+        "set" => {
+            if !(args[0] is .Thing(_)) { fail w.error("Reflect.set called on non-object") }
+            w.put(args[0], words(args[1]), args[2])
+            .Num(1.0)
+        }
+        "construct" => w.construct(words(w.get(args[0], "name")), w.items(args[1]))?
+        _ => w.strange(.Thing(REFLECT), name)?
+    }
+}
+
+fn World.object(mut w: World, name: str, args: [Value]) -> Value fails { Raised } {
+    match name {
+        "fromEntries" => w.make("Record", [])
+        "is" => .Num(if args[0] == args[1] { 1.0 } else { 0.0 })
+        _ => w.strange(.Thing(2), name)?
+    }
+}
+
+fn World.construct(mut w: World, class: str, args: [Value]) -> Value fails { Raised } {
+    match class {
+        "Blob" => {
+            let part = w.get(args[0], "0")
+            w.make("Blob", [("part", part), ("type", w.get(args[1], "type"))])
+        }
+        "Option" => w.make("Element", [("tag", .Text("option")), ("textContent", args[0].clone()), ("value", args[1].clone())])
+        "URLSearchParams" => w.make("Query", [("text", args[0].clone())])
+        "IntersectionObserver" | "ResizeObserver" => {
+            let seen = w.make("Observer", [("listener", args[0].clone())])
+            w.put(.Thing(WINDOW), "made $class", seen)
+            seen
+        }
+        "AudioContext" => {
+            if w.get(.Thing(WINDOW), "soundless") is .Num(_) { fail w.error("no audio device") }
+            w.make("Audio", [("currentTime", .Num(1.0)), ("destination", w.make("Gain", []))])
+        }
+        _ => w.strange(.Text(class.clone()), "constructor")?
+    }
+}
+
+fn World.window(mut w: World, on: Value, name: str, args: [Value]) -> Value fails { Raised } {
+    match name {
+        "requestAnimationFrame" => {
+            w.issued += 1.0
+            w.calls.push(Call { ticket: w.issued, listener: args[0].clone() })
+            .Num(w.issued)
+        }
+        "cancelAnimationFrame" => {
+            let ticket = w.plain(args[0])
+            w.calls.retain { call => call.ticket != ticket }
+            .Nil
+        }
+        "matchMedia" => {
+            let query = words(args[0])
+            let old = w.get(on, query)
+            if old is .Thing(_) { return old }
+            let made = w.make("Media", [("query", .Text(query.clone())), ("matches", .Num(0.0))])
+            w.put(on, query, made)
+            made
+        }
+        "fetch" => {
+            w.log.push("fetch ${words(args[0])}")
+            let file = w.get(on, words(args[0]))
+            let ok = file is .Bytes(_)
+            let answer = w.make("Answer", [("ok", .Num(if ok { 1.0 } else { 0.0 })), ("status", .Num(if ok { 200.0 } else { 404.0 })), ("body", file.clone())])
+            w.promise("fetch", answer)
+        }
+        "createImageBitmap" => {
+            let (width, height) = (w.get(args[1], "resizeWidth"), w.get(args[1], "resizeHeight"))
+            w.log.push("decode ${words(w.get(args[1], "premultiplyAlpha"))} ${words(w.get(args[1], "colorSpaceConversion"))} ${words(width)}x${words(height)}")
+            let bitmap = if width is .Nil {
+                w.make("Bitmap", [("width", w.get(on, "image width")), ("height", w.get(on, "image height"))])
+            } else {
+                w.make("Bitmap", [("width", width.clone()), ("height", height.clone())])
+            }
+            w.promise("createImageBitmap", bitmap)
+        }
+        _ => w.strange(on, name)?
+    }
+}
+
+fn World.other(mut w: World, on: Value, name: str, args: [Value]) -> Value fails { Raised } {
+    match "${w.class(on)}.$name" {
+        "Performance.now" => .Num(w.clock)
+        "Promise.then" => {
+            w.react(on, args[0], if args.len() > 1 { args[1] } else { .Nil })
+            .Nil
+        }
+        "Answer.arrayBuffer" => w.promise("arrayBuffer", w.get(on, "body"))
+        "Bitmap.close" => {
+            w.log.push("close bitmap")
+            .Nil
+        }
+        "Query.get" => {
+            let query = words(w.get(on, "text"))
+            let key = "?${words(args[0])}="
+            if query.starts_with(key) { .Text(query[key.len()..].clone()) } else { .Nil }
+        }
+        "Storage.getItem" => w.get(on, "key ${words(args[0])}")
+        "Storage.setItem" => {
+            if w.get(on, "full") is .Num(_) { fail w.error("the storage is full") }
+            w.log.push("save ${words(args[0])}=${words(args[1])}")
+            w.put(on, "key ${words(args[0])}", args[1])
+            .Nil
+        }
+        "UrlClass.createObjectURL" => {
+            w.log.push("offer ${words(w.get(args[0], "type"))} ${shown(w.get(args[0], "part"))}")
+            .Text("blob:1")
+        }
+        "UrlClass.revokeObjectURL" => {
+            w.log.push("revoke ${words(args[0])}")
+            .Nil
+        }
+        "Observer.observe" | "Lose.loseContext" => .Nil
+        "Media.addEventListener" => {
+            w.put(on, words(args[0]), args[1])
+            .Nil
+        }
+        "Navigator.getGamepads" => {
+            if w.get(on, "denied") is .Num(_) { fail w.error("Denied") }
+            w.get(on, "pads")
+        }
+        "Text.concat" => .Text("${words(on)}${words(args[0])}${words(args[1])}")
+        _ => w.strange(on, name)?
+    }
+}
+
+fn shown(value: Value) -> str {
+    let .Bytes(bytes) = value else { return words(value) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn World.page(mut w: World, on: Value, name: str, args: [Value]) -> Value fails { Raised } {
+    match name {
+        "getElementById" => w.get(on, "node ${words(args[0])}")
+        "createElement" => w.element(words(args[0]))
+        "setAttribute" => {
+            w.put(on, words(args[0]), args[1])
+            .Nil
+        }
+        "addEventListener" => {
+            w.put(on, words(args[0]), args[1])
+            .Nil
+        }
+        "append" | "prepend" | "after" | "add" => {
+            if w.class(on) == "ClassList" {
+                w.put(on, words(args[0]), .Num(1.0))
+                return .Nil
+            }
+            let items = w.items(on)
+            for item in args { items.push(item.clone()) }
+            w.fill(on, items)
+            .Nil
+        }
+        "remove" => {
+            if w.class(on) == "ClassList" { w.put(on, words(args[0]), .Nil) } else { w.put(on, "gone", .Num(1.0)) }
+            .Nil
+        }
+        "replaceChildren" => {
+            w.fill(on, args)
+            .Nil
+        }
+        "focus" | "click" => {
+            w.log.push(name.clone())
+            .Nil
+        }
+        "showModal" | "close" => {
+            w.put(on, "open", .Num(if name == "close" { 0.0 } else { 1.0 }))
+            .Nil
+        }
+        "closest" => w.get(on, "button around")
+        "preventDefault" => {
+            w.put(on, "prevented", .Num(1.0))
+            .Nil
+        }
+        "setPointerCapture" => {
+            if w.get(on, "uncapturable") is .Num(_) { fail w.error("no such pointer") }
+            w.put(on, "capture", args[0])
+            .Nil
+        }
+        "hasPointerCapture" => .Num(if w.get(on, "capture") == args[0] { 1.0 } else { 0.0 })
+        "releasePointerCapture" => {
+            w.put(on, "capture", .Nil)
+            .Nil
+        }
+        "getBoundingClientRect" => w.make("Record", [("width", .Num(12.0 + 6.0 * widest(words(w.get(on, "textContent")))))])
+        "requestFullscreen" => {
+            if w.get(on, "denied") is .Num(_) { return w.refusal(name, "not allowed") }
+            w.put(w.get(.Thing(WINDOW), "document"), "fullscreenElement", on)
+            w.promise(name, .Nil)
+        }
+        "exitFullscreen" => {
+            w.put(on, "fullscreenElement", .Nil)
+            w.promise(name, .Nil)
+        }
+        "getContext" => w.context(on, words(args[0]))
+        _ => w.strange(on, name)?
+    }
+}
+
+fn widest(text: str) -> f64 {
+    let most: u64 = 0
+    for row in std.text.split(text, "\n") {
+        let count: u64 = 0
+        for _ in row.chars() { count += 1 }
+        if count > most { most = count }
+    }
+    most.to_f64()
+}
+
+fn World.element(mut w: World, name: str) -> Value {
+    let node = w.make("Element", [("name", .Text(name.clone())), ("clientWidth", .Num(640.0)), ("clientHeight", .Num(360.0)), ("offsetTop", .Num(10.0)), ("offsetHeight", .Num(44.0))])
+    w.put(node, "classList", w.make("ClassList", []))
+    w.put(node, "dataset", w.make("Record", []))
+    w.put(node, "requestFullscreen", .Text("method"))
+    w.put(node, "closest", .Text("method"))
+    if name == "hdr" { w.put(node, "checked", .Num(1.0)) }
+    if name == "details" { w.put(node, "open", .Num(0.0)) }
+    if name == "button" { w.put(node, "firstChild", w.make("Element", [])) }
+    node
+}
+
+fn World.context(mut w: World, canvas: Value, kind: str) -> Value {
+    let old = w.get(canvas, "context")
+    if old is .Thing(_) { return old }
+    let main = w.get(canvas, "name") == .Text("world")
+    let made = match kind {
+        "webgl2" => {
+            let refused = w.get(.Thing(WINDOW), if main { "no webgl" } else { "no probe" })
+            if refused is .Num(_) { return .Nil }
+            w.webgl_context(canvas)
+        }
+        _ => {
+            if w.get(.Thing(WINDOW), "no webgpu canvas") is .Num(_) { return .Nil }
+            w.make("Screen", [("getConfiguration", .Text("method"))])
+        }
+    }
+    w.put(canvas, "context", made)
+    made
+}
+
+fn World.audio(mut w: World, on: Value, name: str, _args: [Value]) -> Value fails { Raised } {
+    match name {
+        "resume" => if w.get(.Thing(WINDOW), "sound denied") is .Num(_) { w.refusal(name, "denied") } else { w.promise(name, .Nil) }
+        "createGain" => w.make("Gain", [("gain", w.make("Param", []))])
+        "createOscillator" => w.make("Voice", [("frequency", w.make("Param", []))])
+        "connect" => .Nil
+        "disconnect" | "start" | "stop" => {
+            w.log.push("sound $name")
+            .Nil
+        }
+        "setValueAtTime" | "linearRampToValueAtTime" => .Nil
+        _ => w.strange(on, name)?
+    }
+}
+
+service Desk {
+    fn enter(value: Value) -> i32
+    fn value(id: i32) -> Value
+    fn job() -> Option<Job>
+    fn frame(clock: f64) -> Option<Value>
+    fn frames() -> u64
+    fn get(of: Value, name: str) -> Value
+    fn put(of: Value, name: str, value: Value)
+    fn make(class: str, fields: [(str, Value)]) -> Value
+    fn items(of: Value) -> Vec<Value>
+    fn fill(of: Value, items: [Value])
+    fn settle(source: str, broken: Value)
+    fn delay(source: str)
+    fn log() -> Vec<str>
+    fn drawn() -> Vec<str>
+    fn unknown() -> Vec<str>
+    fn held() -> u64
+}
+
+layer Fake: aion.wasm.Browser, Desk {
+    let shelf: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World.new())
+    fn text(text: str) -> aion.wasm.Ref { shelf.with_mutex() { mut w => aion.wasm.Ref { id: w.lend(.Text(text.clone())) } } }
+    fn bytes(block: aion.wasm.Block) -> aion.wasm.Ref { shelf.with_mutex() { mut w => aion.wasm.Ref { id: w.lend(.Bytes(flat(block))) } } }
+    fn call(on: aion.wasm.Ref, name: aion.wasm.Name, args: [aion.wasm.Arg]) -> aion.wasm.Ref fails { aion.wasm.Thrown } {
+        let answer = shelf.with_mutex() { mut w =>
+            let values: Vec<Value> = []
+            for arg in args {
+                values.push(match arg {
+                    .Num(n) => .Num(n)
+                    .Of(r) => w.value(r.id)
+                    .Word(word) => .Text(spelling(word))
+                })
+            }
+            let target = w.value(on.id)
+            let outcome = try w.invoke(target, spelling(name), values)
+            match outcome {
+                .Ok(value) => (w.lend(value), true)
+                .Err(raised) => (w.lend(raised.error), false)
+            }
+        }
+        let (id, fine) = answer
+        if !fine { fail aion.wasm.Thrown { error: aion.wasm.Ref { id } } }
+        aion.wasm.Ref { id }
+    }
+    fn number(value: aion.wasm.Ref) -> f64 { shelf.with_mutex() { mut w => w.plain(w.value(value.id)) } }
+    fn read(value: aion.wasm.Ref, mut into: [u8]) -> u64 {
+        let held = shelf.with_mutex() { mut w => w.value(value.id) }
+        let bytes = match held {
+            .Text(text) => std.bytes.of_str(text)
+            .Bytes(bytes) => bytes
+            _ => []
+        }
+        if bytes.len() <= into.len() {
+            for i in 0..bytes.len() { into[i] = bytes[i] }
+        }
+        bytes.len()
+    }
+    fn keep(value: aion.wasm.Ref) -> aion.wasm.Ref {
+        shelf.with_mutex() { mut w =>
+            let kept = w.value(value.id)
+            let at = w.spare.pop() catch {
+                std.NotFound { .. } => {
+                    w.held.push(.Nil)
+                    w.held.len() - 1
+                }
+            }
+            w.held[at] = kept
+            aion.wasm.Ref { id: at.to_i32() }
+        }
+    }
+    fn free(value: aion.wasm.Ref) {
+        shelf.with_mutex() { mut w =>
+            if value.id <= 4 || w.spare.contains(value.id.to_u64()) { w.unknown.push("freed ${value.id} twice") }
+            w.spare.push(value.id.to_u64())
+        }
+    }
+    fn listen(topic: u32, detail: u32) -> aion.wasm.Ref { shelf.with_mutex() { mut w => aion.wasm.Ref { id: w.lend(.Listener { topic, detail }) } } }
+    fn enter(value: Value) -> i32 {
+        shelf.with_mutex() { mut w =>
+            w.lent.clear()
+            w.lend(value)
+        }
+    }
+    fn value(id: i32) -> Value { shelf.with_mutex() { mut w => w.value(id) } }
+    fn job() -> Option<Job> {
+        shelf.with_mutex() { mut w =>
+            let next: Option<Job> = try w.jobs.remove(0)
+            next
+        }
+    }
+    fn frame(clock: f64) -> Option<Value> {
+        shelf.with_mutex() { mut w =>
+            w.clock = clock
+            let next: Option<Call> = try w.calls.remove(0)
+            next.map { move call => call.listener }
+        }
+    }
+    fn frames() -> u64 { shelf.with_mutex() { mut w => w.calls.len() } }
+    fn get(of: Value, name: str) -> Value { shelf.with_mutex() { mut w => w.get(of, name) } }
+    fn put(of: Value, name: str, value: Value) { shelf.with_mutex() { mut w => w.put(of, name, value) } }
+    fn make(class: str, fields: [(str, Value)]) -> Value { shelf.with_mutex() { mut w => w.make(class, fields) } }
+    fn items(of: Value) -> Vec<Value> { shelf.with_mutex() { mut w => w.items(of) } }
+    fn fill(of: Value, items: [Value]) { shelf.with_mutex() { mut w => w.fill(of, items) } }
+    fn settle(source: str, broken: Value) { shelf.with_mutex() { mut w => w.settle(source, broken) } }
+    fn delay(source: str) { shelf.with_mutex() { mut w => w.delayed.push(source.clone()) } }
+    fn log() -> Vec<str> { shelf.with_mutex() { mut w => std.mem.take(mut w.log) } }
+    fn drawn() -> Vec<str> { shelf.with_mutex() { mut w => std.mem.take(mut w.drawn) } }
+    fn unknown() -> Vec<str> { shelf.with_mutex() { mut w => w.unknown.clone() } }
+    fn held() -> u64 { shelf.with_mutex() { mut w => w.held.len() - w.spare.len() } }
+}
+
+fn spelling(name: aion.wasm.Name) -> str {
+    let all = std.text.split(aion.wasm.Name.spelled(), " ")
+    all[name.index()].clone()
+}
