@@ -92,5 +92,6 @@ A turn waits for input, the display or a control connection, applies the input, 
 [aion.player.audio](../pkg/player-audio/mixer.blood) turns the tones of a scene's events into 48 kHz samples. The same ticks give the same samples on every system, and a movie's sound track comes from the same mixer.
 
 - On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
+- A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
 - On Linux, the thread that advances the scene also writes to ALSA's `default` device, which never makes it wait. Samples that do not fit stay in a queue of 24 blocks until the next tick. An underrun is recovered once. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
 - Without a working device the player prints the reason once and goes on without sound.
