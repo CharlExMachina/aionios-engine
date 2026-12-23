@@ -58,6 +58,62 @@ test "products and quotients round half to even" {
     assert Fx.HALF.neg()?.div(e)? == Fx.MIN
 }
 
+fn mirrored(negative: Result<Fx, Error>, positive: Result<Fx, Error>) -> bool {
+    match positive {
+        .Ok(p) => match negative {
+            .Ok(n) => (try p.neg()) == .Ok(n),
+            .Err(_) => false,
+        },
+        .Err(_) => negative.is_err() || negative == .Ok(Fx.MIN),
+    }
+}
+
+test "products and quotients are symmetric about zero" {
+    let samples: [i64; 8] = [1, 2, 3, 7, 1 << 31, 3 << 31, 123_456_789_012, 9_876_543_210]
+    let quotients: u64 = 0
+    for a in samples {
+        for b in samples {
+            let (pa, pb) = (Fx.from_raw(a), Fx.from_raw(b))
+            let (na, nb) = (Fx.from_raw(-a), Fx.from_raw(-b))
+            let product = try pa.mul(pb)
+            assert mirrored(try na.mul(pb), product)
+            assert (try na.mul(nb)) == product
+            let quotient = try pa.div(pb)
+            if quotient.is_ok() { quotients += 1 }
+            assert mirrored(try na.div(pb), quotient)
+            assert mirrored(try pa.div(nb), quotient)
+            assert (try na.div(nb)) == quotient
+            assert (try pa.mul_div(-7, 3)) == (try na.mul_div(7, 3))
+        }
+    }
+    assert quotients > 40
+}
+
+test "every division rounds halves to even on both sides of zero" {
+    let table: [(i64, i64, i64); 13] = [
+        (1, 2, 0), (3, 2, 2), (5, 2, 2), (7, 2, 4), (-1, 2, 0), (-3, 2, -2), (-5, 2, -2), (5, -2, -2), (-5, -2, 2),
+        (7, 3, 2), (8, 3, 3), (-8, 3, -3), (0, 9, 0),
+    ]
+    for (n, d, q) in table { assert scale_ratio(n, 1, d)? == q }
+    for n in -4100i64..4100 {
+        for bits in 1i64..6 { assert Signed.product(n, 1 << (32 - bits)).round_q32()? == scale_ratio(n, 1, 1 << bits)? }
+    }
+    let halves: [(i64, i64); 4] = [(3 << 31, 2), (-(3 << 31), -2), (1 << 31, 0), (-(1 << 31), 0)]
+    for (n, q) in halves { assert Signed.product(n, 1).round_q32()? == q }
+}
+
+test "a quotient too wide for its type names its error" {
+    assert (try scale_ratio(1, 1, 0)) == .Err(.DivideByZero)
+    assert (try scale_ratio(std.i64.MIN, 1, -1)) == .Err(.Overflow)
+    assert scale_ratio(std.i64.MIN, 1, 1)? == std.i64.MIN
+    assert scale_ratio(std.i64.MAX, 1, 1)? == std.i64.MAX
+    assert (try Wide { hi: 0, lo: 1 }.div_round(0)) == .Err(.DivideByZero)
+    assert (try Wide.MAX.div_round(std.u64.MAX)) == .Err(.Overflow)
+    assert (try Wide { hi: 1, lo: std.u64.MAX }.div_round(2)) == .Err(.Overflow)
+    assert (try Wide { hi: 0, lo: std.u64.MAX }.div_round(std.u64.MAX)) == .Ok(1)
+    assert (try Wide { hi: 0, lo: std.u64.MAX }.div_round(2)) == .Ok(1 << 63)
+}
+
 test "arithmetic outside the range names its error" {
     let e = Fx.EPSILON
     assert refused(try Fx.ONE.div(Fx.ZERO), .DivideByZero)
@@ -81,8 +137,66 @@ test "roots are correctly rounded" {
     assert Fx.ZERO.sqrt()? == Fx.ZERO
     assert Fx.TWO.sqrt()?.raw() == 6_074_001_000
     assert Fx.hypot(Fx.from_int(3), Fx.from_int(-4))? == Fx.from_int(5)
+    for raw in [1i64, 2, 3, 1000, 1 << 20, 123_456_789, 98_765_432_109, std.i64.MAX] {
+        let twice = Fx.from_raw(raw).sqrt()?.raw().to_u64() * 2
+        let target = Wide { hi: raw.to_u64() >> 30, lo: raw.to_u64() << 34 }
+        assert Wide.product(twice - 1, twice - 1) <= target
+        assert target < Wide.product(twice + 1, twice + 1)
+    }
+    for n in 0u64..20_000 {
+        let distance = Wide { hi: 0, lo: n }.sqrt_round().lo.to_f64() - n.to_f64().sqrt()
+        assert distance.abs() <= 0.5
+    }
     assert Wide.MAX.sqrt_round() == Wide { hi: 1, lo: 0 }
     assert Wide { hi: 0, lo: std.u64.MAX }.sqrt_round() == Wide { hi: 0, lo: 1 << 32 }
+}
+
+@overflow(wrap)
+fn rounds_at_its_edges(root: u64) -> bool {
+    let square = Wide.product(root, root)
+    let own = Wide { hi: 0, lo: root }
+    let one = Wide { hi: 0, lo: 1 }
+    let below = square.wrapping_sub(own)
+    let above = square.wrapping_add(own)
+    let next = if root == std.u64.MAX { Wide { hi: 1, lo: 0 } } else { Wide { hi: 0, lo: root + 1 } }
+    below.sqrt_round() == Wide { hi: 0, lo: root - 1 }
+        && below.wrapping_add(one).sqrt_round() == own
+        && square.wrapping_sub(one).sqrt_round() == own
+        && square.sqrt_round() == own
+        && above.sqrt_round() == own
+        && above.wrapping_add(one).sqrt_round() == next
+}
+
+test "a root changes exactly between the squares of its neighbours" {
+    assert Wide { hi: 0, lo: 0 }.sqrt_round() == Wide { hi: 0, lo: 0 }
+    assert Wide { hi: 0, lo: 1 }.sqrt_round() == Wide { hi: 0, lo: 1 }
+    assert Wide { hi: 0, lo: 2 }.sqrt_round() == Wide { hi: 0, lo: 1 }
+    for bits in 2..64 {
+        let power: u64 = 1 << bits
+        for root in [power - 1, power, power + 1, power | (power - 1) / 3] {
+            assert rounds_at_its_edges(root)
+        }
+    }
+    for root in [std.u64.MAX, std.u64.MAX - 1, std.u64.MAX - 1024, std.u64.MAX - 2047, std.u64.MAX - 4096] {
+        assert rounds_at_its_edges(root)
+    }
+    let r = aion.math.samples.Rng { state: 11 }
+    for i in 0..100_000 {
+        let root = (r.next() >> (i & 63)) | 2
+        assert rounds_at_its_edges(root)
+    }
+}
+
+test "a long quotient rounds, overflows and names a zero divisor" {
+    let d: u64 = 0xffff_ffff_0000_0001
+    assert Wide { hi: 1, lo: 0 }.div_round(2)? == 1 << 63
+    assert Wide { hi: 1, lo: 1 }.div_round(2)? == 1 << 63
+    assert Wide { hi: 1, lo: 3 }.div_round(2)? == (1 << 63) + 2
+    assert Wide.product(d, d).div_round(d)? == d
+    assert (try Wide { hi: d - 1, lo: std.u64.MAX }.div_round(d)) is .Err(.Overflow)
+    assert (try Wide { hi: d, lo: 0 }.div_round(d)) is .Err(.Overflow)
+    assert (try Wide { hi: 1, lo: 0 }.div_round(0)) is .Err(.DivideByZero)
+    assert (try Wide { hi: 0, lo: 1 }.div_round(0)) is .Err(.DivideByZero)
 }
 
 test "clamp is the max of the min" {
@@ -128,6 +242,13 @@ test "lerp ends where it should and normalize gives unit vectors" {
     assert a.lerp(b, Fx.ONE)? == b
     assert vec("3", "0", "-4").normalize()? == vec("0.6", "0", "-0.8")
     assert (try Vec3.ZERO.normalize()).is_err()
+}
+
+test "a vector of length one normalizes to itself" {
+    for unit in [vec("1", "0", "0"), vec("0", "-1", "0"), vec("3", "0", "-4").normalize()?, vec("1", "2", "-2").normalize()?] {
+        assert unit.length()? == Fx.ONE
+        assert unit.normalize()? == unit
+    }
 }
 
 test "mirroring is exact" {

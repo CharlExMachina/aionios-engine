@@ -87,7 +87,7 @@ The [command tests](../pkg/profile/commands_tests.blood) give the commands a scr
 
 Only the macOS player needs [aion.metal](Metal.md). It drives Metal directly. Its AppKit window supplies the layer, focus events, the current drawable size and per-screen EDR information. On focus loss stop interactive input, cancel held actions and suspend interactive time. A standalone headless replay can continue.
 
-Negotiate the display at launch and again when screens or available HDR headroom change. The default output is extended linear sRGB on a half-float EDR drawable. The SDR fallback records its reason. `Output::report` returns the API-neutral [output report](Present.md#hdr-output-selection). The [drawable check](Present.md#drawable-checks) compares the presented drawable, read back with `Gpu.read`, with the CPU reference from `Output::target` before the OS composites it, so other backends are accepted by the same arithmetic. Physical panel luminance needs independent measurement.
+Negotiate the display at launch and again when screens or available HDR headroom change. The default output is extended linear sRGB on a half-float EDR drawable. The SDR fallback records its reason. `Output.report` returns the API-neutral [output report](Present.md#hdr-output-selection). The [drawable check](Present.md#drawable-checks) compares the presented drawable, read back with `Gpu.read`, with the CPU reference from `Output.target` before the OS composites it, so other backends are accepted by the same arithmetic. Physical panel luminance needs independent measurement.
 
 Create a [GpuTimer](../pkg/metal/timing.blood) only when profiling. For each draw:
 
@@ -99,7 +99,7 @@ Create a [GpuTimer](../pkg/metal/timing.blood) only when profiling. For each dra
 
 The total spans the first GPU start and last GPU end. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, encode the same passes one at a time and call `Gpu.wait` on each ticket. Keep this second run out of the frame budget. Each in-flight slot owns its own counter sample buffer. Counters are read only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
 
-`FrameTime`, `PassTime` and `SpanError` are defined in [aion-present](Present.md#timing). If a query returns a frame without a usable interval, persist `FrameTime.span_error.map(SpanError::code)` with its submission ID. A `nonEnclosingStart` or `nonEnclosingEnd` means the first or last stamp fell inside the measured work. Individual durations may remain useful. Keep the total null. A pass omitted from the query reports `incomplete`, and invalid counters, periods and unrepresentable durations have separate codes. Track absent submissions (no returned ID) and unavailable timers independently. Missing samples count against coverage.
+`FrameTime`, `PassTime` and `SpanError` are defined in [aion.present](Present.md#timing). If a query returns a frame without a usable interval, store the name of `FrameTime.span_error` with its submission ID. A `nonEnclosingStart` or `nonEnclosingEnd` means the first or last stamp fell inside the measured work. Individual durations may remain useful. Keep the total null. A pass omitted from the query reports `incomplete`, and invalid counters, periods and unrepresentable durations have separate codes. Track absent submissions (no returned ID) and unavailable timers independently. Missing samples count against coverage.
 
 Run the hardware control on a Mac with GPU timestamp support.
 

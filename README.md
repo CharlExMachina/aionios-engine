@@ -1,24 +1,29 @@
 # Aionios Engine
 
-A modular Rust runtime for games you can step, measure and replay without a window.
+A modular game engine written in [Blood](https://github.com/anomalyco/blood). You can step, measure and replay its games without a window.
 
-The default build runs a game on the CPU. A game chooses a fixed tick rate and provides one state transition. Workers run independent worlds. Each world has one writer. Rendering, sampling, UI, input devices and wall time live outside that transition.
+A game picks a fixed tick rate and writes one state transition, which runs on the CPU. Rendering, sound, UI, input devices and wall time live outside that transition. Each world has one writer, and workers run independent worlds.
 
 ## Start here
 
-Use Rust 1.99.1 or a compatible newer stable toolchain. The repository lockfile pins the tested dependency graph.
+You need Git and Blood 0.0.20, the version that [workspace.blood](workspace.blood) names.
+
+A Mac also needs Apple clang 21 or later, which `clang --version` prints. An older one compiles without an error, but the program then sends the wrong Objective-C messages and ends when it opens a window.
 
 ```sh
-cargo test --locked
-cargo run --locked --example replay -p aion-core
-cargo test --locked -p aion-inspect --test lighting
+git clone https://github.com/CharlExMachina/aionios-engine.git
+cd aionios-engine
+blood pkg fetch
+blood test pkg/core pkg/session pkg/inspect
 ```
 
-The first two commands run without graphics dependencies. `cargo test --locked` also builds the `aion-build` example for `wasm32-unknown-unknown` to prove production builds hold no dev strings, so it needs `rustup target add wasm32-unknown-unknown`. It also runs the browser debug label's Node suite, so it needs Node. The lighting test builds the optional image tools, renders a diffuse test room, and checks known good and deliberately bad frames.
+`blood pkg fetch` downloads the official packages that [package.lock](package.lock) pins. The tests of those three packages need no graphics device. They play and replay a small game, drive an interactive session, and render a diffuse test room to check known good and deliberately bad frames.
+
+[Verification](#verification) has the commands for the whole repository.
 
 ## Install the tools
 
-Install the launcher once per machine. It is the only manual tool step, and it needs Git and [Blood](https://github.com/anomalyco/blood).
+Install the launcher once per machine. It is the only manual tool step.
 
 ```sh
 git clone --depth 1 https://github.com/CharlExMachina/aionios-engine.git
@@ -31,27 +36,49 @@ The launcher goes to `~/.local/bin/aionios`, and `~/.local/bin` must be on PATH.
 
 ## Compose the game
 
-| Crate | Use it for |
-| --- | --- |
-| [aion-build](docs/Build.md) | The dev build kind: a `Dev` token that exists only with the `dev` feature, the debug title and label, the last-run store, and the C12 check that production artifacts hold no dev strings. |
-| [aion-core](crates/aion-core/src/lib.rs) | Scenes, prefabs, fixed ticks, ordered input, deterministic randomness, checkpoints and verified [replay](docs/Replay.md). |
-| [aion-input](docs/Input.md) | Timestamp queues, axis calibration, button ownership, Apple Game Controller and browser gamepad, keyboard and pointer adapters. |
-| [aion-math](docs/Math.md) | Checked Q32.32 scalar and vector operations. Integer roots and ties-to-even rounding. |
-| [aion-experiments](docs/Experiments.md) | Reproduce variant tests, open a project playtest with recorded feedback and verify the production choice. |
-| [aion-session](docs/Session.md) | One deterministic interactive session host for any game: tick clock and rate, timed device samples or untimed commands with one overflow rule that never leaves a control held, paused-edit previews, per-tick hooks, atomic commits, digest chain, right-sized recording, pauses, focus loss and device-loss recovery. Builds for Wasm. |
-| [aion-wasm](docs/Wasm.md) | The engine-owned browser boundary with four exports and module-owned buffers. |
-| [aion-recovery](crates/aion-recovery/src/lib.rs) | Pause interactive play on display loss, reject stale callbacks and gate explicit resume. |
-| [aion-color](crates/aion-color/src/lib.rs) | Reference sRGB, PQ, relative luminance, D65 gamut transforms, CIEDE2000 and HDR output transforms. Includes WebGPU extended-range presentation and 10-bit video transforms. |
-| [aion-inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference. |
-| [aion-present](docs/Present.md) | A shared, opt-in VSync setting, redraw scheduling and presentation records including frame and present timing, HDR output selection with reasons, capability reports, portable window events and physical key codes, and drawable checks over raw readback bytes. No GPU or windowing dependency. |
-| [aion-vulkan](docs/Vulkan.md) | Wayland windows, input and a safe Vulkan scene renderer with asynchronous image acquisition and presentation feedback. |
-| [aion-scene and aion-web](docs/WebPlayer.md) | A portable scene interface, an engine-owned browser player, and `aionios web build` for packaging a game outside its repository. |
-| [aion-metal](docs/Metal.md) | AppKit window and `CAMetalLayer`, a safe API over Metal with MSL compiled at run time, EDR and SDR presentation, drawable readback and optional GPU timestamps. Fills the `aion-present` records. Gives every game the [fatal path](docs/Fatal.md): an alert and a log when a launched game dies. |
-| [aion-profile](docs/Profiling.md) | Optional GPU budget checks, per-section timings and offline re-analysis. |
-| [aion-player](docs/Capture.md#connect-a-game) | Play the same scene catalog in a native window or browser. Bind assets, input, poses, HUD and sound once. |
-| [aion-capture](docs/Capture.md) | Record portable takes, edit timing and presentation, render HDR10 or SDR and inspect movies by gameplay event. |
+A game depends on the packages it uses and on nothing else. A 2D game can use simulation and replay without any graphics package. Bounds, actions, the tick order, asset bindings and the choice of a physics solver belong to the game. [Taking the engine by Git](docs/Packages.md) shows what a game's manifest holds.
 
-Depend directly on the crates your game uses. A 2D game can use simulation and replay without any graphics crate. Bounds, actions, the tick order, asset bindings, and the choice of a physics solver belong to the game. [An executable example](crates/aion-core/examples/replay.rs) shows the complete simulation contract.
+### Simulation
+
+| Package | Use it for |
+| --- | --- |
+| [aion.core](docs/Replay.md) | Scenes, prefabs, fixed ticks, ordered input, deterministic randomness, checkpoints and verified replay |
+| [aion.session](docs/Session.md) | One interactive host for any game: tick clock and rate, timed input, paused edits, recording, focus loss and recovery from a lost display |
+| [aion.math](docs/Math.md) | Checked Q32.32 scalars and vectors with integer roots and one rounding per operation |
+| [aion.linear](docs/Linear.md) | `f32` and `f64` vectors, quaternions and matrices with fixed bits |
+| [aion.libm](pkg/libm/package.blood) | Sines, exponentials, logarithms and powers with the same bits on every target |
+| [aion.hash](pkg/hash/seal.blood) | Sealed BLAKE3 digests of recorded values |
+| [aion.recovery](docs/Replay.md) | Pausing interactive play on display loss and gating an explicit resume |
+
+### Play
+
+| Package | Use it for |
+| --- | --- |
+| [aion.player](docs/Player.md) | Playing one scene catalog in a native window or a browser. A game binds its assets, input, poses, HUD and sound once |
+| [aion.input](docs/Input.md) | Timestamp queues, axis calibration and button ownership |
+| [aion.gamepad](docs/Input.md) | Controllers on macOS |
+| [aion.present](docs/Present.md) | VSync, redraw scheduling, HDR output selection, window events, key codes, capability reports and frame timing, with no GPU or window dependency |
+| [aion.metal and aion.mac](docs/Metal.md) | The AppKit window and the Metal renderer on macOS, in HDR and SDR |
+| [aion.vulkan](docs/Vulkan.md) | The Wayland window and the Vulkan renderer on Linux |
+| [aion.start](docs/Player.md#the-starter-on-linux) | The small program that a Linux game ships in front of itself. It says which library is missing and what to install |
+| [aion.web](docs/WebPlayer.md) | The browser player for WebGPU and WebGL. `aionios web build` packages a game for it |
+| [aion.wasm](docs/Wasm.md) | The one boundary between a browser build and the page |
+| [aion.shade](docs/Shaders.md) | Shaders written in Blood and translated for each GPU |
+| [aion.glyphs](docs/Glyphs.md) | Text shaping and glyph pictures |
+| [aion.settings](pkg/settings/settings.blood) | A player's saved settings |
+| [aion.fatal](docs/Fatal.md) | An alert and a log when a launched game dies on macOS |
+
+### Development
+
+| Package | Use it for |
+| --- | --- |
+| [aion.build](docs/Build.md) | Dev builds and production builds, the debug title and label, and the store of the last run |
+| [aion.capture](docs/Capture.md) | Portable takes, edited timing, and movies in HDR10 or SDR that you can inspect by gameplay event |
+| [aion.experiments](docs/Experiments.md) | Playable variants of one question, recorded feedback and an explicit production choice |
+| [aion.profile](docs/Profiling.md) | GPU budget checks, timings per section and later analysis of saved samples |
+| [aion.inspect](docs/Inspection.md) | EXR and PNG inspection, frame sequences, shape comparisons and a CPU lighting reference |
+| [aion.color](docs/Inspection.md#reference-functions) | Reference sRGB, PQ, gamut and HDR transforms and CIEDE2000 |
+| [aion.check](docs/Check.md) | The rules in [AGENTS.md](AGENTS.md), checked over every tracked file of the engine or a game |
 
 ## Run an experiment
 
@@ -74,11 +101,28 @@ Run `aionios profile list` in a game project. Use `aionios profile gpu --fps 60 
 
 ## Verification
 
+Install what the tests need first.
+
+- On macOS: `brew install ffmpeg media-info`. The tests of `pkg/mac` need an unlocked session on the console.
+- On Debian 13: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libasound2-dev mesa-vulkan-drivers vulkan-validationlayers weston ffmpeg mediainfo`. The window tests need Weston 14 or later, which Ubuntu 24.04 does not have.
+
+Then run everything the [checks workflow](.github/workflows/checks.yml) runs.
+
+```sh
+blood pkg fetch
+blood check
+blood lint
+blood run aion.helper.main
+blood test
+blood run aion.git_game.main
+blood run aion.check_tool.main -- . engine
+```
+
+`aion.helper.main` builds the programs that some tests start. Run it again after an edit to one of them. One test expects a write to a read-only folder to fail, and root may write there. In a container that runs as root, start the tests with `setpriv --bounding-set=-dac_override blood test`. `aion.git_game.main` builds a game that takes the engine by Git. `aion.check_tool.main` checks the rules in [AGENTS.md](AGENTS.md).
+
 - [Playback and checkpoints](docs/Replay.md) define which bytes have to agree, including ordered events.
 - [Fixed-point math](docs/Math.md) defines how simulation arithmetic rounds and fails.
-- [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls.
+- [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls. `blood test pkg/inspect` runs the lighting reference.
 - [Flaky tests](docs/Flaky.md) are defects. The page explains how they are caught and how to fix one from its `flaky` issue.
-- `cargo test --locked --workspace` exercises simulation, player and export contracts. On Linux install the [native dependencies](docs/Capture.md#install-the-tools) and Vulkan validation layers. Run `cargo clippy --workspace --all-targets --locked -- -D warnings` before publishing. The colour output test and the Wasm boundary test need Node, and the Wasm boundary test also needs `rustup target add wasm32-unknown-unknown`; it builds `aion-session` and a sample module for `wasm32-unknown-unknown` and checks the module's export table.
-- [The Linux test image](tools/linux.Dockerfile) includes the Rust toolchain with the `wasm32-unknown-unknown` target, Node, Mesa software Vulkan, the validation layers and Weston. Use `--cap-drop DAC_OVERRIDE` when running Docker as root so read-only test directories stay read-only. Run `cargo test --locked --workspace` and then `cargo test --locked -p aion-vulkan --features wsi --test wsi` for the headless display check. It accepts Docker's CPU and memory limits. Build it with `docker build -t aionios-linux - < tools/linux.Dockerfile`. Reading the file from stdin sends no build context, so no game data reaches the image builder.
 
-HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) verifies the extended float surface, its transfer and the final display pass. Native window setup and physical display calibration remain host responsibilities. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.
+HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) verifies the extended float surface, its transfer and the final display pass. Physical display calibration remains the host's responsibility. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.

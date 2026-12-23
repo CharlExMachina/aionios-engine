@@ -62,6 +62,8 @@ A call such as `p.read()` does not show the type of `p`. It needs no rule: the c
 
 Foreign functions are not unsafe code, and the packages in `BOUNDARY` in [policy.blood](../pkg/check/policy.blood) may declare them. Everywhere else C3 refuses them as well.
 
+Blood asks for an `ffi` field in every package that provides a layer from one of those packages. C3 lets any package write the empty `ffi: Ffi {}`, which names no function and no library.
+
 ### Raw Vulkan
 
 Any program that draws on Linux lists `aion.vk` in its manifest, because Blood gives foreign functions only to a program that depends on their package directly. C3 lets such a program name `aion.vk.Live` and nothing else of the package. Only the engine's `pkg/vulkan` calls it.
