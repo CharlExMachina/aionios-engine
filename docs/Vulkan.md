@@ -119,7 +119,9 @@ The window answers these keys itself. The game sees neither the press nor the re
 
 The compositor hands over its keymap, and `libxkbcommon` turns each press into text with it, with Shift, AltGr and Caps Lock. Another layout chosen while the game runs counts from the next key on. Keys that write nothing, such as Return, Escape or a letter with Control, have an empty `text`.
 
-Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC_CTYPE` or `LANG` names, or the person's own `~/.XCompose`. The window reads it when it first gets the keyboard, so it does not delay the first picture. The keys of a sequence have an empty `text`, and the last one carries the character. A sequence ends when the window loses the focus.
+The window reads the keymap and the Compose table when it first gets the keyboard, so neither delays the first picture. Until then the reports for `KeyboardLayout` and `ComposedText` say so.
+
+Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC_CTYPE` or `LANG` names, or the person's own `~/.XCompose`. The keys of a sequence have an empty `text`, and the last one carries the character. A sequence ends when the window loses the focus.
 
 | Missing | What happens |
 | --- | --- |

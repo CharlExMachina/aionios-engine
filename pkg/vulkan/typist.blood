@@ -55,12 +55,18 @@ linear struct Board { at: aion.vk.Address }
 
 linear struct Sequence { at: aion.vk.Address }
 
+linear struct Letters {
+    file: std.os.Fd
+    format: u32
+    bytes: u64
+}
+
 linear struct Typist {
     library: aion.vk.Address
     locale: str
     origin: Origin
     news: bool
-    waits: bool
+    unread: Vec<Letters>
     boards: Vec<Board>
     sequences: Vec<Sequence>
 }
@@ -73,6 +79,19 @@ fn Board.free(move board: Board) needs { Keymaps } {
 fn Sequence.free(move sequence: Sequence) needs { Keymaps } {
     let Sequence { at } = sequence
     Keymaps.drop_sequence(at)
+}
+
+fn Letters.close(move letters: Letters) needs { std.sys.Fs } {
+    let Letters { file, .. } = letters
+    std.sys.Fs.close_quiet(move file)
+}
+
+fn Letters.compile(letters: Letters, library: aion.vk.Address) -> aion.vk.Address needs { Keymaps, std.sys.Fs } {
+    if letters.format != KEYMAP_TEXT { return aion.vk.Address {} }
+    let text = std.sys.Fs.read_exact_at(letters.file, 0, letters.bytes) catch {
+        std.sys.IoError { .. } => { return aion.vk.Address {} }
+    }
+    Keymaps.compile(library, text, size(letters.bytes), KEYMAP_TEXT, 0)
 }
 
 fn locale() -> str needs { std.sys.Env } {
@@ -88,7 +107,7 @@ fn Typist.open(locale: str) -> Typist needs { Keymaps } {
         locale: locale.clone()
         origin: .Untold
         news: false
-        waits: true
+        unread: Vec.new_linear()
         boards: Vec.new_linear()
         sequences: Vec.new_linear()
     }
@@ -102,12 +121,11 @@ fn Typist.compose(mut typist: Typist) needs { Keymaps, aion.vk.Memory } {
         typist.sequences.push_linear(Sequence { at: Keymaps.sequence(table, 0) })
         Keymaps.drop_table(table)
     }
-    typist.waits = false
-    typist.news = true
 }
 
-fn Typist.close(move typist: Typist) needs { Keymaps } {
-    let Typist { library, boards, sequences, .. } = typist
+fn Typist.close(move typist: Typist) needs { Keymaps, std.sys.Fs } {
+    let Typist { library, unread, boards, sequences, .. } = typist
+    unread.drain_with() { move letters => letters.close() }
     sequences.drain_with() { move sequence => sequence.free() }
     boards.drain_with() { move board => board.free() }
     Keymaps.close(library)
@@ -115,10 +133,17 @@ fn Typist.close(move typist: Typist) needs { Keymaps } {
 
 fn Typist.follow(mut typist: Typist, move event: Event) -> Event needs { Keymaps, aion.vk.Memory, std.sys.Fs } {
     match event {
-        .Keymap { fd, format, bytes } => typist.learn(std.os.from_raw(fd), format, bytes.to_u64()),
+        .Keymap { fd, format, bytes } => {
+            typist.forget()
+            typist.unread.push_linear(Letters { file: std.os.from_raw(fd), format, bytes: bytes.to_u64() })
+            if typist.origin != .Untold { typist.learn() }
+        }
         .Modified(mask) => typist.modify(mask),
         .Focused(focused) => {
-            if focused && typist.waits { typist.compose() }
+            if focused && typist.origin == .Untold {
+                typist.compose()
+                typist.learn()
+            }
             typist.rest()
         }
         .Typed { code, down: true, .. } => return .Typed { code, down: true, text: typist.text(code) },
@@ -127,9 +152,14 @@ fn Typist.follow(mut typist: Typist, move event: Event) -> Event needs { Keymaps
     event
 }
 
-fn Typist.learn(mut typist: Typist, move file: std.os.Fd, format: u32, bytes: u64) needs { Keymaps, std.sys.Fs } {
-    let keymap = if format == KEYMAP_TEXT { typist.compile(file, bytes) } else { aion.vk.Address {} }
-    std.sys.Fs.close_quiet(move file)
+fn Typist.forget(mut typist: Typist) needs { std.sys.Fs } {
+    std.mem.replace(mut typist.unread, Vec.new_linear()).drain_with() { move letters => letters.close() }
+}
+
+fn Typist.learn(mut typist: Typist) needs { Keymaps, std.sys.Fs } {
+    let keymap = aion.vk.Address {}
+    for letters in typist.unread.view_linear() { keymap = letters.compile(typist.library) }
+    typist.forget()
     typist.origin = .Compositor
     if keymap.raw == 0 {
         let _ = Keymaps.search(typist.library)
@@ -143,11 +173,6 @@ fn Typist.learn(mut typist: Typist, move file: std.os.Fd, format: u32, bytes: u6
     }
     typist.rest()
     typist.news = true
-}
-
-fn Typist.compile(typist: Typist, file: std.os.Fd, bytes: u64) -> aion.vk.Address needs { Keymaps, std.sys.Fs } {
-    let text = std.sys.Fs.read_exact_at(file, 0, bytes) catch { std.sys.IoError { .. } => { return aion.vk.Address {} } }
-    Keymaps.compile(typist.library, text, size(bytes), KEYMAP_TEXT, 0)
 }
 
 fn Typist.modify(typist: Typist, mask: Mask) needs { Keymaps } {
