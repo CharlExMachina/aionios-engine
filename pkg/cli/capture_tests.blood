@@ -1,0 +1,375 @@
+namespace aion.cli
+
+const FFMPEG: str = "FFmpeg with libx264 is missing. Install it with `brew install ffmpeg` or `apt-get install ffmpeg`"
+const DEAD: str = "capture owner stopped before it finished. Check its process and preserved tape"
+const GONE: u64 = 2_147_483_647
+const SCRIPT: str = "{\"ticks\":1300,\"batches\":[{\"tick\":1,\"commands\":[5]},{\"tick\":860,\"commands\":[-2]}]}"
+
+fn found(program: str, needed: str) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if std.sys.Fs.exists("$folder/$program") ?? false { return "$folder/$program" }
+    }
+    std.test.fail_msg(needed)
+    ""
+}
+
+fn Room.studio() -> Room
+    needs { Shop, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, aion.helper.Refused }
+{
+    let _ = found("ffmpeg", FFMPEG)
+    let orbit = std.json.encode(std.sys.Fs.resolve(aion.helper.built("aion.orbit.debug.main")?)?)
+    let engine = std.json.encode(std.sys.Fs.resolve(".")?)
+    Room.open("capture with spaces", LOOSE.replace("{}", "{\"player\": {\"command\": [$orbit, $engine]}}"))?
+}
+
+fn Room.with(mut room: Room, name: str, value: str) { room.extra.push((name.clone(), value.clone())) }
+
+fn Room.fault(mut room: Room, name: str) {
+    room.extra.clear()
+    room.with("TEST_FAULT", name)
+}
+
+fn shot(words: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["capture"]
+    all.append_move(words.clone())
+    all
+}
+
+fn Room.made(room: Room, words: Vec<str>) -> std.json.Value needs { Shop, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let said = room.ask("game", shot(words), "")?
+    let answer = said.answer()?
+    assert word(answer, "error") == "absent"
+    assert said.exit == .Code(0)
+    answer
+}
+
+fn Room.refused(room: Room, words: Vec<str>) -> str needs { Shop, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let said = room.ask("game", shot(words), "")?
+    let answer = said.answer()?
+    assert seen(answer, "ok") == "false"
+    assert said.exit == .Code(2)
+    word(answer, "error")
+}
+
+fn Room.failed(room: Room, words: Vec<str>) -> std.json.Value needs { Shop, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let said = room.ask("game", shot(words), "")?
+    assert said.exit == .Code(1)
+    said.answer()?
+}
+
+fn Room.basic(room: Room, more: Vec<str>) -> std.json.Value needs { Shop, std.test.Asserts } fails { std.sys.IoError, std.json.Bad } {
+    let words: Vec<str> = ["--size", "192x108", "--color", "sdr"]
+    words.append_move(more.clone())
+    room.made(words)?
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn probed(path: str) -> std.json.Value needs { std.sys.Process } fails { std.sys.IoError, std.json.Bad, aion.helper.Refused } {
+    std.json.Value.parse(aion.helper.run(".", ["ffprobe", "-v", "error", "-count_frames", "-show_streams", "-of", "json", path.clone()])?)?
+}
+
+fn first_line(mut job: std.sys.IoChild) -> str needs { std.test.Asserts } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while !bytes.view_of().any({ byte => byte == 10 }) { assert job.read_stderr_some(mut bytes)? > 0 }
+    std.text.from_utf8_lossy(bytes).lines()[0].clone()
+}
+
+test "the scenes of a player are listed with their inputs and colours" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let list = room.made(["list"])?
+        assert (seen(list, "scenes.0.id"), seen(list, "scenes.1.id"), seen(list, "scenes.2.id")) == ("\"orbit\"", "\"silent\"", "\"lab/orbit\"")
+        assert seen(list, "scenes.3") == "null"
+        assert word(list, "defaultScene") == "orbit"
+        assert (seen(list, "scenes.0.demoTicks"), seen(list, "scenes.2.demoTicks")) == ("120", "null")
+        assert word(list, "color.default") == "hdr"
+        assert (seen(list, "color.sdr.available"), word(list, "color.sdr.encoder")) == ("true", "libx264")
+        let inventory = room.tell("game", "scenes --json")?
+        assert inventory.exit == .Code(0)
+        assert word(inventory.answer()?, "scenes.2.identity.scene") == "lab/orbit"
+    }
+}
+
+test "a catalog the tool cannot read is refused with its flaw" {
+    provide { std.sys.Host } {
+        for (adapter, flaw) in [
+            ("\"meter\"", "expected ident at line 1 column 2"),
+            ("\"rings\", \"prove\"", "missing field `target` at line 1 column 60"),
+        ] {
+            let room = Room.open("catalog", LOOSE.replace("{}", "{\"player\": {\"command\": [GAME, $adapter]}}"))?
+            defer room.close()
+            assert room.refused(["list"])? == "player did not return a scene catalog: $flaw"
+        }
+    }
+}
+
+test "a scene without a demo takes commands, seeks and renders at a film rate" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        assert room.refused(["--scene", "lab/orbit"])?.contains("no demo")
+        std.sys.write_text("${room.place}/game/pilot.json", SCRIPT)?
+        let recorded = room.made(["record", "--scene", "lab/orbit", "--input", "pilot.json"])?
+        assert word(recorded, "state") == "sealed"
+        let take = word(recorded, "take")
+        assert word(room.made(["verify", take.clone()])?, "state") == "verified"
+        let sought = room.made(["verify", take.clone(), "--tick", "1217"])?
+        assert (seen(sought, "state.turns"), seen(sought, "state.push")) == ("1217", "3")
+        assert count(sought, "checkpoint") > 0
+        let review = room.made(["review", take.clone(), "--event", "Apex"])?
+        assert seen(review, "tick") == "10"
+        assert is_file(word(review, "still"))
+        let movie = room.made(["render", take.clone(), "--fps", "24000/1001", "--size", "192x108", "--color", "sdr", "--duration", "500ms"])?
+        assert (seen(movie, "frames"), seen(movie, "audio.samples"), seen(movie, "sampling.interpolated")) == ("12", "24000", "11")
+        assert seen(movie, "roundedUp") == "true"
+        assert word(probed(word(movie, "movie"))?, "streams.0.duration") == "0.500000"
+        assert std.sys.Fs.read(take)? == std.sys.Fs.read(word(movie, "take"))?
+        let copy = "${room.place}/copy.mp4"
+        let _ = std.sys.Fs.copy_file(word(movie, "movie"), copy)?
+        let outside = room.made(["verify", copy.clone(), "--color", "sdr"])?
+        assert (seen(outside, "signalValid"), seen(outside, "sourceMatched")) == ("true", "null")
+        assert room.refused(["verify", copy.clone(), "--color", "hdr"])?.contains("found sdr with transfer iec61966-2-1")
+        assert std.sys.Fs.read(copy)? == std.sys.Fs.read(word(movie, "movie"))?
+    }
+}
+
+fn dive(input: str) -> str {
+    let requests: Vec<str> = [
+        "{\"op\":\"seal\"}",
+        "{\"op\":\"speed\",\"rate\":\"1/2\"}",
+        "{\"op\":\"camera\",\"zoom\":0.0}",
+        "{\"op\":\"camera\",\"center\":[0.25,0.0],\"zoom\":2.0}",
+        "{\"op\":\"hud\",\"visible\":false}",
+        "{\"op\":\"advance\",\"maxTicks\":12,\"event\":\"Apex\"}",
+        "{\"op\":\"switch\",\"scene\":\"missing\"}",
+        input.clone(),
+        "{\"op\":\"state\"}",
+        "{\"op\":\"switch\",\"scene\":\"silent\"}",
+        "{\"op\":\"advance\",\"ticks\":10}",
+        "{\"op\":\"seal\",\"out\":\"aionios.json\"}",
+        "{\"op\":\"seal\",\"out\":\"retrieved.aion\"}",
+    ]
+    "${std.text.join(requests, "\n")}\n"
+}
+
+test "a driven take survives a failed switch and keeps its timing and view" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let project = std.sys.Fs.read("${room.place}/game/aionios.json")?
+        let said = room.ask("game", ["capture", "record", "--scene", "lab/orbit", "--drive"], dive("malformed"))?
+        assert said.exit == .Code(0)
+        let replies = [std.json.Value.parse(line)? for line in said.out.lines()]
+        assert std.text.join([seen(reply, "ok") for reply in replies], " ") == "false true false true true true false false true true true false true"
+        assert (seen(replies[5], "tick"), seen(replies[5], "reached")) == ("10", "true")
+        let digest = word(replies[5], "digest")
+        assert word(replies[8], "digest") == digest
+        assert seen(replies[9], "tick") == "0"
+        assert word(replies[11], "error").contains("already exists")
+        assert std.sys.Fs.read("${room.place}/game/aionios.json")? == project
+        let take = word(replies[12], "take")
+        assert take.ends_with("/retrieved.aion")
+        assert seen(replies[12], "scenes") == "[\"lab/orbit\",\"silent\"]"
+        let film = room.made(["render", take.clone(), "--size", "192x108", "--fps", "60", "--color", "sdr"])?
+        assert (seen(film, "frames"), seen(film, "audio.samples")) == ("15", "12000")
+        let event = room.made(["review", take.clone(), "--event", "Apex"])?
+        assert word(event, "digest") == digest
+        assert word(room.made(["verify", take.clone()])?, "segments.1.digest") == word(replies[10], "digest")
+        let plain = room.made(["record", "--scene", "lab/orbit", "--ticks", "10"])?
+        let original = room.made(["review", word(plain, "take"), "--event", "Apex"])?
+        assert std.sys.Fs.read(word(event, "still"))? != std.sys.Fs.read(word(original, "still"))?
+    }
+}
+
+test "a capture verifies and shows the frames around its events" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let film = room.basic([])?
+        let id = word(film, "id")
+        assert seen(film, "frames") == "60"
+        let sound = find(film, "audio")
+        assert seen(sound, "samples") == "48000"
+        assert (seen(sound, "hasSignal"), seen(sound, "decodedPeak") != "0.0") == ("true", true)
+        assert seen(room.made(["verify", id.clone()])?, "media.audio") == sound.encode()
+        let review = room.made(["review", id.clone(), "--event", "Apex"])?
+        assert word(review, "match") == "bracketed"
+        assert is_file(word(review, "stills.0")) && is_file(word(review, "stills.1")) && seen(review, "stills.2") == "null"
+        assert word(std.json.Value.parse(std.sys.Fs.read_text(word(review, "review"))?)?, "source") == id
+        let shown = count(review, "sourceFrames.1") - count(review, "sourceFrames.0")
+        let clip = probed(word(review, "clip"))?
+        assert (word(clip, "streams.0.nb_read_frames"), seen(clip, "streams.1.duration_ts")) == ("$shown", "${shown * 800}")
+        assert seen(clip, "streams.2") == "null"
+        assert word(room.made(["review", id.clone(), "--event", "Bell", "--occurrence", "2"])?, "match") == "unavailable"
+    }
+}
+
+test "a capture can be rendered again from a later tick, but not after it changed" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let film = room.basic([])?
+        let id = word(film, "id")
+        let again = room.made(["render", id.clone(), "--fps", "30", "--from-tick", "41", "--color", "sdr"])?
+        assert word(again, "id") != id
+        assert seen(again, "frames") == "20"
+        assert seen(room.made(["review", word(again, "id"), "--event", "Apex"])?, "frame.index") == "12"
+        assert word(std.json.Value.parse(std.sys.Fs.read_text(word(again, "manifest"))?)?, "parent") == id
+        let manifest = word(film, "manifest")
+        let good = std.sys.Fs.read_text(manifest)?
+        let digest = word(std.json.Value.parse(good)?, "checks.digest")
+        std.sys.write_text(manifest, good.replace(digest, "wrong"))?
+        assert word(room.failed(["render", id.clone()])?, "error").contains("parent end")
+        std.sys.write_text(manifest, good)?
+        std.sys.write_text(word(film, "movie"), "corrupt")?
+        assert room.refused(["verify", id.clone()])?.contains("changed")
+    }
+}
+
+test "a silent scene, a lost game and an unknown outcome say so in the result" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let silent = room.basic(["--scene", "silent", "--frames", "1"])?
+        assert (seen(silent, "frames"), seen(silent, "audio.hasSignal"), seen(silent, "audio.decodedPeak")) == ("1", "false", "0.0")
+        room.fault("outcome")
+        let lost = room.failed(["--size", "192x108", "--color", "sdr"])?
+        assert (word(lost, "state"), seen(lost, "verified.gameplay")) == ("complete", "false")
+        room.fault("unknown")
+        let unknown = room.basic(["--frames", "3"])?
+        assert (word(unknown, "output.signal"), seen(unknown, "verified.gameplay")) == ("srgb", "null")
+    }
+}
+
+test "a take whose look changed is only rendered on request" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let take = word(room.made(["record"])?, "take")
+        room.fault("paint")
+        assert seen(room.made(["verify", take.clone()])?, "segments.0.appearanceMatched") == "false"
+        let words: Vec<str> = ["render", take.clone(), "--size", "192x108", "--color", "sdr", "--frames", "2"]
+        let failed = room.failed(words)?
+        assert word(failed, "state") == "failed"
+        assert word(failed, "error").contains("appearance changed")
+        assert is_file(word(failed, "take"))
+        assert !is_file("${word(failed, "directory")}/movie.mp4")
+        words.push("--restyle")
+        assert seen(room.made(words)?, "frames") == "2"
+    }
+}
+
+fn hung(mut room: Room) -> (std.sys.IoChild, str) needs { Shop, std.test.Asserts } fails { std.sys.IoError } {
+    room.fault("hang")
+    let job = room.start("game", ["capture", "--size", "192x108", "--color", "sdr"])?
+    errdefer job.abort()
+    let line = first_line(mut job)?
+    (job, line.split(" ")[1].clone())
+}
+
+fn dead(mut room: Room) -> str needs { Shop, std.test.Asserts } fails { std.sys.IoError } {
+    let (job, id) = hung(mut room)?
+    job.abort()
+    id
+}
+
+fn Room.running(room: Room, id: str, pid: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "${room.place}/game/artifacts/captures/$id"
+    std.sys.write_text("$place/status.json", "{\"id\":\"$id\",\"state\":\"running\",\"pid\":$pid}")?
+    let owner = std.sys.Fs.open("$place/owner.lock", .Read)?
+    errdefer std.sys.Fs.close_quiet(move owner)
+    std.sys.Fs.lock(owner, .Exclusive)?
+    owner
+}
+
+test "a running capture is cancelled from outside" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let (job, id) = hung(mut room)?
+        let asked: Option<std.json.Value> = try room.made(["cancel", id.clone()])
+        let ended = job.close()?
+        assert word(asked ?? .Null, "state") == "cancelling"
+        assert ended.status == .Code(1)
+        assert word(std.json.Value.parse(ended.stdout)?, "state") == "cancelled"
+        assert word(room.failed(["wait", id])?, "state") == "cancelled"
+    }
+}
+
+test "a capture whose owner died is reported" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let id = dead(mut room)?
+        for action in ["wait", "cancel"] { assert room.refused([action.clone(), id.clone()])? == DEAD }
+        assert word(room.made(["status", id.clone()])?, "state") == "running"
+        for pid in [0u64, 1] {
+            let owner = room.running(id, pid)?
+            defer std.sys.Fs.close_quiet(move owner)
+            assert room.refused(["cancel", id.clone()])? == "$pid is not a process ID that can be signalled"
+        }
+    }
+}
+
+fn leaving(room: Room, id: str) -> std.sys.IoChild needs { Shop, std.test.Asserts } fails { std.sys.IoError } {
+    let job = room.start("game", ["capture", "cancel", id.clone()])?
+    errdefer job.abort()
+    assert first_line(mut job)? == "capture owner $GONE has exited. Reading its final status"
+    job
+}
+
+test "cancelling an owner that has left waits for its last status" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let id = dead(mut room)?
+        let owner = room.running(id, GONE)?
+        let started = try leaving(room, id)
+        let last = "{\"id\":\"$id\",\"ok\":true,\"state\":\"complete\"}"
+        let written = try std.sys.write_text("${room.place}/game/artifacts/captures/$id/status.json", last)
+        std.sys.Fs.close_quiet(move owner)
+        let ended = std.sys.IoChild.close(started?)?
+        written?
+        assert (ended.status, ended.stdout) == (.Code(0), "$last\n")
+    }
+}
+
+test "a request that cannot be served is refused before anything is made" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let calls = "${room.place}/game/calls.log"
+        assert room.refused(["--size", "191x108"])?.contains("use even dimensions")
+        assert std.sys.Fs.read_text(calls)?.lines().len() == 1
+        assert room.refused(["--fps", "0/1"])?.contains("positive")
+        assert room.refused(["review", "../escape", "--event", "Apex"])?.contains("invalid capture ID")
+        assert room.refused(["--color", "unsupported"])? != "absent"
+        assert !is_file("${room.place}/game/artifacts/captures")
+        let take = word(room.made(["record"])?, "take")
+        assert word(room.failed(["render", take.clone(), "--timing", "observed", "--color", "sdr"])?, "error").contains("draw timing")
+        assert word(room.failed(["--size", "192x108", "--fps", "59", "--frames", "2", "--exact", "--color", "sdr"])?, "error").contains("exact")
+    }
+}
+
+test "a preview names the render that repeats it and a movie takes any other rate" {
+    provide { std.sys.Host } {
+        let room = Room.studio()?
+        defer room.close()
+        let record = room.made(["record", "--preview-fps", "15"])?
+        let preview = find(record, "preview")
+        assert (seen(preview, "frames"), seen(preview, "fps"), seen(preview, "size")) == ("15", "15", "[640,360]")
+        assert is_file(word(preview, "still"))
+        let take = word(record, "take")
+        assert word(record, "next") == "aionios capture render '$take' --fps 15 --size 640x360"
+        let clip = room.made(["render", take.clone(), "--fps", "15", "--size", "640x360", "--color", "sdr"])?
+        for key in ["frames", "size", "fps"] { assert seen(clip, key) == seen(preview, key) }
+        let movie = room.made(["render", take.clone(), "--size", "192x108", "--fps", "60", "--color", "sdr"])?
+        assert (seen(movie, "frames"), seen(movie, "sampling.exact")) == ("60", "60")
+        let observed = room.made(["render", take.clone(), "--size", "192x108", "--timing", "observed", "--color", "sdr"])?
+        assert seen(observed, "frames") == "15"
+        assert word(room.made(["verify", word(observed, "id")])?, "error") == "absent"
+    }
+}

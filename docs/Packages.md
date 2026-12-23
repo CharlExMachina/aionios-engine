@@ -35,6 +35,6 @@ It is a program and not a test. `blood test` stops a case after 30 seconds, and 
 
 Three kinds of package stand apart:
 
-- `aion.bake` and `aion.check` are programs as well as libraries. A game calls a few of their functions, so they are judged by what the game reaches.
+- `aion.bake` is a program as well as a library. A game calls a few of its functions, so it is judged by what the game reaches. A package that a game checks whole keeps its program in a package of its own, as `aion.check` does with `aion.check_tool`, because Blood lets only the project itself provide `std.tasks.PoolTasks`.
 - `aion.helper` builds programs for the engine's own tools and tests, and no game takes it.
 - `aion.vk` and `aion.vulkan` are refused in every game today: their services need `.Unsafe`, and no manifest can grant that to a fetched package.

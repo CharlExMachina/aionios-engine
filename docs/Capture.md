@@ -6,16 +6,7 @@ A take is a single `.aion` file containing the committed simulation history and 
 
 ## Install the tools
 
-Install the launcher once per machine. Add `$HOME/.local/bin` to PATH.
-
-```sh
-cargo install --locked --force --root "$HOME/.local" \
-  --git https://github.com/CharlExMachina/aionios-engine.git \
-  --features profile,experiments aionios-cli
-aionios toolchain path
-```
-
-In a game checkout the launcher reads `toolchain.revision` from `aionios.json`. It installs the matching tools into the user's Aionios data directory and forwards commands to them. The project supplies one built player executable. See [Connect a game](#connect-a-game).
+[Install the launcher](Tool.md#install-the-launcher) once per machine. In a game checkout it installs and runs the revision the game pins. The project supplies one built player executable. See [Connect a game](#connect-a-game).
 
 Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tests libx265 and then VideoToolbox when available. For SDR install libx264. On Linux the native build needs the Vulkan loader, a Vulkan 1.3 driver, Wayland client and ALSA development files, pkg-config and glslc. Linux windowed play needs a Wayland compositor. Offscreen export runs without a window. macOS uses Metal and AppKit.
 
@@ -146,6 +137,17 @@ The command is the game's [development program](Player.md#native-programs), whic
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 
 The tests of [aion.player.studio](../pkg/player-studio/movie_tests.blood) drive every action with a small game and a test layer that paints in place of the GPU. They hold answers, takes and movie streams to recorded digests, so a change to any byte fails a test.
+
+### Test the command path
+
+[The capture tests](../pkg/cli/capture_tests.blood) run the built `aionios` with [a small game](../pkg/orbit_debug/orbit.blood) that draws with Metal and has one scene without a demo. They record, drive, render, review, verify and cancel takes, and break them on purpose. [Its program](../pkg/orbit_debug/main.blood) is also the shortest example of a development program for macOS.
+
+```sh
+blood run aion.helper.main
+blood test pkg/cli
+```
+
+They need macOS, a GPU, FFmpeg with libx264 and, for [the HDR tests](../pkg/cli/hdr_tests.blood), MediaInfo and a Main 10 encoder. `brew install ffmpeg media-info` installs all of them. A test fails and names what to install when a program is missing, so a run that passes has made and measured an HDR movie.
 
 ## Packages
 
