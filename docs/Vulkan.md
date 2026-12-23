@@ -78,7 +78,7 @@ F8 changes the saved VSync choice, which is off at first. `status` separates the
 | VSync | First choice | Fallback |
 | --- | --- | --- |
 | Off | Immediate, which can tear | Mailbox on demand, then FIFO |
-| On | Mailbox, paced by the compositor's frame callback | FIFO |
+| On | Mailbox, paced by the compositor's frame callback | FIFO, paced the same way |
 
 A window that is hidden or has no size draws nothing and keeps the request. Moving to another output, a new size, full screen and resume make the renderer ask the surface again what it supports.
 
@@ -110,12 +110,22 @@ These need the `Development` bundle.
 | --- | --- |
 | `AION_VULKAN_TRACE` | When set, prints the device, extent, schedule, acquire spans, GPU times and feedback |
 | `AION_VULKAN_PROBE=native` | The normal choice |
-| `AION_VULKAN_PROBE=fifo` | VSync on uses FIFO alone |
-| `AION_VULKAN_PROBE=callback-fifo` | VSync on uses FIFO and waits for a frame callback |
+| `AION_VULKAN_PROBE=fifo` | VSync on uses FIFO alone, which no schedule chooses |
+| `AION_VULKAN_PROBE=callback-fifo` | VSync on uses FIFO and waits for a frame callback, as it does without Mailbox |
 
 `Host.metrics` returns counters and the last samples. `Target.readback` asks for the pixels of a frame and `Host.take_readback` returns them. `SceneWindow.capture` presents a frame and returns its pixels. Leave readback off while comparing pacing.
 
-To compare settings, use the same scene and inputs and match records by frame number. [Timing](Present.md#timing) explains the fields. The interval between two shown frames comes from the compositor's clock, and a change of output or size starts a new series. A callback, a submission count or a fence does not prove that a frame reached the screen. The reported slowdown on RADV stays open until it is measured on that machine.
+To compare settings, use the same scene and inputs and match records by frame number. [Timing](Present.md#timing) explains the fields. The interval between two shown frames comes from the compositor's clock, and a change of output or size starts a new series. A callback, a submission count or a fence does not prove that a frame reached the screen.
+
+FIFO alone is slow on RADV. Measured on a Radeon RX 7900 XTX with Mesa 26.3.1 and KWin 6.8.3 at 240 Hz, for eight seconds each, twice, in a window and full screen:
+
+| VSync on | Shown each second | Longest interval |
+| --- | --- | --- |
+| Mailbox with callbacks | 239.9 | 4.17 ms |
+| FIFO with callbacks | 239.9 | 4.17 ms |
+| FIFO alone | 103 to 118 | 20.84 ms |
+
+When no image is free, the renderer commits the surface once more to get a callback. That commit carries no FIFO barrier, and the compositor then drops the pictures still queued before it. Without the commit FIFO alone also showed 239.9. With callbacks nothing is queued when the renderer asks, so no picture is lost.
 
 ## Tests
 
