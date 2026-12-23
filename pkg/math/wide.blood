@@ -31,20 +31,21 @@ pub const Wide.MAX: Wide = Wide { hi: std.u64.MAX, lo: std.u64.MAX }
 
 const SIGN: u64 = 0x8000_0000_0000_0000
 const LOW: u64 = 0xffff_ffff
+const TWO_64: f64 = 18446744073709551616.0
 
-@inline
+@inline(always)
 pub fn Wide.product(a: u64, b: u64) -> Wide {
     Wide { hi: a.mul_hi(b), lo: a.wrapping_mul(b) }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Wide.wrapping_add(a: Wide, b: Wide) -> Wide {
     let lo = a.lo + b.lo
     Wide { hi: a.hi + b.hi + carry(lo < a.lo), lo }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Wide.wrapping_sub(a: Wide, b: Wide) -> Wide {
     Wide { hi: a.hi - b.hi - carry(a.lo < b.lo), lo: a.lo - b.lo }
@@ -63,7 +64,7 @@ pub fn Wide.to_u64(w: Wide) -> u64 fails { Error } {
     w.lo
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Signed.product(a: i64, b: i64) -> Signed {
     let hi = a.to_u64().mul_hi(b.to_u64()).to_i64() - ((a >> 63) & b) - ((b >> 63) & a)
@@ -88,7 +89,7 @@ pub fn Signed.checked_sub(a: Signed, b: Signed) -> Signed fails { Error } {
     Signed { hi, lo }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn Signed.round_q32(n: Signed) -> i64 fails { Error } {
     let lo = n.lo + 0x7fff_ffff + ((n.lo >> 32) & 1)
@@ -97,18 +98,18 @@ pub fn Signed.round_q32(n: Signed) -> i64 fails { Error } {
     (hi << 32) | (lo >> 32).to_i64()
 }
 
-@inline
+@inline(always)
 fn carry(set: bool) -> u64 {
     if set { 1 } else { 0 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn magnitude(n: i64) -> u64 {
     if n < 0 { (-n).to_u64() } else { n.to_u64() }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn signed(magnitude: u64, negative: bool) -> i64 fails { Error } {
     if negative {
@@ -136,10 +137,7 @@ fn digit(rem: u64, next: u64, d: u64) -> (u64, u64) {
 }
 
 @overflow(wrap)
-pub fn Wide.div_rem(n: Wide, d: u64) -> (u64, u64) fails { Error } {
-    if d == 0 { fail Error.DivideByZero }
-    if n.hi >= d { fail Error.Overflow }
-    if n.hi == 0 { return (n.lo / d, n.lo % d) }
+fn Wide.long_div_rem(n: Wide, d: u64) -> (u64, u64) {
     let shift = d.leading_zeros()
     let divisor = d << shift
     let hi = if shift == 0 { n.hi } else { (n.hi << shift) | (n.lo >> (64 - shift)) }
@@ -149,51 +147,64 @@ pub fn Wide.div_rem(n: Wide, d: u64) -> (u64, u64) fails { Error } {
     ((q1 << 32) | q0, r0 >> shift)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-fn half_even(q: u64, r: u64, d: u64) -> u64 fails { Error } {
+fn rounds_up(q: u64, r: u64, d: u64) -> u64 {
     let rest = d - r
-    if r < rest || (r == rest && q & 1 == 0) { return q }
-    if q == std.u64.MAX { fail Error.Overflow }
-    q + 1
+    carry(r > rest || r == rest && q & 1 == 1)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Wide.div_round(n: Wide, d: u64) -> u64 fails { Error } {
-    let (q, r) = n.div_rem(d)?
-    half_even(q, r, d)?
+    if d == 0 { fail Error.DivideByZero }
+    if n.hi == 0 {
+        let q = n.lo / d
+        return q + rounds_up(q, n.lo % d, d)
+    }
+    if n.hi >= d { fail Error.Overflow }
+    let (q, r) = n.long_div_rem(d)
+    let quotient = q + rounds_up(q, r, d)
+    if quotient < q { fail Error.Overflow }
+    quotient
 }
 
-@inline
+@inline(always)
 pub fn div_q32(n: i64, d: i64) -> i64 fails { Error } {
-    if d == 0 { fail Error.DivideByZero }
     let a = magnitude(n)
     let quotient = Wide { hi: a >> 32, lo: a << 32 }.div_round(magnitude(d))?
     signed(quotient, (n ^ d) < 0)?
 }
 
-@inline
+@inline(always)
 pub fn scale_ratio(n: i64, num: i64, den: i64) -> i64 fails { Error } {
-    if den == 0 { fail Error.DivideByZero }
     let quotient = Wide.product(magnitude(n), magnitude(num)).div_round(magnitude(den))?
     signed(quotient, (n ^ num ^ den) < 0)?
 }
 
-@overflow(wrap)
-pub fn Wide.isqrt(n: Wide) -> u64 {
-    let root = (n.hi.to_f64() * 18446744073709551616.0 + n.lo.to_f64()).sqrt().to_u64()
-    while Wide.product(root, root) > n { root -= 1 }
-    while root != std.u64.MAX && Wide.product(root + 1, root + 1) <= n { root += 1 }
-    root
-}
+@inline(always)
+fn Wide.estimated_root(n: Wide) -> u64 { (n.hi.to_f64() * TWO_64 + n.lo.to_f64()).sqrt().to_u64() }
 
+@cold
 @overflow(wrap)
-pub fn Wide.sqrt_round(n: Wide) -> Wide {
-    let root = n.isqrt()
+fn Wide.long_root(n: Wide) -> Wide {
+    let start = n.estimated_root()
+    let gap = n.wrapping_sub(Wide.product(start, start))
+    let step = ((gap.hi.to_i64().to_f64() * TWO_64 + gap.lo.to_f64()) / (2.0 * start.to_f64())).floor()
+    let root = if step < 0.0 { start - (-step).to_u64() } else { start.saturating_add(step.to_u64()) }
     let excess = n.wrapping_sub(Wide.product(root, root))
-    if excess.hi != 0 || excess.lo > root {
+    let above = excess.hi.to_i64()
+    if above > 0 || above == 0 && excess.lo > root {
         Wide { hi: carry(root == std.u64.MAX), lo: root + 1 }
     } else {
         Wide { hi: 0, lo: root }
     }
+}
+
+@inline
+@overflow(wrap)
+pub fn Wide.sqrt_round(n: Wide) -> Wide {
+    if n.hi > LOW { return n.long_root() }
+    let root = n.estimated_root()
+    Wide { hi: 0, lo: root + carry((n.lo - root * root).to_i64() > root.to_i64()) }
 }

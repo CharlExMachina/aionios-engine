@@ -44,3 +44,13 @@ The `wide` module holds the 128-bit rounding primitives the rest is built on. Ea
 - `shr_round(n, bits)` is `div_round(n, 2^bits)` without a division, for `bits` in `1..=126`. Any other shift is a domain error.
 - `sqrt_round` is the integer square root rounded to nearest. An integer never has an exact half, so no tie rule applies.
 - `narrow` converts to `i64` or fails with `Overflow`.
+
+## The Blood package
+
+`pkg/math` keeps every rule above with `Wide` and `Signed`, two 64-bit words, in place of a 128-bit integer. `RULES` is a digest of `fixed.blood`, `vec3.blood` and `wide.blood`. It changes with their text, also when no result changes. The parity test holds the results: one million inputs against digests that the Rust crate recorded.
+
+`Wide.sqrt_round` corrects an `f64` estimate with one comparison. Below 2⁹⁶ the root is below 2⁴⁸. Rounding `n`, the sum and the root moves the estimate by at most a 2⁻⁵² part, which is under 1/16. The truncated estimate is then the nearest root or one below it. Above 2⁹⁶ one Newton step first brings the estimate within 2⁻³⁶ of the root, and rounding down leaves the same two candidates. There is no loop that repeats until the root fits. LLVM unrolls such a loop with AVX2 on x86-64, and each call then pays for vectors that the loop almost never uses.
+
+`Wide.div_round` divides two words by one only when the high word is not zero. A scaling by a constant such as `mul_div(1, 120)` stays inline and becomes a multiplication.
+
+The small helpers carry `@inline(always)`. A failing function that returns a vector writes it to memory word by word. A copy of that vector with one wider load must wait until those writes reach the cache. `Vec3.normalize` returns a vector whose length rounds to one as it is, since a division by one changes nothing.
