@@ -124,7 +124,7 @@ The Vulkan host reports more of them, as its [guide](Vulkan.md) says. For any ot
 | The browser module | [web.blood](../pkg/game-build/web.blood) |
 | The manifest with every grant | [engine.blood](../pkg/game-build/engine.blood) |
 
-A program gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator.
+A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator.
 
 The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. A file lock keeps two builds of one project apart.
 
@@ -135,7 +135,7 @@ A desktop game reads its files beside itself, and an app from its resources. `ai
 Every package is made beside its place, checked and then put there in one step. A build that fails leaves the last good one. A folder or an app that belongs to something else is refused and left alone.
 
 - **macOS.** `artifacts/<title>.app`, signed for this computer. The checks want one executable, only libraries of the system and [no development strings](Build.md#check-c12).
-- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings.
+- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings.
 - **Browser.** A site in the cache, whose path is printed. [Browser player](WebPlayer.md) says what it holds and how to serve it.
 
 `--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
@@ -150,9 +150,9 @@ BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- SYSTEM FOLDER [CHROMIU
 
 [aion.game.trial](../pkg/game-trial/main.blood) copies the sample into a new project in `FOLDER` and points it at this repository's last commit. `SYSTEM` is `mac`, `linux` or `web`. It writes the shipped and the development program for that system and holds both against `blood check`, on any computer.
 
-For the system of this computer it packages both. The shipped game must refuse a development command, and the development one must record and verify the demo of each scene. It opens no window on macOS.
+For the system of this computer it packages both. The shipped game must refuse a development command with its reason, and the development one must record and verify the demo of each scene. It opens no window on macOS.
 
-For `web` it builds both sites. With the path of a headless Chromium it also [plays them](WebPlayer.md#play-a-packaged-game-in-chromium).
+For `web` it builds both sites. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
 
 It is not part of `blood test`, because it builds. Run it after a change to a player, a bundle of layers or the generator.
 
