@@ -1,0 +1,150 @@
+namespace aion.capture
+
+pub const TRANSFORM: str = "linear-rec709-pq2020-203-1000-v1"
+const GRID: u64 = 6
+
+@derive(Copy, Eq)
+struct Block { colors: [[f32; 3]; 4] }
+
+impl std.Json for Block {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        for i in 0u64..4 {
+            if i > 0 { std.json.put(mut out, mut at, ",") }
+            aion.json.put_list(mut out, mut at, x.colors[i])
+        }
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Block fails { std.json.Bad } { std.Json.from_json_at<Block>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Block fails { std.json.Bad } {
+        let from = at
+        let read: Vec<Vec<f32>> = std.Json.from_json_at(bytes, mut at, depth)?
+        let block = Block { colors: [[0.0; 3]; 4] }
+        if read.len() != 4 || !read.all({ color => color.len() == 3 }) {
+            fail std.json.Bad { at: from, expected: "four colors of three values", found: .OpenList }
+        }
+        for i in 0u64..4 { for k in 0u64..3 { block.colors[i][k] = read[i][k] } }
+        block
+    }
+    fn absent() -> Block fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "four colors", found: .Missing } }
+}
+
+@derive(Eq, std.Json)
+pub struct Samples {
+    pub index: u64,
+    pub blocks: Vec<Block>,
+}
+
+@derive(Copy)
+priv struct Spot {
+    x: u64,
+    y: u64,
+}
+
+priv fn offset(cell: u64, size: u64, index: u64, rotation: u64) -> u64 {
+    let start = cell * size / GRID
+    let end = (cell + 1) * size / GRID
+    start + index.wrapping_mul(17).wrapping_add(rotation) % std.num.max(end - start, 1)
+}
+
+priv fn spot(cell: u64, width: u64, height: u64, index: u64) -> Spot {
+    let (columns, rows) = (width / 2, height / 2)
+    Spot {
+        x: offset(cell % GRID, columns, index, cell * 7 + columns / (2 * GRID)) * 2,
+        y: offset(cell / GRID, rows, index, cell * 11 + rows / (2 * GRID)) * 2,
+    }
+}
+
+pub fn Samples.of(index: u64, light: Light) -> Samples fails { Refused } {
+    let _ = Format.P010.frame_bytes(light.width.to_u32(), light.height.to_u32())?
+    let blocks: Vec<Block> = Vec.with_capacity(GRID * GRID)
+    for cell in 0..GRID * GRID {
+        let at = spot(cell, light.width, light.height, index)
+        let block = Block { colors: [[0.0; 3]; 4] }
+        for i in 0u64..4 {
+            let color = light.color(at.x + i % 2, at.y + i / 2)
+            for k in 0u64..3 { block.colors[i][k] = color[k].to_f32() }
+        }
+        blocks.push(block)
+    }
+    Samples { index, blocks }
+}
+
+@derive(Copy, Eq, Default, std.Json)
+pub struct ErrorCounts {
+    pub values: u64 = 0,
+    pub maximum: u16 = 0,
+    pub total: u64 = 0,
+    pub large: u64 = 0,
+}
+
+pub fn ErrorCounts.combine(mut e: ErrorCounts, other: ErrorCounts) {
+    e.values += other.values
+    e.total += other.total
+    e.large += other.large
+    e.maximum = std.num.max(e.maximum, other.maximum)
+}
+
+pub fn ErrorCounts.matched(e: ErrorCounts) -> bool {
+    e.values != 0 && e.total <= e.values * 8 && e.large * 100 <= e.values * 2
+}
+
+priv fn ErrorCounts.add(mut e: ErrorCounts, actual: u16, reference: f64) {
+    let wanted = reference.round().to_u16()
+    let delta = if actual > wanted { actual - wanted } else { wanted - actual }
+    e.combine(ErrorCounts { values: 1, maximum: delta, total: delta.to_u64(), large: if delta > 32 { 1 } else { 0 } })
+}
+
+priv fn Samples.compare(s: Samples, width: u32, height: u32, code: |u64, u64| -> [u16; 6]) -> ErrorCounts fails { Refused } {
+    require(s.blocks.len() == GRID * GRID, "missing linear samples")?
+    let columns = width.to_u64()
+    let counts = ErrorCounts.default()
+    for cell in 0..GRID * GRID {
+        let block = s.blocks[cell]
+        let expected: [f64; 6] = [0.0; 6]
+        for i in 0u64..4 {
+            let color = block.colors[i]
+            require(color[0].is_finite() && color[1].is_finite() && color[2].is_finite(), "invalid source samples")?
+            let codes = aion.color.video.pq_codes([color[0].to_f64(), color[1].to_f64(), color[2].to_f64()])
+            expected[i] = codes[0]
+            expected[4] += codes[1] * 0.25
+            expected[5] += codes[2] * 0.25
+        }
+        let at = spot(cell, columns, height.to_u64(), s.index)
+        let actual = code(at.y * columns + at.x, at.y / 2 * (columns / 2) + at.x / 2)
+        for i in 0u64..6 { counts.add(actual[i], expected[i]) }
+    }
+    counts
+}
+
+@inline
+fn word(plane: [u8], index: u64) -> u16 { std.bytes.load_u16_le(plane, index * 2) }
+
+pub fn Samples.check_plane(s: Samples, p010: [u8], width: u32, height: u32) fails { Refused } {
+    require(Format.P010.frame_bytes(width, height)? == p010.len(), "plane size mismatch")?
+    let w = width.to_u64()
+    let n = w * height.to_u64()
+    let counts = s.compare(width, height) { luma, chroma => [
+        word(p010, luma) >> 6,
+        word(p010, luma + 1) >> 6,
+        word(p010, luma + w) >> 6,
+        word(p010, luma + w + 1) >> 6,
+        word(p010, n + 2 * chroma) >> 6,
+        word(p010, n + 2 * chroma + 1) >> 6,
+    ] }?
+    require(counts.maximum <= 1, "linear source does not match P010 at frame ${s.index}")?
+}
+
+pub fn Samples.decoded(s: Samples, yuv: [u8], width: u32, height: u32) -> ErrorCounts fails { Refused } {
+    require(Format.P010.frame_bytes(width, height)? == yuv.len(), "decoded plane size mismatch")?
+    let w = width.to_u64()
+    let n = w * height.to_u64()
+    s.compare(width, height) { luma, chroma => [
+        word(yuv, luma),
+        word(yuv, luma + 1),
+        word(yuv, luma + w),
+        word(yuv, luma + w + 1),
+        word(yuv, n + chroma),
+        word(yuv, n + n / 4 + chroma),
+    ] }?
+}
