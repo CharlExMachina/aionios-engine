@@ -1,0 +1,224 @@
+namespace aion.movie
+
+const X265_CLL: str = "4e019004000003000080"
+const X265_MDCV: str = "4e01891821349baa199608fc8a4839083d13404200989680000003000180"
+const CLL_873_214: str = "4e019004036900d680"
+const FFMPEG_MDCV: str = "21349baa199608fc8a4839083d1340420098968000000001"
+const IDR: str = "2801af094000000301"
+const CRA: str = "2a01af11"
+const TRAIL: str = "0201d02f00"
+const AUD: str = "460150"
+const FILM: str = "/film/movie.tmp.mp4"
+
+fn raw(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? { assert false } }
+
+fn info() -> Vec<u8> { raw("4e010514aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa7832363580") }
+
+fn digest(bytes: [u8]) -> str { std.enc.hex_32(aion.hash.blake3(bytes)) }
+
+fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+fn access_unit(nals: [Vec<u8>], length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for nal in nals {
+        for i in 0..length { out.push((nal.len() >> (8 * (length - 1 - i)).to_u32()).to_u8()) }
+        out.push_bytes(nal)
+    }
+    out
+}
+
+fn bx(name: str, parts: [Vec<u8>]) -> Vec<u8> {
+    let body = joined(parts)
+    let out: Vec<u8> = []
+    put_header(mut out, kind(name), boxed(body.len()))
+    out.push_bytes(body)
+    out
+}
+
+fn full(name: str, parts: [Vec<u8>]) -> Vec<u8> { bx(name, [Vec.filled(4, 0), joined(parts)]) }
+
+fn words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values { out.push_u32_be(value.to_u32()) }
+    out
+}
+
+struct Units {
+    kind: u8,
+    nals: Vec<Vec<u8>>,
+}
+
+fn record(arrays: [Units], length_bits: u8) -> Vec<u8> {
+    let out = raw("0101600000009000000000005df000fcfdfafa0000")
+    out.push(0x0c | length_bits)
+    out.push(arrays.len().to_u8())
+    for array in arrays {
+        out.push(0x80 | array.kind)
+        out.push_u16_be(array.nals.len().to_u16())
+        for nal in array.nals {
+            out.push_u16_be(nal.len().to_u16())
+            out.push_bytes(nal)
+        }
+    }
+    out
+}
+
+fn film_record(sei: [Vec<u8>]) -> Vec<u8> {
+    let vps = Units { kind: 32, nals: [raw("40010c01ffff")] }
+    if sei.is_empty() { record([vps], 3) } else { record([vps, Units { kind: 39, nals: sei.to_vec() }], 3) }
+}
+
+fn colr() -> Vec<u8> { bx("colr", [raw("6e636c78"), raw("00090010000900")]) }
+
+fn clli(cll: u16, fall: u16) -> Vec<u8> {
+    let head: Vec<u8> = []
+    head.push_u16_be(cll)
+    head.push_u16_be(fall)
+    bx("clli", [head])
+}
+
+fn mdcv() -> Vec<u8> { bx("mdcv", [raw(FFMPEG_MDCV)]) }
+
+struct Spec {
+    entry: str,
+    record: Vec<u8>,
+    extras: Vec<Vec<u8>>,
+    video: Vec<Vec<u8>>,
+    audio: Vec<Vec<u8>>,
+    wide: bool,
+    moov_last: bool,
+}
+
+fn key(light: str, slice: str) -> Vec<u8> { access_unit([raw(light), raw(X265_MDCV), info(), raw(slice)], 4) }
+
+fn Spec.x265() -> Spec {
+    let trail = access_unit([raw(TRAIL)], 4)
+    Spec {
+        entry: "hvc1",
+        record: film_record([raw(X265_CLL), raw(X265_MDCV), info()]),
+        extras: [colr(), clli(1000, 400), mdcv(), bx("btrt", [Vec.filled(12, 7)])],
+        video: [key(X265_CLL, IDR), trail.clone(), trail.clone(), key(X265_CLL, CRA), trail],
+        audio: [Vec.filled(7, 0x21), Vec.filled(5, 0x22), Vec.filled(9, 0x23)],
+        wide: false,
+        moov_last: false,
+    }
+}
+
+fn Spec.bare() -> Spec {
+    Spec {
+        record: film_record([]),
+        extras: [colr()],
+        video: [
+            access_unit([raw(AUD), raw(IDR)], 4),
+            access_unit([raw(AUD), raw(TRAIL)], 4),
+            access_unit([raw(AUD), raw(CRA)], 4),
+        ],
+        ..Spec.x265()
+    }
+}
+
+fn sizes_of(samples: [Vec<u8>]) -> Vec<u64> { [sample.len() for sample in samples] }
+
+fn Spec.trak(s: Spec, handler: str, move entry: Vec<u8>, sizes: Vec<u64>, runs: [(u64, u64)], offsets: [u64]) -> Vec<u8> {
+    let places: Vec<u8> = words([offsets.len()])
+    for offset in offsets { if s.wide { places.push_u64_be(offset) } else { places.push_u32_be(offset.to_u32()) } }
+    let stsc = words([runs.len()])
+    for run in runs { stsc.push_bytes(words([run.0, run.1, 1])) }
+    let stbl = bx("stbl", [
+        full("stsd", [words([1]), entry]),
+        full("stts", [words([1, sizes.len(), 1000])]),
+        full("stsc", [stsc]),
+        full("stsz", [words([0, sizes.len()]), words(sizes)]),
+        full(if s.wide { "co64" } else { "stco" }, [places]),
+    ])
+    let name: [u8] = handler
+    let hdlr = full("hdlr", [Vec.filled(4, 0), name.to_vec(), Vec.filled(13, 0)])
+    let minf = bx("minf", [full("vmhd", [Vec.filled(8, 0)]), stbl])
+    bx("trak", [full("tkhd", [Vec.filled(80, 6)]), bx("mdia", [full("mdhd", [Vec.filled(20, 4)]), hdlr, minf])])
+}
+
+fn Spec.moov(s: Spec, base: u64, video: [u64], audio: [u64], bend: |mut Vec<u64>, mut Vec<u64>| -> ()) -> Vec<u8> {
+    let (shown, heard) = ([offset + base for offset in video], [offset + base for offset in audio])
+    bend(mut shown, mut heard)
+    let head: Vec<u8> = Vec.filled(78, 0)
+    head.put_u32_be(24, 0x014000b4)
+    let parts: Vec<Vec<u8>> = [head, bx("hvcC", [s.record.clone()])]
+    for extra in s.extras { parts.push(extra.clone()) }
+    let pairs = s.video.len() / 2
+    let runs: Vec<(u64, u64)> = []
+    if pairs > 0 { runs.push((1, 2)) }
+    if s.video.len() % 2 == 1 { runs.push((pairs + 1, 1)) }
+    let sound = bx("mp4a", [Vec.filled(28, 0), bx("esds", [raw("030104")])])
+    bx("moov", [
+        full("mvhd", [Vec.filled(96, 5)]),
+        s.trak("vide", bx(s.entry, parts), sizes_of(s.video), runs, shown),
+        s.trak("soun", sound, sizes_of(s.audio), [(1, 1)], heard),
+        bx("udta", [bx("meta", [raw("010203")])]),
+    ])
+}
+
+fn Spec.built(s: Spec, bend: |mut Vec<u64>, mut Vec<u64>| -> ()) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    let (video, audio): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..s.video.len() {
+        if i % 2 == 0 { video.push(payload.len()) }
+        payload.push_bytes(s.video[i])
+        if (i % 2 == 1 || i + 1 == s.video.len()) && i / 2 < s.audio.len() {
+            audio.push(payload.len())
+            payload.push_bytes(s.audio[i / 2])
+        }
+    }
+    for i in video.len()..s.audio.len() {
+        audio.push(payload.len())
+        payload.push_bytes(s.audio[i])
+    }
+    let (ftyp, free) = (bx("ftyp", [raw("69736f6d"), raw("00000200"), raw("69736f6d69736f326d703431")]), bx("free", []))
+    let mdat: Vec<u8> = []
+    put_header(mut mdat, MDAT, boxed(payload.len()))
+    let base = ftyp.len() + free.len() + mdat.len()
+    if s.moov_last { return joined([ftyp, free, mdat, payload, s.moov(base, video, audio, bend)]) }
+    let size = s.moov(0, video, audio, bend).len()
+    joined([ftyp, s.moov(base + size, video, audio, bend), free, mdat, payload])
+}
+
+fn Spec.build(s: Spec) -> Vec<u8> { s.built({ _video, _audio => () }) }
+
+fn put_film(bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/film")?
+    std.sys.Fs.write(FILM, bytes)?
+}
+
+fn samples(track: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let movie = Movie.open(FILM)?
+    defer close(move movie)
+    let places = movie.tracks[track].places()
+    let held: Vec<Vec<u8>> = []
+    let data = std.bytes.Bytes.new()
+    for i in 0..places.len() {
+        movie.load(places[i], movie.tracks[track].sizes[i], mut data)?
+        held.push(data.view_of().to_vec())
+    }
+    held
+}
+
+fn entry_of() -> Node needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let movie = Movie.open(FILM)?
+    defer close(move movie)
+    movie.entry()?.to_owned()
+}
+
+fn labels(entry: Node) -> str { std.text.join([named(child.kind) for child in entry.children], " ") }
+
+fn verdict(max_cll: u32, max_fall: u32) -> str needs { std.sys.Fs } {
+    verify(FILM, max_cll, max_fall) catch { aion.capture.Refused { reason } => return reason }
+    ""
+}
+
+fn stamping(max_cll: u32, max_fall: u32) -> str needs { std.sys.Fs } {
+    stamp(FILM, max_cll, max_fall) catch { aion.capture.Refused { reason } => return reason }
+    ""
+}

@@ -1,0 +1,158 @@
+namespace aion.movie
+
+test "the mastering target is the one FFmpeg writes and light fits sixteen bits" {
+    let levels = Levels.new(65535, 0)?
+    assert levels.mastering == raw(FFMPEG_MDCV) && levels.content == raw("ffff0000")
+    assert describe(.Mastering, levels.mastering) == MASTER
+    for case in [(65536u32, 0u32, "MaxCLL 65536"), (0, 70000, "MaxFALL 70000")] {
+        let refused = try Levels.new(case.0, case.1)
+        assert refused is .Err(cause) && cause.reason.contains(case.2)
+    }
+    for text in ["G(1,2)", "G(1,2)B(1,2)R(1,2)WP(1,2)L(1,2)X", "G(1;2)B(1,2)R(1,2)WP(1,2)L(1,2)", "G(65536,2)B(1,2)R(1,2)WP(1,2)L(1,2)"] {
+        assert (try mastering(text)).is_err()
+    }
+}
+
+test "stamping rewrites every stale place and keeps everything else" {
+    provide { std.sys.MemFs } {
+        let spec = Spec.x265()
+        let before = spec.build()
+        put_film(before)?
+        let reason = verdict(873, 214)
+        for part in [
+            "in 4 places",
+            "hvcC carries content light level MaxCLL 0 / MaxFALL 0",
+            "sample entry carries content light level MaxCLL 1000 / MaxFALL 400",
+            "video sample 0 carries content light level MaxCLL 0 / MaxFALL 0",
+            "video sample 3 carries",
+        ] {
+            assert reason.contains(part)
+        }
+        assert stamping(873, 214) == "" && verdict(873, 214) == ""
+        assert verdict(874, 214).contains("MaxCLL 873 / MaxFALL 214")
+        let after = std.sys.Fs.read(FILM)?
+        assert after.len() + 3 == before.len() && after[..28].to_vec() == before[..28].to_vec()
+        spec.video[0] = key(CLL_873_214, IDR)
+        spec.video[3] = key(CLL_873_214, CRA)
+        assert samples(0)? == spec.video && samples(1)? == spec.audio
+        let entry = entry_of()?
+        assert labels(entry) == "hvcC colr clli mdcv btrt"
+        assert entry.child(kind("clli"))?.head == raw("036900d6")
+        assert entry.child(HVCC)?.head == film_record([raw(CLL_873_214), raw(X265_MDCV), info()])
+        assert stamping(873, 214) == "" && std.sys.Fs.read(FILM)? == after
+        assert !std.sys.Fs.exists("$FILM.stamp")?
+    }
+}
+
+test "a stream without light gains it in random access pictures and the sample entry" {
+    provide { std.sys.MemFs } {
+        let spec = Spec.bare()
+        put_film(spec.build())?
+        let reason = verdict(412, 97)
+        assert reason.contains("in 6 places")
+        assert reason.contains("sample entry lacks mastering display colour volume")
+        assert reason.contains("video sample 0 lacks content light level")
+        assert stamping(412, 97) == "" && verdict(412, 97) == ""
+        let unit = stamp_unit(access_unit([raw(IDR)], 4), 4, Levels.new(412, 97)?)?
+        let light = unit.splices[0].put.clone()
+        let held = samples(0)?
+        assert held[0] == joined([access_unit([raw(AUD)], 4), light.clone(), access_unit([raw(IDR)], 4)])
+        assert held[1] == spec.video[1]
+        assert held[2] == joined([access_unit([raw(AUD)], 4), light, access_unit([raw(CRA)], 4)])
+        assert labels(entry_of()?) == "hvcC colr clli mdcv"
+    }
+}
+
+test "damaged container tags fail verification and are replaced" {
+    let flipped = mdcv()
+    flipped[9] = flipped[9] ^ 1
+    let cases: Vec<(Vec<Vec<u8>>, str)> = [
+        ([colr(), clli(873, 214), flipped], "mastering display colour volume G(8501,39850)"),
+        ([colr(), bx("clli", [raw("0369")]), mdcv()], "content light level of 2 bytes"),
+        ([colr(), clli(873, 214), mdcv(), clli(873, 214)], "repeats content light level"),
+        ([colr(), full("SmDm", [Vec.filled(24, 0)]), clli(873, 214), mdcv(), full("CoLL", [raw("00010001")])], "carries a CoLL box"),
+        ([bx("btrt", [Vec.filled(12, 1)])], "lacks mastering display colour volume"),
+    ]
+    for case in cases {
+        provide { std.sys.MemFs } {
+            let spec = Spec {
+                record: film_record([]),
+                extras: case.0.clone(),
+                video: [access_unit([raw(CLL_873_214), raw(X265_MDCV), raw(IDR)], 4)],
+                ..Spec.x265()
+            }
+            put_film(spec.build())?
+            assert verdict(873, 214).contains(case.1)
+            assert stamping(873, 214) == "" && verdict(873, 214) == ""
+            let entry = entry_of()?
+            let light: Vec<str> = []
+            for child in entry.children { if is_light(child.kind) { light.push(named(child.kind)) } }
+            assert light == ["clli", "mdcv"]
+            assert samples(0)? == spec.video && samples(1)? == spec.audio
+        }
+    }
+}
+
+test "movies with a trailing moov or wide chunk offsets are laid out again" {
+    for case in [(true, false), (false, true), (true, true)] {
+        provide { std.sys.MemFs } {
+            let spec = Spec { wide: case.0, moov_last: case.1, ..Spec.bare() }
+            put_film(spec.build())?
+            assert stamping(1000, 300) == "" && verdict(1000, 300) == ""
+            let movie = Movie.open(FILM)?
+            defer close(move movie)
+            assert movie.tracks.all({ track => track.wide == case.0 })
+            assert (movie.top[movie.top.len() - 1].kind == MOOV) == case.1
+            assert samples(1)? == spec.audio && samples(0)?[1] == spec.video[1]
+        }
+    }
+}
+
+test "offset widths grow until every table fits" {
+    let limit = std.u32.MAX.to_u64()
+    let wide = [false, false, true]
+    let flags: Vec<bool> = wide.to_vec()
+    let layout = settled(mut flags) { wide =>
+        let grow: u64 = 0
+        for flag in wide { if flag { grow += 4 } }
+        Layout { sizes: [], offsets: [[limit - 3 + grow], [limit - 6 + grow], [9]] }
+    }
+    assert flags == [true, true, true]
+    assert layout.offsets == [[limit + 9], [limit + 6], [9]]
+    let narrow: Vec<bool> = [false]
+    let _ = settled(mut narrow) { _wide => Layout { sizes: [], offsets: [[limit]] } }
+    assert narrow == [false]
+}
+
+test "a damaged stream is refused and the movie stays as it was" {
+    provide { std.sys.MemFs } {
+        let spec = Spec.x265()
+        spec.video[3] = access_unit([raw("4e01900900"), raw(CRA)], 4)
+        let before = spec.build()
+        put_film(before)?
+        let reason = stamping(873, 214)
+        assert reason.contains("video sample 3") && reason.contains("overruns its NAL unit")
+        assert verdict(873, 214).contains("video sample 3")
+        assert std.sys.Fs.read(FILM)? == before && std.sys.Fs.list("/film")?.len() == 1
+    }
+}
+
+test "unsupported or contradictory layouts are refused" {
+    let leading = Spec { video: [access_unit([raw(TRAIL)], 4), access_unit([raw(X265_CLL), raw(X265_MDCV), raw(IDR)], 4)], ..Spec.x265() }
+    let hev1 = Spec { entry: "hev1", ..Spec.x265() }
+    let x265 = Spec.x265()
+    for case in [
+        (leading.build(), "video sample 0 is not an IRAP picture"),
+        (hev1.build(), "video sample entry is hev1"),
+        (x265.built({ video, _audio => video[1] = video[1] + 1_000_000 }), "lies outside every mdat box"),
+        (x265.built({ video, audio => audio[0] = video[0] + 1 }), "chunks overlap"),
+        (joined([bx("moof", []), x265.build()]), "unsupported top-level moof box"),
+        (x265.build()[..60].to_vec(), "overruns the file"),
+    ] {
+        provide { std.sys.MemFs } {
+            put_film(case.0)?
+            assert verdict(873, 214).contains(case.1) && stamping(873, 214).contains(case.1)
+            assert std.sys.Fs.read(FILM)? == case.0
+        }
+    }
+}
