@@ -22,6 +22,12 @@ Both keep Metal's reflection of what each function uses: every buffer slot with 
 
 `Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
 
+### Pictures that repeat
+
+Where two triangles of one draw share a pixel of a multisampled target, a Mac GPU may shade that pixel once, from either triangle, or once for each. Which one happens depends on what else the GPU is doing, so two draws of the same frame can differ in a few pixels along edges inside a mesh. Set `repeats` in the `Recipe` to always shade both and mix them by coverage. It turns on Metal's alpha to coverage, so the fragment function must return an alpha of 1, and only an opaque pipeline with 4 samples takes it.
+
+It costs GPU time on every pixel a model covers. The offscreen player uses it for movies, stills and checks. The window does not, because nothing compares its frames.
+
 ## Buffers
 
 A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it with zeros, `Gpu.buffer` copies a slice into it, and `Gpu.buffer_of` copies a slice of one element type into a buffer of another, such as rows into a uniform struct. Sizes and write offsets are multiples of 4 bytes. A size above the device's `maxBufferLength` is refused. `Gpu.indices` makes an immutable buffer of `u32` indices for a stated vertex count and checks every index against that count. `Gpu.write_indices` is for indices that a program makes as it goes. Its body pushes them in pieces straight into the buffer, each piece is checked the same way, and a buffer that got too few or too many is an error. No list of all the indices is ever needed.
@@ -81,7 +87,7 @@ The environment variable `MallocLargeCache=0` makes `malloc` return such a block
 <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
 ```
 
-Apple documents `LSEnvironment` but not this variable. A macOS version that does not know it ignores it, and the app then uses the memory it would use without the line. A program started from a terminal needs the variable in its environment.
+Apple documents `LSEnvironment` but not this variable. A macOS version that does not know it ignores it, and the app then uses the memory it would use without the line. A program started from a terminal needs the variable in its environment. On Linux [the starter sets the variable of the C library](Player.md#freed-memory-on-linux).
 
 ## Layer
 
@@ -113,7 +119,7 @@ match move player.next_turn(mut window, mut gpu)? {
 }
 ```
 
-A `Frame` is linear, so a turn ends in `present` or `abandon`, once. `player.wait(window)` asks for the next drawable and runs the main run loop until a drawable, input, a wake or Quit arrives. `player.wait_or_hear(window, fd)` also returns when that descriptor has bytes to read, and leaves them unread. `player.ready(window)` says whether a frame can be drawn now. `player.waker()` gives a copyable `Waker` that another thread may call. A display change drops the held drawable, and the next turn sees the new size. The window's subtitle shows F8, the setting and any storage warning. F8 toggles the setting and is not passed on to the game. `Player.release` gives the window back.
+A `Frame` is linear, so a turn ends in `present` or `abandon`, once. `player.wait(window)` asks for the next drawable and runs the main run loop until a drawable, input, a wake or Quit arrives. `player.wait_or_hear(window, fds)` also returns when one of these descriptors has bytes to read, and leaves them unread. `player.ready(window)` says whether a frame can be drawn now. `player.waker()` gives a copyable `Waker` that another thread may call. A display change drops the held drawable, and the next turn sees the new size. The window's subtitle shows F8, the setting and any storage warning. F8 toggles the setting and is not passed on to the game. `Player.release` gives the window back.
 
 With sync Off, a serial dispatch queue calls `nextDrawable`. The only objects that cross threads are a retained layer used for that one acquisition and the retained drawable handed to the main thread once. The queue admits one request at a time. A player that is released while a request is blocked does not wait for it: the late drawable is dropped by the queue. With sync On, a `CAMetalDisplayLink` supplies a drawable with each armed update, and pauses when nothing is asked. A mode or display change stops the link. A drawable that arrives for an old request, or in an old size or format, is dropped before anything is drawn. No timer runs and no wait has a deadline. A frame of an unchanged window allocates nothing on Blood's heap in either mode.
 

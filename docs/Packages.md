@@ -18,7 +18,8 @@ A game depends on engine packages with a `.Git` source and one pinned revision. 
 - `aion.fatal` needs `caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]` and `allow_ffi: true`.
 - A game never has an `ffi` block and never names `std.os.Libc`. An engine package that makes system calls declares each one in an extern service of its own, as `Kernel` in [aion.fatal](../pkg/fatal/kernel.blood) does, because Blood lets only a program with foreign authority provide the ones of the standard library.
 - A game for Linux has a second small package, [the starter](Player.md#the-starter-on-linux), that depends on `aion.start` with `caps: [.Env, .Fs, .Process, .Stdio]` and `allow_ffi: true`.
-- `aion.gamepad.Live` and `aion.mac.Live` each provide `aion.objc.Runtime`, so a program gives each a `provide` block of its own. `aion.player.speakers.Live` takes the runtime from the block around it: a player with a window provides it beside `aion.mac.Live`.
+- `aion.gamepad` needs `caps: [.Fs]` and `allow_ffi: true`, and `aion.player.pads` the same with `.Scheduler`. A program that plays with controllers lists both.
+- `aion.gamepad.Live` and `aion.mac.Live` each provide `aion.objc.Runtime`, so a program gives each a `provide` block of its own. `aion.gamepad.Apple` takes the runtime from a block around it, so a player with a window provides it inside the block of `aion.mac.Live`. `aion.player.speakers.Live` takes the runtime from the block around it: a player with a window provides it beside `aion.mac.Live`.
 
 ## The Git game
 
@@ -30,12 +31,12 @@ blood run aion.git_game.main
 
 1. The game depends on every library package of the engine, so a new package is in it from its first day. Blood checks every definition of each one, including those no game reaches yet.
 2. It builds the program of the system with those packages. The symbols must hold every callback that the packages define for it.
-3. It runs the program, which plays a silent tone and presents one frame.
+3. It runs the program, which plays a silent tone, polls the controllers and presents one frame.
 
 | System | Program | How it runs |
 | --- | --- | --- |
-| macOS | [aion.git_client.debug](../pkg/git_client_debug/main.blood), which also arms the fatal path and polls controllers | Offscreen |
-| Linux | [aion.git_client.vulkan.debug](../pkg/git_client_vulkan_debug/main.blood), behind [the starter](../pkg/start_sample/main.blood) in the folders that a game ships | In Weston without a screen |
+| macOS | [aion.git_client.debug](../pkg/git_client_debug/main.blood), which also arms the fatal path | Offscreen |
+| Linux | [aion.git_client.vulkan.debug](../pkg/git_client_vulkan_debug/main.blood), behind [the starter](../pkg/start_sample/main.blood) in the folders that a game ships | In Weston without a screen, with a `PATH` that holds no program, so that a starter that refuses ends with its reason and not with a window that nobody can close |
 
 It prints what it proved and exits with 0, or prints Blood's refusal and exits with 1. The game's manifest has no `ffi` block, as [a real one](#what-a-game-writes). Nothing uses the network: the source is a local repository, and the same tree always gives the same revision. The folder stays warm between runs. macOS needs Xcode's `git`, and Linux needs Weston and what [building for Vulkan](Vulkan.md) needs.
 

@@ -69,8 +69,9 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched(theater.windows())` | `aion.vulkan.player.Watched(theater.windows())` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
 | `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack)` |
+| `aion.player.screen.Pads` | `aion.player.pads.Held(shelf.pads())` | `aion.player.pads.Held(shelf.pads())` |
 
-A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
+A layer that holds a GPU object, the speakers or the controllers borrows them from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
@@ -79,8 +80,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         defer theater.close()
         let stand = aion.player.speakers.Stand.new()
         defer stand.close()
-        provide { aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
-            aion.player.native.run(scenes, stage, std.os.args())
+        provide { aion.gamepad.Apple } {
+            let shelf = aion.player.pads.Shelf.new()
+            defer shelf.close()
+            provide {
+                aion.player.metal.Metal, aion.player.metal.Shown(theater.windows()), aion.player.pads.Held(shelf.pads()),
+                aion.player.speakers.Loud(stand.speakers()),
+            } { aion.player.native.run(scenes, stage, std.os.args()) }
         }
     }
 }
@@ -88,9 +94,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
 
 A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
 
-On Linux the outer block provides `aion.vulkan.Production`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+`aion.gamepad.Apple` has a block of its own because it takes the Objective-C runtime from `aion.mac.Live` around it.
+
+On Linux the outer block provides `aion.vulkan.Production`, `aion.gamepad.Linux`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
 
 ```blood
+let shelf = aion.player.pads.Shelf.new()
+defer shelf.close()
 let desk = aion.player.speakers.Stream.desk()
 defer aion.player.speakers.Stream.clear(desk)
 scope {
@@ -98,9 +108,10 @@ scope {
     defer sound.join_ok()
     let rack = aion.player.speakers.Rack.new(desk)
     defer rack.close()
-    provide { aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.speakers.Piped(rack) } {
-        aion.player.native.run(scenes, stage, std.os.args())
-    }
+    provide {
+        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held(shelf.pads()),
+        aion.player.speakers.Piped(rack),
+    } { aion.player.native.run(scenes, stage, std.os.args()) }
 }
 ```
 
@@ -121,9 +132,14 @@ The system refuses to start a program when a library it is linked to is missing,
 
 1. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
 2. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
-3. It becomes the game, with the same arguments byte for byte, the same environment and the same process ID. The game's exit code is the exit code.
+3. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
+4. It becomes the game, with the same arguments byte for byte, the rest of the environment as it was and the same process ID. The game's exit code is the exit code.
 
 When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
+
+It writes the same message to `Aionios/<game>/start.log` in `XDG_STATE_HOME`, or in `~/.local/state` without that variable. The file holds the last failed start. A start that works leaves it alone.
+
+A game that is started from an icon has no terminal, so nobody would read standard error. When standard error is no terminal and `WAYLAND_DISPLAY` or `DISPLAY` is set, the starter shows the message with the path of the file, and exits when the person closes it. It asks `kdialog`, then `zenity`, then `notify-send`, and stops at the first that runs. The first two can fail for the reason that the game does: `kdialog` is linked to `libwayland-client`, and `zenity` to `libvulkan` as well. The starter links neither, so it can always write the file.
 
 A game has a small package for its starter:
 
@@ -145,7 +161,22 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 
 The game also works when it is started directly. Then the system's own message is all there is for a missing library. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
 
-`blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. A test also requires the install advice for every library that an engine package links on Linux.
+`blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
+
+#### Freed memory on Linux
+
+The C library gives a freed block back to the system at once when the block came from `mmap`, and keeps it in the heap otherwise. A block of 128 KiB or more comes from `mmap` at first, but each time such a block is freed the limit rises to its size, up to 32 MiB. After the pictures of a scene are decoded, large blocks come from the heap, and the heap keeps their pages for as long as anything above them is in use.
+
+`MALLOC_MMAP_THRESHOLD_` fixes the limit. With 1048576, every block of 1 MiB or more goes back when it is freed, and smaller ones stay in the heap, where a frame can take them again without a system call. The C library reads the variable before `main`, so the game cannot set it for itself. [macOS has its own variable](Metal.md#freed-memory).
+
+| Six seconds after the start, 1920 by 1080, median of 8 runs | Without | With |
+| --- | --- | --- |
+| Whisker Crackers, resident memory | 87.7 MiB | 66.4 MiB |
+| Whisker Crackers, of which anonymous | 33.1 MiB | 11.8 MiB |
+| Orbit scene, resident memory | 55.0 MiB | 47.0 MiB |
+| Orbit scene, of which anonymous | 13.9 MiB | 5.9 MiB |
+
+In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
 
 ### How a scene loads
 
@@ -155,7 +186,20 @@ The time to open a scene goes into decoding its pictures, and one PNG cannot be 
 
 ### What a window does each turn
 
-A turn waits for input, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+
+### Controllers
+
+The player hands a game up to four controllers as `aion.scene.Input` values, with the slots of [aion.gamepad](Input.md#gamepads). The [web page](WebPlayer.md#input) hands over the same values by the same rules, so a game binds its controls once:
+
+- `Connected` is a controller to start afresh with. The bindings must see each of its buttons and its stick at rest before they count. `Changed` is a state to play, stamped with the time the system gave it. `Disconnected` ends the slot.
+- The player reads controllers only while its window has the focus and its scene is live. Linux sends the events of a controller to every program that has it open, whichever window is in front, so the player neither reads them nor wakes for them while another window has the focus.
+- When the focus returns, and after each pause, resume, scene change or lost device, the player gives each controller once as `Connected` with its present state. Presses from before are never played.
+- A turn that sleeps wakes for a controller that has the focus. On Linux the window waits for its file descriptor beside the display's, and on macOS the main run loop wakes.
+
+A window has the focus when the system says that keys go to it: `wl_keyboard.enter` on Wayland, the key window on macOS.
+
+The player goes on without a controller it cannot read. It prints the reason on standard error after its first look at the controllers, and once more when it ends if the reason is another one by then. A controller plugged in later is unreadable for a moment, until the system has set its permissions, so the player does not report that at once.
 
 ### Heads-up display
 

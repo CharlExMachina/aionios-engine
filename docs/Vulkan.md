@@ -39,12 +39,12 @@ let resources = scope {
     live.prepare(assets, ready)?
 }
 while running {
-    live.wait(.None, { move event => events.push(event) })?
+    live.wait([], { move event => events.push(event) })?
     if live.ready() { let _ = live.present(resources, frame)? }
 }
 ```
 
-`wait` sleeps until the compositor, the display schedule or the optional file descriptor has news, then passes on the input. `present` returns false when no image was available.
+`wait` sleeps until the compositor, the display schedule or one of the file descriptors in the list has news, then passes on the input. It does not read them, so the caller reads each one that it lists, [a controller's](Input.md#gamepads) for example, or the next `wait` returns at once. `present` returns false when no image was available.
 
 `prepare` uploads a scene and returns a token. It takes the pictures from the channel while another thread [decodes them](Player.md#how-a-scene-loads). The old scene stays usable until the first `present` with the new token, so a scene that fails to load leaves the current one on screen. The window holds at most two scenes.
 
@@ -67,7 +67,7 @@ scope {
     let host = aion.vulkan.Host.open("my-game", "My game", (1280, 720), vertices, lighting, desk)?
     defer host.close()
     while running {
-        host.wait(.None, { move event => events.push(event) })?
+        host.wait([], { move event => events.push(event) })?
         let _ = host.draw_if_ready({ target => {
             target.clear([0.0, 0.0, 0.0])
             target.draw(material, instances)
@@ -108,6 +108,12 @@ A mesh host lists these in `status` with the reason for each one that is missing
 ## Ownership
 
 Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
+
+Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, texture and vertex buffers that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
+
+The compositor's events arrive in a list in C memory that belongs to the `Window`. Nothing outside the `Window` knows its address: the stage or worker that draws only presents, and the `Window` asks for the frame callback and the feedback before that. If there is no memory for an event, the list keeps what it holds and the window fails with a reason.
+
+Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
 Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
 

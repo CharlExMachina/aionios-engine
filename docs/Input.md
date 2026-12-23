@@ -55,7 +55,7 @@ The adapter reads the kernel's [event devices](https://docs.kernel.org/input/inp
 
 **Plugging in and out.** The adapter watches `/dev/input` with inotify and lists the folder again only after a change in it. The first poll lists it once.
 
-**Ages.** The kernel stamps each event with the monotonic clock, which is `std.sys.Clock` on Linux, so `age_us` is the time from the kernel's stamp to the poll.
+**Ages.** The adapter asks the kernel to stamp the events of each device with its monotonic clock, `CLOCK_MONOTONIC`, and reads that clock itself when it polls. `age_us` is the difference.
 
 **Lost events.** The kernel keeps at least 64 events for each reader. When a program does not read for long enough, it drops them and says so. The adapter then ignores the rest of the queue, asks for the state of every button and axis, and reports one `Resync`.
 
