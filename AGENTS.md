@@ -1,6 +1,6 @@
 # Engine rules
 
-Before you write or review Blood, read the [Blood skill](.agents/skills/blood/SKILL.md). It is Blood's own guide for coding agents, copied unchanged from the 0.0.19 toolchain. Claude Code finds the same files at `.claude/skills/blood`. The rules below win where the two differ, comments above all. `blood guide list` names the offline topics.
+Before you write or review Blood, read the [Blood skill](.agents/skills/blood/SKILL.md). It is Blood's own guide for coding agents, copied unchanged from the toolchain that `workspace.blood` pins. The rules below win where the two differ, comments above all. `blood guide list` names the offline topics.
 
 `cargo test --locked` runs `aion-check` (`crates/aion-check/tests/engine.rs`) over every tracked file and fails on any finding. Each rule below names the check that fails when it is broken.
 

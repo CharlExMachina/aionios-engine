@@ -45,7 +45,7 @@ A file is mapped, not copied, and files are examined in parallel. Only the lengt
 
 ## The pinned Blood skill
 
-`.agents/skills/blood` is Blood's own guide for coding agents, and `.claude/skills/blood` links to it. Its examples carry comments, so C2 and the other text rules skip those files while their bytes match the digests in [pinned.blood](../pkg/check/pinned.blood). A changed file is a C2 finding.
+`.agents/skills/blood` is Blood's own guide for coding agents. Its examples carry comments, so C2 and the other text rules skip those files while their bytes match the digests in [pinned.blood](../pkg/check/pinned.blood). A changed file is a C2 finding.
 
 When `workspace.blood` moves to another toolchain, copy the skill again from `share/skill` in that toolchain's folder under `~/.blood/toolchains`, leave out `.version` and the `.sig` indexes, and write the new digests.
 
