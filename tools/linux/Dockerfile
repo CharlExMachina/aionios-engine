@@ -3,8 +3,8 @@ ARG BLOOD_VERSION=0.0.19
 ARG TARGETARCH
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl git procps clang lld libc6-dev \
-    libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools \
-    libwayland-client0 weston \
+    libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers vulkan-tools \
+    libwayland-dev libasound2-dev weston \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     case "$TARGETARCH" in \
