@@ -6,7 +6,8 @@ A shader is an ordinary Blood file. Blood checks its types, tests call its funct
 | --- | --- |
 | [`shade`](../pkg/shade-vocabulary/vocabulary.blood) | The words a shader uses: vectors, matrices, textures |
 | [`aion.shaders`](../pkg/shaders/scene.blood) | The engine's shaders |
-| [`aion.shade`](../pkg/shade/shaders.blood) | The translator, the `Shaders` service and the tool |
+| [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
+| [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
 
 ```blood
 namespace whisker.shaders.glow
@@ -80,12 +81,12 @@ The host fills the same `@repr(C)` struct the shader reads. The Metal library as
 
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
-- Development and tests provide `aion.shade.Shaders.Source(aion.shade.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.shade.fetched("aion.shaders")?, "pkg/shaders"]`.
+- Development and tests provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
 - A release provides `aion.shade.Shaders.Baked`. Packaging writes that layer into an untracked Blood file before it builds, so the shipped program holds the translated text and no translator.
 
 ```sh
-blood run pkg/shade -- show metal:aion.shaders.scene pkg/shaders
-blood run pkg/shade -- bake whisker.release metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
+blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
+blood run pkg/bake -- bake whisker.release metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
 ```
 
 Both commands print to standard output. The kinds are `metal`, `glsl`, `wgsl` and `spirv`.
