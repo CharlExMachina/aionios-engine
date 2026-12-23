@@ -1,12 +1,12 @@
 # Presentation records
 
-[aion-present](../crates/aion-present/src/lib.rs) holds the parts of presentation that do not depend on a GPU API or a window system. Each native backend talks to its own platform (Metal and AppKit on macOS, Vulkan and Wayland on Linux) and fills these records, so a game, a proof run or a profile reads the same shape everywhere. The crate depends on `aion-color`, `half`, `libm` and `serde`. Simulation crates never import it, and nothing in it feeds back into simulation state.
+[aion.present](../pkg/present/display.blood) holds the parts of presentation that do not depend on a GPU API or a window system. Each native backend talks to its own platform (Metal and AppKit on macOS, Vulkan and Wayland on Linux) and fills these records, so a game, a proof run or a profile reads the same shape everywhere. The package depends on `aion.color` and asks for no capability. Simulation packages never import it, and nothing in it feeds back into simulation state.
 
 ## VSync
 
-**VSync is Off by default.** Press F8 in an interactive player to toggle it. The [display API](../crates/aion-present/src/display.rs) gives menus the same control through `Display::set_vsync`. Fullscreen, simulation rate, input timestamps and replay rules are independent of the setting. Existing games adopt the player when they update their engine pin and rebuild. An earlier hardcoded presentation mode leaves the preference unset.
+**VSync is Off by default.** Press F8 in an interactive player to toggle it. `set_vsync` of a window's [Metal player](../pkg/mac/player.blood) or [Vulkan host](../pkg/vulkan/host.blood) gives a menu the same control. Fullscreen, simulation rate, input timestamps and replay rules are independent of the setting. Existing games adopt the player when they update their engine pin and rebuild. An earlier hardcoded presentation mode leaves the preference unset.
 
-[Metal](Metal.md), [Vulkan on Wayland](Vulkan.md) and the [browser host](WebPlayer.md) implement `Display`. Call `request_redraw` for a changed scene and `draw_if_ready` after servicing input and simulation. The closure borrows a target for one submission. `Deferred` keeps the request and arms a wake. `Idle` means no visible work is due. A hidden window drops old opportunities. A restored window requests one new frame. The [browser player](WebPlayer.md) drives the same scene lifetime from a single browser animation callback.
+[Metal](Metal.md), [Vulkan on Wayland](Vulkan.md) and the [browser host](WebPlayer.md) share one [`Driver`](../pkg/present/driver.blood), which decides when a frame is due. Call `request_redraw` for a changed scene and draw after servicing input and simulation. `DrawOutcome.Deferred` keeps the request and arms a wake. `Idle` means no visible work is due. A hidden window drops old opportunities. A restored window requests one new frame. The [browser player](WebPlayer.md) drives the same scene lifetime from a single browser animation callback.
 
 `status().requested` holds the player's explicit choice. `pending` stays true until the driver applies a new plan. `active` reports the current path, pacing, delivery and capability reasons. A refresh period is present only when known. Each opportunity has a ticket. Reconfiguration and visibility changes invalidate prior tickets. Repeated requests coalesce and consuming a ticket once prevents a stale callback from triggering a second draw.
 
@@ -14,20 +14,20 @@
 - **On** asks for synchronized delivery. Metal takes the drawable from a display link where available. Wayland prefers callback-paced Mailbox. Synchronized backpressure is the fallback on both. A missed refresh never adds an extra render.
 - **Browser managed** preserves the requested setting and reports the browser's control of presentation. The same rule applies to WebGL and WebGPU.
 
-[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings::adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
+[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings.adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
 
 ## Timing
 
-`frames::FrameTime` is one frame's GPU span with per-pass `PassTime`s. `frames::decode` turns resolved timestamp pairs into it and explains a missing span with a stable `SpanError::code`. [Profiling](Profiling.md) describes the contract.
+`FrameTime` is one frame's GPU span with per-pass `PassTime`s. `FrameTime.decode` turns resolved timestamp pairs into it and explains a missing span with a `SpanError`, whose name is stable. [Profiling](Profiling.md) describes the contract.
 
 A GPU interval belongs to the frame that submitted it. Pass durations are never added up to estimate the frame: passes may overlap, and queue bubbles between passes are part of the frame's elapsed time.
 
 `decode` reads one 16-byte record per pass name: begin and end counters as little-endian `u64`. `period` is nanoseconds per counter tick, and `complete` is false when the frame ran out of queries. The difference of two counters is taken before it is converted to nanoseconds, so a large counter keeps its low bits. The same bytes give the same result on every backend.
 
-- `PassTime::nanoseconds` is the pass's own interval, or `None` when its record is missing, unordered, holds a counter with all bits set or is below one nanosecond. It is never zero. A pass whose begin equals its end has no interval, but its counters still bound the frame span.
-- `FrameTime::span_ns` runs from the earliest begin to the latest end. It covers the instrumented passes only, not CPU staging or scanout. `span_error` is set exactly when `span_ns` is missing.
+- `PassTime.nanoseconds` is the pass's own interval, or `.None` when its record is missing, unordered, holds a counter with all bits set or is below one nanosecond. It is never zero. A pass whose begin equals its end has no interval, but its counters still bound the frame span.
+- `FrameTime.span_ns` runs from the earliest begin to the latest end. It covers the instrumented passes only, not CPU staging or scanout. `span_error` is set exactly when `span_ns` is missing.
 
-| `SpanError` | Code | Meaning |
+| `SpanError` | Name | Meaning |
 | --- | --- | --- |
 | `Incomplete` | `incomplete` | The frame ran out of queries or a pass record is missing. |
 | `InvalidPeriod` | `invalidPeriod` | The counter period is not finite and positive. |
@@ -36,7 +36,7 @@ A GPU interval belongs to the frame that submitted it. Pass durations are never 
 | `NonEnclosingEnd` | `nonEnclosingEnd` | The last pass's end is not the latest counter. |
 | `OutOfRange` | `outOfRange` | The span is below one nanosecond or does not fit in `u64`. |
 
-`frames::PresentTime` records when a frame left the queue (`queue_ops_end_ns`, Vulkan `QUEUE_OPERATIONS_END`) and when its first pixel was scanned out (`first_pixel_out_ns`: Vulkan `IMAGE_FIRST_PIXEL_OUT`, `wp_presentation` `presented`, Metal `presentedTime`), the refresh period, `wp_presentation`-style flags and whether the frame was discarded. `frame` is the same ID as the matching `FrameTime`. All of its timestamps are nanoseconds in one `TimeDomain`. A value the backend could not observe is `None`, never zero, and a discarded frame has no first pixel out.
+`Timing` records when a frame left the queue (`queue_ops_end_ns`, Vulkan `QUEUE_OPERATIONS_END`) and when its first pixel was scanned out (`first_pixel_out_ns`: Vulkan `IMAGE_FIRST_PIXEL_OUT`, `wp_presentation` `presented`, Metal `presentedTime`), the refresh period, `wp_presentation`-style flags and whether the frame was discarded. `frame` is the same ID as the matching `FrameTime`. All of its timestamps are nanoseconds in one `TimeDomain`. A value the backend could not observe is `.None`, never zero, and a discarded frame has no first pixel out.
 
 The flags are `vsync` (synchronised to the refresh, no tearing), `hw_clock` (the timestamp comes from the display hardware clock), `hw_completion` (completion was signalled by hardware) and `zero_copy` (the buffer was scanned out without a compositor copy). A flag the backend cannot observe stays `false`.
 
@@ -46,22 +46,22 @@ The flags are `vsync` (synchronised to the refresh, no tearing), `hw_clock` (the
 - `compositor`: the compositor or window server without hardware evidence, for example `wp_presentation` alone or a Metal drawable's `presentedTime`.
 - `estimated`: derived by the engine (a prediction, `now()` or a stamp that failed the vblank check). Never evidence of presentation.
 
-`PresentTime::ordered(gpu_end_ns)` checks that GPU end, queue-operations end and first pixel out follow each other for every pair that is present, and that a discarded frame claims no first pixel. `gpu_end_ns` must be in the record's domain, for example GPU timestamps mapped through calibration.
+`Timing.ordered(gpu_end_ns)` checks that GPU end, queue-operations end and first pixel out follow each other for every pair that is present, and that a discarded frame claims no first pixel. `gpu_end_ns` must be in the record's domain, for example GPU timestamps mapped through calibration.
 
 ## HDR output selection
 
-Every backend uses the same rule in `hdr::select`. Paper white lands on the system's reference white. Highlights reach `min(headroom, peak / paper)` times that white. The headroom is EDR potential headroom on macOS and target peak `T` over reference luminance `R` on Wayland, which `hdr::headroom(R, T)` computes; it is `None` unless both are finite and positive. A headroom at or below `HEADROOM_THRESHOLD` (1.001) selects SDR. The margin absorbs rounding in reported luminances, so an SDR output reporting `T = R` never counts as HDR.
+Every backend uses the same rule in [`Preferences.select`](../pkg/present/hdr.blood). Paper white lands on the system's reference white. Highlights reach `min(headroom, peak / paper)` times that white. The headroom is EDR potential headroom on macOS and target peak `T` over reference luminance `R` on Wayland, which `aion.present.headroom(R, T)` computes; it is `.None` unless both are finite and positive. A headroom at or below `HEADROOM_THRESHOLD` (1.001) selects SDR. The margin absorbs rounding in reported luminances, so an SDR output reporting `T = R` never counts as HDR.
 
-`hdr::Preferences` is what the game asks of the output: `hdr` (`false` opts out for a deliberate SDR session), `paper_nits` and `peak_nits` in cd/m². The defaults are HDR on, paper 203 and peak 1000.
+`Preferences` is what the game asks of the output: `hdr` (`false` opts out for a deliberate SDR session), `paper_nits` and `peak_nits` in cd/m². The defaults are HDR on, paper 203 and peak 1000.
 
-`select(prefs, headroom, signal, paper_nits)` takes the `aion_color` signal the backend encodes with and the cd/m² paper white is encoded at. macOS EDR passes `prefs.paper_nits`, because the OS rescales relative values. A PQ surface on Wayland passes the compositor's reference white `R`. `select` does not read `prefs.hdr`; the backend checks the opt-out and its surface formats first. It declines, in this order, with:
+`prefs.select(headroom, signal, paper_nits)` takes the `aion.color` signal the backend encodes with and the cd/m² paper white is encoded at. macOS EDR passes `prefs.paper_nits`, because the OS rescales relative values. A PQ surface on Wayland passes the compositor's reference white `R`. `select` does not read `prefs.hdr`; the backend checks the opt-out and its surface formats first. It declines, in this order, with:
 
-1. `Decline::Unknown` when the output reports no headroom.
-2. `Decline::NoHeadroom(h)` when the headroom is NaN or at or below the threshold.
-3. `Decline::InvalidLevels` when paper and peak are not finite and positive with peak at or above paper. This comes before the ratio, so an invalid preference can never select the full headroom.
-4. `Decline::InvalidLevels` when the resulting levels do not form a valid `aion_color` view, for example a peak above 10,000 cd/m² or a flat shoulder with peak equal to paper.
+1. `Decline.Unknown` when the output reports no headroom.
+2. `Decline.NoHeadroom(h)` when the headroom is NaN or at or below the threshold.
+3. `Decline.InvalidLevels` when paper and peak are not finite and positive with peak at or above paper. This comes before the ratio, so an invalid preference can never select the full headroom.
+4. `Decline.InvalidLevels` when the resulting levels do not form a valid `aion.color` view, for example a peak above 10,000 cd/m² or a flat shoulder with peak equal to paper.
 
-A `Selection` carries the headroom it was chosen for, the relative peak, paper and peak in cd/m² and the `aion_color` view. `Selection::reference` is the drawable reference for that view.
+A `Selection` carries the headroom it was chosen for, the relative peak, paper and peak in cd/m² and the `aion.color` view. `Selection.reference` is the drawable reference for that view.
 
 | Reference `R` | Target peak `T` | Result |
 | --- | --- | --- |
@@ -70,19 +70,19 @@ A `Selection` carries the headroom it was chosen for, the relative peak, paper a
 | 200 | 1015 | PQ, paper 200, peak capped at 1000/203 ≈ 4.93× (985 cd/m²) |
 | 54 | 1015 | PQ, paper 54, peak 4.93× (266 cd/m²) |
 
-`hdr::Encoding` is the signal written to the presented image:
+`Encoding` is the signal written to the presented image:
 
 - `sdr-srgb`: 8-bit sRGB codes. Paint values up to reference white pass unchanged.
 - `extended-linear-srgb`: float, extended linear sRGB primaries, 1.0 at reference white. The OS maps values above 1 into the live headroom (macOS EDR).
 - `pq-bt2020`: BT.2020 primaries and SMPTE ST 2084 (PQ), absolute cd/m² with paper white placed at the output's reference white.
 
-`hdr::OutputReport` is the record of the choice: output name (`DP-1`, a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport::sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs.
+`OutputReport` is the record of the choice: output name (`DP-1`, a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs.
 
 ## Capability reports
 
-`capability::CapabilityReport` has one `Capability` per optional feature: its stable ID, what the game `wanted` (`off`, `preferred` or `required`), the `selected` path (or none), whether that path `satisfied` the request and the reasons: why the path was chosen and every fallback taken, in order. `off` is reported so the record says the feature was deliberately off. `preferred` is the default. `required` is an explicit user request (`--hdr required`).
+`CapabilityReport` has one `Capability` per optional feature: its ID, what the game `wanted` (`off`, `preferred` or `required`), the `selected` path (or none), whether that path `satisfied` the request and the reasons: why the path was chosen and every fallback taken, in order. `off` is reported so the record says the feature was deliberately off. `preferred` is the default. `required` is an explicit user request (`--hdr required`).
 
-IDs name the capability, never a platform API, so a game asks for `upscale` and the Metal backend reports `metalfx_spatial` as the path. Platform-only features still fit without a shared list because IDs are strings. IDs are `snake_case`. The common IDs are in `capability::feature`:
+IDs name the capability, never a platform API, so a game asks for `upscale` and the Metal backend reports `metalfx_spatial` as the path. The IDs are the variants of [`Feature`](../pkg/present/capability.blood), and a report writes them in `snake_case`:
 
 | ID | Feature, with example paths |
 | --- | --- |
@@ -99,8 +99,12 @@ IDs name the capability, never a platform API, so a game asks for `upscale` and 
 | `fractional_scale` | fractional output scale |
 | `tearing` | immediate presentation |
 | `vrr` | variable refresh rate |
+| `vsync` | synchronized delivery |
+| `relative_pointer` | pointer capture |
+| `present_fences` | a fence for each present |
+| `readback` | reading a presented frame back |
 
-A backend records a path that provides the feature with `Capability::select` and a path that only keeps the game running with `Capability::fallback`. Either replaces an earlier selection. `CapabilityReport::record` replaces an earlier record with the same ID in place, so a re-probe after an output change keeps the order. `CapabilityReport::unmet` lists required features that have no path or only a fallback, whatever the fallback is called; a record needs both `satisfied` and a selected path to count. A host exits cleanly with their reasons. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. Every field is required when a record is read from JSON.
+A backend records a path that provides the feature with `Capability.select` and a path that only keeps the game running with `Capability.fallback`. Either replaces an earlier selection. `CapabilityReport.record` replaces an earlier record with the same ID in place, so a re-probe after an output change keeps the order. `CapabilityReport.unmet` lists required features that have no path or only a fallback, whatever the fallback is called; a record needs both `satisfied` and a selected path to count. A host exits cleanly with their reasons. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. Every field is required when a record is read from JSON.
 
 ```json
 {"backend":"vulkan","features":[
@@ -110,54 +114,52 @@ A backend records a path that provides the feature with `Capability::select` and
 
 ## Window and input events
 
-`event::WindowEvent` carries key, pointer, focus and quit events. Each backend translates its native events at the edge: AppKit virtual key codes on macOS, evdev key codes on Wayland, `KeyboardEvent.code` in the browser. New variants may be added, so a match needs a wildcard arm.
+`WindowEvent` carries key, pointer, focus and quit events. Each backend translates its native events at the edge: AppKit virtual key codes on macOS, evdev key codes on Wayland, `KeyboardEvent.code` in the browser. New variants may be added, so give a match a last arm for the rest.
 
 - `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty.
 - `Pointer` is the primary pointer in logical points from the top left of the content area, with a `PointerPhase`: `Down` (primary button pressed), `Drag` (moved while held) or `Up` (released).
 - `Focus(false)` tells the host to cancel active actions before it accepts new input.
 - `Quit` is the user or the system asking to close the window or end the application. The process keeps running until the host returns, so it can save first.
 
-`event::Key` names a physical key position. Its variants and `Key::code` strings are the W3C `KeyboardEvent.code` values, and `Key::hid_usage` gives the USB HID keyboard usage (page 0x07) that defines each position. The browser reports these strings directly, and every OS documents a mapping from its scan codes to HID usages, so each backend needs one table. The names are layout-independent: `KeyW` is the same key on QWERTY, AZERTY and Dvorak. A binding table keyed by `Key` therefore serves native and web players. Characters produced by a key travel separately as `text`, because they depend on the layout. `Key::Unidentified` stands for a native code without a mapping. `Unidentified` and `Fn` have no HID usage; `Fn` is handled in keyboard firmware on most hardware. On Mac keyboards `AltLeft` is Option, `MetaLeft` is Command, `Insert` is labelled Help on older models, `NumLock` is Clear on the keypad, `IntlBackslash` is the ISO § key, and `Lang1` and `Lang2` are Kana and Eisu on JIS layouts.
+`Key` names a physical key position. The names of its variants are the W3C `KeyboardEvent.code` values, and `Key.hid_usage` gives the USB HID keyboard usage (page 0x07) that defines each position. The browser reports these strings directly, and every OS documents a mapping from its scan codes to HID usages, so each backend needs one table. The names are layout-independent: `KeyW` is the same key on QWERTY, AZERTY and Dvorak. A binding table keyed by `Key` therefore serves native and web players. Characters produced by a key travel separately as `text`, because they depend on the layout. `Key.Unidentified` stands for a native code without a mapping. `Unidentified` and `Fn` have no HID usage; `Fn` is handled in keyboard firmware on most hardware. On Mac keyboards `AltLeft` is Option, `MetaLeft` is Command, `Insert` is labelled Help on older models, `NumLock` is Clear on the keypad, `IntlBackslash` is the ISO § key, and `Lang1` and `Lang2` are Kana and Eisu on JIS layouts.
 
-`event::Timed` pairs an event with `at_us`, microseconds in the host's `TimeDomain`: the event's own timestamp when the platform supplies one and the adapter has mapped it into that domain, otherwise the time it was observed. The domains are `CLOCK_MONOTONIC` on Linux, Mach uptime on macOS (`NSEvent.timestamp`, `NSProcessInfo.systemUptime`, `CACurrentMediaTime`) and `performance.now()` in browsers. A backend's `host_time_us` reads the same clock, so "now" and event times compare directly. Timestamps order local input only and never enter simulation state.
+`Timed` pairs an event with `at_us`, microseconds in the host's `TimeDomain`: the event's own timestamp when the platform supplies one and the adapter has mapped it into that domain, otherwise the time it was observed. The domains are `CLOCK_MONOTONIC` on Linux, Mach uptime on macOS (`NSEvent.timestamp`, `NSProcessInfo.systemUptime`, `CACurrentMediaTime`) and `performance.now()` in browsers. A backend's `host_time_us` reads the same clock, so "now" and event times compare directly. Timestamps order local input only and never enter simulation state.
 
 A `TimeDomain` is a normalised result: the adapter converts every stamp into it before labelling it. A raw platform stamp is not in a domain because its documentation mentions one. On Linux that takes work:
 
-- Wayland input events carry 32-bit milliseconds with an undefined base that wrap after about 49.7 days. Widening them loses order at the wrap. `event::WrappingMillis` extends them to a continuous count: the first stamp is returned unchanged, and each later stamp is placed within ±2³¹ ms of the newest stamp seen so far, so a stamp just after a wrap lands after it and a late, older stamp lands before it without moving the newest. The adapter maps that count to `CLOCK_MONOTONIC` by an offset measured on receipt, or uses the observation time.
-- `wp_presentation` feedback uses the clock its `clock_id` event names, and Vulkan present timing reports a time domain per result. Only `CLOCK_MONOTONIC` (clock ID 1) is the `Monotonic` domain; `CLOCK_REALTIME`, `CLOCK_MONOTONIC_RAW` and `CLOCK_BOOTTIME` are not. A stage in any other clock is converted, or left `None` in `PresentTime` with a reason.
+- Wayland input events carry 32-bit milliseconds with an undefined base that wrap after about 49.7 days. Widening them loses order at the wrap. `WrappingMillis` extends them to a continuous count: the first stamp is returned unchanged, and each later stamp is placed within ±2³¹ ms of the newest stamp seen so far, so a stamp just after a wrap lands after it and a late, older stamp lands before it without moving the newest. The adapter maps that count to `CLOCK_MONOTONIC` by an offset measured on receipt, or uses the observation time.
+- `wp_presentation` feedback uses the clock its `clock_id` event names, and Vulkan present timing reports a time domain per result. Only `CLOCK_MONOTONIC` (clock ID 1) is the `Monotonic` domain; `CLOCK_REALTIME`, `CLOCK_MONOTONIC_RAW` and `CLOCK_BOOTTIME` are not. A stage in any other clock is converted, or left `.None` in `Timing` with a reason.
 - DRM vblank timestamps and Vulkan timestamps calibrated to `CLOCK_MONOTONIC` are in the domain as they are.
 
-`PresentTime::ordered` accepts missing stages, so a proof also checks that the stages it relies on are present and that `source` is `hardware`.
+`Timing.ordered` accepts missing stages, so a proof also checks that the stages it relies on are present and that `source` is `hardware`.
 
-On macOS, `aion_metal::window::Window::poll` drains these events. It maps virtual key codes with `aion_metal::keycode` and translates each AppKit `flagsChanged` event with `aion_metal::modifiers`, so left and right Shift, Control, Option and Command each report their own press and release, and held modifiers are forgotten on focus loss. ISO keyboards report `Backquote` and `IntlBackslash` swapped; see [Keyboard layouts on macOS](Input.md#keyboard-layouts-on-macos). The native code is always kept.
+On macOS, `poll` of an [aion.mac](../pkg/mac/window.blood) window drains these events. It maps virtual key codes with a table and translates each AppKit `flagsChanged` event, so left and right Shift, Control, Option and Command each report their own press and release, and held modifiers are forgotten on focus loss. ISO keyboards report `Backquote` and `IntlBackslash` swapped; see [Keyboard layouts on macOS](Input.md#keyboard-layouts-on-macos). The native code is always kept.
 
 ## Device record
 
-`device::Device` names the machine a build runs on, for the debug label of [dev builds](Build.md): `model`, `memory`, `cpu` and `gpu`. Each field is a `device::Probe`: `Known` with the value, or `Unknown` with a fixed reason the backend defines, so a field never has neither. `memory` is a `device::Memory`: `Exact` bytes where the system reports physical memory, or `AtLeast` bytes where a platform only gives a lower bound, as a browser's `navigator.deviceMemory` does. The model is the hardware identifier (`Mac16,5` on a Mac), never the computer's name, which is personal and would appear in screenshots. The three types implement `serde::Serialize`, with snake-case variant names, so a host can write the record next to diagnostics: `{"model": {"known": "Mac16,5"}, "memory": {"known": {"exact": 38654705664}}, …}`. They do not implement `Deserialize`: each reason is a `&'static str` constant of the backend that probed it, and a record read back from a file would have no such constant to point at. Nothing in the engine reads a record back.
+`Device` names the machine a build runs on, for the debug label of [dev builds](Build.md): `model`, `memory`, `cpu` and `gpu`. Each field is a `Probe`: `Known` with the value, or `Unknown` with a fixed reason the backend defines, so a field never has neither. `memory` is a `Memory`: `Exact` bytes where the system reports physical memory, or `AtLeast` bytes where a platform only gives a lower bound, as a browser's `navigator.deviceMemory` does. The model is the hardware identifier (`Mac16,5` on a Mac), never the computer's name, which is personal and would appear in screenshots. A host can write the record as JSON next to diagnostics: `{"model": {"known": "Mac16,5"}, "memory": {"known": {"exact": 38654705664}}, …}`.
 
-`Device::line` is the one format games and agents read: the model, the memory in GB of 2^30 bytes, an exact size rounded to the nearest tenth and a lower bound after `≥` rounded down to a hundredth, so a bound never claims more than the platform reported and keeps a browser's 0.25 GB bucket, then `CPU` and `GPU` with their names, joined by ` · `, for example `Mac16,5 · 36 GB RAM · CPU Apple M4 Max · GPU Apple M4 Max`. An unknown field reads `model unknown`, `RAM unknown`, `CPU unknown` or `GPU unknown`, and its reason stays in the record for diagnostics. On macOS `aion_metal::device::describe` fills the record. In the browser `aion-build`'s `web/dev.mjs` builds the same line.
+`Device.line` is the one format games and agents read: the model, the memory in GB of 2^30 bytes, an exact size rounded to the nearest tenth and a lower bound after `≥` rounded down to a hundredth, so a bound never claims more than the platform reported and keeps a browser's 0.25 GB bucket, then `CPU` and `GPU` with their names, joined by ` · `, for example `Mac16,5 · 36 GB RAM · CPU Apple M4 Max · GPU Apple M4 Max`. An unknown field reads `model unknown`, `RAM unknown`, `CPU unknown` or `GPU unknown`, and its reason stays in the record for diagnostics. On macOS [`Gpu.describe`](../pkg/metal/gpu.blood) fills the record. In the browser [label.blood](../pkg/web/label.blood) builds the same line.
 
 ## Drawable checks
 
-A backend renders a scene (relative linear Rec.709 light) and optionally an RGBA8 sRGB-coded overlay onto its presented image, reads the scene and the presented image back, decodes the bytes and compares them. The expected value of every pixel comes from the `aion_color` reference transform in f64, so every backend is accepted by the same arithmetic.
+A backend renders a scene (relative linear Rec.709 light) and optionally an RGBA8 sRGB-coded overlay onto its presented image, reads the scene and the presented image back, decodes the bytes and compares them. The expected value of every pixel comes from the `aion.color` reference transform in f64, so every backend is accepted by the same arithmetic.
 
-`verify::Reference` is the transform a present pass must apply: an `Encoding` and the `aion_color` view that defines the highlight shoulder. It is built with `Reference::from_view` (or `Reference::SDR`), which derives the encoding from the view (sRGB to `sdr-srgb`, scRGB to `extended-linear-srgb`, PQ BT.2020 to `pq-bt2020`), so the two cannot disagree. `Reference::encode` gives exactly what the pass writes for one pixel before the image format's quantisation. `verify::Overlay` says how the overlay is composited: `None` (overlay texels ignored), `Straight` alpha or `Premultiplied` alpha, passed to present shaders as 0, 1 and 2. A premultiplied texel with alpha 0 keeps its stored codes.
+[`Reference`](../pkg/present/reference.blood) is the transform a present pass must apply: an `Encoding` and the `aion.color` view that defines the highlight shoulder. It is built with `Reference.of` (or `Reference.SDR`), which derives the encoding from the view (sRGB to `sdr-srgb`, scRGB to `extended-linear-srgb`, PQ BT.2020 to `pq-bt2020`), so the two cannot disagree. `Reference.encode` gives exactly what the pass writes for one pixel before the image format's quantisation. `Overlay` says how the overlay is composited: `None` (overlay texels ignored), `Straight` alpha or `Premultiplied` alpha, passed to present shaders as 0, 1 and 2. A premultiplied texel with alpha 0 keeps its stored codes.
 
-`verify::decode` turns a row-pitched readback into RGBA floats. It reads RGBA16F, RGBA8, BGRA8 (returned as RGBA) and packed 10-bit RGB (R in bits 0–9, G 10–19, B 20–29, A 30–31, Vulkan `A2B10G10R10_UNORM_PACK32`). UNORM codes become `code / max`, 8-bit sRGB formats included, and floats are returned exactly. Bytes after `width` texels in a row and after `height` rows are ignored. A buffer smaller than `pitch × height`, a row wider than `pitch` or byte counts that do not fit in `usize` (checked for 32-bit targets) are a `LayoutError`.
+[`PixelFormat.decode`](../pkg/present/pixels.blood) turns a row-pitched readback into RGBA floats. It reads RGBA16F, RGBA8, BGRA8 (returned as RGBA) and packed 10-bit RGB (R in bits 0–9, G 10–19, B 20–29, A 30–31, Vulkan `A2B10G10R10_UNORM_PACK32`). UNORM codes become `code / max`, 8-bit sRGB formats included, and floats are returned exactly. Bytes after `width` texels in a row and after `height` rows are ignored. A buffer smaller than `pitch × height`, a row wider than `pitch` or byte counts that do not fit in 64 bits fail with `BadLayout`.
 
 The checks run on every core, so they live in their own package, [aion.present.verify](../pkg/present-verify/package.blood), which is the only part that needs the scheduler.
 
-`verify::check` compares the presented image with the CPU transform of the scene readback and an optional RGBA8 overlay. It passes within 1 code for 8-bit SDR, 4 half-float steps for extended linear output (a GPU's `pow` and divide may differ from f64 by a few ulps before quantisation) and 1 code of 1023 for PQ. A pixel's error is the largest error of its three components in that unit, and `mean_error` averages those. It also reports the worst pixel (zero-based, row-major, the first with the largest error), the peak relative to reference white and how many pixels exceed it. For SDR and extended linear a pixel exceeds white when a component is above 1.0001, compared in f32. For PQ a pixel exceeds white when its stored code is above the code nearest to paper white, so quantised paper white is never counted as a highlight; the peak is decoded from the stored code, rounding included.
+`aion.present.verify.check` compares the presented image with the CPU transform of the scene readback and an optional RGBA8 overlay. It passes within 1 code for 8-bit SDR, 4 half-float steps for extended linear output (a GPU's `pow` and divide may differ from f64 by a few ulps before quantisation) and 1 code of 1023 for PQ. A pixel's error is the largest error of its three components in that unit, and `mean_error` averages those. It also reports the worst pixel (zero-based, row-major, the first with the largest error), the peak relative to reference white and how many pixels exceed it. For SDR and extended linear a pixel exceeds white when a component is above 1.0001, compared in f32. For PQ a pixel exceeds white when its stored code is above the code nearest to paper white, so quantised paper white is never counted as a highlight; the peak is decoded from the stored code, rounding included.
 
-The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths are a `CheckError`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite or negative scene values still count as 0. On macOS the reference is `aion_metal::display::Output::target`.
+The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths fail with `BadReadback`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite or negative scene values still count as 0. On macOS the reference is that of the window's selected output.
 
 ## Verification
 
 ```sh
-cargo test --locked -p aion-present
-cargo tree --locked -p aion-present -e normal
-cargo test --locked -p aion-metal
-cargo check --locked --target aarch64-apple-darwin -p aion-metal -p aion-input --all-features --all-targets
+blood test pkg/present
+blood test pkg/present-verify
 ```
 
-The tests cover device lines with known, unknown and lower-bound fields, their rounding and the record's serialisation, the HDR rule in the table above, the 1.001 threshold and degenerate inputs, invalid preferences, report and capability serialisation, the refusal of capability records without `satisfied`, fallbacks against required features, present-time ordering, span errors, wrapping input stamps, key code uniqueness and round trips, HID usage fixtures, the macOS key table, per-side modifier sequences, readback decoding and checks against PQ, extended linear and SDR references with negative controls for empty, malformed and non-finite readbacks and for quantised PQ paper white. The macOS window host is type-checked from Linux, not run.
+The tests cover device lines with known, unknown and lower-bound fields, their rounding and the record's JSON, the HDR rule in the table above, the 1.001 threshold and degenerate inputs, invalid preferences, report and capability JSON, the refusal of capability records without `satisfied`, fallbacks against required features, present-time ordering, span errors, wrapping input stamps, key name uniqueness and round trips, HID usage fixtures, readback decoding and checks against PQ, extended linear and SDR references with negative controls for empty, malformed and non-finite readbacks and for quantised PQ paper white.

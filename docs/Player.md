@@ -36,8 +36,59 @@ let page = aion.player.Browser.new(move scenes, move stage, move play)
 | | Production | Development |
 | --- | --- | --- |
 | Page | `Browser` | `Studio` |
+| Native program | `aion.player.native.run` | `aion.player.studio.develop` |
 | Diary | `Silent<E>` keeps nothing | `Notes<E>` keeps events, markers and draws for a take |
 | Session record | none | up to the session's `record_limit` |
 | Take | `recording unavailable` | `Reel` |
 
 The diary is a type parameter of `Scenes`, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
+
+## Native programs
+
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, words)` takes `play` and `--scene`, and is all a shipped game needs. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: `develop(scenes, stage, build, words)` also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends. A program calls one of the two and returns its exit code.
+
+Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
+
+| Service | macOS | Linux |
+| --- | --- | --- |
+| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.player.Vulkan` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown(theater.windows())` | `aion.vulkan.player.Shown(theater.windows())` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched(theater.windows())` | `aion.vulkan.player.Watched(theater.windows())` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack.lines())` |
+
+A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
+
+```blood
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { aion.objc.OffMainThread } {
+    provide { aion.mac.Live, aion.build.Kind.Production, aion.build.Driver.Off, my.game.release.Baked, aion.player.speakers.Live } {
+        let theater = aion.player.metal.Theater.new()
+        defer theater.close()
+        let stand = aion.player.speakers.Stand.new()
+        defer stand.close()
+        provide { aion.player.metal.Shown(theater.windows()), aion.player.speakers.Loud(stand.speakers()) } {
+            aion.player.native.run(scenes, stage, std.os.args())
+        }
+    }
+}
+```
+
+On Linux the outer block provides `std.Unsafe`, `aion.vulkan.Production` in a block inside it, and `aion.player.speakers.Wired`. `aion.vulkan.player.Theater` and `aion.player.speakers.Rack` are the holders. A development program provides `aion.build.debug.Debug`, `aion.mac.Debug` or `aion.vulkan.Development`, `std.tasks.PoolTasks`, and the layers for `Renderer`, `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+
+[Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
+
+### What a window does each turn
+
+A turn waits for input, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+
+### Heads-up display
+
+[aion.player.hud](../pkg/player-hud/page.blood) draws the labels, the touch controls and the recording badge. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
+
+### Sound
+
+[aion.player.audio](../pkg/player-audio/mixer.blood) turns the tones of a scene's events into 48 kHz samples. The same ticks give the same samples on every system, and a movie's sound track comes from the same mixer.
+
+- On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
+- On Linux, the thread that advances the scene also writes to ALSA's `default` device, which never makes it wait. Samples that do not fit stay in a queue of 24 blocks until the next tick. An underrun is recovered once.
+- Without a working device the player prints the reason once and goes on without sound.

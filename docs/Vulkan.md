@@ -41,6 +41,8 @@ When the device or the surface is lost, `wait` or `present` fails with `DeviceLo
 
 The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's SDR image. The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
 
+A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the layers of [`aion.vulkan.player`](../pkg/vulkan/player.blood), which put the window and the offscreen stage behind the player's services.
+
 ## Mesh host
 
 `Host` keeps the game loop free while the driver works. The GPU objects live on one task and the loop talks to it through a channel. The caller owns that task.
