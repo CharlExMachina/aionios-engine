@@ -65,6 +65,8 @@ The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud
 
 `Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
 
+A game that has no font of its own takes the engine's letters: `aion.player.hud.letter(code, sink)` gives the outline of one, for [aion.glyphs.Raster](../pkg/glyphs/raster.blood) to draw at any size. They are the same on every system.
+
 ## The sample
 
 [aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The Mac renderer is tested with it, and a renderer that learns to draw looks starts there.
