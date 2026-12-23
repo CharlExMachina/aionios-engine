@@ -56,6 +56,14 @@ A literal is an optional sign, digits with an optional fraction, and an optional
 - `Wide.sqrt_round()` is the nearest integer root. An integer never has an exact half, so ties do not occur.
 - `div_q32(n, d)` is `n × 2^32 ÷ d` and `scale_ratio(n, num, den)` is `n × num ÷ den`, both on `i64` values and rounded once.
 
+## Speed
+
+`Wide.sqrt_round` corrects an `f64` estimate with one comparison. Below 2⁹⁶ the root is below 2⁴⁸. Rounding `n`, the sum and the root moves the estimate by at most a 2⁻⁵² part, which is under 1/16. The truncated estimate is then the nearest root or one below it. Above 2⁹⁶ one Newton step first brings the estimate within 2⁻³⁶ of the root, and rounding down leaves the same two candidates. There is no loop that repeats until the root fits. LLVM unrolls such a loop with AVX2 on x86-64, and each call then pays for vectors that the loop almost never uses.
+
+`Wide.div_round` divides two words by one only when the high word is not zero. A scaling by a constant such as `mul_div(1, 120)` stays inline and becomes a multiplication.
+
+The small helpers carry `@inline(always)`. A failing function that returns a vector writes it to memory word by word. A copy of that vector with one wider load must wait until those writes reach the cache. `Vec3.normalize` returns a vector whose length rounds to one as it is, since a division by one changes nothing.
+
 ## Rules fingerprint
 
 `aion.math.RULES` is a digest of the three source files that define the arithmetic. A test fails when a source changes and the digest does not. Put `RULES` into a game's own rules fingerprint, so that a replay recorded with other arithmetic is refused.

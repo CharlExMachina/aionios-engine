@@ -93,7 +93,7 @@ F8 changes the saved VSync choice, which is off at first. `status` separates the
 
 A window that is hidden or has no size draws nothing and keeps the request. Moving to another output, a new size, full screen and resume make the renderer ask the surface again what it supports.
 
-The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps until that arrives. Each callback carries a ticket, so a late one cannot start a frame after a change.
+The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps until that arrives. Each callback carries a ticket, so a late one cannot start a frame after a change. A compositor that stands still for longer than the session's [longest gap](Session.md) therefore interrupts play: the missed time is dropped and the player continues with a key. KWin 6.8.3 did so with an Aurorae window decoration made of SVG files: most runs had a stop of 0.3 to 1 second when a window was maximised or restored, whatever program owned the window.
 
 | Feature | Without it |
 | --- | --- |
@@ -151,7 +151,7 @@ blood test pkg/vulkan
 
 `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
-The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
 [The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 
