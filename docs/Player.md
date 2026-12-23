@@ -71,8 +71,8 @@ A control with a role is a key that the player answers itself:
 | Role | Effect |
 | --- | --- |
 | `Pause`, `Resume`, `Restart`, `Next` | Pauses, goes on, starts again, opens the next scene |
-| `Help` | Halts play so that the game can show its keys. `Help` or `Pause` closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
-| `Sound` | Turns the sound off and on |
+| `Help` | Halts play so that the game can show its keys. `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
+| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. The hint, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
 | `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
 
 The page has its own switches for sound and bright display.
@@ -246,4 +246,4 @@ A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Oth
 - A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
 - On Linux, the player hands each block to ALSA's `default` device as soon as the scene has made it, and never waits for the device. What the device has no room for stays in a queue of 24 blocks (256 ms) and goes first the next time. So a device that takes nothing never holds up a frame, and a full queue is reported once. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. After an underrun or a suspend the player prepares the device once, and the device then collects those frames again. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
 - The device opens while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.
-- Without a working device the player prints the reason once and goes on without sound.
+- Without a working device the player prints the reason and goes on without sound.
