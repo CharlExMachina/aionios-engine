@@ -1,0 +1,269 @@
+namespace aion.experiments
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Decision {
+    previous: str,
+    hash: str,
+    edition: str,
+    seal: str,
+    engine: str,
+    platform: str,
+    unix_seconds: u64,
+    author: str,
+    reason: str,
+    rollback: bool,
+    variant: Option<str>,
+    fingerprint: str,
+    proof: str,
+}
+
+pub enum Choice {
+    Promote { id: str },
+    Rollback,
+}
+
+pub struct Approval {
+    expected: str,
+    by: str,
+    reason: str,
+    engine: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Evaluation {
+    id: str,
+    identity: Identity,
+    author: str,
+    note: str,
+    book: Notebook,
+}
+
+pub struct Experiment {
+    catalog: Catalog,
+    decisions: Vec<Decision>,
+    priv root: str,
+}
+
+priv fn folder(root: str, name: str) -> str fails { aion.project.Refused } {
+    slug(name)?
+    std.path.join(root, "experiments/$name")
+}
+
+pub fn Catalog.install(catalog: Catalog, root: str) needs { std.sys.Fs } fails { aion.project.Refused } {
+    let identity = catalog.identity
+    let path = std.path.join(folder(root, identity.experiment)?, "catalogs/${identity.edition}.json")
+    let _ = Catalog.decode(std.json.encode(catalog))?
+    if std.sys.Fs.exists(path) catch { e => fail refuse("cannot open $path: $e") } {
+        fail refuse("edition already exists. Freeze a new edition")
+    }
+    append(path, catalog)?
+}
+
+pub fn Experiment.open(root: str, edition: Edition) -> Experiment needs { std.sys.Fs } fails { aion.project.Refused } {
+    let Edition { project, experiment: name, name: version } = edition
+    slug(version)?
+    let path = std.path.join(folder(root, name)?, "catalogs/$version.json")
+    if !(std.sys.Fs.exists(path) catch { e => fail refuse("cannot open $path: $e") }) {
+        fail refuse("missing catalog $name@$version. Run aionios experiments freeze $name")
+    }
+    let catalog = Catalog.decode(read(path, LARGEST)?)?
+    let identity = catalog.identity
+    if identity.project != project || identity.experiment != name || identity.edition != version {
+        fail refuse("wrong catalog at $path")
+    }
+    let experiment = Experiment { catalog, decisions: [], root: root.clone() }
+    for record in records(experiment.path("decisions"))? {
+        if record != experiment.next_path() { fail refuse("gap or fork in decision history") }
+        let bytes = read(record, LARGEST)?
+        let decision: Decision = aion.json.decode(bytes) catch { bad => fail refuse(bad.format_in(bytes)) }
+        if decision.previous != experiment.tip() || decision.hash != decision.checksum()? || !experiment.proven(decision)? {
+            fail refuse("decision integrity failed at $record")
+        }
+        experiment.decisions.push(decision)
+    }
+    experiment
+}
+
+priv fn Decision.checksum(decision: Decision) -> str fails { aion.project.Refused } {
+    digest("decision", Decision { hash: "", ..decision.clone() })?
+}
+
+priv fn Experiment.path(experiment: Experiment, rest: str) -> str {
+    std.path.join(experiment.root, "experiments/${experiment.catalog.identity.experiment}/$rest")
+}
+
+priv fn Experiment.next_path(experiment: Experiment) -> str {
+    let serial = ""
+    serial.push_u64_pad_start(experiment.decisions.len() + 1, 8, std.text.Char('0'))
+    experiment.path("decisions/$serial.json")
+}
+
+priv fn Experiment.recent(experiment: Experiment, back: u64) -> Option<view Decision> {
+    let count = experiment.decisions.len()
+    if back > count { .None } else { experiment.decisions.get_view(count - back) }
+}
+
+priv fn Experiment.tip(experiment: Experiment) -> str {
+    if experiment.recent(1) is .Some(last) { last.hash.clone() } else { "" }
+}
+
+priv fn Experiment.proven(experiment: Experiment, decision: Decision) -> bool fails { aion.project.Refused } {
+    let catalog = experiment.catalog
+    if decision.edition != catalog.identity.edition { return true }
+    let id = decision.variant ?? catalog.report.reference
+    decision.seal == catalog.seal
+        && decision.fingerprint == catalog.fingerprint(id)?
+        && decision.proof == digest("candidate", catalog.variant(id)?)?
+}
+
+pub fn Experiment.head(experiment: Experiment) -> str {
+    seal_list("head", [std.json.encode(experiment.catalog.seal), std.json.encode(experiment.tip())])
+}
+
+pub fn Experiment.selection(experiment: Experiment) -> Option<view Variant> {
+    let .Some(last) = experiment.recent(1) else { return .None }
+    if last.seal != experiment.catalog.seal { return .None }
+    let .Some(id) = last.variant.clone() else { return .None }
+    let .Some(at) = experiment.catalog.place(id) else { return .None }
+    .Some(experiment.catalog.report.variants[at])
+}
+
+priv fn Experiment.current(experiment: Experiment, decision: Decision) -> view Variant fails { aion.project.Refused } {
+    let id = decision.variant ?? experiment.catalog.report.reference
+    if experiment.catalog.fingerprint(id)? != decision.fingerprint {
+        fail refuse("the chosen variant changed. Evaluate and promote a current candidate")
+    }
+    experiment.catalog.variant(id)?
+}
+
+pub fn Experiment.production(experiment: Experiment) -> view Variant fails { aion.project.Refused } {
+    let .Some(last) = experiment.recent(1) else { return experiment.catalog.variant(experiment.catalog.report.reference)? }
+    if last.seal != experiment.catalog.seal {
+        fail refuse("production choice belongs to another edition. Reproduce and promote a current candidate")
+    }
+    experiment.current(last)?
+}
+
+pub fn Experiment.candidate(experiment: Experiment, choice: Choice) -> view Variant fails { aion.project.Refused } {
+    if choice is .Promote(id) { return experiment.catalog.variant(id)? }
+    if experiment.recent(2) is .Some(previous) { return experiment.current(previous)? }
+    let .Some(only) = experiment.recent(1) else { fail refuse("nothing to roll back") }
+    if only.seal != experiment.catalog.seal {
+        fail refuse("the original reference belongs to another edition. Promote a current candidate")
+    }
+    experiment.catalog.variant(experiment.catalog.report.reference)?
+}
+
+priv fn platform() -> str {
+    let cpu = match std.os.host_cpu() {
+        .Aarch64 => "aarch64",
+        .X86_64 => "x86_64",
+    }
+    let system = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    "$cpu-$system"
+}
+
+priv fn signed(name: str) -> bool { !name.trim().is_empty() && name.len() <= 128 }
+
+pub fn Experiment.decide(experiment: Experiment, choice: Choice, approval: Approval, actual: Report, product: Variant) -> Decision
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { aion.project.Refused }
+{
+    if approval.expected != experiment.head() { fail refuse("stale decision. Inspect the current head") }
+    if !signed(approval.by) || approval.reason.trim().is_empty() || approval.reason.len() > LONGEST_NOTE || approval.engine.is_empty() {
+        fail refuse("expected an author and decision reason")
+    }
+    let catalog = experiment.catalog
+    let drift = catalog.compare(actual)?
+    if !drift.matches() { fail refuse("live catalog changed: $drift") }
+    let candidate = experiment.candidate(choice)?
+    if product != candidate { fail refuse("single-variant proof does not match lab evidence for ${candidate.id}") }
+    let variant: Option<str> = match choice {
+        .Promote(id) => .Some(id.clone()),
+        .Rollback => if experiment.recent(2) is .Some(previous) { previous.variant.clone() } else { .None },
+    }
+    if experiment.recent(1) is .Some(last) && last.seal == catalog.seal && last.variant == variant {
+        fail refuse("that choice is already active")
+    }
+    let decision = Decision {
+        previous: experiment.tip(),
+        hash: "",
+        edition: catalog.identity.edition.clone(),
+        seal: catalog.seal.clone(),
+        engine: approval.engine.clone(),
+        platform: platform(),
+        unix_seconds: (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(),
+        author: approval.by.clone(),
+        reason: approval.reason.clone(),
+        rollback: choice is .Rollback,
+        variant,
+        fingerprint: catalog.fingerprint(candidate.id)?,
+        proof: digest("candidate", product)?,
+    }
+    decision.hash = decision.checksum()?
+    let identity = catalog.identity
+    let same = Edition { project: identity.project.clone(), experiment: identity.experiment.clone(), name: identity.edition.clone() }
+    let fresh = Experiment.open(experiment.root, same)?
+    if approval.expected != fresh.head() { fail refuse("experiment changed while verifying") }
+    append(experiment.next_path(), decision)?
+    decision
+}
+
+priv fn Evaluation.checksum(evaluation: Evaluation) -> str fails { aion.project.Refused } {
+    seal_list("evaluation", [
+        exact(evaluation.identity)?,
+        std.json.encode(evaluation.author),
+        std.json.encode(evaluation.note),
+        exact(evaluation.book)?,
+    ])
+}
+
+priv fn Experiment.evaluation(experiment: Experiment, path: str) -> Evaluation needs { std.sys.Fs } fails { aion.project.Refused } {
+    let bytes = read(path, LARGEST)?
+    let evaluation: Evaluation = aion.json.decode(bytes) catch { bad => fail refuse(bad.format_in(bytes)) }
+    if evaluation.id != evaluation.checksum()? || path != experiment.path("evaluations/${evaluation.id}.json") {
+        fail refuse("damaged evaluation at $path")
+    }
+    let mine = experiment.catalog.identity
+    let theirs = evaluation.identity
+    if theirs.project != mine.project || theirs.experiment != mine.experiment { fail refuse("mismatched evaluation") }
+    if theirs.edition == mine.edition {
+        if theirs != mine { fail refuse("mismatched evaluation") }
+        let _ = experiment.catalog.binding().export(evaluation.book)?
+    }
+    evaluation
+}
+
+pub fn Experiment.evaluations(experiment: Experiment) -> Vec<Evaluation> needs { std.sys.Fs } fails { aion.project.Refused } {
+    let evaluations: Vec<Evaluation> = []
+    for path in records(experiment.path("evaluations"))? { evaluations.push(experiment.evaluation(path)?) }
+    evaluations
+}
+
+pub fn Experiment.record(experiment: Experiment, by: str, note: str, book: Notebook) -> Evaluation
+    needs { std.sys.Fs }
+    fails { aion.project.Refused }
+{
+    if !signed(by) || note.len() > LONGEST_NOTE { fail refuse("expected an author and optional short note") }
+    let _ = experiment.catalog.binding().export(book)?
+    let evaluation = Evaluation {
+        id: "",
+        identity: experiment.catalog.identity.clone(),
+        author: by.clone(),
+        note: note.clone(),
+        book: book.clone(),
+    }
+    evaluation.id = evaluation.checksum()?
+    let path = experiment.path("evaluations/${evaluation.id}.json")
+    let appended = try append(path, evaluation)
+    if appended.is_err() && (std.sys.Fs.exists(path) ?? false) { return experiment.evaluation(path)? }
+    appended?
+    evaluation
+}
