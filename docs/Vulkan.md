@@ -129,7 +129,7 @@ docker run --rm -v "$PWD":/src:ro aionios-blood-linux sh -c \
 
 The build context is the folder with the Dockerfile, so no project data reaches the image builder. The container works on a copy, which keeps the Linux store out of the checkout. `blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
 
-The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder, go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
+The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. The window tests start Weston without a screen in a private folder. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
 
 One test starts itself again with both libraries hidden. The program must still reach its own code, name each library it needs and exit cleanly, so a build that links either library directly fails it.
 
