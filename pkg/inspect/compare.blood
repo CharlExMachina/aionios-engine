@@ -1,0 +1,131 @@
+namespace aion.inspect.compare
+
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub dimensions: Vec<u32>
+    pub common: u64
+    pub missing: u64
+    pub added: u64
+    pub silhouette_error: f64
+    pub mean_de00: f64
+    pub p50_de00: f64
+    pub p95_de00: f64
+    pub p99_de00: f64
+    pub max_de00: f64
+    pub worst_xy: Vec<u32>
+    pub over_2: u64
+    pub coverage_mae: f64
+}
+
+pub struct Comparison {
+    pub report: Report
+    pub maps: Vec<aion.inspect.Map>
+}
+
+pub fn Comparison.write(comparison: Comparison, folder: str) needs { std.sys.Fs } fails { aion.inspect.Refusal } {
+    aion.inspect.save(folder, comparison.maps)?
+    aion.inspect.save_json(folder, "metrics.json", comparison.report)?
+}
+
+struct Line {
+    differences: Vec<f64>
+    delta: Vec<u8>
+    coverage: Vec<u8>
+    missing: u64
+    added: u64
+    alpha: u64
+}
+
+fn lab(pixel: [u8]) -> [f64; 3] { aion.color.lab_from_srgb([pixel[0].to_f64() / 255.0, pixel[1].to_f64() / 255.0, pixel[2].to_f64() / 255.0]) }
+
+fn Line.measure(mut line: Line, reference: [u8], candidate: [u8]) {
+    line.missing = 0
+    line.added = 0
+    line.alpha = 0
+    for x in 0..line.differences.len() {
+        let before: [u8] = reference[4 * x..4 * x + 4]
+        let after: [u8] = candidate[4 * x..4 * x + 4]
+        line.alpha += (before[3].to_i64() - after[3].to_i64()).abs().to_u64()
+        let difference = std.f64.NAN
+        let shade: [u8; 3] = [6, 10, 24]
+        if before[3] >= 128 && after[3] >= 128 {
+            difference = if before[0..3].eq(after[0..3]) { 0.0 } else { aion.color.delta_e_2000(lab(before), lab(after)) }
+            shade = [49, 62, 91]
+        } else if before[3] >= 128 {
+            line.missing += 1
+            shade = [255, 92, 66]
+        } else if after[3] >= 128 {
+            line.added += 1
+            shade = [0, 226, 237]
+        }
+        line.differences[x] = difference
+        aion.inspect.paint(mut line.delta, x, if difference.is_nan() { [0, 0, 0] } else { aion.inspect.heat(difference / 5.0) })
+        aion.inspect.paint(mut line.coverage, x, shade)
+    }
+}
+
+pub fn compare(reference: aion.raster.Frame, candidate: aion.raster.Frame) -> Comparison needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let (width, height) = (reference.width, reference.height)
+    if candidate.width != width || candidate.height != height { fail aion.inspect.refuse("SDR inputs must have matching dimensions") }
+    let across = width.to_u64()
+    let pixels = across * height.to_u64()
+    let depth = std.num.min(aion.inspect.BAND, height).to_u64()
+    let before = Vec.zeroed_u8(across * 4 * depth)
+    let after = Vec.zeroed_u8(across * 4 * depth)
+    let lines: Vec<Line> = []
+    for _ in 0..depth { lines.push(Line { differences: Vec.filled(across, 0.0), delta: Vec.zeroed_u8(across * 3), coverage: Vec.zeroed_u8(across * 3), missing: 0, added: 0, alpha: 0 }) }
+    let delta = aion.raster.png.Encoder.new(width, height, 3)
+    let coverage = aion.raster.png.Encoder.new(width, height, 3)
+    let differences: Vec<f64> = Vec.with_capacity(pixels)
+    let (missing, added, alpha, over): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let sum: f64 = 0.0
+    let worst: (f64, [u32; 2]) = (-1.0, [0, 0])
+    let first: u32 = 0
+    while first < height {
+        let count = std.num.min(aion.inspect.BAND, height - first).to_u64()
+        reference.rgba(first, mut before[0..count * across * 4])
+        candidate.rgba(first, mut after[0..count * across * 4])
+        std.tasks.par_for_chunks_mut(mut lines[0..count], 1) { i, mut line => line[0].measure(before[i * across * 4..(i + 1) * across * 4], after[i * across * 4..(i + 1) * across * 4]) }
+        for i in 0..count {
+            let line: view Line = lines[i]
+            delta.push(line.delta)
+            coverage.push(line.coverage)
+            missing += line.missing
+            added += line.added
+            alpha += line.alpha
+            for x in 0..across {
+                let difference = line.differences[x]
+                if difference.is_nan() { continue }
+                differences.push(difference)
+                sum += difference
+                if difference > 2.0 { over += 1 }
+                if difference > worst.0 { worst = (difference, [x.to_u32(), first + i.to_u32()]) }
+            }
+        }
+        first += count.to_u32()
+    }
+    if differences.is_empty() { fail aion.inspect.refuse("no overlapping visible pixels") }
+    let common = differences.len()
+    let ranked = aion.inspect.percentiles(mut differences, [0.5, 0.95, 0.99])
+    Comparison {
+        report: Report {
+            dimensions: [width, height].to_vec(),
+            common,
+            missing,
+            added,
+            silhouette_error: (missing + added).to_f64() / (common + missing + added).to_f64(),
+            mean_de00: sum / common.to_f64(),
+            p50_de00: ranked[0],
+            p95_de00: ranked[1],
+            p99_de00: ranked[2],
+            max_de00: worst.0,
+            worst_xy: worst.1.to_vec(),
+            over_2: over,
+            coverage_mae: alpha.to_f64() / (width.to_f64() * height.to_f64() * 255.0),
+        },
+        maps: [
+            aion.inspect.Map { name: "delta-e", file: aion.raster.png.Encoder.finish(move delta) },
+            aion.inspect.Map { name: "coverage", file: aion.raster.png.Encoder.finish(move coverage) },
+        ],
+    }
+}

@@ -1,0 +1,185 @@
+namespace aion.inspect.sequence
+
+@derive(Eq, Show, std.Json)
+pub struct Frame {
+    pub id: str
+    pub max_y: f64
+    pub mean_y: f64
+    pub max_rgb: f64
+    pub mean_max_rgb: f64
+    pub brightest_xy: Vec<u32>
+    pub max_rgb_xy: Vec<u32>
+    pub over_peak: u64
+    pub invalid: u64
+    pub negative: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Peak {
+    pub value: f64
+    pub frame: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub dimensions: Vec<u32>
+    pub encoding: aion.inspect.Encoding
+    pub peak: f64
+    pub units: str
+    pub max_y: Peak
+    pub max_average_y: Peak
+    pub largest_mean_y_change: Option<Peak>
+    pub max_rgb: Peak
+    pub max_average_max_rgb: Peak
+    pub over_peak_samples: u64
+    pub invalid: u64
+    pub negative: u64
+    pub frames: Vec<Frame>
+}
+
+struct Line {
+    luminance: Vec<f64>
+    strongest: Vec<f64>
+    negative: u64
+}
+
+pub struct Analyzer {
+    priv encoding: aion.inspect.Encoding
+    priv peak: f64
+    priv width: u32
+    priv height: u32
+    priv envelope: Vec<f32>
+    priv frames: Vec<Frame>
+    priv lines: Vec<Line>
+    priv band: aion.inspect.Band
+}
+
+pub fn Analyzer.new(encoding: aion.inspect.Encoding, peak: f64) -> Analyzer fails { aion.inspect.Refusal } {
+    if !(peak.is_finite() && peak > 0.0) { fail aion.inspect.refuse("expected positive signal peak") }
+    if encoding == .Srgb && peak != 1.0 { fail aion.inspect.refuse("sRGB must use relative peak 1") }
+    Analyzer { encoding, peak, width: 0, height: 0, envelope: [], frames: [], lines: [], band: aion.inspect.Band.default() }
+}
+
+fn Line.measure(mut line: Line, row: [f32], encoding: aion.inspect.Encoding) {
+    line.negative = 0
+    for x in 0..line.luminance.len() {
+        let code = aion.inspect.wide(row[3 * x..3 * x + 3])
+        let rgb = encoding.decode(code)
+        if !encoding.valid(code, rgb) {
+            line.luminance[x] = std.f64.NAN
+            continue
+        }
+        line.luminance[x] = encoding.luminance(rgb)
+        line.strongest[x] = rgb[0].max(rgb[1]).max(rgb[2])
+        if rgb[0] < 0.0 || rgb[1] < 0.0 || rgb[2] < 0.0 { line.negative += 1 }
+    }
+}
+
+pub fn Analyzer.push(mut analyzer: Analyzer, move id: str, image: aion.raster.Frame) needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    if analyzer.frames.is_empty() {
+        analyzer.width = image.width
+        analyzer.height = image.height
+        analyzer.envelope = Vec.filled(image.width.to_u64() * image.height.to_u64(), 0.0)
+        for _ in 0..aion.inspect.BAND { analyzer.lines.push(Line { luminance: Vec.filled(image.width.to_u64(), 0.0), strongest: Vec.filled(image.width.to_u64(), 0.0), negative: 0 }) }
+    }
+    if image.width != analyzer.width || image.height != analyzer.height { fail aion.inspect.refuse("resolution change within a sequence") }
+    let (encoding, peak) = (analyzer.encoding, analyzer.peak)
+    let width = image.width.to_u64()
+    let frame = Frame { id, max_y: -std.f64.INFINITY, mean_y: 0.0, max_rgb: -std.f64.INFINITY, mean_max_rgb: 0.0, brightest_xy: [0, 0], max_rgb_xy: [0, 0], over_peak: 0, invalid: 0, negative: 0 }
+    analyzer.band.first = .None
+    let first: u32 = 0
+    while first < image.height {
+        let count = std.num.min(aion.inspect.BAND, image.height - first).to_u64()
+        let rows = analyzer.band.load(image, first)?
+        std.tasks.par_for_chunks_mut(mut analyzer.lines[0..count], 1) { i, mut line => line[0].measure(rows[i * width * 3..(i + 1) * width * 3], encoding) }
+        let done: [Line] = analyzer.lines[0..count]
+        let from = first.to_u64() * width
+        std.tasks.par_for_chunks_mut(mut analyzer.envelope[from..from + count * width], width) { i, mut cells =>
+            for x in 0..width {
+                if done[i].luminance[x].is_nan() {
+                    cells[x] = std.f32.NAN
+                } else if cells[x].is_finite() {
+                    cells[x] = cells[x].max((done[i].strongest[x] / peak).to_f32())
+                }
+            }
+        }
+        for i in 0..count {
+            let y = first + i.to_u32()
+            frame.negative += done[i].negative
+            for x in 0..width {
+                let (luminance, strongest) = (done[i].luminance[x], done[i].strongest[x])
+                if luminance.is_nan() {
+                    frame.invalid += 1
+                    continue
+                }
+                frame.mean_y += luminance
+                frame.mean_max_rgb += strongest
+                if strongest > peak { frame.over_peak += 1 }
+                if strongest > frame.max_rgb {
+                    frame.max_rgb = strongest
+                    frame.max_rgb_xy = [x.to_u32(), y]
+                }
+                if luminance > frame.max_y {
+                    frame.max_y = luminance
+                    frame.brightest_xy = [x.to_u32(), y]
+                }
+            }
+        }
+        first += count.to_u32()
+    }
+    let valid = width * image.height.to_u64() - frame.invalid
+    if valid == 0 { fail aion.inspect.refuse("no valid samples in frame ${frame.id}") }
+    frame.mean_y /= valid.to_f64()
+    frame.mean_max_rgb /= valid.to_f64()
+    analyzer.frames.push(move frame)
+}
+
+fn highest(frames: [Frame], pick: |Frame| -> f64) -> Peak {
+    let best = Peak { value: pick(frames[0]), frame: 0 }
+    for i in 1..frames.len() {
+        let value = pick(frames[i])
+        if value > best.value { best = Peak { value, frame: i } }
+    }
+    best
+}
+
+pub fn Analyzer.finish(move analyzer: Analyzer) -> (Report, aion.inspect.Map) needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let Analyzer { encoding, peak, width, height, envelope, frames, .. } = move analyzer
+    if frames.is_empty() { fail aion.inspect.refuse("supply one or more frames") }
+    let step: Option<Peak> = .None
+    let (over, invalid, negative): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..frames.len() {
+        over += frames[i].over_peak
+        invalid += frames[i].invalid
+        negative += frames[i].negative
+        if i == 0 { continue }
+        let change = Peak { value: (frames[i].mean_y - frames[i - 1].mean_y).abs(), frame: i }
+        if !(step is .Some(largest) && largest.value > change.value) { step = .Some(change) }
+    }
+    let stride = width.to_u64()
+    let encoder = aion.raster.png.Encoder.new(width, height, 3)
+    let rows = Vec.zeroed_u8(stride * 3 * aion.inspect.BAND.to_u64())
+    let from: u64 = 0
+    while from < envelope.len() {
+        let cells: [f32] = envelope[from..std.num.min(envelope.len(), from + stride * aion.inspect.BAND.to_u64())]
+        std.tasks.par_for_chunks_mut(mut rows[0..cells.len() * 3], stride * 3) { y, mut row => for x in 0..stride { aion.inspect.paint(mut row, x, aion.inspect.heat(cells[y * stride + x].to_f64())) } }
+        encoder.push(rows[0..cells.len() * 3])
+        from += cells.len()
+    }
+    let report = Report {
+        dimensions: [width, height].to_vec(),
+        encoding,
+        peak,
+        units: encoding.units().clone(),
+        max_y: highest(frames, { frame => frame.max_y }),
+        max_average_y: highest(frames, { frame => frame.mean_y }),
+        largest_mean_y_change: step,
+        max_rgb: highest(frames, { frame => frame.max_rgb }),
+        max_average_max_rgb: highest(frames, { frame => frame.mean_max_rgb }),
+        over_peak_samples: over,
+        invalid,
+        negative,
+        frames,
+    };
+    (report, aion.inspect.Map { name: "peak-envelope", file: aion.raster.png.Encoder.finish(move encoder) })
+}

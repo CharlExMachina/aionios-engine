@@ -34,12 +34,13 @@ test "every tracked file follows the rules" {
 | `scan(root, repo)` | every finding in a repository, sorted by check, path and line |
 | `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
 | `scan_build(artifact, build)` | the dev strings an executable, a Wasm module or a page holds or lacks |
-| `scan_wasm(module)` | a browser module whose export table is not the fixed one |
+| `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the [bridge](Wasm.md) |
+| `paths(root)` | the files Git tracks or would track, or every file when `root` is no repository |
 | `building_tests(root)` | each line of a test file that starts a build |
 
 ## How it reads files
 
-Blood sources, `package.blood`, `workspace.blood` and `package.lock` go through one lexer. It knows plain, raw, byte and block strings and lexes the code inside `${}`, so a rule about names never fires on text and a comment inside a hole is still a comment. JSON, YAML, shell, Markdown, markup, scripts and styles each have a small reader of their own. In a workflow the shell reader sees exactly what the runner would run, whichever way the `run` value is quoted or folded.
+Blood sources, `package.blood`, `workspace.blood` and `package.lock` go through one lexer. It knows plain, raw, byte and block strings and lexes the code inside `${}`, so a rule about names never fires on text and a comment inside a hole is still a comment. JSON, YAML, shell, Markdown, markup, scripts and styles each have a small reader of their own. In a Dockerfile, a line that starts with `#` is a comment, parser directives included. In a workflow the shell reader sees exactly what the runner would run, whichever way the `run` value is quoted or folded.
 
 A file is mapped, not copied, and files are examined in parallel. Only the lengths decide which files are hashed for duplicates.
 
