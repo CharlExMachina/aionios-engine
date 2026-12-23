@@ -72,7 +72,7 @@ The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud
 
 | Field | Says |
 | --- | --- |
-| `words` | False when a still or movie wants no words |
+| `words` | False when a still or movie wants no words, and on a page [too small for them](WebPlayer.md#input) |
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |
 | `audible`, `hdr` | How the sound and bright display switches stand |

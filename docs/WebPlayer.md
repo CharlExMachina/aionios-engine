@@ -29,7 +29,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 
 Models carry an instance number. Two copies of one mesh in a frame need different numbers, and each keeps its own deformation from frame to frame. Send every deformed range when a copy appears, comes back or is asked for in full.
 
-The page shows text as HTML, so it refuses assets that carry a text mask.
+The page shows the engine's text as HTML, so it refuses assets that carry a text mask.
 
 [renderer.blood](../pkg/web/renderer.blood) draws a plain scene and [a look](Look.md) into a target of its own with four samples, and resolves it onto the canvas. The canvas itself has no depth and no antialiasing, so nothing is held twice. [state.blood](../pkg/web/state.blood) remembers the program, buffers, pictures and rules that the context holds and leaves out every call that would change nothing.
 
@@ -56,6 +56,15 @@ A browser that ends the whole tab, because the computer has no memory or the tab
 A key is a `KeyboardEvent.code`. The page consumes a key only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes, and ignores its repeats. Each on-screen control captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
 
 Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
+
+A game with [words of its own](Look.md#words-of-the-games-own) draws its letters and buttons in the picture, and the page makes room for them:
+
+- The page's score, banner and hint leave the picture. They stay in the page for a screen reader, with the text of `Frame.hud`.
+- The tools move from the picture to the page's head. Restart and Pause show there only while the keyboard has them in focus, because the game draws its own.
+- A drawn button is pressed with a mouse, a finger or a pen: down and up on the same button counts as its key.
+- The keys of the `Sound` and `Bright` roles, and the buttons drawn for them, work the page's own switches. The game sees them in `Viewport.audible` and `Viewport.hdr`. `hdr` is true when this frame goes to [extended output](WebOutput.md).
+
+A game draws its letters in proportion to the picture. On a stage narrower than 640 or lower than 340 CSS pixels, such as a phone's, they would be too small to read or to touch. The page then keeps its own words and tools and passes `Viewport.words` as false. Turning the phone or changing the window's size changes this at once.
 
 Controllers are read once per callback, before time advances. Each of four slots reports a connection, changes and a loss. A new controller in a slot ends the old one's holds first. After the page was away, a slot must be read again before it counts. A controller without the standard layout is counted and not used, and the settings window says so, as it does when the browser gives no access.
 
