@@ -1,0 +1,297 @@
+namespace aion.web
+
+priv const SKY: [f64; 3] = [0.055, 0.07, 0.14]
+priv const POINT_BYTES: f64 = 36.0
+priv const WEIGHT_BYTES: f64 = 20.0
+priv const SPRITE_BYTES: f64 = 48.0
+priv const BONES_BYTES: f64 = 16384.0
+priv const SLOT_BYTES: f64 = 256.0
+priv const PLACEMENT_BYTES: f64 = 80.0
+priv const PLACEMENT: f64 = 0.0
+priv const BONES: f64 = 1.0
+
+@derive(Copy)
+struct Part {
+    texture: aion.wasm.Ref
+    count: f64
+    bytes: f64
+    vertices: aion.wasm.Ref
+    weights: Option<aion.wasm.Ref>
+    indices: aion.wasm.Ref
+    array: aion.wasm.Ref
+}
+
+@derive(Copy)
+struct Posed { vertices: aion.wasm.Ref, array: aion.wasm.Ref }
+
+pub struct Renderer {
+    priv gl: Gl
+    priv made: Vec<(aion.wasm.Name, aion.wasm.Ref)>
+    priv programs: [Option<aion.wasm.Ref>; 6]
+    priv textures: Vec<aion.wasm.Ref>
+    priv parts: Vec<Part>
+    priv poses: Vec<Posed>
+    priv placements: aion.wasm.Ref
+    priv bones: aion.wasm.Ref
+    priv quads: aion.wasm.Ref
+    priv sprites: aion.wasm.Ref
+    priv geometry: aion.scene.Geometry
+    priv slots: Vec<aion.scene.Matrix>
+    priv fence: Option<aion.wasm.Ref>
+}
+
+pub fn Renderer.new(gl: Gl) -> Renderer {
+    let nothing = aion.wasm.NOTHING
+    Renderer {
+        gl,
+        made: [],
+        programs: [.None; 6],
+        textures: [],
+        parts: [],
+        poses: [],
+        placements: nothing,
+        bones: nothing,
+        quads: nothing,
+        sprites: nothing,
+        geometry: aion.scene.Geometry.default(),
+        slots: [],
+        fence: .None,
+    }
+}
+
+pub fn Renderer.is_open(r: Renderer) -> bool { !r.made.is_empty() }
+
+pub fn Renderer.close(mut r: Renderer) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if r.fence.take() is .Some(fence) { r.made.push((.deleteSync, fence)) }
+    for (end, value) in r.made {
+        r.gl.do(end, [.Of(value)])?
+        aion.wasm.Browser.free(value)
+    }
+    r.made.clear()
+    r.programs = [.None; 6]
+    r.textures.clear()
+    r.parts.clear()
+    r.poses.clear()
+}
+
+fn Renderer.own(mut r: Renderer, end: aion.wasm.Name, value: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } {
+    let kept = keep(value)
+    r.made.push((end, kept))
+    kept
+}
+
+fn Renderer.buffer(mut r: Renderer) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let made = r.gl.context.call(.createBuffer, [])?
+    r.own(.deleteBuffer, made)
+}
+
+fn Renderer.filled(mut r: Renderer, target: f64, data: aion.wasm.Block) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let buffer = r.buffer()?
+    r.gl.store(buffer, target, data, STATIC_DRAW)?
+    buffer
+}
+
+fn Renderer.array(mut r: Renderer) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let made = r.gl.context.call(.createVertexArray, [])?
+    let array = r.own(.deleteVertexArray, made)
+    r.gl.do(.bindVertexArray, [.Of(array)])?
+    array
+}
+
+fn Renderer.image(mut r: Renderer) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let made = r.gl.context.call(.createTexture, [])?
+    let image = r.own(.deleteTexture, made)
+    r.gl.do(.bindTexture, [.Num(TEXTURE_2D), .Of(image)])?
+    image
+}
+
+fn Renderer.mipmapped(r: Renderer) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for (name, value) in [(TEXTURE_WRAP_S, CLAMP_TO_EDGE), (TEXTURE_WRAP_T, CLAMP_TO_EDGE), (TEXTURE_MIN_FILTER, LINEAR_MIPMAP_LINEAR)] {
+        r.gl.do(.texParameteri, [.Num(TEXTURE_2D), .Num(name), .Num(value)])?
+    }
+    r.gl.do(.generateMipmap, [.Num(TEXTURE_2D)])?
+}
+
+fn Renderer.vertex_array(mut r: Renderer, vertices: aion.wasm.Ref, weights: Option<aion.wasm.Ref>, indices: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let array = r.array()?
+    r.gl.lanes(vertices, POINT_BYTES, POINT)?
+    if weights is .Some(w) { r.gl.lanes(w, WEIGHT_BYTES, WEIGHT)? }
+    r.gl.do(.bindBuffer, [.Num(ELEMENT_ARRAY_BUFFER), .Of(indices)])?
+    array
+}
+
+pub fn Renderer.open(mut r: Renderer, assets: aion.scene.Assets) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    r.geometry = aion.scene.Geometry.new(assets) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    for _ in assets.textures { r.textures.push(r.image()?) }
+    let white = r.image()?
+    let pixel = aion.wasm.Browser.bytes(.Bytes([255, 255, 255, 255]))
+    r.gl.do(.texImage2D, [.Num(TEXTURE_2D), .Num(0.0), .Num(RGBA), .Num(1.0), .Num(1.0), .Num(0.0), .Num(RGBA), .Num(UNSIGNED_BYTE), .Of(pixel)])?
+    r.mipmapped()?
+    for mesh in assets.meshes {
+        r.gl.do(.bindVertexArray, [.Of(aion.wasm.NOTHING)])?
+        let vertices = r.filled(ARRAY_BUFFER, .Vertices(mesh.vertices))?
+        let weights: Option<aion.wasm.Ref> = .None
+        if mesh.skin is .Some(skin) { weights = .Some(r.filled(ARRAY_BUFFER, .Influences(skin.influences))?) }
+        let indices = r.filled(ELEMENT_ARRAY_BUFFER, .Indices(mesh.indices))?
+        r.parts.push(Part {
+            texture: match mesh.texture {
+                .Some(t) => r.textures[t.to_u64()],
+                .None => white,
+            },
+            count: mesh.indices.len().to_f64(),
+            bytes: mesh.vertices.len().to_f64() * POINT_BYTES,
+            vertices,
+            weights,
+            indices,
+            array: r.vertex_array(vertices, weights, indices)?,
+        })
+    }
+    r.bones = r.buffer()?
+    r.gl.do(.bindBufferBase, [.Num(UNIFORM_BUFFER), .Num(BONES), .Of(r.bones)])?
+    r.gl.do(.bufferData, [.Num(UNIFORM_BUFFER), .Num(BONES_BYTES), .Num(DYNAMIC_DRAW)])?
+    r.placements = r.buffer()?
+    r.quads = r.array()?
+    r.sprites = r.buffer()?
+    r.gl.lanes(r.sprites, SPRITE_BYTES, SPRITE)?
+    for lane in SPRITE { r.gl.do(.vertexAttribDivisor, [.Num(lane.slot), .Num(1.0)])? }
+    r.gl.do(.blendFuncSeparate, [.Num(SRC_ALPHA), .Num(ONE_MINUS_SRC_ALPHA), .Num(1.0), .Num(ONE_MINUS_SRC_ALPHA)])?
+    if !r.gl.is_clean()? { fail aion.wasm.thrown("Could not load the scene into graphics memory") }
+}
+
+pub fn Renderer.texture(mut r: Renderer, index: u64, bitmap: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    r.gl.do(.bindTexture, [.Num(TEXTURE_2D), .Of(r.textures[index])])?
+    r.gl.do(.texImage2D, [.Num(TEXTURE_2D), .Num(0.0), .Num(RGBA), .Num(RGBA), .Num(UNSIGNED_BYTE), .Of(bitmap)])?
+    r.mipmapped()?
+    if !r.gl.is_clean()? { fail aion.wasm.thrown("Could not load the scene into graphics memory") }
+}
+
+pub fn Renderer.ready(mut r: Renderer) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let .Some(fence) = r.fence else { return true }
+    let result = aion.wasm.Browser.number(r.gl.context.call(.clientWaitSync, [.Of(fence), .Num(0.0), .Num(0.0)])?)
+    if result == TIMEOUT_EXPIRED { return false }
+    r.gl.do(.deleteSync, [.Of(fence)])?
+    aion.wasm.Browser.free(fence)
+    r.fence = .None
+    if result == WAIT_FAILED && !r.gl.is_lost()? { fail aion.wasm.thrown("Graphics submission failed") }
+    true
+}
+
+pub fn Renderer.pose(mut r: Renderer, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    r.geometry.update(frame) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    for i in 0..frame.models.len() {
+        let .Pose { slot, restart } = r.geometry.sources()[i] else { continue }
+        r.deform(frame, i, slot.to_u64(), restart)?
+    }
+    r.slots.clear()
+    for model in frame.models {
+        let camera = aion.scene.Matrix { cells: [0.0; 16] }
+        for k in 0u64..4 { camera.cells[k] = frame.camera[k] }
+        r.slots.push(model.transform)
+        r.slots.push(camera)
+        r.slots.push(aion.scene.Matrix { cells: [0.0; 16] })
+        r.slots.push(aion.scene.Matrix { cells: [0.0; 16] })
+    }
+    if !r.slots.is_empty() { r.gl.store(r.placements, UNIFORM_BUFFER, .Matrices(r.slots), STREAM_DRAW)? }
+}
+
+fn Renderer.deform(mut r: Renderer, frame: aion.scene.Frame, i: u64, slot: u64, restart: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let model = frame.models[i]
+    let part = r.parts[model.mesh.to_u64()]
+    if slot == r.poses.len() {
+        let vertices = r.buffer()?
+        r.gl.do(.bindBuffer, [.Num(ARRAY_BUFFER), .Of(vertices)])?
+        r.gl.do(.bufferData, [.Num(ARRAY_BUFFER), .Num(part.bytes), .Num(DYNAMIC_DRAW)])?
+        r.poses.push(Posed { vertices, array: r.vertex_array(vertices, part.weights, part.indices)? })
+    }
+    let pose = r.poses[slot]
+    r.gl.do(.bindBuffer, [.Num(ARRAY_BUFFER), .Of(pose.vertices)])?
+    if restart {
+        r.gl.do(.bindBuffer, [.Num(COPY_READ_BUFFER), .Of(part.vertices)])?
+        r.gl.do(.copyBufferSubData, [.Num(COPY_READ_BUFFER), .Num(ARRAY_BUFFER), .Num(0.0), .Num(0.0), .Num(part.bytes)])?
+    }
+    for patch in model.patches.of(frame.patches) {
+        let data = aion.wasm.Browser.bytes(.Vertices(patch.vertices.of(frame.vertices)))
+        r.gl.do(.bufferSubData, [.Num(ARRAY_BUFFER), .Num(patch.start.to_f64() * POINT_BYTES), .Of(data)])?
+    }
+}
+
+priv const SHADERS: [(str, str, str); 3] = [
+    ("aion.shaders.scene.sprite_vertex", "aion.shaders.web.sprite_fragment", "aion.shaders.scene.sprite_fragment"),
+    ("aion.shaders.scene.rigid_vertex", "aion.shaders.web.model_fragment", "aion.shaders.scene.model_fragment"),
+    ("aion.shaders.scene.skinned_vertex", "aion.shaders.web.model_fragment", "aion.shaders.scene.model_fragment"),
+]
+priv const SPRITES: u64 = 0
+priv const RIGID: u64 = 1
+priv const SKINNED: u64 = 2
+
+fn Renderer.run(mut r: Renderer, kind: u64, linear: bool) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let i = if linear { kind + 3 } else { kind }
+    let program = match r.programs[i] {
+        .Some(p) => p,
+        .None => {
+            let (vertex, plain, light) = SHADERS[kind]
+            let made = r.gl.program(vertex.clone(), if linear { light.clone() } else { plain.clone() })?
+            let kept = r.own(.deleteProgram, made)
+            if kind != SPRITES { r.gl.bind_block(kept, "placement_block", PLACEMENT)? }
+            if kind == SKINNED { r.gl.bind_block(kept, "bone_block", BONES)? }
+            r.programs[i] = .Some(kept)
+            kept
+        }
+    }
+    r.gl.do(.useProgram, [.Of(program)])?
+}
+
+fn Renderer.batches(mut r: Renderer, frame: aion.scene.Frame, batches: [aion.scene.Batch], linear: bool) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if batches.is_empty() { return }
+    r.gl.do(.disable, [.Num(DEPTH_TEST)])?
+    r.gl.do(.enable, [.Num(BLEND)])?
+    r.run(SPRITES, linear)?
+    r.gl.do(.bindVertexArray, [.Of(r.quads)])?
+    for batch in batches {
+        r.gl.do(.bindTexture, [.Num(TEXTURE_2D), .Of(r.textures[batch.texture.to_u64()])])?
+        r.gl.store(r.sprites, ARRAY_BUFFER, .Sprites(batch.sprites.of(frame.sprites)), STREAM_DRAW)?
+        r.gl.do(.drawArraysInstanced, [.Num(TRIANGLES), .Num(0.0), .Num(6.0), .Num(batch.sprites.count.to_f64())])?
+    }
+}
+
+fn sky(i: u64, linear: bool) -> f64 { if linear { aion.color.from_srgb(SKY[i]) } else { SKY[i] } }
+
+pub fn Renderer.draw(mut r: Renderer, frame: aion.scene.Frame, width: f64, height: f64, linear: bool) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    r.gl.do(.viewport, [.Num(0.0), .Num(0.0), .Num(width), .Num(height)])?
+    r.gl.do(.clearColor, [.Num(sky(0, linear)), .Num(sky(1, linear)), .Num(sky(2, linear)), .Num(1.0)])?
+    r.gl.do(.clear, [.Num(COLOR_BUFFER_BIT + DEPTH_BUFFER_BIT)])?
+    r.batches(frame, frame.before, linear)?
+    if !frame.models.is_empty() {
+        r.gl.do(.enable, [.Num(DEPTH_TEST)])?
+        r.gl.do(.disable, [.Num(BLEND)])?
+    }
+    let running = SPRITES
+    for i in 0..frame.models.len() {
+        let model = frame.models[i]
+        let part = r.parts[model.mesh.to_u64()]
+        if part.count == 0.0 { continue }
+        let kind = if model.joints.count > 0 { SKINNED } else { RIGID }
+        if kind != running {
+            r.run(kind, linear)?
+            running = kind
+        }
+        let array = match r.geometry.sources()[i] {
+            .Mesh => part.array,
+            .Pose { slot, .. } => r.poses[slot.to_u64()].array,
+        }
+        r.gl.do(.bindVertexArray, [.Of(array)])?
+        r.gl.do(.bindBufferRange, [.Num(UNIFORM_BUFFER), .Num(PLACEMENT), .Of(r.placements), .Num(i.to_f64() * SLOT_BYTES), .Num(PLACEMENT_BYTES)])?
+        if model.joints.count > 0 {
+            r.gl.do(.bindBufferBase, [.Num(UNIFORM_BUFFER), .Num(BONES), .Of(r.bones)])?
+            let palette = aion.wasm.Browser.bytes(.Matrices(model.joints.of(frame.joints)))
+            r.gl.do(.bufferSubData, [.Num(UNIFORM_BUFFER), .Num(0.0), .Of(palette)])?
+        }
+        r.gl.do(.bindTexture, [.Num(TEXTURE_2D), .Of(part.texture)])?
+        r.gl.do(.drawElements, [.Num(TRIANGLES), .Num(part.count), .Num(UNSIGNED_INT), .Num(0.0)])?
+    }
+    r.batches(frame, frame.after, linear)?
+}
+
+pub fn Renderer.seal(mut r: Renderer) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    r.fence = .Some(keep(r.gl.context.call(.fenceSync, [.Num(SYNC_GPU_COMMANDS_COMPLETE), .Num(0.0)])?))
+}
