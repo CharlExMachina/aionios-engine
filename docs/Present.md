@@ -54,7 +54,7 @@ Every backend uses the same rule in [`Preferences.select`](../pkg/present/hdr.bl
 
 `Preferences` is what the game asks of the output: `hdr` (`false` opts out for a deliberate SDR session), `paper_nits` and `peak_nits` in cd/m². The defaults are HDR on, paper 203 and peak 1000.
 
-`prefs.select(headroom, signal, paper_nits)` takes the `aion.color` signal the backend encodes with and the cd/m² paper white is encoded at. macOS EDR passes `prefs.paper_nits`, because the OS rescales relative values. A PQ surface on Wayland passes the compositor's reference white `R`. `select` does not read `prefs.hdr`; the backend checks the opt-out and its surface formats first. It declines, in this order, with:
+`prefs.select(headroom, signal, paper_nits)` takes the `aion.color` signal the backend encodes with and the cd/m² paper white is encoded at. macOS EDR passes `prefs.paper_nits`, because the OS rescales relative values. A PQ surface on Wayland passes the compositor's reference white `R`, or 203 when the compositor takes no reference white. `select` does not read `prefs.hdr`; the backend checks the opt-out and its surface formats first. It declines, in this order, with:
 
 1. `Decline.Unknown` when the output reports no headroom.
 2. `Decline.NoHeadroom(h)` when the headroom is NaN or at or below the threshold.
@@ -76,7 +76,7 @@ A `Selection` carries the headroom it was chosen for, the relative peak, paper a
 - `extended-linear-srgb`: float, extended linear sRGB primaries, 1.0 at reference white. The OS maps values above 1 into the live headroom (macOS EDR).
 - `pq-bt2020`: BT.2020 primaries and SMPTE ST 2084 (PQ), absolute cd/m² with paper white placed at the output's reference white.
 
-`OutputReport` is the record of the choice: output name (`DP-1`, a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs.
+`OutputReport` is the record of the choice on macOS: output name (a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs. On Linux `hdr_output` in the [capability report](#capability-reports) holds the choice and its reason.
 
 ## Capability reports
 
@@ -87,7 +87,7 @@ IDs name the capability, never a platform API, so a game asks for `upscale` and 
 | ID | Feature, with example paths |
 | --- | --- |
 | `hdr_output` | `pq-bt2020`, `extended-linear-srgb`, fallback `sdr-srgb` |
-| `color_description` | `own_description`, `reduced_description`, `wsi` |
+| `color_description` | `own_description`, fallback `reduced_description` |
 | `present_timing` | `present_timing`, `wp_presentation`, `drawable_presented_time` |
 | `present_wait` | waiting for a previous present before sampling input |
 | `anti_lag` | driver-side low-latency pacing (`VK_AMD_anti_lag`) |

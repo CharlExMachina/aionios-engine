@@ -28,7 +28,7 @@ The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Sh
 ## Scene window
 
 ```blood
-let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720))?
+let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720), aion.present.Preferences.default())?
 defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
@@ -50,7 +50,7 @@ while running {
 
 When the device or the surface is lost, `wait` or `present` fails with `DeviceLost` or `SurfaceLost` and the tokens are spent. Call `prepare` again to rebuild. The window stays open.
 
-The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's SDR image. The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
+The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's image in [standard colours or in HDR](#high-dynamic-range). The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
 
 A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the layers of [`aion.vulkan.player`](../pkg/vulkan/player.blood), which put the window and the offscreen stage behind the player's services.
 
@@ -66,6 +66,26 @@ A window is opened with a size in points, and the desktop's scale says how many 
 Without the exact scale, the compositor names the whole one from version 6 of `wl_compositor` on. An older compositor does not, and the window takes the largest scale of the displays it is on.
 
 When the scale changes or the window moves to a display with another one, the next picture has the new size. The compositor learns the scale in the same commit as that picture.
+
+## High dynamic range
+
+`SceneWindow.open` takes the game's wish as [`Preferences`](Present.md#hdr-output-selection). The player asks for HDR. `Host` stays in standard colours. With HDR, light above the reference white of the desktop looks brighter than white, up to what the display can show.
+
+The window talks to the compositor through `wp_color_management_v1`. It asks which range the display has, applies the [common rule](Present.md#hdr-output-selection) and describes its own picture: PQ codes with BT.2020 primaries, the desktop's reference white, the primaries of sRGB as the colours that occur, and the brightest light of the picture. The Vulkan surface uses `VK_COLOR_SPACE_PASS_THROUGH_EXT`, so the driver adds no description of its own. The picture has ten bits per colour then, and eight in standard colours. The engine's title bar goes through the same encoding.
+
+A compositor that is not told the brightest light has to expect 10,000 cd/m² and can darken the picture to make room for it. The driver's own path, a swapchain in `HDR10_ST2084`, needs `vkSetHdrMetadataEXT` to tell it. The Vulkan loader exports no such function, and the [rules](../AGENTS.md) allow no call through an address. The window therefore does not use that path.
+
+The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again.
+
+| Missing | What happens |
+| --- | --- |
+| `wp_color_management_v1`, or PQ and BT.2020 in it | Standard colours |
+| A ten-bit and an eight-bit format with `VK_COLOR_SPACE_PASS_THROUGH_EXT` | Standard colours |
+| A display with more range than its reference white | Standard colours |
+| `set_luminances` in the compositor | HDR with a reference white of 203 cd/m², which PQ implies |
+| `set_mastering_display_primaries` in the compositor | HDR. The compositor learns only the brightest light |
+
+The tests cover the negotiation and compare the codes that the GPU writes with the reference transform. The window has also run in a private GNOME 51 whose debug switch turned HDR on and off, without a message from the validation layer or the compositor. Nobody has looked at it on an HDR display yet.
 
 ## Title bar
 
@@ -158,6 +178,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
 | A Compose table for the locale | Dead keys type nothing |
+| A display, a compositor and a driver with HDR | [Standard colours](#high-dynamic-range) |
 
 Both windows list these in `status` with the reason for each one that is missing. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
 
