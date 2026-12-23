@@ -2,7 +2,6 @@ namespace aion.vulkan
 
 pub bundle Windowing = { Live, Client, Raw, std.sys.Poll.Live }
 
-const AGAIN: i32 = 11
 const DISPLAY_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
 const EXTERNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 const SOURCES: u64 = 3
@@ -14,7 +13,7 @@ struct Offer {
 }
 
 struct Endpoint {
-    wire: Wire
+    ring: aion.vk.Address
     display: aion.vk.Address
     surface: Proxy
     presentation: Option<Proxy>
@@ -50,38 +49,37 @@ fn Endpoint.arm(endpoint: Endpoint, frame: u64, callback: bool) -> Armed needs {
     let armed = Armed {}
     if callback { armed.callback = endpoint.frame(DISPLAYED | frame << KIND_BITS) }
     if endpoint.presentation is .Some(clock) {
-        armed.feedback = endpoint.wire.obtain(
-            clock, PRESENTATION_FEEDBACK, endpoint.feedback, [endpoint.surface.at.raw, 0], FEEDBACK | frame << KIND_BITS,
-        )
+        armed.feedback = clock.create(PRESENTATION_FEEDBACK, endpoint.feedback, [endpoint.surface.at.raw, 0])
+            .heard(endpoint.ring, FEEDBACK | frame << KIND_BITS)
     }
     armed
 }
 
 fn Endpoint.frame(endpoint: Endpoint, tag: u64) -> Proxy needs { Client, Raw } {
-    endpoint.wire.obtain(endpoint.surface, SURFACE_FRAME, endpoint.callback, [0], tag)
+    endpoint.surface.create(SURFACE_FRAME, endpoint.callback, [0]).heard(endpoint.ring, tag)
 }
 
-fn Endpoint.cancel(endpoint: Endpoint, armed: Armed) needs { Client } {
-    for proxy in [armed.callback, armed.feedback] { if proxy.at.raw != 0 { endpoint.wire.forget(proxy.at) } }
+fn Armed.cancel(armed: Armed) needs { Client } {
+    for proxy in [armed.callback, armed.feedback] { if proxy.at.raw != 0 { Client.destroy(proxy.at) } }
 }
 
 fn Endpoint.capacity(endpoint: Endpoint, attempt: u64) needs { Client, Raw } {
     let _ = endpoint.frame(VACATED | attempt << KIND_BITS)
-    endpoint.wire.ask(endpoint.surface, SURFACE_COMMIT, [])
+    endpoint.surface.ask(SURFACE_COMMIT, [])
 }
 
 fn Connection.events(connection: Connection, mut out: Vec<Slot>) needs { Client, Raw } {
     let ring = Ring {}
-    Raw.load_ring(mut ring, connection.wire.ring, size(RING_BYTES))
+    Raw.load_ring(mut ring, connection.ring, size(RING_BYTES))
     out.clear()
     for i in 0..ring.count {
         let slot = Slot {}
         Raw.load_slot(mut slot, aion.vk.Address { raw: ring.slots.raw + i * SLOT_BYTES }, size(SLOT_BYTES))
-        slot.tag = Client.tag(connection.calls.identify, slot.target)
+        slot.tag = Client.tag(slot.target)
         out.push(slot)
     }
     ring.count = 0
-    Raw.save_ring(connection.wire.ring, ring, size(RING_BYTES))
+    Raw.save_ring(connection.ring, ring, size(RING_BYTES))
 }
 
 fn offered(slots: Vec<Slot>) -> Vec<Offer> {
@@ -102,9 +100,9 @@ fn Window.open(app_id: str, title: str, size: (u32, u32)) -> Window needs { Wind
     let window = Window.create(app_id, title, size, mut slots)?
     errdefer window.close()
     window.settle(slots)
-    window.link.wire.ask(window.surface, SURFACE_COMMIT, [])
+    window.surface.ask(SURFACE_COMMIT, [])
     while !window.state.configured {
-        if Client.number(window.link.calls.block, window.link.display) < 0 { fail window.link.fault() }
+        if Client.dispatch(window.link.display) < 0 { fail window.link.fault() }
         window.drain(mut slots)
     }
     window.state.events.changed = false
@@ -120,38 +118,38 @@ fn Window.create(
     let link = Connection.open()?
     errdefer link.close()
     let display = Proxy { at: link.display, version: 1 }
-    let registry = link.wire.obtain(display, GET_REGISTRY, link.interfaces.registry, [0], REGISTRY)
-    if Client.number(link.calls.roundtrip, link.display) < 0 { fail link.fault() }
+    let registry = display.create(GET_REGISTRY, link.interfaces.registry, [0]).heard(link.ring, REGISTRY)
+    if Client.roundtrip(link.display) < 0 { fail link.fault() }
     link.events(mut slots)
     let offers = offered(slots)
-    let wire = link.wire
+    let ring = link.ring
     let own = link.interfaces
-    let compositor = wire.bind(registry, own.compositor, find(offers, "wl_compositor") ?? fail Error.Wayland(ABSENT), 6, SILENT)
-    let shell = wire.bind(registry, own.shell, find(offers, "xdg_wm_base") ?? fail Error.Wayland(ABSENT), 6, SHELL)
+    let compositor = registry.bind(own.compositor, find(offers, "wl_compositor") ?? fail Error.Wayland(ABSENT), 6)
+    let shell = registry.bind(own.shell, find(offers, "xdg_wm_base") ?? fail Error.Wayland(ABSENT), 6).heard(ring, SHELL)
     let state = State.new(size)
     if find(offers, "zwp_pointer_constraints_v1") is .Some(g) {
-        state.constraints = .Some(wire.bind(registry, own.constraints, g, 1, SILENT))
+        state.constraints = .Some(registry.bind(own.constraints, g, 1))
     }
     if find(offers, "zwp_relative_pointer_manager_v1") is .Some(g) {
-        state.relatives = .Some(wire.bind(registry, own.relatives, g, 1, SILENT))
+        state.relatives = .Some(registry.bind(own.relatives, g, 1))
     }
     let presentation: Option<Proxy> = match find(offers, "wp_presentation") {
-        .Some(g) => .Some(wire.bind(registry, own.presentation, g, 2, PRESENTATION)),
+        .Some(g) => .Some(registry.bind(own.presentation, g, 2).heard(ring, PRESENTATION)),
         .None => .None,
     }
-    let surface = wire.obtain(compositor, CREATE_SURFACE, own.surface, [0], SURFACE)
-    let shell_surface = wire.obtain(shell, GET_XDG_SURFACE, own.shell_surface, [0, surface.at.raw], SHELL_SURFACE)
-    let toplevel = wire.obtain(shell_surface, GET_TOPLEVEL, own.toplevel, [0], TOPLEVEL)
+    let surface = compositor.create(CREATE_SURFACE, own.surface, [0]).heard(ring, SURFACE)
+    let shell_surface = shell.create(GET_XDG_SURFACE, own.shell_surface, [0, surface.at.raw]).heard(ring, SHELL_SURFACE)
+    let toplevel = shell_surface.create(GET_TOPLEVEL, own.toplevel, [0]).heard(ring, TOPLEVEL)
     let decoration: Option<(Proxy, Proxy)> = .None
     if find(offers, "zxdg_decoration_manager_v1") is .Some(g) {
-        let manager = wire.bind(registry, own.decorations, g, 1, SILENT)
-        let frame = wire.obtain(manager, GET_DECORATION, own.decoration, [0, toplevel.at.raw], SILENT)
-        wire.ask(frame, SET_MODE, [SERVER_SIDE])
+        let manager = registry.bind(own.decorations, g, 1)
+        let frame = manager.create(GET_DECORATION, own.decoration, [0, toplevel.at.raw])
+        frame.ask(SET_MODE, [SERVER_SIDE])
         decoration = .Some((manager, frame))
     }
     let words = aion.vk.Stack.new(title.len() + app_id.len() + TEXT_BYTES)
-    wire.ask(toplevel, SET_TITLE, [words.text(title).raw])
-    wire.ask(toplevel, SET_APP_ID, [words.text(app_id).raw])
+    toplevel.ask(SET_TITLE, [words.text(title).raw])
+    toplevel.ask(SET_APP_ID, [words.text(app_id).raw])
     words.free()
     let poller = link.watch()?
     Window {
@@ -175,7 +173,7 @@ fn Connection.watch(connection: Connection) -> std.sys.Poller needs { Client, st
     try {
         let poller = std.sys.Poll.open()?
         std.sys.Poll.register(
-            mut poller, Client.number(connection.calls.descriptor, connection.display), DISPLAY_TOKEN, std.sys.Interest.of(.Readable),
+            mut poller, Client.descriptor(connection.display), DISPLAY_TOKEN, std.sys.Interest.of(.Readable),
         )?
         poller
     } catch { std.sys.IoError { kind, .. } => fail Error.Wayland(kind.message()) }
@@ -195,23 +193,23 @@ fn Window.close(move window: Window) needs { Windowing } {
     let Window { link, poller, state, registry, compositor, surface, shell, shell_surface, toplevel, presentation, decoration, .. } = window
     let _ = shut(mut poller)
     if decoration is .Some(d) {
-        link.wire.retire(d.1, 0, 1)
-        link.wire.retire(d.0, 0, 1)
+        d.1.retire(0, 1)
+        d.0.retire(0, 1)
     }
-    for proxy in [toplevel, shell_surface, surface, shell] { link.wire.retire(proxy, 0, 1) }
+    for proxy in [toplevel, shell_surface, surface, shell] { proxy.retire(0, 1) }
     for optional in [presentation, state.constraints, state.relatives] {
-        if optional is .Some(proxy) { link.wire.retire(proxy, 0, 1) }
+        if optional is .Some(proxy) { proxy.retire(0, 1) }
     }
-    if state.seat is .Some(seat) { link.wire.retire(seat.proxy, SEAT_RELEASE, 5) }
-    for output in state.outputs { link.wire.retire(output.proxy, 0, 3) }
-    link.wire.forget(compositor.at)
-    link.wire.forget(registry.at)
+    if state.seat is .Some(seat) { seat.proxy.retire(SEAT_RELEASE, 5) }
+    for output in state.outputs { output.proxy.retire(0, 3) }
+    Client.destroy(compositor.at)
+    Client.destroy(registry.at)
     link.close()
 }
 
 fn Window.endpoint(window: Window) -> Endpoint {
     Endpoint {
-        wire: window.link.wire
+        ring: window.link.ring
         display: window.link.display
         surface: window.surface
         presentation: window.presentation
@@ -221,9 +219,7 @@ fn Window.endpoint(window: Window) -> Endpoint {
 }
 
 fn Window.set_fullscreen(mut window: Window, on: bool) needs { Client } {
-    if on { window.link.wire.ask(window.toplevel, SET_FULLSCREEN, [0]) } else {
-        window.link.wire.ask(window.toplevel, UNSET_FULLSCREEN, [])
-    }
+    if on { window.toplevel.ask(SET_FULLSCREEN, [0]) } else { window.toplevel.ask(UNSET_FULLSCREEN, []) }
     window.fullscreen = on
 }
 
@@ -234,35 +230,28 @@ fn Window.lock_pointer(mut window: Window, lock: bool) needs { Client, Raw } {
     }
     if window.state.locked.is_some() { return }
     if window.state.constraints is .Some(constraints) && window.state.pointer is .Some(pointer) {
-        window.state.locked = .Some(window.link.wire.obtain(constraints, LOCK_POINTER, window.link.interfaces.locked, [
+        window.state.locked = .Some(constraints.create(LOCK_POINTER, window.link.interfaces.locked, [
             0, window.surface.at.raw, pointer.at.raw, 0, PERSISTENT,
-        ], LOCKED))
+        ]).heard(window.link.ring, LOCKED))
     }
 }
 
 fn Window.pump(mut window: Window, mut slots: Vec<Slot>, external: Option<i32>, wait: bool) needs { Windowing } fails { Error } {
     let pending = window.dispatch(mut slots)?
     let idle = wait && pending == 0 && window.state.events.input.is_empty()
-    if Client.number(window.link.calls.prepare, window.link.display) == 0 {
+    if Client.prepare_read(window.link.display) == 0 {
         let readable = window.poll(external, idle) catch { problem => {
-            Client.quiet(window.link.calls.cancel, window.link.display)
+            Client.cancel_read(window.link.display)
             fail problem
         } }
-        if readable { window.attempt(window.link.calls.read)? } else { Client.quiet(window.link.calls.cancel, window.link.display) }
+        if readable { window.link.read()? } else { Client.cancel_read(window.link.display) }
     }
     let _ = window.dispatch(mut slots)?
 }
 
-fn Window.attempt(window: Window, call: u64) -> bool needs { Client, Raw } fails { Error } {
-    try {
-        let _ = Client.attempt(call, window.link.display)?
-        true
-    } catch { std.os.Errno { code } => if code == AGAIN { false } else { fail window.link.fault() } }
-}
-
 fn Window.poll(mut window: Window, external: Option<i32>, idle: bool) -> bool needs { Windowing } fails { Error } {
-    let display = Client.number(window.link.calls.descriptor, window.link.display)
-    let flushed = window.attempt(window.link.calls.flush)?
+    let display = Client.descriptor(window.link.display)
+    let flushed = window.link.flush()?
     try {
         if !flushed { std.sys.Poll.modify(mut window.poller, display, DISPLAY_TOKEN, std.sys.Interest.of(.Readable).with(.Writable))? }
         if external is .Some(fd) { std.sys.Poll.register(mut window.poller, fd, EXTERNAL_TOKEN, std.sys.Interest.of(.Readable))? }
@@ -274,7 +263,7 @@ fn Window.poll(mut window: Window, external: Option<i32>, idle: bool) -> bool ne
 }
 
 fn Window.dispatch(mut window: Window, mut slots: Vec<Slot>) -> i32 needs { Client, Raw } fails { Error } {
-    let count = Client.number(window.link.calls.dispatch, window.link.display)
+    let count = Client.dispatch_pending(window.link.display)
     if count < 0 { fail window.link.fault() }
     window.drain(mut slots)
     count
@@ -287,7 +276,7 @@ fn Window.drain(mut window: Window, mut slots: Vec<Slot>) needs { Client, Raw } 
 
 fn Window.settle(mut window: Window, slots: Vec<Slot>) needs { Client, Raw } {
     for slot in slots {
-        if slot.finished() { window.link.wire.forget(slot.target) }
+        if slot.finished() { Client.destroy(slot.target) }
         if move slot.event() is .Some(event) {
             window.state.handle(event)
             window.perform()
@@ -296,29 +285,29 @@ fn Window.settle(mut window: Window, slots: Vec<Slot>) needs { Client, Raw } {
 }
 
 fn Window.perform(mut window: Window) needs { Client, Raw } {
-    let wire = window.link.wire
+    let ring = window.link.ring
     for i in 0..window.state.requests.len() {
         match window.state.requests[i] {
-            .Pong { serial } => wire.ask(window.shell, SHELL_PONG, [serial.to_u64()]),
-            .Acknowledge { serial } => wire.ask(window.shell_surface, ACK_CONFIGURE, [serial.to_u64()]),
-            .HideCursor { pointer, serial } => wire.ask(pointer, SET_CURSOR, [serial.to_u64(), 0, 0, 0]),
+            .Pong { serial } => window.shell.ask(SHELL_PONG, [serial.to_u64()]),
+            .Acknowledge { serial } => window.shell_surface.ask(ACK_CONFIGURE, [serial.to_u64()]),
+            .HideCursor { pointer, serial } => pointer.ask(SET_CURSOR, [serial.to_u64(), 0, 0, 0]),
             .BindOutput(global) => {
                 let tag = OUTPUT | global.name.to_u64() << KIND_BITS
-                let proxy = wire.bind(window.registry, window.link.interfaces.output, global, 4, tag)
+                let proxy = window.registry.bind(window.link.interfaces.output, global, 4).heard(ring, tag)
                 window.state.outputs.push(Output { name: global.name, proxy })
             }
             .BindSeat(global) => {
-                let proxy = wire.bind(window.registry, window.link.interfaces.seat, global, 7, SEAT)
+                let proxy = window.registry.bind(window.link.interfaces.seat, global, 7).heard(ring, SEAT)
                 window.state.seat = .Some(Seat { name: global.name, proxy })
             }
             .TakePointer => window.take_pointer(),
             .TakeKeyboard => {
                 if window.state.seat is .Some(seat) {
-                    window.state.keyboard = .Some(wire.obtain(seat.proxy, GET_KEYBOARD, window.link.interfaces.keyboard, [0], KEYBOARD))
+                    window.state.keyboard = .Some(seat.proxy.create(GET_KEYBOARD, window.link.interfaces.keyboard, [0]).heard(ring, KEYBOARD))
                 }
             }
             .CloseFile { fd } => { let _ = Raw.close(fd) }
-            .Retire { proxy, opcode, since } => wire.retire(proxy, opcode, since),
+            .Retire { proxy, opcode, since } => proxy.retire(opcode, since),
         }
     }
     window.state.requests.clear()
@@ -326,12 +315,12 @@ fn Window.perform(mut window: Window) needs { Client, Raw } {
 
 fn Window.take_pointer(mut window: Window) needs { Client, Raw } {
     let .Some(seat) = window.state.seat else { return }
-    let wire = window.link.wire
-    let pointer = wire.obtain(seat.proxy, GET_POINTER, window.link.interfaces.pointer, [0], POINTER)
+    let ring = window.link.ring
+    let pointer = seat.proxy.create(GET_POINTER, window.link.interfaces.pointer, [0]).heard(ring, POINTER)
     window.state.pointer = .Some(pointer)
     if window.state.relatives is .Some(manager) {
-        window.state.relative = .Some(wire.obtain(
-            manager, GET_RELATIVE_POINTER, window.link.interfaces.relative, [0, pointer.at.raw], RELATIVE,
-        ))
+        window.state.relative = .Some(
+            manager.create(GET_RELATIVE_POINTER, window.link.interfaces.relative, [0, pointer.at.raw]).heard(ring, RELATIVE),
+        )
     }
 }

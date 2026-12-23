@@ -54,7 +54,7 @@ No pinned tool can report another commit than its own:
 
 The launcher becomes the pinned tool. It replaces its own program image, so there is one process with one process ID from start to end. The terminal, standard input, open files, environment and exit code belong to the tool, Ctrl-C arrives once, and ending the process ends the tool.
 
-That call is the reason [the package](../pkg/cli/package.blood) has an `ffi` field. The field is empty and the package binds no symbol. Blood asks for it wherever a program provides `std.sys.ProcSys`, the service behind `std.sys.exec_replace`. A child process would need no such field, but a script could tell: a launcher that is killed leaves the child running with the script's pipe still open, and Ctrl-C reaches a watched child twice.
+The call is `execv`, through `aion.start.Program`, which is also how [the starter of a Linux game](Player.md#the-starter-on-linux) becomes the game. A child process would not do, because a script could tell: a launcher that is killed leaves the child running with the script's pipe still open, and Ctrl-C reaches a watched child twice.
 
 ## Answers and exit codes
 
