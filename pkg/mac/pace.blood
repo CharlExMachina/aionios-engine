@@ -1,0 +1,212 @@
+namespace aion.mac
+
+fn refresh_ns(window: Window) -> Option<u64> needs { Kit } {
+    let .Some(screen) = AppKit.screen(window.window.borrow()) else { return .None }
+    let shortest = AppKit.shortest_refresh(screen)
+    if shortest > 0.0 && shortest == AppKit.longest_refresh(screen) {
+        .Some((shortest * 1000000000.0).round().to_u64())
+    } else {
+        .None
+    }
+}
+
+fn refresh_of(status: aion.present.DisplayStatus) -> Option<u64> {
+    if status.active is .Some(active) { active.refresh_ns } else { .None }
+}
+
+fn subtitle(requested: aion.present.VSync, reason: Option<str>, warning: Option<view str>) -> str {
+    let text = "F8 · VSync ${if requested.enabled() { "On" } else { "Off" }}"
+    if reason is .Some(notice) { text = "$text · $notice" }
+    if warning is .Some(notice) { text = "$text · $notice" }
+    text
+}
+
+fn is_showing(window: Window) -> bool needs { Kit } {
+    let (width, height) = window.points()
+    window.is_open() && !window.occluded() && !window.hidden() && width > 0.0 && height > 0.0
+}
+
+fn Player.apply(mut player: Player, mut window: Window) needs { Playing } {
+    let requested = player.status().requested
+    let plan = aion.present.Plan.resolve(requested, .Metal { display_link: true })
+    window.layer.set_sync(requested.enabled())
+    if plan.path is .DisplayLink { player.relink(.Some(Link.start(window))) }
+    let _ = player.driver.apply(plan, refresh_ns(window))
+    window.notice(subtitle(requested, plan.reason, player.warning()))
+}
+
+fn Player.update(mut player: Player, mut window: Window) -> bool needs { Playing } {
+    let listener = window.listener.borrow()
+    if listener.cell(TOGGLED).swap(0) != 0 { player.set_vsync(player.status().requested.toggled()) }
+    let revision = listener.cell(REVISION).get()
+    if revision != player.revision {
+        player.revision = revision
+        player.driver.invalidate()
+    }
+    let showing = is_showing(window)
+    player.driver.set_visible(showing)
+    if !showing {
+        player.relink(.None)
+        player.driver.invalidate()
+        return false
+    }
+    if !player.queue.idle() { return false }
+    if player.status().pending {
+        player.relink(.None)
+        player.queue.discard()
+        player.apply(mut window)
+    }
+    player.driver.needs_redraw()
+}
+
+fn Player.acquired(mut player: Player, window: Window) -> Option<Acquired> needs { Kit } fails { aion.metal.Error } {
+    let ticket = player.driver.ticket()
+    let current = player.asked == .Some(ticket)
+    player.asked = .None
+    if player.link is .Some(link) {
+        if move link.delivered() is .Some(drawable) {
+            if current && player.driver.grant(ticket) { return .Some(Acquired { drawable, acquire_ns: .None }) }
+            drawable.release()
+        }
+        link.arm()
+    } else {
+        if current { return .Some(player.queue.take()?) }
+        player.queue.discard()
+        player.queue.start(window.layer)
+    }
+    player.asked = .Some(ticket)
+    .None
+}
+
+fn Player.grant(mut player: Player, window: Window) needs { Playing } fails { aion.metal.Error } {
+    let .Some(acquired) = player.acquired(window)? else { return }
+    let Acquired { drawable: raw, acquire_ns } = acquired
+    match move window.layer.adopt(raw)? {
+        .Some(drawable) => {
+            let ticket = player.driver.ticket()
+            player.hold(.Some(Granted { drawable, acquire_ns, ticket }))
+        }
+        .None => player.driver.invalidate()
+    }
+}
+
+fn Player.holds_current(player: Player) -> bool {
+    if player.held is .Some(held) { held.ticket == player.driver.ticket() } else { false }
+}
+
+fn Player.prepare(mut player: Player, mut window: Window) needs { Playing } fails { aion.metal.Error } {
+    while true {
+        let wanted = player.update(mut window)
+        if !wanted || !player.holds_current() { player.hold(.None) }
+        if !wanted || player.held.is_some() { return }
+        player.grant(window)?
+        if player.held.is_some() || !player.status().pending { return }
+    }
+}
+
+fn Player.is_current(player: Player, window: Window) -> bool needs { Kit } {
+    window.is_open() && player.revision == window.listener.borrow().cell(REVISION).get()
+}
+
+pub fn Player.ready(player: Player, window: Window) -> bool needs { Kit } {
+    player.is_current(window) && !player.device_lost() && player.holds_current() && player.driver.ready()
+}
+
+pub fn Player.wait(mut player: Player, mut window: Window) needs { Playing } fails { aion.metal.Error } {
+    aion.objc.pooled() {
+        if player.device_lost() || !window.is_open() || window.quits.pending() { return }
+        let queued = next_event(window, false).is_some()
+        player.prepare(mut window)?
+        if queued || player.ready(window) || player.heard_wake() { return }
+        wait_for_input(window)
+        let _ = player.heard_wake()
+        if !player.device_lost() { player.prepare(mut window)? }
+    }
+}
+
+pub linear struct Frame {
+    priv granted: Granted
+    priv id: aion.present.FrameId
+}
+
+pub linear enum Turn {
+    Draw(Frame),
+    Deferred,
+    Idle,
+}
+
+pub fn Frame.target(frame: Frame) -> view aion.metal.Texture { frame.granted.drawable.target() }
+
+pub fn Frame.id(frame: Frame) -> aion.present.FrameId { frame.id }
+
+pub fn Player.next_turn(mut player: Player, mut window: Window) -> Turn needs { Playing } fails { aion.metal.Error } {
+    if player.device_lost() { return .Deferred }
+    try { player.prepare(mut window)? } catch {
+        error => { if player.device_lost() { return .Deferred }; fail error }
+    }
+    if player.device_lost() { return .Deferred }
+    let .Some(granted) = player.held.take() else {
+        return if player.driver.needs_redraw() { .Deferred } else { .Idle }
+    }
+    let .Some(id) = player.driver.begin() else {
+        granted.release()
+        return .Deferred
+    }
+    .Draw(Frame { granted, id })
+}
+
+pub fn Player.abandon(
+    mut player: Player,
+    move frame: Frame,
+    move error: aion.metal.Error,
+) -> aion.present.DrawOutcome needs { Kit } fails { aion.metal.Error } {
+    let Frame { granted, .. } = frame
+    granted.release()
+    player.driver.postpone()
+    if player.device_lost() { return .Deferred }
+    fail error
+}
+
+pub fn Player.present(
+    mut player: Player,
+    window: Window,
+    mut gpu: aion.metal.Gpu,
+    move frame: Frame,
+) -> aion.present.DrawOutcome needs { Playing } fails { aion.metal.Error } {
+    let Frame { granted, id } = frame
+    if player.device_lost() || !player.is_current(window) {
+        player.driver.invalidate()
+        granted.release()
+        return .Deferred
+    }
+    let Granted { drawable, acquire_ns, .. } = granted
+    let refresh = refresh_of(player.status())
+    FrameWatch.shown(drawable.handle(), id.get(), refresh)
+    try { let _ = gpu.present(drawable)? } catch {
+        error => { if player.device_lost() { return .Deferred }; fail error }
+    }
+    FrameWatch.submitted(id.get(), acquire_ns)
+    if player.device_lost() { .Deferred } else { .Submitted }
+}
+
+pub fn Player.replace_gpu(
+    mut player: Player,
+    lost: aion.metal.Gpu,
+) -> aion.metal.Gpu needs { Playing } fails { aion.metal.Error } {
+    if !player.device_lost() { fail aion.metal.Error { text: "Metal device is still attached" } }
+    player.relink(.None)
+    player.hold(.None)
+    let worker = std.mem.replace(mut player.queue, Queue.new())
+    worker.release()
+    player.driver.invalidate()
+    let gpu = lost.replacement()?
+    errdefer gpu.close()
+    let removal = Removal.watch(gpu)?
+    if removal.lost() {
+        removal.release()
+        fail aion.metal.Error { text: "replacement Metal device disconnected" }
+    }
+    let old = std.mem.replace(mut player.removal, removal)
+    old.release()
+    gpu
+}
