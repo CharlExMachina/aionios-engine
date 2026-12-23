@@ -67,13 +67,13 @@ Neither package names a platform. They ask for these services, and the program p
 | Service | macOS | Linux |
 | --- | --- | --- |
 | `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.player.Vulkan` |
-| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.player.Shown(theater.windows())` |
-| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched(theater.windows())` |
-| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn(theater.easels())` |
-| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped(rack)` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.player.Shown` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.player.Watched` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.player.Drawn` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped` |
 | `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-On macOS one bundle holds them all. `aion.player.metal.Stage` is the window, the pictures, the sound and the controllers. It opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
+One bundle for each system holds them all. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures, the sound and the controllers. A bundle opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
@@ -91,33 +91,27 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
 }
 ```
 
-The outer blocks name the parts of macOS that the bundle calls: AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live`, Game Controller in `aion.gamepad.Apple`. A layer that opens and closes something can only use the system's functions from a block around it. So the bundle stands inside them, and `aion.gamepad.Apple` inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
-
-A development program provides `aion.build.debug.Debug`, `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple` around `aion.player.metal.Studio`, which is `Stage` with the layers for `Watch` and `Easels`.
-
-A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads.
-
-On Linux a layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. The outer block provides `aion.vulkan.Production`, `aion.gamepad.Linux`, `aion.player.speakers.Wired` and `std.tasks.PoolTasks`, which also gives sound its own thread. `aion.vulkan.player.Theater` holds the window. The program starts the sound thread around the player:
+The same program for Linux:
 
 ```blood
-let desk = aion.player.speakers.Stream.desk()
-defer aion.player.speakers.Stream.clear(desk)
-scope {
-    let sound = fork { aion.player.speakers.Stream.work(desk) }
-    defer sound.join_ok()
-    let rack = aion.player.speakers.Rack.new(desk)
-    defer rack.close()
-    provide {
-        aion.vulkan.player.Vulkan, aion.vulkan.player.Shown(theater.windows()), aion.player.pads.Held,
-        aion.player.speakers.Piped(rack),
-    } {
-        let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
-        if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+pub fn main() -> u8 fails { aion.objc.OffMainThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
+        aion.fatal.guard(my.game.ENGINE)
+        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
+            provide { aion.vulkan.player.Stage } {
+                let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, std.os.args())
+                if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+            }
+        }
     }
 }
 ```
 
-A development program for Linux provides `aion.build.debug.Debug`, `aion.vulkan.Development` and the layers for `Watch` and `Easels` as well. The two systems have separate programs, because a program links the libraries of every layer it provides.
+The outer blocks name the parts of the system that the bundle calls. On macOS these are AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live` and Game Controller in `aion.gamepad.Apple`. On Linux they are Vulkan and Wayland in `aion.vulkan.Production`, the device files of the controllers in `aion.gamepad.Linux` and ALSA in `aion.player.speakers.Wired`. A layer that opens and closes something can only use the system's functions from a block around it, so the bundle stands inside them. `aion.gamepad.Apple` stands inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
+
+A development program provides `aion.build.debug.Debug` and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`.
+
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs, because a program links the libraries of every layer it provides.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
@@ -214,5 +208,5 @@ The player goes on without a controller it cannot read. It prints the reason on 
 
 - On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
 - A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
-- On Linux, a thread of its own writes to ALSA's `default` device and may wait for it. The thread that advances the scene only puts blocks into a queue of 24, so a device that blocks or was suspended never holds up a frame, and a slow frame is bridged by what is queued. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. An underrun is recovered once, and the device then collects those frames again. When the player ends, the thread first plays what is queued. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
+- On Linux, the player hands each block to ALSA's `default` device as soon as the scene has made it, and never waits for the device. What the device has no room for stays in a queue of 24 blocks (256 ms) and goes first the next time. So a device that takes nothing never holds up a frame, and a full queue is reported once. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. After an underrun or a suspend the player prepares the device once, and the device then collects those frames again. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
 - Without a working device the player prints the reason once and goes on without sound.

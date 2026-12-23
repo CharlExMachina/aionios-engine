@@ -16,7 +16,7 @@ Building needs their development files: `libvulkan-dev`, `libwayland-dev` and `l
 
 ## Services
 
-A window reaches the system through the bundle `Windowing`. The entry provides it, along with the layers that differ between builds.
+The entry provides one of two bundles. Each holds the libraries of the system and the layers that differ between builds. A window also waits with `std.sys.Poll`, which the entry provides from the standard library. A game on [the engine's player](Player.md#native-programs) puts `aion.vulkan.player.Stage` inside it and opens no window itself.
 
 | Bundle | For |
 | --- | --- |
