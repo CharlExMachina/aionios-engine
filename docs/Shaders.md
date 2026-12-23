@@ -6,6 +6,7 @@ A shader is an ordinary Blood file. Blood checks its types, tests call its funct
 | --- | --- |
 | [`shade`](../pkg/shade-vocabulary/vocabulary.blood) | The words a shader uses: vectors, matrices, textures |
 | [`aion.shaders`](../pkg/shaders/scene.blood) | The engine's shaders |
+| [`aion.scene.sample`](../pkg/scene-sample/shaders/lantern.blood) | The shaders of the sample [look](Look.md) |
 | [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
 | [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
 

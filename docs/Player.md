@@ -11,6 +11,8 @@
 | Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
+The assets of a stage are a plain scene or carry the game's own [look](Look.md), with its shaders, shadows and glow.
+
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
 `Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A restart also keeps the art that the window or the page has already loaded.
@@ -61,6 +63,17 @@ match aion.player.studio.ask(scenes, std.os.args()) {
 `verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
 
 Both answer the window's `Fullscreen` event with `aion.player.screen.Windows.toggle_fullscreen`. When the window system refuses, they print the reason and play goes on. Both end play at `Quit`, so a take in progress is still sealed.
+
+A control with a role is a key that the player answers itself:
+
+| Role | Effect |
+| --- | --- |
+| `Pause`, `Resume`, `Restart`, `Next` | Pauses, goes on, starts again, opens the next scene |
+| `Help` | Halts play so that the game can show its keys. `Help` or `Pause` closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
+| `Sound` | Turns the sound off and on |
+| `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
+
+The page has its own switches for sound and bright display.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
@@ -173,7 +186,7 @@ In the 8 seconds after that no run had more than two page faults, with or withou
 
 ### How a scene loads
 
-The time to open a scene goes into decoding its pictures, and one PNG cannot be split. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would. At most four pictures exist at a time, counting those the renderer still holds, and together they take at most 80 MiB. A larger one is decoded alone. macOS keeps the memory of large freed buffers with the process, so more pictures at a time would raise the peak for good.
+A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures, and one PNG cannot be split. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would. At most four pictures exist at a time, counting those the renderer still holds, and together they take at most 80 MiB. A larger one is decoded alone. macOS keeps the memory of large freed buffers with the process, so more pictures at a time would raise the peak for good.
 
 `Renderer.shrinks` says who makes the smaller levels of a texture. Vulkan answers false and scales each level from the one above on the GPU. Metal answers true: its levels hold the average of the texels they cover, rounded to a whole byte. When every side halves evenly down to one texel, [`Gpu.upload_halved`](Metal.md#textures) computes that on the GPU. For any other size the pool computes it, because the weights are fractions there and the GPU could round differently. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
@@ -196,7 +209,7 @@ The player goes on without a controller it cannot read. It prints the reason on 
 
 ### Heads-up display
 
-[aion.player.hud](../pkg/player-hud/page.blood) draws the labels, the touch controls and the recording badge. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
+A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Otherwise [aion.player.hud](../pkg/player-hud/page.blood) draws the labels, the touch controls and the recording badge. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
 
 ### Sound
 

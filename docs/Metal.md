@@ -24,7 +24,7 @@ Both keep Metal's reflection of what each function uses: every buffer slot with 
 
 ### Pictures that repeat
 
-Where two triangles of one draw share a pixel of a multisampled target, a Mac GPU may shade that pixel once, from either triangle, or once for each. Which one happens depends on what else the GPU is doing, so two draws of the same frame can differ in a few pixels along edges inside a mesh. Set `repeats` in the `Recipe` to always shade both and mix them by coverage. It turns on Metal's alpha to coverage, so the fragment function must return an alpha of 1, and only an opaque pipeline with 4 samples takes it.
+Where two triangles of one draw share a pixel of a multisampled target, a Mac GPU may shade that pixel once, from either triangle, or once for each. Which one happens depends on what else the GPU is doing, so two draws of the same frame can differ in a few pixels along edges inside a mesh. Set `repeats` in the `Recipe` to always shade both and mix them by coverage. It turns on Metal's alpha to coverage, so the fragment function must return an alpha of 1 or more, and only an opaque pipeline with 4 samples takes it.
 
 It costs GPU time on every pixel a model covers. The offscreen player uses it for movies, stills and checks. The window does not, because nothing compares its frames.
 
