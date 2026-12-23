@@ -1,0 +1,158 @@
+namespace aion.experiments
+
+pub const MOST_NOTEBOOK_BYTES: u64 = 64 * 1024
+const LONGEST_NOTE: u64 = 4096
+const TOO_LARGE: str = "notebook exceeds 64 KiB"
+
+@derive(Eq)
+pub struct Pair {
+    first: str,
+    second: str,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Notebook {
+    pair: Pair,
+    slot: u8,
+    saved: aion.json.Names,
+    pick: Option<str>,
+    blind: bool,
+    seed: u32,
+    notes: aion.json.Table<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Binding {
+    identity: Identity,
+    ids: aion.json.Names,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Transfer {
+    schema: u32,
+    identity: Identity,
+    book: Notebook,
+    checksum: str,
+}
+
+impl std.Json for Pair {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.json.put_str(mut out, mut at, x.first)
+        std.json.put(mut out, mut at, ",")
+        std.json.put_str(mut out, mut at, x.second)
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Pair fails { std.json.Bad } { std.Json.from_json_at<Pair>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Pair fails { std.json.Bad } {
+        let start = at
+        let pair: Vec<str> = std.Json.from_json_at(bytes, mut at, depth)?
+        if pair.len() != 2 { fail std.json.Bad { at: start, expected: "an array of 2 strings", found: .OpenList } }
+        Pair { first: pair[0].clone(), second: pair[1].clone() }
+    }
+    fn absent() -> Pair fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "an array of 2 strings", found: .Missing } }
+}
+
+pub fn Notebook.new(first: str, second: str) -> Notebook {
+    Notebook {
+        pair: Pair { first: first.clone(), second: second.clone() },
+        slot: 0,
+        saved: aion.json.Names {},
+        pick: .None,
+        blind: false,
+        seed: 0,
+        notes: aion.json.Table { keys: [], values: [] },
+    }
+}
+
+pub fn Catalog.review_for(catalog: Catalog, id: str) -> Notebook fails { aion.project.Refused } {
+    let _ = catalog.variant(id)?
+    let reference = catalog.report.reference
+    if id != reference { return Notebook.new(id, reference) }
+    for variant in catalog.report.variants {
+        if variant.id != id { return Notebook.new(id, variant.id) }
+    }
+    Notebook.new(id, id)
+}
+
+pub fn Catalog.only_notes(catalog: Catalog, source: Notebook, ids: [str]) -> Notebook fails { aion.project.Refused } {
+    catalog.binding().validate(source)?
+    let notes: aion.json.Table<str> = aion.json.Table { keys: [], values: [] }
+    for id in ids {
+        let .Some(note) = source.notes.get(id) else { fail refuse("no observation on $id") }
+        if note.trim().is_empty() { fail refuse("no observation on $id") }
+        if !notes.insert(id.clone(), note.to_owned()) { fail refuse("repeated variant $id") }
+    }
+    if notes.keys.is_empty() { fail refuse("choose at least one observation") }
+    let review = if notes.keys.len() > 1 { Notebook.new(notes.keys[0], notes.keys[1]) } else { catalog.review_for(notes.keys[0])? }
+    Notebook { notes, ..review }
+}
+
+pub fn Catalog.binding(catalog: Catalog) -> Binding {
+    let ids = aion.json.Names {}
+    for variant in catalog.report.variants { let _ = ids.insert(variant.id.clone()) }
+    Binding { identity: catalog.identity.clone(), ids }
+}
+
+priv fn checksum(identity: Identity, book: Notebook) -> str fails { aion.project.Refused } {
+    seal_list("notebook", [exact(identity)?, exact(book)?])
+}
+
+pub fn Binding.validate(binding: Binding, book: Notebook) fails { aion.project.Refused } {
+    let known = binding.ids
+    if book.slot > 1 || (known.items.len() != 1 && book.pair.first == book.pair.second) { fail refuse("invalid comparison pair") }
+    let named = known.contains(book.pair.first)
+        && known.contains(book.pair.second)
+        && book.saved.items.all({ id => known.contains(id) })
+        && book.notes.keys.all({ id => known.contains(id) })
+        && (book.pick is .None || known.contains(book.pick ?? ""))
+    if !named { fail refuse("notebook contains an unknown variant") }
+    if book.notes.values.any({ note => note.len() > LONGEST_NOTE }) { fail refuse("a note exceeds $LONGEST_NOTE UTF-8 bytes") }
+}
+
+pub fn Binding.export(binding: Binding, book: Notebook) -> str fails { aion.project.Refused } {
+    binding.validate(book)?
+    let text = std.json.encode(Transfer {
+        schema: 1,
+        identity: binding.identity.clone(),
+        book: book.clone(),
+        checksum: checksum(binding.identity, book)?,
+    })
+    if text.len() > MOST_NOTEBOOK_BYTES { fail refuse(TOO_LARGE) }
+    text
+}
+
+pub fn Binding.merge(binding: Binding, local: Notebook, incoming: Notebook) -> Notebook fails { aion.project.Refused } {
+    binding.validate(local)?
+    binding.validate(incoming)?
+    if local.pick.is_some() && incoming.pick.is_some() && local.pick != incoming.pick {
+        fail refuse("conflicting picks. Save your notebook before replacing it")
+    }
+    let merged = incoming.clone()
+    for id in local.saved.items { let _ = merged.saved.insert(id.clone()) }
+    if merged.pick.is_none() { merged.pick = local.pick.clone() }
+    for i in 0..local.notes.keys.len() {
+        let id = local.notes.keys[i]
+        let note = local.notes.values[i]
+        if incoming.notes.get(id) is .Some(theirs) && theirs != note {
+            fail refuse("conflicting notes. Save your notebook before replacing it")
+        }
+        let _ = merged.notes.insert(id.clone(), note.clone())
+    }
+    let _ = binding.export(merged)?
+    merged
+}
+
+pub fn Binding.import(binding: Binding, bytes: [u8]) -> Notebook fails { aion.project.Refused } {
+    if bytes.len() > MOST_NOTEBOOK_BYTES { fail refuse(TOO_LARGE) }
+    let transfer: Transfer = aion.json.decode(bytes) catch { bad => fail refuse("invalid notebook file: ${bad.format_in(bytes)}") }
+    if transfer.schema != 1 || transfer.identity != binding.identity {
+        fail refuse("this notebook belongs to another project or catalog")
+    }
+    if transfer.checksum != checksum(transfer.identity, transfer.book)? { fail refuse("notebook checksum mismatch") }
+    binding.validate(transfer.book)?
+    transfer.book
+}

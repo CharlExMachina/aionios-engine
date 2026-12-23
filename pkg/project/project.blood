@@ -1,0 +1,108 @@
+namespace aion.project
+
+const FILE: str = "aionios.json"
+const LARGEST: u64 = 32 * 1024 * 1024
+const NO_PROJECT: str = "no aionios.json in this directory or its parents. Use --project DIR"
+
+@derive(Eq, Show)
+pub struct Refused { reason: str }
+
+@derive(std.Json)
+struct Pin { revision: str }
+
+@derive(std.Json)
+struct Manifest {
+    schema: u32,
+    project: str,
+    modules: Map<str, std.json.Value>,
+    toolchain: Option<Pin>,
+}
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Player { command: Vec<str> }
+
+pub struct Project {
+    root: str,
+    name: str,
+    priv modules: Map<str, std.json.Value>,
+}
+
+pub fn start(args: [str]) -> str {
+    for i in 0..args.len() {
+        if args[i] == "--project" { return if i + 1 < args.len() { args[i + 1].clone() } else { "." } }
+        if args[i].starts_with("--project=") { return args[i]["--project=".len()..] }
+    }
+    "."
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    found is .Ok(stat) && stat.kind is .File
+}
+
+priv fn root(start: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    let place = try { std.sys.Fs.resolve(start)? } catch { e => fail Refused { reason: "project directory does not exist: $e" } }
+    if !(std.sys.Fs.exists(place) ?? false) { fail Refused { reason: "project directory does not exist: $place" } }
+    loop {
+        if is_file(std.path.join(place, FILE)) { return .Some(place) }
+        let .Ok(above) = try std.path.parent(place) else { return .None }
+        if above == place { return .None }
+        place = above
+    }
+}
+
+priv fn full(revision: [u8]) -> bool {
+    revision.len() == 40 && revision.all({ byte => std.enc.hex_nibble(byte).is_some() })
+}
+
+priv fn manifest(root: str) -> Manifest needs { std.sys.Fs } fails { Refused } {
+    let path = std.path.join(root, FILE)
+    let written = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail Refused { reason: "$e" } }
+    if written.len > LARGEST { fail Refused { reason: "oversize project manifest" } }
+    let bytes = std.sys.Fs.read(path) catch { e => fail Refused { reason: "$e" } }
+    let manifest: Manifest = aion.json.decode(bytes) catch { bad => fail Refused { reason: "invalid $path: ${bad.format_in(bytes)}" } }
+    if manifest.schema != 1 || manifest.project.trim().is_empty() {
+        fail Refused { reason: "unsupported aionios.json. Expected schema 1 and a project name" }
+    }
+    if manifest.toolchain is .Some(toolchain) && !full(toolchain.revision) {
+        fail Refused { reason: "expected full toolchain git revision" }
+    }
+    manifest
+}
+
+pub fn Project.discover(start: str, build: str) -> Project
+    needs { Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Refused }
+{
+    let .Some(found) = root(start)? else { fail Refused { reason: NO_PROJECT } }
+    let Manifest { project, modules, toolchain, .. } = manifest(found)?
+    if toolchain is .Some(pinned) { select(pinned.revision, build)? }
+    Project { root: found, name: project, modules }
+}
+
+pub fn Project.module<M: std.Json>(project: Project, name: str) -> M fails { Refused } {
+    if project.modules.get_view(name) is .Some(settings) && !settings.is_null() {
+        return aion.json.decode(settings.encode()) catch { bad => fail Refused { reason: "invalid modules.$name: $bad" } }
+    }
+    fail Refused { reason: "$name is disabled in this project. Register modules.$name in aionios.json" }
+}
+
+pub fn Project.player(project: Project) -> Player fails { Refused } {
+    let player: Player = project.module("player")?
+    if player.command.is_empty() || player.command[0].trim().is_empty() { fail Refused { reason: "modules.player needs a command" } }
+    player
+}
+
+pub fn Player.launch(player: Player, root: str, action: str) -> std.sys.Command {
+    let args = player.command.slice(1, player.command.len())
+    args.push(action.clone())
+    std.sys.Command {
+        program: player.command[0].clone(),
+        args,
+        cwd: root.clone(),
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+}
