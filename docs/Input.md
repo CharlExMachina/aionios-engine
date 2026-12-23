@@ -51,7 +51,11 @@ The adapter reads the kernel's [event devices](https://docs.kernel.org/input/inp
 
 **Which devices.** It decides from the description of a device in `/sys/class/input`, before it opens anything. A gamepad has the south button, a left stick or a direction pad, no letter key and no mouse button. So it never opens a keyboard or a mouse, nor the motion sensors, the touchpad and the headphone jack that a DualSense shows as devices of their own. A flight stick or an old joystick without a south button is no gamepad, as on macOS.
 
-**Buttons.** The names come from the kernel's [gamepad convention](https://docs.kernel.org/input/gamepad.html), which names the four action buttons by their place. Two of them need more care: the drivers `xpad` and `hid-steam` and pads without a driver of their own send the code of the north button for the left one and that of the west button for the top one. The drivers `playstation`, `sony`, `nintendo` and `wiimote` follow the convention. The adapter reads the driver's name from the description and tells the two groups apart by it, so `Pad.WEST` is the left button on each. The triggers, the stick clicks and the select button are not reported: `L2`, `R2`, `L3`, `R3` and `SELECT` stay released on Linux. The kernel's own dead zone for a stick (`flat`) is not applied, because [`Axis`](#adapter-contract) conditions it.
+**Buttons.** The names come from the kernel's [gamepad convention](https://docs.kernel.org/input/gamepad.html), which names the four action buttons by their place. Two of them need more care: the drivers `xpad` and `hid-steam` and pads without a driver of their own send the code of the north button for the left one and that of the west button for the top one. The drivers `playstation`, `sony`, `nintendo` and `wiimote` follow the convention. The adapter reads the driver's name from the description and tells the two groups apart by it, so `Pad.WEST` is the left button on each. The kernel's own dead zone for a stick (`flat`) is not applied, because [`Axis`](#adapter-contract) conditions it.
+
+**Triggers.** A driver reports a trigger as a button, as an axis or as both. `L2` and `R2` are pressed when the button is, or when the axis is past 30/255 of its way, which is where Chromium counts one. The left and the right trigger lie on the brake and gas axes, or on Z and RZ when the pad has a right stick on RX and RY, or else on the second hat, which is the convention's place. A pad whose Z and RZ are its right stick therefore has no trigger there. `SELECT`, `START`, `L3` and `R3` stay released on a pad that lacks them. The ASUS Gamepad, for one, has a back and a home key in their place.
+
+**Direction pad.** It is a hat or four buttons. When a pad has the buttons, they alone steer: `hid-steam` reports the left trackpad of a Steam controller as a hat beside them.
 
 **Plugging in and out.** The adapter watches `/dev/input` with inotify and lists the folder again only after a change in it. The first poll lists it once.
 
@@ -108,6 +112,8 @@ The Linux tests need no controller. [aion.gamepad.sample](../pkg/gamepad-sample/
 | Joystick, and the Stadia pad in [the description tests](../pkg/gamepad/sysfs_tests.blood) | [SDL's device descriptions](https://github.com/libsdl-org/SDL/blob/release-3.2.0/test/testevdev.c) |
 | Keyboard and power button | The descriptions in `/sys/class/input` of a PC |
 | Mouse and typing pad | Made up |
+
+[One test of the web page](../pkg/web/pads_tests.blood) plays the DualSense's stream through this adapter and through the browser's Gamepad API at once, and both report the same sticks and buttons at every step.
 
 [Other tests](../pkg/gamepad/kernel_tests.blood) call the kernel on what needs no rights: a pipe instead of a device, and inotify on a scratch folder.
 
