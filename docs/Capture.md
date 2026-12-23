@@ -138,6 +138,17 @@ Every entry participates in discovery, live play, recording, seeking and export.
 
 The tests of [aion.player.studio](../pkg/player-studio/movie_tests.blood) drive every action with a small game and a test layer that paints in place of the GPU. They hold answers, takes and movie streams to recorded digests, so a change to any byte fails a test.
 
+### Test the command path
+
+[The capture tests](../pkg/cli/capture_tests.blood) run the built `aionios` with [a small game](../pkg/orbit_debug/orbit.blood) that draws with Metal and has one scene without a demo. They record, drive, render, review, verify and cancel takes, and break them on purpose. [Its program](../pkg/orbit_debug/main.blood) is also the shortest example of a development program for macOS.
+
+```sh
+blood run aion.helper.main
+blood test pkg/cli
+```
+
+They need macOS, a GPU, FFmpeg with libx264 and, for [the HDR tests](../pkg/cli/hdr_tests.blood), MediaInfo and a Main 10 encoder. `brew install ffmpeg media-info` installs all of them. A test fails and names what to install when a program is missing, so a run that passes has made and measured an HDR movie.
+
 ## Packages
 
 | Package | What it holds | What it reaches |

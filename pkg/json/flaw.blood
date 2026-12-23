@@ -1,0 +1,170 @@
+namespace aion.json
+
+const CONTROL: str = "control character (\\u0000-\\u001F) found while parsing a string"
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn sees(bytes: [u8], at: u64, kind: (u8) -> bool) -> bool { at < bytes.len() && kind(bytes[at]) }
+
+priv fn ended(bytes: [u8], what: str) -> (str, u64) { ("EOF while parsing $what", bytes.len()) }
+
+priv fn before(bytes: [u8], at: u64) -> u8 {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !(bytes[i] == ' ' || bytes[i] == '\n' || bytes[i] == '\t' || bytes[i] == '\r') { return bytes[i] }
+    }
+    0
+}
+
+priv fn past_string(bytes: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while bytes[i] != '"' { i += if bytes[i] == '\\' { 2 } else { 1 } }
+    i + 1
+}
+
+priv fn past_number(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while sees(bytes, i, { c => is_digit(c) || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' }) { i += 1 }
+    i
+}
+
+priv fn past_record(bytes: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    loop {
+        match bytes[i] {
+            '"' => {
+                i = past_string(bytes, i)
+                continue
+            }
+            '{' | '[' => { depth += 1 }
+            '}' | ']' => {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+priv fn broken_word(bytes: [u8], at: u64, word: str) -> (str, u64) {
+    let letters: [u8] = word
+    let i: u64 = 1
+    while i < letters.len() && sees(bytes, at + i, { c => c == letters[i] }) { i += 1 }
+    if at + i == bytes.len() { ended(bytes, "a value") } else { ("expected ident", at + i + 1) }
+}
+
+priv fn broken_number(bytes: [u8], at: u64) -> (str, u64) {
+    let i = at + if bytes[at] == '-' { 1 } else { 0 }
+    let leading = sees(bytes, i, { c => c == '0' })
+    if leading { i += 1 }
+    while !leading && sees(bytes, i, { c => is_digit(c) }) { i += 1 }
+    if sees(bytes, i, { c => c == '.' }) {
+        i += 1
+        while sees(bytes, i, { c => is_digit(c) }) { i += 1 }
+    }
+    if sees(bytes, i, { c => c == 'e' || c == 'E' }) {
+        i += 1
+        if sees(bytes, i, { c => c == '-' || c == '+' }) { i += 1 }
+    }
+    if i == bytes.len() { ended(bytes, "a value") } else { ("invalid number", i + 1) }
+}
+
+priv fn broken_string(bytes: [u8], at: u64) -> (str, u64) {
+    let i = at + 1
+    while i < bytes.len() && bytes[i] != '"' {
+        if bytes[i] < 32 { return (CONTROL, i + 1) }
+        if bytes[i] == '\\' {
+            i += 1
+            if i == bytes.len() { break }
+            let known = bytes[i] is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u'
+            if !known { return ("invalid escape", i + 1) }
+        }
+        i += 1
+    }
+    if i == bytes.len() { return ended(bytes, "a string") }
+    (if std.bytes.is_valid_utf8(bytes[at..i]) { "unexpected end of hex escape" } else { "invalid unicode code point" }, i + 1)
+}
+
+priv fn broken(bytes: [u8], at: u64) -> (str, u64) {
+    match bytes[at] {
+        '"' => broken_string(bytes, at),
+        'n' => broken_word(bytes, at, "null"),
+        't' => broken_word(bytes, at, "true"),
+        'f' => broken_word(bytes, at, "false"),
+        c if c == '-' || is_digit(c) => broken_number(bytes, at),
+        _ => ("expected value", at + 1),
+    }
+}
+
+priv fn cut_off(bad: std.json.Bad, bytes: [u8]) -> (str, u64) {
+    let last = before(bytes, bad.at)
+    ended(bytes, match bad.expected {
+        "`:`" | "`,` or `}`" => "an object",
+        "`,` or `]`" => "a list",
+        _ => if last == '{' { "an object" } else if last == '[' { "a list" } else { "a value" },
+    })
+}
+
+priv fn mistyped(bad: std.json.Bad, bytes: [u8]) -> (str, u64) {
+    let wanted: str = match bad.expected {
+        "str" => "a string",
+        "bool" => "a boolean",
+        "a list" => "a sequence",
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => bad.expected.clone(),
+        name => "struct $name",
+    }
+    let number = bad.found is .Number
+    let stop = match bad.found {
+        .Null | .True => bad.at + 4,
+        .False => bad.at + 5,
+        .Str => past_string(bytes, bad.at),
+        .Number => past_number(bytes, bad.at),
+        _ => bad.at,
+    }
+    let written = std.text.from_utf8_lossy(bytes[bad.at..stop])
+    let whole = number && !written.contains(".") && !written.contains("e") && !written.contains("E")
+    let seen = match bad.found {
+        .Null => "null",
+        .True | .False => "boolean `$written`",
+        .Str => "string $written",
+        .Number => if whole { "integer `$written`" } else { "floating point `$written`" },
+        .OpenList => "sequence",
+        _ => "map",
+    }
+    let ranged = whole && !(wanted.starts_with("a ") || wanted.starts_with("struct "))
+    ("invalid ${if ranged { "value" } else { "type" }}: $seen, expected $wanted", stop)
+}
+
+priv fn told(bad: std.json.Bad, bytes: [u8]) -> (str, u64) {
+    let named = bad.field ?? ""
+    if bad.found is .End { return cut_off(bad, bytes) }
+    if bad.found is .Missing { return ("missing field `$named`", past_record(bytes, bad.at)) }
+    let trailing = before(bytes, bad.at) == ',' && bad.found is .Close | .CloseList
+    if bad.expected.starts_with("at most ") { return ("recursion limit exceeded", bad.at + 1) }
+    match bad.expected {
+        "the end of the input" => ("trailing characters", bad.at + 1),
+        "`:`" | "`,` or `}`" | "`,` or `]`" => ("expected ${bad.expected}", bad.at + 1),
+        "a unique field" => ("duplicate field `$named`", past_string(bytes, bad.at)),
+        "a JSON value" | "str" if trailing => ("trailing comma", bad.at + 1),
+        "a JSON value" => broken(bytes, bad.at),
+        "str" if bad.found is .Other => if bytes[bad.at] == '"' { broken_string(bytes, bad.at) } else { ("key must be a string", bad.at + 1) },
+        _ => if bad.found is .Other { broken(bytes, bad.at) } else { mistyped(bad, bytes) },
+    }
+}
+
+pub fn flaw(bad: std.json.Bad, bytes: [u8]) -> str {
+    let (words, stop) = told(bad, bytes)
+    let line: u64 = 1
+    let column: u64 = 0
+    for c in bytes[..stop] {
+        column += 1
+        if c == '\n' {
+            line += 1
+            column = 0
+        }
+    }
+    "$words at line $line column $column"
+}

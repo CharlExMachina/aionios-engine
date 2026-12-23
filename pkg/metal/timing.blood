@@ -3,9 +3,11 @@ namespace aion.metal
 pub const MAX_PASSES: u32 = 2048
 const RING: u64 = 16
 const SAMPLE_BYTES: u64 = 8
+const VERTEX_STAGE: u64 = 1
 
 pub linear struct GpuTimer {
     priv samples: Vec<aion.objc.Retained<MTLCounterSampleBuffer>>
+    priv opened: aion.objc.Retained<MTLFence>
     priv ring: Ring
     priv owner: u64
     priv period_ns: f64
@@ -18,11 +20,13 @@ pub enum Off {
     Unsupported
     Passes(u32)
     Allocation(str)
+    Fence
 }
 
 @derive(Copy)
 pub struct Timed {
     priv samples: aion.objc.Ref<MTLCounterSampleBuffer>
+    priv opened: aion.objc.Ref<MTLFence>
     priv pair: u64
 }
 
@@ -48,6 +52,7 @@ pub fn Off.message(off: Off) -> str {
         .Unsupported => "the device samples no timestamps at stage boundaries"
         .Passes(n) => "${n} timed passes is outside 1 to ${MAX_PASSES}"
         .Allocation(reason) => "Metal refused a counter sample buffer: ${reason}"
+        .Fence => "Metal refused a fence to order the timed passes"
     }
 }
 
@@ -60,8 +65,10 @@ pub fn Gpu.timer(gpu: Gpu, passes: u32) -> GpuTimer needs { Live } fails { Off }
     let name = string("Pass timestamps")
     defer name.release()
     for _ in 0..RING { samples.push_linear(gpu.sample_buffer(name.borrow(), pairs * 2)?) }
+    let .Some(opened) = Mtl.new_fence(gpu.device.borrow()) else { fail .Fence }
     GpuTimer {
         samples
+        opened
         ring: Ring.new(RING, pairs)
         owner: gpu.id
         period_ns: period_ns(gpu.info.name)
@@ -71,7 +78,8 @@ pub fn Gpu.timer(gpu: Gpu, passes: u32) -> GpuTimer needs { Live } fails { Off }
 }
 
 pub fn GpuTimer.release(move timer: GpuTimer) needs { Live } {
-    let GpuTimer { samples, .. } = timer
+    let GpuTimer { samples, opened, .. } = timer
+    opened.release()
     samples.drain_with() { move buffer => buffer.release() }
 }
 
@@ -80,8 +88,18 @@ pub fn GpuTimer.begin(mut timer: GpuTimer, frame: u64) -> bool { timer.ring.begi
 pub fn GpuTimer.pass(mut timer: GpuTimer, encoder: Encoder, label: str) -> Option<Timed> fails { Error } {
     if encoder.owner != timer.owner { fail foreign() }
     let .Some((slot, pair)) = timer.ring.next(label, encoder.serial) else { return .None }
-    .Some(Timed { samples: timer.samples.view_linear()[slot].borrow(), pair })
+    .Some(Timed { samples: timer.samples.view_linear()[slot].borrow(), opened: timer.opened.borrow(), pair })
 }
+
+fn Timed.follow(timed: Timed, encoder: aion.objc.Ref<MTLRenderCommandEncoder>) needs { Live } {
+    if !leads(timed.pair) { Mtl.wait_fence(encoder, timed.opened, VERTEX_STAGE) }
+}
+
+fn Timed.lead(timed: Timed, encoder: aion.objc.Ref<MTLRenderCommandEncoder>) needs { Live } {
+    if leads(timed.pair) { Mtl.update_fence(encoder, timed.opened, VERTEX_STAGE) }
+}
+
+fn leads(pair: u64) -> bool { pair == 0 }
 
 pub fn GpuTimer.resolve(mut timer: GpuTimer) { timer.ring.resolve() }
 
