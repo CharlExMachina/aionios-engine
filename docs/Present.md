@@ -26,6 +26,8 @@ A GPU interval belongs to the frame that submitted it. Pass durations are never 
 
 - `PassTime.nanoseconds` is the pass's own interval, or `.None` when its record is missing, unordered, holds a counter with all bits set or is below one nanosecond. It is never zero. A pass whose begin equals its end has no interval, but its counters still bound the frame span.
 - `FrameTime.span_ns` runs from the earliest begin to the latest end. It covers the instrumented passes only, not CPU staging or scanout. `span_error` is set exactly when `span_ns` is missing.
+- `FrameTime.idle_ns` is the part of the span in which none of the passes ran, and 0 without a span. A pass that draws into the image of a window waits there until the display gives that image back.
+- `FrameTime.work_ns()` is the span without that part. Compare this one with the budget of a frame.
 
 | `SpanError` | Name | Meaning |
 | --- | --- | --- |
