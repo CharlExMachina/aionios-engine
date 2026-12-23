@@ -1,0 +1,301 @@
+namespace aion.vk.gen
+
+@derive(Eq)
+enum Role {
+    Owner
+    Value
+    Count { list: u64 }
+    List
+    Info
+    Allocator
+    Text
+    Fill
+    Out
+    Counted
+    Found { count: u64 }
+    Many { count: str }
+    Room { list: u64 }
+    Into
+}
+
+struct Param {
+    decl: Decl
+    role: Role
+    name: str
+    type: str
+}
+
+struct Command {
+    name: str
+    short: str
+    status: bool
+    outcomes: bool
+    params: Vec<Param>
+}
+
+struct Table {
+    name: str
+    owner: str
+    commands: Vec<Command>
+}
+
+fn Selection.commands_file(s: Selection) -> str fails { Error } {
+    let tables = s.tables()?
+    let out = "$HEAD\npub shareable extern service Command {\n    @indirect fn find(fp: u64, owner: u64, name: std.ffi.CStr) -> u64;\n"
+    for table in tables { for c in table.commands { c.extern_op(mut out) } }
+    out.push("}\n\npub shareable extern service Memory {\n")
+    out.push("    fn allocate(mut at: Address, align: std.ffi.CSize, bytes: std.ffi.CSize) -> i32 = \"posix_memalign\";\n")
+    out.push("    fn free(at: Address) = \"free\";\n")
+    for (name, type) in [("bytes", "u8"), ("words", "u32"), ("floats", "f32"), ("longs", "u64"), ("addresses", "Address")] {
+        out.push("    fn put_$name(at: Address, @ptr xs: [$type], bytes: std.ffi.CSize) -> Address = \"memcpy\";\n")
+    }
+    out.push("    fn get_bytes(@ptr mut out: [u8], at: Address, bytes: std.ffi.CSize) = \"memcpy\";\n")
+    for name in s.types {
+        if !s.pointees.contains(name) { continue }
+        let short = s.registry.type_name(name)
+        out.push("    fn put_${snake(short)}(at: Address, @ptr xs: [$short], bytes: std.ffi.CSize) -> Address = \"memcpy\";\n")
+        if s.roots.chained.contains(name) { out.push("    fn get_${snake(short)}(mut out: $short, at: Address, bytes: std.ffi.CSize) = \"memcpy\";\n") }
+    }
+    out.push("}\n")
+    for table in tables { table.write(mut out) }
+    out
+}
+
+fn Selection.tables(s: Selection) -> Vec<Table> fails { Error } {
+    let r = s.registry
+    let list: Vec<Table> = []
+    for name in s.roots.commands {
+        let node = r.command(name)?
+        let first = r.tree.decl(r.tree.named(node, "param")[0])?.base
+        let owner = match first {
+            "VkInstance" | "VkPhysicalDevice" => "Instance",
+            "VkDevice" | "VkQueue" | "VkCommandBuffer" => "Device",
+            _ => "",
+        }
+        let group = s.group(name)?
+        if group == "" { group = if owner == "" { "Entry" } else { owner.clone() } }
+        let title = "${group}Api"
+        let at = match list.find_index({ t => t.name == title }) {
+            .Some(i) => i,
+            .None => {
+                list.push(Table { name: title, owner, commands: [] })
+                list.len() - 1
+            }
+        }
+        list[at].commands.push(s.command(name, node)?)
+    }
+    list
+}
+
+fn Selection.group(s: Selection, name: str) -> str fails { Error } {
+    let r = s.registry
+    for feature in r.features {
+        if r.requires(feature, name) { return "" }
+    }
+    for extension in r.allowed {
+        if !r.requires(r.extension(extension)?, name) { continue }
+        let out = ""
+        let parts = extension.split("_")
+        for part in parts.slice(2, parts.len()) {
+            out.push(std.text.upper(part[..1]))
+            out.push(part[1..])
+        }
+        return out
+    }
+    fail Error { reason: "$name is in no core version and no allowed extension" }
+}
+
+fn Registry.requires(r: Registry, owner: u64, name: str) -> bool {
+    for block in r.tree.named(owner, "require") {
+        if !r.tree.enabled(block) { continue }
+        for node in r.tree.named(block, "command") {
+            if r.tree.attr(node, "name") == .Some(name.clone()) { return true }
+        }
+    }
+    false
+}
+
+fn Selection.command(s: Selection, name: str, node: u64) -> Command fails { Error } {
+    let r = s.registry
+    let result = r.tree.decl(r.tree.named(node, "proto")[0])?
+    if result.pointers != 0 || !(result.base == "void" || result.base == "VkResult") { fail Error { reason: "$name returns ${result.base}" } }
+    let nodes = r.tree.named(node, "param").filter { p => r.tree.enabled(p) }
+    let decls: Vec<Decl> = []
+    for p in nodes { decls.push(r.tree.decl(p)?) }
+    let params: Vec<Param> = []
+    for i in 0..nodes.len() {
+        let d = decls[i].clone()
+        if d.arrays.len() != 0 { fail Error { reason: "$name takes an array by value" } }
+        let length = r.tree.attr(nodes[i], "len") ?? ""
+        let counter = decls.find_index { c => c.name == length }
+        let type = s.param_type(name, d)?
+        let role: Role = if d.base == "VkAllocationCallbacks" { .Allocator } else if d.pointers == 0 {
+            if i == 0 && (d.base == "VkInstance" || d.base == "VkDevice") { .Owner } else { .Value }
+        } else if d.base == "char" { .Text } else if d.constant {
+            if length == "" { .Info } else { .List }
+        } else if counter is .Some(at) {
+            if decls[at].pointers > 0 { .Found { count: at } } else if d.base == "void" { .Into } else { .Many { count: "" } }
+        } else if length != "" { .Many { count: length } } else if r.counts(nodes, d.name) { .Counted } else if r.tagged(d.base) { .Fill } else { .Out }
+        if role is .Info | .Fill && !(r.kind(d.base)? is .Struct) { fail Error { reason: "$name takes a pointer to ${d.base}" } }
+        if role is .List && counter.is_none() { fail Error { reason: "$name has a list with no count" } }
+        params.push(Param { name: bare(d.name, d.pointers), decl: move d, role: move role, type })
+    }
+    for i in 0..params.len() {
+        let length = r.tree.attr(nodes[i], "len") ?? ""
+        let .Some(at) = decls.find_index({ c => c.name == length }) else { continue }
+        if params[i].role is .List && params[at].role is .Value { params[at].role = .Count { list: i } }
+        if params[i].role is .Into { params[at].role = .Room { list: i } }
+    }
+    for i in 0..params.len() {
+        if !(params[i].role is .Many) { continue }
+        let length = r.tree.attr(nodes[i], "len") ?? ""
+        let count = match decls.find_index({ c => c.name == length }) {
+            .Some(at) => if params[at].role is .Count { list } { "${params[list].name}.len()" } else { fail Error { reason: "$name returns a list of unknown length" } },
+            .None => {
+                let parts = length.split("->")
+                "${bare(parts[0], 1)}.${snake(parts[1])}.to_u64()"
+            }
+        }
+        params[i].role = .Many { count }
+    }
+    let codes = (r.tree.attr(node, "successcodes") ?? "").split(",")
+    Command {
+        short: r.command_name(name),
+        name: name.clone(),
+        status: result.base == "VkResult",
+        outcomes: codes.view_of().any({ c => !(c is "" | "VK_SUCCESS" | "VK_INCOMPLETE" | "VK_PIPELINE_COMPILE_REQUIRED_EXT") }),
+        params: move params,
+    }
+}
+
+fn Registry.counts(r: Registry, nodes: Vec<u64>, name: str) -> bool { nodes.view_of().any({ n => r.tree.attr(n, "len") == .Some(name.clone()) }) }
+
+fn Registry.tagged(r: Registry, base: str) -> bool { r.members(base).view_of().any({ m => r.tree.attr(m, "values").is_some() }) }
+
+fn Selection.param_type(s: Selection, command: str, d: Decl) -> str fails { Error } {
+    if d.base == "VkAllocationCallbacks" || d.base == "char" || d.pointers == 2 { return "Address" }
+    if d.base != "void" { return s.type(Decl { pointers: 0, ..d.clone() })? }
+    for (name, type) in s.roots.untyped {
+        if name == command { return type.clone() }
+    }
+    fail Error { reason: "$command takes untyped memory" }
+}
+
+fn Command.extern_op(c: Command, mut out: str) {
+    if c.params.view_of().any({ p => p.role is .Found }) { c.extern_form(mut out, true) }
+    c.extern_form(mut out, false)
+}
+
+fn Command.extern_form(c: Command, mut out: str, count: bool) {
+    out.push("    @indirect fn ${c.short}${if count { "_count" } else { "" }}(fp: u64")
+    for p in c.params {
+        out.push(match p.role {
+            .Owner | .Value | .Count | .Room => ", ${p.name}: ${p.type}",
+            .Allocator | .Text => ", ${p.name}: Address",
+            .List => ", @ptr ${p.name}: [${p.type}]",
+            .Info | .Fill | .Out | .Counted => ", mut ${p.name}: ${p.type}",
+            .Found => if count { ", ${p.name}: Address" } else { ", @ptr mut ${p.name}: [${p.type}]" },
+            .Many | .Into => ", @ptr mut ${p.name}: [${p.type}]",
+        })
+    }
+    out.push(if c.status { ") -> Status;\n" } else { ");\n" })
+}
+
+fn Table.write(t: Table, mut out: str) {
+    let words = t.commands.len() + (if t.owner == "" { 0 } else { 1 })
+    out.push("\n${if words <= 8 { "@derive(Copy)\n" } else { "" }}pub struct ${t.name} {\n")
+    if t.owner != "" { out.push("    pub ${snake(t.owner)}: ${t.owner}\n") }
+    for c in t.commands { out.push("    priv ${c.short}: u64\n") }
+    let owner = if t.owner == "" { "" } else { "${snake(t.owner)}: ${t.owner}, " }
+    let handle = if t.owner == "" { "0" } else { "${snake(t.owner)}.raw" }
+    out.push("}\n\npub fn ${t.name}.load(${owner}resolver: u64) -> ${t.name} needs { Command } fails { Missing } {\n    ${t.name} {\n")
+    if t.owner != "" { out.push("        ${snake(t.owner)},\n") }
+    for c in t.commands { out.push("        ${c.short}: resolve(resolver, $handle, c\"${c.name}\")?,\n") }
+    out.push("    }\n}\n")
+    for c in t.commands { c.wrapper(mut out, t) }
+}
+
+fn Command.wrapper(c: Command, mut out: str, t: Table) {
+    out.push("\npub fn ${t.name}.${c.short}(a: ${t.name}")
+    let before = ""
+    let args = "a.${c.short}"
+    let counting = "a.${c.short}"
+    let results: Vec<str> = []
+    let gives: Vec<str> = []
+    let found = ""
+    if c.outcomes {
+        gives.push("Status")
+        results.push("status")
+    }
+    for p in c.params {
+        let n = p.name.clone()
+        match p.role {
+            .Value | .Text => out.push(", $n: ${p.type}"),
+            .List => out.push(", $n: [${p.type}]"),
+            .Info => out.push(", move $n: ${p.type}"),
+            .Fill => out.push(", mut $n: ${p.type}"),
+            .Into => out.push(", mut $n: [${p.type}]"),
+            .Out => {
+                before.push("    let $n: ${p.type} = ${if p.type.starts_with("u") { "0" } else { "${p.type} {}" }}\n")
+                gives.push(p.type.clone())
+                results.push(n.clone())
+            }
+            .Many { count } => {
+                before.push("    let $n: Vec<${p.type}> = Vec.filled($count, ${p.type} {})\n")
+                gives.push("Vec<${p.type}>")
+                results.push(n.clone())
+            }
+            .Found => found = p.type.clone(),
+            _ => {}
+        }
+        let arg = match p.role {
+            .Owner => "a.${snake(t.owner)}",
+            .Value | .List | .Text => n.clone(),
+            .Count { list } => {
+                let width = if c.params[list].decl.base == "void" { " * std.mem.size_of<${c.params[list].type}>()" } else { "" }
+                if width == "" { "${c.params[list].name}.len().to_u32()" } else { "(${c.params[list].name}.len()$width).to_u32()" }
+            }
+            .Room { list } => "${c.params[list].name}.len() * std.mem.size_of<${c.params[list].type}>()",
+            .Allocator => "Address {}",
+            .Info | .Fill | .Out | .Into | .Counted => "mut $n",
+            .Many | .Found => "mut $n.slice_mut(0, $n.len())",
+        }
+        args.push(", $arg")
+        counting.push(if p.role is .Found { ", Address {}" } else { ", $arg" })
+    }
+    let given = if found != "" { "Vec<$found>" } else if gives.len() > 1 { "(${std.text.join(gives, ", ")})" } else { std.text.join(gives, "") }
+    out.push(")${if given == "" { "" } else { " -> $given" }} needs { Command }${if c.status { " fails { Refused }" } else { "" }} {\n$before")
+    if found != "" {
+        c.enumerate(mut out, args, counting)
+        return
+    }
+    let call = "Command.${c.short}($args)"
+    if c.status { call = "${if c.outcomes { "accept" } else { "check" }}(\"${c.name}\", $call)?" }
+    let alone = c.outcomes && results.len() == 1
+    out.push(if c.outcomes && !alone { "    let status = $call\n" } else { "    $call\n" })
+    if results.len() > 0 && !alone { out.push(if results.len() > 1 { "    (${std.text.join(results, ", ")})\n" } else { "    ${results[0]}\n" }) }
+    out.push("}\n")
+}
+
+fn Command.enumerate(c: Command, mut out: str, args: str, counting: str) {
+    let count = ""
+    let list = ""
+    let type = ""
+    for p in c.params {
+        if p.role is .Counted { count = p.name.clone() }
+        if p.role is .Found {
+            list = p.name.clone()
+            type = p.type.clone()
+        }
+    }
+    let first = "Command.${c.short}_count($counting)"
+    let second = "Command.${c.short}($args)"
+    let one = "$type {}"
+    if !c.status {
+        out.push("    let $count: u32 = 0\n    $first\n    let $list: Vec<$type> = Vec.filled($count.to_u64(), $one)\n    $second\n    $list\n}\n")
+        return
+    }
+    out.push("    loop {\n        let $count: u32 = 0\n        check(\"${c.name}\", $first)?\n")
+    out.push("        let $list: Vec<$type> = Vec.filled($count.to_u64(), $one)\n        let status = accept(\"${c.name}\", $second)?\n")
+    out.push("        $list.truncate($count.to_u64())\n        if status != Status.INCOMPLETE { return $list }\n    }\n}\n")
+}

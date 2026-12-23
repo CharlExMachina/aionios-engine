@@ -1,0 +1,150 @@
+namespace aion.vk.gen
+
+@derive(Eq)
+enum Kind {
+    Scalar { name: str, bytes: u64 }
+    Handle
+    Enum
+    Flags { target: str, wide: bool }
+    Struct
+    Union
+}
+
+@derive(Copy)
+struct Layout {
+    bytes: u64
+    align: u64
+}
+
+struct Selection {
+    registry: Registry
+    roots: Roots
+    types: Vec<str>
+    pointees: Set<str>
+}
+
+fn Registry.canonical(r: Registry, name: str) -> str fails { Error } {
+    let base = r.alias(r.types, name)
+    if !base.contains("FlagBits") { return base }
+    for (owner, node) in r.types.entries() {
+        if r.tree.attr(node, "alias").is_none() && (r.tree.attr(node, "requires") == .Some(base.clone()) || r.tree.attr(node, "bitvalues") == .Some(base.clone())) {
+            return owner.clone()
+        }
+    }
+    fail Error { reason: "no flags type holds the bits of $base" }
+}
+
+fn scalar(base: str) -> Option<Kind> {
+    let bytes: u64 = match base {
+        "char" | "uint8_t" => 1,
+        "int8_t" => return .Some(.Scalar { name: "i8", bytes: 1 }),
+        "uint16_t" => 2,
+        "uint32_t" => 4,
+        "uint64_t" | "size_t" => 8,
+        "int" | "int32_t" => return .Some(.Scalar { name: "i32", bytes: 4 }),
+        "int64_t" => return .Some(.Scalar { name: "i64", bytes: 8 }),
+        "float" => return .Some(.Scalar { name: "f32", bytes: 4 }),
+        "double" => return .Some(.Scalar { name: "f64", bytes: 8 }),
+        _ => return .None,
+    }
+    .Some(.Scalar { name: "u${bytes * 8}", bytes })
+}
+
+fn Registry.kind(r: Registry, name: str) -> Kind fails { Error } {
+    if scalar(name) is .Some(found) { return found }
+    let base = r.canonical(name)?
+    let .Some(node) = r.types.get_cloned(base) else { fail Error { reason: "vk.xml has no type $base" } }
+    match r.tree.attr(node, "category") ?? "" {
+        "basetype" => {
+            let .Some(inner) = r.tree.inner(node, "type") else { fail Error { reason: "$base is an opaque platform type" } }
+            r.kind(inner)?
+        }
+        "bitmask" => {
+            let wide = r.tree.inner(node, "type") == .Some("VkFlags64")
+            let bits = r.tree.attr(node, "requires")
+            if bits.is_none() { bits = r.tree.attr(node, "bitvalues") }
+            if bits is .Some(target) && r.values(target, r.allowed)?.len() > 0 { return .Flags { target, wide } }
+            if wide { .Scalar { name: "u64", bytes: 8 } } else { .Scalar { name: "u32", bytes: 4 } }
+        }
+        "handle" => .Handle,
+        "enum" => .Enum,
+        "struct" => .Struct,
+        "union" => .Union,
+        other => fail Error { reason: "$base of category `$other` cannot be generated" },
+    }
+}
+
+fn Registry.members(r: Registry, name: str) -> Vec<u64> {
+    let .Some(node) = r.types.get_cloned(name) else { return [] }
+    r.tree.named(node, "member").filter { m => r.tree.enabled(m) }
+}
+
+fn Registry.layout(r: Registry, d: Decl) -> Layout fails { Error } {
+    let one = if d.pointers > 0 { Layout { bytes: 8, align: 8 } } else { r.size(d.base)? }
+    let count: u64 = 1
+    for text in d.arrays { count *= r.length(text)? }
+    Layout { bytes: one.bytes * count, align: one.align }
+}
+
+fn Registry.size(r: Registry, name: str) -> Layout fails { Error } {
+    let kind = r.kind(name)?
+    let at = Layout { bytes: 0, align: 1 }
+    match kind {
+        .Scalar { bytes, .. } => return Layout { bytes, align: bytes },
+        .Handle => return Layout { bytes: 8, align: 8 },
+        .Enum => return Layout { bytes: 4, align: 4 },
+        .Flags { wide, .. } => return if wide { Layout { bytes: 8, align: 8 } } else { Layout { bytes: 4, align: 4 } },
+        .Struct | .Union => {}
+    }
+    for m in r.members(r.canonical(name)?) {
+        let l = r.layout(r.tree.decl(m)?)?
+        at.align = larger(at.align, l.align)
+        at.bytes = if kind is .Union { larger(at.bytes, l.bytes) } else { round(at.bytes, l.align) + l.bytes }
+    }
+    Layout { bytes: round(at.bytes, at.align), align: at.align }
+}
+
+fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn round(bytes: u64, align: u64) -> u64 { (bytes + align - 1) / align * align }
+
+fn Selection.of(text: str, move roots: Roots) -> Selection fails { Error } {
+    let s = Selection { registry: Registry.parse(text, roots.extensions.clone())?, roots: move roots, types: [], pointees: Set.new() }
+    for name in s.roots.commands {
+        let node = s.registry.command(name)?
+        for p in s.registry.tree.named(node, "param") {
+            if s.registry.tree.enabled(p) { s.reach(s.registry.tree.decl(p)?, false)? }
+        }
+    }
+    for name in s.roots.chained { s.reach(Decl { name: "next", base: name.clone(), constant: true, pointers: 1, arrays: [] }, true)? }
+    s.reach(Decl { name: "result", base: "VkResult", constant: false, pointers: 0, arrays: [] }, false)?
+    s.types = s.registry.ordered(s.types)
+    let names: Map<str, str> = Map.new()
+    for name in s.types {
+        let short = s.registry.type_name(name)
+        if names.replace(short.clone(), name.clone()) is .Some(other) { fail Error { reason: "$other and $name are both called $short" } }
+    }
+    s
+}
+
+fn Registry.ordered(r: Registry, names: Vec<str>) -> Vec<str> { [name.clone() for (name, _) in r.types.entries() if names.contains(name)] }
+
+fn Registry.command(r: Registry, name: str) -> u64 fails { Error } {
+    let .Some(node) = r.commands.get_cloned(r.alias(r.commands, name)) else { fail Error { reason: "vk.xml has no command $name" } }
+    node
+}
+
+fn Selection.reach(mut s: Selection, d: Decl, member: bool) fails { Error } {
+    if d.base == "VkAllocationCallbacks" || d.base == "void" { return }
+    let known = s.registry.types.get_cloned(d.base)
+    if d.pointers > 0 && known is .Some(node) && s.registry.tree.attr(node, "category").is_none() && scalar(d.base).is_none() { return }
+    let kind = s.registry.kind(d.base)?
+    if kind is .Scalar { return }
+    let name = s.registry.canonical(d.base)?
+    if member && d.pointers == 1 { s.pointees.insert(name.clone()) }
+    if s.types.contains(name) { return }
+    s.types.push(name.clone())
+    if kind is .Struct | .Union {
+        for m in s.registry.members(name) { s.reach(s.registry.tree.decl(m)?, true)? }
+    }
+}
