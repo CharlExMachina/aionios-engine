@@ -62,4 +62,4 @@ Game Controller reports a real controller only to a process whose main run loop 
 AION_INPUT_CONTROLLER_REQUIRE=1 blood test pkg/gamepad -k 'controllers connect once'
 ```
 
-The test then waits, with no time limit, until a controller with an input queue connects and someone moves it. A `Resync` does not count as a move. Press Ctrl-C to stop a run without a controller. Any value other than `0` or `1` fails the test.
+The test then waits until a controller with an input queue connects and someone moves it. A `Resync` does not count as a move. Blood stops a test after 30 seconds, so have the controller ready. Any value other than `0` or `1` fails the test.
