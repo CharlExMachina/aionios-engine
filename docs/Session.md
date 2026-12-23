@@ -26,6 +26,7 @@ A session takes one source of gameplay commands, chosen by its input type: live 
 | `Timed.new(mapper, queue, sources)` | Live device samples and `submit` | `push(source, at_us, now_us, change)`, `interrupt`, `mapper`, `with_mapper`, `input_epoch_us` | Samples in a bounded queue of `queue`, mapped to commands by `M: Mapper<X, C>` when their tick commits. Each of `sources` sources keeps its own clock clamp. |
 | `Played.new(script)` | The script | None | Playback of a recorded tape, a comparison peer, a headless bot. |
 | `Timed.played(mapper, queue, sources, script)` | The script | As for `Timed.new`, without `submit` | A demo or comparison driven by a script while the player's devices still reach the mapper for menus and shortcuts. Samples are queued, stamped, mapped in tick order and their commands dropped. |
+| `Timed.planned(mapper, queue, sources, plan)` | `plan`, any `Input<C>` | As for `Timed.played`; `plan` reads the plan back | A host that starts live play, demos and comparisons in one session type. The plan's `live` says whether samples reach the simulation, its `script` appends the sealed commands of a tick. |
 
 A script implements `Script<C>`: `commands(script, tick, mut out)` appends the sealed commands of a tick. `aion.core.Tape<C>` implements it when `C` derives `Copy`. Lookup is read-only, so a fault cannot advance a script past the last committed tick. Script commands are recorded and digested like any command; they are not capped, never make a rest owed and are never rested. A scripted session never calls `rest`.
 
