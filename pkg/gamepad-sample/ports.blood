@@ -1,0 +1,189 @@
+namespace aion.gamepad.sample
+
+const GROUP: i32 = 900
+const FOLDER: i32 = 901
+const FIRST: i32 = 1000
+const CAPACITY: u64 = 64
+
+const NO_DEVICE: i32 = 19
+const SYN_DROPPED: u16 = 3
+
+pub shareable service Ports {
+    fn plug(node: Recording)
+    fn unplug(number: u64)
+    fn refuse(number: u64)
+    fn allow(number: u64)
+    fn vanish()
+    fn send(number: u64, changes: [Change])
+    fn opened() -> Vec<u64>
+    fn open_files() -> u64
+}
+
+struct Port {
+    node: Recording
+    queue: Vec<aion.gamepad.InputEvent>
+    is_there: bool
+    is_allowed: bool
+    is_open: bool
+}
+
+struct Machine {
+    ports: Vec<Port>
+    opened: Vec<u64>
+    files: u64
+    is_noticed: bool
+    has_folder: bool
+}
+
+fn Port.push(mut p: Port, event: aion.gamepad.InputEvent) {
+    p.queue.push(event)
+    if p.queue.len() == CAPACITY {
+        let dropped = aion.gamepad.InputEvent { kind: 0, code: SYN_DROPPED, value: 0, ..event }
+        p.queue = [dropped, event]
+    }
+}
+
+fn Port.happen(mut p: Port, change: Change) {
+    if change.kind == 1 {
+        p.node.held = p.node.held.filter { code => code != change.code }
+        if change.value != 0 { p.node.held.push(change.code) }
+    }
+    for i in 0..p.node.axes.len() {
+        if change.kind == 3 && p.node.axes[i].0 == change.code { p.node.axes[i].1.value = change.value }
+    }
+}
+
+fn Machine.at(m: Machine, number: u64) -> Option<u64> {
+    for i in 0..m.ports.len() { if m.ports[i].is_there && m.ports[i].node.number == number { return .Some(i) } }
+    .None
+}
+
+fn Machine.held(m: Machine, file: std.os.Fd) -> u64 fails { std.os.Errno } {
+    let number = file.borrow().raw_fd() - FIRST
+    for i in 0..m.ports.len() {
+        if m.ports[i].is_open && m.ports[i].node.number == number.to_u64() {
+            if !m.ports[i].is_there { fail std.os.Errno { code: NO_DEVICE } }
+            return i
+        }
+    }
+    fail std.os.Errno { code: NO_DEVICE }
+}
+
+pub layer Ports.Scripted: aion.gamepad.Nodes, Ports needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Machine>> = std.sync.Shared.new_mutex(Machine {
+        ports: [], opened: [], files: 0, is_noticed: false, has_folder: true,
+    })
+
+    fn plug(node: Recording) {
+        state.with_mutex() { mut m =>
+            m.ports.push(Port { node: node.clone(), queue: [], is_there: true, is_allowed: true, is_open: false })
+            m.is_noticed = true
+        }
+    }
+    fn unplug(number: u64) {
+        state.with_mutex() { mut m =>
+            if m.at(number) is .Some(i) { m.ports[i].is_there = false }
+            m.is_noticed = true
+        }
+    }
+    fn refuse(number: u64) { state.with_mutex() { mut m => if m.at(number) is .Some(i) { m.ports[i].is_allowed = false } } }
+    fn allow(number: u64) {
+        state.with_mutex() { mut m =>
+            if m.at(number) is .Some(i) { m.ports[i].is_allowed = true }
+            m.is_noticed = true
+        }
+    }
+    fn vanish() { state.with_mutex() { mut m => m.has_folder = false } }
+    fn send(number: u64, changes: [Change]) {
+        let now_us = std.sys.Clock.now() / 1_000
+        let (seconds, micros) = (now_us / 1_000_000, now_us % 1_000_000)
+        state.with_mutex() { mut m =>
+            let .Some(i) = m.at(number) else { return () }
+            for change in changes {
+                m.ports[i].happen(change)
+                let Change { kind, code, value } = change
+                m.ports[i].push(aion.gamepad.InputEvent { seconds, micros, kind, code, value })
+            }
+            m.ports[i].push(aion.gamepad.InputEvent { seconds, micros, kind: 0, code: 0, value: 0 })
+        }
+    }
+    fn opened() -> Vec<u64> { state.with_mutex() { mut m => m.opened.clone() } }
+    fn open_files() -> u64 { state.with_mutex() { mut m => m.files } }
+
+    fn list() -> Vec<u64> fails { std.sys.IoError } {
+        state.with_mutex() { mut m =>
+            let numbers: Vec<u64> = []
+            for port in m.ports { if port.is_there { numbers.push(port.node.number) } }
+            numbers.sort()
+            numbers
+        }
+    }
+    fn describe(number: u64) -> Option<aion.gamepad.Description> {
+        state.with_mutex() { mut m =>
+            let .Some(i) = m.at(number) else { return .None }
+            .Some(m.ports[i].node.description.clone())
+        }
+    }
+    fn gather() -> std.os.Fd fails { std.os.Errno } {
+        state.with_mutex() { mut m => m.files += 1 }
+        std.os.from_raw(GROUP)
+    }
+    fn join(_group: std.os.Fd, _member: std.os.Fd) fails { std.os.Errno } {}
+    fn is_stirred(_group: std.os.Fd) -> bool {
+        state.with_mutex() { mut m =>
+            m.is_noticed || m.ports.any() { port => port.is_open && (!port.is_there || !port.queue.is_empty()) }
+        }
+    }
+    fn follow() -> std.os.Fd fails { std.os.Errno } {
+        state.with_mutex() { mut m =>
+            if !m.has_folder { fail std.os.Errno { code: std.os.ENOENT } }
+            m.files += 1
+        }
+        std.os.from_raw(FOLDER)
+    }
+    fn is_noticed(_folder: std.os.Fd) -> bool { state.with_mutex() { mut m => std.mem.replace(mut m.is_noticed, false) } }
+    fn open(number: u64) -> std.os.Fd fails { std.os.Errno } {
+        state.with_mutex() { mut m =>
+            let .Some(i) = m.at(number) else { fail std.os.Errno { code: std.os.ENOENT } }
+            if !m.ports[i].is_allowed { fail std.os.Errno { code: std.os.EACCES } }
+            m.ports[i].is_open = true
+            m.ports[i].queue.clear()
+            m.opened.push(number)
+            m.files += 1
+        }
+        std.os.from_raw(FIRST + number.to_i32())
+    }
+    fn read(node: std.os.Fd, mut into: [aion.gamepad.InputEvent]) -> u64 fails { std.os.Errno } {
+        state.with_mutex() { mut m =>
+            let i = m.held(node)?
+            let count = std.num.min(m.ports[i].queue.len(), into.len())
+            if count == 0 { fail std.os.Errno { code: std.os.EAGAIN } }
+            for k in 0..count { into[k] = m.ports[i].queue[k] }
+            m.ports[i].queue.drop_front(count)
+            count
+        }
+    }
+    fn keys(node: std.os.Fd) -> aion.gamepad.KeyBits fails { std.os.Errno } {
+        state.with_mutex() { mut m =>
+            let bits = aion.gamepad.KeyBits { words: [0; 12] }
+            for code in m.ports[m.held(node)?].node.held { bits.words[code.to_u64() / 64] |= 1u64 << code.to_u64() % 64 }
+            bits
+        }
+    }
+    fn axis(node: std.os.Fd, code: u16) -> aion.gamepad.AxisState fails { std.os.Errno } {
+        state.with_mutex() { mut m =>
+            for (known, axis) in m.ports[m.held(node)?].node.axes { if known == code { return axis } }
+            resting(0, 0, 0, 0, 0)
+        }
+    }
+    fn now_us() -> u64 { std.sys.Clock.now() / 1_000 }
+    fn close(move file: std.os.Fd) {
+        let number = std.os.into_raw(move file) - FIRST
+        state.with_mutex() { mut m =>
+            m.files -= 1
+            for i in 0..m.ports.len() {
+                if number >= 0 && m.ports[i].node.number == number.to_u64() { m.ports[i].is_open = false }
+            }
+        }
+    }
+}
