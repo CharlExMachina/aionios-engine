@@ -67,6 +67,18 @@ Without the exact scale, the compositor names the whole one from version 6 of `w
 
 When the scale changes or the window moves to a display with another one, the next picture has the new size. The compositor learns the scale in the same commit as that picture.
 
+## Keys of the window
+
+The window answers these keys itself. The game sees neither the press nor the release, and holding a key does nothing more.
+
+| Key | Effect |
+| --- | --- |
+| F11, or Alt and Return | Fills the display, and returns to the window |
+| Control and Q | Quits, as the close button does |
+| F8 | Changes [VSync](#display-schedule) |
+
+`SceneWindow` passes full screen on as `WindowEvent.Fullscreen` and the player answers with `Windows.toggle_fullscreen`. `Host` does it alone, and `set_fullscreen` lets the game ask for it as well. When the desktop fills the display or ends it, the next press does the opposite.
+
 ## Mesh host
 
 `Host` keeps the game loop free while the driver works. The GPU objects live on one task and the loop talks to it through a channel. The caller owns that task.

@@ -70,6 +70,8 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn(theater.easels())` | `aion.vulkan.player.Drawn(theater.easels())` |
 | `aion.player.audio.Speakers` | `aion.player.speakers.Loud(stand.speakers())` | `aion.player.speakers.Piped(rack)` |
 
+When a person presses the system's shortcut for full screen, `Windows.wait` returns `WindowEvent.Fullscreen` once and the player calls `Windows.toggle_fullscreen`. The game sees neither the event nor the key.
+
 A layer that holds a GPU object borrows it from a linear holder, so the program opens the holder first and closes it last. The compiler refuses a program that forgets to. A production program for macOS:
 
 ```blood
