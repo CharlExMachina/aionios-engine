@@ -7,14 +7,15 @@ pub linear struct SceneWindow {
     priv output: Output
     priv pipelines: Pipelines
     priv scene: Vec<SceneResources>
-    priv preferences: aion.present.Preferences
+    priv hdr: bool
+    priv negotiated: u64
 }
 
 linear struct Output {
     pass: aion.metal.PresentPass
     canvas: Canvas
     size: (u32, u32)
-    bright: bool
+    answer: aion.present.Capability
 }
 
 const STANDARD: str = "This display shows no more than standard white"
@@ -34,23 +35,19 @@ fn sized(mut gpu: aion.metal.Gpu, size: (u32, u32)) -> Canvas needs { aion.metal
 fn configure(
     mut window: aion.mac.Window,
     gpu: aion.metal.Gpu,
-    preferences: aion.present.Preferences,
+    hdr: bool,
 ) -> (aion.mac.Output, (u32, u32)) needs { aion.mac.Kit } fails { aion.metal.Error } {
-    let output = aion.mac.Output.negotiate(window.screen_edr(), preferences)
+    let output = aion.mac.Output.negotiate(window.screen_edr(), aion.present.Preferences { hdr, ..aion.present.Preferences.default() })
     let size = window.pixels()
     window.configure(gpu, output.surface(size.0, size.1) catch { problem => fail aion.metal.Error { text: problem.message() } })
     (output, size)
 }
 
-fn Output.open(
-    mut window: aion.mac.Window,
-    mut gpu: aion.metal.Gpu,
-    preferences: aion.present.Preferences,
-) -> Output needs { Playing } fails { aion.metal.Error } {
-    let (output, size) = configure(mut window, gpu, preferences)?
+fn Output.open(mut window: aion.mac.Window, mut gpu: aion.metal.Gpu, hdr: bool) -> Output needs { Playing } fails { aion.metal.Error } {
+    let (output, size) = configure(mut window, gpu, hdr)?
     let pass = gpu.present_pass(output.format(), output.signal(), .Premultiplied)?
     errdefer pass.release()
-    Output { pass, canvas: sized(mut gpu, size)?, size, bright: output.is_edr() }
+    Output { pass, canvas: sized(mut gpu, size)?, size, answer: output.report().capability() }
 }
 
 fn Output.release(move output: Output) needs { aion.metal.Live } {
@@ -63,20 +60,21 @@ pub fn SceneWindow.open(
     app_id: str,
     title: str,
     size: (u32, u32),
+    wishes: aion.present.Wishes,
 ) -> SceneWindow needs { Playing, aion.build.Kind, std.sys.Env } fails { aion.scene.Error } {
     let window = aion.mac.Window.open(aion.build.Kind.title(title), size.0.to_f64(), size.1.to_f64()) catch { problem =>
         fail aion.scene.Error { reason: problem.message() }
     }
     errdefer window.close()
+    let hdr = wishes.want(.HdrOutput) != .Off
     try {
         let gpu = aion.metal.Gpu.open()?
         errdefer gpu.close()
-        let preferences = aion.present.Preferences.default()
-        let output = Output.open(mut window, mut gpu, preferences)?
+        let output = Output.open(mut window, mut gpu, hdr)?
         errdefer output.release()
         let pipelines = Pipelines.new(gpu, false)?
         errdefer pipelines.release()
-        SceneWindow { player: window.player(app_id, gpu)?, window, gpu, output, pipelines, scene: Vec.new_linear(), preferences }
+        SceneWindow { player: window.player(app_id, gpu)?, window, gpu, output, pipelines, scene: Vec.new_linear(), hdr, negotiated: 1 }
     } catch { problem => fail told(problem) }
 }
 
@@ -115,9 +113,10 @@ pub fn SceneWindow.prepare(
 fn SceneWindow.replace(mut live: SceneWindow) needs { Playing } fails { aion.metal.Error } {
     let gpu = live.player.replace_gpu(live.gpu)?
     errdefer gpu.close()
-    let output = Output.open(mut live.window, mut gpu, live.preferences)?
+    let output = Output.open(mut live.window, mut gpu, live.hdr)?
     errdefer output.release()
     let pipelines = Pipelines.new(gpu, false)?
+    live.negotiated += 1
     std.mem.replace(mut live.output, output).release()
     std.mem.replace(mut live.pipelines, pipelines).release()
     std.mem.replace(mut live.gpu, gpu).close()
@@ -146,8 +145,9 @@ fn placed(move event: aion.present.WindowEvent, across: (f64, f64)) -> aion.pres
 }
 
 fn SceneWindow.reconfigure(mut live: SceneWindow) needs { Playing } fails { aion.metal.Error } {
-    let (output, size) = configure(mut live.window, live.gpu, live.preferences)?
-    live.output.bright = output.is_edr()
+    let (output, size) = configure(mut live.window, live.gpu, live.hdr)?
+    live.output.answer = output.report().capability()
+    live.negotiated += 1
     if output.format() == live.output.pass.format() {
         live.output.pass.configure(mut live.gpu, output.signal(), .Premultiplied)?
     } else {
@@ -160,14 +160,21 @@ fn SceneWindow.reconfigure(mut live: SceneWindow) needs { Playing } fails { aion
     }
 }
 
-pub fn SceneWindow.is_bright(live: SceneWindow) -> bool { live.output.bright }
-
 pub fn SceneWindow.toggle_bright(mut live: SceneWindow) needs { Playing } fails { aion.scene.Error } {
-    if !live.preferences.hdr || live.output.bright {
-        live.preferences.hdr = !live.preferences.hdr
+    if !live.hdr || live.output.answer.satisfied {
+        live.hdr = !live.hdr
         live.reconfigure() catch { problem => fail told(problem) }
     }
-    if live.preferences.hdr && !live.output.bright { fail aion.scene.Error { reason: STANDARD.clone() } }
+    if live.hdr && !live.output.answer.satisfied { fail aion.scene.Error { reason: STANDARD.clone() } }
+}
+
+pub fn SceneWindow.answers(live: SceneWindow, mut seen: u64) -> Option<aion.present.CapabilityReport> {
+    let made = live.negotiated + live.player.applied()
+    if made == seen { return .None }
+    seen = made
+    let report = if live.player.status().active is .Some(active) { active.capabilities.clone() } else { aion.present.CapabilityReport.new("metal") }
+    report.record(live.output.answer.clone())
+    .Some(report)
 }
 
 pub fn SceneWindow.device_lost(live: SceneWindow) -> bool needs { aion.mac.Kit } { live.player.device_lost() }

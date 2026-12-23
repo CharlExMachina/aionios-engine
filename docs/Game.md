@@ -1,0 +1,161 @@
+# Make a game
+
+A game is one Blood library. It has no `main`, no package for a system and no foreign function. `aionios` writes the program for macOS, Linux and the browser, builds it and packages it.
+
+| Command | What you get |
+| --- | --- |
+| `aionios run` | The shipped game, built for this computer and started |
+| `aionios run --dev` | The same with the debug label, takes and the commands of a developer |
+| `aionios build` | An app on macOS, a folder and an archive on Linux |
+| `aionios build --web` | A folder with a website, from any system |
+
+`--dev` works with all of them, and `--project DIR` names another project. Words after `--` go to the game, as in `aionios run --dev -- play --scene docks`.
+
+A Mac builds for macOS and the browser, and a Linux computer for Linux and the browser. No system builds the desktop program of the other one, because that needs the other system's libraries.
+
+## What a game writes
+
+The library has three public functions:
+
+```blood
+namespace canopy
+
+pub fn options() -> aion.game.Options { aion.game.Options.new().wish(.HdrOutput, .Preferred) }
+
+pub fn stage(mut files: aion.scene.Files) -> Art fails { aion.scene.Error } {
+    Art { sky: files.take("sky.png")?, tiles: files.take("tiles.png")? }
+}
+
+pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View, aion.player.Silent<Hit>> fails { aion.scene.Error } {
+    my_scenes()
+}
+```
+
+- `options` holds what the game asks of the player. See [Wishes and answers](#wishes-and-answers).
+- `stage` takes the game's files and makes the art that outlives a scene. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
+- `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
+
+[Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes.
+
+The manifest of the library lists the engine packages that the game names, such as `aion.core`, `aion.game`, `aion.player`, `aion.scene` and `aion.session`, and grants nothing. [Taking the engine by Git](Packages.md) shows the source of such a dependency.
+
+## The game in aionios.json
+
+```json
+{
+  "schema": 1,
+  "project": "Canopy",
+  "toolchain": { "revision": "..." },
+  "modules": {
+    "game": {
+      "appId": "canopy",
+      "title": "Canopy",
+      "summary": "Climb a tree before the rain",
+      "identifier": "com.example.canopy",
+      "menu": "ActionGame",
+      "version": "0.1.0",
+      "package": "canopy",
+      "devPackage": "canopy.lab",
+      "icon": "art/icon.png",
+      "files": ["art/leaf.png", "art/sky.png"]
+    }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `appId` | The short name. It names the program, the site and the player's saved settings. |
+| `title` | The name that people see. |
+| `summary` | One line about the game, shown in a Linux menu. |
+| `identifier` | The name of the app for macOS. |
+| `menu` | Optional. A second category for a Linux menu, such as `ActionGame`. |
+| `version` | Numbers and points. |
+| `package` | The library with the three functions. |
+| `devPackage` | Optional. A library with the same three functions for development, for example with more scenes. |
+| `icon` | A square PNG. The engine makes every size that a system wants. |
+| `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
+
+A game that registers `modules.game` and no `modules.player` needs nothing else for `aionios scenes`, `aionios play` and [`aionios capture`](Capture.md). They use the development program that `aionios run --dev` builds.
+
+## Wishes and answers
+
+A game can ask for an optional [feature](Present.md#capability-reports) with `options().wish(feature, want)`:
+
+| Want | What happens |
+| --- | --- |
+| `.Off` | The player leaves the feature out, even when the system has it. |
+| `.Preferred` | The player uses the feature when it can. This is what a feature without a wish gets. |
+| `.Required` | The game does not start without the feature, and the player reads why. |
+
+The player answers with a `CapabilityReport`, which `aion.player.Presenter.answered` gets as soon as the player knows it. In a native window that is before the first frame. It holds one `Capability` for each feature that the player knows or the game names:
+
+- `selected` is the path that was chosen, such as `extended-linear-srgb` or `sdr-srgb`.
+- `satisfied` says whether that path gives the feature.
+- `reasons` says why, for example `The browser reports a standard dynamic range display.`
+
+```blood
+fn answered(mut p: Self, report: aion.present.CapabilityReport) {
+    p.bright = report.get(.HdrOutput) is .Some(hdr) && hdr.satisfied
+}
+```
+
+An answer can change while the game runs, because a window moves to another display or the player turns a setting off. The presenter then gets a new report. A required feature is only checked at the start, so a game that plays is never ended by a display. A movie has no answers.
+
+The player decides about VSync, with F8 or the page's button. A wish for it changes nothing.
+
+These features are answered today:
+
+| Feature | macOS | Linux | Browser |
+| --- | --- | --- | --- |
+| `HdrOutput` | Yes | Always SDR, with the reason | Yes |
+| `Vsync` | Reported | Reported | Reported |
+
+The Vulkan host reports more of them, as its [guide](Vulkan.md) says. For any other feature the answer is that the player does not offer it.
+
+## What the engine writes
+
+[aion.game.build](../pkg/game-build/commands.blood) makes a workspace in the cache. It holds the game's library, the packages of the project that the library depends on, and a small package for each program. Tests, and packages that the library does not reach, stay out. So a program of your own for one system does not get in the way of the others. The project itself stays as it is.
+
+| Part | Where it is decided |
+| --- | --- |
+| The Mac program | [mac.blood](../pkg/game-build/mac.blood) |
+| The Linux program and its [starter](Player.md#the-starter-on-linux) | [linux.blood](../pkg/game-build/linux.blood) |
+| The browser module | [web.blood](../pkg/game-build/web.blood) |
+| The manifest with every grant | [engine.blood](../pkg/game-build/engine.blood) |
+
+A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator.
+
+The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. A file lock keeps two builds of one project apart.
+
+A desktop game reads its files beside itself, and an app from its resources. `aionios run` puts links to the project's files there, so a changed picture shows at the next start.
+
+## What a package holds
+
+Every package is made beside its place, checked and then put there in one step. A build that fails leaves the last good one. A folder or an app that belongs to something else is refused and left alone.
+
+- **macOS.** `artifacts/<title>.app`, signed for this computer. The checks want one executable, only libraries of the system and [no development strings](Build.md#check-c12).
+- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings.
+- **Browser.** A site in the cache, whose path is printed. [Browser player](WebPlayer.md) says what it holds and how to serve it.
+
+`--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
+
+A game with a program of its own can still package it for macOS. `aion.project.Project.at` opens the project and `Game.read` in [aion.game.pack](../pkg/game-pack/app.blood) reads its `modules.game`. `bundled` takes the finished executable, more files, texts and the notes of a review build as `Cargo`, and makes the same app with the same checks. `separate` refuses one that depends on `aion.experiments`, and `reach` lists every package that one depends on. This package brings nothing of a player or a browser into the game's lock.
+
+## Try all six programs
+
+```sh
+BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- SYSTEM FOLDER [CHROMIUM]
+```
+
+[aion.game.trial](../pkg/game-trial/main.blood) copies the sample into a new project in `FOLDER` and points it at this repository's last commit. `SYSTEM` is `mac`, `linux` or `web`. It writes the shipped and the development program for that system and holds both against `blood check`, on any computer.
+
+For the system of this computer it packages both. The shipped game must refuse a development command with its reason, and the development one must record and verify the demo of each scene. It opens no window on macOS, and no [message](Fatal.md) on either system.
+
+For `web` it builds both sites. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
+
+It is not part of `blood test`, because it builds. Run it after a change to a player, a bundle of layers or the generator.
+
+## Tests
+
+`blood test pkg/game pkg/game-build pkg/game-pack pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.

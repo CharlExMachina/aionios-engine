@@ -128,13 +128,13 @@ The exporter measures MaxCLL and MaxFALL on the encoded stream, writes the value
 
 ## Connect a game
 
-Declare one command under `modules.player` in `aionios.json`. It runs relative to the project root. This example assumes the development executable has been built.
+A project with [`modules.game`](Game.md#the-game-in-aioniosjson) is connected: the commands build and start its development program. A game with a program of its own declares the command under `modules.player` in `aionios.json`. It runs relative to the project root. This example assumes the development executable has been built.
 
 ```json
 {"player":{"command":["target/game-dev"]}}
 ```
 
-The command is the game's [development program](Player.md#native-programs), which calls `aion.player.studio.ask(scenes, words)` and, for an action that needs the stage, `aion.player.studio.develop(scenes, stage, build, job)`. `scenes` is the game's catalog: each entry has a typed [scene](Replay.md), initial state, title, optional command tape and the presenter that its stage makes. The stage supplies assets, and the presenter supplies event names, sounds, a frame and an optional gameplay outcome. The same catalog serves [web builds](WebPlayer.md).
+The command is the game's [development program](Player.md#native-programs), which calls `aion.player.studio.ask(scenes, words)` and, for an action that needs the stage, `aion.player.studio.develop(scenes, stage, build, wishes, job)`. `scenes` is the game's catalog: each entry has a typed [scene](Replay.md), initial state, title, optional command tape and the presenter that its stage makes. The stage supplies assets, and the presenter supplies event names, sounds, a frame and an optional gameplay outcome. The same catalog serves [web builds](WebPlayer.md).
 
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 
