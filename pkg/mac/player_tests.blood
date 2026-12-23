@@ -4,7 +4,7 @@ const F8: u16 = 0x64
 
 bundle Rig = { Set, Playing }
 
-bundle Rigged = { Debug, Stage, aion.build.debug.Debug }
+bundle Rigged = { Debug, Stage, aion.build.debug.Debug, aion.fatal.Driver.Off, aion.fatal.Kernel }
 
 layer Shaderless: aion.shade.Shaders {
     fn text(_target: aion.shade.Target, _name: str) -> str { "" }
@@ -23,7 +23,7 @@ fn configure_sdr(mut window: Window, gpu: aion.metal.Gpu) needs { Kit } {
 
 fn open_stage(title: str, gpu: aion.metal.Gpu) -> Window needs { Rig } fails { OpenError } {
     let window = Window.open(title, 320.0, 200.0)?
-    Stage.set_level(window.window.borrow(), ABOVE_ORDINARY_WINDOWS)
+    Stage.set_level(shown_on(window), ABOVE_ORDINARY_WINDOWS)
     wait_until_occluded(mut window, false)
     configure_sdr(mut window, gpu)
     window
@@ -34,8 +34,8 @@ fn try_frame(
     mut window: Window,
     mut gpu: aion.metal.Gpu,
 ) -> aion.present.DrawOutcome needs { Playing } fails { aion.metal.Error } {
-    match move player.next_turn(mut window)? {
-        .Draw(frame) => player.present(window, mut gpu, frame)?
+    match move player.next_turn(mut window, mut gpu)? {
+        .Draw(frame) => player.present(mut window, mut gpu, frame)?
         .Deferred => .Deferred
         .Idle => .Idle
     }
@@ -48,8 +48,8 @@ fn wait_until_ready(mut player: Player, mut window: Window) needs { Rig } fails 
     }
 }
 
-fn type_key(window: Window, key: u16) needs { Rig } {
-    aion.objc.pooled() { post(window, key_input(KEY_DOWN, 0, key, "")) }
+fn type_key(key: u16) needs { Rig } {
+    aion.objc.pooled() { post(key_input(KEY_DOWN, 0, key, "")) }
 }
 
 fn draw_one(
@@ -59,10 +59,10 @@ fn draw_one(
 ) -> (u32, u32) needs { Rig } fails { aion.metal.Error } {
     player.request_redraw()
     wait_until_ready(mut player, mut window)?
-    match move player.next_turn(mut window)? {
+    match move player.next_turn(mut window, mut gpu)? {
         .Draw(frame) => {
             let shape = frame.target().shape()
-            assert player.present(window, mut gpu, frame)? == .Submitted
+            assert player.present(mut window, mut gpu, frame)? == .Submitted
             (shape.width, shape.height)
         }
         .Deferred | .Idle => (0, 0)
@@ -80,10 +80,10 @@ fn refusal_of_player(mut window: Window, gpu: aion.metal.Gpu) -> str needs { Rig
     } catch { aion.metal.Error { text } => text }
 }
 
-fn refusal_of_acquire(mut window: Window) -> str needs { Rig } {
+fn refusal_of_acquire(mut window: Window, mut gpu: aion.metal.Gpu) -> str needs { Rig } {
     try {
-        match move window.acquire()? {
-            .Ready(drawable) => drawable.release()
+        match move window.acquire(mut gpu)? {
+            .Ready(canvas) => window.put_back(canvas)
             .Occluded => {}
         }
         ""
@@ -102,12 +102,12 @@ test "a player paces frames in both modes and follows F8" {
         let player = window.player("cats", gpu)?
         defer player.release(mut window)
         assert refusal_of_player(mut window, gpu) == "a player already owns this window"
-        assert refusal_of_acquire(mut window) == "a player owns this window"
+        assert refusal_of_acquire(mut window, mut gpu) == "a player owns this window"
         for (toggle, requested) in [
             (false, aion.present.VSync.Off), (true, .On), (false, .On), (true, .Off),
         ] {
             if toggle {
-                type_key(window, F8)
+                type_key(F8)
                 assert drain_to_mark(mut window) == []
             }
             assert draw_one(mut player, mut window, mut gpu)? == window.pixels()
@@ -138,7 +138,7 @@ test "a resize while VSync is on gives frames of the new size" {
         player.set_vsync(.On)
         assert draw_one(mut player, mut window, mut gpu)? == window.pixels()
         let _ = window.display_changed()
-        Stage.set_content_size(window.window.borrow(), CgSize { width: 363.0, height: 209.0 })
+        Stage.set_content_size(shown_on(window), CgSize { width: 363.0, height: 209.0 })
         window.poll() { move _ => () }
         assert window.display_changed()
         configure_sdr(mut window, gpu)
@@ -176,20 +176,25 @@ test "a wake from another thread ends the wait without a frame" {
     }
 }
 
-fn hold_every_drawable(mut window: Window) -> Vec<aion.metal.Drawable> needs { Rig } fails { aion.metal.Error } {
-    let held: Vec<aion.metal.Drawable> = Vec.new_linear()
+fn hold_every_drawable(
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+) -> Vec<Canvas> needs { Rig } fails { aion.metal.Error } {
+    let held: Vec<Canvas> = Vec.new_linear()
     errdefer let_go(move held)
     for _ in 0..3 {
-        match move window.acquire()? {
-            .Ready(drawable) => held.push(drawable)
+        match move window.acquire(mut gpu)? {
+            .Ready(canvas) => held.push(canvas)
             .Occluded => {}
         }
     }
     held
 }
 
-fn let_go(move held: Vec<aion.metal.Drawable>) needs { Rig } {
-    held.drain_with() { move drawable => drawable.release() }
+fn let_go(move held: Vec<Canvas>) needs { Rig } {
+    held.drain_with() { move canvas =>
+        match move canvas { .Screen(drawable) => drawable.release(), .Offscreen(texture) => texture.release() }
+    }
 }
 
 test "input still arrives while every drawable is held" {
@@ -199,7 +204,7 @@ test "input still arrives while every drawable is held" {
         defer gpu.close()
         let window = open_stage("aion.mac player blocked", gpu)?
         defer window.close()
-        let held = hold_every_drawable(mut window)?
+        let held = hold_every_drawable(mut window, mut gpu)?
         {
             errdefer let_go(move held)
             assert held.len() == 3
@@ -207,7 +212,7 @@ test "input still arrives while every drawable is held" {
             defer player.release(mut window)
             assert try_frame(mut player, mut window, mut gpu)? == .Deferred
             assert !player.ready(window)
-            aion.objc.pooled() { post(window, key_input(KEY_DOWN, COMMAND, 0x0c, "q")) }
+            aion.objc.pooled() { post(key_input(KEY_DOWN, COMMAND, 0x0c, "q")) }
             assert drain_to_mark(mut window) == [aion.present.Timed { event: .Quit, at_us: 12500000 }]
         }
         let_go(held)
