@@ -1,0 +1,281 @@
+namespace aion.raster.exr
+
+const MAGIC: u32 = 20000630
+const TILED: u32 = 0x200
+const LONG_NAMES: u32 = 0x400
+
+@derive(Copy, Eq)
+enum Packing { Raw, Runs, Zlib }
+
+@derive(Copy, Eq)
+enum Kind { Whole, Half, Float }
+
+@derive(Copy)
+struct Channel {
+    kind: Kind
+    offset: u64
+}
+
+@derive(Copy)
+struct Window {
+    left: i64
+    top: i64
+    width: u64
+    height: u64
+}
+
+struct Tile {
+    pixels: Vec<f32>
+    packed: Vec<u8>
+    raw: Vec<u8>
+    intact: bool
+}
+
+struct Picture {
+    file: [u8]
+    shown: Window
+    data: Window
+    tiled: bool
+    across: u64
+    down: u64
+    packing: Packing
+    channels: [Channel; 3]
+    pixel: u64
+    table: u64
+    has_alpha: bool
+}
+
+fn is_exr(file: [u8]) -> bool { file.len() >= 8 && std.bytes.load_u32_le(file, 0) == MAGIC }
+
+fn take(file: [u8], mut at: u64, count: u64) -> [u8] from { file } fails { aion.raster.Error } {
+    if at > file.len() || count > file.len() - at { fail .Malformed }
+    let from = at
+    at += count
+    file[from..from + count]
+}
+
+fn word(file: [u8], mut at: u64) -> u32 fails { aion.raster.Error } { std.bytes.load_u32_le(take(file, mut at, 4)?, 0) }
+
+fn name(file: [u8], mut at: u64) -> [u8] from { file } fails { aion.raster.Error } {
+    let from = at
+    let end = std.bytes.find_byte(file, from, file.len(), 0)
+    if end == file.len() { fail .Malformed }
+    at = end + 1
+    file[from..end]
+}
+
+fn window(body: [u8]) -> Window fails { aion.raster.Error } {
+    if body.len() != 16 { fail .Malformed }
+    let left = std.bytes.load_i32_le(body, 0).to_i64()
+    let top = std.bytes.load_i32_le(body, 4).to_i64()
+    let right = std.bytes.load_i32_le(body, 8).to_i64()
+    let bottom = std.bytes.load_i32_le(body, 12).to_i64()
+    if right < left || bottom < top { fail .Malformed }
+    Window { left, top, width: (right - left + 1).to_u64(), height: (bottom - top + 1).to_u64() }
+}
+
+struct Colors {
+    found: [Option<Channel>; 3]
+    has_alpha: bool
+    pixel: u64
+}
+
+fn colors(body: [u8]) -> Colors fails { aion.raster.Error } {
+    let out = Colors { found: [.None, .None, .None], has_alpha: false, pixel: 0 }
+    let at: u64 = 0
+    loop {
+        let label = name(body, mut at)?
+        if label.len() == 0 { return out }
+        let kind: Kind = match word(body, mut at)? {
+            0 => .Whole
+            1 => .Half
+            2 => .Float
+            _ => fail .Malformed
+        }
+        let _ = take(body, mut at, 4)?
+        if word(body, mut at)? != 1 || word(body, mut at)? != 1 { fail .Unsupported }
+        let channel = Channel { kind, offset: out.pixel }
+        out.pixel += if kind == .Half { 2 } else { 4 }
+        if label.eq(b"R") { out.found[0] = .Some(channel) }
+        if label.eq(b"G") { out.found[1] = .Some(channel) }
+        if label.eq(b"B") { out.found[2] = .Some(channel) }
+        if label.eq(b"A") { out.has_alpha = true }
+    }
+}
+
+fn open(file: [u8], limits: aion.raster.Limits) -> Picture fails { aion.raster.Error } {
+    let at: u64 = 4
+    let version = word(file, mut at)?
+    if version & 0xff != 2 || version & ~(0xff | TILED | LONG_NAMES) != 0 { fail .Unsupported }
+    let tiled = version & TILED != 0
+    let shown: Option<Window> = .None
+    let data: Option<Window> = .None
+    let layers: Option<Colors> = .None
+    let method: Option<u8> = .None
+    let across: u64 = 0
+    let down: u64 = 0
+    loop {
+        let label = name(file, mut at)?
+        if label.len() == 0 { break }
+        let _ = name(file, mut at)?
+        let size = word(file, mut at)?.to_u64()
+        let body = take(file, mut at, size)?
+        if label.eq(b"displayWindow") { shown = .Some(window(body)?) }
+        if label.eq(b"dataWindow") { data = .Some(window(body)?) }
+        if label.eq(b"channels") { layers = .Some(colors(body)?) }
+        if label.eq(b"compression") && size == 1 { method = .Some(body[0]) }
+        if label.eq(b"tiles") && size == 9 {
+            across = std.bytes.load_u32_le(body, 0).to_u64()
+            down = std.bytes.load_u32_le(body, 4).to_u64()
+        }
+    }
+    let .Some(display) = shown else { fail .Malformed }
+    let .Some(extent) = data else { fail .Malformed }
+    let .Some(found) = move layers else { fail .Malformed }
+    let (.Some(red), .Some(green), .Some(blue)) = (found.found[0], found.found[1], found.found[2]) else { fail .Unsupported }
+    let (packing, lines): (Packing, u64) = match method {
+        .Some(0) => (.Raw, 1)
+        .Some(1) => (.Runs, 1)
+        .Some(2) => (.Zlib, 1)
+        .Some(3) => (.Zlib, 16)
+        .Some(_) => fail .Unsupported
+        .None => fail .Malformed
+    }
+    if tiled && (across == 0 || down == 0) { fail .Malformed }
+    if !tiled {
+        across = extent.width
+        down = lines
+    }
+    let layout: aion.raster.Layout = if found.has_alpha { .Rgba32F } else { .Rgb32F }
+    if std.num.max(display.width, extent.width) > limits.side.to_u64() || std.num.max(display.height, extent.height) > limits.side.to_u64() { fail .TooLarge }
+    across = std.num.min(across, extent.width)
+    down = std.num.min(down, extent.height)
+    if across * down > limits.bytes / found.pixel { fail .TooLarge }
+    limits.admit(display.width.to_u32(), display.height.to_u32(), layout)?
+    Picture {
+        file,
+        shown: display,
+        data: extent,
+        tiled,
+        across,
+        down,
+        packing,
+        channels: [red, green, blue],
+        pixel: found.pixel,
+        table: at,
+        has_alpha: found.has_alpha,
+    }
+}
+
+fn Picture.columns(p: Picture) -> u64 { (p.data.width - 1) / p.across + 1 }
+
+fn Picture.chunk(p: Picture, column: u64, line: u64) -> [u8] fails { aion.raster.Error } {
+    let at = p.table + (line * p.columns() + column) * 8
+    at = std.bytes.load_u64_le(take(p.file, mut at, 8)?, 0)
+    if p.tiled {
+        let place = take(p.file, mut at, 16)?
+        if std.bytes.load_u64_le(place, 0) != column | (line << 32) || std.bytes.load_u64_le(place, 8) != 0 { fail .Malformed }
+    } else {
+        if word(p.file, mut at)?.to_i32().to_i64() != p.data.top + (line * p.down).to_i64() { fail .Malformed }
+    }
+    let size = word(p.file, mut at)?.to_u64()
+    take(p.file, mut at, size)?
+}
+
+fn unpack_runs(packed: [u8], size: u64, mut out: Vec<u8>) fails { aion.raster.Error } {
+    let at: u64 = 0
+    while at < packed.len() && out.len() < size {
+        let count = take(packed, mut at, 1)?[0].to_u64()
+        if count >= 128 {
+            out.push_bytes(take(packed, mut at, 256 - count)?)
+        } else {
+            out.resize_u8(out.len() + count + 1, take(packed, mut at, 1)?[0])
+        }
+    }
+}
+
+@overflow(wrap)
+fn unpredict(mut coded: Vec<u8>, mut raw: Vec<u8>) {
+    let previous: u8 = 128
+    for byte in mut coded {
+        previous = previous + byte - 128
+        byte = previous
+    }
+    raw.resize_u8(coded.len(), 0)
+    let half = (coded.len() + 1) / 2
+    for i in 0..coded.len() / 2 {
+        raw[2 * i] = coded[i]
+        raw[2 * i + 1] = coded[half + i]
+    }
+    if coded.len() % 2 == 1 { raw[coded.len() - 1] = coded[half - 1] }
+}
+
+fn Tile.decode(mut tile: Tile, p: Picture, column: u64, line: u64) fails { aion.raster.Error } {
+    let width = std.num.min(p.across, p.data.width - column * p.across)
+    let height = std.num.min(p.down, p.data.height - line * p.down)
+    let size = width * height * p.pixel
+    let chunk = p.chunk(column, line)?
+    let raw: [u8] = chunk
+    if chunk.len() != size {
+        tile.packed.clear()
+        match p.packing {
+            .Raw => fail .Malformed
+            .Runs => unpack_runs(chunk, size, mut tile.packed)?
+            .Zlib => {
+                let _ = std.compress.deflate.inflate_zlib_into(chunk, std.compress.deflate.Options { max_out: size, size_hint: size }, mut tile.packed) catch { _ => fail .Malformed }
+            }
+        }
+        if tile.packed.len() != size { fail .Malformed }
+        unpredict(mut tile.packed, mut tile.raw)
+        raw = tile.raw
+    }
+    if tile.pixels.len() == 0 { tile.pixels = Vec.filled(p.across * p.down * 3, 0.0) }
+    for y in 0..height {
+        for c in 0u64..3 {
+            let channel = p.channels[c]
+            let from = (y * p.pixel + channel.offset) * width
+            let into = y * p.across * 3 + c
+            match channel.kind {
+                .Float => { for x in 0..width { tile.pixels[into + 3 * x] = std.f32.from_bits(std.bytes.load_u32_le(raw, from + 4 * x)) } }
+                .Half => { for x in 0..width { tile.pixels[into + 3 * x] = std.f16.from_bits(std.bytes.load_u16_le(raw, from + 2 * x)).to_f32() } }
+                .Whole => { for x in 0..width { tile.pixels[into + 3 * x] = std.bytes.load_u32_le(raw, from + 4 * x).to_f32() } }
+            }
+        }
+    }
+}
+
+fn Picture.load(p: Picture, line: u64, mut tiles: Vec<Tile>) needs { std.tasks.Tasks } fails { aion.raster.Error } {
+    while tiles.len() < p.columns() { tiles.push(Tile { pixels: [], packed: [], raw: [], intact: true }) }
+    std.tasks.par_for_chunks_mut(mut tiles[0..], 1) { column, mut chunk =>
+        chunk[0].intact = (try chunk[0].decode(p, column, line)).is_ok()
+    }
+    for tile in tiles { if !tile.intact { fail .Malformed } }
+}
+
+fn Picture.rgb(p: Picture, first: u32, mut tiles: Vec<Tile>, mut out: [f32]) needs { std.tasks.Tasks } fails { aion.raster.Error } {
+    let stride = p.shown.width * 3
+    for value in mut out { value = 0.0 }
+    let from = p.shown.top + first.to_i64() - p.data.top
+    let to = std.num.min(from + (out.len() / stride).to_i64(), p.data.height.to_i64())
+    let shift = p.data.left - p.shown.left
+    let y = std.num.max(from, 0)
+    while y < to {
+        let line = y.to_u64() / p.down
+        p.load(line, mut tiles)?
+        let end = std.num.min(to, ((line + 1) * p.down).to_i64())
+        let base = (y - from).to_u64() * stride
+        let top = y.to_u64() % p.down
+        std.tasks.par_for_chunks_mut(mut out[base..(end - from).to_u64() * stride], stride) { row, mut into =>
+            for column in 0..tiles.len() {
+                let begin = shift + (column * p.across).to_i64()
+                let left = std.num.max(begin, 0)
+                let right = std.num.min(std.num.min(begin + p.across.to_i64(), shift + p.data.width.to_i64()), p.shown.width.to_i64())
+                if left >= right { continue }
+                let source = (top + row) * p.across * 3 + (left - begin).to_u64() * 3
+                let count = (right - left).to_u64() * 3
+                let _ = std.slice.copy_from(mut into[left.to_u64() * 3..left.to_u64() * 3 + count], tiles[column].pixels[source..source + count])
+            }
+        }
+        y = end
+    }
+}
