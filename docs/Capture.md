@@ -142,14 +142,14 @@ The tests of [aion.player.studio](../pkg/player-studio/movie_tests.blood) drive 
 
 ### Test the command path
 
-[The capture tests](../pkg/cli/capture_tests.blood) run the built `aionios` with [a small game](../pkg/orbit_debug/orbit.blood) that draws with Metal and has one scene without a demo. They record, drive, render, review, verify and cancel takes, and break them on purpose. [Its program](../pkg/orbit_debug/main.blood) is also the shortest example of a development program for macOS.
+[The capture tests](../pkg/cli/capture_tests.blood) run the built `aionios` with [a small game](../pkg/orbit/orbit.blood) that has one scene without a demo and draws with the renderer of the system. They record, drive, render, review, verify and cancel takes, and break them on purpose. Its programs are also the shortest examples of a development program: [one for macOS](../pkg/orbit_debug/main.blood) and [one for Linux](../pkg/orbit_vulkan_debug/main.blood).
 
 ```sh
 blood run aion.helper.main
 blood test pkg/cli
 ```
 
-They need macOS, a GPU, FFmpeg with libx264 and, for [the HDR tests](../pkg/cli/hdr_tests.blood), MediaInfo and a Main 10 encoder. `brew install ffmpeg media-info` installs all of them. A test fails and names what to install when a program is missing, so a run that passes has made and measured an HDR movie.
+They need a GPU, FFmpeg with libx264 and, for HDR movies, MediaInfo and a Main 10 encoder. `brew install ffmpeg media-info` or `apt-get install ffmpeg mediainfo` installs all of them. The tests set `HOME` to a folder of their own, so a MediaInfo that finds its libraries through `$HOME` does not start. A test fails and names what to install when a program is missing, so a run that passes has made and measured an HDR movie.
 
 ## Packages
 
