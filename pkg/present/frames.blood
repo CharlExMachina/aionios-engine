@@ -1,0 +1,125 @@
+namespace aion.present
+
+@derive(Eq, Show)
+pub struct PassTime {
+    pub name: str
+    pub nanoseconds: Option<u64>
+}
+
+@derive(Copy, Eq, Show, std.Name)
+pub enum SpanError {
+    Incomplete
+    @std.Name(text: "invalidPeriod") InvalidPeriod
+    @std.Name(text: "invalidCounter") InvalidCounter
+    @std.Name(text: "nonEnclosingStart") NonEnclosingStart
+    @std.Name(text: "nonEnclosingEnd") NonEnclosingEnd
+    @std.Name(text: "outOfRange") OutOfRange
+}
+
+@derive(Eq, Show)
+pub struct FrameTime {
+    pub frame: u64
+    pub span_ns: Option<u64>
+    pub span_error: Option<SpanError>
+    pub passes: Vec<PassTime>
+}
+
+const SAMPLE_BYTES: u64 = 16
+
+pub fn FrameTime.new() -> FrameTime {
+    FrameTime { frame: 0, span_ns: .None, span_error: .Some(.Incomplete), passes: [] }
+}
+
+fn duration(start: u64, end: u64, period: f64) -> Option<u64> {
+    if start == 0 || end < start { return .None }
+    let ns = ((end - start).to_f64() * period).round()
+    if ns >= 1.0 && ns < std.u64.MAX.to_f64() { .Some(ns.to_u64()) } else { .None }
+}
+
+fn FrameTime.fail_span(mut t: FrameTime, error: SpanError) {
+    t.span_ns = .None
+    t.span_error = .Some(error)
+}
+
+pub fn FrameTime.decode(mut t: FrameTime, frame: u64, names: [str], samples: [u8], period: f64, complete: bool) {
+    t.frame = frame
+    t.passes.clear()
+    let first: u64 = 0
+    let last: u64 = 0
+    let low = std.u64.MAX
+    let high: u64 = 0
+    let ordered = true
+    let reader = std.bytes.Reader.new(samples)
+    for i in 0..names.len {
+        let nanoseconds: Option<u64> = .None
+        if reader.u64_le() is .Some(start) && reader.u64_le() is .Some(end) {
+            if i == 0 { first = start }
+            last = end
+            low = std.num.min(low, start)
+            high = std.num.max(high, end)
+            let sampled = start > 0 && end >= start && end != std.u64.MAX
+            ordered = ordered && sampled
+            if sampled { nanoseconds = duration(start, end, period) }
+        }
+        t.passes.push(PassTime { name: names[i].clone(), nanoseconds })
+    }
+    if !complete || names.len == 0 || samples.len != names.len * SAMPLE_BYTES { return t.fail_span(.Incomplete) }
+    if !period.is_finite() || period <= 0.0 { return t.fail_span(.InvalidPeriod) }
+    if !ordered { return t.fail_span(.InvalidCounter) }
+    if first != low { return t.fail_span(.NonEnclosingStart) }
+    if last != high { return t.fail_span(.NonEnclosingEnd) }
+    t.span_ns = duration(low, high, period)
+    t.span_error = if t.span_ns is .None { .Some(.OutOfRange) } else { .None }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json, std.Name)
+@std.Json(rename_all: "snake_case")
+pub enum TimingSource {
+    Hardware
+    Compositor
+    Estimated
+}
+
+@derive(Copy, Eq, Hash, Show, Default, std.Json)
+pub struct TimingFlags {
+    pub vsync: bool
+    pub hw_clock: bool
+    pub hw_completion: bool
+    pub zero_copy: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Timing {
+    pub frame: u64
+    pub domain: TimeDomain
+    pub queue_ops_end_ns: Option<u64>
+    pub first_pixel_out_ns: Option<u64>
+    pub refresh_ns: Option<u64>
+    pub flags: TimingFlags
+    pub source: TimingSource
+    pub discarded: bool
+}
+
+pub fn Timing.new(frame: u64, domain: TimeDomain, source: TimingSource) -> Timing {
+    Timing {
+        frame,
+        domain,
+        queue_ops_end_ns: .None,
+        first_pixel_out_ns: .None,
+        refresh_ns: .None,
+        flags: TimingFlags.default(),
+        source,
+        discarded: false,
+    }
+}
+
+pub fn Timing.ordered(t: Timing, gpu_end_ns: Option<u64>) -> bool {
+    let chain: [Option<u64>; 3] = [gpu_end_ns, t.queue_ops_end_ns, t.first_pixel_out_ns]
+    let last: u64 = 0
+    for stage in chain {
+        let .Some(at) = stage else { continue }
+        if at < last { return false }
+        last = at
+    }
+    !(t.discarded && t.first_pixel_out_ns.is_some())
+}
