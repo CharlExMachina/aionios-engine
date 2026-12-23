@@ -6,7 +6,7 @@ The page draws scene-linear Rec.709, where 1 is diffuse white. On a display that
 
 ## What decides
 
-The page asks for extended output when the media query `(dynamic-range: high)` matches, the HDR setting is on and the game is not in reduced graphics. It decides again when one of them changes, after a lost graphics context and after a lost device. The plain picture stays visible while the browser is asked.
+The page asks for extended output when the media query `(dynamic-range: high)` matches, the HDR setting is on and the game is not in reduced graphics. F10 changes the HDR setting. The page decides again when one of them changes, after a lost graphics context and after a lost device. The plain picture stays visible while the browser is asked.
 
 | Condition | Reason the page shows |
 | --- | --- |
