@@ -1,0 +1,108 @@
+namespace aion.movie
+
+@derive(Eq, Show)
+struct Light {
+    histogram: [u64; 8],
+    peak: f32,
+    place: u64,
+    highest: f32,
+    total: f64,
+    over: u64,
+}
+
+@derive(Copy)
+struct Rows {
+    from: u64,
+    to: u64,
+}
+
+const DEAD: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+const ONE: simd<u32, 8> = std.simd.u32x8.splat(1)
+const NONE: simd<u32, 8> = std.simd.u32x8.splat(0)
+const LANE: simd<f32, 8> = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+
+@inline(always)
+priv fn counted(count: simd<u32, 8>, values: simd<f32, 8>, bound: f32) -> simd<u32, 8> {
+    std.simd.u32x8.wrapping_add(count, std.simd.u32x8.select(values > std.simd.f32x8.splat(bound), ONE, NONE))
+}
+
+fn Light.dark() -> Light { Light { histogram: [0; 8], peak: 0.0, place: 0, highest: 0.0, total: 0.0, over: 0 } }
+
+priv fn Light.climb(mut l: Light, shades: [[f32; 8]; 2], at: u64, width: u64) {
+    for pair in 0u64..4 {
+        for i in 0u64..4 {
+            let (y, x) = (i / 2, pair * 2 + i % 2)
+            if shades[y][x] > l.peak {
+                l.peak = shades[y][x]
+                l.place = at + y * width + x
+            }
+        }
+    }
+}
+
+fn Gauge.light(g: Gauge, bytes: [u8], plane: Plane, rows: Rows) -> Light {
+    let light = Light.dark()
+    let total: f64 = 0.0
+    let highest = DEAD
+    for row in rows.from..rows.to {
+        let above: [simd<u32, 8>; 7] = [NONE; 7]
+        let over = NONE
+        let x: u64 = 0
+        while x < plane.width {
+            let (top, bottom) = g.strip(bytes, plane, row, x)
+            let tops = std.simd.f32x8.max(std.simd.f32x8.max(top.red, top.green), top.blue)
+            let bottoms = std.simd.f32x8.max(std.simd.f32x8.max(bottom.red, bottom.green), bottom.blue)
+            let (shade, under) = (top.luminance(), bottom.luminance())
+            if plane.width - x < LANES {
+                let live = LANE < std.simd.f32x8.splat((plane.width - x).to_f32())
+                tops = std.simd.f32x8.select(live, tops, DEAD)
+                bottoms = std.simd.f32x8.select(live, bottoms, DEAD)
+                shade = std.simd.f32x8.select(live, shade, DEAD)
+                under = std.simd.f32x8.select(live, under, DEAD)
+            }
+            for i in 0u64..7 { above[i] = counted(counted(above[i], shade, BOUNDS[i].to_f32()), under, BOUNDS[i].to_f32()) }
+            over = counted(counted(over, tops, aion.color.video.MASTER_PEAK.to_f32()), bottoms, aion.color.video.MASTER_PEAK.to_f32())
+            highest = std.simd.f32x8.max(highest, std.simd.f32x8.max(tops, bottoms))
+            if (std.simd.f32x8.max(shade, under) > std.simd.f32x8.splat(light.peak)).any() {
+                light.climb([shade.to_array(), under.to_array()], row * 2 * plane.width + x, plane.width)
+            }
+            let (upper, lower) = (tops.to_array(), bottoms.to_array())
+            for pair in 0u64..4 {
+                total += upper[pair * 2].to_f64()
+                total += upper[pair * 2 + 1].to_f64()
+                total += lower[pair * 2].to_f64()
+                total += lower[pair * 2 + 1].to_f64()
+            }
+            x += LANES
+        }
+        let below = plane.width * 2
+        for i in 0u64..7 {
+            let count = above[i].reduce_add().to_u64()
+            light.histogram[i] += below - count
+            below = count
+        }
+        light.histogram[7] += below
+        light.over += over.reduce_add().to_u64()
+    }
+    light.total = total
+    light.highest = highest.reduce_max()
+    light
+}
+
+fn Gauge.measure(g: Gauge, bytes: [u8], plane: Plane) -> Light needs { std.tasks.Tasks } {
+    let rows = plane.height / 2
+    let count = if plane.pixels() < DIVIDED { 1 } else { PARTS }
+    let parts = [Rows { from: i * rows / count, to: (i + 1) * rows / count } for i in 0..count]
+    let light = Light.dark()
+    for part in std.tasks.par_map(parts, { part => g.light(bytes, plane, part) }) {
+        if part.peak > light.peak {
+            light.peak = part.peak
+            light.place = part.place
+        }
+        light.highest = std.num.max(light.highest, part.highest)
+        light.total += part.total
+        light.over += part.over
+        for i in 0u64..8 { light.histogram[i] += part.histogram[i] }
+    }
+    light
+}

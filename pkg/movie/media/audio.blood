@@ -1,0 +1,84 @@
+namespace aion.movie
+
+const PCM: u64 = 16384
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Heard {
+    samples: u64,
+    rate: u64,
+    correlation: f64,
+    trailing_codec_samples: u64,
+    source_peak: f64,
+    decoded_peak: f64,
+    has_signal: bool,
+}
+
+@derive(Copy)
+struct Mix {
+    source: f64,
+    decoded: f64,
+    cross: f64,
+    source_peak: f64,
+    decoded_peak: f64,
+}
+
+fn Mix.add(mut m: Mix, source: [u8], decoded: [u8]) fails { aion.capture.Refused } {
+    for i in 0..source.len() / 4 {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(source, i * 4)).to_f64()
+        let y = std.f32.from_bits(std.bytes.load_u32_le(decoded, i * 4)).to_f64()
+        require(x.is_finite() && y.is_finite(), "nonfinite audio sample")?
+        m.source_peak = std.num.max(m.source_peak, x.abs())
+        m.decoded_peak = std.num.max(m.decoded_peak, y.abs())
+        m.source += x * x
+        m.decoded += y * y
+        m.cross += x * y
+    }
+}
+
+fn Mix.verdict(m: Mix, samples: u64, trailing: u64, expected: bool) -> Heard fails { aion.capture.Refused } {
+    let energy = m.source * m.decoded
+    let correlation = if energy > 0.0 { m.cross / energy.sqrt() } else { 0.0 }
+    let floor = aion.capture.AUDIO_SIGNAL_FLOOR.to_f64()
+    let has_signal = m.decoded_peak > floor
+    require(!expected || (m.source_peak > floor && has_signal), "audio was expected but the source or decoded track is silent")?
+    if m.source > 0.0001 {
+        require(correlation > 0.90, "decoded audio does not match source timing (correlation ${std.text.fmt_f64_fixed_ties_even(correlation, 3)})")?
+    } else {
+        require(m.decoded < 0.001, "unexpected signal in silent track")?
+    }
+    Heard {
+        samples,
+        rate: aion.capture.SAMPLE_RATE,
+        correlation,
+        trailing_codec_samples: trailing,
+        source_peak: m.source_peak,
+        decoded_peak: m.decoded_peak,
+        has_signal,
+    }
+}
+
+priv fn listened(mut decoding: Worker, source: std.os.Fd, samples: u64) -> (Mix, u64) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let mix = Mix { source: 0.0, decoded: 0.0, cross: 0.0, source_peak: 0.0, decoded_peak: 0.0 }
+    let piece = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < samples * 4 {
+        let count = std.num.min(samples * 4 - at, PCM)
+        read_exact(source, at, count, mut piece)?
+        let decoded = decoding.frame(count) catch { cause => fail within("short decoded audio", cause) }
+        mix.add(piece, decoded)?
+        at += count
+    }
+    let pad = decoding.rest(4097)?
+    require(pad < 4096 && pad % 4 == 0, "unexpected excess AAC samples")?;
+    (mix, pad / 4)
+}
+
+fn hear(place: str, movie: str, samples: u64, expected: bool) -> Heard needs { std.sys.Fs, std.sys.Process } fails { aion.capture.Refused } {
+    let source = std.sys.Fs.open(beside(place, SOUND), .Read) catch { e => fail refuse("$e") }
+    defer std.sys.Fs.close_quiet(move source)
+    let decoding = read(ffmpeg(place, ["-i", movie.clone(), "-map", "0:a:0", "-f", "f32le", "pipe:1"]))?
+    let done = try listened(mut decoding, source, samples)
+    let (mix, trailing) = closed(move decoding, move done)?
+    mix.verdict(samples, trailing, expected)?
+}
