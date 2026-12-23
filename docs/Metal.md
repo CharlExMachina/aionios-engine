@@ -1,6 +1,6 @@
 # Native Metal
 
-[aion.metal](../pkg/metal/package.blood) drives Metal from Blood: devices, buffers, textures, pipelines, passes, GPU timestamps, the present pass and the `CAMetalLayer`. The AppKit window, its player, EDR negotiation and the fatal path belong to the window sections below. No browser, WebView or GL context is involved. API-neutral records (timing, HDR selection, output reports, portable events, the CPU reference and pixel checks) live in [aion-present](Present.md), and games use them from there. Simulation code never imports aion.metal. Presentation consumes sealed views of a tick and may be omitted, recreated or fail.
+[aion.metal](../pkg/metal/package.blood) drives Metal from Blood: devices, buffers, textures, pipelines, passes, GPU timestamps, the present pass and the `CAMetalLayer`. The AppKit window, its player, EDR negotiation and the fatal path belong to the window sections below. No browser, WebView or GL context is involved. API-neutral records (timing, HDR selection, output reports, portable events, the CPU reference and pixel checks) live in [aion.present](Present.md), and games use them from there. Simulation code never imports aion.metal. Presentation consumes sealed views of a tick and may be omitted, recreated or fail.
 
 ## Device
 

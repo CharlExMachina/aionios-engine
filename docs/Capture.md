@@ -8,7 +8,7 @@ A take is a single `.aion` file containing the committed simulation history and 
 
 [Install the launcher](Tool.md#install-the-launcher) once per machine. In a game checkout it installs and runs the revision the game pins. The project supplies one built player executable. See [Connect a game](#connect-a-game).
 
-Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tests libx265 and then VideoToolbox when available. For SDR install libx264. On Linux the native build needs the Vulkan loader, a Vulkan 1.3 driver, Wayland client and ALSA development files, pkg-config and glslc. Linux windowed play needs a Wayland compositor. Offscreen export runs without a window. macOS uses Metal and AppKit.
+Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tests libx265 and then VideoToolbox when available. For SDR install libx264. On Linux a player needs a Vulkan 1.3 driver, and a window needs a Wayland compositor. Building one there also takes `clang`, `lld` and the development files of Vulkan, the Wayland client and ALSA, which Debian and Ubuntu call `libvulkan-dev`, `libwayland-dev` and `libasound2-dev`. Offscreen export runs without a window. macOS uses Metal and AppKit.
 
 ## Find a scene
 
@@ -48,7 +48,7 @@ A command file uses the game's serialized commands. The following input fits a g
 {"ticks":120,"batches":[{"tick":1,"commands":[1]},{"tick":75,"commands":[0]}]}
 ```
 
-A command that is an enum names its variant. An unnamed field is written as its value and several as a list, at any depth: `"Flip"`, `{"Move":127}`, `{"Swap":["Hook","Crate"]}`, `{"Lift":{"load":"Crate"}}`. States and events are printed in the same form.
+A command that is an enum names its variant. An unnamed field is written as its value and several as a list, at any depth: `"Flip"`, `{"Move":127}`, `{"Swap":["Hook","Barrel"]}`, `{"Lift":{"load":"Barrel"}}`. States and events are printed in the same form.
 
 For a live conversation over standard input and output, run `aionios capture record --scene lab/docks --drive`. Each JSON line gets one reply. Simulation time stands still between requests. The following sequence makes a slow-motion cut, draws a still and switches scenes.
 
