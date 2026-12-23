@@ -97,7 +97,7 @@ The run draws 60 frames first, which `draws` counts and `gpuNs` leaves out, then
 
 On Linux the time of a frame runs from its first command to its last one and covers the scene, the output transform and the [title bar](Vulkan.md#title-bar), so its scope is `frame`. On macOS the player's window has no timer. Its report says `none` and the verdict is `unavailable`.
 
-`context` holds what is not GPU time. `workP95Ms` is how long the program took from the start of a frame until it handed the picture over, and `intervalP50Ms` and `intervalP95Ms` are the times between two frames. `unresolved` counts the frames without a time and `reasons` names why. `details` holds the size of the picture in pixels, the version number of the driver and the [capability report](Present.md#capability-reports) of the window, with the presentation path, the colours and the reason for each feature that is missing.
+`context` holds what is not GPU time. `workP95Ms` is how long the program took from the start of a frame until it handed the picture over, and `intervalP50Ms` and `intervalP95Ms` are the times between two frames. `unresolved` counts the frames without a time and `reasons` names why. `details` holds the size of the picture in pixels and under `window` the machine, the version number of the driver and the [capability report](Present.md#capability-reports), with the presentation path, the colours and the reason for each feature that is missing.
 
 ## Evidence
 

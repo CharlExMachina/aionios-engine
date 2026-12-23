@@ -206,7 +206,7 @@ The player goes on without a controller it cannot read. It prints the reason on 
 
 ### Heads-up display
 
-[aion.player.hud](../pkg/player-hud/page.blood) draws the labels, the touch controls and the recording badge. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). `Pen` in the same package writes a line at an exact size for the [title bar](Vulkan.md#title-bar) of a Linux window. To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
+[aion.player.hud](../pkg/player-hud/page.blood) draws the labels, the touch controls, the recording badge and the [label of a development build](Build.md#native-player). Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). `Pen` in the same package writes a line at an exact size for the [title bar](Vulkan.md#title-bar) of a Linux window. To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
 
 ### Sound
 
