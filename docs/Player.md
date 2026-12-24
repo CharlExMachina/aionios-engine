@@ -67,8 +67,8 @@ Name the models that follow a rule of time by [a function that the graphics chip
 
 | | `draw_many` | `draw_model` | `move_many` |
 | --- | --- | --- | --- |
-| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model | One for all |
-| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints | None |
+| Draw calls | One for the crowd | On Linux and macOS one for each run of models that name the same mesh one after another. In a browser one for each model | One for all |
+| Memory a model | 32 bytes | 104 bytes on Linux and macOS and 80 in a browser, and its joints | None |
 | Work of the processor a model | Its place | Its matrix | None |
 | Scale | The same on every axis | Any matrix | The same on every axis |
 | Joints and changing vertices | No, and a mesh with joints is refused | Yes | No, and a mesh with joints is refused |
