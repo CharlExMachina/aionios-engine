@@ -29,9 +29,9 @@ fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scen
 
 [Marble](../pkg/world-sample/sample.blood) is a whole game made this way.
 
-## Five first programs
+## Six first programs
 
-[A test](../pkg/world/first_tests.blood) draws all five. They share this shelf of forms:
+[A test](../pkg/world/first_tests.blood) draws all six. They share this shelf of forms:
 
 ```blood
 aion.world.Stock.new([
@@ -39,6 +39,7 @@ aion.world.Stock.new([
     aion.world.ball(aion.world.Stuff {})
     aion.world.ball(aion.world.Stuff { rough: 0.2, metal: 1.0 })
     aion.world.ball(aion.world.Stuff { glow: 12.0 })
+    reed()
 ], [])
 ```
 
@@ -74,6 +75,12 @@ world.draw(LAWN, aion.world.at([0.0, 0.0, 0.0]))
 world.draw(TOY, aion.world.at([0.0, 0.5, -t]))
 ```
 
+**A reed in the wind**, 1 line more. The reed is a [form with joints](#figures), and `moved` makes a matrix that moves its upper joint aside.
+
+```blood
+world.pose(REED, aion.world.at([1.5, 0.0, 0.0]), [moved(0.0), moved(wind)])
+```
+
 **Ten thousand balls that jump**, 7 lines.
 
 ```blood
@@ -104,6 +111,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine | No lamp |
+| `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 
 ## Forms
 
@@ -145,6 +153,20 @@ pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> si
 
 `skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 21 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`.
 
+## Figures
+
+A form with a `skin` bends. `Skin` holds the number of joints and, for each vertex, up to four of them with their shares, like the [skin of a plain model](Player.md#drawing-models). The joints of `pose` are the matrices that a plain model takes in `frame.joints`: each moves the points of the resting shape to where they are now.
+
+```blood
+form.skin = .Some(aion.world.Skin { joints: 40, influences })
+```
+
+A figure gets everything that a model gets, and its shadow fits its pose. The world measures the pose itself, so a figure that leaps far out of its resting shape is still drawn and still casts. One whose joints hold still for 60 pictures counts as standing. All figures of a form are one draw in each pass.
+
+A joint may turn, move, mirror and grow evenly. One that grows more in one direction than in another tilts the light on its surface. Set `open` on a form that joints mirror, because its triangles then run the other way round.
+
+A thousand figures of 5,000 triangles and 40 joints, each in its own pose, take 0.28 ms of the processor on [the Linux computer](Vulkan.md#measurement). 0.10 ms of that sends 1.9 MB of joints to the card. A thousand models of the same shape without joints take 0.04 ms there. On the card the bending costs 4 % more than those.
+
 ## Shadows
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three smaller maps in every picture. A model that has stood still for 60 pictures joins the others when its map is next cast.
@@ -184,9 +206,9 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 
 ## Known limits
 
-- No thinner meshes for far models, no figures with joints.
+- No thinner meshes for far models.
 - Lamps cast no shadows, so they also light what stands behind a wall.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera.
 - Light does not take on the colour of the walls that it comes from.
-- [Movies](Capture.md) show each model where it stood at a tick. They do not blend its place between two ticks as they do for [a plain crowd](Player.md#drawing-models).
+- [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.

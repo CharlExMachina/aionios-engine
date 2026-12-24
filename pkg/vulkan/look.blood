@@ -134,6 +134,7 @@ linear struct Look {
     pool: Pool
     table: aion.vk.DescriptorSet
     bounds: Vec<Bound>
+    troupe: Vec<Troupe>
     berths: Vec<Berth>
     glasses: Glasses
     sheets: Vec<((u32, u32), u64)>
@@ -232,7 +233,7 @@ fn place(data: aion.scene.Data, into: Mapped, at: u64) needs { Live } {
 }
 
 fn Laid.new(mut plan: Plan, look: aion.scene.Look, assets: aion.scene.Assets, limits: Limits) -> Laid fails { Error } {
-    let outline = look.outline(assets.textures.len(), assets.meshes.len()) catch { problem => fail Error.asset(problem) }
+    let outline = look.outline(assets.textures.len(), assets.joints()) catch { problem => fail Error.asset(problem) }
     for sheet in look.sheets {
         if std.num.max(sheet.width, sheet.height) > limits.side { fail Error.Asset("A sheet of the look exceeds the device image limit") }
     }
@@ -295,9 +296,10 @@ fn Suit.of(look: aion.scene.Look, index: u64) -> Suit needs { aion.shade.Shaders
     let second = aion.shade.Face.of(fragment)
     let bound = first.blocks.clone()
     bound.append_copy(second.blocks)
-    let cells: u64 = if paint.body.is_some() { placed().len() } else { 0 }
+    let cells: u64 = if bends(paint).is_some() { figured().len() } else if paint.body.is_some() { placed().len() } else { 0 }
     for lane in paint.lanes { cells += look.streams[lane.stream.to_u64()].cells.len() }
-    let listed = first.art.is_empty() && first.inputs == cells
+    let listed = first.art.is_empty() && first.inputs == cells && second.lists.is_empty()
+    for slot in first.lists { listed = listed && bends(paint) is .Some(way) && way.bones == slot.to_u64() }
     for slot in second.art { listed = listed && hangs(paint, slot) }
     for slot in bound { listed = listed && tells(paint, slot) }
     if !listed { fail unlisted(index) }
@@ -361,6 +363,10 @@ fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint) -> Raster {
     if paint.body.is_some() {
         inputs = standing().to_vec()
         attributes = placed().to_vec()
+    }
+    if bends(paint).is_some() {
+        inputs = figured_streams().to_vec()
+        attributes = figured()
     }
     let pass = look.passes[paint.pass.to_u64()]
     let nearer = if pass.reversed { aion.vk.CompareOp.GREATER_OR_EQUAL } else { aion.vk.CompareOp.LESS_OR_EQUAL }
@@ -429,16 +435,19 @@ fn Look.new(
     let slots = slots(look)
     let bounds = bounds(look, suits)
     fits(look, slots, bounds)?
-    let walls = gpu.set_layout(slots, aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, aion.vk.ShaderStageFlags.FRAGMENT)?
+    let walls = gpu.set_layout(bindings(slots, aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, aion.vk.ShaderStageFlags.FRAGMENT))?
     errdefer walls.release(gpu)
-    let tables = gpu.set_layout([b.slot for b in bounds], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, BOTH_STAGES)?
+    let lists = lists(look)
+    let numbered = bindings([b.slot for b in bounds], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, BOTH_STAGES)
+    numbered.append_copy(bindings(lists, aion.vk.DescriptorType.STORAGE_BUFFER, aion.vk.ShaderStageFlags.VERTEX))
+    let tables = gpu.set_layout(numbered)?
     errdefer tables.release(gpu)
     let layout = gpu.layout([walls.raw, tables.raw], aion.vk.PushConstantRange {})?
     errdefer layout.release(gpu)
     let skins = Skins.of(meshes)
     let sets: u32 = 0
     for paint in look.paints { sets += skins.walls(paint).to_u32() }
-    let pool = gpu.pool(sets + 1, [
+    let sizes: Vec<aion.vk.DescriptorPoolSize> = [
         aion.vk.DescriptorPoolSize {
             r#type: aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
             descriptor_count: std.num.max(sets * slots.len().to_u32(), 1)
@@ -447,7 +456,11 @@ fn Look.new(
             r#type: aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC
             descriptor_count: std.num.max(bounds.len().to_u32(), 1)
         },
-    ])?
+    ]
+    if !lists.is_empty() {
+        sizes.push(aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.STORAGE_BUFFER, descriptor_count: lists.len().to_u32() })
+    }
+    let pool = gpu.pool(sets + 1, sizes)?
     errdefer pool.release(gpu)
     let glasses = Glasses { kinds: [], each: Vec.new_linear() }
     errdefer glasses.release(gpu)
@@ -501,6 +514,12 @@ fn Look.new(
     let live = gpu.place(laid.live, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
     errdefer live.release(gpu)
     laid.stock(look, live)
+    let troupe: Vec<Troupe> = Vec.new_linear()
+    errdefer troupe.drain_with() { move each => each.release(gpu) }
+    if !lists.is_empty() {
+        troupe.push_linear(gpu.troupe(lists)?)
+        troupe.view_linear()[0].table(mut gpu, table)
+    }
     let ink = gpu.stream(PAGE, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
     errdefer ink.release(gpu)
     let once = gpu.commands()?
@@ -531,6 +550,7 @@ fn Look.new(
         pool
         table
         bounds
+        troupe
         berths: []
         glasses
         sheets: [((sheet.width, sheet.height), sheet.lanes()) for sheet in look.sheets]
@@ -555,9 +575,10 @@ fn Skins.walls(skins: Skins, paint: aion.scene.Paint) -> u64 { if is_skinned(pai
 fn Look.wear(mut look: Look, made: [aion.vk.Pipeline]) { for i in 0..made.len { look.pipelines[i].raw = made[i] } }
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
-    let Look { live, ink, pipelines, front, layout, walls, tables, pool, glasses, pictures, once, depths, overlay, .. } = look
+    let Look { live, ink, troupe, pipelines, front, layout, walls, tables, pool, glasses, pictures, once, depths, overlay, .. } = look
     live.release(gpu)
     ink.release(gpu)
+    troupe.drain_with() { move each => each.release(gpu) }
     pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
     front.drain_with() { move each => each.release(gpu) }
     layout.release(gpu)
@@ -596,6 +617,10 @@ fn Gpu.picture(mut gpu: Gpu, format: aion.vk.Format) -> Make needs { Live } {
 
 fn shrinking(make: Make, size: (u32, u32), smaller: u32) -> Make {
     Make { usage: HALVED, levels: std.num.min(smaller + 1, aion.scene.texture.levels(size)), ..make }
+}
+
+fn Look.pose(mut look: Look, mut gpu: Gpu, frame: aion.scene.Frame) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+    if look.troupe.len_linear() == 1 { look.troupe[0].pose(mut gpu, look.table, frame)? } else { false }
 }
 
 fn Look.divide(mut look: Look, frame: aion.scene.Frame) {
@@ -943,7 +968,15 @@ fn Look.show(
 }
 
 fn draws_any(part: aion.scene.Part, meshes: Vec<Drawn>) -> bool {
-    if part is .Many { mesh, places } { places.count > 0 && meshes[mesh.to_u64()].count > 0 } else { true }
+    if crowded(part) is .Some((mesh, count)) { count > 0 && meshes[mesh].count > 0 } else { true }
+}
+
+fn crowded(part: aion.scene.Part) -> Option<(u64, u64)> {
+    match part {
+        .Many { mesh, places } => .Some((mesh.to_u64(), places.count)),
+        .Bent { mesh, figures } => .Some((mesh.to_u64(), figures.count)),
+        _ => .None,
+    }
 }
 
 fn face(format: aion.vk.Format) -> aion.vk.ImageSubresourceRange { mips(aspect(format), 0, 1) }
@@ -1002,7 +1035,7 @@ fn Look.paint(
     let paint = draw.paint.to_u64()
     let brush = look.brushes[paint]
     let from: u64 = if draw.part is .Loose { first, .. } { first.to_u64() } else { 0 }
-    let wall: u64 = if brush.skinned && draw.part is .Many { mesh, .. } { look.skins.worn[mesh.to_u64()] } else { 0 }
+    let wall: u64 = if brush.skinned && crowded(draw.part) is .Some((mesh, _)) { look.skins.worn[mesh] } else { 0 }
     if brush.art.len() > 0 { on.show(brush.walls[wall]) }
     for k in 0..brush.lanes.len() {
         let strip = look.laid.strips[brush.lanes[k]]
@@ -1027,6 +1060,15 @@ fn Look.paint(
             on.indices(shelf.still)
             if brush.hides { on.hide_back(!shape.open) }
             on.draw_crowd(shape.count, shape.indices, places)
+        }
+        .Bent { mesh, figures } => {
+            let shape = meshes[mesh.to_u64()]
+            on.stream(0, shelf.still, shape.vertices)
+            on.stream(1, look.troupe.view_linear()[0].figures.raw, 0)
+            if shape.influences is .Some(at) { on.stream(2, shelf.still, at) }
+            on.indices(shelf.still)
+            if brush.hides { on.hide_back(!shape.open) }
+            on.draw_crowd(shape.count, shape.indices, figures)
         }
     }
 }
