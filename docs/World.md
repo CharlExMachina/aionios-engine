@@ -27,6 +27,14 @@ fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scen
 2. `stock.world()` gives each running view a world. It remembers where everything stood in the last picture.
 3. Every picture says where the camera is with `look(eye, to)`, draws its models with `draw` or `draw_many`, and ends with `show`.
 
+One more line in the stage gives memory back:
+
+```blood
+fn rest(mut x: Self) -> bool { x.stock.rest() }
+```
+
+The window calls it [once it holds the first scene](Player.md#what-a-game-provides). The stock then drops its shapes and picture files, which otherwise stay in memory a second time beside the copy on the graphics card. In return the window makes the stage again when it needs them, for another scene, other edges or a lost graphics card. This is so on macOS and Linux. In a browser the line does nothing, because the memory of a page never shrinks.
+
 [Marble](../pkg/world-sample/sample.blood) is a whole game made this way.
 
 ## Six first programs

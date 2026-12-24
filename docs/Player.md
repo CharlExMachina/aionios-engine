@@ -17,6 +17,8 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 
 `Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
+`Stage.rest()` runs once, when the window holds the first scene. A stage that needs its shapes and picture files for nothing else lets go of them there and answers `true`. Its default keeps everything and answers `false`. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, the player makes a second stage the way it made the first, shows its art and closes it. The stage that rested stays the one that the game draws with. The development player and the browser never call `rest`.
+
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
 
 `Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
