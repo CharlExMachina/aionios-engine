@@ -217,7 +217,7 @@ The text comes right after the press that typed it. A held key types again witho
 
 | | Where the text comes from | A dead key |
 | --- | --- | --- |
-| macOS | `NSEvent.charactersIgnoringModifiers`. Option is one of the ignored modifiers | Types nothing, and the next letter has no accent |
+| macOS | `NSEvent.characters`, so Option gives the letter that the keyboard has there | Types nothing, and the next letter has no accent |
 | Linux | [`libxkbcommon`](Vulkan.md#typed-text) with the desktop's keymap | Types nothing, and the next letter has the accent |
 | Browser | [`KeyboardEvent.key`](WebPlayer.md#input) | Types nothing, and the browser decides about the next letter |
 
