@@ -30,7 +30,7 @@ A picture takes memory from the first frame that draws into it. So an effect who
 
 ## Models in a look
 
-A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. A mesh with `open` shows its back faces also where the paint hides them.
+A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because WebGL numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. A mesh with `open` shows its back faces also where the paint hides them.
 
 ```blood
 let near = out.pick(birds.len()) { mut room => nearest(birds, mut room) }
@@ -39,7 +39,7 @@ out.draw(BIRDS, [air], .Many { mesh: BIRD, places: near })
 
 `pick(most, choose)` lends room for `most` places. `choose` fills the first ones and returns a `Pick` with the `count` it took. `Pick.stamp(number)` marks which ones these are. A movie blends the places of two ticks only when the marks are equal, so a list that may hold other models in the next frame needs them. Several draws may use the same places.
 
-A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint.
+A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint. The function takes `points`, `places` and `influences` in this order.
 
 ```blood
 let first = out.bones.len().to_u32()
@@ -57,7 +57,7 @@ A movie finds each figure of a tick in the next one by its joints, so the ticks 
 
 - `clips` holds all clips as `[simd<f32, 4>]`. First comes one row for each clip, which says where its bones begin, how many steps lie between its first and its last moment, and how many rows a joint takes. The bones follow, three rows for each.
 - `actors` holds the figures of the frame as `[simd<u32, 4>]`, three rows for each `Actor`: its place, two clips, how far it is in each from 0 to 1, and the share of the second.
-- `places` holds the numbers of the actors that this draw shows, as `[u32]`.
+- `places` holds the numbers of the actors that this draw shows, as `[u32]`. The function takes `points`, `places` and `influences` in this order.
 
 ```blood
 out.actors.push(aion.scene.Actor { place, clips: [WALK, RUN], phases: [0.25, 0.4], share: 0.5 })
@@ -69,7 +69,7 @@ An actor is written once, however many draws show it. A movie blends actors by t
 
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
-macOS, Linux and the browser draw them, except that a page bends no mesh: it stops at the start and says so. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
+macOS, Linux and the browser draw them. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
 
 ## Pouring a large stream
 
