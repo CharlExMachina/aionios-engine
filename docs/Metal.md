@@ -18,7 +18,9 @@ Shaders are written in Blood and translated by `aion.shade`. `Gpu.library` compi
 
 `Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
 
-Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, depth, array or writable texture, is refused.
+Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, array or writable texture, is refused. A slot that compares depths takes only a relief.
+
+`Gpu.cast_pipeline` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one.
 
 `Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
 
@@ -52,13 +54,17 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Gpu.transient` makes a 4x multisampled color target and `Gpu.depth` a depth target. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
 
+`Gpu.relief` makes a depth picture that stays in memory and can be read, with 16 bits or 32 a texel. It starts at depth 0, which is farthest when a greater depth is nearer.
+
 ## Passes
 
 `Gpu.encode` opens an encoder, runs its body and submits the work. When the body fails, the encoder is discarded and nothing reaches the GPU. `Gpu.encoder`, `Gpu.submit` and `Gpu.discard` are the same steps apart. An encoder that is neither submitted nor discarded does not compile.
 
-`Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve four samples into a single-sample texture of the same size and format.
+`Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve four samples into a single-sample texture of the same size and format. With `relief`, the nearest of the four depths goes into a 32-bit relief. With `reversed`, the depth starts at 0 and a greater depth is nearer, which keeps far distances exact.
 
-The body binds a pipeline whose format, sample count and depth match the pass, buffers by element, single-sample color textures and samplers by slot. It can set a viewport with a matching scissor inside the target. It draws triangles, from `Indices` or not. `draw_indexed` takes the number of instances. `draw_indexed_part` draws a run of one index buffer, so many objects can share it. A pass remembers what is bound: binding the same pipeline, buffer, texture or sampler again costs a comparison, and a buffer bound at another element changes only its offset. A renderer therefore binds everything a draw needs and leaves the sorting out. Vertex data is fetched by the shaders from buffers, so there are no vertex descriptors. `Encoder.compute` dispatches a kernel over an exact grid of threads in threadgroups the kernel accepts. `Encoder.read` copies a texture into a buffer.
+`Encoder.cast` opens a pass that draws only depths into a relief. It starts flat at a depth, or keeps what is there and adds to it.
+
+The body binds a pipeline whose format, sample count and depth match the pass, buffers by element, single-sample textures and samplers by slot. It can set a viewport with a matching scissor inside the target, or the scissor alone. It draws triangles, from `Indices` or not. `draw_indexed` takes the number of instances. `draw_indexed_part` draws a run of one index buffer, so many objects can share it. A pass remembers what is bound: binding the same pipeline, buffer, texture or sampler again costs a comparison, and a buffer bound at another element changes only its offset. A renderer therefore binds everything a draw needs and leaves the sorting out. Vertex data is fetched by the shaders from buffers, so there are no vertex descriptors. `Encoder.compute` dispatches a kernel over an exact grid of threads in threadgroups the kernel accepts. `Encoder.read` copies a texture into a buffer.
 
 A slot number is a type with a range, `Slot` below 31 and `SamplerSlot` below 16, so a literal outside the range does not compile. Every draw and dispatch is checked before Metal sees it. A pipeline is bound, and every buffer, texture and sampler slot its functions use is bound. Each bound buffer offset is a multiple of the slot's alignment. The bytes from the offset to the end of the buffer hold the slot's element, or for a stream one element per vertex, instance or grid thread. An indexed draw counts the vertices its indices were checked against.
 
