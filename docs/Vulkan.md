@@ -70,6 +70,14 @@ The card keeps the order of the draws and of the instances in them, so the pictu
 
 A picture of 10,000 models that all move and show one mesh takes 0.13 ms of processor time and 0.14 ms of the card, measured on a Ryzen 9 7950X with a Radeon RX 7900 XTX. With one joint in each model the processor takes the same. With 20 joints in each it takes 0.68 ms, nearly all of it to copy the matrices.
 
+## Large crowds
+
+A call of [`move_many`](Player.md#models-that-the-chip-moves) with 100,000 models and more costs what its visible part costs, in a scene without a look and in a world with its shadow maps. Before the first pass of a picture a compute shader tests which models are in view. It runs once, in groups of 64, and each group looks at 2,048 models. A group writes the numbers of the ones in view into its own part of a list and one indexed draw for them. One barrier later the picture draws all of these with one `vkCmdDrawIndexedIndirect`, in the order of the crowd, so its bytes are the same as without the list. Each shadow map has a list of its own.
+
+The card copies the draws where the processor can read them. Before the next picture the renderer adds up how many models they hold and [decides](../pkg/scene/habit.blood) whether the next one pays. The renderer has only one picture on its way, so nothing waits for this. A picture whose way changes records its commands anew.
+
+At most 33 million models in a picture are listed. The rest is drawn whole.
+
 ## Looks
 
 [look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built.
@@ -100,7 +108,7 @@ Every card that opens the window draws a look, because Vulkan 1.3 promises all t
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
 | A linear filter for depths of 16 bits | A shadow map is compared one texel at a time, and the edges of shadows show small steps. The report for `SmoothShadows` says so. Mesa's driver for the Raspberry Pi is such a one |
-| `multiDrawIndirect` or `drawIndirectFirstInstance` | The renderer names each draw of [plain models](#plain-models) itself. They look the same, and thousands of single models take more of the processor. The report for `DrawLists` says so |
+| `multiDrawIndirect` or `drawIndirectFirstInstance` | The renderer names each draw of [plain models](#plain-models) itself. They look the same, and thousands of single models take more of the processor. [A large crowd](Player.md#models-that-the-chip-moves) is drawn whole. The report for `DrawLists` says so |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 

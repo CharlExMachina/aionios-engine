@@ -187,9 +187,9 @@ let ball = form.around(500) { i => fox.meadow.blade_place(i, t, x, z) }
 
 It holds for the numbers that you give it. It runs the function once for each model, so call it once at the start.
 
-On macOS the chip draws only the models in view of a call of 100,000 or more, and only those that a shadow map covers, [as in a plain scene](Player.md#models-that-the-chip-moves). A form with `live` set is left out of this.
+On macOS and Linux the chip draws only the models in view of a call of 100,000 or more, and only those that a shadow map covers, [as in a plain scene](Player.md#models-that-the-chip-moves). A form with `live` set is left out of this.
 
-A smaller call, and any call on Linux and in a browser, is drawn whole or not at all. So cut a lawn into patches with a small ball each, and ask for fewer blades far away:
+A smaller call, and any call in a browser, is drawn whole or not at all. So cut a lawn into patches with a small ball each, and ask for fewer blades far away:
 
 ```blood
 for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0]) }

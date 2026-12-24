@@ -1,0 +1,196 @@
+namespace aion.vulkan
+
+const LOT_BYTES: u64 = 36
+const PICK_BYTES: u64 = 4
+const MOST_SHARES: u64 = 1 << 14
+const COMPUTE: aion.vk.PipelineBindPoint = aion.vk.PipelineBindPoint.COMPUTE
+const KERNEL: aion.vk.ShaderStageFlags = aion.vk.ShaderStageFlags.COMPUTE
+const LISTED: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.STORAGE_BUFFER.with(aion.vk.BufferUsageFlags.VERTEX_BUFFER)
+const COUNTED: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.STORAGE_BUFFER
+    .with(aion.vk.BufferUsageFlags.INDIRECT_BUFFER)
+    .with(aion.vk.BufferUsageFlags.TRANSFER_SRC)
+
+@derive(Copy, Eq)
+struct Batch {
+    draw: u64
+    caller: u64
+    models: u64
+    shares: u64
+    share: u64
+    lot: u32
+}
+
+linear struct Sieve {
+    blocks: Vec<Bound>
+    nothing: SetLayout
+    tables: SetLayout
+    layout: Layout
+    pool: Pool
+    table: aion.vk.DescriptorSet
+    lots: Mapped
+    picked: Buffer
+    told: Buffer
+    copied: Mapped
+    habits: aion.scene.Habits
+    batches: Vec<Batch>
+    before: Vec<Batch>
+    shares: u64
+    words: Vec<u32>
+    bytes: Vec<u8>
+}
+
+fn Buffer.empty() -> Buffer { Buffer { raw: aion.vk.Buffer {}, memory: aion.vk.DeviceMemory {}, bytes: 0 } }
+
+fn Mapped.empty() -> Mapped { Mapped { raw: aion.vk.Buffer {}, memory: aion.vk.DeviceMemory {}, bytes: 0, at: aion.vk.Address {} } }
+
+fn Buffer.widen(mut buffer: Buffer, gpu: Gpu, bytes: u64, usage: aion.vk.BufferUsageFlags) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+    if buffer.bytes >= bytes { return false }
+    let larger = gpu.reserve(power_of_two(bytes), usage, aion.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.vk.MemoryPropertyFlags {})?
+    std.mem.replace(mut buffer, larger).release(gpu)
+    true
+}
+
+fn Gpu.sieve(mut gpu: Gpu, move blocks: Vec<Bound>, pushed: u32) -> Sieve needs { Live } fails { aion.vk.Refused } {
+    let nothing = gpu.set_layout([])?
+    errdefer nothing.release(gpu)
+    let slots = [block.slot for block in blocks]
+    slots.push(aion.shaders.sift.LOT)
+    let entries = bindings(slots, aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, KERNEL)
+    entries.append_copy(bindings([aion.shaders.sift.PICKED, aion.shaders.sift.TOLD], aion.vk.DescriptorType.STORAGE_BUFFER, KERNEL))
+    let tables = gpu.set_layout(entries)?
+    errdefer tables.release(gpu)
+    let layout = gpu.layout([nothing.raw, tables.raw], aion.vk.PushConstantRange { stage_flags: KERNEL, size: pushed })?
+    errdefer layout.release(gpu)
+    let pool = gpu.pool(1, [
+        aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, descriptor_count: slots.len().to_u32() },
+        aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.STORAGE_BUFFER, descriptor_count: 2 },
+    ])?
+    errdefer pool.release(gpu)
+    Sieve {
+        table: pool.set(mut gpu, tables)?
+        blocks
+        nothing
+        tables
+        layout
+        pool
+        lots: Mapped.empty()
+        picked: Buffer.empty()
+        told: Buffer.empty()
+        copied: Mapped.empty()
+        habits: aion.scene.Habits.new()
+        batches: []
+        before: []
+        shares: 0
+        words: []
+        bytes: []
+    }
+}
+
+fn Sieve.release(move s: Sieve, gpu: Gpu) needs { Live } {
+    let Sieve { nothing, tables, layout, pool, lots, picked, told, copied, .. } = s
+    nothing.release(gpu)
+    tables.release(gpu)
+    layout.release(gpu)
+    pool.release(gpu)
+    lots.release(gpu)
+    picked.release(gpu)
+    told.release(gpu)
+    copied.release(gpu)
+}
+
+fn Sieve.numbered(s: Sieve, mut gpu: Gpu, numbers: Mapped) needs { Live } {
+    for block in s.blocks { gpu.bind_numbers(s.table, block.slot, numbers, block.bytes) }
+}
+
+fn Sieve.begin(mut s: Sieve) needs { Live } {
+    let asked = s.habits.picture
+    s.habits.picture += 1
+    let bytes = s.shares * CALL_BYTES
+    while s.bytes.len() < bytes { s.bytes.push(0) }
+    if bytes > 0 { aion.vk.Memory.get_bytes(mut s.bytes.slice_mut(0, bytes), s.copied.room(0, bytes), size(bytes)) }
+    for i in 0..s.batches.len() {
+        let batch = s.batches[i]
+        let seen: u64 = 0
+        for share in batch.share..batch.share + batch.shares { seen += s.models(share) }
+        s.habits.hear(batch.caller, asked, seen, batch.models)
+    }
+    std.mem.swap(mut s.batches, mut s.before)
+    s.batches.clear()
+    s.words.clear()
+    s.shares = 0
+}
+
+fn Sieve.models(s: Sieve, share: u64) -> u64 {
+    let at = share * CALL_BYTES + 4
+    s.bytes[at].to_u64() | s.bytes[at + 1].to_u64() << 8 | s.bytes[at + 2].to_u64() << 16 | s.bytes[at + 3].to_u64() << 24
+}
+
+fn Sieve.batch(s: Sieve, draw: u64) -> Option<Batch> { s.batches.find({ batch => batch.draw == draw }) }
+
+fn Sieve.offer(mut s: Sieve, draw: u64, mover: u32, mesh: u32, shape: Drawn, models: u64, alignment: u64) {
+    if models < aion.scene.LARGE || shape.live || shape.count == 0 { return }
+    let caller = s.habits.call(aion.scene.Who { mover, mesh })
+    if !s.habits.packs(caller) { return }
+    let share = aion.shaders.sift.SHARE.to_u64()
+    let shares = (models + share - 1) / share
+    if s.shares + shares > MOST_SHARES { return }
+    let row = (LOT_BYTES + alignment - 1) / alignment * alignment
+    s.batches.push(Batch { draw, caller, models, shares, share: s.shares, lot: (s.batches.len() * row).to_u32() })
+    for edge in shape.ball { s.words.push(edge.to_bits()) }
+    for word in [models, s.shares * share, s.shares * aion.shaders.sift.ROW.to_u64(), shape.count.to_u64(), shape.indices.to_u64()] { s.words.push(word.to_u32()) }
+    while s.words.len() * 4 < s.batches.len() * row { s.words.push(0) }
+    s.shares += shares
+}
+
+fn Sieve.finish(mut s: Sieve, mut gpu: Gpu) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+    if s.batches.is_empty() { return !s.before.is_empty() }
+    let moved = s.batches != s.before
+    let lots = s.words.len() * 4
+    if s.lots.grow(gpu, lots, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? {
+        gpu.bind_numbers(s.table, aion.shaders.sift.LOT, s.lots, LOT_BYTES)
+        moved = true
+    }
+    aion.vk.Memory.put_words(s.lots.room(0, lots), s.words, size(lots))
+    if s.picked.widen(gpu, s.shares * aion.shaders.sift.SHARE.to_u64() * PICK_BYTES, LISTED)? {
+        gpu.bind_list(s.table, aion.shaders.sift.PICKED, s.picked.raw, 0)
+        moved = true
+    }
+    if s.told.widen(gpu, s.shares * CALL_BYTES, COUNTED)? {
+        gpu.bind_list(s.table, aion.shaders.sift.TOLD, s.told.raw, 0)
+        let copied = gpu.readback(s.told.bytes)?
+        std.mem.replace(mut s.copied, copied).release(gpu)
+        moved = true
+    }
+    moved
+}
+
+fn Sieve.pack(s: Sieve, work: Recording, kernel: Pipeline, batch: Batch, places: [u32]) needs { Live } requires kernel.layout == s.layout.raw {
+    work.raw.bind_pipeline(COMPUTE, kernel.raw)
+    work.raw.bind_descriptor_sets(COMPUTE, s.layout.raw, 1, [s.table], places)
+    work.raw.dispatch(batch.shares.to_u32(), 1, 1)
+}
+
+fn Sieve.settle(s: Sieve, work: Recording) needs { Live } {
+    work.raw.pipeline_barrier(
+        aion.vk.PipelineStageFlags.COMPUTE_SHADER,
+        aion.vk.PipelineStageFlags.DRAW_INDIRECT.with(aion.vk.PipelineStageFlags.VERTEX_INPUT).with(COPY.stages),
+        aion.vk.DependencyFlags {},
+        [aion.vk.MemoryBarrier {
+            src_access_mask: aion.vk.AccessFlags.SHADER_WRITE
+            dst_access_mask: aion.vk.AccessFlags.INDIRECT_COMMAND_READ.with(aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ).with(COPY.access)
+        }],
+        [],
+        [],
+    )
+    work.raw.copy_buffer(s.told.raw, s.copied.raw, [aion.vk.BufferCopy { size: s.shares * CALL_BYTES }])
+    work.settle(aion.vk.PipelineStageFlags.HOST, aion.vk.AccessFlags.HOST_READ)
+}
+
+fn Sieve.draw(s: Sieve, mut on: Pass, batch: Batch) needs { Live } {
+    on.stream(1, s.picked.raw, 0)
+    on.draw_all(s.told.raw, batch.share * CALL_BYTES, batch.shares.to_u32())
+}
+
+fn picked_stream() -> aion.vk.VertexInputBindingDescription { stream(1, PICK_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE) }
+
+fn picked_corner() -> aion.vk.VertexInputAttributeDescription { attribute(4, 1, aion.vk.Format.R32_UINT, 0) }

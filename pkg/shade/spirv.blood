@@ -37,10 +37,13 @@ const UNIFORM: u32 = 2
 priv const OUTPUT: u32 = 3
 priv const PRIVATE: u32 = 6
 priv const FUNCTION: u32 = 7
+priv const WORKGROUP: u32 = 4
 const PUSH: u32 = 9
 const STORAGE: u32 = 12
 priv const PUSH_LIMIT: u32 = 128
 priv const LAID: u32 = 1
+priv const WRITTEN: u32 = 2
+const GROUP: u32 = 64
 const NAME: u32 = 5
 const POINTER: u32 = 32
 const FUNCTIONS: u32 = 54
@@ -234,7 +237,7 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, mut locatio
             }
             .Record(r) => .Rows([m.attribute(u, f.type, mut location) for f in u.records[r].fields])
             type if type.fills_row() => {
-                let list = m.list(u, type)
+                let list = m.list(u, type, false)
                 m.held_at(STORAGE, list, slot)
             }
             type => .Rows([m.attribute(u, type, mut location)])
@@ -254,15 +257,30 @@ priv fn Module.held_at(mut m: Module, class: u32, type: u32, slot: u32) -> Held 
     .Block { pointer: id, class }
 }
 
-priv fn Module.list(mut m: Module, u: Unit, type: Type) -> u32 {
+priv fn Module.reach(mut m: Module, u: Unit, input: Input, element: u32, writable: bool, slot: u32) -> Held fails { Refusal } {
+    let type = u.nested[element]
+    if !(type is .Lanes { width: 1 | 4, .. }) { refuse<()>(input.at, "a Vulkan kernel takes lists of one or four lanes")? }
+    let list = m.list(u, type, writable)
+    m.held_at(STORAGE, list, slot)
+}
+
+priv fn Module.shared(mut m: Module, u: Unit, type: Type, length: u32) -> Held {
+    let .Slice { element, .. } = type else { return .Value(0) }
+    let inner = m.type(u, u.nested[element])
+    let size = m.whole(length)
+    let list = m.kind(28, [inner, size])
+    .Block { pointer: m.variable(WORKGROUP, list), class: WORKGROUP }
+}
+
+priv fn Module.list(mut m: Module, u: Unit, type: Type, writable: bool) -> u32 {
     let row = m.type(u, type)
     let (rows, fresh) = m.once(29, false, [row], LAID)
     if fresh { m.decorate(rows, .ArrayStride, u.layout(type, .Block).size) }
-    let (id, new) = m.once(30, false, [rows], LAID)
+    let (id, new) = m.once(30, false, [rows], if writable { WRITTEN } else { LAID })
     if new {
         m.decorate(id, .Block, 0)
         write(mut m.decorations, DECORATE_MEMBER, [id, 0, Decor.Offset.number(), 0])
-        write(mut m.decorations, DECORATE_MEMBER, [id, 0, Decor.NonWritable.number()])
+        if !writable { write(mut m.decorations, DECORATE_MEMBER, [id, 0, Decor.NonWritable.number()]) }
     }
     id
 }
@@ -338,7 +356,7 @@ priv fn Module.wide(mut m: Module, mut f: Routine, id: u32, lane: Lane, width: u
 
 priv fn Module.chain(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine, e: u64) -> Option<Chain> fails { Refusal } {
     if k.sense(e) is .Input(i) && m.held[i] is .Block { pointer, class } {
-        let steps: Vec<u32> = if k.type(e) is .Slice { .. } { [m.whole(0)] } else { [] }
+        let steps: Vec<u32> = if k.type(e) is .Slice { .. } && class != WORKGROUP { [m.whole(0)] } else { [] }
         return .Some(Chain { base: pointer, class, steps, type: k.type(e) })
     }
     match tree.nodes[e] {
@@ -430,6 +448,7 @@ priv fn Module.value(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
             f.spots[s].id
         }
         .Field { base, name } => {
+            if k.sense(e) is .Const(c) { return m.value(tree, u, u.globals[c].marks, mut f, tree.consts[u.globals[c].decl].value)? }
             let owner = m.value(tree, u, k, mut f, base)?
             m.gives(mut f, 81, type, [owner, u.place(k.type(base), name)])
         }
@@ -567,6 +586,11 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
             m.fixed(44, joined([type], parts))
         }
         "shade.is_bare" => m.fixed(42, [type])
+        "shade.meet" => {
+            let (group, order) = (m.whole(2), m.whole(264))
+            f.op(224, [group, group, order])
+            0
+        }
         _ => {
             let .Matrix(n) = result else { return refuse<u32>(at, "`${w.name}` has no counterpart on this target")? }
             let column = m.vector(.F32, n)
@@ -669,7 +693,11 @@ priv fn Module.step(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine
             let .Some(c) = m.chain(tree, u, k, mut f, place)? else { return refuse<()>(tree.places[e], "this cannot be assigned on this target")? }
             let type = m.type(u, c.type)
             let id = if op is .Some(o) { m.binary(tree, u, k, mut f, o, place, value, type)? } else { m.value(tree, u, k, mut f, value)? }
-            f.op(62, [c.base, id])
+            let to = if c.steps.is_empty() { c.base } else {
+                let pointer = m.kind(POINTER, [c.class, type])
+                m.gives(mut f, 65, pointer, joined([c.base], c.steps))
+            }
+            f.op(62, [to, id])
         }
         .For { name, from, to, body } => {
             let outer = f.spots.len()
@@ -776,7 +804,6 @@ priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, b: Body) -> u32 fails
 priv fn vulkan(tree: Tree, path: str) -> Vec<u32> fails { Refusal } {
     let u = check(tree, [tree.entry(path)?], .Entry)?
     let entry = u.entries[0]
-    if entry.stage == .Kernel { refuse<()>(START, "the Vulkan renderer runs no kernel")? }
     let m = Module { bound: 2, names: [], decorations: [], globals: [], functions: [], known: [], interface: [], held: [], bodies: [], math: 1 }
     let f = Routine { spots: [], stored: [], variables: [], code: [], open: true }
     let args: Vec<u32> = []
@@ -789,7 +816,11 @@ priv fn vulkan(tree: Tree, path: str) -> Vec<u32> fails { Refusal } {
         }
         let type = m.type(u, input.type)
         match input.role {
-            .Slot(slot) => m.held.push(m.bind(u, input, slot, mut location, mut pushed)?)
+            .Slot(slot) => {
+                let held = if entry.stage == .Kernel && input.type is .Slice { element, writable } { m.reach(u, input, element, writable, slot)? } else { m.bind(u, input, slot, mut location, mut pushed)? }
+                m.held.push(held)
+            }
+            .Shared(length) => m.held.push(m.shared(u, input.type, length))
             .Fixed => if input.type is .Record(r) { m.held.push(.Value(m.constants(u, r))) }
             .Stage => if input.type is .Record(r) {
                 let parts: Vec<u32> = []
@@ -805,7 +836,18 @@ priv fn vulkan(tree: Tree, path: str) -> Vec<u32> fails { Refusal } {
                 let number = match b {
                     .VertexIndex => 42u32
                     .InstanceIndex => 43u32
-                    _ => 15u32
+                    .Position => 15u32
+                    .GroupIndex => 26u32
+                    .MemberIndex => 29u32
+                    .Thread | .Grid => refuse<u32>(input.at, "a Vulkan kernel takes `group_index` and `member_index`")?
+                }
+                if b == .GroupIndex {
+                    let three = m.vector(.U32, 3)
+                    let from = m.builtin(INPUT, three, number)
+                    let place = m.gives(mut f, 61, three, [from])
+                    args.push(m.gives(mut f, 81, type, [place, 0]))
+                    m.held.push(.Value(0))
+                    continue
                 }
                 let from = m.builtin(INPUT, type, number)
                 if type == m.lane(.U32) && entry.stage == .Fragment { m.decorate(from, .Flat, 0) }
@@ -818,6 +860,7 @@ priv fn vulkan(tree: Tree, path: str) -> Vec<u32> fails { Refusal } {
     let result = u.bodies[entry.body].result
     let gives = m.type(u, result)
     let out = m.gives(mut f, 57, gives, joined([m.bodies[entry.body]], args))
+    if entry.stage == .Kernel { return m.finished(entry.stage, f) }
     if result is .Record(r) {
         let to = m.varyings(u, r, OUTPUT)
         for i in 0..to.len() {
@@ -843,9 +886,17 @@ priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> Vec<u32> {
     write(mut out, 17, [50])
     write(mut out, 11, joined([m.math], letters("GLSL.std.450")))
     write(mut out, 14, [0, 1])
-    let model = if stage == .Vertex { 0u32 } else { 4u32 }
+    let model = match stage {
+        .Vertex => 0u32
+        .Fragment => 4u32
+        .Kernel => 5u32
+    }
     write(mut out, 15, joined(joined([model, main], letters("main")), m.interface))
-    if stage == .Fragment { write(mut out, 16, [main, 7]) }
+    match stage {
+        .Vertex => {}
+        .Fragment => write(mut out, 16, [main, 7])
+        .Kernel => write(mut out, 16, [main, 17, GROUP, 1, 1])
+    }
     out.append_copy(m.names)
     out.append_copy(m.decorations)
     out.append_copy(m.globals)

@@ -91,6 +91,18 @@ struct Suit {
     bound: Vec<u32>
 }
 
+struct Packing {
+    faces: Vec<(u64, Vec<u32>)>
+    kernels: Vec<(str, Vec<u32>)>
+    of: Vec<Option<(u64, u64)>>
+}
+
+linear struct Packs {
+    of: Vec<Option<(u64, u64)>>
+    faces: Vec<Pipeline>
+    kernels: Vec<Pipeline>
+}
+
 linear struct Plate {
     size: (u32, u32)
     image: Image
@@ -127,6 +139,8 @@ linear struct Look {
     runs: Vec<aion.scene.Span>
     settles: Vec<bool>
     pipelines: Vec<Pipeline>
+    packs: Packs
+    sieve: Vec<Sieve>
     front: Vec<Front>
     signal: u64
     layout: Layout
@@ -287,9 +301,37 @@ fn unpushed(look: aion.scene.Look, index: u64, path: str) -> Vec<u32> needs { ai
     let paint = look.paints[index]
     let words = module(path)?
     let .Some(pushed) = aion.shade.Face.of(words).pushed else { return words }
+    if pushed == "lot" { return aion.shade.unpushed(words, aion.shaders.sift.LOT.to_u32()) }
     let blocks = sent(paint)
     let at = blocks.find_index({ b => b.name == pushed }) ?? { fail unlisted(index) }
     aion.shade.unpushed(words, blocks[at].slot.to_u32())
+}
+
+fn Packing.of(look: aion.scene.Look, lists: u64) -> Packing needs { aion.shade.Shaders } fails { Error } {
+    let packing = Packing { faces: [], kernels: [], of: [] }
+    for i in 0..look.paints.len() {
+        let paint = look.paints[i]
+        let (.Some(space), true) = (aion.shade.packed(paint.vertex_home()), lists > 0) else {
+            packing.of.push(.None)
+            continue
+        }
+        let name = "$space.${paint.vertex_name().to_owned().replace("_vertex", "_pack_kernel")}"
+        let kernel = packing.kernels.find_index({ known => known.0 == name }) ?? packing.kernels.len()
+        if kernel == packing.kernels.len() { packing.kernels.push((name.clone(), unpushed(look, i, name)?)) }
+        packing.of.push(.Some((packing.faces.len(), kernel)))
+        packing.faces.push((i, unpushed(look, i, "$space.${paint.vertex_name()}")?))
+    }
+    packing
+}
+
+fn Packing.reads(packing: Packing, bound: Bound) -> bool {
+    packing.kernels.any({ kernel => aion.shade.Face.of(kernel.1).blocks.contains(bound.slot.to_u32()) })
+}
+
+fn Packs.release(move packs: Packs, gpu: Gpu) needs { Live } {
+    let Packs { faces, kernels, .. } = packs
+    faces.drain_with() { move face => face.release(gpu) }
+    kernels.drain_with() { move kernel => kernel.release(gpu) }
 }
 
 fn Suit.of(look: aion.scene.Look, index: u64) -> Suit needs { aion.shade.Shaders } fails { Error } {
@@ -391,7 +433,7 @@ fn Look.face(mut look: Look, gpu: Gpu, format: aion.vk.Format) needs { Live } fa
             layout: look.layout.raw
             vertex: look.front.view_linear()[i].vertex.clone()
             fragment: look.front.view_linear()[i].fragment.clone()
-            raster: Raster {
+            raster: .Some(Raster {
                 inputs: []
                 attributes: []
                 constants: []
@@ -400,7 +442,7 @@ fn Look.face(mut look: Look, gpu: Gpu, format: aion.vk.Format) needs { Live } fa
                 blend: .Off
                 samples: aion.vk.SampleCountFlags.COUNT_1
                 format
-            }
+            })
         }
         let raw = recipe.compile(gpu.device)?
         std.mem.replace(mut look.front[i].face, Pipeline { raw, layout: look.layout.raw }).release(gpu)
@@ -464,6 +506,24 @@ fn Look.new(
     errdefer pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
     let front: Vec<Front> = Vec.new_linear()
     errdefer front.drain_with() { move each => each.release(gpu) }
+    let packing = Packing.of(look, gpu.limits.lists)?
+    let sieve: Vec<Sieve> = Vec.new_linear()
+    errdefer sieve.drain_with() { move each => each.release(gpu) }
+    if !packing.kernels.is_empty() { sieve.push_linear(gpu.sieve([bound for bound in bounds if packing.reads(bound)], 0)?) }
+    let packs = Packs { of: packing.of.clone(), faces: Vec.new_linear(), kernels: Vec.new_linear() }
+    errdefer packs.release(gpu)
+    let packed: Vec<Recipe> = []
+    for (i, words) in packing.faces {
+        let raster = Raster.of(look, look.paints[i], samples)
+        raster.inputs.push(picked_stream())
+        raster.attributes.push(picked_corner())
+        packed.push(Recipe { layout: layout.raw, vertex: words.clone(), fragment: suits[i].fragment.clone(), raster: .Some(raster) })
+        packs.faces.push_linear(layout.blank())
+    }
+    for (_, words) in packing.kernels {
+        packed.push(Recipe { layout: sieve.view_linear()[0].layout.raw, vertex: words.clone(), fragment: [], raster: .None })
+        packs.kernels.push_linear(sieve.view_linear()[0].layout.blank())
+    }
     let brushes: Vec<Brush> = []
     for i in 0..suits.len() {
         let paint = look.paints[i]
@@ -483,7 +543,7 @@ fn Look.new(
             layout: layout.raw
             vertex: std.mem.replace(mut suits[i].vertex, [])
             fragment: std.mem.replace(mut suits[i].fragment, [])
-            raster: Raster.of(look, paint, samples)
+            raster: .Some(Raster.of(look, paint, samples))
         })
         pipelines.push_linear(layout.blank())
         let rows: Vec<Rows> = []
@@ -506,6 +566,7 @@ fn Look.new(
             walls: sets
         })
     }
+    recipes.append_move(packed)
     let table = pool.set(mut gpu, tables)?
     let live = gpu.place(laid.live, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
     errdefer live.release(gpu)
@@ -538,6 +599,8 @@ fn Look.new(
         runs: []
         settles: []
         pipelines
+        packs
+        sieve
         front
         signal: 0
         layout
@@ -570,15 +633,22 @@ fn is_skinned(paint: aion.scene.Paint) -> bool { paint.art.any({ piece => piece.
 
 fn Skins.walls(skins: Skins, paint: aion.scene.Paint) -> u64 { if is_skinned(paint) { skins.each.len() } else { 1 } }
 
-fn Look.wear(mut look: Look, made: [aion.vk.Pipeline]) { for i in 0..made.len { look.pipelines[i].raw = made[i] } }
+fn Look.wear(mut look: Look, made: [aion.vk.Pipeline]) {
+    let (paints, faces) = (look.pipelines.len_linear(), look.packs.faces.len_linear())
+    for i in 0..paints { look.pipelines[i].raw = made[i] }
+    for i in 0..faces { look.packs.faces[i].raw = made[paints + i] }
+    for i in 0..look.packs.kernels.len_linear() { look.packs.kernels[i].raw = made[paints + faces + i] }
+}
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
-    let Look { live, ink, troupe, company, pipelines, front, layout, walls, tables, pool, glasses, pictures, once, depths, overlay, .. } = look
+    let Look { live, ink, troupe, company, pipelines, packs, sieve, front, layout, walls, tables, pool, glasses, pictures, once, depths, overlay, .. } = look
     live.release(gpu)
     ink.release(gpu)
     troupe.drain_with() { move each => each.release(gpu) }
     company.drain_with() { move each => each.release(gpu) }
     pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
+    packs.release(gpu)
+    sieve.drain_with() { move each => each.release(gpu) }
     front.drain_with() { move each => each.release(gpu) }
     layout.release(gpu)
     walls.release(gpu)
@@ -601,6 +671,7 @@ fn Look.widest(look: Look) -> u64 {
 
 fn Look.table(look: Look, mut gpu: Gpu, numbers: Mapped) needs { Live } {
     for bound in look.bounds { gpu.bind_numbers(look.table, bound.slot, numbers, bound.bytes) }
+    for each in look.sieve.view_linear() { each.numbered(mut gpu, numbers) }
 }
 
 fn Look.enlist(look: Look, mut gpu: Gpu, store: Store) needs { Live } {
@@ -634,6 +705,40 @@ fn Look.pose(mut look: Look, mut gpu: Gpu, store: Store, frame: aion.scene.Frame
     if moved { look.enlist(mut gpu, store) }
     moved
 }
+
+fn Look.sift(mut look: Look, mut gpu: Gpu, meshes: Vec<Drawn>, frame: aion.scene.Frame) -> bool needs { Live } fails { aion.vk.Refused, Error } {
+    if look.sieve.is_empty_linear() { return false }
+    look.sieve[0].begin()
+    for i in 0..frame.draws.len() {
+        let draw = frame.draws[i]
+        let .Moved { mesh, count } = draw.part else { continue }
+        if look.packs.of[draw.paint.to_u64()].is_none() { continue }
+        look.sieve[0].offer(i, draw.paint, mesh, meshes[mesh.to_u64()], count, gpu.limits.alignment)
+    }
+    look.sieve[0].finish(mut gpu)?
+}
+
+fn Look.pack(look: Look, work: Recording, frame: aion.scene.Frame) needs { Live } {
+    if look.sieve.is_empty_linear() { return }
+    let sieve = look.sieve.view_linear()[0]
+    if sieve.batches.is_empty() { return }
+    for batch in sieve.batches {
+        let draw = frame.draws[batch.draw]
+        let .Some((_, kernel)) = look.packs.of[draw.paint.to_u64()] else { continue }
+        let rows = look.brushes[draw.paint.to_u64()].rows
+        let places: [u32; 9] = [0; 9]
+        for k in 0..rows.len() {
+            let .Some(bound) = rows[k].bound else { continue }
+            let .Some(at) = sieve.blocks.find_index({ block => block.slot == look.bounds[bound].slot }) else { continue }
+            places[at] = look.berths[frame.blocks[draw.blocks.start + k].to_u64()].at.to_u32()
+        }
+        places[sieve.blocks.len()] = batch.lot
+        sieve.pack(work, look.packs.kernels.view_linear()[kernel], batch, places[0..sieve.blocks.len() + 1])
+    }
+    sieve.settle(work)
+}
+
+fn Look.batch(look: Look, draw: u64) -> Option<Batch> { if look.sieve.is_empty_linear() { .None } else { look.sieve.view_linear()[0].batch(draw) } }
 
 fn Look.divide(mut look: Look, frame: aion.scene.Frame) {
     look.runs.clear()
@@ -863,6 +968,7 @@ fn Look.draw(
     frame: aion.scene.Frame,
     target: Canvas,
 ) -> Recording needs { Live } {
+    look.pack(work, frame)
     let smoothed = false
     for i in 0..look.passes.len() {
         let pass = look.passes[i]
@@ -908,10 +1014,14 @@ fn Look.draw(
         let area = below(extent, 0)
         let on = work.begin(look.layout, area, light, floor)
         on.view(upward(area))
-        for draw in look.runs[i].of(frame.draws) {
+        for d in look.runs[i].start..look.runs[i].start + look.runs[i].count {
+            let draw = frame.draws[d]
             if !draws_any(draw.part, meshes) { continue }
-            on.use(look.pipelines.view_linear()[draw.paint.to_u64()])
-            look.paint(mut on, shelf, meshes, frame, draw)
+            let batch = look.batch(d)
+            if batch.is_some() && look.packs.of[draw.paint.to_u64()] is .Some((face, _)) { on.use(look.packs.faces.view_linear()[face]) } else {
+                on.use(look.pipelines.view_linear()[draw.paint.to_u64()])
+            }
+            look.paint(mut on, shelf, meshes, frame, draw, batch)
         }
         work = on.end()
         if look.settles[i] && pass.depths is .Some(k) {
@@ -984,7 +1094,7 @@ fn Look.show(
     on.view(upward(area))
     if direct { on.use(look.front.view_linear()[at].face) } else { on.use(look.pipelines.view_linear()[paint]) }
     if bound is .Some(at) { on.place(at, look.signal.to_u32()) }
-    for draw in look.runs[look.brushes[paint].pass].of(frame.draws) { look.paint(mut on, shelf, meshes, frame, draw) }
+    for draw in look.runs[look.brushes[paint].pass].of(frame.draws) { look.paint(mut on, shelf, meshes, frame, draw, .None) }
     on.end()
 }
 
@@ -1051,6 +1161,7 @@ fn Look.paint(
     meshes: Vec<Drawn>,
     frame: aion.scene.Frame,
     draw: aion.scene.Draw,
+    batch: Option<Batch>,
 ) needs { Live } {
     let paint = draw.paint.to_u64()
     let brush = look.brushes[paint]
@@ -1077,7 +1188,7 @@ fn Look.paint(
             on.stream(1, shelf.places, 0)
             look.stand(brush, mut on, shelf, meshes[mesh.to_u64()], places)
         }
-        .Moved { mesh, count } => look.stand(brush, mut on, shelf, meshes[mesh.to_u64()], aion.scene.Span { start: 0, count }),
+        .Moved { mesh, count } => look.stand(brush, mut on, shelf, meshes[mesh.to_u64()], aion.scene.Span { start: 0, count }, batch),
         .Bent { mesh, figures } => {
             on.stream(1, look.troupe.view_linear()[0].figures.raw, 0)
             look.stand(brush, mut on, shelf, meshes[mesh.to_u64()], figures)
@@ -1089,11 +1200,11 @@ fn Look.paint(
     }
 }
 
-fn Look.stand(look: Look, brush: Brush, mut on: Pass, shelf: Shelf, shape: Drawn, crowd: aion.scene.Span) needs { Live } {
+fn Look.stand(look: Look, brush: Brush, mut on: Pass, shelf: Shelf, shape: Drawn, crowd: aion.scene.Span, batch: Option<Batch> = .None) needs { Live } {
     let still = shelf.stores[shape.store].buffer.raw
     on.stream(0, look.corners(shape, still), shape.vertices)
     if shape.influences is .Some(at) { on.stream(2, still, at) }
     on.indices(still)
     if brush.hides { on.hide_back(!shape.open) }
-    on.draw_crowd(shape.count, shape.indices, crowd)
+    if batch is .Some(packed) { look.sieve.view_linear()[0].draw(mut on, packed) } else { on.draw_crowd(shape.count, shape.indices, crowd) }
 }

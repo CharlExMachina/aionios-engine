@@ -39,7 +39,9 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | --- | --- |
 | `vertex_index: u32`, `instance_index: u32` | The vertex and instance number |
 | `position: simd<f32, 4>` in a fragment | The pixel centre. WebGL counts the second lane from the bottom |
-| `thread`, `grid: simd<u32, 4>` in a kernel | The thread and grid size in the first two lanes |
+| `thread`, `grid: simd<u32, 4>` in a Metal kernel | The thread and grid size in the first two lanes |
+| `group_index`, `member_index: u32` in a Vulkan kernel | Which group of 64 runs, and which of the 64 this one is |
+| `mut found: [u32; 64]` in a Vulkan kernel | Numbers that one group shares while it runs. `shade.meet()` waits until all 64 have come that far, and then each sees what the others wrote |
 | A struct with `@derive(Copy, shade.Varying)` | The values the vertex stage hands over. It needs a `position` field |
 | A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
 | A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out for Vulkan and WebGL |
@@ -47,7 +49,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on Metal, on Vulkan and in a browser with `WEBGL_provoking_vertex`. In a browser without it the last corner counts, so give all three corners the same value. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
-A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. For Metal the namespace is `yard.snow.fall_place.sifted_2`. It holds a third function, `seen_vertex`, which writes down which models are in view, and the other two can take their models from the list that [sift.blood](../pkg/shaders/sift.blood) makes of them. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps. An error in the function names its own file and line.
+A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. For Metal the namespace is `yard.snow.fall_place.sifted_2`. It holds a third function, `seen_vertex`, which writes down which models are in view, and the other two can take their models from the list that [sift.blood](../pkg/shaders/sift.blood) makes of them. For Vulkan there is a second namespace, `yard.snow.fall_place.packed_2`. Its kernel `pack_kernel` writes that list and one draw for each 2,048 models, and its two vertex functions take their models from the list. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps. An error in the function names its own file and line.
 
 ## Types and words
 
@@ -115,7 +117,7 @@ SwiftShader, which draws for Chromium there, runs both sides of every other `if`
 | Metal | A namespace | The slot is the buffer, texture or sampler index. [`aion.shade.APART`](Metal.md#pictures-that-repeat) before the text keeps the triangles of a draw apart |
 | WebGL 2 | An entry point | Texture and block uniforms are named `art_` and `glow_block`. Slices of structs are vertex attributes in field order, and `[u8; 4]` is an integer attribute. WebGL has no storage buffers, so a `[simd<f32, 4>]` or `[simd<u32, 4>]` is a picture named after its slot, such as `list_6`, with 2,048 rows of the list side by side in each of its lines. A shader reads it at any place, as elsewhere. A struct carries its whole namespace, because both stages have to declare a block alike. A canvas shows its last row at the top, and a picture that a later pass reads has its first row there, so a vertex function has a translation for each |
 | WebGPU | An entry point | Textures only, in group 0 |
-| Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order. A `[simd<f32, 4>]` or `[simd<u32, 4>]` is a storage buffer in set 1 at its slot, which a shader reads at any place |
+| Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order. A `[simd<f32, 4>]` or `[simd<u32, 4>]` is a storage buffer in set 1 at its slot, which a shader reads at any place. In a kernel a `[u32]` is one too, and `mut` lets the kernel write it |
 
 ## How a build gets them
 

@@ -69,6 +69,7 @@ struct Drawn {
     plain: bool
     open: bool
     live: bool
+    ball: [f32; 4]
 }
 
 @derive(Copy)
@@ -90,12 +91,24 @@ struct Sweep {
     groups: aion.scene.Span
 }
 
+linear struct Mover {
+    crowd: Pipeline
+    plain: Pipeline
+    packed: Vec<Packed>
+}
+
+linear struct Packed {
+    crowd: Pipeline
+    plain: Pipeline
+    kernel: Pipeline
+}
+
 linear struct Pipelines {
     sprite: Pipeline
     model: Pipeline
     crowd: Pipeline
     plain: Pipeline
-    movers: Vec<Pipeline>
+    movers: Vec<Mover>
     layout: Layout
     art: SetLayout
     pose: SetLayout
@@ -117,6 +130,7 @@ linear struct Scene {
     art: Vec<aion.vk.DescriptorSet>
     pose: aion.vk.DescriptorSet
     pipelines: Pipelines
+    sieve: Vec<Sieve>
     look: Vec<Look>
     script: Script
     reel: Reel
@@ -295,7 +309,7 @@ fn Gpu.bind_numbers(mut gpu: Gpu, set: aion.vk.DescriptorSet, slot: u64, numbers
     }], [])
 }
 
-fn Gpu.pipelines(mut gpu: Gpu, movers: u64) -> Pipelines needs { Live } fails { aion.vk.Refused } {
+fn Gpu.pipelines(mut gpu: Gpu, movers: u64, sieve: Vec<Sieve>) -> Pipelines needs { Live } fails { aion.vk.Refused } {
     let art = gpu.set_layout(bindings([aion.shaders.scene.ART], aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, aion.vk.ShaderStageFlags.FRAGMENT))?
     errdefer art.release(gpu)
     let pose = gpu.set_layout(bindings([aion.shaders.scene.BONE], aion.vk.DescriptorType.STORAGE_BUFFER, aion.vk.ShaderStageFlags.VERTEX))?
@@ -304,12 +318,16 @@ fn Gpu.pipelines(mut gpu: Gpu, movers: u64) -> Pipelines needs { Live } fails { 
         stage_flags: aion.vk.ShaderStageFlags.VERTEX
         size: NUMBER_WORDS.to_u32() * 4
     })?
-    let waiting: Vec<Pipeline> = Vec.new_linear()
-    for _ in 0..movers * 2 { waiting.push_linear(layout.blank()) }
+    let waiting: Vec<Mover> = Vec.new_linear()
+    for _ in 0..movers {
+        let packed: Vec<Packed> = Vec.new_linear()
+        for each in sieve.view_linear() { packed.push_linear(Packed { crowd: layout.blank(), plain: layout.blank(), kernel: each.layout.blank() }) }
+        waiting.push_linear(Mover { crowd: layout.blank(), plain: layout.blank(), packed })
+    }
     Pipelines { sprite: layout.blank(), model: layout.blank(), crowd: layout.blank(), plain: layout.blank(), movers: waiting, layout, art, pose }
 }
 
-fn Pipelines.recipes(pipelines: Pipelines, assets: aion.scene.Assets, samples: u32) -> Vec<Recipe> needs { aion.shade.Shaders } fails { Error } {
+fn Pipelines.recipes(pipelines: Pipelines, assets: aion.scene.Assets, samples: u32, sieve: Vec<Sieve>) -> Vec<Recipe> needs { aion.shade.Shaders } fails { Error } {
     let layout = pipelines.layout.raw
     let dressed = assets.look.is_some()
     let four = aion.vk.Format.R32G32B32A32_SFLOAT
@@ -317,7 +335,7 @@ fn Pipelines.recipes(pipelines: Pipelines, assets: aion.scene.Assets, samples: u
         layout
         vertex: module("aion.shaders.vulkan.sprite_vertex")?
         fragment: module("aion.shaders.scene.sprite_fragment")?
-        raster: Raster {
+        raster: .Some(Raster {
             inputs: [stream(0, SPRITE_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE)]
             attributes: [attribute(0, 0, four, 0), attribute(1, 0, four, 16), attribute(2, 0, four, 32)]
             constants: []
@@ -326,19 +344,24 @@ fn Pipelines.recipes(pipelines: Pipelines, assets: aion.scene.Assets, samples: u
             blend: .Normal
             samples: if dressed { aion.vk.SampleCountFlags.COUNT_1 } else { grid(samples) }
             format: COLOR_FORMAT
-        }
+        })
     }
     if dressed { return [sprite] }
-    let recipes = [
+    let recipes: Vec<Recipe> = [
         sprite,
         model(layout, "aion.shaders.scene.model_vertex", "aion.shaders.scene.model_fragment", samples, listed_streams().to_vec(), listed())?,
         model(layout, "aion.shaders.scene.crowd_vertex", "aion.shaders.scene.model_fragment", samples, standing().to_vec(), placed().to_vec())?,
         model(layout, "aion.shaders.scene.plain_vertex", "aion.shaders.scene.plain_fragment", samples, standing().to_vec(), placed().to_vec())?,
     ]
+    let faces = [("crowd_vertex", "aion.shaders.scene.model_fragment"), ("plain_vertex", "aion.shaders.scene.plain_fragment")]
     for mover in assets.movers {
-        for (vertex, fragment) in [("crowd_vertex", "aion.shaders.scene.model_fragment"), ("plain_vertex", "aion.shaders.scene.plain_fragment")] {
-            recipes.push(model(layout, "${mover.shaders()}.$vertex", fragment, samples, [stream(0, VERTEX_BYTES.to_u32(), aion.vk.VertexInputRate.VERTEX)], corners().to_vec())?)
-        }
+        let space = mover.shaders()
+        for (vertex, fragment) in faces { recipes.push(model(layout, "$space.$vertex", fragment, samples, [standing()[0]], corners().to_vec())?) }
+        let (.Some(packed), false) = (aion.shade.packed(space), sieve.is_empty_linear()) else { continue }
+        let cells = corners().to_vec()
+        cells.push(picked_corner())
+        for (vertex, fragment) in faces { recipes.push(model(layout, "$packed.$vertex", fragment, samples, [standing()[0], picked_stream()], cells.clone())?) }
+        recipes.push(Recipe { layout: sieve.view_linear()[0].layout.raw, vertex: module("$packed.pack_kernel")?, fragment: [], raster: .None })
     }
     recipes
 }
@@ -404,7 +427,7 @@ fn model(
         layout
         vertex: module(vertex)?
         fragment: module(fragment)?
-        raster: Raster {
+        raster: .Some(Raster {
             inputs
             attributes
             constants: []
@@ -414,7 +437,7 @@ fn model(
             blend: .Off
             samples: grid(samples)
             format: COLOR_FORMAT
-        }
+        })
     }
 }
 
@@ -424,7 +447,18 @@ fn Pipelines.wear(mut pipelines: Pipelines, made: [aion.vk.Pipeline]) {
     pipelines.model.raw = made[1]
     pipelines.crowd.raw = made[2]
     pipelines.plain.raw = made[3]
-    for i in 4..made.len { pipelines.movers[i - 4].raw = made[i] }
+    let next: u64 = 4
+    for i in 0..pipelines.movers.len_linear() {
+        pipelines.movers[i].crowd.raw = made[next]
+        pipelines.movers[i].plain.raw = made[next + 1]
+        next += 2
+        for k in 0..pipelines.movers.view_linear()[i].packed.len_linear() {
+            pipelines.movers[i].packed[k].crowd.raw = made[next]
+            pipelines.movers[i].packed[k].plain.raw = made[next + 1]
+            pipelines.movers[i].packed[k].kernel.raw = made[next + 2]
+            next += 3
+        }
+    }
 }
 
 fn Pipelines.release(move pipelines: Pipelines, gpu: Gpu) needs { Live } {
@@ -437,6 +471,18 @@ fn Pipelines.release(move pipelines: Pipelines, gpu: Gpu) needs { Live } {
     layout.release(gpu)
     art.release(gpu)
     pose.release(gpu)
+}
+
+fn Mover.release(move mover: Mover, gpu: Gpu) needs { Live } {
+    let Mover { crowd, plain, packed } = mover
+    crowd.release(gpu)
+    plain.release(gpu)
+    packed.drain_with() { move each =>
+        let Packed { crowd, plain, kernel } = each
+        crowd.release(gpu)
+        plain.release(gpu)
+        kernel.release(gpu)
+    }
 }
 
 struct Plan {
@@ -486,6 +532,7 @@ fn Plan.lay(mut plan: Plan, meshes: [aion.scene.Mesh], store: u64, blank: u64) {
             plain: meshes[i].texture.is_none()
             open: meshes[i].open
             live: meshes[i].live
+            ball: aion.scene.ball(meshes[i].vertices)
         })
     }
 }
@@ -514,11 +561,15 @@ fn Gpu.scene(
     stores.push_linear(gpu.store(plan.geometry, reaches(gpu.memory))?)
     let images: Vec<Image> = Vec.new_linear()
     errdefer release_images(images, gpu)
-    let pipelines = gpu.pipelines(if assets.look.is_some() { 0 } else { assets.movers.len() })?
+    let movers = if assets.look.is_some() { 0 } else { assets.movers.len() }
+    let sieve: Vec<Sieve> = Vec.new_linear()
+    errdefer sieve.drain_with() { move each => each.release(gpu) }
+    if movers > 0 && gpu.limits.lists > 0 { sieve.push_linear(gpu.sieve([], NUMBER_WORDS.to_u32() * 4)?) }
+    let pipelines = gpu.pipelines(movers, sieve)?
     errdefer pipelines.release(gpu)
     let halver = gpu.halver()?
     defer halver.release(gpu)
-    let recipes = pipelines.recipes(assets, samples)?
+    let recipes = pipelines.recipes(assets, samples, sieve)?
     let own = recipes.len()
     recipes.push(halver.brush.recipe(PRINT.format)?)
     let look: Vec<Look> = Vec.new_linear()
@@ -586,6 +637,7 @@ fn Gpu.scene(
         art
         pose
         pipelines
+        sieve
         look
         script: Script { draws: [], blocks: [], after: [] }
         reel
@@ -626,7 +678,7 @@ fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
 }
 
 fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
-    let Scene { stores, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
+    let Scene { stores, poses, sprites, places, numbers, images, sampler, pool, pipelines, sieve, look, reel, .. } = scene
     reel.release(gpu)
     look.drain_with() { move each => each.release(gpu) }
     release_stores(stores, gpu)
@@ -638,6 +690,7 @@ fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
     sampler.release(gpu)
     pool.release(gpu)
     pipelines.release(gpu)
+    sieve.drain_with() { move each => each.release(gpu) }
 }
 
 fn size(bytes: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(bytes) }
@@ -747,7 +800,17 @@ fn Scene.upload(
     }
     Upload.joints(scene.numbers.room(0, joints), frame.joints, size(joints))
     if scene.geometry.is_posed() { scene.pose_models(mut gpu, runner, frame)? }
+    if !scene.sieve.is_empty_linear() { scene.sift(mut gpu, frame)? }
     .None
+}
+
+fn Scene.sift(mut scene: Scene, mut gpu: Gpu, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused, Error } {
+    scene.sieve[0].begin()
+    for i in 0..frame.herds.len() {
+        let herd = frame.herds[i]
+        scene.sieve[0].offer(i, herd.mover, herd.mesh, scene.meshes[herd.mesh.to_u64()], herd.count, gpu.limits.alignment)
+    }
+    let _ = scene.sieve[0].finish(mut gpu)?
 }
 
 fn Scene.hides(scene: Scene, mesh: Drawn) -> bool { scene.cull_back && !mesh.open }
@@ -825,6 +888,7 @@ fn Scene.dress(
         scene.script.follow(frame)
     }
     if scene.look[0].pose(mut gpu, scene.stores.view_linear()[0], frame)? { scene.reel.current = false }
+    if scene.look[0].sift(mut gpu, scene.meshes, frame)? { scene.reel.current = false }
     scene.look.view_linear()[0].tell(frame, scene.numbers)
     scene.look[0].feed(gpu, frame)?
     for reshape in frame.reshapes { scene.look.view_linear()[0].reshape(scene.meshes[reshape.mesh.to_u64()], reshape.start, reshape.vertices.of(frame.vertices)) }
@@ -910,6 +974,7 @@ fn Scene.pass(
         for smoother in smoothers { work = smoother.lighten(mut gpu, work, target) }
         return scene.caption(mut gpu, work, frame, target)
     }
+    if !scene.sieve.is_empty_linear() { scene.pack(work, frame) }
     let color = aion.vk.ImageAspectFlags.COLOR
     if target.samples > 1 { work.barrier(target.color.raw, mips(color, 0, 1), FRESH, COLOR) }
     work.barrier(target.resolve.raw, mips(color, 0, 1), FRESH, COLOR)
@@ -1042,19 +1107,44 @@ fn Scene.crowds(scene: Scene, mut pass: Pass, frame: aion.scene.Frame) needs { L
 
 fn Scene.herds(scene: Scene, mut pass: Pass, frame: aion.scene.Frame) needs { Live } {
     if frame.herds.is_empty() { return }
-    for herd in frame.herds {
+    for i in 0..frame.herds.len() {
+        let herd = frame.herds[i]
         let mesh = scene.meshes[herd.mesh.to_u64()]
         if mesh.count == 0 { continue }
-        pass.use(scene.pipelines.movers.view_linear()[herd.mover.to_u64() * 2 + if mesh.plain { 1 } else { 0 }])
+        let batch: Option<Batch> = if scene.sieve.is_empty_linear() { .None } else { scene.sieve.view_linear()[0].batch(i) }
+        let mover = scene.pipelines.movers.view_linear()[herd.mover.to_u64()]
+        match (batch.is_some(), mesh.plain) {
+            (true, true) => pass.use(mover.packed.view_linear()[0].plain)
+            (true, false) => pass.use(mover.packed.view_linear()[0].crowd)
+            (false, true) => pass.use(mover.plain)
+            (false, false) => pass.use(mover.crowd)
+        }
         if !mesh.plain { pass.show(scene.art[mesh.texture]) }
         pass.hide_back(scene.hides(mesh))
-        let numbers: [u32; 32] = [0; 32]
-        for k in 0..4 { numbers[k] = frame.camera[k].to_bits() }
-        let rows = herd.rows.of(frame.rows)
-        for k in 0..rows.len() * 4 { numbers[4 + k] = rows[k / 4][k % 4].to_bits() }
-        pass.push(aion.vk.ShaderStageFlags.VERTEX, numbers)
+        pass.push(aion.vk.ShaderStageFlags.VERTEX, herd_numbers(frame, herd))
         pass.stream(0, scene.held(mesh), mesh.vertices)
         pass.indices(scene.held(mesh))
-        pass.draw_crowd(mesh.count, mesh.indices, aion.scene.Span { start: 0, count: herd.count })
+        if batch is .Some(packed) { scene.sieve.view_linear()[0].draw(mut pass, packed) } else {
+            pass.draw_crowd(mesh.count, mesh.indices, aion.scene.Span { start: 0, count: herd.count })
+        }
     }
+}
+
+fn Scene.pack(scene: Scene, work: Recording, frame: aion.scene.Frame) needs { Live } {
+    let sieve = scene.sieve.view_linear()[0]
+    if sieve.batches.is_empty() { return }
+    for batch in sieve.batches {
+        let herd = frame.herds[batch.draw]
+        work.raw.push_constants(sieve.layout.raw, KERNEL, 0, herd_numbers(frame, herd))
+        sieve.pack(work, scene.pipelines.movers.view_linear()[herd.mover.to_u64()].packed.view_linear()[0].kernel, batch, [batch.lot])
+    }
+    sieve.settle(work)
+}
+
+fn herd_numbers(frame: aion.scene.Frame, herd: aion.scene.Herd) -> [u32; 32] {
+    let numbers: [u32; 32] = [0; 32]
+    for k in 0..4 { numbers[k] = frame.camera[k].to_bits() }
+    let rows = herd.rows.of(frame.rows)
+    for k in 0..rows.len() * 4 { numbers[4 + k] = rows[k / 4][k % 4].to_bits() }
+    numbers
 }
