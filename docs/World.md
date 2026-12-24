@@ -121,6 +121,30 @@ Triangles are seen from the front, where their corners run counter-clockwise, an
 
 Draw the forms in the same order in every picture, and each model of a form at the same position in its list. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again.
 
+## A shader of your own
+
+A form can bring its own shader for its surface. The world still gives it the sun, the shadows, the sky, the lamps, the fog and its place in the picture.
+
+```blood
+let form = aion.world.ball(aion.world.Stuff {})
+form.shader = "fox.fur"
+```
+
+The name is the namespace of a [shader file](Shaders.md) in a folder that the project lists under [`look.shaders`](Game.md#a-look-of-the-games-own). The file holds one function, `lit_fragment`. This one gives a surface its own colour and roughness and lets it glow at its edge:
+
+```blood
+namespace fox.fur
+
+pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> simd<f32, 4> {
+    let p = aion.world.light.skin(v, room)
+    let s = aion.world.light.surface(shade.xyz(p.normal), shade.xyz(p.view), shade.xyz(p.color), 0.8, 0.0, p.bend)
+    let edge = (1.0 - s.facing).pow(3.0)
+    aion.world.light.finished(p, s, shade.xyz(p.color) * edge, room)
+}
+```
+
+`skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 21 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`.
+
 ## Shadows
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three smaller maps in every picture. A model that has stood still for 60 pictures joins the others when its map is next cast.
