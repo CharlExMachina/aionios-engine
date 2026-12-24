@@ -209,7 +209,7 @@ fn stand(p: Point, middle: simd<f32, 4>, turn: simd<f32, 4>, tint: simd<f32, 4>,
     let world = middle + turned(turn, shade.unpack3(p.position))
     Seen {
         position: air.clip.apply(shade.with_w(world, 1.0))
-        normal: shade.pack3(turned(turn, shade.unpack3(p.normal)))
+        normal: shade.pack3(shade.normalize(turned(turn, shade.unpack3(p.normal))))
         color: shade.pack3(painted(p.tint) * tint)
         uv: shade.unpack2(p.uv)
         kind: if mark < KINDS { mark } else { 0 }
@@ -419,7 +419,6 @@ pub fn misted(c: simd<f32, 4>, world: simd<f32, 4>, view: simd<f32, 4>, distance
 }
 
 const LIFT: f32 = 0.6
-const ROUND: f32 = 0.5
 const STEEP: f32 = 10.0
 
 @derive(Copy)
@@ -431,12 +430,14 @@ pub struct Spot {
     pub step: f32
 }
 
-pub fn spot(world: simd<f32, 4>, normal: simd<f32, 4>, face: simd<f32, 4>, radius: f32, air: Air) -> Spot {
+pub fn sunk(normal: simd<f32, 4>, radius: f32) -> f32 { (radius * (1.0 / shade.dot(normal, normal).sqrt() - 1.0)).max(0.0) }
+
+pub fn spot(world: simd<f32, 4>, normal: simd<f32, 4>, radius: f32, sunk: f32, air: Air) -> Spot {
     let x = shade.xyz(air.across)
     let y = shade.xyz(air.along)
     let z = shade.xyz(air.sun)
-    let stray = (shade.dot(normal, z) - shade.dot(face, z)).max(0.0)
-    let lifted = world + normal * (stray * (radius * ROUND).min(LIFT * air.nooks.lane(2)))
+    let grazed = shade.saturate1(2.0 - shade.dot(normal, z) / (2.0 * (2.0 * sunk / radius).sqrt() + 0.000001))
+    let lifted = world + normal * (grazed * sunk.min(LIFT * air.nooks.lane(2)))
     let at = shade.vec3(shade.dot(lifted, x), shade.dot(lifted, y), shade.dot(lifted, z))
     let eye = shade.xyz(air.eye)
     let from = shade.vec3(shade.dot(eye, x), shade.dot(eye, y), shade.dot(eye, z))
@@ -499,7 +500,7 @@ pub fn sunlit(map: shade.Relief, nearer: shade.Sampler, t: Target, cells: f32) -
 
 pub fn sun_reaches(p: Skin, room: Room) -> f32 {
     if shade.dot(shade.xyz(p.normal), shade.xyz(room.air.sun)) <= 0.0 { return 0.0 }
-    let s = spot(shade.xyz(p.world), shade.xyz(p.normal), shade.xyz(p.face), p.radius, room.air)
+    let s = spot(shade.xyz(p.world), shade.xyz(p.normal), p.radius, p.sunk, room.air)
     let fine = STANDING_CELLS.to_f32()
     let coarse = MOVING_FAR_CELLS.to_f32()
     let sun = 0.0
@@ -554,11 +555,11 @@ pub struct Skin {
     pub position: simd<f32, 4>
     pub world: simd<f32, 4>
     pub normal: simd<f32, 4>
-    pub face: simd<f32, 4>
     pub view: simd<f32, 4>
     pub color: simd<f32, 4>
     pub distance: f32
     pub radius: f32
+    pub sunk: f32
     pub bend: f32
 }
 
@@ -567,7 +568,8 @@ pub fn skin(v: Seen, room: Room) -> Skin {
     let world = shade.xyz(room.air.eye) - to_eye
     let distance = shade.dot(to_eye, to_eye).sqrt()
     let view = to_eye / distance
-    let given = shade.normalize(shade.unpack3(v.normal))
+    let own = shade.unpack3(v.normal)
+    let given = shade.normalize(own)
     let across = shade.dfdx(world)
     let down = shade.dfdy(world)
     let flat = shade.normalize(shade.cross(down, across))
@@ -575,16 +577,16 @@ pub fn skin(v: Seen, room: Room) -> Skin {
     let normal = if shade.dot(given, face) < 0.0 { -given } else { given }
     let wide = shade.dfdx(normal)
     let high = shade.dfdy(normal)
-    let turn = shade.dot(wide, wide) + shade.dot(high, high)
+    let turn = (shade.dot(wide, wide) + shade.dot(high, high)).max(0.000000000001)
     Skin {
         position: v.position
         world: shade.with_w(world, 1.0)
         normal: shade.with_w(normal, 0.0)
-        face: shade.with_w(face, 0.0)
         view: shade.with_w(view, 0.0)
         color: shade.with_w(shade.unpack3(v.color) * linear_light(shade.xyz(room.art.sample(room.sharp, v.uv))), 1.0)
         distance
-        radius: ((shade.dot(across, across) + shade.dot(down, down)) / turn.max(0.000000000001)).sqrt()
+        radius: ((shade.dot(across, across) + shade.dot(down, down)) / turn).sqrt()
+        sunk: sunk(own, (shade.dot(across, wide) + shade.dot(down, high)) / turn)
         bend: (0.5 * turn).min(0.18)
     }
 }
@@ -801,13 +803,26 @@ pub fn deep_fragment(
     if c.lane(3) > 1.0 || air.blur.lane(3) > 0.0 { own = depth.read(shade.to_uvec2(at)).lane(0) }
     if c.lane(3) > 1.0 && air.nooks.lane(3) > 0.0 { all = all * (1.0 - (c.lane(3) - 1.0) * (1.0 - unlit(at, c, own, picture, nooks, depth, soft, air))) }
     if air.blur.lane(3) > 0.0 {
-        let step = air.nooks.lane(0)
-        let around = shade.vec4(0.0, 0.0, 0.0, 0.0)
-        for k in 0u32..4 { around = around + haze.sample_level(soft, (at / step + AROUND[k] * 0.5) / haze.size(), 0.0) * 0.25 }
+        let around = spilled(at / air.nooks.lane(0), haze, soft)
         let share = shade.smoothstep(0.6, 2.4, spread(own, air).abs()).max(shade.saturate1(around.lane(3)))
         all = shade.mix(all, shade.xyz(around), share)
     }
     framed(all, v.uv, halo, soft, air, signal)
+}
+
+pub fn folded(c: simd<f32, 4>) -> simd<f32, 4> { c / (1.0 + highest(c)) }
+
+pub fn spilled(at: simd<f32, 2>, haze: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let base = shade.vec2((at.lane(0) - 0.5).floor(), (at.lane(1) - 0.5).floor())
+    let f = at - 0.5 - base
+    let low = (base - 0.5 + (2.0 - f) / (3.0 - f * 2.0)) / haze.size()
+    let high = (base + 1.5 + f / (f * 2.0 + 1.0)) / haze.size()
+    let near = (3.0 - f * 2.0) * 0.25
+    let far = 1.0 - near
+    let top = haze.sample_level(soft, low, 0.0) * near.lane(0) + haze.sample_level(soft, shade.vec2(high.lane(0), low.lane(1)), 0.0) * far.lane(0)
+    let under = haze.sample_level(soft, shade.vec2(low.lane(0), high.lane(1)), 0.0) * near.lane(0) + haze.sample_level(soft, high, 0.0) * far.lane(0)
+    let all = top * near.lane(1) + under * far.lane(1)
+    shade.with_w(shade.xyz(all) / (1.0 - highest(all).min(0.999)), all.lane(3))
 }
 
 fn spread(depth: f32, air: Air) -> f32 { ((air.blur.lane(0) - depth) * air.blur.lane(1)).clamp(-air.blur.lane(2), air.blur.lane(2)) }
@@ -854,7 +869,7 @@ pub fn smear_fragment(position: simd<f32, 4>, picture: shade.Texture, soft: shad
         if c.lane(3) < -0.5 { before += share }
         way = shade.vec2(way.lane(0) * -0.9847135 + way.lane(1) * 0.1741819, way.lane(0) * -0.1741819 - way.lane(1) * 0.9847135)
     }
-    shade.with_w(all / weight, before * 2.0 / TURNS.to_f32())
+    shade.with_w(folded(all / weight), before * 2.0 / TURNS.to_f32())
 }
 
 fn framed(c: simd<f32, 4>, uv: simd<f32, 2>, halo: shade.Texture, soft: shade.Sampler, air: Air, signal: aion.shaders.present.Signal) -> simd<f32, 4> {
