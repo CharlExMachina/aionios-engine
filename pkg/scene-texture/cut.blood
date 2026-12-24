@@ -4,11 +4,40 @@ const STRIP_ROWS: u32 = 32
 const UNIT_ROWS: u32 = 8
 
 struct Cut {
+    size: (u32, u32)
+    rows: u32
+    parts: Vec<(u64, u64)>
+    scan: Option<Scan>
+}
+
+struct Scan {
     head: Vec<u8>
     tall: u64
-    size: (u32, u32)
     marks: u64
-    parts: Vec<(u64, u64)>
+}
+
+fn Cut.of(texture: aion.scene.Texture) -> Option<Cut> {
+    match texture {
+        .Png(_) => .None,
+        .Jpeg(bytes) => Cut.scanned(bytes),
+        .Webp(_) => Cut.stacked(texture.strips()),
+    }
+}
+
+fn Cut.stacked(strips: Vec<aion.scene.Texture>) -> Option<Cut> {
+    let (size, parts): ((u32, u32), Vec<(u64, u64)>) = ((0, 0), [])
+    let at: u64 = 0
+    for strip in strips {
+        let (file, _) = encoded(strip)
+        let .Ok(header) = try image.inspect(file, CAPS) else { return .None }
+        if parts.is_empty() { size = (header.w, header.h) }
+        if (header.w, header.h) != size { return .None }
+        parts.push((at, at + file.len()))
+        at += file.len()
+    }
+    let whole = (size.0, size.1 * parts.len().to_u32())
+    if parts.len() < 2 || size.1 <= SIDE || !halves_evenly(whole) { return .None }
+    .Some(Cut { size: whole, rows: size.1, parts, scan: .None })
 }
 
 fn pair(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() << 8 | bytes[at + 1].to_u32() }
@@ -31,7 +60,7 @@ fn restart(bytes: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-fn Cut.of(bytes: [u8]) -> Option<Cut> {
+fn Cut.scanned(bytes: [u8]) -> Option<Cut> {
     let (at, interval, tall, wide): (u64, u32, u64, u32) = (2, 0, 0, 0)
     let size: (u32, u32) = (0, 0)
     while at + 4 <= bytes.len() && bytes[at] == 0xff {
@@ -58,33 +87,44 @@ fn Cut.of(bytes: [u8]) -> Option<Cut> {
     let across = (size.0 + wide - 1) / wide
     if across % interval != 0 { return .None }
     let from = at + 2 + pair(bytes, at + 2).to_u64()
-    let cut = Cut { head: bytes[0..from].to_vec(), tall, size, marks: (across / interval * (STRIP_ROWS / UNIT_ROWS)).to_u64(), parts: [] }
-    cut.divide(bytes, from)
+    let marks = (across / interval * (STRIP_ROWS / UNIT_ROWS)).to_u64()
+    let scan = Scan { head: bytes[0..from].to_vec(), tall, marks }
+    let cut = Cut { size, rows: STRIP_ROWS, parts: divided(bytes, from, marks), scan: .Some(scan) }
     if cut.parts.len() == (size.1 / STRIP_ROWS).to_u64() { .Some(cut) } else { .None }
 }
 
-fn Cut.divide(mut cut: Cut, bytes: [u8], from: u64) {
+fn divided(bytes: [u8], from: u64, marks: u64) -> Vec<(u64, u64)> {
     let (begun, at, passed) = (from, from, 0u64)
+    let parts: Vec<(u64, u64)> = []
     while restart(bytes, at) is .Some(mark) {
         at = mark + 2
         passed += 1
-        if passed % cut.marks != 0 { continue }
-        cut.parts.push((begun, mark))
+        if passed % marks != 0 { continue }
+        parts.push((begun, mark))
         begun = at
     }
-    cut.parts.push((begun, bytes.len()))
+    parts.push((begun, bytes.len()))
+    parts
 }
 
-fn Cut.piece(cut: Cut, bytes: [u8], part: u64) -> Vec<u8> {
+fn Cut.open(cut: Cut, index: u64, texture: aion.scene.Texture, part: u64, mut texels: Vec<u8>) fails { aion.scene.Error } {
     let (from, to) = cut.parts[part]
-    let piece = std.bytes.Bytes.with_capacity(cut.head.len() + to - from + 2)
-    piece.push_bytes(cut.head)
-    piece.push_bytes(bytes[from..to])
+    let (bytes, _) = encoded(texture)
+    match cut.scan {
+        .Some(scan) => decode(index, .Jpeg(scan.piece(bytes[from..to], part)), mut texels)?,
+        .None => decode(index, .Webp(bytes[from..to]), mut texels)?,
+    }
+}
+
+fn Scan.piece(scan: Scan, coded: [u8], part: u64) -> Vec<u8> {
+    let piece = std.bytes.Bytes.with_capacity(scan.head.len() + coded.len() + 2)
+    piece.push_bytes(scan.head)
+    piece.push_bytes(coded)
     piece.push_bytes([0xff, 0xd9])
     let whole = piece.into_vec()
-    whole[cut.tall] = 0
-    whole[cut.tall + 1] = STRIP_ROWS.to_u8()
-    let (at, early) = (cut.head.len(), (part * cut.marks % 8).to_u8())
+    whole[scan.tall] = 0
+    whole[scan.tall + 1] = STRIP_ROWS.to_u8()
+    let (at, early) = (scan.head.len(), (part * scan.marks % 8).to_u8())
     while early > 0 && restart(whole, at) is .Some(mark) {
         whole[mark + 1] = 0xd0 | (whole[mark + 1] + 8 - early) & 7
         at = mark + 2

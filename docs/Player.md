@@ -196,7 +196,8 @@ A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbco
 2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
 3. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
 4. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
-5. It becomes the game, with the same arguments byte for byte and the rest of the environment as it was. A starter that did not stay has the same process ID as the game. A starter that stays passes requests to end on to the game, and ends as the game does: with its exit code or by the same signal.
+5. It sets `BLOOD_THREADS` to the number of cores that the game may use, unless the environment already holds it. See [Workers on Linux](#workers-on-linux).
+6. It becomes the game, with the same arguments byte for byte and the rest of the environment as it was. A starter that did not stay has the same process ID as the game. A starter that stays passes requests to end on to the game, and ends as the game does: with its exit code or by the same signal.
 
 When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
 
@@ -226,6 +227,21 @@ The game also works when it is started directly. Then the system's own message i
 
 `blood test pkg/start pkg/starter` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
 
+#### Workers on Linux
+
+Work that is split over the cores, such as reading the pictures of a scene, runs on the workers of `PoolTasks`. Blood starts one for each processor that the system lists, and a core that runs two threads is listed twice. The second worker of a core adds little speed, because both share the core's arithmetic and caches, and it costs as much memory as the first.
+
+[The starter counts cores](../pkg/start/cores.blood). It takes the processors that the program may use from `/proc/self/status` and counts those that share a core once, by their `thread_siblings_list` in `/sys/devices/system/cpu`. When the system does not tell, the variable stays unset. Blood reads it when the first worker starts.
+
+| Whisker Crackers on a Ryzen 9 7950X, 1280 by 720, medians | 32 workers | 16 workers |
+| --- | --- | --- |
+| Start to first picture, empty driver cache, 14 runs | 57.7 ms | 55.3 ms |
+| Start to first picture, full driver cache, 14 runs | 41.2 ms | 41.9 ms |
+| Peak of resident memory, 8 runs | 113.6 MiB | 102.5 MiB |
+| Resident memory four seconds after the start, 8 runs | 76.8 MiB | 70.0 MiB |
+
+Moving [a crowd](#drawing-models) of a million birds takes 1.49 ms with 32 workers and 1.45 ms with 16. Checking a recording of the game takes 4.4 ms with 32 workers and 4.9 ms with 16.
+
 #### Freed memory on Linux
 
 The C library gives a freed block back to the system at once when the block came from `mmap`, and keeps it in the heap otherwise. A block of 128 KiB or more comes from `mmap` at first, but each time such a block is freed the limit rises to its size, up to 32 MiB. After the pictures of a scene are decoded, large blocks come from the heap, and the heap keeps their pages for as long as anything above them is in use.
@@ -247,7 +263,9 @@ Loading the graphics driver takes longer than anything else at the start and nee
 
 A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
 
-A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Give them to every large photo. Other pictures are decoded whole, several at the same time.
+A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Other pictures are decoded whole, several at the same time.
+
+A WebP picture has no such marks, so it comes in strips of its own. A `.Webp` texture may hold several WebP files, one directly after another, and is the picture that they make with the first file on top. The files have the same size, and the sides of the whole are powers of two. Every core decodes one of them, and a page hands each to the browser. Files that do not fit together are refused with a reason. A program outside the engine shows the first strip only. The two photos of Whisker Crackers in strips of 128 rows take 1.2% more bytes than whole ones. On a Ryzen 9 7950X the game's first picture comes 15 ms sooner with them, and the most memory that the start takes is 6 MiB lower. After loading the process holds 4 MiB more, because every thread that decodes keeps some of its heap. Give every large photo marks or strips.
 
 `Picture` tells the renderer the size of the next picture and whether it is packed, and `strip` hands over its rows until there are no more. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
 
