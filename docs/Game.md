@@ -101,6 +101,7 @@ let type = files.font({ font => try Type.read(font) }) ?? Type.own()
 ```
 
 - `draws_look` is true on macOS, on Linux and in a browser that has [what a look needs](Look.md). In any other browser the game shows a plain scene, and the player can read why in the settings window of the page.
+- `is_weak` is true where [the processor draws the picture](WebPlayer.md#a-computer-without-a-graphics-chip), which a browser on a computer without a graphics chip does. `draws_look` is then false. A game that wants to stay smooth there makes the same scene with fewer triangles.
 - The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
 - `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 

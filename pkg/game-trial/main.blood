@@ -6,39 +6,76 @@ priv const SPACE: aion.web.driver.Key = aion.web.driver.Key { code: "Space", tex
 priv const RESUME: aion.web.driver.Key = aion.web.driver.Key { code: "Enter", text: "" }
 priv const FEWER: aion.web.driver.Key = aion.web.driver.Key { code: "ArrowDown", text: "" }
 priv const STALLED: str = "Play interrupted"
+priv const LOST: str = "Graphics connection lost"
+priv const RESTORING: str = "Restoring the scene"
+priv const RESTORED: str = "Graphics restored"
 priv const UNHIT: str = ">Hits 0<"
 priv const FULL: str = ">100,000 birds<"
 
+priv fn is_lost(page: str) -> bool { page.contains(LOST) || page.contains(RESTORING) || page.contains(RESTORED) }
+
+priv fn recover(mut b: aion.web.driver.Browser) -> bool needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
+    let lost = false
+    b.watch({ page => lost = is_lost(page); true })?
+    if !lost { return false }
+    b.until(RESTORED)?
+    b.click("resume")?
+    b.watch({ page => !is_lost(page) })?
+    true
+}
+
 priv fn strike(mut b: aion.web.driver.Browser, key: aion.web.driver.Key, before: str) needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
     while b.shows(before)? {
+        let _ = recover(mut b)?
         b.press(RESUME)?
         b.press(key)?
-        b.watch({ page => page.contains(STALLED) || !page.contains(before) })?
+        b.watch({ page => page.contains(STALLED) || is_lost(page) || !page.contains(before) })?
     }
 }
 
-priv fn play(mut b: aion.web.driver.Browser, scene: str, display: aion.web.driver.Display, to: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { aion.web.driver.Refused, std.sys.IoError } {
-    b.visit("?scene=$scene")?
+priv struct Shot { name: str, sight: aion.web.driver.Sight, refused: Option<str> }
+
+priv fn Shot.line(s: Shot) -> str { "${s.name} ${s.sight.colors} colours${if s.refused is .Some(reason) { ", plain because: $reason" } else { "" }}" }
+
+priv fn play(mut b: aion.web.driver.Browser, name: str, display: aion.web.driver.Display, key: aion.web.driver.Key, before: str, to: str) -> Shot
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { aion.web.driver.Refused, std.sys.IoError }
+{
     b.until("aria-busy=\"false\"")?
-    b.expect(display)?
-    b.until(UNHIT)?
-    let _ = b.recorder()?
-    strike(mut b, SPACE, UNHIT)?
+    let refused = b.expect(display)?
+    b.until(before)?
+    strike(mut b, key, before)?
     let picture = b.picture()?
-    let count = aion.web.driver.colors(picture)?
-    std.sys.Fs.write("$to-$scene.png", picture)?
-    if count < 256 { fail aion.web.driver.Refused { reason: "scene $scene shows only $count colours" } }
-    count
+    while recover(mut b)? { picture = b.picture()? }
+    std.sys.Fs.write("$to.png", picture)?
+    if b.expect(display)? != refused { fail aion.web.driver.Refused { reason: "$name changed its answer to the display" } }
+    let sight = aion.web.driver.see(picture)?
+    if sight.colors < 256 { fail aion.web.driver.Refused { reason: "$name shows only ${sight.colors} colours" } }
+    Shot { name: name.clone(), sight, refused }
 }
 
-priv fn both(c: aion.web.driver.Chromium, site: str, display: aion.web.driver.Display, to: str) -> (u64, u64)
+priv fn alike(plain: [Shot], shots: [Shot]) fails { aion.web.driver.Refused } {
+    for i in 0..shots.len {
+        if shots[i].refused is .Some(reason) && !shots[i].sight.resembles(plain[i].sight) {
+            fail aion.web.driver.Refused { reason: "${shots[i].name} is not the plain picture after: $reason" }
+        }
+    }
+}
+
+priv fn scenes(c: aion.web.driver.Chromium, site: str, display: aion.web.driver.Display, to: str) -> Vec<Shot>
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { aion.web.driver.Refused, std.sys.IoError }
 {
     let b = c.open(site, display)?
     defer b.close()
     b.attach()?
-    (play(mut b, "cards", display, to)?, play(mut b, "models", display, to)?)
+    let shots: Vec<Shot> = []
+    for scene in ["cards", "models"] {
+        b.visit("?scene=$scene")?
+        shots.push(play(mut b, scene, display, SPACE, UNHIT, "$to-$scene")?)
+        let _ = b.recorder()?
+    }
+    shots
 }
 
 priv bundle Workshop = { aion.game.build.Machine, std.sys.Stdio, std.tasks.Tasks }
@@ -102,11 +139,11 @@ priv fn browser(project: aion.project.Project, folder: str, repository: str, rev
         served(site)?
         say("$name  $site")
         let .Some(player) = chromium else { continue }
-        for display in aion.web.driver.Display.values() {
-            let shown = "$name-${display.name()}"
-            let (cards, models) = both(player, site, display, "$folder/$shown")?
-            say("$shown  cards $cards colours  models $models colours")
-        }
+        let plain = scenes(player, site, .Plain, "$folder/$name-plain")?
+        let bright = scenes(player, site, .Bright, "$folder/$name-bright")?
+        for shot in plain { say("$name-plain  ${shot.line()}") }
+        for shot in bright { say("$name-bright  ${shot.line()}") }
+        alike(plain, bright)?
     }
     if chromium is .Some(player) { mortal(folder, repository, revision, player)? }
 }
@@ -136,21 +173,16 @@ priv fn flock(folder: str, repository: str, revision: str, chromium: Option<aion
     let site = aion.game.build.site(project, .Some("$folder/site"), revision, .Production)?
     say("production  $site")
     let .Some(player) = chromium else { return }
-    for display in aion.web.driver.Display.values() {
+    let shots: Vec<Shot> = []
+    for display in [aion.web.driver.Display.Plain, .Bright] {
         let b = player.open(site, display)?
         defer b.close()
         b.attach()?
         b.visit("")?
-        b.until("aria-busy=\"false\"")?
-        b.expect(display)?
-        b.until(FULL)?
-        strike(mut b, FEWER, FULL)?
-        let picture = b.picture()?
-        std.sys.Fs.write("$folder/${display.name()}.png", picture)?
-        let count = aion.web.driver.colors(picture)?
-        if count < 256 { fail refuse("the flock shows only $count colours") }
-        say("${display.name()}  $count colours")
+        shots.push(play(mut b, display.name(), display, FEWER, FULL, "$folder/${display.name()}")?)
+        say(shots[shots.len() - 1].line())
     }
+    alike(shots[..1], shots[1..])?
 }
 
 priv fn named(word: str) -> Option<aion.game.build.System> {
