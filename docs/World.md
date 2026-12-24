@@ -126,13 +126,13 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 1.07 ms, and 0.95 ms when nothing moves |
-| Processor time | 0.12 ms, and 0.16 ms on a busy computer |
+| Graphics time at full clock | 1.03 to 1.07 ms, and 0.95 ms when nothing moves |
+| Processor time | 0.13 ms, and 0.16 ms on a busy computer |
 | Pictures and shadow maps | 70 MiB (computed from their sizes). Without `glow` 4 MiB less, and 6 MiB less until something moves |
 | Later first picture | 3 to 5 ms |
 | Memory asked for after the first pictures | None |
 
-The time goes into the triangles. Leaving out the shadows, the fog or the glow changes it by less than 1 % in this scene, so thin out models before you give up light.
+The time goes into the triangles. The 1,000 models that move cost about 10 %, the glow 2 %, the soft edge of the shadows 2 % and the fog nothing that can be measured. So thin out models before you give up light.
 
 ## How right it is
 
