@@ -294,13 +294,24 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 
 In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
-A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions while the game plays. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work uses nothing but exact arithmetic, so each system gets the same versions.
+A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions while the game plays. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work uses nothing but exact arithmetic, so each system gets the same versions. Triangles are neighbours when their corners have the same position to the last bit. A round form must therefore end with the numbers it began with: `sin` of a full turn is not exactly 0, and the thinner versions would tear open there.
 
 The first picture draws every triangle and waits for none of this. Once it is on the screen, one core makes the versions and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle.
 
 ### What a window does each turn
 
 A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+
+### Play on a slow computer
+
+A game whose pictures take longer than 150 ms plays slowly, on every platform. Each picture moves it by at most 150 ms, and [the time left over is dropped](Session.md#slow-pictures). It does not stop, and no key is lost. Only a gap of more than 30 seconds, as when the computer slept, stops it with `Play interrupted` until the player presses a key.
+
+A game notices little of this:
+
+- Every step is as long as ever and none is skipped. Whatever a game counts in steps, such as a race clock, runs as slowly as the picture.
+- A press and a release within one slow picture reach the same step, in their order. A game that looks only at the keys that are down after a step misses such a tap, so it should act on the press.
+- Sound stays with the picture. In a window it is made from the steps, so it falls silent between two slow pictures and goes on with the next one. In a browser each tone starts with its step and then plays at its own speed.
+- A recording holds the steps and their commands and nothing of the pace, so it plays back at full speed with the same result.
 
 ### Typed text
 
