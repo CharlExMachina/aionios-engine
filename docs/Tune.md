@@ -28,8 +28,9 @@ The game reads `feel.apex` as before. The struct stays plain data, and a game th
 | `eye` | One sentence for the person who turns it: what changes on the screen | The build stops |
 | `from`, `to` | The range of a number, in quotes: `"0.5"` | 0 to 1 |
 | `unit` | The unit of a number, such as `m` | No unit |
+| `doubling` | `true` when equal steps of a slider should double the value and not add to it, as with brightness. The range has to begin above 0 | `false` |
 
-The written default is the value that a field starts with. The build also stops when a field has none, when a number starts outside of its range, and when a range does not fit the type. The message names the field and the reason.
+The build stops when a number starts outside of its range and when a range does not fit the type. The message names the field and the reason.
 
 | Type of the field | Kind of the value |
 | --- | --- |
@@ -39,30 +40,53 @@ The written default is the value that a field starts with. The build also stops 
 | `[u8; 4]` | `Colour`: red, green, blue and alpha as in a picture |
 | An enum of bare names that derives `Tune` | `Choice`: the position of the name in the row's `names` |
 | A struct that derives `Tune` | One row for each of its fields, named with a dot: `air.mist`. The field itself says nothing |
+| An `Option` of such a struct | A `Switch`, and the rows of the struct while it is on. Each of its values starts at the default, or without one at the end of its range nearest to 0 |
 
 ## The list
 
+`start` is the value that a row goes back to: the defaults, a preset, or what the game says itself. So a field needs no default.
+
 | Function | Does |
 | --- | --- |
-| `list(values)` | Returns a `Row` for each value: its name, what it is now, its start, range, names, unit and sentence |
-| `refresh(values, mut rows)` | Brings a list that is kept up to date. It asks for no memory while the list shows the same struct and the names have 23 letters at most. A list of another struct becomes the right one |
-| `set(mut values, name, to)` | Changes one value and returns `true`. A number outside of the range becomes the nearest end, and a whole one is rounded. An unknown name, another kind and a number that is none return `false` and change nothing |
+| `list(values, start)` | Returns a `Row` for each value: its name, what it is now, its start, range, names, unit, sentence and whether it doubles |
+| `refresh(values, start, mut rows)` | Brings a list that is kept up to date. It asks for no memory while the list shows the same struct and the names have 23 letters at most. A list of another struct becomes the right one |
+| `set(mut values, name, to)` | Changes one value |
+| `take(mut values, changes)` | Changes several values, all of them or none |
+
+A change that does not fit fails with `Refused`, which holds the name and the reason, and nothing changes: a number outside of the range or none at all, a part of a whole number, another kind, an unknown name, a name said twice.
 
 A whole panel is one loop over the list. It never names a field, so a new field in `Feel` shows up by itself:
 
 ```blood
-aion.tune.refresh(feel, mut p.rows)
+aion.tune.refresh(feel, Feel {}, mut p.rows)
 for row in p.rows {
     let to: aion.tune.Value = match row.value {
-        .Number(now) => .Number(my_slider(row.name, now, row.low, row.high, row.unit)),
+        .Number(now) => .Number(my_slider(row.name, now, row.low, row.high, row.whole, row.unit)),
         .Switch(on) => .Switch(my_switch(row.name, on)),
         .Colour(ink) => .Colour(my_colour(row.name, ink)),
         .Choice(at) => .Choice(my_menu(row.name, at, row.names)),
     }
-    if to != row.value { let _ = aion.tune.set(mut feel, row.name, to) }
+    if to != row.value { aion.tune.set(mut feel, row.name, to)? }
 }
 ```
 
-`aion.tune.set(mut feel, row.name, row.start)` puts a value back to its start.
+## As text
+
+`write(rows)` gives one line for each row, and `read(text)` gives the changes that `take` makes. A file, a message from another program and a person all write the same:
+
+```text
+apex = 2.6
+twice = on
+dust = #c8b496
+waits = Spin
+```
+
+```blood
+aion.tune.take(mut feel, aion.tune.read(text)?)?
+let changed = [row.clone() for row in aion.tune.list(feel, Feel {}) if row.value != row.start]
+let text = aion.tune.write(changed)
+```
+
+A colour is `#a08fc6`, or `#a08fc680` with its alpha. Every number comes back as it was, to the last bit.
 
 Values that decide what happens in a game belong to its state, so a change of them has to come in as a [command](Session.md). Otherwise a replay does not repeat it.
