@@ -212,7 +212,7 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
-A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So the look-up stands a little off the surface, by an amount that follows its roundness: far off a boulder and close to an arm. A body therefore shows neither its sides nor gaps in the shadow that its own arm casts on it.
+A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
@@ -270,6 +270,7 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 ## Known limits
 
 - Lamps cast no shadows, so they also light what stands behind a wall.
+- Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
 - Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
