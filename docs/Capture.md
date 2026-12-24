@@ -97,6 +97,8 @@ Observed timing uses recorded submission times for a live window or preview. Eac
 
 Gameplay identity includes the resolved scene, rules, tick frequency, seed and options. A gameplay mismatch stops replay. An appearance mismatch permits gameplay verification. Restore matching assets for a faithful render or use `--restyle` to record both appearances in the output evidence. Moving from the browser to Vulkan or Metal records the renderer change.
 
+The appearance of a scene with [a look](Look.md) covers every field of the look and of its meshes, except the rows that a game [pours](Look.md#pouring-a-large-stream) into a stream. A game whose poured rows can change puts them into the appearance bytes of its [stage](Player.md). A field that stands at its default leaves the appearance as it is, so an engine that gains a field keeps matching the takes that never set it. A field at another value is a mismatch.
+
 ## Inspect the result
 
 Standard output carries JSON. Standard error carries progress and the job ID. Each job owns its directory under `artifacts/captures`. Keep the manifest and its files together for verification. Replace `ID` with the returned identifier.
