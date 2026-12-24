@@ -54,8 +54,6 @@ A plain scene has the same shaders on both displays, so nothing is compiled when
 
 The copy is tested once per negotiation, on two rows of one pixel. It may differ from the source by two binary16 steps in each channel.
 
-## Validation
-
-`blood test pkg/web` forces every row of the table with a scripted device and context, and checks that the plain picture is drawn, that the reason is shown and that the device is destroyed. [The trial](WebPlayer.md#play-a-packaged-game-in-chromium) runs the whole path on a real WebGPU implementation in software.
+## Profiling and movies
 
 Profile CPU and GPU work separately. WebGL and WebGPU use separate queues, so a GPU timing is partial unless a timer brackets both. Movies come from [capture](Capture.md), never from the page's canvas, so a display switch changes neither a recording nor the simulation.

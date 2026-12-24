@@ -92,35 +92,3 @@ The [Apple queue](https://developer.apple.com/documentation/gamecontroller/gcdev
 ## Keyboard layouts on macOS
 
 The AppKit window maps virtual key codes with the ANSI table in [aion.mac](../pkg/mac/keycode.blood). On ISO keyboards AppKit reports the key left of `1` as 0x0A and the extra key next to left Shift as 0x32, the reverse of ANSI. ISO users therefore see `Backquote` and `IntlBackslash` swapped. Only the Carbon call `KBGetLayoutType(LMGetKbdType())` tells the layouts apart, and the engine does not make it. `WindowEvent.Key` always carries the native code too.
-
-## Tests
-
-```sh
-blood test pkg/input pkg/gamepad
-```
-
-[The schedule test](../pkg/input/parity_tests.blood) delivers 2,000 edges under 48 synthetic schedules over one minute, with jitter and with 40 ms and 149 ms stalls. Every schedule must give the same ticks and edges. The control repeats the run without timestamps and applies every delivered event to the first pending tick. The test checks tick assignment. Input latency from a press to the picture needs its own measurement at the display.
-
-The Apple tests need a Mac. A simulated extended controller checks snapshot sampling. Synthetic elements check which named elements are required, how queued states become `Changed` and `Resync`, and that a backlog carries over.
-
-The Linux tests need no controller. [aion.gamepad.sample](../pkg/gamepad-sample/ports.blood) stands in for the kernel: it holds devices, their queues and their permissions, and overflows as the kernel does. Its [descriptions](../pkg/gamepad-sample/recordings.blood) and [event streams](../pkg/gamepad-sample/streams.blood) come from these sources:
-
-| Device | Source |
-| --- | --- |
-| DualSense, Xbox 360 pad, Switch Pro Controller | Recorded from the drivers `hid-playstation`, `xpad` and `hid-nintendo` of Linux 7.3.7 in a virtual machine. The machine fed the drivers with the reports that such a controller sends. The DualSense's report descriptor is the one in [hid-tools](https://gitlab.freedesktop.org/libevdev/hid-tools) (`PS5ControllerUSB`) |
-| Generic HID pad | The same, with `hid-generic` and the ASUS Gamepad of the [kernel's own tests](https://github.com/torvalds/linux/blob/v7.3/tools/testing/selftests/hid/tests/test_gamepad.py) |
-| Joystick, and the Stadia pad in [the description tests](../pkg/gamepad/sysfs_tests.blood) | [SDL's device descriptions](https://github.com/libsdl-org/SDL/blob/release-3.2.0/test/testevdev.c) |
-| Keyboard and power button | The descriptions in `/sys/class/input` of a PC |
-| Mouse and typing pad | Made up |
-
-[One test of the web page](../pkg/web/pads_tests.blood) plays the DualSense's stream through this adapter and through the browser's Gamepad API at once, and both report the same sticks and buttons at every step.
-
-[Other tests](../pkg/gamepad/kernel_tests.blood) call the kernel on what needs no rights: a pipe instead of a device, and inotify on a scratch folder.
-
-[The system test](../pkg/gamepad/system_tests.blood) polls once and waits for nothing. Game Controller reports a real controller only to a process whose main run loop runs. To test a real controller on either system, set `AION_INPUT_CONTROLLER_REQUIRE=1`:
-
-```sh
-AION_INPUT_CONTROLLER_REQUIRE=1 blood test pkg/gamepad -k 'controllers connect once'
-```
-
-The test then waits until a controller with an input queue connects and someone moves it. A `Resync` does not count as a move. Blood stops a test after 30 seconds, so have the controller ready. Any value other than `0` or `1` fails the test.
