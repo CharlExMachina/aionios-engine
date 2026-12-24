@@ -68,6 +68,7 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
 | A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
 | A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. A paint that shows the texture of the mesh has a set for each such texture. The pipelines of a scene compile on every core while its pictures upload |
+| A paint with `display` | Drawn straight into the image of the window, by the commands that end a picture. Its pipeline fits the format of that image. A frame with sprites in front draws it into the light of the screen |
 | A block | A place in one buffer, at an offset that the card's alignment allows. Two draws that name the same block share the bytes. A block that the [shader compiler](Shaders.md) made push constants is turned back, so that no number of a frame is part of the [commands](#ownership) |
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
