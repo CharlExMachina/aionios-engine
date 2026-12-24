@@ -1,0 +1,201 @@
+namespace aion.vulkan
+
+const MARK_BYTES: u64 = 48
+const SHEET_BYTES: u32 = 16
+const LISTED: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.STORAGE_BUFFER
+const STREAMED: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.VERTEX_BUFFER
+
+linear struct Quill {
+    layout: Layout
+    lists: SetLayout
+    pool: Pool
+    table: aion.vk.DescriptorSet
+    faces: Vec<Pipeline>
+    formats: Vec<aion.vk.Format>
+    marks: Mapped
+    ends: Mapped
+    mids: Mapped
+    bands: Mapped
+    held: aion.scene.Inked
+    drawn: Vec<aion.scene.Stretch>
+    paints: u64
+    in_light: bool
+    moved: bool
+}
+
+fn Gpu.quill(mut gpu: Gpu, art: SetLayout, paints: u64) -> Quill needs { Live } fails { aion.vk.Refused, Error } {
+    let slots: Vec<u64> = [aion.shaders.ink.ENDS, aion.shaders.ink.BANDS, aion.shaders.ink.MIDS]
+    let kind = aion.vk.DescriptorType.STORAGE_BUFFER
+    let lists = gpu.set_layout(bindings(slots, kind, aion.vk.ShaderStageFlags.FRAGMENT))?
+    errdefer lists.release(gpu)
+    let layout = gpu.layout([art.raw, lists.raw], aion.vk.PushConstantRange { stage_flags: BOTH_STAGES, size: SHEET_BYTES })?
+    errdefer layout.release(gpu)
+    let pool = gpu.pool(1, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: 3 }])?
+    errdefer pool.release(gpu)
+    let table = pool.set(mut gpu, lists)?
+    let marks = gpu.place(PAGE, STREAMED)?
+    errdefer marks.release(gpu)
+    let ends = gpu.place(PAGE, LISTED)?
+    errdefer ends.release(gpu)
+    let mids = gpu.place(PAGE, LISTED)?
+    errdefer mids.release(gpu)
+    let bands = gpu.place(PAGE, LISTED)?
+    gpu.bind_list(table, aion.shaders.ink.ENDS, ends.raw, 0)
+    gpu.bind_list(table, aion.shaders.ink.MIDS, mids.raw, 0)
+    gpu.bind_list(table, aion.shaders.ink.BANDS, bands.raw, 0)
+    Quill {
+        layout
+        lists
+        pool
+        table
+        faces: Vec.new_linear()
+        formats: []
+        marks
+        ends
+        mids
+        bands
+        held: aion.scene.Inked.new()
+        drawn: []
+        paints
+        in_light: false
+        moved: false
+    }
+}
+
+fn Quill.release(move quill: Quill, gpu: Gpu) needs { Live } {
+    let Quill { layout, lists, pool, faces, marks, ends, mids, bands, .. } = quill
+    faces.drain_with() { move face => face.release(gpu) }
+    marks.release(gpu)
+    ends.release(gpu)
+    mids.release(gpu)
+    bands.release(gpu)
+    pool.release(gpu)
+    layout.release(gpu)
+    lists.release(gpu)
+}
+
+fn Quill.recipe(quill: Quill, format: aion.vk.Format) -> Recipe needs { aion.shade.Shaders } fails { Error } {
+    let four = aion.vk.Format.R32G32B32A32_SFLOAT
+    Recipe {
+        layout: quill.layout.raw
+        vertex: module("aion.shaders.ink.ink_vertex")?
+        fragment: module("aion.shaders.vulkan.ink_fragment")?
+        raster: Raster {
+            inputs: [stream(0, MARK_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE)]
+            attributes: [attribute(0, 0, four, 0), attribute(1, 0, four, 16), attribute(2, 0, aion.vk.Format.R32G32B32A32_UINT, 32)]
+            constants: []
+            topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
+            depth: .Absent
+            blend: .Premultiplied
+            samples: aion.vk.SampleCountFlags.COUNT_1
+            format
+        }
+    }
+}
+
+fn Quill.wear(mut quill: Quill, raw: aion.vk.Pipeline, format: aion.vk.Format) {
+    quill.faces.push_linear(Pipeline { raw, layout: quill.layout.raw })
+    quill.formats.push(format)
+}
+
+fn Quill.adapt(
+    mut quill: Quill,
+    gpu: Gpu,
+    format: aion.vk.Format,
+) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    if format != aion.vk.Format.UNDEFINED && !quill.formats.contains(format) { quill.wear(quill.recipe(format)?.compile(gpu.device)?, format) }
+}
+
+fn Mapped.hold(
+    mut into: Mapped,
+    gpu: Gpu,
+    count: u64,
+    stride: u64,
+    usage: aion.vk.BufferUsageFlags,
+    due: aion.scene.Span,
+) -> (bool, aion.scene.Span) needs { Live } fails { aion.vk.Refused, Error } {
+    if into.widen(gpu, count * stride, usage)? { (true, aion.scene.Span { start: 0, count }) } else { (false, due) }
+}
+
+fn Quill.write(mut quill: Quill, mut gpu: Gpu, ink: aion.scene.Ink) needs { Live } fails { aion.vk.Refused, Error } {
+    quill.moved = quill.drawn != ink.stretches
+    if quill.moved {
+        quill.drawn.clear()
+        quill.drawn.append_copy(ink.stretches)
+    }
+    if ink.is_blank() { return }
+    let due = quill.held.take(ink, quill.paints) catch { aion.scene.Error { reason } => fail Error.Frame(reason) }
+    let (wider, marks) = quill.marks.hold(gpu, ink.marks.len(), MARK_BYTES, STREAMED, due.marks)?
+    let (longer, ends) = quill.ends.hold(gpu, ink.ends.len(), ROW_BYTES, LISTED, due.rows)?
+    let (fuller, mids) = quill.mids.hold(gpu, ink.mids.len(), ROW_BYTES, LISTED, due.rows)?
+    let (taller, bands) = quill.bands.hold(gpu, ink.bands.len(), ROW_BYTES, LISTED, due.bands)?
+    let _ = Upload.marks(quill.marks.room(marks.start * MARK_BYTES, marks.count * MARK_BYTES), marks.of(ink.marks), size(marks.count * MARK_BYTES))
+    let _ = Upload.rows(quill.ends.room(ends.start * ROW_BYTES, ends.count * ROW_BYTES), ends.of(ink.ends), size(ends.count * ROW_BYTES))
+    let _ = Upload.rows(quill.mids.room(mids.start * ROW_BYTES, mids.count * ROW_BYTES), mids.of(ink.mids), size(mids.count * ROW_BYTES))
+    let _ = Upload.bands(quill.bands.room(bands.start * ROW_BYTES, bands.count * ROW_BYTES), bands.of(ink.bands), size(bands.count * ROW_BYTES))
+    if longer { gpu.bind_list(quill.table, aion.shaders.ink.ENDS, quill.ends.raw, 0) }
+    if fuller { gpu.bind_list(quill.table, aion.shaders.ink.MIDS, quill.mids.raw, 0) }
+    if taller { gpu.bind_list(quill.table, aion.shaders.ink.BANDS, quill.bands.raw, 0) }
+    quill.moved = quill.moved || wider || longer || fuller || taller
+}
+
+fn Pass.relay(mut pass: Pass, layout: Layout) {
+    pass.layout = layout.raw
+    pass.pipeline = aion.vk.Pipeline {}
+    pass.picture = aion.vk.DescriptorSet {}
+    pass.numbers = aion.vk.DescriptorSet {}
+    pass.moved = false
+}
+
+fn Quill.draw(
+    quill: Quill,
+    mut pass: Pass,
+    art: Vec<aion.vk.DescriptorSet>,
+    ink: aion.scene.Ink,
+    format: aion.vk.Format,
+    area: aion.vk.Rect2D,
+) needs { Live } {
+    let .Some(face) = quill.formats.find_index({ known => known == format }) else { return }
+    pass.relay(quill.layout)
+    pass.use(quill.faces.view_linear()[face])
+    pass.push(BOTH_STAGES, [
+        (2.0 / area.extent.width.to_f32()).to_bits(), (2.0 / area.extent.height.to_f32()).to_bits(), 0, area.offset.y.to_f32().to_bits(),
+    ])
+    pass.numbers(quill.table, 0)
+    pass.stream(0, quill.marks.raw, 0)
+    for stretch in ink.stretches {
+        if stretch.marks.count == 0 { continue }
+        pass.show(if stretch.texture is .Some(t) { art[t.to_u64()] } else { art[art.len() - 1] })
+        pass.draw(6, stretch.marks.count.to_u32(), stretch.marks.start.to_u32())
+    }
+}
+
+fn Scene.inks(scene: Scene, frame: aion.scene.Frame) -> bool { scene.quill.len_linear() == 1 && !frame.ink.is_blank() }
+
+fn Scene.inks_light(scene: Scene, frame: aion.scene.Frame) -> bool { scene.inks(frame) && scene.quill.view_linear()[0].in_light }
+
+fn Scene.words(scene: Scene, frame: aion.scene.Frame) -> bool { !frame.after.is_empty() || scene.inks_light(frame) }
+
+fn Scene.ink_in_light(mut scene: Scene, in_light: bool) {
+    if scene.quill.len_linear() == 0 || scene.quill.view_linear()[0].in_light == in_light { return }
+    scene.quill[0].in_light = in_light
+    scene.reel.current = false
+}
+
+fn Scene.nib(mut scene: Scene, gpu: Gpu, format: aion.vk.Format) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    if scene.quill.len_linear() == 1 { scene.quill[0].adapt(gpu, format)? }
+}
+
+fn Scene.is_reinked(scene: Scene) -> bool { scene.quill.len_linear() == 1 && scene.quill.view_linear()[0].moved }
+
+fn Scene.scribe(
+    scene: Scene,
+    mut pass: Pass,
+    frame: aion.scene.Frame,
+    format: aion.vk.Format,
+    area: aion.vk.Rect2D,
+    in_light: bool,
+) needs { Live } {
+    if !scene.inks(frame) || scene.quill.view_linear()[0].in_light != in_light { return }
+    scene.quill.view_linear()[0].draw(mut pass, scene.art, frame.ink, format, area)
+}
