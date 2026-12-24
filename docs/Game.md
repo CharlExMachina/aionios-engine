@@ -83,7 +83,7 @@ A game that registers `modules.game` and no `modules.player` needs nothing else 
 
 ## The standard look
 
-A game that lists [aion.world](World.md) gets sun, shadows, sky light and glow for its models. Its shaders come with it: a build translates them when the library reaches that package, and the project names nothing. `aionios.json` needs no `look`.
+A game that lists [aion.world](World.md) gets sun, shadows, sky light and glow for its models. Its shaders come with it: a build translates them when the library reaches that package, and the project names nothing. `aionios.json` needs a `look` only for the folder of [shaders of your own](World.md#a-shader-of-your-own).
 
 ## A look of the game's own
 
@@ -140,6 +140,7 @@ These features are answered today:
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
+| `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone or without a graphics chip](WebPlayer.md#fewer-effects-on-a-slow-chip) |
 | [`SmoothEdges`](#smooth-edges) | Yes | Yes | Yes, with a graphics chip |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
