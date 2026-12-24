@@ -56,12 +56,13 @@ world.draw(TOY, aion.world.at([0.0, 0.5, 0.0]))
 world.hour = 19.5
 ```
 
-**Gold and a light that glows**, 3 lines more.
+**Gold and a lamp**, 4 lines more. The ball with `glow` is the bulb you see, and `lamp` is the light that falls on everything around it.
 
 ```blood
 world.glow = 2.0
 world.draw(GOLD, aion.world.standing([1.5, 0.5, 0.0], 1.0, 0.0, [255, 200, 120, 255]))
-world.draw(BULB, aion.world.at([-1.5, 0.5, 0.0]))
+world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110, 255]))
+world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
 ```
 
 **A walk in the fog**, 4 lines.
@@ -87,9 +88,9 @@ for i in 0..balls.len() {
 
 ## Wishes
 
-Each is a field of the world. Set it once or in every picture.
+Each is a field of the world, but for the calls at the end. Set a field once or in every picture.
 
-| Field | Says | Without a word |
+| Wish | Says | Without a word |
 | --- | --- | --- |
 | `hour` | The time of day from 0 to 24. It moves the sun and sets the colours of the sky and the brightness of the picture. At night the moon shines | 10 |
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
@@ -97,6 +98,7 @@ Each is a field of the world. Set it once or in every picture.
 | `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
+| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine | No lamp |
 
 ## Forms
 
@@ -106,7 +108,7 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | --- | --- | --- |
 | `rough` | 0 is a mirror, 1 is chalk | 0.7 |
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
-| `glow` | How much light it gives off, in its own colour. It lights nothing else | 0 |
+| `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a leaf, to show and cast with both sides.
 
@@ -142,7 +144,8 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 
 ## Known limits
 
-- No lamps, no shade in corners, no thinner meshes for far models, no figures with joints. A form that glows does not light its neighbours.
+- No shade in corners, no thinner meshes for far models, no figures with joints.
+- Lamps cast no shadows, so they also light what stands behind a wall.
 - Light from the sky does not know what hides the sky, so the ground under a table is too bright.
 - [Movies](Capture.md) show each model where it stood at a tick. They do not blend its place between two ticks as they do for [a plain crowd](Player.md#drawing-models).
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
