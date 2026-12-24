@@ -75,7 +75,7 @@ The manifest of the library lists the engine packages that the game names, such 
 | `version` | Numbers and points. |
 | `package` | The library with the three functions. |
 | `devPackage` | Optional. A library with the same three functions for development, for example with more scenes. |
-| `icon` | A square PNG. The engine makes every size that a system wants. |
+| `icon` | A square PNG, best at 1024 × 1024. The engine makes every size that a system wants, each a picture of at most 256 colours, and writes the macOS icon file itself. |
 | `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
 | `look` | Optional. What only a system that draws [looks](Look.md) needs. `shaders` lists folders of the project with the game's own shaders, and `files` lists files that `stage` takes there. |
 
