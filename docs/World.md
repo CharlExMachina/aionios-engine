@@ -301,10 +301,10 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.06 ms |
+| Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
 | Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 114 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 113 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
@@ -312,8 +312,8 @@ These effects have a part in the graphics time:
 
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
-| `glow` | 0.11 ms | 0.03 ms |
-| `contact` | 0.15 ms | 0.10 ms |
+| `glow` | 0.09 ms | 0.03 ms |
+| `contact` | 0.14 ms | 0.10 ms |
 | `blur` | 0.21 ms | 0.16 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
