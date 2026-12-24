@@ -1,0 +1,175 @@
+namespace aion.tune
+
+const FARTHEST: f32 = 16777216.0
+
+pub struct Attrs {
+    eye: str = ""
+    from: str = ""
+    to: str = ""
+    unit: str = ""
+    doubling: bool = false
+}
+
+@derive(Copy)
+struct Kind { least: f32, most: f32, whole: bool, ranged: bool, group: bool, optional: bool, part: bool }
+
+fn kind(s: std.meta.Schema, ty: std.meta.Ty) -> Kind {
+    let plain = Kind { least: -std.f32.MAX, most: std.f32.MAX, whole: false, ranged: false, group: false, optional: false, part: false }
+    match std.meta.ty_node(s, ty) {
+        .Scalar(.F32) => Kind { ranged: true, ..plain },
+        .Scalar(.U8) => Kind { least: 0.0, most: 255.0, whole: true, ranged: true, ..plain },
+        .Scalar(.U32) => Kind { least: 0.0, most: FARTHEST, whole: true, ranged: true, ..plain },
+        .Scalar(.I32) => Kind { least: -FARTHEST, most: FARTHEST, whole: true, ranged: true, ..plain },
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            Kind { group: info.shape is .Struct { .. }, optional: info.path == "std.Option", part: info.path == "std.Option" && kind(s, args[0]).group, ..plain }
+        },
+        _ => plain,
+    }
+}
+
+fn written(l: std.meta.Literal) -> Option<f32> {
+    match l {
+        .F32(bits) => .Some(std.f32.from_bits(bits)),
+        .Float(bits) => .Some(std.f64.from_bits(bits).to_f32()),
+        .U8(value) => .Some(value.to_f32()),
+        .U32(value) => .Some(value.to_f32()),
+        .I32(value) => .Some(value.to_f32()),
+        _ => .None,
+    }
+}
+
+fn number(mut b: std.meta.Builder, value: f32) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Lit { lit: .F32 { bits: value.to_bits() } })
+}
+
+@budget(max_steps: 8000000)
+pub fn plan(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        match std.meta.def_info(s, s.target).shape {
+            .Struct { fields, .. } => from_fields(s, fields)?,
+            .Enum { variants, .. } => from_names(s, variants)?,
+            _ => fail std.meta.Refused { field: "", reason: "Tune expects a struct of values or an enum of names" },
+        }
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+fn from_fields(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let (tune, target) = (s.trait_def, s.target)
+    let told: Vec<std.meta.Expr> = []
+    let turned: Vec<std.meta.Expr> = []
+    let firsts: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let (low, high) = range(s, f)?
+        let (from, to) = (number(mut b, low), number(mut b, high))
+        let name = std.meta.str_lit(mut b, f.name)
+        let unit = std.meta.str_lit(mut b, std.meta.attr_str(f.attrs, "unit", "")?)
+        let eye = std.meta.str_lit(mut b, std.meta.attr_str(f.attrs, "eye", "")?)
+        let doubling = std.meta.bool_lit(mut b, std.meta.attr_bool(f.attrs, "doubling")?)
+        if f.default is .Required { firsts.push(std.meta.FieldInit { name: f.name.clone(), value: quote { aion.tune.first($from, $to) } }) }
+        let whole = std.meta.param(mut b, 0)
+        let field = std.meta.field_expr(mut b, whole, f.name)
+        let first = std.meta.param(mut b, 1)
+        let start = std.meta.field_expr(mut b, first, f.name)
+        let at = std.meta.param(mut b, 2)
+        let list = std.meta.param(mut b, 4)
+        told.push(quote { $tune.tell($field, $start, aion.tune.inside($at, $name), aion.tune.Says { low: $from, high: $to, doubling: $doubling, unit: $unit, eye: $eye }, mut $list) })
+        let wanted = std.meta.param(mut b, 1)
+        let value = std.meta.param(mut b, 4)
+        turned.push(quote { if aion.tune.leads($wanted, $name) { return $tune.turn(mut $field, aion.tune.past($wanted, $name), $from, $to, $value)? } })
+    }
+    let tell = std.meta.block_stmts(mut b, told)
+    let turn = std.meta.block_tail(mut b, turned, quote { aion.tune.unknown()? })
+    let first = std.meta.push_expr(mut b, .StructInit { ty: target, type_args: [], fields: firsts })
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "first", overflow: .Default, body: first },
+        std.meta.ImplFn { name: "tell", overflow: .Default, body: tell },
+        std.meta.ImplFn { name: "turn", overflow: .Default, body: turn },
+    ])
+}
+
+fn refused(f: std.meta.Field, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: f.name.clone(), reason: reason.clone() }
+}
+
+fn range(s: std.meta.Schema, f: std.meta.Field) -> (f32, f32) fails { std.meta.Refused } {
+    let kind = kind(s, f.ty)
+    if kind.group {
+        if !f.attrs.is_empty() { fail refused(f, "a group says nothing itself, each value in it has its own sentence") }
+        return (0.0, 1.0)
+    }
+    if kind.optional && !kind.part { fail refused(f, "an optional part has to be a struct that derives Tune") }
+    if std.meta.attr_str(f.attrs, "eye", "")?.is_empty() { fail refused(f, "`eye` is missing, the sentence that says what one sees change") }
+    if !kind.ranged {
+        for word in ["from", "to", "unit", "doubling"] {
+            if std.meta.has_attr(f.attrs, word)? { fail refused(f, "`$word` is for numbers only") }
+        }
+        return (0.0, 1.0)
+    }
+    let low = bound(f, "from", "0", kind)?
+    let high = bound(f, "to", "1", kind)?
+    if low >= high { fail refused(f, "`from` has to be below `to`") }
+    if low <= 0.0 && std.meta.attr_bool(f.attrs, "doubling")? { fail refused(f, "`from` has to be above 0 for a value that doubles") }
+    if f.default is .Literal(value) && written(value) is .Some(start) && (start < low || start > high) {
+        fail refused(f, "it starts outside of its range")
+    }
+    (low, high)
+}
+
+fn bound(f: std.meta.Field, word: str, usual: str, kind: Kind) -> f32 fails { std.meta.Refused } {
+    let text = std.meta.attr_str(f.attrs, word, usual)?
+    let .Some(value) = (try std.num.parse_f32(text)).ok() else { fail refused(f, "`$word` is not a number") }
+    if !(value >= kind.least && value <= kind.most) { fail refused(f, "`$word` does not fit the type") }
+    if kind.whole && value != value.floor() { fail refused(f, "`$word` has to be a whole number") }
+    value
+}
+
+fn from_names(s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if variants.is_empty() { fail std.meta.Refused { field: "", reason: "a choice needs names" } }
+    let b = std.meta.builder(s)
+    let items: Vec<std.meta.ListItem> = []
+    let picks: Vec<std.meta.Expr> = []
+    for i in 0..variants.len() {
+        let v = variants[i].name
+        if !variants[i].fields.is_empty() { fail std.meta.Refused { field: v.clone(), reason: "a name of a choice holds no values" } }
+        items.push(.Value(std.meta.str_lit(mut b, v)))
+        let now = std.meta.param(mut b, 0)
+        let name = std.meta.param(mut b, 1)
+        let to = std.meta.param(mut b, 4)
+        let index = number_of(mut b, i)
+        let pick = std.meta.enum_unit(mut b, s.target, v)
+        let take = std.meta.push_expr(mut b, .Assign { place: now, value: pick })
+        let word = std.meta.str_lit(mut b, v)
+        picks.push(quote { if aion.tune.picks($name, $to, $index, $word) { $take; return } })
+    }
+    let names = std.meta.push_expr(mut b, .List { items, clause: .None })
+    let now = index_of(mut b, s, variants, 0)
+    let start = index_of(mut b, s, variants, 1)
+    let at = std.meta.param(mut b, 2)
+    let says = std.meta.param(mut b, 3)
+    let list = std.meta.param(mut b, 4)
+    let first = std.meta.enum_unit(mut b, s.target, variants[0].name)
+    let wanted = std.meta.param(mut b, 1)
+    let turn = std.meta.block_tail(mut b, picks, quote { aion.tune.no_choice($wanted, $names)? })
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "first", overflow: .Default, body: first },
+        std.meta.ImplFn { name: "tell", overflow: .Default, body: quote { aion.tune.tell_choice(mut $list, $at, $says, $names, $now, $start) } },
+        std.meta.ImplFn { name: "turn", overflow: .Default, body: turn },
+    ])
+}
+
+fn number_of(mut b: std.meta.Builder, i: u64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Lit { lit: .U32 { value: i.to_u32() } })
+}
+
+fn index_of(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>, param: u32) -> std.meta.Expr {
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let name = std.meta.variant_bind_pat(mut b, s.target, variants[i].name, "", [])
+        let index = number_of(mut b, i)
+        arms.push(std.meta.arm(mut b, name, index))
+    }
+    let value = std.meta.param(mut b, param)
+    std.meta.match_expr(mut b, value, arms)
+}
