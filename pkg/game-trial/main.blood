@@ -8,39 +8,104 @@ priv const FEWER: aion.web.driver.Key = aion.web.driver.Key { code: "ArrowDown",
 priv const ROLL: aion.web.driver.Key = aion.web.driver.Key { code: "ArrowRight", text: "" }
 priv const ROLLING: u64 = 60
 priv const STALLED: str = "Play interrupted"
+priv const LOST: str = "Graphics connection lost"
+priv const RESTORING: str = "Restoring the scene"
+priv const RESTORED: str = "Graphics restored"
 priv const UNHIT: str = ">Hits 0<"
 priv const FULL: str = ">100,000 birds<"
 
+priv fn is_lost(page: str) -> bool { page.contains(LOST) || page.contains(RESTORING) || page.contains(RESTORED) }
+
+priv fn recover(mut b: aion.web.driver.Browser) -> bool needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
+    let lost = false
+    b.watch({ page => lost = is_lost(page); true })?
+    if !lost { return false }
+    b.until(RESTORED)?
+    b.click("resume")?
+    b.watch({ page => !is_lost(page) })?
+    true
+}
+
 priv fn strike(mut b: aion.web.driver.Browser, key: aion.web.driver.Key, before: str) needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
     while b.shows(before)? {
+        let _ = recover(mut b)?
         b.press(RESUME)?
         b.press(key)?
-        b.watch({ page => page.contains(STALLED) || !page.contains(before) })?
+        b.watch({ page => page.contains(STALLED) || is_lost(page) || !page.contains(before) })?
     }
 }
 
-priv fn play(mut b: aion.web.driver.Browser, scene: str, display: aion.web.driver.Display, to: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { aion.web.driver.Refused, std.sys.IoError } {
-    b.visit("?scene=$scene")?
-    b.until("aria-busy=\"false\"")?
-    b.expect(display)?
-    b.until(UNHIT)?
-    let _ = b.recorder()?
-    strike(mut b, SPACE, UNHIT)?
-    let picture = b.picture()?
-    let count = aion.web.driver.colors(picture)?
-    std.sys.Fs.write("$to-$scene.png", picture)?
-    if count < 256 { fail aion.web.driver.Refused { reason: "scene $scene shows only $count colours" } }
-    count
+priv fn roll(mut b: aion.web.driver.Browser) needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
+    let still = b.picture()?
+    let rolled = false
+    while !rolled {
+        let _ = recover(mut b)?
+        b.press(RESUME)?
+        b.hold(ROLL)?
+        let goal = b.tick()? + ROLLING
+        b.watch({ page =>
+            rolled = aion.web.driver.shown_tick(page) is .Some(at) && at >= goal
+            rolled || page.contains(STALLED) || is_lost(page)
+        })?
+        b.release(ROLL)?
+    }
+    if b.picture()? == still { fail aion.web.driver.Refused { reason: "the marble does not roll" } }
 }
 
-priv fn both(c: aion.web.driver.Chromium, site: str, display: aion.web.driver.Display, to: str) -> (u64, u64)
+priv enum Act { Strike { key: aion.web.driver.Key, before: str }, Roll }
+
+priv fn Act.play(a: Act, mut b: aion.web.driver.Browser) needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
+    match a {
+        .Strike { key, before } => {
+            b.until(before)?
+            strike(mut b, key, before)?
+        }
+        .Roll => roll(mut b)?
+    }
+}
+
+priv struct Shot { name: str, sight: aion.web.driver.Sight, refused: Option<str> }
+
+priv fn Shot.line(s: Shot) -> str { "${s.name} ${s.sight.colors} colours${if s.refused is .Some(reason) { ", plain because: $reason" } else { "" }}" }
+
+priv fn play(mut b: aion.web.driver.Browser, name: str, display: aion.web.driver.Display, act: Act, to: str) -> Shot
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { aion.web.driver.Refused, std.sys.IoError }
+{
+    b.until("aria-busy=\"false\"")?
+    let refused = b.expect(display)?
+    act.play(mut b)?
+    let picture = b.picture()?
+    while recover(mut b)? { picture = b.picture()? }
+    std.sys.Fs.write("$to.png", picture)?
+    if b.expect(display)? != refused { fail aion.web.driver.Refused { reason: "$name changed its answer to the display" } }
+    let sight = aion.web.driver.see(picture)?
+    if sight.colors < 256 { fail aion.web.driver.Refused { reason: "$name shows only ${sight.colors} colours" } }
+    Shot { name: name.clone(), sight, refused }
+}
+
+priv fn alike(plain: [Shot], shots: [Shot]) fails { aion.web.driver.Refused } {
+    for i in 0..shots.len {
+        if shots[i].refused is .Some(reason) && !shots[i].sight.resembles(plain[i].sight) {
+            fail aion.web.driver.Refused { reason: "${shots[i].name} is not the plain picture after: $reason" }
+        }
+    }
+}
+
+priv fn scenes(c: aion.web.driver.Chromium, site: str, display: aion.web.driver.Display, to: str) -> Vec<Shot>
     needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { aion.web.driver.Refused, std.sys.IoError }
 {
     let b = c.open(site, display)?
     defer b.close()
     b.attach()?
-    (play(mut b, "cards", display, to)?, play(mut b, "models", display, to)?)
+    let shots: Vec<Shot> = []
+    for scene in ["cards", "models"] {
+        b.visit("?scene=$scene")?
+        shots.push(play(mut b, scene, display, .Strike { key: SPACE, before: UNHIT }, "$to-$scene")?)
+        let _ = b.recorder()?
+    }
+    shots
 }
 
 priv bundle Workshop = { aion.game.build.Machine, std.sys.Stdio, std.tasks.Tasks }
@@ -104,11 +169,11 @@ priv fn browser(project: aion.project.Project, folder: str, repository: str, rev
         served(site)?
         say("$name  $site")
         let .Some(player) = chromium else { continue }
-        for display in aion.web.driver.Display.values() {
-            let shown = "$name-${display.name()}"
-            let (cards, models) = both(player, site, display, "$folder/$shown")?
-            say("$shown  cards $cards colours  models $models colours")
-        }
+        let plain = scenes(player, site, .Plain, "$folder/$name-plain")?
+        let bright = scenes(player, site, .Bright, "$folder/$name-bright")?
+        for shot in plain { say("$name-plain  ${shot.line()}") }
+        for shot in bright { say("$name-bright  ${shot.line()}") }
+        alike(plain, bright)?
     }
     if chromium is .Some(player) { mortal(folder, repository, revision, player)? }
 }
@@ -128,41 +193,23 @@ priv fn everywhere(plan: Plan, folder: str, repository: str, revision: str) -> s
     site
 }
 
-priv fn roll(mut b: aion.web.driver.Browser) -> Vec<u8> needs { std.sys.Fs } fails { aion.project.Refused, aion.web.driver.Refused, std.sys.IoError } {
-    let still = b.picture()?
-    b.hold(ROLL)?
-    b.until_tick(b.tick()? + ROLLING)?
-    b.release(ROLL)?
-    let rolled = b.picture()?
-    if rolled == still { fail refuse("the marble does not roll") }
-    rolled
-}
-
-priv fn thin(mut b: aion.web.driver.Browser) -> Vec<u8> needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
-    b.until(FULL)?
-    strike(mut b, FEWER, FULL)?
-    b.picture()?
-}
-
 priv fn staged(plan: Plan, folder: str, repository: str, revision: str, chromium: Option<aion.web.driver.Chromium>)
     needs { Workshop }
     fails { aion.project.Refused, aion.web.driver.Refused, std.Malformed, std.sys.IoError }
 {
     let site = everywhere(plan, folder, repository, revision)?
     let .Some(player) = chromium else { return }
-    for display in aion.web.driver.Display.values() {
+    let act = if plan.name == "swarm" { Act.Strike { key: FEWER, before: FULL } } else { Act.Roll }
+    let shots: Vec<Shot> = []
+    for display in [aion.web.driver.Display.Plain, .Bright] {
         let b = player.open(site, display)?
         defer b.close()
         b.attach()?
         b.visit("")?
-        b.until("aria-busy=\"false\"")?
-        b.expect(display)?
-        let picture = if plan.name == "swarm" { thin(mut b)? } else { roll(mut b)? }
-        std.sys.Fs.write("$folder/${display.name()}.png", picture)?
-        let count = aion.web.driver.colors(picture)?
-        if count < 256 { fail refuse("${plan.title} shows only $count colours") }
-        say("${display.name()}  $count colours")
+        shots.push(play(mut b, display.name(), display, act, "$folder/${display.name()}")?)
+        say(shots[shots.len() - 1].line())
     }
+    alike(shots[..1], shots[1..])?
 }
 
 priv fn named(word: str) -> Option<aion.game.build.System> {
