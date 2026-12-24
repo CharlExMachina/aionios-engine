@@ -169,7 +169,7 @@ world.style = aion.world.Style {
 }
 ```
 
-The world has a second set of paints for the words of the light, for `fog_from`, `fog_low` and `fog_high`, and for a `Stuff` with a `light` of its own. The tints and the colour of `corners` have a last pass of their own. A picture that uses none of them is drawn as if they did not exist.
+The world has a second set of paints for the words of the light, for `fog_from`, `fog_low` and `fog_high`, and for a `Stuff` with a `light` of its own. The tints and the colour of `corners` have a last pass of their own. A picture that uses none of them is drawn as if they did not exist. Those the first picture needs are ready with it. When a later change needs more, they are made in the background, and the picture shows the change as soon as they are ready.
 
 [aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 

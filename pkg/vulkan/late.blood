@@ -1,0 +1,122 @@
+namespace aion.vulkan
+
+@derive(Copy)
+enum Place {
+    Paint(u64)
+    Face { front: u64, format: aion.vk.Format }
+}
+
+struct Late {
+    at: u64
+    recipe: Recipe
+}
+
+linear struct Awaited {
+    places: Vec<Place>
+    made: std.sync.Channel<std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused>>
+}
+
+pub linear struct Baking {
+    priv device: aion.vk.Device
+    priv recipes: Vec<Recipe>
+    priv made: std.sync.Sink<std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused>>
+}
+
+pub fn Baking.run(move baking: Baking) needs { Live, std.tasks.Tasks } {
+    let Baking { device, recipes, made } = baking
+    let baked: std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused> = try compiled(device, recipes)
+    let _ = made.send(baked)
+    made.release()
+}
+
+pub fn Baking.release(move baking: Baking) {
+    let Baking { made, .. } = baking
+    made.release()
+}
+
+fn Awaited.release(move awaited: Awaited, gpu: Gpu) needs { Live } {
+    let Awaited { made, .. } = awaited
+    if (try made.recv()) is .Ok(.Ok(baked)) { for raw in baked { gpu.device.destroy_pipeline(raw) } }
+    made.release()
+}
+
+fn Look.brush(look: Look, paint: u32) -> view Brush from { look } { look.brushes[look.worn[paint.to_u64()]] }
+
+fn Look.is_made(look: Look, paint: u64) -> bool { look.worn[paint] == paint }
+
+fn Look.lacks(mut look: Look, frame: aion.scene.Frame) -> (Vec<Place>, Vec<Recipe>) {
+    let (places, recipes): (Vec<Place>, Vec<Recipe>) = ([], [])
+    let passes: Vec<u64> = []
+    for late in look.late {
+        let pass = look.brushes[late.at].pass
+        if !passes.contains(pass) && frame.draws.any({ draw => draw.paint.to_u64() == late.at }) { passes.push(pass) }
+    }
+    if passes.is_empty() { return (places, recipes) }
+    let rest: Vec<Late> = []
+    std.mem.take(mut look.late).drain_with() { move late =>
+        if passes.contains(look.brushes[late.at].pass) {
+            places.push(.Paint(late.at))
+            recipes.push(late.recipe)
+        } else { rest.push(late) }
+    }
+    look.late = rest
+    if look.faced == aion.vk.Format.UNDEFINED { return (places, recipes) }
+    for i in 0..look.front.len_linear() {
+        let paint = look.front.view_linear()[i].paint
+        if !places.any({ place => place is .Paint(at) && at == paint }) { continue }
+        places.push(.Face { front: i, format: look.faced })
+        recipes.push(look.facade(i, look.faced))
+    }
+    (places, recipes)
+}
+
+fn Look.wear(mut look: Look, gpu: Gpu, places: [Place], made: [aion.vk.Pipeline]) needs { Live } fails { aion.vk.Refused } {
+    for i in 0..places.len {
+        match places[i] {
+            .Paint(at) => {
+                look.pipelines[at].raw = made[i]
+                look.worn[at] = at
+            }
+            .Face { front, format } => {
+                look.front[front].face.raw = made[i]
+                look.front[front].format = format
+            }
+        }
+    }
+    let format = look.faced
+    look.face(gpu, format)?
+}
+
+fn Look.dress(mut look: Look, gpu: Gpu, frame: aion.scene.Frame, waits: bool) -> bool needs { Live, std.tasks.Tasks } fails { aion.vk.Refused } {
+    let taken = look.take(gpu)?
+    let made = (!waits || !look.is_drawn) && look.make(gpu, frame)?
+    look.is_drawn = true
+    taken || made
+}
+
+fn Look.make(mut look: Look, gpu: Gpu, frame: aion.scene.Frame) -> bool needs { Live, std.tasks.Tasks } fails { aion.vk.Refused } {
+    let (places, recipes) = look.lacks(frame)
+    if places.is_empty() { return false }
+    look.wear(gpu, places, compiled(gpu.device, recipes)?)?
+    true
+}
+
+fn Look.take(mut look: Look, gpu: Gpu) -> bool needs { Live } fails { aion.vk.Refused } {
+    if look.awaited.len_linear() == 0 { return false }
+    let .Ok(answer) = look.awaited.view_linear()[0].made.try_recv() else { return false }
+    let awaited = look.awaited.pop() ?? { return false }
+    let Awaited { places, made } = awaited
+    made.release()
+    look.wear(gpu, places, answer?)?
+    true
+}
+
+fn Look.asks(mut look: Look, gpu: Gpu, frame: aion.scene.Frame) -> Option<Baking> {
+    if look.awaited.len_linear() > 0 { return .None }
+    let (places, recipes) = look.lacks(frame)
+    if places.is_empty() { return .None }
+    let made: std.sync.Channel<std.Result<Vec<aion.vk.Pipeline>, aion.vk.Refused>> = std.sync.Channel.new(1)
+    let sink = made.sink()
+    look.awaited.push_linear(Awaited { places, made })
+    .Some(Baking { device: gpu.device, recipes, made: sink })
+}

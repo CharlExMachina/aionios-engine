@@ -25,7 +25,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
 
-`stand_in` names another paint that can draw the same things until this one is ready. Both have the same pass, body, streams and tests, and the blocks of the other come first in this one.
+`stand_in` names another paint that can draw the same things until this one is ready. Such a paint is made when a frame first names it: at once for the first picture, later beside the frames. The late paints of one pass change over together. Both have the same pass, body, streams and tests, and the blocks of the other come first in this one.
 
 `Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
 

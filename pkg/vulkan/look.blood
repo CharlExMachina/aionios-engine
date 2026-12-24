@@ -123,6 +123,11 @@ linear struct Look {
     plans: Vec<aion.scene.Picture>
     passes: Vec<aion.scene.Pass>
     brushes: Vec<Brush>
+    worn: Vec<u64>
+    late: Vec<Late>
+    awaited: Vec<Awaited>
+    is_drawn: bool
+    faced: aion.vk.Format
     skins: Skins
     runs: Vec<aion.scene.Span>
     settles: Vec<bool>
@@ -384,25 +389,25 @@ fn Front.release(move front: Front, gpu: Gpu) needs { Live } {
     face.release(gpu)
 }
 
+fn Look.facade(look: Look, front: u64, format: aion.vk.Format) -> Recipe {
+    let front = look.front.view_linear()[front]
+    Recipe { layout: look.layout.raw, vertex: front.vertex.clone(), fragment: front.fragment.clone(), raster: Raster {
+        inputs: []
+        attributes: []
+        constants: []
+        topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
+        depth: .Absent
+        blend: .Off
+        samples: aion.vk.SampleCountFlags.COUNT_1
+        format
+    } }
+}
+
 fn Look.face(mut look: Look, gpu: Gpu, format: aion.vk.Format) needs { Live } fails { aion.vk.Refused } {
+    look.faced = format
     for i in 0..look.front.len_linear() {
-        if look.front.view_linear()[i].format == format { continue }
-        let recipe = Recipe {
-            layout: look.layout.raw
-            vertex: look.front.view_linear()[i].vertex.clone()
-            fragment: look.front.view_linear()[i].fragment.clone()
-            raster: Raster {
-                inputs: []
-                attributes: []
-                constants: []
-                topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
-                depth: .Absent
-                blend: .Off
-                samples: aion.vk.SampleCountFlags.COUNT_1
-                format
-            }
-        }
-        let raw = recipe.compile(gpu.device)?
+        if look.front.view_linear()[i].format == format || !look.is_made(look.front.view_linear()[i].paint) { continue }
+        let raw = look.facade(i, format).compile(gpu.device)?
         std.mem.replace(mut look.front[i].face, Pipeline { raw, layout: look.layout.raw }).release(gpu)
         look.front[i].format = format
     }
@@ -465,6 +470,7 @@ fn Look.new(
     let front: Vec<Front> = Vec.new_linear()
     errdefer front.drain_with() { move each => each.release(gpu) }
     let brushes: Vec<Brush> = []
+    let (worn, late): (Vec<u64>, Vec<Late>) = ([], [])
     for i in 0..suits.len() {
         let paint = look.paints[i]
         if paint.display is .Some(display) {
@@ -479,12 +485,19 @@ fn Look.new(
                 paint: i
             })
         }
-        recipes.push(Recipe {
+        let recipe = Recipe {
             layout: layout.raw
             vertex: std.mem.replace(mut suits[i].vertex, [])
             fragment: std.mem.replace(mut suits[i].fragment, [])
             raster: Raster.of(look, paint, samples)
-        })
+        }
+        if paint.stand_in is .Some(other) {
+            worn.push(other.to_u64())
+            late.push(Late { at: i, recipe })
+        } else {
+            worn.push(i)
+            recipes.push(recipe)
+        }
         pipelines.push_linear(layout.blank())
         let rows: Vec<Rows> = []
         for block in paint.blocks {
@@ -534,6 +547,11 @@ fn Look.new(
         plans: look.pictures.clone()
         passes: look.sampled(samples)
         brushes
+        worn
+        late
+        awaited: Vec.new_linear()
+        is_drawn: false
+        faced: aion.vk.Format.UNDEFINED
         skins
         runs: []
         settles: []
@@ -570,10 +588,18 @@ fn is_skinned(paint: aion.scene.Paint) -> bool { paint.art.any({ piece => piece.
 
 fn Skins.walls(skins: Skins, paint: aion.scene.Paint) -> u64 { if is_skinned(paint) { skins.each.len() } else { 1 } }
 
-fn Look.wear(mut look: Look, made: [aion.vk.Pipeline]) { for i in 0..made.len { look.pipelines[i].raw = made[i] } }
+fn Look.start(mut look: Look, made: [aion.vk.Pipeline]) {
+    let next: u64 = 0
+    for i in 0..look.worn.len() {
+        if !look.is_made(i) { continue }
+        look.pipelines[i].raw = made[next]
+        next += 1
+    }
+}
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
-    let Look { live, ink, troupe, company, pipelines, front, layout, walls, tables, pool, glasses, pictures, once, depths, overlay, .. } = look
+    let Look { live, ink, troupe, company, awaited, pipelines, front, layout, walls, tables, pool, glasses, pictures, once, depths, overlay, .. } = look
+    awaited.drain_with() { move each => each.release(gpu) }
     live.release(gpu)
     ink.release(gpu)
     troupe.drain_with() { move each => each.release(gpu) }
@@ -641,14 +667,14 @@ fn Look.divide(mut look: Look, frame: aion.scene.Frame) {
     let end: u64 = 0
     for i in 0..look.passes.len() {
         let start = end
-        while end < frame.draws.len() && look.brushes[frame.draws[end].paint.to_u64()].pass == i { end += 1 }
+        while end < frame.draws.len() && look.brush(frame.draws[end].paint).pass == i { end += 1 }
         look.runs.push(aion.scene.Span { start, count: end - start })
         look.settles.push(look.passes[i].depths is .Some(k) && look.is_read(frame, k))
     }
 }
 
 fn Look.is_read(look: Look, frame: aion.scene.Frame, picture: u32) -> bool {
-    frame.draws.any({ draw => look.brushes[draw.paint.to_u64()].art.any({ piece => piece.from == .Picture(picture) }) })
+    frame.draws.any({ draw => look.brush(draw.paint).art.any({ piece => piece.from == .Picture(picture) }) })
 }
 
 fn Look.rests(look: Look, pass: u64) -> bool { look.passes[pass].keep && look.runs[pass].count == 0 }
@@ -770,7 +796,7 @@ fn Look.lay(mut look: Look, frame: aion.scene.Frame, alignment: u64) -> u64 {
     look.berths.clear()
     for _ in 0..frame.rows.len() { look.berths.push(Berth {}) }
     for draw in frame.draws {
-        let brush = look.brushes[draw.paint.to_u64()]
+        let brush = look.brushes[look.worn[draw.paint.to_u64()]]
         for k in 0..brush.rows.len() {
             if brush.rows[k].bound.is_none() { continue }
             let first = frame.blocks[draw.blocks.start + k].to_u64()
@@ -910,7 +936,7 @@ fn Look.draw(
         on.view(upward(area))
         for draw in look.runs[i].of(frame.draws) {
             if !draws_any(draw.part, meshes) { continue }
-            on.use(look.pipelines.view_linear()[draw.paint.to_u64()])
+            on.use(look.pipelines.view_linear()[look.worn[draw.paint.to_u64()]])
             look.paint(mut on, shelf, meshes, frame, draw)
         }
         work = on.end()
@@ -946,7 +972,7 @@ fn Look.is_front(look: Look, pass: u64) -> bool {
 }
 
 fn Look.faces_display(look: Look) -> bool {
-    look.front.len_linear() > 0 && look.front.view_linear()[0].format != aion.vk.Format.UNDEFINED
+    look.front.len_linear() > 0 && look.faced != aion.vk.Format.UNDEFINED
 }
 
 fn Look.sign(look: Look, numbers: Mapped, signal: [u32; 4]) needs { Live } {
@@ -955,7 +981,7 @@ fn Look.sign(look: Look, numbers: Mapped, signal: [u32; 4]) needs { Live } {
 }
 
 fn Look.facing(look: Look, frame: aion.scene.Frame) -> u64 {
-    for i in 0..look.front.len_linear() { if frame.draws.any({ draw => draw.paint.to_u64() == look.front.view_linear()[i].paint }) { return i } }
+    for i in 0..look.front.len_linear() { if frame.draws.any({ draw => look.worn[draw.paint.to_u64()] == look.front.view_linear()[i].paint }) { return i } }
     0
 }
 
@@ -1052,8 +1078,7 @@ fn Look.paint(
     frame: aion.scene.Frame,
     draw: aion.scene.Draw,
 ) needs { Live } {
-    let paint = draw.paint.to_u64()
-    let brush = look.brushes[paint]
+    let brush = look.brush(draw.paint)
     let from: u64 = if draw.part is .Loose { first, .. } { first.to_u64() } else { 0 }
     let wall: u64 = if brush.skinned && crowded(draw.part) is .Some((mesh, _)) { look.skins.worn[mesh] } else { 0 }
     if brush.art.len() > 0 { on.show(brush.walls[wall]) }
