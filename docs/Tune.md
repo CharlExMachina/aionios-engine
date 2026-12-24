@@ -1,6 +1,6 @@
 # Tune
 
-[aion.tune](../pkg/tune/tune.blood) makes one list of the values that a maker turns by hand, such as how high a cat jumps or how thick the mist is. A panel of sliders, an editor and a test all read the same list. Each value is said once, in the struct that holds it.
+[aion.tune](../pkg/tune/tune.blood) makes one list of the values that a maker turns by hand, such as how high a cat jumps or how thick the mist is. A panel of sliders and an editor read the same list. Each value is said once, in the struct that holds it.
 
 ```blood
 @derive(Copy, aion.tune.Tune)

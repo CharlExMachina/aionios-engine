@@ -14,25 +14,21 @@ A Mac also needs Apple clang 21 or later, which `clang --version` prints. An old
 git clone https://github.com/CharlExMachina/aionios-engine.git
 cd aionios-engine
 blood pkg fetch
-blood test pkg/core pkg/session pkg/inspect
-```
-
-`blood pkg fetch` downloads the official packages that [package.lock](package.lock) pins. The tests of those three packages need no graphics device. They play and replay a small game, drive an interactive session, and render a diffuse test room to check known good and deliberately bad frames.
-
-[Verification](#verification) has the commands for the whole repository.
-
-## Install the tools
-
-Install the launcher once per machine. It is the only manual tool step.
-
-```sh
-git clone --depth 1 https://github.com/CharlExMachina/aionios-engine.git
-cd aionios-engine
-blood pkg fetch
 blood run aion.install.main
 ```
 
-The launcher goes to `~/.local/bin/aionios`, and `~/.local/bin` must be on PATH. In a game checkout it reads the engine revision that the game's `aionios.json` pins, installs that revision with `aion-check` when it is missing and runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts and tests reach the pinned tools through `aionios toolchain path`, as in `"$(aionios toolchain path)/aion-check"`. [The aionios tool](docs/Tool.md) covers the pin, the version, exit codes and what a script can rely on.
+`blood pkg fetch` downloads the official packages that [package.lock](package.lock) pins. `aion.install.main` builds the tools and puts the launcher `aionios` in `~/.local/bin`, which must be on PATH. This is the only manual tool step on a machine.
+
+Then make a game of one of the [samples](docs/Game.md#play-a-sample), a marble in the grass, and play it:
+
+```sh
+blood run aion.game.plant.main -- marble ~/marble
+cd ~/marble
+export BLOOD_PKG_ALLOW_LOCAL=1
+aionios run
+```
+
+In a game checkout the launcher reads the engine revision that the game's `aionios.json` pins, installs that revision with `aion-check` when it is missing and runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts reach the pinned tools through `aionios toolchain path`, as in `"$(aionios toolchain path)/aion-check"`. [The aionios tool](docs/Tool.md) covers the pin, the version, exit codes and what a script can rely on.
 
 ## Compose the game
 
@@ -107,28 +103,19 @@ Run `aionios profile list` in a game project. Use `aionios profile gpu --fps 60 
 
 ## Verification
 
-Install what the tests need first.
-
-- On macOS: `brew install ffmpeg media-info`. The tests of `pkg/mac` need an unlocked session on the console.
-- On Debian 13: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers vulkan-validationlayers weston ffmpeg mediainfo`. The window tests need Weston 14 or later, which Ubuntu 24.04 does not have.
-
-GitHub tests on Linux only, in the [checks workflow](.github/workflows/checks.yml). Before a merge, run the same commands on a Mac.
+There are no automated tests ([rule 10](AGENTS.md)). Three commands read the whole repository, on a Mac and on Linux. The [checks workflow](.github/workflows/checks.yml) runs them on Linux for every pull request.
 
 ```sh
 blood pkg fetch
 blood check
 blood lint
-blood run aion.helper.main
-blood test
-blood run aion.git_game.main
 blood run aion.check_tool.main -- . engine
 ```
 
-`aion.helper.main` builds the programs that some tests start. Run it again after an edit to one of them. Run the tests as a user that is not root, as GitHub does. Some expect the system to refuse a write to a read-only folder or to refuse another process, and root may do both. `aion.git_game.main` builds a game that takes the engine by Git. `aion.check_tool.main` checks the rules in [AGENTS.md](AGENTS.md).
+The last one checks the rules in [AGENTS.md](AGENTS.md). Then start what you changed and look at it. The [samples](docs/Game.md#play-a-sample) run on macOS, on Linux and in a browser.
 
 - [Playback and checkpoints](docs/Replay.md) define which bytes have to agree, including ordered events.
 - [Fixed-point math](docs/Math.md) defines how simulation arithmetic rounds and fails.
-- [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and negative controls. `blood test pkg/inspect` runs the lighting reference.
-- [Flaky tests](docs/Flaky.md) are defects. The page explains how they are caught and how to fix one from its `flaky` issue.
+- [Image inspection](docs/Inspection.md) describes the capture formats, units, heatmaps, thresholds and the lighting reference.
 
-HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) verifies the extended float surface, its transfer and the final display pass. Physical display calibration remains the host's responsibility. [The HDR chart](docs/Present.md#the-hdr-chart) lets you judge HDR on your own display. The lighting example is a one-bounce experiment. It cannot establish performance in a game or certify a panel. Game content lives in separate repositories.
+HDR display and recording negotiate independently. [Web output](docs/WebOutput.md) describes the extended float surface, its transfer and the final display pass. Physical display calibration remains the host's responsibility. [The HDR chart](docs/Present.md#the-hdr-chart) lets you judge HDR on your own display. Game content lives in separate repositories.
