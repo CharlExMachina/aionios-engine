@@ -6,6 +6,7 @@ A shader is an ordinary Blood file. Blood checks its types, tests call its funct
 | --- | --- |
 | [`shade`](../pkg/shade-vocabulary/vocabulary.blood) | The words a shader uses: vectors, matrices, textures |
 | [`aion.shaders`](../pkg/shaders/scene.blood) | The engine's shaders |
+| [`aion.world`](../pkg/world/shaders/light.blood) | The shaders of [the standard look](World.md) |
 | [`aion.scene.sample`](../pkg/scene-sample/shaders/lantern.blood) | The shaders of the sample [look](Look.md) |
 | [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
 | [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
@@ -41,7 +42,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | `thread`, `grid: simd<u32, 4>` in a kernel | The thread and grid size in the first two lanes |
 | A struct with `@derive(Copy, shade.Varying)` | The values the vertex stage hands over. It needs a `position` field |
 | A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
-| Any other struct, slice, `shade.Texture`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
+| Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. Integer fields are always flat. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
@@ -55,6 +56,8 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | `float3x3`, `float4x4` | `shade.Mat3`, `shade.Mat4` |
 
 Operators and the methods Blood gives numbers and vectors keep their form, such as `x.max(0.0)` and `v.clamp(0.0, 1.0)`. Everything else is a function in `shade`, because a fetched package cannot add methods to a vector. A name that ends in 1 or 2 takes one or two lanes, such as `shade.mix1` and `shade.dot2`. The plain name takes three.
+
+A `shade.Relief` is a picture of depths, such as a shadow map. `relief.lit(nearer, uv, depth)` gives the share of the four nearest texels that the depth passes, so 1 is full light. A greater depth is nearer. To read the depths themselves, bind the same picture as a `shade.Texture` and read lane 0.
 
 `v.lane(0)` reads a lane and `shade.xy(v)` picks several. `shade.with_w(v, 1.0)` turns three lanes into four. A lane cannot be assigned, so build a new vector.
 

@@ -9,16 +9,28 @@ pub linear struct Encoder {
 pub struct Pass {
     color: Color
     depth: Option<view Depth> = .None
+    relief: Option<view Texture> = .None
+    reversed: bool = false
     timed: Option<Timed> = .None
 }
 
+@derive(Copy)
+pub struct Cast {
+    relief: view Texture
+    load: Lay
+    timed: Option<Timed> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Lay { Flat(f64), Keep }
+
 @derive(Copy, Eq)
 struct Target {
-    format: Format
+    format: Option<Format>
     width: u32
     height: u32
     samples: u32
-    depth: bool
+    depth: Option<Format>
 }
 
 pub struct RenderPass {
@@ -51,6 +63,8 @@ const CLEAR: u64 = 2
 const DISCARD: u64 = 0
 const STORE: u64 = 1
 const RESOLVE: u64 = 2
+const NEAREST_LOW: u64 = 1
+const NEAREST_HIGH: u64 = 2
 const COUNTER_CLOCKWISE: u64 = 1
 const CULL_BACK: u64 = 2
 const CULL_NONE: u64 = 0
@@ -81,41 +95,85 @@ pub fn Encoder.render(
             let at = Mtl.depth_attachment(d)
             Mtl.set_target(at, depth.texture.raw.borrow())
             Mtl.set_load(at, CLEAR)
-            Mtl.set_clear_depth(at, 1.0)
-            Mtl.set_store(at, DISCARD)
+            Mtl.set_clear_depth(at, if pass.reversed { 0.0 } else { 1.0 })
+            Mtl.set_store(at, if pass.relief is .Some(_) { RESOLVE } else { DISCARD })
+            if pass.relief is .Some(into) {
+                Mtl.set_resolve(at, into.raw.borrow())
+                Mtl.set_depth_resolve(at, if pass.reversed { NEAREST_HIGH } else { NEAREST_LOW })
+            }
         }
-        if pass.timed is .Some(timed) {
-            let at = Mtl.attachment_at(Mtl.sample_attachments(d), 0)
-            Mtl.set_sample_buffer(at, timed.samples)
-            Mtl.set_vertex_start(at, timed.pair * 2)
-            Mtl.set_vertex_end(at, NO_SAMPLE)
-            Mtl.set_fragment_start(at, NO_SAMPLE)
-            Mtl.set_fragment_end(at, timed.pair * 2 + 1)
-        }
-        let .Some(raw) = Mtl.render_encoder(encoder.commands, d) else {
-            fail Error { text: "Metal refused a render pass" }
-        }
-        let _ = Mtl.retain(raw.any())
-        raw
+        encoder.start(d, pass.timed)?
     }
+    let target = Target {
+        format: .Some(shape.format)
+        width: shape.width
+        height: shape.height
+        samples: shape.samples
+        depth: if pass.depth is .Some(_) { .Some(.Depth32Float) } else { .None }
+    }
+    encoder.fill(raw, target, pass.timed, body)?
+}
+
+pub fn Encoder.cast(
+    mut encoder: Encoder,
+    cast: Cast,
+    body: (mut RenderPass) -> () fails E,
+) needs { Live } fails { E, Error } {
+    owned(encoder.owner, cast.relief.owner)?
+    let shape = cast.relief.shape
+    if !shape.format.is_depth() { fail Error { text: "a ${shape.format.name()} texture takes no cast" } }
+    let raw = aion.objc.pooled() {
+        let d = Mtl.pass(Mtl.pass_class())
+        let at = Mtl.depth_attachment(d)
+        Mtl.set_target(at, cast.relief.raw.borrow())
+        match cast.load {
+            .Flat(depth) => {
+                Mtl.set_load(at, CLEAR)
+                Mtl.set_clear_depth(at, depth)
+            }
+            .Keep => Mtl.set_load(at, LOAD)
+        }
+        Mtl.set_store(at, STORE)
+        encoder.start(d, cast.timed)?
+    }
+    let target = Target { format: .None, width: shape.width, height: shape.height, samples: 1, depth: .Some(shape.format) }
+    encoder.fill(raw, target, cast.timed, body)?
+}
+
+fn Encoder.start(
+    encoder: Encoder,
+    descriptor: aion.objc.Ref<Descriptor>,
+    timed: Option<Timed>,
+) -> aion.objc.Ref<MTLRenderCommandEncoder> needs { Live } fails { Error } {
+    if timed is .Some(pair) {
+        let at = Mtl.attachment_at(Mtl.sample_attachments(descriptor), 0)
+        Mtl.set_sample_buffer(at, pair.samples)
+        Mtl.set_vertex_start(at, pair.pair * 2)
+        Mtl.set_vertex_end(at, NO_SAMPLE)
+        Mtl.set_fragment_start(at, NO_SAMPLE)
+        Mtl.set_fragment_end(at, pair.pair * 2 + 1)
+    }
+    let .Some(raw) = Mtl.render_encoder(encoder.commands, descriptor) else {
+        fail Error { text: "Metal refused a render pass" }
+    }
+    let _ = Mtl.retain(raw.any())
+    raw
+}
+
+fn Encoder.fill(
+    encoder: Encoder,
+    raw: aion.objc.Ref<MTLRenderCommandEncoder>,
+    target: Target,
+    timed: Option<Timed>,
+    body: (mut RenderPass) -> () fails E,
+) needs { Live } fails { E, Error } {
     defer Mtl.release(raw.any())
     defer Mtl.end_render(raw)
     Mtl.use_winding(raw, COUNTER_CLOCKWISE)
-    let open = RenderPass {
-        raw
-        owner: encoder.owner
-        serial: encoder.serial
-        target: Target {
-            format: shape.format
-            width: shape.width
-            height: shape.height
-            samples: shape.samples
-            depth: pass.depth is .Some(_)
-        }
-    }
-    if pass.timed is .Some(timed) { timed.follow(raw) }
+    let open = RenderPass { raw, owner: encoder.owner, serial: encoder.serial, target }
+    if timed is .Some(pair) { pair.follow(raw) }
     body(mut open)?
-    if pass.timed is .Some(timed) { timed.lead(raw) }
+    if timed is .Some(pair) { pair.lead(raw) }
 }
 
 pub fn Encoder.compute(
@@ -133,6 +191,16 @@ pub fn Encoder.compute(
     defer Mtl.end_compute(raw)
     let open = ComputePass { raw, owner: encoder.owner, serial: encoder.serial }
     body(mut open)?
+}
+
+pub fn Encoder.shrink(mut encoder: Encoder, texture: Texture) needs { Live } fails { Error } {
+    owned(encoder.owner, texture.owner)?
+    if texture.shape.mips == 1 || texture.shape.format.is_depth() { fail Error { text: "${texture.shape.line()} has no smaller levels to fill" } }
+    aion.objc.pooled() {
+        let .Some(blit) = Mtl.blit_encoder(encoder.commands) else { fail Error { text: "Metal refused a copy pass" } }
+        Mtl.shrink(blit, texture.raw.borrow())
+        Mtl.end_blit(blit)
+    }
 }
 
 fn Encoder.abandon(move encoder: Encoder) needs { Live } {
@@ -153,6 +221,18 @@ fn Encoder.clear(mut encoder: Encoder, texture: Texture, level: u32) needs { Liv
     }
 }
 
+fn Encoder.flatten(mut encoder: Encoder, relief: Texture) needs { Live } {
+    aion.objc.pooled() {
+        let d = Mtl.pass(Mtl.pass_class())
+        let at = Mtl.depth_attachment(d)
+        Mtl.set_target(at, relief.raw.borrow())
+        Mtl.set_load(at, CLEAR)
+        Mtl.set_clear_depth(at, 0.0)
+        Mtl.set_store(at, STORE)
+        if Mtl.render_encoder(encoder.commands, d) is .Some(raw) { Mtl.end_render(raw) }
+    }
+}
+
 fn Encoder.fits(encoder: Encoder, pass: Pass) fails { Error } {
     let color = pass.color.target
     owned(encoder.owner, color.owner)?
@@ -169,6 +249,13 @@ fn Encoder.fits(encoder: Encoder, pass: Pass) fails { Error } {
             fail Error { text: "depth target does not match its color target" }
         }
     }
+    if pass.relief is .Some(into) {
+        owned(encoder.owner, into.owner)?
+        if pass.depth is .None || color.shape.samples == 1 { fail Error { text: "only a multisampled depth resolves into a relief" } }
+        if into.shape != (Shape { format: .Depth32Float, samples: 1, mips: 1, ..color.shape }) {
+            fail Error { text: "relief does not match its depth target" }
+        }
+    }
 }
 
 fn owned(owner: u64, other: u64) fails { Error } {
@@ -177,7 +264,7 @@ fn owned(owner: u64, other: u64) fails { Error } {
 
 fn readable(texture: Texture) fails { Error } {
     if !texture.shape.is_readable() {
-        fail Error { text: "only single-sample color textures bind for reading" }
+        fail Error { text: "only single-sample textures bind for reading" }
     }
 }
 
@@ -186,7 +273,7 @@ pub fn RenderPass.pipeline(mut pass: RenderPass, pipeline: RenderPipeline) needs
     if !pipeline.fits(pass.target) {
         let (p, t) = (pipeline.target, pass.target)
         fail Error {
-            text: "pipeline for ${p.format.name()} at ${p.samples} samples, depth ${p.depth} does not fit a ${t.format.name()} pass at ${t.samples} samples, depth ${t.depth}"
+            text: "pipeline for ${p.line()} does not fit a pass for ${t.line()}"
         }
     }
     if changed(mut pass.pipeline, pipeline.raw.borrow()) {
@@ -197,10 +284,13 @@ pub fn RenderPass.pipeline(mut pass: RenderPass, pipeline: RenderPipeline) needs
     if changed(mut pass.depth_state, pipeline.depth_state.borrow()) {
         Mtl.use_depth_state(pass.raw, pipeline.depth_state.borrow())
     }
-    if pass.cull_back != pipeline.cull_back {
-        pass.cull_back = pipeline.cull_back
-        Mtl.use_cull(pass.raw, if pipeline.cull_back { CULL_BACK } else { CULL_NONE })
-    }
+    pass.hide_back(pipeline.cull_back)
+}
+
+pub fn RenderPass.hide_back(mut pass: RenderPass, hides: bool) needs { Live } {
+    if pass.cull_back == hides { return }
+    pass.cull_back = hides
+    Mtl.use_cull(pass.raw, if hides { CULL_BACK } else { CULL_NONE })
 }
 
 pub fn RenderPass.vertex_buffer<T>(
@@ -250,7 +340,7 @@ pub fn RenderPass.fragment_texture(
     if changed(mut pass.fragment_held.textures[at], texture.raw.borrow()) {
         Mtl.fragment_texture(pass.raw, texture.raw.borrow(), slot)
     }
-    pass.fragment_bound.textures = pass.fragment_bound.textures | (1u32 << slot.to_u32())
+    pass.fragment_bound.texture(slot, texture.shape.format.is_depth())
 }
 
 pub fn RenderPass.fragment_sampler(
@@ -280,6 +370,15 @@ pub fn RenderPass.viewport(mut pass: RenderPass, x: u32, y: u32, width: u32, hei
     Mtl.use_scissor(pass.raw, Scissor { x: left, y: top, width: wide, height: high })
 }
 
+pub fn RenderPass.scissor(mut pass: RenderPass, x: u32, y: u32, width: u32, height: u32) needs { Live } fails { Error } {
+    if !inside(x, width, pass.target.width) || !inside(y, height, pass.target.height) {
+        fail Error {
+            text: "scissor ${x},${y} ${width}x${height} is not inside the ${pass.target.width}x${pass.target.height} target"
+        }
+    }
+    Mtl.use_scissor(pass.raw, Scissor { x: x.to_u64(), y: y.to_u64(), width: width.to_u64(), height: height.to_u64() })
+}
+
 pub fn RenderPass.draw(mut pass: RenderPass, vertices: u32, instances: u32) needs { Live } fails { Error } {
     pass.check(vertices.to_u64(), instances.to_u64())?
     if vertices > 0 && instances > 0 {
@@ -287,10 +386,10 @@ pub fn RenderPass.draw(mut pass: RenderPass, vertices: u32, instances: u32) need
     }
 }
 
-pub fn RenderPass.draw_indexed(mut pass: RenderPass, indices: Indices) needs { Live } fails { Error } {
+pub fn RenderPass.draw_indexed(mut pass: RenderPass, indices: Indices, instances: u32) needs { Live } fails { Error } {
     owned(pass.owner, indices.owner)?
-    pass.check(indices.vertices.to_u64(), 1)?
-    Mtl.draw_indexed(pass.raw, TRIANGLES, indices.count.to_u64(), INDEX_U32, indices.raw, 0)
+    pass.check(indices.vertices.to_u64(), instances.to_u64())?
+    if instances > 0 { Mtl.draw_indexed(pass.raw, TRIANGLES, indices.count.to_u64(), INDEX_U32, indices.raw, 0, instances.to_u64()) }
 }
 
 pub fn RenderPass.draw_indexed_part(
@@ -304,7 +403,7 @@ pub fn RenderPass.draw_indexed_part(
     if !inside(first, count, indices.count) {
         fail Error { text: "${count} indices from ${first} are not inside the ${indices.count} of this buffer" }
     }
-    Mtl.draw_indexed(pass.raw, TRIANGLES, count.to_u64(), INDEX_U32, indices.raw, first.to_u64() * 4)
+    Mtl.draw_indexed(pass.raw, TRIANGLES, count.to_u64(), INDEX_U32, indices.raw, first.to_u64() * 4, 1)
 }
 
 fn RenderPass.check(pass: RenderPass, vertices: u64, instances: u64) fails { Error } {
@@ -312,6 +411,12 @@ fn RenderPass.check(pass: RenderPass, vertices: u64, instances: u64) fails { Err
     let counts = Counts { vertices, instances }
     pass.vertex.check(pass.vertex_bound, counts, "vertex function: ")?
     pass.fragment.check(pass.fragment_bound, counts, "fragment function: ")?
+}
+
+fn Target.line(t: Target) -> str {
+    let color = match t.format { .Some(format) => format.name(), .None => "no color" }
+    let depth = match t.depth { .Some(format) => format.name(), .None => "no depth" }
+    "$color and $depth at ${t.samples} samples"
 }
 
 fn inside(at: u32, length: u32, limit: u32) -> bool { length > 0 && at <= limit && length <= limit - at }
@@ -340,7 +445,7 @@ pub fn ComputePass.texture(mut pass: ComputePass, slot: Slot, texture: Texture) 
     owned(pass.owner, texture.owner)?
     readable(texture)?
     Mtl.compute_texture(pass.raw, texture.raw.borrow(), slot)
-    pass.bound.textures = pass.bound.textures | (1u32 << slot.to_u32())
+    pass.bound.texture(slot, texture.shape.format.is_depth())
 }
 
 pub fn ComputePass.dispatch(mut pass: ComputePass, grid: [u32; 2], group: [u32; 2]) needs { Live } fails { Error } {

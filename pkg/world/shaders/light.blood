@@ -1,0 +1,489 @@
+namespace aion.world.light
+
+@repr(C) @derive(Copy)
+pub struct Point { pub position: [f32; 3], pub normal: [f32; 3], pub uv: [f32; 2], pub tint: [u8; 4] }
+
+@repr(C) @derive(Copy)
+pub struct Place { pub at: [f32; 3], pub tint: [u8; 4], pub turn: [f32; 4] }
+
+@repr(C) @derive(Copy)
+pub struct Sheet { pub across: simd<f32, 4>, pub along: simd<f32, 4>, pub toward: simd<f32, 4> }
+
+@repr(C) @derive(Copy)
+pub struct Stuff { pub kinds: [simd<f32, 4>; 16] }
+
+@repr(C) @derive(Copy)
+pub struct Air {
+    pub clip: shade.Mat4
+    pub eye: simd<f32, 4>
+    pub right: simd<f32, 4>
+    pub up: simd<f32, 4>
+    pub ahead: simd<f32, 4>
+    pub sun: simd<f32, 4>
+    pub sunlight: simd<f32, 4>
+    pub zenith: simd<f32, 4>
+    pub horizon: simd<f32, 4>
+    pub ground: simd<f32, 4>
+    pub fog: simd<f32, 4>
+    pub across: simd<f32, 4>
+    pub along: simd<f32, 4>
+    pub near: simd<f32, 4>
+    pub mid: simd<f32, 4>
+    pub far: simd<f32, 4>
+    pub farthest: simd<f32, 4>
+    pub finish: simd<f32, 4>
+}
+
+@derive(Copy, shade.Varying)
+pub struct Seen {
+    pub position: simd<f32, 4>
+    pub world: [f32; 3]
+    pub normal: [f32; 3]
+    pub color: [f32; 3]
+    pub uv: simd<f32, 2>
+    pub kind: u32
+}
+
+@derive(Copy, shade.Varying)
+pub struct Spread { pub position: simd<f32, 4>, pub uv: simd<f32, 2> }
+
+pub const POINTS: u64 = 0
+pub const PLACES: u64 = 1
+pub const SHEET: u64 = 2
+pub const STUFF: u64 = 3
+pub const AIR: u64 = 4
+pub const ART: u64 = 0
+pub const STANDING_NEAR: u64 = 1
+pub const STANDING_MID: u64 = 2
+pub const STANDING_FAR: u64 = 3
+pub const STANDING_FARTHEST: u64 = 4
+pub const MOVING_NEAR: u64 = 5
+pub const MOVING_MID: u64 = 6
+pub const MOVING_FAR: u64 = 7
+pub const PICTURE: u64 = 0
+pub const HALO: u64 = 1
+pub const SHARP: u64 = 0
+pub const NEARER: u64 = 1
+pub const SOFT: u64 = 0
+
+pub const KINDS: u32 = 16
+pub const STANDING_CELLS: u32 = 2048
+pub const MOVING_CELLS: u32 = 1024
+pub const DEPTHS: f32 = 3.2
+
+priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0, -1.0), shade.vec2(-1.0, 3.0)]
+
+fn turned(turn: simd<f32, 4>, v: simd<f32, 4>) -> simd<f32, 4> {
+    let axis = shade.xyz(turn)
+    let w = turn.lane(3)
+    v * (w * w - shade.dot(axis, axis)) + axis * (2.0 * shade.dot(axis, v)) + shade.cross(axis, v) * (2.0 * w)
+}
+
+fn linear_light(c: simd<f32, 4>) -> simd<f32, 4> { c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878) }
+
+fn painted(bytes: [u8; 4]) -> simd<f32, 4> { linear_light(shade.xyz(shade.unpack_bytes(bytes).to_f32()) / 255.0) }
+
+pub fn cast_vertex(vertex_index: u32, instance_index: u32, points: [Point], places: [Place], sheet: Sheet) -> simd<f32, 4> {
+    let place = places[instance_index]
+    let at = shade.unpack3(place.at) + turned(shade.unpack4(place.turn), shade.unpack3(points[vertex_index].position))
+    shade.vec4(along(sheet.across, at), along(sheet.along, at), along(sheet.toward, at).min(1.0), 1.0)
+}
+
+fn along(line: simd<f32, 4>, at: simd<f32, 4>) -> f32 { shade.dot(shade.xyz(line), at) + line.lane(3) }
+
+pub fn lit_vertex(vertex_index: u32, instance_index: u32, points: [Point], places: [Place], air: Air) -> Seen {
+    let p = points[vertex_index]
+    let place = places[instance_index]
+    let turn = shade.unpack4(place.turn)
+    let mark = shade.unpack_bytes(p.tint).lane(3)
+    let world = shade.unpack3(place.at) + turned(turn, shade.unpack3(p.position))
+    Seen {
+        position: air.clip.apply(shade.with_w(world, 1.0))
+        world: shade.pack3(world)
+        normal: shade.pack3(turned(turn, shade.unpack3(p.normal)))
+        color: shade.pack3(painted(p.tint) * painted(place.tint))
+        uv: shade.unpack2(p.uv)
+        kind: if mark < KINDS { mark } else { 0 }
+    }
+}
+
+pub fn sky(air: Air, d: simd<f32, 4>, blur: f32) -> simd<f32, 4> {
+    let soft = blur * blur
+    let y = d.lane(1)
+    let share = shade.saturate1(0.5 + 0.5 * y / (0.02 + soft * (4.25 - 3.3 * blur)))
+    let above = shade.mix1(share * share * (3.0 - 2.0 * share), share, soft)
+    let height = 0.5 * (y + (y * y + soft * (0.26 + 4.39 * soft)).sqrt())
+    let rise = 1.0 - (-3.2 * height / (1.0 + 2.13 * soft)).exp()
+    let tight = 1.0 / (0.0417 + 2.0 * soft * soft / (1.0 + soft * soft))
+    let halo = shade.dot(d, shade.xyz(air.sun)).max(0.0).pow(tight) * (0.004 * (tight + 1.0))
+    let open = shade.mix(shade.xyz(air.horizon), shade.xyz(air.zenith), rise) + shade.xyz(air.sunlight) * halo
+    shade.mix(shade.xyz(air.ground), open, above)
+}
+
+@derive(Copy)
+pub struct Surface {
+    pub normal: simd<f32, 4>
+    pub view: simd<f32, 4>
+    pub base: simd<f32, 4>
+    pub shine: simd<f32, 4>
+    pub once: simd<f32, 4>
+    pub more: simd<f32, 4>
+    pub spread: f32
+    pub facing: f32
+    pub whole: f32
+}
+
+priv const LOBES: [simd<f32, 4>; 64] = [
+    shade.vec4(1.0000, 0.9955, 1.0000, 0.9020),
+    shade.vec4(1.0000, 0.9020, 1.0000, 0.6533),
+    shade.vec4(1.0000, 0.6533, 1.0000, 0.3625),
+    shade.vec4(1.0000, 0.3625, 1.0000, 0.1385),
+    shade.vec4(1.0000, 0.1385, 1.0000, 0.0282),
+    shade.vec4(1.0000, 0.0282, 1.0000, 0.0013),
+    shade.vec4(1.0000, 0.0013, 1.0000, 0.0000),
+    shade.vec4(1.0000, 0.0000, 1.0000, 0.0000),
+    shade.vec4(0.9203, 0.6984, 0.6625, 0.5041),
+    shade.vec4(0.6625, 0.5041, 0.8108, 0.4969),
+    shade.vec4(0.8108, 0.4969, 0.9138, 0.3227),
+    shade.vec4(0.9138, 0.3227, 0.9581, 0.1319),
+    shade.vec4(0.9581, 0.1319, 0.9800, 0.0281),
+    shade.vec4(0.9800, 0.0281, 0.9922, 0.0014),
+    shade.vec4(0.9922, 0.0014, 0.9999, 0.0000),
+    shade.vec4(0.9999, 0.0000, 0.9999, 0.0000),
+    shade.vec4(0.9619, 0.4380, 0.7816, 0.3486),
+    shade.vec4(0.7816, 0.3486, 0.6823, 0.2731),
+    shade.vec4(0.6823, 0.2731, 0.7513, 0.2052),
+    shade.vec4(0.7513, 0.2052, 0.8466, 0.1039),
+    shade.vec4(0.8466, 0.1039, 0.9160, 0.0273),
+    shade.vec4(0.9160, 0.0273, 0.9606, 0.0021),
+    shade.vec4(0.9606, 0.0021, 0.9894, 0.0000),
+    shade.vec4(0.9894, 0.0000, 0.9894, 0.0000),
+    shade.vec4(0.9701, 0.2517, 0.8719, 0.2170),
+    shade.vec4(0.8719, 0.2170, 0.7377, 0.1611),
+    shade.vec4(0.7377, 0.1611, 0.7012, 0.1128),
+    shade.vec4(0.7012, 0.1128, 0.7410, 0.0636),
+    shade.vec4(0.7410, 0.0636, 0.8118, 0.0218),
+    shade.vec4(0.8118, 0.0218, 0.8839, 0.0028),
+    shade.vec4(0.8839, 0.0028, 0.9431, 0.0000),
+    shade.vec4(0.9431, 0.0000, 0.9431, 0.0000),
+    shade.vec4(0.9728, 0.1467, 0.9128, 0.1303),
+    shade.vec4(0.9128, 0.1303, 0.7959, 0.0967),
+    shade.vec4(0.7959, 0.0967, 0.7114, 0.0640),
+    shade.vec4(0.7114, 0.0640, 0.6866, 0.0358),
+    shade.vec4(0.6866, 0.0358, 0.7110, 0.0141),
+    shade.vec4(0.7110, 0.0141, 0.7639, 0.0026),
+    shade.vec4(0.7639, 0.0026, 0.8282, 0.0000),
+    shade.vec4(0.8282, 0.0000, 0.8282, 0.0000),
+    shade.vec4(0.9737, 0.0912, 0.9280, 0.0813),
+    shade.vec4(0.9280, 0.0813, 0.8201, 0.0597),
+    shade.vec4(0.8201, 0.0597, 0.7146, 0.0381),
+    shade.vec4(0.7146, 0.0381, 0.6511, 0.0204),
+    shade.vec4(0.6511, 0.0204, 0.6234, 0.0083),
+    shade.vec4(0.6234, 0.0083, 0.6261, 0.0019),
+    shade.vec4(0.6261, 0.0019, 0.6518, 0.0000),
+    shade.vec4(0.6518, 0.0000, 0.6518, 0.0000),
+    shade.vec4(0.9738, 0.0622, 0.9292, 0.0544),
+    shade.vec4(0.9292, 0.0544, 0.8139, 0.0387),
+    shade.vec4(0.8139, 0.0387, 0.6976, 0.0236),
+    shade.vec4(0.6976, 0.0236, 0.6048, 0.0121),
+    shade.vec4(0.6048, 0.0121, 0.5367, 0.0048),
+    shade.vec4(0.5367, 0.0048, 0.4908, 0.0012),
+    shade.vec4(0.4908, 0.0012, 0.4631, 0.0000),
+    shade.vec4(0.4631, 0.0000, 0.4631, 0.0000),
+    shade.vec4(0.9735, 0.0466, 0.9219, 0.0394),
+    shade.vec4(0.9219, 0.0394, 0.7879, 0.0265),
+    shade.vec4(0.7879, 0.0265, 0.6578, 0.0153),
+    shade.vec4(0.6578, 0.0153, 0.5423, 0.0074),
+    shade.vec4(0.5423, 0.0074, 0.4463, 0.0028),
+    shade.vec4(0.4463, 0.0028, 0.3688, 0.0007),
+    shade.vec4(0.3688, 0.0007, 0.3069, 0.0000),
+    shade.vec4(0.3069, 0.0000, 0.3069, 0.0000),
+]
+
+pub fn lobe(soft: f32, facing: f32) -> simd<f32, 2> {
+    let row = soft * 7.0
+    let column = facing.sqrt() * 7.0
+    let i = row.min(6.0).floor()
+    let j = column.min(6.0).floor()
+    let at = i.to_u32() * 8 + j.to_u32()
+    let pair = LOBES[at] + (LOBES[at + 8] - LOBES[at]) * (row - i)
+    shade.mix2(shade.xy(pair), shade.vec2(pair.lane(2), pair.lane(3)), column - j)
+}
+
+pub fn surface(normal: simd<f32, 4>, view: simd<f32, 4>, color: simd<f32, 4>, rough: f32, metal: f32, bend: f32) -> Surface {
+    let a = rough * rough
+    let spread = (a * a + bend).clamp(0.0001, 1.0)
+    let soft = spread.sqrt().sqrt()
+    let facing = shade.dot(normal, view).max(0.001)
+    let lobe = lobe(soft, facing)
+    let whole = lobe.lane(0)
+    let white = lobe.lane(1)
+    let shine = shade.mix(shade.splat3(0.04), color, metal)
+    let once = shine * (whole - white) + white
+    let mean = shine + (shade.splat3(1.0) - shine) / 21.0
+    let more = once * mean / (shade.splat3(1.0) - mean * (1.0 - whole)) * (1.0 - whole)
+    Surface {
+        normal: shade.with_w(normal, 0.0)
+        view: shade.with_w(view, 0.0)
+        base: shade.with_w(color * (1.0 - metal) * (shade.splat3(1.0) - once - more), 0.0)
+        shine: shade.with_w(shine, 0.0)
+        once: shade.with_w(once, 0.0)
+        more: shade.with_w(more, 0.0)
+        spread
+        facing
+        whole
+    }
+}
+
+pub fn beam(s: Surface, toward: simd<f32, 4>, light: simd<f32, 4>) -> simd<f32, 4> {
+    let normal = shade.xyz(s.normal)
+    let view = shade.xyz(s.view)
+    let shine = shade.xyz(s.shine)
+    let half = shade.normalize(toward + view)
+    let facing = shade.saturate1(shade.dot(normal, toward))
+    let peak = shade.saturate1(shade.dot(normal, half))
+    let a = s.spread.sqrt()
+    let low = peak * peak * (s.spread - 1.0) + 1.0
+    let hidden = shade.mix1(2.0 * facing * s.facing, facing + s.facing, a).max(0.0001)
+    let glint = s.spread / (low * low) * 0.5 / hidden
+    let graze = (1.0 - shade.saturate1(shade.dot(view, half))).pow(5.0)
+    let fresnel = shine + (shade.splat3(1.0) - shine) * graze
+    let again = shine * ((1.0 - s.whole) / s.whole) + 1.0
+    (shade.xyz(s.base) + fresnel * again * glint) * light * facing
+}
+
+pub fn open_sky(s: Surface, air: Air) -> simd<f32, 4> {
+    let soft = s.spread.sqrt().sqrt()
+    let normal = shade.xyz(s.normal)
+    let around = sky(air, normal, 1.0)
+    let ahead = sky(air, shade.reflect(-shade.xyz(s.view), normal), soft)
+    shade.xyz(s.once) * ahead + (shade.xyz(s.more) + shade.xyz(s.base)) * around
+}
+
+pub fn misted(c: simd<f32, 4>, world: simd<f32, 4>, view: simd<f32, 4>, distance: f32, air: Air) -> simd<f32, 4> {
+    let thick = (-(world.lane(1).max(0.0)) * air.fog.lane(1)).exp()
+    let share = 1.0 - (-distance * air.fog.lane(0) * thick).exp()
+    let toward = shade.dot(-view, shade.xyz(air.sun)).max(0.0).pow(6.0)
+    shade.mix(c, shade.xyz(air.horizon) * 0.9 + shade.xyz(air.sunlight) * (0.05 * toward), share)
+}
+
+const LIFT: f32 = 0.6
+
+@derive(Copy)
+pub struct Spot {
+    pub at: [f32; 3]
+    pub lean: simd<f32, 2>
+    pub push: simd<f32, 2>
+    pub step: f32
+}
+
+pub fn spot(world: simd<f32, 4>, normal: simd<f32, 4>, face: simd<f32, 4>, air: Air) -> Spot {
+    let x = shade.xyz(air.across)
+    let y = shade.xyz(air.along)
+    let z = shade.xyz(air.sun)
+    let stray = (shade.dot(normal, z) - shade.dot(face, z)).max(0.0)
+    let lifted = world + normal * (stray * LIFT * air.fog.lane(2))
+    let plane = shade.mix(face, normal, shade.smoothstep(0.05, 0.25, stray))
+    let at = shade.vec3(shade.dot(lifted, x), shade.dot(lifted, y), shade.dot(lifted, z))
+    let slope = shade.dot(plane, z)
+    let steep = if slope < 0.0 { slope.min(-0.001) } else { slope.max(0.001) }
+    let eye = shade.xyz(air.eye)
+    let from = shade.vec3(shade.dot(eye, x), shade.dot(eye, y), shade.dot(eye, z))
+    let away = (at - from).abs()
+    Spot {
+        at: shade.pack3(at)
+        lean: (shade.vec2(shade.dot(plane, x), shade.dot(plane, y)) / -steep).clamp(-10.0, 10.0)
+        push: shade.vec2(shade.dot(normal, x), shade.dot(normal, y))
+        step: away.lane(0).max(away.lane(1)).max(away.lane(2))
+    }
+}
+
+@derive(Copy)
+pub struct Target { pub uv: simd<f32, 2>, pub depth: f32, pub tilt: simd<f32, 2> }
+
+pub fn target(s: Spot, level: simd<f32, 4>, cells: f32) -> Target {
+    let size = level.lane(3) * 2.0
+    let cell = size / cells
+    let deep = 1.0 / (DEPTHS * level.lane(3))
+    let at = shade.unpack3(s.at)
+    let off = shade.vec2(at.lane(0), at.lane(1)) + s.push * (cell * 1.5) - shade.xy(level)
+    Target {
+        uv: shade.vec2(0.5 + off.lane(0) / size, 0.5 - off.lane(1) / size)
+        depth: (at.lane(2) - level.lane(2) + cell * 0.75) * deep + 0.5
+        tilt: shade.vec2(s.lean.lane(0), -s.lean.lane(1)) * (size * deep)
+    }
+}
+
+fn share(k: u32, f: f32) -> f32 { if k == 0 { 4.0 - 3.0 * f } else { if k == 1 { 7.0 } else { 1.0 + 3.0 * f } } }
+
+fn reach(k: u32, f: f32) -> f32 {
+    if k == 0 { (3.0 - 2.0 * f) / (4.0 - 3.0 * f) - 2.0 } else { if k == 1 { (3.0 + f) / 7.0 } else { f / (1.0 + 3.0 * f) + 2.0 } }
+}
+
+pub fn sunlit(map: shade.Relief, nearer: shade.Sampler, t: Target, cells: f32) -> f32 {
+    let at = t.uv * cells + 0.5
+    let base = shade.vec2(at.lane(0).floor(), at.lane(1).floor())
+    let f = at - base
+    let light = 0.0
+    for k in 0u32..9 {
+        let x = k % 3
+        let y = k / 3
+        let uv = (base - 0.5 + shade.vec2(reach(x, f.lane(0)), reach(y, f.lane(1)))) / cells
+        light += share(x, f.lane(0)) * share(y, f.lane(1)) * map.lit(nearer, uv, t.depth + shade.dot2(t.tilt, uv - t.uv).max(0.0))
+    }
+    light / 144.0
+}
+
+pub fn lit_fragment(
+    v: Seen,
+    art: shade.Texture,
+    standing_near: shade.Relief,
+    standing_mid: shade.Relief,
+    standing_far: shade.Relief,
+    standing_farthest: shade.Relief,
+    moving_near: shade.Relief,
+    moving_mid: shade.Relief,
+    moving_far: shade.Relief,
+    sharp: shade.Sampler,
+    nearer: shade.Sampler,
+    stuff: Stuff,
+    air: Air,
+) -> simd<f32, 4> {
+    let world = shade.unpack3(v.world)
+    let to_eye = shade.xyz(air.eye) - world
+    let distance = shade.dot(to_eye, to_eye).sqrt()
+    let view = to_eye / distance
+    let flat = shade.normalize(shade.cross(shade.dfdy(world), shade.dfdx(world)))
+    let face = if shade.dot(flat, view) < 0.0 { -flat } else { flat }
+    let smooth = shade.normalize(shade.unpack3(v.normal))
+    let normal = if shade.dot(smooth, face) < 0.0 { -smooth } else { smooth }
+    let wide = shade.dfdx(normal)
+    let high = shade.dfdy(normal)
+    let bend = (0.5 * (shade.dot(wide, wide) + shade.dot(high, high))).min(0.18)
+    let color = shade.unpack3(v.color) * shade.xyz(art.sample(sharp, v.uv))
+    let made = stuff.kinds[v.kind]
+    let s = surface(normal, view, color, made.lane(0), made.lane(1), bend)
+    let toward = shade.xyz(air.sun)
+    let sun = 0.0
+    if shade.dot(normal, toward) > 0.0 {
+        let p = spot(world, normal, face, air)
+        let still = STANDING_CELLS.to_f32()
+        let moves = MOVING_CELLS.to_f32()
+        if p.step < air.near.lane(3) * REACH {
+            sun = sunlit(standing_near, nearer, target(p, air.near, still), still)
+            if air.right.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_near, nearer, target(p, air.near, moves), moves)) }
+        } else {
+            if p.step < air.mid.lane(3) * REACH {
+                sun = sunlit(standing_mid, nearer, target(p, air.mid, still), still)
+                if air.up.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_mid, nearer, target(p, air.mid, moves), moves)) }
+            } else {
+                if p.step < air.far.lane(3) * REACH {
+                    sun = sunlit(standing_far, nearer, target(p, air.far, still), still)
+                    if air.ahead.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_far, nearer, target(p, air.far, moves), moves)) }
+                } else {
+                    sun = sunlit(standing_farthest, nearer, target(p, air.farthest, still), still)
+                }
+            }
+        }
+    }
+    let light = open_sky(s, air) + beam(s, toward, shade.xyz(air.sunlight) * sun) + color * made.lane(2)
+    shade.with_w(misted(light, world, view, distance, air) * air.eye.lane(3), 1.0)
+}
+
+pub const REACH: f32 = 0.8
+
+pub fn sheet_vertex(vertex_index: u32) -> Spread {
+    let corner = CORNERS[vertex_index]
+    Spread {
+        position: shade.vec4(corner.lane(0), corner.lane(1), 0.0, 1.0)
+        uv: shade.vec2(corner.lane(0) * 0.5 + 0.5, 0.5 - corner.lane(1) * 0.5)
+    }
+}
+
+pub fn sky_fragment(v: Spread, air: Air) -> simd<f32, 4> {
+    let x = v.uv.lane(0) * 2.0 - 1.0
+    let y = 1.0 - v.uv.lane(1) * 2.0
+    let d = shade.normalize(shade.xyz(air.ahead) + shade.xyz(air.right) * x + shade.xyz(air.up) * y)
+    let disc = shade.smoothstep(0.99985, 0.9999, shade.dot(d, shade.xyz(air.sun)))
+    let c = sky(air, d, 0.0) + shade.xyz(air.sunlight) * (60.0 * disc)
+    shade.with_w(c * air.eye.lane(3), 1.0)
+}
+
+pub fn spark_fragment(v: Spread, picture: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let step = shade.vec2(1.0, 1.0) / picture.size()
+    let all = shade.splat3(0.0)
+    let weight: f32 = 0.0
+    for k in 0u32..4 {
+        let corner = shade.vec2((k & 1).to_f32() * 2.0 - 1.0, (k >> 1).to_f32() * 2.0 - 1.0)
+        let c = shade.xyz(picture.sample_level(soft, v.uv + step * corner, 0.0))
+        let calm = 1.0 / (1.0 + c.lane(0).max(c.lane(1)).max(c.lane(2)) * 0.1)
+        all = all + c * calm
+        weight += calm
+    }
+    shade.with_w(all / weight, 1.0)
+}
+
+pub fn halo_fragment(v: Spread, picture: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let size = picture.size()
+    let all = shade.splat3(0.0)
+    let weight: f32 = 0.35
+    for level in 0u32..6 {
+        let ring = round(picture, soft, v.uv, shade.vec2(size.lane(0).floor(), size.lane(1).floor()), level.to_f32())
+        all = all + ring * (if level == 5 { weight / 0.35 } else { weight })
+        weight *= 0.65
+        size = size * 0.5
+    }
+    shade.with_w(all, 1.0)
+}
+
+fn lower(f: f32) -> f32 { (5.0 + f * (-3.0 + f * (2.0 * f - 3.0))) / 6.0 }
+
+fn cube(f: f32) -> f32 { f * f * f / 6.0 }
+
+pub fn round(picture: shade.Texture, soft: shade.Sampler, uv: simd<f32, 2>, size: simd<f32, 2>, level: f32) -> simd<f32, 4> {
+    let at = uv * size - 0.5
+    let base = shade.vec2(at.lane(0).floor(), at.lane(1).floor())
+    let f = at - base
+    let near = shade.vec2(lower(f.lane(0)), lower(f.lane(1)))
+    let from = (base + 0.5 - shade.vec2(cube(1.0 - f.lane(0)), cube(1.0 - f.lane(1))) / near) / size
+    let to = (base + 1.5 + shade.vec2(cube(f.lane(0)), cube(f.lane(1))) / (1.0 - near)) / size
+    let top = shade.mix(
+        shade.xyz(picture.sample_level(soft, shade.vec2(to.lane(0), from.lane(1)), level))
+        shade.xyz(picture.sample_level(soft, from, level))
+        near.lane(0)
+    )
+    let bottom = shade.mix(
+        shade.xyz(picture.sample_level(soft, to, level))
+        shade.xyz(picture.sample_level(soft, shade.vec2(from.lane(0), to.lane(1)), level))
+        near.lane(0)
+    )
+    shade.mix(bottom, top, near.lane(1))
+}
+
+pub fn toned(c: simd<f32, 4>, peak: f32) -> simd<f32, 4> {
+    let high = c.lane(0).max(c.lane(1)).max(c.lane(2))
+    if high <= KNEE { return c }
+    let room = peak - KNEE
+    let now = peak - room * room / (high + room - KNEE)
+    let fade = 1.0 - 1.0 / (0.15 * (high - now) / peak + 1.0)
+    shade.mix(c * (now / high), shade.splat3(now), fade)
+}
+
+priv const KNEE: f32 = 0.76
+
+pub fn finish_fragment(position: simd<f32, 4>, picture: shade.Texture, air: Air) -> simd<f32, 4> {
+    let at = shade.xy(position)
+    shade.with_w(framed(shade.xyz(picture.read(shade.to_uvec2(at))), at / picture.size(), air), 1.0)
+}
+
+pub fn glowing_fragment(position: simd<f32, 4>, picture: shade.Texture, halo: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
+    let at = shade.xy(position)
+    let uv = at / picture.size()
+    let c = shade.mix(shade.xyz(picture.read(shade.to_uvec2(at))), shade.xyz(halo.sample_level(soft, uv, 0.0)), air.finish.lane(1))
+    shade.with_w(framed(c, uv, air), 1.0)
+}
+
+fn framed(c: simd<f32, 4>, uv: simd<f32, 2>, air: Air) -> simd<f32, 4> {
+    let off = uv - 0.5
+    toned(c * (1.0 - air.finish.lane(2) * shade.dot2(off, off)), air.finish.lane(0))
+}
