@@ -146,6 +146,14 @@ form.holes = true
 
 The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. Far away the leaves of a tree grow thin and pale together and do not vanish. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, so [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
 
+A window, a bottle or a visor is glass:
+
+```blood
+form.glass = true
+```
+
+The colours of its model, its corners and its picture say what light passes, so white is clear and red lets only red through. It mirrors the sky, the sun and the lamps, and more of them the flatter one looks at it. Several panes behind one another look right from every side, in whatever order the game draws them. `rough` blurs what it mirrors, and glass without any `stuff` is polished. `glow` adds light of its own. Where the alpha of its picture is 0 there is no glass. Set `open` to see both sides, as of a pane or a bottle. Glass casts no shadow, and what stands behind it is neither bent nor blurred.
+
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
 Draw each model of a form at the same position among the models of that form in every picture. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again. The forms themselves may come in any order and take turns: the world joins all models of a form into one list, so ten thousand models that alternate between 20 forms cost what they cost form by form.
@@ -349,6 +357,7 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
-- Every surface is solid, and nothing shines through. A half clear texel is either there or [a hole](#forms).
+- [Glass](#forms) casts no shadow and does not bend the light.
+- A texel of a form with holes is there or not. Leaves let no light through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
