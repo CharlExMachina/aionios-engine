@@ -199,11 +199,11 @@ F8 changes the saved VSync choice, which is off at first. `status` separates the
 
 A window that is hidden or has no size draws nothing and keeps the request. Moving to another output, a new size, full screen and resume make the renderer ask the surface again what it supports.
 
-The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps until that arrives. Each callback carries a ticket, so a late one cannot start a frame after a change. A compositor that stands still for longer than the session's [longest gap](Session.md) therefore interrupts play: the missed time is dropped and the player continues with a key. KWin 6.8.3 did so with an Aurorae window decoration made of SVG files: most runs had a stop of 0.3 to 1 second when a window was maximised or restored, whatever program owned the window.
+The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps. It asks again as soon as the compositor reports that a newer picture replaced one before it could be shown, because the replaced picture's image is free then. That report comes within a fraction of a millisecond. The callback comes with the next refresh and is what remains when no picture was replaced. Each callback carries a ticket, so a late one cannot start a frame after a change. A compositor that stands still for longer than the session's [longest gap](Session.md) therefore interrupts play: the missed time is dropped and the player continues with a key. KWin 6.8.3 did so with an Aurorae window decoration made of SVG files: most runs had a stop of 0.3 to 1 second when a window was maximised or restored, whatever program owned the window.
 
 | Feature | Without it |
 | --- | --- |
-| Presentation feedback | Frames are not timed |
+| Presentation feedback | Frames are not timed, and a window without a free image waits for the next refresh |
 | A monotonic presentation clock | Intervals are measured, absolute times are left out |
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
