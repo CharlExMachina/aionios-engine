@@ -84,7 +84,7 @@ aion.scene.Paint {
     shaders: "aion.scene.sample.lantern"
     vertex: "sheet_vertex"
     fragment: "finish_fragment"
-    display: .Some(aion.scene.Display { overlay: OVERLAY, signal: SIGNAL })
+    display: .Some(aion.scene.Display { overlay: .Some(OVERLAY), signal: SIGNAL })
 }
 ```
 
@@ -94,7 +94,8 @@ aion.scene.Paint {
 aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.size())), signal)
 ```
 
-- The pass is the only one of the `Screen`. It has one paint without streams, depth, smooth edges, blending or hidden back faces, and the look has an `Overlay`.
+- The pass is the only one of the `Screen`. All its paints have `display`, and a frame draws one of them. They have no streams, depth, smooth edges, blending or hidden back faces.
+- A look without an `Overlay` leaves `overlay` out and gives `shown` four zeros in its place.
 - The renderer draws it after all other passes, wherever it stands in the list, because it reads the finished overlay.
 - A still, a movie, a frame with sprites in front and, in a browser, a scene whose words the engine draws need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
 - Address pictures by `v.uv` and not by the position on the screen. A browser counts the rows of its canvas from the bottom.
