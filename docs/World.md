@@ -171,13 +171,13 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map that it touches: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map in which its shadow can be seen: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
 ```
 
-The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps that the ball touches. It does not check the ball: a model outside it vanishes when the ball leaves the view.
+The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps in which its shadow can be seen. It does not check the ball: a model outside it vanishes when the ball leaves the view.
 
 `around` works out a ball with the same function, on the processor:
 
@@ -211,7 +211,7 @@ let form = aion.world.ball(aion.world.Stuff {})
 form.shader = "fox.fur"
 ```
 
-A moving model whose shadow misses the picture is in no shadow map, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
+A moving model is in the shadow maps only where its shadow meets a surface of the picture, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
 
 The name is the namespace of a [shader file](Shaders.md) in a folder that the project lists under [`look.shaders`](Game.md#a-look-of-the-games-own). The file holds one function, `lit_fragment`. This one gives a surface its own colour and roughness and lets it glow at its edge:
 
@@ -273,7 +273,9 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+
+Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
