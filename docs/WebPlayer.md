@@ -18,7 +18,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 
 [page.blood](../pkg/web/page.blood) turns browser events into the calls of `aion.scene.Player`. It works out of one animation callback and one box of state.
 
-- **Ask.** The page opens WebGL and asks what it can do before it fetches a file. The answer decides whether the files of a look are fetched and what `files.draws_look()` says.
+- **Ask.** The page opens WebGL and asks what it can do before it fetches a file. The answer decides whether the files of a look are fetched and what `files.draws_look()` and [`files.is_weak()`](#a-computer-without-a-graphics-chip) say.
 - **Load.** The files arrive, the game makes its stage and the player opens, the images are decoded by the browser and go to the GPU. No decoded copy stays in memory.
 - **Pictures.** A file that ends in `.png`, `.jpg`, `.jpeg` or `.webp` is decoded the moment it arrives, in [a helper](Wasm.md#a-helper-beside-the-page), so the browser works on it while the game makes its stage. The page knows such a file by its length and a 64-bit hash of its bytes. A texture with the same bytes takes the finished image, and any other texture is decoded when the player shows it. So a picture starts sooner as a file of its own than inside another file. [early.blood](../pkg/web/early.blood) holds this. An image that no texture asked for is closed.
 - **Start.** The clock starts after the GPU has finished the first frame.
@@ -39,6 +39,21 @@ A picture that is drawn smaller than it is takes its color from smaller copies o
 [Extended output](WebOutput.md) goes to a second canvas when the display and the browser pass the test. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
 
 In a development build, a player that records offers a button that saves a [take](Capture.md#record-once) across scene changes. [record.blood](../pkg/web/record.blood) holds all of it. A development page also [times its pictures](Profiling.md#in-the-browser) on the graphics chip. Both hang on `turn_in_development` in [develop.blood](../pkg/web/develop.blood), which needs [`aion.build.Dev`](Build.md#the-dev-token). The generated package calls that function in a development build and `turn` in a production build, so a game does not choose. A service could not carry the recorder, because a service function cannot take the page's own player type. The page keeps no state for the recorder: the button is found by its `id`, and the callback that frees a downloaded take carries its handle.
+
+## A computer without a graphics chip
+
+A browser without a usable graphics chip draws WebGL on the processor. `failIfMajorPerformanceCaveat` does not reveal that: Chromium gives a context with it all the same. So the page reads the name of the renderer through `WEBGL_debug_renderer_info` and looks for `SwiftShader`, `llvmpipe`, `softpipe`, `Basic Render` and `Software`. A browser that does not tell the name counts as one with a chip.
+
+Where the processor draws, the page does four things:
+
+- It draws no look and fetches none of a look's files.
+- It draws at most 300,000 pixels, and the browser scales the picture up to the stage.
+- It smooths no edges, because four samples a pixel cost more than the pixels themselves.
+- It tells the game through `files.is_weak()`, so the game can make [a scene with few triangles](Game.md#a-look-of-the-games-own).
+
+The settings window then says `Simple picture. This browser draws without a graphics chip`. Rules, controls and sound stay the same.
+
+SwiftShader on an Apple M4 Max holds 60 pictures a second in a stage of 1308x898 with about 110,000 triangles a picture.
 
 ## When the game stops
 
