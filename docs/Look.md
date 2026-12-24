@@ -51,6 +51,20 @@ let dancers = out.pick_figures(1) { mut room =>
 out.draw(DANCE, [air], .Bent { mesh: DANCER, figures: dancers })
 ```
 
+`Bends.Played` is for figures whose motion the card knows already. The look carries it in `clips`. A `Clip` is the number of its joints and its bones, joint by joint, with all moments of a joint side by side. The paint names three slots:
+
+- `clips` holds all clips as `[simd<f32, 4>]`. First comes one row for each clip, which says where its bones begin, how many steps lie between its first and its last moment, and how many rows a joint takes. The bones follow, three rows for each.
+- `actors` holds the figures of the frame as `[simd<u32, 4>]`, three rows for each `Actor`: its place, two clips, how far it is in each from 0 to 1, and the share of the second.
+- `places` holds the numbers of the actors that this draw shows, as `[u32]`.
+
+```blood
+out.actors.push(aion.scene.Actor { place, clips: [WALK, RUN], phases: [0.25, 0.4], share: 0.5 })
+let chosen = out.choose(out.actors.len()) { mut room => nearest(mut room) }
+out.draw(CROWD, [air], .Played { mesh: DANCER, chosen })
+```
+
+An actor is written once, however many draws show it. A movie blends actors by their position in the list, so `choose` needs no mark.
+
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
 macOS and Linux draw them. The browser does not yet. `Look.beyond` says which of these words a look uses, and a page stops at the start with that reason.
@@ -133,7 +147,7 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Read a picture with `sample` before a branch that depends on the pixel, not inside it. A graphics card finds the right mip level from the neighbouring pixels, and where only some of them take the branch the level is undefined: one card draws what you meant and another draws dots. `sample_level` and `read` work anywhere.
 - `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
 
-A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay. It does not blend a frame that draws models in a look.
+A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay. It blends the [models of a look](#models-in-a-look), with their joints, while both ticks draw the same ones.
 
 ## Words of the game's own
 

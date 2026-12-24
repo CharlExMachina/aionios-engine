@@ -111,9 +111,9 @@ pub struct Display {
 }
 
 @derive(Copy, Eq, Show)
-pub struct Bends {
-    pub influences: u64
-    pub bones: u64
+pub enum Bends {
+    Posed { influences: u64, bones: u64 }
+    Played { influences: u64, actors: u64, clips: u64 }
 }
 
 @derive(Copy, Eq, Show)
@@ -157,6 +157,13 @@ pub struct Look {
     pub paints: Vec<Paint>
     pub streams: Vec<Stream>
     pub nets: Vec<[u32]>
+    pub clips: Vec<Clip> = []
+}
+
+@derive(Copy)
+pub struct Clip {
+    pub joints: u32
+    pub bones: [Bone]
 }
 
 @derive(Copy)
@@ -164,8 +171,7 @@ struct Brush {
     pass: u32
     blocks: Span
     vertices: u64
-    body: bool
-    bends: bool
+    body: Option<Body>
 }
 
 @derive(Copy)
@@ -186,6 +192,7 @@ const MOST_ROWS: u32 = 1024
 const MOST_BLOCKS: u64 = 8
 const MOST_ART: u64 = 16
 const MOST_CELLS: u64 = 16
+const MOST_CLIPPED: u64 = 1 << 23
 
 pub struct Outline {
     priv brushes: Vec<Brush>
@@ -194,6 +201,7 @@ pub struct Outline {
     priv runs: Vec<Run>
     priv sheets: Vec<u64>
     priv joints: Vec<u32>
+    priv clips: Vec<u32>
 }
 
 pub fn Size.on(s: Size, screen: (u32, u32)) -> (u32, u32) {
@@ -282,8 +290,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
             vertices
             pass: paint.pass
             blocks: Span { start: rows.len(), count: paint.blocks.len() }
-            body: paint.body is .Some(_)
-            bends: paint.body is .Some(body) && body.bends is .Some(_)
+            body: paint.body
         })
         for block in paint.blocks {
             rows.push(block.rows)
@@ -297,7 +304,28 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
     }
     hold("blocks", blocks, MOST_BLOCKS)?
     hold("pictures", art, MOST_ART)?
-    Outline { brushes, rows, nets, runs, sheets, joints: joints.to_vec() }
+    for i in 0..l.clips.len() { if !l.clips[i].is_whole() { fail wrong("clip", i) } }
+    if l.clipped() > MOST_CLIPPED { fail Error { reason: "The clips of a look hold ${l.clipped()} rows, and $MOST_CLIPPED is the most" } }
+    Outline { brushes, rows, nets, runs, sheets, joints: joints.to_vec(), clips: [clip.joints for clip in l.clips] }
+}
+
+fn Clip.is_whole(c: Clip) -> bool { c.joints > 0 && c.bones.len() % c.joints.to_u64() == 0 && c.bones.len() / c.joints.to_u64() > 1 }
+
+fn Look.clipped(l: Look) -> u64 {
+    let rows = l.clips.len()
+    for clip in l.clips { rows += clip.bones.len() * 3 }
+    rows
+}
+
+pub fn Look.heads(l: Look) -> Vec<[f32; 4]> {
+    let heads: Vec<[f32; 4]> = []
+    let first = l.clips.len()
+    for clip in l.clips {
+        let moments = clip.bones.len() / clip.joints.to_u64()
+        heads.push([first.to_f32(), (moments - 1).to_f32(), (moments * 3).to_f32(), 0.0])
+        first += clip.bones.len() * 3
+    }
+    heads
 }
 
 pub fn Look.beyond(l: Look) -> Option<str> {
@@ -352,6 +380,7 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
     if paint.depth && !pass.depth || paint.display is .Some(display) && !l.can_show(paint, display) { return false }
     if l.is_cast(pass) != paint.fragment.is_empty() || (paint.fragment.is_empty() && !paint.depth) { return false }
     if paint.body is .Some(_) && !paint.lanes.is_empty() { return false }
+    if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
     if paint.lanes.any({ lane => lane.stream.to_u64() >= l.streams.len() }) { return false }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
     if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || l.cells(paint) > MOST_CELLS { return false }
@@ -412,7 +441,13 @@ fn Outline.fits_sheet(o: Outline, r: Repaint) -> bool {
 fn stray(what: str, index: u64) -> Error { Error { reason: "Invalid $what $index in the frame" } }
 
 fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
-    if brush.body != (part is .Many { .. } | .Bent { .. }) || brush.bends != (part is .Bent { .. }) { return false }
+    let fits = match brush.body {
+        .None => part is .Loose { .. } | .Net { .. }
+        .Some(Body { bends: .None, .. }) => part is .Many { .. }
+        .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
+        .Some(Body { bends: .Some(.Played { .. }), .. }) => part is .Played { .. }
+    }
+    if !fits { return false }
     match part {
         .Many { mesh, places } => mesh.to_u64() < o.joints.len() && places.start + places.count <= f.places().len(),
         .Bent { mesh, figures } => {
@@ -420,10 +455,20 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
             joints > 0 && figures.start + figures.count <= f.figures().len()
                 && figures.of(f.figures()).all({ figure => figure.bones.to_u64() + joints <= f.bones.len() })
         }
+        .Played { mesh, chosen } => {
+            let joints = o.joints.get_cloned(mesh.to_u64()) ?? 0
+            joints > 0 && chosen.start + chosen.count <= f.chosen().len()
+                && chosen.of(f.chosen()).all({ i => i.to_u64() < f.actors.len() && o.plays(joints, f.actors[i.to_u64()]) })
+        }
         .Loose { first, count } => first.to_u64() + count.to_u64() <= brush.vertices,
         .Net { net, first, count } => match o.nets.get_cloned(net.to_u64()) {
             .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,
             .None => false,
         },
     }
+}
+
+@inline fn Outline.plays(o: Outline, joints: u32, actor: Actor) -> bool {
+    let (one, two) = (actor.clips[0].to_u64(), actor.clips[1].to_u64())
+    one < o.clips.len() && two < o.clips.len() && o.clips[one] == joints && o.clips[two] == joints
 }
