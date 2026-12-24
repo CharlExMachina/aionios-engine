@@ -135,7 +135,7 @@ These features are answered today:
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
-| `ExactPictures` | Not offered | Reported | Not offered |
+| `ExactPictures`, `PackedPictures` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 

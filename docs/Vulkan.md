@@ -67,16 +67,17 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Three things are extra:
 
 | Missing | What happens |
 | --- | --- |
 | Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
+| `textureCompressionBC` | The processor opens the blocks of each photo again before it uploads them. The picture is the same and takes four times the memory. The report for `PackedPictures` says so |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 
-The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
+The third one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
 ## Scaled displays
 
