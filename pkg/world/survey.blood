@@ -1,0 +1,144 @@
+namespace aion.world
+
+priv const BULKY: f32 = 2.0
+priv const TURNED_AWAY: f32 = -0.2
+priv const BITS: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128]
+priv const NOTHING: f32 = 1e30
+
+@derive(Copy)
+struct Survey {
+    last: u64
+    low: f32
+    limits: [f32; 4]
+}
+
+fn World.survey(w: World, sight: Sight, light: Light) -> Survey {
+    let s = Survey { last: 0, low: NOTHING, limits: [(REACHES[0] - LIFTED) * w.metre, (REACHES[1] - LIFTED) * w.metre, (REACHES[2] - LIFTED) * w.metre, NOTHING] }
+    for run in w.runs {
+        let (herd, last) = (run.start / WIDE, (run.start + run.count + WIDE - 1) / WIDE)
+        while herd < last {
+            let near = w.crowd.herds.balls(herd, sight.eye)
+            let seen = within(sight.sees(near), last - herd)
+            if seen != 0 { seen &= ~sight.hidden(near, seen) }
+            if seen != 0 {
+                let far = s.take(near, eight(w.crowd.herds.low, herd), seen, light)
+                while far != 0 {
+                    w.measure(run, (herd + far.trailing_zeros().to_u64()) * WIDE, sight, light, mut s)
+                    far &= far - 1
+                }
+            }
+            herd += WIDE
+        }
+    }
+    for cast in w.casts {
+        let at: u64 = 0
+        while at < cast.actors.len() {
+            let ball = cast.balls(at, sight.eye)
+            s.judge(ball, within(sight.sees(ball), cast.actors.len() - at), sight, light)
+            at += WIDE
+        }
+    }
+    for flock in w.flocks {
+        let ball = alone(flock.ball, sight.eye)
+        s.judge(ball, sight.sees(ball) & 1, sight, light)
+    }
+    s
+}
+
+@inline(always)
+fn Balls.reach(b: Balls, light: Light) -> simd<f32, 8> { b.off(light.across).abs().max(b.off(light.along).abs()).max(b.off(light.toward).abs()) + b.size }
+
+@inline(always)
+fn Survey.take(mut s: Survey, b: Balls, low: simd<f32, 8>, seen: u32, light: Light) -> u32 {
+    let shown = (many(seen) & std.simd.u32x8.from_array(BITS)) > many(0)
+    s.low = s.low.min(std.simd.f32x8.select(shown, low, all(NOTHING)).reduce_min())
+    s.beyond(b, seen, light)
+}
+
+@inline(always)
+fn Survey.beyond(s: Survey, b: Balls, seen: u32, light: Light) -> u32 { seen & std.simd.boolx8.bitmask(b.reach(light) > all(s.limits[s.last])) }
+
+@inline(always)
+fn Survey.stretch(mut s: Survey, reach: f32) { while reach > s.limits[s.last] { s.last += 1 } }
+
+fn Survey.judge(mut s: Survey, b: Balls, picked: u32, sight: Sight, light: Light) {
+    let seen = picked
+    if seen != 0 { seen &= ~sight.hidden(b, seen) }
+    if seen == 0 { return }
+    let far = s.take(b, b.y - b.size + all(sight.eye[1]), seen, light)
+    while far != 0 {
+        s.stretch(b.reach(light).lane(far.trailing_zeros().to_u64()))
+        far &= far - 1
+    }
+}
+
+fn World.measure(w: World, run: Run, at: u64, sight: Sight, light: Light, mut s: Survey) {
+    let ball = w.crowd.balls(at, sight.eye)
+    let seen = s.beyond(ball, within(sight.sees(ball), run.start + run.count - at), light)
+    if seen != 0 { seen &= ~sight.hidden(ball, seen) }
+    let (piece, reach): (view aion.scene.Piece, simd<f32, 8>) = (w.pieces.each[run.piece], ball.reach(light))
+    while seen != 0 {
+        let k = seen.trailing_zeros().to_u64()
+        seen &= seen - 1
+        if reach.lane(k) <= s.limits[s.last] { continue }
+        let place = w.now[run.form.to_u64()][w.crowd.of[at + k].to_u64()]
+        if piece.is_flat() && !w.own_shader(run.form) && dot(turned(place.turn, piece.facing), light.toward) < TURNED_AWAY * grown(place.turn) { continue }
+        s.stretch(if ball.size.lane(k) > BULKY * w.metre { sight.farthest(piece, place, light) } else { reach.lane(k) })
+    }
+}
+
+@inline fn grown(q: [f32; 4]) -> f32 { q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] }
+
+@inline(always)
+fn lowest(half: [f32; 3], place: aion.scene.Place, ball: [f32; 4]) -> f32 {
+    let q = place.turn
+    let across = (q[0] * q[1] + q[3] * q[2]).abs() * 2.0 * half[0]
+    let up = (q[3] * q[3] + q[1] * q[1] - q[0] * q[0] - q[2] * q[2]).abs() * half[1]
+    let along = (q[1] * q[2] - q[3] * q[0]).abs() * 2.0 * half[2]
+    ball[1] - (across + up + along).min(ball[3])
+}
+
+priv const FACES: [[u64; 4]; 6] = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]]
+
+@derive(Copy)
+struct Cutting { points: [[f32; 3]; 8], count: u64 }
+
+fn Cutting.trim(c: Cutting, out: [f32; 3]) -> Cutting {
+    let left = Cutting { points: [[0.0; 3]; 8], count: 0 }
+    for i in 0..c.count {
+        let (here, next) = (c.points[i], c.points[(i + 1) % c.count])
+        let (own, other) = (dot(out, here), dot(out, next))
+        if own <= 0.0 { left.push(here) }
+        if (own <= 0.0) != (other <= 0.0) { left.push(sum(here, sum(next, here, -1.0), own / (own - other))) }
+    }
+    left
+}
+
+fn Cutting.push(mut c: Cutting, point: [f32; 3]) {
+    c.points[c.count] = point
+    c.count += 1
+}
+
+fn Sight.farthest(s: Sight, piece: aion.scene.Piece, place: aion.scene.Place, light: Light) -> f32 {
+    let corners: [[f32; 3]; 8] = [[0.0; 3]; 8]
+    for i in 0u64..8 {
+        let corner: [f32; 3] = [0.0; 3]
+        for k in 0u64..3 { corner[k] = piece.ball[k] + if i >> k & 1 == 0 { -piece.half[k] } else { piece.half[k] } }
+        corners[i] = sum(sum(turned(place.turn, corner), place.at, 1.0), s.eye, -1.0)
+    }
+    let reach: f32 = 0.0
+    let edges = [
+        sum(s.across, s.ahead, -s.wide), sum(sum([0.0; 3], s.across, -1.0), s.ahead, -s.wide)
+        sum(s.above, s.ahead, -s.high), sum(sum([0.0; 3], s.above, -1.0), s.ahead, -s.high)
+    ]
+    for side in FACES {
+        let cut = Cutting { points: [[0.0; 3]; 8], count: 4 }
+        for i in 0u64..4 { cut.points[i] = corners[side[i]] }
+        for out in edges { cut = cut.trim(out) }
+        for point in cut.points[..cut.count] {
+            let at = light.see(point)
+            reach = reach.max(at[0].abs()).max(at[1].abs()).max(at[2].abs())
+        }
+    }
+    reach
+}
