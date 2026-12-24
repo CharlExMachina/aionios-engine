@@ -168,6 +168,8 @@ The window answers these keys itself. The game sees neither the press nor the re
 | F8 | Changes [VSync](#display-schedule) |
 | F10 | Turns [HDR](#high-dynamic-range) off and on again |
 
+The player answers F6, which steps through [the picture quality](Present.md#picture-quality).
+
 `SceneWindow` passes full screen on as `WindowEvent.Fullscreen` and the player answers with `Windows.toggle_fullscreen`. `Host` does it alone, and `set_fullscreen` lets the game ask for it as well. When the desktop fills the display or ends it, the next press does the opposite.
 
 ## Typed text

@@ -195,7 +195,7 @@ A model that stands wholly behind a house is not drawn. While the game loads, th
 
 ## On a slow chip
 
-`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` and `Light` draw the same picture. `Bare`, for a computer without a graphics chip, differs in three things:
+`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` and `Light` draw the same picture. `Bare`, for a computer without a graphics chip and for a player who chooses Low, differs in three things. In a window on macOS or Linux only the first of them happens:
 
 - Bright things have no glow around them.
 - A shadow has a hard edge, because a pixel reads its map once and not nine times.
