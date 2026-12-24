@@ -84,6 +84,18 @@ What a vertex function returns costs more than it seems. A Mac GPU keeps these v
 
 `soft` leaves the texts for WebGL and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGL's `mediump` is a hint that a browser may ignore. There only fewer fields help.
 
+## A simple way for a slow chip
+
+`shade.is_bare()` is true where [a browser draws without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip). A shader then gives a quick answer in place of an exact one.
+
+```blood
+fn fifth(x: f32) -> f32 { if shade.is_bare() { x * x * (x * x) * x } else { x.pow(5.0) } }
+```
+
+It is a constant, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
+
+SwiftShader, which draws for Chromium there, runs both sides of every other `if` and throws one result away. It does skip a loop that has no turn left. So work that only some pixels need, such as reading the right one of seven shadow maps, costs least inside a loop.
+
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.

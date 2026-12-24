@@ -7,7 +7,7 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 | System | Draws it |
 | --- | --- |
 | macOS, Linux | Yes |
-| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. It draws far models in their full shape. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and slow |
+| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. It draws far models in their full shape. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and [simpler](#on-a-slow-chip) |
 
 ## Three steps
 
@@ -130,7 +130,7 @@ Triangles are seen from the front, where their corners run counter-clockwise, an
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
-Draw the forms in the same order in every picture, and each model of a form at the same position in its list. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again.
+Draw each model of a form at the same position among the models of that form in every picture. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again. The forms themselves may come in any order and take turns: the world joins all models of a form into one list, so ten thousand models that alternate between 20 forms cost what they cost form by form.
 
 ## Figures
 
@@ -192,6 +192,14 @@ The library draws a far model with fewer triangles, and the game says nothing fo
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles and a [form with a skin](#figures) stay as they are.
 
 A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
+
+## On a slow chip
+
+`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` and `Light` draw the same picture. `Bare`, for a computer without a graphics chip and for a player who chooses Low, differs in three things. In a window on macOS or Linux only the first of them happens:
+
+- Bright things have no glow around them.
+- A shadow has a hard edge, because a pixel reads its map once and not nine times.
+- The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
 
 ## What it costs
 
