@@ -2,7 +2,7 @@
 
 [aion.wasm](../pkg/wasm/bridge.blood) is the only package a browser build reaches JavaScript through. It knows nothing about pages, pictures or games. The [web player](WebPlayer.md) is ordinary Blood that calls the browser through it, and a game never names it.
 
-A browser cannot start a Wasm module, and Wasm cannot reach the page, without a little JavaScript. The bridge is that little: [one generic script](../pkg/wasm/script.blood), held as text and written into the built site as `player.mjs`. It loads the module, turns integer handles into JavaScript values and passes events in. It has no name for a canvas, a texture or a key.
+A browser cannot start a Wasm module, and Wasm cannot reach the page, without a little JavaScript. The bridge is that little: [one generic script](../pkg/wasm/script.blood), held as text and written into the built site as `player.mjs`, after the lines with which the web player [asks the graphics](WebPlayer.md#a-page). It loads the module, turns integer handles into JavaScript values and passes events in. It has no name for a canvas, a texture or a key.
 
 ## Imports
 

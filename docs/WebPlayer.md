@@ -6,7 +6,7 @@ The engine plays a game in a browser with the same scenes, controls, sounds and 
 
 Run `aionios build --web` in the project. It prints the folder of a static site. The default is under `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`. `--out DIR` writes elsewhere, outside the project. `--dev` builds the development library with the [debug label](Build.md#browser).
 
-Serve the folder over HTTP or HTTPS, with `player.mjs` served as JavaScript. Every address in the page is relative, and the page contacts nothing but its own folder. Its icon is part of the page, so no browser looks for one at the root of the server.
+Serve the folder over HTTP or HTTPS, with `player.mjs` served as JavaScript. Every address in the page is relative, and the page contacts nothing but its own folder. Its icon is part of the page, so no browser looks for one at the root of the server. The page needs none of the headers that isolate it from other origins, such as `Cross-Origin-Opener-Policy`. Chromium starts a new process for a page with that header, which costs 10 ms before the first picture.
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
 
@@ -18,7 +18,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 
 [page.blood](../pkg/web/page.blood) turns browser events into the calls of `aion.scene.Player`. It works out of one animation callback and one box of state.
 
-- **Ask.** The page opens WebGL and asks what it can do before it fetches a file. The answer decides whether the files of a look are fetched and what `files.draws_look()` and [`files.is_weak()`](#a-computer-without-a-graphics-chip) say.
+- **Ask.** The page opens WebGL and asks what it can do before it fetches a file. [A few lines of script](../pkg/web-page/facts.blood) do that while the module still loads. They leave the renderer's name and the number of samples on the canvas as `facts`, and they ask again when lost graphics come back. An answer comes from the browser's graphics process, which works through its tasks in order. Asked after the page was painted for the first time, the questions would wait 25 to 30 ms for that painting. The answer decides whether the files of a look are fetched and what `files.draws_look()` and [`files.is_weak()`](#a-computer-without-a-graphics-chip) say.
 - **Load.** The files arrive, the game makes its stage and the player opens, the images are decoded by the browser and go to the GPU. No decoded copy stays in memory. Pictures, points and indices go in shares of at most 2 MB, and after each share the page asks WebGL for errors. Chromium uses its transfer buffer again only after such a question. Without one it grows the buffer to 16 MB and keeps it.
 - **Pictures.** A file that ends in `.png`, `.jpg`, `.jpeg` or `.webp` is decoded the moment it arrives, in [a helper](Wasm.md#a-helper-beside-the-page), so the browser works on it while the game makes its stage. The page knows such a file by its length and a 64-bit hash of its bytes. A texture with the same bytes takes the finished image, and any other texture is decoded when the player shows it. So a picture starts sooner as a file of its own than inside another file. [early.blood](../pkg/web/early.blood) holds this. An image that no texture asked for is closed.
 - **Start.** The loading cover goes with the first frame, so the picture is there as soon as the GPU has it. The clock starts after the GPU has finished that frame.
@@ -42,7 +42,7 @@ In a development build, a player that records offers a button that saves a [take
 
 ## A computer without a graphics chip
 
-A browser without a usable graphics chip draws WebGL on the processor. `failIfMajorPerformanceCaveat` does not reveal that: Chromium gives a context with it all the same. So the page reads the name of the renderer through `WEBGL_debug_renderer_info` and looks for `SwiftShader`, `llvmpipe`, `softpipe`, `Basic Render` and `Software`. A browser that does not tell the name counts as one with a chip.
+A browser without a usable graphics chip draws WebGL on the processor. `failIfMajorPerformanceCaveat` does not reveal that: Chromium gives a context with it all the same. So the page takes the name of the renderer from `WEBGL_debug_renderer_info` and looks for `SwiftShader`, `llvmpipe`, `softpipe`, `Basic Render` and `Software`. A browser that does not tell the name counts as one with a chip.
 
 Where the processor draws, the page does these things:
 
