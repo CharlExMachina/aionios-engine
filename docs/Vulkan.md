@@ -78,6 +78,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | --- | --- |
 | A pass | One dynamic rendering. A smooth pass has [several samples](Game.md#smooth-edges) that live only while it draws, in tile memory where the card has it. With one sample it draws straight into its picture |
 | A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. It can [share memory](#ownership) with the samples of a smooth pass |
+| The `depths` of a pass | The card takes them from the first of the samples when the pass ends. With one sample the pass draws them straight into their picture. The depth image of the samples is made for the first frame, and made again when a later frame is the first one whose passes read the depths. From then on shaders may read it. Mesa's driver for Radeon packs any other depth image in a form that only the depth test reads and would unpack all of it before it takes the depths. At 2560 by 1440 on a Radeon RX 7900 XTX that took 0.10 ms, and now it takes 0.03 ms. An image that shaders may read makes the depth test 0.01 ms slower, so a look that reads no depths does not get one |
 | A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
 | A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour and its pipeline no fragment shader. A sampler that `compares` gives the share of four texels that a depth passes |
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
@@ -297,15 +298,17 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view, which the [thinner versions](World.md#large-scenes) of far models make 1.4 million. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 800 pictures.
 
-| | Models move | The camera walks too | Nothing moves | Models move, no `glow` |
+The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
+
+| | Models move | The camera walks too | Nothing moves | In a street |
 | --- | --- | --- | --- | --- |
-| Time on the card | 0.60 ms | 0.58 ms | 0.56 ms | 0.58 ms |
-| The look and the renderer on the processor | 0.09 ms | 0.11 ms | 0.08 ms | 0.09 ms |
-| Pictures each second | 1,518 | 1,502 | 1,650 | 1,576 |
+| Time on the card | 0.72 ms | 0.71 ms | 0.69 ms | 0.70 ms |
+| The look and the renderer on the processor | 0.10 ms | 0.12 ms | 0.07 ms | 0.10 ms |
+| Pictures each second | 1,289 | 1,254 | 1,369 | 1,321 |
 
-The look adds 51 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
+[What it costs](World.md#what-it-costs) has the part of each effect. The game holds 331 MiB of the card's memory. 33 MiB of it are for `contact`, 5 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
 
-[Figures](World.md#figures) on the same card, in the light of the standard look with shadows. Each of the 1,000 has 4,988 triangles and 40 joints, and all of them stand on an empty floor. The camera sees 909. The time in which the game makes the poses is not in the numbers.
+[Figures](World.md#figures) on the same card, in the light of the standard look with shadows and without `contact`, which adds 0.07 ms to the empty floor, 0.10 ms to 1,000 figures and 0.18 ms to 10,000. Each of the 1,000 has 4,988 triangles and 40 joints, and all of them stand on an empty floor. The camera sees 909. The time in which the game makes the poses is not in the numbers.
 
 | | Time on the card | The look and the renderer on the processor |
 | --- | --- | --- |
