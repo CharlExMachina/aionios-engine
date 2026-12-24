@@ -144,7 +144,7 @@ A figure gets everything that a model gets, and its shadow fits its pose. The wo
 
 A joint may turn, move, mirror and grow evenly. One that grows more in one direction than in another tilts the light on its surface. Set `open` on a form that joints mirror, because its triangles then run the other way round.
 
-A thousand figures of 5,000 triangles and 40 joints, each in its own pose, take 0.28 ms of the processor on [the Linux computer](Vulkan.md#measurement). 0.10 ms of that sends 1.9 MB of joints to the card. A thousand models of the same shape without joints take 0.04 ms there. The card draws the figures of a form nearest first, so what stands in front spares it the light behind, and the thousand take 1.17 ms there.
+A thousand figures of 5,000 triangles and 40 joints, each in its own pose, take 0.28 ms of the processor on [the Linux computer](Vulkan.md#measurement). 0.10 ms of that sends 1.9 MB of joints to the card. A thousand models of the same shape without joints take 0.04 ms there. The card draws the figures of a form nearest first, so what stands in front spares it the light behind, and the thousand take 1.16 ms there.
 
 ### Clips
 
@@ -177,7 +177,9 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The nearest of them has the same 2,048 by 2,048 cells of 2.9 cm as the first map above, so within 24 metres a figure keeps its shadow when it stops, down to its hands and feet. The other two have half as many cells to a side, 15.6 and 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+
+On [the Linux computer](Vulkan.md#measurement) the card takes 1.16 ms for 1,000 figures with a new pose in every picture, 5.9 ms for 10,000, and 0.58 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
@@ -197,7 +199,7 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 | --- | --- |
 | Graphics time at full clock | 0.65 ms from above and 0.51 ms in a street. In full shape it is 1.10 and 0.86 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 76 MiB (computed from their sizes). Without `glow` 4 MiB less, and 12 MiB less until something moves |
+| Pictures and shadow maps | 82 MiB (computed from their sizes). Without `glow` 4 MiB less, and 18 MiB less until something moves |
 | Later first picture | 3 to 5 ms, and 17 ms more for the thinner versions of the town |
 | Memory asked for after the first pictures | None |
 
