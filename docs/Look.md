@@ -186,3 +186,5 @@ A game that has no font of its own takes the engine's letters: `aion.player.hud.
 [aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.
 
 [aion.scene.sample.Shards](../pkg/scene-sample/shards.blood) tests the edges of a plain scene in the same way. It holds ten thousand triangles, each a few pixels wide, whose corners never let an edge touch a sample. So the samples that a triangle covers are known without doubt. `Shards.faults` counts them at the places that Vulkan, Metal and OpenGL give 1, 2, 4 and 8 samples, and lists every pixel that is not the mean of their light.
+
+[aion.scene.sample.Solids](../pkg/scene-sample/solids.blood) are closed and open shapes without a look. `Solids.faults` compares a picture of them with one that [hides back faces](Player.md#hidden-back-faces) and names what changed.
