@@ -1,6 +1,6 @@
 # Linear algebra
 
-`aion.linear` is the vector, quaternion and matrix math of the engine and its games. The bits of every result are fixed, because stored fixtures and digests hash them. Recorded digests hold them, so a function that rounds in another order fails a test. The package holds only what the engine and the games call.
+`aion.linear` is the vector, quaternion and matrix math of the engine and its games. The bits of every result are fixed, because stored fixtures and digests hash them. So a change to the order in which a function rounds is a change to every fixture. The package holds only what the engine and the games call.
 
 It adds two things to Blood's own `math` package: the `f64` types, which `math` does not have, and the `f32` operations whose last bits differ in `math`.
 
@@ -15,7 +15,7 @@ Vectors and quaternions copy. `DMat3` and `DMat4` move, so a copy of 72 or 128 b
 
 ## Which f32 function to call
 
-These `math` methods give the recorded bits, and the parity test covers each. Call them directly.
+These `math` methods give the fixed bits. Call them directly.
 
 | Type | Methods |
 | --- | --- |
@@ -37,7 +37,7 @@ These `math` methods compile and look right, and their last bits differ. Call th
 | `Mat4.from_scale_rotation_translation` | `mat4.from_parts` |
 | `Mat4.determinant` | `mat4.determinant` |
 
-`Vec4.dot`, `Vec4.length` and `Quat.dot` also differ. Nothing calls them, so `aion.linear` has no counterpart. The parity test covers no other `math` method. Add one to the test before its result reaches a fixture.
+`Vec4.dot`, `Vec4.length` and `Quat.dot` also differ. Nothing calls them, so `aion.linear` has no counterpart. Compare any other `math` method on every target before its result reaches a fixture.
 
 Two spellings need care:
 
@@ -55,7 +55,3 @@ Sines and cosines come from `aion.libm`. Which NaN an operation returns is not p
 ## Speed
 
 Every type is a struct of plain scalar fields. The compiler vectorizes those into the lane-indexed NEON multiplies the hardware wants. A struct built on `simd<f32, 4>` was slower, because reading one lane to multiply by it moves the value through a general register.
-
-## Parity
-
-`parity_tests.blood` runs 200,000 rounds of random input through every function and compares 22 digests with the recorded ones. One round in eight mixes in zeros, infinities, NaN, subnormals, the largest and smallest magnitudes and raw bit patterns.
