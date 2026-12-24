@@ -1,6 +1,7 @@
 namespace aion.web
 
 priv const INDEX_BITS: u32 = 12
+priv const UNUSED: u32 = 0
 priv const LEAST_WORDS: (f64, f64) = (640.0, 340.0)
 priv const UNREAD: str = "The saved VSync setting could not be read. Changes apply to this session."
 priv const UNSAVED: str = "VSync changed for this session. The browser could not save it."
@@ -26,6 +27,7 @@ pub struct Page<P> {
     priv drawn_words: bool
     priv output: Output
     priv renderer: Renderer
+    priv early: Vec<Early>
     priv load: u32
     priv waiting: u64
     priv bound: bool
@@ -106,7 +108,7 @@ fn Outside.open(app: str, move graphics: Graphics) -> Outside needs { aion.wasm.
     }
 }
 
-fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outside: Outside, wishes: aion.present.Wishes) -> Page<P> {
+fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, wishes: aion.present.Wishes) -> Page<P> {
     let Outside { dom, gl, storage, vsync, pads, sound, step, range, texture_limit, buffer_limit } = outside
     let directory = aion.scene.Player.catalog(player)
     Page {
@@ -127,6 +129,7 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         drawn_words: false,
         output: Output.new(gl),
         renderer: Renderer.new(gl),
+        early,
         load: 0,
         waiting: 0,
         bound: false,
@@ -223,7 +226,8 @@ pub fn Page.stop<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails 
 fn Page.load<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.unload()?
     if p.gl.is_lost()? { return }
-    let (pictures, own_words) = hand_over(p.player, mut p.renderer, p.load)?
+    let (pictures, own_words) = hand_over(p.player, mut p.renderer, mut p.early, p.load)?
+    for unused in std.mem.take(mut p.early) { expect(unused.bitmap, UNUSED)? }
     p.waiting = pictures
     p.own_words = own_words
     if p.waiting == 0 { p.arrived()? }
@@ -238,21 +242,24 @@ fn Page.place_words<P: ?Discard>(mut p: Page<P>, drawn: bool) needs { aion.wasm.
     on(p.dom.at(.World), .onpointerup, .Up, 0)?
 }
 
-fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, load: u32) -> (u64, bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Early>, load: u32) -> (u64, bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let (pictures, own_words) = (0u64, false)
     let failure: Option<aion.wasm.Thrown> = .None
     aion.scene.Player.assets(player) { assets =>
         pictures = assets.textures.len()
         own_words = assets.own_words
-        if (try send_assets(mut r, assets, load)) is .Err(problem) { failure = .Some(problem) }
+        if (try send_assets(mut r, mut early, assets, load)) is .Err(problem) { failure = .Some(problem) }
     }
     if failure is .Some(problem) { fail problem }
     (pictures, own_words)
 }
 
-fn send_assets(mut r: Renderer, assets: aion.scene.Assets, load: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn send_assets(mut r: Renderer, mut early: Vec<Early>, assets: aion.scene.Assets, load: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     r.open(assets)?
-    for i in 0..assets.textures.len() { decode(assets.textures[i], load << INDEX_BITS | i.to_u32())? }
+    for i in 0..assets.textures.len() {
+        let bitmap = claim(mut early, assets.textures[i]) ?? keep(decode(assets.textures[i])?)
+        expect(bitmap, load << INDEX_BITS | i.to_u32())?
+    }
 }
 
 @overflow(wrap)
@@ -262,30 +269,17 @@ fn Page.unload<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { 
     p.renderer.close()?
 }
 
-fn decoding(size: Option<(f64, f64)>) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let options = aion.wasm.record([(.premultiplyAlpha, .Word(.none)), (.colorSpaceConversion, .Word(.none))])?
-    if size is .Some((width, height)) {
-        options.set(.resizeQuality, .Word(.high))?
-        options.set(.resizeWidth, .Num(width))?
-        options.set(.resizeHeight, .Num(height))?
-    }
-    options
+fn expect(bitmap: aion.wasm.Ref, detail: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    settle(bitmap, .Decoded, .Broken, detail)?
+    aion.wasm.Browser.free(bitmap)
 }
 
-fn decode(texture: aion.scene.Texture, detail: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let (kind, data) = match texture {
-        .Png(bytes) => ("image/png", bytes),
-        .Jpeg(bytes) => ("image/jpeg", bytes),
-        .Webp(bytes) => ("image/webp", bytes),
-    }
-    let parts = aion.wasm.list([.Of(aion.wasm.Browser.bytes(.Bytes(data)))])?
-    let blob = aion.wasm.create(.Blob, [.Of(parts), .Of(aion.wasm.record([(.type, text(kind))])?)])?
-    settle(aion.wasm.GLOBAL.call(.createImageBitmap, [.Of(blob), .Of(decoding(.None)?)])?, .Decoded, .Broken, detail)?
+fn Page.awaits<P: ?Discard>(p: Page<P>, detail: u32) -> bool {
+    detail >> INDEX_BITS == p.load << INDEX_BITS >> INDEX_BITS && p.waiting > 0
 }
 
 fn Page.image<P: ?Discard + aion.scene.Player>(mut p: Page<P>, bitmap: aion.wasm.Ref, detail: u32, shrunk: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let current = detail >> INDEX_BITS == p.load << INDEX_BITS >> INDEX_BITS && p.waiting > 0
-    if !current {
+    if !p.awaits(detail) {
         let _ = bitmap.call(.close, [])?
         return
     }
@@ -304,6 +298,7 @@ fn Page.image<P: ?Discard + aion.scene.Player>(mut p: Page<P>, bitmap: aion.wasm
 }
 
 fn Page.arrived<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let _ = aion.wasm.ASIDE.call(.close, [])?
     if !p.bound { p.bind()? }
     if !p.begun { return p.begin()? }
     p.reduced = p.state.path is .Reduced

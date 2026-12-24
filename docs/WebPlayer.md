@@ -20,6 +20,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 
 - **Ask.** The page opens WebGL and asks what it can do before it fetches a file. The answer decides whether the files of a look are fetched and what `files.draws_look()` says.
 - **Load.** The files arrive, the game makes its stage and the player opens, the images are decoded by the browser and go to the GPU. No decoded copy stays in memory.
+- **Pictures.** A file that ends in `.png`, `.jpg`, `.jpeg` or `.webp` is decoded the moment it arrives, in [a helper](Wasm.md#a-helper-beside-the-page), so the browser works on it while the game makes its stage. The page knows such a file by its length and a 64-bit hash of its bytes. A texture with the same bytes takes the finished image, and any other texture is decoded when the player shows it. So a picture starts sooner as a file of its own than inside another file. [early.blood](../pkg/web/early.blood) holds this. An image that no texture asked for is closed.
 - **Start.** The clock starts after the GPU has finished the first frame.
 - **Play.** `update` gets each key, touch and controller change with its time, then the time of the callback. `frame` prepares one tick for the size of the view. A frame that changes nothing is not drawn, and a steady frame allocates nothing.
 - **Leave.** A hidden page, a stage scrolled out of view, a lost focus and an open settings window stop the callback and release what is held. Coming back starts the clock again at that moment.

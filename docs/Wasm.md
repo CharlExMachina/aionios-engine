@@ -21,7 +21,15 @@ One verb is enough because `Reflect.get`, `Reflect.set`, `Reflect.construct` and
 
 A handle is a 32-bit integer. A negative one is lent: it is valid until the current event ends, and the table it points into is then emptied, so a frame keeps nothing alive and grows no list. A positive one was kept with `aion_keep`. Zero is `null` or `undefined`. A call that throws returns a positive number, and Blood gets it as the failure `aion.wasm.Thrown`, so an exception is handled like any other failure.
 
+A handle from 1 to 5 is always there: `Reflect`, the page's global object, `Object`, `Array` and the helper.
+
 The table of names is the enum [`aion.wasm.Name`](../pkg/wasm/names.blood). A name that is missing there does not compile, and a test compares the enum with the text that is sent. Every page sends the whole table, so a name that only development code calls stays out of it. That code sends the name as text through `Reflect.get`, `Reflect.set` and `Reflect.apply`.
+
+## A helper beside the page
+
+`aion.wasm.ASIDE` runs one call of the browser in a worker, away from the page's own thread. `run(name, ...args)` calls the global function `name` there and answers with a promise of its result, which has to be something that a worker can hand over, such as an `ImageBitmap`. `close()` ends the worker as soon as nothing is waiting, and the next `run` starts another.
+
+The script starts the worker while it still loads the module, because a worker needs about 40 ms before it can begin. Its few lines come from the script itself through a `blob:` address, so a site has no file for it. A site whose content policy forbids that gets the same results from the page's own thread, and `trouble` then says why. The page shows that reason among its notes.
 
 ## Exports
 
