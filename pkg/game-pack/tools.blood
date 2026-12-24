@@ -2,35 +2,61 @@ namespace aion.game.pack
 
 const STOPPED: str = "The build was stopped"
 
+pub fn surroundings() -> Vec<str> needs { std.sys.Env } { aion.project.environment([aion.project.DISPATCHED], []) }
+
 pub service Tools {
     fn run(program: str, args: [str], folder: str) -> str fails { aion.project.Refused }
+    fn run_quietly(program: str, args: [str], folder: str) -> str fails { aion.project.Refused }
     fn hand_over(program: str, args: [str], folder: str) -> u8 fails { aion.project.Refused }
 }
 
-priv fn ordered(program: str, args: [str], folder: str) -> std.sys.Command needs { std.sys.Env } {
+priv fn ordered(program: str, args: [str], folder: str, env: Vec<str>) -> std.sys.Command {
     std.sys.Command {
         program: program.clone()
         args: args.to_vec()
         cwd: folder.clone()
-        env: .Some(aion.project.environment([aion.project.DISPATCHED], []))
+        env: .Some(env.clone())
         stdout: .Capture
         stderr: .Inherit
         timeout_ns: 0
     }
 }
 
-pub layer Tools.System(watcher: view std.sys.SignalWatcher): Tools needs { std.sys.Env, std.sys.Process, std.sys.Signals } {
-    fn run(program: str, args: [str], folder: str) -> str fails { aion.project.Refused } {
-        let ran = std.sys.Process.run_status(ordered(program, args, folder)) catch { problem => fail refuse("starting $program: $problem") }
-        let stopped = std.sys.Signals.try_recv(watcher) catch { problem => fail refuse("$problem") }
-        if stopped.is_some() { fail refuse(STOPPED.clone()) }
-        if ran.status != .Code(0) { fail refuse("$program failed (${aion.project.ended(ran.status)}). ${ran.stdout.trim()}") }
-        ran.stdout
+priv fn watched() -> std.sync.Mutex<std.sys.SignalWatcher> needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sync.Mutex.new(std.sys.Signals.open([.Int, .Term, .Hup])?)
+}
+
+priv fn unwatched(move watcher: std.sync.Mutex<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    let _ = try std.sync.Mutex.into_inner(move watcher).close()
+}
+
+priv fn is_stop(status: std.sys.Exit) -> bool {
+    let .Signal(number) = status else { return false }
+    [std.os.SIGHUP, std.os.SIGINT, std.os.SIGTERM].any({ stop => stop == number.to_i32() })
+}
+
+priv fn ran(watcher: std.sync.Mutex<std.sys.SignalWatcher>, command: std.sys.Command) -> str needs { std.sys.Process, std.sys.Signals } fails { aion.project.Refused } {
+    let ran = std.sys.Process.run_status(command) catch { problem => fail refuse("starting ${command.program}: $problem") }
+    let heard: Result<Option<std.sys.Signal>, std.sys.IoError> = watcher.with({ held => try std.sys.Signals.try_recv(held) })
+    let stopped = match heard { .Ok(signal) => signal, .Err(problem) => fail refuse("$problem") }
+    if stopped.is_some() || is_stop(ran.status) { fail refuse(STOPPED.clone()) }
+    if ran.status != .Code(0) {
+        fail refuse("${command.program} failed (${aion.project.ended(ran.status)}). ${"${ran.stdout}${ran.stderr}".trim()}")
+    }
+    ran.stdout
+}
+
+pub layer Tools.System(env: Vec<str>): Tools needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let watcher: std.sync.Mutex<std.sys.SignalWatcher> = watched()?
+    defer unwatched(move watcher)
+    fn run(program: str, args: [str], folder: str) -> str fails { aion.project.Refused } { ran(watcher, ordered(program, args, folder, env))? }
+    fn run_quietly(program: str, args: [str], folder: str) -> str fails { aion.project.Refused } {
+        ran(watcher, std.sys.Command { stderr: .Capture, ..ordered(program, args, folder, env) })?
     }
     fn hand_over(program: str, args: [str], folder: str) -> u8 fails { aion.project.Refused } {
         let open = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
         let ended = try {
-            std.sys.IoChild.close_exit(std.sys.spawn_io(ordered(program, args, folder), open)?)?
+            std.sys.IoChild.close_exit(std.sys.spawn_io(ordered(program, args, folder, env), open)?)?
         } catch { problem => fail refuse("starting $program: $problem") }
         match ended {
             .Code(code) => code
