@@ -141,6 +141,7 @@ These features are answered today:
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
+| `SmoothShadows` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
@@ -209,7 +210,7 @@ This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 1
 BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- marble FOLDER
 ```
 
-This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble on a lawn with [the standard look](World.md), in `FOLDER/game`. It checks and packages the game for this computer and records and verifies its demo. It runs on macOS, where that look is drawn today.
+This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble on a lawn with [the standard look](World.md), in `FOLDER/game`. It checks and packages the game for this computer and records and verifies its demo. It runs on macOS and Linux.
 
 ## Tests
 

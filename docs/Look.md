@@ -41,7 +41,7 @@ out.draw(BIRDS, [air], .Many { mesh: BIRD, places: near })
 
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
-Linux and the browser do not draw them yet. `Look.beyond` says which of these words a look uses, and those systems stop at the start with that reason.
+macOS and Linux draw them. The browser does not yet. `Look.beyond` says which of these words a look uses, and a page stops at the start with that reason.
 
 ## What a frame says
 
