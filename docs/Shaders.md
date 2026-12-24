@@ -47,7 +47,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on Metal, on Vulkan and in a browser with `WEBGL_provoking_vertex`. In a browser without it the last corner counts, so give all three corners the same value. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
-A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps. An error in the function names its own file and line.
+A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps, and `yard.snow.fall_place.holed_2`, whose `cast_vertex` also hands over where the picture of [a form with holes](World.md#forms) lies. An error in the function names its own file and line.
 
 ## Types and words
 
@@ -63,6 +63,8 @@ A `pub fn` whose name ends in `_place` is no entry point. It [says where a model
 Operators and the methods Blood gives numbers and vectors keep their form, such as `x.max(0.0)` and `v.clamp(0.0, 1.0)`. Everything else is a function in `shade`, because a fetched package cannot add methods to a vector. A name that ends in 1 or 2 takes one or two lanes, such as `shade.mix1` and `shade.dot2`. The plain name takes three.
 
 A `shade.Relief` is a picture of depths, such as a shadow map. `relief.lit(nearer, uv, depth)` gives the share of the four nearest texels that the depth passes, so 1 is full light. A greater depth is nearer. To read the depths themselves, bind the same picture as a `shade.Texture` and read lane 0.
+
+`shade.discard()` in a fragment function throws the pixel away, with its colour and its depth. On the CPU it does nothing.
 
 `v.lane(0)` reads a lane and `shade.xy(v)` picks several. `shade.with_w(v, 1.0)` turns three lanes into four. A lane cannot be assigned, so build a new vector.
 
