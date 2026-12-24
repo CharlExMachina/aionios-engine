@@ -36,6 +36,8 @@ Open the bounded `Envelope` and resolve its target and scene before choosing a s
 
 `Recording.verify` checks every tick from the anchor on one core. It plays a strip of up to 64 ticks in place, packs each frame behind the recorded digest of the tick before, hashes the frames side by side with `aion.hash.blake3_each` and compares them in tick order. Every link then holds from the first digest to the last, which is what hashing one tick after the other shows.
 
+`Recording.verify_together` checks the stretches between two sealed checkpoints at the same time, one job each on the task pool. A stretch starts from its recorded state and has to end in the next one. The first failure in tick order is the answer, so both calls give the same reason at the same tick. A recording without checkpoints is one stretch.
+
 `seek` returns a `Playback` from the closest sealed checkpoint at or before the requested tick. Restoring directly on a checkpoint emits no cue. To inspect an event at tick k, seek to k minus one and call `recording.advance(mut playback)`. Each advance checks the next digest before exposing the result. A failed verification leaves the recording available for diagnosis.
 
 ## Cost and failure
