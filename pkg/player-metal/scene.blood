@@ -5,6 +5,7 @@ const BACKDROP: [f64; 3] = [0.055, 0.07, 0.14]
 
 @derive(Copy)
 struct Mesh {
+    store: u64
     points: u64
     count: u64
     weights: Option<u64>
@@ -14,11 +15,16 @@ struct Mesh {
     open: bool
 }
 
-linear struct Meshes {
-    each: Vec<Option<Mesh>>
+linear struct Store {
     points: aion.metal.Buffer<aion.shaders.scene.Point>
     weights: aion.metal.Buffer<aion.shaders.scene.Weight>
+}
+
+linear struct Meshes {
+    each: Vec<Option<Mesh>>
+    stores: Vec<Store>
     indices: Vec<aion.metal.Indices>
+    blank: u64
 }
 
 linear struct Pipelines {
@@ -52,43 +58,55 @@ pub linear struct SceneResources {
     priv look: Vec<Look>
 }
 
-fn Meshes.new(
-    mut gpu: aion.metal.Gpu,
-    assets: aion.scene.Assets,
-    blank: u64,
-) -> Meshes needs { aion.metal.Live } fails { aion.metal.Error } {
-    let each: Vec<Option<Mesh>> = []
+fn Store.new(mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh]) -> Store needs { aion.metal.Live } fails { aion.metal.Error } {
     let (vertices, influences) = (0u64, 0u64)
-    let indices: Vec<aion.metal.Indices> = Vec.new_linear()
-    errdefer release_indices(indices)
-    for mesh in assets.meshes {
-        if mesh.indices.is_empty() {
-            each.push(.None)
-            continue
-        }
-        each.push(.Some(Mesh {
-            points: vertices
-            count: mesh.vertices.len()
-            weights: if mesh.skin is .Some(_) { .Some(influences) } else { .None }
-            indices: indices.len()
-            texture: match mesh.texture { .Some(t) => t.to_u64(), .None => blank }
-            plain: mesh.texture.is_none()
-            open: mesh.open
-        }))
+    for mesh in meshes {
         vertices += mesh.vertices.len()
         if mesh.skin is .Some(skin) { influences += skin.influences.len() }
-        indices.push_linear(gpu.indices(mesh.indices, mesh.vertices.len().to_u32())?)
     }
     let points = gpu.zeroed<aion.shaders.scene.Point>(std.num.max(vertices, 1))?
     errdefer points.release()
     let weights = gpu.zeroed<aion.shaders.scene.Weight>(std.num.max(influences, 1))?
     errdefer weights.release()
-    for i in 0..each.len() {
-        let .Some(mesh) = each[i] else { continue }
-        points.write(mut gpu, mesh.points, assets.meshes[i].vertices)?
-        if assets.meshes[i].skin is .Some(skin) && mesh.weights is .Some(at) { weights.write(mut gpu, at, skin.influences)? }
+    let (point, weight) = (0u64, 0u64)
+    for mesh in meshes {
+        points.write(mut gpu, point, mesh.vertices)?
+        point += mesh.vertices.len()
+        let .Some(skin) = mesh.skin else { continue }
+        weights.write(mut gpu, weight, skin.influences)?
+        weight += skin.influences.len()
     }
-    Meshes { each, points, weights, indices }
+    Store { points, weights }
+}
+
+fn Store.release(move store: Store) needs { aion.metal.Live } {
+    let Store { points, weights } = store
+    points.release()
+    weights.release()
+}
+
+fn Meshes.new(blank: u64) -> Meshes { Meshes { each: [], stores: Vec.new_linear(), indices: Vec.new_linear(), blank } }
+
+fn Meshes.add(mut m: Meshes, mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh]) needs { aion.metal.Live } fails { aion.metal.Error } {
+    m.stores.push_linear(Store.new(mut gpu, meshes)?)
+    let (vertices, influences) = (0u64, 0u64)
+    for mesh in meshes {
+        if mesh.indices.is_empty() { m.each.push(.None) } else {
+            m.indices.push_linear(gpu.indices(mesh.indices, mesh.vertices.len().to_u32())?)
+            m.each.push(.Some(Mesh {
+                store: m.stores.len_linear() - 1
+                points: vertices
+                count: mesh.vertices.len()
+                weights: if mesh.skin is .Some(_) { .Some(influences) } else { .None }
+                indices: m.indices.len_linear() - 1
+                texture: match mesh.texture { .Some(t) => t.to_u64(), .None => m.blank }
+                plain: mesh.texture.is_none()
+                open: mesh.open
+            }))
+        }
+        vertices += mesh.vertices.len()
+        if mesh.skin is .Some(skin) { influences += skin.influences.len() }
+    }
 }
 
 fn release_indices(move indices: Vec<aion.metal.Indices>) needs { aion.metal.Live } {
@@ -96,9 +114,8 @@ fn release_indices(move indices: Vec<aion.metal.Indices>) needs { aion.metal.Liv
 }
 
 fn Meshes.release(move meshes: Meshes) needs { aion.metal.Live } {
-    let Meshes { points, weights, indices, .. } = meshes
-    points.release()
-    weights.release()
+    let Meshes { stores, indices, .. } = meshes
+    stores.drain_with() { move store => store.release() }
     release_indices(indices)
 }
 
@@ -196,8 +213,9 @@ fn SceneResources.new(
     let geometry = aion.scene.Geometry.new(assets)?
     let textures = hang(mut gpu, assets, ready)?
     errdefer release_all(textures)
-    let meshes = Meshes.new(mut gpu, assets, textures.len() - 1)?
+    let meshes = Meshes.new(textures.len() - 1)
     errdefer meshes.release()
+    meshes.add(mut gpu, assets.meshes.view_of())?
     let sprites = gpu.zeroed<aion.shaders.scene.Sprite>(FIRST)?
     errdefer sprites.release()
     let joints = gpu.zeroed<shade.Mat4>(FIRST)?
@@ -220,6 +238,16 @@ fn SceneResources.new(
         sheets: assets.sheets()
         look: Vec.new_linear()
     }
+}
+
+fn SceneResources.extend(
+    mut resources: SceneResources,
+    mut gpu: aion.metal.Gpu,
+    meshes: [aion.scene.Mesh],
+) needs { aion.metal.Live } fails { aion.metal.Error, aion.scene.Error } {
+    resources.geometry.extend(meshes)?
+    resources.stock.meshes.add(mut gpu, meshes)?
+    if resources.look.len_linear() == 1 { resources.look[0].outline.extend(meshes) }
 }
 
 fn SceneResources.wear(
@@ -333,7 +361,8 @@ fn SceneResources.pose(
     if slot == resources.poses.len() {
         resources.poses.push_linear(gpu.zeroed<aion.shaders.scene.Point>(mesh.count)?)
     }
-    if restart { resources.poses[slot].fill_from(mut gpu, 0, resources.stock.meshes.points, mesh.points, mesh.count)? }
+    let stores = resources.stock.meshes.stores.view_linear()
+    if restart { resources.poses[slot].fill_from(mut gpu, 0, stores[mesh.store].points, mesh.points, mesh.count)? }
     for patch in model.patches.of(frame.patches) {
         resources.poses[slot].write(mut gpu, patch.start, patch.vertices.of(frame.vertices))?
     }
@@ -419,14 +448,14 @@ fn SceneResources.stand(
     let .Some(mesh) = resources.stock.meshes.each[group.mesh.to_u64()] else { return }
     if mesh.weights is .Some(first) {
         pass.pipeline(pipelines.skinned)?
-        pass.vertex_buffer(aion.shaders.scene.WEIGHTS, resources.stock.meshes.weights, first)?
+        pass.vertex_buffer(aion.shaders.scene.WEIGHTS, resources.stock.meshes.stores[mesh.store].weights, first)?
     } else {
         pass.pipeline(pipelines.rigid)?
     }
     if group.source is .Pose { slot, .. } {
         pass.vertex_buffer(aion.shaders.scene.POINTS, resources.poses[slot.to_u64()], 0)?
     } else {
-        pass.vertex_buffer(aion.shaders.scene.POINTS, resources.stock.meshes.points, mesh.points)?
+        pass.vertex_buffer(aion.shaders.scene.POINTS, resources.stock.meshes.stores[mesh.store].points, mesh.points)?
     }
     pass.fragment_texture(aion.shaders.scene.ART, resources.stock.textures[mesh.texture])?
     for i in group.models.start..group.models.start + group.models.count {
@@ -450,7 +479,7 @@ fn SceneResources.crowd(
         pass.pipeline(pipelines.crowd)?
         pass.fragment_texture(aion.shaders.scene.ART, resources.stock.textures[mesh.texture])?
     }
-    pass.vertex_buffer(aion.shaders.scene.POINTS, resources.stock.meshes.points, mesh.points)?
+    pass.vertex_buffer(aion.shaders.scene.POINTS, resources.stock.meshes.stores[mesh.store].points, mesh.points)?
     pass.vertex_buffer(aion.shaders.scene.CAMERA, resources.camera, 0)?
     pass.vertex_buffer(aion.shaders.scene.PLACES, resources.stock.places, crowd.places.start)?
     pass.draw_indexed(resources.stock.meshes.indices[mesh.indices], crowd.places.count.to_u32())?
