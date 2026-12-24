@@ -34,7 +34,7 @@ The last pass writes the picture and the marks together. A window that shows no 
 
 `Frame.ink` holds the prepared outlines in lists that only grow, so a renderer sends each letter once. Of the marks it sends those that changed. A frame whose marks stand still sends nothing.
 
-A straight edge is exact, also where a box is thinner than a pixel. A round corner differs from the true area by at most 0.021 of a pixel from a radius of 4 pixels on, and by 0.041 at a radius of 2. The tests hold letters against the area that nonzero winding fills, and boxes against 1,024 points in each pixel.
+A straight edge is exact, also where a box is thinner than a pixel. A round corner differs from the true area by at most 0.021 of a pixel from a radius of 4 pixels on, and by 0.041 at a radius of 2.
 
 ## Where they are drawn
 
@@ -50,5 +50,3 @@ Smoothing by FXAA comes before the marks, so it never touches a letter.
 ## At the start
 
 A graphics driver compiles the shader of the marks once and keeps the result, on a Mac in about 50 ms. No player waits for it: on macOS another core compiles it while the game loads, on Linux it is compiled beside the pictures, and a browser compiles it beside the other shaders of the page.
-
-The [lantern trial](WebPlayer.md#play-a-packaged-game-in-chromium) and the renderers' tests draw [a sample page](../pkg/ui-sample/page.blood) over a scene and compare each pixel with the same shader run on the processor.
