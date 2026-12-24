@@ -36,6 +36,8 @@ for i in 0..birds.len() {
 
 `BIRD` is the position of the mesh in `Assets.meshes`. `at` is the place in the scene, `turn` a unit quaternion as `[x, y, z, w]`, `size` the scale and `tint` a color that multiplies the color of each vertex. Every model has its own four values in every picture. Write all of the places: the room still holds what an earlier picture left there. Models off the screen need no place, so a game may ask for less than it has.
 
+Give the mesh of a large crowd a `texture` only when it shows one. The tint of each vertex colors a mesh without one. The pixels of such a crowd read no picture, and its corners hand them only a color and a direction.
+
 A crowd of 20,000 and more fills faster when several cores share it. Name it in `frame`, and give the presenter the method `place`, which fills any part of it:
 
 ```blood
@@ -306,7 +308,9 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 
 In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
-A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions in the same step. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work runs on all cores while the window opens, the largest pieces first, and it uses nothing but exact arithmetic, so each system gets the same versions. The renderer receives them as further meshes behind the game's own. `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see. Offscreen stages and movies skip the step and draw every triangle.
+A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions while the game plays. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work uses nothing but exact arithmetic, so each system gets the same versions.
+
+The first picture draws every triangle and waits for none of this. Once it is on the screen, one core makes the versions and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle.
 
 ### What a window does each turn
 

@@ -40,6 +40,8 @@ A picture that is drawn smaller than it is takes its color from smaller copies o
 
 [easel.blood](../pkg/web/easel.blood) holds the pictures of a look. Each is made when a pass first draws into it. Until then a pass that keeps its picture leaves it at one cleared texel, so the shadow maps for moving things take memory only once something moves. A picture of a fixed size stays when the window changes. The smaller copies of a look's picture come from `generateMipmap`, because they hold light in half floats, where its rounding does not show. Paints with the same shaders and the same inputs share one program, so the seven passes that cast the shadows of [the standard look](World.md) compile one.
 
+[figure.blood](../pkg/web/figure.blood) holds [the lists that a shader reads at any place](Shaders.md#targets): the joints of the posed figures, the actors and the clips. Each lies in a picture of four numbers a texel, which is 2,048 texels wide and doubles its height when a frame needs more. The clips are written once, while the scene loads. The others are written once a picture, through a buffer of the graphics, so the page does not wait while the last picture is still drawn from them.
+
 ### Depth
 
 A `reversed` pass counts depth from 0 far away to 1 near, because a float has its finest steps near 0. WebGL maps the depths of a shader from -1 to 1, which moves the far ones away from 0. `EXT_clip_control` turns that off. Chromium 160, Firefox 160 and WebKit 27.2 have it on macOS. The page then takes the line that makes the range from -1 to 1 out of each vertex shader. In a browser without the extension the line stays.
