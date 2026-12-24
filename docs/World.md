@@ -6,8 +6,8 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 
 | System | Draws it |
 | --- | --- |
-| macOS | Yes |
-| Linux, browser | Not yet. The game stops at the start and says which word of [the look](Look.md) the system lacks |
+| macOS, Linux | Yes |
+| Browser | Not yet. The game stops at the start and says which word of [the look](Look.md) the system lacks |
 
 ## Three steps
 
