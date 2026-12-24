@@ -125,7 +125,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 
 ## Forms
 
-A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The last byte of a vertex colour says which kind the vertex has, and 255 is the first. `ball`, `block` and `floor` make the simplest shapes.
+A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The picture holds sRGB colours, as PNG, JPEG and WebP files do, and the colours of the vertices multiply it. The last byte of a vertex colour says which kind the vertex has, and 255 is the first. `ball`, `block` and `floor` make the simplest shapes.
 
 | `Stuff` | Says | Without a word |
 | --- | --- | --- |
