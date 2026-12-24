@@ -57,11 +57,23 @@ Two surfaces that face the camera 1 cm apart keep their order at these distances
 
 In a development build, a player that records offers a button that saves a [take](Capture.md#record-once) across scene changes. [record.blood](../pkg/web/record.blood) holds all of it. A development page also [times its pictures](Profiling.md#in-the-browser) on the graphics chip. Both hang on `turn_in_development` in [develop.blood](../pkg/web/develop.blood), which needs [`aion.build.Dev`](Build.md#the-dev-token). The generated package calls that function in a development build and `turn` in a production build, so a game does not choose. A service could not carry the recorder, because a service function cannot take the page's own player type. The page keeps no state for the recorder: the button is found by its `id`, and the callback that frees a downloaded take carries its handle.
 
+## Fewer effects on a slow chip
+
+The page settles once, at the start, how many effects it asks for. The game gets the answer in `Viewport.tier` with every frame, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
+
+| `Viewport.tier` | Where |
+| --- | --- |
+| `Full` | A computer with a graphics chip. Every window on macOS and Linux |
+| `Light` | A phone or a tablet, known by its main pointer: the page asks for `(pointer: coarse)` |
+| `Bare` | A computer without a graphics chip, known by the name of the renderer |
+
+Only facts decide. The page measures no speed, so the same device always gets the same picture.
+
 ## A computer without a graphics chip
 
 A browser without a usable graphics chip draws WebGL on the processor. `failIfMajorPerformanceCaveat` does not reveal that: Chromium gives a context with it all the same. So the page takes the name of the renderer from `WEBGL_debug_renderer_info` and looks for `SwiftShader`, `llvmpipe`, `softpipe`, `Basic Render` and `Software`. A browser that does not tell the name counts as one with a chip.
 
-Where the processor draws, the page does these things:
+Where the processor draws, `Viewport.tier` is `Bare` and the page does these things:
 
 - `files.draws_look()` is false, and it fetches none of a look's files. A game that hands over a look all the same, as every game with [the standard look](World.md) does, gets it drawn.
 - It draws at most 300,000 pixels, and the browser scales the picture up to the stage.
