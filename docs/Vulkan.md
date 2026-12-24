@@ -273,7 +273,7 @@ FIFO alone is slow on RADV. Measured on a Radeon RX 7900 XTX with Mesa 26.3.1 an
 
 When no image is free, the renderer commits the surface once more to get a callback. That commit carries no FIFO barrier, and the compositor then drops the pictures still queued before it. Without the commit FIFO alone also showed 239.9. With callbacks nothing is queued when the renderer asks, so no picture is lost.
 
-The [standard look](World.md) with [the town](Profiling.md#a-town), at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 1,000 pictures.
+The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 1,000 pictures.
 
 | | Models move | The camera walks too | Nothing moves | Models move, no `glow` |
 | --- | --- | --- | --- | --- |
@@ -281,7 +281,7 @@ The [standard look](World.md) with [the town](Profiling.md#a-town), at 2560 by 1
 | The look and the renderer on the processor | 0.07 ms | 0.09 ms | 0.05 ms | 0.07 ms |
 | Pictures each second | 1,055 | 1,082 | 1,143 | 1,089 |
 
-Another program with the same look can need 0.03 ms more on the processor while models move, because the compiler may leave a call in the loop that picks them. The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
+The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
 
 ## Tests
 
@@ -302,4 +302,4 @@ The GPU tests start themselves again as a child with the Khronos validation laye
 
 The offscreen test compares digests of five pictures with recorded ones. Digests depend on the driver, so it does so only on Mesa's software driver with LLVM 19.1.7 on an ARM machine, as in Debian 13. On every other driver it checks the colours of chosen pixels.
 
-The test of the [standard look](World.md) holds every driver to one picture, [toys.png](../pkg/vulkan/toys.png). It has 64 by 64 pixels in sRGB, and no channel of any pixel may be more than 2 of 255 away from it. A Radeon and Mesa's software driver differ by 0.6 at most. When the test fails, it leaves the picture that it drew in `target/toys.png`. If the look was meant to change, look at that file and put it in the place of the held one.
+The test of the [standard look](World.md) holds every driver to one picture, [toys.png](../pkg/world-toys/toys.png), and [the test of macOS](../pkg/player-metal/world_tests.blood) uses the same one. It has 64 by 64 pixels in sRGB, and no channel of any pixel may be more than 2 of 255 away from it. A Radeon, Mesa's software driver and an M4 Max differ by 0.9 at most. When the test fails, it leaves the picture that it drew in `target/toys.png`. If the look was meant to change, look at that file and put it in the place of the held one.
