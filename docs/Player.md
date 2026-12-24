@@ -124,7 +124,7 @@ In Chromium on the same Mac the page draws these birds at 265 pictures a second 
 
 [Profiling](Profiling.md#a-crowd-of-models) says how to measure this.
 
-A scene with a [look](Look.md) draws its models with paints of its own and takes no movers.
+A scene with a [look](Look.md) takes no `movers`, because its models have paints of their own. In [the standard look](World.md#models-that-the-chip-moves) a form names the same function.
 
 ### Hidden back faces
 

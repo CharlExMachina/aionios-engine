@@ -40,6 +40,15 @@ out.draw(BIRDS, [air], .Many { mesh: BIRD, places: near })
 
 `pick(most, choose)` lends room for `most` places. `choose` fills the first ones and returns a `Pick` with the `count` it took. `Pick.stamp(number)` marks which ones these are. A movie blends the places of two ticks only when the marks are equal, so a list that may hold other models in the next frame needs them. Several draws may use the same places.
 
+A `body` without `places` is for models that [the chip moves](Player.md#models-that-the-chip-moves). The vertex function works out the place of each one from `instance_index` and the numbers of a block:
+
+```blood
+let numbers = out.block([[t, wind, 0.0, 0.0]])
+out.draw(SNOW, [numbers], .Moved { mesh: FLAKE, count: 100_000 })
+```
+
+A movie blends the numbers while both ticks draw the same ones in the same order.
+
 A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint. The function takes `points`, `places` and `influences` in this order.
 
 ```blood
