@@ -76,7 +76,7 @@ The first block of a shader, up to 8 rows, is the cheapest to change between dra
 
 ## The pass that writes the display
 
-The last full-screen pass of a look can write the picture that the window shows. The light of the `Screen` then needs no picture of its own, which saves 8 bytes a pixel, and no further pass that copies it, lays the overlay over it and applies the tone curve.
+The last full-screen pass of a look can write the picture that the window shows. No further pass then copies the light of the `Screen`, lays the overlay over it and applies the tone curve. On macOS and in the browser that light also needs no picture of its own, which saves 8 bytes a pixel. On Linux its picture lies in [the memory of the four samples](Vulkan.md#ownership) and takes none.
 
 ```blood
 aion.scene.Paint {
@@ -96,7 +96,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 
 - The pass is the only one of the `Screen`. It has one paint without streams, depth, smooth edges, blending or hidden back faces, and the look has an `Overlay`.
 - The renderer draws it after all other passes, wherever it stands in the list, because it reads the finished overlay.
-- A still, a movie, a frame with sprites in front and, in a browser, a scene whose words the engine draws need the light itself. There `signal` says so, `shown` returns the light as it is, and the engine makes the picture for it on first use.
+- A still, a movie, a frame with sprites in front and, in a browser, a scene whose words the engine draws need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
 - Address pictures by `v.uv` and not by the position on the screen. A browser counts the rows of its canvas from the bottom.
 
 ## A pass that keeps its picture
