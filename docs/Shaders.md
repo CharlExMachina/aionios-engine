@@ -42,6 +42,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | `thread`, `grid: simd<u32, 4>` in a kernel | The thread and grid size in the first two lanes |
 | A struct with `@derive(Copy, shade.Varying)` | The values the vertex stage hands over. It needs a `position` field |
 | A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
+| A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. Integer fields are always flat. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
