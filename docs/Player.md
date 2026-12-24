@@ -198,14 +198,15 @@ The smaller levels of a texture hold the average of the texels they cover, round
 
 #### Packed pictures
 
-A file picture of 512 by 512 texels or more stays packed in memory when the renderer says that it reads BC7 blocks (`Renderer.takes_blocks`). It then takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. A picture whose sides are powers of two is packed inside the memory it was decoded into: a task takes a band of 64 rows, packs it and its next four levels, and leaves the blocks at the front of the band. `Picture.blocks` hands them out with their level and row. Sheets of a look, the text mask and small pictures keep every bit.
+A file picture of 512 by 512 texels or more stays packed in BC7 blocks. It takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. A picture whose sides are powers of two is packed inside the memory it was decoded into: a task takes a band of 64 rows, packs it and its next four levels, and leaves the blocks at the front of the band. `Picture.blocks` hands them out with their level and row. Sheets of a look, the text mask and small pictures keep every bit.
 
 [block.blood](../pkg/scene-texture/block.blood) writes mode 6 of BC7: two end colours with 7 bits a channel and one shared low bit, and for every texel one of 16 steps between them. A block whose texels are all opaque stays exactly opaque. A block of one colour is at most one step of 255 off in each channel. One core of an M4 Max packs 1,024 by 1,024 texels in about 5 ms.
 
 | Renderer | Packed pictures |
 | --- | --- |
-| Metal | Yes |
-| Vulkan, WebGL and the software renderer | No, they take the texels as they are |
+| Metal | Yes, every Mac with Apple silicon reads them |
+| Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `Picture.plain` unpacks them, and the report for `PackedPictures` says so |
+| WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
 
 In seven moments of Whisker Crackers at 2560 by 1440, the packed pictures move a pixel by 0.2 to 0.4 steps of 255 on average. In the moment that differs most, 0.5% of the pixels move by four steps or more. The largest difference is 26 steps, in one pixel.
 

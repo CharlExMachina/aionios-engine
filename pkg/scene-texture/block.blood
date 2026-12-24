@@ -7,6 +7,7 @@ const BAND: u32 = 64
 const DEEP: u32 = 5
 const SOLID: f32 = 255.0
 const MODE: u64 = 1 << 6
+const WEIGHTS: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
 
 @derive(Copy)
 struct Plane { rows: [simd<f32, 4>; 4] }
@@ -162,14 +163,14 @@ fn Plane.with(p: Plane, q: Plane) -> f32 {
 }
 
 @inline
-fn Plane.less(p: Plane, by: f32) -> Plane {
-    let by = std.simd.f32x4.splat(by)
+fn Plane.less(p: Plane, amount: f32) -> Plane {
+    let by = std.simd.f32x4.splat(amount)
     Plane { rows: [p.rows[0] - by, p.rows[1] - by, p.rows[2] - by, p.rows[3] - by] }
 }
 
 @inline
-fn Plane.plus(p: Plane, q: Plane, by: f32) -> Plane {
-    let by = std.simd.f32x4.splat(by)
+fn Plane.plus(p: Plane, q: Plane, share: f32) -> Plane {
+    let by = std.simd.f32x4.splat(share)
     Plane { rows: [p.rows[0] + q.rows[0] * by, p.rows[1] + q.rows[1] * by, p.rows[2] + q.rows[2] * by, p.rows[3] + q.rows[3] * by] }
 }
 
@@ -250,4 +251,53 @@ fn pack(tile: Tile) -> (u64, u64) {
     if taps & 8 == 0 { return (ends(first, last), last.odd.to_u64() | taps & ~15 | (taps & 7) << 1) }
     let back = ~taps
     (ends(last, first), first.odd.to_u64() | back & ~15 | (back & 7) << 1)
+}
+
+pub fn Picture.plain(move picture: Picture) -> Picture needs { std.tasks.Tasks } {
+    if !picture.packed { return picture }
+    let size = picture.size
+    let levels: Vec<Vec<u8>> = []
+    let below = size
+    for _ in 0..aion.scene.texture.levels(size) {
+        levels.push(Vec.filled(below.0.to_u64() * below.1.to_u64() * 4, 0))
+        below = halved(below)
+    }
+    picture.blocks() { level, first, bytes =>
+        let wide = std.num.max(size.0 >> level, 1)
+        unpack(bytes, wide, mut levels[level.to_u64()][first.to_u64() * wide.to_u64() * 4..])
+    }
+    Picture { size, levels }
+}
+
+fn unpack(blocks: [u8], wide: u32, mut texels: [u8]) needs { std.tasks.Tasks } {
+    let across = ((wide + SIDE - 1) / SIDE).to_u64() * BLOCK
+    let row = wide.to_u64() * 4
+    let most = std.num.min(blocks.len() / across * SIDE.to_u64() * row, texels.len())
+    std.tasks.par_for_chunks_mut(mut texels[..most], SIDE.to_u64() * row) { down, mut into =>
+        for x in 0..across / BLOCK {
+            let at = down * across + x * BLOCK
+            let block = colors(std.bytes.load_u64_le(blocks, at), std.bytes.load_u64_le(blocks, at + 8))
+            for y in 0..into.len() / row {
+                for i in x * 4..std.num.min(x * 4 + 4, wide.to_u64()) { std.bytes.store_u32_le_slice(mut into, y * row + i * 4, block[y * 4 + i % 4]) }
+            }
+        }
+    }
+}
+
+fn colors(low: u64, high: u64) -> [u32; 16] {
+    let (near, far) = (End.read(low, 7, (low >> 63).to_u32()), End.read(low, 14, (high & 1).to_u32()))
+    let taps = high & ~15 | (high & 15) >> 1
+    let out: [u32; 16] = [0; 16]
+    for i in 0..16u64 {
+        let weight = WEIGHTS[taps >> (i * 4).to_u32() & 15]
+        let mixed = near * std.simd.u32x4.splat(64 - weight) + far * std.simd.u32x4.splat(weight) + std.simd.u32x4.splat(32)
+        out[i] = std.simd.u32x4.reduce_add(mixed >> std.simd.u32x4.splat(6) << std.simd.u32x4.from_array([0, 8, 16, 24]))
+    }
+    out
+}
+
+fn End.read(word: u64, first: u32, odd: u32) -> simd<u32, 4> {
+    let steps: [u32; 4] = [0; 4]
+    for lane in 0..4u64 { steps[lane] = (word >> first + lane.to_u32() * 14 & 127).to_u32() << 1 | odd }
+    std.simd.u32x4.from_array(steps)
 }

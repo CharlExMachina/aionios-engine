@@ -33,7 +33,7 @@ defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
 let resources = scope {
-    let loading = fork { aion.scene.texture.deliver_plain(assets, ready) }
+    let loading = fork { aion.scene.texture.deliver(assets, ready) }
     defer loading.join_ok()
     defer ready.close()
     live.prepare(assets, ready)?
@@ -67,12 +67,13 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | Streams and nets | One buffer in the card's memory with everything that keeps still, and one with the live streams that the processor [writes straight into](#ownership) |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Three things are extra:
 
 | Missing | What happens |
 | --- | --- |
 | Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+| `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are unpacked before they are uploaded and take four times the memory. The report for `PackedPictures` says so |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 
