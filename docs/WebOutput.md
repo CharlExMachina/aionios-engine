@@ -6,7 +6,9 @@ The page draws scene-linear Rec.709, where 1 is diffuse white. On a display that
 
 ## What decides
 
-The page asks for extended output when the media query `(dynamic-range: high)` matches, the HDR setting is on and the game is not in reduced graphics. F10 changes the HDR setting. The page decides again when one of them changes, after a lost graphics context and after a lost device. The plain picture stays visible while the browser is asked.
+The page asks for extended output when the media query `(dynamic-range: high)` matches, the HDR setting is on and the game is not in reduced graphics. F10 changes the HDR setting. The page decides again when one of them changes and after a lost graphics context. The plain picture stays visible while the browser is asked.
+
+A browser that refuses before the first extended frame is not asked again until one of the three changes, and the page keeps the reason. The question itself can cost the page its graphics context, so asking again would end the run. Extended output that was on the display and then lost its context is asked for again.
 
 | Condition | Reason the page shows |
 | --- | --- |
@@ -24,11 +26,20 @@ The page asks for extended output when the media query `(dynamic-range: high)` m
 | The test context gives no float buffer | Float canvas unavailable |
 | The copied rows are clipped, encoded or upside down | Float copy failed range, gamma or orientation probe |
 | The canvas cannot become float at frame size | Float canvas allocation failed |
-| A copy fails or the device is lost while playing | The browser's own words, or `display device lost` |
+| A copy fails | The browser's own words |
+| The device is lost | `display device lost` and the browser's own words |
+| The graphics context is lost while the browser is asked | The browser lost its graphics connection when it was asked for extended output. |
 
 Every refusal makes the frame again for a plain display in the same callback, with `Viewport.hdr` false, destroys the device and gives the WebGL canvas its RGBA8 storage back.
 
 A canvas that accepts `srgb-linear` gets linear values. One that only accepts `srgb` gets the transfer function in the shader. Both are entry points of [aion.shaders.display](../pkg/shaders/display.blood).
+
+## Browsers that refuse
+
+Chromium 160 on Linux refuses extended output in two ways, on any page:
+
+- With a graphics card it copies a floating-point WebGL canvas of 16 by 16 pixels into a WebGPU texture, and refuses one of 64 by 64. The copy test passes and the first frame fails.
+- Without a graphics card it ends the WebGPU device when a page draws into any WebGPU canvas. The page's WebGL context is lost with it. The page pauses the run, restores its graphics at full resolution and offers Resume.
 
 ## A frame
 
