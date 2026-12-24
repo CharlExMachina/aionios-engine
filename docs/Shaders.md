@@ -42,6 +42,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | `thread`, `grid: simd<u32, 4>` in a kernel | The thread and grid size in the first two lanes |
 | A struct with `@derive(Copy, shade.Varying)` | The values the vertex stage hands over. It needs a `position` field |
 | A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
+| A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out for Vulkan and WebGL |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on Metal, on Vulkan and in a browser with `WEBGL_provoking_vertex`. In a browser without it the last corner counts, so give all three corners the same value. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
@@ -83,6 +84,18 @@ let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
 What a vertex function returns costs more than it seems. A Mac GPU keeps these values of every corner in memory until it draws the pixels. For a million models of 24 corners, two `soft` fields of three numbers instead of eight numbers with 32 bits took 1.2 GB instead of 2.7 GB on an M4 Max, and the picture came a quarter faster. Return only what the pixels read.
 
 `soft` leaves the texts for WebGL and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGL's `mediump` is a hint that a browser may ignore. There only fewer fields help.
+
+## A simple way for a slow chip
+
+`shade.is_bare()` is true where [a browser draws without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip). A shader then gives a quick answer in place of an exact one.
+
+```blood
+fn fifth(x: f32) -> f32 { if shade.is_bare() { x * x * (x * x) * x } else { x.pow(5.0) } }
+```
+
+It is a constant, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
+
+SwiftShader, which draws for Chromium there, runs both sides of every other `if` and throws one result away. It does skip a loop that has no turn left. So work that only some pixels need, such as reading the right one of seven shadow maps, costs least inside a loop.
 
 ## Rules
 

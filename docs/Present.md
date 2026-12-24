@@ -84,6 +84,14 @@ F10 turns HDR off and on again while a game runs, in a native window and in the 
 
 `OutputReport` is the record of the choice on macOS: output name (a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs. On Linux `hdr_output` in the [capability report](#capability-reports) holds the choice and its reason.
 
+## Picture quality
+
+F6 steps the picture quality through Automatic, High, Medium and Low in a native window, and the page has the same choice in [its settings](WebPlayer.md#fewer-effects-on-a-slow-chip). A notice in the picture names the step. It works at once: the next frame has the new [`Viewport.tier`](Look.md#rules-for-the-shaders) and `Viewport.full` set. Automatic is High on macOS and Linux.
+
+[aion.settings](../pkg/settings/settings.blood) keeps the choice for each game in the file `quality`, beside `vsync`. `Windows.kept` and `Windows.keep` read and write such a word by its name. Stills and movies are always High.
+
+A game writes nothing for it, and [the report](#capability-reports) names the choice as `FullEffects`. In a game whose look does not say `tiers` nothing would change, so F6 is an ordinary key there.
+
 ## Capability reports
 
 `CapabilityReport` has one `Capability` per optional feature: its ID, what the game `wanted` (`off`, `preferred` or `required`), the `selected` path (or none), whether that path `satisfied` the request and the reasons: why the path was chosen and every fallback taken, in order. `off` is reported so the record says the feature was deliberately off. `preferred` is the default. `required` stops a game that cannot have the feature. A game sets them as [wishes](Game.md#wishes-and-answers), and that page lists which features a player answers today.

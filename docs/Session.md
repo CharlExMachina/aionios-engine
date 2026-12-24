@@ -51,7 +51,7 @@ The session is in exactly one of four states. The recovery gate (`gate()`) carri
 | Lost(pause) | None | `pause` and `unpause` (change what resume returns to), `frame_ready`, `resume`, `exhausted`, `lost` for the current epoch, `set_rate` (applies at resume) | `resume` after `frame_ready`, to Running or to the kept pause |
 | Faulted | None | Nothing. Readers keep the last good tick | Never |
 
-`Pause.Player` is a host or player pause, `Pause.Focus` comes from `interrupt`, and `Pause.Stall` from `advance` after a gap longer than `max_gap_us`. A pause kept through a loss survives `resume`; the host calls `unpause` when the player continues.
+`Pause.Player` is a host or player pause, `Pause.Focus` comes from `interrupt`, and `Pause.Stall` from `advance` after a gap longer than `max_gap_us`, in which nobody can have played: a computer that slept, for example. A pause kept through a loss survives `resume`; the host calls `unpause` when the player continues.
 
 ### The clock
 
@@ -61,15 +61,19 @@ The clock counts elapsed time exactly, in millionths of a tick: from its anchor,
 
 The session keeps a lifecycle floor: the latest host time it has acted at (construction, every advance, pause, interrupt, loss and restart stamp). Every restart (`unpause`, `resume`, `start_clock`) anchors at the later of its own stamp, the floor and the input epoch, with phase 0 on the committed tick. Paused or lost time is therefore never owed, a restart never rewinds behind a stamp the session already used, and the clock never starts before the epoch whose samples it accepts.
 
+#### Slow pictures
+
+A game whose pictures take longer than `max_step_us` plays slowly and does not stop. Each `advance` gives it `max_step_us`, and the clock leaves out the rest of the gap with the part of a tick it had begun. At one picture a second the default moves the game 150 ms with each picture. Without this limit a game whose ticks cost time would owe more of them after every picture. Samples stamped in the time left out are kept: they join the next tick, in their order, and do not count as late. `pause`, `interrupt`, `lost` and `set_rate` give a slow picture the same time as `advance`. A host that has to catch up with a longer hitch whole sets `max_step_us` to that length.
+
 `start_clock(now_us)` anchors a fresh session at its first frame: only the clock built by `Session.new`, at tick 0, before any pause, loss or earlier `start_clock`. Samples already queued still join tick 1.
 
 ## Calls
 
 | Call | Effect |
 | --- | --- |
-| `advance(now_us)` | Commit every tick the clock has completed, or stop after the tick of a sample whose mapping returned `Flow.Stop`. A gap over `max_gap_us` since the previous advance commits nothing and pauses with `Pause.Stall` like `pause` at `now_us`: queued samples are discarded and owed timed holds rested. The missed time is dropped. Returns `Progress { ticks, dropped, stopped }`. |
+| `advance(now_us)` | Commit every tick the clock has completed, or stop after the tick of a sample whose mapping returned `Flow.Stop`. It gives the game at most `max_step_us`, 150 ms unless the host says otherwise, and [drops the rest of a longer gap](#slow-pictures). A gap over `max_gap_us`, 30 s, commits nothing and pauses with `Pause.Stall` like `pause` at `now_us`: queued samples are discarded and owed timed holds rested. The missed time is dropped. Returns `Progress { ticks, dropped, stopped }`. |
 | `step()` | Commit the next tick now: a frame advance while paused, or a headless host. Ignores the clock and the stall limit. |
-| `pause(reason, at_us)` | Commit the ticks completed by `at_us` when it lies within `max_gap_us` of the previous advance, end the timed epoch at `at_us`, rest owed timed holds, pause. While paused or lost it only changes the reason. |
+| `pause(reason, at_us)` | Commit the ticks that an `advance` to `at_us` would commit, end the timed epoch at `at_us`, rest owed timed holds, pause. While paused or lost it only changes the reason. |
 | `interrupt(at_us, now_us)` | Focus or visibility lost at `at_us`. See below. |
 | `lost(epoch, at_us)` | Device or context loss. See below. |
 | `shown()`, `shown_events()` | What to draw, and its events: the frozen committed tick with no events from a loss until the next accepted command or commit, the committed tick and its events when nothing is pending, otherwise the preview and the events of the latest previewed command. |
@@ -139,5 +143,5 @@ The limits are explicit:
 - **Late delivery.** A sample stamped at or before the cutoff of a tick already committed joins the next unsealed tick and is counted as late, including a sample stamped exactly on a cutoff its tick already sealed. A stamp equal to a fresh epoch's origin is on time. A delayed focus or loss callback cannot reopen sealed ticks.
 - **Queue exhaustion.** How many samples wait at once depends on how often the host advances. A full queue ends the epoch at the push's `now_us`.
 - **Untimed input** joins whatever tick is next when it is submitted.
-- **Stalls.** A gap longer than `max_gap_us` is a property of the frame schedule.
+- **Slow pictures and stalls.** A gap longer than `max_step_us` or `max_gap_us` is a property of the frame schedule.
 - **Host stamps.** Restarts anchor at the stamp the host passes, raised to the lifecycle floor. A host that passes frame times instead of event stamps gets frame-time behaviour.
