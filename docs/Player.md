@@ -52,19 +52,19 @@ fn place(p: Self, crowd: u64, first: u64, mut places: [aion.scene.Place]) {
 
 `crowd` counts the crowds of the picture from 0, in the order in which `frame` named them, and `first` is the model that `places[0]` belongs to. After `frame`, a native player splits each shared crowd into parts of `aion.player.native.SHARE` places and calls `place` for all of them on the cores of the machine. A browser and a movie call it once for the whole crowd. `place` only reads the presenter, and each part has places of its own, so the picture is the same however many cores there are.
 
-A model with joints or with vertices that change is drawn on its own. Push its joints and patches, then name the model:
+A model that needs any matrix, joints or vertices that change is named by itself. Push its joints and patches, then name the model:
 
 ```blood
 for joint in pose { frame.joints.push(joint) }
 frame.draw_model(instance, FOX, transform)
 ```
 
-`transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture.
+`transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture. Where two models have a surface at the same depth, the one named first is seen.
 
 | | `draw_many` | `draw_model` |
 | --- | --- | --- |
-| Draw calls | One for the crowd | One for each model |
-| Memory a model | 32 bytes | 80 bytes and its joints |
+| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model |
+| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints |
 | Scale | The same on every axis | Any matrix |
 | Joints and changing vertices | No, and a mesh with joints is refused | Yes |
 
@@ -72,7 +72,19 @@ Models in both forms hide one another by depth, and share the light and the text
 
 [aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
 
-A model without a look shows both sides of every triangle. Most shapes are closed, so nobody sees the inside of them, and drawing it costs time. With `Assets.cull_back` the renderers skip each triangle that shows its back. A front lists its corners counter-clockwise as the picture shows them. A mesh that is a sheet, such as a flag or a wing, says `open` and keeps both sides. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+### Hidden back faces
+
+A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models and for crowds. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+
+A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
+
+- A closed mesh, such as a stone or a house, needs no word. Its picture stays the same to the last bit, as long as the camera is not inside it.
+- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
+- A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
+
+The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it. [The solids](../pkg/scene-sample/solids.blood) are the sample that macOS, Linux and the browser are held to.
+
+[A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
 
 ## Scenes and runs
 

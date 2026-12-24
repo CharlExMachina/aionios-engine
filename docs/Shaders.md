@@ -53,7 +53,8 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | `float2` | `simd<f32, 2>` |
 | `float3`, `float4` | `simd<f32, 4>`. The translator tracks which one a value is and refuses a mix |
 | `packed_float3`, `uchar4` in a buffer | `[f32; 3]`, `[u8; 4]`, read with `shade.unpack3` and `shade.unpack_bytes` |
-| `float3x3`, `float4x4` | `shade.Mat3`, `shade.Mat4` |
+| `packed_uint4` in a buffer | `[u32; 4]`, read one number at a time |
+| `float3x3`, `float4x4` | `shade.Mat3`, `shade.Mat4`, made from their columns with `shade.mat3` and `shade.mat4` |
 | `half`, `half2`, `half3`, `half4` | `shade.soft1(v)`, `shade.soft2(v)`, `shade.soft(v)` |
 
 Operators and the methods Blood gives numbers and vectors keep their form, such as `x.max(0.0)` and `v.clamp(0.0, 1.0)`. Everything else is a function in `shade`, because a fetched package cannot add methods to a vector. A name that ends in 1 or 2 takes one or two lanes, such as `shade.mix1` and `shade.dot2`. The plain name takes three.

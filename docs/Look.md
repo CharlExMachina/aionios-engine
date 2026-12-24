@@ -51,6 +51,8 @@ let dancers = out.pick_figures(1) { mut room =>
 out.draw(DANCE, [air], .Bent { mesh: DANCER, figures: dancers })
 ```
 
+A movie finds each figure of a tick in the next one by its joints, so the ticks may draw their figures in different orders. Figures that share their joints keep their order, or the movie shows the tick as it is.
+
 `Bends.Played` is for figures whose motion the card knows already. The look carries it in `clips`. A `Clip` is the number of its joints and its bones, joint by joint, with all moments of a joint side by side. The paint names three slots:
 
 - `clips` holds all clips as `[simd<f32, 4>]`. First comes one row for each clip, which says where its bones begin, how many steps lie between its first and its last moment, and how many rows a joint takes. The bones follow, three rows for each.
@@ -67,7 +69,7 @@ An actor is written once, however many draws show it. A movie blends actors by t
 
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
-macOS and Linux draw them. The browser does not yet. `Look.beyond` says which of these words a look uses, and a page stops at the start with that reason.
+macOS, Linux and the browser draw them, except that a page bends no mesh: it stops at the start and says so. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
 
 ## Pouring a large stream
 
@@ -178,4 +180,4 @@ A game that has no font of its own takes the engine's letters: `aion.player.hud.
 
 ## The sample
 
-[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.
+[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there. The same package holds [the solids](../pkg/scene-sample/solids.blood), closed and open shapes without a look, which show that [hidden back faces](Player.md#hidden-back-faces) change no picture.
