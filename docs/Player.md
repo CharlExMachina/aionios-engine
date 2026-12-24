@@ -292,6 +292,8 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 
 In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
+A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions in the same step. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work runs on all cores while the window opens, the largest pieces first, and it uses nothing but exact arithmetic, so each system gets the same versions. The renderer receives them as further meshes behind the game's own. `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see. Offscreen stages and movies skip the step and draw every triangle.
+
 ### What a window does each turn
 
 A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.

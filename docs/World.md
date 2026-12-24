@@ -173,19 +173,27 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
+## Large scenes
+
+The library draws a far model with fewer triangles, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form while the game loads. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
+
+A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles and a [form with a skin](#figures) stay as they are.
+
+A model that stands wholly behind a house is not drawn. While the game loads, the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
+
 ## What it costs
 
-Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move, and 4.92 million triangles in view. Nothing waits for the display.
+Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display.
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 1.2 ms |
-| Processor time | 0.12 ms, and 0.16 ms on a busy computer |
+| Graphics time at full clock | 0.84 ms from above and 0.83 ms in a street. In full shape it is 1.19 ms from above |
+| Processor time | 0.14 to 0.19 ms |
 | Pictures and shadow maps | 102 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 6 MiB. `blur` adds 14 MiB |
-| Later first picture | 3 to 5 ms |
+| Later first picture | 3 to 5 ms, and 17 ms more for the thinner versions of the town |
 | Memory asked for after the first pictures | None |
 
-The time goes into the triangles. On top of them:
+These effects have a part in the graphics time:
 
 | | Graphics time |
 | --- | --- |
@@ -196,7 +204,7 @@ The time goes into the triangles. On top of them:
 | 1,000 models that move | 0.1 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured |
 
-What is off costs no time and no memory. Thin out models before you give up light.
+What is off costs no time and no memory.
 
 ## How right it is
 
@@ -204,11 +212,13 @@ What is off costs no time and no memory. Thin out models before you give up ligh
 
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
+The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 30 % too bright.
+
 ## Known limits
 
-- No thinner meshes for far models.
 - Lamps cast no shadows, so they also light what stands behind a wall.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera.
 - Light does not take on the colour of the walls that it comes from.
+- Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.

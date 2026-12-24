@@ -1,0 +1,519 @@
+namespace aion.thin
+
+priv const FREE: u8 = 0
+priv const SEAM: u8 = 1
+priv const OPEN: u8 = 2
+priv const FIXED: u8 = 3
+priv const EMPTY: u32 = std.u32.MAX
+priv const KEYS: u64 = 2048
+priv const LEAST_TURN: f32 = 0.25
+priv const INWARD: f32 = 4.0
+priv const GONE: f32 = 2.0
+priv const GLOWS: f32 = 4.0
+
+@derive(Copy)
+struct Move {
+    from: u32
+    to: u32
+    side: u32
+    key: u32
+}
+
+@derive(Copy)
+struct Pair {
+    from: u32
+    to: u32
+}
+
+@derive(Copy)
+struct Loss { form: f32, look: f32, gone: f32 }
+
+struct Net {
+    points: Vec<aion.scene.Vertex>
+    spots: Vec<[f32; 3]>
+    corner: Vec<u32>
+    shapes: Vec<[u32; 3]>
+    firsts: Vec<u32>
+    fan: Vec<u32>
+    planes: Vec<Planes>
+    forms: Vec<f32>
+    looks: Vec<f32>
+    home: Vec<u32>
+    ways: Vec<u8>
+    held: Vec<bool>
+    tried: Vec<f32>
+    fresh: Vec<bool>
+    moves: Vec<Move>
+    order: Vec<Move>
+    pairs: [Pair; 8]
+    paired: u64
+    worst: f32
+    lost: f32
+    glows: u32
+    parts: Vec<Part>
+    part: Vec<u32>
+}
+
+@derive(Copy)
+struct Part {
+    left: u64
+    cover: f32
+}
+
+fn Net.new(points: [aion.scene.Vertex], faces: [[u32; 3]], middle: [f32; 3], is_part: bool, glows: u32) -> Net {
+    let (spots, corner) = weld(points, middle)
+    let shapes: Vec<[u32; 3]> = Vec.with_capacity(faces.len())
+    for shape in faces {
+        let (a, b, c) = (corner[shape[0].to_u64()], corner[shape[1].to_u64()], corner[shape[2].to_u64()])
+        if a != b && b != c && c != a { shapes.push(shape) }
+    }
+    let net = Net {
+        points: points.to_vec()
+        spots
+        corner
+        shapes
+        firsts: []
+        fan: []
+        planes: []
+        forms: []
+        looks: []
+        home: []
+        ways: []
+        held: []
+        tried: []
+        fresh: []
+        moves: []
+        order: []
+        pairs: [Pair { from: 0, to: 0 }; 8]
+        paired: 0
+        worst: 0.0
+        lost: 0.0
+        glows
+        parts: []
+        part: []
+    }
+    net.link()
+    let twins = net.twins()
+    net.part(twins)
+    net.link()
+    let corners = net.spots.len()
+    net.planes = Vec.filled(corners, NO_PLANES)
+    net.forms = Vec.filled(corners, 0.0)
+    net.looks = Vec.filled(corners, 0.0)
+    net.home = [c.to_u32() for c in 0..corners]
+    net.ways = Vec.filled(corners, FREE)
+    net.held = Vec.filled(corners, false)
+    net.fresh = Vec.filled(corners, false)
+    net.tried = Vec.filled(net.shapes.len() * 3, 0.0)
+    net.gather()
+    net.learn(twins, is_part)
+    net
+}
+
+@overflow(wrap)
+fn mixed(at: [f32; 3]) -> u64 {
+    let h = at[0].to_bits().to_u64() * 0x9e37_79b9_7f4a_7c15
+    h = (h ^ h >> 29) + at[1].to_bits().to_u64()
+    h = h * 0xbf58_476d_1ce4_e5b9
+    h = (h ^ h >> 32) + at[2].to_bits().to_u64()
+    h = h * 0x94d0_49bb_1331_11eb
+    h ^ h >> 31
+}
+
+fn weld(points: [aion.scene.Vertex], middle: [f32; 3]) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let last: u64 = 1
+    while last < points.len() * 2 { last = last << 1 | 1 }
+    let table: Vec<u32> = Vec.filled(last + 1, EMPTY)
+    let spots: Vec<[f32; 3]> = Vec.with_capacity(points.len())
+    let corner: Vec<u32> = Vec.with_capacity(points.len())
+    for p in points {
+        let spot = plus(p.position, middle, -1.0)
+        let at = mixed(spot) & last
+        while table[at] != EMPTY && spots[table[at].to_u64()] != spot { at = at + 1 & last }
+        if table[at] == EMPTY {
+            table[at] = spots.len().to_u32()
+            spots.push(spot)
+        }
+        corner.push(table[at])
+    }
+    (spots, corner)
+}
+
+@inline fn Net.at(n: Net, vertex: u32) -> u64 { n.corner[vertex.to_u64()].to_u64() }
+
+fn Net.link(mut n: Net) {
+    let corners = n.spots.len()
+    n.firsts.clear()
+    for _ in 0..corners + 1 { n.firsts.push(0) }
+    for t in 0..n.shapes.len() {
+        for v in n.shapes[t] {
+            let c = n.at(v)
+            n.firsts[c] += 1
+        }
+    }
+    let sum: u32 = 0
+    for i in 0..corners + 1 {
+        sum += n.firsts[i]
+        n.firsts[i] = sum
+    }
+    if n.fan.len() < sum.to_u64() { n.fan = Vec.filled(sum.to_u64(), 0) }
+    for t in 0..n.shapes.len() {
+        for v in n.shapes[t] {
+            let c = n.at(v)
+            n.firsts[c] -= 1
+            n.fan[n.firsts[c].to_u64()] = t.to_u32()
+        }
+    }
+}
+
+@inline fn Net.around(n: Net, c: u64) -> [u32] from { n } { n.fan[n.firsts[c].to_u64()..n.firsts[c + 1].to_u64()] }
+
+fn Net.twins(n: Net) -> Vec<u32> {
+    let twins: Vec<u32> = Vec.with_capacity(n.shapes.len() * 3)
+    for t in 0..n.shapes.len() {
+        let shape = n.shapes[t]
+        for k in 0u64..3 { twins.push(n.twin(t.to_u32(), n.at(shape[k]), n.at(shape[(k + 1) % 3]))) }
+    }
+    twins
+}
+
+fn Net.twin(n: Net, t: u32, a: u64, b: u64) -> u32 {
+    let (nearest, twin) = (EMPTY, EMPTY)
+    for other in n.around(b) {
+        let shape = n.shapes[other.to_u64()]
+        for k in 0u64..3 {
+            if n.at(shape[k]) != b || n.at(shape[(k + 1) % 3]) != a { continue }
+            let far = std.num.max(other, t) - std.num.min(other, t)
+            if far < nearest {
+                nearest = far
+                twin = other * 3 + k.to_u32()
+            }
+        }
+    }
+    twin
+}
+
+fn root(up: Vec<u32>, vertex: u32) -> u32 {
+    let at = vertex
+    while up[at.to_u64()] != at { at = up[at.to_u64()] }
+    at
+}
+
+fn Net.part(mut n: Net, twins: Vec<u32>) {
+    let up: Vec<u32> = [v.to_u32() for v in 0..n.points.len()]
+    for side in 0..twins.len() {
+        let twin = twins[side]
+        if twin == EMPTY || twins[twin.to_u64()] != side.to_u32() { continue }
+        let (own, other) = (n.shapes[side / 3], n.shapes[twin.to_u64() / 3])
+        let (k, j) = (side % 3, twin.to_u64() % 3)
+        for (a, b) in [(own[k], other[(j + 1) % 3]), (own[(k + 1) % 3], other[j])] {
+            let (x, y) = (root(up, a), root(up, b))
+            up[std.num.max(x, y).to_u64()] = std.num.min(x, y)
+        }
+    }
+    let spots: Vec<[f32; 3]> = Vec.with_capacity(n.spots.len())
+    let corner: Vec<u32> = Vec.with_capacity(n.points.len())
+    for v in 0..n.points.len() {
+        let first = root(up, v.to_u32()).to_u64()
+        if first == v {
+            corner.push(spots.len().to_u32())
+            spots.push(n.spots[n.at(v.to_u32())])
+        } else { corner.push(corner[first]) }
+    }
+    n.spots = spots
+    n.corner = corner
+}
+
+fn Net.gather(mut n: Net) {
+    let up: Vec<u32> = [c.to_u32() for c in 0..n.spots.len()]
+    for shape in n.shapes {
+        for k in 1u64..3 {
+            let (x, y) = (root(up, n.corner[shape[0].to_u64()]), root(up, n.corner[shape[k].to_u64()]))
+            up[std.num.max(x, y).to_u64()] = std.num.min(x, y)
+        }
+    }
+    n.part = [root(up, c.to_u32()) for c in 0..n.spots.len()]
+    n.parts = Vec.filled(n.spots.len(), Part { left: 0, cover: 0.0 })
+    for t in 0..n.shapes.len() {
+        let shape = n.shapes[t]
+        let (a, b, c) = (n.spots[n.at(shape[0])], n.spots[n.at(shape[1])], n.spots[n.at(shape[2])])
+        let (face, part) = (cross(less(b, a), less(c, a)), n.part[n.at(shape[0])].to_u64())
+        n.parts[part].left += 1
+        n.parts[part].cover += dot(face, face).sqrt() * 0.5
+    }
+}
+
+fn Net.learn(mut n: Net, twins: Vec<u32>, is_part: bool) {
+    for t in 0..n.shapes.len() {
+        let shape = n.shapes[t]
+        let at = [n.at(shape[0]), n.at(shape[1]), n.at(shape[2])]
+        let (a, b, c) = (n.spots[at[0]], n.spots[at[1]], n.spots[at[2]])
+        let face = cross(less(b, a), less(c, a))
+        let own = Planes.of(face, a, dot(face, face).sqrt())
+        for k in 0u64..3 {
+            n.planes[at[k]].add(own)
+            let way = n.way(twins, t * 3 + k, is_part)
+            if way == FREE { continue }
+            let next = (k + 1) % 3
+            for end in [at[k], at[next]] { n.ways[end] = std.num.max(n.ways[end], way) }
+            let along = less(n.spots[at[next]], n.spots[at[k]])
+            let wall = Planes.of(cross(along, face), n.spots[at[k]], dot(along, along))
+            n.planes[at[k]].add(wall)
+            n.planes[at[next]].add(wall)
+        }
+    }
+}
+
+fn Net.way(n: Net, twins: Vec<u32>, side: u64, is_part: bool) -> u8 {
+    let twin = twins[side].to_u64()
+    if twins[side] == EMPTY { return if is_part { FIXED } else { OPEN } }
+    if twins[twin] != side.to_u32() { return FIXED }
+    let (own, other) = (n.shapes[side / 3], n.shapes[twin / 3])
+    if own[side % 3] == other[(twin + 1) % 3] && own[(side + 1) % 3] == other[twin % 3] { FREE } else { SEAM }
+}
+
+fn Net.may(n: Net, from: u64, to: u64) -> bool {
+    let (a, b) = (n.ways[from], n.ways[to])
+    a == FREE || (a != FIXED && b >= a)
+}
+
+fn Net.rank(mut n: Net, limit: f32) {
+    n.moves.clear()
+    let counts: [u32; 2048] = [0; 2048]
+    for t in 0..n.shapes.len() {
+        let shape = n.shapes[t]
+        for k in 0u64..3 {
+            let side = t * 3 + k
+            let (a, b) = (n.at(shape[k]), n.at(shape[(k + 1) % 3]))
+            if n.fresh[a] || n.fresh[b] { n.tried[side] = 0.0 }
+            if n.tried[side] > limit || (a > b && n.ways[a] != OPEN) { continue }
+            let there = if n.may(a, b) { n.planes[a].from(n.spots[b]) } else { std.f32.INFINITY }
+            let back = if n.may(b, a) { n.planes[b].from(n.spots[a]) } else { std.f32.INFINITY }
+            if dot(n.spots[a], n.spots[a]) < dot(n.spots[b], n.spots[b]) { back *= INWARD } else { there *= INWARD }
+            let cost = there.min(back)
+            if cost > limit { continue }
+            let key = cost.to_bits() >> 20
+            counts[key.to_u64()] += 1
+            n.moves.push(if there <= back { Move { from: a.to_u32(), to: b.to_u32(), side: side.to_u32(), key } } else { Move { from: b.to_u32(), to: a.to_u32(), side: side.to_u32(), key } })
+        }
+    }
+    let sum: u32 = 0
+    for i in 0..KEYS {
+        let count = counts[i]
+        counts[i] = sum
+        sum += count
+    }
+    if n.order.len() < n.moves.len() { n.order = Vec.filled(n.moves.len(), Move { from: 0, to: 0, side: 0, key: 0 }) }
+    for i in 0..n.moves.len() {
+        let one = n.moves[i]
+        let at = counts[one.key.to_u64()]
+        n.order[at.to_u64()] = one
+        counts[one.key.to_u64()] = at + 1
+    }
+}
+
+fn Net.pass(mut n: Net, limit: f32) {
+    n.link()
+    n.rank(limit * limit)
+    for i in 0..n.held.len() {
+        n.held[i] = false
+        n.fresh[i] = false
+    }
+    for i in 0..n.moves.len() {
+        let m = n.order[i]
+        let (a, b) = (m.from.to_u64(), m.to.to_u64())
+        if n.held[a] || n.held[b] { continue }
+        let loss = if n.pair(a, b) { n.loss(a, b) } else { NEVER }
+        let form = n.forms[a].max(loss.form)
+        let look = (n.looks[a] * n.looks[a] + loss.look * loss.look).sqrt()
+        if form.max(look) <= limit { n.join(a, b, Loss { form, look, gone: loss.gone }) } else { n.tried[m.side.to_u64()] = form.max(look) * form.max(look) }
+    }
+    n.sweep()
+}
+
+fn Net.pair(mut n: Net, a: u64, b: u64) -> bool {
+    n.paired = 0
+    let shared: u64 = 0
+    for i in n.firsts[a].to_u64()..n.firsts[a + 1].to_u64() {
+        let shape = n.shapes[n.fan[i].to_u64()]
+        let (own, other) = (EMPTY, EMPTY)
+        for v in shape {
+            let c = n.at(v)
+            if c == a { own = v }
+            if c == b { other = v }
+        }
+        if own == EMPTY || other == EMPTY { continue }
+        shared += 1
+        let known = false
+        for k in 0..n.paired {
+            if n.pairs[k].from != own { continue }
+            if n.pairs[k].to != other { return false }
+            known = true
+        }
+        if known { continue }
+        if n.paired == n.pairs.len || n.points[own.to_u64()].tint[3] != n.points[other.to_u64()].tint[3] { return false }
+        n.pairs[n.paired] = Pair { from: own, to: other }
+        n.paired += 1
+    }
+    shared == n.shared(a)
+}
+
+fn Net.shared(n: Net, a: u64) -> u64 { if n.ways[a] == OPEN { 1 } else { 2 } }
+
+fn Net.paired_to(n: Net, vertex: u32) -> Option<u32> {
+    for k in 0..n.paired { if n.pairs[k].from == vertex { return .Some(n.pairs[k].to) } }
+    .None
+}
+
+priv const NEVER: Loss = Loss { form: std.f32.INFINITY, look: std.f32.INFINITY, gone: 0.0 }
+
+fn Net.loss(n: Net, a: u64, b: u64) -> Loss {
+    let (from, to) = (n.spots[a], n.spots[b])
+    let off = less(to, from)
+    let reach = dot(off, off).sqrt()
+    let sides: [u32; 8] = [EMPTY; 8]
+    let best: [Loss; 8] = [NEVER; 8]
+    let (count, area, longest) = (0u64, 0.0f32, 0.0f32)
+    for t in n.around(a) {
+        let shape = n.shapes[t.to_u64()]
+        let k: u64 = if n.at(shape[0]) == a { 0 } else if n.at(shape[1]) == a { 1 } else { 2 }
+        if sides[..count].any({ side => side == shape[k] }) { continue }
+        if count == sides.len { return NEVER }
+        sides[count] = shape[k]
+        count += 1
+    }
+    let is_left = false
+    for t in n.around(a) {
+        let shape = n.shapes[t.to_u64()]
+        let at = [n.at(shape[0]), n.at(shape[1]), n.at(shape[2])]
+        let k: u64 = if at[0] == a { 0 } else if at[1] == a { 1 } else { 2 }
+        let (l, m) = ((k + 1) % 3, (k + 2) % 3)
+        let (p, q) = (n.spots[at[l]], n.spots[at[m]])
+        let was = cross(less(p, from), less(q, from))
+        longest = longest.max(dot(less(p, from), less(p, from))).max(dot(less(q, from), less(q, from)))
+        if at[l] == b || at[m] == b {
+            area = area.max(dot(was, was).sqrt() * 0.5)
+            continue
+        }
+        let is = cross(less(p, to), less(q, to))
+        let turn = dot(was, is)
+        if turn <= 0.0 || turn * turn <= dot(was, was) * dot(is, is) * LEAST_TURN { return NEVER }
+        is_left = true
+        let onto = [n.paired_to(shape[k]) ?? shape[k], shape[l], shape[m]]
+        let land = landing(from, to, p, q)
+        let form = land.far.sqrt()
+        for j in 0..count {
+            let now = best[j].form.max(best[j].look)
+            if form >= now { continue }
+            let look = n.change(sides[j], onto, [to, p, q], land.share, reach)
+            if form.max(look) < now { best[j] = Loss { form, look, gone: 0.0 } }
+        }
+    }
+    let bright = if n.glows >> n.points[sides[0].to_u64()].tint[3].to_u32() & 1 == 1 { GLOWS } else { 1.0 }
+    if !is_left {
+        let part = n.parts[n.part[a].to_u64()]
+        let size = (if part.left == n.shared(a) { part.cover } else { area }).sqrt()
+        return Loss { form: 0.0, look: size * bright, gone: size }
+    }
+    let most = Loss { form: 0.0, look: 0.0, gone: 0.0 }
+    for one in best[..count] {
+        most.form = most.form.max(one.form)
+        most.look = most.look.max(one.look)
+    }
+    most.look = most.look.max((most.form * longest.sqrt() * 0.5).sqrt() * bright)
+    most
+}
+
+fn Net.change(n: Net, from: u32, onto: [u32; 3], at: [[f32; 3]; 3], share: [f32; 3], reach: f32) -> f32 {
+    let was = n.points[from.to_u64()]
+    let (a, b, c) = (n.points[onto[0].to_u64()], n.points[onto[1].to_u64()], n.points[onto[2].to_u64()])
+    let hue: f32 = 0.0
+    for k in 0u64..3 {
+        let now = a.tint[k].to_f32() * share[0] + b.tint[k].to_f32() * share[1] + c.tint[k].to_f32() * share[2]
+        hue = hue.max((now - was.tint[k].to_f32()).abs())
+    }
+    let other: f32 = 0.0
+    if a.tint[3] != was.tint[3] { other += share[0] }
+    if b.tint[3] != was.tint[3] { other += share[1] }
+    if c.tint[3] != was.tint[3] { other += share[2] }
+    let normal = plus(plus(plus([0.0; 3], a.normal, share[0]), b.normal, share[1]), c.normal, share[2])
+    let long = dot(normal, normal).sqrt().max(0.0001)
+    let lean = less(plus([0.0; 3], normal, 1.0 / long), was.normal)
+    let u = a.uv[0] * share[0] + b.uv[0] * share[1] + c.uv[0] * share[2] - was.uv[0]
+    let v = a.uv[1] * share[0] + b.uv[1] * share[1] + c.uv[1] * share[2] - was.uv[1]
+    let (du, dv, eu, ev) = (b.uv[0] - a.uv[0], b.uv[1] - a.uv[1], c.uv[0] - a.uv[0], c.uv[1] - a.uv[1])
+    let paper = (du * ev - dv * eu).abs()
+    let face = cross(less(at[1], at[0]), less(at[2], at[0]))
+    let slide = if paper > 0.0 { ((u * u + v * v) * dot(face, face).sqrt() / paper).sqrt() } else { 0.0 }
+    slide.min(reach).max((hue / 255.0).max(dot(lean, lean).min(GONE)).max(other * GONE) * reach)
+}
+
+fn Net.join(mut n: Net, a: u64, b: u64, loss: Loss) {
+    let place = n.points[n.pairs[0].to.to_u64()].position
+    for i in n.firsts[a].to_u64()..n.firsts[a + 1].to_u64() {
+        let t = n.fan[i].to_u64()
+        let shape = n.shapes[t]
+        for k in 0u64..3 {
+            if n.at(shape[k]) != a { continue }
+            if n.paired_to(shape[k]) is .Some(instead) { shape[k] = instead } else {
+                n.corner[shape[k].to_u64()] = b.to_u32()
+                n.points[shape[k].to_u64()].position = place
+            }
+        }
+        n.shapes[t] = shape
+        for v in shape {
+            let c = n.at(v)
+            n.fresh[c] = true
+        }
+    }
+    n.parts[n.part[a].to_u64()].left -= n.shared(a)
+    let planes = n.planes[a]
+    n.planes[b].add(planes)
+    n.forms[b] = n.forms[b].max(loss.form)
+    n.looks[b] = n.looks[b].max(loss.look)
+    n.worst = n.worst.max(loss.look)
+    n.lost = n.lost.max(loss.gone)
+    n.home[a] = b.to_u32()
+    n.held[a] = true
+    n.held[b] = true
+}
+
+fn Net.sweep(mut n: Net) {
+    let kept: u64 = 0
+    for t in 0..n.shapes.len() {
+        let shape = n.shapes[t]
+        let (a, b, c) = (n.at(shape[0]), n.at(shape[1]), n.at(shape[2]))
+        if a == b || b == c || c == a { continue }
+        n.shapes[kept] = shape
+        for k in 0u64..3 { n.tried[kept * 3 + k] = n.tried[t * 3 + k] }
+        kept += 1
+    }
+    n.shapes.truncate(kept)
+}
+
+fn Net.miss(n: Net) -> f32 {
+    let most: f32 = 0.0
+    for c in 0..n.spots.len() {
+        let end = root(n.home, c.to_u32()).to_u64()
+        if end != c { most = n.nearest(n.spots[c], end, most) ?? most }
+    }
+    most.sqrt()
+}
+
+fn Net.nearest(n: Net, from: [f32; 3], start: u64, enough: f32) -> Option<f32> {
+    let (near, here) = (std.f32.INFINITY, start)
+    loop {
+        let next = here
+        for t in n.around(here) {
+            let shape = n.shapes[t.to_u64()]
+            let at = [n.at(shape[0]), n.at(shape[1]), n.at(shape[2])]
+            let land = landing(from, n.spots[at[0]], n.spots[at[1]], n.spots[at[2]])
+            if land.far <= enough { return .None }
+            if land.far >= near { continue }
+            near = land.far
+            next = if land.share[0] >= land.share[1] && land.share[0] >= land.share[2] { at[0] } else if land.share[1] >= land.share[2] { at[1] } else { at[2] }
+        }
+        if next == here { return if near < std.f32.INFINITY { .Some(near) } else { .None } }
+        here = next
+    }
+}
