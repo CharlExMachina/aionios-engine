@@ -15,7 +15,7 @@ The assets of a stage are a plain scene, carry [the standard look](World.md) wit
 
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
-`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A restart also keeps the art that the window or the page has already loaded.
+`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
 
@@ -190,7 +190,7 @@ A Linux game ships two programs. The player sees the first and never the second.
 | `bin/<game>` | The starter |
 | `libexec/<game>/player` | The game |
 
-A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
+A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.starter](../pkg/starter/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
 1. It decides whether to stay behind the game and [tell how it ended](Fatal.md#linux). A start from a menu or a store launcher does that, and a start from a terminal does not. A starter that stays goes on with the next steps in a child.
 2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
@@ -208,7 +208,7 @@ A game has a small package for its starter:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    provide { aion.fatal.Starting, aion.start.Live } { aion.start.run() }
+    provide { aion.fatal.Starting, aion.start.Live } { aion.starter.run() }
 }
 ```
 
@@ -224,7 +224,7 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 
 The game also works when it is started directly. Then the system's own message is all there is for a missing library, and nobody tells how it ended. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
 
-`blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
+`blood test pkg/start pkg/starter` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
 
 #### Freed memory on Linux
 

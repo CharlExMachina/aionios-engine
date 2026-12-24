@@ -43,6 +43,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | Package | Use it for |
 | --- | --- |
 | [aion.core](docs/Replay.md) | Scenes, prefabs, fixed ticks, ordered input, deterministic randomness, checkpoints and verified replay |
+| [aion.recording](docs/Replay.md) | Recording and verifying one world on several cores |
 | [aion.session](docs/Session.md) | One interactive host for any game: tick clock and rate, timed input, paused edits, recording, focus loss and recovery from a lost display |
 | [aion.math](docs/Math.md) | Checked Q32.32 scalars and vectors with integer roots and one rounding per operation |
 | [aion.linear](docs/Linear.md) | `f32` and `f64` vectors, quaternions and matrices with fixed bits |
