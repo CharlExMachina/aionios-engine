@@ -62,7 +62,7 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | --- | --- |
 | A pass | One dynamic rendering. A smooth pass has four samples that live only while it draws, in tile memory where the card has it |
 | A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. It can [share memory](#ownership) with the four samples of a smooth pass |
-| A picture that `shrinks` | Each smaller copy is blitted from the one before it, right after the pass. These commands are recorded when the picture is made and replayed in every frame |
+| A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
 | A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour and its pipeline no fragment shader. A sampler that `compares` gives the share of four texels that a depth passes |
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
