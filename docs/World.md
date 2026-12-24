@@ -244,7 +244,7 @@ These effects have a part in the graphics time:
 | `glow` | 0.11 ms | 0.03 ms |
 | `contact` | 0.15 ms | 0.10 ms |
 | `blur` | 0.21 ms | 0.16 ms |
-| 100 lamps | 0.07 ms | 0.12 ms |
+| 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
