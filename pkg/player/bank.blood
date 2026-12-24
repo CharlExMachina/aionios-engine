@@ -1,7 +1,9 @@
 namespace aion.player
 
 const SCHEME: str = "aion-scene/linear-709/1"
-const BLOCK: u64 = 65_536
+const SHIFT: u64 = 6
+const BLOCK: u64 = std.hash.BLAKE3_CHUNK_LEN << SHIFT
+const RECORD: u64 = 128
 
 @derive(std.Json)
 struct Label {
@@ -14,110 +16,129 @@ struct Label {
 
 struct Sealer {
     hash: std.hash.Blake3
+    blocks: u64
     held: Vec<u8>
+    at: u64
 }
 
-fn Sealer.new() -> Sealer { Sealer { hash: std.hash.Blake3.new(), held: Vec.with_capacity(BLOCK + 128) } }
+fn Sealer.new() -> Sealer { Sealer { hash: std.hash.Blake3.new(), blocks: 0, held: Vec.filled(BLOCK + RECORD, 0u8), at: 0 } }
 
-fn Sealer.flush(mut s: Sealer) {
-    s.hash.update(s.held)
-    s.held.clear()
+fn Sealer.whole(mut s: Sealer, block: [u8]) {
+    s.hash.push_subtree_cv(std.hash.blake3_subtree_cv(block, s.blocks << SHIFT), SHIFT)
+    s.blocks += 1
+}
+
+fn Sealer.turn(mut s: Sealer) {
+    s.whole(s.held[0..BLOCK])
+    s.at -= BLOCK
+    std.slice.copy_within(mut s.held, 0, BLOCK, s.at)
+}
+
+@inline(always)
+fn Sealer.room(mut s: Sealer) { if s.at > BLOCK { s.turn() } }
+
+fn Sealer.finish(move s: Sealer) -> aion.core.Digest {
+    s.room()
+    s.hash.update(s.held[0..s.at])
+    aion.core.Digest.from_bytes(s.hash.finish())
 }
 
 fn Sealer.field(mut s: Sealer, bytes: [u8]) {
     s.length(bytes.len())
-    if bytes.len() >= BLOCK {
-        s.flush()
-        s.hash.update(bytes)
-    } else {
-        s.held.push_bytes(bytes)
-        if s.held.len() >= BLOCK { s.flush() }
-    }
+    s.bytes(bytes)
 }
 
-@inline
+fn Sealer.bytes(mut s: Sealer, bytes: [u8]) {
+    s.room()
+    let free = BLOCK - s.at
+    let from = if bytes.len() < free { bytes.len() } else { free }
+    std.slice.copy_bytes(mut s.held[s.at..s.at + from], bytes[0..from])
+    s.at += from
+    if from == bytes.len() { return }
+    s.whole(s.held[0..BLOCK])
+    while bytes.len() - from > BLOCK {
+        s.whole(bytes[from..from + BLOCK])
+        from += BLOCK
+    }
+    s.at = std.slice.copy_bytes(mut s.held, bytes[from..bytes.len()])
+}
+
+@inline(always)
+fn Sealer.word(mut s: Sealer, value: u32) {
+    std.bytes.store_u32_le_slice(mut s.held, s.at, value)
+    s.at += 4
+}
+
+@inline(always)
 fn Sealer.length(mut s: Sealer, bytes: u64) {
     s.word(bytes.to_u32())
     s.word((bytes >> 32).to_u32())
 }
 
-@inline
-fn Sealer.word(mut s: Sealer, value: u32) {
-    let bytes: [u8; 4] = [0; 4]
-    std.bytes.store_u32_le_slice(mut bytes, 0, value)
-    s.held.push_bytes(bytes)
-}
-
-@inline
+@inline(always)
 fn Sealer.short(mut s: Sealer, value: u32) {
     s.length(4)
     s.word(value)
 }
 
 fn Sealer.count(mut s: Sealer, value: u64) {
+    s.room()
     s.length(8)
     s.length(value)
 }
 
-@inline
+@inline(always)
 fn Sealer.floats(mut s: Sealer, values: [f32]) { for value in values { s.short(value.to_bits()) } }
 
-@inline
-fn Sealer.quad(mut s: Sealer, bytes: [u8; 4]) {
-    s.length(4)
-    s.held.push_bytes(bytes)
-}
+@inline(always)
+fn Sealer.quad(mut s: Sealer, bytes: [u8; 4]) { s.short(std.bytes.load_u32_le(bytes, 0)) }
 
 fn Sealer.mesh(mut s: Sealer, mesh: aion.scene.Mesh) {
     s.count(match mesh.texture { .Some(index) => index.to_u64() + 1, .None => 0 })
     s.count(mesh.vertices.len())
     for vertex in mesh.vertices {
+        s.room()
         s.floats(vertex.position)
         s.floats(vertex.normal)
         s.floats(vertex.uv)
         s.quad(vertex.tint)
-        if s.held.len() >= BLOCK { s.flush() }
     }
     s.count(mesh.indices.len())
-    for index in mesh.indices {
-        s.short(index)
-        if s.held.len() >= BLOCK { s.flush() }
-    }
+    s.shorts(mesh.indices)
     let .Some(skin) = mesh.skin else { return }
     s.count(skin.joints.to_u64())
     for influence in skin.influences {
+        s.room()
         s.quad(influence.joints)
         s.floats(influence.weights)
-        if s.held.len() >= BLOCK { s.flush() }
     }
 }
 
+fn Sealer.shorts(mut s: Sealer, values: [u32]) {
+    for value in values {
+        s.room()
+        s.short(value)
+    }
+}
+
+@inline(always)
 fn Sealer.numbers(mut s: Sealer, values: [f32]) {
+    s.room()
     for value in values { s.word(value.to_bits()) }
-    if s.held.len() >= BLOCK { s.flush() }
 }
 
 fn Sealer.stream(mut s: Sealer, stream: aion.scene.Stream) {
     s.field("${stream.cells} ${stream.live}")
+    s.length(stream.data.bytes())
     match stream.data {
-        .U8(bytes) => s.field(bytes),
-        .F32x2(each) => {
-            s.length(stream.data.bytes())
-            for values in each { s.numbers(values) }
-        }
-        .F32x3(each) => {
-            s.length(stream.data.bytes())
-            for values in each { s.numbers(values) }
-        }
-        .F32x4(each) => {
-            s.length(stream.data.bytes())
-            for values in each { s.numbers(values) }
-        }
+        .U8(bytes) => s.bytes(bytes),
+        .F32x2(each) => { for values in each { s.numbers(values) } }
+        .F32x3(each) => { for values in each { s.numbers(values) } }
+        .F32x4(each) => { for values in each { s.numbers(values) } }
         .U8x4(each) => {
-            s.length(stream.data.bytes())
             for bytes in each {
-                s.held.push_bytes(bytes)
-                if s.held.len() >= BLOCK { s.flush() }
+                s.room()
+                s.word(std.bytes.load_u32_le(bytes, 0))
             }
         }
     }
@@ -144,10 +165,7 @@ fn Sealer.look(mut s: Sealer, look: aion.scene.Look) {
     for stream in look.streams { s.stream(stream) }
     for net in look.nets {
         s.count(net.len())
-        for index in net {
-            s.short(index)
-            if s.held.len() >= BLOCK { s.flush() }
-        }
+        s.shorts(net)
     }
 }
 
@@ -169,6 +187,5 @@ fn bank(assets: aion.scene.Assets) -> aion.core.Digest {
     for texture in assets.textures { s.field(match texture { .Png(data) | .Jpeg(data) | .Webp(data) => data }) }
     for mesh in assets.meshes { s.mesh(mesh) }
     if assets.look is .Some(look) { s.look(look) }
-    s.flush()
-    aion.core.Digest.from_bytes(s.hash.finish())
+    s.finish()
 }
