@@ -5,6 +5,7 @@ priv const UNUSED: u32 = 0
 priv const LEAST_WORDS: (f64, f64) = (640.0, 340.0)
 priv const UNREAD: str = "The saved VSync setting could not be read. Changes apply to this session."
 priv const UNSAVED: str = "VSync changed for this session. The browser could not save it."
+priv const QUALITY_UNSAVED: str = "Picture quality changed for this session. The browser could not save it."
 
 @derive(Copy, Eq)
 enum Cover { Loading, Clear, Lost, Restoring, Reduced, Ready, Ended }
@@ -55,7 +56,7 @@ pub struct Page<P> {
     priv lost: bool
     priv full: bool
     priv awaiting: Option<(u64, u64)>
-    priv tier: aion.scene.Tier
+    priv quality: Quality
     priv reduced: bool
     priv focused: bool
     priv intersecting: bool
@@ -110,7 +111,7 @@ fn Outside.open(app: str, move graphics: Graphics) -> Outside needs { aion.wasm.
     }
 }
 
-fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, tier: aion.scene.Tier, wishes: aion.present.Wishes) -> Page<P> {
+fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, quality: Quality, wishes: aion.present.Wishes) -> Page<P> {
     let Outside { dom, gl, storage, vsync, pads, sound, step, range, texture_limit, buffer_limit } = outside
     let directory = aion.scene.Player.catalog(player)
     Page {
@@ -130,7 +131,7 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         own_words: false,
         drawn_words: false,
         output: Output.new(gl),
-        renderer: Renderer.new(gl, tier is .Bare),
+        renderer: Renderer.new(gl, quality.tier() is .Bare),
         early,
         load: 0,
         waiting: 0,
@@ -168,7 +169,7 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         lost: false,
         full: true,
         awaiting: .None,
-        tier,
+        quality,
         reduced: false,
         focused: true,
         intersecting: true,
@@ -211,6 +212,14 @@ fn saved_vsync(app: str) -> (Option<aion.wasm.Ref>, aion.present.VSync) needs { 
     } catch { aion.wasm.Thrown { .. } => (.None, .Off) }
 }
 
+fn quality_key(app: str) -> str { "aionios.$app.quality" }
+
+fn Outside.saved_quality(o: Outside, app: str) -> Option<aion.scene.Tier> needs { aion.wasm.Browser } {
+    let .Some(storage) = o.storage else { return .None }
+    let saved = storage.call(.getItem, [text(quality_key(app))]) catch { aion.wasm.Thrown { .. } => return .None }
+    if saved.is_none() { .None } else { aion.scene.Tier.from_name(saved.text()) }
+}
+
 pub fn Page.prepare<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.build.Kind, aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.choose_scene()?
     p.list_scenes()?
@@ -231,7 +240,7 @@ pub fn Page.stop<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails 
 fn Page.load<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.unload()?
     if p.gl.is_lost()? { return }
-    let (strips, own_words) = hand_over(p.player, mut p.renderer, mut p.early, p.load)?
+    let (strips, own_words) = hand_over(p.player, mut p.renderer, mut p.early, p.load, mut p.quality)?
     for unused in std.mem.take(mut p.early) { expect(unused.bitmap, UNUSED)? }
     p.waiting = strips.len()
     p.strips = strips
@@ -248,12 +257,14 @@ fn Page.place_words<P: ?Discard>(mut p: Page<P>, drawn: bool) needs { aion.wasm.
     on(p.dom.at(.World), .onpointerup, .Up, 0)?
 }
 
-fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Early>, load: u32) -> (Vec<(u64, Strip)>, bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Early>, load: u32, mut quality: Quality) -> (Vec<(u64, Strip)>, bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let (strips, own_words): (Vec<(u64, Strip)>, bool) = ([], false)
     let poured: Vec<(u32, u64)> = []
     let failure: Option<aion.wasm.Thrown> = .None
     aion.scene.Player.assets(player) { assets =>
         own_words = assets.own_words
+        quality.offered = assets.look is .Some(look) && look.tiers
+        r.suit(quality.tier() is .Bare)
         if assets.look is .Some(look) {
             for i in 0..look.streams.len() { if look.streams[i].poured > 0 { poured.push((i.to_u32(), look.streams[i].poured)) } }
         }
@@ -346,6 +357,7 @@ fn Page.begin<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm
     p.attend()?
     p.configure()?
     p.dom.at(.Vsync).set(.disabled, flag(false))?
+    p.show_quality()?
     p.dom.hide(.Hud, false)?
     p.resize()?
     p.select_output()?
@@ -467,8 +479,7 @@ fn Page.resize<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.was
     if drawn != p.drawn_words { p.place_words(drawn)? }
     let hud = p.dom.at(.Hud)
     let below = if drawn { 0.0 } else { hud.number(.offsetTop)? + hud.number(.offsetHeight)? }
-    let pixels = if p.tier is .Bare { 300_000.0 } else if p.reduced { 900_000.0 } else { 8_400_000.0 }
-    p.view = fitted(width, height, below, aion.wasm.GLOBAL.number(.devicePixelRatio)?, pixels, p.buffer_limit)
+    p.view = fitted(width, height, below, aion.wasm.GLOBAL.number(.devicePixelRatio)?, p.quality.pixels(p.reduced), p.buffer_limit)
     if !p.begun { return }
     p.look(.None)?
     p.redraw()?
@@ -503,14 +514,14 @@ fn Page.configure<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails
 }
 
 fn Page.consult<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let made = p.driver.applied() + p.output.answers()
+    let made = p.driver.applied() + p.output.answers() + p.quality.changes
     if made == p.heard { return }
     let .Some(shown) = p.output.answer() else { return }
     let .Some(active) = p.driver.status().active else { return }
     let report = active.capabilities.clone()
     report.record(shown.capability())
-    report.record(p.gl.sharpness(p.tier)?)
-    report.record(effects(p.tier))
+    report.record(p.gl.sharpness(p.quality.tier())?)
+    report.record(p.quality.answer())
     if p.gauge is .Some(gauge) { report.record(gauge.answer.clone()) }
     report.brightness = shown.brightness()
     let answers = p.wishes.answered(move report)
@@ -574,4 +585,26 @@ fn Page.toggle<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { 
     }
     p.show_setting()?
     p.redraw()?
+}
+
+fn Page.show_quality<P: ?Discard>(p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    p.dom.at(.Quality).set(.value, text(p.quality.word()))?
+    p.dom.words(.Effects, p.quality.line())?
+    for id in [aion.web.page.Id.Grades, .Effects] { p.dom.hide(id, !p.quality.offered)? }
+}
+
+fn Page.grade<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let before = p.quality.tier()
+    p.quality.chosen = aion.scene.Tier.from_name(p.dom.at(.Quality).get(.value)?.text())
+    p.quality.changes += 1
+    if p.storage is .Some(storage) {
+        try {
+            let _ = storage.call(.setItem, [text(quality_key(p.app)), text(p.quality.word())])?
+        } catch { aion.wasm.Thrown { .. } => p.warn(QUALITY_UNSAVED)? }
+    }
+    p.show_quality()?
+    if p.quality.tier() == before || p.lost { return }
+    p.full = true
+    p.load()?
+    p.compile()?
 }

@@ -59,31 +59,35 @@ In a development build, a player that records offers a button that saves a [take
 
 ## Fewer effects on a slow chip
 
-The page settles once, at the start, how many effects it asks for. The game gets the answer in `Viewport.tier` with every frame, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
+The page says how many effects it asks for. The game gets the answer in `Viewport.tier` with every frame, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
 
-| `Viewport.tier` | Where |
-| --- | --- |
-| `Full` | A computer with a graphics chip. Every window on macOS and Linux |
-| `Light` | A phone or a tablet, known by its main pointer: the page asks for `(pointer: coarse)` |
-| `Bare` | A computer without a graphics chip, known by the name of the renderer |
+| `Viewport.tier` | The player reads | Chosen by itself | Pixels drawn at most |
+| --- | --- | --- | --- |
+| `Full` | High | On a computer with a graphics chip | 8,400,000 |
+| `Light` | Medium | On a phone or a tablet, known by its main pointer: the page asks for `(pointer: coarse)` | 2,100,000 |
+| `Bare` | Low | On a computer without a graphics chip, known by the name of the renderer | 900,000, and 300,000 without a chip |
 
 Only facts decide. The page measures no speed, so the same device always gets the same picture.
+
+The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there when the look says that it reads the tier, with `Look.tiers`, as [the standard look](World.md) does. With any other game it would change nothing, so it is hidden.
+
+A choice works at once: the page loads the scene again, and the game plays on from where it was. The browser keeps it for each site and `appId`, like the VSync choice.
 
 ## A computer without a graphics chip
 
 A browser without a usable graphics chip draws WebGL on the processor. `failIfMajorPerformanceCaveat` does not reveal that: Chromium gives a context with it all the same. So the page takes the name of the renderer from `WEBGL_debug_renderer_info` and looks for `SwiftShader`, `llvmpipe`, `softpipe`, `Basic Render` and `Software`. A browser that does not tell the name counts as one with a chip.
 
-Where the processor draws, `Viewport.tier` is `Bare` and the page does these things:
+Such a page tells the game two things. `files.is_weak()` is true, so the game can make [a scene with few triangles](Game.md#a-look-of-the-games-own). `files.draws_look()` is false, and the page fetches none of a look's files. A game that hands over a look all the same, as every game with [the standard look](World.md) does, gets it drawn.
 
-- `files.draws_look()` is false, and it fetches none of a look's files. A game that hands over a look all the same, as every game with [the standard look](World.md) does, gets it drawn.
-- It draws at most 300,000 pixels, and the browser scales the picture up to the stage.
+`Viewport.tier` is `Bare` there unless the player chooses more. With `Bare` a page does these things, with a graphics chip too:
+
+- It draws a small picture, and the browser scales it up to the stage.
 - It smooths no edges, because four samples a pixel cost more than the pixels themselves.
 - It computes the light of a plain model at each corner, not at each pixel, with the two corner shaders in [web.blood](../pkg/shaders/web.blood). A crowd keeps its light at each pixel, because its cost lies in the corners: with 100,000 birds the same change saved less than 1 percent.
 - It reads a picture from one of its sizes, does not blend two sizes and leaves out the anisotropic filter, so ground seen at a low angle is softer. The game hears that as `AnisotropicFiltering`.
 - Its shaders take [the simple way](Shaders.md#a-simple-way-for-a-slow-chip), and [the standard look](World.md#on-a-slow-chip) leaves out its glow.
-- It tells the game through `files.is_weak()`, so the game can make [a scene with few triangles](Game.md#a-look-of-the-games-own).
 
-The settings window then says `Simple picture. This browser draws without a graphics chip`. Rules, controls and sound stay the same.
+The settings window says `Simple picture. This browser draws without a graphics chip` where that is so. Rules, controls and sound stay the same.
 
 With SwiftShader on an Apple M4 Max, in a page of 1308x898, a scene of 73,000 triangles costs 1,270 million instructions a picture. The pixels take about half of that, so a game gains as much from parts that hide each other, drawn from near to far, as from fewer triangles.
 
