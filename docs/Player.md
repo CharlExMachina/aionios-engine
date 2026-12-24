@@ -204,7 +204,9 @@ The smaller levels of a texture hold the average of the texels they cover, round
 
 #### Packed pictures
 
-A JPEG or a lossy WebP file already lost detail when it was made. From 512 by 512 texels on, such a photo stays packed in BC7 blocks. It takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A photo that is decoded whole is packed level by level. A PNG and a lossless WebP file, sheets of a look, the text mask and small pictures keep every bit. Choose the file type of a picture by that: a photo as JPEG, and lettering, pixel art or data as PNG.
+From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
+
+A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look, the text mask and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
 
 [block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
 
