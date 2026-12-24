@@ -31,7 +31,7 @@ fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scen
 
 ## Six first programs
 
-[A test](../pkg/world/first_tests.blood) draws all six. They share this shelf of forms:
+All six share this shelf of forms:
 
 ```blood
 aion.world.Stock.new([
@@ -185,7 +185,7 @@ The numbers go to the function. The last value is a ball, its middle and its rad
 let ball = form.around(500) { i => fox.meadow.blade_place(i, t, x, z) }
 ```
 
-It holds for the numbers that you give it. It runs the function once for each model, so call it once at the start, or in a test that compares it with the ball of the game.
+It holds for the numbers that you give it. It runs the function once for each model, so call it once at the start.
 
 A call is drawn whole or not at all. So cut a lawn into patches with a small ball each, and ask for fewer blades far away:
 
@@ -196,7 +196,7 @@ for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0])
 400 patches, of which 322 are in view, take 0.05 ms of the processor, however many blades they have. [The marble game](../pkg/world-sample/sample.blood) has a lawn of 100,800 blades in 112 patches, and 240 petals that follow the camera. [Both rules](../pkg/world-sample/shaders/meadow.blood) take 34 lines with their constants.
 
 - These models get the sun, the shadows of others, the sky, the lamps, the fog, `contact`, `blur` and the form's own `shader` like all others.
-- With `shadow: true` they are cast in every picture, as far as 170 metres. [The two nearer maps](#shadows) leave out a form that is smaller than one of their cells. The map beyond 64 metres has cells of 41.5 cm and leaves out a form less than half as wide, so a small mover loses its shadow there.
+- With `shadow: true` they are cast in every picture in which their shadow can fall into the view, as far as 170 metres. [The two nearer maps](#shadows) leave out a form that is smaller than one of their cells. The map beyond 64 metres has cells of 41.5 cm and leaves out a form less than half as wide, so a small mover loses its shadow there.
 - Give the form the size at which it is drawn, and let the function only turn and move it. The world asks for the size of the form and does not know what the function makes of it. A form of 1 metre that the function shrinks to 12 cm is drawn into the third map too, and that costs time.
 - They keep their full shape far away, they hide nothing, and joints do not bend them.
 - [`Viewport.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
@@ -210,6 +210,8 @@ A form can bring its own shader for its surface. The world still gives it the su
 let form = aion.world.ball(aion.world.Stuff {})
 form.shader = "fox.fur"
 ```
+
+A moving model whose shadow misses the picture is in no shadow map, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
 
 The name is the namespace of a [shader file](Shaders.md) in a folder that the project lists under [`look.shaders`](Game.md#a-look-of-the-games-own). The file holds one function, `lit_fragment`. This one gives a surface its own colour and roughness and lets it glow at its edge:
 
@@ -285,7 +287,7 @@ The library draws a far model with fewer triangles, and the game says nothing fo
 
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles, a [form with a skin](#figures) and one [whose corners change](#corners-that-change) stay as they are.
 
-A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
+A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
 
 ## On a slow chip
 
@@ -324,9 +326,9 @@ What is off costs no time and no memory.
 
 ## How right it is
 
-`Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so [tests](../pkg/world/light_tests.blood) run them on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
+`Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
 
-Models that the chip moves look like the same models placed by the game. On Metal [a test](../pkg/player-metal/world_tests.blood) finds no pixel that differs by more than 0.004 in light, in daylight, with a lamp, with a lens and with a form's own shader. [light.blood](../pkg/world/shaders/light.blood) writes the last step of both out in full, because Metal rounds in another way when two functions share it.
+Models that the chip moves look like the same models placed by the game. On Metal no pixel differs by more than 0.004 in light, in daylight, with a lamp, with a lens and with a form's own shader. [light.blood](../pkg/world/shaders/light.blood) writes the last step of both out in full, because Metal rounds in another way when two functions share it.
 
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
