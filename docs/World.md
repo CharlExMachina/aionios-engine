@@ -181,6 +181,8 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.16 ms for 1,000 figures with a new pose in every picture, 5.9 ms for 10,000, and 0.58 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
+A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So the look-up stands a little off the surface, by an amount that follows its roundness: far off a boulder and close to an arm. A body therefore shows neither its sides nor gaps in the shadow that its own arm casts on it.
+
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
 ## Large scenes
