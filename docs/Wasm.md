@@ -19,6 +19,8 @@ A browser cannot start a Wasm module, and Wasm cannot reach the page, without a 
 
 One verb is enough because `Reflect.get`, `Reflect.set`, `Reflect.construct` and `Reflect.apply` are calls too.
 
+A picture makes some three hundred calls, so `aion_call` is written for them. It reads the records through two views of the whole memory, which it makes again only after the memory has grown, and it passes up to four arguments without building a list.
+
 A handle is a 32-bit integer. A negative one is lent: it is valid until the current event ends, and the table it points into is then emptied, so a frame keeps nothing alive and grows no list. A positive one was kept with `aion_keep`. Zero is `null` or `undefined`. A call that throws returns a positive number, and Blood gets it as the failure `aion.wasm.Thrown`, so an exception is handled like any other failure.
 
 A handle from 1 to 5 is always there: `Reflect`, the page's global object, `Object`, `Array` and the helper.
