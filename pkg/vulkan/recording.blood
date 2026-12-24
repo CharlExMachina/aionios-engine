@@ -1,0 +1,153 @@
+namespace aion.vulkan
+
+@derive(Copy)
+struct Use {
+    layout: aion.vk.ImageLayout
+    stages: aion.vk.PipelineStageFlags
+    access: aion.vk.AccessFlags
+}
+
+const FRESH: Use = Use {
+    layout: aion.vk.ImageLayout.UNDEFINED
+    stages: aion.vk.PipelineStageFlags.TOP_OF_PIPE
+    access: aion.vk.AccessFlags.NONE
+}
+const COLOR: Use = Use {
+    layout: aion.vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL
+    stages: aion.vk.PipelineStageFlags.COLOR_ATTACHMENT_OUTPUT
+    access: aion.vk.AccessFlags.COLOR_ATTACHMENT_WRITE
+}
+const COPY: Use = Use {
+    layout: aion.vk.ImageLayout.TRANSFER_SRC_OPTIMAL
+    stages: aion.vk.PipelineStageFlags.TRANSFER
+    access: aion.vk.AccessFlags.TRANSFER_READ
+}
+const FILL: Use = Use {
+    layout: aion.vk.ImageLayout.TRANSFER_DST_OPTIMAL
+    stages: aion.vk.PipelineStageFlags.TRANSFER
+    access: aion.vk.AccessFlags.TRANSFER_WRITE
+}
+const SAMPLED: Use = Use {
+    layout: aion.vk.ImageLayout.SHADER_READ_ONLY_OPTIMAL
+    stages: aion.vk.PipelineStageFlags.FRAGMENT_SHADER
+    access: aion.vk.AccessFlags.SHADER_READ
+}
+
+linear struct Recording { raw: aion.vk.CommandBuffer }
+
+linear struct Recorded { raw: aion.vk.CommandBuffer }
+
+linear struct Runner {
+    commands: Commands
+    raw: aion.vk.CommandBuffer
+    done: Fence
+}
+
+fn Gpu.commands(gpu: Gpu) -> Commands needs { Live } fails { aion.vk.Refused } {
+    Commands {
+        raw: gpu.device.create_command_pool(aion.vk.CommandPoolCreateInfo {
+            flags: aion.vk.CommandPoolCreateFlags.RESET_COMMAND_BUFFER
+            queue_family_index: gpu.family
+        })?
+    }
+}
+
+fn Commands.buffer(commands: Commands, gpu: Gpu) -> aion.vk.CommandBuffer needs { Live } fails { aion.vk.Refused } {
+    gpu.device.allocate_command_buffers(aion.vk.CommandBufferAllocateInfo {
+        command_pool: commands.raw
+        level: aion.vk.CommandBufferLevel.PRIMARY
+        command_buffer_count: 1
+    })?[0]
+}
+
+fn Gpu.record(mut gpu: Gpu, buffer: aion.vk.CommandBuffer) -> Recording needs { Live } fails { aion.vk.Refused } {
+    gpu.stack.clear()
+    buffer.reset(aion.vk.CommandBufferResetFlags {})?
+    buffer.begin(aion.vk.CommandBufferBeginInfo {
+        flags: aion.vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT
+    })?
+    Recording { raw: buffer }
+}
+
+fn Recording.finish(move work: Recording) -> Recorded needs { Live } fails { aion.vk.Refused } {
+    let Recording { raw } = work
+    raw.end()?
+    Recorded { raw }
+}
+
+fn Gpu.submit(
+    mut gpu: Gpu,
+    move work: Recorded,
+    signal: [aion.vk.Semaphore],
+    done: Fence,
+) needs { Live } fails { aion.vk.Refused } {
+    let Recorded { raw } = work
+    gpu.reset(done)?
+    gpu.queue.submit([aion.vk.SubmitInfo {
+        command_buffer_count: 1
+        command_buffers: aion.vk.CommandBuffer.place([raw], mut gpu.stack)
+        signal_semaphore_count: signal.len.to_u32()
+        signal_semaphores: aion.vk.Semaphore.place(signal, mut gpu.stack)
+    }], done.raw)?
+}
+
+fn Gpu.runner(gpu: Gpu) -> Runner needs { Live } fails { aion.vk.Refused } {
+    let commands = gpu.commands()?
+    errdefer commands.release(gpu)
+    let raw = commands.buffer(gpu)?
+    Runner { raw, done: gpu.fence(aion.vk.FenceCreateFlags {})?, commands }
+}
+
+fn Runner.run(runner: Runner, mut gpu: Gpu, move work: Recorded) needs { Live } fails { aion.vk.Refused } {
+    gpu.submit(work, [], runner.done)?
+    gpu.wait(runner.done)?
+}
+
+fn Runner.release(move runner: Runner, gpu: Gpu) needs { Live } {
+    let Runner { commands, done, .. } = runner
+    done.release(gpu)
+    commands.release(gpu)
+}
+
+fn Recording.barrier(
+    work: Recording,
+    image: aion.vk.Image,
+    range: aion.vk.ImageSubresourceRange,
+    from: Use,
+    to: Use,
+) needs { Live } {
+    work.raw.pipeline_barrier(from.stages, to.stages, aion.vk.DependencyFlags {}, [], [], [
+        aion.vk.ImageMemoryBarrier {
+            src_access_mask: from.access
+            dst_access_mask: to.access
+            old_layout: from.layout
+            new_layout: to.layout
+            src_queue_family_index: aion.vk.QUEUE_FAMILY_IGNORED
+            dst_queue_family_index: aion.vk.QUEUE_FAMILY_IGNORED
+            image
+            subresource_range: range
+        },
+    ])
+}
+
+fn Recording.settle(work: Recording, stages: aion.vk.PipelineStageFlags, access: aion.vk.AccessFlags) needs { Live } {
+    work.raw.pipeline_barrier(FILL.stages, stages, aion.vk.DependencyFlags {}, [
+        aion.vk.MemoryBarrier { src_access_mask: FILL.access, dst_access_mask: access },
+    ], [], [])
+}
+
+fn Recording.download(work: Recording, image: aion.vk.Image, extent: aion.vk.Extent2D, into: Mapped) needs { Live } {
+    work.raw.copy_image_to_buffer(image, COPY.layout, into.raw, [whole(extent, 0)])
+    work.settle(aion.vk.PipelineStageFlags.HOST, aion.vk.AccessFlags.HOST_READ)
+}
+
+fn whole(extent: aion.vk.Extent2D, level: u32) -> aion.vk.BufferImageCopy {
+    aion.vk.BufferImageCopy {
+        image_subresource: layer(level)
+        image_extent: aion.vk.Extent3D { width: extent.width, height: extent.height, depth: 1 }
+    }
+}
+
+fn layer(level: u32) -> aion.vk.ImageSubresourceLayers {
+    aion.vk.ImageSubresourceLayers { aspect_mask: aion.vk.ImageAspectFlags.COLOR, mip_level: level, layer_count: 1 }
+}

@@ -1,0 +1,164 @@
+namespace aion.fatal
+
+const NULL_DEVICE: str = "/dev/null"
+
+const O_EXLOCK: i32 = 32
+const F_DUPFD_CLOEXEC: i32 = 67
+const F_SETFD: i32 = 2
+const F_SETFL: i32 = 4
+const FD_CLOEXEC: i32 = 1
+const F_GETPATH: i32 = 50
+const FILE_TYPE: u16 = 0xf000
+const FIFO: u16 = 0x1000
+const CHARACTER_DEVICE: u16 = 0x2000
+const REGULAR: u16 = 0x8000
+const SOCKET: u16 = 0xc000
+
+const STDIN: i32 = 0
+const STDOUT: i32 = 1
+const STDERR: i32 = 2
+
+const EVFILT_VNODE: i16 = -4
+const EVFILT_PROC: i16 = -5
+const EV_ADD: u16 = 0x0001
+const EV_CLEAR: u16 = 0x0020
+const NOTE_WRITE: u32 = 0x00000002
+const NOTE_EXIT_WITH_STATUS: u32 = 0x84000000
+
+@repr(C)
+struct PathBuffer { bytes: [u8; 1024] }
+
+pub extern service Kernel {
+    priv fn executable(@ptr mut path: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath";
+    priv fn real_path(path: std.ffi.CStr, @ptr mut real: [u8]) -> Option<std.ffi.Ptr<u8>> = "realpath";
+    priv fn path_of(file: i32, command: i32, ...mut path: PathBuffer) -> i32 = "fcntl";
+    priv fn fork() -> i32 fails { std.os.Errno } = "fork";
+    priv fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    priv fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv";
+    priv fn sysctl(name: std.ffi.CStr, @ptr mut value: [u8], mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname";
+    priv fn describe(code: i32) -> std.ffi.CStr = "strerror";
+    priv fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn read(file: i32, mut bytes: [u8]) -> i64 fails { std.os.Errno } = "read";
+    priv fn control(file: i32, command: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    priv fn fstat(file: i32, mut found: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    priv fn lstat(path: std.ffi.CStr, mut found: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat";
+    priv fn pipe(mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
+    priv fn wait(child: i32, mut ended: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    priv fn execve(path: std.ffi.CStr, @ptr words: [u64], @ptr environment: [u64]) -> i32 fails { std.os.Errno } = "execve";
+    priv fn exit(status: i32) = "_exit";
+    priv fn kqueue() -> i32 fails { std.os.Errno } = "kqueue";
+    priv fn kevent(
+        queue: i32,
+        change: std.os.Kevent64,
+        changes: i32,
+        mut receipt: std.os.Kevent64,
+        receipts: i32,
+        flags: u32,
+        limit: Option<std.os.Timespec>,
+    ) -> i32 fails { std.os.Errno } = "kevent64";
+}
+
+fn text_before_nul(bytes: [u8]) -> Option<str> {
+    let end = std.slice.find_index(bytes) { byte => byte == 0 }?
+    let text = try std.bytes.to_str(bytes[..end])
+    text.ok()
+}
+
+fn executable() -> Option<str> needs { Kernel } {
+    if std.os.target() is .Linux { return resolved(c"/proc/self/exe") }
+    let path: [u8; 1024] = [0; 1024]
+    let size: u32 = 1024
+    if Kernel.executable(mut path[..], mut size) != 0 { return .None }
+    text_before_nul(path[..])
+}
+
+fn resolved(path: std.ffi.CStr) -> Option<str> needs { Kernel } {
+    let real: [u8; 4096] = [0; 4096]
+    if Kernel.real_path(path, mut real[..]).is_none() { return .None }
+    text_before_nul(real[..])
+}
+
+fn real_path(path: str) -> Option<str> needs { Kernel } {
+    let found: Option<Option<str>> = try { provide { Arena } { resolved(std.ffi.CStr.from_str(path)?) } }
+    found?
+}
+
+fn current_path(file: std.os.Fd) -> Option<str> needs { Kernel } {
+    let path = PathBuffer { bytes: [0; 1024] }
+    if Kernel.path_of(file.borrow().raw_fd(), F_GETPATH, mut path) < 0 { return .None }
+    text_before_nul(path.bytes[..])
+}
+
+fn system_name(name: std.ffi.CStr) -> str needs { Kernel } {
+    let value: [u8; 256] = [0; 256]
+    let size: u64 = 256
+    if Kernel.sysctl(name, mut value[..], mut size, 0, 0) != 0 { return "unknown" }
+    text_before_nul(value[..]) ?? "unknown"
+}
+
+fn described(code: i32) -> str needs { Kernel } {
+    let words = Kernel.describe(code).to_str() ?? "unknown error"
+    "$words (os error $code)"
+}
+
+fn stat_of(descriptor: i32) -> std.sys.CStat needs { Kernel } fails { std.os.Errno } {
+    let found = std.sys.zero_stat()
+    let _ = Kernel.fstat(descriptor, mut found)?
+    found
+}
+
+fn c_string(bytes: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    std.ffi.CStr.from_bytes(bytes) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+}
+
+fn stat_at(path: std.ffi.CStr) -> std.sys.CStat needs { Kernel } fails { std.os.Errno } {
+    let found = std.sys.zero_stat()
+    let _ = Kernel.lstat(path, mut found)?
+    found
+}
+
+fn open_file(path: str, flags: i32, mode: u32) -> std.os.Fd needs { Kernel } fails { std.os.Errno } {
+    provide { Arena } {
+        let name = c_string(path)?
+        loop {
+            let file = try Kernel.open(name, flags | std.os.O_CLOEXEC, mode)
+            match file {
+                .Ok(raw) => return std.os.from_raw(raw)
+                .Err(e) => if e.code != std.os.EINTR { fail e }
+            }
+        }
+    }
+}
+
+fn first_byte(file: std.os.Fd) -> Option<u8> needs { Kernel } fails { std.os.Errno } {
+    let byte: [u8; 1] = [0; 1]
+    loop {
+        let read = try Kernel.read(file.borrow().raw_fd(), mut byte[..])
+        match read {
+            .Ok(count) => return if count == 0 { .None } else { .Some(byte[0]) }
+            .Err(e) => if e.code != std.os.EINTR { fail e }
+        }
+    }
+}
+
+fn become_program(path: str, environment: std.sys.EnvMap) needs { Kernel } fails { std.os.Errno } {
+    provide { Arena } {
+        let program = c_string(path)?
+        let words: [u64; 2] = [program.as_ptr(), 0]
+        let variables: Vec<u64> = []
+        for entry in environment.entries_bytes() {
+            let word = std.bytes.Bytes.new()
+            word.push_bytes(entry.key.view_of())
+            word.push_byte('=')
+            word.push_bytes(entry.value.view_of())
+            variables.push(c_string(word.view_of())?.as_ptr())
+        }
+        variables.push(0)
+        let _ = Kernel.execve(program, words[..], variables[..])?
+    }
+}
+
+fn identity(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    found.ok()?.file_id()
+}

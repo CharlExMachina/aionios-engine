@@ -1,0 +1,91 @@
+# Look
+
+A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models with one texture and one light. A game that wants its own shadow, glow, fur or metal gives the scene a look: `Assets.look`. A look is data. It names the game's shaders, the pictures they draw into and the order, and it says nothing about Metal, Vulkan or WebGL. Each renderer of the engine reads the same look.
+
+| System | Draws a look |
+| --- | --- |
+| macOS and Linux, in the window, in stills and in movies | Yes |
+| Browser | Yes, where WebGL 2 has what a look needs. Elsewhere the page says why and shows the plain scene |
+
+A browser needs half-float colour targets, four samples in them and pictures of 4,096 pixels a side. [The page](WebPlayer.md#a-page) asks for these before it fetches the art, so it never loads the files of a look that it cannot draw. A browser without an anisotropic filter draws the look with a softer ground and says so.
+
+A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. `System.draws` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
+
+## What a look holds
+
+| Field | Says |
+| --- | --- |
+| `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
+| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test |
+| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays |
+| `nets` | Triangle indices |
+| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces |
+
+A paint names a [shader](Shaders.md) by its namespace, and each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
+
+`Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
+
+## What a frame says
+
+```blood
+let lamp = out.block([haze, glow])
+out.draw(FLOOR, [lamp], .Net { net: 0, first: 0, count: 6 })
+out.draw(FINISH, [], .Loose { first: 0, count: 3 })
+```
+
+- `block(rows)` puts rows of four numbers into the frame and returns where they begin. `draw` gives a paint one such place for each of its blocks.
+- `draw` adds triangles of a net, or the vertices in order. Draws come in the order of the passes.
+- `feed(stream, first)` replaces vertices of a live stream with the numbers pushed to `out.words`.
+- `repaint(sheet)` replaces a whole sheet with the bytes pushed to `out.texels`. It makes a new texture, so call it when the pixels change and not in every frame.
+
+A frame with `full` set stands alone: it feeds every live stream and repaints every sheet that differs from the one in the look. A window asks for one after a loss, and each still or movie begins with one. Every frame is checked against the look before the GPU sees it. A frame that only draws, feeds and fills blocks allocates nothing.
+
+A scene with a look has no models and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
+
+## What fits everywhere
+
+A look has to stay within what every graphics card and every browser with WebGL 2 promises. A larger one opens on no system, so a look that works on one works on all.
+
+| Part | Most |
+| --- | --- |
+| A side of a sheet or a fixed picture | 4,096 texels |
+| Different picture slots in all paints | 16 |
+| Different block slots in all paints | 8 |
+| One block | 1,024 rows of four numbers, which are 16 KiB |
+| Cells of all streams in one paint | 16 |
+
+The first block of a shader, up to 8 rows, is the cheapest to change between draws. Put what differs from object to object there.
+
+## Rules for the shaders
+
+- The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
+- The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
+- An opaque paint of a smooth pass returns an alpha of 1 or more. Stills and movies mix edges inside a mesh by [alpha coverage](Metal.md#pictures-that-repeat), so that one frame gives the same bytes twice. A shader that keeps a distance in alpha scales it until it is at least 1.
+- Every picture has its first row at the top.
+- A picture without a sampler in the paint is only read with `read`, never sampled.
+- `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGL and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
+- Read a picture with `sample` before a branch that depends on the pixel, not inside it. A graphics card finds the right mip level from the neighbouring pixels, and where only some of them take the branch the level is undefined: one card draws what you meant and another draws dots. `sample_level` and `read` work anywhere.
+- `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
+
+A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay.
+
+## Words of the game's own
+
+The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud`. A game with letters and buttons of its own draws them in the overlay and sets `Assets.own_words`. The engine then draws no words but the recording badge of a development program, and a shipped game never loads the letters for them. `Viewport` says what such a display has to show:
+
+| Field | Says |
+| --- | --- |
+| `words` | False when a still or movie wants no words, and on a page [too small for them](WebPlayer.md#input) |
+| `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
+| `gated` | A controller has to come to rest before it counts |
+| `audible`, `hdr` | How the sound and bright display switches stand |
+| `notice` | What just changed: `SoundOn`, `SoundOff` or `NoSound`. It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
+
+`Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
+
+A game that has no font of its own takes the engine's letters: `aion.player.hud.letter(code, sink)` gives the outline of one, for [aion.glyphs.Raster](../pkg/glyphs/raster.blood) to draw at any size. They are the same on every system.
+
+## The sample
+
+[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.

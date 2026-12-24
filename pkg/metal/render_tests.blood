@@ -1,0 +1,728 @@
+namespace aion.metal
+
+fn near(a: u8, b: u8) -> bool { if a > b { a - b <= 1 } else { b - a <= 1 } }
+
+fn square(samples: u32) -> Shape { Shape { samples, ..flat(8, 8, .Rgba8Unorm) } }
+
+@target(os: "macos")
+test "draws, samples, resolves, computes and reads back" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        assert try {
+            gpu.library("kernel void broken(")?.release()
+            "accepted"
+        } catch { Error { text } => text }.starts_with("MSL rejected: ")
+        let msaa = gpu.transient(8, 8, .Rgba8Unorm)?
+        defer msaa.release()
+        let resolved = gpu.texture(square(1))?
+        defer resolved.release()
+        let depth = gpu.depth(8, 8, 4)?
+        defer depth.release()
+        let art = gpu.upload(Shape { mips: 2, ..flat(2, 2, .Rgba8Unorm) }) { mut upload =>
+            upload.rows(0, 0, [255u8; 16])?
+            upload.rows(1, 0, [64u8, 128, 192, 255])?
+        }?
+        defer art.release()
+        let sampler = gpu.sampler(.Clamp, 4)?
+        defer sampler.release()
+        let quad = gpu.buffer([[-1.0f32, -1.0], [1.0f32, -1.0], [1.0f32, 1.0], [-1.0f32, 1.0]])?
+        defer quad.release()
+        let index = gpu.indices([0u32, 1, 2, 0, 2, 3], 4)?
+        defer index.release()
+        let tint = gpu.buffer([Row.of(1.0, 0.5, 1.0, 1.0)])?
+        defer tint.release()
+        let textured = gpu.render_pipeline(Recipe {
+            library
+            vertex: "placed_vertex"
+            fragment: "art_fragment"
+            format: .Rgba8Unorm
+            depth: .Some(.LessEqual)
+            samples: 4
+            cull_back: true
+            streams: [Stream { slot: aion.shaders.probe.PLACES, rate: .Vertex }]
+        })?
+        defer textured.release()
+        let blend = gpu.render_pipeline(Recipe {
+            library
+            vertex: "full_vertex"
+            fragment: "flat_fragment"
+            format: .Rgba8Unorm
+            blend: .Some(.Premultiplied)
+            streams: []
+        })?
+        defer blend.release()
+        let half = gpu.buffer([Row.of(0.5, 0.0, 0.0, 0.5)])?
+        defer half.release()
+        let blended = gpu.texture(square(1))?
+        defer blended.release()
+        let pack = gpu.compute_pipeline(library, "pack_kernel", [aion.shaders.probe.PIXELS])?
+        defer pack.release()
+        assert try {
+            gpu.compute_pipeline(library, "missing", [])?.release()
+            "accepted"
+        } catch { Error { text } => text } == "MSL library has no function missing"
+        let packed = gpu.zeroed<[u8; 4]>(65)?
+        defer packed.release()
+        packed.write(mut gpu, 64, [0xabu8, 0xab, 0xab, 0xab])?
+
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.render(Pass {
+                color: msaa.resolved([0.0, 0.0, 1.0, 1.0], resolved)
+                depth: .Some(depth)
+            }) { mut pass =>
+                pass.pipeline(textured)?
+                pass.viewport(2, 2, 4, 4)?
+                pass.vertex_buffer(aion.shaders.probe.PLACES, quad, 0)?
+                pass.fragment_buffer(aion.shaders.probe.TINT, tint, 0)?
+                pass.fragment_texture(aion.shaders.probe.ART, art)?
+                pass.fragment_sampler(aion.shaders.probe.BILINEAR, sampler)?
+                pass.draw_indexed(index)?
+            }?
+            encoder.render(Pass { color: blended.stored(.Clear([0.0, 0.0, 1.0, 1.0])) }) { mut pass =>
+                pass.pipeline(blend)?
+                pass.fragment_buffer(aion.shaders.probe.TINT, half, 0)?
+                pass.draw(3, 1)?
+            }?
+            assert try {
+                encoder.render(Pass { color: blended.resolved(.Keep, resolved) }) { mut _ => }?
+                "accepted"
+            } catch { Error { text } => text } == "only a multisampled target resolves"
+            encoder.compute() { mut pass =>
+                pass.pipeline(pack)?
+                pass.texture(aion.shaders.probe.ART, resolved)?
+                pass.buffer(aion.shaders.probe.PIXELS, packed, 0)?
+                pass.dispatch([8, 8], [4, 4])?
+            }?
+        }?)?
+        let bytes = bytes_of(packed, mut gpu)?
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let inside = x >= 2 && x < 6 && y >= 2 && y < 6
+                let want = if inside { [64u8, 64, 192, 255] } else { [0u8, 0, 255, 255] }
+                for lane in 0..4u64 { assert near(bytes[(y * 8 + x) * 4 + lane], want[lane]) }
+            }
+        }
+        assert bytes[256..260] == [0xabu8, 0xab, 0xab, 0xab]
+        let light = gpu.read(resolved)?
+        assert (light[3 * 8 + 3][0] - 64.0 / 255.0).abs() < 0.001
+        assert light[0] == [0.0f32, 0.0, 1.0, 1.0]
+        for p in gpu.read(blended)? {
+            assert (p[0] - 0.5).abs() < 0.003 && p[1] == 0.0 && (p[2] - 0.5).abs() < 0.003 && p[3] == 1.0
+        }
+    }
+}
+
+@target(os: "macos")
+test "a mask reads white with its texel as alpha" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let pack = gpu.compute_pipeline_of("pack_kernel")?
+        defer pack.release()
+        let mask = gpu.upload(flat(4, 1, .R8Unorm)) { mut upload => upload.rows(0, 0, [0u8, 64, 128, 255])? }?
+            .as_mask()?
+        defer mask.release()
+        let packed = gpu.zeroed<[u8; 4]>(4)?
+        defer packed.release()
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.compute() { mut pass =>
+                pass.pipeline(pack)?
+                pass.texture(aion.shaders.probe.ART, mask)?
+                pass.buffer(aion.shaders.probe.PIXELS, packed, 0)?
+                pass.dispatch([4, 1], [4, 1])?
+            }?
+        }?)?
+        assert bytes_of(packed, mut gpu)? == [255u8, 255, 255, 0, 255, 255, 255, 64, 255, 255, 255, 128, 255, 255, 255, 255]
+    }
+}
+
+fn ridge(mut gpu: Gpu, library: Library) -> Vec<[f32; 4]> needs { Live } fails { Error } {
+    let msaa = gpu.transient(64, 64, .Rgba16Float)?
+    defer msaa.release()
+    let depth = gpu.depth(64, 64, 4)?
+    defer depth.release()
+    let resolved = gpu.texture(flat(64, 64, .Rgba16Float))?
+    defer resolved.release()
+    let (left, right) = (-1.0f32 + 1.0 / 256.0, 1.0f32 + 1.0 / 256.0)
+    let square = gpu.buffer([[left, -1.0f32], [right, -1.0f32], [right, 1.0f32], [left, 1.0f32]])?
+    defer square.release()
+    let index = gpu.indices([0u32, 1, 2, 0, 2, 3], 4)?
+    defer index.release()
+    let slope = gpu.render_pipeline(Recipe {
+        library
+        vertex: "ridge_vertex"
+        fragment: "ridge_fragment"
+        format: .Rgba16Float
+        depth: .Some(.Less)
+        samples: 4
+        streams: [Stream { slot: aion.shaders.probe.PLACES, rate: .Vertex }]
+    })?
+    defer slope.release()
+    gpu.wait(gpu.encode() { mut encoder =>
+        encoder.render(Pass { color: msaa.resolved([1.0, 1.0, 1.0, 1.0], resolved), depth: .Some(depth) }) { mut pass =>
+            pass.pipeline(slope)?
+            pass.vertex_buffer(aion.shaders.probe.PLACES, square, 0)?
+            pass.draw_indexed(index)?
+        }?
+    }?)?
+    gpu.read(resolved)?
+}
+
+@target(os: "macos")
+test "a shader that keeps triangles apart shades a shared pixel for both and takes no slope from the other" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = gpu.library("${aion.shade.APART}${probing()?}")?
+        defer library.release()
+        let light = ridge(mut gpu, library)?
+        for i in 1u64..63 { assert light[i * 64 + 63 - i][0] == 0.0 }
+        for i in 0u64..64 {
+            for k in 1u64..64 {
+                if i + k != 63 { assert light[i * 64 + k][1] == (if i + k > 63 { 1.0f32 } else { -1.0 }) }
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "a stored multisampled target loads and resolves in a later pass" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let shape = flat(8, 4, .Rgba8Unorm)
+        let msaa = gpu.texture(Shape { samples: 4, ..shape })?
+        defer msaa.release()
+        let resolved = gpu.texture(shape)?
+        defer resolved.release()
+        let paint = gpu.render_pipeline(Recipe {
+            library
+            vertex: "full_vertex"
+            fragment: "flat_fragment"
+            format: .Rgba8Unorm
+            samples: 4
+            streams: []
+        })?
+        defer paint.release()
+        let green = gpu.buffer([Row.of(0.0, 1.0, 0.0, 1.0)])?
+        defer green.release()
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.render(Pass { color: msaa.stored(.Clear([1.0, 0.0, 0.0, 1.0])) }) { mut _ => }?
+            encoder.render(Pass { color: msaa.resolved(.Keep, resolved) }) { mut pass =>
+                pass.pipeline(paint)?
+                pass.viewport(4, 0, 4, 4)?
+                pass.fragment_buffer(0, green, 0)?
+                pass.draw(3, 1)?
+            }?
+        }?)?
+        let light = gpu.read(resolved)?
+        for i in 0..light.len() {
+            assert light[i] == (if i % 8 < 4 { [1.0f32, 0.0, 0.0, 1.0] } else { [0.0f32, 1.0, 0.0, 1.0] })
+        }
+        assert try {
+            let _ = gpu.read(msaa)?
+            "accepted"
+        } catch { Error { text } => text } == "only single-sample color textures bind for reading"
+        let mask = gpu.texture(flat(4, 4, .R8Unorm))?
+        defer mask.release()
+        assert try {
+            let _ = gpu.read(mask)?
+            "accepted"
+        } catch { Error { text } => text } == "unsupported readback format R8Unorm"
+    }
+}
+
+@target(os: "macos")
+test "index buffers name only vertices that exist" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        assert try {
+            gpu.indices([0u32, 1, 4], 4)?.release()
+            "accepted"
+        } catch { Error { text } => text } == "index 4 at 2 is not below the 4 vertices it draws"
+        assert try {
+            gpu.indices([], 4)?.release()
+            "accepted"
+        } catch { Error { text } => text } == "an index buffer holds at least one index"
+        let last = gpu.indices([0u32, 1, 3], 4)?
+        defer last.release()
+        assert (last.count(), last.vertices()) == (3, 4)
+    }
+}
+
+fn woven(gpu: Gpu, pieces: [[u32]]) -> str needs { Live } {
+    try {
+        gpu.write_indices(3, 4) { mut writer => for piece in pieces { writer.push(piece)? } }?.release()
+        "accepted"
+    } catch { Error { text } => text }
+}
+
+@target(os: "macos")
+test "index buffers written in pieces get every index and no more" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        assert woven(gpu, [[0, 1], [3]]) == "accepted"
+        assert woven(gpu, [[0, 1]]) == "an index buffer of 3 indices got 2"
+        assert woven(gpu, [[0, 1], [2, 3]]) == "an index buffer of 3 indices has no room for 2 after 2"
+        assert woven(gpu, [[0, 1], [4]]) == "index 4 at 2 is not below the 4 vertices it draws"
+    }
+}
+
+@target(os: "macos")
+test "a pass sends a binding once and sends every change of it" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let target = gpu.texture(flat(8, 1, .Rgba8Unorm))?
+        defer target.release()
+        let recipe = Recipe {
+            library
+            vertex: "placed_vertex"
+            fragment: "art_fragment"
+            format: .Rgba8Unorm
+            streams: [Stream { slot: aion.shaders.probe.PLACES, rate: .Vertex }]
+        }
+        let both = gpu.render_pipeline(recipe)?
+        defer both.release()
+        let front = gpu.render_pipeline(Recipe { cull_back: true, ..recipe })?
+        defer front.release()
+        let places = gpu.buffer([
+            [-1.0f32, -1.0], [1.0f32, -1.0], [1.0f32, 1.0], [-1.0f32, 1.0],
+            [-1.0f32, 1.0], [1.0f32, 1.0], [1.0f32, -1.0], [-1.0f32, -1.0],
+        ])?
+        defer places.release()
+        let square = gpu.indices([0u32, 1, 2, 0, 2, 3], 4)?
+        defer square.release()
+        let warm = gpu.buffer([[1.0f32, 0.0, 0.0, 1.0], [1.0f32, 1.0, 0.0, 1.0]])?
+        defer warm.release()
+        let cold = gpu.buffer([[0.0f32, 0.0, 1.0, 1.0], [0.0f32, 1.0, 1.0, 1.0]])?
+        defer cold.release()
+        let white = gpu.upload(flat(1, 1, .Rgba8Unorm)) { mut upload => upload.rows(0, 0, [255u8; 4])? }?
+        defer white.release()
+        let green = gpu.upload(flat(1, 1, .Rgba8Unorm)) { mut upload => upload.rows(0, 0, [0u8, 255, 0, 255])? }?
+        defer green.release()
+        let sampler = gpu.sampler(.Clamp, 1)?
+        defer sampler.release()
+        let held: Option<aion.objc.Ref<MTLTexture>> = .None
+        assert changed(mut held, white.raw.borrow())
+        assert !changed(mut held, white.raw.borrow())
+        assert changed(mut held, green.raw.borrow())
+        assert changed(mut held, white.raw.borrow())
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.render(Pass { color: target.stored(.Clear([0.0; 4])) }) { mut pass =>
+                pass.fragment_sampler(aion.shaders.probe.BILINEAR, sampler)?
+                let steps = [
+                    (false, 0u64, true, 0u64, true), (false, 0u64, true, 1u64, true), (false, 0u64, false, 1u64, true),
+                    (false, 0u64, false, 1u64, true), (false, 0u64, false, 1u64, false), (false, 4u64, false, 1u64, true),
+                    (true, 4u64, true, 0u64, true), (true, 0u64, true, 0u64, true),
+                ]
+                for at in 0..steps.len() {
+                    let (culls, first, is_warm, tint, is_white) = steps[at]
+                    pass.viewport(at.to_u32(), 0, 1, 1)?
+                    if culls { pass.pipeline(front)? } else { pass.pipeline(both)? }
+                    pass.vertex_buffer(aion.shaders.probe.PLACES, places, first)?
+                    if is_warm {
+                        pass.fragment_buffer(aion.shaders.probe.TINT, warm, tint)?
+                    } else {
+                        pass.fragment_buffer(aion.shaders.probe.TINT, cold, tint)?
+                    }
+                    if is_white {
+                        pass.fragment_texture(aion.shaders.probe.ART, white)?
+                    } else {
+                        pass.fragment_texture(aion.shaders.probe.ART, green)?
+                    }
+                    pass.draw_indexed(square)?
+                }
+            }?
+        }?)?
+        assert gpu.read(target)? == [
+            [1.0f32, 0.0, 0.0, 1.0], [1.0f32, 1.0, 0.0, 1.0], [0.0f32, 1.0, 1.0, 1.0], [0.0f32, 1.0, 1.0, 1.0],
+            [0.0f32, 1.0, 0.0, 1.0], [0.0f32, 1.0, 1.0, 1.0], [0.0f32, 0.0, 0.0, 0.0], [1.0f32, 0.0, 0.0, 1.0],
+        ]
+    }
+}
+
+@target(os: "macos")
+test "one index buffer draws in parts" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let target = gpu.texture(square(1))?
+        defer target.release()
+        let paint = gpu.render_pipeline(Recipe {
+            library,
+            vertex: "placed_vertex",
+            fragment: "flat_fragment",
+            format: .Rgba8Unorm,
+            streams: [Stream { slot: aion.shaders.probe.PLACES, rate: .Vertex }],
+        })?
+        defer paint.release()
+        let halves = gpu.buffer([
+            [-1.0f32, -1.0], [0.0f32, -1.0], [0.0f32, 1.0], [-1.0f32, 1.0], [0.0f32, -1.0], [1.0f32, -1.0], [1.0f32, 1.0], [0.0f32, 1.0],
+        ])?
+        defer halves.release()
+        let both = gpu.indices([0u32, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7], 8)?
+        defer both.release()
+        let tint = gpu.buffer([[1.0f32, 0.0, 0.0, 1.0], [0.0f32, 1.0, 0.0, 1.0]])?
+        defer tint.release()
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.render(Pass { color: target.stored(.Clear([0.0; 4])) }) { mut pass =>
+                pass.pipeline(paint)?
+                pass.vertex_buffer(aion.shaders.probe.PLACES, halves, 0)?
+                pass.fragment_buffer(aion.shaders.probe.TINT, tint, 0)?
+                pass.draw_indexed_part(both, 0, 6)?
+                pass.fragment_buffer(aion.shaders.probe.TINT, tint, 1)?
+                pass.draw_indexed_part(both, 6, 6)?
+                for (first, count) in [(0u32, 13u32), (12u32, 1u32), (6u32, 0u32), (std.u32.MAX, 2u32)] {
+                    assert try {
+                        pass.draw_indexed_part(both, first, count)?
+                        "accepted"
+                    } catch { Error { text } => text } == "${count} indices from ${first} are not inside the 12 of this buffer"
+                }
+            }?
+        }?)?
+        let seen = gpu.read(target)?
+        for i in 0..64u64 { assert seen[i] == (if i % 8 < 4 { [1.0f32, 0.0, 0.0, 1.0] } else { [0.0f32, 1.0, 0.0, 1.0] }) }
+    }
+}
+
+@target(os: "macos")
+test "a single half-float channel keeps the red it is given" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let recipe = Recipe { library, vertex: "full_vertex", fragment: "flat_fragment", format: .R16Float, streams: [] }
+        let paint = gpu.render_pipeline(recipe)?
+        defer paint.release()
+        let target = gpu.texture(flat(2, 2, .R16Float))?
+        defer target.release()
+        let tint = gpu.buffer([[-4.5f32, 7.0, 8.0, 9.0]])?
+        defer tint.release()
+        gpu.wait(gpu.encode() { mut encoder =>
+            encoder.render(Pass { color: target.stored(.Clear([0.0; 4])) }) { mut pass =>
+                pass.pipeline(paint)?
+                pass.fragment_buffer(aion.shaders.probe.TINT, tint, 0)?
+                pass.draw(3, 1)?
+            }?
+        }?)?
+        assert pixels(mut gpu, target)? == [0x80u8, 0xc4, 0x80, 0xc4, 0x80, 0xc4, 0x80, 0xc4]
+    }
+}
+
+fn recipe_fault(gpu: Gpu, recipe: Recipe) -> str needs { Live } {
+    try {
+        gpu.render_pipeline(recipe)?.release()
+        "accepted"
+    } catch { Error { text } => text }
+}
+
+@target(os: "macos")
+test "bindings must cover what each draw and dispatch reads" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let msaa = gpu.texture(square(4))?
+        defer msaa.release()
+        let depth = gpu.depth(8, 8, 4)?
+        defer depth.release()
+        let small_depth = gpu.depth(4, 4, 4)?
+        defer small_depth.release()
+        let single_depth = gpu.depth(8, 8, 1)?
+        defer single_depth.release()
+        let single = gpu.texture(square(1))?
+        defer single.release()
+        let quad = gpu.buffer([[-1.0f32, -1.0], [1.0f32, -1.0], [1.0f32, 1.0], [-1.0f32, 1.0]])?
+        defer quad.release()
+        let one_past = gpu.indices([0u32, 1, 4], 5)?
+        defer one_past.release()
+        let index = gpu.indices([0u32, 1, 2, 0, 2, 3], 4)?
+        defer index.release()
+        let tint = gpu.zeroed<f32>(4)?
+        defer tint.release()
+        let sampler = gpu.sampler(.Clamp, 1)?
+        defer sampler.release()
+        let recipe = Recipe {
+            library
+            vertex: "placed_vertex"
+            fragment: "art_fragment"
+            format: .Rgba8Unorm
+            depth: .Some(.LessEqual)
+            samples: 4
+            cull_back: true
+            streams: [Stream { slot: aion.shaders.probe.PLACES, rate: .Vertex }]
+        }
+        recipe.streams = [Stream { slot: 3, rate: .Vertex }]
+        assert recipe_fault(gpu, recipe) == "vertex function placed_vertex: stream slot 3 is not a buffer the function reads"
+        recipe.streams = [Stream { slot: 0, rate: .Vertex }]
+        recipe.format = .Depth32Float
+        assert recipe_fault(gpu, recipe) == "Depth32Float is a depth format, not a color target"
+        recipe.format = .Rgba8Unorm
+        recipe.samples = 2
+        assert recipe_fault(gpu, recipe) == "2 samples"
+        recipe.samples = 4
+        let textured = gpu.render_pipeline(recipe)?
+        defer textured.release()
+        let paint = gpu.render_pipeline(Recipe {
+            library
+            vertex: "full_vertex"
+            fragment: "flat_fragment"
+            format: .Rgba8Unorm
+            streams: []
+        })?
+        defer paint.release()
+        let pack = gpu.compute_pipeline(library, "pack_kernel", [0])?
+        defer pack.release()
+        assert try {
+            gpu.compute_pipeline(library, "pack_kernel", [1])?.release()
+            "accepted"
+        } catch { Error { text } => text } == "kernel pack_kernel: stream slot 1 is not a buffer the function reads"
+        let short = gpu.zeroed<u32>(63)?
+        defer short.release()
+        let packed = gpu.zeroed<u32>(64)?
+        defer packed.release()
+        let host = gpu.zeroed<u8>(252)?
+        defer host.release()
+        let mismatched = "depth target does not match its color target"
+
+        gpu.wait(gpu.encode() { mut encoder =>
+            assert try {
+                encoder.render(Pass { color: msaa.stored(.Keep), depth: .Some(small_depth) }) { mut _ => }?
+                "accepted"
+            } catch { Error { text } => text } == mismatched
+            assert try {
+                encoder.render(Pass { color: msaa.stored(.Keep), depth: .Some(single_depth) }) { mut _ => }?
+                "accepted"
+            } catch { Error { text } => text } == mismatched
+            encoder.render(Pass { color: msaa.stored(.Keep), depth: .Some(depth) }) { mut pass =>
+                assert try {
+                    pass.draw(3, 1)?
+                    "accepted"
+                } catch { Error { text } => text } == "draw before a pipeline was bound"
+                assert try {
+                    pass.pipeline(paint)?
+                    "accepted"
+                } catch { Error { text } => text }
+                    == "pipeline for Rgba8Unorm at 1 samples, depth false does not fit a Rgba8Unorm pass at 4 samples, depth true"
+                pass.pipeline(textured)?
+                for (x, y, width, height) in [(4u32, 4u32, 5u32, 4u32), (0u32, 0u32, 0u32, 8u32), (std.u32.MAX, 0u32, 2u32, 2u32)] {
+                    assert try {
+                        pass.viewport(x, y, width, height)?
+                        "accepted"
+                    } catch { Error { text } => text }
+                        == "viewport ${x},${y} ${width}x${height} is not inside the 8x8 target"
+                }
+                pass.viewport(0, 0, 8, 8)?
+                assert try {
+                    pass.draw_indexed(index)?
+                    "accepted"
+                } catch { Error { text } => text } == "vertex function: buffer slot 0 is read but not bound"
+                pass.vertex_buffer(0, quad, 0)?
+                pass.fragment_buffer(0, tint, 3)?
+                pass.fragment_texture(0, single)?
+                pass.fragment_sampler(0, sampler)?
+                assert try {
+                    pass.draw_indexed(index)?
+                    "accepted"
+                } catch { Error { text } => text }.starts_with("fragment function: buffer slot 0")
+                assert try {
+                    pass.fragment_buffer(0, tint, 4)?
+                    "accepted"
+                } catch { Error { text } => text } == "buffer binding 0 at offset 16 of a 16 byte buffer"
+                assert try {
+                    pass.fragment_texture(1, msaa)?
+                    "accepted"
+                } catch { Error { text } => text } == "only single-sample color textures bind for reading"
+                pass.fragment_buffer(0, tint, 0)?
+                assert try {
+                    pass.draw_indexed(one_past)?
+                    "accepted"
+                } catch { Error { text } => text }
+                    == "vertex function: buffer slot 0 holds 32 bytes, short of 5 elements of 8 bytes"
+                assert try {
+                    pass.draw(5, 1)?
+                    "accepted"
+                } catch { Error { text } => text }.contains("short of 5 elements")
+                pass.vertex_buffer(0, quad, 1)?
+                assert try {
+                    pass.draw_indexed(index)?
+                    "accepted"
+                } catch { Error { text } => text }.contains("short of 4 elements")
+                pass.vertex_buffer(0, quad, 0)?
+                pass.draw_indexed(index)?
+                pass.draw(4, 1)?
+            }?
+            encoder.render(Pass { color: single.stored(.Keep) }) { mut pass =>
+                assert try {
+                    pass.pipeline(textured)?
+                    "accepted"
+                } catch { Error { text } => text }.starts_with("pipeline for Rgba8Unorm at 4 samples, depth true")
+                pass.pipeline(paint)?
+                assert try {
+                    pass.draw(3, 1)?
+                    "accepted"
+                } catch { Error { text } => text } == "fragment function: buffer slot 0 is read but not bound"
+                pass.fragment_buffer(0, tint, 0)?
+                pass.draw(3, 1)?
+                pass.draw(0, 1)?
+            }?
+            encoder.compute() { mut pass =>
+                assert try {
+                    pass.dispatch([8, 8], [4, 4])?
+                    "accepted"
+                } catch { Error { text } => text } == "dispatch before a pipeline was bound"
+                pass.pipeline(pack)?
+                pass.buffer(0, packed, 0)?
+                assert try {
+                    pass.dispatch([8, 8], [4, 4])?
+                    "accepted"
+                } catch { Error { text } => text } == "texture slot 0 is read but not bound"
+                pass.texture(0, single)?
+                assert try {
+                    pass.texture(1, msaa)?
+                    "accepted"
+                } catch { Error { text } => text } == "only single-sample color textures bind for reading"
+                assert try {
+                    pass.dispatch([8, 8], [0, 4])?
+                    "accepted"
+                } catch { Error { text } => text }.starts_with("threadgroups of 0x4 threads: this kernel takes 1 to ")
+                assert try {
+                    pass.dispatch([8, 8], [64, 64])?
+                    "accepted"
+                } catch { Error { text } => text }.starts_with("threadgroups of 64x64 threads")
+                assert try {
+                    pass.dispatch([0, 8], [4, 4])?
+                    "accepted"
+                } catch { Error { text } => text } == "an empty 0x8 grid"
+                assert try {
+                    pass.dispatch([8, 9], [4, 4])?
+                    "accepted"
+                } catch { Error { text } => text }.contains("short of 72 elements")
+                pass.buffer(0, short, 0)?
+                assert try {
+                    pass.dispatch([8, 8], [4, 4])?
+                    "accepted"
+                } catch { Error { text } => text } == "buffer slot 0 holds 252 bytes, short of 64 elements of 4 bytes"
+                pass.buffer(0, packed, 1)?
+                assert try {
+                    pass.dispatch([8, 8], [4, 4])?
+                    "accepted"
+                } catch { Error { text } => text }.contains("short of 64 elements")
+                pass.buffer(0, packed, 0)?
+                pass.dispatch([8, 8], [8, 8])?
+            }?
+            assert try {
+                encoder.read(single, host)?
+                "accepted"
+            } catch { Error { text } => text } == "256 bytes do not fit a 252 byte readback buffer"
+        }?)?
+    }
+}
+
+@derive(Copy)
+priv struct Frame {
+    target: view Texture
+    pipeline: view RenderPipeline
+    kernel: view ComputePipeline
+    numbers: view Buffer<f32>
+    flags: view Buffer<u32>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint(
+    mut gpu: Gpu,
+    mut tint: Buffer<Row>,
+    frame: Frame,
+    shade: f32,
+    timed: (Encoder) -> Option<Timed> fails E,
+) needs { Live } fails { E, Error } {
+    tint.write(mut gpu, 0, [Row.of(0.0, 0.0, 0.0, 1.0), Row.of(shade, 0.0, 0.0, 1.0)])?
+    let ticket = gpu.encode() { mut encoder =>
+        let color = frame.target.stored(.Clear([0.0, 0.0, 0.0, 1.0]))
+        encoder.render(Pass { color, timed: timed(encoder)? }) { mut pass =>
+            pass.pipeline(frame.pipeline)?
+            for i in 0..100u64 {
+                pass.fragment_buffer(aion.shaders.probe.TINT, tint, i % 2)?
+                pass.draw(3, 1)?
+            }
+        }?
+        encoder.compute() { mut pass =>
+            pass.pipeline(frame.kernel)?
+            pass.buffer(aion.shaders.probe.VALUES, frame.numbers, 0)?
+            pass.buffer(aion.shaders.probe.FLAGS, frame.flags, 0)?
+            pass.dispatch([4, 1], [4, 1])?
+        }?
+    }?
+    gpu.wait(ticket)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_timed(
+    mut gpu: Gpu,
+    mut timer: GpuTimer,
+    mut tint: Buffer<Row>,
+    frame: Frame,
+    shade: f32,
+) needs { Live } fails { Error } {
+    let begun = timer.begin(1)
+    assert begun
+    paint(mut gpu, mut tint, frame, shade) { encoder => timer.pass(encoder, "scene")? }?
+    timer.resolve()
+}
+
+@target(os: "macos")
+test "a frame that writes, draws and dispatches allocates nothing" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let library = probe(gpu)?
+        defer library.release()
+        let target = gpu.texture(flat(8, 8, .Rgba8Unorm))?
+        defer target.release()
+        let pipeline = gpu.render_pipeline(Recipe {
+            library, vertex: "full_vertex", fragment: "flat_fragment", format: .Rgba8Unorm, streams: []
+        })?
+        defer pipeline.release()
+        let kernel = gpu.compute_pipeline(library, "classify_kernel", [
+            aion.shaders.probe.VALUES, aion.shaders.probe.FLAGS,
+        ])?
+        defer kernel.release()
+        let numbers = gpu.buffer([1.0f32, 2.0, 3.0, 4.0])?
+        defer numbers.release()
+        let flags = gpu.zeroed<u32>(4)?
+        defer flags.release()
+        let tint = gpu.zeroed<Row>(2)?
+        defer tint.release()
+        let frame = Frame { target, pipeline, kernel, numbers, flags }
+        gpu.finish()?
+        for i in 0..8u64 {
+            let shade = i.to_f32() / 8.0
+            paint(mut gpu, mut tint, frame, shade) { _ => .None }?
+            assert (gpu.read(target)?[0][0] - shade).abs() < 0.003
+        }
+        if !gpu.timestamps { return }
+        let timer = gpu.timer(1)?
+        defer timer.release()
+        for i in 0..8u64 {
+            let shade = i.to_f32() / 8.0
+            paint_timed(mut gpu, mut timer, mut tint, frame, shade)?
+            let frames: u64 = 0
+            timer.collect(mut gpu) { _ => frames += 1 }?
+            assert frames == 1 && (gpu.read(target)?[0][0] - shade).abs() < 0.003
+        }
+    }
+}

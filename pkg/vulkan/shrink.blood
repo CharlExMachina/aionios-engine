@@ -1,0 +1,68 @@
+namespace aion.vulkan
+
+const HALVINGS: u32 = 15
+
+linear struct Halver {
+    brush: Composite
+    pool: Pool
+    steps: Vec<aion.vk.DescriptorSet>
+}
+
+fn Gpu.halver(mut gpu: Gpu) -> Halver needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let brush = gpu.composite(Finish { fragment: "aion.shaders.upload.halve_fragment", art: [aion.shaders.upload.ABOVE], push: 0, blend: .Off })?
+    errdefer brush.release(gpu)
+    brush.adapt(mut gpu, PRINT.format)?
+    let kind = aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
+    let pool = gpu.pool(HALVINGS, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: HALVINGS }])?
+    errdefer pool.release(gpu)
+    let steps: Vec<aion.vk.DescriptorSet> = []
+    for _ in 0..HALVINGS { steps.push(pool.set(mut gpu, brush.sets)?) }
+    Halver { brush, pool, steps }
+}
+
+fn Halver.release(move halver: Halver, gpu: Gpu) needs { Live } {
+    let Halver { brush, pool, .. } = halver
+    pool.release(gpu)
+    brush.release(gpu)
+}
+
+fn Halver.texture(
+    mut halver: Halver,
+    mut gpu: Gpu,
+    runner: Runner,
+    staging: Mapped,
+    texels: Vec<u8>,
+    extent: aion.vk.Extent2D,
+    paper: Paper,
+) -> Image needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    halver.brush.adapt(mut gpu, paper.format)?
+    aion.vk.Memory.put_bytes(staging.room(0, texels.len()), texels, size(texels.len()))
+    let levels = aion.scene.texture.levels((extent.width, extent.height))
+    let usage = DRAWN_THEN_SEEN.with(aion.vk.ImageUsageFlags.TRANSFER_DST)
+    let texture = gpu.image(extent, Make { usage, levels, channels: paper.channels, ..gpu.picture(paper.format) })?
+    errdefer texture.release(gpu)
+    let views: Vec<View> = Vec.new_linear()
+    defer views.drain_with() { move view => view.release(gpu) }
+    for level in 0..levels {
+        views.push_linear(View { raw: gpu.view(texture.raw, paper.format, one(level), aion.vk.ComponentMapping {})? })
+    }
+    for step in 0..levels.to_u64() - 1 {
+        gpu.bind_image(halver.steps[step], aion.shaders.upload.ABOVE, halver.brush.sampler.raw, views.view_linear()[step].raw)
+    }
+    let work = gpu.record(runner.raw)?
+    work.print(texture.raw, FRESH, staging, [whole(extent, 0)])
+    work.barrier(texture.raw, mips(aion.vk.ImageAspectFlags.COLOR, 1, levels - 1), FRESH, COLOR)
+    for level in 1..levels {
+        let area = aion.vk.Rect2D { extent: shrunk(extent, level) }
+        work = halver.brush.cover(mut gpu, work, halver.steps[level.to_u64() - 1], views.view_linear()[level.to_u64()].raw, area, [])
+        work.barrier(texture.raw, one(level), COLOR, SAMPLED)
+    }
+    runner.run(mut gpu, work.finish()?)?
+    texture
+}
+
+fn one(level: u32) -> aion.vk.ImageSubresourceRange { mips(aion.vk.ImageAspectFlags.COLOR, level, 1) }
+
+fn shrunk(extent: aion.vk.Extent2D, level: u32) -> aion.vk.Extent2D {
+    aion.vk.Extent2D { width: std.num.max(extent.width >> level, 1), height: std.num.max(extent.height >> level, 1) }
+}

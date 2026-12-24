@@ -1,0 +1,241 @@
+namespace aion.gamepad
+
+const EV_SYN: u16 = 0
+const EV_KEY: u16 = 1
+const EV_ABS: u16 = 3
+const SYN_DROPPED: u16 = 3
+
+const NO_ADDRESS: i32 = 6
+const NO_DEVICE: i32 = 19
+
+const BATCH: u64 = 64
+
+const STICK_X: u64 = 0
+const STICK_Y: u64 = 1
+const HAT_X: u64 = 2
+const HAT_Y: u64 = 3
+const L2: u64 = 4
+const R2: u64 = 5
+const AXES: u64 = 6
+
+const PULLED: i64 = 30
+const WHOLE_PULL: i64 = 255
+
+const AT_REST: AxisState = AxisState { value: 0, least: 0, most: 0, fuzz: 0, flat: 0, resolution: 0 }
+
+fn AxisState.leaning(a: AxisState) -> f32 {
+    let (value, least, most) = (a.value.to_f64(), a.least.to_f64(), a.most.to_f64())
+    (2.0 * (value - least) / (most - least) - 1.0).to_f32()
+}
+
+fn AxisState.is_pulled(a: AxisState) -> bool {
+    let (value, least, most) = (a.value.to_i64(), a.least.to_i64(), a.most.to_i64())
+    (value - least) * WHOLE_PULL > (most - least) * PULLED
+}
+
+linear struct Node {
+    file: std.os.Fd
+    number: u64
+    has_axes: bool
+    by_position: bool
+    has_hat: bool
+    codes: [u64; 6]
+    axes: [AxisState; 6]
+    pressed: u32
+    lost: bool
+    state: aion.input.Pad
+}
+
+fn Node.pad(n: Node) -> aion.input.Pad {
+    let stick = (n.axes[STICK_X].leaning(), -n.axes[STICK_Y].leaning())
+    let pulled = (if n.axes[L2].is_pulled() { aion.input.Pad.L2 } else { 0 }) | (if n.axes[R2].is_pulled() { aion.input.Pad.R2 } else { 0 })
+    let hat: (f32, f32) = if n.has_hat { (n.axes[HAT_X].value.to_f32(), -n.axes[HAT_Y].value.to_f32()) } else { (0.0, 0.0) }
+    pad_of(stick, hat, n.pressed | pulled)
+}
+
+fn Node.ask(mut n: Node) needs { Nodes } fails { std.os.Errno } {
+    let held = Nodes.keys(n.file)?
+    n.pressed = 0
+    for code in BTN_SOUTH..=BTN_DPAD_RIGHT { if has(held.words, code) { n.pressed |= button(code, n.by_position) } }
+    if n.has_axes { for i in 0..AXES { n.axes[i] = Nodes.axis(n.file, n.codes[i].to_u16())? } }
+}
+
+fn Node.take(mut n: Node, event: InputEvent) {
+    if event.kind == EV_KEY {
+        let mask = button(event.code.to_u64(), n.by_position)
+        n.pressed = if event.value == 0 { n.pressed & ~mask } else { n.pressed | mask }
+    } else if event.kind == EV_ABS {
+        for i in 0..AXES { if n.codes[i] == event.code.to_u64() { n.axes[i].value = event.value } }
+    }
+}
+
+fn Node.hear(mut n: Node, slot: u64, batch: [InputEvent], now_us: u64, mut events: Vec<aion.input.PadEvent>) {
+    for event in batch {
+        if event.kind == EV_SYN && event.code == SYN_DROPPED { n.lost = true }
+        if n.lost { continue }
+        if event.kind == EV_SYN {
+            let age_us = now_us.saturating_sub(event.seconds * 1_000_000 + event.micros)
+            report(mut n.state, slot, Queued { pad: n.pad(), age_us, lost_history: false }, mut events)
+        } else {
+            n.take(event)
+        }
+    }
+}
+
+fn Node.drain(
+    mut n: Node,
+    slot: u64,
+    mut batch: [InputEvent],
+    mut events: Vec<aion.input.PadEvent>,
+) needs { Nodes } fails { std.os.Errno } {
+    let count = batch.len()
+    while count == batch.len() {
+        count = Nodes.read(n.file, mut batch) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else { fail std.os.Errno { code } }
+        }
+        n.hear(slot, batch[0..count], Nodes.now_us(), mut events)
+    }
+    if n.lost {
+        n.ask()?
+        n.lost = false
+        report(mut n.state, slot, Queued { pad: n.pad(), age_us: 0, lost_history: true }, mut events)
+    }
+}
+
+pub linear struct LinuxControllers {
+    priv group: std.os.Fd
+    priv folder: std.os.Fd
+    priv slots: Vec<Option<Node>>
+    priv batch: Vec<InputEvent>
+    priv is_stale: bool
+}
+
+fn LinuxControllers.open(slots: u64) -> LinuxControllers needs { Nodes } fails { std.os.Errno } {
+    let folder = Nodes.follow()?
+    errdefer Nodes.close(move folder)
+    let group = Nodes.gather()?
+    errdefer Nodes.close(move group)
+    Nodes.join(group, folder)?
+    let empty: Vec<Option<Node>> = Vec.with_capacity(slots)
+    for _ in 0..slots { empty.push(.None) }
+    let nothing = InputEvent { seconds: 0, micros: 0, kind: 0, code: 0, value: 0 }
+    LinuxControllers { group, folder, slots: empty, batch: Vec.filled(BATCH, nothing), is_stale: true }
+}
+
+fn is_node(node: Node, number: u64) -> bool { node.number == number }
+
+fn LinuxControllers.hold(mut c: LinuxControllers, slot: u64, move next: Option<Node>) needs { Nodes } {
+    let held = std.mem.replace(mut c.slots[slot], move next)
+    if move held is .Some(node) { node.close() }
+}
+
+fn LinuxControllers.connect(
+    mut c: LinuxControllers,
+    slot: u64,
+    number: u64,
+    found: Description,
+    mut events: Vec<aion.input.PadEvent>,
+) needs { Nodes } fails { std.os.Errno } {
+    let (left, right) = found.triggers()
+    let node = Node {
+        file: Nodes.open(number)?
+        number
+        has_axes: found.has_axes()
+        by_position: found.is_by_position()
+        has_hat: found.has_hat()
+        codes: [ABS_X, ABS_Y, ABS_HAT_X, ABS_HAT_Y, left, right]
+        axes: [AT_REST; 6]
+        pressed: 0
+        lost: true
+        state: aion.input.Pad.default()
+    }
+    errdefer node.close()
+    Nodes.join(c.group, node.file)?
+    let before = events.len()
+    node.drain(slot, mut c.batch, mut events)?
+    events.truncate(before)
+    events.push(.Connected { slot, state: node.state, queued: true })
+    c.hold(slot, .Some(node))
+}
+
+fn Node.close(move n: Node) needs { Nodes } {
+    let Node { file, .. } = n
+    Nodes.close(move file)
+}
+
+fn LinuxControllers.scan(mut c: LinuxControllers, mut events: Vec<aion.input.PadEvent>) -> Option<str> needs { Nodes } {
+    let numbers = Nodes.list() catch { std.sys.IoError { kind, .. } => return .Some("$FOLDER cannot be listed: ${kind.message()}") }
+    let refused: Vec<str> = []
+    for number in numbers {
+        let .Some(slot) = vacancy(c.slots, number, is_node) else { continue }
+        let .Some(found) = Nodes.describe(number) else { continue }
+        if !found.is_gamepad() { continue }
+        c.connect(slot, number, found, mut events) catch {
+            std.os.Errno { code } => {
+                let is_gone = code == std.os.ENOENT || code == NO_DEVICE || code == NO_ADDRESS
+                if !is_gone { refused.push("${found.name} ($FOLDER/event$number) cannot be read: ${std.os.Errno { code }.message()}") }
+            }
+        }
+    }
+    if refused.is_empty() { .None } else { .Some(std.text.join(refused, "; ")) }
+}
+
+fn LinuxControllers.poll(mut c: LinuxControllers, mut events: Vec<aion.input.PadEvent>, mut trouble: Option<str>) needs { Nodes } {
+    if !c.is_stale && !Nodes.is_stirred(c.group) { return () }
+    if Nodes.is_noticed(c.folder) { c.is_stale = true }
+    for slot in 0..c.slots.len() {
+        let .Some(node) = c.slots[slot].take() else { continue }
+        let outcome = try node.drain(slot, mut c.batch, mut events)
+        c.hold(slot, .Some(node))
+        if outcome is .Err(_) {
+            c.hold(slot, .None)
+            events.push(.Disconnected { slot })
+            c.is_stale = true
+        }
+    }
+    if c.is_stale {
+        c.is_stale = false
+        trouble = c.scan(mut events)
+    }
+}
+
+fn LinuxControllers.close(move c: LinuxControllers) needs { Nodes } {
+    let LinuxControllers { group, folder, slots, .. } = c
+    for slot in move slots { if move slot is .Some(node) { node.close() } }
+    Nodes.close(move folder)
+    Nodes.close(move group)
+}
+
+fn close_linux(move all: std.sync.Shared<std.sync.Mutex<Vec<Vec<LinuxControllers>>>>) needs { Nodes } {
+    all.release_mutex_with() { move sets => sets.drain_with() { move set => set.drain_with() { move c => c.close() } } }
+}
+
+pub layer Devices.Linux: Devices needs { Nodes } {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<Vec<LinuxControllers>>>> = std.sync.Shared.new_mutex(Vec.new_linear())
+    defer close_linux(move all)
+    fn open(slots: u64, mut trouble: Option<str>) -> u64 {
+        let set: Vec<LinuxControllers> = Vec.new_linear()
+        set.push(LinuxControllers.open(slots)) catch {
+            std.os.Errno { code } => trouble = .Some("$FOLDER cannot be watched: ${std.os.Errno { code }.message()}")
+        }
+        all.with_mutex() { mut sets =>
+            sets.push(move set)
+            sets.len() - 1
+        }
+    }
+    fn poll(id: u64, mut events: Vec<aion.input.PadEvent>, mut trouble: Option<str>) {
+        all.with_mutex() { mut sets => for c in mut sets[id] { c.poll(mut events, mut trouble) } }
+    }
+    fn wakes(id: u64) -> Option<i32> {
+        all.with_mutex() { mut sets =>
+            for c in sets[id] { return .Some(raw(c.group)) }
+            .None
+        }
+    }
+    fn close(id: u64) {
+        let set = all.with_mutex() { mut sets => std.mem.replace(mut sets[id], Vec.new_linear()) }
+        set.drain_with() { move c => c.close() }
+    }
+}
+
+pub bundle Linux = { Evdev, Nodes.Kernel, Devices.Linux }

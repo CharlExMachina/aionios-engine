@@ -1,0 +1,131 @@
+namespace aion.player.studio
+
+const NEAR: f32 = 0.01
+const PREVIEW: Sheet = Sheet { width: 640, height: 360 }
+const STILL: Sheet = Sheet { width: 1_280, height: 720 }
+const GLANCE: Sheet = Sheet { width: 960, height: 540 }
+const TRIAL: Sheet = Sheet { width: 320, height: 180, hud: false }
+
+struct Overlay {
+    page: aion.player.hud.Page
+    texture: u32
+}
+
+struct Surface {
+    columns: u32
+    rows: u32
+    width: u32
+    height: u32
+    hdr: bool
+    words: bool
+    overlay: Option<Overlay>
+    strands: Vec<Strand>
+    scratch: aion.scene.Frame
+    halves: Vec<u8>
+    again: Vec<u8>
+}
+
+@derive(Copy)
+struct Sheet {
+    width: u32
+    height: u32
+    pad: bool = true
+    hud: bool = true
+    hdr: bool = false
+}
+
+priv fn fitted(sheet: Sheet) -> (u32, u32) {
+    let (width, height) = (sheet.width, sheet.height)
+    if !sheet.pad {
+        (width, height)
+    } else if width.to_u64() * 9 > height.to_u64() * 16 {
+        (std.num.max(height * 16 / 9, 1), height)
+    } else {
+        (width, std.num.max(width * 9 / 16, 1))
+    }
+}
+
+bundle Easel = { aion.player.screen.Easels, aion.player.screen.Renderer, std.tasks.Tasks }
+
+fn Surface.open<X: ?Discard, R, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    at: u64,
+    stage: X,
+    sheet: Sheet,
+) -> Surface needs { Easel } fails { aion.scene.Error } {
+    aion.capture.check_size(sheet.width, sheet.height) catch { problem => fail capture(problem) }
+    let (columns, rows) = fitted(sheet)
+    let opened: Result<(), aion.scene.Error> = .Ok(())
+    let overlay: Option<Overlay> = .None
+    let strands: Vec<Strand> = []
+    aion.player.Roster.lend(scenes, at, stage) { assets =>
+        strands = strung(assets)
+        if sheet.hud && !assets.own_words {
+            let (page, coverage) = aion.player.hud.Page.draw()
+            overlay = .Some(Overlay { page, texture: assets.textures.len().to_u32() })
+            opened = try aion.player.screen.easel(aion.player.hud.covered(assets, coverage), columns, rows)
+        } else {
+            opened = try aion.player.screen.easel(assets, columns, rows)
+        }
+    }
+    opened?
+    let bytes = columns.to_u64() * rows.to_u64() * 8
+    Surface {
+        columns,
+        rows,
+        width: sheet.width,
+        height: sheet.height,
+        hdr: sheet.hdr,
+        words: sheet.hud,
+        overlay,
+        strands,
+        scratch: aion.scene.Frame.new(),
+        halves: Vec.filled(bytes, 0),
+        again: [],
+    }
+}
+
+fn Surface.freeze<X: ?Discard, R: aion.player.Shown<X>>(s: Surface, mut run: R, stage: X, mut picture: Picture) {
+    let screen = aion.scene.Viewport { width: s.columns, height: s.rows, full: true, hdr: s.hdr, words: s.words }
+    aion.player.Shown.frame(mut run, stage, picture.view(screen), mut picture.frame)
+    picture.trim()
+}
+
+fn Surface.render(mut s: Surface, picture: Picture, confirm: bool) needs { aion.player.screen.Easels } fails { aion.scene.Error } {
+    s.scratch.repeat(picture.frame)
+    s.scratch.full = true
+    if picture.show_hud && s.overlay is .Some(overlay) {
+        overlay.page.paint(mut s.scratch, overlay.texture, s.columns, s.rows, false, "", "")
+    }
+    aion.player.screen.Easels.draw(s.scratch, mut s.halves)?
+    if !confirm { return }
+    if s.again.len() != s.halves.len() { s.again = Vec.filled(s.halves.len(), 0) }
+    aion.player.screen.Easels.draw(s.scratch, mut s.again)?
+    require(s.again == s.halves, "repeated draw changed the resolved scene at tick ${s.scratch.tick}")?
+}
+
+fn Surface.light(s: Surface) -> aion.capture.Light from { s } fails { aion.scene.Error } {
+    aion.capture.Light.framed(s.halves, s.columns, s.rows, s.width, s.height) catch { problem => fail capture(problem) }
+}
+
+fn probe() needs { Easel } fails { aion.scene.Error } {
+    let white = aion.raster.png.encode(1, 1, 4, [255u8; 4])
+    aion.player.screen.easel(aion.scene.Assets { title: "Probe", controls: [], textures: [.Png(white)], meshes: [] }, 16, 16)?
+    defer aion.player.screen.Easels.close()
+    let frame = aion.scene.Frame.new()
+    frame.begin(true, 0, 0, [0.0, 0.0, 2.0, 2.0])
+    frame.sprites.push(aion.scene.Sprite { area: [-1.0, -1.0, 2.0, 2.0], source: [0.0, 0.0, 1.0, 1.0], tint: [2.0, 1.0, 0.5, 1.0] })
+    frame.draw_before(0)
+    let halves: Vec<u8> = Vec.filled(16 * 16 * 8, 0)
+    let again: Vec<u8> = Vec.filled(16 * 16 * 8, 0)
+    aion.player.screen.Easels.draw(frame, mut halves)?
+    aion.player.screen.Easels.draw(frame, mut again)?
+    let (bright, middle) = (aion.color.from_srgb(2.0).to_f32(), aion.color.from_srgb(0.5).to_f32())
+    let kept = again == halves
+    for at in 0u64..256 {
+        let red = std.f16.from_bits(std.bytes.load_u16_le(halves, at * 8)).to_f32()
+        let blue = std.f16.from_bits(std.bytes.load_u16_le(halves, at * 8 + 4)).to_f32()
+        kept = kept && std.f32.abs(red - bright) < NEAR && std.f32.abs(blue - middle) < NEAR
+    }
+    require(kept, "the selected renderer did not preserve linear highlights")?
+}

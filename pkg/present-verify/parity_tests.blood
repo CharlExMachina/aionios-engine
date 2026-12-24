@@ -1,0 +1,156 @@
+namespace aion.present.verify.parity_tests
+
+const STRIDE: u64 = 0x9e37_79b9_7f4a_7c15
+const CHUNK: u64 = 2048
+
+@derive(Copy)
+struct Rng {
+    state: u64
+}
+
+@overflow(wrap)
+fn Rng.after(r: Rng, draws: u64) -> Rng { Rng { state: r.state + draws * STRIDE } }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state += STRIDE
+    let z = r.state
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 { ((h ^ v) * 0x9fb2_1c65_1e98_df25).rotate_left(29) }
+
+fn finite(bits: u16) -> u16 { if bits & 0x7c00 == 0x7c00 { bits & 0xbfff } else { bits } }
+
+fn references() -> [aion.present.Reference; 4] {
+    let sdr = aion.color.View.SDR
+    [
+        aion.present.Reference.SDR,
+        aion.present.Reference.of(aion.color.View.hdr(.ScRgb, 203.0, 609.0) ?? sdr),
+        aion.present.Reference.of(aion.color.View.hdr(.Pq2020, 54.0, 266.0) ?? sdr),
+        aion.present.Reference.of(aion.color.View.hdr(.Pq2020, 203.0, 1000.0) ?? sdr),
+    ]
+}
+
+fn overlays() -> [aion.present.Overlay; 3] { [.None, .Straight, .Premultiplied] }
+
+fn scene(mut rng: Rng, count: u64) -> Vec<[f32; 4]> {
+    let px: Vec<[f32; 4]> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let r = rng.next()
+        let c: [f32; 4] = [0.0; 4]
+        for k in 0..4 {
+            let kept: u64 = if k == 1 { 0xffff } else { 0x5fff }
+            c[k] = std.f16.from_bits(finite((r >> 16 * k & kept).to_u16())).to_f32()
+        }
+        px.push(c)
+    }
+    px
+}
+
+fn cover(mut rng: Rng, count: u64) -> Vec<[u8; 4]> {
+    let px: Vec<[u8; 4]> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let r = rng.next()
+        let c: [u8; 4] = [0; 4]
+        for k in 0..4 { c[k] = (r >> 8 * k & 0xff).to_u8() }
+        if r >> 62 == 0 { c[3] = 0 }
+        if r >> 62 == 1 { c[3] = 255 }
+        px.push(c)
+    }
+    px
+}
+
+fn stored(r: aion.present.Reference, v: f64, nudge: f64) -> f32 {
+    match r.encoding() {
+        .Sdr => (((v * 255.0).round() + nudge) / 255.0).to_f32(),
+        .Pq => (((v * 1023.0).round() - nudge) / 1023.0).to_f32(),
+        .ExtendedLinear => (v * (1.0 + nudge / 1000.0)).to_f16().to_f32(),
+    }
+}
+
+fn drawn(mut rng: Rng, r: aion.present.Reference, e: [f64; 3]) -> [f32; 4] {
+    let n = rng.next()
+    let nudge = if n % 97 == 0 { 1.0 } else { 0.0 }
+    let p: [f32; 4] = [stored(r, e[0], nudge), stored(r, e[1], nudge), stored(r, e[2], nudge), 1.0]
+    if n % 60_013 == 5 { p[(n >> 40) % 3] = std.f32.NAN }
+    p
+}
+
+fn picture(
+    rng: Rng,
+    r: aion.present.Reference,
+    px: [[f32; 4]],
+    hud: [[u8; 4]],
+    overlay: aion.present.Overlay,
+) -> Vec<[f32; 4]> needs { std.tasks.Tasks } {
+    let image: Vec<[f32; 4]> = std.Vec.filled(px.len, [0.0; 4])
+    std.tasks.par_for_chunks_mut(mut image[0..px.len], CHUNK) { chunk, mut out =>
+        let first = chunk * CHUNK
+        let own = rng.after(first)
+        for i in 0..out.len {
+            out[i] = drawn(mut own, r, aion.present.verify.expected(r, px[first + i], hud[first + i], overlay))
+        }
+    }
+    image
+}
+
+fn digest(h: u64, c: aion.present.verify.SignalCheck) -> u64 {
+    let values: [u64; 7] = [
+        c.max_error.to_bits(),
+        c.mean_error.to_bits(),
+        c.worst.0.to_u64(),
+        c.worst.1.to_u64(),
+        c.peak.to_bits(),
+        c.above_white,
+        if c.pass { 1 } else { 0 },
+    ]
+    let digest = h
+    for v in values { digest = mix(digest, v) }
+    digest
+}
+
+fn checks(count: u64, width: u32) -> u64 needs { std.tasks.Tasks } fails { aion.present.verify.BadReadback } {
+    let rng = Rng { state: count }
+    let px = scene(mut rng, count)
+    let hud = cover(mut rng, count)
+    let h: u64 = 0
+    for r in references() {
+        for overlay in overlays() {
+            let image = picture(rng, r, px, hud, overlay)
+            rng = rng.after(count)
+            let c = aion.present.verify.check(r, width, px, hud, overlay, image)?
+            h = digest(mix(h, c.pixels), c)
+            for i in 0..count {
+                for k in 0..3 { if image[i][k].is_nan() { image[i][k] = 0.0 } }
+            }
+            h = digest(h, aion.present.verify.check(r, width, px, hud, overlay, image)?)
+        }
+    }
+    h
+}
+
+test "expected pixels match the recorded digest" {
+    let rng = Rng { state: 12 }
+    let px = scene(mut rng, 5000)
+    let hud = cover(mut rng, 5000)
+    let h: u64 = 0
+    for r in references() {
+        for overlay in overlays() {
+            for i in 0..5000 {
+                for v in aion.present.verify.expected(r, px[i], hud[i], overlay) { h = mix(h, v.to_bits()) }
+            }
+        }
+    }
+    assert h == 0x4ab7_e3e3_d756_acdb
+}
+
+test "a signal check on every core matches the recorded digest" {
+    provide { std.tasks.PoolTasks } {
+        assert checks(6000, 75)? == 0x474e_d601_cda8_b86c
+        assert checks(200_000, 400)? == 0x27f1_7938_7fbe_7826
+    }
+}

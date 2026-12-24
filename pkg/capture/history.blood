@@ -1,0 +1,145 @@
+namespace aion.capture
+
+const MAX_HISTORY: u64 = 16 * 1024 * 1024
+const HISTORY_FULL: str = "presentation history is full"
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Appearance {
+    pub digest: aion.core.Digest,
+    pub renderer: str,
+    pub build: str,
+}
+
+@derive(Eq)
+pub enum Action {
+    Pause { paused: bool },
+    Speed { rate: Rate },
+    Camera { center: [f32; 2], zoom: f32 },
+    Hud { visible: bool },
+    Audio { cue: aion.json.Canonical },
+}
+
+pub fn Action.check(a: Action) fails { Refused } {
+    let .Camera { center, zoom } = a else { return }
+    let reach = 1.0 - 1.0 / zoom
+    require(
+        zoom >= 1.0 && zoom <= 32.0 && std.f32.abs(center[0]) <= reach && std.f32.abs(center[1]) <= reach,
+        "camera crop must fit the image at a zoom from 1 to 32",
+    )?
+}
+
+@derive(Eq)
+pub struct Marker {
+    pub tick: u64,
+    pub action: Action,
+}
+
+@derive(Copy, Eq)
+struct Center { at: [f32; 2] }
+
+impl std.Json for Center {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { aion.json.put_list(mut out, mut at, x.at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Center fails { std.json.Bad } { std.Json.from_json_at<Center>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Center fails { std.json.Bad } {
+        let center = Center { at: [0.0; 2] }
+        aion.json.read_list(bytes, mut at, depth, mut center.at)?
+        center
+    }
+    fn absent() -> Center fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a center", found: .Missing } }
+}
+
+@derive(std.Json)
+struct MarkerRecord {
+    tick: u64,
+    kind: str,
+    @std.Json(omit_empty: true) paused: Option<bool> = .None,
+    @std.Json(omit_empty: true) rate: Option<Rate> = .None,
+    @std.Json(omit_empty: true) center: Option<Center> = .None,
+    @std.Json(omit_empty: true) zoom: Option<f32> = .None,
+    @std.Json(omit_empty: true) visible: Option<bool> = .None,
+}
+
+@derive(std.Json)
+struct CueRecord {
+    tick: u64,
+    kind: str,
+    cue: aion.json.Canonical,
+}
+
+fn action_of(record: MarkerRecord) -> Option<Action> {
+    match (record.kind, record.paused, record.rate, record.visible) {
+        ("pause", .Some(paused), _, _) => .Some(.Pause { paused }),
+        ("speed", _, .Some(rate), _) => .Some(.Speed { rate }),
+        ("hud", _, _, .Some(visible)) => .Some(.Hud { visible }),
+        ("camera", _, _, _) => match (record.center, record.zoom) {
+            (.Some(center), .Some(zoom)) => .Some(.Camera { center: center.at, zoom }),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+impl std.Json for Marker {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let record = match x.action {
+            .Pause { paused } => MarkerRecord { tick: x.tick, kind: "pause", paused: .Some(paused) },
+            .Speed { rate } => MarkerRecord { tick: x.tick, kind: "speed", rate: .Some(rate) },
+            .Camera { center, zoom } => MarkerRecord { tick: x.tick, kind: "camera", center: .Some(Center { at: center }), zoom: .Some(zoom) },
+            .Hud { visible } => MarkerRecord { tick: x.tick, kind: "hud", visible: .Some(visible) },
+            .Audio { cue } => {
+                std.json.put(mut out, mut at, "{\"tick\":")
+                std.Json.to_json(x.tick, mut out, mut at)
+                std.json.put(mut out, mut at, ",\"kind\":\"audio\",\"cue\":")
+                std.Json.to_json(cue, mut out, mut at)
+                std.json.put(mut out, mut at, "}")
+                return
+            },
+        }
+        std.Json.to_json(record, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Marker fails { std.json.Bad } { std.Json.from_json_at<Marker>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Marker fails { std.json.Bad } {
+        let from = at
+        let record: MarkerRecord = std.Json.from_json_at(bytes, mut at, depth)?
+        if record.kind == "audio" {
+            at = from
+            let sound: CueRecord = std.Json.from_json_at(bytes, mut at, depth)?
+            return Marker { tick: sound.tick, action: .Audio { cue: sound.cue } }
+        }
+        let .Some(action) = action_of(record) else {
+            fail std.json.Bad { at: from, field: .Some("kind"), expected: "a complete presentation action", found: .Other }
+        }
+        Marker { tick: record.tick, action }
+    }
+    fn absent() -> Marker fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a marker", found: .Missing } }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Delivery {
+    @std.Json(rename: "unconfirmed") Unconfirmed,
+    @std.Json(rename: "discarded") Discarded,
+    @std.Json(rename: "presented") Presented { domain: aion.present.TimeDomain, time_ns: Option<u64> },
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Draw {
+    pub frame: u64,
+    pub tick: u64,
+    pub submitted_us: u64,
+    pub delivery: Delivery,
+}
+
+pub fn Draw.submitted(frame: u64, tick: u64, submitted_us: u64) -> Draw {
+    Draw { frame, tick, submitted_us, delivery: .Unconfirmed }
+}
+
+@derive(Eq, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct History {
+    pub events: Vec<Event> = [],
+    pub markers: Vec<Marker> = [],
+    pub draws: Vec<Draw> = [],
+    pub through_us: Option<u64> = .None,
+}

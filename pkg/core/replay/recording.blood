@@ -1,0 +1,232 @@
+namespace aion.core
+
+const MAX_HEADER: u64 = 8_192
+
+@derive(Copy)
+priv struct Point {
+    offset: u64
+    end: u64
+    seal: Digest
+}
+
+pub struct Recording<S, C> {
+    priv identity: Identity
+    priv start: u64
+    priv tape: Tape<C>
+    priv marks: buf<u8>
+    priv points: Vec<Point>
+    priv states: buf<u8>
+}
+
+fn Recording.anchor<S, C>(move identity: Identity, start: u64, digest: Digest, state: [u8], seal: Digest) -> Recording<S, C> {
+    let r: Recording<S, C> = Recording.empty(move identity, start, 0)
+    r.push_mark(digest)
+    r.push_point(0, state, seal)
+    r
+}
+
+fn Recording.empty<S, C>(move identity: Identity, start: u64, ticks: u64) -> Recording<S, C> {
+    Recording {
+        identity,
+        start,
+        tape: Tape { ticks, commands: [], batches: [] },
+        marks: std.buf.new(),
+        points: [],
+        states: std.buf.new(),
+    }
+}
+
+@inline
+fn Recording.push_mark<S, C>(mut r: Recording<S, C>, digest: Digest) { push_bytes(mut r.marks, digest.bytes) }
+
+fn Recording.push_point<S, C>(mut r: Recording<S, C>, offset: u64, state: [u8], seal: Digest) {
+    push_bytes(mut r.states, state)
+    r.points.push(Point { offset, end: r.states.len(), seal })
+}
+
+pub fn Recording.identity<S, C>(r: Recording<S, C>) -> view Identity { r.identity }
+
+@inline
+pub fn Recording.start<S, C>(r: Recording<S, C>) -> u64 { r.start }
+
+@inline
+pub fn Recording.end<S, C>(r: Recording<S, C>) -> u64 { r.start + r.tape.ticks }
+
+pub fn Recording.tape<S, C>(r: Recording<S, C>) -> view Tape<C> { r.tape }
+
+pub fn Recording.checkpoints<S, C>(r: Recording<S, C>) -> Vec<u64> {
+    [r.start + point.offset for point in r.points[1..]]
+}
+
+@inline
+fn Recording.mark<S, C>(r: Recording<S, C>, offset: u64) -> Digest {
+    let bytes: [u8; 32] = [0; 32]
+    let from = offset * Digest.LEN
+    for i in 0..Digest.LEN { bytes[i] = r.marks[from + i] }
+    Digest { bytes }
+}
+
+pub fn Recording.digest<S, C>(r: Recording<S, C>, tick: u64) -> Option<Digest> {
+    if tick < r.start || tick > r.end() { return .None }
+    .Some(r.mark(tick - r.start))
+}
+
+pub fn Recording.final_digest<S, C>(r: Recording<S, C>) -> Digest { r.mark(r.tape.ticks) }
+
+fn Recording.state_at<S, C>(r: Recording<S, C>, point: u64) -> [u8] {
+    let from = if point == 0 { 0 } else { r.points[point - 1].end }
+    r.states.slice(from, r.points[point].end)
+}
+
+pub fn Recording.initial<S: bind.Pack, C>(r: Recording<S, C>) -> S from {} fails { Error } { unpack_state(r.state_at(0))? }
+
+pub fn unpack_state<S: bind.Pack>(bytes: [u8]) -> S from {} fails { Error } {
+    let r = reader(bytes)
+    unpack(bytes, mut r)?
+}
+
+fn reader(bytes: [u8]) -> bind.Reader { bind.reader_with_budget(0, bytes.len() * 256 + 1_048_576, 1_048_576) }
+
+fn unpack<T: bind.Pack>(bytes: [u8], mut r: bind.Reader) -> T from {} fails { Error } {
+    let value: Result<T, std.Malformed> = try bind.Pack.unpack(bytes, mut r)
+    match move value {
+        .Ok(read) => read,
+        .Err(e) => fail .Codec(e),
+    }
+}
+
+fn Recording.check_seal<S, C>(r: Recording<S, C>, point: u64, mut sealer: Sealer) fails { Error } {
+    let offset = r.points[point].offset
+    if sealer.seal(r.start + offset, r.mark(offset), r.state_at(point)) != r.points[point].seal {
+        fail .BadFile("checkpoint seal mismatch")
+    }
+}
+
+pub fn Recording.encode<S, C: bind.Pack>(r: Recording<S, C>) -> Vec<u8> fails { Error } {
+    let header: buf<u8> = std.buf.new()
+    r.identity.pack(mut header)
+    r.start.pack(mut header)
+    r.tape.ticks.pack(mut header)
+    if header.len() > MAX_HEADER { fail .BadFile("header size") }
+    let out: buf<u8> = std.buf.new()
+    out.reserve(r.marks.len() + r.states.len() + r.points.len() * 48 + header.len() + 128)
+    out.push_str(MAGIC)
+    out.push_le(header.len(), 2)
+    push_bytes(mut out, header.view_of())
+    (r.tape.ticks + 1).pack(mut out)
+    push_bytes(mut out, r.marks.view_of())
+    push_bytes(mut out, r.state_at(0))
+    r.points[0].seal.pack(mut out)
+    r.tape.batches().pack(mut out)
+    r.tape.for_each_batch() { tick, commands => {
+        tick.pack(mut out)
+        pack_all(commands, mut out)
+    } }
+    (r.points.len() - 1).pack(mut out)
+    for point in 1..r.points.len() {
+        r.points[point].offset.pack(mut out)
+        push_bytes(mut out, r.state_at(point))
+        r.points[point].seal.pack(mut out)
+    }
+    let checksum = Digest.of(out.view_of())
+    push_bytes(mut out, checksum.bytes)
+    if out.len() > MAX_FILE_BYTES { fail .BadFile("recording too large") }
+    Vec { items: out }
+}
+
+pub fn Recording.decode<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E>(scene: Scene<G>, bytes: [u8]) -> Recording<S, C> fails { Error } {
+    Envelope.open(bytes)?.decode(scene)?
+}
+
+pub fn Recording.seek<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
+    r: Recording<S, C>,
+    move scene: Scene<G>,
+    tick: u64,
+) -> Playback<G, S, E> fails { Error } {
+    check_identity(r.identity, scene.identity)?
+    if tick < r.start || tick > r.end() { fail .OutsideRecording(tick) }
+    let offset = tick - r.start
+    let next = r.points.view_of().partition_point { point => point.offset <= offset }
+    let point = next - 1
+    let sealer = Sealer.new(r.identity)
+    r.check_seal(point, mut sealer)?
+    let state: S = unpack_state(r.state_at(point))?
+    let from = r.points[point].offset
+    let digest = r.mark(from)
+    if r.start + from == 0 { expect(0, digest, initial_digest(r.identity, state))? }
+    let p: Playback<G, S, E> = Playback {
+        runtime: Runtime.from_checkpoint(move scene, r.start + from, move state),
+        digest,
+        frame: Frame.new(),
+        sealer,
+        staged: [],
+        batch: r.tape.first_after(from),
+        point: next,
+    }
+    while p.runtime.tick < tick { let _ = r.advance(mut p)? }
+    p
+}
+
+@inline
+priv fn expect(tick: u64, expected: Digest, actual: Digest) fails { Error } {
+    if expected != actual { fail .Diverged { tick, expected, actual } }
+}
+
+pub fn Recording.advance<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
+    r: Recording<S, C>,
+    mut p: Playback<G, S, E>,
+) -> bool fails { Error } {
+    if p.runtime.tick == r.end() { return false }
+    let tick = p.runtime.tick + 1
+    let offset = tick - r.start
+    let batch = p.batch
+    let commands = r.tape.next(mut batch, offset)
+    let state = staged(p.runtime, commands, mut p.staged) catch { stop => fail .Halted { tick, reason: stop.reason } }
+    let digest = p.frame.link(p.digest, tick, commands, state, p.staged.view_of())
+    expect(tick, r.mark(offset), digest)?
+    if p.point < r.points.len() && r.points[p.point].offset == offset {
+        if p.sealer.seal(tick, digest, p.frame.state_bytes()) != r.points[p.point].seal {
+            fail .BadFile("inconsistent checkpoint")
+        }
+        p.point += 1
+    }
+    p.batch = batch
+    p.digest = digest
+    commit(mut p.runtime, move state, mut p.staged)
+    true
+}
+
+pub fn Recording.replay<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
+    r: Recording<S, C>,
+    move scene: Scene<G>,
+    from: u64,
+    through: u64,
+) -> Runtime<G, S, E> fails { Error } {
+    if through < from || through > r.end() { fail .OutsideRecording(through) }
+    let p: Playback<G, S, E> = r.seek(move scene, from)?
+    while p.runtime.tick < through { let _ = r.advance(mut p)? }
+    p.runtime
+}
+
+pub fn Recording.verify<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
+    r: Recording<S, C>,
+    move scene: Scene<G>,
+) -> Runtime<G, S, E> fails { Error } {
+    r.replay(move scene, r.start, r.end())?
+}
+
+pub struct Playback<G, S, E> {
+    priv runtime: Runtime<G, S, E>
+    priv digest: Digest
+    priv frame: Frame
+    priv sealer: Sealer
+    priv staged: Vec<E>
+    priv batch: u64
+    priv point: u64
+}
+
+@inline
+pub fn Playback.runtime<G, S, E>(p: Playback<G, S, E>) -> view Runtime<G, S, E> { p.runtime }
+
+@inline
+pub fn Playback.digest<G, S, E>(p: Playback<G, S, E>) -> Digest { p.digest }

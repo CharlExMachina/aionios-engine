@@ -1,0 +1,291 @@
+namespace aion.metal
+
+pub linear struct Library {
+    priv raw: aion.objc.Retained<MTLLibrary>
+    priv owner: u64
+}
+
+pub linear struct Sampler {
+    priv raw: aion.objc.Retained<MTLSamplerState>
+    priv owner: u64
+}
+
+pub linear struct RenderPipeline {
+    priv raw: aion.objc.Retained<MTLRenderPipelineState>
+    priv depth_state: aion.objc.Retained<MTLDepthStencilState>
+    priv owner: u64
+    priv target: Target
+    priv cull_back: bool
+    priv vertex: Stage
+    priv fragment: Stage
+}
+
+pub linear struct ComputePipeline {
+    priv raw: aion.objc.Retained<MTLComputePipelineState>
+    priv owner: u64
+    priv threads: u64
+    priv stage: Stage
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wrap { Repeat, Clamp }
+
+@derive(Copy, Eq, Show)
+pub enum Blend { Normal, Premultiplied }
+
+@derive(Copy, Eq, Show)
+pub enum DepthTest { Ignore, Less, LessEqual }
+
+pub struct Recipe {
+    pub library: view Library
+    pub vertex: str
+    pub fragment: str
+    pub format: Format
+    pub blend: Option<Blend> = .None
+    pub depth: Option<DepthTest> = .None
+    pub samples: u32 = 1
+    pub cull_back: bool = false
+    pub streams: [Stream]
+}
+
+const RELAXED: u64 = 1
+const REFLECT: u64 = 3
+const ONE: u64 = 1
+const SOURCE_ALPHA: u64 = 4
+const ONE_MINUS_SOURCE_ALPHA: u64 = 5
+const LESS: u64 = 1
+const LESS_EQUAL: u64 = 3
+const ALWAYS: u64 = 7
+const LINEAR_FILTER: u64 = 1
+const LINEAR_MIPS: u64 = 2
+const CLAMP_TO_EDGE: u64 = 0
+const REPEAT: u64 = 2
+const LOD_LIMIT: f32 = 32.0
+const BUFFER_BINDING: u64 = 0
+const TEXTURE_BINDING: u64 = 2
+const SAMPLER_BINDING: u64 = 3
+const READ_ONLY: u64 = 0
+
+pub fn Gpu.library(gpu: Gpu, source: str) -> Library needs { Live } fails { Error } {
+    let options = Mtl.new_descriptor(Mtl.compile_options_class())
+    defer options.release()
+    Mtl.set_math_mode(options.borrow(), RELAXED)
+    let msl = string(source)
+    defer msl.release()
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Mtl.new_library(gpu.device.borrow(), msl.borrow(), options.borrow(), mut error) else {
+            fail Error { text: "MSL rejected: ${reason(error)}" }
+        }
+        Library { raw, owner: gpu.id }
+    }
+}
+
+pub fn Library.release(move library: Library) needs { Live } {
+    let Library { raw, .. } = library
+    raw.release()
+}
+
+pub fn Gpu.sampler(gpu: Gpu, wrap: Wrap, anisotropy: u32) -> Sampler needs { Live } fails { Error } {
+    let descriptor = Mtl.new_descriptor(Mtl.sampler_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    let mode = match wrap { .Repeat => REPEAT, .Clamp => CLAMP_TO_EDGE }
+    Mtl.set_wrap_s(d, mode)
+    Mtl.set_wrap_t(d, mode)
+    Mtl.set_min_filter(d, LINEAR_FILTER)
+    Mtl.set_mag_filter(d, LINEAR_FILTER)
+    Mtl.set_mip_filter(d, LINEAR_MIPS)
+    Mtl.set_lod_limit(d, LOD_LIMIT)
+    Mtl.set_anisotropy(d, std.num.min(std.num.max(anisotropy, 1), 16).to_u64())
+    let .Some(raw) = Mtl.new_sampler(gpu.device.borrow(), d) else {
+        fail Error { text: "Metal refused a sampler" }
+    }
+    Sampler { raw, owner: gpu.id }
+}
+
+pub fn Sampler.release(move sampler: Sampler) needs { Live } {
+    let Sampler { raw, .. } = sampler
+    raw.release()
+}
+
+pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { Live } fails { Error } {
+    gpu.owns(recipe.library.owner)?
+    if recipe.samples != 1 && recipe.samples != 4 { fail Error { text: "${recipe.samples} samples" } }
+    if recipe.format.is_depth() { fail not_a_color(recipe.format) }
+    let library = recipe.library.raw.borrow()
+    let vertex = function(library, recipe.vertex)?
+    defer vertex.release()
+    let fragment = function(library, recipe.fragment)?
+    defer fragment.release()
+    let descriptor = Mtl.new_descriptor(Mtl.render_pipeline_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    Mtl.set_vertex_function(d, vertex.borrow())
+    Mtl.set_fragment_function(d, fragment.borrow())
+    Mtl.set_raster_samples(d, recipe.samples.to_u64())
+    let depth_state = gpu.depth_state(recipe.depth)?
+    errdefer depth_state.release()
+    aion.objc.pooled() {
+        let color = Mtl.attachment_at(Mtl.colors(d), 0)
+        Mtl.set_color_format(color, recipe.format.native())
+        if recipe.blend is .Some(blend) {
+            Mtl.set_blending(color, true)
+            Mtl.set_source_rgb(color, match blend { .Normal => SOURCE_ALPHA, .Premultiplied => ONE })
+            Mtl.set_dest_rgb(color, ONE_MINUS_SOURCE_ALPHA)
+            Mtl.set_source_alpha(color, ONE)
+            Mtl.set_dest_alpha(color, ONE_MINUS_SOURCE_ALPHA)
+        }
+        if recipe.depth is .Some(_) { Mtl.set_depth_format(d, Format.Depth32Float.native()) }
+        let reflection: Option<aion.objc.Ref<Reflection>> = .None
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Mtl.new_render_pipeline(gpu.device.borrow(), d, REFLECT, mut reflection, mut error) else {
+            fail Error { text: "pipeline ${recipe.vertex}/${recipe.fragment} rejected: ${reason(error)}" }
+        }
+        errdefer raw.release()
+        let .Some(seen) = reflection else { fail Error { text: "Metal returned no pipeline reflection" } }
+        RenderPipeline {
+            raw
+            depth_state
+            owner: gpu.id
+            target: Target {
+                format: recipe.format
+                width: 0
+                height: 0
+                samples: recipe.samples
+                depth: recipe.depth is .Some(_)
+            }
+            cull_back: recipe.cull_back
+            vertex: Stage.reflect(Mtl.vertex_bindings(seen), recipe.streams, "vertex function ${recipe.vertex}: ")?
+            fragment: Stage.reflect(Mtl.fragment_bindings(seen), [], "fragment function ${recipe.fragment}: ")?
+        }
+    }
+}
+
+pub fn RenderPipeline.reads(pipeline: RenderPipeline, slot: Slot) -> (bool, bool) {
+    let bit = 1u32 << slot.to_u32()
+    (pipeline.vertex.buffers & bit != 0, pipeline.fragment.buffers & bit != 0)
+}
+
+pub fn RenderPipeline.release(move pipeline: RenderPipeline) needs { Live } {
+    let RenderPipeline { raw, depth_state, .. } = pipeline
+    raw.release()
+    depth_state.release()
+}
+
+pub fn Gpu.compute_pipeline(
+    gpu: Gpu,
+    library: Library,
+    name: str,
+    per_thread: [Slot],
+) -> ComputePipeline needs { Live } fails { Error } {
+    gpu.owns(library.owner)?
+    let kernel = function(library.raw.borrow(), name)?
+    defer kernel.release()
+    let descriptor = Mtl.new_descriptor(Mtl.compute_pipeline_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    Mtl.set_compute_function(d, kernel.borrow())
+    aion.objc.pooled() {
+        let reflection: Option<aion.objc.Ref<Reflection>> = .None
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Mtl.new_compute_pipeline(gpu.device.borrow(), d, REFLECT, mut reflection, mut error) else {
+            fail Error { text: "kernel ${name} rejected: ${reason(error)}" }
+        }
+        errdefer raw.release()
+        let .Some(seen) = reflection else { fail Error { text: "Metal returned no kernel reflection" } }
+        let stage = Stage.reflect(Mtl.compute_bindings(seen), [], "kernel ${name}: ")?
+        for slot in per_thread { stage.stream(slot, .Thread, "kernel ${name}: ")? }
+        ComputePipeline { threads: Mtl.threads_per_group(raw.borrow()), raw, owner: gpu.id, stage }
+    }
+}
+
+pub fn ComputePipeline.release(move pipeline: ComputePipeline) needs { Live } {
+    let ComputePipeline { raw, .. } = pipeline
+    raw.release()
+}
+
+fn RenderPipeline.fits(pipeline: RenderPipeline, target: Target) -> bool {
+    let p = pipeline.target
+    p.format == target.format && p.samples == target.samples && p.depth == target.depth
+}
+
+fn function(
+    library: aion.objc.Ref<MTLLibrary>,
+    name: str,
+) -> aion.objc.Retained<MTLFunction> needs { Live } fails { Error } {
+    let wanted = string(name)
+    defer wanted.release()
+    let .Some(found) = Mtl.new_function(library, wanted.borrow()) else {
+        fail Error { text: "MSL library has no function ${name}" }
+    }
+    found
+}
+
+fn Gpu.depth_state(gpu: Gpu, rule: Option<DepthTest>) -> aion.objc.Retained<MTLDepthStencilState> needs {
+    Live,
+} fails { Error } {
+    let descriptor = Mtl.new_descriptor(Mtl.depth_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    if rule is .Some(depth) {
+        Mtl.set_compare(d, match depth { .Ignore => ALWAYS, .Less => LESS, .LessEqual => LESS_EQUAL })
+        Mtl.set_depth_write(d, depth != DepthTest.Ignore)
+    }
+    let .Some(state) = Mtl.new_depth_state(gpu.device.borrow(), d) else {
+        fail Error { text: "Metal refused a depth state" }
+    }
+    state
+}
+
+fn Stage.reflect(
+    bindings: aion.objc.Ref<NSArray>,
+    streams: [Stream],
+    function: str,
+) -> Stage needs { Live } fails { Error } {
+    let stage = Stage {}
+    for i in 0..Mtl.count(bindings) {
+        let binding = Mtl.binding_at(bindings, i)
+        if !Mtl.binding_used(binding) { continue }
+        let slot = Mtl.binding_index(binding)
+        let kind = Mtl.binding_type(binding)
+        if kind == BUFFER_BINDING {
+            if slot >= SLOTS { fail refused(function, "buffer ", binding, "") }
+            stage.buffers = stage.buffers | (1u32 << slot.to_u32())
+            stage.needs_of[slot] = Need {
+                size: Mtl.binding_size(binding).to_u32()
+                align: std.num.max(Mtl.binding_alignment(binding), 4).to_u16()
+            }
+        } else if kind == TEXTURE_BINDING {
+            if slot >= SLOTS || Mtl.binding_texture_type(binding) != FLAT || Mtl.binding_is_depth(binding)
+                || Mtl.binding_array_length(binding) != 1 || Mtl.binding_access(binding) != READ_ONLY {
+                fail refused(
+                    function, "texture ", binding, ": only read-only single-sample color 2D textures bind",
+                )
+            }
+            stage.textures = stage.textures | (1u32 << slot.to_u32())
+        } else if kind == SAMPLER_BINDING {
+            if slot >= SAMPLERS { fail refused(function, "sampler ", binding, "") }
+            stage.samplers = stage.samplers | (1u32 << slot.to_u32())
+        } else {
+            fail refused(function, "", binding, " is a binding kind this API does not bind")
+        }
+    }
+    for stream in streams {
+        stage.stream(stream.slot, match stream.rate { .Vertex => Per.Vertex, .Instance => Per.Instance }, function)?
+    }
+    stage
+}
+
+fn Stage.stream(mut stage: Stage, slot: Slot, per: Per, function: str) fails { Error } {
+    if stage.buffers & (1u32 << slot.to_u32()) == 0 {
+        fail Error { text: "${function}stream slot ${slot.to_u32()} is not a buffer the function reads" }
+    }
+    let i: u64 = slot
+    stage.needs_of[i].per = per
+}
+
+fn refused(function: str, kind: str, binding: aion.objc.Ref<MTLBinding>, rule: str) -> Error needs { Live } {
+    let name = text(Mtl.binding_name(binding))
+    Error { text: "${function}${kind}${name} at index ${Mtl.binding_index(binding)}${rule}" }
+}

@@ -1,0 +1,227 @@
+namespace aion.fatal
+
+const LOGS: str = "Library/Logs/Die"
+const EXE: str = "Die.app/Contents/MacOS/die"
+const REPORT: str = "$CAUSE$CAUSED\n\nCaused by:\n    No such file or directory (os error 2)\n"
+const PRINTED: str = "Error: printed by a game that then ends well\n"
+const KILLED: u8 = 9
+const TERMINATED: u8 = 15
+
+@derive(Copy, Eq, Show)
+enum Form { Production, Development }
+
+struct Ran { pid: u32, status: std.sys.Exit, stdout: str, stderr: str }
+
+struct Setting { mode: str, stderr: std.sys.Stream, environment: Vec<str> }
+
+linear struct Home { scratch: Scratch, binary: str, exe: str }
+
+linear struct Game { child: std.sys.IoChild, said: std.bytes.Bytes }
+
+struct Listed { pid: u32, parent: u32, state: str, command: str }
+
+bundle Running = { Kernel, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+fn Form.entry(form: Form) -> str {
+    match form { .Production => "aion.fatal_die.main", .Development => "aion.fatal_die.debug.main" }
+}
+
+fn Form.name(form: Form) -> str { match form { .Production => "production", .Development => "dev" } }
+
+fn done(program: str, words: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    for word in words { std.sys.arg(mut command, word) }
+    let ended = std.sys.Process.run_status(command)?
+    if ended.status == .Code(0) { ended.stdout } else { "$program: ${ended.stderr}" }
+}
+
+fn Home.new(name: str, form: Form) -> Home needs { Running, std.test.Asserts } fails {
+    std.sys.IoError,
+    std.Malformed,
+    aion.helper.Refused,
+} {
+    let built = aion.helper.built(form.entry())?
+    let scratch = Scratch.new(name)?
+    errdefer scratch.close()
+    let binary = scratch.at("die")
+    let _ = std.sys.Fs.copy_file(built, binary)?
+    let exe = scratch.at(EXE)
+    std.sys.Fs.make_dir_all(scratch.at("Die.app/Contents/MacOS"))?
+    std.sys.Fs.make_dir_all(scratch.at("tmp"))?
+    let _ = std.sys.Fs.copy_file(binary, exe)?
+    Home { scratch, binary, exe }
+}
+
+fn Home.close(move home: Home) needs { std.sys.Fs } {
+    let Home { scratch, binary: _, exe: _ } = home
+    scratch.close()
+}
+
+fn Home.describe(home: Home) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = home.scratch.put("Die.app/Contents/Info.plist", "<plist/>")?
+}
+
+fn unheard(mode: str) -> Setting { Setting { mode: mode.clone(), stderr: .Null, environment: [] } }
+
+fn heard(mode: str) -> Setting { Setting { mode: mode.clone(), stderr: .Capture, environment: [] } }
+
+fn Home.shell(home: Home, script: str, words: Vec<str>, stderr: std.sys.Stream) -> Game needs { Running } fails {
+    std.sys.IoError,
+} {
+    let given: Vec<str> = ["-c", script.clone()]
+    for word in words { given.push(word.clone()) }
+    home.open("/bin/sh", given, stderr, [])?
+}
+
+fn Home.open(
+    home: Home,
+    program: str,
+    words: Vec<str>,
+    stderr: std.sys.Stream,
+    environment: Vec<str>,
+) -> Game needs { Running } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    for word in words { std.sys.arg(mut command, word) }
+    let own: Vec<str> = ["HOME=${home.scratch.root}", "TMPDIR=${home.scratch.at("tmp")}"]
+    for entry in environment { own.push(entry.clone()) }
+    command.env = .Some(own)
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: stderr.clone()
+        own_group: false
+        reset_sigpipe: false
+    }
+    Game { child: std.sys.spawn_io(command, options)?, said: std.bytes.Bytes.new() }
+}
+
+fn Home.start(home: Home, exe: str, setting: Setting) -> Game needs { Running } fails { std.sys.IoError } {
+    home.open(exe, setting.mode.split(" "), setting.stderr, setting.environment)?
+}
+
+fn Home.run(home: Home, exe: str, setting: Setting) -> Ran needs { Running } fails { std.sys.IoError } {
+    home.start(exe, setting)?.released()?
+}
+
+fn Game.pid(game: Game) -> u32 { game.child.pid() }
+
+fn Game.hears(mut game: Game, end: str) -> bool fails { std.sys.IoError } {
+    while !game.said.view_of().ends_with(end) { if game.child.read_stdout_some(mut game.said)? == 0 { return false } }
+    true
+}
+
+fn Game.held(mut game: Game) -> bool fails { std.sys.IoError } { game.hears("waiting\n")? }
+
+fn kill(pid: u32, signal: u8) needs { std.sys.Process } fails { std.os.Errno } {
+    std.sys.Process.kill(pid.to_u64(), signal.to_i32())?
+}
+
+fn Game.guarded(mut game: Game, home: Home) -> Exit needs { Running, std.test.Asserts } fails {
+    std.sys.IoError, std.os.Errno,
+} {
+    assert game.held()?
+    Exit.of(home.watcher()?)?
+}
+
+fn Game.abandon(move game: Game) needs { std.sys.Process } {
+    let Game { child, said: _ } = game
+    child.abort()
+}
+
+fn Game.finished(move game: Game) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let warned = std.bytes.Bytes.new()
+    {
+        errdefer game.abandon()
+        while game.child.read_stdout_some(mut game.said)? > 0 {}
+        while game.child.read_stderr_some(mut warned)? > 0 {}
+    }
+    let Game { child, said } = game
+    let pid = child.pid()
+    let status = child.close_exit()?
+    Ran { pid, status, stdout: text_in(said), stderr: text_in(warned) }
+}
+
+fn text_in(bytes: std.bytes.Bytes) -> str { std.sys.decode_utf8_lossy(std.slice.to_vec(bytes.view_of())) }
+
+fn Game.released(move game: Game) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    game.child.close_stdin()
+    game.finished()?
+}
+
+fn Home.logs(home: Home) -> Vec<str> needs { std.sys.Fs } {
+    let names: Option<Vec<str>> = try names_in(home.scratch.at(LOGS))
+    names ?? []
+}
+
+fn Home.log_of(home: Home, pid: u32) -> Option<str> needs { std.sys.Fs } {
+    let own = home.logs().filter { name => name.starts_with("run-") && name.ends_with("-$pid.log") }
+    if own.len() != 1 { return .None }
+    let log: Option<str> = try std.sys.Fs.read_text(home.scratch.at("$LOGS/${own[0]}"))
+    log
+}
+
+fn Home.body_of(home: Home, pid: u32) -> str needs { std.sys.Fs } {
+    let halves = (home.log_of(pid) ?? "").splitn("\n\n", 2)
+    if halves.len() == 2 { halves[1].clone() } else { "no log of $pid among ${std.text.join(home.logs(), ", ")}" }
+}
+
+fn processes() -> Vec<Listed> needs { std.sys.Process } fails { std.sys.IoError } {
+    let listed: Vec<Listed> = []
+    for line in done("/bin/ps", ["-axww", "-o", "pid=,ppid=,stat=,command="])?.split("\n") {
+        let words = line.split(" ").filter { word => word != "" }
+        if words.len() < 4 { continue }
+        let .Some(pid) = pid_named(words[0]) else { continue }
+        let .Some(parent) = pid_named(words[1]) else { continue }
+        let command = std.text.join(words[3..].to_vec(), " ")
+        listed.push(Listed { pid, parent, state: words[2].clone(), command })
+    }
+    listed
+}
+
+fn children(pid: u32) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    processes()?.filter { listed => listed.parent == pid }.len()
+}
+
+fn Home.guardians(home: Home) -> Vec<Listed> needs { std.sys.Process } fails { std.sys.IoError } {
+    processes()?.filter { listed => listed.command == home.exe }
+}
+
+fn Home.watcher(home: Home) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let found = home.guardians()?.filter { listed => listed.parent == 1 }
+    if found.len() == 1 { found[0].pid } else { 0 }
+}
+
+fn end_now(pid: u32) needs { Kernel, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.os.Errno } {
+    let exit = Exit.of(pid)?
+    defer exit.close()
+    kill(pid, KILLED)?
+    assert Ending.of(exit.wait()?) == .Signal(KILLED.to_i32())
+}
+
+fn streams(pid: u32) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let listed = done("/usr/sbin/lsof", ["-a", "-p", "$pid", "-d", "0-2", "-Fn"])?
+    [line[1..].clone() for line in listed.split("\n") if line.starts_with("n")]
+}
+
+fn environment_of(pid: u32) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    done("/bin/ps", ["-E", "-ww", "-o", "command=", "-p", "$pid"])?.replace("\n", " ").split(" ")
+}
+
+fn check_header(log: str, form: Form) needs { std.test.Asserts } {
+    check_lines(log, form, "Die", "~/Die.app/Contents/MacOS/die")
+    let lines = log.split("\n")
+    assert lines[5].contains("Mac")
+    assert lines[6].starts_with("macos: ") && is_digit(lines[6].byte(7))
+}
+
+fn check_lines(log: str, form: Form, app: str, exe: str) needs { std.test.Asserts } {
+    let lines = log.split("\n")
+    assert lines.len() > 8
+    assert lines[..5].to_vec() == [
+        "aionios-fatal 1", "app: $app", "executable: $exe", "build: ${form.name()}",
+        "engine: fatal-die",
+    ]
+    assert lines[5].starts_with("machine: ")
+    assert lines[7].starts_with("started: ") && lines[7].len() == 29 && lines[7].ends_with("Z")
+    assert lines[8] == ""
+}

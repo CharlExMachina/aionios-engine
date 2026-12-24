@@ -1,0 +1,154 @@
+namespace aion.mac
+
+fn screen(current: f64, potential: f64) -> Option<ScreenEdr> {
+    .Some(ScreenEdr { current, potential, reference: 1.0, name: .None })
+}
+
+fn reads_standard(output: Output, reason: str) -> bool {
+    let report = output.report()
+    !output.is_edr() && output.format() == .Bgra8Unorm && output.color_space() == .Srgb
+        && output.signal() == .Standard && output.peak_relative == 1.0 && output.reason == reason
+        && report.signal == .Sdr && report.paper_nits == 1.0 && report.output is .None
+}
+
+const DEFAULTS: aion.present.Preferences = aion.present.Preferences { hdr: true, paper_nits: 203.0, peak_nits: 1000.0 }
+
+test "EDR headroom selects an extended linear float drawable" {
+    let output = Output.negotiate(screen(2.0, 4.0), DEFAULTS)
+    assert output.format() == .Rgba16Float && output.color_space() == .ExtendedLinearSrgb
+    assert output.signal() == .Extended { peak: 4.0 }
+    assert output.headroom == Headroom { current: .Some(2.0), potential: .Some(4.0), reference: .Some(1.0) }
+    assert output.reason == "EDR potential 4.000x, current 2.000x, shoulder to 4.000x of 203 cd/m² white"
+    let report = output.report()
+    assert report.signal == .ExtendedLinear && report.headroom == .Some(4.0) && report.paper_nits == 203.0
+    assert Output.negotiate(screen(8.0, 8.0), DEFAULTS).peak_relative == 1000.0 / 203.0
+}
+
+test "each reason for SDR is reported in words" {
+    let off = aion.present.Preferences { hdr: false, ..DEFAULTS }
+    let dark = aion.present.Preferences { paper_nits: 0.0, ..DEFAULTS }
+    let blank = ScreenEdr { current: std.f64.NAN, potential: std.f64.INFINITY, reference: 0.0, name: .None }
+    assert reads_standard(Output.negotiate(screen(4.0, 4.0), off), "HDR disabled by option")
+    assert reads_standard(Output.negotiate(.None, DEFAULTS), "display reports no EDR headroom")
+    let unknown = Output.negotiate(.Some(blank), DEFAULTS)
+    assert reads_standard(unknown, "display reports no EDR headroom")
+    assert unknown.headroom == Headroom.default()
+    assert reads_standard(
+        Output.negotiate(screen(1.0, 1.0), DEFAULTS),
+        "display headroom 1.000x: this screen cannot show values above reference white",
+    )
+    assert reads_standard(Output.negotiate(screen(4.0, 4.0), dark), "invalid paper/peak configuration")
+}
+
+test "a surface carries the output at a drawable size" {
+    let edr = Output.negotiate(screen(4.0, 4.0), DEFAULTS)
+    assert edr.surface(1, 9)? == aion.metal.Surface {
+        width: 1, height: 9, format: .Rgba16Float, edr: true, color_space: "kCGColorSpaceExtendedLinearSRGB"
+    }
+    let sdr = Output.negotiate(.None, DEFAULTS)
+    assert sdr.surface(5, 16384)? == aion.metal.Surface {
+        width: 5, height: 16384, format: .Bgra8Unorm, edr: false, color_space: "kCGColorSpaceSRGB"
+    }
+    for (width, height) in [(0u32, 9u32), (5, 0), (16385, 1), (1, 16385)] {
+        let refused = try {
+            let _ = edr.surface(width, height)?
+            ""
+        } catch { size => size.message() }
+        assert refused == "drawable size ${width}x${height} outside 1..=16384"
+    }
+}
+
+test "the EDR target keeps values up to white and rolls off below the peak" {
+    let target = Output.negotiate(screen(3.0, 3.0), DEFAULTS).target()
+    for v in [0.0f64, 0.18, 0.5, 1.0] {
+        let shown = target.encode([v, v * 0.5, v * 0.25])
+        assert (shown[0] - v).abs() < 1e-12 && (shown[1] - v * 0.5).abs() < 1e-12
+    }
+    let last = 1.0f64
+    for i in 1..200 {
+        let v = 1.0 + i.to_f64() * 0.25
+        let shown = target.encode([v, v * 0.42, 0.1])
+        assert shown[0] > last && shown[0] < 3.0
+        assert (shown[1] / shown[0] - 0.42).abs() < 1e-12
+        last = shown[0]
+    }
+    assert target.encode([std.f64.NAN, -1.0, 0.5])[0] == 0.0
+}
+
+bundle Painting = { Rig, aion.shade.Shaders }
+
+fn half_grey(mut gpu: aion.metal.Gpu, size: (u32, u32)) -> aion.metal.Texture needs { Painting } fails { aion.metal.Error } {
+    painted(mut gpu, size) { i => if i % 4 == 3 { 0x3c00 } else { 0x3800 } }?
+}
+
+fn painted(
+    mut gpu: aion.metal.Gpu,
+    size: (u32, u32),
+    half: fn(u64) -> u16,
+) -> aion.metal.Texture needs { Painting } fails { aion.metal.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity(size.0.to_u64() * size.1.to_u64() * 8)
+    for i in 0..size.0.to_u64() * size.1.to_u64() * 4 {
+        let value = half(i)
+        pixels.push((value & 0xff).to_u8())
+        pixels.push((value >> 8).to_u8())
+    }
+    let shape = aion.metal.Shape { width: size.0, height: size.1, format: .Rgba16Float }
+    gpu.upload(shape) { mut upload => upload.rows(0, 0, pixels)? }?
+}
+
+fn largest_error(shown: [[f32; 4]], wanted: [f64; 3]) -> f64 {
+    let worst = 0.0f64
+    for pixel in shown {
+        for c in 0..3 { worst = worst.max((pixel[c].to_f64() - wanted[c]).abs()) }
+        worst = worst.max((pixel[3].to_f64() - 1.0).abs())
+    }
+    worst
+}
+
+fn show_half_grey(
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+    hdr: bool,
+) -> f64 needs { Painting } fails { aion.metal.Error, DrawableSize } {
+    let output = Output.negotiate(window.screen_edr(), aion.present.Preferences { hdr, ..DEFAULTS })
+    let (width, height) = window.pixels()
+    window.configure(gpu, output.surface(width, height)?)
+    let state = window.layer_state()
+    assert state.wants_edr == output.is_edr()
+    assert state.pixel_format == if output.is_edr() { 115 } else { 80 }
+    assert state.colorspace == .Some(output.color_space().quartz().clone())
+    let scene = half_grey(mut gpu, (width, height))?
+    defer scene.release()
+    let pass = gpu.present_pass(output.format(), output.signal(), .None)?
+    defer pass.release()
+    let worst = 1.0f64
+    match move window.acquire(mut gpu)? {
+        .Occluded => {}
+        .Ready(canvas) => {
+            {
+                errdefer window.put_back(canvas)
+                let _ = gpu.encode() { mut encoder =>
+                    pass.draw(mut encoder, canvas.target(), scene, .None, .None)?
+                }?
+                worst = largest_error(gpu.read(canvas.target())?, output.target().encode([0.5; 3]))
+            }
+            gpu.wait(window.present(mut gpu, canvas)?)?
+        }
+    }
+    worst
+}
+
+@target(os: "macos")
+test "a drawable shows the scene through each negotiated output" {
+    provide { std.sys.SystemFs } {
+        let shaders = aion.bake.read(["pkg/shaders"])?
+        provide { Rigged, std.sys.MemFs, std.sys.Env.Test, aion.shade.Shaders.Source(shaders) } {
+            assert_session_is_visible()
+            let gpu = aion.metal.Gpu.open()?
+            defer gpu.close()
+            let window = open_stage("aion.mac output", gpu)?
+            defer window.close()
+            for hdr in [true, false] { assert show_half_grey(mut window, mut gpu, hdr)? < 2.0 / 255.0 }
+        }
+    }
+}

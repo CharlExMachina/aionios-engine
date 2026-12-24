@@ -1,0 +1,174 @@
+namespace aion.inspect
+
+const PRINTED: [(f64, str); 11] = [
+    (0.0, "0"),
+    (1.0, "1"),
+    (0.25, "0.25"),
+    (100.5, "100.5"),
+    (0.0001, "0.0001"),
+    (0.0000001, "0.0000001"),
+    (0.00000015, "0.00000015"),
+    (123456789012345680.0, "123456789012345680"),
+    (1e16, "10000000000000000"),
+    (1.5e22, "15000000000000000000000"),
+    (12345678.9, "12345678.9"),
+]
+
+fn row(pixels: [[f32; 3]]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let samples: Vec<f32> = []
+    for pixel in pixels { aion.inspect.scene.put(mut samples, pixel) }
+    aion.raster.exr.encode(pixels.len().to_u32(), 1, 3, samples)
+}
+
+fn report(pixels: [[f32; 3]], move config: aion.inspect.hdr.Config) -> aion.inspect.hdr.Report needs { std.tasks.Tasks } fails { Refusal } {
+    let file = row(pixels)
+    let analysis = aion.inspect.hdr.analyze(open(file, "row")?, move config)?
+    analysis.report.clone()
+}
+
+fn compared(reference: [u8], candidate: [u8], mask: Option<[u8]>, previous: Option<[u8]>) -> aion.inspect.gi.Report needs { std.tasks.Tasks } fails { Refusal } {
+    let comparison = aion.inspect.gi.compare(
+        open(reference, "reference")?,
+        open(candidate, "candidate")?,
+        if mask is .Some(file) { .Some(open(file, "mask")?) } else { .None },
+        if previous is .Some(file) { .Some(open(file, "previous")?) } else { .None },
+        0.1,
+    )?
+    comparison.report.clone()
+}
+
+fn display(pixels: [u8]) -> Vec<u8> { aion.raster.png.encode((pixels.len() / 4).to_u32(), 1, 4, pixels) }
+
+fn shapes(reference: [u8], candidate: [u8]) -> aion.inspect.compare.Report needs { std.tasks.Tasks } fails { Refusal } {
+    let comparison = aion.inspect.compare.compare(open(display(reference), "reference")?, open(display(candidate), "candidate")?)?
+    comparison.report.clone()
+}
+
+test "a gate prints a number in full, without an exponent" { for (value, text) in PRINTED { assert plain(value) == text } }
+
+test "a single channel maximum is not a blown white pixel" {
+    provide { std.tasks.PoolTasks } {
+        let config = aion.inspect.hdr.Config.new(.Srgb)
+        config.probes = [[0, 0], [1, 0]]
+        let file = aion.raster.png.encode(3, 1, 3, [255u8, 136, 51, 255, 250, 188, 255, 255, 255])
+        let analysis = aion.inspect.hdr.analyze(open(file, "row")?, move config)?
+        let found: view aion.inspect.hdr.Report = analysis.report
+        assert found.units == "relative"
+        assert found.at_ceiling == [3, 1, 1]
+        assert found.at_ceiling_all == 1
+        assert (found.probes[1].luminance / found.probes[0].luminance - 2.385).abs() < 0.002
+        assert found.brightest.xy == [2, 0]
+        assert found.histogram.fold(0u64) { sum, count => sum + count } == 3
+    }
+}
+
+test "absolute peak, channel, gamut and invalid values are distinct" {
+    provide { std.tasks.PoolTasks } {
+        let pixels: [[f32; 3]; 5] = [[0.0, 0.0, 0.0], [1100.0, 0.0, 0.0], [1400.0, 1400.0, 1400.0], [-5.0, 100.0, 20.0], [std.f32.NAN, 0.0, 0.0]]
+        let found = report(pixels, aion.inspect.hdr.Config.new(.Linear2020))?
+        assert found.units == "signal_cd_m2"
+        assert found.invalid == 1
+        assert found.negative == 1
+        assert found.above_peak_rgb == 2
+        assert found.above_peak_y == 1
+        assert found.gamut_709_p3_2020_outside == [2, 0, 1, 1]
+        assert found.brightest.xy == [2, 0]
+        let config = aion.inspect.hdr.Config.new(.Srgb)
+        config.roi = .Some([std.u32.MAX, 0, 2, 1])
+        assert (try report(pixels, move config)) == .Err(refuse("invalid region of interest"))
+        assert (try report([[1.1, 1.1, 1.1]], aion.inspect.hdr.Config.new(.Pq2020))) == .Err(refuse("capture has no finite valid pixels"))
+    }
+}
+
+test "a PQ ramp is monotonic in linear light" {
+    provide { std.tasks.PoolTasks } {
+        let pixels: Vec<[f32; 3]> = []
+        let config = aion.inspect.hdr.Config.new(.Pq2020)
+        for x in 0u32..1024 {
+            let code = x.to_f32() / 1023.0
+            pixels.push([code, code, code])
+            config.probes.push([x, 0])
+        }
+        let found = report(pixels, move config)?
+        for i in 1..found.probes.len() { assert found.probes[i - 1].luminance < found.probes[i].luminance }
+        assert (found.max_y - 10_000.0).abs() < 0.000001
+        assert found.above_peak_y == 254
+    }
+}
+
+test "RGB error catches hue shifts and the mask limits leak detection" {
+    provide { std.tasks.PoolTasks } {
+        let base = row([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
+        let bad = row([[0.1, 0.1, 0.1], [0.4, 1.0, 1.0], [0.7, 0.7, 0.7]])
+        let mask = aion.raster.png.encode(3, 1, 1, [255u8, 0, 0])
+        let found = compared(base, bad, .Some(mask), .Some(base))?
+        assert found.guarded_pixels == 1
+        assert found.leak_xy == .Some([0, 0])
+        assert ((found.max_leak_y ?? 0.0) - 0.1).abs() < 0.0000001
+        assert found.worst_xy == [2, 0]
+        assert found.temporal_rmse == .Some(found.rgb_rmse)
+        assert (try compared(base, bad, .Some(aion.raster.png.encode(3, 1, 1, [0u8, 0, 0])), .None)) == .Err(refuse("light-leak guard mask contains no valid active pixels"))
+        assert (try compared(base, row([[0.0, 0.0, 0.0]]), .None, .None)) == .Err(refuse("reference and candidate dimensions must match"))
+        let equal = compared(base, base, .None, .None)?
+        assert equal.relative_rmse == .Some(0.0)
+        assert equal.max_leak_y == .None
+    }
+}
+
+test "light bounces in the open room and never in the sealed compartment" {
+    provide { std.tasks.PoolTasks } {
+        let (guarded, lit, bounced): (u64, u64, u64) = (0, 0, 0)
+        aion.inspect.scene.render(64, 64, 7) { band =>
+            for pixel in band {
+                let black = pixel.direct == [0.0, 0.0, 0.0]
+                if pixel.guard {
+                    guarded += 1
+                    if !black || pixel.indirect != [0.0, 0.0, 0.0] { lit += 1 }
+                }
+                if black && pixel.indirect[0].max(pixel.indirect[1]).max(pixel.indirect[2]) > 0.05 { bounced += 1 }
+            }
+        }?
+        assert guarded > 100
+        assert lit == 0
+        assert bounced > 0
+    }
+}
+
+test "a ray starting one micron beside the divider cannot see the emitter" {
+    let seam = aion.inspect.scene.Hits {
+        found: aion.inspect.scene.ALL,
+        emitter: aion.inspect.scene.ALL ^ aion.inspect.scene.ALL,
+        at: aion.inspect.scene.Rays.splat([0.760001, 0.0, 0.0]),
+        normal: aion.inspect.scene.Rays.splat([0.0, 1.0, 0.0]),
+        albedo: aion.inspect.scene.Rays.splat(aion.inspect.scene.GREY),
+        distance: aion.inspect.scene.ZERO,
+    }
+    let half = std.simd.f32x8.splat(0.5)
+    assert aion.inspect.scene.light(seam, half, half).lane(3) == [0.0, 0.0, 0.0]
+}
+
+test "the peak pixel and the peak frame average can occur in different frames" {
+    provide { std.tasks.PoolTasks } {
+        let analyzer = aion.inspect.sequence.Analyzer.new(.Linear2020, 1000.0)?
+        analyzer.push("blue", open(row([[0.0, 0.0, 0.0], [0.0, 0.0, 1200.0]]), "blue")?)?
+        analyzer.push("white", open(row([[700.0, 700.0, 700.0], [700.0, 700.0, 700.0]]), "white")?)?
+        let (found, _) = aion.inspect.sequence.Analyzer.finish(move analyzer)?
+        assert found.max_rgb == aion.inspect.sequence.Peak { value: 1200.0, frame: 0 }
+        assert found.max_average_max_rgb == aion.inspect.sequence.Peak { value: 700.0, frame: 1 }
+        assert found.max_y.frame == 1
+        assert found.over_peak_samples == 1
+    }
+}
+
+test "coverage and color cannot hide each other" {
+    provide { std.tasks.PoolTasks } {
+        let before: [u8; 12] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0]
+        let after: [u8; 12] = [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 255]
+        let found = shapes(before, after)?
+        assert (found.missing, found.added, found.common) == (1, 1, 1)
+        assert found.silhouette_error == 2.0 / 3.0
+        assert (found.max_de00 - 100.0).abs() < 0.001
+        assert shapes(before, before)?.max_de00 == 0.0
+        assert (try shapes(before, [0u8; 12])) == .Err(refuse("no overlapping visible pixels"))
+    }
+}

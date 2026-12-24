@@ -3,8 +3,8 @@
 Run the analyzer on a saved frame without launching an editor. A successful command exits 0. A failed quality threshold exits 1 and retains the images and JSON. Invalid arguments, unreadable files and missing valid data exit 2. Never interpret a missing check as a pass. Use a fresh directory and check the process status.
 
 ```sh
-cargo build --locked --release -p aion-inspect
-inspect=target/release/aion-inspect
+blood build pkg/inspect --release --lto thin -o target/aion-inspect
+inspect=target/aion-inspect
 out=artifacts/chamber
 "$inspect" lab "$out" --size 320 --reference-spp 2048 --candidate-spp 128
 "$inspect" hdr "$out/display-2020.exr" "$out/signal" --encoding linear2020 \
@@ -18,11 +18,11 @@ The thresholds above are example policies for this room. Every project must decl
 
 ## Choosing and testing output
 
-Keep lighting in a floating-point target until the final transform. Offscreen tests request [`View::hdr`](../crates/aion-color/src/output.rs) explicitly without making a claim about the monitor; the platform host picks the view for a surface.
+Keep lighting in a floating-point target until the final transform. Offscreen tests ask for [`View.hdr`](../pkg/color/output.blood) explicitly and make no claim about the monitor. The platform host picks the view for a surface.
 
 `View` transforms resolved, linear Rec.709 values. For artwork calibrated to SDR, the transform treats 1 as paper white and preserves linear values through that point. Above it, a shared RGB gain compresses highlights toward the selected peak. PQ converts primaries to Rec.2020 and limits components to the target range. scRGB retains negative values for downstream gamut handling. SDR preserves the original sRGB appearance and clips excess highlights. This calibration is a starting point for painted materials. Other content may need a different rendering transform before the display conversion.
 
-For web presentation, [the extended display helper](../crates/aion-color/web/output.mjs) probes a WebGPU RGBA16F canvas in [extended mode](https://developer.chrome.com/blog/new-in-webgpu-129#hdr_support_with_canvas_tone_mapping_mode). Feed it bottom-up, linear Rec.709 float pixels. It prefers a [linear sRGB canvas](https://developer.chrome.com/blog/new-in-webgpu-155-156). The extended sRGB alternative applies the transfer function itself. It tests the final surface with a 3× highlight and two midtones before binding the result to a viewer. The game host also checks display support, respects user controls and re-evaluates on mode or device change. A physical brightness reading requires an instrument.
+The [web player](WebOutput.md) probes a WebGPU RGBA16F canvas in [extended mode](https://developer.chrome.com/blog/new-in-webgpu-129#hdr_support_with_canvas_tone_mapping_mode) with a 3× highlight and two midtones before it shows a frame there. It prefers a [linear sRGB canvas](https://developer.chrome.com/blog/new-in-webgpu-155-156) and applies the transfer function itself on one that takes only extended sRGB. A physical brightness reading requires an instrument.
 
 [Movie capture](Capture.md#hdr-output-and-measurement) measures the decoded 10-bit signal across the full take. Use its per-frame index and brightest frame to choose which original linear captures to diagnose.
 
@@ -30,19 +30,19 @@ The display host must handle encoding exactly once. A GPU that can render floati
 
 ### Reference functions
 
-`aion-color` holds CPU reference functions for display, capture and inspection. The simulation never uses them.
+`aion.color` holds CPU reference functions for display, capture and inspection. The simulation never uses them.
 
 - `to_srgb` and `from_srgb` follow IEC 61966-2-1. The linear segment extends below zero so negative diagnostic values survive a round trip.
 - `from_pq` is the BT.2100 PQ EOTF in cd/m². It returns NaN for a code outside `[0,1]`, infinities included, so a malformed signal never passes a check. `to_pq` does the same for light outside 0–10,000 cd/m².
 - The Rec.709, P3 and Rec.2020 matrices share a D65 white. `gamut_2020` names the smallest of the three triangles that contains a Rec.2020 colour and allows for matrix round-off at the primaries. Brightness limits are a separate check.
-- `output::Signal::Srgb` is encoded sRGB, meant for a plain UNORM attachment so nothing encodes twice. `Signal::Pq2020` is full-range PQ with Rec.2020 primaries. `Signal::ScRgb` is linear Rec.709 with 1.0 at 80 cd/m².
-- `View::SDR` keeps SDR code values unchanged up to 1. Its levels are relative, since the nits of an SDR display are unknown. `View::hdr` rejects an sRGB signal, a paper white below 1, a peak above 10,000 cd/m², non-finite levels and any peak that is not above paper white after narrowing to `f32`, so a GPU shoulder never divides by zero.
+- `Signal.Srgb` is encoded sRGB, meant for a plain UNORM attachment so nothing encodes twice. `Signal.Pq2020` is full-range PQ with Rec.2020 primaries. `Signal.ScRgb` is linear Rec.709 with 1.0 at 80 cd/m².
+- `View.SDR` keeps SDR code values unchanged up to 1. Its levels are relative, because the nits of an SDR display are unknown. `View.hdr` returns `.None` for an sRGB signal, a paper white below 1, a peak above 10,000 cd/m², non-finite levels and any peak that is not above paper white after narrowing to `f32`, so a GPU shoulder never divides by zero.
 - `video` converts to BT.2100 non-constant-luminance Y′CbCr, ten-bit limited range, D65. Chroma is averaged over each 2×2 cell in nonlinear code space before quantization, for centered 4:2:0. Decoding keeps the overshoot that legal-range PQ can produce at chroma edges. The mastering target is a creative choice, independent of the display's brightness.
 - `difference` computes D65 CIELAB and CIEDE2000 with unit weights for matched SDR images. Both inputs are encoded sRGB in `[0,1]` with the same white; no D50 or chromatic adaptation is applied. Hue angles are in degrees, including the discontinuity at 180°. HDR signals are compared in their original luminance domain instead.
 
 ## Capture contract
 
-Declare the encoding explicitly. Linear modes and GI require floating-point RGB OpenEXR. PQ accepts 16-bit RGB PNG or float EXR. Use 8- or 16-bit RGB PNG for sRGB. The tools reject ordinary screenshots labeled as HDR. For light measurements alpha is ignored. Supply composited or separate opaque passes, with no premultiplication left to undo. The reader does not inspect ICC profiles or infer a transfer function. JPEG, video-range PQ and HLG need external decoding first.
+Declare the encoding explicitly. Linear modes and GI require floating-point RGB OpenEXR. PQ accepts 16-bit RGB PNG or float EXR. Use 8- or 16-bit RGB PNG for sRGB. The tools reject ordinary screenshots labeled as HDR. For light measurements alpha is ignored. Supply composited or separate opaque passes, with no premultiplication left to undo. The reader does not inspect ICC profiles or infer a transfer function. JPEG, video-range PQ and HLG need external decoding first. An OpenEXR file is one flat part of scan lines or tiles in half, float or integer samples, stored raw or compressed with RLE, ZIPS or ZIP. Export PIZ, PXR24, B44 and DWA files as ZIP first. An image is at most 16,384 pixels on a side and 36 million pixels in all.
 
 | Encoding | Input values | Measurement |
 | --- | --- | --- |
@@ -70,7 +70,7 @@ Use `--roi x,y,width,height` and repeat `--probe x,y` for individual pixels. The
     --frame "$out/display-2020.exr" --frame "$out/over-peak.exr" --max-over 0
 ```
 
-This deliberately fails on the second frame. Each entry in `result.json` records the two brightest pixel locations, for Y and for the largest RGB component. The summary identifies the frame of each maximum, the highest mean Y, the highest mean of per-pixel maximum RGB, and the largest absolute change in mean Y. Frame numbers start at zero in command order. `peak-envelope.png` plots the maximum component at each pixel over time, normalized to peak. The analyzer keeps a running map, one input frame and compact statistics for each input.
+This deliberately fails on the second frame. Each entry in `result.json` records the two brightest pixel locations, for Y and for the largest RGB component. The summary identifies the frame of each maximum, the highest mean Y, the highest mean of per-pixel maximum RGB, and the largest absolute change in mean Y. Frame numbers start at zero in command order. `peak-envelope.png` plots the maximum component at each pixel over time, normalized to peak. The analyzer keeps the running map, 64 decoded rows of the current frame and compact statistics for each input.
 
 Use `--max-frame-average` to bound the mean of per-pixel maximum RGB and `--max-mean-step` to check adjacent mean Y changes. Large changes can be legitimate at a cut. Declare cut boundaries outside this test. The measurements describe the supplied frames and units. They cannot certify metadata for unseen frames or establish photosensitivity safety.
 
@@ -101,9 +101,15 @@ The normalized RGB error is the square root of total squared component differenc
 
 ## Reproduce the acceptance tests
 
-`cargo test --locked -p aion-inspect --test lighting` runs both positive and negative controls, including a single over-peak pixel and an injected light leak, and checks that each rejection exits 1 and the mislabeled SDR capture exits 2. It needs only a CPU and is part of `cargo test --locked --workspace`.
+`blood test pkg/inspect` runs both positive and negative controls, including a single over-peak pixel and an injected light leak, and checks that each bad frame fails its gate and the mislabeled SDR capture is refused as bad input. It needs only a CPU and writes to a file system in memory. Each command's files are held to a digest, so a change to any report, image or EXR sample fails the test. The tracer adds samples in a fixed order and calls no platform math library, so every machine is held to the same digests.
 
 This suite can validate a signal in GPU memory. To certify output, also verify the surface format, OS color space and metadata, monitor transitions, reference-white settings, power and peak headroom. Use calibrated physical instrumentation to measure what the panel emits. Test SDR fallback separately. No pixel metric here certifies those stages.
+
+## Reading and writing images
+
+`pkg/raster` holds the image code. `Frame.open` checks a PNG or OpenEXR file against size limits. `Frame.rgb`, `Frame.rgba` and `Frame.luma` then fill the rows a caller asks for, so a tool never holds a whole frame in floating point. An OpenEXR file stays compressed until a row needs it, and a PNG is inflated once at its own bit depth. `png.Encoder` takes rows as they are drawn and `exr.encode` writes 64×64 RLE tiles in increasing order.
+
+Each command reads 64 rows, measures them in parallel and adds the results row by row in scan order. Sums of floating-point values therefore do not depend on the number of cores.
 
 ## References
 

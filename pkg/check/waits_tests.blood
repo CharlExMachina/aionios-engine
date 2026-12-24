@@ -1,0 +1,118 @@
+namespace aion.check
+
+priv fn body(code: str) -> str { "namespace a\nfn f() {\n$code\n}\n" }
+
+test "C13 a call that waits for time to pass is found" {
+    let p = "pkg/core/a.blood"
+    for code in [
+        "std.sys.Clock.sleep(d)",
+        "Clock.sleep_until(at)",
+        "std.tasks.sleep_ms(5)",
+        "scope.with_timeout(d, { () => g() })",
+        "rx.recv_timeout(d)?",
+        "rx.recv_deadline(at)?",
+        "std.sys.park_timeout(d)",
+        "Task.timeout(d, t)",
+        "layer.set_timeout(true)",
+        "socket.set_timeout(0.5)",
+        "g(Options { timeout: 5000 })",
+        "g(Options { timeout_ms: 0x10 })",
+        "g(Options { timeout: Duration.seconds(5) })",
+    ] {
+        assert "$code: ${flaws(.Engine, p, body("    $code"))?}" == "$code: C13:3"
+        assert flaws(.Game, p, body("    $code"))? == ""
+    }
+    assert flaws(.Engine, "pkg/core/a_tests.blood", "namespace a\ntest \"a\" {\n    Clock.sleep(d)\n}\n")? == "C13:3"
+    let selector = whole("dateWithTime|IntervalSinceNow:")
+    assert flaws(.Engine, "pkg/metal/a.blood", body("    g(\"$selector\")"))? == "C13:3"
+    assert flaws(.Game, "pkg/metal/a.blood", body("    g(\"$selector\")"))? == ""
+}
+
+test "C13 a comparison with a clock reading is found, directly or through a local" {
+    let p = "pkg/core/a.blood"
+    for code in [
+        "    while std.time.Clock.now() < deadline { g() }",
+        "    while deadline > Clock.now() { g() }",
+        "    loop { if start.elapsed() > LIMIT { break } }",
+        "    for _ in 0..3 { assert Clock.now() <= deadline }",
+        "    loop { if t.elapsed().millis().to_u64() >= 500 { break } }",
+        "    while Clock.wall().minus(t) < d { g() }",
+        "    if start.elapsed_ns() - before > limit { return }",
+        "    if std.os.now_ns() > at { return }",
+        "    let late = t.elapsed() >= LIMIT",
+        "    if Clock.now() > s.at { return }",
+        "    let a = 1\n    let now = Clock.now()\n    let b = now >= deadline",
+    ] {
+        let line = 2 + code.split("\n").len()
+        assert "$code: ${flaws(.Engine, p, body(code))?}" == "$code: C13:$line"
+        assert flaws(.Game, p, body(code))? == ""
+    }
+    assert flaws(.Engine, p, body("    for step in steps {\n        let t = Clock.now()\n        step.run()\n        if t.elapsed() > max {\n            max = t.elapsed()\n        }\n    }"))? == "C13:6"
+    assert flaws(.Engine, p, body("    let now = Clock.now()\n    {\n        let now = 5\n        if now > 3 {}\n    }\n    if now >= deadline {}"))? == "C13:8"
+    assert flaws(.Engine, p, body("    let end = Clock.now() + LIMIT\n    let left = end - 5\n    if left < 3 { g() }"))? == "C13:5"
+}
+
+test "C13 a clock that only measures is not a wait" {
+    let p = "pkg/core/a.blood"
+    for code in [
+        "    let t = Clock.now()\n    g()\n    report(\"$${t.elapsed()} < 5\", max(best, t.elapsed()))",
+        "    let count = if enabled {\n        let t = Clock.now()\n        report(t.elapsed())\n        n\n    } else { 0 }\n    if count > 0 { g() }",
+        "    let report = Report { frames: 60, seconds: start.elapsed().seconds() }\n    if report.frames > 0 { g() }",
+        "    let t = Clock.now()\n    report(t.elapsed())\n    let t = 5\n    if t > 3 { g() }",
+        "    let all: Vec<Duration> = [start.elapsed()]\n    if all.len() > 0 { g() }",
+        "    let boxed = Box<Duration>.new(start.elapsed())",
+        "    let shifted = 1 << 3\n    let f: fn(u64) -> u64 = { x => x }",
+        "    for ready in rx { cv.wait(guard)\n    child.wait() }",
+        "    let timeout = 3\n    let sleep = s.sleep",
+        "    Mtl.set_timeout(layer, false)\n    socket.set_timeout(0)",
+        "    g(Options { timeout: 0, timeouts: [], sleep: 5 })",
+        "    if frames > 60 && s.sleep { g(\"sleep(5)\") }",
+    ] { assert "$code: ${flaws(.Engine, p, body(code))?}" == "$code: " }
+    assert flaws(.Engine, p, "namespace a\nstruct S {\n    timeout: u64\n    sleep: bool\n}\nservice Pause {\n    fn sleep(d: u64)\n}\nfn S.timeout(s: S) -> u64 { s.timeout }\n")? == ""
+}
+
+test "C13 a foreign symbol that waits is found where it is bound" {
+    let p = "pkg/metal/a.blood"
+    for symbol in WAIT_SYMBOLS {
+        assert flaws(.Engine, p, "namespace a\nextern service C {\n    fn go(n: u32) = \"$symbol\"\n}\ntest \"a\" { C.go(1) }\n")? == "C13:3"
+    }
+    assert flaws(.Engine, "pkg/metal/package.blood", "Package {\n    name: \"aion.metal\"\n    ffi: Ffi { symbols: [\"usleep\"] }\n}\n")? == "C13:3"
+    assert flaws(.Engine, p, "namespace a\nextern service C {\n    fn go(n: u32) = \"pthread_cond_wait\"\n    fn at() = \"dateWithTimeIntervalSince1970:\"\n}\ntest \"a\" { C.go(C.at()) }\n")? == ""
+}
+
+test "C13 a wait in a workflow step is found and a word that names one is not" {
+    for (code, line) in [
+        ("sleep 1", 7u32),
+        ("tool build\n          timeout 60 tool test", 8),
+        ("gtimeout 60 tool test", 7),
+        ("until curl -s localhost; do\n            sleep 1\n          done", 8),
+        ("while ! test -f done; do /bin/sleep 0.1; done", 7),
+        ("x=\"$$(sleep 1)\"", 7),
+        ("y=`timeout 5 make`", 7),
+        ("sh -c 'sleep 1'", 7),
+        ("bash -c \"timeout 5 make\"", 7),
+        ("bash -ec 'cd x && sleep 1'", 7),
+        ("eval 'sleep 1'", 7),
+        ("tool build && sleep 1", 7),
+        ("make || timeout 3 make", 7),
+        ("tool build; sleep 1", 7),
+        ("tool build & sleep 1", 7),
+        ("cat log | timeout 3 grep x", 7),
+        ("(sleep 1)", 7),
+        ("if true; then sleep 1; fi", 7),
+        ("if sleep 1; then :; fi", 7),
+        ("if a; then :; else sleep 1; fi", 7),
+        ("! sleep 1", 7),
+        ("{ sleep 1; }", 7),
+        ("LOG=1 sleep 1", 7),
+        ("tool test -- --timeout 60", 7),
+        ("tool run --test-timeout=60", 7),
+    ] {
+        assert "$code: ${flaws(.Engine, WORKFLOW, "$JOB      - run: |\n          $code\n")?}" == "$code: C13:$line"
+        assert flaws(.Game, WORKFLOW, "$JOB      - run: |\n          $code\n")? == ""
+    }
+    for step in ["sleep 5", "timeout 60 tool test", "\"sleep 5\"", "tool test -- --test-timeout 60"] {
+        assert flaws(.Engine, WORKFLOW, "$JOB      - run: $step\n")? == "C13:6"
+    }
+    assert flaws(.Engine, WORKFLOW, "$JOB      - run: |\n          echo \"no sleep here\"\n          grep timeout log.txt\n          tool test timeout\n          cat dir/timeout.txt\n          tool test &\n          wait \"$$!\"\n          read -r line\n          echo 'sleep 1'\n          bash -c 'echo no sleep'\n          tool test -- --test-threads 1\n          x=timeout\n    timeout-minutes: 10\n")? == ""
+}

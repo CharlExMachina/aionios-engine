@@ -1,0 +1,207 @@
+namespace aion.inspect.gi
+
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub dimensions: Vec<u32>
+    pub pixels: u64
+    pub invalid: u64
+    pub negative: u64
+    pub reference_mean_y: f64
+    pub candidate_mean_y: f64
+    pub signed_bias_y: f64
+    pub rgb_rmse: f64
+    pub relative_rmse: Option<f64>
+    pub mean_abs_y: f64
+    pub p95_abs_y: f64
+    pub p99_abs_y: f64
+    pub max_abs_y: f64
+    pub worst_xy: Vec<u32>
+    pub guarded_pixels: u64
+    pub max_leak_y: Option<f64>
+    pub leak_xy: Option<Vec<u32>>
+    pub temporal_rmse: Option<f64>
+    pub heat_scale: f64
+}
+
+pub struct Comparison {
+    pub report: Report
+    pub maps: Vec<aion.inspect.Map>
+}
+
+pub fn Comparison.write(comparison: Comparison, folder: str) needs { std.sys.Fs } fails { aion.inspect.Refusal } {
+    aion.inspect.save(folder, comparison.maps)?
+    let stale = std.path.join(folder, "temporal.png")
+    if comparison.report.temporal_rmse is .None && (std.sys.Fs.exists(stale) catch { e => fail aion.inspect.refuse("$e") }) { std.sys.Fs.remove(stale) catch { e => fail aion.inspect.refuse("$e") } }
+    aion.inspect.save_json(folder, "metrics.json", comparison.report)?
+}
+
+@derive(Copy)
+struct Measure {
+    reference: f64
+    candidate: f64
+    error: f64
+    energy: f64
+    square: f64
+    drift: f64
+    leak: f64
+}
+
+const INVALID: Measure = Measure { reference: 0.0, candidate: 0.0, error: std.f64.NAN, energy: 0.0, square: 0.0, drift: 0.0, leak: std.f64.NAN }
+
+struct Line {
+    measures: Vec<Measure>
+    error: Vec<u8>
+    bias: Vec<u8>
+    leaks: Vec<u8>
+    temporal: Vec<u8>
+    negative: u64
+}
+
+fn Line.new(width: u64) -> Line { Line { measures: Vec.filled(width, INVALID), error: Vec.zeroed_u8(width * 3), bias: Vec.zeroed_u8(width * 3), leaks: Vec.zeroed_u8(width * 3), temporal: Vec.zeroed_u8(width * 3), negative: 0 } }
+
+@inline
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    x * x + y * y + z * z
+}
+
+@inline
+fn finite(c: [f64; 3]) -> bool { c[0].is_finite() && c[1].is_finite() && c[2].is_finite() }
+
+fn Line.measure(mut line: Line, reference: [f32], candidate: [f32], previous: [f32], mask: [u8], scale: f64) {
+    line.negative = 0
+    for x in 0..line.measures.len() {
+        let r = aion.inspect.wide(reference[3 * x..3 * x + 3])
+        let c = aion.inspect.wide(candidate[3 * x..3 * x + 3])
+        let p = aion.inspect.wide(previous[3 * x..3 * x + 3])
+        aion.inspect.paint(mut line.leaks, x, [0, 0, 0])
+        if !finite(r) || !finite(c) || !finite(p) {
+            line.measures[x] = INVALID
+            aion.inspect.paint(mut line.error, x, aion.inspect.INVALID)
+            aion.inspect.paint(mut line.bias, x, aion.inspect.INVALID)
+            aion.inspect.paint(mut line.leaks, x, aion.inspect.INVALID)
+            aion.inspect.paint(mut line.temporal, x, aion.inspect.INVALID)
+            continue
+        }
+        if c[0] < 0.0 || c[1] < 0.0 || c[2] < 0.0 { line.negative += 1 }
+        let (before, after) = (aion.color.y709(r), aion.color.y709(c))
+        let residual = after - before
+        let part = Measure { reference: before, candidate: after, error: residual.abs(), energy: distance(r, [0.0, 0.0, 0.0]), square: distance(r, c), drift: distance(p, c), leak: std.f64.NAN }
+        aion.inspect.paint(mut line.temporal, x, aion.inspect.heat((part.drift / 3.0).sqrt() / scale))
+        if mask.len() > 0 && mask[x] >= 128 {
+            part.leak = residual.max(0.0)
+            aion.inspect.paint(mut line.leaks, x, aion.inspect.heat(part.leak / scale))
+        }
+        aion.inspect.paint(mut line.error, x, aion.inspect.heat((part.square / 3.0).sqrt() / scale))
+        aion.inspect.paint(mut line.bias, x, aion.inspect.mix([12, 16, 29], if residual > 0.0 { [255, 120, 34] } else { [66, 175, 246] }, part.error / scale))
+        line.measures[x] = part
+    }
+}
+
+fn same(a: aion.raster.Frame, b: aion.raster.Frame) -> bool { a.width == b.width && a.height == b.height }
+
+pub fn compare(reference: aion.raster.Frame, candidate: aion.raster.Frame, mask: Option<aion.raster.Frame>, previous: Option<aion.raster.Frame>, scale: f64) -> Comparison needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    if !same(reference, candidate) { fail aion.inspect.refuse("reference and candidate dimensions must match") }
+    if mask is .Some(m) && !same(reference, m) { fail aion.inspect.refuse("mask dimensions differ") }
+    if previous is .Some(p) && !same(reference, p) { fail aion.inspect.refuse("previous frame dimensions differ") }
+    if !(scale.is_finite() && scale > 0.0) { fail aion.inspect.refuse("error heat scale must be positive") }
+    let (width, height) = (reference.width, reference.height)
+    let across = width.to_u64()
+    let pixels = across * height.to_u64()
+    let (left, right, past) = (aion.inspect.Band.default(), aion.inspect.Band.default(), aion.inspect.Band.default())
+    let scratch = aion.raster.Scratch.default()
+    let guard: Vec<u8> = []
+    let lines: Vec<Line> = []
+    for _ in 0..std.num.min(aion.inspect.BAND, height) { lines.push(Line.new(across)) }
+    let names = ["error", "bias", "leaks", "temporal"]
+    let encoders: Vec<aion.raster.png.Encoder> = []
+    for _ in 0u32..(if previous is .Some(_) { 4 } else { 3 }) { encoders.push(aion.raster.png.Encoder.new(width, height, 3)) }
+    let errors: Vec<f64> = Vec.with_capacity(pixels)
+    let total = Measure { reference: 0.0, candidate: 0.0, error: 0.0, energy: 0.0, square: 0.0, drift: 0.0, leak: 0.0 }
+    let negative: u64 = 0
+    let guarded: u64 = 0
+    let worst: (f64, [u32; 2]) = (-1.0, [0, 0])
+    let leak: Option<(f64, [u32; 2])> = .None
+    let first: u32 = 0
+    while first < height {
+        let count = std.num.min(aion.inspect.BAND, height - first).to_u64()
+        let before = left.load(reference, first)?
+        let after = right.load(candidate, first)?
+        let earlier: [f32] = match previous {
+            .Some(p) => past.load(p, first)?
+            .None => after
+        }
+        if mask is .Some(m) {
+            guard.resize_u8(count * across, 0)
+            m.luma(first, mut scratch, mut guard) catch { e => fail aion.inspect.refuse(e.reason()) }
+        }
+        std.tasks.par_for_chunks_mut(mut lines[0..count], 1) { i, mut line =>
+            let from = i * across * 3
+            let to = from + across * 3
+            let row: [u8] = if guard.len() > 0 { guard[i * across..(i + 1) * across] } else { guard }
+            line[0].measure(before[from..to], after[from..to], earlier[from..to], row, scale)
+        }
+        let done: [Line] = lines[0..count]
+        std.tasks.par_for_chunks_mut(mut encoders[0..], 1) { map, mut encoder =>
+            for line in done {
+                encoder[0].push(match map {
+                    0 => line.error
+                    1 => line.bias
+                    2 => line.leaks
+                    _ => line.temporal
+                })
+            }
+        }
+        for i in 0..count {
+            let y = first + i.to_u32()
+            negative += done[i].negative
+            for x in 0..across {
+                let part = done[i].measures[x]
+                if part.error.is_nan() { continue }
+                total.reference += part.reference
+                total.candidate += part.candidate
+                total.error += part.error
+                total.energy += part.energy
+                total.square += part.square
+                total.drift += part.drift
+                errors.push(part.error)
+                if part.error > worst.0 { worst = (part.error, [x.to_u32(), y]) }
+                if part.leak.is_nan() { continue }
+                guarded += 1
+                let least = if leak is .Some(found) { found.0 } else { -1.0 }
+                if part.leak > least { leak = .Some((part.leak, [x.to_u32(), y])) }
+            }
+        }
+        first += count.to_u32()
+    }
+    if mask is .Some(_) && guarded == 0 { fail aion.inspect.refuse("light-leak guard mask contains no valid active pixels") }
+    if errors.is_empty() { fail aion.inspect.refuse("no valid comparison pixels") }
+    let n = errors.len().to_f64()
+    let ranked = aion.inspect.percentiles(mut errors, [0.95, 0.99])
+    let maps: Vec<aion.inspect.Map> = []
+    for encoder in move encoders { maps.push(aion.inspect.Map { name: names[maps.len()].clone(), file: aion.raster.png.Encoder.finish(move encoder) }) }
+    Comparison {
+        report: Report {
+            dimensions: [width, height].to_vec(),
+            pixels,
+            invalid: pixels - errors.len(),
+            negative,
+            reference_mean_y: total.reference / n,
+            candidate_mean_y: total.candidate / n,
+            signed_bias_y: (total.candidate - total.reference) / n,
+            rgb_rmse: (total.square / (3.0 * n)).sqrt(),
+            relative_rmse: if total.energy > 0.0 { .Some((total.square / total.energy).sqrt()) } else { .None },
+            mean_abs_y: total.error / n,
+            p95_abs_y: ranked[0],
+            p99_abs_y: ranked[1],
+            max_abs_y: worst.0,
+            worst_xy: worst.1.to_vec(),
+            guarded_pixels: guarded,
+            max_leak_y: if leak is .Some(found) { .Some(found.0) } else { .None },
+            leak_xy: if leak is .Some(found) { .Some(found.1.to_vec()) } else { .None },
+            temporal_rmse: if previous is .Some(_) { .Some((total.drift / (3.0 * n)).sqrt()) } else { .None },
+            heat_scale: scale,
+        },
+        maps,
+    }
+}

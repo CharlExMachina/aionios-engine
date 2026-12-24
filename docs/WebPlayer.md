@@ -1,40 +1,104 @@
 # Browser player
 
-A game supplies one ordinary Rust type that implements [aion_scene::Player](../crates/aion-scene/src/lib.rs) and `Default`. The engine owns the [Wasm boundary](Wasm.md), browser code, renderer and packaging. The game keeps its simulation, input mapping, camera, assets, poses and HUD content. No browser crate, JavaScript, HTML, Wasm or platform-specific conditional belongs in the game's source tree.
+The engine plays a game in a browser with the same scenes, controls, sounds and art as in a window. It owns the page, the [Wasm boundary](Wasm.md), the renderer and the packaging. [A game](Game.md) holds no browser package, no page and no case for a browser.
 
 ## Build
 
-Install the Rust target with `rustup target add wasm32-unknown-unknown`. Add a `web` entry under `modules` in the project's `aionios.json`. The package's `scene` feature should enable `aion-scene` from the same engine revision as the project.
+Run `aionios build --web` in the project. It prints the folder of a static site. The default is under `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`. `--out DIR` writes elsewhere, outside the project. `--dev` builds the development library with the [debug label](Build.md#browser).
 
-```json
-{
-  "appId": "canopy",
-  "title": "Canopy",
-  "manifest": "platform/Cargo.toml",
-  "package": "canopy-platform",
-  "feature": "scene",
-  "entry": "canopy_platform::scene::Player"
-}
+Serve the folder over HTTP or HTTPS, with `player.mjs` served as JavaScript. Every address in the page is relative, and the page contacts nothing but its own folder. Its icon is part of the page, so no browser looks for one at the root of the server.
+
+[aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
+
+The site is made beside its destination: `index.html`, `style.css`, `player.mjs`, `game.wasm` and the project's files, each under its last name. The page's head asks for the module and the game's `files` at once, so they load side by side. The files of [a look](Game.md#a-look-of-the-games-own) are only named there. The module fetches them when the browser can draw the look. [The checker](Check.md) reads the module's imports and exports, looks for development strings and looks for comments. It also refuses a site whose page or script lacks [the fatal path](Fatal.md#guard). Only a site that passes is put in place, and it is exchanged with the old one in one step, so a visitor never sees half a site. A folder that holds anything the packager did not write, or another game's site, is refused and left alone.
+
+The package's `open` makes the stage and the player, and `aion.web.open` takes them with the game's [wishes](Game.md#wishes-and-answers). The player may be linear, so it can own files. The engine gives it back whenever the page ends: a frame that failed, a scene that refused to open, a browser that lost what the page needs.
+
+## A page
+
+[page.blood](../pkg/web/page.blood) turns browser events into the calls of `aion.scene.Player`. It works out of one animation callback and one box of state.
+
+- **Ask.** The page opens WebGL and asks what it can do before it fetches a file. The answer decides whether the files of a look are fetched and what `files.draws_look()` says.
+- **Load.** The files arrive, the game makes its stage and the player opens, the images are decoded by the browser and go to the GPU. No decoded copy stays in memory.
+- **Start.** The clock starts after the GPU has finished the first frame.
+- **Play.** `update` gets each key, touch and controller change with its time, then the time of the callback. `frame` prepares one tick for the size of the view. A frame that changes nothing is not drawn, and a steady frame allocates nothing.
+- **Leave.** A hidden page, a stage scrolled out of view, a lost focus and an open settings window stop the callback and release what is held. Coming back starts the clock again at that moment.
+- **Lost graphics.** The page seals a recovery tick, uploads everything again, waits for one full frame of that epoch and offers Resume. A frame from before cannot resume play, and a pause the player chose stays. When recovery is used up, the page says so and stops. That is no crash: the session stays open for inspection, and there is no log. A browser whose graphics process has just ended can refuse a shader without a word before it announces the loss. The page counts that as the loss, so it says what happened and recovers the same way. A refusal with words is a broken shader and stops the page with them.
+
+`?scene=docks` in the address opens a scene, and the settings window has a menu of them. A scene that shares the art of the one before keeps it on the GPU.
+
+Models carry an instance number. Two copies of one mesh in a frame need different numbers, and each keeps its own deformation from frame to frame. Send every deformed range when a copy appears, comes back or is asked for in full.
+
+The page shows the engine's text as HTML, so it refuses assets that carry a text mask.
+
+[renderer.blood](../pkg/web/renderer.blood) draws a plain scene and [a look](Look.md) into a target of its own with four samples, and resolves it onto the canvas. The canvas itself has no depth and no antialiasing, so nothing is held twice. [state.blood](../pkg/web/state.blood) remembers the program, buffers, pictures and rules that the context holds and leaves out every call that would change nothing.
+
+A picture that is drawn smaller than it is takes its color from smaller copies of itself. [levels.blood](../pkg/web/levels.blood) draws them with the shader that the Mac uses, once before the first frame that needs them. The browser's own `generateMipmap` rounds in another way, which made a scene a little darker than on the Mac. While a copy is drawn, the texture shows the shader only the copy above it. ANGLE on Vulkan, which Chromium also draws with in software, gives black copies otherwise.
+
+[Extended output](WebOutput.md) goes to a second canvas when the display and the browser pass the test. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
+
+In a development build, a player that records offers a button that saves a [take](Capture.md#record-once) across scene changes. [record.blood](../pkg/web/record.blood) holds all of it. A development page also [times its pictures](Profiling.md#in-the-browser) on the graphics chip. Both hang on `turn_in_development` in [develop.blood](../pkg/web/develop.blood), which needs [`aion.build.Dev`](Build.md#the-dev-token). The generated package calls that function in a development build and `turn` in a production build, so a game does not choose. A service could not carry the recorder, because a service function cannot take the page's own player type. The page keeps no state for the recorder: the button is found by its `id`, and the callback that frees a downloaded take carries its handle.
+
+## When the game stops
+
+A trap, a failure that the player returns, an error of the script and memory that the browser refuses stop the page for good. The page then covers the stage in the style it has for lost graphics, and says three things:
+
+- **What happened.** `The game stopped because of an error. Reload the page to start a new run.`, or `The game could not start. Reload the page to try again.` before the first frame.
+- **Why.** The reason that the player or the script gave, `An internal error stopped the game.` for a trap, or `The browser has no memory left for the game.`
+- **Save log.** A link that downloads [the log](Fatal.md#what-each-platform-gives) as `<appId>-<start>.log`.
+
+The log is made in the page at that moment and lies in its memory until the player saves it. The page sends nothing and asks for nothing. The log names the page's address without its query, because a query can carry something about the player. A page that has stopped takes no more input, closes its settings window and turns its buttons off.
+
+The packager writes the build kind and the pinned engine revision into the page, as `data-build` and `data-engine` next to `data-app`, and the script reads them from there. A module that never loaded has a log too.
+
+A browser that ends the whole tab, because the computer has no memory or the tab hangs, shows its own page and leaves nothing of the game's.
+
+## Input
+
+A key is a `KeyboardEvent.code`. The page consumes a key only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes, and ignores its repeats. Each on-screen control captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
+
+Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
+
+The sound starts off, because a browser lets a page sound only after a press. The page's switch, and the key of the `Sound` role, turn it on and off and tell the player through `aion.scene.Player.tell` how it went. When the sound could not start, the next press tries again. Without `AudioContext` the page's button is off for good.
+
+Space and Enter on a page button that has the keyboard's focus press that button. The game does not get them, even when it uses them itself.
+
+Typed text comes from `KeyboardEvent.key`, so it follows the layout of the person's keyboard, with Shift, AltGr and Option. It reaches a game as [`Input.Text`](Player.md#typed-text), and the page consumes a letter only when the game took it.
+
+- A held key types again each time the browser repeats it.
+- A dead key types nothing: the browser calls it `Dead`. The next key types what the browser then says it means. That is the letter with its accent where the browser composes outside a text field, and the plain letter where it does not.
+- An input method, as for Chinese or Japanese, writes only into a text field. The page has none, so its keys type nothing, and a phone shows no keyboard.
+- A key with Control or Command types nothing, unless `AltGraph` is held too. Windows reports AltGr as Control and Alt together.
+
+A game with [words of its own](Look.md#words-of-the-games-own) draws its letters and buttons in the picture, and the page makes room for them:
+
+- The page's score, banner and hint leave the picture. They stay in the page for a screen reader, with the text of `Frame.hud`.
+- The tools move from the picture to the page's head. Restart and Pause show there only while the keyboard has them in focus, because the game draws its own.
+- A drawn button is pressed with a mouse, a finger or a pen: down and up on the same button counts as its key.
+- The keys of the `Sound` and `Bright` roles, and the buttons drawn for them, work the page's own switches. The game sees them in `Viewport.audible` and `Viewport.hdr`. `hdr` is true when this frame goes to [extended output](WebOutput.md).
+
+A game draws its letters in proportion to the picture. On a stage narrower than 640 or lower than 340 CSS pixels, such as a phone's, they would be too small to read or to touch. The page then keeps its own words and tools and passes `Viewport.words` as false. Turning the phone or changing the window's size changes this at once.
+
+Controllers are read once per callback, before time advances. Each of four slots reports a connection, changes and a loss. A new controller in a slot ends the old one's holds first. After the page was away, a slot must be read again before it counts. A controller without the standard layout is counted and not used, and the settings window says so, as it does when the browser gives no access.
+
+## Play a packaged game in Chromium
+
+```sh
+BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- web FOLDER CHROMIUM
 ```
 
-Run `aionios web build` in the project, or pass `--project DIR`. It prints the directory of a static site. The default location is under `$XDG_CACHE_HOME/aionios/web` or `~/.cache/aionios/web`. Use `--out DIR` for an external deployment directory. Serve that directory over HTTP or HTTPS with JavaScript modules served as JavaScript and `game.wasm` as `application/wasm`. The page uses relative URLs. It never contacts an engine service.
+[aion.game.trial](Game.md#try-all-six-programs) makes the site of [the sample](../pkg/game-sample/sample.blood) in `FOLDER`, in production and in development. It then plays both scenes in the headless Chromium at `CHROMIUM`, on a plain and on a bright display. It waits for the first frame, reads the page's words, refuses a production page with a recorder and a development page without one, presses a key, waits until the game counted it and saves a picture. It opens no port: the browser is driven over a pipe, which also hands it the site's files. An error in the page's console fails the run. So does a page that answers a display with anything but the picture it should get, and the run ends with the page's own reason. Chromium 160 on Linux cannot copy a floating-point WebGL canvas into WebGPU, so the bright display is refused there, after the plain one has passed. The trial then does the same with [the player that dies](../pkg/fatal_die_web/die.blood). Each of its scenes dies on a key: by a failure, a trap, memory that runs out and a stack overflow. A frame that comes a second late interrupts play, so the trial resumes and presses the key again until the page has stopped. The trial reads the message and the reason, clicks Save log, compares the file's lines and fails when the page asked the network for anything while it saved. A copy of the site without `game.wasm` has to say that the game could not start.
 
-[The packager](../crates/aion-web/src/package.rs) creates a small Rust library in the cache. It starts dependency resolution from the scene workspace lockfile, enables the scene feature with default features off and references the pinned engine. Builds for this checkout share a Cargo target directory and a file lock. Before publishing it checks the Wasm exports, scans for production-only build violations and checks the HTML. A failed check leaves the published directory intact. A directory containing unrelated files or another game's site is refused.
+[aion.web.driver](../pkg/web-driver/driver.blood) is the part that drives the browser, and a game can play its own site with it. `Chromium.open(site, display)` starts the browser on the folder that `aionios build --web` wrote. `expect` waits for the page's answer about a display and refuses a wrong one. `until` waits for words on the page, `until_tick` for a tick of the game and `until_restart` for a tick below the one it is given. `until_stopped` waits for a page that stopped and returns its reason, `stops_before` does the same and gives up when the page shows the given words, and `requests` counts what the page has asked for. `watch` waits for anything else that the page's HTML can tell. Every other wait fails with the page's reason when the page stops. A picture can take longer than the game lets a frame take, so a run that goes on after one may have to be resumed first. `hold`, `release` and `press` send keys, `click` clicks an element by its `id`, `picture` returns a PNG, and `save` clicks a button and returns the file that it downloads. `recorder` tells whether the page of a game that records offers its recorder, and fails when that does not fit the kind of build. `Drawing.Software` gives the same picture on every machine. `Drawing.Hardware` uses the machine's own graphics.
 
-## Open and record a scene
+The sample of [a look](Look.md#the-sample) has a page of its own, [aion.web_lantern](../pkg/web_lantern/page.blood). It draws the sample with the page's renderer, reads the light back and names every pixel that is wrong:
 
-Use the scene selector or pass `?scene=docks` in the page URL. The player opens the catalog default when no scene is requested. A switch prepares the destination with a fresh simulation and binds its assets before play resumes. A development build lets you record across switches. Stop recording to download a portable [take](Capture.md#record-once).
+```sh
+BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- lantern FOLDER CHROMIUM
+```
 
-## Drawing and input
+The trials are not part of `blood test`, because they build and need a browser. Run them after a change to the script, the page or the packager.
 
-`assets` supplies controls, images and indexed meshes. `update` receives timestamped key and controller changes, advances simulation or handles a lifecycle event. `frame` prepares the current sealed tick for a specified viewport. It can provide sprite batches before and after depth-tested models. Each model carries a transform, a joint palette and changed vertex ranges. Request a full update on first use and after rebuilding resources.
+## Tests
 
-A version 2 model carries a stable instance number. Two copies of a mesh must have different numbers in a frame. Each copy keeps its own deformation across delta frames. A full frame, absence or recovery clears that history. Supply every deformed span when a copy appears or returns.
-
-The [packet format](../crates/aion-scene/src/packet.rs) begins with a little-endian 32-bit version and 32-bit JSON length. The UTF-8 header describes the aligned binary arrays that follow. Assets have their own copied storage. A frame borrows Wasm memory until the next call. The browser binds new views after each call, including calls that grow memory.
-
-The WebGL 2 renderer draws the SDR scene. [Extended output](WebOutput.md) requires a successful WebGPU probe and a direct transfer to a separate canvas. If that path fails, SDR stays visible and the display panel explains why. The browser controls synchronization. F8 and the VSync button change the [saved request](Present.md#vsync), with Off as the default. Browser-managed delivery remains visible for either setting. Fullscreen has its own button.
-
-The driver keeps one outstanding animation callback and one dirty scene. The simulation clock starts after the first frame's GPU fence. Subsequent busy frames can defer drawing while simulation and input continue. Hiding the page cancels callbacks and releases held controls. Showing it reanchors the clock. Context loss seals a recovery tick. The driver uploads a fresh full frame for that epoch, waits for completion and then offers Resume. A stale frame cannot resume play. A prior manual pause is preserved. If recovery is exhausted the player stops rendering and reports the condition.
-
-Run `cargo test --locked -p aion-scene -p aion-web` with Node installed for the protocol, lifecycle, renderer, input and publication checks. These tests use small fixtures. The packaging command checks the actual shipped artifacts.
+`blood test pkg/web pkg/game-build pkg/web-driver pkg/web-page pkg/wasm pkg/scene` needs no browser. [A small browser written in Blood](../pkg/web/fake_tests.blood) stands behind the bridge: it has elements, promises, a WebGL context and a WebGPU device that a test can break. The packager runs against a file system in memory and a fake `blood` command.

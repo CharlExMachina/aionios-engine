@@ -1,0 +1,98 @@
+namespace aion.vulkan
+
+const ROOM: u64 = 64
+const TABLES: u64 = 16_384
+const DESTROY: u32 = 1
+const EPROTO: i32 = 71
+const AGAIN: i32 = 11
+
+@derive(Copy, Eq, Show)
+struct Proxy {
+    at: aion.vk.Address = aion.vk.Address {}
+    version: u32 = 0
+}
+
+linear struct Connection {
+    display: aion.vk.Address
+    ring: aion.vk.Address
+    interfaces: Interfaces
+    tables: aion.vk.Stack
+}
+
+fn Proxy.ask(proxy: Proxy, opcode: u32, args: [u64]) needs { Client } {
+    let _ = Client.marshal(proxy.at, opcode, aion.vk.Address {}, proxy.version, 0, args)
+}
+
+fn Proxy.create(parent: Proxy, opcode: u32, interface: Interface, args: [u64]) -> Proxy needs { Client } {
+    Proxy { at: Client.marshal(parent.at, opcode, interface.table, parent.version, 0, args), version: parent.version }
+}
+
+fn Proxy.become(proxy: Proxy, opcode: u32, interface: Interface, args: [u64]) -> Proxy needs { Client } {
+    Proxy { at: Client.marshal(proxy.at, opcode, interface.table, proxy.version, DESTROY, args), version: proxy.version }
+}
+
+fn Proxy.bind(registry: Proxy, interface: Interface, global: Global, newest: u32) -> Proxy needs { Client } {
+    let version = std.num.min(std.num.min(global.version, newest), interface.version)
+    Proxy { at: registry.at, version }.create(REGISTRY_BIND, interface, [
+        global.name.to_u64(), interface.name.raw, version.to_u64(), 0,
+    ])
+}
+
+fn Proxy.heard(proxy: Proxy, ring: aion.vk.Address, tag: u64) -> Proxy needs { Client, Raw } {
+    let _ = Client.listen(proxy.at, Raw.receiver(), ring, tag)
+    proxy
+}
+
+fn Proxy.retire(proxy: Proxy, opcode: u32, since: u32) needs { Client } {
+    if proxy.version < since { return Client.destroy(proxy.at) }
+    let _ = Client.marshal(proxy.at, opcode, aion.vk.Address {}, proxy.version, DESTROY, [])
+}
+
+fn Connection.open() -> Connection needs { Client, aion.vk.Memory } fails { Error } {
+    let display = Client.connect(aion.vk.Address {})
+    if display.raw == 0 { fail Error.Wayland("Could not find wayland compositor") }
+    let tables = aion.vk.Stack.new(TABLES)
+    let interfaces = Interfaces.new(mut tables)
+    let ring = tables.addresses([aion.vk.Address {}; 4])
+    Connection { display, ring, interfaces, tables }
+}
+
+fn Connection.close(move connection: Connection) needs { Client, Raw, aion.vk.Memory } {
+    let _ = Client.flush(connection.display) catch { std.os.Errno { .. } => 0 }
+    let Connection { display, ring, tables, .. } = connection
+    let queue = Ring {}
+    Raw.load_ring(mut queue, ring, size(RING_BYTES))
+    Client.disconnect(display)
+    Raw.release(queue.slots)
+    tables.free()
+}
+
+fn Connection.fault(connection: Connection) -> Error needs { Client, Raw } {
+    let code = Client.error(connection.display)
+    if code != EPROTO { return Error.Wayland("Io error: ${std.os.Errno { code }.message()} (os error $code)") }
+    let interface = aion.vk.Address {}
+    let id: u32 = 0
+    let reason = Client.blame(connection.display, mut interface, mut id)
+    let name: [u8; 64] = [0; 64]
+    if interface.raw != 0 {
+        let first: [u64; 1] = [0]
+        Raw.load_words(mut first, interface, size(8))
+        Raw.load_text(mut name, aion.vk.Address { raw: first[0] }, size(TEXT_BYTES))
+    }
+    Error.Wayland("Protocol error $reason on object ${terminated(name)}@$id")
+}
+
+fn Connection.flush(connection: Connection) -> bool needs { Client, Raw } fails { Error } {
+    let _ = Client.flush(connection.display) catch { std.os.Errno { code } => {
+        if code != AGAIN { fail connection.fault() }
+        return false
+    } }
+    true
+}
+
+fn Connection.read(connection: Connection) needs { Client, Raw } fails { Error } {
+    let _ = Client.read_events(connection.display) catch { std.os.Errno { code } => {
+        if code != AGAIN { fail connection.fault() }
+        return
+    } }
+}

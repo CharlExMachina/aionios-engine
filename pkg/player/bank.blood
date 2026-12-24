@@ -1,0 +1,174 @@
+namespace aion.player
+
+const SCHEME: str = "aion-scene/linear-709/1"
+const BLOCK: u64 = 65_536
+
+@derive(std.Json)
+struct Label {
+    label: str
+    code: str
+    keys: Vec<str>
+    touch: bool
+    role: Option<aion.scene.Role>
+}
+
+struct Sealer {
+    hash: std.hash.Blake3
+    held: Vec<u8>
+}
+
+fn Sealer.new() -> Sealer { Sealer { hash: std.hash.Blake3.new(), held: Vec.with_capacity(BLOCK + 128) } }
+
+fn Sealer.flush(mut s: Sealer) {
+    s.hash.update(s.held)
+    s.held.clear()
+}
+
+fn Sealer.field(mut s: Sealer, bytes: [u8]) {
+    s.length(bytes.len())
+    if bytes.len() >= BLOCK {
+        s.flush()
+        s.hash.update(bytes)
+    } else {
+        s.held.push_bytes(bytes)
+        if s.held.len() >= BLOCK { s.flush() }
+    }
+}
+
+@inline
+fn Sealer.length(mut s: Sealer, bytes: u64) {
+    s.word(bytes.to_u32())
+    s.word((bytes >> 32).to_u32())
+}
+
+@inline
+fn Sealer.word(mut s: Sealer, value: u32) {
+    let bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u32_le_slice(mut bytes, 0, value)
+    s.held.push_bytes(bytes)
+}
+
+@inline
+fn Sealer.short(mut s: Sealer, value: u32) {
+    s.length(4)
+    s.word(value)
+}
+
+fn Sealer.count(mut s: Sealer, value: u64) {
+    s.length(8)
+    s.length(value)
+}
+
+@inline
+fn Sealer.floats(mut s: Sealer, values: [f32]) { for value in values { s.short(value.to_bits()) } }
+
+@inline
+fn Sealer.quad(mut s: Sealer, bytes: [u8; 4]) {
+    s.length(4)
+    s.held.push_bytes(bytes)
+}
+
+fn Sealer.mesh(mut s: Sealer, mesh: aion.scene.Mesh) {
+    s.count(match mesh.texture { .Some(index) => index.to_u64() + 1, .None => 0 })
+    s.count(mesh.vertices.len())
+    for vertex in mesh.vertices {
+        s.floats(vertex.position)
+        s.floats(vertex.normal)
+        s.floats(vertex.uv)
+        s.quad(vertex.tint)
+        if s.held.len() >= BLOCK { s.flush() }
+    }
+    s.count(mesh.indices.len())
+    for index in mesh.indices {
+        s.short(index)
+        if s.held.len() >= BLOCK { s.flush() }
+    }
+    let .Some(skin) = mesh.skin else { return }
+    s.count(skin.joints.to_u64())
+    for influence in skin.influences {
+        s.quad(influence.joints)
+        s.floats(influence.weights)
+        if s.held.len() >= BLOCK { s.flush() }
+    }
+}
+
+fn Sealer.numbers(mut s: Sealer, values: [f32]) {
+    for value in values { s.word(value.to_bits()) }
+    if s.held.len() >= BLOCK { s.flush() }
+}
+
+fn Sealer.stream(mut s: Sealer, stream: aion.scene.Stream) {
+    s.field("${stream.cells} ${stream.live}")
+    match stream.data {
+        .U8(bytes) => s.field(bytes),
+        .F32x2(each) => {
+            s.length(stream.data.bytes())
+            for values in each { s.numbers(values) }
+        }
+        .F32x3(each) => {
+            s.length(stream.data.bytes())
+            for values in each { s.numbers(values) }
+        }
+        .F32x4(each) => {
+            s.length(stream.data.bytes())
+            for values in each { s.numbers(values) }
+        }
+        .U8x4(each) => {
+            s.length(stream.data.bytes())
+            for bytes in each {
+                s.held.push_bytes(bytes)
+                if s.held.len() >= BLOCK { s.flush() }
+            }
+        }
+    }
+}
+
+fn Sealer.paint(mut s: Sealer, paint: aion.scene.Paint) {
+    s.field("${paint.pass} ${paint.shaders} ${paint.vertex} ${paint.fragment} ${paint.depth} ${paint.blend} ${paint.cull_back}")
+    s.count(paint.lanes.len())
+    for lane in paint.lanes { s.field("$lane") }
+    s.count(paint.blocks.len())
+    for block in paint.blocks { s.field("${block.name} ${block.slot} ${block.rows}") }
+    s.count(paint.art.len())
+    for art in paint.art { s.field("${art.name} ${art.slot} ${art.from} ${art.sampler}") }
+}
+
+fn Sealer.look(mut s: Sealer, look: aion.scene.Look) {
+    for sheet in look.sheets {
+        s.field("${sheet.width} ${sheet.height} ${sheet.lanes()}")
+        s.field(sheet.bytes())
+    }
+    for picture in look.pictures { s.field("$picture") }
+    for pass in look.passes { s.field("$pass") }
+    for paint in look.paints { s.paint(paint) }
+    for stream in look.streams { s.stream(stream) }
+    for net in look.nets {
+        s.count(net.len())
+        for index in net {
+            s.short(index)
+            if s.held.len() >= BLOCK { s.flush() }
+        }
+    }
+}
+
+fn labels(controls: [aion.scene.Control]) -> str {
+    std.json.encode([Label {
+        label: control.label.clone(),
+        code: control.code.clone(),
+        keys: control.keys.clone(),
+        touch: control.touch,
+        role: control.role,
+    } for control in controls])
+}
+
+fn bank(assets: aion.scene.Assets) -> aion.core.Digest {
+    let s = Sealer.new()
+    s.field(SCHEME)
+    s.field(assets.title)
+    s.field(labels(assets.controls))
+    for texture in assets.textures { s.field(match texture { .Png(data) | .Jpeg(data) | .Webp(data) => data }) }
+    for mesh in assets.meshes { s.mesh(mesh) }
+    if assets.look is .Some(look) { s.look(look) }
+    s.flush()
+    aion.core.Digest.from_bytes(s.hash.finish())
+}

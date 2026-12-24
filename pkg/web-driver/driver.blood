@@ -1,0 +1,312 @@
+namespace aion.web.driver
+
+const ORIGIN: str = "http://localhost/"
+const FLAGS: str = "--headless --no-first-run --remote-debugging-pipe --enable-unsafe-webgpu"
+const HARDWARE: str = "--use-angle=default"
+const SOFTWARE: str = "--use-angle=swiftshader --enable-unsafe-swiftshader --use-webgpu-adapter=swiftshader"
+const CHECKING: str = "SDR · Checking extended color support."
+const LIMITS: aion.raster.Limits = aion.raster.Limits { side: 4096, pixels: 1 << 24, bytes: 1 << 26 }
+
+@derive(Copy, std.Name, std.Variants)
+pub enum Display { Plain, Bright }
+
+@derive(Copy)
+pub enum Drawing { Software, Hardware }
+
+fn Display.profile(d: Display) -> str { if d is .Bright { "scrgb-linear" } else { "srgb" } }
+
+fn Display.sign(d: Display) -> str {
+    if d is .Bright { "HDR · Extended WebGPU output with linear color transfer." } else { "SDR · The browser reports a standard dynamic range display." }
+}
+
+pub struct Chromium { pub program: str, pub profile: str, pub drawing: Drawing }
+
+pub struct Refused { pub reason: str }
+
+fn refuse(move reason: str) -> Refused { Refused { reason } }
+
+pub struct Browser {
+    priv child: std.sys.IoChild
+    priv inbox: std.bytes.Bytes
+    priv session: str
+    priv site: str
+    priv sent: u64
+    priv asked: u64
+    priv faults: Vec<str>
+    priv saves: str
+    priv saved: Vec<str>
+}
+
+priv fn mime(name: str) -> str {
+    if name.ends_with(".html") { return "text/html; charset=utf-8" }
+    if name.ends_with(".css") { return "text/css" }
+    if name.ends_with(".mjs") { return "text/javascript" }
+    if name.ends_with(".png") { "image/png" } else { "application/octet-stream" }
+}
+
+fn field(value: std.json.Value, path: str) -> str {
+    let at = value.clone()
+    for key in path.split(".") { at = at.get(key) ?? return "" }
+    at.as_str() ?? ""
+}
+
+pub fn Chromium.open(c: Chromium, site: str, display: Display) -> Browser needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("sh")
+    let drawing = if c.drawing is .Software { SOFTWARE } else { HARDWARE }
+    let line = "exec \"$$0\" $FLAGS $drawing --force-color-profile=${display.profile()} \"--user-data-dir=$$1\" 3<&0 4>&1 >/dev/null 2>&1"
+    for word in ["-c", line, c.program.clone(), c.profile.clone()] { std.sys.arg(mut command, word) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    Browser { child: move child, inbox: std.bytes.Bytes.new(), session: "", site: site.clone(), sent: 0, asked: 0, faults: [], saves: "${c.profile}/saves", saved: [] }
+}
+
+pub fn Browser.attach(mut b: Browser) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(b.saves)?
+    let _ = b.ask("Browser.setDownloadBehavior", "{\"behavior\":\"allowAndName\",\"downloadPath\":${std.json.encode(b.saves)},\"eventsEnabled\":true}")?
+    let target = field(b.ask("Target.createTarget", "{\"url\":\"about:blank\"}")?, "targetId")
+    b.session = field(b.ask("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?, "sessionId")
+    for domain in ["Page", "DOM", "Runtime", "Log", "Fetch"] { let _ = b.ask("$domain.enable", "{}")? }
+    let _ = b.ask("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")?
+}
+
+pub fn Browser.close(move b: Browser) needs { std.sys.Process } {
+    let Browser { child, .. } = b
+    (move child).abort()
+}
+
+priv fn Browser.send(mut b: Browser, method: str, params: str) fails { std.sys.IoError } {
+    b.sent += 1
+    let session = if b.session == "" { "" } else { ",\"sessionId\":\"${b.session}\"" }
+    b.child.write_all("{\"id\":${b.sent},\"method\":\"$method\",\"params\":$params$session}\0")?
+}
+
+priv fn Browser.next(mut b: Browser) -> std.json.Value fails { Refused, std.sys.IoError } {
+    loop {
+        let end = std.bytes.find_byte(b.inbox, 0, b.inbox.len(), 0)
+        if end < b.inbox.len() {
+            let message = std.json.Value.parse_bytes(b.inbox.view_of()[..end]) catch { _ => fail refuse("the browser sent a broken message") }
+            b.inbox.consume(end + 1)
+            return message
+        }
+        if b.child.read_stdout_some(mut b.inbox)? == 0 { fail refuse("the browser ended") }
+    }
+}
+
+priv fn Browser.serve(mut b: Browser, request: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = field(request, "requestId")
+    let url = field(request, "request.url")
+    let path = url.strip_prefix(ORIGIN) ?? "missing"
+    let name = path.split("?")[0].clone()
+    if name == "" { name = "index.html" }
+    let found = try std.sys.Fs.read("${b.site}/$name")
+    let answer = match found {
+        .Ok(bytes) => "\"responseCode\":200,\"responseHeaders\":[{\"name\":\"content-type\",\"value\":\"${mime(name)}\"}],\"body\":\"${std.enc.base64_str(bytes, .Standard)}\""
+        .Err(_) => "\"responseCode\":404"
+    }
+    b.send("Fetch.fulfillRequest", "{\"requestId\":\"$id\",$answer}")?
+}
+
+priv fn Browser.hear(mut b: Browser, message: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let params = message.get("params") ?? return
+    match field(message, "method") {
+        "Fetch.requestPaused" => {
+            b.asked += 1
+            b.serve(params)?
+        }
+        "Runtime.exceptionThrown" => b.faults.push(field(params, "exceptionDetails.text"))
+        "Browser.downloadProgress" => match field(params, "state") {
+            "completed" => b.saved.push(field(params, "guid"))
+            "canceled" => b.faults.push("a cancelled download")
+            _ => ()
+        }
+        "Log.entryAdded" if field(params, "entry.level") == "error" => b.faults.push(field(params, "entry.text"))
+        _ => ()
+    }
+}
+
+fn Browser.ask(mut b: Browser, method: str, params: str) -> std.json.Value needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    b.send(method, params)?
+    let id = b.sent
+    loop {
+        let message = b.next()?
+        let own = message.get_view("id") is .Some(n) && n.as_u64() is .Some(found) && found == id
+        if own { return message.get("result") ?? fail refuse("$method failed. ${message.encode()}") }
+        b.hear(message)?
+    }
+}
+
+pub fn Browser.visit(mut b: Browser, query: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let _ = b.ask("Page.navigate", "{\"url\":\"$ORIGIN$query\"}")?
+    loop {
+        let message = b.next()?
+        if field(message, "method") == "Page.domContentEventFired" { return }
+        b.hear(message)?
+    }
+}
+
+fn Browser.page(mut b: Browser) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let root = b.ask("DOM.getDocument", "{\"depth\":-1}")?.get("root") ?? fail refuse("the page has no document")
+    let node = root.get("nodeId") ?? fail refuse("the page has no document")
+    field(b.ask("DOM.getOuterHTML", "{\"nodeId\":${node.encode()}}")?, "outerHTML")
+}
+
+fn Browser.check(b: Browser) fails { Refused } {
+    if b.faults.len() > 0 { fail refuse("the page reported ${b.faults[0]}") }
+}
+
+pub fn Browser.watch(mut b: Browser, reached: |str| -> bool) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    loop {
+        let page = b.page()?
+        b.check()?
+        if reached(page) { return }
+        if stopped(page) is .Some(reason) { fail refuse("the page stopped. $reason") }
+        b.until_change()?
+    }
+}
+
+priv fn Browser.until_change(mut b: Browser) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    loop {
+        let message = b.next()?
+        b.hear(message)?
+        if field(message, "method").starts_with("DOM.") { return }
+    }
+}
+
+fn stopped(page: str) -> Option<str> {
+    let parts = std.text.split_once(page, "<p id=\"reason\">") catch { std.NotFound => return .None }
+    let said = std.text.split_once(parts.after, "<") catch { std.NotFound => return .None }
+    .Some(said.before)
+}
+
+priv fn Browser.end(mut b: Browser, page: str) -> Option<str> {
+    let reason = stopped(page)?
+    b.faults.clear()
+    .Some(reason)
+}
+
+pub fn Browser.until_stopped(mut b: Browser) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    loop {
+        if b.end(b.page()?) is .Some(reason) { return reason }
+        b.until_change()?
+    }
+}
+
+pub fn Browser.stops_before(mut b: Browser, sign: str) -> Option<str> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    loop {
+        let page = b.page()?
+        if b.end(page) is .Some(reason) { return .Some(reason) }
+        if page.contains(sign) { return .None }
+        b.until_change()?
+    }
+}
+
+pub fn Browser.until(mut b: Browser, sign: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    b.watch({ page => page.contains(sign) })?
+}
+
+fn answer(page: str) -> Option<str> {
+    let parts = std.text.split_once(page, "id=\"color\">") catch { std.NotFound => return .None }
+    let said = std.text.split_once(parts.after, "<") catch { std.NotFound => return .None }
+    if said.before == "" || said.before == CHECKING { .None } else { .Some(said.before) }
+}
+
+fn mismatch(said: str, display: Display) -> Option<str> {
+    if said == display.sign() { .None } else { .Some("the page answered the ${display.name()} display with: $said") }
+}
+
+pub fn Browser.expect(mut b: Browser, display: Display) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let said = ""
+    b.watch({ page => match answer(page) {
+        .Some(found) => { said = found; true }
+        .None => false
+    } })?
+    if mismatch(said, display) is .Some(reason) { fail refuse(reason) }
+}
+
+pub fn shown_tick(page: str) -> Option<u64> {
+    let parts = std.text.split_once(page, "data-tick=\"") catch { std.NotFound => return .None }
+    let digits = std.text.split_once(parts.after, "\"") catch { std.NotFound => return .None }
+    .Some(std.text.parse_u64(digits.before) catch { std.Malformed | std.Overflow => return .None })
+}
+
+pub fn Browser.requests(b: Browser) -> u64 { b.asked }
+
+pub fn Browser.tick(mut b: Browser) -> u64 needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    shown_tick(b.page()?) ?? fail refuse("the page has drawn no tick")
+}
+
+pub fn Browser.until_tick(mut b: Browser, goal: u64) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    b.watch({ page => shown_tick(page) is .Some(at) && at >= goal })?
+}
+
+pub fn Browser.until_restart(mut b: Browser, last: u64) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    b.watch({ page => shown_tick(page) is .Some(at) && at < last })?
+}
+
+pub fn Browser.shows(mut b: Browser, sign: str) -> bool needs { std.sys.Fs } fails { Refused, std.sys.IoError } { b.page()?.contains(sign) }
+
+pub fn Browser.recorder(mut b: Browser) -> bool needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let (dev, recorder) = (b.shows("aionios-build=dev")?, b.shows("id=\"record\"")?)
+    if dev && !recorder { fail refuse("a development page has no recorder") }
+    if recorder && !dev { fail refuse("a production page has a recorder") }
+    recorder
+}
+
+pub struct Key { pub code: str, pub text: str }
+
+priv fn Browser.key(mut b: Browser, kind: str, key: Key) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let _ = b.ask("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"code\":\"${key.code}\",\"key\":\"${key.text}\"}")?
+}
+
+pub fn Browser.hold(mut b: Browser, key: Key) needs { std.sys.Fs } fails { Refused, std.sys.IoError } { b.key("keyDown", key)? }
+
+pub fn Browser.release(mut b: Browser, key: Key) needs { std.sys.Fs } fails { Refused, std.sys.IoError } { b.key("keyUp", key)? }
+
+pub fn Browser.press(mut b: Browser, key: Key) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    b.hold(key)?
+    b.release(key)?
+}
+
+fn middle(answer: std.json.Value) -> (f64, f64) fails { std.NotFound } {
+    let corners = answer.get("quads")?.at(0)?
+    let sums: [f64; 2] = [0.0; 2]
+    for i in 0u64..8 {
+        let .Some(corner) = corners.at(i)?.as_f64() else { fail std.NotFound {} }
+        sums[i % 2] += corner
+    }
+    (sums[0] / 4.0, sums[1] / 4.0)
+}
+
+pub fn Browser.click(mut b: Browser, id: str) needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let root = b.ask("DOM.getDocument", "{\"depth\":-1}")?.get("root") ?? fail refuse("the page has no document")
+    let node = root.get("nodeId") ?? fail refuse("the page has no document")
+    let found = b.ask("DOM.querySelector", "{\"nodeId\":${node.encode()},\"selector\":\"#$id\"}")?.get("nodeId") ?? fail refuse("the page has no $id")
+    let quads = b.ask("DOM.getContentQuads", "{\"nodeId\":${found.encode()}}")?
+    let (x, y) = middle(quads) catch { std.NotFound => fail refuse("the page does not show $id") }
+    for kind in ["mousePressed", "mouseReleased"] {
+        let _ = b.ask("Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"clickCount\":1}")?
+    }
+}
+
+pub fn Browser.save(mut b: Browser, id: str) -> Vec<u8> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    b.click(id)?
+    loop {
+        b.check()?
+        if (try b.saved.pop()) is .Ok(name) { return std.sys.Fs.read("${b.saves}/$name")? }
+        let message = b.next()?
+        b.hear(message)?
+    }
+}
+
+pub fn Browser.picture(mut b: Browser) -> Vec<u8> needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let shot = field(b.ask("Page.captureScreenshot", "{\"format\":\"png\"}")?, "data")
+    std.enc.base64_decode_vec(shot, .Standard) catch { _ => fail refuse("the browser sent a broken picture") }
+}
+
+pub fn colors(picture: [u8]) -> u64 needs { std.tasks.Tasks } fails { Refused } {
+    let frame = aion.raster.Frame.open(picture, LIMITS) catch { e => fail refuse("the browser sent a broken picture. ${e.reason()}") }
+    let pixels: Vec<u8> = Vec.filled(frame.width.to_u64() * frame.height.to_u64() * 4, 0)
+    frame.rgba(0, mut pixels)
+    let seen: Set<u32> = Set.new()
+    for at in 0..pixels.len() / 4 { seen.insert(std.bytes.load_u32_le(pixels, 4 * at)) }
+    seen.len()
+}

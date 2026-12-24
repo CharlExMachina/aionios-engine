@@ -1,0 +1,173 @@
+namespace aion.mac
+
+@derive(Copy) pub struct QuitListener {}
+@derive(Copy) @repr(C) pub struct SignalType { priv opaque: u64 }
+
+@derive(Copy)
+@repr(C)
+struct SignalAction { handler: u64, mask: u32, flags: i32 }
+
+const SIGINT: i32 = 2
+const SIGTERM: i32 = 15
+const SA_RESETHAND: i32 = 4
+const FOREVER: u64 = std.u64.MAX
+const TERMINATE_CANCEL: u64 = 0
+const CORE_EVENTS: u32 = 0x61657674
+const QUIT_EVENT: u32 = 0x71756974
+
+const QUIT: u64 = 0
+const REPLY: u64 = 1
+
+const TERMINATOR: std.ffi.CStr = c"AionTerminator"
+const INSTANCE: u64 = 0
+const SIGNALLED: u64 = 1
+const REGISTERED: u64 = 2
+
+pub extern service Quits {
+    @objc_class("NSAppleEventManager") priv fn events_class() -> aion.objc.Class;
+    @objc("sharedAppleEventManager") priv fn shared_events(class: aion.objc.Class) -> aion.objc.Ref<NsAppleEventManager>;
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:") priv fn handle_event(
+        events: aion.objc.Ref<NsAppleEventManager>,
+        by: aion.objc.Ref<QuitListener>,
+        call: aion.objc.Selector,
+        class: u32,
+        id: u32,
+    );
+    @objc("suspendCurrentAppleEvent") priv fn suspend(events: aion.objc.Ref<NsAppleEventManager>) -> u64;
+    @objc("resumeWithSuspensionID:") priv fn resume(events: aion.objc.Ref<NsAppleEventManager>, pending: u64);
+    @objc("setDelegate:") priv fn set_app_delegate(app: aion.objc.Ref<NsApplication>, to: aion.objc.Ref<QuitListener>);
+
+    @c_symbol("aion_mac_should_terminate")
+    priv fn should_terminate_imp() -> std.ffi.CFn<
+        fn(aion.objc.Ref<QuitListener>, aion.objc.Selector, aion.objc.Ref<NsApplication>) -> u64
+    >;
+    @c_symbol("aion_mac_quit_event")
+    priv fn quit_event_imp() -> std.ffi.CFn<
+        fn(aion.objc.Ref<QuitListener>, aion.objc.Selector, u64, u64) -> ()
+    >;
+
+    @c_symbol("_dispatch_source_type_signal") priv fn signal_type() -> std.ffi.Ptr<SignalType>;
+    priv fn new_source(
+        kind: std.ffi.Ptr<SignalType>,
+        signal: u64,
+        mask: u64,
+        queue: Option<aion.objc.Ref<DispatchObject>>,
+    ) -> aion.objc.Ref<DispatchObject> = "dispatch_source_create";
+    priv fn on_signal(source: aion.objc.Ref<DispatchObject>, call: std.ffi.CFn<fn(u64) -> ()>)
+        = "dispatch_source_set_event_handler_f";
+    priv fn on_registered(source: aion.objc.Ref<DispatchObject>, call: std.ffi.CFn<fn(u64) -> ()>)
+        = "dispatch_source_set_registration_handler_f";
+    priv fn start(source: aion.objc.Ref<DispatchObject>) = "dispatch_resume";
+    priv fn new_semaphore(count: i64) -> aion.objc.Retained<DispatchObject> = "dispatch_semaphore_create";
+    priv fn semaphore_at(at: aion.objc.Cell, order: i32) -> Option<aion.objc.Ref<DispatchObject>> = "__atomic_load_8";
+    priv fn signal(semaphore: aion.objc.Ref<DispatchObject>) -> i64 = "dispatch_semaphore_signal";
+    priv fn wait(semaphore: aion.objc.Ref<DispatchObject>, until: u64) -> i64 = "dispatch_semaphore_wait";
+    @c_symbol("aion_mac_signalled") priv fn signalled_imp() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("aion_mac_registered") priv fn registered_imp() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("aion_mac_leave_signal") priv fn leave_signal_imp() -> std.ffi.CFn<fn(i32) -> ()>;
+    priv fn sigaction(signal: i32, to: SignalAction, was: Option<std.ffi.Ptr<u8>>) -> i32 = "sigaction";
+}
+
+pub bundle Terminating = {
+    AppKit, Quits, Inbox, aion.objc.Runtime, aion.objc.ClassRuntime, aion.objc.CellRuntime, aion.objc.MainQueueRuntime,
+}
+
+@c_fn("aion_mac_should_terminate")
+pub fn should_terminate(this: aion.objc.Ref<QuitListener>, _: aion.objc.Selector, _: aion.objc.Ref<NsApplication>) -> u64 needs { Inbox } {
+    mark(Inbox.cells(this.any()).at(QUIT))
+    TERMINATE_CANCEL
+}
+
+@c_fn("aion_mac_quit_event")
+pub fn quit_event(this: aion.objc.Ref<QuitListener>, _: aion.objc.Selector, _: u64, _: u64) needs { Quits, Inbox } {
+    resume_sender(this)
+    let cells = Inbox.cells(this.any())
+    let _ = swap(cells.at(REPLY), Quits.suspend(Quits.shared_events(Quits.events_class())))
+    mark(cells.at(QUIT))
+}
+
+@c_fn("aion_mac_signalled")
+pub fn signalled(_: u64) needs { Inbox } {
+    mark(Inbox.class_cells(Inbox.class(TERMINATOR)).at(SIGNALLED))
+    ring()
+}
+
+@c_fn("aion_mac_registered")
+pub fn registered(_: u64) needs { Quits, Inbox } {
+    let cell = Inbox.class_cells(Inbox.class(TERMINATOR)).at(REGISTERED)
+    if Quits.semaphore_at(cell, ORDERED) is .Some(semaphore) { let _ = Quits.signal(semaphore) }
+}
+
+@c_fn("aion_mac_leave_signal", signal_safe: true)
+pub fn leave_signal(_: i32) {}
+
+fn terminator_class() -> aion.objc.Class needs { Terminating } {
+    aion.objc.Class.define(TERMINATOR, 3, [
+        aion.objc.Method {
+            selector: c"applicationShouldTerminate:"
+            imp: aion.objc.Imp.of(Quits.should_terminate_imp())
+            types: c"Q@:@"
+        },
+        aion.objc.Method {
+            selector: c"handleQuit:withReply:"
+            imp: aion.objc.Imp.of(Quits.quit_event_imp())
+            types: c"v@:@@"
+        },
+    ])
+}
+
+fn resume_sender(listener: aion.objc.Ref<QuitListener>) needs { Quits, Inbox } {
+    let pending = swap(Inbox.cells(listener.any()).at(REPLY), 0)
+    if pending != 0 { Quits.resume(Quits.shared_events(Quits.events_class()), pending) }
+}
+
+@derive(Copy)
+struct Terminator { listener: aion.objc.Ref<QuitListener> }
+
+fn Terminator.shared() -> Terminator needs { Terminating } {
+    let class = terminator_class()
+    if class.cell(INSTANCE).peek<QuitListener>() is .Some(listener) { return Terminator { listener } }
+    let made = class.instance<QuitListener>(2)
+    let listener = made.borrow()
+    class.cell(INSTANCE).put(made)
+    Terminator { listener }
+}
+
+fn Terminator.install(quits: Terminator, app: aion.objc.Ref<NsApplication>) needs { Terminating } {
+    Quits.set_app_delegate(app, quits.listener)
+    let call = aion.objc.Runtime.selector(c"handleQuit:withReply:")
+    Quits.handle_event(Quits.shared_events(Quits.events_class()), quits.listener, call, CORE_EVENTS, QUIT_EVENT)
+}
+
+fn Terminator.take(quits: Terminator) -> bool needs { Terminating } {
+    let asked = quits.listener.cell(QUIT).swap(0) != 0
+    let signalled = terminator_class().cell(SIGNALLED).swap(0) != 0
+    asked || signalled
+}
+
+fn Terminator.pending(quits: Terminator) -> bool needs { Terminating } {
+    quits.listener.cell(QUIT).get() != 0 || terminator_class().cell(SIGNALLED).get() != 0
+}
+
+fn Terminator.answer(quits: Terminator) needs { Terminating } { resume_sender(quits.listener) }
+
+fn watch_signals() needs { Terminating } {
+    let registered = terminator_class().cell(REGISTERED)
+    if registered.peek<DispatchObject>() is .Some(_) { return }
+    let made = Quits.new_semaphore(0)
+    let semaphore = made.borrow()
+    registered.put(made)
+    for signal in [SIGINT, SIGTERM] {
+        let source = Quits.new_source(Quits.signal_type(), signal.to_u64(), 0, .None)
+        Quits.on_signal(source, Quits.signalled_imp())
+        Quits.on_registered(source, Quits.registered_imp())
+        Quits.start(source)
+    }
+    for _ in 0..2 { let _ = Quits.wait(semaphore, FOREVER) }
+}
+
+fn report_signals_as_quit() needs { Terminating } {
+    watch_signals()
+    let once = SignalAction { handler: Quits.leave_signal_imp().raw(), mask: 0, flags: SA_RESETHAND }
+    for signal in [SIGINT, SIGTERM] { assert Quits.sigaction(signal, once, .None) == 0 }
+}

@@ -1,0 +1,224 @@
+namespace aion.tap
+
+const RECORDED_ON: str = "Apple M4 Max"
+
+priv fn open() -> aion.metal.Gpu needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } { aion.metal.Gpu.open()? }
+
+priv fn target(width: u32, height: u32) -> aion.metal.Shape { aion.metal.Shape { width, height, format: .Rgba16Float } }
+
+fn halved(x: f64) -> f64 { x.to_f16().to_f64() }
+
+fn colors(count: u64) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(count)
+    for i in 0..count {
+        let k = i.to_f64() / count.to_f64()
+        let r = aion.libm.sin(k * 21.0) * 0.65
+        let s = if i % 17 == 0 { 40.0 } else { 1.0 }
+        let c: [f64; 3] = match i % 11 {
+            0 => [0.0, 0.0, 0.0],
+            1 => [1.0, 1.0, 1.0],
+            2 => [1.0, 0.0, 0.0],
+            3 => [0.0, 0.0, 1.0],
+            4 => [0.0, 1.0, 0.0],
+            5 => [0.001, k, r],
+            6 => [0.23, 0.06, 0.004],
+            7 => [k * 5.0, k * 5.0, k * 5.0],
+            8 => [k * 0.1, k * 0.1, k * 0.1],
+            _ => [s * (r + 0.25), s * k, s * (1.0 - k)],
+        }
+        out.push([halved(c[0]), halved(c[1]), halved(c[2])])
+    }
+    out
+}
+
+priv fn painted(mut gpu: aion.metal.Gpu, width: u32, height: u32, rgb: [[f64; 3]]) -> aion.metal.Texture
+needs { aion.metal.Live } fails { aion.metal.Error } {
+    let halves: Vec<u8> = Vec.with_capacity(rgb.len() * 8)
+    for color in rgb { for light in [color[0], color[1], color[2], 1.0] { halves.push_u16_le(light.to_f16().to_bits()) } }
+    gpu.upload(target(width, height)) { mut upload => upload.rows(0, 0, halves)? }?
+}
+
+priv fn poured(mut tap: Tap, mut gpu: aion.metal.Gpu) -> Vec<u8> needs { aion.metal.Live } fails { aion.capture.Refused } {
+    let out: Vec<u8> = Vec.with_capacity(tap.bytes())
+    tap.pour(mut gpu) { piece => out.push_bytes(piece) }?
+    out
+}
+
+priv fn shot(mut gpu: aion.metal.Gpu, scene: aion.metal.Texture, format: aion.capture.Format) -> (str, Vec<u8>)
+needs { aion.metal.Live, aion.shade.Shaders } fails { aion.capture.Refused } {
+    let tap = Tap.new(gpu, scene, format)?
+    defer tap.release()
+    let hash = tap.draw(mut gpu, scene) { mut _ => }?;
+    (std.enc.hex_32(hash), poured(mut tap, mut gpu)?)
+}
+
+priv fn code(plane: [u8], at: u64) -> f64 {
+    let word = std.bytes.load_u16_le(plane, at * 2)
+    assert word % 64 == 0
+    (word >> 6).to_f64()
+}
+
+fn furthest_code(plane: [u8], rgb: [[f64; 3]], width: u64) -> f64 {
+    let wanted: Vec<[f64; 3]> = [aion.color.video.pq_codes(color) for color in rgb]
+    let worst: f64 = 0.0
+    for i in 0..wanted.len() {
+        let (x, y) = (i % width, i / width)
+        worst = std.num.max(worst, (code(plane, i) - wanted[i][0].round()).abs())
+        if x % 2 == 0 && y % 2 == 0 {
+            for j in 1u64..3 {
+                let mean = (wanted[i][j] + wanted[i + 1][j] + wanted[i + width][j] + wanted[i + width + 1][j]) * 0.25
+                worst = std.num.max(worst, (code(plane, wanted.len() + y / 2 * width + x + j - 1) - mean.round()).abs())
+            }
+        }
+    }
+    worst
+}
+
+fn furthest_byte(picture: [u8], rgb: [[f64; 3]]) -> f64 {
+    let worst: f64 = 0.0
+    for i in 0..rgb.len() {
+        let wanted = aion.color.View.SDR.encode(rgb[i])
+        for j in 0u64..3 { worst = std.num.max(worst, (picture[i * 4 + j].to_f64() - (wanted[j] * 255.0).round()).abs()) }
+        assert picture[i * 4 + 3] == 255
+    }
+    worst
+}
+
+@target(os: "macos")
+test "the GPU writes the codes of the reference within one step" {
+    provide { aion.objc.Runtime, aion.metal.Mtl, std.sys.SystemFs } {
+        provide { aion.shade.Shaders.Source(aion.bake.read(["pkg/shaders"])?) } {
+            let gpu = open()?
+            defer gpu.close()
+            for (width, height, p010, rgba) in [
+                (2u32, 2u32, "80d56b031b8f3e1996c94685a7418fb7a59449e2106e30cd68877a9e17cf9fd8", "5337fd242a9e22cbe73903e1f704a65a2d6f79309cbd1cff0bc96c7f6bf1ea18"),
+                (34, 18, "76a4ee4099d8e861a48e5624102f7f7515d44845b9370f9f5f1e40e62292b073", "3d4d5ae12f57eacff9c51c413fe6f7f479b68125eb4df330c4865f53d946ef6a"),
+                (258, 104, "65ed30406915e86ceab1ade1f5e00fbbd1e377533ec26fb7849599931a0a2cc4", "38101afd09c6c3d98b5eaa2197d0ff5c6128ce9e631efc7a2cd069569e975e5d"),
+                (552, 66, "1b67a174fb9835df60c8e8525156029d563a52f781cfed406f0ea12b813b9c46", "74166d9ffc3c6370f1762a072ad9da1e7dc1517870c6c39098de4dee0cd1803b"),
+            ] {
+                let rgb = colors(width.to_u64() * height.to_u64())
+                let scene = painted(mut gpu, width, height, rgb)?
+                defer scene.release()
+                let pixels = width.to_u64() * height.to_u64()
+                let (wide_hash, wide) = shot(mut gpu, scene, .P010)?
+                let (plain_hash, plain) = shot(mut gpu, scene, .Rgba)?
+                assert wide.len() == pixels * 3 && plain.len() == pixels * 4
+                assert std.enc.hex_32(std.hash.blake3(wide)) == wide_hash && std.enc.hex_32(std.hash.blake3(plain)) == plain_hash
+                assert furthest_code(wide, rgb, width.to_u64()) <= 1.0 && furthest_byte(plain, rgb) <= 1.0
+                if gpu.info().name == RECORDED_ON { assert wide_hash == p010 && plain_hash == rgba }
+            }
+        }
+    }
+}
+
+priv fn said<T>(result: std.Result<T, aion.capture.Refused>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(cause) => cause.reason.clone(),
+    }
+}
+
+priv fn drawn_from(mut tap: Tap, mut gpu: aion.metal.Gpu, rgb: [[f64; 3]]) -> str needs { aion.metal.Live } fails { aion.metal.Error } {
+    let scene = painted(mut gpu, 34, 18, rgb)?
+    defer scene.release()
+    let hash = try tap.draw(mut gpu, scene) { mut _ => }
+    match hash {
+        .Ok(hash) => std.enc.hex_32(hash),
+        .Err(cause) => cause.reason.clone(),
+    }
+}
+
+@target(os: "macos")
+test "light that is not finite anywhere stops the picture and the next one is clean" {
+    provide { aion.objc.Runtime, aion.metal.Mtl, std.sys.SystemFs } {
+        provide { aion.shade.Shaders.Source(aion.bake.read(["pkg/shaders"])?) } {
+            let gpu = open()?
+            defer gpu.close()
+            let clean: Vec<[f64; 3]> = [[0.25, (i % 7).to_f64() * 0.1, 0.5] for i in 0u64..34 * 18]
+            let blank = gpu.texture(target(34, 18))?
+            defer blank.release()
+            for format in [aion.capture.Format.P010, aion.capture.Format.Rgba] {
+                let tap = Tap.new(gpu, blank, format)?
+                defer tap.release()
+                let wanted = drawn_from(mut tap, mut gpu, clean)?
+                let places: [[(u64, u64)]; 3] = [[(0, 0)], [(33, 17), (0, 17)], [(1, 1), (9, 9), (17, 2), (25, 16), (33, 0)]]
+                for bad in places {
+                    for value in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+                        let rgb = clean.clone()
+                        for (x, y) in bad { rgb[y * 34 + x][(x + y) % 3] = value }
+                        assert drawn_from(mut tap, mut gpu, rgb)? == "nonfinite light in capture source"
+                    }
+                }
+                assert drawn_from(mut tap, mut gpu, clean)? == wanted
+            }
+        }
+    }
+}
+
+priv fn confirmed(mut tap: Tap, mut gpu: aion.metal.Gpu, scene: aion.metal.Texture, odd: u64) -> std.Result<[u8; 32], aion.capture.Refused>
+needs { aion.metal.Live } {
+    let pass: u64 = 0
+    try tap.confirm(mut gpu, scene) { mut encoder =>
+        pass += 1
+        let light = if pass == odd { [1.0f64; 4] } else { [0.25f64, 0.5, 0.125, 1.0] }
+        encoder.render(aion.metal.Pass { color: scene.stored(.Clear(light)) }) { mut _ => } catch {
+            aion.metal.Error { text } => fail aion.capture.Refused { reason: text },
+        }
+    }
+}
+
+@target(os: "macos")
+test "a picture counts only when a second draw repeats it" {
+    provide { aion.objc.Runtime, aion.metal.Mtl, std.sys.SystemFs } {
+        provide { aion.shade.Shaders.Source(aion.bake.read(["pkg/shaders"])?) } {
+            let gpu = open()?
+            defer gpu.close()
+            let scene = gpu.texture(target(34, 18))?
+            defer scene.release()
+            let tap = Tap.new(gpu, scene, .P010)?
+            defer tap.release()
+            let shown = confirmed(mut tap, mut gpu, scene, 0)?
+            assert std.hash.blake3(poured(mut tap, mut gpu)?) == shown
+            assert said(confirmed(mut tap, mut gpu, scene, 2)) == "a second draw gave another picture: put aion.shade.APART before every shader source"
+            let cancelled = try tap.confirm(mut gpu, scene) { mut _ => fail aion.capture.Refused { reason: "cancel" } }
+            assert said(cancelled) == "cancel"
+            let full = try tap.pour(mut gpu) { _ => fail aion.capture.Refused { reason: "disk full" } }
+            assert said(full) == "disk full"
+            assert confirmed(mut tap, mut gpu, scene, 0) == .Ok(shown)
+        }
+    }
+}
+
+@target(os: "macos")
+test "only a resolved linear texture of the same size feeds a tap" {
+    provide { aion.objc.Runtime, aion.metal.Mtl, std.sys.SystemFs } {
+        provide { aion.shade.Shaders.Source(aion.bake.read(["pkg/shaders"])?) } {
+            let gpu = open()?
+            defer gpu.close()
+            for (shape, format, expected) in [
+                (aion.metal.Shape { format: .Rgba8Unorm, ..target(16, 16) }, aion.capture.Format.P010, "capture requires a resolved single-level linear RGBA16F texture"),
+                (aion.metal.Shape { samples: 4, ..target(16, 16) }, .P010, "capture requires a resolved single-level linear RGBA16F texture"),
+                (aion.metal.Shape { mips: 2, ..target(16, 16) }, .Rgba, "capture requires a resolved single-level linear RGBA16F texture"),
+                (target(15, 16), .P010, "P010 needs even dimensions"),
+            ] {
+                let scene = gpu.texture(shape)?
+                defer scene.release()
+                let made = try Tap.new(gpu, scene, format)
+                match move made {
+                    .Ok(tap) => {
+                        tap.release()
+                        assert false
+                    },
+                    .Err(cause) => assert cause.reason == expected,
+                }
+            }
+            let (small, large) = (gpu.texture(target(16, 16))?, gpu.texture(target(32, 16))?)
+            defer small.release()
+            defer large.release()
+            let tap = Tap.new(gpu, small, .Rgba)?
+            defer tap.release()
+            let other = try tap.draw(mut gpu, large) { mut _ => }
+            assert said(other) == "capture requires the texture it was made for"
+        }
+    }
+}

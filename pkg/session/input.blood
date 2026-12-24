@@ -1,0 +1,175 @@
+namespace aion.session
+
+@derive(Copy, Eq, Show)
+pub enum Flow {
+    Continue
+    Stop
+}
+
+pub trait Mapper<X, C> {
+    fn map(mut m: Self, move change: X, mut commands: Commands<C>) -> Flow;
+    fn clear(mut m: Self);
+}
+
+pub trait Script<C> {
+    fn commands(s: Self, tick: u64, mut out: Vec<C>);
+}
+
+impl<C: std.Copy> Script<C> for aion.core.Tape<C> {
+    fn commands(s: Self, tick: u64, mut out: Vec<C>) {
+        let commands = s.at(tick)
+        let used = out.len()
+        out.items.reserve(commands.len())
+        out.items.copy_from_slice(used, commands, 0, commands.len())
+    }
+}
+
+pub struct Commands<C> {
+    priv list: Vec<C>
+    priv sealed: u64
+    priv before: u64
+    priv saved: Option<C>
+    priv changed: bool
+}
+
+pub fn Commands.new<C>() -> Commands<C> { Commands { list: [], sealed: 0, before: 0, saved: .None, changed: false } }
+
+@inline
+pub fn Commands.view_of<C>(c: Commands<C>) -> [C] { c.list.view_of() }
+
+pub fn Commands.push<C>(mut c: Commands<C>, move command: C) {
+    c.list.push(move command)
+    c.changed = true
+}
+
+pub fn Commands.last<C: std.Clone + std.Storable>(c: Commands<C>) -> Option<C> {
+    let len = c.list.len()
+    if len <= c.sealed { return .None }
+    .Some(c.list[len - 1].clone())
+}
+
+pub fn Commands.amend<C: std.Clone + std.Storable>(mut c: Commands<C>, move command: C) requires c.view_of().len() > c.sealed_len() {
+    let last = c.list.len() - 1
+    if last + 1 == c.before && c.saved is .None { c.saved = .Some(c.list[last].clone()) }
+    c.list[last] = move command
+    c.changed = true
+}
+
+fn Commands.sealed_len<C>(c: Commands<C>) -> u64 { c.sealed }
+
+fn Commands.open<C>(mut c: Commands<C>) {
+    c.before = c.list.len()
+    c.saved = .None
+    c.changed = false
+}
+
+fn Commands.undo<C: std.Clone + std.Storable>(mut c: Commands<C>) {
+    c.list.truncate(c.before)
+    if c.saved.take() is .Some(command) { c.list[c.before - 1] = command }
+    c.changed = false
+}
+
+fn Commands.seal<C>(mut c: Commands<C>) { c.sealed = c.list.len() }
+
+fn Commands.clear<C>(mut c: Commands<C>) {
+    c.list.clear()
+    c.sealed = 0
+}
+
+@derive(Copy, Default)
+struct Drained {
+    changed: bool
+    overflow: Option<u64>
+    stop: Option<u64>
+}
+
+pub trait Input<C> {
+    fn live(_i: Self) -> bool { true }
+    fn rests_on_pause(_i: Self) -> bool { false }
+    fn script(_i: Self, _tick: u64, mut _out: Vec<C>) {}
+    fn start(mut _i: Self, _at_us: u64) {}
+    fn floor_us(_i: Self) -> u64 { 0 }
+    fn drain(mut _i: Self, _cutoff_us: u64, mut _pending: Commands<C>, _limit: u64) -> Drained { Drained.default() }
+    fn end_epoch(mut _i: Self, _at_us: u64) -> u64 { 0 }
+}
+
+pub trait Submits {}
+
+@derive(Copy)
+pub struct Untimed<C> {}
+
+impl<C> Input<C> for Untimed<C> {}
+
+impl<C> Submits for Untimed<C> {}
+
+@derive(Copy)
+pub struct Played<C, T> { pub script: T }
+
+pub fn Played.new<C, T: Script<C>>(move script: T) -> Played<C, T> { Played { script } }
+
+impl<C, T: Script<C>> Input<C> for Played<C, T> {
+    fn live(_i: Self) -> bool { false }
+    fn script(i: Self, tick: u64, mut out: Vec<C>) { Script.commands(i.script, tick, mut out) }
+}
+
+pub struct Timed<M, X, C, P> {
+    priv queue: aion.input.Queue<X>
+    pub mapper: M
+    priv epoch_us: u64
+    priv plan: P
+}
+
+pub fn Timed.planned<M, X, C, P: Input<C>>(move mapper: M, queue: u64, sources: u64, move plan: P) -> Timed<M, X, C, P> requires queue > 0 && sources > 0 {
+    Timed { queue: aion.input.Queue.new(queue, sources), mapper, epoch_us: 0, plan }
+}
+
+pub fn Timed.new<M, X, C>(move mapper: M, queue: u64, sources: u64) -> Timed<M, X, C, Untimed<C>> requires queue > 0 && sources > 0 {
+    Timed.planned(move mapper, queue, sources, Untimed {})
+}
+
+pub fn Timed.played<M, X, C, T: Script<C>>(move mapper: M, queue: u64, sources: u64, move script: T) -> Timed<M, X, C, Played<C, T>> requires queue > 0 && sources > 0 {
+    Timed.planned(move mapper, queue, sources, Played.new(move script))
+}
+
+impl<M: Mapper<X, C>, X: std.Storable, C: std.Clone + std.Storable, P: Input<C>> Input<C> for Timed<M, X, C, P> {
+    fn live(i: Self) -> bool { Input.live(i.plan) }
+    fn rests_on_pause(_i: Self) -> bool { true }
+    fn start(mut i: Self, at_us: u64) {
+        i.queue.reset(at_us)
+        i.epoch_us = at_us
+    }
+    fn floor_us(i: Self) -> u64 { i.epoch_us }
+    fn script(i: Self, tick: u64, mut out: Vec<C>) { Input.script(i.plan, tick, mut out) }
+    fn drain(mut i: Self, cutoff_us: u64, mut pending: Commands<C>, limit: u64) -> Drained {
+        let live = Input.live(i.plan)
+        let drained = Drained.default()
+        while i.queue.pop_through(cutoff_us) is .Some(sample) {
+            let at_us = sample.at_us
+            pending.open()
+            let flow = Mapper.map(mut i.mapper, sample.change, mut pending)
+            if !live {
+                pending.undo()
+            } else if pending.list.len() > limit && pending.list.len() > pending.before {
+                pending.undo()
+                let dropped: u64 = 1
+                while i.queue.pop_through(cutoff_us) is .Some(_) { dropped += 1 }
+                Mapper.clear(mut i.mapper)
+                i.epoch_us = std.num.max(i.epoch_us, cutoff_us.saturating_add(1))
+                drained.overflow = .Some(dropped)
+                return drained
+            }
+            drained.changed = drained.changed || pending.changed
+            if flow is .Stop && drained.stop is .None { drained.stop = .Some(at_us) }
+        }
+        drained
+    }
+    fn end_epoch(mut i: Self, at_us: u64) -> u64 {
+        let discarded = i.queue.len()
+        i.epoch_us = std.num.max(at_us, i.epoch_us)
+        i.queue.reset(i.epoch_us)
+        Mapper.clear(mut i.mapper)
+        discarded
+    }
+}
+
+impl<M, X, C> Submits for Timed<M, X, C, Untimed<C>> {}

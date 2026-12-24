@@ -1,0 +1,175 @@
+namespace aion.vulkan
+
+const UNMANAGED: str = "The compositor does not manage colours."
+const UNFOCUSED: str = "The window has not had the keyboard yet."
+
+struct Configuration {
+    size: (u32, u32)
+    plan: aion.present.Plan
+    name: str
+    timestamps: bool
+    present_fences: bool
+    transfer: bool
+    deep: bool
+    slopes: Slopes
+    exact: bool
+}
+
+@derive(Copy, Eq, Show)
+enum Slopes {
+    Filtered
+    Unoffered
+    Broken
+}
+
+fn found(feature: aion.present.Feature, selected: str, held: bool, reason: str) -> aion.present.Capability {
+    let capability = aion.present.Capability.new(feature, .Preferred)
+    if held { return capability.select(selected.clone()) }
+    capability.reasons.push(reason.clone())
+    capability
+}
+
+fn timing(clock: Option<u32>) -> aion.present.Capability {
+    let paced = "wp_presentation"
+    let .Some(id) = clock else {
+        return found(.PresentTiming, paced, false, "The compositor does not expose presentation feedback.")
+    }
+    if id == MONOTONIC { return found(.PresentTiming, paced, true, "") }
+    found(
+        .PresentTiming, paced, false,
+        "The compositor clock differs from CLOCK_MONOTONIC. Absolute presentation timestamps are unavailable.",
+    ).fallback(paced)
+}
+
+fn Slopes.of(offered: bool, driver: aion.vk.DriverId, version: str) -> Slopes {
+    if !offered { return .Unoffered }
+    if driver == aion.vk.DriverId.MESA_LLVMPIPE && version.starts_with("Mesa 25.0.") { .Broken } else { .Filtered }
+}
+
+fn sharpness(slopes: Slopes) -> aion.present.Capability {
+    let reason = match slopes {
+        .Filtered => return found(.AnisotropicFiltering, "sampler_anisotropy", true, ""),
+        .Unoffered => "The graphics card does not filter along a slope. Pictures on slanted surfaces look softer.",
+        .Broken => "The software driver of Mesa 25.0 loses pictures that it filters along a slope. Pictures on slanted surfaces look softer. Mesa 25.1 and later filter them well.",
+    }
+    found(.AnisotropicFiltering, "sampler_anisotropy", false, reason).fallback("trilinear")
+}
+
+fn exactness(held: bool) -> aion.present.Capability {
+    let capability = found(
+        .ExactPictures, "image_compression_control", held,
+        "The driver cannot leave small pictures uncompressed. On some cards two draws of one frame then differ in a few points.",
+    )
+    if held { capability } else { capability.fallback("compressed") }
+}
+
+fn Window.scaling(window: Window) -> aion.present.Capability {
+    found(
+        .FractionalScale, "wp_fractional_scale_v1", window.lens.is_some(),
+        "The compositor does not offer fractional scales with a viewport. The picture uses the next whole scale.",
+    )
+}
+
+fn Window.framing(window: Window) -> aion.present.Capability {
+    let capability = found(
+        .TitleBar, "zxdg_decoration_manager_v1", !window.state.framed, "The compositor draws no title bar.",
+    )
+    if !window.state.framed { return capability }
+    if window.cursors.is_none() { capability.reasons.push("It offers no cursor shapes, so the pointer looks the same on the edges.") }
+    capability.fallback("engine")
+}
+
+fn Typist.lettering(typist: Typist) -> aion.present.Capability {
+    let kept = "wl_keyboard.keymap"
+    match typist.origin {
+        .Compositor => found(.KeyboardLayout, kept, true, ""),
+        .Untold => found(.KeyboardLayout, kept, false, UNFOCUSED),
+        .System => found(
+            .KeyboardLayout, kept, false, "The compositor gives no keymap that can be read. Text follows the system's default layout.",
+        ).fallback("system"),
+        .Missing => found(
+            .KeyboardLayout, kept, false, "Neither the compositor nor the system gives a keymap that can be read. Keys type no text.",
+        ),
+    }
+}
+
+fn Typist.composing(typist: Typist) -> aion.present.Capability {
+    let lack = if typist.origin == .Untold {
+        UNFOCUSED
+    } else {
+        "The locale ${typist.locale} has no Compose table. Dead keys and Compose sequences type nothing."
+    }
+    found(.ComposedText, "xkb_compose", !typist.sequences.is_empty(), lack)
+}
+
+fn Typist.repeating(typist: Typist) -> aion.present.Capability {
+    let lack = if typist.pace.is_none() {
+        UNFOCUSED
+    } else {
+        "The compositor leaves the repeat of a held key to each program. A window keeps no time, so a held key types once."
+    }
+    found(.KeyRepeat, "wl_keyboard.key", typist.pace == .Some(0), lack)
+}
+
+fn Colors.lack(colors: Colors) -> str {
+    match colors.outcome {
+        .Off => "High dynamic range is turned off.",
+        .Unmanaged => UNMANAGED.clone(),
+        .Unspoken => "The compositor does not take PQ pictures with BT.2020 colours.",
+        .Untold => "The compositor has not told the range of the display yet.",
+        .Declined(why) => why.message(),
+        .Refused(reason) => "The compositor refused a description of colours: $reason",
+        .Granted => "The driver offers no ten-bit picture that reaches the compositor unchanged.",
+    }
+}
+
+fn Colors.output(colors: Colors) -> aion.present.Capability {
+    let shown = colors.brightness().is_some()
+    let capability = found(.HdrOutput, "pq-bt2020", shown, colors.lack())
+    if colors.outcome is .Off { capability.wanted = .Off }
+    if shown { capability } else { capability.fallback("sdr-srgb") }
+}
+
+fn Colors.brightness(colors: Colors) -> Option<aion.present.Brightness> {
+    let .Some(tint) = colors.chosen else { return .None }
+    if colors.deep { .Some(aion.present.Brightness { white: tint.view.paper(), peak: tint.view.peak() }) } else { .None }
+}
+
+fn Colors.description(colors: Colors) -> aion.present.Capability {
+    let capability = aion.present.Capability.new(.ColorDescription, .Preferred)
+    let missing: Vec<str> = []
+    if !colors.speaks(.Skill(LUMINANCES)) { missing.push("The compositor takes no reference white. The picture uses 203 cd/m².") }
+    if !colors.speaks(.Skill(MASTERING)) { missing.push("The compositor takes no range of the picture. It gets only the brightest light.") }
+    if missing.is_empty() { return capability.select("own_description") }
+    capability.reasons = missing
+    capability.fallback("reduced_description")
+}
+
+fn Schedule.color(mut schedule: Schedule, colors: Colors) {
+    schedule.driver.record(colors.output())
+    schedule.driver.brighten(colors.brightness())
+    if colors.brightness().is_some() { schedule.driver.record(colors.description()) }
+}
+
+fn Schedule.report(mut schedule: Schedule, window: Window, configuration: Configuration, setup: Setup) {
+    schedule.told += 1
+    schedule.driver.record(timing(window.state.clock))
+    schedule.driver.record(window.scaling())
+    schedule.driver.record(window.framing())
+    schedule.driver.record(window.typist.lettering())
+    schedule.driver.record(window.typist.composing())
+    schedule.driver.record(window.typist.repeating())
+    schedule.color(window.colors)
+    schedule.driver.record(found(
+        .PresentFences, "swapchain_maintenance1", configuration.present_fences,
+        "Presentation fences are unavailable. Reacquiring a presented image retires earlier chains.",
+    ))
+    schedule.driver.record(sharpness(configuration.slopes))
+    schedule.driver.record(exactness(configuration.exact))
+    if setup.watched {
+        schedule.driver.record(found(
+            .GpuTimestamps, "timestamp_query", configuration.timestamps, "GPU timestamps are unavailable.",
+        ))
+        schedule.driver.record(found(.Readback, "transfer_src", configuration.transfer, "The surface does not allow readback."))
+    }
+}

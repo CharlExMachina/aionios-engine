@@ -1,0 +1,97 @@
+# Shaders
+
+A shader is an ordinary Blood file. Blood checks its types, tests call its functions on the CPU, and `aion.shade` translates it for the GPU. The repository holds no shader text in any other language.
+
+| Package | Holds |
+| --- | --- |
+| [`shade`](../pkg/shade-vocabulary/vocabulary.blood) | The words a shader uses: vectors, matrices, textures |
+| [`aion.shaders`](../pkg/shaders/scene.blood) | The engine's shaders |
+| [`aion.scene.sample`](../pkg/scene-sample/shaders/lantern.blood) | The shaders of the sample [look](Look.md) |
+| [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
+| [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
+
+```blood
+namespace whisker.shaders.glow
+
+@repr(C) @derive(Copy)
+pub struct Glow { pub tint: simd<f32, 4>, pub strength: f32 }
+
+@derive(Copy, shade.Varying)
+pub struct Lit { pub position: simd<f32, 4>, pub uv: simd<f32, 2>, pub normal: [f32; 3] }
+
+pub const ART: u64 = 0
+pub const LINEAR: u64 = 0
+pub const GLOW: u64 = 1
+
+pub fn glow_fragment(v: Lit, art: shade.Texture, linear: shade.Sampler, glow: Glow) -> simd<f32, 4> {
+    let n = shade.normalize(shade.unpack3(v.normal))
+    let c = shade.xyz(art.sample(linear, v.uv))
+    shade.with_w(c + shade.xyz(glow.tint) * glow.strength * n.lane(1).max(0.0), 1.0)
+}
+```
+
+## Entry points
+
+A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads.
+
+| Parameter | Meaning |
+| --- | --- |
+| `vertex_index: u32`, `instance_index: u32` | The vertex and instance number |
+| `position: simd<f32, 4>` in a fragment | The pixel centre. WebGL counts the second lane from the bottom |
+| `thread`, `grid: simd<u32, 4>` in a kernel | The thread and grid size in the first two lanes |
+| A struct with `@derive(Copy, shade.Varying)` | The values the vertex stage hands over. It needs a `position` field |
+| A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
+| Any other struct, slice, `shade.Texture`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
+
+`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. Integer fields are always flat. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
+
+## Types and words
+
+| Shader | Blood |
+| --- | --- |
+| `float2` | `simd<f32, 2>` |
+| `float3`, `float4` | `simd<f32, 4>`. The translator tracks which one a value is and refuses a mix |
+| `packed_float3`, `uchar4` in a buffer | `[f32; 3]`, `[u8; 4]`, read with `shade.unpack3` and `shade.unpack_bytes` |
+| `float3x3`, `float4x4` | `shade.Mat3`, `shade.Mat4` |
+
+Operators and the methods Blood gives numbers and vectors keep their form, such as `x.max(0.0)` and `v.clamp(0.0, 1.0)`. Everything else is a function in `shade`, because a fetched package cannot add methods to a vector. A name that ends in 1 or 2 takes one or two lanes, such as `shade.mix1` and `shade.dot2`. The plain name takes three.
+
+`v.lane(0)` reads a lane and `shade.xy(v)` picks several. `shade.with_w(v, 1.0)` turns three lanes into four. A lane cannot be assigned, so build a new vector.
+
+The host fills the same `@repr(C)` struct the shader reads. The Metal library asserts each size, and WebGL and Vulkan refuse a uniform struct whose fields would move.
+
+## Rules
+
+- A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
+- No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
+- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.web` do this.
+- Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
+- The translator refuses what a target cannot run, with file, line and column.
+- On the CPU a derivative is zero and mip levels are ignored.
+
+## Targets
+
+| Target | Unit | Resources |
+| --- | --- | --- |
+| Metal | A namespace | The slot is the buffer, texture or sampler index. [`aion.shade.APART`](Metal.md#pictures-that-repeat) before the text keeps the triangles of a draw apart |
+| WebGL 2 | An entry point | Texture and block uniforms are named `art_` and `glow_block`. Slices of structs are vertex attributes in field order, and `[u8; 4]` is an integer attribute. A struct carries its whole namespace, because both stages have to declare a block alike. A canvas shows its last row at the top, and a picture that a later pass reads has its first row there, so a vertex function has a translation for each |
+| WebGPU | An entry point | Textures only, in group 0 |
+| Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order |
+
+## How a build gets them
+
+Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
+
+- Development and tests provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
+- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. Its package needs only `aion.shade`, with no capabilities.
+
+```sh
+blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
+blood run pkg/bake -- bake whisker.release metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
+```
+
+Both commands print to standard output. The kinds are `metal`, `glsl`, `glsl-picture`, `wgsl` and `spirv`. `glsl` draws to a canvas and `glsl-picture` into a picture.
+
+## Changing a shader
+
+The tests hold a digest of every translated shader whose pixels were compared with the shader it came from. After a deliberate change, look at the pixels, then record the digest the failing test prints.

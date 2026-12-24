@@ -6,18 +6,9 @@ A take is a single `.aion` file containing the committed simulation history and 
 
 ## Install the tools
 
-Install the launcher once per machine. Add `$HOME/.local/bin` to PATH.
+[Install the launcher](Tool.md#install-the-launcher) once per machine. In a game checkout it installs and runs the revision the game pins. The project supplies one built player executable. See [Connect a game](#connect-a-game).
 
-```sh
-cargo install --locked --force --root "$HOME/.local" \
-  --git https://github.com/CharlExMachina/aionios-engine.git \
-  --features profile,experiments aionios-cli
-aionios toolchain path
-```
-
-In a game checkout the launcher reads `toolchain.revision` from `aionios.json`. It installs the matching tools into the user's Aionios data directory and forwards commands to them. The project supplies one built player executable. See [Connect a game](#connect-a-game).
-
-Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tests libx265 and then VideoToolbox when available. For SDR install libx264. On Linux the native build needs the Vulkan loader, a Vulkan 1.3 driver, Wayland client and ALSA development files, pkg-config and glslc. Linux windowed play needs a Wayland compositor. Offscreen export runs without a window. macOS uses Metal and AppKit.
+Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tests libx265 and then VideoToolbox when available. For SDR install libx264. On Linux a player needs a Vulkan 1.3 driver, and a window needs a Wayland compositor. Building one there also takes `clang`, `lld` and the development files of Vulkan, the Wayland client and ALSA, which Debian and Ubuntu call `libvulkan-dev`, `libwayland-dev` and `libasound2-dev`. Offscreen export runs without a window. macOS uses Metal and AppKit.
 
 ## Find a scene
 
@@ -56,6 +47,8 @@ A command file uses the game's serialized commands. The following input fits a g
 ```json
 {"ticks":120,"batches":[{"tick":1,"commands":[1]},{"tick":75,"commands":[0]}]}
 ```
+
+A command that is an enum names its variant. An unnamed field is written as its value and several as a list, at any depth: `"Flip"`, `{"Move":127}`, `{"Swap":["Hook","Barrel"]}`, `{"Lift":{"load":"Barrel"}}`. States and events are printed in the same form.
 
 For a live conversation over standard input and output, run `aionios capture record --scene lab/docks --drive`. Each JSON line gets one reply. Simulation time stands still between requests. The following sequence makes a slow-motion cut, draws a still and switches scenes.
 
@@ -123,7 +116,7 @@ The lock ties cancellation to the active job. A failed export preserves a sealed
 
 To check a standalone delivery without changing it, run `aionios capture verify delivery.mp4 --color hdr > measurement.json`. A mismatch rejects the file. For a passing HDR10 delivery, read `luminance.peakYNits`, `luminance.maxCll` and `luminance.maxFall`. A movie without its source reports `sourceMatched` as `null`.
 
-The native player reads resolved, linear Rec. 709 scene pixels before the monitor transform. It confirms that a repeat draw is identical. HDR maps 203 nits of reference white to a 1,000 nit master, then sends limited-range P010 to the encoder. An index binds each frame's time, pose, byte count and digest. Independent linear samples check the input plane and the decoded result.
+The native player reads resolved, linear Rec. 709 scene pixels before the monitor transform. It draws each picture twice and refuses a movie whose second draw differs. Its models use pipelines that [repeat](Metal.md#pictures-that-repeat). HDR maps 203 nits of reference white to a 1,000 nit master, then sends limited-range P010 to the encoder. An index binds each frame's time, pose, byte count and digest. Independent linear samples check the input plane and the decoded result. [aion.capture.pixels](../pkg/capture-pixels/package.blood) packs the P010 and RGBA planes on every core. It is a separate package, so a game that only records and replays takes needs no scheduler.
 
 | Field | What it establishes |
 | --- | --- |
@@ -135,14 +128,53 @@ The exporter measures MaxCLL and MaxFALL on the encoded stream, writes the value
 
 ## Connect a game
 
-Declare one command under `modules.player` in `aionios.json`. It runs relative to the project root. This example assumes the development executable has been built.
+A project with [`modules.game`](Game.md#the-game-in-aioniosjson) is connected: the commands build and start its development program. A game with a program of its own declares the command under `modules.player` in `aionios.json`. It runs relative to the project root. This example assumes the development executable has been built.
 
 ```json
-{"player":{"command":["platform/target/release/game"]}}
+{"player":{"command":["target/game-dev"]}}
 ```
 
-Use [aion-player](../crates/aion-player/src/lib.rs) with the `native` feature for desktop targets. [Enable `aion-build/dev`](Build.md) in the development build. Pass a `Catalog<Entry>`, a build label and `aion_build::dev()` to `aion_player::run`. Each entry has a typed [scene](Replay.md), initial state, title, optional command tape and a presenter factory. The presenter supplies assets, bindings, event names, sounds, a frame and an optional gameplay outcome. Use the same catalog through `aion_player::Browser` for [web builds](WebPlayer.md).
+The command is the game's [development program](Player.md#native-programs), which calls `aion.player.studio.ask(scenes, words)` and, for an action that needs the stage, `aion.player.studio.develop(scenes, stage, build, wishes, job)`. `scenes` is the game's catalog: each entry has a typed [scene](Replay.md), initial state, title, optional command tape and the presenter that its stage makes. The stage supplies assets, and the presenter supplies event names, sounds, a frame and an optional gameplay outcome. The same catalog serves [web builds](WebPlayer.md).
 
 Every entry participates in discovery, live play, recording, seeking and export. Keep mutable actor state in the active session. Asset data can be shared. A stable `(mesh, instance)` key identifies one pose across draws. Supply full deforming spans after a fresh activation, a gap in visibility or a resource rebuild.
 
-Run `AIONIOS_CLI_REQUIRE=1 cargo test --locked -p aionios-cli --test capture` with the media tools and a working native renderer to exercise the command path. The [example game](../crates/aionios-cli/tests/capture/orbit.rs) includes an unscripted scene.
+The tests of [aion.player.studio](../pkg/player-studio/movie_tests.blood) drive every action with a small game and a test layer that paints in place of the GPU. They hold answers, takes and movie streams to recorded digests, so a change to any byte fails a test.
+
+### Test the command path
+
+[The capture tests](../pkg/cli/capture_tests.blood) run the built `aionios` with [a small game](../pkg/orbit/orbit.blood) that has one scene without a demo and draws with the renderer of the system. They record, drive, render, review, verify and cancel takes, and break them on purpose. Its programs are also the shortest examples of a development program: [one for macOS](../pkg/orbit_debug/main.blood) and [one for Linux](../pkg/orbit_vulkan_debug/main.blood).
+
+```sh
+blood run aion.helper.main
+blood test pkg/cli
+```
+
+They need a GPU, FFmpeg with libx264 and, for HDR movies, MediaInfo and a Main 10 encoder. `brew install ffmpeg media-info` or `apt-get install ffmpeg mediainfo` installs all of them. The tests set `HOME` to a folder of their own, so a MediaInfo that finds its libraries through `$HOME` does not start. A test fails and names what to install when a program is missing, so a run that passes has made and measured an HDR movie.
+
+## Packages
+
+| Package | What it holds | What it reaches |
+| --- | --- | --- |
+| [aion.capture](../pkg/capture/take.blood) | Takes, journals, schedules, the player protocol and linear samples | Nothing |
+| [aion.capture.pixels](../pkg/capture-pixels/packer.blood) | CPU packing to P010 or RGBA | The thread pool |
+| [aion.movie](../pkg/movie/command/command.blood) | The commands of `aionios capture`: record a scene, encode, tag, measure, verify and review | Files, processes, the clock and the thread pool |
+| [aion.tap](../pkg/tap/tap.blood) | Conversion of a linear Metal picture to the same bytes on the GPU | The [Metal package](Metal.md) |
+
+The host program calls `aion.movie.run(args, engine)` for `aionios capture` and `aion.movie.player(action, args, engine)` for the actions that go straight to the player. Both print their answer and return the exit code. It is 0 for success, 1 for an answer with `ok` false and 2 for a refused request.
+
+FFmpeg, FFprobe, MediaInfo and the player are child processes in a scope. An interrupt, a hangup or a termination signal cancels the scope, which ends every child and its process group. A child has finished when its standard output ends, so a tool must keep that output open until it exits.
+
+### Memory
+
+Recording passes each picture from the player to the encoder in pieces of 64 KiB. The digest, the P010 check and the linear samples read the same pieces. Measuring a movie holds one decoded picture, and the heat map keeps four bits for each pixel. The capture process therefore peaks at about 38 MB for 3840 × 2160 and 126 MB for 7680 × 4320. The encoder and the player use their own memory beside it.
+
+### Pictures from the GPU
+
+`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws twice, refuses a second picture with other bytes and returns the digest. The shaders of the draw need [`aion.shade.APART`](Metal.md#pictures-that-repeat) to pass. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md#memory).
+
+```blood
+let tap = aion.tap.Tap.new(gpu, scene, .P010)?
+defer tap.release()
+let shown = tap.confirm(mut gpu, scene) { mut encoder => draw(mut encoder)? }?
+tap.pour(mut gpu) { piece => encoder_input.write(piece)? }?
+```

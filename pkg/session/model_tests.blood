@@ -1,0 +1,492 @@
+namespace aion.session
+
+@derive(Copy, Default, Eq, Hash, Show, bind.Pack)
+struct Seat {
+    held: bool
+    leaning: bool
+}
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+enum Order {
+    Press
+    Release
+    Lean
+    Straighten
+    Nudge
+    Trip
+}
+
+fn order(control: u8, down: bool) -> Order {
+    if control == 0 { if down { .Press } else { .Release } } else if down { .Lean } else { .Straighten }
+}
+
+fn obey(mut seat: Seat, order: Order) {
+    match order {
+        .Press => { seat.held = true }
+        .Release => { seat.held = false }
+        .Lean => { seat.leaning = true }
+        .Straighten => { seat.leaning = false }
+        .Nudge | .Trip => {}
+    }
+}
+
+fn obeyed(seat: Seat, orders: [Order]) -> Seat {
+    let after = seat
+    for order in orders { obey(mut after, order) }
+    after
+}
+
+@derive(Copy, Eq)
+enum Flaw {
+    Sound
+    Forgets
+    Hides
+}
+
+@derive(Copy)
+struct Booth { flaw: Flaw }
+
+const LIMIT: Limit = 1
+
+impl aion.core.Game<Seat, Order, u8> for Booth {
+    fn hz(_g: Self) -> aion.core.Hertz { 500_000 }
+    fn rules(_g: Self) -> str { "booth/1" }
+    fn gameplay(_g: Self, mut _out: buf<u8>) {}
+    fn step(_g: Self, mut state: Seat, commands: [Order], mut _events: Vec<u8>) fails { aion.core.Halt } {
+        for command in commands {
+            if command is .Trip {
+                state = Seat { held: !state.held, leaning: !state.leaning }
+                fail aion.core.Halt { reason: "tripped" }
+            }
+            obey(mut state, command)
+        }
+    }
+}
+
+impl Controls<Seat, Order, u8> for Booth {
+    fn limit(_g: Self) -> Limit { LIMIT }
+    fn rest(g: Self, state: Seat, _live: [Order], mut commands: Vec<Order>) {
+        if g.flaw is .Forgets { return }
+        if state.held { commands.push(.Release) }
+        if state.leaning { commands.push(.Straighten) }
+    }
+    fn preview(g: Self, mut state: Seat, command: Order, mut _events: Vec<u8>) { if g.flaw != .Hides { obey(mut state, command) } }
+}
+
+@derive(Copy, Default, Eq, Hash)
+struct Grip {
+    held: bool
+    leaning: bool
+}
+
+@derive(Copy, Eq, Hash)
+struct Touch {
+    control: u8
+    down: bool
+}
+
+impl Mapper<Touch, Order> for Grip {
+    fn map(mut m: Self, move change: Touch, mut commands: Commands<Order>) -> Flow {
+        let before = if change.control == 0 { m.held } else { m.leaning }
+        if before != change.down { commands.push(order(change.control, change.down)) }
+        if change.control == 0 { m.held = change.down } else { m.leaning = change.down }
+        .Continue
+    }
+    fn clear(mut m: Self) { m = Grip.default() }
+}
+
+@derive(Copy, Default)
+struct Usher { ticks: u64 }
+
+impl Hooks<Seat, u8> for Usher {
+    fn committed(mut h: Self, _tick: u64, _state: Seat, _events: [u8], _last: bool) { h.ticks += 1 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Turn {
+    Touch(u8)
+    Nudge
+    Trip
+    Pass
+    Frame
+    Step
+    Pause
+    Unpause
+    Blur
+    Lose
+    Ready
+    Resume
+}
+
+@derive(Copy, Eq, Hash)
+enum Mode {
+    Running
+    Paused(Pause)
+    Lost(Option<Pause>)
+    Faulted
+}
+
+@derive(Eq, Hash)
+struct Sight {
+    mode: Mode
+    phase: aion.recovery.Phase
+    losses: u64
+    lag: i64
+    half: bool
+    ahead: u64
+    deaf_us: u64
+    seat: Seat
+    shown: Seat
+    frozen: bool
+    pending: Vec<Order>
+    sealed: u64
+    owed: bool
+    grip: Grip
+    queued: Vec<(i64, Touch)>
+    held: bool
+    leaning: bool
+    broken: Option<str>
+}
+
+struct Node<I> {
+    session: Session<Booth, Seat, Order, u8, I, Usher>
+    hand: Hand
+    sight: Sight
+}
+
+impl<I> std.Eq for Node<I> {
+    fn eq(a: Self, b: Self) -> bool { a.sight == b.sight }
+}
+
+impl<I> std.Hash for Node<I> {
+    fn hash(n: Self) -> u64 { std.Hash.hash(n.sight) }
+}
+
+@derive(Copy, Default)
+struct Hand {
+    now: u64
+    held: bool
+    leaning: bool
+}
+
+fn Hand.touch(mut h: Hand, control: u8) -> Touch {
+    if control == 0 {
+        h.held = !h.held
+        return Touch { control, down: h.held }
+    }
+    h.leaning = !h.leaning
+    Touch { control, down: h.leaning }
+}
+
+const GAP_US: u64 = 2
+const EXPLORED: Config = Config { rate: 500_000, max_gap_us: GAP_US, record_limit: 0, save_every: 0 }
+
+fn mode_of(life: Life) -> Mode {
+    match life {
+        .Running(_) => .Running,
+        .Paused(reason) => .Paused(reason),
+        .Lost(kept) => .Lost(kept),
+        .Faulted(_) => .Faulted,
+    }
+}
+
+trait Console {
+    fn play(mut s: Session<Booth, Seat, Order, u8, Self, Usher>, mut hand: Hand, turn: Turn) -> Option<Refused>;
+    fn drain(mut i: Self, now: u64) -> (Grip, Vec<(i64, Touch)>);
+}
+
+fn act_turn<I: Input<Order> + Console>(
+    mut s: Session<Booth, Seat, Order, u8, I, Usher>,
+    mut hand: Hand,
+    turn: Turn,
+) -> Option<Refused> {
+    let now = hand.now
+    match turn {
+        .Touch(_) | .Nudge | .Trip | .Blur => Console.play<I>(mut s, mut hand, turn),
+        .Pass => {
+            hand.now += 1
+            .None
+        }
+        .Frame => refusal(try s.advance(now)),
+        .Step => refusal(try s.step()),
+        .Pause => refusal(try s.pause(.Player, now)),
+        .Unpause => {
+            let _ = s.unpause(now)
+            .None
+        }
+        .Lose => refusal(try s.lost(s.gate().epoch(), now)),
+        .Ready => {
+            let _ = s.frame_ready(s.gate().epoch(), s.tick())
+            .None
+        }
+        .Resume => {
+            let _ = s.resume(s.gate().epoch(), now)
+            .None
+        }
+    }
+}
+
+@derive(Eq)
+struct Look {
+    tick: u64
+    digest: aion.core.Digest
+    seat: Seat
+    mode: Mode
+    pending: Vec<Order>
+}
+
+fn look<I>(s: Session<Booth, Seat, Order, u8, I, Usher>) -> Look {
+    Look { tick: s.tick(), digest: s.digest(), seat: s.state().to_owned(), mode: mode_of(s.life), pending: s.pending().to_vec() }
+}
+
+fn judge(before: Look, phase: aion.recovery.Phase, turn: Turn, refused: Option<Refused>, after: Look) -> Option<str> {
+    let sealed = before.tick == after.tick && before.digest == after.digest && before.seat == after.seat
+    if (before.tick == after.tick) != (before.digest == after.digest) { return .Some("a digest moves with its tick") }
+    if refused is .Some(reason) {
+        let same = match reason {
+            .Full(_) => sealed && before.mode == after.mode,
+            .Fault(_) => sealed,
+            .Suspended | .Paused(_) | .OldEpoch | .InvalidSource => before == after,
+        }
+        if !same { return .Some("a refused call changes nothing it does not report") }
+    }
+    if before.mode is .Lost(_) {
+        let input = turn is .Touch(_) | .Nudge | .Trip
+        if input && !(refused is .Some(.Suspended)) { return .Some("a lost session takes no input") }
+        if !sealed { return .Some("a lost session seals no tick") }
+        if !(after.mode is .Lost(_)) && !(turn is .Resume && phase is .WaitingForResume) { return .Some("only an ordered resume ends a loss") }
+    }
+    if before.mode is .Faulted && before != after { return .Some("a faulted session never moves") }
+    .None
+}
+
+const FAULTED: Sight = Sight {
+    mode: .Faulted,
+    phase: .Live,
+    losses: 0,
+    lag: 0,
+    half: false,
+    ahead: 0,
+    deaf_us: 0,
+    seat: Seat { held: false, leaning: false },
+    shown: Seat { held: false, leaning: false },
+    frozen: false,
+    pending: [],
+    sealed: 0,
+    owed: false,
+    grip: Grip { held: false, leaning: false },
+    queued: [],
+    held: false,
+    leaning: false,
+    broken: .None,
+}
+
+fn sight_of<I: Input<Order>>(
+    s: Session<Booth, Seat, Order, u8, I, Usher>,
+    hand: Hand,
+    grip: Grip,
+    move queued: Vec<(i64, Touch)>,
+    move broken: Option<str>,
+) -> Sight {
+    if s.life is .Faulted(_) { return Sight { broken, ..FAULTED } }
+    let now = hand.now.to_i64()
+    let lag: i64 = if s.life is .Running(clock) { now - clock.last_us.to_i64() } else { 0 }
+    let ahead: u64 = if s.life is .Running(clock) { s.tick() - clock.through(clock.last_us) } else { 0 }
+    Sight {
+        mode: mode_of(s.life),
+        phase: s.gate().phase(),
+        losses: s.gate().epoch().id,
+        lag,
+        half: s.alpha() != 0,
+        ahead,
+        deaf_us: Input.floor_us(s.input).saturating_sub(hand.now),
+        seat: s.state().to_owned(),
+        shown: s.shown().to_owned(),
+        frozen: s.draft.frozen,
+        pending: s.pending().to_vec(),
+        sealed: s.draft.commands.sealed,
+        owed: s.draft.owed,
+        grip,
+        queued,
+        held: hand.held,
+        leaning: hand.leaning,
+        broken,
+    }
+}
+
+fn reached<I: Input<Order> + Console + std.Clone>(
+    move session: Session<Booth, Seat, Order, u8, I, Usher>,
+    hand: Hand,
+    move broken: Option<str>,
+) -> Node<I> {
+    let input = session.input.clone()
+    let (grip, queued) = Console.drain(mut input, hand.now)
+    let sight = sight_of(session, hand, grip, queued, broken)
+    Node { session, hand, sight }
+}
+
+fn follow<I: Input<Order> + Console + std.Clone>(
+    move session: Session<Booth, Seat, Order, u8, I, Usher>,
+    from: Hand,
+    turn: Turn,
+) -> Node<I> {
+    let hand = from
+    let before = look(session)
+    let phase = session.gate().phase()
+    let refused = act_turn(mut session, mut hand, turn)
+    let broken = judge(before, phase, turn, refused, look(session))
+    reached(move session, hand, broken)
+}
+
+fn open(turn: Turn, sight: Sight) -> bool {
+    match turn {
+        .Pass => sight.mode is .Running && sight.lag <= GAP_US.to_i64(),
+        .Frame => sight.mode is .Running,
+        .Step => sight.ahead == 0,
+        .Ready | .Resume => sight.mode is .Lost(_),
+        .Unpause => sight.mode is .Paused(_) | .Lost(_),
+        .Touch(_) | .Nudge | .Trip | .Pause | .Blur | .Lose => true,
+    }
+}
+
+const TURNS: [Turn; 13] = [
+    .Touch(0), .Touch(1), .Nudge, .Trip, .Pass, .Frame, .Step, .Pause, .Unpause, .Blur, .Lose, .Ready, .Resume,
+]
+
+fn releasing(s: Sight, control: u8) -> bool {
+    for (_, touch) in s.queued { if touch.control == control && !touch.down { return true } }
+    false
+}
+
+fn check_sight(s: Sight, rests_on_pause: bool, mut broken: Vec<verify.FailureId>) {
+    if s.broken is .Some(rule) { broken.push(verify.FailureId.invariant(rule, .Custom("transition"))) }
+    if s.mode is .Faulted { return }
+    let after = obeyed(s.seat, s.pending)
+    let resting = s.mode is .Lost(_) || (rests_on_pause && s.mode is .Paused(_))
+    if resting && after != Seat.default() { broken.push(verify.FailureId.invariant("a stopped session holds nothing", .Custom("held"))) }
+    if resting && !s.queued.is_empty() { broken.push(verify.FailureId.invariant("a stopped session queues nothing", .Custom("queued"))) }
+    if after.held && !s.held && !releasing(s, 0) { broken.push(verify.FailureId.invariant("a released control is let go", .Custom("held"))) }
+    if after.leaning && !s.leaning && !releasing(s, 1) { broken.push(verify.FailureId.invariant("a released control is let go", .Custom("held"))) }
+    if s.pending.len() > LIMIT + 2 { broken.push(verify.FailureId.invariant("a tick is bounded", .Custom("pending"))) }
+    if !s.frozen && !(s.mode is .Lost(_)) && s.shown != after { broken.push(verify.FailureId.invariant("what is shown is what will be", .Custom("shown"))) }
+}
+
+@derive(Copy)
+struct Typed { flaw: Flaw }
+
+@derive(Copy)
+struct Sampled { flaw: Flaw }
+
+const HAND: Hand = Hand { now: 0, held: false, leaning: false }
+
+fn Typed.start(m: Typed) -> Session<Booth, Seat, Order, u8, Untimed<Order>, Usher> fails { aion.core.Invalid, aion.core.Error } {
+    let scene = aion.core.Scene.new("model", "booth", Booth { flaw: m.flaw })?
+    Session.new(scene, Seat.default(), 0, EXPLORED, Untimed<Order> {}, Usher.default())?
+}
+
+fn Sampled.start(m: Sampled) -> Session<Booth, Seat, Order, u8, Timed<Grip, Touch, Order, Untimed<Order>>, Usher> fails { aion.core.Invalid, aion.core.Error } {
+    let scene = aion.core.Scene.new("model", "booth", Booth { flaw: m.flaw })?
+    Session.new(scene, Seat.default(), 0, EXPLORED, Timed.new<Grip, Touch, Order>(Grip.default(), 2, 2), Usher.default())?
+}
+
+impl Console for Untimed<Order> {
+    fn play(mut s: Session<Booth, Seat, Order, u8, Self, Usher>, mut hand: Hand, turn: Turn) -> Option<Refused> {
+        match turn {
+            .Touch(control) => {
+                let touch = hand.touch(control)
+                refusal(try s.submit(order(control, touch.down)))
+            }
+            .Nudge => refusal(try s.submit(Order.Nudge)),
+            _ => refusal(try s.submit(Order.Trip)),
+        }
+    }
+    fn drain(mut _i: Self, _now: u64) -> (Grip, Vec<(i64, Touch)>) { (Grip.default(), []) }
+}
+
+impl Console for Timed<Grip, Touch, Order, Untimed<Order>> {
+    fn play(mut s: Session<Booth, Seat, Order, u8, Self, Usher>, mut hand: Hand, turn: Turn) -> Option<Refused> {
+        match turn {
+            .Touch(control) => {
+                let touch = hand.touch(control)
+                refusal(try s.push(control.to_u64(), hand.now, hand.now, touch))
+            }
+            .Nudge => refusal(try s.submit(Order.Nudge)),
+            .Blur => refusal(try s.interrupt(hand.now, hand.now)),
+            _ => refusal(try s.submit(Order.Trip)),
+        }
+    }
+    fn drain(mut i: Self, now: u64) -> (Grip, Vec<(i64, Touch)>) {
+        let queued: Vec<(i64, Touch)> = []
+        while i.queue.pop_through(u64.MAX) is .Some(sample) { queued.push((sample.at_us.to_i64() - now.to_i64(), sample.change)) }
+        (i.mapper, queued)
+    }
+}
+
+impl verify.Named<Turn> for Typed {
+    fn action_name(_m: Self, turn: Turn) -> str { "$turn" }
+}
+
+impl verify.Named<Turn> for Sampled {
+    fn action_name(_m: Self, turn: Turn) -> str { "$turn" }
+}
+
+impl verify.Model<Node<Untimed<Order>>, Turn> for Typed {
+    fn init(m: Self, mut out: Vec<Node<Untimed<Order>>>) {
+        let opened: Option<Session<Booth, Seat, Order, u8, Untimed<Order>, Usher>> = try m.start()
+        let .Some(s) = opened else { assert false }
+        out.push(reached(move s, HAND, .None))
+    }
+    fn actions(_m: Self, node: Node<Untimed<Order>>, mut out: Vec<Turn>) {
+        for turn in TURNS { if open(turn, node.sight) && !(turn is .Blur) { out.push(turn) } }
+    }
+    fn step(_m: Self, node: Node<Untimed<Order>>, turn: Turn) -> Option<Node<Untimed<Order>>> { .Some(follow(node.session.clone(), node.hand, turn)) }
+    fn check(_m: Self, node: Node<Untimed<Order>>, mut broken: Vec<verify.FailureId>) { check_sight(node.sight, false, mut broken) }
+}
+
+impl verify.Model<Node<Timed<Grip, Touch, Order, Untimed<Order>>>, Turn> for Sampled {
+    fn init(m: Self, mut out: Vec<Node<Timed<Grip, Touch, Order, Untimed<Order>>>>) {
+        let opened: Option<Session<Booth, Seat, Order, u8, Timed<Grip, Touch, Order, Untimed<Order>>, Usher>> = try m.start()
+        let .Some(s) = opened else { assert false }
+        out.push(reached(move s, HAND, .None))
+    }
+    fn actions(_m: Self, node: Node<Timed<Grip, Touch, Order, Untimed<Order>>>, mut out: Vec<Turn>) { for turn in TURNS { if open(turn, node.sight) && turn != .Touch(1) { out.push(turn) } } }
+    fn step(_m: Self, node: Node<Timed<Grip, Touch, Order, Untimed<Order>>>, turn: Turn) -> Option<Node<Timed<Grip, Touch, Order, Untimed<Order>>>> { .Some(follow(node.session.clone(), node.hand, turn)) }
+    fn check(_m: Self, node: Node<Timed<Grip, Touch, Order, Untimed<Order>>>, mut broken: Vec<verify.FailureId>) { check_sight(node.sight, true, mut broken) }
+}
+
+fn reaches<I: std.Clone, C>(space: verify.Space<Node<I>, Turn, C>, sought: |Sight| -> bool) -> bool {
+    for index in 0..space.states_len() { if space.get_cloned(index) is .Some(node) && sought(node.sight) { return true } }
+    false
+}
+
+fn check_reach<I: std.Clone, C>(space: verify.Space<Node<I>, Turn, C>) {
+    assert reaches(space) { sight => sight.mode is .Paused(.Stall) }
+    assert reaches(space) { sight => sight.mode is .Faulted }
+    assert reaches(space) { sight => sight.mode is .Lost(.Some(.Player)) }
+    assert reaches(space) { sight => sight.mode is .Lost(.None) && sight.phase is .WaitingForResume }
+    assert reaches(space) { sight => sight.phase is .InspectOnly }
+    assert reaches(space) { sight => sight.mode is .Running && sight.losses == 2 && sight.held }
+    assert reaches(space) { sight => sight.pending.len() > LIMIT && sight.sealed == sight.pending.len() }
+}
+
+test "no order of submitted commands breaks a session" {
+    check_reach(verify.spec<Typed, Node<Untimed<Order>>, Turn>(Typed { flaw: .Sound }).explore(name: "typed"))
+}
+
+test "no order of timed samples breaks a session" {
+    let space = verify.spec<Sampled, Node<Timed<Grip, Touch, Order, Untimed<Order>>>, Turn>(Sampled { flaw: .Sound }).explore(name: "sampled")
+    check_reach(space)
+    assert reaches(space) { sight => sight.mode is .Paused(.Focus) }
+    assert reaches(space) { sight => sight.queued.len() == 2 }
+}
+
+test "the model catches a game that rests nothing or previews nothing" {
+    let forgetful = verify.spec<Typed, Node<Untimed<Order>>, Turn>(Typed { flaw: .Forgets }).try_explore(name: "typed").verdict
+    let sleepy = verify.spec<Sampled, Node<Timed<Grip, Touch, Order, Untimed<Order>>>, Turn>(Sampled { flaw: .Forgets }).try_explore(name: "sampled").verdict
+    let hiding = verify.spec<Typed, Node<Untimed<Order>>, Turn>(Typed { flaw: .Hides }).try_explore(name: "typed").verdict
+    verify.assert_all_break([
+        verify.breaks("typed rests nothing", forgetful, kind: .Some(.Custom("held"))),
+        verify.breaks("sampled rests nothing", sleepy, kind: .Some(.Custom("held"))),
+        verify.breaks("typed previews nothing", hiding, kind: .Some(.Custom("shown"))),
+    ])
+}

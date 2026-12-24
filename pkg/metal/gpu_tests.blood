@@ -1,0 +1,356 @@
+namespace aion.metal
+
+const PROBE: str = "pkg/metal/shaders/probe_tests.blood"
+
+fn open() -> Gpu needs { Live, std.sys.Fs } fails { Error, aion.shade.Error, std.sys.IoError, std.Malformed } {
+    let tree = aion.bake.read(["pkg/shaders"])?
+    provide { aion.shade.Shaders.Source(tree) } { Gpu.open()? }
+}
+
+fn probe(gpu: Gpu) -> Library needs { Live, std.sys.Fs } fails {
+    Error,
+    aion.shade.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    gpu.library(probing()?)?
+}
+
+fn probing() -> str needs { std.sys.Fs } fails { aion.shade.Error, std.sys.IoError, std.Malformed } {
+    let source = aion.shade.Source { path: PROBE, text: std.sys.Fs.read_text(PROBE)? }
+    aion.shade.parse([source])?.metal("aion.shaders.probe")?
+}
+
+fn pixels(mut gpu: Gpu, texture: Texture) -> Vec<u8> needs { Live } fails { Error } {
+    let shape = texture.shape()
+    let bytes = shape.width.to_u64() * shape.height.to_u64() * shape.format.bytes_per_pixel()
+    let host = gpu.zeroed<u8>((bytes + 3) / 4 * 4)?
+    defer host.release()
+    gpu.wait(gpu.encode() { mut encoder => encoder.read(texture, host)? }?)?
+    let out: Vec<u8> = Vec.filled(bytes, 0)
+    host.read(mut gpu, 0, mut out)?
+    out
+}
+
+fn flat(width: u32, height: u32, format: Format) -> Shape { Shape { width, height, format } }
+
+@target(os: "macos")
+test "a gpu opens, runs empty work and closes" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        assert gpu.info().name.len() > 0
+        gpu.finish()?
+        assert gpu.live.len() == 0
+    }
+}
+
+@target(os: "macos")
+test "the machine names its model, memory, processor and GPU, or says why not" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let machine = gpu.describe()
+        assert machine.model is .Known(model) && model.len() > 0
+        assert machine.cpu is .Known(cpu) && cpu.len() > 0
+        assert machine.memory is .Known(aion.present.Memory.Exact(bytes)) && bytes >= 1 << 30
+        assert machine.gpu == .Known(gpu.info().name.clone())
+        assert machine.line().contains("GPU ${gpu.info().name}")
+        assert sysctl_name(c"aion.no.such.name", MODEL_UNREAD) == .Unknown(MODEL_UNREAD)
+        assert MODEL_UNREAD == "sysctl hw.model returned no name"
+        assert CPU_UNREAD == "sysctl machdep.cpu.brand_string returned no name"
+    }
+}
+
+@target(os: "macos")
+test "only a completed command buffer is done, and discarded work has failed" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let dropped = gpu.encoder()?
+        let gone = dropped.serial
+        gpu.discard(dropped)
+        let kept = gpu.encoder()?
+        let open = kept.serial
+        assert gpu.settled(open) == .Running
+        assert gpu.settled(gone) == .Failed
+        let done = gpu.submit(kept)?
+        assert gpu.live.len() == 1
+        gpu.wait(done)?
+        assert gpu.progress(done)? == .Done
+        assert gpu.live.len() == 0
+        assert try {
+            gpu.wait(Ticket { owner: done.owner, serial: gone })?
+            "accepted"
+        } catch { Error { text } => text }
+            == "Metal command buffer failed: the work was discarded before it was submitted"
+    }
+}
+
+@target(os: "macos")
+test "a failing body discards its encoder and keeps its own error" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        assert try {
+            gpu.encode() { mut _ => fail Error { text: "no scene" } }?
+            "accepted"
+        } catch { Error { text } => text } == "no scene"
+        assert gpu.live.len() == 0
+        gpu.finish()?
+    }
+}
+
+@target(os: "macos")
+test "a loop that never asks about its work keeps nothing of it" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let most: u64 = 0
+        for _ in 0..200u64 {
+            let _ = gpu.encode() { mut _ => }?
+            gpu.discard(gpu.encoder()?)
+            most = std.num.max(most, gpu.live.len())
+        }
+        assert most <= 65
+        gpu.finish()?
+        assert gpu.live.len() == 0
+        let lost = gpu.failures.len()
+        for _ in 0..200u64 { gpu.discard(gpu.encoder()?) }
+        assert gpu.failures.len() <= lost + 1
+    }
+}
+
+@target(os: "macos")
+test "every level of an uploaded texture keeps its bytes" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        for format in [Format.Rgba8Unorm, Format.Bgra8Unorm, Format.R8Unorm] {
+            let row = 256 * format.bytes_per_pixel()
+            let bytes: Vec<u8> = [(i * 7 % 256).to_u8() for i in 0..row * 3]
+            let texture = gpu.upload(Shape { mips: 2, ..flat(256, 3, format) }) { mut upload =>
+                upload.rows(0, 0, bytes[0..row])?
+                upload.rows(0, 1, bytes[row..row * 3])?
+                upload.rows(1, 0, bytes[0..row / 2])?
+            }?
+            defer texture.release()
+            assert pixels(mut gpu, texture)? == bytes
+        }
+    }
+}
+
+@target(os: "macos")
+test "a half-float texture keeps every number, both infinities and every NaN as a NaN" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let bytes: Vec<u8> = Vec.filled(131072, 0)
+        for half in 0..65536u64 {
+            bytes[half * 2] = (half & 255).to_u8()
+            bytes[half * 2 + 1] = (half >> 8).to_u8()
+        }
+        let texture = gpu.upload(flat(256, 64, .Rgba16Float)) { mut upload => upload.rows(0, 0, bytes)? }?
+        defer texture.release()
+        let kept = pixels(mut gpu, texture)?
+        let changed: u64 = 0
+        for half in 0..65536u64 {
+            let read = kept[half * 2].to_u64() | kept[half * 2 + 1].to_u64() << 8
+            let is_nan = half & 0x7fff > 0x7c00
+            if read != half && !(is_nan && read & 0x7fff > 0x7c00) { changed += 1 }
+        }
+        assert changed == 0
+    }
+}
+
+@overflow(wrap)
+fn noise(bytes: u64) -> Vec<u8> {
+    let state: u32 = 1
+    [{ state = state * 1_664_525 + 1_013_904_223; (state >> 24).to_u8() } for _ in 0..bytes]
+}
+
+fn averaged(above: [u8], width: u64, height: u64, lanes: u64) -> Vec<u8> {
+    let (right, down) = (if width > 1 { lanes } else { 0 }, if height > 1 { width * lanes } else { 0 })
+    let below: Vec<u8> = []
+    for y in 0..std.num.max(height / 2, 1) {
+        for x in 0..std.num.max(width / 2, 1) {
+            for lane in 0..lanes {
+                let at = (y * 2 * width + x * 2) * lanes + lane
+                let sum = above[at].to_u32() + above[at + right].to_u32() + above[at + down].to_u32() + above[at + down + right].to_u32()
+                below.push(((sum + 2) / 4).to_u8())
+            }
+        }
+    }
+    below
+}
+
+@target(os: "macos")
+test "a texture given only its first level gets the average of four texels below it" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        for (width, height, format) in [(256u32, 128u32, Format.Rgba8Unorm), (64, 1, .Rgba8Unorm), (2, 256, .Bgra8Unorm), (512, 512, .R8Unorm)] {
+            let lanes = format.bytes_per_pixel()
+            let bytes = noise(width.to_u64() * height.to_u64() * lanes)
+            let shape = Shape { mips: mip_limit(width, height), ..flat(width, height, format) }
+            let texture = gpu.upload_halved(shape) { mut upload => upload.rows(0, 0, bytes)? }?
+            defer texture.release()
+            for level in 0..shape.mips {
+                let (wide, tall) = shape.level(level)
+                let drawn = texture.level(level)?
+                defer drawn.release()
+                assert pixels(mut gpu, drawn)? == bytes
+                bytes = averaged(bytes, wide.to_u64(), tall.to_u64(), lanes)
+            }
+        }
+        for shape in [Shape { mips: 3, ..flat(6, 4, .Rgba8Unorm) }, Shape { mips: 2, ..flat(4, 4, .Rgba16Float) }] {
+            assert try {
+                gpu.upload_halved(shape) { mut _ => }?.release()
+                "accepted"
+            } catch { Error { text } => text }
+                .ends_with("are not halves in whole bytes")
+        }
+    }
+}
+
+@target(os: "macos")
+test "an upload that leaves a row unwritten makes no texture" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let shape = flat(2, 2, .Rgba8Unorm)
+        let row = [7u8; 8]
+        assert try {
+            gpu.upload(shape) { mut upload => upload.rows(0, 0, row)? }?.release()
+            "accepted"
+        } catch { Error { text } => text }
+            .ends_with("has 1 of its 2 rows")
+        assert try {
+            gpu.upload(shape) { mut upload => upload.rows(0, 2, row)? }?.release()
+            "accepted"
+        } catch { Error { text } => text }
+            .starts_with("8 bytes from row 2 do not fit level 0")
+        assert try {
+            gpu.upload(shape) { mut upload => upload.rows(1, 0, row)? }?.release()
+            "accepted"
+        } catch { Error { text } => text }
+            == "level 1 of a texture with 1 levels"
+        assert try {
+            gpu.upload(shape) { mut upload => upload.rows(0, 0, row[0..7])? }?.release()
+            "accepted"
+        } catch { Error { text } => text }
+            .starts_with("7 bytes from row 0")
+        assert try {
+            gpu.upload(Shape { samples: 4, ..shape }) { mut _ => }?.release()
+            "accepted"
+        } catch { Error { text } => text }
+            == "only single-sample color textures take pixels"
+        gpu.finish()?
+    }
+}
+
+@target(os: "macos")
+test "objects stay with the gpu that made them" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let a = open()?
+        defer a.close()
+        let b = open()?
+        defer b.close()
+        let shape = flat(1, 1, .Rgba8Unorm)
+        let ours = a.zeroed<u32>(4)?
+        defer ours.release()
+        let theirs = b.zeroed<u32>(4)?
+        defer theirs.release()
+        let host = b.zeroed<u8>(16)?
+        defer host.release()
+        let texture = a.texture(shape)?
+        defer texture.release()
+        let target = b.texture(shape)?
+        defer target.release()
+        let sampler = b.sampler(.Clamp, 1)?
+        defer sampler.release()
+        let library = probe(a)?
+        defer library.release()
+        let kernel = b.compute_pipeline_of("classify_kernel")?
+        defer kernel.release()
+        let foreign = "a Metal object of one Gpu was used with another"
+        let word = [0u8; 4]
+        let bound = "a Metal object of one Gpu was bound in another Gpu's pass"
+        assert try {
+            ours.write(mut b, 0, [1u32])?
+            "accepted"
+        } catch { Error { text } => text } == foreign
+        assert try {
+            ours.read(mut b, 0, mut word)?
+            "accepted"
+        } catch { Error { text } => text } == foreign
+        assert try {
+            b.compute_pipeline(library, "pack_kernel", [])?.release()
+            "accepted"
+        } catch { Error { text } => text } == foreign
+        assert try {
+            let encoder = a.encoder()?
+            let _ = b.submit(encoder)?
+            "accepted"
+        } catch { Error { text } => text } == foreign
+        let ticket = a.encode() { mut encoder =>
+            assert try {
+                encoder.read(texture, host)?
+                "accepted"
+            } catch { Error { text } => text } == bound
+            assert try {
+                encoder.render(Pass { color: target.stored(.Keep) }) { mut _ => }?
+                "accepted"
+            } catch { Error { text } => text } == bound
+            encoder.compute() { mut pass =>
+                assert try {
+                    pass.buffer(0, theirs, 0)?
+                    "accepted"
+                } catch { Error { text } => text } == bound
+                assert try {
+                    pass.texture(0, target)?
+                    "accepted"
+                } catch { Error { text } => text } == bound
+                assert try {
+                    pass.pipeline(kernel)?
+                    "accepted"
+                } catch { Error { text } => text } == bound
+            }?
+            encoder.render(Pass { color: texture.stored(.Keep) }) { mut pass =>
+                assert try {
+                    pass.vertex_buffer(0, theirs, 0)?
+                    "accepted"
+                } catch { Error { text } => text } == bound
+                assert try {
+                    pass.fragment_buffer(0, theirs, 0)?
+                    "accepted"
+                } catch { Error { text } => text } == bound
+                assert try {
+                    pass.fragment_texture(0, target)?
+                    "accepted"
+                } catch { Error { text } => text } == bound
+                assert try {
+                    pass.fragment_sampler(0, sampler)?
+                    "accepted"
+                } catch { Error { text } => text } == bound
+            }?
+        }?
+        assert try {
+            b.wait(ticket)?
+            "accepted"
+        } catch { Error { text } => text } == foreign
+        a.wait(ticket)?
+        b.finish()?
+    }
+}
+
+fn Gpu.compute_pipeline_of(gpu: Gpu, name: str) -> ComputePipeline needs { Live, std.sys.Fs } fails {
+    Error,
+    aion.shade.Error,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let library = probe(gpu)?
+    defer library.release()
+    gpu.compute_pipeline(library, name, [])?
+}

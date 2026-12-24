@@ -1,0 +1,134 @@
+namespace aion.vulkan
+
+@derive(Copy)
+enum Phase {
+    Free
+    Configuring(aion.present.Ticket)
+    Acquiring { ticket: aion.present.Ticket, signalled: bool }
+    Waiting(aion.present.Ticket)
+    Acquired(Option<u64>)
+    Presenting
+}
+
+@derive(Copy, Eq, Show)
+enum Step {
+    Configure { size: (u32, u32), request: aion.present.VSync }
+    Acquire { attempt: u64 }
+}
+
+struct Schedule {
+    driver: aion.present.Driver
+    phase: Phase
+    attempt: u64
+    asked: aion.present.Ticket
+    armed: aion.present.Ticket
+    latest: u64
+    last_shown: u64
+    told: u64
+}
+
+fn Schedule.new(request: aion.present.VSync) -> Schedule {
+    let driver = aion.present.Driver.new(request)
+    let ticket = driver.ticket()
+    Schedule { driver, phase: .Free, attempt: 0, asked: ticket, armed: ticket, latest: 0, last_shown: 0, told: 0 }
+}
+
+fn Schedule.next(mut schedule: Schedule, size: (u32, u32)) -> Option<Step> {
+    let ticket = schedule.driver.ticket()
+    if !schedule.driver.needs_redraw() { return .None }
+    let held = match schedule.phase {
+        .Configuring(_) | .Acquiring { .. } | .Presenting => true,
+        .Waiting(previous) => ticket == previous,
+        _ => false,
+    }
+    if held { return .None }
+    if schedule.driver.status().pending {
+        schedule.phase = .Configuring(ticket)
+        return .Some(.Configure { size, request: schedule.driver.status().requested })
+    }
+    if !schedule.driver.ready() || schedule.phase is .Acquired(_) { return .None }
+    schedule.attempt += 1
+    schedule.asked = ticket
+    schedule.phase = .Acquiring { ticket, signalled: false }
+    .Some(.Acquire { attempt: schedule.attempt })
+}
+
+fn Schedule.configured(mut schedule: Schedule, plan: aion.present.Plan) -> bool {
+    let .Configuring(ticket) = schedule.phase else { return false }
+    schedule.phase = .Free
+    if ticket != schedule.driver.ticket() || !schedule.driver.apply(plan, .None) { return false }
+    schedule.last_shown = schedule.latest
+    let _ = schedule.driver.grant(schedule.driver.ticket())
+    true
+}
+
+fn Schedule.answers(schedule: Schedule, mut seen: u64) -> Option<aion.present.CapabilityReport> {
+    let .Some(active) = schedule.driver.status().active else { return .None }
+    if schedule.told == seen { return .None }
+    seen = schedule.told
+    .Some(active.capabilities.clone())
+}
+
+fn Schedule.shown(mut schedule: Schedule, time: aion.present.Timing) -> bool {
+    if schedule.driver.status().pending { return false }
+    if time.discarded {
+        schedule.wake_capacity()
+        return false
+    }
+    if time.frame <= schedule.last_shown { return false }
+    schedule.last_shown = time.frame
+    schedule.driver.refresh(time.refresh_ns)
+    schedule.wake_capacity()
+    true
+}
+
+fn Schedule.capacity(mut schedule: Schedule, available: bool, span: Option<u64>) {
+    let .Acquiring { ticket, signalled } = schedule.phase else { return }
+    if ticket != schedule.driver.ticket() {
+        schedule.phase = .Free
+    } else if available {
+        schedule.phase = .Acquired(span)
+    } else if signalled {
+        schedule.phase = .Free
+    } else {
+        schedule.driver.postpone()
+        schedule.phase = .Waiting(ticket)
+    }
+}
+
+fn Schedule.callback(mut schedule: Schedule, callback: Callback) {
+    match callback {
+        .Display { frame } => { if frame == schedule.latest { let _ = schedule.driver.grant(schedule.armed) } }
+        .Capacity { attempt } => {
+            if attempt == schedule.attempt && schedule.asked == schedule.driver.ticket() { schedule.wake_capacity() }
+        }
+    }
+}
+
+fn Schedule.wake_capacity(mut schedule: Schedule) {
+    match schedule.phase {
+        .Acquiring { ticket, .. } => schedule.phase = .Acquiring { ticket, signalled: true },
+        .Waiting(_) => schedule.phase = .Free,
+        _ => (),
+    }
+}
+
+fn Schedule.ready(schedule: Schedule) -> bool { schedule.phase is .Acquired(_) && schedule.driver.ready() }
+
+fn Schedule.submit(mut schedule: Schedule) -> Option<(u64, Option<u64>)> {
+    let .Acquired(span) = schedule.phase else { return .None }
+    let .Some(frame) = schedule.driver.begin() else { return .None }
+    schedule.latest = frame.get()
+    schedule.armed = schedule.driver.ticket()
+    schedule.phase = .Presenting
+    .Some((schedule.latest, span))
+}
+
+fn Schedule.retire(mut schedule: Schedule, reconfigure: bool) {
+    schedule.phase = .Free
+    if reconfigure { schedule.driver.invalidate() }
+}
+
+fn Schedule.dormant(mut schedule: Schedule) {
+    if schedule.phase is .Configuring(ticket) { schedule.phase = .Waiting(ticket) }
+}

@@ -1,0 +1,221 @@
+namespace aion.check
+
+@derive(Copy)
+priv struct Local {
+    name: Span
+    from: u64
+    to: u64
+}
+
+priv const KEYWORDS: [str; 14] = ["if", "while", "match", "return", "let", "else", "in", "is", "for", "loop", "break", "continue", "move", "fail"]
+
+priv fn any_mark(c: Code, k: u64, marks: [u8]) -> bool {
+    c.kind(k, .Punct) && marks.find_byte_opt(c.text[c.tokens[k].lo.to_u64()]) is .Some(_)
+}
+
+priv fn is_keyword(c: Code, k: u64) -> bool { c.kind(k, .Ident) && among(KEYWORDS, c.spelling(k)) }
+
+priv fn is_called(c: Code, k: u64) -> bool { c.punct(k + 1, '(') }
+
+priv fn is_member(c: Code, k: u64) -> bool { k > 0 && c.punct(k - 1, '.') }
+
+priv fn ends_path(c: Code, k: u64) -> bool { k > 1 && is_member(c, k) && c.kind(k - 2, .Ident) }
+
+priv fn is_declared(c: Code, k: u64) -> bool {
+    let j = k
+    while j >= 2 && c.punct(j - 1, '.') && c.kind(j - 2, .Ident) { j -= 2 }
+    j > 0 && c.ident(j - 1, "fn")
+}
+
+priv fn names_wait(name: [u8]) -> bool {
+    name.eq("sleep") || name.starts_with("sleep_") || name.ends_with("_sleep") || name.ends_with("_deadline") || holds(name, "timeout")
+}
+
+priv fn turns_off(t: Tree, open: u64) -> bool {
+    let last = t.close(open) - 1
+    t.code.ident(last, "false") || t.code.kind(last, .Number) && is_zero(t.code.spelling(last))
+}
+
+priv fn calls_wait(t: Tree, k: u64) -> bool {
+    is_called(t.code, k) && names_wait(t.code.spelling(k)) && !is_declared(t.code, k) && !turns_off(t, k + 1)
+}
+
+priv fn is_zero(number: [u8]) -> bool {
+    let radix = number.len() > 1 && number[0] == '0' && (number[1] == 'x' || number[1] == 'b' || number[1] == 'o')
+    let from: u64 = if radix { 2 } else { 0 }
+    for c in number[from..] {
+        if c >= '1' && c <= '9' || radix && c | 32 >= 'a' && c | 32 <= 'f' { return false }
+        if is(c, LETTER) && c != '_' { return true }
+    }
+    true
+}
+
+priv fn sets_limit(c: Code, k: u64) -> bool {
+    if !c.punct(k + 1, ':') || !holds(c.spelling(k), "timeout") { return false }
+    if c.kind(k + 2, .Number) { return !is_zero(c.spelling(k + 2)) }
+    let j = k + 2
+    while c.kind(j, .Ident) || c.punct(j, '.') { j += 1 }
+    c.punct(j, '(')
+}
+
+priv fn reads_clock(c: Code, k: u64) -> bool {
+    if !is_called(c, k) { return false }
+    let name = c.spelling(k)
+    if name.eq("now_ns") { return !is_declared(c, k) }
+    if !is_member(c, k) { return false }
+    if name.eq("now") || name.eq("wall") { return c.ident(k - 2, "Clock") }
+    if name.eq("since") { return c.ident(k - 2, "time") }
+    among(CLOCK_READS, name) && !is_declared(c, k)
+}
+
+priv fn scope_end(t: Tree, from: u64) -> u64 {
+    let k = from
+    while k > 0 {
+        k -= 1
+        if t.code.punct(k, '}') { k = t.close(k) } else if t.code.punct(k, '{') { return t.close(k) }
+    }
+    t.code.len()
+}
+
+priv fn continues(c: Code, k: u64) -> bool {
+    any_mark(c, k, ".+-*/%&|=<>?") || any_mark(c, k - 1, ".+-*/%&|=<>?:,") || is_keyword(c, k - 1)
+}
+
+priv fn statement_end(t: Tree, from: u64) -> u64 {
+    let c = t.code
+    let k = from
+    while k < c.len() {
+        if any_mark(c, k, ";)]}") { return k }
+        if k > from && c.line(k) > c.line(k - 1) && !continues(c, k) { return k }
+        k = t.after(k)
+    }
+    k
+}
+
+priv fn uses_local(c: Code, locals: Vec<Local>, k: u64) -> bool {
+    if !c.kind(k, .Ident) || is_member(c, k) || any_mark(c, k + 1, "(:") { return false }
+    for l in locals {
+        if l.from < k && k < l.to && c.spelling(k).eq(c.text[l.name.lo..l.name.hi]) { return true }
+    }
+    false
+}
+
+priv fn is_reading(t: Tree, locals: Vec<Local>, from: u64, to: u64) -> bool {
+    let c = t.code
+    let read = false
+    let k = from
+    while k < to {
+        let operand = c.kind(k, .Ident) && !is_keyword(c, k) || c.kind(k, .Number)
+        if any_mark(c, k, "([") {
+            k = t.after(k)
+            continue
+        }
+        if !operand && !any_mark(c, k, ".+-*/%?") { return false }
+        if reads_clock(c, k) || uses_local(c, locals, k) { read = true }
+        k += 1
+    }
+    read
+}
+
+priv fn assigned(t: Tree, from: u64, to: u64) -> Option<u64> {
+    for k in from..to {
+        if t.code.punct(k, '=') { return .Some(k + 1) }
+    }
+    .None
+}
+
+priv fn clock_locals(t: Tree) -> Vec<Local> {
+    let c = t.code
+    let out: Vec<Local> = []
+    for k in 0..c.len() {
+        if !c.ident(k, "let") || !c.kind(k + 1, .Ident) { continue }
+        let token = c.tokens[k + 1]
+        let name = Span { lo: token.lo.to_u64(), hi: token.hi.to_u64(), line: token.line }
+        let end = statement_end(t, k + 1)
+        let to = scope_end(t, k)
+        let tainted = assigned(t, k + 1, end) is .Some(from) && is_reading(t, out, from, end)
+        let resumed: Vec<Local> = []
+        for l in mut out {
+            if !c.text[l.name.lo..l.name.hi].eq(c.text[name.lo..name.hi]) || l.from > k || k >= l.to { continue }
+            if to < l.to { resumed.push(Local { name: l.name, from: to, to: l.to }) }
+            l.to = end
+        }
+        out.append_move(resumed)
+        if tainted { out.push(Local { name, from: end, to }) }
+    }
+    out
+}
+
+priv fn type_arguments(t: Tree, open: u64) -> Option<u64> {
+    let c = t.code
+    if !c.joined(open) || !(c.kind(open - 1, .Ident)) { return .None }
+    let depth: u64 = 0
+    let k = open
+    while k < c.len() {
+        if c.punct(k, '<') { depth += 1 }
+        else if c.punct(k, '>') && !(c.punct(k - 1, '-') && c.joined(k)) {
+            depth -= 1
+            if depth == 0 { return .Some(k) }
+        }
+        else if any_mark(c, k, "([") { k = t.after(k) - 1 }
+        else if !c.kind(k, .Ident) && !any_mark(c, k, ".,->") { return .None }
+        k += 1
+    }
+    .None
+}
+
+priv fn compared(t: Tree, k: u64) -> Option<u64> {
+    let c = t.code
+    let mark = c.text[c.tokens[k].lo.to_u64()]
+    let before = c.joined(k) && any_mark(c, k - 1, "-=<>")
+    let after = c.joined(k + 1) && c.punct(k + 1, mark)
+    if before || after { return .None }
+    .Some(k + if c.joined(k + 1) && c.punct(k + 1, '=') { 2u64 } else { 1 })
+}
+
+priv fn ends_operand(c: Code, k: u64) -> bool { any_mark(c, k, ";,{}=<>|&") || is_keyword(c, k) }
+
+priv fn left_operand(t: Tree, from: u64) -> u64 {
+    let c = t.code
+    let k = from
+    while k > 0 {
+        if any_mark(c, k - 1, ")]") && t.close(k - 1) < k - 1 { k = t.close(k - 1) }
+        else if any_mark(c, k - 1, "([)]") || ends_operand(c, k - 1) || k < from && c.line(k) > c.line(k - 1) && !continues(c, k) { return k }
+        else { k -= 1 }
+    }
+    k
+}
+
+priv fn right_operand(t: Tree, from: u64) -> u64 {
+    let c = t.code
+    let k = from
+    while k < c.len() {
+        if any_mark(c, k, ")]") || ends_operand(c, k) || k > from && c.line(k) > c.line(k - 1) && !continues(c, k) { return k }
+        k = t.after(k)
+    }
+    k
+}
+
+priv fn clock_comparisons(t: Tree, mut hits: Vec<Hit>) {
+    let c = t.code
+    let locals = clock_locals(t)
+    let k: u64 = 0
+    while k < c.len() {
+        if !any_mark(c, k, "<>") {
+            k += 1
+            continue
+        }
+        if c.punct(k, '<') && type_arguments(t, k) is .Some(end) {
+            k = end + 1
+            continue
+        }
+        if compared(t, k) is .Some(from) {
+            let timed = false
+            for j in left_operand(t, k)..right_operand(t, from) {
+                if reads_clock(c, j) || uses_local(c, locals, j) { timed = true }
+            }
+            if timed { hits.push(Hit { rule: .Wait, line: c.line(k) }) }
+        }
+        k += 1
+    }
+}

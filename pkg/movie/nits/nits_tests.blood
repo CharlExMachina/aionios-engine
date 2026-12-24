@@ -1,0 +1,154 @@
+namespace aion.movie
+
+@overflow(wrap)
+fn mixed(index: u64, seed: u64) -> u64 {
+    let x = index * 0x9e37_79b9_7f4a_7c15 + seed
+    x = (x ^ x >> 29) * 0xbf58_476d_1ce4_e5b9
+    x ^ x >> 32
+}
+
+fn noise(plane: Plane, seed: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(plane.pixels() * 3)
+    for i in 0..plane.pixels() { bytes.push_u16_le((64 + mixed(i, seed) % 877).to_u16()) }
+    for i in plane.pixels()..plane.pixels() * 3 / 2 { bytes.push_u16_le((64 + mixed(i, seed) % 897).to_u16()) }
+    bytes
+}
+
+struct Known {
+    plane: Plane,
+    seed: u64,
+    light: Light,
+    bands: str,
+    shown: str,
+}
+
+const RECORDED: [Known; 3] = [
+    Known {
+        plane: Plane { width: 640, height: 362 },
+        seed: 7,
+        light: Light {
+            histogram: [4560, 41393, 13608, 15768, 16551, 11696, 23496, 104608],
+            peak: std.f32.from_bits(0x4618_d93b),
+            place: 63048,
+            highest: 10000.0,
+            total: std.f64.from_bits(0x41d1_7369_0f2f_5f68),
+            over: 148149,
+        },
+        bands: "172e7a811782f40c229c4fecc2e6bae3bb5fffb1cee59d7fe2230a0f8aed1d3d",
+        shown: "2b053119cf6550f8f9d5c00a47a80b740aa281d25a1f081a43be0821451e7655",
+    },
+    Known {
+        plane: Plane { width: 1024, height: 514 },
+        seed: 11,
+        light: Light {
+            histogram: [10290, 94299, 30791, 35752, 37781, 26073, 53079, 238271],
+            peak: std.f32.from_bits(0x461b_5e0d),
+            place: 290637,
+            highest: 10000.0,
+            total: std.f64.from_bits(0x41e3_c229_2ce6_20f1),
+            over: 336819,
+        },
+        bands: "33cc4ecfad4e0fb52d73b66d687eca9b6f91bd9e05f94dc5535b0201e59c0044",
+        shown: "c1846605a78fa678172dec57999ead04eedf3e592da2bd3f6ad607853d21f67c",
+    },
+    Known {
+        plane: Plane { width: 1920, height: 1080 },
+        seed: 13,
+        light: Light {
+            histogram: [40683, 371132, 120830, 140890, 148465, 103289, 209867, 938444],
+            peak: std.f32.from_bits(0x4619_4dab),
+            place: 1963667,
+            highest: 10000.0,
+            total: std.f64.from_bits(0x4203_76f3_29a1_5be1),
+            over: 1326719,
+        },
+        bands: "9e8c0c55419de7ec6be2a8fad1fd836c9a731e6cbae2f730daa655ab4fec0bd4",
+        shown: "361d2b7f92120fa5154b564ae99c0b972df9a5e944f0fe0acdd5cd00e61d39f1",
+    },
+]
+
+test "the measured light of a frame is the recorded light" {
+    provide { std.tasks.PoolTasks } {
+        let gauge = Gauge.new()
+        for known in RECORDED {
+            let bytes = noise(known.plane, known.seed)
+            assert gauge.measure(bytes, known.plane) == known.light
+            let pixels: Vec<u8> = Vec.filled(bytes.len(), 0)
+            let heat = Heat.new(known.plane)
+            heat.take(gauge, bytes)
+            heat.colors(0, mut pixels)
+            assert sealed(pixels) == known.bands
+            gauge.develop(bytes, known.plane, 0, mut pixels)
+            assert sealed(pixels) == known.shown
+        }
+    }
+}
+
+test "pictures are RGB files marked as perceptual sRGB" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let plane = Plane { width: 20, height: 150 }
+        let bytes = noise(plane, 9)
+        let gauge = Gauge.new()
+        let heat = Heat.new(plane)
+        heat.take(gauge, bytes)
+        put_picture("/heatmap.png", heat.picture())?
+        let file = std.sys.Fs.read("/heatmap.png")?
+        assert file[12..16] == b"IHDR" && file[24..29] == [8, 2, 0, 0, 0] && file[37..42] == b"sRGB\0"
+        assert std.bytes.load_u32_be(file, 42) == std.hash.crc32(file[37..42])
+        let pixels: Vec<u8> = Vec.filled(plane.pixels() * 3, 0)
+        heat.colors(0, mut pixels)
+        let frame = aion.raster.Frame.open(file, aion.raster.Limits { side: 1000, pixels: 1_000_000, bytes: 4_000_000 })?
+        let seen: Vec<u8> = Vec.filled(plane.pixels() * 4, 0)
+        frame.rgba(0, mut seen)
+        for i in 0..plane.pixels() { assert seen[i * 4..i * 4 + 3] == pixels[i * 3..i * 3 + 3] }
+    }
+}
+
+test "a ramp reaches every band and keeps the first of equal peaks" {
+    provide { std.tasks.PoolTasks } {
+        let plane = Plane { width: 1024, height: 514 }
+        let bytes: Vec<u8> = Vec.with_capacity(plane.pixels() * 3)
+        for i in 0..plane.pixels() { bytes.push_u16_le((64 + i % 877).to_u16()) }
+        for _ in 0..plane.pixels() / 2 { bytes.push_u16_le(512) }
+        let gauge = Gauge.new()
+        let light = gauge.measure(bytes, plane)
+        let count: u64 = 0
+        for part in light.histogram {
+            assert part > 0
+            count += part
+        }
+        assert count == plane.pixels() && light.peak == 10000.0 && light.place == 1024 + 729
+        let parts: Light = Light.dark()
+        for i in 0..PARTS {
+            let part = gauge.light(bytes, plane, Rows { from: i * 257 / PARTS, to: (i + 1) * 257 / PARTS })
+            parts.total += part.total
+            parts.over += part.over
+        }
+        assert parts.total == light.total && parts.over == light.over
+    }
+}
+
+test "columns outside a narrow frame hold no light" {
+    let plane = Plane { width: 18, height: 16 }
+    let bytes = noise(plane, 3)
+    let gauge = Gauge.new()
+    let light = gauge.light(bytes, plane, Rows { from: 0, to: 8 })
+    let (total, count): (f64, u64) = (0.0, 0)
+    for row in 0u64..8 {
+        for x in 0u64..9 {
+            let (top, bottom) = gauge.strip(bytes, plane, row, x * 2)
+            for color in [top.color(0), top.color(1), bottom.color(0), bottom.color(1)] {
+                total += std.num.max(std.num.max(color[0], color[1]), color[2]).to_f64()
+            }
+        }
+    }
+    for part in light.histogram { count += part }
+    assert light.total == total && count == plane.pixels()
+}
+
+test "the legend matches the histogram" {
+    for i in 0u64..7 {
+        assert band(BOUNDS[i].to_f32()) == i
+        assert band(BOUNDS[i].to_f32() + 0.01) == i + 1
+    }
+}

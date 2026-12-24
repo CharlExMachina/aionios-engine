@@ -1,0 +1,161 @@
+namespace aion.fatal
+
+@derive(Copy, Eq, Show)
+enum Stream { Discarded, Read, Kept }
+
+@derive(Copy, Show)
+struct Launch { bundled: bool, described: bool, stderr: Stream }
+
+@derive(Copy, Eq, Show)
+enum Audience { Stderr, Log, Player, Launcher }
+
+@derive(Copy, Eq, Show)
+enum Outlet { Shared, Discarded, Relayed }
+
+@derive(Copy, Eq, Show)
+enum First { Instance, Applet }
+
+@derive(Copy, Eq, Show)
+struct Watch { game: u32, audience: Audience, first: First }
+
+@derive(Copy, Eq, Show)
+enum Role { Watcher(Watch), Stale }
+
+@derive(Eq, Show)
+struct Place { exe: str, app: str }
+
+fn Audience.name(audience: Audience) -> str {
+    match audience { .Stderr => "stderr", .Log => "log", .Player => "player", .Launcher => "launcher" }
+}
+
+fn Audience.named(name: str) -> Option<Audience> {
+    for audience in [Audience.Log, Audience.Player, Audience.Launcher] {
+        if audience.name() == name { return .Some(audience) }
+    }
+    .None
+}
+
+fn First.name(first: First) -> str { match first { .Instance => "instance", .Applet => "applet" } }
+
+fn First.named(name: str) -> Option<First> {
+    for first in [First.Instance, First.Applet] { if first.name() == name { return .Some(first) } }
+    .None
+}
+
+fn Launch.audience(launch: Launch) -> Audience {
+    if !launch.bundled { return .Stderr }
+    match (launch.stderr, launch.described) {
+        (.Discarded, true) => .Player
+        (.Discarded, false) => .Log
+        (.Read, true) => .Launcher
+        _ => .Stderr
+    }
+}
+
+fn Audience.watched(audience: Audience, logged: bool) -> bool {
+    match audience { .Stderr => false, .Log => logged, .Player | .Launcher => true }
+}
+
+fn Audience.alerts(audience: Audience) -> bool { audience is .Player || audience is .Launcher }
+
+fn Audience.outlet(audience: Audience, logged: bool) -> Outlet {
+    match audience {
+        .Log => .Shared
+        .Launcher => if logged { .Relayed } else { .Discarded }
+        .Stderr | .Player => .Discarded
+    }
+}
+
+fn stream(descriptor: i32) -> Stream needs { Kernel } {
+    let open = stat_of(descriptor) catch { std.os.Errno { .. } => return .Kept }
+    match std.sys.stat_mode(open) & FILE_TYPE {
+        FIFO | SOCKET => .Read
+        CHARACTER_DEVICE => {
+            let null = try stat_at(c"/dev/null")
+            let same = if null is .Ok(null) { std.sys.stat_rdev(null) == std.sys.stat_rdev(open) } else { false }
+            if same { .Discarded } else { .Kept }
+        }
+        REGULAR => if std.os.target() is .Linux { .Read } else { .Kept }
+        _ => .Kept
+    }
+}
+
+fn pipe_of(descriptor: i32) -> Option<u64> needs { Kernel } {
+    let open = stat_of(descriptor) catch { std.os.Errno { .. } => return .None }
+    if std.sys.stat_mode(open) & FILE_TYPE == FIFO { .Some(std.sys.stat_ino(open)) } else { .None }
+}
+
+fn marker(game: u32, pipe: u64, audience: Audience, first: First) -> str {
+    "$game:$pipe:${audience.name()}:${first.name()}"
+}
+
+fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+fn whole(text: str) -> Option<u64> {
+    for at in 0..text.len() { if !is_digit(text.byte(at)) { return .None } }
+    let number: Option<u64> = try std.text.parse_u64(text)
+    number
+}
+
+fn pid_named(text: str) -> Option<u32> {
+    let pid = whole(text)?
+    if pid > std.u32.MAX.to_u64() { .None } else { .Some(pid.to_u32()) }
+}
+
+fn role(marker: str, stdin: Option<u64>) -> Role {
+    let fields = marker.split(":")
+    if fields.len() != 4 { return .Stale }
+    let .Some(game) = pid_named(fields[0]) else { return .Stale }
+    let .Some(pipe) = whole(fields[1]) else { return .Stale }
+    let .Some(audience) = Audience.named(fields[2]) else { return .Stale }
+    let .Some(first) = First.named(fields[3]) else { return .Stale }
+    if stdin == .Some(pipe) { .Watcher(Watch { game, audience, first }) } else { .Stale }
+}
+
+fn parent(path: str) -> Option<view str> { std.path.parent_view_in(.Posix, path) }
+
+fn file_name(path: str) -> Option<view str> { std.path.file_name_view_in(.Posix, path) }
+
+fn bundle_of(exe: str) -> Option<str> {
+    let macos = parent(exe)?
+    let contents = parent(macos)?
+    if file_name(macos)? != "MacOS" || file_name(contents)? != "Contents" { return .None }
+    .Some(parent(contents)?.to_owned())
+}
+
+fn app_of(bundle: str) -> Option<str> {
+    let app: Option<str> = try std.text.strip_suffix(file_name(bundle)?, ".app")
+    let app = app?
+    if app.len() == 0 { .None } else { .Some(app) }
+}
+
+fn bundled(exe: str) -> Option<Place> {
+    let app = app_of(bundle_of(exe)?)?
+    .Some(Place { exe: exe.clone(), app })
+}
+
+fn in_real_folder(exe: str) -> Option<str> needs { Kernel } {
+    .Some(std.path.join(real_path(parent(exe)?)?, file_name(exe)?.to_owned()))
+}
+
+fn located(exe: str) -> Option<Place> needs { Kernel } {
+    if bundled(exe) is .Some(place) { return .Some(place) }
+    if in_real_folder(exe) is .Some(resolved) { if bundled(resolved) is .Some(place) { return .Some(place) } }
+    bundled(real_path(exe)?)
+}
+
+fn has_description(exe: str) -> bool needs { std.sys.Fs } {
+    let .Some(bundle) = bundle_of(exe) else { return false }
+    let info = std.path.OsPath.from_str(std.path.join(bundle, "Contents/Info.plist"))
+    let found = try std.sys.Fs.stat_follow_os(info)
+    if found is .Ok(found) { found.kind is .File } else { false }
+}
+
+fn audience_of(exe: str) -> Audience needs { Kernel, std.sys.Fs } {
+    let launch = Launch {
+        bundled: bundled(exe).is_some()
+        described: has_description(exe)
+        stderr: stream(STDERR)
+    }
+    launch.audience()
+}

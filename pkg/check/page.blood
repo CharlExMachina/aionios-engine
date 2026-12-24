@@ -1,0 +1,210 @@
+namespace aion.check
+
+@derive(Copy, Eq)
+priv enum Before { Start, Value, Name, Mark }
+
+priv struct Template {
+    shader: bool = false
+    comments: Vec<u32> = []
+}
+
+pub struct Page {
+    at: u64 = 0
+    line: u32 = 1
+    comments: Vec<u32> = []
+    scripts: Vec<u32> = []
+    before: Before = .Start
+    open: Vec<Option<Template>> = []
+}
+
+priv const SHADER_MARKS: [str; 4] = ["void main", "@vertex", "@fragment", "@compute"]
+priv const REGEX_WORDS: [str; 14] = ["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await"]
+priv const SCRIPT_TYPES: [str; 5] = ["", "module", "text/javascript", "application/javascript", "text/ecmascript"]
+
+priv fn Page.comment(mut p: Page, text: [u8], to: u64) {
+    p.comments.push(p.line)
+    p.step(text, to)
+}
+
+priv fn Page.step(mut p: Page, text: [u8], to: u64) {
+    p.line += newlines(text, p.at, to)
+    p.at = to
+}
+
+priv fn comment_end(text: [u8], from: u64) -> Option<u64> {
+    if at(text, from) != '/' { return .None }
+    if at(text, from + 1) == '/' { return .Some(line_end(text, from)) }
+    if at(text, from + 1) == '*' { .Some(past(text, from + 2, "*/")) } else { .None }
+}
+
+priv fn string_end(text: [u8], from: u64) -> u64 {
+    let quote = text[from]
+    let k = from + 1
+    while k < text.len() && text[k] != quote && text[k] != '\n' { k += if text[k] == '\\' { 2 } else { 1 } }
+    if k < text.len() { k + 1 } else { text.len() }
+}
+
+priv fn regex_end(text: [u8], from: u64) -> Option<u64> {
+    let class = false
+    let k = from + 1
+    while k < text.len() && text[k] != '\n' {
+        let c = text[k]
+        if c == '/' && !class { return .Some(word_end(text, k + 1)) }
+        if c == '[' { class = true }
+        if c == ']' { class = false }
+        k += if c == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+priv fn holds(text: [u8], needle: [u8]) -> bool { std.bytes.find(text, 0, text.len(), needle) < text.len() }
+
+priv fn Page.template(mut p: Page, text: [u8], move t: Template) {
+    let from = p.at + 1
+    let k = from
+    let quiet = from
+    let line = p.line
+    while k < text.len() && text[k] != '`' && !(text[k] == '$' && at(text, k + 1) == '{') {
+        if text[k] == '\n' { line += 1 }
+        if k >= quiet && at(text, k - 1) != ':' && comment_end(text, k) is .Some(end) {
+            t.comments.push(line)
+            quiet = end
+        }
+        k += if text[k] == '\\' { 2 } else { 1 }
+    }
+    let to = if k < text.len() { k } else { text.len() }
+    for mark in SHADER_MARKS {
+        if holds(text[from..to], mark) { t.shader = true }
+    }
+    p.line = line
+    if at(text, to) == '$' {
+        p.at = to + 2
+        p.before = .Mark
+        p.open.push(.Some(t))
+        return
+    }
+    p.at = if to < text.len() { to + 1 } else { to }
+    p.before = .Value
+    if t.shader { p.comments.append_move(t.comments) }
+}
+
+priv fn Page.script(mut p: Page, text: [u8]) {
+    p.before = .Start
+    while p.at < text.len() {
+        let c = text[p.at]
+        let word = is(c, LETTER | DIGIT) || c == '$'
+        if comment_end(text, p.at) is .Some(to) {
+            p.comment(text, to)
+        } else if is(c, SPACE) {
+            p.step(text, p.at + 1)
+        } else if c == '"' || c == '\'' {
+            p.step(text, string_end(text, p.at))
+            p.before = .Value
+        } else if c == '`' {
+            p.template(text, Template {})
+        } else if c == '{' {
+            p.open.push(.None)
+            p.at += 1
+            p.before = .Mark
+        } else if c == '}' {
+            let resumed = (try p.open.pop()).ok() ?? .None
+            match move resumed {
+                .Some(t) => p.template(text, t),
+                .None => {
+                    p.at += 1
+                    p.before = .Mark
+                },
+            }
+        } else if c == '/' && !(p.before is .Value) && regex_end(text, p.at) is .Some(to) {
+            p.at = to
+            p.before = .Value
+        } else if word {
+            let to = p.at + 1
+            while to < text.len() && (is(text[to], LETTER | DIGIT) || text[to] == '$') { to += 1 }
+            p.before = if among(REGEX_WORDS, text[p.at..to]) { .Name } else { .Value }
+            p.at = to
+        } else {
+            p.at += 1
+            p.before = if c == ')' || c == ']' { .Value } else { .Mark }
+        }
+    }
+}
+
+priv fn Page.style(mut p: Page, text: [u8]) {
+    while p.at < text.len() {
+        let c = text[p.at]
+        if c == '/' && at(text, p.at + 1) == '*' {
+            p.comment(text, past(text, p.at + 2, "*/"))
+        } else {
+            p.step(text, if c == '"' || c == '\'' { string_end(text, p.at) } else { p.at + 1 })
+        }
+    }
+}
+
+priv fn starts_tag(text: [u8], from: u64, name: str) -> bool {
+    let end = from + 1 + name.len()
+    if end >= text.len() || !(text[end] == '>' || is(text[end], SPACE)) { return false }
+    text.eq_ignore_ascii_case(from + 1, end, name)
+}
+
+priv fn closing_tag(text: [u8], from: u64, name: str) -> u64 {
+    let k = from
+    loop {
+        k = std.bytes.find(text, k, text.len(), "</")
+        let end = k + 2 + name.len()
+        if k == text.len() || end > text.len() { return text.len() }
+        if text.eq_ignore_ascii_case(k + 2, end, name) { return k }
+        k += 2
+    }
+}
+
+priv fn runs_script(tag: [u8]) -> bool {
+    let k = std.bytes.find(tag, 0, tag.len(), "type=")
+    if k == tag.len() { return true }
+    let from = k + 5
+    if from < tag.len() && is_quote(tag[from]) { from += 1 }
+    let to = from
+    while to < tag.len() && !is_quote(tag[to]) && !is(tag[to], SPACE) && tag[to] != '>' && tag[to] != ';' { to += 1 }
+    among(SCRIPT_TYPES, tag[from..to])
+}
+
+priv fn Page.markup(mut p: Page, text: [u8]) {
+    while p.at < text.len() {
+        p.step(text, std.bytes.find_byte(text, p.at, text.len(), '<'))
+        if p.at == text.len() { break }
+        let rest = text[p.at..]
+        let script = starts_tag(text, p.at, "script")
+        if rest.starts_with("<!--") {
+            p.comment(text, past(text, p.at + 4, "-->"))
+        } else if rest.starts_with("<![CDATA[") {
+            p.step(text, past(text, p.at, "]]>"))
+        } else if script || starts_tag(text, p.at, "style") {
+            if script { p.scripts.push(p.line) }
+            let open = p.at
+            p.step(text, past(text, p.at, ">"))
+            let to = closing_tag(text, p.at, if script { "script" } else { "style" })
+            if !script { p.style(text[..to]) } else if runs_script(text[open..p.at]) { p.script(text[..to]) }
+            p.step(text, to)
+        } else {
+            p.at += 1
+        }
+    }
+}
+
+priv fn markup(text: [u8]) -> Page {
+    let p = Page {}
+    p.markup(text)
+    p
+}
+
+priv fn script(text: [u8]) -> Vec<u32> {
+    let p = Page {}
+    p.script(text)
+    p.comments
+}
+
+priv fn stylesheet(text: [u8]) -> Vec<u32> {
+    let p = Page {}
+    p.style(text)
+    p.comments
+}

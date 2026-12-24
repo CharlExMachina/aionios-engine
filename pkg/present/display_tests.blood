@@ -1,0 +1,190 @@
+namespace aion.present.display_tests
+
+const METAL_LINK: aion.present.Offers = .Metal(true)
+const REFRESH_60: u64 = 16_666_667
+const REFRESH_165: u64 = 6_060_606
+
+fn requests() -> [aion.present.VSync; 2] { [.Off, .On] }
+
+fn offers() -> Vec<aion.present.Offers> {
+    let all: Vec<aion.present.Offers> = [.Browser, .Metal(false), .Metal(true)]
+    for m in 0..8 {
+        all.push(.Wayland { immediate: m & 1 != 0, mailbox: m & 2 != 0, callbacks: m & 4 != 0 })
+    }
+    all
+}
+
+fn vsync_reasons(a: aion.present.Applied) -> u64 {
+    let .Some(c) = a.capabilities.get(.Vsync) else { return 99 }
+    c.reasons.len()
+}
+
+test "Wayland delivery follows what the surface offers, and every substitute names its reason" {
+    assert aion.present.VSync.default() == aion.present.VSync.Off
+    for requested in requests() {
+        for offer in offers() {
+            let .Wayland { immediate, mailbox, callbacks } = offer else { continue }
+            let plan = aion.present.Plan.resolve(requested, offer)
+            let active = plan.applied(.None)
+            let .Some(vsync) = active.capabilities.get(.Vsync) else {
+                assert false
+                continue
+            }
+            let wanted: aion.present.Want = if requested.enabled() { .Preferred } else { .Off }
+            assert vsync.wanted == wanted
+            assert vsync.selected == .Some(plan.path.name())
+            assert vsync.reasons.is_empty() == vsync.satisfied
+            assert !vsync.unmet()
+            let queued: aion.present.Pacing = if callbacks { .DisplayCallback } else { .Backpressure }
+            let expected: (aion.present.Path, aion.present.Delivery, aion.present.Pacing, bool) = if requested.enabled() {
+                if mailbox && callbacks {
+                    (.Mailbox, .Synchronized, .DisplayCallback, true)
+                } else {
+                    (.Fifo, .Synchronized, queued, false)
+                }
+            } else if immediate {
+                (.Immediate, .MayTear, .OnDemand, true)
+            } else if mailbox {
+                (.Mailbox, .Synchronized, .OnDemand, false)
+            } else {
+                (.Fifo, .Synchronized, queued, false)
+            }
+            assert active.path == expected.0
+            assert active.delivery == expected.1
+            assert active.pacing == expected.2
+            assert vsync.satisfied == expected.3
+        }
+    }
+}
+
+test "Metal synchronizes only when asked and falls back to drawable availability" {
+    let links: [bool; 2] = [false, true]
+    for requested in requests() {
+        for display_link in links {
+            let plan = aion.present.Plan.resolve(requested, .Metal(display_link))
+            let active = plan.applied(.None)
+            assert (active.delivery is .Synchronized) == requested.enabled()
+            assert active.pacing.needs_callback() == (requested.enabled() && display_link)
+            assert plan.reason.is_some() == (requested.enabled() && !display_link)
+        }
+    }
+}
+
+test "the browser keeps control of presentation and waits for its callback" {
+    for requested in requests() {
+        let d = aion.present.Driver.new(requested)
+        assert d.apply(aion.present.Plan.resolve(requested, .Browser), .None)
+        assert d.status().requested == requested
+        let .Some(active) = d.status().active else {
+            assert false
+            continue
+        }
+        assert active.pacing is .Browser
+        assert active.delivery is .Managed
+        assert vsync_reasons(active) == 1
+        assert d.begin() is .None
+    }
+}
+
+fn frame(mut d: aion.present.Driver) -> u64 {
+    let .Some(id) = d.begin() else { return 0 }
+    id.get()
+}
+
+test "reconfiguration drops stale callbacks and never replays a backlog" {
+    let d = aion.present.Driver.new(.On)
+    assert !d.ready()
+    assert d.apply(aion.present.Plan.resolve(.On, METAL_LINK), .Some(REFRESH_60))
+    let ticket = d.ticket()
+    for _ in 0..100 { d.request_redraw() }
+    assert !d.ready()
+    assert d.grant(ticket)
+    d.refresh(.Some(0))
+    assert d.status().active is .Some(aion.present.Applied { refresh_ns: .None, .. })
+    assert !d.grant(ticket)
+    assert frame(mut d) == 1
+    d.postpone()
+    assert d.begin() is .None
+    let before_hide = d.ticket()
+    d.set_visible(false)
+    assert !d.grant(before_hide)
+    assert !d.grant(d.ticket())
+    d.set_visible(true)
+    assert !d.grant(before_hide)
+    let before_move = d.ticket()
+    d.invalidate()
+    assert d.apply(aion.present.Plan.resolve(.On, METAL_LINK), .Some(REFRESH_165))
+    assert !d.grant(before_move)
+    assert d.grant(d.ticket())
+    assert frame(mut d) == 2
+    assert d.begin() is .None
+    let before_toggle = d.ticket()
+    d.set_vsync(.Off)
+    assert d.status().pending
+    assert d.status().active is .Some(aion.present.Applied { path: .DisplayLink, .. })
+    assert !d.apply(aion.present.Plan.resolve(.On, METAL_LINK), .None)
+    assert !d.grant(before_toggle)
+    assert d.apply(aion.present.Plan.resolve(.Off, METAL_LINK), .None)
+    assert !d.status().pending
+    assert frame(mut d) == 3
+    assert !d.ready()
+    d.request_redraw()
+    assert d.ready()
+    d.set_vsync(.On)
+    assert d.apply(aion.present.Plan.resolve(.On, METAL_LINK), .None)
+    assert !d.grant(before_toggle)
+    assert !d.ready()
+    assert d.grant(d.ticket())
+    assert frame(mut d) == 4
+}
+
+test "any order of events draws at most one frame per granted callback" {
+    verify.property(seed: 71, trials: 300) { mut t =>
+        let d = aion.present.Driver.new(.On)
+        let stale: Vec<aion.present.Ticket> = []
+        let granted: u64 = 0
+        let drawn: u64 = 0
+        let sound = true
+        for _ in 0..60 {
+            let step = t.pick(8)
+            if step == 0 { d.request_redraw() }
+            if step == 1 { d.invalidate() }
+            if step == 2 { let _ = d.apply(aion.present.Plan.resolve(.On, METAL_LINK), .None) }
+            if step == 3 { d.set_visible(t.pick(2) == 0) }
+            if step == 4 { d.postpone() }
+            if step == 5 || step == 6 {
+                let ticket = d.ticket()
+                if d.grant(ticket) { granted += 1 }
+                stale.push(ticket)
+                if d.ticket() == ticket { let _ = stale.pop() catch { NotFound => ticket } }
+            }
+            if step == 7 && d.begin().is_some() { drawn += 1 }
+            for old in stale { sound = sound && !d.grant(old) }
+            sound = sound && drawn <= granted
+        }
+        sound
+    }
+}
+
+test "toggling V-Sync flips the choice and F8 is its key" {
+    assert aion.present.VSync.Off.toggled() == aion.present.VSync.On
+    assert aion.present.VSync.On.toggled() == aion.present.VSync.Off
+    assert aion.present.TOGGLE_KEY == aion.present.Key.F8 && aion.present.HDR_KEY == aion.present.Key.F10
+}
+
+@budget(max_heap_allocs: 0)
+fn paced(mut d: aion.present.Driver, frames: u64) -> u64 {
+    let drawn: u64 = 0
+    for _ in 0..frames {
+        d.request_redraw()
+        if !d.grant(d.ticket()) { return drawn }
+        if d.begin().is_some() { drawn += 1 }
+    }
+    drawn
+}
+
+test "pacing a frame allocates nothing" {
+    let d = aion.present.Driver.new(.On)
+    assert d.apply(aion.present.Plan.resolve(.On, METAL_LINK), .Some(REFRESH_60))
+    assert paced(mut d, 1000) == 1000
+}

@@ -1,0 +1,191 @@
+namespace aion.game.build
+
+const TARGET: str = "wasm32-unknown-unknown"
+const NEEDED: str = "aion.player"
+const COMPILER: str = "blood"
+const STOCKED: str = "stocked"
+const MARK: str = "mark"
+const LOCKED: str = "locked"
+const MADE: str = "made"
+const RECORDS: str = "records"
+
+pub bundle Machine = { aion.game.pack.Tools, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+struct Shop {
+    game: aion.game.pack.Game
+    root: str
+    work: str
+    system: System
+}
+
+priv fn cache(root: str, app_id: str) -> str needs { std.sys.Env } fails { aion.project.Refused } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(folder) if folder.starts_with("/") => folder
+        _ => "${std.sys.Env.var("HOME") ?? fail aion.game.pack.refuse("cannot find a cache directory")}/.cache"
+    }
+    "$base/aionios/games/$app_id-${std.text.fmt_hex_u64(std.hash.xxh64(root, 0), 16)}"
+}
+
+fn Shop.open(project: aion.project.Project, game: aion.game.pack.Game, system: System) -> Shop needs { std.sys.Env, std.sys.Fs } fails {
+    aion.project.Refused,
+    std.sys.IoError,
+} {
+    let home = std.sys.Fs.resolve(cache(project.root, game.app_id)?)?
+    if within(home, project.root) { fail aion.game.pack.refuse("the build cache must be outside the game project") }
+    let work = "$home/${system.name()}"
+    std.sys.Fs.make_dir_all(work)?
+    let drawn = if system is .Web { game.clone() } else { game.dressed() }
+    Shop { game: drawn, root: project.root.clone(), work, system }
+}
+
+fn Shop.source(s: Shop) -> str { "${s.work}/$SOURCE" }
+
+priv fn Shop.shaders(s: Shop) -> aion.shade.Tree needs { std.sys.Fs } fails { aion.project.Refused, std.sys.IoError } {
+    try {
+        let folder = aion.bake.folder(std.sys.Fs.read_text("${s.source()}/${aion.game.pack.LOCK}")?, "aion.shaders")?
+        let folders: Vec<str> = ["${s.source()}/$folder"]
+        for own in s.game.look.shaders { folders.push("${s.root}/$own") }
+        aion.bake.read(folders)?
+    } catch {
+        aion.shade.Error { path, line, column, message } => fail aion.game.pack.refuse(aion.shade.Error { path, line, column, message }.text())
+        std.NotFound => fail aion.game.pack.refuse("the engine's shaders are not in package.lock")
+        std.Malformed { .. } => fail aion.game.pack.refuse("a shader is not UTF-8")
+        _ => ?
+    }
+}
+
+priv fn Shop.wants(s: Shop, shaders: aion.shade.Tree, build: aion.build.scan.Build) -> Vec<aion.shade.Want> {
+    let wants = s.system.wants(build)
+    let spaces: Vec<str> = []
+    for f in shaders.fns {
+        let folder = std.path.parent(shaders.files[f.at.file.to_u64()].path) ?? ""
+        if spaces.contains(f.space) || shaders.entries(f.space).is_empty() { continue }
+        if s.game.look.shaders.any({ own => folder == "${s.root}/$own" }) { spaces.push(f.space.clone()) }
+    }
+    spaces.sort()
+    wants.append_move(s.system.draws(shaders, spaces))
+    wants
+}
+
+priv fn Shop.places(s: Shop, tree: Tree, needed: Set<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let out: Vec<str> = [std.sys.Process.self_path()?]
+    if std.sys.which(COMPILER, .BinaryOnly) is .Some(compiler) { out.push(compiler) }
+    for name in [aion.project.FILE, WORKSPACE, aion.game.pack.LOCK] { out.push("${s.root}/$name") }
+    for folder in tree.folders { out.push(folder.clone()) }
+    for home in tree.homes { for source in home.sources { if source.ends_with(MANIFEST) { out.push("${s.root}/$source") } } }
+    for source in tree.sources(needed) { out.push("${s.root}/$source") }
+    for own in s.game.look.shaders { for file in std.sys.Fs.list("${s.root}/$own")? { out.push("${s.root}/$own/${file.name}") } }
+    out
+}
+
+fn Shop.mark(s: Shop) -> Sight needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = "${s.work}/$MARK"
+    std.sys.Fs.write(mark, [])?
+    Sight.of(mark)?
+}
+
+fn Shop.stock(s: Shop, pin: str) -> str needs { aion.game.pack.Tools, std.sys.Env, std.sys.Fs, std.sys.Process } fails {
+    aion.project.Refused,
+    std.sys.IoError,
+} {
+    let ledger = "${s.work}/$STOCKED"
+    if standing(ledger, pin) is .Some(known) { return known }
+    let since = s.mark()?
+    let tree = Tree.read(s.root)?
+    let lock = std.sys.Fs.read("${s.root}/${aion.game.pack.LOCK}") catch { _ => fail aion.game.pack.refuse("the project needs a package.lock") }
+    let needed = tree.reach(std.text.from_utf8_lossy(lock), [s.game.library(.Production), s.game.library(.Dev)])?
+    let seen = [Sight.of(place)? for place in s.places(tree, needed)?]
+    let result = s.fill(pin, tree, needed)?
+    let made = Ledger { key: pin.clone(), result: result.clone(), seen }
+    if made.settled(since) { made.keep(ledger)? }
+    result
+}
+
+priv fn Shop.fill(s: Shop, pin: str, tree: Tree, needed: Set<str>) -> str needs { aion.game.pack.Tools, std.sys.Fs } fails {
+    aion.project.Refused,
+    std.sys.IoError,
+} {
+    let source = s.source()
+    std.sys.Fs.make_dir_all(source)?
+    let base = std.sys.Fs.read("${s.root}/${aion.game.pack.LOCK}")?
+    let lock = std.text.from_utf8_lossy(base)
+    let engine = Engine.locked(lock) catch { std.NotFound => fail aion.game.pack.refuse("the project's package.lock has no $NEEDED") }
+    if engine.commit != pin { fail aion.game.pack.refuse("package.lock takes Aionios ${engine.commit}, but the toolchain is $pin") }
+    let members = std.sys.Fs.read_text("${s.root}/$WORKSPACE") catch { _ => fail aion.game.pack.refuse("the project needs a workspace.blood") }
+    relock(lock, s.work)?
+    let bench = Bench.new(source)
+    bench.mirror(s.root, tree.sources(needed))?
+    let programs = s.system.programs(s.game, engine)
+    let direct: Set<str> = Set.new()
+    for program in programs { for name in aion.game.pack.declared(program.manifest).needs { direct.insert(name.clone()) } }
+    bench.put(WORKSPACE, std.bytes.of_str(workspace(members, [p.folder() for p in programs].view_of(), needed, direct)?))?
+    for program in programs {
+        bench.put("${program.folder()}/$MANIFEST", std.bytes.of_str(program.manifest))?
+        bench.put("${program.folder()}/player.blood", std.bytes.of_str(program.source))?
+    }
+    bench.prune("")?
+    s.lock(mut bench, lock)?
+    let shaders = s.shaders()?
+    for build in [aion.build.scan.Build.Production, .Dev] {
+        let space = space(build)
+        let baked = shaders.bake(space, s.wants(shaders, build)) catch { problem => fail aion.game.pack.refuse(problem.text()) }
+        bench.put("${space.replace("_", "-")}/baked.blood", std.bytes.of_str(baked))?
+    }
+    hex(bench.whole)
+}
+
+priv fn Shop.lock(s: Shop, mut bench: Bench, base: str) needs { aion.game.pack.Tools, std.sys.Fs } fails { aion.project.Refused, std.sys.IoError } {
+    bench.manifests.update(base)
+    let asked = hex(bench.manifests)
+    let record = "${s.work}/$LOCKED"
+    if !same(record, asked)? {
+        let _ = aion.game.pack.Tools.run(COMPILER, ["pkg", "lock"], s.source())?
+        std.sys.Fs.write(record, std.bytes.of_str(asked))?
+    }
+    bench.whole.update(std.sys.Fs.read("${s.source()}/${aion.game.pack.LOCK}")?)
+}
+
+fn Shop.make(s: Shop, entry: str, flags: [str], stock: str, out: str) needs { aion.game.pack.Tools, std.sys.Fs } fails {
+    aion.project.Refused,
+    std.sys.IoError,
+} {
+    let words: Vec<str> = ["build", entry.clone()]
+    for flag in flags { words.push(flag.clone()) }
+    words.append_move(["--db", "$out.$RECORDS", "-o", out.clone()])
+    let key = "$stock ${std.text.join(words, " ")}"
+    if standing("$out.$MADE", key) is .Some(_) { return }
+    let _ = aion.game.pack.Tools.run(COMPILER, words, s.source())?
+    Ledger { key, result: "", seen: [Sight.of(out)?] }.keep("$out.$MADE")?
+}
+
+fn open(start: str, pin: str) -> aion.project.Project
+    needs { aion.project.Handover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { aion.project.Refused }
+{
+    let project = aion.project.Project.discover(start, pin)?
+    if pin.len() != 40 || !std.bytes.of_str(pin).all({ c => std.enc.hex_nibble(c).is_some() }) { fail aion.game.pack.refuse("use a pinned Aionios toolchain") }
+    project
+}
+
+pub fn written(project: aion.project.Project, pin: str, system: System) -> str needs { Machine } fails { aion.project.Refused, std.sys.IoError } {
+    let shop = Shop.open(project, aion.game.pack.Game.read(project)?, system)?
+    std.sys.Fs.with_lock("${shop.work}/build.lock", .Exclusive) { let _ = shop.stock(pin)? }?
+    shop.source()
+}
+
+pub fn site(project: aion.project.Project, out: Option<str>, pin: str, build: aion.build.scan.Build) -> str
+    needs { Machine }
+    fails { aion.project.Refused, std.sys.IoError }
+{
+    let shop = Shop.open(project, aion.game.pack.Game.read(project)?, .Web)?
+    std.sys.Fs.with_lock("${shop.work}/build.lock", .Exclusive) {
+        let asked = out ?? "${shop.work}/${if build is .Production { "player" } else { "dev" }}"
+        let place = destination(project.root, shop.work, std.path.join(std.sys.Fs.resolve(".")?, asked))?
+        let stock = shop.stock(pin)?
+        if build is .Production { aion.game.pack.separate(shop.source(), SHIPPED)? }
+        let module = "${shop.work}/game.wasm"
+        shop.make(space(build), ["--target", TARGET, "--emit", "cdylib", "--release"], stock, module)?
+        Release { game: shop.game.clone(), root: project.root.clone(), module, build, engine: pin.clone() }.publish(place)?
+        place
+    }?
+}

@@ -1,0 +1,183 @@
+namespace aion.player.studio
+
+const TYPED: std.sys.Token = std.sys.Token { raw: 0 }
+const CALLED: std.sys.Token = std.sys.Token { raw: 1 }
+
+bundle Room = {
+    Easel, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio,
+}
+
+bundle Line = { std.sys.Net, std.sys.Poll, std.sys.Unix }
+
+@derive(std.Json)
+struct Refusal {
+    error: str
+    ok: bool
+}
+
+@derive(std.Json)
+struct Played {
+    gameplay: Option<bool>
+    ok: bool
+    @std.Json(omit_empty: true)
+    preview: Option<Preview>
+    @std.Json(flatten: true)
+    state: aion.player.State
+    still: str
+}
+
+@derive(std.Json)
+struct Recorded {
+    gameplay: Option<bool>
+    @std.Json(omit_empty: true)
+    preview: Option<Preview>
+    @std.Json(flatten: true)
+    saved: Saved
+}
+
+fn refusal(problem: aion.scene.Error) -> aion.json.Canonical fails { aion.scene.Error } {
+    canonical(Refusal { error: problem.reason.clone(), ok: false })?
+}
+
+fn agreed(reply: aion.json.Canonical) -> bool fails { aion.scene.Error } { truth(decoded<std.json.Value>(reply.text())?, "ok") == .Some(true) }
+
+struct Ears {
+    steady: bool
+    heard: Vec<std.sys.PollEvent>
+}
+
+fn Ears.new() -> Ears needs { std.sys.Fs } {
+    let kind: Option<std.sys.FileKind> = if std.sys.stdin_stat() is .Some(stat) { .Some(stat.kind) } else { .None }
+    Ears { steady: kind is .None || kind is .Some(.File), heard: [] }
+}
+
+priv fn Ears.listen(
+    mut e: Ears,
+    mut poller: std.sys.Poller,
+    control: Option<i32>,
+    typed: bool,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if control is .Some(fd) { std.sys.Poll.register(mut poller, fd, CALLED, .of(.Readable))? }
+    let ready = typed || e.steady
+    if !ready { std.sys.Poll.register(mut poller, 0, TYPED, .of(.Readable)) catch { std.sys.IoError { .. } => { ready = true } } }
+    loop {
+        let count = std.sys.Poll.wait(mut poller, mut e.heard, if ready { .Some(0) } else { .None })?
+        if ready || count > 0 { break }
+    }
+}
+
+fn Ears.called(mut e: Ears, control: Option<i32>, typed: bool) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let listened = try e.listen(mut poller, control, typed)
+    std.sys.Poll.close(mut poller)?
+    listened?
+    e.heard.any() { event => event.token == CALLED }
+}
+
+fn interactive<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    stage: X,
+    at: u64,
+    mode: aion.player.Mode,
+    build: str,
+    record: bool,
+    move out: Option<str>,
+) needs { Line, Room } fails { aion.scene.Error } {
+    let desk: Desk<R> = Desk {
+        run: aion.player.Roster.open(scenes, at, stage, mode)?,
+        at,
+        bank: aion.player.Roster.bank(scenes, at, stage),
+        reel: aion.player.Reel.new(aion.player.screen.Renderer.name(), build),
+        out,
+    }
+    let server = Server.open() catch { problem => fail told(problem) }
+    defer server.close()
+    if record { desk.reel.begin(stage, mut desk.run)? }
+    let ears = Ears.new()
+    let intake = Intake.new()
+    std.sys.Stdio.eprintln("player session ${std.sys.Process.pid()} · ${aion.player.Running.identity(desk.run).scene}")
+    loop {
+        let called = ears.called(server.fd(), !intake.is_empty()) catch { problem => fail told(problem) }
+        let request: std.json.Value = .Null
+        if called {
+            let received = server.receive() catch { problem => {
+                std.sys.Stdio.eprintln("Control connection failed. ${problem.reason}")
+                continue
+            } }
+            let .Some(asked) = received else { continue }
+            request = asked
+        } else {
+            if intake.ended({ mut into => typed(mut into) })? { break }
+            let line = try { decoded<std.json.Value>(intake.line({ mut into => typed(mut into) })?)? }
+            match line {
+                .Ok(asked) => { request = asked.clone() }
+                .Err(problem) => {
+                    aion.player.native.say(refusal(problem)?)?
+                    continue
+                }
+            }
+        }
+        let reply = desk.act(scenes, stage, request) catch { problem => refusal(problem)? }
+        if called { server.reply(reply) } else { aion.player.native.say(reply)? }
+        let op = text(request, "op") ?? ""
+        if op == "quit" || (record && op == "seal" && agreed(reply)?) { break }
+    }
+}
+
+struct Session {
+    scene: Option<str>
+    input: Option<str>
+    ticks: Option<u64>
+    preview: Option<aion.capture.Rate>
+    out: Option<str>
+    driven: bool
+    demo: bool
+}
+
+fn Session.read(mut args: aion.player.native.Args) -> Session fails { aion.scene.Error } {
+    let session = Session {
+        scene: args.text("--scene")?,
+        input: args.text("--input")?,
+        ticks: args.number("--ticks")?,
+        preview: args.value("--preview-fps", { word => (try aion.capture.Rate.parse(word)).map_err({ move problem => problem.reason }) })?,
+        out: args.text("--out")?,
+        driven: args.flag("--drive"),
+        demo: args.flag("--demo"),
+    }
+    let _ = args.flag("--json")
+    args.finish()?
+    session
+}
+
+priv fn Session.paced(s: Session) -> bool { s.input.is_some() || s.ticks.is_some() || s.preview.is_some() }
+
+fn Session.live(s: Session) -> bool { !s.driven && !s.demo && !s.paced() }
+
+fn drive<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    stage: X,
+    build: str,
+    record: bool,
+    move session: Session,
+) needs { Line, Room } fails { aion.scene.Error } {
+    let at = aion.player.Roster.find(scenes, aion.player.native.named(session.scene))?
+    if session.driven {
+        require(!session.paced(), "drive advances on explicit requests")?
+        let mode: aion.player.Mode = if session.demo { .Demo } else { .Live }
+        return interactive<X, R, T>(scenes, stage, at, mode, build, record, move session.out)?
+    }
+    let order = Order { input: session.input, ticks: session.ticks, preview: session.preview, record }
+    let performance = perform<X, R, T>(scenes, at, stage, order)?
+    let Performance { run, preview } = performance
+    let gameplay = aion.player.Running.outcome(run)
+    if record {
+        let path = session.out ?? fresh("takes", "aion")?
+        let saved = save(sealed(scenes, at, stage, run, build)?, path)?
+        if preview is .Some(shown) { saved.next = "${saved.next} --fps ${shown.fps} --size ${PREVIEW.width}x${PREVIEW.height}" }
+        return aion.player.native.say(canonical(Recorded { gameplay, preview, saved })?)?
+    }
+    let state = aion.player.Kept.state(run)?
+    let history = aion.player.Kept.history(run).to_owned()
+    let shown = pictured<X, R, R, T>(scenes, at, stage, mut run, history, GLANCE)?
+    aion.player.native.say(canonical(Played { gameplay, ok: true, preview, state, still: shown })?)?
+}

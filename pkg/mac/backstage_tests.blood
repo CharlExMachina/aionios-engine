@@ -1,0 +1,176 @@
+namespace aion.mac
+
+@target(os: "macos")
+test "the offscreen screen selects EDR and names the output offscreen" {
+    provide { Rigged, std.sys.Env.Test } {
+        let screen = Backstage.screen()
+        let output = Output.negotiate(screen, DEFAULTS)
+        assert output.is_edr() && output.peak_relative == 1000.0 / 203.0
+        assert output.headroom == Headroom { current: .Some(16.0), potential: .Some(16.0), reference: .None }
+        assert output.report().output == .Some("offscreen")
+        let off = Output.negotiate(screen, aion.present.Preferences { hdr: false, ..DEFAULTS })
+        assert !off.is_edr() && off.reason == "HDR disabled by option"
+        assert off.report().output == .Some("offscreen")
+    }
+    provide { Live } { assert Backstage.screen().is_none() && !Backstage.takes()? }
+}
+
+fn paint(
+    mut gpu: aion.metal.Gpu,
+    pass: aion.metal.PresentPass,
+    scene: aion.metal.Texture,
+    target: aion.metal.Texture,
+) -> Vec<[f32; 4]> needs { Painting } fails { aion.metal.Error } {
+    let _ = gpu.encode() { mut encoder => pass.draw(mut encoder, target, scene, .None, .None)? }?
+    gpu.read(target)?
+}
+
+fn play_off_screen(
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+    pass: aion.metal.PresentPass,
+    scene: aion.metal.Texture,
+) -> Vec<Vec<[f32; 4]>> needs { Painting, std.sys.Fs, std.sys.Env } fails { aion.metal.Error } {
+    let shown: Vec<Vec<[f32; 4]>> = []
+    let player = window.player("unreadable/path", gpu)?
+    defer player.release(mut window)
+    for mode in [aion.present.VSync.On, .Off] {
+        player.set_vsync(mode)
+        player.request_redraw()
+        player.wait(mut window)?
+        assert player.ready(window)
+        assert player.status().requested == .Off && player.warning().is_none() && FrameWatch.report().is_none()
+        match move player.next_turn(mut window, mut gpu)? {
+            .Draw(frame) => {
+                let painted = try paint(mut gpu, pass, scene, frame.target())
+                match move painted {
+                    .Ok(pixels) => {
+                        shown.push(pixels)
+                        assert player.present(mut window, mut gpu, frame)? == .Submitted
+                    }
+                    .Err(error) => { let _ = player.abandon(mut window, frame, error)? }
+                }
+            }
+            .Deferred | .Idle => { assert false }
+        }
+        assert try_frame(mut player, mut window, mut gpu)? == .Idle
+    }
+    shown
+}
+
+@target(os: "macos")
+test "an offscreen window presents each negotiated output without a screen" {
+    provide { std.sys.SystemFs } {
+        let shaders = aion.bake.read(["pkg/shaders"])?
+        provide { Rigged, std.sys.MemFs, std.sys.Env.Test, aion.shade.Shaders.Source(shaders) } {
+            let gpu = aion.metal.Gpu.open()?
+            defer gpu.close()
+            let window = off_screen(CgSize { width: 160.0, height: 90.0 })
+            defer window.close()
+            assert window.points() == (160.0, 90.0) && window.scale() == 2.0 && window.pixels() == (320, 180)
+            assert window.is_open() && !window.hidden() && !window.occluded() && !window.focused()
+            assert window.screen_edr() == Backstage.screen()
+            assert refusal_of_acquire(mut window, mut gpu) == "acquire before the layer was configured"
+            for hdr in [false, true] {
+                for _ in 0..3 { assert show_half_grey(mut window, mut gpu, hdr)? < 2.0 / 255.0 }
+                let output = Output.negotiate(window.screen_edr(), aion.present.Preferences { hdr, ..DEFAULTS })
+                let scene = half_grey(mut gpu, window.pixels())?
+                defer scene.release()
+                let pass = gpu.present_pass(output.format(), output.signal(), .None)?
+                defer pass.release()
+                let shown = play_off_screen(mut window, mut gpu, pass, scene)?
+                assert shown.len() == 2 && shown[0] == shown[1]
+                assert largest_error(shown[0], output.target().encode([0.5; 3])) < 2.0 / 255.0
+            }
+            window.wait_for_event()
+            window.wait_while_occluded()
+            window.notice("nobody sees this")
+            let events: u64 = 0
+            window.poll() { move _ => events += 1 }
+            assert events == 0
+        }
+    }
+}
+
+const LIGHT: [u16; 8] = [0x0000, 0x2e66, 0x3800, 0x3c00, 0x4000, 0x4400, 0x7e00, 0xbc00]
+
+fn mixed_light(i: u64) -> u16 { LIGHT[(i * 7 / 4 + i / 13) % 8] }
+
+fn shown_by(
+    mut window: Window,
+    mut gpu: aion.metal.Gpu,
+    pass: aion.metal.PresentPass,
+    scene: aion.metal.Texture,
+) -> Vec<[f32; 4]> needs { Painting } fails { aion.metal.Error } {
+    match move window.acquire(mut gpu)? {
+        .Occluded => []
+        .Ready(canvas) => {
+            let pixels = {
+                errdefer window.put_back(canvas)
+                paint(mut gpu, pass, scene, canvas.target())?
+            }
+            let _ = window.present(mut gpu, canvas)?
+            pixels
+        }
+    }
+}
+
+@target(os: "macos")
+test "an offscreen frame equals the drawable of a window on screen" {
+    provide { std.sys.SystemFs } {
+        let shaders = aion.bake.read(["pkg/shaders"])?
+        provide { Rigged, std.sys.MemFs, std.sys.Env.Test, aion.shade.Shaders.Source(shaders) } {
+            assert_session_is_visible()
+            let gpu = aion.metal.Gpu.open()?
+            defer gpu.close()
+            let window = open_stage("aion.mac equal frames", gpu)?
+            defer window.close()
+            let twin = off_screen(CgSize { width: 320.0, height: 200.0 })
+            defer twin.close()
+            let (width, height) = window.pixels()
+            let scene = painted(mut gpu, (width, height)) { i => mixed_light(i) }?
+            defer scene.release()
+            for hdr in [false, true] {
+                let output = Output.negotiate(twin.screen_edr(), aion.present.Preferences { hdr, ..DEFAULTS })
+                assert output.is_edr() == hdr
+                window.configure(gpu, output.surface(width, height)?)
+                twin.configure(gpu, output.surface(width, height)?)
+                let layer = aion.metal.LayerState { display_sync: .None, contents_scale: 2.0, ..window.layer_state() }
+                assert twin.layer_state() == layer
+                let pass = gpu.present_pass(output.format(), output.signal(), .None)?
+                defer pass.release()
+                let real = shown_by(mut window, mut gpu, pass, scene)?
+                assert real.len() == width.to_u64() * height.to_u64()
+                assert real == shown_by(mut twin, mut gpu, pass, scene)?
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "an offscreen window has one live frame at a time and reports a foreign present" {
+    provide { Rigged, std.sys.MemFs, std.sys.Env.Test } {
+        let gpu = open_gpu()?
+        defer gpu.close()
+        let other = open_gpu()?
+        defer other.close()
+        let window = off_screen(CgSize { width: 8.0, height: 8.0 })
+        defer window.close()
+        configure_sdr(mut window, gpu)
+        let first = {
+            match move window.acquire(mut gpu)? { .Ready(canvas) => canvas, .Occluded => { assert false } }
+        }
+        let refused = refusal_of_acquire(mut window, mut gpu)
+        window.put_back(first)
+        assert refused == "acquire while the last offscreen frame is still live: present or drop it first"
+        for (painter, complaint) in [(1u64, ""), (2, "a Metal object of one Gpu was used with another")] {
+            match move window.acquire(mut gpu)? {
+                .Ready(canvas) => {
+                    let _ = if painter == 1 { window.present(mut gpu, canvas)? } else { window.present(mut other, canvas)? }
+                }
+                .Occluded => { assert false }
+            }
+            assert refusal_of_acquire(mut window, mut gpu) == complaint
+        }
+    }
+}

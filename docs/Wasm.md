@@ -1,24 +1,57 @@
 # Wasm boundary
 
-`aion-wasm` is the only crate a browser build exports through. The [web player](WebPlayer.md) implements the safe `Module` trait around a game’s portable scene. Its generated wrapper invokes the engine’s export macro outside the game repository and keeps `#![forbid(unsafe_code)]`. The game itself depends only on the safe scene interface.
+[aion.wasm](../pkg/wasm/bridge.blood) is the only package a browser build reaches JavaScript through. It knows nothing about pages, pictures or games. The [web player](WebPlayer.md) is ordinary Blood that calls the browser through it, and a game never names it.
 
-## Export set
+A browser cannot start a Wasm module, and Wasm cannot reach the page, without a little JavaScript. The bridge is that little: [one generic script](../pkg/wasm/script.blood), held as text and written into the built site as `player.mjs`. It loads the module, turns integer handles into JavaScript values and passes events in. It has no name for a canvas, a texture or a key.
 
-Every module built this way exports exactly:
+## Imports
 
-| Export | Kind | Meaning |
-| --- | --- | --- |
-| `memory` | memory | The module's linear memory. |
-| `aion_input(len) -> ptr` | function | Sizes the input buffer to `len` zero bytes and returns where JavaScript writes them. |
-| `aion_call(op) -> len` | function | Runs `Module::call(op, args, reply)` on the input written since the last call, clears the input and returns the reply length. |
-| `aion_output() -> ptr` | function | Where the last reply starts. |
+| Import from `env` | Meaning |
+| --- | --- |
+| `aion_names(at, count)` | Hands over the list of property and method names, once, so a call sends a number instead of text. |
+| `aion_text(at, count)` | A string made from UTF-8 bytes. |
+| `aion_bytes(at, count, stride)` | A view of module memory. It copies nothing. |
+| `aion_call(on, name, at, count)` | Calls `on[name](...args)`. Every argument is one 16-byte record: a number, a value or a name. |
+| `aion_number(id)` | A value as a number. |
+| `aion_read(id, at, room)` | Copies a string or a buffer into the module and returns its whole length. |
+| `aion_keep(id)`, `aion_free(id)` | Holds a value past the current event, and lets it go. |
+| `aion_listen(topic, detail)` | A function that reports an event with those two numbers. |
 
-A call with no `aion_input` before it sees empty input. A reply stays valid until the next `aion_call`. Memory can grow during any call, so JavaScript makes a new view of `memory.buffer` after each call instead of keeping one.
+One verb is enough because `Reflect.get`, `Reflect.set`, `Reflect.construct` and `Reflect.apply` are calls too.
 
-`aion_check::scan_wasm` reads a built module's export section and fails (C3) on any other export, a missing one or a wrong kind. `crates/aion-wasm/tests/boundary.rs` builds `aion-session` and the `echo` example for `wasm32-unknown-unknown`, checks the example's export table and runs `tests/echo.test.mjs` under Node against it. It needs the `wasm32-unknown-unknown` Rust target and Node.
+A handle is a 32-bit integer. A negative one is lent: it is valid until the current event ends, and the table it points into is then emptied, so a frame keeps nothing alive and grows no list. A positive one was kept with `aion_keep`. Zero is `null` or `undefined`. A call that throws returns a positive number, and Blood gets it as the failure `aion.wasm.Thrown`, so an exception is handled like any other failure.
 
-## Arguments and replies
+The table of names is the enum [`aion.wasm.Name`](../pkg/wasm/names.blood). A name that is missing there does not compile, and a test compares the enum with the text that is sent. Every page sends the whole table, so a name that only development code calls stays out of it. That code sends the name as text through `Reflect.get`, `Reflect.set` and `Reflect.apply`.
 
-`Args` reads the input in order: `u8`, `u32`, `i32`, `u64`, `f32`, `f64` (little-endian), `bytes(n)` and `rest()`. A read past the end returns `None` and consumes nothing. The reply is a plain byte vector the module appends to; JavaScript reads it with a `DataView` or a typed array at `aion_output()`.
+## Exports
 
-The module value lives in a thread-local cell created with `Default` when the first export runs. Wasm in the browser runs one thread, so each instance has exactly one module.
+| Export | Meaning |
+| --- | --- |
+| `aion_open() -> u64` | Makes the page and returns its address. |
+| `aion_event(page, topic, detail, value) -> i32` | Gives the page one event. It returns 0, or the handle of the reason the page stopped. |
+| `memory`, `blood_alloc`, `blood_free`, `__blood_last_trap_ptr`, `__wasm_call_ctors` | Added by the Blood runtime. |
+
+The page lives in one box between events, so the module has no global state.
+
+`aion.check.scan_wasm` reads a built module's import and export sections and fails (C3) on any other import or export, on a missing export and on a wrong kind. The nine imports and the exports are constants in [policy.blood](../pkg/check/policy.blood).
+
+## Traps
+
+A trap ends a call into the module with an exception in the script. The browser's text for it says little, and it differs between browsers. Blood's runtime also writes the trap down before it traps: `__blood_last_trap_ptr()` is the address of two 32-bit numbers, the kind of trap and a number that Blood gives the expression.
+
+| Kind | Name in the log |
+| --- | --- |
+| 1 | `integer_overflow` |
+| 2 | `division_by_zero` |
+| 3 | `shift_out_of_bounds` |
+| 4 | `bounds_check` |
+| 7 | `arena_out_of_memory`, with no expression |
+| 9 | `assertion_failed` |
+
+Blood does not describe these numbers. They are what its native runtime calls by these names, and the script writes `code N` for any other. The trial checks 4 and 7 in a real browser, so a Blood release that changes them fails there. A stack overflow leaves 0, and the browser reports it as an error of its own.
+
+The script saves the stack that the browser gives, with at most 32 calls. A shipped module holds no names, so a line reads `wasm-function[48]:0x1874`. The numbers are positions in the module, and the same sources give the same module. So build the revision in the log again, run `blood build` in the packager's workspace with `--symbols` and look up the numbers there.
+
+## Tests
+
+`blood test pkg/wasm` calls every foreign function through a fake written in Blood, and checks that the script defines the nine imports and no more. [The trial](WebPlayer.md#play-a-packaged-game-in-chromium) runs the real script in a real browser.

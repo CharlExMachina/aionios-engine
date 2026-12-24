@@ -1,0 +1,217 @@
+namespace aion.session
+
+const END: u64 = 16_000_000
+
+@derive(Copy)
+enum Act {
+    Press { source: u64, key: Key }
+    Blur
+    Hold
+    Go
+    Lose
+    Restore
+    Pace(aion.core.Hertz)
+}
+
+@derive(Copy)
+struct Cue {
+    at: u64
+    act: Act
+}
+
+fn boundary(anchor: u64, at: u64) -> u64 { anchor + (at - anchor) * HZ / 1_000_000 * 1_000_000 / HZ }
+
+const PACES: [aion.core.Hertz; 5] = [30, 60, 120, 144, 240]
+
+fn stream() -> Vec<Cue> {
+    let rng = Rng { state: 11 }
+    let out: Vec<Cue> = []
+    let t: u64 = 1_000
+    let anchor: u64 = 0
+    let losses: u64 = 0
+    while t < END - 1_500_000 {
+        let segment = t + 300_000 + rng.below(600_000)
+        for source in 0..4 {
+            let stamp = t
+            let key = source.to_u8()
+            while stamp < segment {
+                let down = stamp + 15_000 + rng.below(50_000)
+                if rng.below(4) == 0 { down = std.num.max(boundary(anchor, down), stamp + 1) }
+                stamp = down
+                out.push(Cue { at: stamp, act: .Press { source, key: .Down(key) } })
+                stamp += 1 + rng.below(25_000)
+                out.push(Cue { at: stamp, act: .Press { source, key: .Up(key) } })
+            }
+        }
+        for _ in 0..rng.below(3) {
+            let at = t + rng.below(segment - t)
+            for n in 0..4 + rng.below(6) {
+                at += 1 + rng.below(400)
+                out.push(Cue { at, act: .Press { source: 1, key: if n % 2 == 0 { .Down(1) } else { .Up(1) } } })
+            }
+        }
+        if rng.below(2) == 0 {
+            let pace = PACES[rng.below(5)]
+            out.push(Cue { at: t + rng.below(segment - t), act: .Pace(pace) })
+        }
+        let stop = segment + rng.below(30_000)
+        if rng.below(2) == 0 { stop = boundary(anchor, stop) }
+        let go = stop + 40_000 + rng.below(250_000)
+        let kind = rng.below(3)
+        let losing = kind == 2 && losses < 2
+        if losing { losses += 1 }
+        out.push(Cue { at: stop, act: if losing { .Lose } else if kind == 1 { .Hold } else { .Blur } })
+        out.push(Cue { at: stop + 1 + rng.below(go - stop - 1), act: .Press { source: 0, key: .Down(0) } })
+        out.push(Cue { at: go, act: if losing { .Restore } else { .Go } })
+        anchor = go
+        t = go
+    }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+fn act<M: Mapper<Key, Cmd>, P: Input<Cmd>>(
+    mut s: Session<Lamp, World, Cmd, Ev, Timed<M, Key, Cmd, P>, Stage>,
+    act: Act,
+    at: u64,
+    now: u64,
+) fails { Refused } {
+    match act {
+        .Press { source, key } => s.push(source, at, now, key)?,
+        .Blur => { let _ = s.interrupt(at, now)? }
+        .Hold => { let _ = s.pause(.Player, at)? }
+        .Go => { let _ = s.unpause(at) }
+        .Lose => {
+            let loss = s.lost(s.gate().epoch(), at)?
+            assert s.frame_ready(loss.ticket.epoch, loss.ticket.sealed_tick)
+        }
+        .Restore => { let _ = s.resume(s.gate().epoch(), at) }
+        .Pace(rate) => { let _ = s.set_rate(rate, at)? }
+    }
+}
+
+@derive(Copy)
+struct Mark {
+    tick: u64
+    digest: aion.core.Digest
+}
+
+const FRAMES: [u64; 8] = [30, 50, 60, 90, 120, 144, 165, 240]
+
+fn play<M: Mapper<Key, Cmd>, P: Input<Cmd>>(
+    mut s: Session<Lamp, World, Cmd, Ev, Timed<M, Key, Cmd, P>, Stage>,
+    cues: [Cue],
+    schedule: u64,
+    stamped: bool,
+) -> Vec<Mark> {
+    let marks: Vec<Mark> = []
+    let now: u64 = 0
+    let next: u64 = 0
+    let frame: u64 = 0
+    let stride = 1_000_000 / FRAMES[schedule % 8]
+    while now < END {
+        let jitter = ((frame + 17) * 1217 + schedule * 6991) % (1 + stride / 3)
+        now = std.num.min(now + (if schedule < 8 { stride } else { stride + jitter - stride / 6 }), END)
+        while next < cues.len() && cues[next].at <= now {
+            let _ = try act(mut s, cues[next].act, if stamped { cues[next].at } else { now }, now)
+            next += 1
+        }
+        let _ = try s.advance(now)
+        marks.push(Mark { tick: s.tick(), digest: s.digest() })
+        frame += 1
+    }
+    marks
+}
+
+test "every frame schedule commits the same ticks through overflows pauses focus and loss" {
+    let cues = stream()
+    let paces: u64 = 0
+    for cue in cues { if cue.act is .Pace(_) { paces += 1 } }
+    assert paces >= 5
+    let first = live(lamp(3), 1024, World.default())?
+    let _ = play(mut first, cues, 0, true)
+    let counters = first.counters()
+    assert counters.overflows >= 5 && counters.rests >= 10 && counters.late == 0
+    assert first.gate().epoch().id == 2
+    assert first.tick() > 1_000
+    for schedule in 1..16 {
+        let s = live(lamp(3), 1024, World.default())?
+        let _ = play(mut s, cues, schedule, true)
+        assert s.tape() == first.tape()
+        assert s.digest() == first.digest()
+        assert s.counters().overflows == counters.overflows && s.counters().rests == counters.rests
+    }
+    let differing: u64 = 0
+    for schedule in 0..4 {
+        let s = live(lamp(3), 1024, World.default())?
+        let _ = play(mut s, cues, schedule, false)
+        if s.digest() != first.digest() { differing += 1 }
+    }
+    assert differing > 0
+}
+
+test "a slow frame and a split frame agree after a mapping overflow" {
+    let ends: Vec<aion.core.Digest> = []
+    for split in [false, true] {
+        let s = live(lamp(1), 16, World.default())?
+        s.push(0, 10, 10, .Down(0))?
+        s.push(0, 20, 20, .Up(0))?
+        let dropped: u64 = 0
+        if split { dropped += s.advance(9_000)?.dropped }
+        s.push(1, 10_000, 10_000, .Down(1))?
+        dropped += s.advance(17_000)?.dropped
+        assert dropped == 1
+        assert s.tape().batches() == 2
+        assert s.tape().at(1) == [.Press, .Cancel]
+        assert s.tape().at(2) == [steer(-1)]
+        ends.push(s.digest())
+    }
+    assert ends[0] == ends[1]
+}
+
+@derive(Default)
+struct Tally { keys: Vec<Key> }
+
+impl Mapper<Key, Cmd> for Tally {
+    fn map(mut m: Self, move change: Key, mut commands: Commands<Cmd>) -> Flow {
+        m.keys.push(change)
+        commands.push(.Press)
+        .Continue
+    }
+    fn clear(mut _m: Self) {}
+}
+
+fn track() -> aion.core.Tape<Cmd> fails { aion.core.Error } {
+    let rng = Rng { state: 5 }
+    let rows: Vec<Row> = []
+    let tick: u64 = 0
+    let held = false
+    while tick < 1_500 {
+        tick += 1 + rng.below(60)
+        if rng.below(2) == 0 {
+            held = !held
+            rows.push(Row { tick, command: if held { .Press } else { .Release } })
+        } else {
+            rows.push(Row { tick, command: steer(rng.below(3).to_i8() - 1) })
+        }
+    }
+    tape(tick, rows)?
+}
+
+test "every frame schedule commits the same script while live samples only reach the mapper" {
+    let cues = stream()
+    let script = track()?
+    let first = demo(lamp(3), Tally.default(), 1024, script.clone())?
+    let _ = play(mut first, cues, 0, true)
+    assert first.tape().batches() > 20 && first.tick() > 1_000
+    for tick in 1..=std.num.min(first.tick(), script.ticks()) { assert first.tape().at(tick) == script.at(tick) }
+    assert first.mapper().keys.len() > 500
+    assert first.counters().rests == 0
+    for schedule in 1..16 {
+        let s = demo(lamp(3), Tally.default(), 1024, script.clone())?
+        let _ = play(mut s, cues, schedule, true)
+        assert s.tape() == first.tape()
+        assert s.digest() == first.digest()
+        assert s.mapper().keys == first.mapper().keys
+    }
+}

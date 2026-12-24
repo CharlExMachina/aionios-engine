@@ -1,0 +1,176 @@
+namespace aion.player.studio
+
+const WARM_FRAMES: u64 = 60
+const TIMED_FRAMES: u64 = 240
+const LAST_FRAMES: u64 = 3
+const MOST_FRAMES: u64 = 1_000_000
+const MEASUREMENT: str = "measurement.json"
+
+struct Trial {
+    folder: str
+    target: str
+    scene: Option<str>
+    frames: u64
+    demo: bool
+}
+
+struct Readings {
+    asked: Vec<u64>
+    graphics: Vec<Option<u64>>
+    causes: Vec<str>
+    work: Vec<u64>
+    gaps: Vec<u64>
+    sizes: Vec<Vec<u32>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Pace {
+    interval_p50_ms: Option<f64>
+    interval_p95_ms: Option<f64>
+    reasons: Vec<str>
+    unresolved: u64
+    work_p95_ms: Option<f64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Setting {
+    build: str
+    demo: bool
+    render: Vec<Vec<u32>>
+    warm_up: u64
+    window: Option<aion.player.screen.Gear>
+}
+
+@derive(std.Json)
+struct Measured {
+    measurement: str
+    ok: bool
+}
+
+priv fn given(name: str) -> str needs { std.sys.Env } fails { aion.scene.Error } {
+    let .Some(value) = std.sys.Env.var(name) else { fail refuse("$name is missing. Start this with aionios profile gpu") }
+    value
+}
+
+fn Trial.read(mut args: aion.player.native.Args) -> Trial needs { std.sys.Env } fails { aion.scene.Error } {
+    let frames = args.number("--frames")? ?? TIMED_FRAMES
+    let demo = args.flag("--demo")
+    args.finish()?
+    require(frames >= 1 && frames <= MOST_FRAMES, "choose --frames from 1 to 1000000")?
+    Trial {
+        folder: given("AIONIOS_PROFILE_DIR")?,
+        target: given("AIONIOS_PROFILE_TARGET")?,
+        scene: std.sys.Env.var("AIONIOS_PROFILE_SCENE"),
+        frames,
+        demo,
+    }
+}
+
+priv fn Readings.hear(mut r: Readings, times: [aion.present.FrameTime]) {
+    for time in times {
+        let .Some(at) = r.asked.find_index({ id => id == time.frame }) else { continue }
+        r.graphics[at] = time.work_ns()
+        if time.span_error is .Some(error) && !r.causes.contains(error.name()) { r.causes.push(error.name().clone()) }
+    }
+}
+
+priv fn milliseconds(samples: [u64], percent: u64) -> Option<f64> {
+    if samples.is_empty() { return .None }
+    let sorted = samples.to_vec()
+    sorted.sort()
+    .Some(sorted[(sorted.len() - 1) * percent / 100].to_f64() / 1e6)
+}
+
+priv fn Readings.section(move r: Readings, name: str, draws: u64, timed: bool) -> aion.profile.Section fails { aion.scene.Error } {
+    let unresolved = r.graphics.count({ time => time.is_none() })
+    let context = canonical(Pace {
+        interval_p50_ms: milliseconds(r.gaps, 50),
+        interval_p95_ms: milliseconds(r.gaps, 95),
+        reasons: r.causes,
+        unresolved,
+        work_p95_ms: milliseconds(r.work, 95),
+    })?
+    aion.profile.Section { name: name.clone(), draws, gpu_ns: if timed { r.graphics } else { [] }, context: .Some(context) }
+}
+
+priv fn film<X: ?Discard, R: aion.player.Running + aion.player.Shown<X> + aion.player.Kept<X>>(
+    mut show: aion.player.native.Show<R>,
+    stage: X,
+    label: str,
+    frames: u64,
+) -> Readings needs { Stage } fails { aion.scene.Error } {
+    let readings = Readings { asked: [], graphics: [], causes: [], work: [], gaps: [], sizes: [] }
+    let events: Vec<aion.present.WindowEvent> = []
+    let times: Vec<aion.present.FrameTime> = []
+    let (drawn, stepped, before) = (0u64, false, 0u64)
+    while drawn < WARM_FRAMES + frames + LAST_FRAMES {
+        show.wait(.None, mut events)?
+        require(!events.contains(.Quit), "the window closed before the last frame")?
+        if !aion.player.screen.Windows.ready() { continue }
+        let from = std.sys.Clock.now()
+        if !stepped { aion.player.Kept.step(mut show.play.run, stage, [])? }
+        stepped = show.paint(stage, "", label)?.is_none()
+        if stepped { continue }
+        if drawn >= WARM_FRAMES && drawn < WARM_FRAMES + frames {
+            readings.work.push(std.sys.Clock.now() - from)
+            readings.gaps.push(from - before)
+            readings.asked.push(aion.player.screen.Watch.last_submission() ?? 0)
+            readings.graphics.push(.None)
+            let (width, height) = aion.player.screen.Windows.size()
+            let size: Vec<u32> = [width, height]
+            if !readings.sizes.contains(size) { readings.sizes.push(size) }
+        }
+        times.clear()
+        aion.player.screen.Watch.times(mut times)
+        readings.hear(times)
+        before = from
+        drawn += 1
+    }
+    readings
+}
+
+priv fn gpu(machine: aion.present.Device) -> str { if machine.gpu is .Known(name) { name.clone() } else { "unknown" } }
+
+fn profile<X: ?Discard, R: aion.player.Running + aion.player.Playing<X> + aion.player.Shown<X> + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+    scenes: T,
+    stage: X,
+    build: str,
+    wishes: aion.present.Wishes,
+    move trial: Trial,
+) needs { Stage } fails { aion.scene.Error } {
+    let show: aion.player.native.Show<R> = aion.player.native.Show.open(scenes, stage, aion.player.native.named(trial.scene), wishes, true)?
+    defer show.close()
+    if trial.demo {
+        let at = show.play.at()
+        let run: R = aion.player.Roster.open(scenes, at, stage, .Demo)?
+        show.enter(move run, at)?
+    }
+    let name = aion.player.Running.identity(show.play.run).scene.text().to_owned()
+    std.sys.Stdio.eprintln("Timing ${trial.frames} frames of $name.")
+    let readings = film(mut show, stage, signed(build), trial.frames)?
+    let gear = aion.player.screen.Watch.gear()
+    let (device, device_kind, timed) = if gear is .Some(g) { (gpu(g.machine), g.make.name().clone(), g.timed) } else { ("unknown", "unknown", false) }
+    let details = canonical(Setting {
+        build: build.clone(),
+        demo: trial.demo,
+        render: readings.sizes.clone(),
+        warm_up: WARM_FRAMES,
+        window: move gear,
+    })?
+    let measurement = aion.profile.Measurement {
+        schema: 1,
+        target: trial.target,
+        backend: aion.player.screen.Renderer.name(),
+        device,
+        device_kind,
+        timer: if timed { "timestamp" } else { "none" },
+        scope: if timed { "frame" } else { "none" },
+        sections: [readings.section(name, WARM_FRAMES + trial.frames, timed)?],
+        details,
+    }
+    let path = std.path.join(trial.folder, MEASUREMENT)
+    place(path, std.bytes.of_str(std.json.encode(measurement)))?
+    aion.player.native.say(canonical(Measured { measurement: path, ok: true })?)?
+}

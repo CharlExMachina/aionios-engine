@@ -1,0 +1,80 @@
+namespace aion.player.speakers
+
+const PLAYBACK: i32 = 0
+const NEVER_WAIT: i32 = 1
+const INTERLEAVED: i32 = 3
+const FLOAT: i32 = 14
+const BUSY: i64 = -11
+const UNDERRUN: i64 = -32
+const SUSPENDED: i64 = -86
+const CUSHION: u64 = 2 * aion.player.audio.BLOCK
+const BUFFER: u64 = 4 * aion.player.audio.BLOCK
+
+fn failing(act: str, code: i32) -> aion.player.audio.Refused {
+    let cause = std.sys.io_of(code, "")
+    aion.player.audio.Refused { reason: "ALSA function '$act' failed with error '${cause.kind.message()} ($code)'" }
+}
+
+fn granted(code: i32, act: str) fails { aion.player.audio.Refused } { if code < 0 { fail failing(act, -code) } }
+
+fn configure(pcm: u64) -> u64 needs { Alsa } fails { aion.player.audio.Refused } {
+    let wishes: u64 = 0
+    granted(Alsa.obtain(mut wishes), "snd_pcm_hw_params_malloc")?
+    defer Alsa.free(wishes)
+    granted(Alsa.any(pcm, wishes), "snd_pcm_hw_params_any")?
+    granted(Alsa.set_access(pcm, wishes, INTERLEAVED), "snd_pcm_hw_params_set_access")?
+    granted(Alsa.set_channels(pcm, wishes, 2), "snd_pcm_hw_params_set_channels")?
+    granted(Alsa.set_format(pcm, wishes, FLOAT), "snd_pcm_hw_params_set_format")?
+    let (rate, period, buffer, side) = (aion.player.audio.RATE.to_u32(), aion.player.audio.BLOCK, BUFFER, 0i32)
+    granted(Alsa.set_rate(pcm, wishes, mut rate, mut side), "snd_pcm_hw_params_set_rate_near")?
+    side = 0
+    granted(Alsa.set_period(pcm, wishes, mut period, mut side), "snd_pcm_hw_params_set_period_size_near")?
+    granted(Alsa.set_buffer(pcm, wishes, mut buffer), "snd_pcm_hw_params_set_buffer_size_near")?
+    granted(Alsa.apply(pcm, wishes), "snd_pcm_hw_params")?
+    buffer
+}
+
+fn cushion(pcm: u64, buffer: u64) needs { Alsa } fails { aion.player.audio.Refused } {
+    let habits: u64 = 0
+    granted(Alsa.obtain_habits(mut habits), "snd_pcm_sw_params_malloc")?
+    defer Alsa.free_habits(habits)
+    granted(Alsa.habits(pcm, habits), "snd_pcm_sw_params_current")?
+    granted(Alsa.start_at(pcm, habits, std.num.min(CUSHION, buffer)), "snd_pcm_sw_params_set_start_threshold")?
+    granted(Alsa.adopt(pcm, habits), "snd_pcm_sw_params")?
+}
+
+fn opened(name: std.ffi.CStr) -> u64 needs { Alsa } fails { aion.player.audio.Refused } {
+    let pcm: u64 = 0
+    granted(Alsa.open(mut pcm, name, PLAYBACK, NEVER_WAIT), "snd_pcm_open")?
+    errdefer { let _ = Alsa.close(pcm) }
+    let buffer = configure(pcm)?
+    cushion(pcm, buffer)?
+    pcm
+}
+
+pub service Pcm {
+    priv fn open() -> u64 fails { aion.player.audio.Refused }
+    priv fn write(pcm: u64, stereo: [f32]) -> i64
+    priv fn prepare(pcm: u64) -> i32
+    priv fn close(pcm: u64)
+}
+
+pub layer Pcm.Default: Pcm needs { Alsa } {
+    fn open() -> u64 fails { aion.player.audio.Refused } { opened(c"default")? }
+    fn write(pcm: u64, stereo: [f32]) -> i64 { Alsa.write(pcm, stereo, stereo.len() / 2) }
+    fn prepare(pcm: u64) -> i32 { Alsa.prepare(pcm) }
+    fn close(pcm: u64) { let _ = Alsa.close(pcm) }
+}
+
+pub bundle Wired = { Alsa, Pcm.Default }
+
+fn poured(pcm: u64, stereo: [f32]) -> u64 needs { Pcm } fails { aion.player.audio.Refused } {
+    let written = Pcm.write(pcm, stereo)
+    if written == UNDERRUN || written == SUSPENDED {
+        granted(Pcm.prepare(pcm), "snd_pcm_prepare")?
+        written = Pcm.write(pcm, stereo)
+    }
+    if written == BUSY { return 0 }
+    granted(std.num.min(written, 0).to_i32(), "snd_pcm_writei")?
+    written.to_u64()
+}

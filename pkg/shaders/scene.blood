@@ -1,0 +1,102 @@
+namespace aion.shaders.scene
+
+@repr(C) @derive(Copy)
+pub struct Sprite { pub box: simd<f32, 4>, pub source: simd<f32, 4>, pub tint: simd<f32, 4> }
+
+@repr(C) @derive(Copy)
+pub struct Point { pub position: [f32; 3], pub normal: [f32; 3], pub uv: [f32; 2], pub tint: [u8; 4] }
+
+@repr(C) @derive(Copy)
+pub struct Weight { pub joints: [u8; 4], pub weights: [f32; 4] }
+
+@repr(C)
+pub struct Placement { pub model: shade.Mat4, pub camera: simd<f32, 4> }
+
+@derive(Copy, shade.Varying)
+pub struct Painted { pub position: simd<f32, 4>, pub uv: simd<f32, 2>, pub color: simd<f32, 4> }
+
+@derive(Copy, shade.Varying)
+pub struct Lit { pub position: simd<f32, 4>, pub uv: simd<f32, 2>, pub color: [f32; 3], pub direction: [f32; 3] }
+
+pub const SPRITES: u64 = 0
+pub const POINTS: u64 = 0
+pub const PLACEMENT: u64 = 1
+pub const WEIGHTS: u64 = 2
+pub const BONE: u64 = 3
+pub const ART: u64 = 0
+pub const BILINEAR: u64 = 0
+
+priv const STRIP: [u32; 6] = [0, 1, 2, 2, 1, 3]
+
+fn linear_light(color: simd<f32, 4>) -> simd<f32, 4> {
+    let c = color.abs()
+    let light = shade.mix_each(c / 12.92, shade.pow((c + 0.055) / 1.055, 2.4), shade.step(c, 0.04045))
+    shade.choose(color < 0.0, -light, light)
+}
+
+fn halved(light: simd<f32, 4>) -> simd<f32, 4> { shade.from_bits((shade.to_bits(light) + 0x1000) & 0xffffe000) }
+
+fn cornered(k: u32, s: Sprite) -> Painted {
+    let corner = shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())
+    let place = shade.xy(s.box) + shade.zw(s.box) * corner
+    Painted {
+        position: shade.vec4(place.lane(0), place.lane(1), 0.0, 1.0)
+        uv: shade.xy(s.source) + shade.zw(s.source) * corner
+        color: s.tint
+    }
+}
+
+pub fn sprite_vertex(vertex_index: u32, instance_index: u32, sprites: [Sprite]) -> Painted {
+    cornered(STRIP[vertex_index], sprites[instance_index])
+}
+
+pub fn sprite_fragment(v: Painted, art: shade.Texture, bilinear: shade.Sampler) -> simd<f32, 4> {
+    let c = art.sample(bilinear, v.uv) * v.color
+    shade.with_w(halved(linear_light(shade.xyz(c))), c.lane(3))
+}
+
+fn place(p: Point, skin: shade.Mat4, placement: Placement) -> Lit {
+    let model = placement.model
+    let camera = placement.camera
+    let world = shade.xyz(model.mul(skin).apply(shade.with_w(shade.unpack3(p.position), 1.0)))
+    let x = shade.xyz(model.x)
+    let y = shade.xyz(model.y)
+    let z = shade.xyz(model.z)
+    let normals = shade.mat3(shade.cross(y, z), shade.cross(z, x), shade.cross(x, y)).scale(1.0 / shade.dot(x, shade.cross(y, z)))
+    let bend = shade.mat3(shade.xyz(skin.x), shade.xyz(skin.y), shade.xyz(skin.z))
+    let flat = 2.0 * (shade.xy(world) - shade.xy(camera)) / shade.zw(camera)
+    Lit {
+        position: shade.vec4(flat.lane(0), flat.lane(1), 0.5 - 0.05 * world.lane(2), 1.0)
+        uv: shade.unpack2(p.uv)
+        color: shade.pack3(shade.xyz(shade.unpack_bytes(p.tint).to_f32()) / 255.0)
+        direction: shade.pack3(shade.normalize(normals.mul(bend).apply(shade.unpack3(p.normal))))
+    }
+}
+
+pub fn rigid_vertex(vertex_index: u32, points: [Point], placement: Placement) -> Lit {
+    place(points[vertex_index], shade.Mat4.identity(), placement)
+}
+
+pub fn skinned_vertex(vertex_index: u32, points: [Point], placement: Placement, weights: [Weight], bone: [shade.Mat4]) -> Lit {
+    let w = weights[vertex_index]
+    let j = shade.unpack_bytes(w.joints)
+    let k = shade.unpack4(w.weights)
+    let skin = bone[j.lane(0)].scale(k.lane(0)).add(bone[j.lane(1)].scale(k.lane(1))).add(bone[j.lane(2)].scale(k.lane(2))).add(bone[j.lane(3)].scale(k.lane(3)))
+    place(points[vertex_index], skin, placement)
+}
+
+fn lit(v: Lit, texel: simd<f32, 4>) -> simd<f32, 4> {
+    let base = shade.xyz(texel) * shade.pow(shade.unpack3(v.color), 1.0 / 2.2)
+    let n = shade.normalize(shade.unpack3(v.direction))
+    let key = shade.normalize(shade.vec3(-0.27, 0.85, 0.51))
+    let sun = shade.dot(key, n)
+    let rim = (1.0 - n.lane(2).abs()).max(0.0).pow(2.6)
+    let tone = shade.mix(shade.vec3(0.89, 0.84, 0.985), shade.vec3(1.075, 1.042, 1.01), shade.smoothstep(-0.48, 0.92, sun))
+    let light = shade.vec3(0.065, 0.045, 0.031) * shade.smoothstep(0.535, 0.58, sun)
+    light += shade.vec3(0.15, 0.115, 0.07) * rim * (-n.lane(0) + n.lane(1) * 0.5).max(0.0)
+    base * tone + light * shade.smoothstep(0.08, 0.42, base.lane(0).max(base.lane(1)))
+}
+
+pub fn model_fragment(v: Lit, art: shade.Texture, bilinear: shade.Sampler) -> simd<f32, 4> {
+    shade.with_w(halved(linear_light(lit(v, art.sample(bilinear, v.uv)))), 1.0)
+}

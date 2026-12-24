@@ -1,0 +1,96 @@
+namespace aion.player.metal
+
+pub linear struct Offscreen {
+    priv gpu: aion.metal.Gpu
+    priv pipelines: Pipelines
+    priv canvas: Canvas
+    priv resources: SceneResources
+    priv readback: aion.metal.Buffer<u8>
+    priv join: aion.metal.RenderPipeline
+}
+
+fn joining(gpu: aion.metal.Gpu) -> aion.metal.RenderPipeline needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let library = shaders(gpu, "aion.shaders.present", false)?
+    defer library.release()
+    gpu.render_pipeline(aion.metal.Recipe {
+        library
+        vertex: "present_vertex"
+        fragment: "overlay_fragment"
+        format: .Rgba16Float
+        blend: .Some(.Premultiplied)
+        streams: []
+    })?
+}
+
+pub fn Offscreen.new(
+    assets: aion.scene.Assets,
+    ready: std.sync.Channel<aion.scene.texture.Delivery>,
+    width: u32,
+    height: u32,
+) -> Offscreen needs { aion.metal.Live, aion.shade.Shaders, aion.build.Dev } fails { aion.scene.Error } {
+    aion.build.Dev.only()
+    try {
+        let gpu = aion.metal.Gpu.open()?
+        errdefer gpu.close()
+        let canvas = Canvas.new(mut gpu, width, height) catch { problem =>
+            fail wrapped("The ${width}x$height offscreen target does not fit this GPU", problem)
+        }
+        errdefer canvas.release()
+        let bytes = width.to_u64() * height.to_u64() * 8
+        let readback = gpu.zeroed<u8>(bytes)?
+        errdefer readback.release()
+        let resources = SceneResources.new(mut gpu, assets, ready)?
+        errdefer resources.release()
+        resources.wear(mut gpu, assets, (width, height), true)?
+        let pipelines = Pipelines.new(gpu, true)?
+        errdefer pipelines.release()
+        Offscreen { join: joining(gpu)?, gpu, pipelines, canvas, resources, readback }
+    } catch {
+        aion.metal.Error { text } => fail aion.scene.Error { reason: text },
+        _ => ?,
+    }
+}
+
+pub fn Offscreen.draw(
+    mut stage: Offscreen,
+    frame: aion.scene.Frame,
+    mut light: [u8],
+) needs { aion.metal.Live } fails { aion.scene.Error } {
+    try { stage.render(frame, mut light)? } catch {
+        aion.metal.Error { text } => fail aion.scene.Error { reason: text },
+        _ => ?,
+    }
+}
+
+fn Offscreen.render(
+    mut stage: Offscreen,
+    frame: aion.scene.Frame,
+    mut light: [u8],
+) needs { aion.metal.Live } fails { aion.metal.Error, aion.scene.Error } {
+    stage.resources.write(mut stage.gpu, frame)?
+    let encoder = stage.gpu.encoder()?
+    {
+        errdefer stage.gpu.discard(encoder)
+        stage.resources.draw(mut encoder, stage.pipelines, stage.canvas, frame, [])?
+        if stage.resources.overlay() is .Some(overlay) {
+            encoder.render(aion.metal.Pass { color: stage.canvas.resolve.stored(.Keep) }) { mut pass =>
+                pass.pipeline(stage.join)?
+                pass.fragment_texture(aion.shaders.present.HUD, overlay)?
+                pass.draw(3, 1)?
+            }?
+        }
+        encoder.read(stage.canvas.resolve, stage.readback)?
+    }
+    stage.gpu.wait(stage.gpu.submit(encoder)?)?
+    stage.readback.read(mut stage.gpu, 0, mut light)?
+}
+
+pub fn Offscreen.release(move stage: Offscreen) needs { aion.metal.Live } {
+    let Offscreen { gpu, pipelines, canvas, resources, readback, join } = stage
+    join.release()
+    readback.release()
+    resources.release()
+    canvas.release()
+    pipelines.release()
+    gpu.close()
+}

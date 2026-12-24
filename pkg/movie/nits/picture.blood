@@ -1,0 +1,95 @@
+namespace aion.movie
+
+const TRIPLE: u64 = 3
+const BAND: u64 = 128
+const HEADER_END: u64 = 33
+const PERCEPTUAL: [u8; 13] = [0, 0, 0, 1, 0x73, 0x52, 0x47, 0x42, 0, 0xae, 0xce, 0x1c, 0xe9]
+
+fn shown(color: [f32; 3]) -> [u8; 3] {
+    let white = aion.color.video.REFERENCE_WHITE
+    let linear = aion.color.rec2020_to_709([color[0].to_f64() / white, color[1].to_f64() / white, color[2].to_f64() / white])
+    let highest: f64 = 0.75
+    for share in linear { highest = std.num.max(highest, share) }
+    let scale = (1.0 - 0.0625 / (highest - 0.5)) / highest
+    let pixel: [u8; 3] = [0; 3]
+    for i in 0..TRIPLE { pixel[i] = (255.0 * aion.color.to_srgb((linear[i] * scale).clamp(0.0, 1.0))).round().to_u8() }
+    pixel
+}
+
+fn Gauge.develop(g: Gauge, bytes: [u8], plane: Plane, first: u64, mut out: [u8]) needs { std.tasks.Tasks } {
+    let line = plane.width * TRIPLE
+    std.tasks.par_for_chunks_mut(mut out, line * 2) { row, mut lines =>
+        let x: u64 = 0
+        while x < plane.width {
+            let (top, bottom) = g.strip(bytes, plane, first / 2 + row, x)
+            for lane in 0..plane.columns(x) {
+                let (above, below) = (shown(top.color(lane)), shown(bottom.color(lane)))
+                for i in 0..TRIPLE {
+                    lines[(x + lane) * TRIPLE + i] = above[i]
+                    lines[line + (x + lane) * TRIPLE + i] = below[i]
+                }
+            }
+            x += LANES
+        }
+    }
+}
+
+struct Heat {
+    plane: Plane,
+    bands: Vec<u8>,
+}
+
+fn Heat.new(plane: Plane) -> Heat { Heat { plane, bands: Vec.filled(plane.pixels() / 2, 0) } }
+
+@inline(always)
+priv fn pressed(luminance: simd<f32, 8>, mut out: [u8], at: u64, live: u64) {
+    let shades = luminance.to_array()
+    for lane in 0..live / 2 { out[at + lane] = (band(shades[lane * 2]) | band(shades[lane * 2 + 1]) << 4).to_u8() }
+}
+
+fn Heat.take(mut h: Heat, gauge: Gauge, bytes: [u8]) needs { std.tasks.Tasks } {
+    let plane = h.plane
+    std.tasks.par_for_chunks_mut(mut h.bands, plane.width) { row, mut lines =>
+        let x: u64 = 0
+        while x < plane.width {
+            let (top, bottom) = gauge.strip(bytes, plane, row, x)
+            pressed(top.luminance(), mut lines, x / 2, plane.columns(x))
+            pressed(bottom.luminance(), mut lines, (plane.width + x) / 2, plane.columns(x))
+            x += LANES
+        }
+    }
+}
+
+fn Heat.colors(h: Heat, first: u64, mut out: [u8]) {
+    let from = first * h.plane.width / 2
+    for i in 0..out.len() / (2 * TRIPLE) {
+        let pair = h.bands[from + i].to_u64()
+        let (left, right) = (COLORS[pair & 15], COLORS[pair >> 4])
+        for k in 0..TRIPLE {
+            out[i * 2 * TRIPLE + k] = left[k]
+            out[(i * 2 + 1) * TRIPLE + k] = right[k]
+        }
+    }
+}
+
+fn drawn(plane: Plane, fill: |u64, mut [u8]|) -> Vec<u8> {
+    let pen = aion.raster.png.Encoder.new(plane.width.to_u32(), plane.height.to_u32(), TRIPLE.to_u32())
+    let line = plane.width * TRIPLE
+    let rows: Vec<u8> = Vec.filled(std.num.min(BAND, plane.height) * line, 0)
+    let first: u64 = 0
+    while first < plane.height {
+        let count = std.num.min(BAND, plane.height - first)
+        fill(first, mut rows[..count * line])
+        pen.push(rows[..count * line])
+        first += count
+    }
+    pen.finish()
+}
+
+fn Heat.picture(h: Heat) -> Vec<u8> { drawn(h.plane) { first, mut rows => h.colors(first, mut rows) } }
+
+fn put_picture(path: str, file: [u8]) needs { std.sys.Fs } fails { aion.capture.Refused } {
+    let to = std.sys.Fs.open(path, .Truncate) catch { e => fail refuse("$e") }
+    defer std.sys.Fs.close_quiet(move to)
+    for part in [file[..HEADER_END], PERCEPTUAL, file[HEADER_END..]] { std.sys.Fs.write_all(to, part) catch { e => fail refuse("$e") } }
+}

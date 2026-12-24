@@ -1,0 +1,90 @@
+namespace aion.inspect
+
+pub const LIMITS: aion.raster.Limits = aion.raster.Limits { side: 16_384, pixels: 36_000_000, bytes: 536_870_912 }
+pub const BAND: u32 = 64
+
+@derive(Eq, Show)
+pub struct Refusal { pub reason: str }
+
+@derive(Copy, Eq, Show, std.Json, std.Name, std.FromName)
+pub enum Encoding {
+    @std.Json(rename: "srgb") Srgb
+    @std.Json(rename: "scene709") Scene709
+    @std.Json(rename: "linear709") Linear709
+    @std.Json(rename: "linear2020") Linear2020
+    @std.Json(rename: "pq2020") Pq2020
+    @std.Json(rename: "scrgb") Scrgb
+}
+
+fn refuse(reason: str) -> Refusal { Refusal { reason: reason.clone() } }
+
+pub fn Encoding.of(name: str) -> Encoding fails { Refusal } {
+    let .Some(encoding) = Encoding.from_name(name) else { fail refuse("unknown variant `$name`, expected one of `srgb`, `scene709`, `linear709`, `linear2020`, `pq2020`, `scrgb`") }
+    encoding
+}
+
+pub fn Encoding.absolute(encoding: Encoding) -> bool { encoding != .Srgb && encoding != .Scene709 }
+
+pub fn Encoding.units(encoding: Encoding) -> str { if encoding.absolute() { "signal_cd_m2" } else { "relative" } }
+
+fn Encoding.wide(encoding: Encoding) -> bool { encoding == .Pq2020 || encoding == .Linear2020 }
+
+@inline
+fn Encoding.luminance(encoding: Encoding, rgb: [f64; 3]) -> f64 { if encoding.wide() { aion.color.y2020(rgb) } else { aion.color.y709(rgb) } }
+
+@inline
+fn Encoding.decode(encoding: Encoding, code: [f64; 3]) -> [f64; 3] {
+    match encoding {
+        .Srgb => [aion.color.from_srgb(code[0]), aion.color.from_srgb(code[1]), aion.color.from_srgb(code[2])]
+        .Pq2020 => [aion.color.from_pq(code[0]), aion.color.from_pq(code[1]), aion.color.from_pq(code[2])]
+        .Scrgb => [code[0] * 80.0, code[1] * 80.0, code[2] * 80.0]
+        _ => code
+    }
+}
+
+@inline
+fn Encoding.valid(encoding: Encoding, code: [f64; 3], rgb: [f64; 3]) -> bool {
+    for c in 0u64..3 {
+        if !rgb[c].is_finite() || (encoding == .Srgb && !(code[c] >= 0.0 && code[c] <= 1.0)) { return false }
+    }
+    true
+}
+
+@inline
+fn wide(rgb: [f32]) -> [f64; 3] { [rgb[0].to_f64(), rgb[1].to_f64(), rgb[2].to_f64()] }
+
+fn bare(name: str) -> str { name.split(".")[1].clone() }
+
+pub fn open(file: [u8], path: str) -> aion.raster.Frame fails { Refusal } { aion.raster.Frame.open(file, LIMITS) catch { e => fail refuse("decode $path: ${e.reason()}") } }
+
+pub fn open_signal(file: [u8], path: str, encoding: Encoding) -> aion.raster.Frame fails { Refusal } {
+    let frame = open(file, path)?
+    let color = frame.layout.channels() >= 3
+    let supported = match encoding {
+        .Srgb => color && frame.layout.depth() != .Float
+        .Pq2020 => color && frame.layout.depth() != .Byte
+        _ => color && frame.layout.depth() == .Float
+    }
+    if !supported {
+        let layout = bare("${frame.layout}")
+        fail refuse("$path contains $layout, incompatible with ${bare("$encoding")}. Use floating-point EXR for linear light, 16-bit RGB PNG or EXR for PQ and RGB PNG for sRGB")
+    }
+    frame
+}
+
+@derive(Default)
+struct Band {
+    first: Option<u32>
+    values: Vec<f32>
+    scratch: aion.raster.Scratch
+}
+
+fn Band.load(mut band: Band, frame: aion.raster.Frame, first: u32) -> [f32] needs { std.tasks.Tasks } fails { Refusal } {
+    let size = std.num.min(BAND, frame.height - first).to_u64() * frame.width.to_u64() * 3
+    if band.first != .Some(first) {
+        if band.values.len() != size { band.values = Vec.filled(size, 0.0) }
+        frame.rgb(first, mut band.scratch, mut band.values) catch { e => fail refuse(e.reason()) }
+        band.first = .Some(first)
+    }
+    band.values.view_of()
+}

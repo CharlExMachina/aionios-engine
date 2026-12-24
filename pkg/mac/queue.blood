@@ -1,0 +1,91 @@
+namespace aion.mac
+
+@derive(Copy) pub struct Acquisition {}
+
+const LAYER: u64 = 0
+const DRAWABLE: u64 = 1
+const NANOSECONDS: u64 = 2
+const DONE: u64 = 3
+const ABANDONED: u64 = 4
+
+const UPTIME: u32 = 8
+
+pub extern service Acquiring {
+    priv fn new_queue(
+        name: std.ffi.CStr,
+        kind: Option<aion.objc.Ref<DispatchObject>>,
+    ) -> aion.objc.Retained<DispatchObject> = "dispatch_queue_create";
+    priv fn enqueue(queue: aion.objc.Ref<DispatchObject>, work: aion.objc.Block) = "dispatch_async";
+    priv fn push_pool() -> u64 = "objc_autoreleasePoolPush";
+    priv fn pop_pool(pool: u64) = "objc_autoreleasePoolPop";
+    @objc("nextDrawable")
+    priv fn next_drawable(layer: aion.objc.Ref<aion.objc.Object>) -> Option<aion.objc.Ref<aion.objc.Object>>;
+    priv fn nanoseconds(clock: u32) -> u64 = "clock_gettime_nsec_np";
+    @c_symbol("aion_mac_acquire") priv fn acquire_imp() -> std.ffi.CFn<fn(aion.objc.Block) -> ()>;
+}
+
+@c_fn("aion_mac_acquire")
+pub fn acquire_next(work: aion.objc.Block) needs { Acquiring, Inbox } {
+    let slot = Inbox.cells(work.owner<aion.objc.Object>())
+    if collect(slot.at(LAYER)) is .Some(layer) {
+        let start = Acquiring.nanoseconds(UPTIME)
+        let pool = Acquiring.push_pool()
+        if Acquiring.next_drawable(layer) is .Some(drawable) { leave(slot.at(DRAWABLE), drawable) }
+        Acquiring.pop_pool(pool)
+        let _ = swap(slot.at(NANOSECONDS), Acquiring.nanoseconds(UPTIME) - start)
+        Inbox.release(layer)
+    }
+    mark(slot.at(DONE))
+    if Inbox.load(slot.at(ABANDONED), ORDERED) != 0 {
+        if collect(slot.at(DRAWABLE)) is .Some(drawable) { Inbox.release(drawable) }
+    }
+    ring()
+}
+
+fn drop_drawable(cell: aion.objc.Cell) needs { aion.objc.Runtime, aion.objc.CellRuntime } {
+    if move cell.pick<aion.metal.CAMetalDrawable>() is .Some(drawable) { drawable.release() }
+}
+
+linear struct Acquired {
+    drawable: aion.objc.Retained<aion.metal.CAMetalDrawable>
+    acquire_ns: Option<u64>
+}
+
+linear struct Queue {
+    queue: aion.objc.Retained<DispatchObject>
+    slot: aion.objc.Retained<Acquisition>
+}
+
+fn Queue.new() -> Queue needs { Kit } {
+    let slot = aion.objc.Class.define(c"AionAcquisition", 0, []).instance<Acquisition>(5)
+    slot.borrow().cell(DONE).set(1)
+    Queue { queue: Acquiring.new_queue(c"aionios.metal.acquire", .None), slot }
+}
+
+fn Queue.release(move queue: Queue) needs { Kit } {
+    queue.slot.borrow().cell(ABANDONED).set(1)
+    queue.discard()
+    let Queue { queue: worker, slot } = queue
+    slot.release()
+    worker.release()
+}
+
+fn Queue.idle(queue: Queue) -> bool needs { Kit } { queue.slot.borrow().cell(DONE).get() != 0 }
+
+fn Queue.discard(queue: Queue) needs { Kit } { drop_drawable(queue.slot.borrow().cell(DRAWABLE)) }
+
+fn Queue.take(queue: Queue) -> Acquired needs { Kit } fails { aion.metal.Error } {
+    let slot = queue.slot.borrow()
+    let .Some(drawable) = slot.cell(DRAWABLE).pick<aion.metal.CAMetalDrawable>() else {
+        fail aion.metal.Error { text: "Metal failed to allocate a drawable" }
+    }
+    Acquired { drawable, acquire_ns: .Some(slot.cell(NANOSECONDS).get()) }
+}
+
+fn Queue.start(queue: Queue, layer: aion.metal.Layer) needs { Kit } {
+    let slot = queue.slot.borrow()
+    slot.cell(DONE).set(0)
+    slot.cell(LAYER).put(layer.handle().retain())
+    let work = aion.objc.Imp.of(Acquiring.acquire_imp())
+    Acquiring.enqueue(queue.queue.borrow(), aion.objc.Block.on(slot, work))
+}

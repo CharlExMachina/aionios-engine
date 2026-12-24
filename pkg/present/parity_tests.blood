@@ -1,0 +1,119 @@
+namespace aion.present.parity_tests
+
+struct Rng {
+    state: u64
+}
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ z >> 30) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ z >> 27) * 0x94d0_49bb_1331_11eb
+    z ^ z >> 31
+}
+
+fn Rng.unit(mut r: Rng) -> f64 { (r.next() >> 11).to_f64() / (1u64 << 53).to_f64() }
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 { ((h ^ v) * 0x9fb2_1c65_1e98_df25).rotate_left(29) }
+
+fn text(h: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    let digest = h
+    for b in bytes { digest = mix(digest, b.to_u64()) }
+    digest
+}
+
+fn finite(bits: u16) -> u16 { if bits & 0x7c00 == 0x7c00 { bits & 0xbfff } else { bits } }
+
+fn pixels(h: u64, px: [[f32; 4]]) -> u64 {
+    let digest = h
+    for p in px {
+        for v in p { digest = mix(digest, v.to_bits().to_u64()) }
+    }
+    digest
+}
+
+test "decoded pixels match the recorded digest in every format" {
+    let rng = Rng { state: 11 }
+    let formats: [aion.present.PixelFormat; 4] = [.Rgba16Float, .Rgba8, .Bgra8, .Rgb10A2]
+    let h: u64 = 0
+    for f in formats {
+        let pitch = 37 * f.bytes_per_pixel() + 12
+        let data: Vec<u8> = []
+        for _ in 0..pitch * 5 { data.push((rng.next() & 0xff).to_u8()) }
+        if f is .Rgba16Float {
+            for at in 0..data.len() / 2 { if data[at * 2 + 1] & 0x7c == 0x7c { data[at * 2 + 1] &= 0xbf } }
+        }
+        h = pixels(h, f.decode(data, 37, 5, pitch)?)
+    }
+    assert h == 0xe4b4_ca94_6b18_031f
+}
+
+test "every finite half float decodes to the recorded digest" {
+    let data: Vec<u8> = []
+    for bits in 0..65536 { data.push_u16_le(finite(bits.to_u16())) }
+    assert pixels(0, aion.present.linear_scene(data, 128, 128)?) == 0x6083_ddba_834a_f247
+}
+
+test "frame spans match the recorded digest" {
+    let rng = Rng { state: 13 }
+    let periods: [f64; 5] = [1.0, 0.25, 41.666_666_666, 1e-3, 1e12]
+    let names: [str; 3] = ["scene", "bloom", "present"]
+    let t = aion.present.FrameTime.new()
+    let h: u64 = 0
+    for i in 0..20_000 {
+        let at: u64 = 0
+        if i % 7 != 0 {
+            let r = rng.next()
+            at = r >> rng.next() % 64
+        }
+        let data: Vec<u8> = []
+        for _ in 0..3 {
+            for _ in 0..2 {
+                data.push_u64_le(at)
+                let r = rng.next()
+                at = at.wrapping_add(r >> 24 + rng.next() % 40)
+            }
+            if i % 3 == 0 {
+                let r = rng.next()
+                at = at.wrapping_sub(r >> 40 + rng.next() % 24)
+            }
+        }
+        if i % 11 == 0 { data.truncate(40) }
+        t.decode(i, names, data, periods[i % 5], i % 13 != 0)
+        h = mix(h, if t.span_ns is .Some(ns) { ns.wrapping_add(1) } else { 0 })
+        if t.span_error is .Some(e) { h = text(h, e.name()) }
+        for p in t.passes { h = mix(h, if p.nanoseconds is .Some(ns) { ns.wrapping_add(1) } else { 0 }) }
+    }
+    assert h == 0x8ead_ab5d_d19c_dc76
+}
+
+fn chosen(h: u64, s: aion.present.Selection) -> u64 {
+    let values: [f64; 6] = [s.headroom, s.peak_relative, s.paper_nits, s.peak_nits, s.view.paper(), s.view.peak()]
+    let digest = h
+    for v in values { digest = mix(digest, v.to_bits()) }
+    digest
+}
+
+test "HDR selections and their reasons match the recorded digest" {
+    let rng = Rng { state: 14 }
+    let signals: [aion.color.Signal; 4] = [.Srgb, .ScRgb, .Pq2020, .Pq2020]
+    let h: u64 = 0
+    for i in 0..20_000 {
+        let prefs = aion.present.Preferences.default()
+        prefs.paper_nits = 1.0 + rng.unit() * 400.0
+        prefs.peak_nits = rng.unit() * 2000.0
+        let reference = rng.unit() * 300.0
+        let peak = rng.unit() * 1500.0
+        let paper = rng.unit() * 300.0
+        let room = match i % 9 {
+            0 => aion.present.headroom(reference, reference * (1.0 + rng.unit() * 0.002 - 0.001)),
+            1 => aion.present.headroom(-1.0, peak),
+            _ => aion.present.headroom(reference, peak),
+        }
+        h = try { chosen(h, prefs.select(room, signals[i % 4], paper)?) } catch { d => text(h, d.message()) }
+    }
+    assert h == 0x77bd_e205_bd96_cffd
+}

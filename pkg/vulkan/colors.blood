@@ -1,0 +1,221 @@
+namespace aion.vulkan
+
+const PQ_WHITE: f64 = 203.0
+const PQ_PEAK: u64 = 10_000
+const NEEDED: [Color; 4] = [.Intent(PERCEPTUAL), .Skill(PARAMETRIC), .Curve(PQ), .Primaries(BT2020)]
+
+@derive(Eq, Show)
+enum Color {
+    Intent(u32)
+    Skill(u32)
+    Curve(u32)
+    Primaries(u32)
+    Complete
+    Preferred
+    Ready { round: u64, own: bool }
+    Failed { round: u64, reason: str }
+    White { round: u64, nits: u32 }
+    Peak { round: u64, nits: u32 }
+    Told { round: u64 }
+}
+
+@derive(Copy, Eq, Show)
+enum Hope {
+    Standard
+    Ready
+    Bright
+}
+
+@derive(Eq, Show)
+enum Outcome {
+    Off
+    Unmanaged
+    Unspoken
+    Untold
+    Declined(aion.present.Decline)
+    Refused(str)
+    Granted
+}
+
+@derive(Copy)
+struct Tint {
+    proxy: Proxy
+    view: aion.color.View
+}
+
+struct Colors {
+    wish: aion.present.Preferences
+    manager: Option<Proxy>
+    watcher: Option<Proxy>
+    label: Option<Proxy>
+    spoken: Vec<Color>
+    round: u64
+    asked: Option<Proxy>
+    talks: Vec<Proxy>
+    white: u32
+    peak: u32
+    making: Option<Tint>
+    chosen: Option<Tint>
+    worn: Option<Tint>
+    before: Option<Tint>
+    spent: Vec<Proxy>
+    outcome: Outcome
+    deep: bool
+    news: bool
+}
+
+fn Colors.new(wish: aion.present.Preferences, manager: Option<Proxy>) -> Colors {
+    Colors {
+        wish
+        outcome: if !wish.hdr { .Off } else if manager.is_some() { .Untold } else { .Unmanaged }
+        manager
+        watcher: .None
+        label: .None
+        spoken: []
+        round: 0
+        asked: .None
+        talks: []
+        white: 0
+        peak: 0
+        making: .None
+        chosen: .None
+        worn: .None
+        before: .None
+        spent: []
+        deep: false
+        news: false
+    }
+}
+
+fn Colors.close(move colors: Colors) needs { Client } {
+    let Colors { manager, watcher, label, asked, talks, making, chosen, spent, .. } = colors
+    for optional in [label, watcher, asked, manager] { if optional is .Some(proxy) { proxy.retire(0, 1) } }
+    for optional in [making, chosen] { if optional is .Some(tint) { tint.proxy.retire(0, 1) } }
+    for proxy in spent { proxy.retire(0, 1) }
+    for proxy in talks { Client.destroy(proxy.at) }
+}
+
+fn Colors.speaks(colors: Colors, wanted: Color) -> bool { colors.spoken.view_of().any({ s => s == wanted }) }
+
+fn Colors.hope(colors: Colors) -> Hope {
+    if colors.manager.is_none() || colors.outcome is .Unspoken { return .Standard }
+    if colors.chosen.is_some() { .Bright } else { .Ready }
+}
+
+fn Colors.follow(mut colors: Colors, link: Connection, surface: Proxy, move color: Color) -> bool needs { Client, Raw } {
+    let bright = colors.chosen.is_some()
+    let round = colors.round
+    match move color {
+        .Complete => colors.begin(link, surface),
+        .Preferred => colors.ask(link),
+        .Ready { round: r, own: false } => { if r == round { colors.inquire(link) } }
+        .Ready { round: r, own: true } => { if r == round { colors.choose() } }
+        .Failed { round: r, reason } => { if r == round { colors.conclude(.Refused(reason)) } }
+        .White { round: r, nits } => { if r == round { colors.white = nits } }
+        .Peak { round: r, nits } => { if r == round { colors.peak = nits } }
+        .Told { round: r } => { if r == round { colors.decide(link) } }
+        skill => colors.spoken.push(skill),
+    }
+    colors.chosen.is_some() != bright
+}
+
+fn Colors.begin(mut colors: Colors, link: Connection, surface: Proxy) needs { Client, Raw } {
+    let .Some(manager) = colors.manager else { return }
+    if !NEEDED.all({ need => colors.speaks(need) }) { return colors.conclude(.Unspoken) }
+    colors.watcher = .Some(
+        manager.create(GET_COLOR_FEEDBACK, link.interfaces.color_feedback, [0, surface.at.raw]).heard(link.ring, COLOR_FEEDBACK),
+    )
+    colors.ask(link)
+}
+
+fn Colors.ask(mut colors: Colors, link: Connection) needs { Client, Raw } {
+    let .Some(watcher) = colors.watcher else { return }
+    if colors.asked.take() is .Some(proxy) { proxy.retire(0, 1) }
+    if colors.making.take() is .Some(tint) { tint.proxy.retire(0, 1) }
+    colors.round += 1
+    colors.asked = .Some(
+        watcher.create(GET_PREFERRED, link.interfaces.description, [0]).heard(link.ring, PREFERRED | colors.round << KIND_BITS),
+    )
+}
+
+fn Colors.inquire(mut colors: Colors, link: Connection) needs { Client, Raw } {
+    let .Some(proxy) = colors.asked.take() else { return }
+    colors.talks.push(
+        proxy.create(GET_INFORMATION, link.interfaces.information, [0]).heard(link.ring, INFORMATION | colors.round << KIND_BITS),
+    )
+    proxy.retire(0, 1)
+}
+
+fn Colors.toggle(mut colors: Colors, link: Connection) needs { Client, Raw } {
+    if colors.watcher.is_none() { return }
+    colors.wish.hdr = !colors.wish.hdr
+    colors.ask(link)
+}
+
+fn Colors.brighten(mut colors: Colors, link: Connection) -> Option<str> needs { Client, Raw } {
+    if colors.manager.is_none() { return .Some(UNMANAGED.clone()) }
+    if colors.watcher.is_none() { return .Some(colors.lack()) }
+    if !colors.wish.hdr || colors.chosen.is_some() { colors.toggle(link) }
+    if !colors.wish.hdr || colors.white == 0 { return .None }
+    let _ = colors.selects() catch { why => return .Some(why.message()) }
+    .None
+}
+
+fn Colors.selects(colors: Colors) -> aion.present.Selection fails { aion.present.Decline } {
+    let paper = if colors.speaks(.Skill(LUMINANCES)) { colors.white.to_f64() } else { PQ_WHITE }
+    colors.wish.select(aion.present.headroom(colors.white.to_f64(), colors.peak.to_f64()), .Pq2020, paper)?
+}
+
+fn Colors.decide(mut colors: Colors, link: Connection) needs { Client, Raw } {
+    let .Some(manager) = colors.manager else { return }
+    if !colors.wish.hdr { return colors.conclude(.Off) }
+    let selection = colors.selects() catch { why => return colors.conclude(.Declined(why)) }
+    colors.making = .Some(Tint { proxy: colors.describe(manager, link, selection), view: selection.view })
+}
+
+fn Colors.describe(colors: Colors, manager: Proxy, link: Connection, selection: aion.present.Selection) -> Proxy needs { Client, Raw } {
+    let peak = selection.peak_nits.round().to_u64()
+    let sheet = manager.create(CREATE_PARAMETRIC, link.interfaces.creator, [0])
+    sheet.ask(SET_CURVE, [PQ.to_u64()])
+    sheet.ask(SET_PRIMARIES, [BT2020.to_u64()])
+    if colors.speaks(.Skill(LUMINANCES)) { sheet.ask(SET_LUMINANCES, [0, PQ_PEAK, colors.white.to_u64()]) }
+    if colors.speaks(.Skill(MASTERING)) { sheet.ask(SET_MASTERING_LUMINANCE, [0, peak]) }
+    sheet.ask(SET_BRIGHTEST, [peak])
+    sheet.become(CREATE_DESCRIPTION, link.interfaces.description, [0]).heard(link.ring, DESCRIBED | colors.round << KIND_BITS)
+}
+
+fn Colors.choose(mut colors: Colors) {
+    let made = colors.making.take()
+    colors.conclude(.Granted)
+    colors.chosen = made
+}
+
+fn Colors.conclude(mut colors: Colors, move outcome: Outcome) {
+    for old in [colors.making.take(), colors.chosen.take()] { if old is .Some(tint) { colors.spent.push(tint.proxy) } }
+    colors.outcome = outcome
+    colors.news = true
+}
+
+fn Colors.dress(mut colors: Colors, link: Connection, surface: Proxy, tint: Option<Tint>) needs { Client } {
+    let worn = colors.worn_at()
+    colors.spent.retain({ proxy => {
+        if proxy.at != worn { proxy.retire(0, 1) }
+        proxy.at == worn
+    } })
+    colors.before = colors.worn
+    colors.wear(link, surface, tint)
+}
+
+fn Colors.undress(mut colors: Colors, link: Connection, surface: Proxy) needs { Client } { colors.wear(link, surface, colors.before) }
+
+fn Colors.worn_at(colors: Colors) -> aion.vk.Address { if colors.worn is .Some(tint) { tint.proxy.at } else { aion.vk.Address {} } }
+
+fn Colors.wear(mut colors: Colors, link: Connection, surface: Proxy, tint: Option<Tint>) needs { Client } {
+    let .Some(manager) = colors.manager else { return }
+    let worn = colors.worn_at()
+    colors.worn = tint
+    if colors.worn_at() == worn { return }
+    let label = colors.label ?? manager.create(GET_COLOR_SURFACE, link.interfaces.color_surface, [0, surface.at.raw])
+    colors.label = .Some(label)
+    if tint is .Some(t) { label.ask(SET_DESCRIPTION, [t.proxy.at.raw, PERCEPTUAL.to_u64()]) } else { label.ask(UNSET_DESCRIPTION, []) }
+}

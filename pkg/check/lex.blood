@@ -1,0 +1,209 @@
+namespace aion.check
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind { Ident, Number, Text, Segment, Char, Punct }
+
+@derive(Copy, Eq, Show)
+pub struct Token {
+    lo: u32
+    hi: u32
+    line: u32
+    kind: TokenKind
+}
+
+@derive(Copy, Eq, Show)
+priv struct Unlexed { line: u32 }
+
+priv struct Lexer {
+    at: u64 = 0
+    line: u32 = 1
+    tokens: Vec<Token>
+    comments: Vec<u32> = []
+}
+
+priv const LETTER: u8 = 1
+priv const DIGIT: u8 = 2
+priv const LOWER: u8 = 4
+priv const UPPER: u8 = 8
+priv const SPACE: u8 = 16
+priv const WIDE: u8 = 32
+
+priv fn classes() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for c in 0u64..256 {
+        out[c] = if c >= 128 { LETTER | WIDE }
+        else if c >= 'a' && c <= 'z' { LETTER | LOWER }
+        else if c >= 'A' && c <= 'Z' { LETTER | UPPER }
+        else if c >= '0' && c <= '9' { DIGIT }
+        else if c == '_' { LETTER }
+        else if c == ' ' || c >= 9 && c <= 13 { SPACE }
+        else { 0 }
+    }
+    out
+}
+
+priv const CLASS: [u8; 256] = classes()
+
+priv fn is(c: u8, class: u8) -> bool { CLASS[c.to_u64()] & class != 0 }
+
+priv fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
+
+priv fn line_end(text: [u8], from: u64) -> u64 { std.bytes.find_byte(text, from, text.len(), '\n') }
+
+priv fn word_end(text: [u8], from: u64) -> u64 {
+    let k = from
+    while k < text.len() && is(text[k], LETTER | DIGIT) { k += 1 }
+    k
+}
+
+priv fn Lexer.push(mut x: Lexer, kind: TokenKind, lo: u64, line: u32) {
+    if x.at > lo { x.tokens.push(Token { lo: lo.to_u32(), hi: x.at.to_u32(), line, kind }) }
+}
+
+priv fn Lexer.raw(mut x: Lexer, text: [u8], quote: u64) fails { Unlexed } {
+    let hashes = quote - x.at - 1
+    let lo = x.at
+    let line = x.line
+    let k = quote + 1
+    loop {
+        if k >= text.len() { fail Unlexed { line } }
+        if text[k] == '\n' { x.line += 1 }
+        if text[k] == '"' {
+            let n: u64 = 0
+            while n < hashes && at(text, k + 1 + n) == '#' { n += 1 }
+            if n == hashes { break }
+        }
+        k += 1
+    }
+    x.at = k + 1 + hashes
+    x.push(.Text, lo, line)
+}
+
+priv fn Lexer.plain(mut x: Lexer, text: [u8], quote: u64) fails { Unlexed } {
+    let lo = x.at
+    let line = x.line
+    let k = quote + 1
+    while at(text, k) != '"' {
+        if k >= text.len() { fail Unlexed { line } }
+        if text[k] == '\n' { x.line += 1 }
+        k += if text[k] == '\\' { 2 } else { 1 }
+    }
+    x.at = k + 1
+    x.push(.Text, lo, line)
+}
+
+priv fn Lexer.interpolated(mut x: Lexer, text: [u8]) fails { Unlexed } {
+    let open = x.at
+    let start = x.line
+    let quotes: u64 = if at(text, open + 1) == '"' && at(text, open + 2) == '"' { 3 } else { 1 }
+    let lo = open
+    let line = start
+    let whole = true
+    let k = open + quotes
+    loop {
+        if k >= text.len() { fail Unlexed { line: start } }
+        let c = text[k]
+        if c == '"' && (quotes == 1 || at(text, k + 1) == '"' && at(text, k + 2) == '"') { break }
+        if c == '$' && at(text, k + 1) == '{' {
+            x.at = k
+            x.push(.Segment, lo, line)
+            x.at = k + 2
+            x.code(text, true)?
+            whole = false
+            lo = x.at
+            line = x.line
+            k = x.at
+            continue
+        }
+        if c == '\\' && at(text, k + 1) == '\n' { x.line += 1 }
+        if c == '\n' { x.line += 1 }
+        k += if c == '\\' || c == '$' && at(text, k + 1) == '$' { 2 } else { 1 }
+    }
+    x.at = k + quotes
+    if whole { x.push(.Text, lo, line) } else {
+        x.at = k
+        x.push(.Segment, lo, line)
+        x.at = k + quotes
+    }
+}
+
+priv fn Lexer.letter(mut x: Lexer, text: [u8]) fails { Unlexed } {
+    let lo = x.at
+    let k = lo + if at(text, lo + 1) == '\\' { 3u64 } else { 2 }
+    while at(text, k) != '\'' {
+        if k >= text.len() || text[k] == '\n' { fail Unlexed { line: x.line } }
+        k += 1
+    }
+    x.at = k + 1
+    x.push(.Char, lo, x.line)
+}
+
+priv fn Lexer.number(mut x: Lexer, text: [u8]) {
+    let lo = x.at
+    let k = word_end(text, lo)
+    let member = lo > 0 && text[lo - 1] == '.' && !(lo > 1 && text[lo - 2] == '.')
+    if !member && at(text, k) == '.' && is(at(text, k + 1), DIGIT) { k = word_end(text, k + 1) }
+    x.at = k
+    x.push(.Number, lo, x.line)
+}
+
+priv fn Lexer.word(mut x: Lexer, text: [u8]) fails { Unlexed } {
+    let lo = x.at
+    let c = text[lo]
+    let next = at(text, lo + 1)
+    if next == '"' {
+        if c == 'r' { return x.raw(text, lo + 1)? }
+        if c == 'b' || c == 'c' { return x.plain(text, lo + 1)? }
+    }
+    if c == 'r' && next == '#' {
+        let k = lo + 2
+        while at(text, k) == '#' { k += 1 }
+        if at(text, k) == '"' { return x.raw(text, k)? }
+        x.at = word_end(text, lo + 2)
+        return x.push(.Ident, lo + 2, x.line)
+    }
+    x.at = word_end(text, lo)
+    x.push(.Ident, lo, x.line)
+}
+
+priv fn Lexer.code(mut x: Lexer, text: [u8], hole: bool) fails { Unlexed } {
+    let start = x.line
+    let depth: u64 = 0
+    while x.at < text.len() {
+        let c = text[x.at]
+        if c == '\n' {
+            x.line += 1
+            x.at += 1
+        } else if is(c, SPACE) {
+            x.at += 1
+        } else if is(c, LETTER) {
+            x.word(text)?
+        } else if is(c, DIGIT) {
+            x.number(text)
+        } else if c == '"' {
+            x.interpolated(text)?
+        } else if c == '\'' {
+            x.letter(text)?
+        } else if c == '/' && at(text, x.at + 1) == '/' {
+            x.comments.push(x.line)
+            x.at = line_end(text, x.at)
+        } else {
+            let lo = x.at
+            x.at += 1
+            if hole && c == '{' { depth += 1 }
+            if hole && c == '}' {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            x.push(.Punct, lo, x.line)
+        }
+    }
+    if hole { fail Unlexed { line: start } }
+}
+
+priv fn lex(text: [u8]) -> Lexer fails { Unlexed } {
+    let x = Lexer { tokens: Vec.with_capacity(text.len() / 2) }
+    if text.starts_with("#!") { x.at = line_end(text, 0) }
+    x.code(text, false)?
+    x
+}

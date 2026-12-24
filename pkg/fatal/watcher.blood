@@ -1,0 +1,148 @@
+namespace aion.fatal
+
+const WATCHER: str = "AIONIOS_FATAL_WATCHER"
+const LOG: str = "AIONIOS_FATAL_LOG"
+const CHUNK: u64 = 16384
+
+pub bundle Watching = { Kernel, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+@derive(Copy)
+struct Unready {}
+
+impl std.Show for Unready {
+    fn show(_: Self, mut s: str) { s.push("the watcher ended before it was ready") }
+}
+
+linear struct Ready { ready: std.os.Fd, signal: std.os.Fd }
+
+fn Ready.pipe() -> Ready needs { Kernel } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: 0, write: 0 }
+    let _ = Kernel.pipe(mut ends)?
+    for end in [ends.read, ends.write] { let _ = Kernel.control(end, F_SETFD, FD_CLOEXEC)? }
+    Ready { ready: std.os.from_raw(ends.read), signal: std.os.from_raw(ends.write) }
+}
+
+fn await_ready(ready: std.os.Fd) needs { Kernel } fails { std.os.Errno, Unready } {
+    if first_byte(ready)? is .None { fail Unready {} }
+}
+
+fn point(from: i32, to: i32) needs { Kernel } fails { std.os.Errno } { let _ = Kernel.dup2(from, to)? }
+
+fn discard_stream(descriptor: i32) needs { Kernel, std.sys.Fs } {
+    let pointed = try {
+        let null = open_file(NULL_DEVICE, std.os.O_RDWR, 0)?
+        defer std.sys.Fs.close_quiet(move null)
+        point(null.borrow().raw_fd(), descriptor)?
+    }
+    let _ = pointed.is_ok()
+}
+
+fn watcher_environment(marker: str, log: Option<str>) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    let environment = std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes())?.set(WATCHER, marker)?
+    if log is .Some(path) { environment.set(LOG, path)? } else { environment }
+}
+
+struct Watcher { exe: str, outlet: Outlet, log: Option<i32>, environment: std.sys.EnvMap }
+
+fn become(watcher: Watcher, signal: i32) needs { Watching } fails { std.os.Errno } {
+    let null = open_file(NULL_DEVICE, std.os.O_RDWR, 0)?
+    defer std.sys.Fs.close_quiet(move null)
+    point(signal, STDIN)?
+    match watcher.outlet {
+        .Shared => ()
+        .Discarded => point(null.borrow().raw_fd(), STDOUT)?
+        .Relayed => point(STDERR, STDOUT)?
+    }
+    point(watcher.log ?? null.borrow().raw_fd(), STDERR)?
+    become_program(watcher.exe, watcher.environment)?
+}
+
+fn start_through_a_starter(watcher: Watcher, signal: i32) needs { Watching } fails { std.os.Errno } {
+    let starter = Kernel.fork()?
+    if starter != 0 {
+        let ended = std.sys.SpawnStatus { value: 0 }
+        let waited = try Kernel.wait(starter, mut ended, 0)
+        let _ = waited.is_ok()
+        return
+    }
+    let forked = try Kernel.fork()
+    if forked is .Ok(0) {
+        let started = try become(watcher, signal)
+        let _ = started.is_ok()
+    }
+    Kernel.exit(0)
+}
+
+fn start_watcher(
+    exe: str,
+    audience: Audience,
+    first: First,
+    saved: Option<Saved>,
+) needs { Watching } fails { std.os.Errno, std.Malformed, Unready } {
+    let Ready { ready, signal } = Ready.pipe()?
+    defer std.sys.Fs.close_quiet(move ready)
+    {
+        defer std.sys.Fs.close_quiet(move signal)
+        let pipe = std.sys.stat_ino(stat_of(signal.borrow().raw_fd())?)
+        let mark = marker(std.sys.Process.pid(), pipe, audience, first)
+        let log: Option<str> = if saved is .Some(kept) { .Some(kept.path.clone()) } else { .None }
+        let watcher = Watcher {
+            exe: exe.clone()
+            outlet: audience.outlet(saved.is_some())
+            log: if saved is .Some(kept) { .Some(kept.file.borrow().raw_fd()) } else { .None }
+            environment: watcher_environment(mark, log)?
+        }
+        start_through_a_starter(watcher, signal.borrow().raw_fd())?
+    }
+    await_ready(ready)?
+}
+
+fn inherited() -> Option<Saved> needs { Watching } {
+    let path = std.sys.Env.var(LOG)?
+    let taken: Option<i32> = try Kernel.control(STDERR, F_DUPFD_CLOEXEC, 0)
+    let file = std.os.from_raw(taken?)
+    discard_stream(STDERR)
+    let kind = try std.sys.Fs.stat_fd(file)
+    if kind is .Ok(kind) { if kind.kind is .File { return .Some(Saved { file, path }) } }
+    std.sys.Fs.close_quiet(move file)
+    .None
+}
+
+fn signal_ready() needs { Watching } fails { std.sys.IoError } {
+    let signal = std.os.from_raw(STDIN)
+    let written = try std.sys.Fs.write_all(signal, "\n")
+    let _ = std.os.into_raw(move signal)
+    discard_stream(STDIN)
+    written?
+}
+
+fn relay(log: std.os.Fd, game: u32) needs { Watching } fails { std.os.Errno, std.sys.IoError } {
+    let events = Events.new()?
+    defer events.close()
+    events.add(game.to_u64(), EVFILT_PROC, NOTE_EXIT_WITH_STATUS)?
+    events.add(log.borrow().raw_fd().to_u64(), EVFILT_VNODE, NOTE_WRITE)?
+    let sent = std.sys.Fs.size(log)?
+    let launcher = std.os.from_raw(STDOUT)
+    defer std.sys.Fs.close_quiet(move launcher)
+    signal_ready()?
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    loop {
+        let event = events.next()?
+        let end = std.sys.Fs.size(log)?
+        while sent < end {
+            chunk.clear()
+            sent += std.sys.Fs.read_at(log, sent, std.num.min<u64>(end - sent, CHUNK), mut chunk)?
+            std.sys.Fs.write_all(launcher, chunk.view_of())?
+        }
+        if event.filter == EVFILT_PROC { return }
+    }
+}
+
+fn start_relay(log: std.os.Fd, game: u32) needs { Watching } fails { std.os.Errno } {
+    if Kernel.fork()? == 0 {
+        let relayed: Option<()> = try relay(log, game)
+        Kernel.exit(if relayed is .Some(_) { 0 } else { 1 })
+    }
+    discard_stream(STDIN)
+    discard_stream(STDOUT)
+}

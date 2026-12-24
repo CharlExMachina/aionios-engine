@@ -1,0 +1,387 @@
+namespace aion.player
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state
+}
+
+fn Dice.below(mut d: Dice, count: u64) -> u64 { d.next() % count }
+
+struct Trail { hash: std.hash.Blake3 }
+
+fn Trail.new() -> Trail { Trail { hash: std.hash.Blake3.new() } }
+
+fn Trail.say(mut t: Trail, text: str) {
+    let length: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut length, 0, text.len())
+    t.hash.update(length)
+    t.hash.update(text)
+}
+
+fn Trail.sum(t: Trail) -> str { "${aion.core.Digest.from_bytes(t.hash.finish())}" }
+
+const CODES: [str; 14] = [
+    "ArrowLeft", "KeyA", "ArrowRight", "KeyD", "Space", "ArrowLeft", "ArrowRight", "KeyP", "Escape", "Enter", "KeyR", "KeyN", "KeyB", "KeyZ",
+]
+const AXES: [f32; 5] = [-1.0, -0.25, 0.0, 0.5, 1.0]
+const NAMES: [str; 4] = ["carousel", "quiet", "lab/far", "missing"]
+const BUTTONS: [u32; 8] = [0, 0, 0, 1, 2, 4, 8, 0]
+const REPAIRS: [u64; 5] = [70, 78, 84, 90, 100]
+
+@derive(Copy)
+struct Clock {
+    now: u64
+    epoch: u64
+    tick: u64
+}
+
+@derive(Eq, Show)
+enum Request {
+    Act(aion.scene.Command)
+    Draw { full: bool }
+    Assets
+    Catalog
+    Open(str)
+    Record(bool)
+}
+
+fn sent(now: u64, time_us: u64, move input: aion.scene.Input) -> Request {
+    .Act(.Input { now, event: aion.scene.Sample { time_us, input: move input } })
+}
+
+fn moved(mut dice: Dice, now: u64) -> Request {
+    let kind = dice.below(5)
+    let slot = dice.below(4).to_u32()
+    let pad = aion.scene.Controller { slot, x: AXES[dice.below(5)], y: 0.0, buttons: BUTTONS[dice.below(8)] }
+    let time_us = now.saturating_sub(dice.below(20_000))
+    let input: aion.scene.Input = match kind {
+        0 => .Connected(pad),
+        4 => .Disconnected { slot },
+        _ => .Changed(pad),
+    }
+    sent(now, time_us, move input)
+}
+
+fn ask(pick: u64, mut dice: Dice, clock: Clock) -> Request {
+    let Clock { now, epoch, tick } = clock
+    if pick < 45 { return .Act(.Advance { now }) }
+    if pick < 60 {
+        let code = CODES[dice.below(14)]
+        let down = dice.below(5) != 0
+        let cancel = dice.below(12) == 0
+        return sent(now, now.saturating_sub(dice.below(20_000)), .Key { code: code.clone(), down, cancel })
+    }
+    if pick < 70 { return moved(mut dice, now) }
+    if pick < 78 { return .Draw { full: dice.below(2) == 0 } }
+    if pick < 84 { return .Act(.FrameReady { epoch, tick }) }
+    if pick < 88 { return .Act(.Resume { now, epoch }) }
+    if pick < 90 { return .Act(.Suspend { now, time_us: now.saturating_sub(dice.below(5_000)) }) }
+    if pick < 94 { return .Act(.Focus { now }) }
+    match pick {
+        94 => if dice.below(2) == 0 { .Act(.Advance { now }) } else { .Act(.Lost { now, epoch: epoch + dice.below(2) }) },
+        95 => .Catalog,
+        96 => .Open(NAMES[dice.below(4)].clone()),
+        97 => .Record(true),
+        98 => .Record(false),
+        99 => .Assets,
+        _ => sent(now, now, .Key { code: "Enter", down: true }),
+    }
+}
+
+fn verdict(outcome: Option<bool>) -> str {
+    match outcome {
+        .Some(true) => "Some(true)",
+        .Some(false) => "Some(false)",
+        .None => "None",
+    }
+}
+
+trait Noted {
+    fn note(p: Self, mut trail: Trail);
+}
+
+fn summary<R: Running>(run: R) -> str {
+    "${Running.tick(run)} ${Running.digest(run)} ${verdict(Running.outcome(run))} ${Running.cut(run)}"
+}
+
+impl<T> Noted for Browser<aion.player.sample.Fairground, Run<aion.player.sample.Fairground, aion.player.sample.Carousel, aion.player.sample.Turning, i32, aion.player.sample.Beat, aion.player.sample.Keys, aion.player.sample.Fair, Silent<aion.player.sample.Beat>>, T> {
+    fn note(p: Self, mut trail: Trail) { trail.say(summary(p.run())) }
+}
+
+impl<T> Noted for Studio<aion.player.sample.Fairground, Run<aion.player.sample.Fairground, aion.player.sample.Carousel, aion.player.sample.Turning, i32, aion.player.sample.Beat, aion.player.sample.Keys, aion.player.sample.Fair, Notes<aion.player.sample.Beat>>, T> {
+    fn note(p: Self, mut trail: Trail) {
+        let run = p.run()
+        let state = try { canonical(Kept.state(run)?)? }
+        trail.say(if state is .Ok(kept) { kept.text() } else { "" })
+        trail.say("${summary(run)} ${Kept.truncated(run)}")
+    }
+}
+
+struct Drive {
+    dice: Dice
+    trail: Trail
+    clock: Clock
+    live: bool
+    ended: bool
+    step: u64
+    take: Vec<u8>
+}
+
+fn Drive.new(seed: u64) -> Drive {
+    Drive { dice: Dice { state: seed }, trail: Trail.new(), clock: Clock { now: 1_000, epoch: 0, tick: 0 }, live: true, ended: false, step: 0, take: [] }
+}
+
+fn drawn(f: aion.scene.Frame) -> str {
+    let hud = f.hud
+    let sprites = "${f.camera.to_vec()} ${f.before} ${f.after} ${f.sprites}"
+    let meshes = "${f.models} ${f.joints} ${f.patches} ${f.vertices}"
+    "${f.full} ${f.tick} ${f.epoch} $sprites $meshes ${hud.title} ${hud.stats} ${hud.hint} ${hud.banner}"
+}
+
+fn stocked(a: aion.scene.Assets) -> str {
+    let text = "${a.title}"
+    for c in a.controls { text.push(" ${c.label} ${c.code} ${c.keys} ${c.touch} ${c.role}") }
+    for t in a.textures {
+        let (kind, bytes) = match t { .Png(data) => ("png", data), .Jpeg(data) => ("jpeg", data), .Webp(data) => ("webp", data) }
+        text.push(" $kind ${aion.core.Digest.of(bytes)}")
+    }
+    for m in a.meshes {
+        text.push(" ${m.texture} ${m.vertices.to_vec()} ${m.indices.to_vec()}")
+        if m.skin is .Some(skin) { text.push(" ${skin.joints} ${skin.influences.to_vec()}") }
+    }
+    text
+}
+
+fn indexed(d: aion.scene.Directory) -> str {
+    "${d.title} ${d.build} ${d.bank} ${d.scenes} ${d.active} ${d.recording}"
+}
+
+fn Drive.heard(mut d: Drive, status: aion.scene.Status) -> str {
+    d.clock.epoch = status.epoch
+    d.clock.tick = status.tick
+    d.live = status.phase == .Live && !status.paused
+    d.ended = status.phase == .InspectOnly
+    "$status"
+}
+
+fn Drive.answer<P: ?Discard + aion.scene.Player>(mut d: Drive, mut page: P, mut frame: aion.scene.Frame, request: Request) -> str fails { aion.scene.Error } {
+    match request {
+        .Act(command) => {
+            let status = aion.scene.Player.update(mut page, command.clone())?
+            d.heard(status)
+        }
+        .Open(scene) => {
+            let status = aion.scene.Player.open(mut page, scene, d.clock.now)?
+            d.heard(status)
+        }
+        .Draw { full } => {
+            aion.scene.Player.frame(mut page, aion.scene.Viewport { width: 320, height: 180, top: 0.25, full }, mut frame)
+            d.clock.epoch = frame.epoch
+            d.clock.tick = frame.tick
+            drawn(frame)
+        }
+        .Assets => {
+            let text = ""
+            aion.scene.Player.assets(page) { bank => text = stocked(bank) }
+            text
+        }
+        .Catalog => indexed(aion.scene.Player.catalog(page)),
+        .Record(begin) => {
+            let bytes = aion.scene.Player.record(mut page, begin)?
+            let digest = aion.core.Digest.of(bytes)
+            if !begin { d.take = move bytes }
+            "$digest"
+        }
+    }
+}
+
+fn Drive.run<P: ?Discard + aion.scene.Player + Noted>(mut d: Drive, mut page: P, steps: u64) {
+    let frame = aion.scene.Frame.new()
+    d.clock.epoch = 0
+    d.clock.tick = 0
+    d.live = true
+    d.ended = false
+    while d.step < steps {
+        d.clock.now += d.dice.below(30_000)
+        if d.dice.below(60) == 0 { d.clock.now += 400_000 }
+        let pick = if d.live || d.dice.below(4) == 0 { d.dice.below(100) } else { REPAIRS[d.dice.below(5)] }
+        let request = ask(pick, mut d.dice, d.clock)
+        let answer = d.answer(mut page, mut frame, request) catch { problem => problem.reason }
+        d.trail.say("${d.step} $request $answer")
+        d.step += 1
+        if d.step % 50 == 0 {
+            page.note(mut d.trail)
+            if d.ended { return }
+        }
+    }
+}
+
+fn booth<J: Diary<aion.player.sample.Beat> + std.Default>(first: bool) -> Browser<
+    aion.player.sample.Fairground,
+    Run<aion.player.sample.Fairground, aion.player.sample.Carousel, aion.player.sample.Turning, i32, aion.player.sample.Beat, aion.player.sample.Keys, aion.player.sample.Fair, J>,
+    Scenes<aion.player.sample.Fairground, aion.player.sample.Carousel, aion.player.sample.Turning, i32, aion.player.sample.Beat, aion.player.sample.Keys, aion.player.sample.Fair, J>,
+> fails { aion.core.Invalid, aion.core.Error, aion.scene.Error } {
+    let (scenes, stage) = (aion.player.sample.fair<aion.player.sample.Fairground, aion.player.sample.Fair, J>()?, aion.player.sample.Fairground.new())
+    let play = Interactive.open(scenes, stage, if first { .None } else { .Some("quiet") })?
+    Browser.new(move scenes, move stage, move play)
+}
+
+fn played(seed: u64) -> Drive fails { aion.core.Invalid, aion.core.Error, aion.scene.Error } {
+    let drive = Drive.new(seed)
+    let first = true
+    while drive.step < 3_000 {
+        let page = booth<Silent<aion.player.sample.Beat>>(first)?
+        defer { let _ = page.close() }
+        drive.run(mut page, 3_000)
+        first = false
+    }
+    drive
+}
+
+fn studied(seed: u64) -> Drive needs { aion.build.Dev, aion.build.Kind } fails { aion.core.Invalid, aion.core.Error, aion.scene.Error } {
+    let drive = Drive.new(seed)
+    let first = true
+    while drive.step < 3_000 {
+        let page = Studio.new(booth<Notes<aion.player.sample.Beat>>(first)?, "carousel test")
+        defer { let _ = page.close() }
+        drive.run(mut page, 3_000)
+        first = false
+    }
+    drive
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct Note { hz: f64, end_hz: f64, ms: u64, delay_ms: u64, gain: f64 }
+
+@derive(std.Json)
+struct Cue { tick: u64, name: str, target: Option<str>, tones: Vec<Note> }
+
+fn under<P: ?Discard + aion.scene.Player>(page: P, x: f32, y: f32) -> str { (aion.scene.Player.button(page, x, y) ?? "none").to_owned() }
+
+fn drawn_buttons<P: ?Discard + aion.scene.Player>(page: P) -> (str, str, str, str) { (under(page, 0.1, 0.1), under(page, 0.9, 0.1), under(page, 0.5, 0.1), under(page, 0.1, 0.9)) }
+
+test "a page of either build tells which key a drawn button stands for" {
+    let signed = Browser.open(aion.player.sample.fair<aion.player.sample.Fairground, aion.player.sample.Fair, Silent<aion.player.sample.Beat>>()?, aion.player.sample.Fairground.signed())?
+    let found = drawn_buttons(signed)
+    let _ = signed.close()
+    assert found == ("KeyP", "KeyH", "none", "none")
+    let plain = booth<Silent<aion.player.sample.Beat>>(true)?
+    let none = drawn_buttons(plain)
+    let _ = plain.close()
+    assert none == ("none", "none", "none", "none")
+    provide { aion.build.debug.Debug } {
+        let studio = Studio.open(aion.player.sample.fair<aion.player.sample.Fairground, aion.player.sample.Fair, Notes<aion.player.sample.Beat>>()?, aion.player.sample.Fairground.signed(), "carousel test")?
+        let same = drawn_buttons(studio)
+        let _ = studio.close()
+        assert same == found
+    }
+}
+
+fn hinted<P: ?Discard + aion.scene.Player>(mut page: P) -> str fails { aion.scene.Error } {
+    let frame = aion.scene.Frame.new()
+    let hints: Vec<str> = []
+    aion.scene.Player.tell(mut page, .SoundOff)
+    for beat in 0u64..254 {
+        let _ = aion.scene.Player.update(mut page, .Advance { now: beat * 8_334 })?
+        aion.scene.Player.frame(mut page, aion.scene.Viewport { width: 32, height: 18, full: false }, mut frame)
+        if beat % 126 == 0 || beat > 251 { hints.push(frame.hud.hint.clone()) }
+    }
+    std.text.join(hints, ", ")
+}
+
+test "a page of either build shows for 2.1 seconds what the sound switch did" {
+    let plain = booth<Silent<aion.player.sample.Beat>>(true)?
+    let seen = try hinted(mut plain)
+    let _ = plain.close()
+    assert seen? == "Sound off, Sound off, Turn the ring, Turn the ring"
+    provide { aion.build.debug.Debug } {
+        let studio = Studio.new(booth<Notes<aion.player.sample.Beat>>(true)?, "carousel test")
+        let same = try hinted(mut studio)
+        let _ = studio.close()
+        assert same? == "Sound off, Sound off, Turn the ring, Turn the ring"
+    }
+}
+
+fn shown<R: Running + Shown<aion.player.sample.Fairground>>(mut run: R, stage: aion.player.sample.Fairground, mut frame: aion.scene.Frame) -> str {
+    let tick = Running.tick(run)
+    let cues = std.json.encode([Cue {
+        tick: event.tick,
+        name: event.name.clone(),
+        target: event.target.clone(),
+        tones: [Note { hz: tone.hz, end_hz: tone.end_hz, ms: tone.ms, delay_ms: tone.delay_ms, gain: tone.gain } for tone in event.tones],
+    } for event in Running.cues(run)])
+    let sum = "$tick ${Running.digest(run)} ${Running.cut(run)} ${verdict(Running.outcome(run))} $cues"
+    Shown.frame(mut run, stage, aion.scene.Viewport { width: 64, height: 36, full: tick % 2 == 0 }, mut frame)
+    let first = frame.sprites[0]
+    let bits: Vec<str> = []
+    for value in first.area { bits.push("${value.to_bits()}") }
+    for value in first.source { bits.push("${value.to_bits()}") }
+    for value in first.tint { bits.push("${value.to_bits()}") }
+    "$sum ${frame.full} ${std.text.join(bits, ",")} ${frame.hud.title} ${frame.hud.stats} ${frame.hud.hint}"
+}
+
+fn screened(mut drive: Drive) -> str fails { aion.core.Invalid, aion.core.Error, aion.scene.Error, aion.capture.Refused } {
+    let trail = Trail.new()
+    let stage = aion.player.sample.Fairground.new()
+    let frame = aion.scene.Frame.new()
+    let scenes = aion.player.sample.fair<aion.player.sample.Fairground, aion.player.sample.Fair, Notes<aion.player.sample.Beat>>()?
+    let take = aion.capture.Take.decode(drive.take)?
+    for part in take.segments() {
+        let name = part.identity().scene.text()
+        let at = Roster.find(scenes, .Some(name))?
+        trail.say("$name ${part.first()} ${part.end()} ${part.anchor()} ${part.last()}")
+        for _ in 0..4 {
+            let tick = part.anchor() + drive.dice.below(part.last() - part.anchor() + 2)
+            let text = try { std.json.encode(Archive.seek(scenes, at, stage, part.recording(), tick)?) } catch { problem => problem.reason }
+            trail.say(text)
+        }
+        let film = Archive.film(scenes, at, stage, part.recording())?
+        loop {
+            trail.say(shown(mut film, stage, mut frame))
+            Filmed.step(mut film, stage) catch { problem => {
+                trail.say(problem.reason)
+                break
+            } }
+        }
+        trail.say(std.json.encode(Filmed.history(film).markers))
+    }
+    "${take.segments().len()} ${trail.sum()}"
+}
+
+const PLAYED: [(u64, str); 6] = [
+    (2_654_435_769, "8dc346f3848b70004c634d70c682ee22e11bd0184276bf43b4510735c3deb694"),
+    (5_308_871_538, "d3c8959e05393fdd5d1b689308f437c668e95d97d62b073b753d76dad839b7d3"),
+    (7_963_307_307, "70ec43b0afc0914d816ee31b939a63faf9f8c5f65719578feb28d848ee64df99"),
+    (10_617_743_076, "c1e6ffecf4d670c2019a644791c97d2b001534775ee3661a0b926435437c09e8"),
+    (13_272_178_845, "4c0252c17e995d20fb73fadf34f04ed820fe7f98b38eaaffc76c47ff39f27bbf"),
+    (15_926_614_614, "2a110ef9473a24bfc440e5f4f7ec709152cae56c6d8210494068bb0bd0cc4f1f"),
+]
+
+const STUDIED: [(u64, str, str); 6] = [
+    (2_654_435_769, "c28a2999f6a6b8ebe1bb502f87e47a308f4aa36e03013a1a97d0413817c462fa", "8 14c39b9d6d105271aeb356640d8e915cfffa487658c3cca52106b2bea0f9aca2"),
+    (5_308_871_538, "9ffccef0a1535590ad172262af16588f993e9f697e0a2709723b0d64af68b299", "10 1c3e84a96eb87025e0f95201e75205f96f672b2d5792414a28f7cc1a1e1271a8"),
+    (7_963_307_307, "096493db45082b3ebdba131e3176a52ea03c4099e8c7016c131749305aab42cf", "2 ceca0158c3ae1d55e8f9adc8409d84716770b8d5539c03ea4179985438879147"),
+    (10_617_743_076, "48071cf003322b1d4006f857f17d43c946b4cccd58cc688af947d5d9efd23281", "2 863b925c3742cae6a71d1d1dfb8f26758b795667a3207b8356ff09ba77dbaf9f"),
+    (13_272_178_845, "1059f358fd33d468e914bdb18c0efe49aa51f6b413de947e3b924277dece7512", "3 4891a82b3a851f7ffeb7e839799a38c7ed6581747a8a48852271f2a3eda4ac2f"),
+    (15_926_614_614, "748da33864aec0552384d199ee8c9df6344197295476a2deaac03c91769f8495", "9 f174ebaa03535811925085347cf7fd13d9523c992691daaeff1e176b5c697676"),
+]
+
+test "a production page answers random play as recorded" {
+    for (seed, sum) in PLAYED { assert played(seed)?.trail.sum() == sum }
+}
+
+test "a development page, its takes and their replays are the recorded ones" {
+    provide { aion.build.debug.Debug } {
+        for (seed, sum, films) in STUDIED {
+            let drive = studied(seed)?
+            assert drive.trail.sum() == sum
+            assert screened(mut drive)? == films
+        }
+    }
+}

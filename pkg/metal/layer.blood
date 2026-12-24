@@ -1,0 +1,165 @@
+namespace aion.metal
+
+pub linear struct Layer {
+    priv raw: aion.objc.Retained<CAMetalLayer>
+    priv output: Option<Output>
+}
+
+pub linear struct Drawable {
+    priv raw: aion.objc.Retained<CAMetalDrawable>
+    pub texture: Texture
+}
+
+@derive(Copy, Eq)
+struct Output { format: Format, owner: u64 }
+
+@derive(Eq, Show)
+pub struct Surface {
+    pub width: u32
+    pub height: u32
+    pub format: Format
+    pub edr: bool
+    pub color_space: str
+}
+
+fn Surface.shape(surface: Surface) -> Shape {
+    Shape { width: surface.width, height: surface.height, format: surface.format }
+}
+
+@derive(Eq, Show)
+pub struct LayerState {
+    pub display_sync: Option<bool>
+    pub wants_edr: bool
+    pub pixel_format: u64
+    pub colorspace: Option<str>
+    pub contents_scale: f64
+}
+
+const DRAWABLES: u64 = 3
+
+pub fn Layer.new() -> Layer needs { Live } {
+    let raw = Mtl.new_layer(Mtl.layer_class())
+    let layer = raw.borrow()
+    Mtl.set_drawables(layer, DRAWABLES)
+    Mtl.set_timeout(layer, false)
+    Mtl.set_layer_sync(layer, false)
+    Mtl.set_framebuffer_only(layer, false)
+    Mtl.set_opaque(layer, true)
+    Layer { raw, output: .None }
+}
+
+pub fn Layer.release(move layer: Layer) needs { Live } {
+    let Layer { raw, .. } = layer
+    raw.release()
+}
+
+pub fn Layer.handle(layer: Layer) -> aion.objc.Ref<CAMetalLayer> { layer.raw.borrow() }
+
+pub fn Layer.set_sync(mut layer: Layer, on: bool) needs { Live } { Mtl.set_layer_sync(layer.handle(), on) }
+
+pub fn Layer.scale(layer: Layer) -> f64 needs { Live } { Mtl.layer_scale(layer.handle()) }
+
+pub fn Layer.set_scale(mut layer: Layer, scale: f64) needs { Live } { Mtl.set_layer_scale(layer.handle(), scale) }
+
+pub fn Layer.configure(mut layer: Layer, gpu: Gpu, surface: Surface) needs { Live } {
+    let raw = layer.handle()
+    Mtl.set_layer_device(raw, gpu.device.borrow())
+    Mtl.set_layer_format(raw, surface.format.native())
+    if Mtl.layer_edr(raw) != surface.edr { Mtl.set_layer_edr(raw, surface.edr) }
+    let name = string(surface.color_space)
+    defer name.release()
+    if move Mtl.named_space(name.borrow()) is .Some(space) {
+        Mtl.set_layer_space(raw, space.borrow())
+        space.release()
+    }
+    Mtl.set_layer_size(raw, Size { width: surface.width.to_f64(), height: surface.height.to_f64() })
+    layer.output = .Some(Output { format: surface.format, owner: gpu.id })
+}
+
+pub fn Layer.state(layer: Layer) -> LayerState needs { Live } {
+    let raw = layer.handle()
+    LayerState {
+        display_sync: .Some(Mtl.layer_sync(raw))
+        wants_edr: Mtl.layer_edr(raw)
+        pixel_format: Mtl.layer_format(raw)
+        colorspace: aion.objc.pooled() {
+            let .Some(space) = Mtl.layer_space(raw) else { return .None }
+            match Mtl.space_name(space) { .Some(name) => .Some(text(name)), .None => .None }
+        }
+        contents_scale: Mtl.layer_scale(raw)
+    }
+}
+
+fn acquire(layer: aion.objc.Ref<CAMetalLayer>) -> Option<aion.objc.Retained<CAMetalDrawable>> needs { Live } {
+    aion.objc.pooled() {
+        match Mtl.next_drawable(layer) { .Some(raw) => .Some(raw.retain()), .None => .None }
+    }
+}
+
+pub fn Layer.next_drawable(layer: Layer) -> Drawable needs { Live } fails { Error } {
+    let .Some(output) = layer.output else { fail no_drawable("it has no device") }
+    let .Some(raw) = acquire(layer.handle()) else { fail layer.refusal() }
+    Drawable.wrap(move raw, output)
+}
+
+pub fn Layer.adopt(
+    layer: Layer,
+    move raw: aion.objc.Retained<CAMetalDrawable>,
+) -> Option<Drawable> needs { Live } fails { Error } {
+    let .Some(output) = layer.output else {
+        raw.release()
+        fail Error { text: "configure the window before drawing" }
+    }
+    let drawable = Drawable.wrap(move raw, output)
+    let size = Mtl.layer_size(layer.handle())
+    let texture = drawable.texture.raw.borrow()
+    let shape = drawable.texture.shape
+    if Mtl.texture_format(texture) == output.format.native() && shape.width.to_f64() == size.width
+        && shape.height.to_f64() == size.height {
+        return .Some(drawable)
+    }
+    drawable.release()
+    .None
+}
+
+pub fn Drawable.target(drawable: Drawable) -> view Texture { drawable.texture }
+
+pub fn Drawable.handle(drawable: Drawable) -> aion.objc.Ref<CAMetalDrawable> { drawable.raw.borrow() }
+
+pub fn Drawable.release(move drawable: Drawable) needs { Live } {
+    let Drawable { raw, texture } = drawable
+    texture.release()
+    raw.release()
+}
+
+pub fn Gpu.present(mut gpu: Gpu, move drawable: Drawable) -> Ticket needs { Live } fails { Error } {
+    defer drawable.release()
+    gpu.owns(drawable.texture.owner)?
+    let encoder = gpu.encoder()?
+    Mtl.present(encoder.commands, drawable.handle())
+    gpu.commit(encoder)
+}
+
+fn Drawable.wrap(move raw: aion.objc.Retained<CAMetalDrawable>, output: Output) -> Drawable needs { Live } {
+    let texture = aion.objc.pooled() { Mtl.drawable_texture(raw.borrow()).retain() }
+    let shape = Shape {
+        width: Mtl.texture_width(texture.borrow()).to_u32()
+        height: Mtl.texture_height(texture.borrow()).to_u32()
+        format: output.format
+    }
+    Drawable { raw, texture: Texture { raw: texture, owner: output.owner, shape } }
+}
+
+fn Layer.refusal(layer: Layer) -> Error needs { Live } {
+    let raw = layer.handle()
+    let size = Mtl.layer_size(raw)
+    let (width, height) = (size.width.to_u64(), size.height.to_u64())
+    let cause = if width == 0 || height == 0 {
+        "its drawable size ${width}x${height} is empty"
+    } else {
+        "its device could not allocate a pixel format ${Mtl.layer_format(raw)} drawable at ${width}x${height}, so the GPU was lost or out of memory"
+    }
+    no_drawable(cause)
+}
+
+fn no_drawable(cause: view str) -> Error { Error { text: "the layer gave no drawable: ${cause}" } }

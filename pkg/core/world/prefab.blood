@@ -1,0 +1,244 @@
+namespace aion.core
+
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_ACTORS: u64 = 65_536
+
+pub trait Actor<D, K> {
+    fn kind(a: Self) -> K;
+    fn edit(mut a: Self, change: D) fails { Invalid };
+    fn validate(a: Self) fails { Invalid };
+}
+
+pub struct Edit<D> {
+    priv child: Option<InstancePath>
+    priv change: D
+}
+
+pub fn Edit.root<D>(move change: D) -> Edit<D> { Edit { child: .None, change } }
+
+pub fn Edit.child<D>(path: str, move change: D) -> Edit<D> fails { Invalid } {
+    Edit { child: .Some(InstancePath.new(path)?), change }
+}
+
+pub struct Placement<D> {
+    priv key: str
+    priv prefab: PrefabId
+    priv position: [i64; 3]
+    priv edits: Vec<Edit<D>>
+}
+
+pub fn Placement.new<D>(key: str, prefab: PrefabId, position: [i64; 3]) -> Placement<D> fails { Invalid } {
+    Placement { key: segment("placement key", key)?, prefab: prefab.clone(), position, edits: [] }
+}
+
+pub fn Placement.with<D>(move p: Placement<D>, move edit: Edit<D>) -> Placement<D> {
+    p.edits.push(move edit)
+    p
+}
+
+priv struct Link<K> {
+    from: InstancePath
+    port: str
+    to: InstancePath
+    kind: K
+}
+
+pub struct Assembly<D, K> {
+    priv placements: Vec<Placement<D>>
+    priv links: Vec<Link<K>>
+}
+
+pub fn Assembly.new<D, K>() -> Assembly<D, K> { Assembly { placements: [], links: [] } }
+
+pub fn Assembly.place<D, K>(mut a: Assembly<D, K>, move placement: Placement<D>) {
+    a.placements.push(move placement)
+}
+
+pub fn Assembly.connect<D, K>(mut a: Assembly<D, K>, from: str, port: str, to: str, move kind: K) fails { Invalid } {
+    a.links.push(Link { port: segment("port", port)?, from: InstancePath.new(from)?, to: InstancePath.new(to)?, kind })
+}
+
+priv enum Definition<A, D, K> {
+    Base { actor: A, children: Assembly<D, K> },
+    Variant { base: PrefabId, edits: Vec<Edit<D>> },
+}
+
+priv struct Named<A, D, K> {
+    id: PrefabId
+    definition: Definition<A, D, K>
+}
+
+pub struct Prefabs<A, D, K> { priv named: Vec<Named<A, D, K>> }
+
+pub struct Resolved<A> {
+    pub path: InstancePath
+    pub actor: A
+    pub position: [i64; 3]
+    pub references: std.BTreeMap<str, InstancePath>
+}
+
+pub struct Plan<A> { priv actors: Vec<Resolved<A>> }
+
+pub fn Plan.actors<A>(p: Plan<A>) -> [Resolved<A>] { p.actors.view_of() }
+
+pub fn Plan.get<A>(p: Plan<A>, path: InstancePath) -> Option<view Resolved<A>> from { p } {
+    let at = (try p.actors.view_of().binary_search_by { actor => actor.path.cmp(path) }).ok()?
+    .Some(p.actors[at])
+}
+
+priv struct Draft<A> {
+    actors: Vec<Resolved<A>>
+    index: Map<InstancePath, u64>
+    ancestors: Vec<PrefabId>
+}
+
+priv fn Draft.new<A>() -> Draft<A> { Draft { actors: [], index: Map.new(), ancestors: [] } }
+
+priv fn Draft.find<A>(d: Draft<A>, path: InstancePath, role: str) -> u64 fails { Invalid } {
+    d.index.get_cloned(path) ?? { fail Invalid { message: "missing $role $path" } }
+}
+
+priv fn Draft.change<A: Actor<D, K>, D, K: std.Eq>(mut d: Draft<A>, path: InstancePath, change: D) fails { Invalid } {
+    let at = d.find(path, "edited actor")?
+    let kind = Actor.kind(d.actors[at].actor)
+    if (try Actor.edit(mut d.actors[at].actor, change)) is .Err(e) {
+        fail Invalid { message: "$path edit failed. $e" }
+    }
+    if kind != Actor.kind(d.actors[at].actor) { fail Invalid { message: "edit changed the kind of $path" } }
+    if (try d.actors[at].actor.validate()) is .Err(e) { fail Invalid { message: "$path is invalid. $e" } }
+}
+
+priv fn Draft.apply<A: Actor<D, K>, D, K: std.Eq>(mut d: Draft<A>, path: InstancePath, edits: Vec<Edit<D>>) fails { Invalid } {
+    for edit in edits {
+        match edit.child {
+            .Some(child) => d.change(path.child(child.text())?, edit.change)?,
+            .None => d.change(path, edit.change)?,
+        }
+    }
+}
+
+pub fn Prefabs.new<A, D, K>() -> Prefabs<A, D, K> { Prefabs { named: [] } }
+
+pub fn Prefabs.define<A, D, K>(mut p: Prefabs<A, D, K>, id: str, move actor: A) -> PrefabId fails { Invalid } {
+    p.composite(id, move actor, Assembly.new())?
+}
+
+pub fn Prefabs.composite<A, D, K>(
+    mut p: Prefabs<A, D, K>,
+    id: str,
+    move actor: A,
+    move children: Assembly<D, K>,
+) -> PrefabId fails { Invalid } {
+    p.insert(id, .Base { actor, children })?
+}
+
+pub fn Prefabs.variant<A, D, K>(
+    mut p: Prefabs<A, D, K>,
+    id: str,
+    base: PrefabId,
+    move edits: Vec<Edit<D>>,
+) -> PrefabId fails { Invalid } {
+    p.insert(id, .Variant { base: base.clone(), edits })?
+}
+
+priv fn Prefabs.insert<A, D, K>(
+    mut p: Prefabs<A, D, K>,
+    id: str,
+    move definition: Definition<A, D, K>,
+) -> PrefabId fails { Invalid } {
+    let key = PrefabId.new(id)?
+    if p.named.find_index({ known => known.id == key }) is .Some(_) {
+        fail Invalid { message: "duplicate prefab $key" }
+    }
+    p.named.push(Named { id: key.clone(), definition })
+    key
+}
+
+pub fn Prefabs.resolve<A: Actor<D, K> + std.Clone + std.Storable, D, K: std.Eq + std.Show>(
+    p: Prefabs<A, D, K>,
+    scene: Assembly<D, K>,
+) -> Plan<A> fails { Invalid } {
+    let root = InstancePath.new("root")?
+    let ids = [known.id.clone() for known in p.named]
+    ids.sort_unstable()
+    for id in ids {
+        let alone: Draft<A> = Draft.new()
+        p.expand(id, root, [0, 0, 0], mut alone)?
+    }
+    let draft: Draft<A> = Draft.new()
+    p.place(scene, .None, [0, 0, 0], mut draft)?
+    let actors = move draft.actors
+    actors.sort_unstable_by { a, b => a.path.cmp(b.path) }
+    Plan { actors }
+}
+
+priv fn Prefabs.expand<A: Actor<D, K> + std.Clone + std.Storable, D, K: std.Eq + std.Show>(
+    p: Prefabs<A, D, K>,
+    id: PrefabId,
+    path: InstancePath,
+    position: [i64; 3],
+    mut draft: Draft<A>,
+) fails { Invalid } {
+    if draft.ancestors.len() == MAX_DEPTH || draft.ancestors.contains(id) {
+        fail Invalid { message: "cycle or excessive nesting at $path in $id" }
+    }
+    let at = p.named.find_index({ known => known.id == id }) ?? {
+        fail Invalid { message: "missing prefab $id at $path" }
+    }
+    draft.ancestors.push(id.clone())
+    match p.named[at].definition {
+        .Base { actor, children } => {
+            if draft.actors.len() >= MAX_ACTORS { fail Invalid { message: "actor limit reached at $path" } }
+            if (try actor.validate()) is .Err(e) { fail Invalid { message: "invalid prefab $id. $e" } }
+            if draft.index.contains(path) { fail Invalid { message: "duplicate placement $path" } }
+            draft.index.insert(path.clone(), draft.actors.len())
+            draft.actors.push(Resolved { path: path.clone(), actor: actor.clone(), position, references: std.BTreeMap.new() })
+            p.place(children, .Some(path), position, mut draft)?
+        }
+        .Variant { base, edits } => {
+            p.expand(base, path, position, mut draft)?
+            draft.apply(path, edits)?
+        }
+    }
+    let _ = draft.ancestors.try_pop()
+}
+
+priv fn joined(parent: Option<view InstancePath>, key: str) -> InstancePath from {} fails { Invalid } {
+    match parent {
+        .Some(path) => path.child(key)?,
+        .None => InstancePath.new(key)?,
+    }
+}
+
+priv fn Prefabs.place<A: Actor<D, K> + std.Clone + std.Storable, D, K: std.Eq + std.Show>(
+    p: Prefabs<A, D, K>,
+    assembly: Assembly<D, K>,
+    parent: Option<view InstancePath>,
+    origin: [i64; 3],
+    mut draft: Draft<A>,
+) fails { Invalid } {
+    for placement in assembly.placements {
+        let path = joined(parent, placement.key)?
+        let position = origin
+        for axis in 0..3 {
+            position[axis] = origin[axis].checked_add(placement.position[axis]) ?? {
+                fail Invalid { message: "position overflow at $path" }
+            }
+        }
+        p.expand(placement.prefab, path, position, mut draft)?
+        draft.apply(path, placement.edits)?
+    }
+    for link in assembly.links {
+        let from = joined(parent, link.from.path.text)?
+        let to = joined(parent, link.to.path.text)?
+        let target = draft.find(to, "target")?
+        if Actor.kind(draft.actors[target].actor) != link.kind {
+            fail Invalid { message: "$from/${link.port} expects ${link.kind} at $to" }
+        }
+        let source = draft.find(from, "source")?
+        if draft.actors[source].references.contains(link.port) {
+            fail Invalid { message: "duplicate reference $from/${link.port}" }
+        }
+        draft.actors[source].references.insert(link.port.clone(), move to)
+    }
+}

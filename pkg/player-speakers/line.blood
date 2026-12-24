@@ -1,0 +1,100 @@
+namespace aion.player.speakers
+
+const ROOM: u64 = aion.player.audio.QUEUED * aion.player.audio.BLOCK
+
+struct Backlog {
+    stereo: Vec<f32>
+    first: u64
+    held: u64
+}
+
+linear struct Device { pcm: u64 }
+
+linear struct Line {
+    device: Device
+    voice: Voice
+    backlog: Backlog
+}
+
+fn Backlog.new() -> Backlog { Backlog { stereo: Vec.filled(2 * ROOM, 0.0), first: 0, held: 0 } }
+
+fn Backlog.add(mut b: Backlog, samples: [f32]) -> bool {
+    if b.held + samples.len() > ROOM { return false }
+    for sample in samples {
+        let at = 2 * ((b.first + b.held) % ROOM)
+        b.stereo[at] = sample
+        b.stereo[at + 1] = sample
+        b.held += 1
+    }
+    true
+}
+
+fn Backlog.pour(mut b: Backlog, pcm: u64) needs { Pcm } fails { aion.player.audio.Refused } {
+    while b.held > 0 {
+        let taken = poured(pcm, b.stereo[2 * b.first..2 * std.num.min(b.first + b.held, ROOM)])?
+        if taken == 0 { return }
+        b.first = (b.first + taken) % ROOM
+        b.held -= taken
+    }
+}
+
+fn Backlog.hear(
+    mut b: Backlog,
+    mut voice: Voice,
+    tick: u64,
+    hz: u32,
+    events: [aion.scene.Event],
+) needs { std.sys.Stdio } fails { aion.player.audio.Refused } {
+    voice.commit(tick, hz, events, true) { _, samples => b.add(samples) }?
+}
+
+fn Line.open() -> Line needs { Pcm } fails { aion.player.audio.Refused } {
+    let pcm = Pcm.open() catch { problem => fail aion.player.audio.Refused { reason: "open 48 kHz stereo output: ${problem.reason}" } }
+    Line { device: Device { pcm }, voice: Voice.new(), backlog: Backlog.new() }
+}
+
+fn Line.commit(
+    mut line: Line,
+    tick: u64,
+    hz: u32,
+    events: [aion.scene.Event],
+) needs { Pcm, std.sys.Stdio } fails { aion.player.audio.Refused } {
+    line.backlog.pour(line.device.pcm)?
+    line.backlog.hear(mut line.voice, tick, hz, events)?
+    line.backlog.pour(line.device.pcm)?
+}
+
+fn Line.reset(mut line: Line) {
+    let _ = line.voice.feed.reset()
+    line.backlog.held = 0
+}
+
+fn Device.close(move device: Device) needs { Pcm } {
+    let Device { pcm } = device
+    Pcm.close(pcm)
+}
+
+fn Line.close(move line: Line) needs { Pcm } {
+    let Line { device, .. } = line
+    device.close()
+}
+
+fn hang_up(move held: std.sync.Mutex<Vec<Line>>) needs { Pcm } {
+    std.sync.Mutex.into_inner(held).drain_with() { move line => line.close() }
+}
+
+pub layer Piped: aion.player.audio.Speakers needs { Pcm, std.sys.Stdio } {
+    let held: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new(Vec.new_linear())
+    defer hang_up(move held)
+    fn open() fails { aion.player.audio.Refused } {
+        let line = Line.open()?
+        held.with() { mut lines => lines.push_linear(line) }
+    }
+    fn reset() { held.with() { mut lines => lines[0].reset() } }
+    fn commit(tick: u64, hz: u32, events: [aion.scene.Event]) fails { aion.player.audio.Refused } {
+        held.with_try() { mut lines => lines[0].commit(tick, hz, events)? }
+    }
+    fn close() {
+        held.with() { mut lines => std.mem.replace(mut lines, Vec.new_linear()) }.drain_with() { move line => line.close() }
+    }
+}

@@ -1,0 +1,148 @@
+namespace aion.vulkan
+
+const WORKER_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
+
+enum Order {
+    Step { step: Step, top: u32 }
+    Submit { target: Target, frame: u64, mood: Mood }
+}
+
+enum Reply {
+    Configured(Configuration)
+    Offered(Offered)
+    Submitted { submission: Submission, target: Target }
+    Lost(Loss)
+    Reconfigure
+    Dormant
+}
+
+pub linear struct Painter {
+    priv orders: std.sync.Channel<Order>
+    priv replies: std.sync.Sink<std.Result<Reply, Error>>
+    priv waker: std.sys.Waker
+    priv native: Native
+    priv title: str
+    priv vertices: Vec<Vertex>
+    priv lighting: Lighting
+    priv setup: Setup
+}
+
+linear struct Backend {
+    renderers: Vec<Renderer>
+    recovering: bool
+}
+
+linear struct Link {
+    orders: std.sync.Sink<Order>
+    replies: std.sync.Channel<std.Result<Reply, Error>>
+    pending: bool
+}
+
+pub fn Painter.desk() -> std.sync.Channel<Painter> { std.sync.Channel.new(1) }
+
+pub fn Painter.clear(move desk: std.sync.Channel<Painter>) { desk.close_drain() { move painter => painter.release() } }
+
+pub fn Painter.work(desk: std.sync.Channel<Painter>) needs { Live, Gauge, Camera, aion.shade.Shaders } {
+    let painter = desk.recv() catch { std.sync.ChannelClosed { .. } => return }
+    painter.serve()
+    painter.release()
+}
+
+fn Painter.give(move painter: Painter, desk: std.sync.Channel<Painter>) fails { Error } {
+    match move desk.send(painter) {
+        .Ok(_) => (),
+        .Err(.Closed { item } | .Full { item }) => {
+            item.release()
+            fail Error.Worker
+        }
+    }
+}
+
+fn Painter.serve(painter: Painter) needs { Live, Gauge, Camera, aion.shade.Shaders } {
+    let backend = Backend { renderers: Vec.new_linear(), recovering: false }
+    defer backend.release()
+    while true {
+        let order = painter.orders.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if painter.replies.send(backend.handle(painter, order)) is .Err(_) { return }
+        painter.waker.wake()
+    }
+}
+
+fn Painter.release(move painter: Painter) {
+    let Painter { orders, replies, waker, .. } = painter
+    orders.release()
+    replies.release()
+    waker.release()
+}
+
+fn Backend.release(move backend: Backend) needs { Live } {
+    let Backend { renderers, .. } = backend
+    renderers.drain_with() { move renderer => renderer.release() }
+}
+
+fn Backend.handle(mut backend: Backend, painter: Painter, move order: Order) -> std.Result<Reply, Error> needs {
+    Live, Gauge, Camera, aion.shade.Shaders
+} {
+    try { .Ok(backend.run(painter, order)?) } catch {
+        aion.vk.Refused { command, status } => backend.refuse(Error.refused(command, status)),
+        problem => backend.refuse(problem),
+    }
+}
+
+fn Backend.refuse(mut backend: Backend, move problem: Error) -> std.Result<Reply, Error> needs { Live } {
+    if problem == Error.NoExtent { return .Ok(.Dormant) }
+    if problem == Error.OutOfDate { return .Ok(.Reconfigure) }
+    if Loss.of(problem) is .Some(loss) && !backend.recovering {
+        std.mem.replace(mut backend.renderers, Vec.new_linear()).drain_with() { move renderer => renderer.release() }
+        backend.recovering = true
+        return .Ok(.Lost(loss))
+    }
+    .Err(problem)
+}
+
+fn Backend.run(mut backend: Backend, painter: Painter, move order: Order) -> Reply needs {
+    Live, Gauge, Camera, aion.shade.Shaders
+} fails { aion.vk.Refused, Error } {
+    if backend.renderers.len() == 0 { backend.renderers.push_linear(Renderer.open(painter.native, painter.title, painter.vertices, painter.lighting)?) }
+    match move order {
+        .Step { step: .Configure { size, request }, top } => .Configured(backend.renderers[0].configure(size, top, request, painter.setup)?),
+        .Step { step: .Acquire { .. }, .. } => .Offered(backend.renderers[0].acquire()?),
+        .Submit { target, frame, mood } => {
+            let submission = Camera.submit(mut backend.renderers[0], target, frame, mood)?
+            target.reset()
+            backend.recovering = false
+            .Submitted { submission, target }
+        }
+    }
+}
+
+fn Link.send(mut link: Link, move order: Order) fails { Error } requires !link.pending {
+    if link.orders.send(order) is .Err(_) { fail Error.Worker }
+    link.pending = true
+}
+
+fn Link.receive(mut link: Link) -> Option<Reply> fails { Error } {
+    match move link.replies.try_recv() {
+        .Ok(.Ok(reply)) => {
+            link.pending = false
+            .Some(reply)
+        }
+        .Ok(.Err(problem)) => {
+            link.pending = false
+            fail problem
+        }
+        .Err(.Empty) => .None,
+        .Err(.Closed) => fail Error.Worker,
+    }
+}
+
+fn finish(replies: std.sync.Channel<std.Result<Reply, Error>>) {
+    while true { let _ = replies.recv() catch { std.sync.ChannelClosed { .. } => return } }
+}
+
+fn Link.close(move link: Link) {
+    let Link { orders, replies, .. } = link
+    orders.release()
+    finish(replies)
+    replies.release()
+}

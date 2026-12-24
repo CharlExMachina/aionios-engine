@@ -1,0 +1,169 @@
+namespace aion.metal_measure
+
+const SIDE: u32 = 33
+const WIDTH: u32 = 256
+const HEIGHT: u32 = 144
+
+@derive(Copy)
+struct Rng { state: u32 }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u32 {
+    r.state = r.state * 1664525 + 1013904223
+    r.state >> 16
+}
+
+fn Rng.unit(mut r: Rng) -> f32 { (r.next() & 1023).to_f32() / 1024.0 }
+
+fn Rng.word(mut r: Rng) -> u32 {
+    let low = r.next()
+    low | r.next() << 16
+}
+
+@overflow(wrap)
+fn digest(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+
+linear struct World {
+    points: aion.metal.Buffer<aion.shaders.scene.Point>
+    index: aion.metal.Indices
+    placement: aion.metal.Buffer<aion.shaders.scene.Placement>
+    art: aion.metal.Texture
+    sampler: aion.metal.Sampler
+    models: aion.metal.RenderPipeline
+    normal: aion.metal.RenderPipeline
+    premultiplied: aion.metal.RenderPipeline
+    sprites: aion.metal.Buffer<aion.shaders.scene.Sprite>
+    kernel: aion.metal.ComputePipeline
+}
+
+fn World.release(move world: World) needs { aion.metal.Live } {
+    let World { points, index, placement, art, sampler, models, normal, premultiplied, sprites, kernel } = world
+    points.release()
+    index.release()
+    placement.release()
+    art.release()
+    sampler.release()
+    models.release()
+    normal.release()
+    premultiplied.release()
+    sprites.release()
+    kernel.release()
+}
+
+fn mesh(mut r: Rng) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            words.push((x.to_f32() / 16.0 - 1.0).to_bits())
+            words.push((y.to_f32() / 16.0 - 1.0).to_bits())
+            words.push((r.unit() * 4.0).to_bits())
+            words.push((r.unit() - 0.5).to_bits())
+            words.push((r.unit() - 0.5).to_bits())
+            words.push(1.0f32.to_bits())
+            words.push((x.to_f32() / 8.0).to_bits())
+            words.push((y.to_f32() / 8.0).to_bits())
+            words.push(r.word())
+        }
+    }
+    words
+}
+
+fn faces(mut r: Rng) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for y in 0..SIDE - 1 {
+        for x in 0..SIDE - 1 {
+            let a = y * SIDE + x
+            let (b, c, d) = (a + 1, a + SIDE, a + SIDE + 1)
+            let quad = if r.next() & 7 == 0 { [a, c, b, b, c, d] } else { [a, b, c, b, d, c] }
+            for at in quad { out.push(at) }
+        }
+    }
+    out
+}
+
+fn places(mut r: Rng) -> Vec<aion.metal.Row> {
+    let rows: Vec<aion.metal.Row> = []
+    for _ in 0..5u64 {
+        let s = 0.25 + r.unit() * 0.5
+        let t = r.unit() * 0.5
+        rows.push(aion.metal.Row.of(s, t, 0.0, 0.0))
+        rows.push(aion.metal.Row.of(-t, s, 0.0, 0.0))
+        rows.push(aion.metal.Row.of(0.0, 0.0, 1.0, 0.0))
+        let (x, y, z) = (r.unit() - 0.5, r.unit() - 0.5, r.unit())
+        rows.push(aion.metal.Row.of(x, y, z, 1.0))
+        rows.push(aion.metal.Row.of(0.0, 0.0, 2.0, 2.0))
+    }
+    rows
+}
+
+fn sprite_rows(mut r: Rng) -> Vec<aion.metal.Row> {
+    let rows: Vec<aion.metal.Row> = []
+    for _ in 0..300u64 {
+        let (x, y, w, h) = (r.unit() * 2.0 - 1.0, r.unit() * 2.0 - 1.0, r.unit() * 0.5, r.unit() * 0.5)
+        rows.push(aion.metal.Row.of(x, y, w, h))
+        let (u, v, across, down) = (r.unit(), r.unit(), r.unit(), r.unit())
+        rows.push(aion.metal.Row.of(u, v, across, down))
+        let (red, green, blue, alpha) = (r.unit() * 1.25, r.unit() * 1.25, r.unit() * 1.25, r.unit())
+        rows.push(aion.metal.Row.of(red, green, blue, alpha))
+    }
+    rows
+}
+
+fn World.new(
+    mut gpu: aion.metal.Gpu,
+    tree: aion.shade.Tree,
+) -> World needs { aion.metal.Live } fails { aion.metal.Error, aion.shade.Error } {
+    let scene = gpu.library(tree.metal("aion.shaders.scene")?)?
+    defer scene.release()
+    let video = gpu.library(tree.metal("aion.shaders.video")?)?
+    defer video.release()
+    let r = Rng { state: 1 }
+    let points = gpu.buffer_of<aion.shaders.scene.Point, u32>(mesh(mut r))?
+    errdefer points.release()
+    let index = gpu.indices(faces(mut r), SIDE * SIDE)?
+    errdefer index.release()
+    let placement = gpu.buffer_of<aion.shaders.scene.Placement, aion.metal.Row>(places(mut r))?
+    errdefer placement.release()
+    let art = gpu.upload(aion.metal.Shape { width: 64, height: 64, format: .Rgba8Unorm, mips: 7 }) { mut upload =>
+        for level in 0..7u32 {
+            let bytes: Vec<u8> = []
+            for _ in 0..(64u32 >> level) * (64u32 >> level) { bytes.push_u32_le(r.word()) }
+            upload.rows(level, 0, bytes)?
+        }
+    }?
+    errdefer art.release()
+    let sampler = gpu.sampler(.Repeat, 8)?
+    errdefer sampler.release()
+    let models = gpu.render_pipeline(aion.metal.Recipe {
+        library: scene
+        vertex: "rigid_vertex"
+        fragment: "model_fragment"
+        format: .Rgba16Float
+        depth: .Some(.LessEqual)
+        samples: 4
+        cull_back: true
+        streams: [aion.metal.Stream { slot: aion.shaders.scene.POINTS, rate: .Vertex }]
+    })?
+    errdefer models.release()
+    let blend = aion.metal.Recipe {
+        library: scene
+        vertex: "sprite_vertex"
+        fragment: "sprite_fragment"
+        format: .Rgba8Unorm
+        blend: .Some(.Normal)
+        streams: [aion.metal.Stream { slot: aion.shaders.scene.SPRITES, rate: .Instance }]
+    }
+    let normal = gpu.render_pipeline(blend)?
+    errdefer normal.release()
+    blend.blend = .Some(.Premultiplied)
+    let premultiplied = gpu.render_pipeline(blend)?
+    errdefer premultiplied.release()
+    let sprites = gpu.buffer_of<aion.shaders.scene.Sprite, aion.metal.Row>(sprite_rows(mut r))?
+    errdefer sprites.release()
+    let kernel = gpu.compute_pipeline(video, "rgba_kernel", [aion.shaders.video.PLANE])?
+    World { points, index, placement, art, sampler, models, normal, premultiplied, sprites, kernel }
+}

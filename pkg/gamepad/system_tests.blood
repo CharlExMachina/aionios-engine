@@ -1,0 +1,95 @@
+namespace aion.gamepad
+
+const REQUIRE: str = "AION_INPUT_CONTROLLER_REQUIRE"
+const SLOTS: u64 = 4
+
+@derive(Copy) pub struct NsRunLoop {}
+@derive(Copy) pub struct NsDate {}
+
+extern service Waiting {
+    @objc_class("NSRunLoop") fn loop_class() -> aion.objc.Class;
+    @objc_class("NSDate") fn date_class() -> aion.objc.Class;
+    @objc("mainRunLoop") fn main_loop(class: aion.objc.Class) -> aion.objc.Ref<NsRunLoop>;
+    @objc("distantFuture") fn distant_future(class: aion.objc.Class) -> aion.objc.Ref<NsDate>;
+    @objc("stringWithUTF8String:") fn text(class: aion.objc.Class, value: std.ffi.CStr) -> aion.objc.Ref<NsString>;
+    @objc("runMode:beforeDate:")
+    fn run(main: aion.objc.Ref<NsRunLoop>, mode: aion.objc.Ref<NsString>, until: aion.objc.Ref<NsDate>) -> bool;
+}
+
+fn await_event() -> bool needs { GameController, Waiting, aion.objc.Runtime } {
+    aion.objc.pooled() {
+        let mode = Waiting.text(GameController.text_class(), c"kCFRunLoopDefaultMode")
+        let _ = Waiting.run(Waiting.main_loop(Waiting.loop_class()), mode, Waiting.distant_future(Waiting.date_class()))
+    }
+    true
+}
+
+fn is_connected(connected: Vec<Option<bool>>, slot: u64) -> bool { slot < SLOTS && connected[slot].is_some() }
+
+fn record(mut connected: Vec<Option<bool>>, events: Vec<aion.input.PadEvent>) -> bool {
+    for event in events {
+        match event {
+            .Connected { slot, queued, .. } => {
+                if slot >= SLOTS || connected[slot].is_some() { return false }
+                connected[slot] = .Some(queued)
+            }
+            .Disconnected(slot) => {
+                if !is_connected(connected, slot) { return false }
+                connected[slot] = .None
+            }
+            .Changed { slot, .. } | .Resync { slot, .. } => { if !is_connected(connected, slot) { return false } }
+        }
+    }
+    true
+}
+
+fn moved(events: Vec<aion.input.PadEvent>, connected: Vec<Option<bool>>) -> bool {
+    events.any() { event =>
+        if event is .Changed { slot, .. } { connected[slot] == .Some(true) } else { false }
+    }
+}
+
+fn keeps_the_set(is_woken: |Controllers| -> bool from { is_woken }) -> bool needs { Devices, std.sys.Env } {
+    let required = std.sys.Env.var(REQUIRE) ?? "0"
+    if required != "0" && required != "1" { return false }
+    let pads = Controllers.new(SLOTS)
+    defer pads.release()
+    let events: Vec<aion.input.PadEvent> = []
+    let connected: Vec<Option<bool>> = std.Vec.filled(SLOTS, .None)
+    pads.poll(mut events)
+    let kept = record(mut connected, events)
+    let changed = required == "0"
+    while kept && !changed {
+        if !is_woken(pads) { return false }
+        events.clear()
+        pads.poll(mut events)
+        kept = record(mut connected, events)
+        changed = kept && moved(events, connected)
+    }
+    let known = connected.clone()
+    events.clear()
+    pads.poll(mut events)
+    kept && record(mut connected, events) && connected == known
+}
+
+@target(os: "macos")
+test "controllers connect once and a later poll keeps the set" {
+    provide { Live, Waiting, std.sys.SystemEnv } { assert keeps_the_set() { _ => await_event() } }
+}
+
+fn await_file(pads: Controllers) needs { Devices, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let seen: Vec<std.sys.PollEvent> = []
+    if pads.wakes() is .Some(file) {
+        std.sys.Poll.register(mut poller, file, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    let _ = std.sys.Poll.wait(mut poller, mut seen, .None)?
+}
+
+@target(os: "linux")
+test "controllers connect once and a later poll keeps the set on Linux" {
+    provide { std.sys.Host, Linux } {
+        assert keeps_the_set() { pads => (try await_file(pads)) is .Ok(_) }
+    }
+}

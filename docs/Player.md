@@ -1,0 +1,249 @@
+# Player
+
+[aion.player](../pkg/player/player.blood) runs any game as a live session, a scripted demo or a sealed replay, and shows it through [aion.scene](../pkg/scene/scene.blood). It holds no platform code. The browser page and the native windows drive the same calls.
+
+## What a game provides
+
+| Piece | Trait | Job |
+| --- | --- | --- |
+| Game rules | `aion.core.Game`, `aion.session.Controls`, `aion.core.Fresh` | The simulation, what to rest, and an owned copy of the rules for a new run. |
+| Stage | `aion.player.Stage<G, S, P>` | Art that outlives a run: title, controls, appearance bytes, assets. `stage(scene, state)` makes a presenter. |
+| Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
+| Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
+
+The assets of a stage are a plain scene or carry the game's own [look](Look.md), with its shaders, shadows and glow.
+
+A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
+
+`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A restart also keeps the art that the window or the page has already loaded.
+
+`Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
+
+`Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
+
+## Scenes and runs
+
+```blood
+let catalog = aion.core.Catalog.new("carousel", "carousel")?
+catalog.add(aion.player.Entry.new(move scene, "Carousel", initial, .None))?
+let scenes = aion.player.Scenes.new(move catalog)
+let play = aion.player.Interactive.open(scenes, stage, .None)?
+let page = aion.player.Browser.new(move scenes, move stage, move play)
+```
+
+`Browser` and `Studio` are linear because a stage may be. `page.close()` returns the stage, so the entry that opened it closes it. `Interactive.open` only borrows the stage, so a first scene that fails to open leaves the caller holding it. `Studio.new(move page, build)` wraps a `Browser`.
+
+`Roster.open(scenes, at, stage, mode)` returns a run. `.Live` takes input. `.Demo` steps the entry's tape and refuses live input. A replay is another type: `Archive.film(scenes, at, stage, bytes)` returns a `Film` that can only step and draw, so nothing can record over it. `Archive.seek` replays to one tick and returns its state, events and digest as JSON.
+
+`Interactive` holds what a window or page needs around a run: focus, epochs across scene changes, the full redraw after a loss, and the opening event. When play asks for another scene, `Interactive.update` returns `Turn.Switch { at, now }` and the host opens that scene and calls `Interactive.switch`. Only the host knows what a scene change costs, so the GPU work is its decision.
+
+## Production and development
+
+| | Production | Development |
+| --- | --- | --- |
+| Page | `Browser` | `Studio` |
+| Native program | `aion.player.native.run` | `aion.player.studio.develop` |
+| Diary | `Silent<E>` keeps nothing | `Notes<E>` keeps events, markers and draws for a take |
+| Session record | none | up to the session's `record_limit` |
+| Take | `recording unavailable` | `Reel` |
+
+The diary is a type parameter of `Scenes`, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
+
+## Native programs
+
+[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
+
+A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, wishes, job)` is the only function that takes one:
+
+```blood
+match aion.player.studio.ask(scenes, std.os.args()) {
+    .Answered(code) => code,
+    .Stage(job) => aion.player.studio.develop(scenes, my.game.Stage.open()?, "my game", wishes, move job),
+}
+```
+
+`verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
+
+Both answer the window's `Fullscreen` event with `aion.player.screen.Windows.toggle_fullscreen`. When the window system refuses, they print the reason and play goes on. Both end play at `Quit`, so a take in progress is still sealed.
+
+A control with a role is a key that the player answers itself:
+
+| Role | Effect |
+| --- | --- |
+| `Pause`, `Resume`, `Restart`, `Next` | Pauses, goes on, starts again, opens the next scene |
+| `Help` | Halts play so that the game can show its keys. `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
+| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. The hint, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
+| `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
+
+The page has its own switches for sound and bright display. The keys of these two roles work them, and the hint or `Viewport.notice` says the same words as in a window.
+
+Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
+
+| Service | macOS | Linux |
+| --- | --- | --- |
+| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.layers.Vulkan` |
+| `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.layers.Shown` |
+| `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.layers.Watched` |
+| `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.layers.Drawn` |
+| `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped` |
+| `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
+
+One bundle for each system holds them all. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures, the sound and the controllers. A bundle opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
+
+```blood
+pub fn main() -> u8 fails { aion.objc.OffMainThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
+        aion.fatal.guard(my.game.ENGINE)
+        provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
+            provide { aion.gamepad.Apple } {
+                provide { aion.player.metal.Stage } {
+                    let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
+                    if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+                }
+            }
+        }
+    }
+}
+```
+
+The same program for Linux:
+
+```blood
+pub fn main() -> u8 fails { aion.objc.OffMainThread } {
+    provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
+        aion.fatal.guard(my.game.ENGINE)
+        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
+            provide { aion.vulkan.player.Stage } {
+                let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
+                if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
+            }
+        }
+    }
+}
+```
+
+The outer blocks name the parts of the system that the bundle calls. On macOS these are AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live` and Game Controller in `aion.gamepad.Apple`. On Linux they are Vulkan and Wayland in `aion.vulkan.Production`, the device files of the controllers in `aion.gamepad.Linux` and ALSA in `aion.player.speakers.Wired`. A layer that opens and closes something can only use the system's functions from a block around it, so the bundle stands inside them. `aion.gamepad.Apple` stands inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
+
+A development program provides `aion.build.debug.Debug` and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`. `aion.player.metal.Studio` also brings `aion.player.metal.Gauge.Development`, which times the passes of a frame, and `Stage` the layer `Gauge.Production`, which times nothing. A program that provides `aion.player.metal.Shown` on its own provides one of the two beside it.
+
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` and `blood test` use as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a Linux game without sound provides `aion.vulkan.layers.Vulkan`, `aion.vulkan.layers.Shown` and its own `Speakers` instead of the bundle, and then never asks for ALSA.
+
+[Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
+
+### The starter on Linux
+
+A Linux game ships two programs. The player sees the first and never the second.
+
+| File | Program |
+| --- | --- |
+| `bin/<game>` | The starter |
+| `libexec/<game>/player` | The game |
+
+A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.starter](../pkg/starter/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
+
+1. It decides whether to stay behind the game and [tell how it ended](Fatal.md#linux). A start from a menu or a store launcher does that, and a start from a terminal does not. A starter that stays goes on with the next steps in a child.
+2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
+3. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
+4. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
+5. It becomes the game, with the same arguments byte for byte and the rest of the environment as it was. A starter that did not stay has the same process ID as the game. A starter that stays passes requests to end on to the game, and ends as the game does: with its exit code or by the same signal.
+
+When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
+
+It writes the same message to `Aionios/<game>/start.log` in `XDG_STATE_HOME`, or in `~/.local/state` without that variable. The file holds the last failed start. A start that works leaves it alone.
+
+A game that is started from an icon has no terminal, so nobody would read standard error. When standard error is no terminal and `WAYLAND_DISPLAY` or `DISPLAY` is set, the starter shows the message with the path of the file, and exits when the person closes it. It asks `kdialog`, then `zenity`, then `notify-send`, and stops at the first that runs. The first two can fail for the reason that the game does: `kdialog` is linked to `libwayland-client` and `libxkbcommon`, and `zenity` to `libvulkan` as well. The starter links neither, so it can always write the file.
+
+A game has a small package for its starter:
+
+```blood
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { aion.fatal.Starting, aion.start.Live } { aion.starter.run() }
+}
+```
+
+[The starter that the tests use](../pkg/start_sample/main.blood) is this program, with [its manifest](../pkg/start_sample/package.blood). It has to be the entry of a package of the game's own, because Blood lets only the program itself provide foreign functions.
+
+A packaging tool asks for the two paths and does not spell them:
+
+```blood
+let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
+```
+
+`layout.starter` is `$stage/usr/bin/whisker-crackers` and `layout.player` is `$stage/usr/libexec/whisker-crackers/player`. Everything above the prefix can move, because the starter works out the game's place from its own. The files that a game reads at run time belong next to `player`, where its own path leads.
+
+The game also works when it is started directly. Then the system's own message is all there is for a missing library, and nobody tells how it ended. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
+
+`blood test pkg/start pkg/starter` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
+
+#### Freed memory on Linux
+
+The C library gives a freed block back to the system at once when the block came from `mmap`, and keeps it in the heap otherwise. A block of 128 KiB or more comes from `mmap` at first, but each time such a block is freed the limit rises to its size, up to 32 MiB. After the pictures of a scene are decoded, large blocks come from the heap, and the heap keeps their pages for as long as anything above them is in use.
+
+`MALLOC_MMAP_THRESHOLD_` fixes the limit. With 1048576, every block of 1 MiB or more goes back when it is freed, and smaller ones stay in the heap, where a frame can take them again without a system call. The C library reads the variable before `main`, so the game cannot set it for itself. [macOS has its own variable](Metal.md#freed-memory).
+
+| Six seconds after the start, 1920 by 1080, median of 8 runs | Without | With |
+| --- | --- | --- |
+| Whisker Crackers, resident memory | 87.7 MiB | 66.4 MiB |
+| Whisker Crackers, of which anonymous | 33.1 MiB | 11.8 MiB |
+| Orbit scene, resident memory | 55.0 MiB | 47.0 MiB |
+| Orbit scene, of which anonymous | 13.9 MiB | 5.9 MiB |
+
+In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
+
+### How a scene loads
+
+A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures, and one PNG cannot be split. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would. At most four pictures exist at a time, counting those the renderer still holds, and together they take at most 80 MiB. A larger one is decoded alone. macOS keeps the memory of large freed buffers with the process, so more pictures at a time would raise the peak for good.
+
+The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.texture`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
+
+### What a window does each turn
+
+A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+
+### Typed text
+
+`aion.scene.Input.Text` holds the characters that a key typed, by the layout of the person's keyboard. `Key` stays what it is: the place on the keyboard, for controls. A scene gets text only when its bindings accept it, so a game without a text field changes nothing:
+
+```blood
+fn accepts(_b: Self, input: aion.scene.Input) -> bool {
+    match input {
+        .Text(_) => true,
+        other => is_mine(other),
+    }
+}
+```
+
+The text comes right after the press that typed it. A held key types again without a new press, at the rate of the system. Keys that write nothing, such as Return, Escape or a letter with Control or Command, give no text, and neither does a key that the player uses itself, such as the one for the sound. While play is paused the text is dropped.
+
+| | Where the text comes from | A dead key |
+| --- | --- | --- |
+| macOS | `NSEvent.characters`, so Option gives the letter that the keyboard has there | Types nothing, and the next letter has no accent |
+| Linux | [`libxkbcommon`](Vulkan.md#typed-text) with the desktop's keymap | Types nothing, and the next letter has the accent |
+| Browser | [`KeyboardEvent.key`](WebPlayer.md#input) | Types nothing, and the browser decides about the next letter |
+
+### Controllers
+
+The player hands a game up to four controllers as `aion.scene.Input` values, with the slots of [aion.gamepad](Input.md#gamepads). The [web page](WebPlayer.md#input) hands over the same values by the same rules, so a game binds its controls once:
+
+- `Connected` is a controller to start afresh with. The bindings must see each of its buttons and its stick at rest before they count. `Changed` is a state to play, stamped with the time the system gave it. `Disconnected` ends the slot.
+- The player reads controllers only while its window has the focus and its scene is live. Linux sends the events of a controller to every program that has it open, whichever window is in front, so the player neither reads them nor wakes for them while another window has the focus.
+- When the focus returns, and after each pause, resume, scene change or lost device, the player gives each controller once as `Connected` with its present state. Presses from before are never played.
+- A turn that sleeps wakes for a controller that has the focus. On Linux the window waits for its file descriptor beside the display's, and on macOS the main run loop wakes.
+
+A window has the focus when the system says that keys go to it: `wl_keyboard.enter` on Wayland, the key window on macOS.
+
+The player goes on without a controller it cannot read. It prints the reason on standard error after its first look at the controllers, and once more when it ends if the reason is another one by then. A controller plugged in later is unreadable for a moment, until the system has set its permissions, so the player does not report that at once.
+
+### Heads-up display
+
+A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Otherwise [aion.player.hud](../pkg/player-hud/page.blood) draws the labels and the touch controls. The recording badge and the [label of a development build](Build.md#native-player) come from it in every game. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). `Pen` in the same package writes a line at an exact size for the [title bar](Vulkan.md#title-bar) of a Linux window. To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
+
+### Sound
+
+[aion.player.audio](../pkg/player-audio/mixer.blood) turns the tones of a scene's events into 48 kHz samples. The same ticks give the same samples on every system, and a movie's sound track comes from the same mixer.
+
+- On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
+- A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
+- On Linux, the player hands each block to ALSA's `default` device as soon as the scene has made it, and never waits for the device. What the device has no room for stays in a queue of 24 blocks (256 ms) and goes first the next time. So a device that takes nothing never holds up a frame, and a full queue is reported once. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. After an underrun or a suspend the player prepares the device once, and the device then collects those frames again. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
+- The device opens while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.
+- Without a working device the player prints the reason and goes on without sound.

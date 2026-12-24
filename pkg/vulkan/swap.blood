@@ -1,0 +1,329 @@
+namespace aion.vulkan
+
+const ALPHAS: [aion.vk.CompositeAlphaFlags; 4] = [
+    aion.vk.CompositeAlphaFlags.OPAQUE,
+    aion.vk.CompositeAlphaFlags.PRE_MULTIPLIED,
+    aion.vk.CompositeAlphaFlags.POST_MULTIPLIED,
+    aion.vk.CompositeAlphaFlags.INHERIT,
+]
+const EIGHT_BITS: [aion.vk.Format; 2] = [aion.vk.Format.B8G8R8A8_SRGB, aion.vk.Format.R8G8B8A8_SRGB]
+const TEN_BITS: [aion.vk.Format; 2] = [aion.vk.Format.A2B10G10R10_UNORM_PACK32, aion.vk.Format.A2R10G10B10_UNORM_PACK32]
+const PRESENT: Use = Use {
+    layout: aion.vk.ImageLayout.PRESENT_SRC_KHR
+    stages: aion.vk.PipelineStageFlags.BOTTOM_OF_PIPE
+    access: aion.vk.AccessFlags.NONE
+}
+
+linear struct Swapchain { raw: aion.vk.Swapchain }
+
+linear struct Attachment {
+    image: aion.vk.Image
+    view: View
+    done: Semaphore
+    shown: Option<Fence>
+}
+
+@derive(Copy, Eq, Show)
+struct Palette {
+    format: aion.vk.Format = aion.vk.Format.UNDEFINED
+    space: aion.vk.ColorSpace = aion.vk.ColorSpace.SRGB_NONLINEAR
+    deep: bool = false
+}
+
+linear struct Swap {
+    handle: Swapchain
+    attachments: Vec<Attachment>
+    pending: Vec<bool>
+    extent: aion.vk.Extent2D
+    palette: Palette
+    transfer: bool
+}
+
+linear struct Retired {
+    handle: Swapchain
+    waits: Vec<Semaphore>
+}
+
+@derive(Copy, Eq, Show)
+struct Acquired {
+    index: u32
+    suboptimal: bool
+}
+
+linear struct Chain {
+    display: Display
+    available: Fence
+    swap: Swap
+    retired: Vec<Retired>
+    acquired: Acquired
+}
+
+fn Swapchain.release(move chain: Swapchain, gpu: Gpu) needs { Live } {
+    let Swapchain { raw } = chain
+    gpu.device.destroy_swapchain(raw)
+}
+
+fn Retired.release(move retired: Retired, gpu: Gpu) needs { Live } {
+    let Retired { handle, waits } = retired
+    waits.drain_with() { move done => done.release(gpu) }
+    handle.release(gpu)
+}
+
+fn drain(move retired: Vec<Retired>, gpu: Gpu) needs { Live } {
+    retired.drain_with() { move old => old.release(gpu) }
+}
+
+fn Attachment.strip(move attachment: Attachment, gpu: Gpu) -> Semaphore needs { Live } {
+    let Attachment { view, done, shown, .. } = attachment
+    view.release(gpu)
+    if move shown is .Some(fence) { fence.release(gpu) }
+    done
+}
+
+fn release_attachments(move attachments: Vec<Attachment>, gpu: Gpu) needs { Live } {
+    attachments.drain_with() { move attachment => attachment.strip(gpu).release(gpu) }
+}
+
+fn Swap.retire(move swap: Swap, gpu: Gpu) -> Option<Retired> needs { Live } {
+    let Swap { handle, attachments, pending, .. } = swap
+    let waits: Vec<Semaphore> = Vec.new_linear()
+    let i: u64 = 0
+    attachments.drain_with() { move attachment => {
+        let done = attachment.strip(gpu)
+        if pending[i] { waits.push_linear(done) } else { done.release(gpu) }
+        i += 1
+    } }
+    let retired = Retired { handle, waits }
+    if retired.waits.is_empty() {
+        retired.release(gpu)
+        return .None
+    }
+    .Some(retired)
+}
+
+fn acquisition(status: aion.vk.Status, index: u32) -> Option<Acquired> {
+    if status == aion.vk.Status.NOT_READY || status == aion.vk.Status.TIMEOUT { return .None }
+    .Some(Acquired { index, suboptimal: status == aion.vk.Status.SUBOPTIMAL_KHR })
+}
+
+fn queued(status: aion.vk.Status) -> bool {
+    status == aion.vk.Status.SUCCESS || status == aion.vk.Status.SUBOPTIMAL_KHR || status == aion.vk.Status.ERROR_OUT_OF_DATE_KHR || status == aion.vk.Status.ERROR_SURFACE_LOST_KHR
+}
+
+fn color_format(formats: [aion.vk.SurfaceFormat]) -> aion.vk.Format fails { Error } {
+    for entry in formats {
+        if entry.color_space != aion.vk.ColorSpace.SRGB_NONLINEAR { continue }
+        if entry.format == aion.vk.Format.UNDEFINED { return aion.vk.Format.B8G8R8A8_SRGB }
+        if entry.format == aion.vk.Format.B8G8R8A8_SRGB || entry.format == aion.vk.Format.R8G8B8A8_SRGB { return entry.format }
+    }
+    fail Error.NoColorFormat
+}
+
+fn passing(formats: [aion.vk.SurfaceFormat], wanted: [aion.vk.Format]) -> Option<aion.vk.Format> {
+    for entry in formats {
+        if entry.color_space == aion.vk.ColorSpace.PASS_THROUGH_EXT && wanted.any({ w => w == entry.format }) { return .Some(entry.format) }
+    }
+    .None
+}
+
+fn palette(formats: [aion.vk.SurfaceFormat], hope: Hope) -> Palette fails { Error } {
+    if !(hope is .Standard) && passing(formats, EIGHT_BITS) is .Some(eight) && passing(formats, TEN_BITS) is .Some(ten) {
+        return Palette { format: if hope is .Bright { ten } else { eight }, space: aion.vk.ColorSpace.PASS_THROUGH_EXT, deep: true }
+    }
+    Palette { format: color_format(formats)? }
+}
+
+fn Palette.bright(palette: Palette) -> bool { TEN_BITS.any({ f => f == palette.format }) }
+
+fn dimensions(caps: aion.vk.SurfaceCapabilities, size: (u32, u32)) -> aion.vk.Extent2D fails { Error } {
+    let (low, high) = (caps.min_image_extent, caps.max_image_extent)
+    let extent = if caps.current_extent.width != std.u32.MAX { caps.current_extent } else {
+        aion.vk.Extent2D { width: std.num.clamp(size.0, low.width, high.width), height: std.num.clamp(size.1, low.height, high.height) }
+    }
+    if size.0 == 0 || size.1 == 0 || extent.width == 0 || extent.height == 0 { fail Error.NoExtent }
+    extent
+}
+
+fn Setup.negotiate(setup: Setup, request: aion.present.VSync, modes: [aion.vk.PresentMode]) -> aion.present.Plan {
+    setup.plan(aion.present.Plan.resolve(request, .Wayland {
+        immediate: modes.any({ m => m == aion.vk.PresentMode.IMMEDIATE })
+        mailbox: modes.any({ m => m == aion.vk.PresentMode.MAILBOX })
+        callbacks: true
+    }))
+}
+
+fn mode(path: aion.present.Path) -> aion.vk.PresentMode {
+    match path {
+        .Immediate => aion.vk.PresentMode.IMMEDIATE,
+        .Mailbox => aion.vk.PresentMode.MAILBOX,
+        _ => aion.vk.PresentMode.FIFO,
+    }
+}
+
+fn Gpu.chain(gpu: Gpu, move display: Display) -> Chain needs { Live } fails { aion.vk.Refused } {
+    errdefer display.close(gpu)
+    let available = gpu.fence(aion.vk.FenceCreateFlags {})?
+    Chain {
+        display
+        available
+        swap: Swap {
+            handle: Swapchain { raw: aion.vk.Swapchain {} }
+            attachments: Vec.new_linear()
+            pending: []
+            extent: aion.vk.Extent2D {}
+            palette: Palette {}
+            transfer: false
+        }
+        retired: Vec.new_linear()
+        acquired: Acquired { index: 0, suboptimal: false }
+    }
+}
+
+fn Chain.release(move chain: Chain, gpu: Gpu) needs { Live } {
+    let _ = chain.quiet(gpu)
+    let Chain { display, available, swap, retired, .. } = chain
+    if move swap.retire(gpu) is .Some(last) { last.release(gpu) }
+    drain(retired, gpu)
+    available.release(gpu)
+    display.close(gpu)
+}
+
+fn Chain.quiet(mut chain: Chain, gpu: Gpu) -> bool needs { Live } {
+    try {
+        chain.settle(gpu)?
+        true
+    } catch { aion.vk.Refused { .. } => false }
+}
+
+fn Chain.settle(mut chain: Chain, gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+    gpu.device.wait_idle()?
+    for i in 0..chain.swap.pending.len() { chain.swap.collect(gpu, i)? }
+}
+
+fn Swap.collect(mut swap: Swap, gpu: Gpu, i: u64) needs { Live } fails { aion.vk.Refused } {
+    if !swap.pending[i] { return }
+    if swap.attachments.view_linear()[i].shown is .Some(fence) {
+        gpu.wait(fence)?
+        gpu.reset(fence)?
+        swap.pending[i] = false
+    }
+}
+
+fn Chain.configure(
+    mut chain: Chain,
+    mut gpu: Gpu,
+    size: (u32, u32),
+    request: aion.present.VSync,
+    setup: Setup,
+    hope: Hope,
+) -> aion.present.Plan needs { Live } fails { aion.vk.Refused, Error } {
+    chain.settle(gpu)?
+    let (swap, plan) = chain.display.swap(gpu, size, request, setup, hope, chain.swap.handle.raw)?
+    if move std.mem.replace(mut chain.swap, swap).retire(gpu) is .Some(old) { chain.retired.push_linear(old) }
+    plan
+}
+
+fn Chain.acquire(mut chain: Chain, gpu: Gpu) -> bool needs { Live } fails { aion.vk.Refused } {
+    let (status, index) = gpu.device.acquire_next_image(
+        chain.swap.handle.raw, 0, aion.vk.Semaphore {}, chain.available.raw,
+    )?
+    let .Some(acquired) = acquisition(status, index) else { return false }
+    gpu.wait(chain.available)?
+    gpu.reset(chain.available)?
+    let i = index.to_u64()
+    if chain.swap.pending[i] {
+        chain.swap.collect(gpu, i)?
+        chain.swap.pending[i] = false
+        drain(std.mem.replace(mut chain.retired, Vec.new_linear()), gpu)
+    }
+    chain.acquired = acquired
+    true
+}
+
+fn Chain.submit(chain: Chain, mut gpu: Gpu, move work: Recorded, done: Fence) needs { Live } fails { aion.vk.Refused } {
+    gpu.submit(work, [chain.swap.attachments.view_linear()[chain.acquired.index.to_u64()].done.raw], done)?
+}
+
+fn Chain.present(mut chain: Chain, mut gpu: Gpu) -> bool needs { Live } fails { Error } {
+    let i = chain.acquired.index.to_u64()
+    let next = aion.vk.Address {}
+    if chain.swap.attachments.view_linear()[i].shown is .Some(fence) {
+        next.raw = aion.vk.SwapchainPresentFenceInfo.place([aion.vk.SwapchainPresentFenceInfo {
+            swapchain_count: 1
+            fences: aion.vk.Fence.place([fence.raw], mut gpu.stack)
+        }], mut gpu.stack).raw
+    }
+    let info = aion.vk.PresentInfo {
+        next
+        wait_semaphore_count: 1
+        wait_semaphores: aion.vk.Semaphore.place([chain.swap.attachments.view_linear()[i].done.raw], mut gpu.stack)
+        swapchain_count: 1
+        swapchains: aion.vk.Swapchain.place([chain.swap.handle.raw], mut gpu.stack)
+        image_indices: gpu.stack.words([chain.acquired.index])
+    }
+    let status = gpu.queue.present(info) catch { aion.vk.Refused { status, .. } => status }
+    chain.swap.pending[i] = queued(status)
+    if status.raw < 0 { fail Error.refused("vkQueuePresentKHR", status) }
+    chain.acquired.suboptimal || status == aion.vk.Status.SUBOPTIMAL_KHR
+}
+
+fn Display.swap(
+    display: Display,
+    gpu: Gpu,
+    size: (u32, u32),
+    request: aion.present.VSync,
+    setup: Setup,
+    hope: Hope,
+    old: aion.vk.Swapchain,
+) -> (Swap, aion.present.Plan) needs { Live } fails { aion.vk.Refused, Error } {
+    let surface = display.surface
+    let palette = palette(gpu.physical.get_surface_formats(surface)?, hope)?
+    let plan = setup.negotiate(request, gpu.physical.get_surface_present_modes(surface)?)
+    let caps = gpu.physical.get_surface_capabilities(surface)?
+    let extent = dimensions(caps, size)?
+    let count = caps.min_image_count + 1
+    if caps.max_image_count != 0 { count = std.num.min(count, caps.max_image_count) }
+    let transfer = setup.watched && caps.supported_usage_flags.contains(aion.vk.ImageUsageFlags.TRANSFER_SRC)
+    let usage = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT
+    if transfer { usage = usage.with(aion.vk.ImageUsageFlags.TRANSFER_SRC) }
+    let handle = Swapchain {
+        raw: gpu.device.create_swapchain(aion.vk.SwapchainCreateInfo {
+            surface
+            min_image_count: count
+            image_format: palette.format
+            image_color_space: palette.space
+            image_extent: extent
+            image_array_layers: 1
+            image_usage: usage
+            image_sharing_mode: aion.vk.SharingMode.EXCLUSIVE
+            pre_transform: caps.current_transform
+            composite_alpha: opaque(caps.supported_composite_alpha)?
+            present_mode: mode(plan.path)
+            clipped: if transfer { 0 } else { ON }
+            old_swapchain: old
+        })?
+    }
+    errdefer handle.release(gpu)
+    let attachments: Vec<Attachment> = Vec.new_linear()
+    errdefer release_attachments(attachments, gpu)
+    let pending: Vec<bool> = []
+    for image in gpu.device.get_swapchain_images(handle.raw)? {
+        attachments.push_linear(gpu.attachment(image, palette.format, display.present_fences)?)
+        pending.push(false)
+    }
+    (Swap { handle, attachments, pending, extent, palette, transfer }, plan)
+}
+
+fn opaque(offered: aion.vk.CompositeAlphaFlags) -> aion.vk.CompositeAlphaFlags fails { Error } {
+    for alpha in ALPHAS { if offered.contains(alpha) { return alpha } }
+    fail Error.NoColorFormat
+}
+
+fn Gpu.attachment(gpu: Gpu, image: aion.vk.Image, format: aion.vk.Format, fenced: bool) -> Attachment needs { Live } fails { aion.vk.Refused } {
+    let view = View { raw: gpu.view(image, format, mips(aion.vk.ImageAspectFlags.COLOR, 0, 1), aion.vk.ComponentMapping {})? }
+    errdefer view.release(gpu)
+    let done = Semaphore { raw: gpu.device.create_semaphore(aion.vk.SemaphoreCreateInfo {})? }
+    errdefer done.release(gpu)
+    let shown: Option<Fence> = if fenced { .Some(gpu.fence(aion.vk.FenceCreateFlags {})?) } else { .None }
+    Attachment { image, view, done, shown }
+}
