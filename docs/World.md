@@ -179,9 +179,9 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 1.12 ms |
-| Processor time | 0.13 ms, and 0.16 ms on a busy computer |
-| Pictures and shadow maps | 106 MiB (computed from their sizes). `contact` is 36 MiB of it, `glow` 4 MiB and what moves 6 MiB. `blur` adds 14 MiB |
+| Graphics time at full clock | 1.2 ms |
+| Processor time | 0.12 ms, and 0.16 ms on a busy computer |
+| Pictures and shadow maps | 102 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 6 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms |
 | Memory asked for after the first pictures | None |
 
@@ -189,10 +189,10 @@ The time goes into the triangles. On top of them:
 
 | | Graphics time |
 | --- | --- |
-| `glow` | 0.11 ms |
-| `contact` | 0.08 ms |
-| `blur` | 0.13 ms |
-| 100 lamps | 0.06 ms |
+| `glow` | 0.12 ms |
+| `contact` | 0.09 ms |
+| `blur` | 0.15 ms |
+| 100 lamps | 0.07 ms |
 | 1,000 models that move | 0.1 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured |
 
