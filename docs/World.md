@@ -122,7 +122,23 @@ So a town that stands still costs nothing in its shadows, and a game pays for wh
 
 ## What it costs
 
-COSTS
+Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move, and 4.92 million triangles in view. Nothing waits for the display.
+
+| | |
+| --- | --- |
+| Graphics time at full clock | 1.07 ms, and 0.95 ms when nothing moves |
+| Processor time | 0.12 ms, and 0.16 ms on a busy computer |
+| Pictures and shadow maps | 70 MiB (computed from their sizes). Without `glow` 4 MiB less, and 6 MiB less until something moves |
+| Later first picture | 3 to 5 ms |
+| Memory asked for after the first pictures | None |
+
+The time goes into the triangles. Leaving out the shadows, the fog or the glow changes it by less than 1 % in this scene, so thin out models before you give up light.
+
+## How right it is
+
+`Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so [tests](../pkg/world/light_tests.blood) run them on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
+
+Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
 ## Known limits
 
