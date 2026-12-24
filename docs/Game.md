@@ -232,7 +232,7 @@ This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 1
 BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- marble FOLDER [CHROMIUM]
 ```
 
-This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble on a lawn with [the standard look](World.md), in `FOLDER/game`. It takes the same steps as for the swarm. In the browser it holds the key for right until the marble has rolled for a second, and the picture must have changed. It runs on macOS and Linux.
+This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble on a lawn with [the standard look](World.md), in `FOLDER/game`. It takes the same steps as for the swarm. In the browser it holds the key for right until the marble has rolled for a second, and the picture must have changed. Then the page must get its [thinner forms](WebPlayer.md#a-page). It runs on macOS and Linux.
 
 ## Tests
 
