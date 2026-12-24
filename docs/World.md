@@ -108,6 +108,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | Wish | Says | Without a word |
 | --- | --- | --- |
 | `hour` | The time of day from 0 to 24. It moves the sun and sets the colours of the sky and the brightness of the picture. At night the moon shines | 10 |
+| `sun` | Where the sun stands: a direction from the scene toward it, of any length, such as `[1.0, 2.0, 0.5]`. The hour still sets its colour, the sky and the brightness. At night the moon stands there | Where the hour puts it |
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
 | `fog` | How thick the air is. 0 is none | 1, a little haze far away |
 | `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
@@ -275,7 +276,7 @@ On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 
 
 A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
-So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
+So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
 ## Large scenes
 
