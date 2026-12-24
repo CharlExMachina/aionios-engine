@@ -126,6 +126,8 @@ The library draws a far model with fewer triangles, and the game says nothing fo
 
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles stays as it is.
 
+A model that stands wholly behind a house is not drawn. While the game loads, the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
+
 ## What it costs
 
 Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move, and 4.92 million triangles in view. Nothing waits for the display.
