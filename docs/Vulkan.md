@@ -76,7 +76,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 
 | In the look | In Vulkan |
 | --- | --- |
-| A pass | One dynamic rendering. A smooth pass has [several samples](Game.md#smooth-edges) that live only while it draws, in tile memory where the card has it. With one sample it draws straight into its picture |
+| A pass | One dynamic rendering. A smooth pass has [several samples](Game.md#smooth-edges) that live only while it draws, in tile memory where the card has it. With one sample it draws straight into its picture. [FXAA](Game.md#smooth-edges) adds two passes at the end, in [smooth.blood](../pkg/vulkan/smooth.blood) |
 | A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. It can [share memory](#ownership) with the samples of a smooth pass |
 | The `depths` of a pass | The card takes them from the first of the samples when the pass ends. With one sample the pass draws them straight into their picture. The depth image of the samples is made for the first frame, and made again when a later frame is the first one whose passes read the depths. From then on shaders may read it. Mesa's driver for Radeon packs any other depth image in a form that only the depth test reads and would unpack all of it before it takes the depths. At 2560 by 1440 on a Radeon RX 7900 XTX that took 0.10 ms, and now it takes 0.03 ms. An image that shaders may read makes the depth test 0.01 ms slower, so a look that reads no depths does not get one |
 | A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
@@ -169,7 +169,7 @@ The window answers these keys itself. The game sees neither the press nor the re
 | F8 | Changes [VSync](#display-schedule) |
 | F10 | Turns [HDR](#high-dynamic-range) off and on again |
 
-The player answers F6, which steps through [the picture quality](Present.md#picture-quality).
+The player answers F6, which steps through [the picture quality](Present.md#picture-quality), and F7, which steps through [the ways to smooth edges](Present.md#antialiasing).
 
 `SceneWindow` passes full screen on as `WindowEvent.Fullscreen` and the player answers with `Windows.toggle_fullscreen`. `Host` does it alone, and `set_fullscreen` lets the game ask for it as well. When the desktop fills the display or ends it, the next press does the opposite.
 

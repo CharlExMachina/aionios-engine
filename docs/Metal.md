@@ -233,6 +233,8 @@ AppKit reports modifier keys only as `flagsChanged` events carrying the changed 
 
 For `Signal.Standard` the pass writes sRGB codes. For `Signal.Extended` it writes extended linear sRGB with the shared-gain shoulder from `aion.color` up to the negotiated peak. The shader is written in Blood and belongs to `aion.shaders`. `PresentPass.draw` draws into a drawable or any single-sample texture of the output format, and refuses a scene or overlay whose size differs from the target's. `PresentPass.configure` changes the signal and the overlay when the display is negotiated again. `Gpu.read` copies a single-sample texture back to the CPU and blocks. It is for offline capture and verification, never the interactive loop.
 
+[FXAA](Game.md#smooth-edges) takes the place of this pass in the player. [smooth.blood](../pkg/player-metal/smooth.blood) draws the scene with one sample, writes the codes of the screen into a picture of 4 bytes a pixel, or 8 on a bright display, and smooths them onto the drawable in the same pass that lays the overlay over them.
+
 ## Timing
 
 `GpuTimer` records GPU pass timestamps without stalling the frame loop. `Gpu.timer` fails with an `Off` reason when the device lacks stage-boundary timestamps (`Unsupported`), the pass count is zero or above `MAX_PASSES` (`Passes`) or Metal refuses a counter sample buffer (`Allocation`) or a fence (`Fence`). The caller records `Off.message` and draws untimed.

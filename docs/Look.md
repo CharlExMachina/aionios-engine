@@ -117,7 +117,7 @@ The first block of a shader, up to 8 rows, is the cheapest to change between dra
 
 ## The pass that writes the display
 
-The last full-screen pass of a look can write the picture that the window shows. No further pass then copies the light of the `Screen`, lays the overlay over it and applies the tone curve. On macOS and in the browser that light also needs no picture of its own, which saves 8 bytes a pixel. On Linux its picture lies in [the memory of the four samples](Vulkan.md#ownership) and takes none.
+The last full-screen pass of a look can write the picture that the window shows. No further pass then copies the light of the `Screen`, lays the overlay over it and applies the tone curve. On macOS and in the browser that light also needs no picture of its own, which saves 8 bytes a pixel. On Linux its picture lies in [the memory of the four samples](Vulkan.md#ownership) and takes none. With [FXAA](Game.md#smooth-edges) the same pass writes the picture that FXAA reads: the codes of the screen without the overlay, and their brightness in the fourth lane. `aion.shaders.present.shown` knows what the picture is for, so a look needs no word about it.
 
 ```blood
 aion.scene.Paint {
@@ -156,7 +156,6 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
 - `Viewport.tier` says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The first frame with a new `tier` has `Viewport.full` set.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
-- An opaque paint of a smooth pass returns an alpha of 1 or more. Stills and movies mix edges inside a mesh by [alpha coverage](Metal.md#pictures-that-repeat), so that one frame gives the same bytes twice. A shader that keeps a distance in alpha scales it until it is at least 1.
 - Every picture has its first row at the top.
 - A picture without a sampler in the paint is only read with `read`, never sampled.
 - `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGL and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
@@ -175,7 +174,7 @@ The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |
 | `audible`, `hdr` | How the sound and bright display switches stand |
-| `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, or `Quality` with [the step the player chose](Present.md#picture-quality). It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
+| `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, `Quality` with [the step the player chose](Present.md#picture-quality), or `Edges` with [the way to smooth edges](Present.md#antialiasing). It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
 
 `Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
 
