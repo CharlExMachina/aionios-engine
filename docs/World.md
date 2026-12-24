@@ -135,7 +135,16 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
 | `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
 
-Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a leaf, to show and cast with both sides.
+Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
+
+A leaf, a wire fence or hair can be a flat form with its outline in the picture:
+
+```blood
+form.picture = .Some(FERN)
+form.holes = true
+```
+
+The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. Far away the leaves of a tree grow thin and pale together and do not vanish. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, so [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
@@ -340,6 +349,6 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
-- Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
+- Every surface is solid, and nothing shines through. A half clear texel is either there or [a hole](#forms).
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
