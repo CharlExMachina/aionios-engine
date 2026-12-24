@@ -51,7 +51,7 @@ Two surfaces that face the camera 1 cm apart keep their order at these distances
 | Drawn by | With the extension | Without it |
 | --- | --- | --- |
 | Chromium 160 on an M4 Max | 1,600 m, the farthest tried | 800 m |
-| SwiftShader | 1,600 m, the farthest tried | 200 m |
+| SwiftShader | 1,600 m, the farthest tried | 400 m |
 
 [Extended output](WebOutput.md) goes to a second canvas when the display and the browser pass the test. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
 
