@@ -62,7 +62,7 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | --- | --- |
 | A pass | One dynamic rendering. A smooth pass has four samples that live only while it draws, in tile memory where the card has it |
 | A picture | An image of its own, made again when the size of the screen changes |
-| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens |
+| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. The pipelines of a scene compile on every core while its pictures upload |
 | A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
 | Streams and nets | One buffer in the card's memory with everything that keeps still, and one with the live streams that the processor [writes straight into](#ownership) |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |

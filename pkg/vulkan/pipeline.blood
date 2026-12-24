@@ -15,8 +15,8 @@ enum Blend {
 }
 
 struct Raster {
-    inputs: [aion.vk.VertexInputBindingDescription]
-    attributes: [aion.vk.VertexInputAttributeDescription]
+    inputs: Vec<aion.vk.VertexInputBindingDescription>
+    attributes: Vec<aion.vk.VertexInputAttributeDescription>
     constants: Vec<f32>
     topology: aion.vk.PrimitiveTopology
     depth: Depth
@@ -24,6 +24,13 @@ struct Raster {
     samples: aion.vk.SampleCountFlags
     format: aion.vk.Format
     cull_back: bool = false
+}
+
+struct Recipe {
+    layout: aion.vk.PipelineLayout
+    vertex: Vec<u32>
+    fragment: Vec<u32>
+    raster: Raster
 }
 
 const EVERY_CHANNEL: aion.vk.ColorComponentFlags = aion.vk.ColorComponentFlags.R
@@ -43,12 +50,10 @@ fn module(name: str) -> Vec<u32> needs { aion.shade.Shaders } fails { Error } {
     aion.shade.Shaders.words(name) catch { problem => fail Error.Shader(problem.text()) }
 }
 
-fn Gpu.shader(gpu: Gpu, words: [u32]) -> Shader needs { Live } fails { aion.vk.Refused } {
+fn shader(device: aion.vk.Device, words: [u32]) -> aion.vk.ShaderModule needs { Live } fails { aion.vk.Refused } {
     let code = aion.vk.Stack.new(words.len * 4)
     defer code.free()
-    Shader {
-        raw: gpu.device.create_shader_module(aion.vk.ShaderModuleCreateInfo { code_size: words.len * 4, code: code.words(words) })?
-    }
+    device.create_shader_module(aion.vk.ShaderModuleCreateInfo { code_size: words.len * 4, code: code.words(words) })?
 }
 
 fn Gpu.layout(
@@ -67,54 +72,71 @@ fn Gpu.layout(
     }
 }
 
-fn Gpu.pipeline(
-    mut gpu: Gpu,
-    layout: Layout,
-    vertex: [u32],
-    fragment: [u32],
-    raster: Raster,
-) -> Pipeline needs { Live } fails { aion.vk.Refused } {
-    gpu.stack.clear()
-    let vertices = gpu.shader(vertex)?
-    defer vertices.release(gpu)
-    let fragments = gpu.shader(fragment)?
-    defer fragments.release(gpu)
-    let entry = gpu.stack.text("main")
+fn Gpu.pipeline(gpu: Gpu, recipe: Recipe) -> Pipeline needs { Live } fails { aion.vk.Refused } {
+    Pipeline { raw: recipe.compile(gpu.device)?, layout: recipe.layout }
+}
+
+fn compiled(device: aion.vk.Device, recipes: [Recipe]) -> Vec<aion.vk.Pipeline> needs { Live, std.tasks.Tasks } fails { aion.vk.Refused } {
+    let tried = std.tasks.par_map_dynamic(recipes, 1) { recipe => try recipe.compile(device) }
+    let made: Vec<aion.vk.Pipeline> = []
+    let refusal: Option<aion.vk.Refused> = .None
+    for one in move tried {
+        match one {
+            .Ok(raw) => made.push(raw),
+            .Err(problem) => refusal = .Some(problem),
+        }
+    }
+    if refusal is .Some(problem) {
+        for raw in made { device.destroy_pipeline(raw) }
+        fail problem
+    }
+    made
+}
+
+fn Recipe.compile(recipe: Recipe, device: aion.vk.Device) -> aion.vk.Pipeline needs { Live } fails { aion.vk.Refused } {
+    let raster = recipe.raster
+    let stack = aion.vk.Stack.new(STACK)
+    defer stack.free()
+    let vertex = shader(device, recipe.vertex)?
+    defer device.destroy_shader_module(vertex)
+    let fragment = shader(device, recipe.fragment)?
+    defer device.destroy_shader_module(fragment)
+    let entry = stack.text("main")
     let stages = aion.vk.PipelineShaderStageCreateInfo.place([
         aion.vk.PipelineShaderStageCreateInfo {
             stage: aion.vk.ShaderStageFlags.VERTEX
-            module: vertices.raw
+            module: vertex
             name: entry
         },
         aion.vk.PipelineShaderStageCreateInfo {
             stage: aion.vk.ShaderStageFlags.FRAGMENT
-            module: fragments.raw
+            module: fragment
             name: entry
-            specialization_info: gpu.specialize(raster.constants)
+            specialization_info: specialize(raster.constants, mut stack)
         },
-    ], mut gpu.stack)
+    ], mut stack)
     let vertex_input = aion.vk.PipelineVertexInputStateCreateInfo.place([aion.vk.PipelineVertexInputStateCreateInfo {
-        vertex_binding_description_count: raster.inputs.len.to_u32()
-        vertex_binding_descriptions: aion.vk.VertexInputBindingDescription.place(raster.inputs, mut gpu.stack)
-        vertex_attribute_description_count: raster.attributes.len.to_u32()
-        vertex_attribute_descriptions: aion.vk.VertexInputAttributeDescription.place(raster.attributes, mut gpu.stack)
-    }], mut gpu.stack)
+        vertex_binding_description_count: raster.inputs.len().to_u32()
+        vertex_binding_descriptions: aion.vk.VertexInputBindingDescription.place(raster.inputs, mut stack)
+        vertex_attribute_description_count: raster.attributes.len().to_u32()
+        vertex_attribute_descriptions: aion.vk.VertexInputAttributeDescription.place(raster.attributes, mut stack)
+    }], mut stack)
     let assembly = aion.vk.PipelineInputAssemblyStateCreateInfo.place(
-        [aion.vk.PipelineInputAssemblyStateCreateInfo { topology: raster.topology }], mut gpu.stack,
+        [aion.vk.PipelineInputAssemblyStateCreateInfo { topology: raster.topology }], mut stack,
     )
     let viewport = aion.vk.PipelineViewportStateCreateInfo.place(
-        [aion.vk.PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 }], mut gpu.stack,
+        [aion.vk.PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 }], mut stack,
     )
     let rasterization = aion.vk.PipelineRasterizationStateCreateInfo.place([aion.vk.PipelineRasterizationStateCreateInfo {
         polygon_mode: aion.vk.PolygonMode.FILL
         cull_mode: if raster.cull_back { aion.vk.CullModeFlags.BACK } else { aion.vk.CullModeFlags.NONE }
         front_face: aion.vk.FrontFace.COUNTER_CLOCKWISE
         line_width: 1.0
-    }], mut gpu.stack)
+    }], mut stack)
     let multisample = aion.vk.PipelineMultisampleStateCreateInfo.place(
-        [aion.vk.PipelineMultisampleStateCreateInfo { rasterization_samples: raster.samples }], mut gpu.stack,
+        [aion.vk.PipelineMultisampleStateCreateInfo { rasterization_samples: raster.samples }], mut stack,
     )
-    let depth = aion.vk.PipelineDepthStencilStateCreateInfo.place([raster.depth.state()], mut gpu.stack)
+    let depth = aion.vk.PipelineDepthStencilStateCreateInfo.place([raster.depth.state()], mut stack)
     let target = aion.vk.PipelineColorBlendAttachmentState.place([aion.vk.PipelineColorBlendAttachmentState {
         blend_enable: if raster.blend is .Off { 0 } else { ON }
         src_color_blend_factor: if raster.blend is .Premultiplied { aion.vk.BlendFactor.ONE } else { aion.vk.BlendFactor.SRC_ALPHA }
@@ -124,21 +146,21 @@ fn Gpu.pipeline(
         dst_alpha_blend_factor: aion.vk.BlendFactor.ONE_MINUS_SRC_ALPHA
         alpha_blend_op: aion.vk.BlendOp.ADD
         color_write_mask: EVERY_CHANNEL
-    }], mut gpu.stack)
+    }], mut stack)
     let blend = aion.vk.PipelineColorBlendStateCreateInfo.place(
-        [aion.vk.PipelineColorBlendStateCreateInfo { attachment_count: 1, attachments: target }], mut gpu.stack,
+        [aion.vk.PipelineColorBlendStateCreateInfo { attachment_count: 1, attachments: target }], mut stack,
     )
     let changing = [aion.vk.DynamicState.VIEWPORT, aion.vk.DynamicState.SCISSOR]
     let dynamic = aion.vk.PipelineDynamicStateCreateInfo.place([aion.vk.PipelineDynamicStateCreateInfo {
         dynamic_state_count: changing.len.to_u32()
-        dynamic_states: aion.vk.DynamicState.place(changing, mut gpu.stack)
-    }], mut gpu.stack)
+        dynamic_states: aion.vk.DynamicState.place(changing, mut stack)
+    }], mut stack)
     let rendering = aion.vk.PipelineRenderingCreateInfo.place([aion.vk.PipelineRenderingCreateInfo {
         color_attachment_count: 1
-        color_attachment_formats: aion.vk.Format.place([raster.format], mut gpu.stack)
+        color_attachment_formats: aion.vk.Format.place([raster.format], mut stack)
         depth_attachment_format: if raster.depth is .Absent { aion.vk.Format.UNDEFINED } else { DEPTH }
-    }], mut gpu.stack)
-    let made = gpu.device.create_graphics_pipelines(aion.vk.PipelineCache {}, [aion.vk.GraphicsPipelineCreateInfo {
+    }], mut stack)
+    let made = device.create_graphics_pipelines(aion.vk.PipelineCache {}, [aion.vk.GraphicsPipelineCreateInfo {
         next: aion.vk.Address { raw: rendering.raw }
         stage_count: 2
         stages
@@ -150,12 +172,12 @@ fn Gpu.pipeline(
         depth_stencil_state: depth
         color_blend_state: blend
         dynamic_state: dynamic
-        layout: layout.raw
+        layout: recipe.layout
     }])?
-    Pipeline { raw: made[0], layout: layout.raw }
+    made[0]
 }
 
-fn Pipeline.empty() -> Pipeline { Pipeline { raw: aion.vk.Pipeline {}, layout: aion.vk.PipelineLayout {} } }
+fn Layout.blank(layout: Layout) -> Pipeline { Pipeline { raw: aion.vk.Pipeline {}, layout: layout.raw } }
 
 fn Depth.state(depth: Depth) -> aion.vk.PipelineDepthStencilStateCreateInfo {
     match depth {
@@ -168,7 +190,7 @@ fn Depth.state(depth: Depth) -> aion.vk.PipelineDepthStencilStateCreateInfo {
     }
 }
 
-fn Gpu.specialize(mut gpu: Gpu, values: [f32]) -> aion.vk.SpecializationInfo.Ref needs { Live } {
+fn specialize(values: [f32], mut stack: aion.vk.Stack) -> aion.vk.SpecializationInfo.Ref needs { Live } {
     if values.len == 0 { return aion.vk.SpecializationInfo.Ref {} }
     let entries: Vec<aion.vk.SpecializationMapEntry> = []
     for i in 0..values.len.to_u32() {
@@ -176,8 +198,8 @@ fn Gpu.specialize(mut gpu: Gpu, values: [f32]) -> aion.vk.SpecializationInfo.Ref
     }
     aion.vk.SpecializationInfo.place([aion.vk.SpecializationInfo {
         map_entry_count: entries.len().to_u32()
-        map_entries: aion.vk.SpecializationMapEntry.place(entries, mut gpu.stack)
+        map_entries: aion.vk.SpecializationMapEntry.place(entries, mut stack)
         data_size: values.len * 4
-        data: gpu.stack.floats(values)
-    }], mut gpu.stack)
+        data: stack.floats(values)
+    }], mut stack)
 }
