@@ -289,3 +289,5 @@ The GPU tests start themselves again as a child with the Khronos validation laye
 [The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 
 The offscreen test compares digests of five pictures with recorded ones. Digests depend on the driver, so it does so only on Mesa's software driver with LLVM 19.1.7 on an ARM machine, as in Debian 13. On every other driver it checks the colours of chosen pixels.
+
+The test of the [standard look](World.md) holds every driver to one picture, [toys.png](../pkg/vulkan/toys.png). It has 64 by 64 pixels in sRGB, and no channel of any pixel may be more than 2 of 255 away from it. A Radeon and Mesa's software driver differ by 0.6 at most. When the test fails, it leaves the picture that it drew in `target/toys.png`. If the look was meant to change, look at that file and put it in the place of the held one.
