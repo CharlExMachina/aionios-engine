@@ -33,7 +33,7 @@ defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
 let resources = scope {
-    let loading = fork { aion.scene.texture.deliver(assets, false, ready) }
+    let loading = fork { aion.scene.texture.deliver(assets, ready) }
     defer loading.join_ok()
     defer ready.close()
     live.prepare(assets, ready)?
@@ -72,8 +72,8 @@ Every card that opens the window draws a look, because Vulkan 1.3 promises all t
 | Missing | What happens |
 | --- | --- |
 | Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
-| `textureCompressionBC` | The processor opens the blocks of each photo again before it uploads them. The picture is the same and takes four times the memory. The report for `PackedPictures` says so |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+| `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 

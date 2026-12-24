@@ -115,7 +115,7 @@ IDs name the capability, never a platform API, so a game asks for `hdr_output` a
 | `key_repeat` | `wl_keyboard.key` |
 | `anisotropic_filtering` | `sampler_anisotropy` on Vulkan, `max_anisotropy` on Metal, fallback `trilinear` |
 | `exact_pictures` | `image_compression_control`, fallback `compressed` |
-| `packed_pictures` | `texture_compression_bc`, fallback `texels` |
+| `packed_pictures` | `bc7` on Metal, `texture_compression_bc` on Vulkan, fallback `texels` |
 
 A backend records a path that provides the feature with `Capability.select` and a path that only keeps the game running with `Capability.fallback`. Either replaces an earlier selection. `CapabilityReport.record` replaces an earlier record with the same ID in place, so a re-probe after an output change keeps the order. `CapabilityReport.unmet` lists required features that have no path or only a fallback, whatever the fallback is called; a record needs both `satisfied` and a selected path to count. `CapabilityReport.refusal` turns the first of them into one sentence with its reasons, and a player ends with it. A preferred feature on a fallback keeps running, and a missing preferred feature never stops the game. Every field is required when a record is read from JSON.
 
