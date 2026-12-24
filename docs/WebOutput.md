@@ -50,7 +50,7 @@ Chromium 160 on Linux refuses extended output in two ways, on any page:
 
 The page asks for the next frame only after the queue reports that this one is done.
 
-The browser compiles the linear shaders while the display is being tested. Where it offers `KHR_parallel_shader_compile`, the plain picture stays until they are ready, so a run that has begun is not held up. Without it, the first extended frame waits for them.
+A plain scene has the same shaders on both displays, so nothing is compiled when the display changes. Only [a browser without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) draws the plain picture with shaders of its own. It compiles the linear ones while the display is being tested. Where it offers `KHR_parallel_shader_compile`, the plain picture stays until they are ready, so a run that has begun is not held up. Without it, the first extended frame waits for them.
 
 The copy is tested once per negotiation, on two rows of one pixel. It may differ from the source by two binary16 steps in each channel.
 
