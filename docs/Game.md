@@ -34,7 +34,7 @@ pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View,
 ```
 
 - `options` holds what the game asks of the player. See [Wishes and answers](#wishes-and-answers).
-- `stage` takes the game's files and makes the art that outlives a scene. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
+- `stage` takes the game's files and makes the art that outlives a scene. It may need `std.tasks.Tasks` to use every core. In the browser the same calls run one after another. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
 - `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
 
 [Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](#try-the-swarm) one that draws a crowd, and [the marble](#try-the-marble) one with light and shadows.
@@ -75,7 +75,7 @@ The manifest of the library lists the engine packages that the game names, such 
 | `version` | Numbers and points. |
 | `package` | The library with the three functions. |
 | `devPackage` | Optional. A library with the same three functions for development, for example with more scenes. |
-| `icon` | A square PNG. The engine makes every size that a system wants. |
+| `icon` | A square PNG, best at 1024 × 1024. The engine makes every size that a system wants, each a picture of at most 256 colours, and writes the macOS icon file itself. That file holds 32 to 1024 pixels: macOS shows noise for a PNG in its own entries for 16 and 32 points, and shrinks the next picture well where they are absent. |
 | `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
 | `look` | Optional. What only a system that draws [looks](Look.md) needs. `shaders` lists folders of the project with the game's own shaders, and `files` lists files that `stage` takes there. |
 
@@ -140,6 +140,8 @@ These features are answered today:
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `ExactPictures` | Not offered | Reported | Not offered |
+| `PackedPictures` | Reported | Reported | Not offered |
+| `SmoothShadows` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
@@ -173,7 +175,7 @@ A desktop game reads its files beside itself, and an app from its resources. `ai
 Every package is made beside its place, checked and then put there in one step. A build that fails leaves the last good one. A folder or an app that belongs to something else is refused and left alone.
 
 - **macOS.** `artifacts/<title>.app`, signed for this computer. The checks want one executable, only libraries of the system and [no development strings](Build.md#check-c12).
-- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings.
+- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings. The archive has the same bytes on every machine. The two programs stand first in it, because they share code, and `xz` presses it in blocks of 7 MiB on all cores.
 - **Browser.** A site in the cache, whose path is printed. [Browser player](WebPlayer.md) says what it holds and how to serve it.
 
 `--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
@@ -208,7 +210,7 @@ This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 1
 BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- marble FOLDER
 ```
 
-This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble on a lawn with [the standard look](World.md), in `FOLDER/game`. It checks and packages the game for this computer and records and verifies its demo. It runs on macOS, where that look is drawn today.
+This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble on a lawn with [the standard look](World.md), in `FOLDER/game`. It checks and packages the game for this computer and records and verifies its demo. It runs on macOS and Linux.
 
 ## Tests
 

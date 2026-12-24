@@ -1,0 +1,159 @@
+namespace aion.game.pack
+
+const COLOURS: u64 = 256
+const PARTS: i32 = 8
+const FULL: i32 = 255 * PARTS
+const SHADES: u64 = 1 << 21
+const SAMPLES: u64 = 1 << 14
+const SWING: i32 = 3
+const UNMET: u16 = 0xffff
+
+@derive(Copy)
+struct Box {
+    from: u64
+    to: u64
+    mean: [i32; 4]
+    axis: u64
+    middle: i32
+    spread: i64
+}
+
+struct Palette {
+    lanes: [[i32; 256]; 4]
+    count: u64
+    known: Vec<u16>
+}
+
+@inline
+@overflow(wrap)
+fn colour_at(pixels: [u8], i: u64) -> simd<i32, 4> {
+    let alpha = pixels[i * 4 + 3].to_i32()
+    let c = std.simd.i32x4.from_array([pixels[i * 4].to_i32(), pixels[i * 4 + 1].to_i32(), pixels[i * 4 + 2].to_i32(), 255])
+    if alpha == 255 { return c * std.simd.i32x4.splat(PARTS) }
+    let v = std.simd.i32x4.to_array(c)
+    std.simd.i32x4.from_array([v[0] * alpha * PARTS / 255, v[1] * alpha * PARTS / 255, v[2] * alpha * PARTS / 255, alpha * PARTS])
+}
+
+fn samples(pixels: [u8], wide: u64) -> Vec<[i32; 4]> {
+    let count = pixels.len() / 4
+    let step: u64 = 1
+    while count / (step * step) > SAMPLES { step += 1 }
+    let (across, down) = ((wide + step - 1) / step, (count / wide + step - 1) / step)
+    [std.simd.i32x4.to_array(colour_at(pixels, (i / across * wide + i % across) * step)) for i in 0..across * down]
+}
+
+fn boxed(colours: [[i32; 4]], from: u64, to: u64) -> Box {
+    let (sum, square) = ([0i64; 4], [0i64; 4])
+    for c in colours[from..to] {
+        for k in 0..4u64 {
+            sum[k] += c[k].to_i64()
+            square[k] += (c[k] * c[k]).to_i64()
+        }
+    }
+    let count = (to - from).to_i64()
+    let b = Box { from, to, mean: [0; 4], axis: 0, middle: 0, spread: -1 }
+    for k in 0..4u64 {
+        b.mean[k] = ((sum[k] + count / 2) / count).to_i32()
+        let spread = square[k] - sum[k] * sum[k] / count
+        if spread > b.spread {
+            b.axis = k
+            b.middle = ((sum[k] + count - 1) / count).to_i32()
+            b.spread = spread
+        }
+    }
+    b
+}
+
+fn parted(mut colours: [[i32; 4]], b: Box) -> u64 {
+    let edge = b.from
+    for i in b.from..b.to {
+        if colours[i][b.axis] < b.middle {
+            let held = colours[edge]
+            colours[edge] = colours[i]
+            colours[i] = held
+            edge += 1
+        }
+    }
+    edge
+}
+
+fn boxes(mut colours: [[i32; 4]]) -> Vec<Box> {
+    let out = [boxed(colours, 0, colours.len())]
+    while out.len() < COLOURS {
+        let widest: u64 = 0
+        for i in 1..out.len() { if out[i].spread > out[widest].spread { widest = i } }
+        let b = out[widest]
+        if b.spread == 0 { break }
+        let edge = parted(mut colours, b)
+        out[widest] = boxed(colours, b.from, edge)
+        out.push(boxed(colours, edge, b.to))
+    }
+    out
+}
+
+@overflow(wrap)
+fn Palette.nearest(p: Palette, c: [i32; 4]) -> u64 {
+    let best: u32 = 0xffff_ffff
+    for i in 0..COLOURS {
+        let (a, b) = (p.lanes[0][i] - c[0], p.lanes[1][i] - c[1])
+        let (d, e) = (p.lanes[2][i] - c[2], p.lanes[3][i] - c[3])
+        best = std.num.min(best, (a * a + b * b + d * d + e * e).to_u32() << 8 | i.to_u32())
+    }
+    (best & 0xff).to_u64()
+}
+
+fn Palette.settle(mut p: Palette, colours: [[i32; 4]]) {
+    let (sums, counts) = ([[0i32; 4]; 256], [0i32; 256])
+    for c in colours {
+        let i = p.nearest(c)
+        for k in 0..4u64 { sums[i][k] += c[k] }
+        counts[i] += 1
+    }
+    for i in 0..COLOURS { if counts[i] > 0 { for k in 0..4u64 { p.lanes[k][i] = (sums[i][k] + counts[i] / 2) / counts[i] } } }
+}
+
+fn Palette.of(pixels: [u8], wide: u64) -> Palette requires wide > 0 && pixels.len() % (wide * 4) == 0 && pixels.len() > 0 {
+    let samples = samples(pixels, wide)
+    let boxes = boxes(mut samples)
+    boxes.sort_by { a, b => a.mean[3].cmp(b.mean[3]) }
+    let p = Palette { lanes: [[0; 256]; 4], count: boxes.len(), known: std.Vec.filled(SHADES, UNMET) }
+    for i in 0..COLOURS { for k in 0..4u64 { p.lanes[k][i] = boxes[if i < p.count { i } else { 0 }].mean[k] } }
+    p.settle(samples)
+    p
+}
+
+fn Palette.colour(p: Palette, i: u64) -> [u8; 4] {
+    let alpha = (p.lanes[3][i] + PARTS / 2) / PARTS
+    let out = [0u8, 0, 0, alpha.to_u8()]
+    if alpha > 0 {
+        let whole = alpha * PARTS
+        for k in 0..3u64 { out[k] = std.num.min((p.lanes[k][i] * 255 + whole / 2) / whole, 255).to_u8() }
+    }
+    out
+}
+
+fn Palette.meet(mut p: Palette, c: simd<i32, 4>) -> u64 {
+    let v = std.simd.i32x4.to_array(c)
+    let at = (v[0] >> 5 | v[1] >> 5 << 6 | v[2] >> 5 << 12 | v[3] >> 8 << 18).to_u64()
+    if p.known[at] == UNMET { p.known[at] = p.nearest(v).to_u16() }
+    p.known[at].to_u64()
+}
+
+fn sway(x: u64, y: u64) -> i32 {
+    let a = x ^ y
+    let step = (a & 1) << 5 | (y & 1) << 4 | (a & 2) << 2 | (y & 2) << 1 | (a & 4) >> 1 | (y & 4) >> 2
+    (step.to_i32() * 2 - 63) * SWING * PARTS / 128
+}
+
+@overflow(wrap)
+fn Palette.dither(mut p: Palette, pixels: [u8], wide: u64) -> Vec<u8> {
+    let sways = [std.simd.i32x4.splat(sway(i % 8, i / 8)) for i in 0..64u64]
+    let indices: Vec<u8> = Vec.with_capacity(pixels.len() / 4)
+    for i in 0..pixels.len() / 4 {
+        let c = colour_at(pixels, i)
+        let solid = pixels[i * 4 + 3] == 255
+        let asked = if solid { std.simd.i32x4.clamp(c + sways[i / wide % 8 * 8 + i % wide % 8], 0, FULL) } else { c }
+        indices.push(p.meet(asked).to_u8())
+    }
+    indices
+}

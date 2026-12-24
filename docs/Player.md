@@ -132,7 +132,7 @@ Neither package names a platform. They ask for these services, and the program p
 
 | Service | macOS | Linux |
 | --- | --- | --- |
-| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.layers.Vulkan` |
+| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.layers.Shown` |
 | `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.layers.Shown` |
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.layers.Watched` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.layers.Drawn` |
@@ -243,9 +243,36 @@ In the 8 seconds after that no run had more than two page faults, with or withou
 
 ### How a scene loads
 
-A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures, and one PNG cannot be split. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would. At most four pictures exist at a time, counting those the renderer still holds, and together they take at most 80 MiB. A larger one is decoded alone. macOS keeps the memory of large freed buffers with the process, so more pictures at a time would raise the peak for good.
+Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
 
-The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.texture`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
+A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
+
+A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Give them to every large photo. Other pictures are decoded whole, several at the same time.
+
+`Picture` tells the renderer the size of the next picture and whether it is packed, and `strip` hands over its rows until there are no more. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
+
+The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.halve`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
+
+#### Packed pictures
+
+From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
+
+A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look, the text mask and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
+
+[block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
+
+- Mode 6 for most blocks, eight at a time: two end colours with 7 bits a channel and one shared low bit, and for every texel one of 16 steps between them. A block whose texels are all opaque stays exactly opaque. A block of one colour is at most one step of 255 off in each channel.
+- Mode 1 for an opaque block whose colours lie far from one line. It divides the texels in two, in the best of 64 ways, and gives each part a line of its own with 8 steps. The small levels need it, because a block there spans a large part of the picture. It keeps marks that are one texel wide, such as the glint in an eye that HDR shows at full brightness.
+
+The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of the blocks of its largest level and for 70% of those of its level of 64 by 64.
+
+| Renderer | Packed pictures |
+| --- | --- |
+| Metal | Yes, every Mac with Apple silicon reads them |
+| Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `unpacked` opens each strip before it is uploaded, and the report for `PackedPictures` says so |
+| WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
+
+In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
 A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions in the same step. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work runs on all cores while the window opens, and it uses nothing but exact arithmetic, so each system gets the same versions. The renderer receives them as further meshes behind the game's own. `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see. Offscreen stages and movies skip the step and draw every triangle.
 

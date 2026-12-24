@@ -20,8 +20,6 @@ linear struct Semaphore { raw: aion.vk.Semaphore }
 
 linear struct Sampler { raw: aion.vk.Sampler }
 
-linear struct Shader { raw: aion.vk.ShaderModule }
-
 linear struct Pipeline { raw: aion.vk.Pipeline, layout: aion.vk.PipelineLayout }
 
 linear struct Layout { raw: aion.vk.PipelineLayout }
@@ -47,11 +45,6 @@ fn Semaphore.release(move semaphore: Semaphore, gpu: Gpu) needs { Live } {
 fn Sampler.release(move sampler: Sampler, gpu: Gpu) needs { Live } {
     let Sampler { raw } = sampler
     gpu.device.destroy_sampler(raw)
-}
-
-fn Shader.release(move shader: Shader, gpu: Gpu) needs { Live } {
-    let Shader { raw } = shader
-    gpu.device.destroy_shader_module(raw)
 }
 
 fn Pipeline.release(move pipeline: Pipeline, gpu: Gpu) needs { Live } {
@@ -90,6 +83,11 @@ linear struct Buffer {
     bytes: u64
 }
 
+linear struct Store {
+    buffer: Buffer
+    at: Option<aion.vk.Address>
+}
+
 linear struct Mapped {
     raw: aion.vk.Buffer
     memory: aion.vk.DeviceMemory
@@ -97,9 +95,17 @@ linear struct Mapped {
     at: aion.vk.Address
 }
 
+@derive(Copy)
+struct Room {
+    memory: aion.vk.DeviceMemory = aion.vk.DeviceMemory {}
+    kind: u32 = 0
+    at: u64 = 0
+    end: u64 = 0
+}
+
 linear struct Image {
     raw: aion.vk.Image
-    memory: aion.vk.DeviceMemory
+    own: Room
     view: aion.vk.ImageView
 }
 
@@ -122,8 +128,24 @@ const COVERAGE: aion.vk.ComponentMapping = aion.vk.ComponentMapping {
 
 const HOST: aion.vk.MemoryPropertyFlags = aion.vk.MemoryPropertyFlags.HOST_VISIBLE.with(aion.vk.MemoryPropertyFlags.HOST_COHERENT)
 
-fn Gpu.buffer(gpu: Gpu, bytes: u64, usage: aion.vk.BufferUsageFlags) -> Buffer needs { Live } fails { aion.vk.Refused, Error } {
-    gpu.reserve(bytes, usage, aion.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.vk.MemoryPropertyFlags {})?
+const REACHED: aion.vk.MemoryPropertyFlags = HOST.with(aion.vk.MemoryPropertyFlags.DEVICE_LOCAL)
+
+fn Gpu.store(gpu: Gpu, bytes: u64, reached: bool) -> Store needs { Live } fails { aion.vk.Refused, Error } {
+    let flags = if reached { REACHED } else { aion.vk.MemoryPropertyFlags.DEVICE_LOCAL }
+    let buffer = gpu.reserve(bytes, GEOMETRY, flags, aion.vk.MemoryPropertyFlags {})?
+    errdefer buffer.release(gpu)
+    Store { at: if reached { .Some(gpu.device.map_memory(buffer.memory, 0, aion.vk.WHOLE_SIZE, 0)?) } else { .None }, buffer }
+}
+
+fn Store.release(move store: Store, gpu: Gpu) needs { Live } {
+    let Store { buffer, .. } = store
+    buffer.release(gpu)
+}
+
+fn reaches(memory: aion.vk.PhysicalDeviceMemoryProperties) -> bool {
+    let .Some(open) = memory_type(memory, std.u32.MAX, REACHED, aion.vk.MemoryPropertyFlags {}) else { return false }
+    let .Some(held) = memory_type(memory, std.u32.MAX, aion.vk.MemoryPropertyFlags.DEVICE_LOCAL, aion.vk.MemoryPropertyFlags {}) else { return false }
+    memory.memory_types[open.to_u64()].heap_index == memory.memory_types[held.to_u64()].heap_index
 }
 
 fn Gpu.stream(gpu: Gpu, bytes: u64, usage: aion.vk.BufferUsageFlags) -> Mapped needs { Live } fails { aion.vk.Refused, Error } {
@@ -147,7 +169,7 @@ fn Gpu.reserve(
 ) -> Buffer needs { Live } fails { aion.vk.Refused, Error } {
     let raw = gpu.device.create_buffer(aion.vk.BufferCreateInfo { size: bytes, usage })?
     errdefer gpu.device.destroy_buffer(raw)
-    let memory = gpu.allocate(gpu.device.get_buffer_memory_requirements(raw), flags, prefer)?
+    let memory = gpu.allocate(gpu.device.get_buffer_memory_requirements(raw), flags, prefer)?.memory
     errdefer gpu.device.free_memory(memory)
     gpu.device.bind_buffer_memory(raw, memory, 0)?
     Buffer { raw, memory, bytes }
@@ -184,7 +206,24 @@ fn Mapped.grow(mut mapped: Mapped, gpu: Gpu, bytes: u64, usage: aion.vk.BufferUs
 
 fn power_of_two(bytes: u64) -> u64 { 1u64 << (64 - (bytes - 1).leading_zeros()) }
 
+fn Room.take(mut room: Room, wanted: aion.vk.MemoryRequirements) -> Option<Room> {
+    let at = (room.at + wanted.alignment - 1) / wanted.alignment * wanted.alignment
+    if wanted.memory_type_bits & 1u32 << room.kind == 0 || at + wanted.size > room.end { return .None }
+    room.at = at + wanted.size
+    .Some(Room { at, ..room })
+}
+
 fn Gpu.image(gpu: Gpu, extent: aion.vk.Extent2D, make: Make) -> Image needs { Live } fails { aion.vk.Refused, Error } {
+    let nowhere = Room {}
+    gpu.lodge(extent, make, mut nowhere)?
+}
+
+fn Gpu.lodge(
+    gpu: Gpu,
+    extent: aion.vk.Extent2D,
+    make: Make,
+    mut room: Room,
+) -> Image needs { Live } fails { aion.vk.Refused, Error } {
     let raw = gpu.device.create_image(aion.vk.ImageCreateInfo {
         next: make.next
         image_type: aion.vk.ImageType.TYPE_2D
@@ -198,23 +237,31 @@ fn Gpu.image(gpu: Gpu, extent: aion.vk.Extent2D, make: Make) -> Image needs { Li
     errdefer gpu.device.destroy_image(raw)
     let passing = make.usage.contains(aion.vk.ImageUsageFlags.TRANSIENT_ATTACHMENT)
     let prefer = if passing { aion.vk.MemoryPropertyFlags.LAZILY_ALLOCATED } else { aion.vk.MemoryPropertyFlags {} }
-    let memory = gpu.allocate(gpu.device.get_image_memory_requirements(raw), aion.vk.MemoryPropertyFlags.DEVICE_LOCAL, prefer)?
-    errdefer gpu.device.free_memory(memory)
-    gpu.device.bind_image_memory(raw, memory, 0)?
-    let aspect = if make.format == DEPTH { aion.vk.ImageAspectFlags.DEPTH } else { aion.vk.ImageAspectFlags.COLOR }
-    Image { raw, memory, view: gpu.view(raw, make.format, mips(aspect, 0, make.levels), make.channels)? }
+    let wanted = gpu.device.get_image_memory_requirements(raw)
+    let place = room.take(wanted)
+    let own = if place.is_some() { Room {} } else { gpu.allocate(wanted, aion.vk.MemoryPropertyFlags.DEVICE_LOCAL, prefer)? }
+    errdefer gpu.device.free_memory(own.memory)
+    let held = place ?? own
+    gpu.device.bind_image_memory(raw, held.memory, held.at)?
+    Image { raw, own, view: gpu.view(raw, make.format, mips(aspect(make.format), 0, make.levels), make.channels)? }
+}
+
+fn aspect(format: aion.vk.Format) -> aion.vk.ImageAspectFlags {
+    if format == DEPTH || format == RELIEF { aion.vk.ImageAspectFlags.DEPTH } else { aion.vk.ImageAspectFlags.COLOR }
 }
 
 fn Image.empty() -> Image {
-    Image { raw: aion.vk.Image {}, memory: aion.vk.DeviceMemory {}, view: aion.vk.ImageView {} }
+    Image { raw: aion.vk.Image {}, own: Room {}, view: aion.vk.ImageView {} }
 }
 
 fn Image.release(move image: Image, gpu: Gpu) needs { Live } {
-    let Image { raw, memory, view } = image
+    let Image { raw, own, view } = image
     gpu.device.destroy_image_view(view)
     gpu.device.destroy_image(raw)
-    gpu.device.free_memory(memory)
+    gpu.device.free_memory(own.memory)
 }
+
+fn Image.lodges(image: Image) -> bool { image.own.end == 0 }
 
 fn Gpu.view(
     gpu: Gpu,
@@ -241,20 +288,20 @@ fn Gpu.allocate(
     wanted: aion.vk.MemoryRequirements,
     flags: aion.vk.MemoryPropertyFlags,
     prefer: aion.vk.MemoryPropertyFlags,
-) -> aion.vk.DeviceMemory needs { Live } fails { aion.vk.Refused, Error } {
+) -> Room needs { Live } fails { aion.vk.Refused, Error } {
     let .Some(best) = memory_type(gpu.memory, wanted.memory_type_bits, flags, prefer) else { fail Error.NoMemoryType }
     let any = memory_type(gpu.memory, wanted.memory_type_bits, flags, aion.vk.MemoryPropertyFlags {}) ?? best
     roomy(best, any, { index =>
         let want = aion.vk.MemoryAllocateInfo { allocation_size: wanted.size, memory_type_index: index }
-        try { .Ok(gpu.device.allocate_memory(want)?) } catch { problem => .Err(problem) }
+        try { .Ok(Room { memory: gpu.device.allocate_memory(want)?, kind: index, end: wanted.size }) } catch { problem => .Err(problem) }
     })?
 }
 
 fn roomy(
     best: u32,
     any: u32,
-    take: |u32| -> std.Result<aion.vk.DeviceMemory, aion.vk.Refused>,
-) -> aion.vk.DeviceMemory fails { aion.vk.Refused } {
+    take: |u32| -> std.Result<Room, aion.vk.Refused>,
+) -> Room fails { aion.vk.Refused } {
     take(best) catch { problem => {
         if best == any || problem.status != aion.vk.Status.ERROR_OUT_OF_DEVICE_MEMORY { fail problem }
         take(any)?
