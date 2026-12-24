@@ -52,7 +52,29 @@ When the device or the surface is lost, `wait` or `present` fails with `DeviceLo
 
 The scene is drawn with four samples per pixel into a half-float image, resolved, and then mapped to the window's image in [standard colours or in HDR](#high-dynamic-range). The values in `Offscreen` and in the window come from the same pass. [Capture](Capture.md#hdr-output-and-measurement) reads the half-float values, so highlights above one reach an HDR export even on an SDR display.
 
-A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the bundle `aion.vulkan.player.Stage`. The [layers](../pkg/vulkan/layers.blood) in it put the window and the offscreen stage behind the player's services.
+A scene with a [look](#looks) is drawn by the game's own shaders into the same image. A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the bundle `aion.vulkan.player.Stage`. The [layers](../pkg/vulkan/layers.blood) in it put the window and the offscreen stage behind the player's services.
+
+## Looks
+
+[look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built.
+
+| In the look | In Vulkan |
+| --- | --- |
+| A pass | One dynamic rendering. A smooth pass has four samples that live only while it draws, in tile memory where the card has it |
+| A picture | An image of its own, made again when the size of the screen changes |
+| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens |
+| A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
+| Streams and nets | One buffer in the card's memory with everything that keeps still. What a frame feeds is copied into it before the first pass |
+| The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
+
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
+
+| Missing | What happens |
+| --- | --- |
+| Anisotropic filtering | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so |
+| `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+
+The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
 ## Scaled displays
 
@@ -75,7 +97,7 @@ The window talks to the compositor through `wp_color_management_v1`. It asks whi
 
 A compositor that is not told the brightest light has to expect 10,000 cd/m² and can darken the picture to make room for it. The driver's own path, a swapchain in `HDR10_ST2084`, needs `vkSetHdrMetadataEXT` to tell it. The Vulkan loader exports no such function, and the [rules](../AGENTS.md) allow no call through an address. The window therefore does not use that path.
 
-The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. F10 changes the wish of the game while it runs. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
+The compositor says when the range changes, for example when the window moves to another display or somebody switches HDR on. F10, or the game's own `Bright` [control](Player.md#native-programs), changes the wish of the game while it runs. From one range to another only the description and the encoding change, with the same picture. Between HDR and standard colours the swapchain is made again. `SceneWindow.answers` gives the game a new report each time.
 
 The window makes its swapchain when it knows the range, so the first picture is already right and a game that requires HDR stops before it draws. The range and the size both come with the compositor's first messages.
 
@@ -125,7 +147,9 @@ The window answers these keys itself. The game sees neither the press nor the re
 
 The compositor hands over its keymap, and `libxkbcommon` turns each press into text with it, with Shift, AltGr and Caps Lock. Another layout chosen while the game runs counts from the next key on. Keys that write nothing, such as Return, Escape or a letter with Control, have an empty `text`.
 
-The window reads the keymap and the Compose table when it first gets the keyboard, so neither delays the first picture. Until then the reports for `KeyboardLayout` and `ComposedText` say so.
+The window reads the keymap and the Compose table when it first gets the keyboard, so neither delays the first picture. Until then the reports for `KeyboardLayout`, `ComposedText` and `KeyRepeat` say so.
+
+A held key types again and again, after the delay and at the rate that the desktop is set to. The compositor sends each repeat itself from version 10 of `wl_seat` on, so the window keeps no clock. KWin 6.8 and mutter 51 do that. An older compositor names the rate in `wl_keyboard.repeat_info` and leaves the timing to each program. The [rules](../AGENTS.md) let nothing wait on a clock, so a held key types once there, and `KeyRepeat` gives the reason. Keys for movement need no repeat, because the game knows that they are held.
 
 Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC_CTYPE` or `LANG` names, or the person's own `~/.XCompose`. The keys of a sequence have an empty `text`, and the last one carries the character. A sequence ends when the window loses the focus.
 
@@ -134,6 +158,7 @@ Dead keys and Compose sequences use the table of the locale, which `LC_ALL`, `LC
 | A keymap from the compositor that can be read | The system's default layout types |
 | That one too | Keys type no text. Their places still arrive |
 | A Compose table for the locale | Dead keys type nothing. The letter after one arrives without its accent |
+| A compositor that repeats held keys | A held key types once |
 
 ## Mesh host
 
@@ -183,10 +208,12 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
+| Anisotropic filtering, and small pictures without compression | [Softer slopes, and a few points that differ between two draws](#looks) |
 | Timestamps on the graphics queue, development | Frames have no GPU time |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
 | A Compose table for the locale | Dead keys type nothing |
+| Version 10 of `wl_seat` | A held key [types once](#typed-text) |
 | A display, a compositor and a driver with HDR | [Standard colours](#high-dynamic-range) |
 
 Both windows list these in `status` with the reason for each one that is missing. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
@@ -195,13 +222,13 @@ Both windows list these in `status` with the reason for each one that is missing
 
 Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
 
-Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, texture and vertex buffers that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
+Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, pictures, vertex buffers, indices, blocks and push constants that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
 
 The compositor's events arrive in a list in C memory that belongs to the `Window`. Nothing outside the `Window` knows its address: the stage or worker that draws only presents, and the `Window` asks for the frame callback and the feedback before that. If there is no memory for an event, the list keeps what it holds and the window fails with a reason.
 
 Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
-Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
+Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
 
 Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.
 

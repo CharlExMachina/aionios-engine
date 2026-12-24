@@ -94,8 +94,8 @@ let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.web
 let type = files.font({ font => try Type.read(font) }) ?? Type.own()
 ```
 
-- `draws_look` is true on macOS and in a browser that has [what a look needs](Look.md). Elsewhere the game shows a plain scene, and the player can read why: in the terminal, or in the settings window of the page.
-- The Mac app and the site hold the shaders and the files of the look, and the Linux program does not. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
+- `draws_look` is true on macOS, on Linux and in a browser that has [what a look needs](Look.md). In any other browser the game shows a plain scene, and the player can read why in the settings window of the page.
+- The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
 - `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 
 ## Wishes and answers
@@ -132,12 +132,14 @@ These features are answered today:
 | `Vsync` | Reported | Reported | Reported |
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
-| `KeyboardLayout`, `ComposedText` | Not offered | Reported | Not offered |
+| `AnisotropicFiltering` | Reported | Reported | Reported |
+| `ExactPictures` | Not offered | Reported | Not offered |
+| `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
 "Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `Readback` and `GpuTimestamps`, which [aionios profile](Profiling.md#games-on-the-engines-player) needs. A development page reports [`GpuTimestamps`](Profiling.md#in-the-browser) too.
 
-The two for the keyboard are known when the window first has the keyboard, which is after the start. So a game can prefer them and read the answer, but not require them.
+The three for the keyboard are known when the window first has the keyboard, which is after the start. So a game can prefer them and read the answer, but not require them.
 
 ## What the engine writes
 

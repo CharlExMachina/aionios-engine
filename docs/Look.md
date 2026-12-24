@@ -4,13 +4,12 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 
 | System | Draws a look |
 | --- | --- |
-| macOS, in the window, in stills and in movies | Yes |
-| Linux | Not yet. `Assets.plain` refuses it with a reason when the scene opens |
+| macOS and Linux, in the window, in stills and in movies | Yes |
 | Browser | Yes, where WebGL 2 has what a look needs. Elsewhere the page says why and shows the plain scene |
 
 A browser needs half-float colour targets, four samples in them and pictures of 4,096 pixels a side. [The page](WebPlayer.md#a-page) asks for these before it fetches the art, so it never loads the files of a look that it cannot draw. A browser without an anisotropic filter draws the look with a softer ground and says so.
 
-A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. A renderer answers through `aion.player.screen.Renderer.plain()`, and `System.paints` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
+A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. `System.draws` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
 
 ## What a look holds
 
@@ -25,22 +24,12 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 
 A paint names a [shader](Shaders.md) by its namespace, and each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
 
-Every system can draw a look within these limits, and a look beyond them is refused on all systems alike:
-
-| Part | Limit |
-| --- | --- |
-| A side of a sheet or a fixed picture | 4,096 texels |
-| A block | 1,024 rows of four numbers |
-| Blocks of one paint | 12 |
-| Pictures one paint reads | 16 |
-| Lanes of one paint | 16 cells of four numbers |
-
 `Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
 
 ## What a frame says
 
 ```blood
-let lamp = out.block([glow, haze])
+let lamp = out.block([haze, glow])
 out.draw(FLOOR, [lamp], .Net { net: 0, first: 0, count: 6 })
 out.draw(FINISH, [], .Loose { first: 0, count: 3 })
 ```
@@ -54,6 +43,20 @@ A frame with `full` set stands alone: it feeds every live stream and repaints ev
 
 A scene with a look has no models and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
 
+## What fits everywhere
+
+A look has to stay within what every graphics card and every browser with WebGL 2 promises. A larger one opens on no system, so a look that works on one works on all.
+
+| Part | Most |
+| --- | --- |
+| A side of a sheet or a fixed picture | 4,096 texels |
+| Different picture slots in all paints | 16 |
+| Different block slots in all paints | 8 |
+| One block | 1,024 rows of four numbers, which are 16 KiB |
+| Cells of all streams in one paint | 16 |
+
+The first block of a shader, up to 8 rows, is the cheapest to change between draws. Put what differs from object to object there.
+
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
@@ -62,6 +65,7 @@ A scene with a look has no models and no sprites behind it. Sprites in front, su
 - Every picture has its first row at the top.
 - A picture without a sampler in the paint is only read with `read`, never sampled.
 - `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGL and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
+- Read a picture with `sample` before a branch that depends on the pixel, not inside it. A graphics card finds the right mip level from the neighbouring pixels, and where only some of them take the branch the level is undefined: one card draws what you meant and another draws dots. `sample_level` and `read` work anywhere.
 - `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
 
 A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay.
@@ -84,4 +88,4 @@ A game that has no font of its own takes the engine's letters: `aion.player.hud.
 
 ## The sample
 
-[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The Mac renderer is tested with it, and a renderer that learns to draw looks starts there.
+[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.
