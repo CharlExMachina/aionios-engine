@@ -45,7 +45,7 @@ macOS and Linux draw them. The browser does not yet. `Look.beyond` says which of
 
 ## Pouring a large stream
 
-A stream that the game computes, such as the walls of a city, would stand in memory twice: once in the game and once in the graphics. In a browser the first copy never goes away, because the memory of a Wasm module only grows. So a stream may say `poured: bytes` and leave `data` empty. The game then writes it in pieces:
+A stream that the game computes, such as the walls of a city, would take memory twice: once in the game and once in the graphics. In a browser the page keeps the memory of the first copy until it closes, because the memory of a Wasm module only grows. So a stream may say `poured: bytes` and leave `data` empty. The game then writes it in pieces:
 
 ```blood
 fn pour(x: Self, scene: aion.core.Scene<Game>, stream: u32, take: ([[f32; 4]]) -> ()) {
