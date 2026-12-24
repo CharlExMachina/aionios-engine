@@ -29,6 +29,7 @@ struct Limits {
     sharpness: f32
     slopes: Slopes
     exact: bool
+    blocks: bool
 }
 
 @derive(Copy)
@@ -42,10 +43,11 @@ linear struct Display {
     present_fences: bool
 }
 
-linear struct Start {
-    stack: aion.vk.Stack
-    instance: aion.vk.Instance
-    fences: Vec<std.ffi.CStr>
+pub linear struct Start {
+    priv stack: aion.vk.Stack
+    priv instance: aion.vk.Instance
+    priv cards: Vec<aion.vk.PhysicalDevice>
+    priv fences: Vec<Fences>
 }
 
 struct Adapter {
@@ -54,13 +56,25 @@ struct Adapter {
     properties: aion.vk.PhysicalDeviceProperties
     slopes: Slopes
     exact: bool
+    blocks: bool
     timestamp_period: Option<f64>
     fences: Option<std.ffi.CStr>
 }
 
+@derive(Copy)
+enum Fences { Khronos, Vendors }
+
 struct Requests {
     instance: Vec<std.ffi.CStr>
-    fences: Vec<std.ffi.CStr>
+    fences: Vec<Fences>
+}
+
+fn Fences.surface(fences: Fences) -> std.ffi.CStr {
+    match fences { .Khronos => aion.vk.KHR_SURFACE_MAINTENANCE1, .Vendors => aion.vk.EXT_SURFACE_MAINTENANCE1 }
+}
+
+fn Fences.chain(fences: Fences) -> std.ffi.CStr {
+    match fences { .Khronos => aion.vk.KHR_SWAPCHAIN_MAINTENANCE1, .Vendors => aion.vk.EXT_SWAPCHAIN_MAINTENANCE1 }
 }
 
 fn Gpu.open() -> Gpu needs { Live } fails { Error } {
@@ -70,8 +84,8 @@ fn Gpu.open() -> Gpu needs { Live } fails { Error } {
     }
 }
 
-fn Display.open(native: Native) -> (Gpu, Display) needs { Live } fails { Error } {
-    try { native.present()? } catch {
+fn Display.open(native: Native, move start: Start) -> (Gpu, Display) needs { Live } fails { Error } {
+    try { native.present(start)? } catch {
         aion.vk.Refused { command, status } => fail Error.refused(command, status),
         _ => ?,
     }
@@ -85,8 +99,7 @@ fn Gpu.headless() -> Gpu needs { Live } fails { aion.vk.Refused, Error } {
     start.finish(adapter, device)
 }
 
-fn Native.present(native: Native) -> (Gpu, Display) needs { Live } fails { aion.vk.Refused, Error } {
-    let start = Start.new({ available => Requests.windowed(available) })?
+fn Native.present(native: Native, move start: Start) -> (Gpu, Display) needs { Live } fails { aion.vk.Refused, Error } {
     errdefer start.close()
     let surface = start.instance.create_wayland_surface(aion.vk.WaylandSurfaceCreateInfo {
         display: native.display
@@ -111,6 +124,12 @@ fn Gpu.close(move gpu: Gpu) needs { Live } {
     stack.free()
 }
 
+pub fn Start.windowed() -> Start needs { Live } fails { Error } {
+    try { Start.new({ available => Requests.windowed(available) })? } catch {
+        aion.vk.Refused { command, status } => fail Error.refused(command, status),
+    }
+}
+
 fn Start.new(request: Vec<aion.vk.ExtensionProperties> -> Requests) -> Start needs { Live } fails { aion.vk.Refused } {
     let stack = aion.vk.Stack.new(STACK)
     errdefer stack.free()
@@ -126,10 +145,11 @@ fn Start.new(request: Vec<aion.vk.ExtensionProperties> -> Requests) -> Start nee
         enabled_extension_count: requests.instance.len().to_u32()
         enabled_extension_names: stack.names(requests.instance)
     })?
-    Start { instance, stack, fences: move requests.fences }
+    errdefer instance.destroy()
+    Start { cards: instance.enumerate_physical_devices()?, instance, stack, fences: move requests.fences }
 }
 
-fn Start.close(move start: Start) needs { Live } {
+pub fn Start.close(move start: Start) needs { Live } {
     let Start { stack, instance, .. } = start
     instance.destroy()
     stack.free()
@@ -162,6 +182,7 @@ fn Start.device(mut start: Start, adapter: Adapter, required: Vec<std.ffi.CStr>)
     }], mut start.stack)
     let core = aion.vk.PhysicalDeviceFeatures.place([aion.vk.PhysicalDeviceFeatures {
         sampler_anisotropy: if adapter.slopes == .Filtered { ON } else { 0 }
+        texture_compression_bc: if adapter.blocks { ON } else { 0 }
     }], mut start.stack)
     adapter.physical.create_device(aion.vk.DeviceCreateInfo {
         next: aion.vk.Address { raw: features.raw }
@@ -200,6 +221,7 @@ fn Adapter.limits(adapter: Adapter) -> Limits {
         sharpness: if adapter.slopes == .Filtered { most.max_sampler_anisotropy } else { 1.0 }
         slopes: adapter.slopes
         exact: adapter.exact
+        blocks: adapter.blocks
     }
 }
 
@@ -207,14 +229,10 @@ fn Requests.windowed(available: Vec<aion.vk.ExtensionProperties>) -> Requests {
     let requests = Requests { instance: [aion.vk.KHR_SURFACE, aion.vk.KHR_WAYLAND_SURFACE], fences: [] }
     if supports(available, aion.vk.EXT_SWAPCHAIN_COLORSPACE) { requests.instance.push(aion.vk.EXT_SWAPCHAIN_COLORSPACE) }
     if !supports(available, aion.vk.KHR_GET_SURFACE_CAPABILITIES2) { return requests }
-    let pairs = [
-        (aion.vk.KHR_SURFACE_MAINTENANCE1, aion.vk.KHR_SWAPCHAIN_MAINTENANCE1),
-        (aion.vk.EXT_SURFACE_MAINTENANCE1, aion.vk.EXT_SWAPCHAIN_MAINTENANCE1),
-    ]
-    for (surface, chain) in pairs {
-        if supports(available, surface) {
-            requests.instance.push(surface)
-            requests.fences.push(chain)
+    for fences in [Fences.Khronos, Fences.Vendors] {
+        if supports(available, fences.surface()) {
+            requests.instance.push(fences.surface())
+            requests.fences.push(fences)
         }
     }
     if requests.fences.len() > 0 { requests.instance.push(aion.vk.KHR_GET_SURFACE_CAPABILITIES2) }
@@ -223,7 +241,7 @@ fn Requests.windowed(available: Vec<aion.vk.ExtensionProperties>) -> Requests {
 
 fn Start.adapter(mut start: Start, seen: Option<aion.vk.Surface>) -> Adapter needs { Live } fails { aion.vk.Refused, Error } {
     let first: Option<Adapter> = .None
-    for physical in start.instance.enumerate_physical_devices()? {
+    for physical in start.cards.clone() {
         let found = start.examine(physical, seen)?
         let .Some(adapter) = move found else { continue }
         if adapter.properties.device_type == aion.vk.PhysicalDeviceType.DISCRETE_GPU { return adapter }
@@ -242,7 +260,9 @@ fn Start.examine(
     let extensions = physical.enumerate_device_extension_properties(aion.vk.Address {})?
     if seen.is_some() && !supports(extensions, aion.vk.KHR_SWAPCHAIN) { return .None }
     let offered: Option<std.ffi.CStr> = .None
-    for name in start.fences { if offered.is_none() && supports(extensions, name) { offered = .Some(name) } }
+    for fences in start.fences {
+        if offered.is_none() && supports(extensions, fences.chain()) { offered = .Some(fences.chain()) }
+    }
     let maintenance = aion.vk.PhysicalDeviceSwapchainMaintenance1Features.place(
         [aion.vk.PhysicalDeviceSwapchainMaintenance1Features {}], mut start.stack,
     )
@@ -278,6 +298,7 @@ fn Start.examine(
             timestamp_period: if families[i].timestamp_valid_bits > 0 { .Some(period) } else { .None }
             slopes: Slopes.of(features.features.sampler_anisotropy == ON, driver.driver_id, terminated(driver.driver_info))
             exact: control.image_compression_control == ON
+            blocks: features.features.texture_compression_bc == ON && properties.device_type != aion.vk.PhysicalDeviceType.CPU
             fences: if fences.swapchain_maintenance1 == ON { offered } else { .None }
             properties
         })

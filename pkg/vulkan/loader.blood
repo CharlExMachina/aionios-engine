@@ -1,0 +1,170 @@
+namespace aion.vulkan
+
+const TRAY: u64 = 4 << 20
+const TRAYS: u64 = 2
+const APART: u64 = 16
+
+linear struct Loader {
+    staging: Mapped
+    runners: Vec<Runner>
+    busy: [bool; 2]
+    turn: u64
+    used: u64
+    opened: Vec<(aion.vk.Image, u32)>
+    copies: Vec<(aion.vk.Image, aion.vk.BufferImageCopy)>
+    pours: Vec<(aion.vk.Buffer, aion.vk.BufferCopy)>
+    closed: Vec<(aion.vk.Image, u32)>
+}
+
+fn Gpu.loader(gpu: Gpu) -> Loader needs { Live } fails { aion.vk.Refused, Error } {
+    let runners: Vec<Runner> = Vec.new_linear()
+    errdefer runners.drain_with() { move runner => runner.release(gpu) }
+    for _ in 0..TRAYS { runners.push_linear(gpu.runner()?) }
+    Loader {
+        staging: gpu.stream(TRAYS * TRAY, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+        runners
+        busy: [false; 2]
+        turn: 0
+        used: 0
+        opened: []
+        copies: []
+        pours: []
+        closed: []
+    }
+}
+
+fn Loader.release(move loader: Loader, gpu: Gpu) needs { Live } {
+    if loader.busy.any({ b => b }) { let _ = gpu.idle() }
+    let Loader { staging, runners, .. } = loader
+    runners.drain_with() { move runner => runner.release(gpu) }
+    staging.release(gpu)
+}
+
+fn Loader.settle(mut loader: Loader, gpu: Gpu, tray: u64) needs { Live } fails { aion.vk.Refused } {
+    if !loader.busy[tray] { return }
+    gpu.wait(loader.runners.view_linear()[tray].done)?
+    loader.busy[tray] = false
+}
+
+fn Loader.send(mut loader: Loader, mut gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+    let work = gpu.record(loader.runners.view_linear()[loader.turn].raw)?
+    for (image, levels) in loader.opened { work.barrier(image, mips(aion.vk.ImageAspectFlags.COLOR, 0, levels), FRESH, FILL) }
+    for (image, copy) in loader.copies { work.raw.copy_buffer_to_image(loader.staging.raw, image, FILL.layout, [copy]) }
+    for (buffer, copy) in loader.pours { work.raw.copy_buffer(loader.staging.raw, buffer, [copy]) }
+    for (image, levels) in loader.closed { work.barrier(image, mips(aion.vk.ImageAspectFlags.COLOR, 0, levels), FILL, SAMPLED) }
+    if loader.pours.len() > 0 {
+        work.settle(
+            aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.TRANSFER),
+            aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ.with(aion.vk.AccessFlags.INDEX_READ).with(aion.vk.AccessFlags.TRANSFER_READ),
+        )
+    }
+    gpu.submit(work.finish()?, [], loader.runners.view_linear()[loader.turn].done)?
+    loader.busy[loader.turn] = true
+    loader.opened.clear()
+    loader.copies.clear()
+    loader.pours.clear()
+    loader.closed.clear()
+    loader.turn = (loader.turn + 1) % TRAYS
+    loader.used = 0
+    loader.settle(gpu, loader.turn)?
+}
+
+fn Loader.finish(mut loader: Loader, mut gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+    loader.send(mut gpu)?
+    for tray in 0..TRAYS { loader.settle(gpu, tray)? }
+}
+
+fn Loader.berth(mut loader: Loader, mut gpu: Gpu, stride: u64, count: u64) -> (u64, u64) needs { Live } fails { aion.vk.Refused } requires stride > 0 && stride <= TRAY {
+    if (TRAY - loader.used) / stride == 0 { loader.send(mut gpu)? }
+    let (at, room) = (loader.turn * TRAY + loader.used, std.num.min(count, (TRAY - loader.used) / stride))
+    loader.used = std.num.min((loader.used + room * stride + APART - 1) / APART * APART, TRAY)
+    (at, room)
+}
+
+fn Loader.pour(
+    mut loader: Loader,
+    mut gpu: Gpu,
+    into: Store,
+    at: u64,
+    stride: u64,
+    count: u64,
+    write: (aion.vk.Address, u64, u64) -> (),
+) needs { Live } fails { aion.vk.Refused } {
+    if into.at is .Some(room) { return write(aion.vk.Address { raw: room.raw + at }, 0, count) }
+    let done: u64 = 0
+    while done < count {
+        let (from, some) = loader.berth(mut gpu, stride, count - done)?
+        write(loader.staging.room(from, some * stride), done, done + some)
+        loader.pours.push((into.buffer.raw, aion.vk.BufferCopy { src_offset: from, dst_offset: at + done * stride, size: some * stride }))
+        done += some
+    }
+}
+
+fn Loader.pour_data(mut loader: Loader, mut gpu: Gpu, into: Store, at: u64, data: aion.scene.Data) needs { Live } fails { aion.vk.Refused } {
+    match data {
+        .U8(v) => loader.pour(mut gpu, into, at, 1, v.len()) { to, a, b => { let _ = aion.vk.Memory.put_bytes(to, v[a..b], size(b - a)) } }?,
+        .F32x2(v) => loader.pour(mut gpu, into, at, 8, v.len()) { to, a, b => { let _ = Upload.pairs(to, v[a..b], size((b - a) * 8)) } }?,
+        .F32x3(v) => loader.pour(mut gpu, into, at, 12, v.len()) { to, a, b => { let _ = Upload.triples(to, v[a..b], size((b - a) * 12)) } }?,
+        .F32x4(v) => loader.pour(mut gpu, into, at, 16, v.len()) { to, a, b => { let _ = Upload.rows(to, v[a..b], size((b - a) * 16)) } }?,
+        .U8x4(v) => loader.pour(mut gpu, into, at, 4, v.len()) { to, a, b => { let _ = Upload.colors(to, v[a..b], size((b - a) * 4)) } }?,
+    }
+}
+
+fn Loader.pour_words(mut loader: Loader, mut gpu: Gpu, into: Store, at: u64, words: [u32]) needs { Live } fails { aion.vk.Refused } {
+    loader.pour(mut gpu, into, at, 4, words.len()) { to, a, b => { let _ = aion.vk.Memory.put_words(to, words[a..b], size((b - a) * 4)) } }?
+}
+
+fn Loader.put(
+    mut loader: Loader,
+    mut gpu: Gpu,
+    image: aion.vk.Image,
+    side: aion.vk.Extent2D,
+    paper: Paper,
+    strip: aion.scene.texture.Strip,
+) needs { Live } fails { aion.vk.Refused } {
+    let (wide, tall) = paper.line(side.width)
+    let (done, rows) = (0u64, strip.texels.len() / wide)
+    while done < rows {
+        let (from, some) = loader.berth(mut gpu, wide, rows - done)?
+        let _ = aion.vk.Memory.put_bytes(loader.staging.room(from, some * wide), strip.texels[done * wide..(done + some) * wide], size(some * wide))
+        let row = strip.row + done.to_u32() * tall
+        loader.copies.push((image, aion.vk.BufferImageCopy {
+            buffer_offset: from
+            image_offset: aion.vk.Offset3D { y: row.to_i32() }
+            ..whole(aion.vk.Extent2D { width: side.width, height: std.num.min(some.to_u32() * tall, side.height - row) }, strip.level)
+        }))
+        done += some
+    }
+}
+
+fn Gpu.paper(gpu: Gpu, picture: aion.scene.texture.Picture, plain: Paper) -> Paper {
+    if picture.packed && gpu.limits.blocks { PACKED } else { plain }
+}
+
+fn Loader.picture(
+    mut loader: Loader,
+    mut gpu: Gpu,
+    picture: aion.scene.texture.Picture,
+    paper: Paper,
+    ready: std.sync.Channel<aion.scene.texture.Delivery>,
+) -> Image needs { Live } fails { aion.vk.Refused, Error } {
+    let extent = aion.vk.Extent2D { width: picture.size.0, height: picture.size.1 }
+    let levels = paper.levels(picture.size)
+    let make = if picture.levels < levels { halved(gpu.picture(paper.format), levels, paper) } else {
+        Make { format: paper.format, usage: TEXTURE, levels, channels: paper.channels }
+    }
+    let image = gpu.image(extent, make)?
+    errdefer image.release(gpu)
+    loader.opened.push((image.raw, picture.levels))
+    while (aion.scene.texture.strip(ready) catch { problem => fail Error.asset(problem) }) is .Some(strip) {
+        let side = shrunk(extent, strip.level)
+        loader.put(mut gpu, image.raw, side, paper, if picture.packed && !gpu.limits.blocks { opened(strip, side) } else { strip })?
+    }
+    loader.closed.push((image.raw, picture.levels))
+    image
+}
+
+fn opened(strip: aion.scene.texture.Strip, side: aion.vk.Extent2D) -> aion.scene.texture.Strip {
+    let rows = std.num.min((strip.texels.len() / aion.scene.texture.block_row(side.width)).to_u32() * 4, side.height - strip.row)
+    aion.scene.texture.Strip { level: strip.level, row: strip.row, texels: aion.scene.texture.unpacked(strip.texels, (side.width, rows)) }
+}
