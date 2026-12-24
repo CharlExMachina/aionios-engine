@@ -26,16 +26,16 @@ The page asks for extended output when the media query `(dynamic-range: high)` m
 | The canvas cannot become float at frame size | Float canvas allocation failed |
 | A copy fails or the device is lost while playing | The browser's own words, or `display device lost` |
 
-Every refusal draws the same frame again in plain colour in the same callback, destroys the device and gives the WebGL canvas its RGBA8 storage back.
+Every refusal makes the frame again for a plain display in the same callback, with `Viewport.hdr` false, destroys the device and gives the WebGL canvas its RGBA8 storage back.
 
 A canvas that accepts `srgb-linear` gets linear values. One that only accepts `srgb` gets the transfer function in the shader. Both are entry points of [aion.shaders.display](../pkg/shaders/display.blood).
 
 ## A frame
 
 1. The WebGL canvas becomes [floating point](https://registry.khronos.org/webgl/specs/latest/1.0/) at the frame's size, in linear sRGB.
-2. The scene is drawn with the linear fragment shaders.
+2. The scene is drawn with the linear fragment shaders. [A look](Look.md) has one set of shaders. The game reads `Viewport.hdr` and leaves light above white in its last picture, and the page puts that picture on the canvas without a limit.
 3. The canvas is [copied into a texture](https://www.w3.org/TR/webgpu/#dom-gpuqueue-copyexternalimagetotexture) in the same callback, because a drawing buffer that is not preserved can clear before the next one.
-4. One WebGPU pass writes the second canvas.
+4. One WebGPU pass writes the second canvas. It bends light above white toward 1,000 cd/m² at a white of 203. The Mac's window has the same curve and ends it at the range of its display, which a page cannot read.
 
 The page asks for the next frame only after the queue reports that this one is done.
 

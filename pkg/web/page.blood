@@ -1,6 +1,7 @@
 namespace aion.web
 
 priv const INDEX_BITS: u32 = 12
+priv const LEAST_WORDS: (f64, f64) = (640.0, 340.0)
 priv const UNREAD: str = "The saved VSync setting could not be read. Changes apply to this session."
 priv const UNSAVED: str = "VSync changed for this session. The browser could not save it."
 
@@ -20,6 +21,9 @@ pub struct Page<P> {
     priv pad_line: str
     priv samples: Vec<aion.scene.Sample>
     priv sound: Sound
+    priv touched: Option<Touch>
+    priv own_words: bool
+    priv drawn_words: bool
     priv output: Output
     priv renderer: Renderer
     priv load: u32
@@ -37,6 +41,7 @@ pub struct Page<P> {
     priv ticket: Option<f64>
     priv range: aion.wasm.Ref
     priv label: Option<Label>
+    priv gauge: Option<Gauge>
     priv texture_limit: f64
     priv buffer_limit: f64
     priv begun: bool
@@ -68,18 +73,24 @@ struct Outside {
     buffer_limit: f64
 }
 
-fn Outside.open(app: str) -> Outside needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+struct Graphics { dom: Dom, gl: Gl }
+
+fn Graphics.open() -> Graphics needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let dom = Dom.open()?
     let canvas = dom.at(.World)
     for (event, topic) in [("webglcontextlost", Topic.Lost), ("webglcontextrestored", Topic.Restored)] {
         let _ = canvas.call(.addEventListener, [text(event), .Of(listen(topic, 0))])?
     }
-    let options = aion.wasm.record([(.alpha, flag(true)), (.premultipliedAlpha, flag(false)), (.antialias, flag(true))])?
+    let options = aion.wasm.record([(.alpha, flag(true)), (.premultipliedAlpha, flag(false)), (.antialias, flag(false)), (.depth, flag(false))])?
     let context = canvas.call(.getContext, [.Word(.webgl2), .Of(options)])?
     if context.is_none() {
         fail aion.wasm.thrown("WebGL 2 is required. Check browser graphics acceleration or try another browser.")
     }
-    let gl = Gl { context: keep(context) }
+    Graphics { dom, gl: Gl { context: keep(context) } }
+}
+
+fn Outside.open(app: str, move graphics: Graphics) -> Outside needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let Graphics { dom, gl } = graphics
     let (storage, vsync) = saved_vsync(app)
     Outside {
         gl,
@@ -111,6 +122,9 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         pad_line: "",
         samples: [],
         sound,
+        touched: .None,
+        own_words: false,
+        drawn_words: false,
         output: Output.new(gl),
         renderer: Renderer.new(gl),
         load: 0,
@@ -137,6 +151,7 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         ticket: .None,
         range,
         label: .None,
+        gauge: .None,
         texture_limit,
         buffer_limit,
         begun: false,
@@ -208,19 +223,31 @@ pub fn Page.stop<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails 
 fn Page.load<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.unload()?
     if p.gl.is_lost()? { return }
-    p.waiting = hand_over(p.player, mut p.renderer, p.load)?
+    let (pictures, own_words) = hand_over(p.player, mut p.renderer, p.load)?
+    p.waiting = pictures
+    p.own_words = own_words
     if p.waiting == 0 { p.arrived()? }
 }
 
-fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, load: u32) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let pictures: u64 = 0
+fn Page.place_words<P: ?Discard>(mut p: Page<P>, drawn: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    p.drawn_words = drawn
+    p.dom.at(.Game).get(.dataset)?.set(.words, text(if drawn { "game" } else { "page" }))?
+    let tools = aion.wasm.Arg.Of(p.dom.at(.Tools))
+    let _ = if drawn { p.dom.at(.Delivery).call(.after, [tools])? } else { p.dom.at(.Hud).call(.append, [tools])? }
+    on(p.dom.at(.World), .onpointerdown, .Down, 0)?
+    on(p.dom.at(.World), .onpointerup, .Up, 0)?
+}
+
+fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, load: u32) -> (u64, bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (pictures, own_words) = (0u64, false)
     let failure: Option<aion.wasm.Thrown> = .None
     aion.scene.Player.assets(player) { assets =>
         pictures = assets.textures.len()
+        own_words = assets.own_words
         if (try send_assets(mut r, assets, load)) is .Err(problem) { failure = .Some(problem) }
     }
     if failure is .Some(problem) { fail problem }
-    pictures
+    (pictures, own_words)
 }
 
 fn send_assets(mut r: Renderer, assets: aion.scene.Assets, load: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -417,8 +444,10 @@ fn Page.look<P: ?Discard + aion.scene.Player>(mut p: Page<P>, at: Option<u64>) n
 fn Page.resize<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let stage = p.dom.at(.Stage)
     let (width, height) = (stage.number(.clientWidth)?, stage.number(.clientHeight)?)
+    let drawn = p.own_words && width >= LEAST_WORDS.0 && height >= LEAST_WORDS.1
+    if drawn != p.drawn_words { p.place_words(drawn)? }
     let hud = p.dom.at(.Hud)
-    let below = hud.number(.offsetTop)? + hud.number(.offsetHeight)?
+    let below = if drawn { 0.0 } else { hud.number(.offsetTop)? + hud.number(.offsetHeight)? }
     p.view = fitted(width, height, below, aion.wasm.GLOBAL.number(.devicePixelRatio)?, p.reduced, p.buffer_limit)
     if !p.begun { return }
     p.look(.None)?
@@ -461,6 +490,8 @@ fn Page.consult<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wa
     let .Some(active) = p.driver.status().active else { return }
     let report = active.capabilities.clone()
     report.record(shown.capability())
+    report.record(p.gl.sharpness()?)
+    if p.gauge is .Some(gauge) { report.record(gauge.answer.clone()) }
     report.brightness = shown.brightness()
     let answers = p.wishes.answered(move report)
     if p.heard == 0 {

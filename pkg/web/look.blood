@@ -1,0 +1,282 @@
+namespace aion.web
+
+const STEP: u64 = 16
+const NO_LIMIT: f32 = 1e30
+
+@derive(Copy)
+struct Piece { from: aion.scene.From, lens: aion.wasm.Ref }
+
+struct Brush {
+    pass: u64
+    vertex: str
+    fragment: str
+    program: Program
+    array: aion.wasm.Ref
+    blocks: Vec<(str, u32)>
+    names: Vec<str>
+    art: Vec<Piece>
+    rules: Rules
+}
+
+struct Lenses { kinds: Vec<(aion.scene.Wrap, u32)>, made: Vec<aion.wasm.Ref> }
+
+@derive(Copy)
+struct Stream { buffer: aion.wasm.Ref, stride: f64 }
+
+@derive(Copy)
+struct Sheet { image: aion.wasm.Ref, size: (u32, u32), shrinks: bool }
+
+@derive(Copy)
+struct Place { at: u32, rows: u32 }
+
+struct Look {
+    outline: aion.scene.Outline
+    passes: Vec<aion.scene.Pass>
+    pictures: Vec<aion.scene.Picture>
+    brushes: Vec<Brush>
+    streams: Vec<Stream>
+    nets: Vec<f64>
+    sheets: Vec<Sheet>
+    uniforms: aion.wasm.Ref
+    params: aion.wasm.Ref
+    places: Vec<Place>
+    rows: Vec<[f32; 4]>
+}
+
+fn packed(data: aion.scene.Data) -> aion.wasm.Block from { data } {
+    match data {
+        .U8(v) => .Bytes(v),
+        .F32x2(v) => .Pairs(v),
+        .F32x3(v) => .Triples(v),
+        .F32x4(v) => .Rows(v),
+        .U8x4(v) => .Quads(v),
+    }
+}
+
+fn Stock.streams(mut s: Stock, look: aion.scene.Look) -> Vec<Stream> needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let made: Vec<Stream> = []
+    for each in look.streams {
+        let buffer = s.filled(ARRAY_BUFFER, packed(each.data), if each.live { DYNAMIC_DRAW } else { STATIC_DRAW })?
+        made.push(Stream { buffer, stride: (each.words() * 4).to_f64() })
+    }
+    made
+}
+
+fn Stock.nets(mut s: Stock, nets: [[u32]]) -> (aion.wasm.Ref, Vec<f64>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let buffer = s.buffer()?
+    let places: Vec<f64> = []
+    let bytes = 0.0
+    for net in nets {
+        places.push(bytes)
+        bytes += net.len().to_f64() * 4.0
+    }
+    s.gl.do(.bindVertexArray, [.Of(aion.wasm.NOTHING)])?
+    s.gl.do(.bindBuffer, [.Num(ELEMENT_ARRAY_BUFFER), .Of(buffer)])?
+    s.gl.do(.bufferData, [.Num(ELEMENT_ARRAY_BUFFER), .Num(bytes), .Num(STATIC_DRAW)])?
+    for i in 0..nets.len() {
+        s.gl.do(.bufferSubData, [.Num(ELEMENT_ARRAY_BUFFER), .Num(places[i]), .Of(aion.wasm.Browser.bytes(.Words(nets[i])))])?
+    }
+    (buffer, places)
+}
+
+fn Stock.sheet(mut s: Stock, sheet: aion.scene.Sheet) -> Sheet needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let shrinks = sheet.texels is .Color(_)
+    let size = (sheet.width, sheet.height)
+    let made = Sheet { image: s.sized(if shrinks { levels(size) } else { 1 }, if shrinks { RGBA8 } else { R8 }, size)?, size, shrinks }
+    made.fill(mut s, sheet.bytes())?
+    made
+}
+
+fn Sheet.fill(s: Sheet, mut stock: Stock, texels: [u8]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (width, height) = (s.size.0.to_f64(), s.size.1.to_f64())
+    let format = if s.shrinks { RGBA } else { RED }
+    let data = aion.wasm.Browser.bytes(.Bytes(texels))
+    stock.gl.do(.texSubImage2D, [
+        .Num(TEXTURE_2D), .Num(0.0), .Num(0.0), .Num(0.0), .Num(width), .Num(height), .Num(format), .Num(UNSIGNED_BYTE), .Of(data),
+    ])?
+    if s.shrinks { stock.refresh(s.image, s.size) }
+}
+
+fn Stock.weave(mut s: Stock, paint: aion.scene.Paint, look: aion.scene.Look, streams: [Stream], net: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let array = s.array()?
+    let slot = 0.0
+    for each in paint.lanes {
+        let stream = streams[each.stream.to_u64()]
+        let lanes: Vec<Lane> = []
+        let offset = 0.0
+        for cell in look.streams[each.stream.to_u64()].cells {
+            let bytes = cell is .U8x4
+            lanes.push(Lane { slot, size: if bytes { 4.0 } else { cell.words().to_f64() }, offset, bytes })
+            offset += cell.words().to_f64() * 4.0
+            slot += 1.0
+        }
+        s.gl.lanes(stream.buffer, stream.stride, lanes)?
+    }
+    s.gl.do(.bindBuffer, [.Num(ELEMENT_ARRAY_BUFFER), .Of(net)])?
+    array
+}
+
+fn Lenses.find(mut l: Lenses, mut stock: Stock, wanted: aion.scene.Sampler) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let kind = (wanted.wrap, wanted.sharpness)
+    if l.kinds.find_index({ k => k == kind }) is .Some(i) { return l.made[i] }
+    let made = stock.lens(wanted)?
+    l.kinds.push(kind)
+    l.made.push(made)
+    made
+}
+
+fn Brush.new(mut stock: Stock, mut lenses: Lenses, paint: aion.scene.Paint) -> Brush needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let art: Vec<Piece> = []
+    for each in paint.art {
+        art.push(Piece { from: each.from, lens: match each.sampler {
+            .Some(wanted) => lenses.find(mut stock, wanted)?,
+            .None => aion.wasm.NOTHING,
+        } })
+    }
+    Brush {
+        pass: paint.pass.to_u64()
+        vertex: "${paint.shaders}.${paint.vertex}"
+        fragment: "${paint.shaders}.${paint.fragment}"
+        program: .Absent
+        array: aion.wasm.NOTHING
+        blocks: [("${block.name}_block", block.rows) for block in paint.blocks]
+        names: ["${each.name}_" for each in paint.art]
+        art
+        rules: Rules { depth: paint.depth, cull: paint.cull_back, blend: if paint.blend { .Premultiplied } else { .Off } }
+    }
+}
+
+fn Look.new(mut stock: Stock, look: aion.scene.Look, textures: u64) -> Look needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let outline = look.outline(textures) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    let gl = stock.gl
+    if gl.plain()? is .Some(reason) { fail aion.wasm.thrown(reason) }
+    gl.do(.pixelStorei, [.Num(UNPACK_ALIGNMENT), .Num(1.0)])?
+    gl.do(.depthFunc, [.Num(LESS_OR_EQUAL)])?
+    gl.do(.frontFace, [.Num(CLOCKWISE)])?
+    let lenses = Lenses { kinds: [], made: [] }
+    let brushes = [Brush.new(mut stock, mut lenses, paint)? for paint in look.paints]
+    let streams = stock.streams(look)?
+    let (net, nets) = stock.nets(look.nets)?
+    for i in 0..brushes.len() { brushes[i].array = stock.weave(look.paints[i], look, streams, net)? }
+    let sheets = [stock.sheet(sheet)? for sheet in look.sheets]
+    let overlay: u32 = if look.passes.any({ pass => pass.into is .Overlay }) { 2 } else { 0 }
+    let numbers: [u32; 68] = [0; 68]
+    numbers[2] = overlay
+    numbers[64] = 1
+    numbers[65] = NO_LIMIT.to_bits()
+    numbers[66] = overlay
+    Look {
+        outline
+        passes: look.passes.clone()
+        pictures: look.pictures.clone()
+        brushes
+        streams
+        nets
+        sheets
+        uniforms: stock.buffer()?
+        params: stock.filled(UNIFORM_BUFFER, .Words(numbers), STATIC_DRAW)?
+        places: []
+        rows: []
+    }
+}
+
+fn Look.forget(l: Look) needs { aion.wasm.Browser } { for brush in l.brushes { if brush.program is .Linking(link) { link.forget() } } }
+
+fn Look.is_linked(l: Look, gl: Gl) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for brush in l.brushes { if brush.program is .Linking(link) && !gl.is_linked(link)? { return false } }
+    true
+}
+
+fn Look.link(mut l: Look, mut stock: Stock) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for brush in mut l.brushes {
+        if brush.program is .Absent { brush.program = .Linking(stock.program(.GlslPicture, brush.vertex, brush.fragment)?) }
+    }
+}
+
+fn Look.finish(mut l: Look, gl: Gl, mut state: State) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for i in 0..l.brushes.len() {
+        let .Linking(link) = l.brushes[i].program else { continue }
+        if !gl.finish(link)? { return false }
+        for k in 0..l.brushes[i].blocks.len() {
+            let (name, rows) = l.brushes[i].blocks[k]
+            gl.bind_block(link.program, name, k, rows * 16)?
+        }
+        state.run(gl, link.program)?
+        for k in 0..l.brushes[i].names.len() { gl.bind_image(link.program, l.brushes[i].names[k], k)? }
+        link.forget()
+        l.brushes[i].program = .Linked(link.program)
+    }
+    true
+}
+
+fn Look.place(mut l: Look, frame: aion.scene.Frame) {
+    l.places.clear()
+    for _ in frame.rows { l.places.push(Place { at: 0, rows: 0 }) }
+    l.rows.clear()
+    for draw in frame.draws {
+        let blocks = l.brushes[draw.paint.to_u64()].blocks
+        for k in 0..draw.blocks.count {
+            let first = frame.blocks[draw.blocks.start + k].to_u64()
+            let (_, rows) = blocks[k]
+            if l.places[first].rows >= rows { continue }
+            l.places[first] = Place { at: l.rows.len().to_u32(), rows }
+            for i in 0..rows.to_u64() { l.rows.push(frame.rows[first + i]) }
+            while l.rows.len() % STEP != 0 { l.rows.push([0.0; 4]) }
+        }
+    }
+}
+
+fn Look.write(mut l: Look, mut stock: Stock, mut state: State, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let gl = stock.gl
+    l.outline.check(frame) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    for feed in frame.feeds {
+        let stream = l.streams[feed.stream.to_u64()]
+        gl.do(.bindBuffer, [.Num(ARRAY_BUFFER), .Of(stream.buffer)])?
+        let words = aion.wasm.Browser.bytes(.Words(feed.words.of(frame.words)))
+        gl.do(.bufferSubData, [.Num(ARRAY_BUFFER), .Num(feed.first.to_f64() * stream.stride), .Of(words)])?
+    }
+    for repaint in frame.repaints {
+        let sheet = l.sheets[repaint.sheet.to_u64()]
+        state.edit(gl, sheet.image)?
+        sheet.fill(mut stock, repaint.texels.of(frame.texels))?
+    }
+    l.place(frame)
+    if !l.rows.is_empty() { gl.store(l.uniforms, UNIFORM_BUFFER, .Rows(l.rows), STREAM_DRAW)? }
+}
+
+fn Look.paint(
+    l: Look,
+    gl: Gl,
+    mut state: State,
+    easel: Easel,
+    textures: [aion.wasm.Ref],
+    frame: aion.scene.Frame,
+    draw: aion.scene.Draw,
+) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let brush = l.brushes[draw.paint.to_u64()]
+    let .Linked(program) = brush.program else { return }
+    state.run(gl, program)?
+    state.read(gl, brush.array)?
+    state.rules(gl, brush.rules)?
+    for unit in 0..brush.art.len() {
+        let piece = brush.art[unit]
+        state.image(gl, unit, match piece.from {
+            .Texture(i) => textures[i.to_u64()],
+            .Sheet(i) => l.sheets[i.to_u64()].image,
+            .Picture(i) => easel.pictures[i.to_u64()],
+        })?
+        state.lens(gl, unit, piece.lens)?
+    }
+    for k in 0..brush.blocks.len() {
+        let (_, rows) = brush.blocks[k]
+        let place = l.places[frame.blocks[draw.blocks.start + k].to_u64()]
+        state.range(gl, k, Range { buffer: l.uniforms, at: place.at.to_f64() * 16.0, bytes: rows.to_f64() * 16.0 })?
+    }
+    match draw.part {
+        .Loose { first, count } => gl.do(.drawArrays, [.Num(TRIANGLES), .Num(first.to_f64()), .Num(count.to_f64())])?,
+        .Net { net, first, count } => {
+            let at = l.nets[net.to_u64()] + first.to_f64() * 4.0
+            gl.do(.drawElements, [.Num(TRIANGLES), .Num(count.to_f64()), .Num(UNSIGNED_INT), .Num(at)])?
+        }
+    }
+}

@@ -5,9 +5,11 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | System | Draws a look |
 | --- | --- |
 | macOS and Linux, in the window, in stills and in movies | Yes |
-| Browser | Not yet. `Assets.plain` refuses it with a reason when the scene opens |
+| Browser | Yes, where WebGL 2 has what a look needs. Elsewhere the page says why and shows the plain scene |
 
-A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. A renderer answers through `aion.player.screen.Renderer.plain()`, and `System.looks` in [aion.game.build](../pkg/game-build/program.blood) says for which system a build translates them.
+A browser needs half-float colour targets, four samples in them and pictures of 4,096 pixels a side. [The page](WebPlayer.md#a-page) asks for these before it fetches the art, so it never loads the files of a look that it cannot draw. A browser without an anisotropic filter draws the look with a softer ground and says so.
+
+A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. `System.draws` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
 
 ## What a look holds
 
@@ -43,14 +45,14 @@ A scene with a look has no models and no sprites behind it. Sprites in front, su
 
 ## What fits everywhere
 
-A look has to stay within what every graphics card promises. A larger one does not open on Linux, and the error names the part and the limit.
+A look has to stay within what every graphics card and every browser with WebGL 2 promises. A larger one opens on no system, so a look that works on one works on all.
 
 | Part | Most |
 | --- | --- |
+| A side of a sheet or a fixed picture | 4,096 texels |
 | Different picture slots in all paints | 16 |
 | Different block slots in all paints | 8 |
-| One block | 1,024 rows, which are 16 KiB |
-| Streams in one paint | 16 |
+| One block | 1,024 rows of four numbers, which are 16 KiB |
 | Cells of all streams in one paint | 16 |
 
 The first block of a shader, up to 8 rows, is the cheapest to change between draws. Put what differs from object to object there.
@@ -61,6 +63,8 @@ The first block of a shader, up to 8 rows, is the cheapest to change between dra
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - An opaque paint of a smooth pass returns an alpha of 1 or more. Stills and movies mix edges inside a mesh by [alpha coverage](Metal.md#pictures-that-repeat), so that one frame gives the same bytes twice. A shader that keeps a distance in alpha scales it until it is at least 1.
 - Every picture has its first row at the top.
+- A picture without a sampler in the paint is only read with `read`, never sampled.
+- `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGL and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
 - Read a picture with `sample` before a branch that depends on the pixel, not inside it. A graphics card finds the right mip level from the neighbouring pixels, and where only some of them take the branch the level is undefined: one card draws what you meant and another draws dots. `sample_level` and `read` work anywhere.
 - `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
 
@@ -72,7 +76,7 @@ The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud
 
 | Field | Says |
 | --- | --- |
-| `words` | False when a still or movie wants no words |
+| `words` | False when a still or movie wants no words, and on a page [too small for them](WebPlayer.md#input) |
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |
 | `audible`, `hdr` | How the sound and bright display switches stand |

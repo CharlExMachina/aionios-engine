@@ -75,7 +75,7 @@ A control with a role is a key that the player answers itself:
 | `Sound` | Turns the sound off and on, and tries the speakers again if there were none. The hint, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
 | `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
 
-The page has its own switches for sound and bright display.
+The page has its own switches for sound and bright display. The keys of these two roles work them, and the hint or `Viewport.notice` says the same words as in a window.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
@@ -199,6 +199,27 @@ The smaller levels of a texture hold the average of the texels they cover, round
 ### What a window does each turn
 
 A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+
+### Typed text
+
+`aion.scene.Input.Text` holds the characters that a key typed, by the layout of the person's keyboard. `Key` stays what it is: the place on the keyboard, for controls. A scene gets text only when its bindings accept it, so a game without a text field changes nothing:
+
+```blood
+fn accepts(_b: Self, input: aion.scene.Input) -> bool {
+    match input {
+        .Text(_) => true,
+        other => is_mine(other),
+    }
+}
+```
+
+The text comes right after the press that typed it. A held key types again without a new press, at the rate of the system. Keys that write nothing, such as Return, Escape or a letter with Control or Command, give no text, and neither does a key that the player uses itself, such as the one for the sound. While play is paused the text is dropped.
+
+| | Where the text comes from | A dead key |
+| --- | --- | --- |
+| macOS | `NSEvent.characters`, so Option gives the letter that the keyboard has there | Types nothing, and the next letter has no accent |
+| Linux | [`libxkbcommon`](Vulkan.md#typed-text) with the desktop's keymap | Types nothing, and the next letter has the accent |
+| Browser | [`KeyboardEvent.key`](WebPlayer.md#input) | Types nothing, and the browser decides about the next letter |
 
 ### Controllers
 
