@@ -45,7 +45,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
-`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. Integer fields are always flat. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
+`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
 ## Types and words
 
@@ -55,6 +55,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | `float3`, `float4` | `simd<f32, 4>`. The translator tracks which one a value is and refuses a mix |
 | `packed_float3`, `uchar4` in a buffer | `[f32; 3]`, `[u8; 4]`, read with `shade.unpack3` and `shade.unpack_bytes` |
 | `float3x3`, `float4x4` | `shade.Mat3`, `shade.Mat4` |
+| `half`, `half2`, `half3`, `half4` | `shade.soft1(v)`, `shade.soft2(v)`, `shade.soft(v)` |
 
 Operators and the methods Blood gives numbers and vectors keep their form, such as `x.max(0.0)` and `v.clamp(0.0, 1.0)`. Everything else is a function in `shade`, because a fetched package cannot add methods to a vector. A name that ends in 1 or 2 takes one or two lanes, such as `shade.mix1` and `shade.dot2`. The plain name takes three.
 
@@ -63,6 +64,20 @@ A `shade.Relief` is a picture of depths, such as a shadow map. `relief.lit(neare
 `v.lane(0)` reads a lane and `shade.xy(v)` picks several. `shade.with_w(v, 1.0)` turns three lanes into four. A lane cannot be assigned, so build a new vector.
 
 The host fills the same `@repr(C)` struct the shader reads. The Metal library asserts each size, and WebGL and Vulkan refuse a uniform struct whose fields would move.
+
+## Values with 16 bits
+
+`shade.soft` says that 16 bits are enough for a value. Metal then computes with `half`, which takes half the registers. The other targets and the CPU keep 32 bits, so a shader may not depend on the rounding.
+
+```blood
+let n = shade.normalize(shade.unpack3(v.normal))
+let base = shade.soft(shade.xyz(art.sample(linear, v.uv)))
+let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
+```
+
+- A soft value stays soft through operators, words and function calls, as long as everything it meets is soft or a constant.
+- Where it meets a value with 32 bits, the result has 32 bits. A soft local takes such a result only through another `shade.soft`, and the translator names the line that forgets it.
+- `soft` holds colours, normals and factors up to about 100. Places in the world, texture coordinates and distances need 32 bits.
 
 ## Rules
 
@@ -87,7 +102,7 @@ The host fills the same `@repr(C)` struct the shader reads. The Metal library as
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
 - Development and tests provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
-- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. Its package needs only `aion.shade`, with no capabilities.
+- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. The words of a SPIR-V shader are a constant table there, which a program carries as data: 146 KB for the 37 shaders of Whisker Crackers. A list inside the function would be code that stores one word after the other, 2.5 MB of it. Its package needs only `aion.shade`, with no capabilities.
 
 ```sh
 blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
