@@ -296,6 +296,20 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 - A shadow has a hard edge, because a pixel reads its map once and not nine times.
 - The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
 
+A browser without a chip also [lights each pixel once](WebPlayer.md#light-once-for-each-pixel). [once.blood](../pkg/world/shaders/once.blood) keeps 16 bytes of the surface for it, and [light.blood](../pkg/world/shaders/light.blood) gives the light, so both ways have the same formulas. The 16 bytes hold these values:
+
+| Value | Bits |
+| --- | --- |
+| Normal | 24 |
+| Colour, with its picture | 24 |
+| Row in the table of all kinds of `Stuff` | 10 |
+| How much the surface curves within the pixel, and how round it is | 10 and 7 |
+| How deep its flat triangle lies under the round shape | 7 |
+| Depth | 32 |
+| Free | 5 |
+
+A new word of `Stuff` needs none of these bits, because the light finds it in the table. A new value that differs from pixel to pixel has the 5 free bits. A form that needs more is drawn without `once`: `lit` in [look.blood](../pkg/world/look.blood) leaves it out, as it does for a form with [a shader of its own](#a-shader-of-your-own). Such a form is lit where it is drawn, against the same depths, and the picture stays right. The table holds the kinds of the first 64 forms that a picture draws. A form after them is drawn like one with a shader of its own. [Models that the chip moves](#models-that-the-chip-moves) take part.
+
 ## What it costs
 
 Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display. The numbers are those of an M4 Max. The Radeon RX 7900 XTX is the one in [the Linux computer](Vulkan.md#measurement).

@@ -98,7 +98,7 @@ fn fifth(x: f32) -> f32 { if shade.is_bare() { x * x * (x * x) * x } else { x.po
 
 It is a constant, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
 
-SwiftShader, which draws for Chromium there, runs both sides of every other `if` and throws one result away. It does skip a loop that has no turn left. So work that only some pixels need, such as reading the right one of seven shadow maps, costs least inside a loop.
+SwiftShader, which draws for Chromium there, runs both sides of every other `if` and throws one result away. It works out what stands behind a `return` too, and all of a pixel that a nearer surface hides. A loop runs at least once and ends early only after that. So on such a computer a shader costs its whole length for each surface over each pixel, and only [light that waits for the finished picture](Look.md#light-once-for-each-pixel) saves work.
 
 ## Rules
 

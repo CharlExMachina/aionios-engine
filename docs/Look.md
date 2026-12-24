@@ -88,6 +88,23 @@ out.draw(CROWD, [air], .Played { mesh: DANCER, chosen })
 
 An actor is written once, however many draws show it. A movie blends actors by their position in the list, so `choose` needs no mark.
 
+### Light once for each pixel
+
+Without a graphics chip the processor works out every surface that lies over a pixel, also the ones that a nearer one hides. A paint with a `body` can therefore split its fragment function in two halves in a second shader file, and names it in `once`:
+
+```blood
+once: .Some(aion.scene.Once { shaders: "aion.world.once", varies: STUFF, rows: 1024, reads: 2 })
+```
+
+| Function in the file | Does |
+| --- | --- |
+| `surface_fragment` | Takes what the vertex function of the paint returns, and writes what the light has to know about the surface into four floats of 32 bits. The fourth is never 0 |
+| One with the name of the paint's `fragment` | Takes the `position` of a pixel and gives its light. It reads the four floats with `read` from the picture in the slot of `From.Mesh`. Where they are 0 there is no surface, and it returns the `clear` colour of the pass |
+
+Both see the blocks and the other pictures of the paint, except for one block. `varies` is the slot of the block that differs from model to model, such as a table of materials. The light sees that block for all models at once, as the parameter `every` with `rows` rows. `surface_fragment` gets the parameter `turn` in its place: one row, whose first number says at which row of `every` the block of its model begins. The light reads the first `reads` blocks of the paint. A block behind them belongs to the vertex function, such as the numbers of [a mover](World.md#models-that-the-chip-moves), and may differ from draw to draw.
+
+[The browser uses the halves without a chip](WebPlayer.md#light-once-for-each-pixel). Everything else draws the paint with its own `fragment`, and a build for macOS or Linux leaves out the file, which it knows by a namespace that ends in `.once`. A paint with `once` tests depth, does not blend and does not write the display.
+
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
 macOS, Linux and the browser draw them. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.

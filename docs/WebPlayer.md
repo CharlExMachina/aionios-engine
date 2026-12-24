@@ -96,7 +96,28 @@ Such a page tells the game two things. `files.is_weak()` is true, so the game ca
 
 The settings window says `Simple picture. This browser draws without a graphics chip` where that is so. Rules, controls and sound stay the same.
 
-With SwiftShader on an Apple M4 Max, in a page of 1308x898, a scene of 73,000 triangles costs 1,270 million instructions a picture. The pixels take about half of that, so a game gains as much from parts that hide each other, drawn from near to far, as from fewer triangles.
+One thread of SwiftShader hands out every triangle, draw and clear, and the others work out the pixels. In a game with many triangles that one thread is busy all the time and the others less than half of it. So fewer corners, fewer copies of a form and fewer shadow maps make such a game faster. A part that another one hides costs as much as one that is seen. On an Apple M4 Max, with a picture of 730x411:
+
+| What a picture draws | Milliseconds |
+| --- | --- |
+| A form with 128,000 corners | 2.4 |
+| 256 boxes, as copies of one form | 3.2 |
+| The same boxes as 256 draws | 2.8 |
+| The same boxes as one list of triangles | 0.3 |
+| A shadow map of 2048x2048 that holds next to nothing | 1.2 |
+| One of 1024x1024 | 0.35 |
+
+### Light once for each pixel
+
+The light of [the standard look](World.md) is long, and SwiftShader would work it out for every surface over a pixel. So the page first draws what each surface is made of, 16 bytes a pixel, and then lights every pixel once in one draw. [once.blood](../pkg/web/once.blood) does it with the two shader halves that [a paint names in `once`](Look.md#light-once-for-each-pixel).
+
+- **What takes part.** The solid models before the first blended draw of a pass that is as large as the screen, when at least 16 draws share the halves. With fewer, two more passes cost more than they save.
+- **What does not.** Glass, a paint with a shader of its own and everything after the first blended draw are drawn as with a chip, afterwards and against the same depths.
+- **When it is off.** With a graphics chip, where nothing changes, with a choice of four samples a pixel or more, and in a browser without `EXT_color_buffer_float`. Every surface is then lit where it is drawn.
+- **Memory.** 20 bytes a pixel, 5.7 MiB for a picture of 730x411. It is ordinary memory on such a computer.
+
+The normal, the colour and the roundness are kept in a few bits each, so a pixel can differ by 2 of 255 from the one that is lit where it is drawn. The last two sheets of the picture also take [a short formula](Shaders.md#a-simple-way-for-a-slow-chip) for the colours of the display, which is less than a quarter of one step away from the exact one.
+
 
 ## When the game stops
 
