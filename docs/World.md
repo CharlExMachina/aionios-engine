@@ -160,6 +160,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `darks`, `middles`, `brights` | A tint for each part of the picture. It changes the colour and keeps the brightness | Opacity 0 |
 | `corners` | The colour laid over the corners of the picture | A little black |
+| `grain` | Fine noise that changes with every picture, as on film, 0 to 1 | 0 |
 
 This is a painted afternoon with lilac shade and a rose horizon:
 
@@ -170,7 +171,7 @@ world.style = aion.world.Style {
 }
 ```
 
-The world has a second set of paints for the words of the light, for `fog_from`, `fog_low` and `fog_high`, and for a `Stuff` with a `light` of its own. The tints and the colour of `corners` have a last pass of their own. A picture that uses none of them is drawn as if they did not exist. Those the first picture needs are ready with it. When a later change needs more, they are made in the background, and the picture shows the change as soon as they are ready.
+The world has a second set of paints for the words of the light, for `fog_from`, `fog_low`, `fog_high` and `beams`, and for a `Stuff` with a `light` of its own. The tints, `grain` and the colour of `corners` have a last pass of their own. A picture that uses none of them is drawn as if they did not exist. Those the first picture needs are ready with it. When a later change needs more, they are made in the background, and the picture shows the change as soon as they are ready.
 
 [aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
