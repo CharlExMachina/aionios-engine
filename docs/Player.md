@@ -210,7 +210,7 @@ One core of an M4 Max packs a block in mode 6 in about 0.05 µs and in mode 1 in
 | Renderer | Packed pictures |
 | --- | --- |
 | Metal | Yes, every Mac with Apple silicon reads them |
-| Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `Picture.plain` unpacks them, and the report for `PackedPictures` says so |
+| Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `Picture.plain` unpacks them to the levels that a small picture of that size has in memory, and the report for `PackedPictures` says so |
 | WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
 
 In seven moments of Whisker Crackers at 2560 by 1440, the packed pictures move a pixel by 0.1 to 0.3 steps of 255 on average. In the moment that differs most, 487 of 3,686,400 pixels move by four steps or more. The largest difference is 10 steps, in one pixel.
