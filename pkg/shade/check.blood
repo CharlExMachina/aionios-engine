@@ -44,9 +44,12 @@ pub struct Unit {
     pub entries: Vec<Entry>
 }
 
+@derive(Copy, Eq)
+pub enum Made { Library, Entry }
+
 priv struct Checker {
     unit: Unit
-    pinned: bool
+    made: Made
     space: str
     locals: Vec<Local>
     marks: Marks
@@ -77,10 +80,10 @@ pub fn Tree.entries(t: Tree, space: str) -> Vec<u64> {
     [i for i in 0..t.fns.len() if t.fns[i].space == space && stage_of(t.fns[i].name) is .Some(_)]
 }
 
-pub fn check(t: Tree, entries: Vec<u64>, pinned: bool) -> Unit fails { Refusal } {
+pub fn check(t: Tree, entries: Vec<u64>, made: Made) -> Unit fails { Refusal } {
     let c = Checker {
         unit: Unit { nested: [], records: [], globals: [], bodies: [], entries: [] }
-        pinned, space: "", locals: [], marks: Marks { first: 0, types: [], senses: [] }, result: .None, active: []
+        made, space: "", locals: [], marks: Marks { first: 0, types: [], senses: [] }, result: .None, active: []
     }
     for decl in entries { c.entry(t, decl)? }
     c.unit
@@ -99,7 +102,7 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
         let role = c.role(t, p, spelled)?
         if !supplies(stage, role) { refuse<()>(p.at, "`${p.name}` does not exist in this stage")? }
         let type = if role == .Built(.Thread) || role == .Built(.Grid) { U2 } else { sealed(spelled, p.writable) }
-        let origin = if role is .Slot(_) | .Fixed { if c.pinned { Origin.Input(inputs.len().to_u32()) } else { Origin.Bound } } else { Origin.Value }
+        let origin = if role is .Slot(_) | .Fixed { if c.made == .Entry { Origin.Input(inputs.len().to_u32()) } else { Origin.Bound } } else { Origin.Value }
         args.push(Local { name: p.name.clone(), type, origin })
         inputs.push(Input { name: p.name.clone(), type, role, at: p.at })
     }
@@ -107,7 +110,7 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
     let result = c.unit.bodies[body].result
     let fits = match stage {
         .Vertex => result == F4 || result is .Record(r) && c.unit.records[r].varying
-        .Fragment => result == F4
+        .Fragment => result.when(false) == F4
         .Kernel => result == .Unit
     }
     if !fits { refuse<()>(f.at, "`${f.name}` gives ${result.show(c.unit)}, which its stage cannot return")? }
@@ -221,7 +224,10 @@ priv fn Checker.record(mut c: Checker, t: Tree, decl: u64) -> u32 fails { Refusa
     }
     let d = t.records[decl]
     let fields: Vec<Member> = []
-    for f in d.fields { fields.push(Member { name: f.name.clone(), type: c.spelled(t, d.space, f.spelled, f.at)?, centroid: f.centroid, flat: f.flat }) }
+    for f in d.fields {
+        let type = c.spelled(t, d.space, f.spelled, f.at)?
+        fields.push(Member { name: f.name.clone(), type: if f.soft { type.when(c.made == .Library) } else { type }, centroid: f.centroid, flat: f.flat })
+    }
     c.unit.records.push(Record { decl, space: d.space.clone(), name: d.name.clone(), varying: d.varying, fixed: d.fixed, fields })
     c.unit.records.len().to_u32() - 1
 }
@@ -300,9 +306,33 @@ priv fn Checker.value(mut c: Checker, t: Tree, e: u64) -> Type fails { Refusal }
     type
 }
 
+pub fn Unit.is_loose(u: Unit, t: Tree, m: Marks, e: u64) -> bool {
+    match t.nodes[e] {
+        .Float(_) => true
+        .Minus(inner) => u.is_loose(t, m, inner)
+        .Binary { left, right, .. } => u.is_loose(t, m, left) && u.is_loose(t, m, right)
+        .Name(_) | .Field { .. } => if m.sense(e) is .Const(k) { u.is_loose(t, u.globals[k].marks, t.consts[u.globals[k].decl].value) } else { false }
+        .Call { base, args, .. } => {
+            let .Word(w) = m.sense(e) else { return false }
+            let bare = if base is .Some(b) { m.type(b) == .Unit || u.is_loose(t, m, b) } else { true }
+            bare && WORDS[w].softens() && args.all({ a => u.is_loose(t, m, a) })
+        }
+        _ => false
+    }
+}
+
+pub fn Unit.is_soft(u: Unit, t: Tree, m: Marks, meeting: Vec<u64>) -> bool {
+    meeting.any({ e => m.type(e).is_soft() }) && meeting.all({ e => !m.type(e).floats() || m.type(e).is_soft() || u.is_loose(t, m, e) })
+}
+
 priv fn Checker.wants(mut c: Checker, t: Tree, e: u64, wanted: Type) fails { Refusal } {
     let found = c.value(t, e)?
-    if found != wanted { refuse<()>(t.places[e], "expected ${wanted.show(c.unit)}, found ${found.show(c.unit)}")? }
+    if found == wanted || found == wanted.when(true) || found == wanted.when(false) && c.unit.is_loose(t, c.marks, e) { return }
+    c.differs(t, e, wanted, found)?
+}
+
+priv fn Checker.differs(c: Checker, t: Tree, e: u64, wanted: Type, found: Type) fails { Refusal } {
+    refuse<()>(t.places[e], "expected ${wanted.show(c.unit)}, found ${found.show(c.unit)}")?
 }
 
 priv fn Checker.meaning(mut c: Checker, t: Tree, e: u64) -> (Type, Sense) fails { Refusal } {
@@ -334,14 +364,14 @@ priv fn Checker.meaning(mut c: Checker, t: Tree, e: u64) -> (Type, Sense) fails 
             let type: Type = match owner {
                 .Array { element, .. } => c.unit.nested[element]
                 .Slice { element, .. } => c.unit.nested[element]
-                .Packed { lane: .F32, .. } => F1
+                .Packed { lane: .F32 | .Half, .. } => F1.when(owner.is_soft())
                 _ => refuse<Type>(at, "${owner.show(c.unit)} has no elements")?
             }
             (type, .Plain)
         }
         .Minus(inner) => {
             let type = c.value(t, inner)?
-            if !(type is .Lanes { lane: .F32, .. }) { refuse<()>(at, "a shader negates floats, not ${type.show(c.unit)}")? }
+            if !(type is .Lanes { lane: .F32 | .Half, .. }) { refuse<()>(at, "a shader negates floats, not ${type.show(c.unit)}")? }
             (type, .Plain)
         }
         .Not(inner) => {
@@ -369,7 +399,8 @@ priv fn Checker.meaning(mut c: Checker, t: Tree, e: u64) -> (Type, Sense) fails 
             if fields.len() != c.unit.records[r].fields.len() { refuse<()>(at, "`$name` needs a value for every field")? }
             for f in fields {
                 let wanted = c.member(.Record(r), f.name, t.places[f.value])?
-                c.wants(t, f.value, wanted)?
+                let found = c.value(t, f.value)?
+                if found.when(wanted.is_soft()) != wanted { c.differs(t, f.value, wanted, found)? }
             }
             (.Record(r), .Plain)
         }
@@ -471,11 +502,12 @@ fn whole(op: Op) -> bool { op is .Shl | .Shr | .BitAnd | .BitOr | .BitXor | .Rem
 priv fn Checker.binary(mut c: Checker, t: Tree, op: Op, left: u64, right: u64, at: At) -> Type fails { Refusal } {
     let a = c.value(t, left)?
     let b = c.value(t, right)?
-    let fits = a is .Lanes { lane: one, width: wide } && b is .Lanes { lane: two, width: narrow } && one == two && (wide == narrow || wide == 1 || narrow == 1)
-    let .Lanes { lane, width } = a else { return refuse<Type>(at, "${a.show(c.unit)} takes no operator: call a method")? }
+    let soft = c.unit.is_soft(t, c.marks, [left, right])
+    let fits = a.when(false) is .Lanes { lane: one, width: wide } && b.when(false) is .Lanes { lane: two, width: narrow } && one == two && (wide == narrow || wide == 1 || narrow == 1)
+    let .Lanes { lane, width } = a.when(soft) else { return refuse<Type>(at, "${a.show(c.unit)} takes no operator: call a method")? }
     let .Lanes { width: other, .. } = b else { return refuse<Type>(at, "${b.show(c.unit)} takes no operator: call a method")? }
     let logical = op is .And | .Or
-    if !fits || logical && (lane != .Bool || width != 1) || !logical && !compares(op) && lane == .Bool || whole(op) && lane == .F32 {
+    if !fits || logical && (lane != .Bool || width != 1) || !logical && !compares(op) && lane == .Bool || whole(op) && a.floats() {
         refuse<()>(at, "${a.show(c.unit)} and ${b.show(c.unit)} do not meet in this operator")?
     }
     .Lanes { lane: if compares(op) { Lane.Bool } else { lane }, width: if width > other { width } else { other } }
@@ -486,10 +518,10 @@ priv fn Checker.call(mut c: Checker, t: Tree, base: Option<u64>, name: str, args
     if path is .Some(space) {
         let full = if space == "" { name.clone() } else { "$space.$name" }
         if t.find_fn(c.space, full) is .Some(decl) { return c.apply(t, decl, args, at)? }
-        if word_for(full, .None) is .Some(w) { return (c.speak(t, w, .Unit, args, at)?, .Word(w.to_u32())) }
+        if word_for(full, .None) is .Some(w) { return (c.speak(t, w, .Unit, args, args, at)?, .Word(w.to_u32())) }
         if args.len() == 0 || !full.starts_with("shade.") { return refuse<(Type, Sense)>(at, "a shader cannot call `$full`")? }
         let owner = c.value(t, args[0])?
-        return c.method(t, full, name, owner, args[1..args.len()].to_vec(), at)?
+        return c.method(t, full, name, owner, args, args[1..args.len()].to_vec(), at)?
     }
     let .Some(receiver) = base else { return refuse<(Type, Sense)>(at, "a shader cannot call `$name`")? }
     let owner = c.value(t, receiver)?
@@ -500,13 +532,15 @@ priv fn Checker.call(mut c: Checker, t: Tree, base: Option<u64>, name: str, args
         given.append_copy(args)
         return c.apply(t, decl, given, at)?
     }
-    c.method(t, name, t.taken(name, args), owner, args, at)?
+    let given: Vec<u64> = [receiver]
+    given.append_copy(args)
+    c.method(t, name, t.taken(name, args), owner, given, args, at)?
 }
 
-priv fn Checker.method(mut c: Checker, t: Tree, name: str, taken: str, owner: Type, args: Vec<u64>, at: At) -> (Type, Sense) fails { Refusal } {
+priv fn Checker.method(mut c: Checker, t: Tree, name: str, taken: str, owner: Type, given: Vec<u64>, args: Vec<u64>, at: At) -> (Type, Sense) fails { Refusal } {
     if owner is .Lanes { lane, width } && fits(taken, width) { return (.Lanes { lane, width: taken.len().to_u32() }, .Swizzle) }
-    let w = word_for(name, .Some(owner)) ?? refuse<u64>(at, "a shader cannot call `$name` on ${owner.show(c.unit)}")?
-    (c.speak(t, w, owner, args, at)?, .Word(w.to_u32()))
+    let w = word_for(name, .Some(owner.when(false))) ?? refuse<u64>(at, "a shader cannot call `$name` on ${owner.show(c.unit)}")?
+    (c.speak(t, w, owner.when(false), given, args, at)?, .Word(w.to_u32()))
 }
 
 priv fn Checker.apply(mut c: Checker, t: Tree, decl: u64, args: Vec<u64>, at: At) -> (Type, Sense) fails { Refusal } {
@@ -526,7 +560,7 @@ priv fn Checker.origin(c: Checker, t: Tree, e: u64, type: Type) -> Origin {
     if type is .Sampler { .Bound } else { .Value }
 }
 
-priv fn Checker.speak(mut c: Checker, t: Tree, w: u64, owner: Type, args: Vec<u64>, at: At) -> Type fails { Refusal } {
+priv fn Checker.speak(mut c: Checker, t: Tree, w: u64, owner: Type, given: Vec<u64>, args: Vec<u64>, at: At) -> Type fails { Refusal } {
     let word = WORDS[w]
     if args.len() != word.count { refuse<()>(at, "`${word.name}` takes ${word.count} values")? }
     for i in 0..args.len() {
@@ -537,10 +571,11 @@ priv fn Checker.speak(mut c: Checker, t: Tree, w: u64, owner: Type, args: Vec<u6
         }
         c.wants(t, args[i], wanted)?
     }
+    let soft = word.softens() && c.unit.is_soft(t, c.marks, given)
     match word.gives {
-        .Same => owner
-        .Is(type) => type
-        .Lane(lane) => if owner is .Lanes { width, .. } { .Lanes { lane, width } } else { owner }
-        .Packed(width) => .Packed { lane: .F32, width }
+        .Same => owner.when(soft)
+        .Is(type) => type.when(soft)
+        .Lane(lane) => if owner is .Lanes { width, .. } { .Lanes { lane: if c.made == .Entry { lane.when(false) } else { lane }, width } } else { owner }
+        .Packed(width) => .Packed { lane: Lane.F32.when(soft), width }
     }
 }
