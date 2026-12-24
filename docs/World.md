@@ -146,4 +146,3 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 - Light from the sky does not know what hides the sky, so the ground under a table is too bright.
 - [Movies](Capture.md) show each model where it stood at a tick. They do not blend its place between two ticks as they do for [a plain crowd](Player.md#drawing-models).
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
-- Where the sun only grazes a round surface, the edge of a shadow shows small steps.

@@ -16,9 +16,9 @@ pub struct Stuff { pub kinds: [simd<f32, 4>; 16] }
 pub struct Air {
     pub clip: shade.Mat4
     pub eye: simd<f32, 4>
+    pub corner: simd<f32, 4>
     pub right: simd<f32, 4>
-    pub up: simd<f32, 4>
-    pub ahead: simd<f32, 4>
+    pub down: simd<f32, 4>
     pub sun: simd<f32, 4>
     pub sunlight: simd<f32, 4>
     pub zenith: simd<f32, 4>
@@ -37,10 +37,10 @@ pub struct Air {
 @derive(Copy, shade.Varying)
 pub struct Seen {
     pub position: simd<f32, 4>
-    pub world: [f32; 3]
     pub normal: [f32; 3]
     pub color: [f32; 3]
     pub uv: simd<f32, 2>
+    pub bow: f32
     pub kind: u32
 }
 
@@ -97,14 +97,19 @@ pub fn lit_vertex(vertex_index: u32, instance_index: u32, points: [Point], place
     let turn = shade.unpack4(place.turn)
     let mark = shade.unpack_bytes(p.tint).lane(3)
     let world = shade.unpack3(place.at) + turned(turn, shade.unpack3(p.position))
+    let normal = turned(turn, shade.unpack3(p.normal))
     Seen {
         position: air.clip.apply(shade.with_w(world, 1.0))
-        world: shade.pack3(world)
-        normal: shade.pack3(turned(turn, shade.unpack3(p.normal)))
+        normal: shade.pack3(normal)
         color: shade.pack3(painted(p.tint) * painted(place.tint))
         uv: shade.unpack2(p.uv)
+        bow: shade.dot(world - shade.xyz(air.eye), normal)
         kind: if mark < KINDS { mark } else { 0 }
     }
+}
+
+fn ray(position: simd<f32, 4>, air: Air) -> simd<f32, 4> {
+    shade.xyz(air.corner) + shade.xyz(air.right) * position.lane(0) + shade.xyz(air.down) * position.lane(1)
 }
 
 pub fn sky(air: Air, d: simd<f32, 4>, blur: f32) -> simd<f32, 4> {
@@ -267,8 +272,6 @@ pub fn misted(c: simd<f32, 4>, world: simd<f32, 4>, view: simd<f32, 4>, distance
     shade.mix(c, shade.xyz(air.horizon) * 0.9 + shade.xyz(air.sunlight) * (0.05 * toward), share)
 }
 
-const LIFT: f32 = 0.6
-
 @derive(Copy)
 pub struct Spot {
     pub at: [f32; 3]
@@ -277,22 +280,20 @@ pub struct Spot {
     pub step: f32
 }
 
-pub fn spot(world: simd<f32, 4>, normal: simd<f32, 4>, face: simd<f32, 4>, air: Air) -> Spot {
+pub fn spot(world: simd<f32, 4>, normal: simd<f32, 4>, bow: f32, air: Air) -> Spot {
     let x = shade.xyz(air.across)
     let y = shade.xyz(air.along)
     let z = shade.xyz(air.sun)
-    let stray = (shade.dot(normal, z) - shade.dot(face, z)).max(0.0)
-    let lifted = world + normal * (stray * LIFT * air.fog.lane(2))
-    let plane = shade.mix(face, normal, shade.smoothstep(0.05, 0.25, stray))
-    let at = shade.vec3(shade.dot(lifted, x), shade.dot(lifted, y), shade.dot(lifted, z))
-    let slope = shade.dot(plane, z)
+    let round = world + normal * (0.5 * bow.max(0.0))
+    let at = shade.vec3(shade.dot(round, x), shade.dot(round, y), shade.dot(round, z))
+    let slope = shade.dot(normal, z)
     let steep = if slope < 0.0 { slope.min(-0.001) } else { slope.max(0.001) }
     let eye = shade.xyz(air.eye)
     let from = shade.vec3(shade.dot(eye, x), shade.dot(eye, y), shade.dot(eye, z))
     let away = (at - from).abs()
     Spot {
         at: shade.pack3(at)
-        lean: (shade.vec2(shade.dot(plane, x), shade.dot(plane, y)) / -steep).clamp(-10.0, 10.0)
+        lean: (shade.vec2(shade.dot(normal, x), shade.dot(normal, y)) / -steep).clamp(-10.0, 10.0)
         push: shade.vec2(shade.dot(normal, x), shade.dot(normal, y))
         step: away.lane(0).max(away.lane(1)).max(away.lane(2))
     }
@@ -349,14 +350,14 @@ pub fn lit_fragment(
     stuff: Stuff,
     air: Air,
 ) -> simd<f32, 4> {
-    let world = shade.unpack3(v.world)
-    let to_eye = shade.xyz(air.eye) - world
+    let to_eye = -ray(v.position, air) / v.position.lane(3)
+    let world = shade.xyz(air.eye) - to_eye
     let distance = shade.dot(to_eye, to_eye).sqrt()
     let view = to_eye / distance
     let flat = shade.normalize(shade.cross(shade.dfdy(world), shade.dfdx(world)))
     let face = if shade.dot(flat, view) < 0.0 { -flat } else { flat }
-    let smooth = shade.normalize(shade.unpack3(v.normal))
-    let normal = if shade.dot(smooth, face) < 0.0 { -smooth } else { smooth }
+    let side: f32 = if shade.dot(shade.unpack3(v.normal), face) < 0.0 { -1.0 } else { 1.0 }
+    let normal = shade.normalize(shade.unpack3(v.normal)) * side
     let wide = shade.dfdx(normal)
     let high = shade.dfdy(normal)
     let bend = (0.5 * (shade.dot(wide, wide) + shade.dot(high, high))).min(0.18)
@@ -366,20 +367,20 @@ pub fn lit_fragment(
     let toward = shade.xyz(air.sun)
     let sun = 0.0
     if shade.dot(normal, toward) > 0.0 {
-        let p = spot(world, normal, face, air)
+        let p = spot(world, normal, (v.bow + shade.dot(to_eye, shade.unpack3(v.normal))) * side, air)
         let still = STANDING_CELLS.to_f32()
         let moves = MOVING_CELLS.to_f32()
         if p.step < air.near.lane(3) * REACH {
             sun = sunlit(standing_near, nearer, target(p, air.near, still), still)
-            if air.right.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_near, nearer, target(p, air.near, moves), moves)) }
+            if air.corner.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_near, nearer, target(p, air.near, moves), moves)) }
         } else {
             if p.step < air.mid.lane(3) * REACH {
                 sun = sunlit(standing_mid, nearer, target(p, air.mid, still), still)
-                if air.up.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_mid, nearer, target(p, air.mid, moves), moves)) }
+                if air.right.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_mid, nearer, target(p, air.mid, moves), moves)) }
             } else {
                 if p.step < air.far.lane(3) * REACH {
                     sun = sunlit(standing_far, nearer, target(p, air.far, still), still)
-                    if air.ahead.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_far, nearer, target(p, air.far, moves), moves)) }
+                    if air.down.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(moving_far, nearer, target(p, air.far, moves), moves)) }
                 } else {
                     sun = sunlit(standing_farthest, nearer, target(p, air.farthest, still), still)
                 }
@@ -400,10 +401,8 @@ pub fn sheet_vertex(vertex_index: u32) -> Spread {
     }
 }
 
-pub fn sky_fragment(v: Spread, air: Air) -> simd<f32, 4> {
-    let x = v.uv.lane(0) * 2.0 - 1.0
-    let y = 1.0 - v.uv.lane(1) * 2.0
-    let d = shade.normalize(shade.xyz(air.ahead) + shade.xyz(air.right) * x + shade.xyz(air.up) * y)
+pub fn sky_fragment(position: simd<f32, 4>, air: Air) -> simd<f32, 4> {
+    let d = shade.normalize(ray(position, air))
     let disc = shade.smoothstep(0.99985, 0.9999, shade.dot(d, shade.xyz(air.sun)))
     let c = sky(air, d, 0.0) + shade.xyz(air.sunlight) * (60.0 * disc)
     shade.with_w(c * air.eye.lane(3), 1.0)
