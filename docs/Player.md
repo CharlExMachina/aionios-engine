@@ -78,7 +78,7 @@ A model without a look shows both sides of every triangle. Most shapes are close
 
 A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
 
-- A closed mesh, such as a stone or a house, needs no word. Its picture stays the same to the last bit, as long as the camera is not inside it.
+- A closed mesh, such as a stone or a house, needs no word. On a graphics chip its picture stays the same to the last bit, as long as the camera is not inside it. Where the processor draws, a sliver of a back face can show through at an outline. Hiding it brings those pixels nearer to the picture of a chip.
 - A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
 - A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
 
