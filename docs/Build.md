@@ -5,7 +5,7 @@ A dev build is the one a developer plays: it is labelled and keeps diagnostics s
 | Package | Holds | Who depends on it |
 | --- | --- | --- |
 | [aion.build](../pkg/build/kind.blood) | the services `Dev`, `Kind` and `Driver`, the layers `Kind.Production` and `Driver.Off`, and [whether the program has threads](Game.md) | engine and game libraries, production entries |
-| [aion.build.debug](../pkg/build-debug/debug.blood) | the only layer for `Dev`, the layer `Kind.Debug` and the [last-run store](#last-run) | dev entries and tests, nothing else |
+| [aion.build.debug](../pkg/build-debug/debug.blood) | the only layer for `Dev`, the layer `Kind.Debug` and the [last-run store](#last-run) | dev entries, nothing else |
 | [aion.build.scan](../pkg/build-scan/scan.blood) | the [artifact scan](#check-c12) | `aion-check` and the packaging tools |
 
 ## The Dev token
@@ -86,7 +86,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 `Debug` is a bundle of the layers for `Dev` and `Kind`. [aion.build.title](../pkg/build-title/title.blood) and [aion.build.title.debug](../pkg/build-title-debug/title.blood) are the smallest working pair. A game for Linux adds one more entry package, [the starter](Player.md#the-starter-on-linux), which is the same for both kinds. `aion.start.Layout.of(prefix, game)` says where a packaging tool puts it and where it puts the game. The production scan reads the game's file, `layout.player`, and refuses one that lacks [the fatal path](Fatal.md#guard).
 
-The two entries give two binaries with two names, so building or testing one never rewrites the other, and a production packaging path builds the production entry by name. A library never depends on `aion.build.debug`. Its tests that need `Dev` list the package under `test_deps`.
+The two entries give two binaries with two names, so building or running one never rewrites the other, and a production packaging path builds the production entry by name. A library never depends on `aion.build.debug`.
 
 On Linux, building a game needs the development files of the libraries it links: [Vulkan and Wayland](Vulkan.md) for a window and [ALSA](Player.md#sound) for sound. The starter needs none of them.
 
@@ -94,10 +94,10 @@ A game that takes the engine from its repository grants each package what it nee
 
 ## Check C12
 
-The test of the whole tree runs the source rule in both repositories. It covers what the compiler cannot see, because the compiler already refuses a production entry that reaches a function which needs `aion.build.Dev`:
+The scan of the whole tree holds the source rule. It covers what the compiler cannot see, because the compiler already refuses a production entry that reaches a function which needs `aion.build.Dev`:
 
-- A package whose name ends in `.debug` holds dev code. Only `test_deps`, or another such package, may depend on one. The finding is on the dependency's line.
-- A layer for `Dev` may be written only in such a package or in a test file. Everywhere else dev code is reached through the service, which is what makes the strings below present exactly when dev code is reachable.
+- A package whose name ends in `.debug` holds dev code. Only another such package may depend on one. A game that has tests may name it under `test_deps`. The finding is on the dependency's line.
+- A layer for `Dev` may be written only in such a package or in a test file of a game. Everywhere else dev code is reached through the service, which is what makes the strings below present exactly when dev code is reachable.
 - A game has no browser target of its own. Its sources hold no `.Wasm` case and no `wasm32` or `cdylib` text, and its packages build no browser module.
 
 The artifact rule reads built bytes. `aion.build.scan.artifact(path, .Production)` reports a C12 finding for each dev string the file holds: `aionios-build=dev`, ` (debug)` and `Debug build`, then the offscreen strings `aion-metal: offscreen run ends` and `the last offscreen frame is still live`. `artifact(path, .Dev)` reports each of the three dev strings the file lacks; the offscreen strings are only in dev builds that open a window, so the dev scan does not require them. Either scan of a Mach-O executable inside an `.app` bundle, in `<App>.app/Contents/MacOS/`, also reports the [fatal path](Fatal.md)'s marker `aionios-fatal 1` when the file lacks it, or when any architecture slice of a universal file lacks it, because a player that ships without it would die without a word. The scan looks for the bundle in the artifact's path resolved against the working folder, so a path typed from inside `Contents/MacOS/` counts too, in the same file name in the folder that path resolves to and in the path the file system resolves the file to, so neither a symbolic link to the executable or to one of its folders, another casing of the bundle's folders nor a link inside a bundle to a file elsewhere, reached through a linked folder, hides a player. A finding names the artifact as it was given. A Mach-O file outside a bundle and a script inside one need no marker. The production scan of a bundled executable also reports a bundle that holds `Contents/Resources/project-notes.json`, the playtest notes of an [experiments review package](Experiments.md#open-from-a-checkout), because project feedback must never reach players. `artifact(path, .Review)` is the scan of that private review package: it reports what the production scan reports, except that a bundle without the notes is the finding, so the review scan is the positive control that the notes still sit where the production scan looks. The dev scan ignores the notes. The finding's line is 1 to 3 for the dev strings, 5 and 6 for the offscreen strings, 7 for the fatal path's marker and 8 for the notes. The command line form is `aion-check build <artifact> <dev|production|review>`, which exits non-zero on any finding. A production packaging path runs the production scan on the executable or Wasm module and page it is about to ship and refuses to produce the artifact on a finding; a dev scan of the matching dev build is the positive control that the strings are still the ones the engine writes.
@@ -105,12 +105,6 @@ The artifact rule reads built bytes. `aion.build.scan.artifact(path, .Production
 The marker of the fatal path is asked of all three platforms, and a lack of it is line 7 everywhere. On Linux either scan wants it in an ELF file at `libexec/<game>/player`, found in the same three ways as a bundle. The starter in `bin` needs none, because `aion.start.run()` has no form that does not watch. In a browser the part that stays is the script, so `aion.build.scan.page(folder)` looks beside a `game.wasm` for the marker in `player.mjs` and for the Save log link in `index.html`. `aion.check.scan_built` and the web packager report what it finds.
 
 ## Verification
-
-```sh
-blood test pkg/build pkg/build-debug pkg/build-scan
-```
-
-The tests cover both kinds of title and label, the store and the scan. The store's tests keep real files: two keeps give `last-run.aion` and `previous-run.aion` and a third rotates them, an empty replay writes nothing, a read-only folder is reported, and two tasks that keep at once leave the two newest runs, in either order, for 50 rounds. A layer over the file system then fails each step of a keep in turn, including a write that stops halfway, and the test checks that `last-run.aion` is byte for byte what it was and that no hidden file is left.
 
 What a binary holds is a claim about a built file, so the packaging path checks it. The smallest pair shows both answers, one per kind:
 

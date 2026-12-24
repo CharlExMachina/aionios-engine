@@ -31,7 +31,7 @@ A game's `aionios.json` names one engine commit under `toolchain.revision`, writ
 
 When the commit is not on the machine, the launcher installs it first. It fetches that one commit, builds both tools with Blood and moves them into `~/.local/share/aionios/toolchains/REVISION/bin` in one step. A lock file makes a second request wait and then use the same result. A failed or interrupted install leaves no toolchain, and the next request starts over. The first use of a revision needs the network and takes a minute or two. Later uses take a few milliseconds and no network.
 
-Scripts, workflows and tests reach the pinned tools through the launcher, never through PATH:
+Scripts and workflows reach the pinned tools through the launcher, never through PATH:
 
 ```sh
 "$(aionios toolchain path)/aion-check" . game
@@ -68,14 +68,3 @@ The call is `execv`, through `aion.start.Program`, which is also how [the starte
 | 3 | The work ended and its gate did not pass |
 
 An argument that is not UTF-8 is refused with exit code 2 before any command reads it.
-
-## Test the tool
-
-The behaviour of each module is tested in its own package. The tests of `pkg/cli` run the built tool as a process, against a real pin, a real adapter, a real Git clone and [a real player](Capture.md#test-the-command-path). They build nothing, so build the programs first:
-
-```sh
-blood run aion.helper.main
-blood test pkg/cli
-```
-
-They need the [media tools](Capture.md#test-the-command-path).

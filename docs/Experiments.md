@@ -1,16 +1,26 @@
 # Experiments
 
-Use an experiment when several versions of the same game are worth playing. A game supplies the alternatives and a repeatable test. Aionios freezes each edition, checks what changed, transfers playtest notes between machines and records explicit production decisions. It never ranks the results.
+Use an experiment when several versions of the same game are worth playing. A game supplies the alternatives and a repeatable run. Aionios freezes each edition, checks what changed, transfers playtest notes between machines and records explicit production decisions. It never ranks the results.
 
-## Try the sample
+## Set up a game
 
-The [Bonus Run adapter](../pkg/experiments/commands_tests.blood) plays the same six ring pickups and misses under two scoring rules. Its tests run every command against an in-memory project, including a second edition, a rollback and a second checkout that prepares the same session from the committed notes.
+[Install the launcher](Tool.md#install-the-launcher) once. It installs the game's pinned revision on first use. The commands live in [aion.experiments](../pkg/experiments/commands.blood). `aionios --version` prints the engine revision the CLI was built from, or `local` for one the launcher did not install. Reading a catalog needs no game, device, renderer or clock. Register `modules.experiments` in the game's `aionios.json`:
 
-```sh
-blood test pkg/experiments
+```json
+{
+  "schema": 1,
+  "project": "Bonus Run",
+  "modules": {
+    "experiments": {
+      "targets": {
+        "scoring": { "description": "Rings", "edition": "v1", "adapter": ["rings", "go"], "players": ["web"] }
+      }
+    }
+  }
+}
 ```
 
-For a game, [install the launcher](Tool.md#install-the-launcher) once. It installs the game's pinned revision on first use. The commands live in [aion.experiments](../pkg/experiments/commands.blood). `aionios --version` prints the engine revision the CLI was built from, or `local` for one the launcher did not install. Reading a catalog needs no game, device, renderer or clock. Register `modules.experiments` in the game's `aionios.json`, as `manifest` in the [command tests](../pkg/experiments/commands_tests.blood) does. Each target has a description, edition and adapter argument vector. The CLI launches this trusted code in the project root directly, without a shell. Review unfamiliar adapters before running them.
+Each target has a description, edition and adapter argument vector. The CLI launches this trusted code in the project root directly, without a shell. Review unfamiliar adapters before running them.
 
 ```sh
 aionios experiments list
@@ -38,9 +48,9 @@ Commit the experiment catalog, game sources and chosen evaluations to the game r
 ## Connect a game
 
 - **report** runs all cases. Write one [Report](../pkg/experiments/catalog.blood) with a rules version, the shared fixture (include course and input digests), a reference ID and a list of variants. Each variant contains a stable ID, a settings object and an evidence object. Use integers in declared units or decimal strings. Keep wall time and device details out of reproducible evidence. For code variants include a versioned behavior identifier.
-- **prepare PLAYER** is optional. Declare player IDs in the target's `players` array. The CLI supplies the requested ID or `auto`. Read one UTF-8 JSON object from stdin, up to 16 MiB. It has `schema: 1`, `engine`, `identity`, `head`, `selected`, `session` and `evaluations` containing checksummed [project records](../pkg/experiments/store.blood) for this edition. Render notes as plain text and keep them hidden during blind trials. Return `{"player":"web","path":"artifacts/lab.html","session":"…"}` on stdout, optionally including an `inline` path for an embedded host. Echo the supplied session and choose a declared player. All paths must resolve inside the project. The CLI checks the session, project registration and evaluation IDs again before opening. It rejects stale or mismatched builds. The adapter is trusted to use the supplied data.
+- **prepare PLAYER** is optional. Declare player IDs in the target's `players` array. The CLI supplies the requested ID or `auto`. Read one UTF-8 JSON object from stdin, up to 16 MiB. It has `schema: 1`, `engine`, `identity`, `head`, `selected`, `session` and `evaluations` containing checksummed [project records](../pkg/experiments/store.blood) for this edition. Render notes as plain text and keep them hidden during blind comparisons. Return `{"player":"web","path":"artifacts/lab.html","session":"…"}` on stdout, optionally including an `inline` path for an embedded host. Echo the supplied session and choose a declared player. All paths must resolve inside the project. The CLI checks the session, project registration and evaluation IDs again before opening. It rejects stale or mismatched builds. The adapter is trusted to use the supplied data.
 - **prove ID** independently exercises the chosen configuration through the product path and returns one Variant. Verify a lab replay in the single-configuration build and read back the actual settings. A cached copy of the report provides no independent check. The small example invokes its game for that ID again.
-- **Build** with the variant that `Experiment.production` returns for an opened [Experiment](../pkg/experiments/store.blood) on the build host. Validate the settings against the game's typed schema and current inputs. Emit just that configuration into the shipping target. The engine cannot enforce what an adapter measures or what the game links. Test the binary and its dependency graph. Only the lab needs the comparison UI and full catalog.
+- **Build** with the variant that `Experiment.production` returns for an opened [Experiment](../pkg/experiments/store.blood) on the build host. Validate the settings against the game's typed schema and current inputs. Emit just that configuration into the shipping target. The engine cannot enforce what an adapter measures or what the game links. Check the binary and its dependency graph. Only the lab needs the comparison UI and full catalog.
 
 IDs use 1–64 lowercase ASCII letters, digits, hyphens or underscores, starting with a letter or digit. `reference` and `production` are reserved variant names. Use 1–4096 variants. Records have a 16 MiB limit.
 
@@ -54,7 +64,7 @@ Every digest is a domain-separated BLAKE3 hash of compact JSON with recursively 
 
 ## Save chosen observations
 
-Use `aionios experiments record scoring streak --by Lee --note "The third ring feels rewarding"` to preserve just one observation. When the source is a private notebook, `record scoring --file test.json --only flat --only streak --by Lee` saves only the specified variants' notes in one evaluation. Use stable IDs after ending a blind test. Repeated or missing selections fail before writing.
+Use `aionios experiments record scoring streak --by Lee --note "The third ring feels rewarding"` to preserve just one observation. When the source is a private notebook, `record scoring --file notebook.json --only flat --only streak --by Lee` saves only the specified variants' notes in one evaluation. Use stable IDs after ending a blind comparison. Repeated or missing selections fail before writing.
 
 A selected review starts with empty preferences and a fresh pair derived from the chosen IDs. A single ID pairs with the comparison reference or the next available alternative. The original bookmarks, pick, slot and blind order stay private. Each selected note is saved in full. For a single sentence out of a longer note, use the direct command. Passing `--file` without `--only` intentionally records the whole notebook.
 
@@ -67,7 +77,7 @@ Embed `Catalog.binding()` in the lab. A [Binding](../pkg/experiments/notebook.bl
 Merge resumes the incoming comparison and keeps saved contenders from both computers. A disagreement between nonempty picks or notes on the same variant returns an error. Let the tester save a copy before explicitly replacing local state. To replace local state, import without merging. An incompatible or corrupted file must leave the live notebook intact.
 
 ```sh
-aionios experiments record scoring --file test.json --by Lee
+aionios experiments record scoring --file notebook.json --by Lee
 aionios experiments record scoring streak --by Lee --note "Rewards combos"
 aionios experiments history scoring
 aionios experiments export scoring EVALUATION_ID --out copy.json
