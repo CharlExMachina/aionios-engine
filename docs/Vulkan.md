@@ -64,7 +64,7 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | A picture | An image of its own, made again when the size of the screen changes |
 | A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens |
 | A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
-| Streams and nets | One buffer in the card's memory with everything that keeps still. What a frame feeds is copied into it before the first pass |
+| Streams and nets | One buffer in the card's memory with everything that keeps still, and one with the live streams that the processor [writes straight into](#ownership) |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
 Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
@@ -201,11 +201,11 @@ F8 changes the saved VSync choice, which is off at first. `status` separates the
 
 A window that is hidden or has no size draws nothing and keeps the request. Moving to another output, a new size, full screen and resume make the renderer ask the surface again what it supports.
 
-The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps until that arrives. Each callback carries a ticket, so a late one cannot start a frame after a change. A compositor that stands still for longer than the session's [longest gap](Session.md) therefore interrupts play: the missed time is dropped and the player continues with a key. KWin 6.8.3 did so with an Aurorae window decoration made of SVG files: most runs had a stop of 0.3 to 1 second when a window was maximised or restored, whatever program owned the window.
+The renderer asks for an image without waiting. If none is free, it asks the compositor for a callback and sleeps. It asks again as soon as the compositor reports that a newer picture replaced one before it could be shown, because the replaced picture's image is free then. That report comes within a fraction of a millisecond. The callback comes with the next refresh and is what remains when no picture was replaced. Each callback carries a ticket, so a late one cannot start a frame after a change. A compositor that stands still for longer than the session's [longest gap](Session.md) therefore interrupts play: the missed time is dropped and the player continues with a key. KWin 6.8.3 did so with an Aurorae window decoration made of SVG files: most runs had a stop of 0.3 to 1 second when a window was maximised or restored, whatever program owned the window.
 
 | Feature | Without it |
 | --- | --- |
-| Presentation feedback | Frames are not timed |
+| Presentation feedback | Frames are not timed, and a window without a free image waits for the next refresh |
 | A monotonic presentation clock | Intervals are measured, absolute times are left out |
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
@@ -230,7 +230,9 @@ The compositor's events arrive in a list in C memory that belongs to the `Window
 
 Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
-Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
+Meshes and rest poses live in device memory that only the card reaches. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
+
+The vertices that frames change, which are the poses of models and the live streams of a look, lie in memory of the card that the processor can write. A frame writes its changes straight into place. That is safe because the frame before has left the card by then. It needs no copy command, and that matters for smooth play: Mesa's driver for AMD builds a small program for each new size and alignment of a buffer copy when a game first asks for it, which takes about a millisecond. Where the card has no such memory, or it is full, they lie in ordinary memory and the card reads them from there.
 
 Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.
 
