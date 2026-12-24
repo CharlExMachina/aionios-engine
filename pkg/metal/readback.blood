@@ -1,0 +1,69 @@
+namespace aion.metal
+
+pub linear struct Readback {
+    priv store: Store
+    priv into: Texture
+    priv painter: aion.objc.Ref<MTLRenderPipelineState>
+    priv stride: u64
+    priv used: std.cell.Cell<u64>
+}
+
+pub fn Gpu.readback(mut gpu: Gpu, width: u32, height: u32, format: Format) -> Readback needs { Live } fails { Error } {
+    let shape = Shape { width, height, format }
+    if !format.is_target() { fail not_a_target(format) }
+    shape.check()?
+    let stride = shape.stride(gpu)
+    let store = Store.allocate(gpu, sized(gpu, height.to_u64(), stride)?)?
+    errdefer Mtl.release(store.raw.any())
+    let painter = gpu.painter(format, false)?
+    let .Some(raw) = store.lines(shape, 0, stride, DRAW) else { fail Error { text: "Metal refused a readback of a ${shape.line()} texture" } }
+    Readback { store, into: Texture { raw, owner: gpu.id, shape }, painter, stride, used: std.cell.Cell.new(0) }
+}
+
+pub fn Readback.release(move readback: Readback) needs { Live } {
+    let Readback { store, into, .. } = readback
+    into.release()
+    Mtl.release(store.raw.any())
+}
+
+pub fn Readback.bytes(readback: Readback) -> u64 { readback.into.shape.row() * readback.into.shape.height.to_u64() }
+
+pub fn Readback.take(readback: Readback, mut gpu: Gpu, mut out: [u8]) needs { Live } fails { Error } {
+    gpu.owns(readback.into.owner)?
+    if out.len() != readback.bytes() {
+        fail Error { text: "${out.len()} bytes for a readback of ${readback.bytes()}" }
+    }
+    if !gpu.is_done(readback.used.get()) {
+        fail Error { text: "the GPU may still write this readback: wait for its work first" }
+    }
+    let row = readback.into.shape.row()
+    for y in 0..readback.into.shape.height.to_u64() {
+        let _ = Mtl.get_bytes(mut out[y * row..(y + 1) * row], readback.store.base + y * readback.stride, row)
+    }
+}
+
+pub fn Encoder.read(mut encoder: Encoder, texture: Texture, into: Readback) needs { Live } fails { Error } {
+    owned(encoder.owner, texture.owner)?
+    owned(encoder.owner, into.into.owner)?
+    readable(texture)?
+    if (Shape { mips: 1, ..texture.shape }) != into.into.shape {
+        fail Error { text: "a ${texture.shape.line()} texture does not fit a readback of ${into.into.shape.line()}" }
+    }
+    encoder.cover(into.painter, texture.raw.borrow(), into.into, 0)?
+    into.used.set(encoder.serial)
+}
+
+fn Shape.row(shape: Shape) -> u64 { shape.width.to_u64() * shape.format.bytes_per_pixel() }
+
+fn Shape.stride(shape: Shape, gpu: Gpu) -> u64 needs { Live } {
+    let align = Mtl.row_alignment(gpu.device.borrow(), shape.format.native())
+    (shape.row() + align - 1) / align * align
+}
+
+fn Store.lines(store: Store, shape: Shape, offset: u64, stride: u64, usage: u64) -> Option<aion.objc.Retained<MTLTexture>> needs { Live } {
+    let descriptor = Mtl.new_descriptor(Mtl.texture_class())
+    defer descriptor.release()
+    shape.describe(descriptor.borrow(), usage)
+    Mtl.set_storage(descriptor.borrow(), SHARED)
+    Mtl.new_linear_texture(store.raw, descriptor.borrow(), offset, stride)
+}
