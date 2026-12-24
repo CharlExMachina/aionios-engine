@@ -1,7 +1,6 @@
 namespace aion.vulkan
 
 const COLOR_FORMAT: aion.vk.Format = aion.vk.Format.R16G16B16A16_SFLOAT
-const SAMPLES: aion.vk.SampleCountFlags = aion.vk.SampleCountFlags.COUNT_4
 const SPRITE_BYTES: u64 = 48
 const MATRIX_BYTES: u64 = 64
 const VERTEX_BYTES: u64 = 36
@@ -49,6 +48,7 @@ struct Rooms {
 
 linear struct Canvas {
     extent: aion.vk.Extent2D
+    samples: u32
     turn: Turn
     color: Image
     resolve: Image
@@ -150,31 +150,54 @@ fn Rooms.image(
     }
 }
 
+fn grid(samples: u32) -> aion.vk.SampleCountFlags { aion.vk.SampleCountFlags { raw: samples } }
+
 fn Gpu.target(
     gpu: Gpu,
     extent: aion.vk.Extent2D,
+    samples: u32,
     resolve: aion.vk.ImageUsageFlags,
     turn: Turn,
 ) -> Canvas needs { Live } fails { aion.vk.Refused, Error } {
     let attachment = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT
     let passing = attachment.with(aion.vk.ImageUsageFlags.TRANSIENT_ATTACHMENT)
-    let color = gpu.image(extent, Make { format: COLOR_FORMAT, usage: passing, samples: SAMPLES })?
+    let color = if samples > 1 { gpu.image(extent, Make { format: COLOR_FORMAT, usage: passing, samples: grid(samples) })? } else { Image.empty() }
     errdefer color.release(gpu)
     let rooms = Rooms { before: color.own, after: color.own }
     let flat = rooms.image(gpu, extent, Make { format: COLOR_FORMAT, usage: attachment.with(resolve) }, turn)?
     errdefer flat.release(gpu)
-    let depth = gpu.image(extent, Make { format: DEPTH, usage: DEPTH_ONLY, samples: SAMPLES })?
-    Canvas { extent, turn, color, resolve: flat, depth, rooms }
+    let depth = gpu.image(extent, Make { format: DEPTH, usage: DEPTH_ONLY, samples: grid(samples) })?
+    Canvas { extent, samples, turn, color, resolve: flat, depth, rooms }
 }
 
 fn Canvas.empty() -> Canvas {
     Canvas {
         extent: aion.vk.Extent2D {}
+        samples: 1
         turn: .Beside
         color: Image.empty()
         resolve: Image.empty()
         depth: Image.empty()
         rooms: Rooms {}
+    }
+}
+
+fn Canvas.light(target: Canvas, view: aion.vk.ImageView, clear: [f32; 4]) -> aion.vk.RenderingAttachmentInfo {
+    let light = aion.vk.RenderingAttachmentInfo {
+        image_view: view
+        image_layout: COLOR.layout
+        load_op: aion.vk.AttachmentLoadOp.CLEAR
+        store_op: aion.vk.AttachmentStoreOp.STORE
+        clear_value: clear_to(clear)
+    }
+    if target.samples == 1 { return light }
+    aion.vk.RenderingAttachmentInfo {
+        image_view: target.color.view
+        resolve_mode: aion.vk.ResolveModeFlags.AVERAGE
+        resolve_image_view: view
+        resolve_image_layout: COLOR.layout
+        store_op: aion.vk.AttachmentStoreOp.DONT_CARE
+        ..light
     }
 }
 
@@ -270,7 +293,7 @@ fn Gpu.pipelines(mut gpu: Gpu) -> Pipelines needs { Live } fails { aion.vk.Refus
     Pipelines { sprite: layout.blank(), model: layout.blank(), crowd: layout.blank(), plain: layout.blank(), layout, art, pose }
 }
 
-fn Pipelines.recipes(pipelines: Pipelines, dressed: bool) -> Vec<Recipe> needs { aion.shade.Shaders } fails { Error } {
+fn Pipelines.recipes(pipelines: Pipelines, dressed: bool, samples: u32) -> Vec<Recipe> needs { aion.shade.Shaders } fails { Error } {
     let layout = pipelines.layout.raw
     let four = aion.vk.Format.R32G32B32A32_SFLOAT
     let sprite = Recipe {
@@ -284,16 +307,16 @@ fn Pipelines.recipes(pipelines: Pipelines, dressed: bool) -> Vec<Recipe> needs {
             topology: aion.vk.PrimitiveTopology.TRIANGLE_STRIP
             depth: if dressed { .Absent } else { .Attached }
             blend: .Normal
-            samples: if dressed { aion.vk.SampleCountFlags.COUNT_1 } else { SAMPLES }
+            samples: if dressed { aion.vk.SampleCountFlags.COUNT_1 } else { grid(samples) }
             format: COLOR_FORMAT
         }
     }
     if dressed { return [sprite] }
     [
         sprite,
-        model(layout, "aion.shaders.scene.model_vertex", "aion.shaders.scene.model_fragment", listed_streams().to_vec(), listed())?,
-        model(layout, "aion.shaders.scene.crowd_vertex", "aion.shaders.scene.model_fragment", standing().to_vec(), placed().to_vec())?,
-        model(layout, "aion.shaders.scene.plain_vertex", "aion.shaders.scene.plain_fragment", standing().to_vec(), placed().to_vec())?,
+        model(layout, "aion.shaders.scene.model_vertex", "aion.shaders.scene.model_fragment", samples, listed_streams().to_vec(), listed())?,
+        model(layout, "aion.shaders.scene.crowd_vertex", "aion.shaders.scene.model_fragment", samples, standing().to_vec(), placed().to_vec())?,
+        model(layout, "aion.shaders.scene.plain_vertex", "aion.shaders.scene.plain_fragment", samples, standing().to_vec(), placed().to_vec())?,
     ]
 }
 
@@ -350,6 +373,7 @@ fn model(
     layout: aion.vk.PipelineLayout,
     vertex: str,
     fragment: str,
+    samples: u32,
     move inputs: Vec<aion.vk.VertexInputBindingDescription>,
     move attributes: Vec<aion.vk.VertexInputAttributeDescription>,
 ) -> Recipe needs { aion.shade.Shaders } fails { Error } {
@@ -364,7 +388,7 @@ fn model(
             topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
             depth: .Tested(aion.vk.CompareOp.LESS)
             blend: .Off
-            samples: SAMPLES
+            samples: grid(samples)
             format: COLOR_FORMAT
         }
     }
@@ -447,6 +471,7 @@ fn Gpu.scene(
     runner: Runner,
     assets: aion.scene.Assets,
     ready: std.sync.Channel<aion.scene.texture.Delivery>,
+    samples: u32,
 ) -> Scene needs { Live, aion.shade.Shaders, std.tasks.Tasks } fails { aion.vk.Refused, Error } {
     let geometry = aion.scene.Geometry.new(assets) catch { problem => fail Error.asset(problem) }
     let plan = Plan.new(assets, gpu.limits)?
@@ -461,13 +486,13 @@ fn Gpu.scene(
     errdefer pipelines.release(gpu)
     let halver = gpu.halver()?
     defer halver.release(gpu)
-    let recipes = pipelines.recipes(assets.look.is_some())?
+    let recipes = pipelines.recipes(assets.look.is_some(), samples)?
     let own = recipes.len()
     recipes.push(halver.brush.recipe(PRINT.format)?)
     let look: Vec<Look> = Vec.new_linear()
     errdefer look.drain_with() { move each => each.release(gpu) }
     if assets.look is .Some(worn) && plan.laid is .Some(laid) {
-        look.push_linear(Look.new(mut gpu, worn, laid.clone(), plan.meshes, assets.textures.len(), mut recipes)?)
+        look.push_linear(Look.new(mut gpu, worn, laid.clone(), plan.meshes, assets.textures.len(), samples, mut recipes)?)
     }
     let coarse: Vec<(u64, aion.vk.Extent2D)> = []
     let device = gpu.device
@@ -832,24 +857,13 @@ fn Scene.pass(
         return scene.caption(mut gpu, work, frame, target)
     }
     let color = aion.vk.ImageAspectFlags.COLOR
-    work.barrier(target.color.raw, mips(color, 0, 1), FRESH, COLOR)
+    if target.samples > 1 { work.barrier(target.color.raw, mips(color, 0, 1), FRESH, COLOR) }
     work.barrier(target.resolve.raw, mips(color, 0, 1), FRESH, COLOR)
     work.barrier(target.depth.raw, mips(aion.vk.ImageAspectFlags.DEPTH, 0, 1), FRESH, DEPTH_USE)
-    let light = aion.vk.RenderingAttachmentInfo.place([aion.vk.RenderingAttachmentInfo {
-        image_view: target.color.view
-        image_layout: COLOR.layout
-        resolve_mode: aion.vk.ResolveModeFlags.AVERAGE
-        resolve_image_view: target.resolve.view
-        resolve_image_layout: COLOR.layout
-        load_op: aion.vk.AttachmentLoadOp.CLEAR
-        store_op: aion.vk.AttachmentStoreOp.DONT_CARE
-        clear_value: clear_to([
-            aion.color.from_srgb(BACKDROP[0]).to_f32(),
-            aion.color.from_srgb(BACKDROP[1]).to_f32(),
-            aion.color.from_srgb(BACKDROP[2]).to_f32(),
-            1.0,
-        ])
-    }], mut gpu.stack)
+    let backdrop: [f32; 4] = [
+        aion.color.from_srgb(BACKDROP[0]).to_f32(), aion.color.from_srgb(BACKDROP[1]).to_f32(), aion.color.from_srgb(BACKDROP[2]).to_f32(), 1.0,
+    ]
+    let light = aion.vk.RenderingAttachmentInfo.place([target.light(target.resolve.view, backdrop)], mut gpu.stack)
     let depth = aion.vk.RenderingAttachmentInfo.place([ground(target.depth.view, 1.0)], mut gpu.stack)
     let pass = work.begin(scene.pipelines.layout, below(target.extent, 0), light, depth)
     pass.view(upward(below(target.extent, 0)))
