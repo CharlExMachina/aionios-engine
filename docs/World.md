@@ -147,6 +147,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `fog_from` | How far you see before the air begins, in metres | 0 |
 | `fog_low`, `fog_high` | The colour of the air near the ground and high up. The sky behind it takes the high colour at the horizon | Opacity 0 |
 | `fog_rise` | The height where the air has its high colour, in metres | 20 |
+| `beams` | How much the light of lamps shows in the air, 0 to 4. Thicker air shows more of it, and at `fog: 0` there is nothing to see. A house in front of a lamp cuts its light off, a thing beside it casts no shadow into the air | 0 |
 
 | The picture | Says | Without a word |
 | --- | --- | --- |
@@ -342,7 +343,7 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 `World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a computer without a graphics chip and for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
 
-- Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
+- Bright things have no glow around them, lamps do not show in the air, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.
 - A shadow has a hard edge, because a pixel reads its map once and not nine times.
 - The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
