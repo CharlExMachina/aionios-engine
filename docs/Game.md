@@ -78,6 +78,7 @@ The manifest of the library lists the engine packages that the game names, such 
 | `icon` | A square PNG, best at 1024 × 1024. The engine makes every size that a system wants, each a picture of at most 256 colours, and writes the macOS icon file itself. That file holds 32 to 1024 pixels: macOS shows noise for a PNG in its own entries for 16 and 32 points, and shrinks the next picture well where they are absent. |
 | `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
 | `look` | Optional. What only a system that draws [looks](Look.md) needs. `shaders` lists folders of the project with the game's own shaders, and `files` lists files that `stage` takes there. |
+| `withoutEdges` | Optional. `["fxaa"]` leaves [FXAA](#smooth-edges) and its shaders out of every program of the game. |
 
 A game that registers `modules.game` and no `modules.player` needs nothing else for `aionios scenes`, `aionios play` and [`aionios capture`](Capture.md). They use the development program that `aionios run --dev` builds.
 
@@ -153,7 +154,7 @@ The three for the keyboard are known when the window first has the keyboard, whi
 
 ### Smooth edges
 
-Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another number with one line:
+Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another way with one line:
 
 ```blood
 fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
@@ -162,6 +163,7 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | `edges` | Samples a pixel | What it gives |
 | --- | --- | --- |
 | `.Off` | 1 | Steps on every edge, and the least work |
+| `.Fxaa` | 1 | One pass over the finished picture finds the steps and blends along them. It also smooths what samples cannot, such as the pattern of a texture, and makes fine patterns a little softer. A line thinner than a pixel stays broken |
 | `.Msaa2` | 2 | One step between the two sides of an edge |
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
@@ -169,6 +171,10 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names the number it took, such as `msaa4`, and says why. `wish(.SmoothEdges, .Off)` is the same as `edges(.Off)`, and with `.Required` the game starts only where it gets the number it asked for.
 
 This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of [a look](Look.md), so also [the standard look](World.md). Stills and movies are always drawn with four samples, so they look the same on every computer.
+
+FXAA reads the picture as the screen shows it, after the tone curve. The words of a look's overlay, and sprites and letters in front of the scene, are drawn afterwards and stay sharp. [aion.shaders.edges](../pkg/shaders/edges.blood) follows FXAA 3.11 by Timothy Lottes of NVIDIA with the settings of its quality preset 12. That program is the reference: [a held pair of pictures](../pkg/shaders/edges_tests.blood) shows what it makes of a drawing with every kind of edge, and the engine's shader gives the same bytes to within 1 of 255. Where two sides of a pixel are exactly alike, the reference leaves the choice to the rounding of the graphics chip. The engine's shader always chooses the same side, so its pictures are the same on every chip.
+
+A game that never uses FXAA can leave its shaders out with `withoutEdges` in `aionios.json`. A wish for it then gets two samples, or the smallest number the graphics chip has, and the report says `This game holds no FXAA.`
 
 ## What the engine writes
 

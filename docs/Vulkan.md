@@ -76,7 +76,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 
 | In the look | In Vulkan |
 | --- | --- |
-| A pass | One dynamic rendering. A smooth pass has [several samples](Game.md#smooth-edges) that live only while it draws, in tile memory where the card has it. With one sample it draws straight into its picture |
+| A pass | One dynamic rendering. A smooth pass has [several samples](Game.md#smooth-edges) that live only while it draws, in tile memory where the card has it. With one sample it draws straight into its picture. [FXAA](Game.md#smooth-edges) adds two passes at the end, in [smooth.blood](../pkg/vulkan/smooth.blood) |
 | A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. It can [share memory](#ownership) with the samples of a smooth pass |
 | A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
 | A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour and its pipeline no fragment shader. A sampler that `compares` gives the share of four texels that a depth passes |

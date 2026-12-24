@@ -116,7 +116,7 @@ The first block of a shader, up to 8 rows, is the cheapest to change between dra
 
 ## The pass that writes the display
 
-The last full-screen pass of a look can write the picture that the window shows. No further pass then copies the light of the `Screen`, lays the overlay over it and applies the tone curve. On macOS and in the browser that light also needs no picture of its own, which saves 8 bytes a pixel. On Linux its picture lies in [the memory of the four samples](Vulkan.md#ownership) and takes none.
+The last full-screen pass of a look can write the picture that the window shows. No further pass then copies the light of the `Screen`, lays the overlay over it and applies the tone curve. On macOS and in the browser that light also needs no picture of its own, which saves 8 bytes a pixel. On Linux its picture lies in [the memory of the four samples](Vulkan.md#ownership) and takes none. With [FXAA](Game.md#smooth-edges) the same pass writes the picture that FXAA reads: the codes of the screen without the overlay, and their brightness in the fourth lane. `aion.shaders.present.shown` knows what the picture is for, so a look needs no word about it.
 
 ```blood
 aion.scene.Paint {
