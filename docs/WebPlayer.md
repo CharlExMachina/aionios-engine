@@ -79,7 +79,8 @@ Where the processor draws, `Viewport.tier` is `Bare` and the page does these thi
 - It draws at most 300,000 pixels, and the browser scales the picture up to the stage.
 - It smooths no edges, because four samples a pixel cost more than the pixels themselves.
 - It computes the light of a plain model at each corner, not at each pixel, with the two corner shaders in [web.blood](../pkg/shaders/web.blood). A crowd keeps its light at each pixel, because its cost lies in the corners: with 100,000 birds the same change saved less than 1 percent.
-- It reads a picture from one of its sizes, and does not blend two sizes.
+- It reads a picture from one of its sizes, does not blend two sizes and leaves out the anisotropic filter, so ground seen at a low angle is softer. The game hears that as `AnisotropicFiltering`.
+- Its shaders take [the simple way](Shaders.md#a-simple-way-for-a-slow-chip), and [the standard look](World.md#on-a-slow-chip) leaves out its glow.
 - It tells the game through `files.is_weak()`, so the game can make [a scene with few triangles](Game.md#a-look-of-the-games-own).
 
 The settings window then says `Simple picture. This browser draws without a graphics chip`. Rules, controls and sound stay the same.
