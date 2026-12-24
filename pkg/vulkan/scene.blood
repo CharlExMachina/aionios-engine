@@ -89,6 +89,27 @@ linear struct Scene {
     pose: aion.vk.DescriptorSet
     pipelines: Pipelines
     look: Vec<Look>
+    script: Script
+    reel: Reel
+}
+
+struct Script {
+    draws: Vec<aion.scene.Draw>
+    blocks: Vec<u32>
+    after: Vec<aion.scene.Batch>
+}
+
+fn Script.tells(script: Script, frame: aion.scene.Frame) -> bool {
+    script.draws == frame.draws && script.blocks == frame.blocks && script.after == frame.after
+}
+
+fn Script.follow(mut script: Script, frame: aion.scene.Frame) {
+    script.draws.clear()
+    script.draws.append_copy(frame.draws)
+    script.blocks.clear()
+    script.blocks.append_copy(frame.blocks)
+    script.after.clear()
+    script.after.append_copy(frame.after)
 }
 
 fn Rooms.image(
@@ -439,6 +460,7 @@ fn Gpu.scene(
     if look.len_linear() == 1 { look.view_linear()[0].table(mut gpu, numbers) } else {
         gpu.bind_numbers(pose, aion.shaders.scene.BONE, numbers, POSE_BYTES)
     }
+    let reel = gpu.reel()?
     Scene {
         geometry
         meshes: move plan.meshes
@@ -455,6 +477,8 @@ fn Gpu.scene(
         pose
         pipelines
         look
+        script: Script { draws: [], blocks: [], after: [] }
+        reel
     }
 }
 
@@ -472,7 +496,8 @@ fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
 }
 
 fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
-    let Scene { store, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, .. } = scene
+    let Scene { store, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
+    reel.release(gpu)
     look.drain_with() { move each => each.release(gpu) }
     store.release(gpu)
     poses.drain_with() { move pose => pose.release(gpu) }
@@ -547,12 +572,13 @@ fn Scene.upload(
 ) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
     scene.geometry.update(frame) catch { aion.scene.Error { reason } => fail Error.Frame(reason) }
     let sprites = frame.sprites.len() * SPRITE_BYTES
-    let _ = scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    if scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)? { scene.reel.current = false }
     Upload.sprites(scene.sprites.room(0, sprites), frame.sprites, size(sprites))
     let places = frame.places().len() * PLACE_BYTES
     if places > scene.places.bytes {
         let larger = gpu.place(power_of_two(places), aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
         std.mem.replace(mut scene.places, larger).release(gpu)
+        scene.reel.current = false
     }
     Upload.places(scene.places.room(0, places), frame.places(), size(places))
     if scene.look.len_linear() == 1 { return scene.dress(mut gpu, frame, target)? }
@@ -568,6 +594,11 @@ fn Scene.upload(
     .None
 }
 
+fn Scene.fit(mut scene: Scene, mut gpu: Gpu, target: Canvas) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
+    if scene.look.view_linear()[0].size != (target.extent.width, target.extent.height) { scene.reel.current = false }
+    scene.look[0].fit(mut gpu, scene.images, target)?
+}
+
 fn Scene.dress(
     mut scene: Scene,
     mut gpu: Gpu,
@@ -576,9 +607,16 @@ fn Scene.dress(
 ) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
     scene.look.view_linear()[0].laid.outline.check(frame) catch { aion.scene.Error { reason } => fail Error.Frame(reason) }
     scene.look[0].divide(frame)
-    let overlay = scene.look[0].fit(mut gpu, scene.images, target)?
-    let numbers = scene.look[0].lay(frame, gpu.limits.alignment) + scene.look.view_linear()[0].widest()
-    if scene.numbers.grow(gpu, numbers, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? { scene.look.view_linear()[0].table(mut gpu, scene.numbers) }
+    let overlay = scene.fit(mut gpu, target)?
+    if frame.repaints.len() > 0 { scene.reel.current = false }
+    if !scene.script.tells(frame) {
+        scene.reel.current = false
+        let numbers = scene.look[0].lay(frame, gpu.limits.alignment) + scene.look.view_linear()[0].widest()
+        if scene.numbers.grow(gpu, numbers, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? {
+            scene.look.view_linear()[0].table(mut gpu, scene.numbers)
+        }
+        scene.script.follow(frame)
+    }
     scene.look.view_linear()[0].tell(frame, scene.numbers)
     scene.look[0].feed(gpu, frame)?
     overlay
@@ -634,6 +672,21 @@ fn Scene.restore(scene: Scene, mut gpu: Gpu, runner: Runner, frame: aion.scene.F
         aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ.with(aion.vk.AccessFlags.HOST_WRITE),
     )
     runner.run(mut gpu, work.finish()?)?
+}
+
+fn Scene.record(
+    mut scene: Scene,
+    mut gpu: Gpu,
+    frame: aion.scene.Frame,
+    target: Canvas,
+    open: |Recording| -> (),
+) -> Recorded needs { Live } fails { aion.vk.Refused } {
+    if scene.reel.again() is .Some(recorded) { return recorded }
+    let work = gpu.keep(scene.reel.raw)?
+    open(work)
+    let recorded = scene.pass(mut gpu, work, frame, target).finish()?
+    scene.reel.current = scene.look.len_linear() == 1 && frame.repaints.len() == 0
+    recorded
 }
 
 fn Scene.pass(
