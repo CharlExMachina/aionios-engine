@@ -48,6 +48,8 @@ struct Look {
     sheets: Vec<Sheet>
     uniforms: aion.wasm.Ref
     params: aion.wasm.Ref
+    puppets: Vec<Puppets>
+    company: Vec<Company>
     places: Vec<Place>
     rows: Vec<[f32; 4]>
 }
@@ -122,8 +124,7 @@ fn Stock.weave(mut s: Stock, paint: aion.scene.Paint, look: aion.scene.Look, str
         let lanes: Vec<Lane> = []
         let offset = 0.0
         for cell in look.streams[each.stream.to_u64()].cells {
-            let bytes = cell is .U8x4
-            lanes.push(Lane { slot, size: if bytes { 4.0 } else { cell.words().to_f64() }, offset, bytes })
+            lanes.push(if cell is .U8x4 { Lane { slot, size: 4.0, offset, of: .Byte } } else { Lane { slot, size: cell.words().to_f64(), offset } })
             offset += cell.words().to_f64() * 4.0
             slot += 1.0
         }
@@ -142,7 +143,6 @@ fn Lenses.find(mut l: Lenses, mut stock: Stock, wanted: aion.scene.Sampler) -> a
     made
 }
 
-const STIFF: str = "A page does not bend the skin of a model"
 const DEPTHS_ONLY: str = "aion.shaders.web.cast_fragment"
 
 fn Recipe.of(paint: aion.scene.Paint) -> Recipe {
@@ -151,6 +151,12 @@ fn Recipe.of(paint: aion.scene.Paint) -> Recipe {
     if paint.display.is_some() {
         blocks.push(("signal_block", 1))
         names.push("overlay_")
+    }
+    if paint.body is .Some(aion.scene.Body { bends: .Some(way), .. }) {
+        match way {
+            .Posed { bones, .. } => names.push(aion.shade.list_name(bones.to_u32()))
+            .Played { actors, clips, .. } => for slot in [actors, clips] { names.push(aion.shade.list_name(slot.to_u32())) }
+        }
     }
     Recipe {
         vertex: "${paint.shaders}.${paint.vertex}"
@@ -185,7 +191,6 @@ fn Brush.new(mut stock: Stock, mut lenses: Lenses, mut recipes: Vec<Recipe>, pai
 
 fn Look.new(mut stock: Stock, look: aion.scene.Look, textures: u64, joints: [u32], worded: bool) -> Look needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let outline = look.outline(textures, joints) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
-    if look.paints.any({ paint => paint.body is .Some(body) && body.bends is .Some(_) }) { fail aion.wasm.thrown(STIFF) }
     let gl = stock.gl
     if gl.plain()? is .Some(reason) { fail aion.wasm.thrown(reason) }
     gl.do(.pixelStorei, [.Num(UNPACK_ALIGNMENT), .Num(1.0)])?
@@ -209,7 +214,10 @@ fn Look.new(mut stock: Stock, look: aion.scene.Look, textures: u64, joints: [u32
     numbers[256] = aion.shaders.present.LIGHT
     let front: Option<Front> = .None
     if look.shows() is .Some(paint) { front = .Some(Front { paint, pass: look.paints[paint].pass.to_u64(), program: .Absent }) }
+    let bends = [way for paint in look.paints if paint.body is .Some(aion.scene.Body { bends: .Some(way), .. })]
     Look {
+        puppets: if bends.any({ way => way is .Posed { .. } }) { [Puppets.new(mut stock)?] } else { [] }
+        company: if bends.any({ way => way is .Played { .. } }) { [Company.new(mut stock, look)?] } else { [] }
         outline
         front
         worded
@@ -316,6 +324,8 @@ fn Look.write(mut l: Look, mut stock: Stock, mut state: State, frame: aion.scene
         state.edit(gl, sheet.image)?
         sheet.fill(mut stock, repaint.texels.of(frame.texels))?
     }
+    for puppets in mut l.puppets { puppets.pose(gl, mut state, frame)? }
+    for company in mut l.company { company.play(gl, mut state, frame)? }
     l.place(frame)
     if !l.rows.is_empty() { gl.store(l.uniforms, UNIFORM_BUFFER, .Rows(l.rows), STREAM_DRAW)? }
 }
@@ -333,11 +343,22 @@ fn Look.paint(
     signal: f64,
 ) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let brush = l.brushes[draw.paint.to_u64()]
-    let part = if draw.part is .Many { mesh, .. } { props.parts[mesh.to_u64()] } else { NO_PART }
-    if draw.part is .Many { places, .. } && (places.count == 0 || part.count == 0.0) { return }
+    let part = match draw.part {
+        .Many { mesh, places: shown } | .Bent { mesh, figures: shown } | .Played { mesh, chosen: shown } => {
+            let part = props.parts[mesh.to_u64()]
+            if shown.count == 0 || part.count == 0.0 { return }
+            part
+        }
+        .Loose { .. } | .Net { .. } => NO_PART
+    }
     let .Linked(program) = (if signal == SHOWN || signal == SHOWN_LINEAR { l.face() } else { l.programs[brush.recipe] }) else { return }
     state.run(gl, program)?
-    state.read(gl, if draw.part is .Many { .. } { part.crowd } else { brush.array })?
+    state.read(gl, match draw.part {
+        .Many { .. } => part.crowd,
+        .Bent { .. } => part.posed,
+        .Played { .. } => part.played,
+        .Loose { .. } | .Net { .. } => brush.array,
+    })?
     state.rules(gl, Rules { cull: brush.rules.cull && !part.open, ..brush.rules })?
     for unit in 0..brush.art.len() {
         let piece = brush.art[unit]
@@ -366,6 +387,18 @@ fn Look.paint(
             gl.do(.drawElements, [.Num(TRIANGLES), .Num(count.to_f64()), .Num(UNSIGNED_INT), .Num(at)])?
         }
         .Many { places, .. } => props.many(gl, mut state, part, places)?
-        .Bent { .. } | .Played { .. } => {}
+        .Bent { figures, .. } => {
+            let puppets = l.puppets[0]
+            state.list(gl, brush.art.len(), puppets.bones)?
+            state.aim(gl, puppets.figures, figures.start.to_f64() * FIGURE_BYTES, FIGURE_BYTES, FIGURE)?
+            part.repeat(gl, figures.count)?
+        }
+        .Played { chosen, .. } => {
+            let company = l.company[0]
+            state.list(gl, brush.art.len(), company.actors)?
+            state.list(gl, brush.art.len() + 1, company.clips)?
+            state.aim(gl, company.chosen, chosen.start.to_f64() * NUMBER_BYTES, NUMBER_BYTES, CHOSEN)?
+            part.repeat(gl, chosen.count)?
+        }
     }
 }
