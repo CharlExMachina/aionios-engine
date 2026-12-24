@@ -202,6 +202,8 @@ The program that compares a look with its shaders is compiled and run beside the
 
 The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart.
 
+The cache folder of a project also names the project's folder. The first build of a project removes [the cache of every project](../pkg/game-build/cache.blood) whose folder is gone, so deleted checkouts do not fill the disk. It leaves a cache that another build is using and one that names no project. A project on a disk that is not attached counts as gone, and its next build compiles everything again.
+
 A [ledger](../pkg/game-build/ledger.blood) remembers the path, size, identity and change times of every file and folder that the last build read. When all of them stand, the next command skips the copy, the locks, the shaders and the compiler, and starts the program at once. A file that changed in the same clock tick as the build is never trusted, so the command after it reads everything again. A finished build stands in the same way, as long as its art and every file of the package are as the build left them. A step whose own input is the same is skipped too. A change in one source runs the compiler but neither `blood pkg lock` nor the shader translator writes anything new.
 
 The packages are read from the folders and not from Git. A new source file counts as soon as it is saved, as it does for `blood check`. Folders that start with a dot stay out, and so does `artifacts`.
