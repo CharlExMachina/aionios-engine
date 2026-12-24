@@ -284,23 +284,24 @@ The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same c
 | The look and the renderer on the processor | 0.09 ms | 0.11 ms | 0.08 ms | 0.09 ms |
 | Pictures each second | 1,518 | 1,502 | 1,650 | 1,576 |
 
-The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
+The look adds 45 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
 
 [Figures](World.md#figures) on the same card, in the light of the standard look with shadows. Each of the 1,000 has 4,988 triangles and 40 joints, and all of them stand on an empty floor. The camera sees 909. The time in which the game makes the poses is not in the numbers.
 
 | | Time on the card | The look and the renderer on the processor |
 | --- | --- | --- |
-| The floor alone | 0.20 ms | 0.01 ms |
-| 1,000 figures that [play a clip](World.md#clips) | 1.22 ms | 0.04 ms |
-| 1,000 figures between two clips | 1.46 ms | 0.04 ms |
-| 1,000 figures with a new [pose](World.md#figures) in every picture | 1.25 ms | 0.28 ms |
-| 1,000 figures that hold their pose | 0.77 ms | 0.24 ms |
-| 1,000 models without joints that move, every triangle drawn | 1.21 ms | 0.04 ms |
-| The same models with their thinner versions | 0.48 ms | 0.04 ms |
-| 10,000 figures that play a clip | 6.27 ms | 0.26 ms |
-| 10,000 figures between two clips | 8.21 ms | 0.29 ms |
+| The floor alone | 0.22 ms | 0.01 ms |
+| 1,000 figures that [play a clip](World.md#clips) | 1.24 ms | 0.04 ms |
+| 1,000 figures between two clips | 1.45 ms | 0.04 ms |
+| 1,000 figures with a new [pose](World.md#figures) in every picture | 1.17 ms | 0.28 ms |
+| 1,000 figures that hold their pose | 0.67 ms | 0.26 ms |
+| 1,000 models without joints that move, every triangle drawn | 1.22 ms | 0.04 ms |
+| The same models with their thinner versions | 0.50 ms | 0.04 ms |
+| 10,000 figures that play a clip | 6.44 ms | 0.25 ms |
+| 10,000 figures between two clips | 8.22 ms | 0.28 ms |
+| 10,000 figures with a new pose in every picture | 5.93 ms | 2.96 ms |
 
-A figure that moves is drawn into up to three shadow maps, so the 1,000 make 18 million triangles in each picture. The points are bent again in each map. A clip costs almost nothing beside the triangles themselves: the same models without joints are 0.01 ms faster. A form with a skin has no thinner versions, so a far figure still costs all its triangles.
+A figure that moves is drawn into up to three shadow maps, so the 1,000 make 18 million triangles in each picture. The points are bent again in each map. A clip costs almost nothing beside the triangles themselves: the same models without joints are 0.02 ms faster. A form with a skin has no thinner versions, so a far figure still costs all its triangles.
 
 ## Tests
 
