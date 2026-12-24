@@ -82,6 +82,15 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 - A still, a movie, a frame with sprites in front and, in a browser, a scene whose words the engine draws need the light itself. There `signal` says so, `shown` returns the light as it is, and the engine makes the picture for it on first use.
 - Address pictures by `v.uv` and not by the position on the screen. A browser counts the rows of its canvas from the bottom.
 
+## A pass that keeps its picture
+
+A pass whose inputs are the ones of the frame before leaves its picture as it is, and costs nothing on the graphics chip. The renderer finds this out by itself. It compares the draws of the pass, the rows of their blocks, and asks whether a live stream or a sheet that the pass reads was fed, or whether a pass before it drew a picture that it reads. The first frame, a new size and a `full` frame draw everything.
+
+- Only a pass that is alone in filling its picture can keep it, and never the one of the `Screen`.
+- Give a pass only the numbers that it needs. A shadow map that is handed the whole camera is drawn again whenever the camera moves.
+- Feed a stream or a sheet only when its content changed.
+- The time of a pass is listed only for frames that drew it.
+
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
