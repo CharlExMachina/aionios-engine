@@ -16,8 +16,8 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | Field | Says |
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
-| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was |
+| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the nearest `depths` of its pixels in a `Depth` picture of the screen's size |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays |
 | `nets` | Triangle indices |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene |
@@ -26,7 +26,7 @@ A paint names a [shader](Shaders.md) by its namespace, and each slot by the cons
 
 `Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
 
-A picture takes memory from the first frame that draws into it. So an effect whose passes keep, and that never draws, costs nothing.
+A picture takes memory from the first frame that draws into it. So an effect whose passes keep, and that never draws, costs nothing. The `depths` of a pass are kept only in a frame that draws a paint which reads them.
 
 ## Models in a look
 

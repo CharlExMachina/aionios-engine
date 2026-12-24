@@ -97,7 +97,7 @@ fn lens(number: u64) -> aion.metal.SamplerSlot fails { aion.metal.Error } {
 }
 
 fn native(format: aion.scene.Format) -> aion.metal.Format {
-    match format { .Light => .Rgba16Float, .Height => .R16Float, .Color => .Rgba8Unorm, .Relief => .Depth16Unorm }
+    match format { .Light => .Rgba16Float, .Height => .R16Float, .Color => .Rgba8Unorm, .Relief => .Depth16Unorm, .Depth => .Depth32Float }
 }
 
 fn Lane.of(l: aion.scene.Lane) -> Lane fails { aion.metal.Error } { Lane { slot: slot(l.slot)?, stream: l.stream.to_u64() } }
@@ -154,7 +154,8 @@ fn shaders(
 
 fn pipeline(
     gpu: aion.metal.Gpu,
-    library: aion.metal.Library,
+    libraries: [aion.metal.Library],
+    from: (u64, u64),
     paint: aion.scene.Paint,
     pass: aion.scene.Pass,
     format: aion.metal.Format,
@@ -170,18 +171,19 @@ fn pipeline(
     }
     if format.is_depth() {
         return gpu.cast_pipeline(aion.metal.CastRecipe {
-            library
+            library: libraries[from.0]
             format
-            vertex: paint.vertex.to_owned()
+            vertex: paint.vertex_name().to_owned()
             depth: nearer
             cull_back: paint.cull_back
             streams: streams.view_of()
         })?
     }
     gpu.render_pipeline(aion.metal.Recipe {
-        library
-        vertex: paint.vertex.to_owned()
-        fragment: paint.fragment.to_owned()
+        library: libraries[from.1]
+        vertices: .Some(libraries[from.0])
+        vertex: paint.vertex_name().to_owned()
+        fragment: paint.fragment.clone()
         format
         blend
         depth
@@ -202,14 +204,17 @@ fn pipelines(
     let made: Vec<aion.metal.RenderPipeline> = Vec.new_linear()
     errdefer made.drain_with() { move pipeline => pipeline.release() }
     for paint in look.paints {
-        let name = paint.shaders.to_owned()
-        let at = names.find_index { known => known == name } ?? names.len()
-        if at == names.len() {
+        let at: [u64; 2] = [0, 0]
+        let homes = [paint.vertex_home(), paint.shaders]
+        for i in 0..at.len {
+            let name = homes[i].to_owned()
+            at[i] = names.find_index { known => known == name } ?? names.len()
+            if at[i] < names.len() { continue }
             libraries.push_linear(shaders(gpu, name, repeats)?)
             names.push(name)
         }
         let format = Look.format(look.passes, look.pictures, paint.pass.to_u64())
-        made.push_linear(pipeline(gpu, libraries[at], paint, look.passes[paint.pass.to_u64()], format)?)
+        made.push_linear(pipeline(gpu, libraries.view_linear(), (at[0], at[1]), paint, look.passes[paint.pass.to_u64()], format)?)
     }
     made
 }
@@ -286,7 +291,7 @@ fn Look.release(move look: Look) needs { aion.metal.Live } {
 
 fn blank(mut gpu: aion.metal.Gpu, format: aion.scene.Format, size: (u32, u32), smaller: u32) -> aion.metal.Texture needs { aion.metal.Live } fails { aion.metal.Error } {
     let (width, height) = size
-    if format is .Relief { return gpu.relief(width, height, native(format))? }
+    if format is .Relief | .Depth { return gpu.relief(width, height, native(format))? }
     let mips = std.num.min(smaller + 1, 32 - (std.num.max(width, height)).leading_zeros())
     gpu.texture(aion.metal.Shape { width, height, mips, format: native(format) })?
 }
@@ -326,16 +331,24 @@ fn is_cast(pass: aion.scene.Pass, pictures: [aion.scene.Picture]) -> bool {
 
 fn Look.unroll(mut look: Look, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
     for i in 0..look.passes.len() {
+        if look.passes[i].depths is .Some(p) && look.is_read(frame, p) { look.hang(mut gpu, p.to_u64())? }
         let .Picture(p) = look.passes[i].into else { continue }
-        let at = p.to_u64()
-        if look.easel.ready[at] || (look.passes[i].keep && !look.is_drawn(frame, i)) { continue }
-        let picture = look.pictures[at]
-        let fresh = blank(mut gpu, picture.format, picture.size.on(look.easel.size), picture.smaller)?
-        std.mem.replace(mut look.easel.pictures[at], fresh).release()
-        let steps = look.easel.pictures[at].steps()?
-        std.mem.replace(mut look.easel.steps[at], steps).release()
-        look.easel.ready[at] = true
+        if !look.passes[i].keep || look.is_drawn(frame, i) { look.hang(mut gpu, p.to_u64())? }
     }
+}
+
+fn Look.hang(mut look: Look, mut gpu: aion.metal.Gpu, at: u64) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if look.easel.ready[at] { return }
+    let picture = look.pictures[at]
+    let fresh = blank(mut gpu, picture.format, picture.size.on(look.easel.size), picture.smaller)?
+    std.mem.replace(mut look.easel.pictures[at], fresh).release()
+    let steps = look.easel.pictures[at].steps()?
+    std.mem.replace(mut look.easel.steps[at], steps).release()
+    look.easel.ready[at] = true
+}
+
+fn Look.is_read(look: Look, frame: aion.scene.Frame, picture: u32) -> bool {
+    frame.draws.any { draw => look.brushes[draw.paint.to_u64()].art.any { piece => piece.from == .Picture(picture) } }
 }
 
 fn Look.is_drawn(look: Look, frame: aion.scene.Frame, pass: u64) -> bool {
@@ -448,7 +461,9 @@ fn Look.draw(
             encoder.cast(aion.metal.Cast { relief: into, load: .Flat(0.0), timed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
         } else {
             let color = if pass.smooth { canvas.color.resolved(clear(pass.clear), into) } else { into.stored(.Clear(clear(pass.clear))) }
-            encoder.render(aion.metal.Pass { color, depth, reversed: pass.reversed, timed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
+            let relief: Option<view aion.metal.Texture> = .None
+            if pass.depths is .Some(p) && look.is_read(frame, p) { relief = .Some(look.easel.pictures[p.to_u64()]) }
+            encoder.render(aion.metal.Pass { color, depth, relief, reversed: pass.reversed, timed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
             if pass.into is .Picture(p) && look.pictures[p.to_u64()].smaller > 0 { encoder.shrink(look.shrinker(p.to_u64()), look.easel.steps[p.to_u64()])? }
         }
         first = end
