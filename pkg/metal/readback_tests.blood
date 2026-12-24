@@ -1,0 +1,85 @@
+namespace aion.metal
+
+const OPEN: str = "the GPU may still write this readback: wait for its work first"
+
+fn halves(width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..width * height * 4 {
+        out.push((i & 255).to_u8())
+        out.push((i >> 8 & 255).to_u8())
+    }
+    out
+}
+
+fn half(bytes: Vec<u8>, i: u64) -> u32 { bytes[i * 2].to_u32() | bytes[i * 2 + 1].to_u32() << 8 }
+
+fn is_number(half: u32) -> bool { half & 0x7fff <= 0x7c00 }
+
+fn same_halves(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() / 2 {
+        let (x, y) = (half(a, i), half(b, i))
+        if x != y && (is_number(x) || is_number(y)) { return false }
+    }
+    true
+}
+
+@target(os: "macos")
+test "every number comes back bit for bit, in rows of any length" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        for (width, height) in [(128u32, 128u32), (127, 130), (1, 3)] {
+            let bits = halves(width, height)
+            let texture = gpu.upload(flat(width, height, .Rgba16Float)) { mut upload => upload.rows(0, 0, bits)? }?
+            defer texture.release()
+            assert same_halves(pixels(mut gpu, texture)?, bits)
+        }
+        for format in [Format.Rgba8Unorm, .Bgra8Unorm, .R8Unorm] {
+            let bytes: Vec<u8> = Vec.filled(33 * 5 * format.bytes_per_pixel(), 0)
+            for i in 0..bytes.len() { bytes[i] = (i * 7 % 256).to_u8() }
+            let texture = gpu.upload(flat(33, 5, format)) { mut upload => upload.rows(0, 0, bytes)? }?
+            defer texture.release()
+            assert pixels(mut gpu, texture)? == bytes
+        }
+    }
+}
+
+@target(os: "macos")
+test "a readback takes one shape, waits for its work and gives all of its bytes" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let texture = gpu.texture(flat(4, 2, .Rgba8Unorm))?
+        defer texture.release()
+        let host = gpu.readback(4, 2, .Rgba8Unorm)?
+        defer host.release()
+        let out: Vec<u8> = Vec.filled(host.bytes(), 9)
+        let encoder = gpu.encoder()?
+        {
+            errdefer gpu.discard(encoder)
+            encoder.read(texture, host)?
+        }
+        assert try {
+            host.take(mut gpu, mut out)?
+            "accepted"
+        } catch { Error { text } => text } == OPEN
+        gpu.wait(gpu.submit(encoder)?)?
+        host.take(mut gpu, mut out)?
+        assert out.all({ v => v == 0 })
+        assert try {
+            host.take(mut gpu, mut out[0..4])?
+            "accepted"
+        } catch { Error { text } => text } == "4 bytes for a readback of 32"
+        for format in [Format.Bc7Unorm, .Depth32Float] {
+            assert try {
+                gpu.readback(4, 4, format)?.release()
+                "accepted"
+            } catch { Error { text } => text }.ends_with("format, not a color target")
+        }
+        assert try {
+            gpu.readback(0, 4, .Rgba8Unorm)?.release()
+            "accepted"
+        } catch { Error { text } => text }.starts_with("texture size 0x4 outside")
+    }
+}

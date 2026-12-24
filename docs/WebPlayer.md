@@ -30,6 +30,8 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 
 Models carry an instance number. Two copies of one mesh in a frame need different numbers, and each keeps its own deformation from frame to frame. Send every deformed range when a copy appears, comes back or is asked for in full.
 
+A [crowd](Player.md#drawing-models) is one `drawElementsInstanced`. The page hands the places to the graphics chip once for each picture, 32 bytes a model, straight from the memory of the module.
+
 The page shows the engine's text as HTML, so it refuses assets that carry a text mask.
 
 [renderer.blood](../pkg/web/renderer.blood) draws a plain scene and [a look](Look.md) into a target of its own with four samples, and resolves it onto the canvas. The canvas itself has no depth and no antialiasing, so nothing is held twice. [state.blood](../pkg/web/state.blood) remembers the program, buffers, pictures and rules that the context holds and leaves out every call that would change nothing.
@@ -49,7 +51,7 @@ Where the processor draws, the page does these things:
 - It draws no look and fetches none of a look's files.
 - It draws at most 300,000 pixels, and the browser scales the picture up to the stage.
 - It smooths no edges, because four samples a pixel cost more than the pixels themselves.
-- It computes the light of a plain model at each corner, not at each pixel, with the two corner shaders in [web.blood](../pkg/shaders/web.blood).
+- It computes the light of a plain model at each corner, not at each pixel, with the two corner shaders in [web.blood](../pkg/shaders/web.blood). A crowd keeps its light at each pixel, because its cost lies in the corners: with 100,000 birds the same change saved less than 1 percent.
 - It reads a picture from one of its sizes, and does not blend two sizes.
 - It tells the game through `files.is_weak()`, so the game can make [a scene with few triangles](Game.md#a-look-of-the-games-own).
 

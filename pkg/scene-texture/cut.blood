@@ -1,0 +1,93 @@
+namespace aion.scene.texture
+
+const STRIP_ROWS: u32 = 32
+const UNIT_ROWS: u32 = 8
+
+struct Cut {
+    head: Vec<u8>
+    tall: u64
+    size: (u32, u32)
+    marks: u64
+    parts: Vec<(u64, u64)>
+}
+
+fn pair(bytes: [u8], at: u64) -> u32 { bytes[at].to_u32() << 8 | bytes[at + 1].to_u32() }
+
+fn restart(bytes: [u8], from: u64) -> Option<u64> {
+    let (at, marks) = (from, std.simd.u8x32.splat(0xff))
+    while at + 32 < bytes.len() {
+        let seen = std.simd.boolx32.bitmask(std.simd.u8x32.load(bytes, at) == marks)
+        while seen != 0 {
+            let mark = at + seen.trailing_zeros().to_u64()
+            if bytes[mark + 1] & 0xf8 == 0xd0 { return .Some(mark) }
+            seen &= seen - 1
+        }
+        at += 32
+    }
+    while at + 1 < bytes.len() {
+        if bytes[at] == 0xff && bytes[at + 1] & 0xf8 == 0xd0 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+fn Cut.of(bytes: [u8]) -> Option<Cut> {
+    let (at, interval, tall, wide): (u64, u32, u64, u32) = (2, 0, 0, 0)
+    let size: (u32, u32) = (0, 0)
+    while at + 4 <= bytes.len() && bytes[at] == 0xff {
+        let (kind, end) = (bytes[at + 1], at + 2 + pair(bytes, at + 2).to_u64())
+        if end > bytes.len() { return .None }
+        match kind {
+            0xdd if end == at + 6 => interval = pair(bytes, at + 4),
+            0xc0 if end >= at + 10 => {
+                tall = at + 5
+                size = (pair(bytes, at + 7), pair(bytes, at + 5))
+                for i in 0..bytes[at + 9].to_u64() {
+                    let sampling = at + 11 + i * 3
+                    if sampling >= end || bytes[sampling] & 15 != 1 { return .None }
+                    wide = std.num.max(wide, (bytes[sampling] >> 4).to_u32() * 8)
+                }
+            }
+            0xda => break,
+            other if other & 0xf0 == 0xc0 && other != 0xc4 => return .None,
+            _ => {}
+        }
+        at = end
+    }
+    if at + 4 > bytes.len() || interval == 0 || wide == 0 || size.1 <= STRIP_ROWS || !halves_evenly(size) { return .None }
+    let across = (size.0 + wide - 1) / wide
+    if across % interval != 0 { return .None }
+    let from = at + 2 + pair(bytes, at + 2).to_u64()
+    let cut = Cut { head: bytes[0..from].to_vec(), tall, size, marks: (across / interval * (STRIP_ROWS / UNIT_ROWS)).to_u64(), parts: [] }
+    cut.divide(bytes, from)
+    if cut.parts.len() == (size.1 / STRIP_ROWS).to_u64() { .Some(cut) } else { .None }
+}
+
+fn Cut.divide(mut cut: Cut, bytes: [u8], from: u64) {
+    let (begun, at, passed) = (from, from, 0u64)
+    while restart(bytes, at) is .Some(mark) {
+        at = mark + 2
+        passed += 1
+        if passed % cut.marks != 0 { continue }
+        cut.parts.push((begun, mark))
+        begun = at
+    }
+    cut.parts.push((begun, bytes.len()))
+}
+
+fn Cut.piece(cut: Cut, bytes: [u8], part: u64) -> Vec<u8> {
+    let (from, to) = cut.parts[part]
+    let piece = std.bytes.Bytes.with_capacity(cut.head.len() + to - from + 2)
+    piece.push_bytes(cut.head)
+    piece.push_bytes(bytes[from..to])
+    piece.push_bytes([0xff, 0xd9])
+    let whole = piece.into_vec()
+    whole[cut.tall] = 0
+    whole[cut.tall + 1] = STRIP_ROWS.to_u8()
+    let (at, early) = (cut.head.len(), (part * cut.marks % 8).to_u8())
+    while early > 0 && restart(whole, at) is .Some(mark) {
+        whole[mark + 1] = 0xd0 | (whole[mark + 1] + 8 - early) & 7
+        at = mark + 2
+    }
+    whole
+}

@@ -11,15 +11,66 @@
 | Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
-The assets of a stage are a plain scene or carry the game's own [look](Look.md), with its shaders, shadows and glow.
+The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
 
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
-`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A restart also keeps the art that the window or the page has already loaded.
+`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
 
 `Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
+
+## Drawing models
+
+A presenter writes each picture into an [`aion.scene.Frame`](../pkg/scene/frame.blood). Models come in two forms, and a picture can use both.
+
+Many models of one mesh are a crowd. Ask the frame for room and write one `Place` for each model:
+
+```blood
+let birds = frame.draw_many(BIRD, 100_000)
+for i in 0..birds.len() {
+    birds[i] = aion.scene.Place.new(at[i], turn[i], size[i], tint[i])
+}
+```
+
+`BIRD` is the position of the mesh in `Assets.meshes`. `at` is the place in the scene, `turn` a unit quaternion as `[x, y, z, w]`, `size` the scale and `tint` a color that multiplies the color of each vertex. Every model has its own four values in every picture. Write all of the places: the room still holds what an earlier picture left there. Models off the screen need no place, so a game may ask for less than it has.
+
+A crowd of 20,000 and more fills faster when several cores share it. Name it in `frame`, and give the presenter the method `place`, which fills any part of it:
+
+```blood
+fn frame(mut p: Self, stage: Art, view: aion.scene.Viewport, mut out: aion.scene.Frame) {
+    out.share_many(BIRD, p.at.len())
+}
+fn place(p: Self, crowd: u64, first: u64, mut places: [aion.scene.Place]) {
+    for i in 0..places.len() {
+        let bird = first + i
+        places[i] = aion.scene.Place.new(p.at[bird], p.turn[bird], p.size[bird], p.tint[bird])
+    }
+}
+```
+
+`crowd` counts the crowds of the picture from 0, in the order in which `frame` named them, and `first` is the model that `places[0]` belongs to. After `frame`, a native player splits each shared crowd into parts of `aion.player.native.SHARE` places and calls `place` for all of them on the cores of the machine. A browser and a movie call it once for the whole crowd. `place` only reads the presenter, and each part has places of its own, so the picture is the same however many cores there are.
+
+A model with joints or with vertices that change is drawn on its own. Push its joints and patches, then name the model:
+
+```blood
+for joint in pose { frame.joints.push(joint) }
+frame.draw_model(instance, FOX, transform)
+```
+
+`transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture.
+
+| | `draw_many` | `draw_model` |
+| --- | --- | --- |
+| Draw calls | One for the crowd | One for each model |
+| Memory a model | 32 bytes | 80 bytes and its joints |
+| Scale | The same on every axis | Any matrix |
+| Joints and changing vertices | No, and a mesh with joints is refused | Yes |
+
+Models in both forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
+
+[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
 
 ## Scenes and runs
 
@@ -81,7 +132,7 @@ Neither package names a platform. They ask for these services, and the program p
 
 | Service | macOS | Linux |
 | --- | --- | --- |
-| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.layers.Vulkan` |
+| `aion.player.screen.Renderer` | `aion.player.metal.Metal` | `aion.vulkan.layers.Shown` |
 | `aion.player.screen.Windows` | `aion.player.metal.Shown` | `aion.vulkan.layers.Shown` |
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.layers.Watched` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.layers.Drawn` |
@@ -139,7 +190,7 @@ A Linux game ships two programs. The player sees the first and never the second.
 | `bin/<game>` | The starter |
 | `libexec/<game>/player` | The game |
 
-A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.start](../pkg/start/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
+A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.starter](../pkg/starter/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
 1. It decides whether to stay behind the game and [tell how it ended](Fatal.md#linux). A start from a menu or a store launcher does that, and a start from a terminal does not. A starter that stays goes on with the next steps in a child.
 2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
@@ -157,7 +208,7 @@ A game has a small package for its starter:
 
 ```blood
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    provide { aion.fatal.Starting, aion.start.Live } { aion.start.run() }
+    provide { aion.fatal.Starting, aion.start.Live } { aion.starter.run() }
 }
 ```
 
@@ -173,7 +224,7 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 
 The game also works when it is started directly. Then the system's own message is all there is for a missing library, and nobody tells how it ended. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
 
-`blood test pkg/start` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
+`blood test pkg/start pkg/starter` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
 
 #### Freed memory on Linux
 
@@ -192,9 +243,36 @@ In the 8 seconds after that no run had more than two page faults, with or withou
 
 ### How a scene loads
 
-A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures, and one PNG cannot be split. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would. At most four pictures exist at a time, counting those the renderer still holds, and together they take at most 80 MiB. A larger one is decoded alone. macOS keeps the memory of large freed buffers with the process, so more pictures at a time would raise the peak for good.
+Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
 
-The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.texture`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
+A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
+
+A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Give them to every large photo. Other pictures are decoded whole, several at the same time.
+
+`Picture` tells the renderer the size of the next picture and whether it is packed, and `strip` hands over its rows until there are no more. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
+
+The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.halve`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
+
+#### Packed pictures
+
+From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
+
+A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look, the text mask and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
+
+[block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
+
+- Mode 6 for most blocks, eight at a time: two end colours with 7 bits a channel and one shared low bit, and for every texel one of 16 steps between them. A block whose texels are all opaque stays exactly opaque. A block of one colour is at most one step of 255 off in each channel.
+- Mode 1 for an opaque block whose colours lie far from one line. It divides the texels in two, in the best of 64 ways, and gives each part a line of its own with 8 steps. The small levels need it, because a block there spans a large part of the picture. It keeps marks that are one texel wide, such as the glint in an eye that HDR shows at full brightness.
+
+The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of the blocks of its largest level and for 70% of those of its level of 64 by 64.
+
+| Renderer | Packed pictures |
+| --- | --- |
+| Metal | Yes, every Mac with Apple silicon reads them |
+| Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `unpacked` opens each strip before it is uploaded, and the report for `PackedPictures` says so |
+| WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
+
+In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
 ### What a window does each turn
 
