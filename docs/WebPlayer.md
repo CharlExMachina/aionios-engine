@@ -25,7 +25,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 - **Leave.** A hidden page, a stage scrolled out of view, a lost focus and an open settings window stop the callback and release what is held. Coming back starts the clock again at that moment.
 - **Lost graphics.** The page seals a recovery tick, uploads everything again, waits for one full frame of that epoch and offers Resume. A frame from before cannot resume play, and a pause the player chose stays. When recovery is used up, the page says so and stops. That is no crash: the session stays open for inspection, and there is no log. A browser whose graphics process has just ended can refuse a shader without a word before it announces the loss. The page counts that as the loss, so it says what happened and recovers the same way. A refusal with words is a broken shader and stops the page with them.
 
-`?scene=docks` in the address opens a scene, and the settings window has a menu of them. A scene that shares the art of the one before keeps it on the GPU.
+`?scene=docks` in the address opens a scene, and the settings window has a menu of them. A scene that shares the art of the one before keeps it on the GPU. The player hashes the art of both scenes to tell. It does so when the scene changes and not before, so a start hashes nothing.
 
 Models carry an instance number. Two copies of one mesh in a frame need different numbers, and each keeps its own deformation from frame to frame. Send every deformed range when a copy appears, comes back or is asked for in full.
 
