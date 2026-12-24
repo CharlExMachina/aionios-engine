@@ -120,6 +120,12 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
+## Large scenes
+
+The library draws a far model with fewer triangles, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form while the game loads. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than one of its cells.
+
+A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles stays as it is.
+
 ## What it costs
 
 Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move, and 4.92 million triangles in view. Nothing waits for the display.
@@ -142,7 +148,7 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 
 ## Known limits
 
-- No lamps, no shade in corners, no thinner meshes for far models, no figures with joints. A form that glows does not light its neighbours.
+- No lamps, no shade in corners, no figures with joints. A form that glows does not light its neighbours.
 - Light from the sky does not know what hides the sky, so the ground under a table is too bright.
 - [Movies](Capture.md) show each model where it stood at a tick. They do not blend its place between two ticks as they do for [a plain crowd](Player.md#drawing-models).
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
