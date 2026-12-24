@@ -5,6 +5,29 @@ const SAMPLES: f64 = 4.0
 @derive(Copy, Default, Eq)
 struct Surface { frame: aion.wasm.Ref, size: (u32, u32) }
 
+struct Plate {
+    stock: Stock
+    image: aion.wasm.Ref
+    surface: Surface
+    levels: u32
+    drawn: bool
+}
+
+fn Plate.empty(gl: Gl) -> Plate { Plate { stock: Stock.new(gl), image: aion.wasm.NOTHING, surface: Surface.default(), levels: 1, drawn: false } }
+
+fn Plate.drop(mut p: Plate) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    p.stock.release()?
+    p = Plate.empty(p.stock.gl)
+}
+
+fn Plate.fit(mut p: Plate, picture: aion.scene.Picture, size: (u32, u32), depth: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    p.drop()?
+    let format = native(picture.format)
+    p.levels = std.num.min(picture.smaller + 1, levels(size))
+    p.image = p.stock.sized(p.levels, format, size)?
+    p.surface = p.stock.onto(p.image, format, size, depth)?
+}
+
 struct Easel {
     stock: Stock
     samples: f64
@@ -12,11 +35,11 @@ struct Easel {
     format: f64
     lit: bool
     smooth: Surface
-    pictures: Vec<aion.wasm.Ref>
-    passes: Vec<Surface>
+    plates: Vec<Plate>
     screen: Surface
     light: aion.wasm.Ref
     overlay: Option<aion.wasm.Ref>
+    sheet: Surface
 }
 
 fn Easel.empty(gl: Gl, samples: f64) -> Easel {
@@ -27,21 +50,22 @@ fn Easel.empty(gl: Gl, samples: f64) -> Easel {
         format: 0.0,
         lit: false,
         smooth: Surface.default(),
-        pictures: [],
-        passes: [],
+        plates: [],
         screen: Surface.default(),
         light: aion.wasm.NOTHING,
         overlay: .None,
+        sheet: Surface.default(),
     }
 }
 
 fn Easel.clear(mut e: Easel) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for i in 0..e.plates.len() { e.plates[i].drop()? }
     e.stock.release()?
     e = Easel.empty(e.stock.gl, e.samples)
 }
 
 fn Easel.fit(mut e: Easel, size: (u32, u32), format: f64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    e.clear()?
+    e.stock.release()?
     e.size = size
     e.format = format
     e.smooth = Surface { frame: e.stock.frame()?, size }
@@ -51,32 +75,52 @@ fn Easel.fit(mut e: Easel, size: (u32, u32), format: f64) needs { aion.wasm.Brow
 
 fn native(format: aion.scene.Format) -> f64 { match format { .Light => RGBA16F, .Height => R16F, .Color => RGBA8, .Relief | .Depth => DEPTH32F } }
 
-fn Easel.onto(mut e: Easel, image: aion.wasm.Ref, size: (u32, u32), depth: bool) -> Surface needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let frame = e.stock.frame()?
-    e.stock.gl.do(.framebufferTexture2D, [.Num(FRAMEBUFFER), .Num(COLOR_ATTACHMENT), .Num(TEXTURE_2D), .Of(image), .Num(0.0)])?
-    if depth { e.stock.attach(DEPTH_ATTACHMENT, 0.0, DEPTH32F, size)? }
-    Surface { frame, size }
-}
+fn has_own_depth(passes: [aion.scene.Pass], into: aion.scene.Into) -> bool { passes.any({ pass => pass.into == into && pass.depth && !pass.smooth }) }
 
 fn Easel.hang(mut e: Easel, look: Look, size: (u32, u32), lit: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    if look.passes.any({ pass => pass.smooth }) { e.fit(size, RGBA16F)? } else { e.clear()? }
+    if look.passes.any({ pass => pass.smooth }) { e.fit(size, RGBA16F)? } else { e.stock.release()? }
     e.size = size
     e.format = RGBA16F
-    for picture in look.pictures { e.pictures.push(e.stock.sized(1, native(picture.format), picture.size.on(size))?) }
     e.lit = lit
+    while e.plates.len() < look.pictures.len() { e.plates.push(Plate.empty(e.stock.gl)) }
+    for i in 0..e.plates.len() { if e.plates[i].surface.size != look.pictures[i].size.on(size) { e.plates[i].drop()? } }
     e.screen = Surface { frame: aion.wasm.NOTHING, size }
     if lit {
         e.light = e.stock.sized(1, RGBA16F, size)?
-        e.screen = e.onto(e.light, size, false)?
+        e.screen = e.stock.onto(e.light, RGBA16F, size, has_own_depth(look.passes, .Screen))?
     }
-    if look.passes.any({ pass => pass.into is .Overlay }) { e.overlay = .Some(e.stock.sized(1, RGBA8, size)?) }
-    for pass in look.passes {
-        let depth = pass.depth && !pass.smooth
-        e.passes.push(match pass.into {
-            .Screen => if depth { e.onto(e.light, size, true)? } else { e.screen },
-            .Overlay => e.onto(e.overlay ?? aion.wasm.NOTHING, size, false)?,
-            .Picture(i) => e.onto(e.pictures[i.to_u64()], look.pictures[i.to_u64()].size.on(size), depth)?,
-        })
+    if look.passes.any({ pass => pass.into is .Overlay }) {
+        let overlay = e.stock.sized(1, RGBA8, size)?
+        e.sheet = e.stock.onto(overlay, RGBA8, size, false)?
+        e.overlay = .Some(overlay)
+    }
+}
+
+fn Easel.make(mut e: Easel, look: Look, pass: aion.scene.Pass, rests: bool) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let .Picture(i) = pass.into else { return false }
+    let (at, picture) = (i.to_u64(), look.pictures[i.to_u64()])
+    let size: (u32, u32) = if !rests { picture.size.on(e.size) } else if e.plates[at].drawn { e.plates[at].surface.size } else { (1, 1) }
+    if e.plates[at].surface.size == size { return false }
+    e.plates[at].fit(picture, size, has_own_depth(look.passes, pass.into))?
+    true
+}
+
+fn Easel.is_drawn(e: Easel, into: aion.scene.Into) -> bool { if into is .Picture(i) { e.plates[i.to_u64()].drawn } else { true } }
+
+fn Easel.finish(mut e: Easel, mut state: State, into: aion.scene.Into) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let .Picture(i) = into else { return }
+    let at = i.to_u64()
+    e.plates[at].drawn = true
+    if e.plates[at].levels == 1 { return }
+    state.edit(e.stock.gl, e.plates[at].image)?
+    e.stock.gl.do(.generateMipmap, [.Num(TEXTURE_2D)])?
+}
+
+fn Easel.surface(e: Easel, into: aion.scene.Into) -> Surface {
+    match into {
+        .Screen => e.screen,
+        .Overlay => e.sheet,
+        .Picture(i) => e.plates[i.to_u64()].surface,
     }
 }
 
