@@ -127,6 +127,23 @@ blood test pkg/profile
 
 The [command tests](../pkg/profile/commands_tests.blood) give the commands a scripted adapter in an in-memory project. They check unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. One [adapter test](../pkg/profile/adapter_tests.blood) starts a real process, and a [parity test](../pkg/profile/parity_tests.blood) holds the exact bytes of one analysis. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
 
+## A crowd of models
+
+[aion.swarm.measure.debug](../pkg/swarm_measure_debug/main.blood) measures [crowds](Player.md#drawing-models) on macOS with the native player's renderer and without a window. Every bird of the flock has its own place, turn and tint in every picture. The picture has 1920 by 1080 pixels with 4 samples each.
+
+```sh
+blood build --release aion.swarm.measure.debug.main -o target/swarm_measure
+yes "" | target/swarm_measure crowd 1000000 120
+yes "" | target/swarm_measure single 10000 500
+target/swarm_measure count 1000000
+target/swarm_measure picture crowd 10000 flock.raw
+```
+
+- `crowd` draws all birds with one `draw_many`, and `single` each bird with a `draw_model`. The program prints `begin` after ten pictures, waits for a line, draws the number of pictures you gave, prints one line of JSON and waits for another line. The two waits are there so that a script can read the processor time and the memory of the process at both ends.
+- `wallMs` is the time from picture to picture with at most two on their way. `moveMs` is the time in which the drawing thread waits for the movement, `drawMs` its time in the renderer, and `chipMs` the time from the start to the end of one picture on the graphics chip. Two pictures overlap there, so `chipMs` can be longer than `wallMs`.
+- `count` proves that no model is left out. It draws the crowd in the same way, but puts each model on one sample of a pixel of its own. Then it reads the picture back and prints how many models lit their own pixel and how many other pixels are lit.
+- `picture` writes the first picture as half floats in linear light, four for each pixel.
+
 ## Native Metal
 
 Only the macOS player needs [aion.metal](Metal.md). It drives Metal directly. Its AppKit window supplies the layer, focus events, the current drawable size and per-screen EDR information. On focus loss stop interactive input, cancel held actions and suspend interactive time. A standalone headless replay can continue.
