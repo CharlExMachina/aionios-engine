@@ -1,6 +1,6 @@
 # Shaders
 
-A shader is an ordinary Blood file. Blood checks its types, tests call its functions on the CPU, and `aion.shade` translates it for the GPU. The repository holds no shader text in any other language.
+A shader is an ordinary Blood file. Blood checks its types, a program can call its functions on the CPU, and `aion.shade` translates it for the GPU. The repository holds no shader text in any other language.
 
 | Package | Holds |
 | --- | --- |
@@ -8,7 +8,6 @@ A shader is an ordinary Blood file. Blood checks its types, tests call its funct
 | [`aion.shaders`](../pkg/shaders/scene.blood) | The engine's shaders |
 | [`aion.world`](../pkg/world/shaders/light.blood) | The shaders of [the standard look](World.md) |
 | [`aion.swarm`](../pkg/swarm/shaders/flock.blood) | A function that [moves the birds of a flock](Player.md#models-that-the-chip-moves) |
-| [`aion.scene.sample`](../pkg/scene-sample/shaders/lantern.blood) | The shaders of the sample [look](Look.md) |
 | [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
 | [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
 
@@ -122,7 +121,7 @@ SwiftShader, which draws for Chromium there, runs both sides of every other `if`
 
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
-- Development and tests provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
+- Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
 - A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. The words of a SPIR-V shader are a constant table there, which a program carries as data: 146 KB for the 37 shaders of Whisker Crackers. A list inside the function would be code that stores one word after the other, 2.5 MB of it. Its package needs only `aion.shade`, with no capabilities.
 
 ```sh
@@ -134,4 +133,4 @@ Both commands print to standard output. The kinds are `metal`, `glsl`, `glsl-pic
 
 ## Changing a shader
 
-The tests hold a digest of every translated shader whose pixels were compared with the shader it came from. After a deliberate change, look at the pixels, then record the digest the failing test prints.
+After a change, start a [sample](Game.md#play-a-sample) that uses the shader and look at the pixels, on every system that it draws on.
