@@ -31,7 +31,7 @@ fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scen
 
 ## Six first programs
 
-[A test](../pkg/world/first_tests.blood) draws all six. They share this shelf of forms:
+All six share this shelf of forms:
 
 ```blood
 aion.world.Stock.new([
@@ -185,7 +185,7 @@ The numbers go to the function. The last value is a ball, its middle and its rad
 let ball = form.around(500) { i => fox.meadow.blade_place(i, t, x, z) }
 ```
 
-It holds for the numbers that you give it. It runs the function once for each model, so call it once at the start, or in a test that compares it with the ball of the game.
+It holds for the numbers that you give it. It runs the function once for each model, so call it once at the start.
 
 A call is drawn whole or not at all. So cut a lawn into patches with a small ball each, and ask for fewer blades far away:
 
@@ -328,9 +328,9 @@ What is off costs no time and no memory.
 
 ## How right it is
 
-`Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so [tests](../pkg/world/light_tests.blood) run them on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
+`Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
 
-Models that the chip moves look like the same models placed by the game. On Metal [a test](../pkg/player-metal/world_tests.blood) finds no pixel that differs by more than 0.004 in light, in daylight, with a lamp, with a lens and with a form's own shader. [light.blood](../pkg/world/shaders/light.blood) writes the last step of both out in full, because Metal rounds in another way when two functions share it.
+Models that the chip moves look like the same models placed by the game. On Metal no pixel differs by more than 0.004 in light, in daylight, with a lamp, with a lens and with a form's own shader. [light.blood](../pkg/world/shaders/light.blood) writes the last step of both out in full, because Metal rounds in another way when two functions share it.
 
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 

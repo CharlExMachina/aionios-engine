@@ -143,7 +143,7 @@ The last full-screen pass of a look can write the picture that the window shows.
 ```blood
 aion.scene.Paint {
     pass: FINISH
-    shaders: "aion.scene.sample.lantern"
+    shaders: "my.game.lantern"
     vertex: "sheet_vertex"
     fragment: "finish_fragment"
     display: .Some(aion.scene.Display { overlay: .Some(OVERLAY), signal: SIGNAL })
@@ -159,7 +159,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 - The pass is the only one of the `Screen`. All its paints have `display`, and a frame draws one of them. They have no streams, depth, smooth edges, blending or hidden back faces.
 - A look without an `Overlay` leaves `overlay` out and gives `shown` four zeros in its place.
 - The renderer draws it after all other passes, wherever it stands in the list, because it reads the finished overlay.
-- A still, a movie, a frame with sprites in front and, in a browser, a scene whose words the engine draws need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
+- A still, a movie and a frame with sprites in front need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
 - Address pictures by `v.uv` and not by the position on the screen. A browser counts the rows of its canvas from the bottom.
 
 ## A pass that keeps its picture
@@ -200,11 +200,3 @@ The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud
 `Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
 
 A game that has no font of its own takes the engine's letters: `aion.player.hud.letter(code, sink)` gives the outline of one, for [aion.glyphs.Raster](../pkg/glyphs/raster.blood) to draw at any size. They are the same on every system.
-
-## The sample
-
-[aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.
-
-[aion.scene.sample.Shards](../pkg/scene-sample/shards.blood) tests the edges of a plain scene in the same way. It holds ten thousand triangles, each a few pixels wide, whose corners never let an edge touch a sample. So the samples that a triangle covers are known without doubt. `Shards.faults` counts them at the places that Vulkan, Metal and OpenGL give 1, 2, 4 and 8 samples, and lists every pixel that is not the mean of their light.
-
-[aion.scene.sample.Solids](../pkg/scene-sample/solids.blood) are closed and open shapes without a look. `Solids.faults` compares a picture of them with one that [hides back faces](Player.md#hidden-back-faces) and names what changed.

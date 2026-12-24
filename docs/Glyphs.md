@@ -17,7 +17,3 @@ A `Font` answers `glyph(code)`, `advance(glyph)`, `kern(left, right)` and `units
 Outlines come from `glyf`, with nested and transformed composites. Offsets can be short or long. Character maps are the Unicode ones in format 4 and format 12, at most four of them, and a later map wins. Pairs come from the first horizontal format 0 table in `kern`, in either the OpenType or the Apple layout.
 
 fontdue also applies a font's Macintosh maps as if they were Unicode, which gives the wrong glyph for characters such as `·` in Helvetica. `aion.glyphs` reads Unicode maps only.
-
-## A font for tests
-
-`aion.glyphs.sample` builds a small font in memory, so a test needs no font file and no system font. It is a collection with short offsets, both character map formats, kerning pairs, and nested, scaled and rotated composites. Two of its characters, `·` and `’`, have no glyph.

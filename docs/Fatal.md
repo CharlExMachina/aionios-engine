@@ -92,7 +92,7 @@ When the run has no log, or the finished log could not be written, the text ends
 
 ### What arms it
 
-The fatal path arms only when the executable sits in `<App>.app/Contents/MacOS/` and no test drives the run. The bundle is looked for in three paths, in order: the path the run was launched by, the same file name in the folder that path resolves to, and the path the executable resolves to. So a launch through another casing of the bundle's folders, a symbolic link to `MacOS` or a symbolic link to the executable arms too, and an executable in the bundle that is a link to a file elsewhere keeps its bundle. The first path that names a bundle gives the app's name, `Info.plist`, the log's `executable` line and the path the watcher is started from. A test drives the run when `AIONIOS_OFFSCREEN` names the executable, as for an [offscreen window](Metal.md#offscreen). A production build does not read that variable. Standard error and the bundle's `Contents/Info.plist` then decide who the run reports to:
+The fatal path arms only when the executable sits in `<App>.app/Contents/MacOS/` and no other program drives the run. The bundle is looked for in three paths, in order: the path the run was launched by, the same file name in the folder that path resolves to, and the path the executable resolves to. So a launch through another casing of the bundle's folders, a symbolic link to `MacOS` or a symbolic link to the executable arms too, and an executable in the bundle that is a link to a file elsewhere keeps its bundle. The first path that names a bundle gives the app's name, `Info.plist`, the log's `executable` line and the path the watcher is started from. Another program drives the run when `AIONIOS_OFFSCREEN` names the executable, as for an [offscreen window](Metal.md#offscreen). A production build does not read that variable. Standard error and the bundle's `Contents/Info.plist` then decide who the run reports to:
 
 | Standard error | `Info.plist` | Log | Watcher | Alert | Standard error of the game |
 | --- | --- | --- | --- | --- | --- |
@@ -252,53 +252,8 @@ A native game's logs are `run-<start>-<pid>.log` in the folder that [the table](
 
 Fatal means a non-zero exit, whatever caused it. Recoverable faults are values and never exit: device loss stays on the session and [aion.recovery](../pkg/recovery/gate.blood).
 
-`blood build aion.fatal_die.main` builds a game that ends in the way its first argument names:
-
-| Word | Ending |
-| --- | --- |
-| `clean`, `printed` | exit 0, the second after it printed a line that starts with `Error: ` |
-| `error`, `failure` | a failure given to `stopped`, and one that leaves `main` |
-| `trap`, `task`, `callback` | a trap on the main thread, in a task and in a C callback |
-| `overflow` | a stack overflow |
-| `exception` | an Objective-C exception on macOS, `abort` on Linux |
-| `starve` | it takes memory until the kernel ends it, on Linux inside a control group with a limit |
-| `exit` | exit 3 |
-
-On macOS, copy it into `Die.app/Contents/MacOS/`, run it with `2>/dev/null` and read `~/Library/Logs/Die`. Its `overflow` and `exception` modes die by a signal, so macOS also writes a crash report in `~/Library/Logs/DiagnosticReports` and can show its own dialog. No test runs them there for that reason. On Linux, copy it to `die/libexec/die/player`, build `aion.start_sample.main` as `die/bin/die`, run that with `2>/dev/null` and read `~/.local/state/Aionios/die`. The program marks itself as one that leaves no core file. In a browser, [`aion.fatal_die.web`](../pkg/fatal_die_web/die.blood) is a player with one scene for each death, which the [trial](WebPlayer.md#play-a-packaged-game-in-chromium) plays.
-
 ## Guard
 
 `aion-check build <artifact> <dev|production|review>` requires `aionios-fatal 1` in a Mach-O executable inside `<App>.app/Contents/MacOS/`, and in every architecture slice of a universal one ([Check C12](Build.md#check-c12)). It looks for the bundle in the path as given, resolved against the working folder, in the same file name in the folder that path resolves to and in the path the file system resolves the file to, so neither a symbolic link nor another casing of the bundle's folders hides a player. On Linux it requires the same words in an ELF file at `libexec/<game>/player`, resolved in the same three ways. The starter has no such check, because `aion.start.run()` is the only way to start a game and always watches. A game's packaging already runs that scan on the executable it is about to ship, so a player that never calls `guard` cannot ship.
 
 The web packager runs the scan on the folder of the site: next to `game.wasm`, `player.mjs` has to hold `aionios-fatal 1` and `index.html` the Save log link.
-
-## Tests
-
-```sh
-blood run aion.helper.main
-blood test pkg/fatal
-```
-
-The first line builds the [helper programs](#helper-programs) that the second one runs.
-
-- The unit tests hold every rule above that needs no process of its own, on real files in a scratch folder: who a run reports to, the bundle lookup, the marker, the log's name, header, pruning and snapshot, the alert's texts, the claim, the applet's record, the sweep and the order of the three ways with a fake for each. One builds the `NSAlert` without running it and checks with `CGWindowListCopyWindowInfo` that the process owns no window. One asks LaunchServices for a bundle that does not exist and gets no process, and one for a background applet that says its pid and its environment.
-- On macOS the process tests copy a helper program, `aion.fatal_die` for a production build and `aion.fatal_die.debug` for a development build, into a `Die.app` in a scratch home and run it with each ending that leaves no crash report. They wait on a pipe's end or on a kqueue `NOTE_EXIT` event and never on time. Each run gets its own `HOME` and `TMPDIR`, so no test touches the user's logs or sweeps the user's records.
-- On Linux the process tests lay the same programs out behind `aion.start_sample` in a scratch folder and run every ending in both builds, the requests to end, a game that was started to ignore them, a killed starter, every row of the arming table that needs no terminal, a reader that never reads, two games at once, a folder that cannot be written, a start that is refused and a starter that cannot fork. A script stands in for `kdialog` and writes down what it was asked to show, and the environment names no real display, so no test opens a window or sends a notification.
-- No test runs a bundle with an `Info.plist` and a discarded standard error, because its watcher could show the alert. The launcher tests run one with a piped standard error only for endings that never alert.
-- [aion.mac](Metal.md#debug-label)'s client test checks that the window client and `aion.fatal_die` hold the fatal path's marks and pass the player scan inside a bundle.
-
-The alert's `runModal`, Show Log, whether the alert takes focus after a death before a window, after one, in full screen and after its bundle moved, the applet after the bundle was deleted and for a bundle that declares a launcher, the notice when `TMPDIR` cannot be written, whether a failed exit with an alert up past 31 seconds shows a background notice, two instances dying side by side and a store launcher that reads standard error need one hand check on a packaged build with a missing asset.
-
-On Linux the real dialogs, a kill for want of memory, a full disk and a terminal are not in the tests. They need one check in a private desktop session, as the alert does on a Mac.
-
-### Helper programs
-
-```sh
-blood run aion.helper.main
-```
-
-[aion.helper](../pkg/helper/main.blood) builds every program that a test of the engine runs into the ignored folder `.blood/helpers`. Run it before `blood test`, and again after an edit to a source of one of those programs. It builds only the ones whose sources changed and removes the old ones.
-
-A helper program is a package's `entry` that a test file names in quotes, where the test's package has `aion.helper` in its `test_deps`. No list names them, so a new one needs nothing more. A package whose `ffi` has a `Link` belongs to the systems it links for, and answers for the packages below it. An empty one, as `aion.fatal`, `aion.gamepad` and `aion.objc` have for Linux, says that the package works there and needs no library. A program is built only on a system to which every such package that it takes belongs. So Linux builds none of the programs that take Metal or AppKit.
-
-A test asks `aion.helper.built(entry)` for the path of a program, and that call never builds. `blood test` stops a case after 30 seconds, and a build takes as long as the machine is busy, so a test that built would pass on one run and fail on the next. The file name of a built program ends in a digest of its sources: `workspace.blood`, `package.lock` and every file except the tests in each package it is made of. `built` computes the digest of the sources as they are and looks for the program with that name. Without one the test fails at once and names the command, so a test never runs an old program.
