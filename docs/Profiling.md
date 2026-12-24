@@ -144,6 +144,21 @@ target/swarm_measure picture crowd 10000 flock.raw
 - `count` proves that no model is left out. It draws the crowd in the same way, but puts each model on one sample of a pixel of its own. Then it reads the picture back and prints how many models lit their own pixel and how many other pixels are lit.
 - `picture` writes the first picture as half floats in linear light, four for each pixel.
 
+## A town
+
+[aion.town](../pkg/town/town.blood) reads a harbour town of 10,021 models from `town.bin` and `art.png` in a folder, moves 1,000 of them and draws all with [the standard look](World.md) through its public interface. The two files are not part of this repository. [aion.town.vulkan.debug](../pkg/town_vulkan_debug/main.blood) measures it on Linux with the native player's renderer and without a window, at 2560 by 1440 pixels.
+
+```sh
+blood build --release aion.town.vulkan.debug.main -o target/town
+target/town picture FOLDER 12 standing noon.png
+yes "" | target/town measure FOLDER 16.2 standing moving 1 1000
+target/town first FOLDER suite
+```
+
+- `picture` takes the hour and the camera (`standing`, `walking` or `street`) and writes the first picture as a PNG.
+- `measure` also takes whether the models move, the strength of the glow and the number of pictures. It prints `begin` after 60 pictures, waits for a line, draws, prints one line of JSON and waits for another line. `wallMs` is the time from picture to picture. `moveMs` is the movement, which is the game's own work. `showMs` is the standard look on the processor and `drawMs` the renderer. `cardMs` is the median time from the start to the end of one picture on the graphics card. One picture is on its way at a time.
+- `first` prints the time from the start of the renderer to the first picture on the card, with the standard look (`suite`) or as a flat crowd without a look (`plain`).
+
 ## Native Metal
 
 Only the macOS player needs [aion.metal](Metal.md). It drives Metal directly. Its AppKit window supplies the layer, focus events, the current drawable size and per-screen EDR information. On focus loss stop interactive input, cancel held actions and suspend interactive time. A standalone headless replay can continue.
