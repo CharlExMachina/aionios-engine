@@ -37,7 +37,7 @@ pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View,
 - `stage` takes the game's files and makes the art that outlives a scene. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
 - `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
 
-[Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes.
+[Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, and [the swarm](#try-the-swarm) one that draws a crowd.
 
 The manifest of the library lists the engine packages that the game names, such as `aion.core`, `aion.game`, `aion.player`, `aion.scene` and `aion.session`, and grants nothing. [Taking the engine by Git](Packages.md) shows the source of such a dependency.
 
@@ -185,6 +185,14 @@ For the system of this computer it packages both. The shipped game must refuse a
 For `web` it builds both sites and checks that a web server may read every file. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
 
 It is not part of `blood test`, because it builds. Run it after a change to a player, a bundle of layers or the generator.
+
+## Try the swarm
+
+```sh
+BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- swarm FOLDER [CHROMIUM]
+```
+
+This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 1,000,000 birds [drawn with one call](Player.md#drawing-models), in `FOLDER/game`. It checks the programs of all three systems, packages the game for this computer, records and verifies its demo, and builds the site in `FOLDER/site`. With the path of a headless Chromium it plays the site on the machine's own graphics, on a plain and on a bright display. It waits for 100,000 birds, presses the key for fewer until the page shows another number, and saves a picture. `aionios run` in `FOLDER/game` opens the flock in a window.
 
 ## Tests
 

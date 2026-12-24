@@ -54,6 +54,8 @@ frame.draw_model(instance, FOX, transform)
 
 Models in both forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
 
+[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
+
 ## Scenes and runs
 
 ```blood
