@@ -120,7 +120,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
-| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
+| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). Every one [throws shadows](#shadows-of-lamps) | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
@@ -298,6 +298,12 @@ A round form is made of flat sides, and where the sun grazes it these sides woul
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
+### Shadows of lamps
+
+A lamp does not shine through a wall, and the game says nothing for it. The library keeps the shadows of up to 144 lamps in one picture and draws those of a lamp again only when something near it starts to move or comes to rest. What moves throws a shadow from the four to six nearest lamps, the nearest measured by their reach. A lamp that moves is drawn again in every picture, so carry a few of them and not a hundred.
+
+A lantern does not darken its own lamp: a model throws no shadow from a lamp that is inside the box around it, unless the model is wider than two metres in two directions. So put the lamp into the lantern, and a room keeps the light of the lamp that hangs in it. Glass and models that the chip moves throw none at all.
+
 ## Large scenes
 
 The library draws a far model with fewer triangles, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form while the game plays. The first pictures draw every triangle, and the thinner versions join in when all are ready. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
@@ -353,7 +359,8 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 
 ## Known limits
 
-- Lamps cast no shadows, so they also light what stands behind a wall.
+- The shadow of a lamp is as sharp as its place in the order of nearness allows: at 3 metres from the lamp its cells are 2.4 cm wide for the nearest ones, 5 cm for the next and 10 cm for the rest.
+- Models that [the chip moves](#models-that-the-chip-moves) throw no shadow from a lamp.
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.

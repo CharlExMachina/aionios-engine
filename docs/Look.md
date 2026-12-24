@@ -17,7 +17,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. One that also `stays` keeps its picture when it runs, so a frame [draws only a part of it](#a-picture-in-tiles) anew. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
@@ -122,6 +122,18 @@ Two more values of `fill` draw what one can look through. Both test the depth an
 | `Shine` | That colour on top of what stands behind |
 
 Draw them after everything solid and after the sky, from far to near, and for each pane its tint and then its shine. Panes that do not cover one another on the screen can share a draw. When all tints come first and all shines last, the order does not matter, but what a far pane mirrors is then not dimmed by the ones before it.
+
+### A picture in tiles
+
+One `Relief` can hold many small pictures, such as the shadows of a hundred lamps. Its pass says `keep: true` and `stays: true`. The first paint of a tile has the `fill` `Wipe`, which writes its depth whatever was there, and `draw_in` keeps a draw inside its tile:
+
+```blood
+let tile = aion.scene.Tile { x: 256, y: 0, width: 256, height: 256 }
+out.draw_in(tile, WIPE, [], .Loose { first: 0, count: 3 })
+out.draw_in(tile, CASTER, [sheet], .Many { mesh: TREE, places })
+```
+
+The other tiles stay as they were. The shader works in the tile as if it were the whole picture. Such a pass takes no draw without a tile, and only a pass that stays takes one with it.
 
 ## Pouring a large stream
 

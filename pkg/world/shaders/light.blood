@@ -4,7 +4,7 @@ namespace aion.world.light
 pub struct Point { pub position: [f32; 3], pub normal: [f32; 3], pub uv: [f32; 2], pub tint: [u8; 4] }
 
 @repr(C) @derive(Copy)
-pub struct Sheet { pub across: simd<f32, 4>, pub along: simd<f32, 4>, pub toward: simd<f32, 4> }
+pub struct Sheet { pub across: simd<f32, 4>, pub along: simd<f32, 4>, pub toward: simd<f32, 4>, pub deep: simd<f32, 4> }
 
 @repr(C) @derive(Copy)
 pub struct Stuff { pub kinds: [simd<f32, 4>; 16] }
@@ -54,6 +54,7 @@ pub struct Room {
     pub moving_near: shade.Relief
     pub moving_mid: shade.Relief
     pub moving_far: shade.Relief
+    pub bulbs: shade.Relief
     pub sharp: shade.Sampler
     pub nearer: shade.Sampler
     pub stuff: Stuff
@@ -94,6 +95,7 @@ pub const STANDING_FARTHEST: u64 = 4
 pub const MOVING_NEAR: u64 = 5
 pub const MOVING_MID: u64 = 6
 pub const MOVING_FAR: u64 = 7
+pub const BULBS: u64 = 8
 pub const PICTURE: u64 = 0
 pub const HALO: u64 = 1
 pub const NOOKS: u64 = 2
@@ -112,6 +114,11 @@ pub const STANDING_CELLS: u32 = 2048
 pub const ABOVE_CELLS: u32 = 1024
 pub const MOVING_FAR_CELLS: u32 = 1024
 pub const DEPTHS: f32 = 3.2
+pub const BULBS_WIDE: u32 = 2304
+pub const BULBS_HIGH: u32 = 3072
+pub const RIM: f32 = 2.0
+pub const CLOSE: f32 = 0.005
+priv const LIFTED: f32 = 1.5
 
 priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0, -1.0), shade.vec2(-1.0, 3.0)]
 
@@ -163,7 +170,8 @@ fn thrown(p: Point, place: aion.shaders.scene.Place, sheet: Sheet) -> simd<f32, 
 
 fn cast(p: Point, middle: simd<f32, 4>, turn: simd<f32, 4>, sheet: Sheet) -> simd<f32, 4> {
     let at = middle + turned(turn, shade.unpack3(p.position))
-    shade.vec4(along(sheet.across, at), along(sheet.along, at), along(sheet.toward, at).min(1.0), 1.0)
+    let deep = along(sheet.deep, at)
+    shade.vec4(along(sheet.across, at), along(sheet.along, at), along(sheet.toward, at).min(deep), deep)
 }
 
 fn along(line: simd<f32, 4>, at: simd<f32, 4>) -> f32 { shade.dot(shade.xyz(line), at) + line.lane(3) }
@@ -533,19 +541,45 @@ pub const NEAREST_SLICE: f32 = 0.0625
 priv const FIRST_SLICE: u32 = 1968
 priv const BULB: f32 = 0.002
 
-fn lit_by(s: Surface, world: simd<f32, 4>, left: u32, first: u32, lamps: Lamps) -> simd<f32, 4> {
+fn passed(off: simd<f32, 4>, code: u32, reach: f32, room: Room) -> f32 {
+    let wide = off.abs()
+    let across = wide.lane(0) >= wide.lane(1) && wide.lane(0) >= wide.lane(2)
+    let upright = wide.lane(1) >= wide.lane(2)
+    let turned = if across { shade.vec3(off.lane(2), off.lane(1), off.lane(0)) } else { if upright { shade.vec3(off.lane(0), off.lane(2), off.lane(1)) } else { shade.vec3(off.lane(1), off.lane(0), off.lane(2)) } }
+    let axis = if across { 0.0 } else { if upright { 1.0 } else { 2.0 } }
+    let deep = turned.lane(2).abs()
+    let back = turned.lane(2) < 0.0
+    let cells = ((code >> 12) * 64).to_f32()
+    let scale = (cells * 0.5 - RIM) / deep
+    let corner = shade.vec2(((code & 63) * 64).to_f32() + axis * cells, (((code >> 6) & 63) * 64).to_f32() + if back { cells } else { 0.0 })
+    let at = corner + cells * 0.5 + shade.vec2(if back { -turned.lane(0) } else { turned.lane(0) }, -turned.lane(1)) * scale
+    let depth = reach * CLOSE / deep
+    let light = 0.0
+    for k in 0u32..4 {
+        let step = shade.vec2(if (k & 1) == 0 { -0.5 } else { 0.5 }, if k < 2 { -0.5 } else { 0.5 })
+        light += room.bulbs.lit(room.nearer, (at + step) / shade.vec2(BULBS_WIDE.to_f32(), BULBS_HIGH.to_f32()), depth)
+    }
+    light * 0.25
+}
+
+fn lit_by(s: Surface, world: simd<f32, 4>, left: u32, first: u32, room: Room) -> simd<f32, 4> {
     let all = shade.splat3(0.0)
     let still = left
     for _ in 0u32..32 {
         if still == 0 { return all }
         let lamp = (first + still.trailing_zeros()) * 2
         still = still & (still - 1)
-        let off = shade.xyz(lamps.each[lamp]) - world
+        let bulb = room.lamps.each[lamp]
+        let off = shade.xyz(bulb) - world
         let far = shade.dot(off, off)
-        let share = far * lamps.each[lamp].lane(3)
+        let share = far * bulb.lane(3)
         if share < 1.0 && shade.dot(off, shade.xyz(s.normal)) > 0.0 {
+            let shine = room.lamps.each[lamp + 1]
+            let code = shine.lane(3).to_u32()
+            let away = far.sqrt()
+            let light = passed(shade.xyz(s.normal) * (away * LIFTED / ((code >> 12) * 32).to_f32()) - off, code, 1.0 / bulb.lane(3).sqrt(), room)
             let fall = 1.0 - share * share
-            all = all + beam(s, off / far.sqrt(), shade.xyz(lamps.each[lamp + 1]) * (fall * fall / (share + BULB)))
+            all = all + beam(s, off / away, shade.xyz(shine) * (light * fall * fall / (share + BULB)))
         }
     }
     all
@@ -606,13 +640,13 @@ fn highest(c: simd<f32, 4>) -> f32 { c.lane(0).max(c.lane(1)).max(c.lane(2)) }
 
 fn bright(c: simd<f32, 4>) -> f32 { shade.dot(c, shade.vec3(0.2126, 0.7152, 0.0722)) }
 
-pub fn lamplight(p: Skin, s: Surface, lamps: Lamps) -> simd<f32, 4> {
-    let across = lamps.across[(p.position.lane(0) * lamps.size.lane(0)).to_u32()]
-    let down = lamps.down[(p.position.lane(1) * lamps.size.lane(1)).to_u32()]
-    let near = across & down & lamps.deep[slice(p.distance * lamps.size.lane(2))]
+pub fn lamplight(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
+    let across = room.lamps.across[(p.position.lane(0) * room.lamps.size.lane(0)).to_u32()]
+    let down = room.lamps.down[(p.position.lane(1) * room.lamps.size.lane(1)).to_u32()]
+    let near = across & down & room.lamps.deep[slice(p.distance * room.lamps.size.lane(2))]
     if (near.lane(0) | near.lane(1) | near.lane(2) | near.lane(3)) == 0 { return shade.splat3(0.0) }
     let world = shade.xyz(p.world)
-    lit_by(s, world, near.lane(0), 0, lamps) + lit_by(s, world, near.lane(1), 32, lamps) + lit_by(s, world, near.lane(2), 64, lamps) + lit_by(s, world, near.lane(3), 96, lamps)
+    lit_by(s, world, near.lane(0), 0, room) + lit_by(s, world, near.lane(1), 32, room) + lit_by(s, world, near.lane(2), 64, room) + lit_by(s, world, near.lane(3), 96, room)
 }
 
 pub fn shown(p: Skin, light: simd<f32, 4>, air: Air) -> simd<f32, 4> {
@@ -624,7 +658,7 @@ pub fn shown(p: Skin, light: simd<f32, 4>, air: Air) -> simd<f32, 4> {
 
 pub fn finished(p: Skin, s: Surface, own: simd<f32, 4>, room: Room) -> simd<f32, 4> {
     let day = daylight(p, s, room)
-    let lamps = lamplight(p, s, room.lamps)
+    let lamps = lamplight(p, s, room)
     shown(p, day + shade.with_w(lamps + shade.xyz(own), 0.0), room.air)
 }
 
