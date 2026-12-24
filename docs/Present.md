@@ -194,15 +194,6 @@ The checks run on every core, so they live in their own package, [aion.present.v
 
 The check is strict, so a proof cannot pass on missing or corrupt output. Empty readbacks, a zero width, a pixel count that is not a whole number of rows and readbacks of different lengths fail with `BadReadback`. A non-finite written value, or a PQ value outside 0–1, gives its pixel an infinite error and fails the check. Non-finite scene values still count as 0. On macOS the reference is that of the window's selected output.
 
-## Verification
-
-```sh
-blood test pkg/present
-blood test pkg/present-verify
-```
-
-The tests cover device lines with known, unknown and lower-bound fields, their rounding and the record's JSON, the HDR rule in the table above, the 1.001 threshold and degenerate inputs, invalid preferences, report and capability JSON, the refusal of capability records without `satisfied`, fallbacks against required features, present-time ordering, span errors, wrapping input stamps, key name uniqueness and round trips, HID usage fixtures, readback decoding and checks against PQ, extended linear and SDR references with negative controls for empty, malformed and non-finite readbacks and for quantised PQ paper white.
-
 ## The HDR chart
 
 [aion.chart](../pkg/chart/chart.blood) is a game with two still scenes. `lamps` has four squares with a hidden word, patches at 0, 1, 10, 100, 203, 400 and 1000 cd/m² and at the peak, and a ramp over all 1024 codes. `bars` is the PQ full range test pattern of [ITU-R BT.2111-3](https://www.itu.int/rec/R-REC-BT.2111) (May 2025).
