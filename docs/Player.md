@@ -74,6 +74,20 @@ Models in both forms hide one another by depth, and share the light and the text
 
 [aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
 
+### Hidden back faces
+
+A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models and for crowds. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+
+A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
+
+- A closed mesh, such as a stone or a house, needs no word. On a graphics chip its picture stays the same to the last bit, as long as the camera is not inside it. Where the processor draws, a sliver of a back face can show through at an outline. Hiding it brings those pixels nearer to the picture of a chip.
+- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
+- A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
+
+The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it. [The solids](../pkg/scene-sample/solids.blood) are the sample that macOS, Linux and the browser are held to.
+
+[A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
+
 ## Scenes and runs
 
 ```blood

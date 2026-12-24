@@ -141,7 +141,7 @@ These features are answered today:
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone or without a graphics chip](WebPlayer.md#fewer-effects-on-a-slow-chip) |
-| [`SmoothEdges`](#smooth-edges) | Yes | Yes | Yes, with a graphics chip |
+| [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS. Without a graphics chip only when the player asks for it |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
 | `SmoothShadows`, `DrawLists` | Not offered | Reported | Not offered |
@@ -168,7 +168,9 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
 
-Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names the number it took, such as `msaa4`, and says why. `wish(.SmoothEdges, .Off)` is the same as `edges(.Off)`, and with `.Required` the game starts only where it gets the number it asked for.
+Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names what it took, such as `msaa4`, and says why. With `.Required` the game starts only where it gets what it asked for.
+
+What the game asks for is what `Automatic` means in [the player's own choice](Present.md#antialiasing). The player can take any other row of the table that the computer has, also in a game that asks for `.Off`. The choice counts as the answer to a `.Required` wish, so it never stops a game. A game that must not be smoothed, such as one with pixel art, says `wish(.SmoothEdges, .Off)`. Then nothing is smoothed and the player has no choice.
 
 This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of [a look](Look.md), so also [the standard look](World.md). Stills and movies are always drawn with four samples, so they look the same on every computer.
 
