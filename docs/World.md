@@ -7,7 +7,7 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 | System | Draws it |
 | --- | --- |
 | macOS, Linux | Yes |
-| Browser | Not yet. The game stops at the start and says which word of [the look](Look.md) the system lacks |
+| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and slow |
 
 ## Three steps
 
