@@ -71,8 +71,10 @@ Every card that opens the window draws a look, because Vulkan 1.3 promises all t
 
 | Missing | What happens |
 | --- | --- |
-| Anisotropic filtering | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so |
+| Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+
+The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 
 The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
@@ -208,7 +210,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
-| Anisotropic filtering, and small pictures without compression | [Softer slopes, and a few points that differ between two draws](#looks) |
+| Anisotropic filtering that works, and small pictures without compression | [Softer slopes, and a few points that differ between two draws](#looks) |
 | Timestamps on the graphics queue, development | Frames have no GPU time |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |

@@ -12,7 +12,7 @@
 
 ## What is generated
 
-The generator starts from the names in `roots.blood` and follows every type they mention. Today that is 84 commands and 87 records. To use another command, add its name to `COMMANDS` and run `blood run pkg/vkgen` from the repository root. A record that is only reached through a `pNext` chain goes in `CHAINED`.
+The generator starts from the names in `roots.blood` and follows every type they mention. Today that is 85 commands and 90 records. To use another command, add its name to `COMMANDS` and run `blood run pkg/vkgen` from the repository root. A record that is only reached through a `pNext` chain goes in `CHAINED`.
 
 A command has to be in the loader's own exports, because the program calls it by name. [A test](../pkg/start/start_tests.blood) asks the installed `libvulkan.so.1` for every name in `COMMANDS`, so one that the loader does not export is found when it is added. Such a command cannot be used. The `export` field that the registry gives a command says something else and would refuse eleven of the ones in use.
 
