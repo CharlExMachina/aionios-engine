@@ -87,6 +87,6 @@ let changed = [row.clone() for row in aion.tune.list(feel, Feel {}) if row.value
 let text = aion.tune.write(changed)
 ```
 
-A colour is `#a08fc6`, or `#a08fc680` with its alpha. Every number comes back as it was, to the last bit.
+A colour is `#rrggbb`, or `#rrggbbaa` with its alpha, in hexadecimal digits. Every number comes back as it was, to the last bit.
 
 Values that decide what happens in a game belong to its state, so a change of them has to come in as a [command](Session.md). Otherwise a replay does not repeat it.
