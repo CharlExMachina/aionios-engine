@@ -7,7 +7,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | macOS and Linux, in the window, in stills and in movies | Yes |
 | Browser | Yes, where WebGL 2 has what a look needs. Elsewhere the page says why and shows the plain scene |
 
-A browser needs half-float colour targets, four samples in them and pictures of 4,096 pixels a side. [The page](WebPlayer.md#a-page) asks for these before it fetches the art, so it never loads the files of a look that it cannot draw. A browser without an anisotropic filter draws the look with a softer ground and says so.
+A browser needs half-float colour targets and pictures of 4,096 pixels a side. [The page](WebPlayer.md#a-page) asks for these before it fetches the art, so it never loads the files of a look that it cannot draw. A browser without an anisotropic filter draws the look with a softer ground and says so.
 
 A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. `System.draws` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
 
@@ -17,7 +17,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
@@ -182,4 +182,4 @@ A game that has no font of its own takes the engine's letters: `aion.player.hud.
 
 [aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.
 
-[aion.scene.sample.Shards](../pkg/scene-sample/shards.blood) tests the edges of a plain scene in the same way. It holds ten thousand triangles, each a few pixels wide, whose corners never let an edge touch a sample. So the samples that a triangle covers are known without doubt. `Shards.faults` counts them at the places that Vulkan, Metal and OpenGL give the four samples, and lists every pixel that is not the mean of their light.
+[aion.scene.sample.Shards](../pkg/scene-sample/shards.blood) tests the edges of a plain scene in the same way. It holds ten thousand triangles, each a few pixels wide, whose corners never let an edge touch a sample. So the samples that a triangle covers are known without doubt. `Shards.faults` counts them at the places that Vulkan, Metal and OpenGL give 1, 2, 4 and 8 samples, and lists every pixel that is not the mean of their light.
