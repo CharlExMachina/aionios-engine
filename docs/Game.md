@@ -8,8 +8,11 @@ A game is one Blood library. It has no `main`, no package for a system and no fo
 | `aionios run --dev` | The same with the debug label, takes and the commands of a developer |
 | `aionios build` | An app on macOS, a folder and an archive on Linux |
 | `aionios build --web` | A folder with a website, from any system |
+| `aionios build --fresh` | The same package, compiled anew for a release to others |
 
-`--dev` works with all of them, and `--project DIR` names another project. Words after `--` go to the game, as in `aionios run --dev -- play --scene docks`.
+`--dev` works with all of them, and `--project DIR` names another project. Words after `--` go to the game, as in `aionios run --dev -- play --scene docks`. `--fresh` works with `--web` too.
+
+`aionios build` gives the same game from the same source, but its bytes may depend on what was built before. `aionios build --fresh` gives the same bytes from the same source on the same system, whatever was built before, so make a release to others with it.
 
 A Mac builds for macOS and the browser, and a Linux computer for Linux and the browser. No system builds the desktop program of the other one, because that needs the other system's libraries. The browser build needs Clang 19 or later. Ubuntu 24.04 has 18 as `clang`, so install `clang-19` and `lld-19` there and set `BLOOD_CC=/usr/lib/llvm-19/bin/clang`.
 
@@ -200,7 +203,7 @@ A native program starts with [the guard](Fatal.md), so a game that stops with an
 
 The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program.
 
-The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart.
+The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart. A build with `--fresh` compiles in a folder of its own, which starts empty and goes when the build ends. The records of the other builds stay as they are, so the next one is as fast as before.
 
 A [ledger](../pkg/game-build/ledger.blood) remembers the path, size, identity and change times of every file and folder that the last build read. When all of them stand, the next command skips the copy, the locks, the shaders and the compiler, and starts the program at once. A file that changed in the same clock tick as the build is never trusted, so the command after it reads everything again. A finished build stands in the same way, as long as its art and every file of the package are as the build left them. A step whose own input is the same is skipped too. A change in one source runs the compiler but neither `blood pkg lock` nor the shader translator writes anything new.
 
@@ -213,7 +216,7 @@ A desktop game reads its files beside itself, and an app from its resources. `ai
 Every package is made beside its place, checked and then put there in one step. A build that fails leaves the last good one. A folder or an app that belongs to something else is refused and left alone.
 
 - **macOS.** `artifacts/<title>.app`, signed for this computer. The checks want one executable, only libraries of the system and [no development strings](Build.md#check-c12).
-- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings. The archive has the same bytes on every machine. The two programs stand first in it, because they share code, and `xz` presses it in blocks of 7 MiB on all cores.
+- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings. The same files give an archive with the same bytes on every machine. The two programs stand first in it, because they share code, and `xz` presses it in blocks of 7 MiB on all cores.
 - **Browser.** A site in the cache, whose path is printed. [Browser player](WebPlayer.md) says what it holds and how to serve it.
 
 `--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
