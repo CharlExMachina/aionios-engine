@@ -52,6 +52,8 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Gpu.blocks` makes a read-only texture from pixels that are already packed as BC7 blocks. Its body gives the blocks of one level after another to `Blocks.level`, the largest first. A level of the wrong size, one too many or one too few is an error and makes no texture. A block holds 4 by 4 texels in 16 bytes, so a packed texture takes a quarter of the memory of RGBA8. The processor writes it where the GPU reads it: there is no staging buffer and no pass. Every Mac with Apple silicon reads BC7. A packed format is not a color target and cannot be read back.
 
+The passes that clear and fill textures wait in one encoder and go to the GPU ahead of the next submission. No more than 16 MiB of staged pixels wait: past that, they are sent at once. A texture is therefore safe to draw from as soon as it exists, and a program that opens many textures submits them together. `Gpu.flush` sends the waiting passes without a submission. The window player calls it when its window is open, because the driver prepares itself during the first pass, and that then happens while the pictures are still being decoded.
+
 `Gpu.transient` makes a 4x multisampled color target and `Gpu.depth` a depth target. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
 
 ## Passes
@@ -72,7 +74,7 @@ A frame that writes buffers, draws and dispatches allocates no heap memory. A te
 
 ## Memory
 
-A Metal process pays for the driver before it pays for the game. On an Apple M4 Max with macOS 27.2, the first completed render pass adds about 228 MiB to the process's footprint, whatever its size. The first blit or compute dispatch would add about 160 MiB more, so the engine draws in place of every blit. The process cannot free either while it keeps drawing.
+A Metal process pays for the driver before it pays for the game. On an Apple M4 Max with macOS 27.2, the first completed render pass adds about 228 MiB to the process's footprint, whatever its size. The first blit or compute dispatch would add about 160 MiB more, so the engine draws in place of every blit. The process cannot free either while it keeps drawing. A program that opens a scene and submits nothing pays for neither.
 
 The rest is up to the game:
 
