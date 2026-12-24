@@ -118,7 +118,6 @@ The light of [the standard look](World.md) is long, and SwiftShader would work i
 
 The normal, the colour and the roundness are kept in a few bits each, so a pixel can differ by 2 of 255 from the one that is lit where it is drawn. The last two sheets of the picture also take [a short formula](Shaders.md#a-simple-way-for-a-slow-chip) for the colours of the display, which is less than a quarter of one step away from the exact one.
 
-
 ## When the game stops
 
 A trap, a failure that the player returns, an error of the script and memory that the browser refuses stop the page for good. The page then covers the stage in the style it has for lost graphics, and says three things:
