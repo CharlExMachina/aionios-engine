@@ -72,6 +72,8 @@ Models in both forms hide one another by depth, and share the light and the text
 
 [aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
 
+A model without a look shows both sides of every triangle. Most shapes are closed, so nobody sees the inside of them, and drawing it costs time. With `Assets.cull_back` the renderers skip each triangle that shows its back. A front lists its corners counter-clockwise as the picture shows them. A mesh that is a sheet, such as a flag or a wing, says `open` and keeps both sides. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+
 ## Scenes and runs
 
 ```blood
