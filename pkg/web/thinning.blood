@@ -4,6 +4,9 @@ const WHOLE: str = "The page has no thinner forms and draws each one in full."
 
 @derive(Copy)
 enum Thinning {
+    First
+    Awaited
+    Early(aion.wasm.Ref)
     Due
     Asked
     Coming { loads: aion.wasm.Ref, at: u64 }
@@ -11,13 +14,13 @@ enum Thinning {
 
 pub service Forms {
     fn thin(order: aion.wasm.Ref) fails { aion.wasm.Thrown }
-    fn given(meshes: [aion.scene.Mesh]) -> Option<aion.wasm.Ref> fails { aion.wasm.Thrown }
+    fn given(meshes: [aion.scene.Mesh], pieces: Option<aion.scene.Pieces>) -> Option<aion.wasm.Ref> fails { aion.wasm.Thrown }
     fn join(load: aion.wasm.Ref, mut renderer: Renderer, mut frame: aion.scene.Frame) -> bool fails { aion.wasm.Thrown }
 }
 
 pub layer Forms.Whole: Forms {
     fn thin(_order: aion.wasm.Ref) {}
-    fn given(_meshes: [aion.scene.Mesh]) -> Option<aion.wasm.Ref> { .None }
+    fn given(_meshes: [aion.scene.Mesh], _pieces: Option<aion.scene.Pieces>) -> Option<aion.wasm.Ref> { .None }
     fn join(_load: aion.wasm.Ref, mut _renderer: Renderer, mut _frame: aion.scene.Frame) -> bool { true }
 }
 
@@ -25,41 +28,75 @@ pub layer Forms.Thinned: Forms needs { aion.wasm.Browser } {
     fn thin(order: aion.wasm.Ref) fails { aion.wasm.Thrown } {
         let given = unbaled(order.get(.given)?.bytes())
         let made = order.get(.made)?
-        let work = aion.thin.Work.new(aion.thin.Forms.of(given.meshes().view_of()), given.forms.len())
-        while work.go(std.u64.MAX) is .Some(load) {
-            let _ = made.call(.push, [.Of(baled(load.meshes().view_of(), load.pieces)?)])?
+        let forms = aion.thin.Forms.of(given.meshes().view_of())
+        let .Some(pieces) = given.pieces else {
+            let work = aion.thin.Work.new(forms, given.forms.len())
+            return give(made, work.first())?
         }
+        let work = aion.thin.Work.resume(forms, given.forms.len(), pieces)
+        while work.go(std.u64.MAX) is .Some(load) { give(made, load)? }
     }
-    fn given(meshes: [aion.scene.Mesh]) -> Option<aion.wasm.Ref> fails { aion.wasm.Thrown } {
-        if meshes.any({ mesh => mesh.thins }) { .Some(baled(meshes, .None)?) } else { .None }
+    fn given(meshes: [aion.scene.Mesh], pieces: Option<aion.scene.Pieces>) -> Option<aion.wasm.Ref> fails { aion.wasm.Thrown } {
+        if meshes.any({ mesh => mesh.thins }) { .Some(baled(meshes, pieces, false)?) } else { .None }
     }
     fn join(load: aion.wasm.Ref, mut renderer: Renderer, mut frame: aion.scene.Frame) -> bool fails { aion.wasm.Thrown } {
         let bale = unbaled(load.bytes())
         renderer.extend(bale.meshes().view_of())?
-        let .Some(pieces) = bale.pieces else { return false }
-        frame.pieces = pieces
-        true
+        if bale.pieces is .Some(pieces) { frame.pieces = pieces.clone() }
+        bale.is_last
+    }
+}
+
+fn give(made: aion.wasm.Ref, load: aion.thin.Load) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let _ = made.call(.push, [.Of(baled(load.meshes().view_of(), load.pieces, load.is_last)?)])?
+}
+
+fn Page.fit<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser, Forms } fails { aion.wasm.Thrown } {
+    match p.thinning {
+        .First => if p.ask(.None)? { p.thinning = .Awaited } else {
+            p.thinning = .Asked
+            p.arrive()?
+        }
+        .Early(loads) => {
+            let is_last = try { Forms.join(loads.at(0)?, mut p.renderer, mut p.frame)? } catch { aion.wasm.Thrown { error } => {
+                p.stay_whole(error)?
+                return p.arrive()?
+            } }
+            p.settle_forms()
+            if is_last { p.mark_forms("thin")? } else { p.thinning = .Due }
+            p.arrive()?
+        }
+        _ => {}
     }
 }
 
 fn Page.thin<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser, Forms } fails { aion.wasm.Thrown } {
     if p.full || p.waiting > 0 || p.lost { return }
     match p.thinning {
-        .Due => p.ask()?
-        .Asked => {}
+        .Due => {
+            p.thinning = .Asked
+            let _ = p.ask(.Some(p.frame.pieces.clone()))?
+            let _ = aion.wasm.ASIDE.call(.close, [])?
+        }
         .Coming { loads, at } => p.join(loads, at) catch { aion.wasm.Thrown { error } => p.stay_whole(error)? }
+        _ => {}
     }
 }
 
-fn Page.ask<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser, Forms } fails { aion.wasm.Thrown } {
-    p.thinning = .Asked
+fn Page.ask<P: ?Discard + aion.scene.Player>(p: Page<P>, pieces: Option<aion.scene.Pieces>) -> bool needs { aion.wasm.Browser, Forms } fails { aion.wasm.Thrown } {
     let given: Result<Option<aion.wasm.Ref>, aion.wasm.Thrown> = .Ok(.None)
-    aion.scene.Player.assets(p.player) { assets => given = try Forms.given(assets.meshes.view_of()) }
-    let .Some(meshes) = given? else { return }
+    aion.scene.Player.assets(p.player) { assets => given = try Forms.given(assets.meshes.view_of(), pieces) }
+    let .Some(meshes) = given? else { return false }
     let aside = aion.wasm.ASIDE
     let made = aside.call(.run, [.Word(.twin), .Of(aside.get(.module)?), .Num(Topic.Thin.tag().to_f64()), .Of(meshes)])?
     settle(made, .Thinned, .Unthinned, p.load)?
-    let _ = aside.call(.close, [])?
+    true
+}
+
+fn Page.unthinned<P: ?Discard + aion.scene.Player>(mut p: Page<P>, error: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let is_awaited = p.thinning is .Awaited
+    p.stay_whole(error)?
+    if is_awaited { p.arrive()? }
 }
 
 fn Page.join<P: ?Discard>(mut p: Page<P>, loads: aion.wasm.Ref, at: u64) needs { aion.wasm.Browser, Forms } fails { aion.wasm.Thrown } {
@@ -82,6 +119,10 @@ fn Page.mark_forms<P: ?Discard>(p: Page<P>, state: str) needs { aion.wasm.Browse
 }
 
 fn Page.settle_forms<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } {
-    if p.thinning is .Coming { loads, .. } { aion.wasm.Browser.free(loads) }
+    match p.thinning {
+        .Early(loads) => aion.wasm.Browser.free(loads)
+        .Coming { loads, .. } => aion.wasm.Browser.free(loads)
+        _ => {}
+    }
     p.thinning = .Asked
 }
