@@ -20,7 +20,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays |
 | `nets` | Triangle indices |
-| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces |
+| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
 A paint names a [shader](Shaders.md) by its namespace, and each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
 
@@ -56,6 +56,31 @@ A look has to stay within what every graphics card and every browser with WebGL 
 | Cells of all streams in one paint | 16 |
 
 The first block of a shader, up to 8 rows, is the cheapest to change between draws. Put what differs from object to object there.
+
+## The pass that writes the display
+
+The last full-screen pass of a look can write the picture that the window shows. The light of the `Screen` then needs no picture of its own, which saves 8 bytes a pixel, and no further pass that copies it, lays the overlay over it and applies the tone curve.
+
+```blood
+aion.scene.Paint {
+    pass: FINISH
+    shaders: "aion.scene.sample.lantern"
+    vertex: "sheet_vertex"
+    fragment: "finish_fragment"
+    display: .Some(aion.scene.Display { overlay: OVERLAY, signal: SIGNAL })
+}
+```
+
+`display` names two slots of the fragment function. Its parameters there are called `overlay`, a picture, and `signal`, an `aion.shaders.present.Signal`. The engine fills both. The function ends with `shown`, which knows every kind of display:
+
+```blood
+aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.size())), signal)
+```
+
+- The pass is the only one of the `Screen`. It has one paint without streams, depth, smooth edges, blending or hidden back faces, and the look has an `Overlay`.
+- The renderer draws it after all other passes, wherever it stands in the list, because it reads the finished overlay.
+- A still, a movie, a frame with sprites in front and, in a browser, a scene whose words the engine draws need the light itself. There `signal` says so, `shown` returns the light as it is, and the engine makes the picture for it on first use.
+- Address pictures by `v.uv` and not by the position on the screen. A browser counts the rows of its canvas from the bottom.
 
 ## Rules for the shaders
 
