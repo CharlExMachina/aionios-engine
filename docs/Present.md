@@ -96,9 +96,11 @@ A game writes nothing for it, and [the report](#capability-reports) names the ch
 
 F7 steps through the ways to smooth edges in a native window: Automatic, Off, FXAA and each number of samples that the graphics chip draws. Automatic is [what the game asks for](Game.md#smooth-edges). The page has the same choice in [its settings](WebPlayer.md#antialiasing) and leaves F7 to the browser. A notice in the picture names the step.
 
-It works at once. The player makes the scene's pictures and programs again, and the game plays on from the same tick. If the graphics card has no room for the new samples, everything stays as it was, and the error output says why.
+It works at once. The player makes the scene's pictures and programs again, and the game plays on from the same tick.
 
-`Windows.smoothing` says what is drawn, what the player chose and what the computer offers. `Windows.smooth` takes another choice, and it is `true` when the scene has to be prepared again. The choice is kept for each game in the file `edges`, beside [`quality`](#picture-quality). It is read before the first picture, so nothing is made twice. A kept choice that another computer does not have becomes the nearest one that it has.
+When the graphics memory has no room for a way, the player steps down by itself until one fits: 8 samples, 4, 2, FXAA, Off. This happens at the start, when the window grows and after F7, and for Automatic as for a choice. The notice names the way that is drawn, the error output says why, and the report has the reason. The lighter way stays until F7 or the end of the game. The choice itself stays the player's, so it counts again at the next start, for example on a smaller display. Only when a picture without smooth edges finds no room either does the game end with the error.
+
+`Windows.smoothing` says what is drawn, what the player chose and what the computer offers. `Windows.smooth` takes another choice, and it is `true` when the scene has to be prepared again. After a refusal `Windows.step_down` takes the next lighter way, and it is `false` when the refusal was not about memory or nothing lighter is left. The choice is kept for each game in the file `edges`, beside [`quality`](#picture-quality). It is read before the first picture, so nothing is made twice. A kept choice that another computer does not have becomes the nearest one that it has.
 
 A game writes nothing for it, and [the report](#capability-reports) names the choice as `SmoothEdges`. In a game with `wish(.SmoothEdges, .Off)`, F7 is an ordinary key.
 
