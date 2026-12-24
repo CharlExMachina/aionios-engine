@@ -79,6 +79,11 @@ let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
 - A soft value stays soft through operators, words and function calls, as long as everything it meets is soft or a constant.
 - Where it meets a value with 32 bits, the result has 32 bits. A soft local takes such a result only through another `shade.soft`, and the translator names the line that forgets it.
 - `soft` holds colours, normals and factors up to about 100. Places in the world, texture coordinates and distances need 32 bits.
+- Give a normal the length 1 before it goes into a `soft` field. A model that is drawn very small or very large otherwise leaves the range of 16 bits.
+
+What a vertex function returns costs more than it seems. A Mac GPU keeps these values of every corner in memory until it draws the pixels. For a million models of 24 corners, two `soft` fields of three numbers instead of eight numbers with 32 bits took 1.2 GB instead of 2.7 GB on an M4 Max, and the picture came a quarter faster. Return only what the pixels read.
+
+`soft` leaves the texts for WebGL and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGL's `mediump` is a hint that a browser may ignore. There only fewer fields help.
 
 ## Rules
 
