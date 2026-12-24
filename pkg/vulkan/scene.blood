@@ -59,10 +59,9 @@ linear struct Scene {
     geometry: aion.scene.Geometry
     meshes: Vec<Drawn>
     store: Buffer
-    poses: Vec<Buffer>
+    poses: Vec<Mapped>
     sprites: Mapped
     numbers: Mapped
-    changes: Mapped
     bones: Vec<u32>
     images: Vec<Image>
     sampler: Sampler
@@ -339,7 +338,6 @@ fn Gpu.scene(
     let widest = if look.len_linear() == 1 { look.view_linear()[0].widest() } else { POSE_BYTES }
     let numbers = gpu.stream(widest, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)?
     errdefer numbers.release(gpu)
-    let changes = gpu.stream(PAGE, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
     if look.len_linear() == 1 { look.view_linear()[0].table(mut gpu, numbers) } else {
         gpu.bind_numbers(pose, aion.shaders.scene.BONE, numbers, POSE_BYTES)
     }
@@ -350,7 +348,6 @@ fn Gpu.scene(
         poses: Vec.new_linear()
         sprites
         numbers
-        changes
         bones: []
         images
         sampler
@@ -376,13 +373,12 @@ fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
 }
 
 fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
-    let Scene { store, poses, sprites, numbers, changes, images, sampler, pool, pipelines, look, .. } = scene
+    let Scene { store, poses, sprites, numbers, images, sampler, pool, pipelines, look, .. } = scene
     look.drain_with() { move each => each.release(gpu) }
     store.release(gpu)
     poses.drain_with() { move pose => pose.release(gpu) }
     sprites.release(gpu)
     numbers.release(gpu)
-    changes.release(gpu)
     release_images(images, gpu)
     sampler.release(gpu)
     pool.release(gpu)
@@ -427,6 +423,7 @@ fn Scene.overlaid(scene: Scene) -> bool { scene.look.len_linear() == 1 && scene.
 fn Scene.upload(
     mut scene: Scene,
     mut gpu: Gpu,
+    runner: Runner,
     frame: aion.scene.Frame,
     extent: aion.vk.Extent2D,
 ) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
@@ -435,9 +432,6 @@ fn Scene.upload(
     let _ = scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
     Upload.sprites(scene.sprites.room(0, sprites), frame.sprites, size(sprites))
     if scene.look.len_linear() == 1 { return scene.dress(mut gpu, frame, extent)? }
-    let changes = frame.vertices.len() * VERTEX_BYTES
-    let _ = scene.changes.grow(gpu, changes, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
-    Upload.vertices(scene.changes.room(0, changes), frame.vertices, size(changes))
     let joints = scene.lay_bones(frame, gpu.limits.alignment)
     if scene.numbers.grow(gpu, joints + POSE_BYTES, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? {
         gpu.bind_numbers(scene.pose, aion.shaders.scene.BONE, scene.numbers, POSE_BYTES)
@@ -445,11 +439,8 @@ fn Scene.upload(
     for i in 0..frame.models.len() {
         let bytes = frame.models[i].joints.count * MATRIX_BYTES
         Upload.joints(scene.numbers.room(scene.bones[i].to_u64(), bytes), frame.models[i].joints.of(frame.joints), size(bytes))
-        if scene.geometry.sources()[i] is .Pose { slot, .. } && slot.to_u64() == scene.poses.len() {
-            let mesh = frame.models[i].mesh.to_u64()
-            scene.poses.push_linear(gpu.buffer(scene.geometry.shapes()[mesh].vertices * VERTEX_BYTES, POSED)?)
-        }
     }
+    scene.pose_models(mut gpu, runner, frame)?
     .None
 }
 
@@ -464,7 +455,7 @@ fn Scene.dress(
     let numbers = scene.look[0].lay(frame, gpu.limits.alignment) + scene.look.view_linear()[0].widest()
     if scene.numbers.grow(gpu, numbers, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? { scene.look.view_linear()[0].table(mut gpu, scene.numbers) }
     scene.look.view_linear()[0].tell(frame, scene.numbers)
-    scene.look.view_linear()[0].fetch(mut scene.changes, gpu, frame)?
+    scene.look[0].feed(gpu, frame)?
     overlay
 }
 
@@ -478,37 +469,46 @@ fn Scene.lay_bones(mut scene: Scene, frame: aion.scene.Frame, alignment: u64) ->
     end
 }
 
-fn Scene.pose_models(scene: Scene, work: Recording, frame: aion.scene.Frame) needs { Live } {
+fn Scene.pose_models(
+    mut scene: Scene,
+    mut gpu: Gpu,
+    runner: Runner,
+    frame: aion.scene.Frame,
+) needs { Live } fails { aion.vk.Refused, Error } {
     let restarted = false
-    let posed = false
     for i in 0..frame.models.len() {
         let .Pose { slot, restart } = scene.geometry.sources()[i] else { continue }
-        posed = true
-        if !restart { continue }
-        restarted = true
+        restarted = restarted || restart
+        if slot.to_u64() < scene.poses.len() { continue }
+        let mesh = frame.models[i].mesh.to_u64()
+        scene.poses.push_linear(gpu.place(scene.geometry.shapes()[mesh].vertices * VERTEX_BYTES, POSED)?)
+    }
+    if restarted { scene.restore(mut gpu, runner, frame)? }
+    for i in 0..frame.models.len() {
+        let .Pose { slot, .. } = scene.geometry.sources()[i] else { continue }
+        for patch in frame.models[i].patches.of(frame.patches) {
+            let bytes = patch.vertices.count * VERTEX_BYTES
+            let to = scene.poses.view_linear()[slot.to_u64()].room(patch.start * VERTEX_BYTES, bytes)
+            Upload.vertices(to, patch.vertices.of(frame.vertices), size(bytes))
+        }
+    }
+}
+
+fn Scene.restore(scene: Scene, mut gpu: Gpu, runner: Runner, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused } {
+    let work = gpu.record(runner.raw)?
+    for i in 0..frame.models.len() {
+        let .Pose { slot, restart: true } = scene.geometry.sources()[i] else { continue }
         let mesh = frame.models[i].mesh.to_u64()
         work.raw.copy_buffer(scene.store.raw, scene.poses.view_linear()[slot.to_u64()].raw, [aion.vk.BufferCopy {
             src_offset: scene.meshes[mesh].vertices
             size: scene.geometry.shapes()[mesh].vertices * VERTEX_BYTES
         }])
     }
-    if !posed { return }
-    if restarted { work.settle(FILL.stages, FILL.access) }
-    for i in 0..frame.models.len() {
-        let .Pose { slot, .. } = scene.geometry.sources()[i] else { continue }
-        let end: u64 = 0
-        for patch in frame.models[i].patches.of(frame.patches) {
-            if patch.vertices.count == 0 { continue }
-            if patch.start < end { work.settle(FILL.stages, FILL.access) }
-            end = patch.start + patch.vertices.count
-            work.raw.copy_buffer(scene.changes.raw, scene.poses.view_linear()[slot.to_u64()].raw, [aion.vk.BufferCopy {
-                src_offset: patch.vertices.start * VERTEX_BYTES
-                dst_offset: patch.start * VERTEX_BYTES
-                size: patch.vertices.count * VERTEX_BYTES
-            }])
-        }
-    }
-    work.settle(aion.vk.PipelineStageFlags.VERTEX_INPUT, aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ)
+    work.settle(
+        aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.HOST),
+        aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ.with(aion.vk.AccessFlags.HOST_WRITE),
+    )
+    runner.run(mut gpu, work.finish()?)?
 }
 
 fn Scene.pass(
@@ -520,11 +520,10 @@ fn Scene.pass(
 ) -> Recording needs { Live } {
     if scene.look.len_linear() == 1 {
         let look = scene.look.view_linear()[0]
-        look.refresh(work, scene.store, scene.changes, scene.images, frame)
+        look.repaint(work, scene.images, frame)
         work = look.draw(mut gpu, work, scene.store, frame, target)
         return scene.caption(mut gpu, work, frame, target)
     }
-    scene.pose_models(work, frame)
     let color = aion.vk.ImageAspectFlags.COLOR
     work.barrier(target.color.raw, mips(color, 0, 1), FRESH, COLOR)
     work.barrier(target.resolve.raw, mips(color, 0, 1), FRESH, COLOR)

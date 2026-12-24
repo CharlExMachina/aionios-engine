@@ -17,12 +17,14 @@ const REUSED: Use = Use {
 struct Strip {
     at: u64
     stride: u64
+    live: bool
 }
 
 struct Laid {
     outline: aion.scene.Outline
     strips: Vec<Strip>
     nets: Vec<u32>
+    live: u64
 }
 
 @derive(Copy)
@@ -78,6 +80,8 @@ struct Bound {
 
 linear struct Look {
     laid: Laid
+    live: Mapped
+    ink: Mapped
     plans: Vec<aion.scene.Picture>
     passes: Vec<aion.scene.Pass>
     brushes: Vec<Brush>
@@ -152,9 +156,9 @@ fn native(format: aion.scene.Format) -> aion.vk.Format {
     match format { .Light => COLOR_FORMAT, .Height => HEIGHT_FORMAT, .Color => PRINT.format }
 }
 
-fn place(data: aion.scene.Data, staging: Mapped, at: u64) needs { Live } {
+fn place(data: aion.scene.Data, into: Mapped, at: u64) needs { Live } {
     let bytes = data.bytes()
-    let (to, count) = (staging.room(at, bytes), size(bytes))
+    let (to, count) = (into.room(at, bytes), size(bytes))
     let _ = match data {
         .U8(v) => aion.vk.Memory.put_bytes(to, v, count),
         .F32x2(v) => Upload.pairs(to, v, count),
@@ -177,18 +181,28 @@ fn Laid.new(mut plan: Plan, look: aion.scene.Look, textures: u64, limits: Limits
         if std.num.max(width, height) > limits.side { fail Error.Asset("A picture of the look exceeds the device image limit") }
     }
     let strips: Vec<Strip> = []
-    for stream in look.streams { strips.push(Strip { at: plan.take(stream.data.bytes()), stride: stream.words() * 4 }) }
+    let end: u64 = 0
+    for stream in look.streams {
+        let bytes = stream.data.bytes()
+        let at = if stream.live { end } else { plan.take(bytes) }
+        if stream.live { end += bytes }
+        strips.push(Strip { at, stride: stream.words() * 4, live: stream.live })
+    }
     let nets: Vec<u32> = []
     for net in look.nets { nets.push((plan.take(net.len() * 4) / 4).to_u32()) }
-    Laid { outline, strips, nets }
+    Laid { outline, strips, nets, live: std.num.max(end, 4) }
 }
 
 fn Laid.fill(laid: Laid, look: aion.scene.Look, staging: Mapped) needs { Live } {
-    for i in 0..look.streams.len() { place(look.streams[i].data, staging, laid.strips[i].at) }
+    laid.stock(look, staging, false)
     for i in 0..look.nets.len() {
         let bytes = look.nets[i].len() * 4
         aion.vk.Memory.put_words(staging.room(laid.nets[i].to_u64() * 4, bytes), look.nets[i], size(bytes))
     }
+}
+
+fn Laid.stock(laid: Laid, look: aion.scene.Look, into: Mapped, live: bool) needs { Live } {
+    for i in 0..look.streams.len() { if laid.strips[i].live == live { place(look.streams[i].data, into, laid.strips[i].at) } }
 }
 
 fn hangs(paint: aion.scene.Paint, slot: u32) -> bool { paint.art.any({ piece => piece.slot == slot.to_u64() }) }
@@ -340,11 +354,17 @@ fn Look.new(
         brushes.push(Brush { pass: paint.pass.to_u64(), lanes: [lane.stream.to_u64() for lane in paint.lanes], rows, art, wall: pool.set(mut gpu, walls)? })
     }
     let table = pool.set(mut gpu, tables)?
+    let live = gpu.place(laid.live, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    errdefer live.release(gpu)
+    laid.stock(look, live, true)
+    let ink = gpu.stream(PAGE, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
     let (pictures, depths): (Vec<Plate>, Vec<Plate>) = (Vec.new_linear(), Vec.new_linear())
     for _ in look.pictures { pictures.push_linear(Plate.empty()) }
     for _ in look.passes { depths.push_linear(Plate.empty()) }
     Look {
         laid
+        live
+        ink
         plans: look.pictures.clone()
         passes: look.passes.clone()
         brushes
@@ -368,7 +388,9 @@ fn Look.new(
 }
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
-    let Look { pipelines, layout, walls, tables, pool, glasses, pictures, depths, overlay, .. } = look
+    let Look { live, ink, pipelines, layout, walls, tables, pool, glasses, pictures, depths, overlay, .. } = look
+    live.release(gpu)
+    ink.release(gpu)
     pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
     layout.release(gpu)
     walls.release(gpu)
@@ -475,22 +497,25 @@ fn Look.inked(look: Look, end: u64, repaint: aion.scene.Repaint) -> u64 {
     (end + sheet_bytes(size, lanes) + 3) / 4 * 4
 }
 
-fn Look.fetch(look: Look, mut changes: Mapped, gpu: Gpu, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused, Error } {
-    let words = frame.words.len() * 4
-    let end = words
+fn Look.feed(mut look: Look, gpu: Gpu, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused, Error } {
+    for feed in frame.feeds {
+        let strip = look.laid.strips[feed.stream.to_u64()]
+        let bytes = feed.words.count * 4
+        aion.vk.Memory.put_words(look.live.room(strip.at + feed.first.to_u64() * strip.stride, bytes), feed.words.of(frame.words), size(bytes))
+    }
+    let end: u64 = 0
     for repaint in frame.repaints { end = look.inked(end, repaint) }
-    let _ = changes.grow(gpu, end, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
-    aion.vk.Memory.put_words(changes.room(0, words), frame.words, size(words))
-    end = words
+    let _ = look.ink.grow(gpu, end, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
+    end = 0
     for repaint in frame.repaints {
         let texels = repaint.texels.of(frame.texels)
         let (side, lanes) = look.sheets[repaint.sheet.to_u64()]
         let at = end
-        aion.vk.Memory.put_bytes(changes.room(at, texels.len), texels, size(texels.len))
+        aion.vk.Memory.put_bytes(look.ink.room(at, texels.len), texels, size(texels.len))
         at += texels.len
         if sheet_levels(side, lanes) > 1 {
             for level in aion.scene.texture.smaller_here(texels, side, lanes) {
-                aion.vk.Memory.put_bytes(changes.room(at, level.len()), level, size(level.len()))
+                aion.vk.Memory.put_bytes(look.ink.room(at, level.len()), level, size(level.len()))
                 at += level.len()
             }
         }
@@ -498,31 +523,13 @@ fn Look.fetch(look: Look, mut changes: Mapped, gpu: Gpu, frame: aion.scene.Frame
     }
 }
 
-fn Look.fed(look: Look, feed: aion.scene.Feed) -> aion.scene.Span {
-    let strip = look.laid.strips[feed.stream.to_u64()]
-    aion.scene.Span { start: strip.at + feed.first.to_u64() * strip.stride, count: feed.words.count * 4 }
-}
-
-fn meets(a: aion.scene.Span, b: aion.scene.Span) -> bool { a.start < b.start + b.count && b.start < a.start + a.count }
-
-fn Look.refresh(look: Look, work: Recording, store: Buffer, changes: Mapped, images: Vec<Image>, frame: aion.scene.Frame) needs { Live } {
-    for i in 0..frame.feeds.len() {
-        let to = look.fed(frame.feeds[i])
-        if to.count == 0 { continue }
-        if frame.feeds[0..i].any({ earlier => meets(look.fed(earlier), to) }) { work.settle(FILL.stages, FILL.access) }
-        work.raw.copy_buffer(changes.raw, store.raw, [aion.vk.BufferCopy {
-            src_offset: frame.feeds[i].words.start * 4
-            dst_offset: to.start
-            size: to.count
-        }])
-    }
-    if frame.feeds.len() > 0 { work.settle(aion.vk.PipelineStageFlags.VERTEX_INPUT, aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ) }
-    let at = frame.words.len() * 4
+fn Look.repaint(look: Look, work: Recording, images: Vec<Image>, frame: aion.scene.Frame) needs { Live } {
+    let at: u64 = 0
     for repaint in frame.repaints {
         let ((width, height), lanes) = look.sheets[repaint.sheet.to_u64()]
         let image = images.view_linear()[look.textures + repaint.sheet.to_u64()].raw
         let levels = sheet_levels((width, height), lanes)
-        work.print(image, SAMPLED, changes, sheets(aion.vk.Extent2D { width, height }, levels, lanes, at)[0..levels.to_u64()])
+        work.print(image, SAMPLED, look.ink, sheets(aion.vk.Extent2D { width, height }, levels, lanes, at)[0..levels.to_u64()])
         at = look.inked(at, repaint)
     }
 }
@@ -597,7 +604,7 @@ fn Look.paint(look: Look, mut on: Pass, store: Buffer, frame: aion.scene.Frame, 
     if brush.art.len() > 0 { on.show(brush.wall) }
     for k in 0..brush.lanes.len() {
         let strip = look.laid.strips[brush.lanes[k]]
-        on.stream(k.to_u32(), store.raw, strip.at + from * strip.stride)
+        on.stream(k.to_u32(), if strip.live { look.live.raw } else { store.raw }, strip.at + from * strip.stride)
     }
     for k in 0..brush.rows.len() {
         let rows = brush.rows[k]
