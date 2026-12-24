@@ -64,7 +64,7 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | A picture | An image of its own, made again when the size of the screen changes |
 | A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. The pipelines of a scene compile on every core while its pictures upload |
 | A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
-| Streams and nets | One buffer in the card's memory with everything that keeps still, and one with the live streams that the processor [writes straight into](#ownership) |
+| Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
 Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
@@ -230,7 +230,7 @@ The compositor's events arrive in a list in C memory that belongs to the `Window
 
 Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
-Meshes and rest poses live in device memory that only the card reaches. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
+Meshes and rest poses live in the card's memory. Where the processor reaches all of that memory, which the firmware calls resizable BAR, it writes them there itself. Otherwise they go through the [loader's buffers](../pkg/vulkan/loader.blood) and a copy on the card, so they never take the small window that such a processor has. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
 
 The vertices that frames change, which are the poses of models and the live streams of a look, lie in memory of the card that the processor can write. A frame writes its changes straight into place. That is safe because the frame before has left the card by then. It needs no copy command, and that matters for smooth play: Mesa's driver for AMD builds a small program for each new size and alignment of a buffer copy when a game first asks for it, which takes about a millisecond. Where the card has no such memory, or it is full, they lie in ordinary memory and the card reads them from there.
 
