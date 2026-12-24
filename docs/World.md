@@ -233,7 +233,7 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.10 ms from above. With every effect below at once it is 1.11 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 114 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 18 MiB. `blur` adds 14 MiB |
-| Later first picture | 3 to 5 ms. The thinner versions of the town join in 0.45 s after it |
+| Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
 These effects have a part in the graphics time:
@@ -265,3 +265,4 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 - Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
+- With `blur`, a lamp out of focus becomes a bright disc, and the edge of a large disc shows small steps.
