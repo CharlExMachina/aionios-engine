@@ -18,7 +18,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was |
-| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays |
+| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
@@ -51,9 +51,35 @@ let dancers = out.pick_figures(1) { mut room =>
 out.draw(DANCE, [air], .Bent { mesh: DANCER, figures: dancers })
 ```
 
+`Bends.Played` is for figures whose motion the card knows already. The look carries it in `clips`. A `Clip` is the number of its joints and its bones, joint by joint, with all moments of a joint side by side. The paint names three slots:
+
+- `clips` holds all clips as `[simd<f32, 4>]`. First comes one row for each clip, which says where its bones begin, how many steps lie between its first and its last moment, and how many rows a joint takes. The bones follow, three rows for each.
+- `actors` holds the figures of the frame as `[simd<u32, 4>]`, three rows for each `Actor`: its place, two clips, how far it is in each from 0 to 1, and the share of the second.
+- `places` holds the numbers of the actors that this draw shows, as `[u32]`.
+
+```blood
+out.actors.push(aion.scene.Actor { place, clips: [WALK, RUN], phases: [0.25, 0.4], share: 0.5 })
+let chosen = out.choose(out.actors.len()) { mut room => nearest(mut room) }
+out.draw(CROWD, [air], .Played { mesh: DANCER, chosen })
+```
+
+An actor is written once, however many draws show it. A movie blends actors by their position in the list, so `choose` needs no mark.
+
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
 macOS and Linux draw them. The browser does not yet. `Look.beyond` says which of these words a look uses, and a page stops at the start with that reason.
+
+## Pouring a large stream
+
+A stream that the game computes, such as the walls of a city, would take memory twice: once in the game and once in the graphics. In a browser the page keeps the memory of the first copy until it closes, because the memory of a Wasm module only grows. So a stream may say `poured: bytes` and leave `data` empty. The game then writes it in pieces:
+
+```blood
+fn pour(x: Self, scene: aion.core.Scene<Game>, stream: u32, take: ([[f32; 4]]) -> ()) {
+    for wall in x.walls { take(wall.rows()) }
+}
+```
+
+`aion.player.Stage.pour` is called once for each poured stream, after `assets`. The pieces are rows of four numbers and come in the order of the stream. A browser copies each one into the graphics at once, and a page whose pieces are more or fewer bytes than announced stops and names the stream. macOS and Linux fill one buffer for the whole look, so there `aion.player.whole` gathers the pieces first. The seal of the art is the same either way. A poured stream cannot be `live`.
 
 ## What a frame says
 
@@ -132,7 +158,7 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Read a picture with `sample` before a branch that depends on the pixel, not inside it. A graphics card finds the right mip level from the neighbouring pixels, and where only some of them take the branch the level is undefined: one card draws what you meant and another draws dots. `sample_level` and `read` work anywhere.
 - `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
 
-A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay. It does not blend a frame that draws models in a look.
+A movie may show a moment between two ticks. The player blends the numbers in blocks and in live streams, except bytes and the streams of the overlay. It blends the [models of a look](#models-in-a-look), with their joints, while both ticks draw the same ones.
 
 ## Words of the game's own
 

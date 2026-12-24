@@ -44,7 +44,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
-`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
+`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on Metal, on Vulkan and in a browser with `WEBGL_provoking_vertex`. In a browser without it the last corner counts, so give all three corners the same value. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
 ## Types and words
 
@@ -97,9 +97,9 @@ What a vertex function returns costs more than it seems. A Mac GPU keeps these v
 | Target | Unit | Resources |
 | --- | --- | --- |
 | Metal | A namespace | The slot is the buffer, texture or sampler index. [`aion.shade.APART`](Metal.md#pictures-that-repeat) before the text keeps the triangles of a draw apart |
-| WebGL 2 | An entry point | Texture and block uniforms are named `art_` and `glow_block`. Slices of structs are vertex attributes in field order, and `[u8; 4]` is an integer attribute. WebGL has no storage buffers, so a `[simd<f32, 4>]` is refused, and a game's browser build leaves out the entry points that take one. A struct carries its whole namespace, because both stages have to declare a block alike. A canvas shows its last row at the top, and a picture that a later pass reads has its first row there, so a vertex function has a translation for each |
+| WebGL 2 | An entry point | Texture and block uniforms are named `art_` and `glow_block`. Slices of structs are vertex attributes in field order, and `[u8; 4]` is an integer attribute. WebGL has no storage buffers, so a `[simd<f32, 4>]` or `[simd<u32, 4>]` is refused, and a game's browser build leaves out the entry points that take one. A struct carries its whole namespace, because both stages have to declare a block alike. A canvas shows its last row at the top, and a picture that a later pass reads has its first row there, so a vertex function has a translation for each |
 | WebGPU | An entry point | Textures only, in group 0 |
-| Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order. A `[simd<f32, 4>]` is a storage buffer in set 1 at its slot, which a shader reads at any place |
+| Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order. A `[simd<f32, 4>]` or `[simd<u32, 4>]` is a storage buffer in set 1 at its slot, which a shader reads at any place |
 
 ## How a build gets them
 
