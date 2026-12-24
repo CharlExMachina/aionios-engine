@@ -36,6 +36,22 @@ for i in 0..birds.len() {
 
 `BIRD` is the position of the mesh in `Assets.meshes`. `at` is the place in the scene, `turn` a unit quaternion as `[x, y, z, w]`, `size` the scale and `tint` a color that multiplies the color of each vertex. Every model has its own four values in every picture. Write all of the places: the room still holds what an earlier picture left there. Models off the screen need no place, so a game may ask for less than it has.
 
+A crowd of 20,000 and more fills faster when several cores share it. Name it in `frame`, and give the presenter the method `place`, which fills any part of it:
+
+```blood
+fn frame(mut p: Self, stage: Art, view: aion.scene.Viewport, mut out: aion.scene.Frame) {
+    out.share_many(BIRD, p.at.len())
+}
+fn place(p: Self, crowd: u64, first: u64, mut places: [aion.scene.Place]) {
+    for i in 0..places.len() {
+        let bird = first + i
+        places[i] = aion.scene.Place.new(p.at[bird], p.turn[bird], p.size[bird], p.tint[bird])
+    }
+}
+```
+
+`crowd` counts the crowds of the picture from 0, in the order in which `frame` named them, and `first` is the model that `places[0]` belongs to. After `frame`, a native player splits each shared crowd into parts of `aion.player.native.SHARE` places and calls `place` for all of them on the cores of the machine. A browser and a movie call it once for the whole crowd. `place` only reads the presenter, and each part has places of its own, so the picture is the same however many cores there are.
+
 A model with joints or with vertices that change is drawn on its own. Push its joints and patches, then name the model:
 
 ```blood
