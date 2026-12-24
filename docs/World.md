@@ -60,7 +60,7 @@ world.hour = 19.5
 **Gold and a lamp**, 4 lines more. The ball with `glow` is the bulb you see, and `lamp` is the light that falls on everything around it.
 
 ```blood
-world.glow = 2.0
+world.style.glow = 2.0
 world.draw(GOLD, aion.world.standing([1.5, 0.5, 0.0], 1.0, 0.0, [255, 200, 120, 255]))
 world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110, 255]))
 world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
@@ -69,7 +69,7 @@ world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
 **A walk in the fog**, 4 lines.
 
 ```blood
-world.fog = 8.0
+world.style.fog = 8.0
 world.look([0.0, 2.0, 6.0 - t], [0.0, 0.5, -t])
 world.draw(LAWN, aion.world.at([0.0, 0.0, 0.0]))
 world.draw(TOY, aion.world.at([0.0, 0.5, -t]))
@@ -110,6 +110,24 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `hour` | The time of day from 0 to 24. It moves the sun and sets the colours of the sky and the brightness of the picture. At night the moon shines | 10 |
 | `sun` | Where the sun stands: a direction from the scene toward it, of any length, such as `[1.0, 2.0, 0.5]`. The hour still sets its colour, the sky and the brightness. At night the moon stands there | Where the hour puts it |
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
+| `lens` | The height of the view in degrees | 50 |
+| `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
+| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
+| `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
+| `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
+| `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
+
+## Style
+
+How the picture looks is one plain value, `world.style`. It says nothing about what happens in the game. Set a part of it, or give the whole value a name and hand it over:
+
+```blood
+world.style.fog = 8.0
+world.style = aion.world.Style { vivid: 1.4, contrast: 1.2 }
+```
+
+| Word | Says | Without a word |
+| --- | --- | --- |
 | `fog` | How thick the air is. 0 is none | 1, a little haze far away |
 | `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
 | `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
@@ -117,12 +135,8 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `warmth` | 1 makes the picture warmer, -1 colder | 0 |
 | `vivid` | The strength of the colours. 0 is black and white | 1 |
 | `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
-| `lens` | The height of the view in degrees | 50 |
-| `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
-| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
-| `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
-| `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
-| `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
+
+[aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
 ## Forms
 
