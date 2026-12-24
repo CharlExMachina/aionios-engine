@@ -142,19 +142,27 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
+## Large scenes
+
+The library draws a far model with fewer triangles, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form while the game loads. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
+
+A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles and a [form with a skin](#figures) stay as they are.
+
+A model that stands wholly behind a house is not drawn. While the game loads, the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
+
 ## What it costs
 
-Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move, and 4.92 million triangles in view. Nothing waits for the display.
+Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display.
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 1.03 to 1.07 ms, and 0.95 ms when nothing moves |
-| Processor time | 0.13 ms, and 0.16 ms on a busy computer |
+| Graphics time at full clock | 0.65 ms from above and 0.51 ms in a street. In full shape it is 1.10 and 0.86 ms |
+| Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 70 MiB (computed from their sizes). Without `glow` 4 MiB less, and 6 MiB less until something moves |
-| Later first picture | 3 to 5 ms |
+| Later first picture | 3 to 5 ms, and 17 ms more for the thinner versions of the town |
 | Memory asked for after the first pictures | None |
 
-The time goes into the triangles. The 1,000 models that move cost about 10 %, the glow 2 %, the soft edge of the shadows 2 % and the fog nothing that can be measured. So thin out models before you give up light.
+About a quarter of the time goes into the triangles. The 1,000 models that move cost about 10 %, and so does the glow.
 
 ## How right it is
 
@@ -164,7 +172,7 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 
 ## Known limits
 
-- No lamps, no shade in corners, no thinner meshes for far models. A form that glows does not light its neighbours.
+- No lamps, no shade in corners. A form that glows does not light its neighbours.
 - Light from the sky does not know what hides the sky, so the ground under a table is too bright.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
