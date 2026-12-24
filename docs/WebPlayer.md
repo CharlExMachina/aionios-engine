@@ -19,7 +19,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 [page.blood](../pkg/web/page.blood) turns browser events into the calls of `aion.scene.Player`. It works out of one animation callback and one box of state.
 
 - **Ask.** The page opens WebGL and asks what it can do before it fetches a file. The answer decides whether the files of a look are fetched and what `files.draws_look()` says.
-- **Load.** The files arrive, the game makes its stage and the player opens, the images are decoded by the browser and go to the GPU. No decoded copy stays in memory.
+- **Load.** The files arrive, the game makes its stage and the player opens, the images are decoded by the browser and go to the GPU. A picture [in strips](Player.md#how-a-scene-loads) is put together there. No decoded copy stays in memory.
 - **Start.** The clock starts after the GPU has finished the first frame.
 - **Play.** `update` gets each key, touch and controller change with its time, then the time of the callback. `frame` prepares one tick for the size of the view. A frame that changes nothing is not drawn, and a steady frame allocates nothing.
 - **Leave.** A hidden page, a stage scrolled out of view, a lost focus and an open settings window stop the callback and release what is held. Coming back starts the clock again at that moment.

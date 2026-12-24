@@ -48,6 +48,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.math](docs/Math.md) | Checked Q32.32 scalars and vectors with integer roots and one rounding per operation |
 | [aion.linear](docs/Linear.md) | `f32` and `f64` vectors, quaternions and matrices with fixed bits |
 | [aion.libm](pkg/libm/package.blood) | Sines, exponentials, logarithms and powers with the same bits on every target |
+| [aion.crew](pkg/crew/crew.blood) | Work split over the cores, and one part after another in a page |
 | [aion.hash](pkg/hash/seal.blood) | Sealed BLAKE3 digests of recorded values |
 | [aion.recovery](docs/Replay.md) | Pausing interactive play on display loss and gating an explicit resume |
 

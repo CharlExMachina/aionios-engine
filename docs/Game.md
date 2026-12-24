@@ -34,7 +34,7 @@ pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View,
 ```
 
 - `options` holds what the game asks of the player. See [Wishes and answers](#wishes-and-answers).
-- `stage` takes the game's files and makes the art that outlives a scene. It may need `std.tasks.Tasks` to use every core. In the browser the same calls run one after another. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
+- `stage` takes the game's files and makes the art that outlives a scene. It may need `std.tasks.Tasks` to use every core. In the browser the same calls run one after another. [`aion.crew`](../pkg/crew/crew.blood) splits a list into parts and runs two pieces of work side by side. A page has one thread, and with this package it does not carry the code of a thread pool, which is 35 KB of the download of Whisker Crackers. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
 - `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
 
 [Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](#try-the-swarm) one that draws a crowd, and [the marble](#try-the-marble) one with light and shadows.
