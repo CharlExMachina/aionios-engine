@@ -1,6 +1,6 @@
 # World
 
-[aion.world](../pkg/world/world.blood) is the standard look of a game with models. A game says which models stand where and where the camera is. It gets a sun, soft shadows, light from the sky, metal and rough materials, fog, glow, smooth edges and the right brightness for a normal and a bright display. It names no pass, no texture format, no buffer and no system.
+[aion.world](../pkg/world/world.blood) is the standard look of a game with models. A game says which models stand where and where the camera is. It gets a sun, soft shadows, light from the sky, shade in corners, metal and rough materials, fog, glow, smooth edges and the right brightness for a normal and a bright display. It names no pass, no texture format, no buffer and no system.
 
 A game that does not list `aion.world` holds none of its code and none of its shaders.
 
@@ -96,6 +96,11 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
 | `fog` | How thick the air is. 0 is none | 1, a little haze far away |
 | `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
+| `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
+| `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
+| `warmth` | 1 makes the picture warmer, -1 colder | 0 |
+| `vivid` | The strength of the colours. 0 is black and white | 1 |
+| `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine | No lamp |
@@ -128,13 +133,24 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 1.03 to 1.07 ms, and 0.95 ms when nothing moves |
+| Graphics time at full clock | 1.12 ms |
 | Processor time | 0.13 ms, and 0.16 ms on a busy computer |
-| Pictures and shadow maps | 70 MiB (computed from their sizes). Without `glow` 4 MiB less, and 6 MiB less until something moves |
+| Pictures and shadow maps | 106 MiB (computed from their sizes). `contact` is 36 MiB of it, `glow` 4 MiB and what moves 6 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms |
 | Memory asked for after the first pictures | None |
 
-The time goes into the triangles. The 1,000 models that move cost about 10 %, the glow 2 %, the soft edge of the shadows 2 % and the fog nothing that can be measured. So thin out models before you give up light.
+The time goes into the triangles. On top of them:
+
+| | Graphics time |
+| --- | --- |
+| `glow` | 0.11 ms |
+| `contact` | 0.08 ms |
+| `blur` | 0.13 ms |
+| 100 lamps | 0.06 ms |
+| 1,000 models that move | 0.1 ms |
+| `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured |
+
+What is off costs no time and no memory. Thin out models before you give up light.
 
 ## How right it is
 
@@ -144,8 +160,9 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 
 ## Known limits
 
-- No shade in corners, no thinner meshes for far models, no figures with joints.
+- No thinner meshes for far models, no figures with joints.
 - Lamps cast no shadows, so they also light what stands behind a wall.
-- Light from the sky does not know what hides the sky, so the ground under a table is too bright.
+- The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera.
+- Light does not take on the colour of the walls that it comes from.
 - [Movies](Capture.md) show each model where it stood at a tick. They do not blend its place between two ticks as they do for [a plain crowd](Player.md#drawing-models).
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
