@@ -302,6 +302,17 @@ The first picture draws every triangle and waits for none of this. Once it is on
 
 A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
 
+### Play on a slow computer
+
+A game whose pictures take longer than 150 ms plays slowly, on every platform. Each picture moves it by at most 150 ms, and [the time left over is dropped](Session.md#slow-pictures). It does not stop, and no key is lost. Only a gap of more than 30 seconds, as when the computer slept, stops it with `Play interrupted` until the player presses a key.
+
+A game notices little of this:
+
+- Every step is as long as ever and none is skipped. Whatever a game counts in steps, such as a race clock, runs as slowly as the picture.
+- A press and a release within one slow picture reach the same step, in their order. A game that looks only at the keys that are down after a step misses such a tap, so it should act on the press.
+- Sound stays with the picture. In a window it is made from the steps, so it falls silent between two slow pictures and goes on with the next one. In a browser each tone starts with its step and then plays at its own speed.
+- A recording holds the steps and their commands and nothing of the pace, so it plays back at full speed with the same result.
+
 ### Typed text
 
 `aion.scene.Input.Text` holds the characters that a key typed, by the layout of the person's keyboard. `Key` stays what it is: the place on the keyboard, for controls. A scene gets text only when its bindings accept it, so a game without a text field changes nothing:
