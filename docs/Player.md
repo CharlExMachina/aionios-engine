@@ -67,8 +67,8 @@ Name the models that follow a rule of time by [a function that the graphics chip
 
 | | `draw_many` | `draw_model` | `move_many` |
 | --- | --- | --- | --- |
-| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model | One for all |
-| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints | None |
+| Draw calls | One for the crowd | On Linux and macOS one for each run of models that name the same mesh one after another. In a browser one for each model | One for all |
+| Memory a model | 32 bytes | 104 bytes on Linux and macOS and 80 in a browser, and its joints | None |
 | Work of the processor a model | Its place | Its matrix | None |
 | Scale | The same on every axis | Any matrix | The same on every axis |
 | Joints and changing vertices | No, and a mesh with joints is refused | Yes | No, and a mesh with joints is refused |
@@ -104,7 +104,7 @@ out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 
 [aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
 
-A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers when it opens, and so is a frame that gives another count than its scene says.
+A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count than its scene says is refused when it is drawn.
 
 **The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits, to place a sound or to test the rule. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
 
@@ -124,7 +124,7 @@ In Chromium on the same Mac the page draws these birds at 265 pictures a second 
 
 [Profiling](Profiling.md#a-crowd-of-models) says how to measure this.
 
-A scene with a [look](Look.md) draws its models with paints of its own and takes no movers.
+A scene with a [look](Look.md) takes no `movers`, because its models have paints of their own. In [the standard look](World.md#models-that-the-chip-moves) a form names the same function.
 
 ### Hidden back faces
 
