@@ -73,6 +73,12 @@ The settings window has the choice as `Picture quality`, first under `Display`: 
 
 A choice works at once: the page loads the scene again, and the game plays on from where it was once two pictures have been drawn. So a slow first picture is no pause, and the same holds for a scene that brings other art. The browser keeps it for each site and `appId`, like the VSync choice.
 
+## Antialiasing
+
+The settings window has `Antialiasing` below the picture quality: Automatic, Off, FXAA and the numbers of samples that the browser draws. Automatic is [what the game asks for](Game.md#smooth-edges), and Off at the picture quality Low. The line below says what it means here and why. A choice of the player counts at every picture quality.
+
+It works and is kept as the picture quality is, except that a choice that draws the same picture loads nothing. F7 stays with the browser, because Firefox moves through text with it. The choice is hidden in a game with `wish(.SmoothEdges, .Off)`.
+
 ## A computer without a graphics chip
 
 A browser without a usable graphics chip draws WebGL on the processor. `failIfMajorPerformanceCaveat` does not reveal that: Chromium gives a context with it all the same. So the page takes the name of the renderer from `WEBGL_debug_renderer_info` and looks for `SwiftShader`, `llvmpipe`, `softpipe`, `Basic Render` and `Software`. A browser that does not tell the name counts as one with a chip.
@@ -82,7 +88,7 @@ Such a page tells the game two things. `files.is_weak()` is true, so the game ca
 `Viewport.tier` is `Bare` there unless the player chooses more. With `Bare` a page does these things, with a graphics chip too:
 
 - It draws a small picture, and the browser scales it up to the stage.
-- It smooths no edges, because four samples a pixel cost more than the pixels themselves. The report for `SmoothEdges` says so.
+- It smooths no edges unless [the player asks for it](#antialiasing), because four samples a pixel cost more than the pixels themselves. The report for `SmoothEdges` says so.
 - It computes the light of a plain model at each corner, not at each pixel, with the two corner shaders in [web.blood](../pkg/shaders/web.blood). A crowd keeps its light at each pixel, because its cost lies in the corners: with 100,000 birds the same change saved less than 1 percent.
 - It reads a picture from one of its sizes, does not blend two sizes and leaves out the anisotropic filter, so ground seen at a low angle is softer. The game hears that as `AnisotropicFiltering`.
 - Its shaders take [the simple way](Shaders.md#a-simple-way-for-a-slow-chip), and [the standard look](World.md#on-a-slow-chip) leaves out its glow.

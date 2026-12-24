@@ -174,7 +174,7 @@ The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |
 | `audible`, `hdr` | How the sound and bright display switches stand |
-| `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, or `Quality` with [the step the player chose](Present.md#picture-quality). It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
+| `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, `Quality` with [the step the player chose](Present.md#picture-quality), or `Edges` with [the way to smooth edges](Present.md#antialiasing). It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
 
 `Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
 
