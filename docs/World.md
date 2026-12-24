@@ -175,7 +175,7 @@ A figure gets everything that a model gets, and its shadow fits its pose. The wo
 
 A joint may turn, move, mirror and grow evenly. One that grows more in one direction than in another tilts the light on its surface. Set `open` on a form that joints mirror, because its triangles then run the other way round.
 
-A thousand figures of 5,000 triangles and 40 joints, each in its own pose, take 0.28 ms of the processor on [the Linux computer](Vulkan.md#measurement). 0.10 ms of that sends 1.9 MB of joints to the card. A thousand models of the same shape without joints take 0.04 ms there. On the card the bending costs 4 % more than those.
+A thousand figures of 5,000 triangles and 40 joints, each in its own pose, take 0.28 ms of the processor on [the Linux computer](Vulkan.md#measurement). 0.10 ms of that sends 1.9 MB of joints to the card. A thousand models of the same shape without joints take 0.04 ms there. The card draws the figures of a form nearest first, so what stands in front spares it the light behind, and the thousand take 1.16 ms there.
 
 ### Clips
 
@@ -192,7 +192,7 @@ form.skin = .Some(aion.world.Skin { joints: 40, influences, clips: [
 world.play(PERSON, place, WALK, t)
 ```
 
-The card finds the two nearest moments and blends them. So a figure that plays costs the processor about as much as a model without joints, and the card gets 48 bytes for it, however many joints it has. 1,000 of them take 0.04 ms of the processor's time and 10,000 take 0.26 ms, [measured on Linux](Vulkan.md#measurement). Take `play` for a crowd, and `pose` for a figure whose joints the game works out itself. The same form can do both in one picture.
+The card finds the two nearest moments and blends them. So a figure that plays costs the processor about as much as a model without joints, and the card gets 48 bytes for it, however many joints it has. 1,000 of them take 0.04 ms of the processor's time and 10,000 take 0.25 ms, [measured on Linux](Vulkan.md#measurement). Take `play` for a crowd, and `pose` for a figure whose joints the game works out itself. The same form can do both in one picture.
 
 To go from one clip to another without a jump, let the share grow for a moment after the change:
 
@@ -208,7 +208,11 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three smaller maps in every picture. A model that has stood still for 60 pictures joins the others when its map is next cast.
+Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+
+On [the Linux computer](Vulkan.md#measurement), without `contact`, the card takes 1.16 ms for 1,000 figures with a new pose in every picture, 5.9 ms for 10,000, and 0.58 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+
+A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So the look-up stands a little off the surface, by an amount that follows its roundness: far off a boulder and close to an arm. A body therefore shows neither its sides nor gaps in the shadow that its own arm casts on it.
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
@@ -228,7 +232,7 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 | --- | --- |
 | Graphics time at full clock | 0.81 ms from above and 0.75 ms in a street. In full shape it is 1.11 ms from above. With every effect below at once it is 1.12 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 102 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 6 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 114 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, and 17 ms more for the thinner versions of the town |
 | Memory asked for after the first pictures | None |
 
@@ -256,7 +260,7 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 ## Known limits
 
 - Lamps cast no shadows, so they also light what stands behind a wall.
-- The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera.
+- The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
 - Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.

@@ -52,19 +52,19 @@ fn place(p: Self, crowd: u64, first: u64, mut places: [aion.scene.Place]) {
 
 `crowd` counts the crowds of the picture from 0, in the order in which `frame` named them, and `first` is the model that `places[0]` belongs to. After `frame`, a native player splits each shared crowd into parts of `aion.player.native.SHARE` places and calls `place` for all of them on the cores of the machine. A browser and a movie call it once for the whole crowd. `place` only reads the presenter, and each part has places of its own, so the picture is the same however many cores there are.
 
-A model with joints or with vertices that change is drawn on its own. Push its joints and patches, then name the model:
+A model that needs any matrix, joints or vertices that change is named by itself. Push its joints and patches, then name the model:
 
 ```blood
 for joint in pose { frame.joints.push(joint) }
 frame.draw_model(instance, FOX, transform)
 ```
 
-`transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture.
+`transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture. Where two models have a surface at the same depth, the one named first is seen.
 
 | | `draw_many` | `draw_model` |
 | --- | --- | --- |
-| Draw calls | One for the crowd | One for each model |
-| Memory a model | 32 bytes | 80 bytes and its joints |
+| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model |
+| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints |
 | Scale | The same on every axis | Any matrix |
 | Joints and changing vertices | No, and a mesh with joints is refused | Yes |
 

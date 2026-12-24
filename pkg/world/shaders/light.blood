@@ -67,10 +67,9 @@ pub struct Room {
 @derive(Copy, shade.Varying)
 pub struct Seen {
     pub position: simd<f32, 4>
-    @shade.Varying(soft: true) pub normal: [f32; 3]
+    pub normal: [f32; 3]
     @shade.Varying(soft: true) pub color: [f32; 3]
     pub uv: simd<f32, 2>
-    pub bow: f32
     pub kind: u32
 }
 
@@ -112,7 +111,7 @@ pub const SOFT: u64 = 0
 pub const KINDS: u32 = 16
 pub const STANDING_CELLS: u32 = 2048
 pub const ABOVE_CELLS: u32 = 1024
-pub const MOVING_CELLS: u32 = 1024
+pub const MOVING_FAR_CELLS: u32 = 1024
 pub const DEPTHS: f32 = 3.2
 
 priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0, -1.0), shade.vec2(-1.0, 3.0)]
@@ -206,13 +205,11 @@ pub fn played_lit_vertex(
 fn stand(p: Point, middle: simd<f32, 4>, turn: simd<f32, 4>, tint: simd<f32, 4>, air: Air) -> Seen {
     let mark = shade.unpack_bytes(p.tint).lane(3)
     let world = middle + turned(turn, shade.unpack3(p.position))
-    let normal = turned(turn, shade.unpack3(p.normal))
     Seen {
         position: air.clip.apply(shade.with_w(world, 1.0))
-        normal: shade.pack3(normal)
+        normal: shade.pack3(turned(turn, shade.unpack3(p.normal)))
         color: shade.pack3(painted(p.tint) * tint)
         uv: shade.unpack2(p.uv)
-        bow: shade.dot(world - shade.xyz(air.eye), normal)
         kind: if mark < KINDS { mark } else { 0 }
     }
 }
@@ -387,29 +384,35 @@ pub fn misted(c: simd<f32, 4>, world: simd<f32, 4>, view: simd<f32, 4>, distance
     shade.with_w(shade.mix(c, shade.xyz(air.horizon) * 0.9 + shade.xyz(air.sunlight) * (0.05 * toward), share), share)
 }
 
+const LIFT: f32 = 0.6
+const ROUND: f32 = 0.5
+const STEEP: f32 = 10.0
+
 @derive(Copy)
 pub struct Spot {
     pub at: [f32; 3]
     pub lean: simd<f32, 2>
     pub push: simd<f32, 2>
+    pub radius: f32
     pub step: f32
 }
 
-pub fn spot(world: simd<f32, 4>, normal: simd<f32, 4>, bow: f32, air: Air) -> Spot {
+pub fn spot(world: simd<f32, 4>, normal: simd<f32, 4>, face: simd<f32, 4>, radius: f32, air: Air) -> Spot {
     let x = shade.xyz(air.across)
     let y = shade.xyz(air.along)
     let z = shade.xyz(air.sun)
-    let round = world + normal * (0.5 * bow.max(0.0))
-    let at = shade.vec3(shade.dot(round, x), shade.dot(round, y), shade.dot(round, z))
-    let slope = shade.dot(normal, z)
-    let steep = if slope < 0.0 { slope.min(-0.001) } else { slope.max(0.001) }
+    let stray = (shade.dot(normal, z) - shade.dot(face, z)).max(0.0)
+    let lifted = world + normal * (stray * (radius * ROUND).min(LIFT * air.fog.lane(2)))
+    let at = shade.vec3(shade.dot(lifted, x), shade.dot(lifted, y), shade.dot(lifted, z))
     let eye = shade.xyz(air.eye)
     let from = shade.vec3(shade.dot(eye, x), shade.dot(eye, y), shade.dot(eye, z))
     let away = (at - from).abs()
+    let push = shade.vec2(shade.dot(normal, x), shade.dot(normal, y))
     Spot {
         at: shade.pack3(at)
-        lean: (shade.vec2(shade.dot(normal, x), shade.dot(normal, y)) / -steep).clamp(-10.0, 10.0)
-        push: shade.vec2(shade.dot(normal, x), shade.dot(normal, y))
+        lean: (push / -shade.dot(normal, z).max(0.001))
+        push
+        radius
         step: away.lane(0).max(away.lane(1)).max(away.lane(2))
     }
 }
@@ -422,11 +425,13 @@ pub fn target(s: Spot, level: simd<f32, 4>, cells: f32) -> Target {
     let cell = size / cells
     let deep = 1.0 / (DEPTHS * level.lane(3))
     let at = shade.unpack3(s.at)
+    let most = (s.radius * 0.8 / cell).sqrt().min(STEEP)
+    let lean = s.lean.clamp(-most, most)
     let off = shade.vec2(at.lane(0), at.lane(1)) + s.push * (cell * 1.5) - shade.xy(level)
     Target {
         uv: shade.vec2(0.5 + off.lane(0) / size, 0.5 - off.lane(1) / size)
         depth: (at.lane(2) - level.lane(2) + cell * 0.75) * deep + 0.5
-        tilt: shade.vec2(s.lean.lane(0), -s.lean.lane(1)) * (size * deep)
+        tilt: shade.vec2(lean.lane(0), -lean.lane(1)) * (size * deep)
     }
 }
 
@@ -450,25 +455,25 @@ pub fn sunlit(map: shade.Relief, nearer: shade.Sampler, t: Target, cells: f32) -
     light / 144.0
 }
 
-pub fn sun_reaches(world: simd<f32, 4>, normal: simd<f32, 4>, bow: f32, room: Room) -> f32 {
-    if shade.dot(normal, shade.xyz(room.air.sun)) <= 0.0 { return 0.0 }
-    let p = spot(world, normal, bow, room.air)
-    let still = STANDING_CELLS.to_f32()
-    let moves = MOVING_CELLS.to_f32()
+pub fn sun_reaches(p: Skin, room: Room) -> f32 {
+    if shade.dot(shade.xyz(p.normal), shade.xyz(room.air.sun)) <= 0.0 { return 0.0 }
+    let s = spot(shade.xyz(p.world), shade.xyz(p.normal), shade.xyz(p.face), p.radius, room.air)
+    let fine = STANDING_CELLS.to_f32()
+    let coarse = MOVING_FAR_CELLS.to_f32()
     let sun = 0.0
-    if p.step < room.air.near.lane(3) * REACH {
-        sun = sunlit(room.standing_near, room.nearer, target(p, room.air.near, still), still)
-        if room.air.corner.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(room.moving_near, room.nearer, target(p, room.air.near, moves), moves)) }
+    if s.step < room.air.near.lane(3) * REACH {
+        sun = sunlit(room.standing_near, room.nearer, target(s, room.air.near, fine), fine)
+        if room.air.corner.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(room.moving_near, room.nearer, target(s, room.air.near, fine), fine)) }
     } else {
-        if p.step < room.air.mid.lane(3) * REACH {
-            sun = sunlit(room.standing_mid, room.nearer, target(p, room.air.mid, still), still)
-            if room.air.right.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(room.moving_mid, room.nearer, target(p, room.air.mid, moves), moves)) }
+        if s.step < room.air.mid.lane(3) * REACH {
+            sun = sunlit(room.standing_mid, room.nearer, target(s, room.air.mid, fine), fine)
+            if room.air.right.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(room.moving_mid, room.nearer, target(s, room.air.mid, fine), fine)) }
         } else {
-            if p.step < room.air.far.lane(3) * REACH {
-                sun = sunlit(room.standing_far, room.nearer, target(p, room.air.far, still), still)
-                if room.air.down.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(room.moving_far, room.nearer, target(p, room.air.far, moves), moves)) }
+            if s.step < room.air.far.lane(3) * REACH {
+                sun = sunlit(room.standing_far, room.nearer, target(s, room.air.far, fine), fine)
+                if room.air.down.lane(3) > 0.0 && sun > 0.0 { sun = sun.min(sunlit(room.moving_far, room.nearer, target(s, room.air.far, coarse), coarse)) }
             } else {
-                sun = sunlit(room.standing_farthest, room.nearer, target(p, room.air.farthest, still), still)
+                sun = sunlit(room.standing_farthest, room.nearer, target(s, room.air.farthest, fine), fine)
             }
         }
     }
@@ -507,10 +512,11 @@ pub struct Skin {
     pub position: simd<f32, 4>
     pub world: simd<f32, 4>
     pub normal: simd<f32, 4>
+    pub face: simd<f32, 4>
     pub view: simd<f32, 4>
     pub color: simd<f32, 4>
     pub distance: f32
-    pub bow: f32
+    pub radius: f32
     pub bend: f32
 }
 
@@ -519,22 +525,25 @@ pub fn skin(v: Seen, room: Room) -> Skin {
     let world = shade.xyz(room.air.eye) - to_eye
     let distance = shade.dot(to_eye, to_eye).sqrt()
     let view = to_eye / distance
-    let given = shade.unpack3(v.normal)
-    let flat = shade.normalize(shade.cross(shade.dfdy(world), shade.dfdx(world)))
+    let given = shade.normalize(shade.unpack3(v.normal))
+    let across = shade.dfdx(world)
+    let down = shade.dfdy(world)
+    let flat = shade.normalize(shade.cross(down, across))
     let face = if shade.dot(flat, view) < 0.0 { -flat } else { flat }
-    let side: f32 = if shade.dot(given, face) < 0.0 { -1.0 } else { 1.0 }
-    let normal = shade.normalize(given) * side
+    let normal = if shade.dot(given, face) < 0.0 { -given } else { given }
     let wide = shade.dfdx(normal)
     let high = shade.dfdy(normal)
+    let turn = shade.dot(wide, wide) + shade.dot(high, high)
     Skin {
         position: v.position
         world: shade.with_w(world, 1.0)
         normal: shade.with_w(normal, 0.0)
+        face: shade.with_w(face, 0.0)
         view: shade.with_w(view, 0.0)
         color: shade.with_w(shade.unpack3(v.color) * shade.xyz(room.art.sample(room.sharp, v.uv)), 1.0)
         distance
-        bow: (v.bow + shade.dot(to_eye, given)) * side
-        bend: (0.5 * (shade.dot(wide, wide) + shade.dot(high, high))).min(0.18)
+        radius: ((shade.dot(across, across) + shade.dot(down, down)) / turn.max(0.000000000001)).sqrt()
+        bend: (0.5 * turn).min(0.18)
     }
 }
 
@@ -543,7 +552,7 @@ pub fn of_stuff(p: Skin, kind: simd<f32, 4>) -> Surface {
 }
 
 pub fn daylight(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
-    let sun = sun_reaches(shade.xyz(p.world), shade.xyz(p.normal), p.bow, room)
+    let sun = sun_reaches(p, room)
     let open = open_sky(s, room.air)
     shade.with_w(open + beam(s, shade.xyz(room.air.sun), shade.xyz(room.air.sunlight) * sun), bright(open))
 }

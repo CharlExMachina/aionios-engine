@@ -51,6 +51,8 @@ let dancers = out.pick_figures(1) { mut room =>
 out.draw(DANCE, [air], .Bent { mesh: DANCER, figures: dancers })
 ```
 
+A movie finds each figure of a tick in the next one by its joints, so the ticks may draw their figures in different orders. Figures that share their joints keep their order, or the movie shows the tick as it is.
+
 `Bends.Played` is for figures whose motion the card knows already. The look carries it in `clips`. A `Clip` is the number of its joints and its bones, joint by joint, with all moments of a joint side by side. The paint names three slots:
 
 - `clips` holds all clips as `[simd<f32, 4>]`. First comes one row for each clip, which says where its bones begin, how many steps lie between its first and its last moment, and how many rows a joint takes. The bones follow, three rows for each.
