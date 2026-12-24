@@ -152,6 +152,7 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
+- `Viewport.tier` says how many effects the graphics can take: `Full`, `Light` or `Bare`. It stays the same while the game runs.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - An opaque paint of a smooth pass returns an alpha of 1 or more. Stills and movies mix edges inside a mesh by [alpha coverage](Metal.md#pictures-that-repeat), so that one frame gives the same bytes twice. A shader that keeps a distance in alpha scales it until it is at least 1.
 - Every picture has its first row at the top.
