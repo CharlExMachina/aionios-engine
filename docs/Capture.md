@@ -170,7 +170,7 @@ Recording passes each picture from the player to the encoder in pieces of 64 KiB
 
 ### Pictures from the GPU
 
-`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws twice, refuses a second picture with other bytes and returns the digest. An opaque multisampled pipeline needs [`repeats`](Metal.md#pictures-that-repeat) to pass. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md#memory).
+`Tap.new(gpu, scene, format)` takes a resolved RGBA16F texture. `Tap.draw` encodes the caller's draw and the conversion in one command buffer and returns the BLAKE3 digest of the picture. `Tap.confirm` draws twice, refuses a second picture with other bytes and returns the digest. The shaders of the draw need [`aion.shade.APART`](Metal.md#pictures-that-repeat) to pass. `Tap.pour` hands the bytes of the last picture to a closure in pieces. A light value that is not finite, or beyond the half-float range, stops the picture. The first compute dispatch of a process costs memory in the driver, so keep the tap out of [live play](Metal.md#memory).
 
 ```blood
 let tap = aion.tap.Tap.new(gpu, scene, .P010)?

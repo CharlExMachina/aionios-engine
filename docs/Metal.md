@@ -24,9 +24,17 @@ Both keep Metal's reflection of what each function uses: every buffer slot with 
 
 ### Pictures that repeat
 
-Where two triangles of one draw share a pixel of a multisampled target, a Mac GPU may shade that pixel once, from either triangle, or once for each. Which one happens depends on what else the GPU is doing, so two draws of the same frame can differ in a few pixels along edges inside a mesh. Set `repeats` in the `Recipe` to always shade both and mix them by coverage. It turns on Metal's alpha to coverage, so the fragment function must return an alpha of 1 or more, and only an opaque pipeline with 4 samples takes it.
+A Mac GPU shades in blocks of two by two pixels, and it may shade the block that two triangles of one draw share only once. A shared pixel then gets its colour from either triangle, and a slope such as `shade.dfdx` compares two triangles, so a sampler picks another mip level near the edge. Which blocks are joined depends on what else the GPU is doing, so two draws of the same frame can differ in a few pixels.
 
-It costs GPU time on every pixel a model covers. The offscreen player uses it for movies, stills and checks. The window does not, because nothing compares its frames.
+Put `aion.shade.APART` before the source that `Gpu.library` compiles to give every triangle its own blocks:
+
+```blood
+let library = gpu.library("${aion.shade.APART}${aion.shade.Shaders.text(.Metal, name)?}")?
+```
+
+Every fragment function then asks for its place between the corners of its triangle, which no two triangles share. It works for any pipeline of that library, blended or not. Alpha to coverage does not replace it: it separates the triangles too, but in Whisker Crackers the slopes still changed from draw to draw, a whole screen tile at a time.
+
+It costs GPU time along the edges inside a mesh. The offscreen player uses it for movies, stills and checks. The window does not, because nothing compares its frames.
 
 ## Buffers
 
