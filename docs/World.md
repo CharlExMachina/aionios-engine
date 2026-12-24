@@ -330,7 +330,7 @@ Models that the chip moves look like the same models placed by the game. On Meta
 
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
-The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 32 % too bright.
+The shade in corners is compared with the same path tracer, under an even sky without sun. The mean brightness of the whole picture is 3 % too high with a table, 4 % in a room and 25 % in a narrow street. With three balls on a lawn it is right within 1 %, but the underside of the white ball is too dark.
 
 ## Known limits
 
