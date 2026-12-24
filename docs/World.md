@@ -296,6 +296,19 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 - A shadow has a hard edge, because a pixel reads its map once and not nine times.
 - The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
 
+## Joined pictures
+
+A player who takes [TAA](Game.md#taa) gets one sample a pixel. Each picture is drawn from a place up to half a pixel beside the last one, and [past.blood](../pkg/world/shaders/past.blood) joins it with the ones before. This is the method that Brian Karis of Epic Games [showed in 2014](https://advances.realtimerendering.com/s2014/), with what later work added:
+
+- **Finding the past.** The depth of a pixel and the camera of the last picture say where its surface was. A pixel takes the way of the nearest of the nine around it, so an edge moves with the thing it belongs to. Models that move are drawn once more into a picture of where each point was: models that the game places, posed figures, figures that play a clip and models that the chip moves with the numbers of the last picture.
+- **Reading it.** A sharp cubic filter in five reads, [as Jorge Jimenez does](https://advances.realtimerendering.com/s2016/), keeps a picture that is read again and again from getting soft.
+- **Holding it.** Something may have covered the place a picture ago. So the past may leave the mean of the nine pixels by at most 1.25 times their spread, [as Marco Salvi proposes](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf), in a space that keeps brightness apart from colour. The further it had to be pulled, the fewer pictures it counts for.
+- **Mixing.** Each pixel counts its pictures, up to 8 while something moves and 256 while nothing in the picture changes. The newest gets its share.
+
+Two things differ from the talk of 2014. The join comes last, after the shade in corners, the glow, the lens and the tone curve, so a bright point weighs what the eye sees, and no effect spreads a pixel that flickers. And where the nine pixels are nearly alike, most of the colour comes from the new picture, read at the middle of the pixel. That keeps fine patterns sharp while the camera walks, and there is no edge to smooth.
+
+The words and marks of a game are drawn after the join and never mix with an older picture. The past starts anew after a new size, after a new scene and wherever it lies outside the last picture. The world remembers what moved by the order in which the game draws it, so a model that is drawn in another order than before is joined as if it had come from the place of the other one, and the hold takes most of that away.
+
 ## What it costs
 
 Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display. The numbers are those of an M4 Max. The Radeon RX 7900 XTX is the one in [the Linux computer](Vulkan.md#measurement).
