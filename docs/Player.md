@@ -19,7 +19,7 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
 
-`Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
+`Presenter.settle(stage)` works off the ticks that were committed since it last ran, which may be several or none. In a live run it runs before each frame, and when 120 ticks passed without one. A step of a demo, a command stream or a replay ends with it, before the player asks for `cut`, `outcome` or a frame. A window wakes the player about three times for each picture at 60 Hz, so put work there that depends on the stage and is only worth doing for the last tick, such as posing a body. `describe` runs earlier, once for each event.
 
 ## Scenes and runs
 
