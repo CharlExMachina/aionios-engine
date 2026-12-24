@@ -37,11 +37,23 @@ let near = out.pick(birds.len()) { mut room => nearest(birds, mut room) }
 out.draw(BIRDS, [air], .Many { mesh: BIRD, places: near })
 ```
 
-`pick(most, choose)` lends room for `most` places. `choose` fills the first ones and returns how many it took. Several draws may use the same places.
+`pick(most, choose)` lends room for `most` places. `choose` fills the first ones and returns a `Pick` with the `count` it took. `Pick.stamp(number)` marks which ones these are. A movie blends the places of two ticks only when the marks are equal, so a list that may hold other models in the next frame needs them. Several draws may use the same places.
+
+A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint.
+
+```blood
+let first = out.bones.len().to_u32()
+for joint in joints { out.bones.push(aion.scene.Bone { rows: rows(joint) }) }
+let dancers = out.pick_figures(1) { mut room =>
+    room[0] = aion.scene.Figure { place, bones: first }
+    aion.scene.Pick { count: 1 }
+}
+out.draw(DANCE, [air], .Bent { mesh: DANCER, figures: dancers })
+```
 
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
-macOS, Linux and the browser draw them. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
+macOS, Linux and the browser draw them, except that a page bends no mesh: it stops at the start and says so. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
 
 ## Pouring a large stream
 
