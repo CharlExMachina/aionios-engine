@@ -126,6 +126,20 @@ In Chromium on the same Mac the page draws these birds at 265 pictures a second 
 
 A scene with a [look](Look.md) draws its models with paints of its own and takes no movers.
 
+### Hidden back faces
+
+A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+
+A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
+
+- A closed mesh, such as a stone or a house, needs no word. On a graphics chip its picture stays the same to the last bit, as long as the camera is not inside it. Where the processor draws, a sliver of a back face can show through at an outline. Hiding it brings those pixels nearer to the picture of a chip.
+- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
+- A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
+
+The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it. [The solids](../pkg/scene-sample/solids.blood) are the sample that macOS, Linux and the browser are held to.
+
+[A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
+
 ## Scenes and runs
 
 ```blood
@@ -348,7 +362,7 @@ In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the
 
 A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions while the game plays. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work uses nothing but exact arithmetic, so each system gets the same versions. Triangles are neighbours when their corners have the same position to the last bit. A round form must therefore end with the numbers it began with: `sin` of a full turn is not exactly 0, and the thinner versions would tear open there.
 
-The first picture draws every triangle and waits for none of this. Once it is on the screen, one core makes the versions and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle.
+The first picture draws every triangle and waits for none of this. Once it is on the screen, one core makes the versions and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle. A browser makes the versions [beside the page](WebPlayer.md#a-page), for games that use `aion.world`.
 
 ### What a window does each turn
 
