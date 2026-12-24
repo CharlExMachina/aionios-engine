@@ -18,13 +18,25 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows |
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test |
-| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays |
+| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces |
 
 A paint names a [shader](Shaders.md) by its namespace, and each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
 
 `Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
+
+## Pouring a large stream
+
+A stream that the game computes, such as the walls of a city, would stand in memory twice: once in the game and once in the graphics. In a browser the first copy never goes away, because the memory of a Wasm module only grows. So a stream may say `poured: bytes` and leave `data` empty. The game then writes it in pieces:
+
+```blood
+fn pour(x: Self, scene: aion.core.Scene<Game>, stream: u32, take: ([[f32; 4]]) -> ()) {
+    for wall in x.walls { take(wall.rows()) }
+}
+```
+
+`aion.player.Stage.pour` is called once for each poured stream, after `assets`. The pieces are rows of four numbers and come in the order of the stream. A browser copies each one into the graphics at once, and a page whose pieces are more or fewer bytes than announced stops and names the stream. macOS and Linux fill one buffer for the whole look, so there `aion.player.whole` gathers the pieces first. The seal of the art is the same either way. A poured stream cannot be `live`.
 
 ## What a frame says
 
