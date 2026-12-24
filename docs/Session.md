@@ -120,11 +120,11 @@ A recording stores the commands each tick committed, rest and script commands in
 
 For timed input, the committed ticks, the recording and the digest depend only on the stamped stream when every sample and every pause, unpause, focus, loss, resume and rate stamp reaches the session before any call at or after that stamp commits a tick. A tie counts: a sample stamped exactly on a boundary must arrive before the advance to that boundary, because that advance seals its tick. The frame schedule then changes nothing, overflows and rests included. A host action decided by a mapped shortcut is stamp-defined when the host acts at `Progress.stopped`, since `advance` commits nothing after that sample's tick before the host has acted.
 
-Two [tests](../pkg/session/schedule_tests.blood) check this. "every frame schedule commits the same ticks through overflows pauses focus and loss" drives one stream with mapping overflows, rate changes, focus losses, player pauses and two device losses through sixteen frame schedules and gets one tape and one digest with no late sample; frame-stamped input, the negative control, does not. Removing the deterministic cutoff from mapping overflows, or the seal from `pause` or `lost`, makes it fail. "every frame schedule commits the same script while live samples only reach the mapper" drives the same stream into a `Timed.played` session whose script holds and releases controls: every schedule commits exactly the script, rests nothing and dispatches the same samples to the mapper in the same order. Letting the played mapper's commands into the tick makes it fail.
+Three things keep this true: the deterministic cutoff of a mapping overflow, the seal that `pause` and `lost` set, and that a `Timed.played` session shows live samples to the mapper alone, so none of the mapper's commands enters a tick.
 
-## Model check
+## What every state keeps
 
-The [model](../pkg/session/model_tests.blood) runs the real session through every order of calls that can matter, for one timed control and for two untimed controls. The calls are press and release, a neutral command, a command that halts the game, one microsecond passing, a frame, a step, a pause, an unpause, a focus loss, a device loss, a ready frame and a resume. Two states count as one when no later call can tell them apart. Every reachable state satisfies these rules:
+These rules hold in every state that calls can reach, in whatever order they come:
 
 - A paused timed session, and any lost session, holds nothing once its pending commands apply, and queues nothing.
 - A control is held only while it is pressed or its release waits in the queue.
@@ -133,8 +133,6 @@ The [model](../pkg/session/model_tests.blood) runs the real session through ever
 - A refused call changes nothing it does not report. A digest moves only with its tick. A halted step leaves tick, digest and state alone.
 - A lost session takes no input and seals no tick, and only a resume after a ready frame ends the loss.
 - A faulted session never moves.
-
-The same model catches a game whose `rest` appends nothing and a game whose `preview` hides a command. [Random walks](../pkg/session/parity_tests.blood) over every call hash each observable value and compare the result with fixed reference digests.
 
 ## Limits
 

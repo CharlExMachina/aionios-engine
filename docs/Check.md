@@ -1,42 +1,31 @@
 # The rule checker
 
-[aion.check](../pkg/check/check.blood) reads every tracked file of a repository and reports each place that breaks one of the [engine rules](../AGENTS.md) or the game's own. It is a library that a test calls. [aion.check_tool](../pkg/check_tool/main.blood) is the program `aion-check`.
+[aion.check](../pkg/check/check.blood) reads every tracked file of a repository and reports each place that breaks one of the [engine rules](../AGENTS.md) or the game's own. It is a library. [aion.check_tool](../pkg/check_tool/main.blood) is the program `aion-check`.
 
 ## Run it
 
 ```sh
-aion-check <root> <engine|game> [built-dir]
+aion-check <root> <engine|game|game-without-tests> [built-dir]
 aion-check build <artifact> <dev|production|review>
 ```
 
 Each finding is one line with the check, the path and the line, separated by tabs. A line of 0 means the whole file. A count for each check follows. The exit code is 0 without findings, 1 with findings and 2 when the scan could not finish, for example because a file does not lex. `built-dir` adds the comment scan of a packaged page.
 
+`game-without-tests` is `game` with one more check, C14, which the engine always has. [No automated tests](#no-automated-tests) says what it refuses.
+
 The second form reads one built file and reports what [Check C12](Build.md#check-c12) finds in it.
 
 The files are what `git ls-files` names, tracked and new, without the ignored ones. A folder that is no repository is walked instead.
 
-## Call it from a test
-
-```blood
-test "every tracked file follows the rules" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let found = aion.check.scan(aion.check.repository()?, .Game)?
-        for f in found { std.sys.Stdio.eprintln("$f") }
-        assert found.is_empty()
-    }
-}
-```
-
-`repository()` is the folder above the test that holds `.git`. The package that owns the test lists the checker under `test_deps` and gives it, and its own tests, the capabilities `.Env`, `.Fs`, `.Process`, `.Scheduler` and `.Stdio`.
+## Call it
 
 | Function | Reports |
 | --- | --- |
-| `scan(root, repo)` | every finding in a repository, sorted by check, path and line |
+| `scan(root, repo, bans_tests)` | every finding in a repository, sorted by check, path and line. `bans_tests` turns C14 on |
 | `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
 | `scan_build(artifact, build)` | the dev strings an executable, a Wasm module or a page holds or lacks |
 | `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the [bridge](Wasm.md) |
 | `paths(root)` | the files Git tracks or would track, or every file when `root` is no repository |
-| `building_tests(root)` | each line of a test file that starts a build |
 
 ## How it reads files
 
@@ -52,7 +41,7 @@ When `workspace.blood` moves to another toolchain, copy the skill again from `sh
 
 ## Unsafe code
 
-C3 refuses four things in every Blood file of the engine and of a game, tests included. There is no list of exceptions.
+C3 refuses four things in every Blood file of the engine and of a game. There is no list of exceptions.
 
 - `std.Unsafe`, wherever a function needs it or provides it
 - `@indirect`, on a foreign function or among the symbols of a manifest
@@ -71,13 +60,16 @@ Blood asks for an `ffi` field in every package that provides a layer from one of
 
 Any program that draws on Linux lists `aion.vk` in its manifest, because Blood gives foreign functions only to a program that depends on their package directly. C3 lets such a program name `aion.vk.Live` and nothing else of the package. Only the engine's `pkg/vulkan` calls it.
 
-## Reach of foreign code
+## No automated tests
 
-C4 answers one question about the packages that may hold foreign code. Does a test get to every foreign function?
+The engine has none, and neither has a game whose maker asks for `game-without-tests`. C14 reports each of these:
 
-It starts at each `test` in those packages and follows names. A function, a layer, a bundle or a constant that is named counts as reached, and so does everything it names. A callback counts as reached when a test reaches the `c_symbol` that hands its address out. An `impl` counts as reached from the start, because the language calls it.
+- a `test` block, on its line
+- a file whose name ends in `_tests.blood`, on line 0
+- a `test_deps` field in a manifest
+- the command `blood test` in a `run` value of a workflow
 
-The walk joins functions that share a last name, so it can call a function reached when it is not. It never calls a function unreached that a test does call by name. A finding is therefore certain and silence is not proof.
+Under the word `game` a repository may have tests, and C14 stays silent.
 
 ## What the language already refuses
 
@@ -93,4 +85,4 @@ These need no check, because the code does not compile or `blood lint` fails.
 | A definition that nothing calls | `blood lint --dead` |
 | Two packages with one name | `blood check` |
 
-A test marked `@skip` passes `blood test`, and an entry in `blood-lint.json` silences a lint, so C5 rejects both.
+An entry in `blood-lint.json` silences a lint, and a `continue-on-error` key in a workflow hides a failed step, so C5 rejects both.

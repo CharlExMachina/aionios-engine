@@ -75,7 +75,7 @@ Name the models that follow a rule of time by [a function that the graphics chip
 
 Models in all three forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
 
-[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd, and [one function](../pkg/swarm/shaders/flock.blood) moves its birds. It flies from 2,500 to 2,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
+[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd, and [one function](../pkg/swarm/shaders/flock.blood) moves its birds. It flies from 2,500 to 2,000,000 birds, and the arrow keys change how many. [Game](Game.md#play-a-sample) says how to build it.
 
 ### Models that the chip moves
 
@@ -106,7 +106,7 @@ out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 
 A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count than its scene says is refused when it is drawn.
 
-**The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits, to place a sound or to test the rule. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
+**The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits or to place a sound. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
 
 **Time comes from the tick**, as above, so a movie shows the same on every run. A movie blends the numbers between two ticks. A number that jumps from one tick to the next, such as a time that starts again, therefore needs a jump where the motion repeats. An `f32` counts seconds in steps of 1/1000 after two hours and of 1/128 after 18 hours. A game that runs longer starts its time again.
 
@@ -136,7 +136,7 @@ A front lists its corners counter-clockwise as the picture shows them. The game 
 - A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
 - A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
 
-The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it. [The solids](../pkg/scene-sample/solids.blood) are the sample that macOS, Linux and the browser are held to.
+The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it.
 
 [A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
 
@@ -245,7 +245,7 @@ The outer blocks name the parts of the system that the bundle calls. On macOS th
 
 A development program provides `aion.build.debug.Debug` and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`. `aion.player.metal.Studio` also brings `aion.player.metal.Gauge.Development`, which times the passes of a frame, and `Stage` the layer `Gauge.Production`, which times nothing. A program that provides `aion.player.metal.Shown` on its own provides one of the two beside it.
 
-A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` and `blood test` use as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a Linux game without sound provides `aion.vulkan.layers.Vulkan`, `aion.vulkan.layers.Shown` and its own `Speakers` instead of the bundle, and then never asks for ALSA.
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` uses as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a Linux game without sound provides `aion.vulkan.layers.Vulkan`, `aion.vulkan.layers.Shown` and its own `Speakers` instead of the bundle, and then never asks for ALSA.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
@@ -281,7 +281,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
 }
 ```
 
-[The starter that the tests use](../pkg/start_sample/main.blood) is this program, with [its manifest](../pkg/start_sample/package.blood). It has to be the entry of a package of the game's own, because Blood lets only the program itself provide foreign functions.
+`aionios build` writes this program and its manifest. It has to be the entry of a package of the game's own, because Blood lets only the program itself provide foreign functions.
 
 A packaging tool asks for the two paths and does not spell them:
 
@@ -292,8 +292,6 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 `layout.starter` is `$stage/usr/bin/whisker-crackers` and `layout.player` is `$stage/usr/libexec/whisker-crackers/player`. Everything above the prefix can move, because the starter works out the game's place from its own. The files that a game reads at run time belong next to `player`, where its own path leads.
 
 The game also works when it is started directly. Then the system's own message is all there is for a missing library, and nobody tells how it ended. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
-
-`blood test pkg/start pkg/starter` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
 
 #### Workers on Linux
 
@@ -320,8 +318,8 @@ The C library gives a freed block back to the system at once when the block came
 | --- | --- | --- |
 | Whisker Crackers, resident memory | 87.7 MiB | 66.4 MiB |
 | Whisker Crackers, of which anonymous | 33.1 MiB | 11.8 MiB |
-| Orbit scene, resident memory | 55.0 MiB | 47.0 MiB |
-| Orbit scene, of which anonymous | 13.9 MiB | 5.9 MiB |
+| A small scene, resident memory | 55.0 MiB | 47.0 MiB |
+| A small scene, of which anonymous | 13.9 MiB | 5.9 MiB |
 
 In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
 
