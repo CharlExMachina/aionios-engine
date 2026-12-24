@@ -83,7 +83,7 @@ A game that registers `modules.game` and no `modules.player` needs nothing else 
 
 ## The standard look
 
-A game that lists [aion.world](World.md) gets sun, shadows, sky light and glow for its models. Its shaders come with it: a build translates them when the library reaches that package, and the project names nothing. `aionios.json` needs no `look`.
+A game that lists [aion.world](World.md) gets sun, shadows, sky light and glow for its models. Its shaders come with it: a build translates them when the library reaches that package, and the project names nothing. `aionios.json` needs a `look` only for the folder of [shaders of your own](World.md#a-shader-of-your-own).
 
 ## A look of the game's own
 

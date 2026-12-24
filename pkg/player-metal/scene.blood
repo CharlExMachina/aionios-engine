@@ -6,6 +6,7 @@ const BACKDROP: [f64; 3] = [0.055, 0.07, 0.14]
 @derive(Copy)
 struct Mesh {
     store: u64
+    live: Option<u64>
     points: u64
     count: u64
     weights: Option<u64>
@@ -23,6 +24,7 @@ linear struct Store {
 linear struct Meshes {
     each: Vec<Option<Mesh>>
     stores: Vec<Store>
+    live: Vec<aion.metal.Buffer<aion.shaders.scene.Point>>
     indices: Vec<aion.metal.Indices>
     blank: u64
 }
@@ -62,7 +64,7 @@ pub linear struct SceneResources {
 fn Store.new(mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh]) -> Store needs { aion.metal.Live } fails { aion.metal.Error } {
     let (vertices, influences) = (0u64, 0u64)
     for mesh in meshes {
-        vertices += mesh.vertices.len()
+        if !mesh.live { vertices += mesh.vertices.len() }
         if mesh.skin is .Some(skin) { influences += skin.influences.len() }
     }
     let points = gpu.zeroed<aion.shaders.scene.Point>(std.num.max(vertices, 1))?
@@ -71,8 +73,10 @@ fn Store.new(mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh]) -> Store needs 
     errdefer weights.release()
     let (point, weight) = (0u64, 0u64)
     for mesh in meshes {
-        points.write(mut gpu, point, mesh.vertices)?
-        point += mesh.vertices.len()
+        if !mesh.live {
+            points.write(mut gpu, point, mesh.vertices)?
+            point += mesh.vertices.len()
+        }
         let .Some(skin) = mesh.skin else { continue }
         weights.write(mut gpu, weight, skin.influences)?
         weight += skin.influences.len()
@@ -86,17 +90,19 @@ fn Store.release(move store: Store) needs { aion.metal.Live } {
     weights.release()
 }
 
-fn Meshes.new(blank: u64) -> Meshes { Meshes { each: [], stores: Vec.new_linear(), indices: Vec.new_linear(), blank } }
+fn Meshes.new(blank: u64) -> Meshes { Meshes { each: [], stores: Vec.new_linear(), live: Vec.new_linear(), indices: Vec.new_linear(), blank } }
 
 fn Meshes.add(mut m: Meshes, mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh]) needs { aion.metal.Live } fails { aion.metal.Error } {
     m.stores.push_linear(Store.new(mut gpu, meshes)?)
     let (vertices, influences) = (0u64, 0u64)
     for mesh in meshes {
         if mesh.indices.is_empty() { m.each.push(.None) } else {
+            if mesh.live { m.live.push_linear(gpu.buffer_of<aion.shaders.scene.Point, aion.scene.Vertex>(mesh.vertices)?) }
             m.indices.push_linear(gpu.indices(mesh.indices, mesh.vertices.len().to_u32())?)
             m.each.push(.Some(Mesh {
                 store: m.stores.len_linear() - 1
-                points: vertices
+                live: if mesh.live { .Some(m.live.len_linear() - 1) } else { .None }
+                points: if mesh.live { 0 } else { vertices }
                 count: mesh.vertices.len()
                 weights: if mesh.skin is .Some(_) { .Some(influences) } else { .None }
                 indices: m.indices.len_linear() - 1
@@ -105,8 +111,14 @@ fn Meshes.add(mut m: Meshes, mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh])
                 open: mesh.open
             }))
         }
-        vertices += mesh.vertices.len()
+        if !mesh.live { vertices += mesh.vertices.len() }
         if mesh.skin is .Some(skin) { influences += skin.influences.len() }
+    }
+}
+
+fn Meshes.reshape(mut m: Meshes, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
+    for reshape in frame.reshapes {
+        if m.each[reshape.mesh.to_u64()] is .Some(mesh) && mesh.live is .Some(at) { m.live[at].write(mut gpu, reshape.start, reshape.vertices.of(frame.vertices))? }
     }
 }
 
@@ -115,8 +127,9 @@ fn release_indices(move indices: Vec<aion.metal.Indices>) needs { aion.metal.Liv
 }
 
 fn Meshes.release(move meshes: Meshes) needs { aion.metal.Live } {
-    let Meshes { stores, indices, .. } = meshes
+    let Meshes { stores, live, indices, .. } = meshes
     stores.drain_with() { move store => store.release() }
+    live.drain_with() { move points => points.release() }
     release_indices(indices)
 }
 
@@ -327,6 +340,7 @@ fn SceneResources.write(
     resources.sprites.write(mut gpu, 0, frame.sprites.view_of())?
     if resources.look.len_linear() == 1 {
         resources.look[0].write(mut gpu, mut resources.stock.textures, frame)?
+        resources.stock.meshes.reshape(mut gpu, frame)?
         resources.stock.stand(mut gpu, frame)?
         return
     }

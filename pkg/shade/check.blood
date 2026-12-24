@@ -32,13 +32,14 @@ pub struct Record { pub decl: u64, pub space: str, pub name: str, pub varying: b
 
 pub struct Global { pub decl: u32, pub type: Type, pub marks: Marks }
 
-pub struct Input { pub name: str, pub type: Type, pub role: Role, pub at: At }
+pub struct Input { pub name: str, pub called: str, pub type: Type, pub role: Role, pub idle: bool, pub at: At }
 
 pub struct Entry { pub name: str, pub stage: Stage, pub inputs: Vec<Input>, pub body: u32 }
 
 pub struct Unit {
     pub nested: Vec<Type>
     pub records: Vec<Record>
+    pub kits: Vec<Record>
     pub globals: Vec<Global>
     pub bodies: Vec<Body>
     pub entries: Vec<Entry>
@@ -55,6 +56,7 @@ priv struct Checker {
     marks: Marks
     result: Option<Type>
     active: Vec<u64>
+    reads: Vec<u32>
 }
 
 const START: At = At { file: 0, offset: 0 }
@@ -82,8 +84,8 @@ pub fn Tree.entries(t: Tree, space: str) -> Vec<u64> {
 
 pub fn check(t: Tree, entries: Vec<u64>, made: Made) -> Unit fails { Refusal } {
     let c = Checker {
-        unit: Unit { nested: [], records: [], globals: [], bodies: [], entries: [] }
-        made, space: "", locals: [], marks: Marks { first: 0, types: [], senses: [] }, result: .None, active: []
+        unit: Unit { nested: [], records: [], kits: [], globals: [], bodies: [], entries: [] }
+        made, space: "", locals: [], marks: Marks { first: 0, types: [], senses: [] }, result: .None, active: [], reads: []
     }
     for decl in entries { c.entry(t, decl)? }
     c.unit
@@ -97,16 +99,30 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
     let inputs: Vec<Input> = []
     let args: Vec<Local> = []
     c.space = f.space.clone()
+    let parts: Vec<Local> = []
     for p in f.params {
         let spelled = c.spelled(t, f.space, p.spelled, p.at)?
+        if spelled is .Kit(k) {
+            args.push(Local { name: p.name.clone(), type: spelled, origin: .Value })
+            for m in c.unit.kits[k].fields {
+                let origin = if c.made == .Entry { Origin.Input(inputs.len().to_u32()) } else { Origin.Bound }
+                let role = c.slot(t, c.unit.kits[k].space, m.name, p.at)?
+                let called = part(p.name, m.name)
+                parts.push(Local { name: called.clone(), type: m.type, origin })
+                inputs.push(Input { name: m.name.clone(), called, type: m.type, role, idle: c.made == .Entry, at: p.at })
+            }
+            continue
+        }
         let role = c.role(t, p, spelled)?
         if !supplies(stage, role) { refuse<()>(p.at, "`${p.name}` does not exist in this stage")? }
         let type = if role == .Built(.Thread) || role == .Built(.Grid) { U2 } else { sealed(spelled, p.writable) }
         let origin = if role is .Slot(_) | .Fixed { if c.made == .Entry { Origin.Input(inputs.len().to_u32()) } else { Origin.Bound } } else { Origin.Value }
         args.push(Local { name: p.name.clone(), type, origin })
-        inputs.push(Input { name: p.name.clone(), type, role, at: p.at })
+        inputs.push(Input { name: p.name.clone(), called: p.name.clone(), type, role, idle: false, at: p.at })
     }
+    args.append_move(parts)
     let body = c.instance(t, decl, args, f.at)?
+    for i in c.reads { inputs[i.to_u64()].idle = false }
     let result = c.unit.bodies[body].result
     let fits = match stage {
         .Vertex => result == F4 || result is .Record(r) && c.unit.records[r].varying
@@ -116,6 +132,8 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
     if !fits { refuse<()>(f.at, "`${f.name}` gives ${result.show(c.unit)}, which its stage cannot return")? }
     c.unit.entries.push(Entry { name: f.name.clone(), stage, inputs, body })
 }
+
+fn part(kit: str, field: str) -> str { "${kit}_$field" }
 
 priv fn supplies(stage: Stage, role: Role) -> bool {
     match role {
@@ -146,8 +164,12 @@ priv fn Checker.role(mut c: Checker, t: Tree, p: ParamDecl, type: Type) -> Role 
     }
     if type is .Record(r) && c.unit.records[r].varying { return .Stage }
     if type is .Record(r) && c.unit.records[r].fixed { return .Fixed }
-    let slot = p.name.upper()
-    let k = t.find_const(c.space, slot) ?? refuse<u64>(p.at, "`${p.name}` has no slot: declare `pub const $slot: u64` in ${c.space}")?
+    c.slot(t, c.space, p.name, p.at)?
+}
+
+priv fn Checker.slot(c: Checker, t: Tree, space: str, name: str, at: At) -> Role fails { Refusal } {
+    let slot = name.upper()
+    let k = t.find_const(space, slot) ?? refuse<u64>(at, "`$name` has no slot: declare `pub const $slot: u64` in $space")?
     let .Int(n) = t.nodes[t.consts[k].value] else { return refuse<Role>(t.consts[k].at, "a slot is a whole number")? }
     .Slot(n)
 }
@@ -196,7 +218,7 @@ priv fn Checker.spelled(mut c: Checker, t: Tree, space: str, id: u64, at: At) ->
             "shade.Flag" => .Flag
             _ => {
                 let r = t.find_record(space, name) ?? refuse<u64>(at, "a shader cannot hold a `$name`")?
-                .Record(c.record(t, r)?)
+                if t.records[r].kit { .Kit(c.kit(t, r)?) } else { .Record(c.record(t, r)?) }
             }
         }
         .Lanes { lane, width } => match lane {
@@ -224,14 +246,28 @@ priv fn Checker.record(mut c: Checker, t: Tree, decl: u64) -> u32 fails { Refusa
     for i in 0..c.unit.records.len() {
         if c.unit.records[i].decl == decl { return i.to_u32() }
     }
+    let record = c.members(t, decl)?
+    c.unit.records.push(record)
+    c.unit.records.len().to_u32() - 1
+}
+
+priv fn Checker.kit(mut c: Checker, t: Tree, decl: u64) -> u32 fails { Refusal } {
+    for i in 0..c.unit.kits.len() {
+        if c.unit.kits[i].decl == decl { return i.to_u32() }
+    }
+    let kit = c.members(t, decl)?
+    c.unit.kits.push(kit)
+    c.unit.kits.len().to_u32() - 1
+}
+
+priv fn Checker.members(mut c: Checker, t: Tree, decl: u64) -> Record fails { Refusal } {
     let d = t.records[decl]
     let fields: Vec<Member> = []
     for f in d.fields {
         let type = c.spelled(t, d.space, f.spelled, f.at)?
         fields.push(Member { name: f.name.clone(), type: if f.soft { type.when(c.made == .Library) } else { type }, centroid: f.centroid, flat: f.flat })
     }
-    c.unit.records.push(Record { decl, space: d.space.clone(), name: d.name.clone(), varying: d.varying, fixed: d.fixed, fields })
-    c.unit.records.len().to_u32() - 1
+    Record { decl, space: d.space.clone(), name: d.name.clone(), varying: d.varying, fixed: d.fixed, fields }
 }
 
 priv fn Checker.enter(mut c: Checker, move marks: Marks, move locals: Vec<Local>, move space: str) -> (Marks, Vec<Local>, str) {
@@ -357,6 +393,11 @@ priv fn Checker.meaning(mut c: Checker, t: Tree, e: u64) -> (Type, Sense) fails 
                 return c.constant(t, k)?
             }
             let owner = c.value(t, base)?
+            if owner is .Kit(k) && c.held(t, e) is .Some(i) {
+                let .Input(n) = c.locals[i].origin else { return (c.locals[i].type, .Plain) }
+                c.reads.push(n)
+                return (c.locals[i].type, .Input(n))
+            }
             (c.member(owner, name, at)?, .Plain)
         }
         .Call { base, name, args } => c.call(t, base, name, args, at)?
@@ -398,6 +439,7 @@ priv fn Checker.meaning(mut c: Checker, t: Tree, e: u64) -> (Type, Sense) fails 
         }
         .Make { name, fields } => {
             let decl = t.find_record(c.space, name) ?? refuse<u64>(at, "no shader file declares `$name`")?
+            if t.records[decl].kit { refuse<()>(at, "`$name` is a kit, which only an entry point is given")? }
             let r = c.record(t, decl)?
             if fields.len() != c.unit.records[r].fields.len() { refuse<()>(at, "`$name` needs a value for every field")? }
             for f in fields {
@@ -550,16 +592,36 @@ priv fn Checker.apply(mut c: Checker, t: Tree, decl: u64, args: Vec<u64>, at: At
     let f = t.fns[decl]
     if args.len() != f.params.len() { refuse<()>(at, "`${f.name}` takes ${f.params.len()} values")? }
     let given: Vec<Local> = []
+    let parts: Vec<Local> = []
     for i in 0..args.len() {
         let type = c.value(t, args[i])?
+        if type is .Kit(k) && t.nodes[args[i]] is .Name(kit) {
+            for m in c.unit.kits[k].fields {
+                let from = c.local(part(kit, m.name)) ?? refuse<u64>(at, "`$kit` is not handed in here")?
+                parts.push(Local { name: part(f.params[i].name, m.name), type: m.type, origin: c.locals[from].origin })
+            }
+        }
         given.push(Local { name: f.params[i].name.clone(), type, origin: c.origin(t, args[i], type) })
     }
+    given.append_move(parts)
     let b = c.instance(t, decl, given, at)?
     (c.unit.bodies[b].result, .Body(b))
 }
 
+priv fn Checker.held(c: Checker, t: Tree, e: u64) -> Option<u64> {
+    match t.nodes[e] {
+        .Name(name) => c.local(name)
+        .Field { base, name } => {
+            let .Name(kit) = t.nodes[base] else { return .None }
+            let .Some(k) = c.local(kit) else { return .None }
+            if c.locals[k].type is .Kit(_) { c.local(part(kit, name)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
 priv fn Checker.origin(c: Checker, t: Tree, e: u64, type: Type) -> Origin {
-    if t.nodes[e] is .Name(name) && c.local(name) is .Some(i) { return c.locals[i].origin }
+    if c.held(t, e) is .Some(i) { return c.locals[i].origin }
     if type is .Sampler { .Bound } else { .Value }
 }
 
