@@ -230,7 +230,7 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 0.81 ms from above and 0.75 ms in a street. In full shape it is 1.11 ms from above. With every effect below at once it is 1.12 ms |
+| Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.10 ms from above. With every effect below at once it is 1.11 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 114 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, and 17 ms more for the thinner versions of the town |
