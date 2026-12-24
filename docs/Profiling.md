@@ -129,7 +129,7 @@ The [command tests](../pkg/profile/commands_tests.blood) give the commands a scr
 
 ## A crowd of models
 
-[aion.swarm.measure.debug](../pkg/swarm_measure_debug/main.blood) measures [crowds](Player.md#drawing-models) on macOS with the native player's renderer and without a window. Every bird of the flock has its own place, turn and tint in every picture. The picture has 1920 by 1080 pixels with 4 samples each.
+[aion.swarm.measure.debug](../pkg/swarm_measure_debug/main.blood) measures [crowds](Player.md#drawing-models) on macOS with the native player's renderer and without a window. `crowd` and `single` draw as the window does. `count` and `picture` draw [pictures that repeat](Metal.md#pictures-that-repeat). Every bird of the flock has its own place, turn and tint in every picture. The picture has 1920 by 1080 pixels with 4 samples each.
 
 ```sh
 blood build --release aion.swarm.measure.debug.main -o target/swarm_measure
