@@ -1,7 +1,7 @@
 namespace aion.scene
 
 @derive(Copy, Eq, Show)
-pub enum Format { Light, Height, Color }
+pub enum Format { Light, Height, Color, Relief }
 
 @derive(Copy, Eq, Show)
 pub enum Size {
@@ -14,6 +14,7 @@ pub enum Size {
 pub struct Picture {
     pub format: Format
     pub size: Size
+    pub smaller: u32 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -29,6 +30,8 @@ pub struct Pass {
     pub clear: [f32; 4]
     pub smooth: bool = false
     pub depth: bool = false
+    pub reversed: bool = false
+    pub keep: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -80,6 +83,7 @@ pub enum From {
     Texture(u32)
     Sheet(u32)
     Picture(u32)
+    Mesh
 }
 
 @derive(Copy, Eq, Show)
@@ -90,6 +94,7 @@ pub struct Sampler {
     pub slot: u64
     pub wrap: Wrap = .Clamp
     pub sharpness: u32 = 1
+    pub compares: bool = false
 }
 
 @derive(Copy)
@@ -100,11 +105,18 @@ pub struct Art {
     pub sampler: Option<Sampler> = .None
 }
 
+@derive(Copy, Eq, Show)
+pub struct Body {
+    pub points: u64
+    pub places: u64
+}
+
 pub struct Paint {
     pub pass: u32
     pub shaders: view str
     pub vertex: view str
     pub fragment: view str
+    pub body: Option<Body> = .None
     pub lanes: Vec<Lane> = []
     pub blocks: Vec<Block> = []
     pub art: Vec<Art> = []
@@ -127,6 +139,7 @@ struct Brush {
     pass: u32
     blocks: Span
     vertices: u64
+    body: bool
 }
 
 @derive(Copy)
@@ -154,6 +167,7 @@ pub struct Outline {
     priv nets: Vec<Net>
     priv runs: Vec<Run>
     priv sheets: Vec<u64>
+    priv meshes: u64
 }
 
 pub fn Size.on(s: Size, screen: (u32, u32)) -> (u32, u32) {
@@ -203,7 +217,7 @@ fn hold(what: str, slots: [u64], most: u64) fails { Error } {
 
 fn wrong(what: str, index: u64) -> Error { Error { reason: "Invalid $what $index in the look" } }
 
-pub fn Look.outline(l: Look, textures: u64) -> Outline fails { Error } {
+pub fn Look.outline(l: Look, textures: u64, meshes: u64) -> Outline fails { Error } {
     let sheets: Vec<u64> = []
     for i in 0..l.sheets.len() {
         let sheet = l.sheets[i]
@@ -236,7 +250,12 @@ pub fn Look.outline(l: Look, textures: u64) -> Outline fails { Error } {
         if !l.can_paint(paint, textures) { fail wrong("paint", i) }
         let vertices = std.u32.MAX.to_u64()
         for lane in paint.lanes { vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices) }
-        brushes.push(Brush { pass: paint.pass, blocks: Span { start: rows.len(), count: paint.blocks.len() }, vertices })
+        brushes.push(Brush {
+            vertices
+            pass: paint.pass
+            blocks: Span { start: rows.len(), count: paint.blocks.len() }
+            body: paint.body is .Some(_)
+        })
         for block in paint.blocks {
             rows.push(block.rows)
             note(mut blocks, block.slot)
@@ -245,7 +264,22 @@ pub fn Look.outline(l: Look, textures: u64) -> Outline fails { Error } {
     }
     hold("blocks", blocks, MOST_BLOCKS)?
     hold("pictures", art, MOST_ART)?
-    Outline { brushes, rows, nets, runs, sheets }
+    Outline { brushes, rows, nets, runs, sheets, meshes }
+}
+
+pub fn Look.beyond(l: Look) -> Option<str> {
+    let missing = if l.paints.any({ paint => paint.body is .Some(_) }) {
+        "paints crowds of models"
+    } else if l.pictures.any({ picture => picture.format is .Relief }) {
+        "keeps depth in a picture"
+    } else if l.pictures.any({ picture => picture.smaller > 0 }) {
+        "shrinks a picture"
+    } else if l.passes.any({ pass => pass.reversed || pass.keep }) {
+        "reverses or keeps a pass"
+    } else {
+        return .None
+    }
+    .Some("The look $missing, and this system cannot draw that")
 }
 
 fn Picture.is_drawable(p: Picture) -> bool {
@@ -269,22 +303,28 @@ fn Look.draws_into(l: Look, pass: Pass) -> bool {
         .Screen => true,
         .Overlay => !pass.smooth && !pass.depth,
         .Picture(i) => match l.pictures.get_cloned(i.to_u64()) {
+            .Some(Picture { format: .Relief, smaller, .. }) => pass.depth && pass.reversed && !pass.smooth && smaller == 0,
             .Some(picture) => !pass.smooth || picture == (Picture { format: .Light, size: .Screen }),
             .None => false,
         },
     }
 }
 
+fn Look.is_cast(l: Look, pass: Pass) -> bool { pass.into is .Picture(i) && l.pictures[i.to_u64()].format is .Relief }
+
 fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
     let .Some(pass) = l.passes.get_cloned(paint.pass.to_u64()) else { return false }
     if paint.depth && !pass.depth { return false }
+    if l.is_cast(pass) != paint.fragment.is_empty() || (paint.fragment.is_empty() && !paint.depth) { return false }
+    if paint.body is .Some(_) && !paint.lanes.is_empty() { return false }
     if paint.lanes.any({ lane => lane.stream.to_u64() >= l.streams.len() }) { return false }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
     if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || l.cells(paint) > MOST_CELLS { return false }
     paint.art.all { art => match art.from {
         .Texture(i) => i.to_u64() < textures,
         .Sheet(i) => i.to_u64() < l.sheets.len(),
-        .Picture(i) => i.to_u64() < l.pictures.len() && l.is_ready(i, paint.pass),
+        .Picture(i) => i.to_u64() < l.pictures.len() && l.is_ready(i, paint.pass) && l.suits(i, art.sampler),
+        .Mesh => paint.body is .Some(_),
     } }
 }
 
@@ -293,13 +333,20 @@ fn Look.is_ready(l: Look, picture: u32, pass: u32) -> bool {
         && l.passes[pass.to_u64()].into != .Picture(picture)
 }
 
+fn Look.suits(l: Look, picture: u32, sampler: Option<Sampler>) -> bool {
+    match sampler {
+        .Some(s) => s.compares == (l.pictures[picture.to_u64()].format is .Relief),
+        .None => true,
+    }
+}
+
 pub fn Outline.check(o: Outline, f: Frame) fails { Error } {
-    if !f.models.is_empty() || !f.before.is_empty() { fail Error { reason: "A scene with a look draws no models and no sprites behind it" } }
+    if !f.models.is_empty() || !f.crowds.is_empty() || !f.before.is_empty() { fail Error { reason: "A scene with a look draws no models and no sprites behind it" } }
     let pass: u32 = 0
     for i in 0..f.draws.len() {
         let draw = f.draws[i]
         let .Some(brush) = o.brushes.get_cloned(draw.paint.to_u64()) else { fail stray("draw", i) }
-        if brush.pass < pass || draw.blocks.count != brush.blocks.count || !o.holds(brush, draw.part) { fail stray("draw", i) }
+        if brush.pass < pass || draw.blocks.count != brush.blocks.count || !o.holds(brush, draw.part, f.places().len()) { fail stray("draw", i) }
         pass = brush.pass
         for k in 0..draw.blocks.count {
             let first = f.blocks[draw.blocks.start + k].to_u64()
@@ -321,8 +368,10 @@ fn Outline.fits_sheet(o: Outline, r: Repaint) -> bool {
 
 fn stray(what: str, index: u64) -> Error { Error { reason: "Invalid $what $index in the frame" } }
 
-fn Outline.holds(o: Outline, brush: Brush, part: Part) -> bool {
+fn Outline.holds(o: Outline, brush: Brush, part: Part, places: u64) -> bool {
+    if brush.body != (part is .Many { .. }) { return false }
     match part {
+        .Many { mesh, places: p } => mesh.to_u64() < o.meshes && p.start + p.count <= places,
         .Loose { first, count } => first.to_u64() + count.to_u64() <= brush.vertices,
         .Net { net, first, count } => match o.nets.get_cloned(net.to_u64()) {
             .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,

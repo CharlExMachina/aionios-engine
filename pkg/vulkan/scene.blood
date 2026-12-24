@@ -8,6 +8,7 @@ const VERTEX_BYTES: u64 = 36
 const INFLUENCE_BYTES: u64 = 20
 const POSE_BYTES: u64 = 256 * MATRIX_BYTES
 const PLACEMENT_BYTES: u32 = 80
+const PLACE_BYTES: u64 = 32
 const PAGE: u64 = 1 << 14
 const WHITE: [u8; 4] = [255; 4]
 const BACKDROP: [f64; 3] = [0.055, 0.07, 0.14]
@@ -65,6 +66,7 @@ linear struct Pipelines {
     sprite: Pipeline
     rigid: Pipeline
     skinned: Pipeline
+    crowd: Pipeline
     layout: Layout
     art: SetLayout
     pose: SetLayout
@@ -76,6 +78,7 @@ linear struct Scene {
     store: Store
     poses: Vec<Mapped>
     sprites: Mapped
+    places: Mapped
     numbers: Mapped
     bones: Vec<u32>
     images: Vec<Image>
@@ -241,7 +244,7 @@ fn Gpu.pipelines(mut gpu: Gpu) -> Pipelines needs { Live } fails { aion.vk.Refus
         stage_flags: aion.vk.ShaderStageFlags.VERTEX
         size: PLACEMENT_BYTES
     })?
-    Pipelines { sprite: layout.blank(), rigid: layout.blank(), skinned: layout.blank(), layout, art, pose }
+    Pipelines { sprite: layout.blank(), rigid: layout.blank(), skinned: layout.blank(), crowd: layout.blank(), layout, art, pose }
 }
 
 fn Pipelines.recipes(pipelines: Pipelines, dressed: bool) -> Vec<Recipe> needs { aion.shade.Shaders } fails { Error } {
@@ -276,10 +279,24 @@ fn Pipelines.recipes(pipelines: Pipelines, dressed: bool) -> Vec<Recipe> needs {
         attribute(4, 1, aion.vk.Format.R8G8B8A8_UINT, 0),
         attribute(5, 1, four, 4),
     ]
+    let crowd = [
+        streams[0],
+        stream(1, PLACE_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE),
+    ]
+    let placed = [
+        surface[0],
+        surface[1],
+        surface[2],
+        surface[3],
+        attribute(4, 1, three, 0),
+        attribute(5, 1, aion.vk.Format.R8G8B8A8_UINT, 12),
+        attribute(6, 1, four, 16),
+    ]
     [
         sprite,
         model(layout, "aion.shaders.scene.rigid_vertex", streams[0..1].to_vec(), surface[0..4].to_vec())?,
         model(layout, "aion.shaders.scene.skinned_vertex", streams.to_vec(), surface.to_vec())?,
+        model(layout, "aion.shaders.scene.crowd_vertex", crowd.to_vec(), placed.to_vec())?,
     ]
 }
 
@@ -311,13 +328,15 @@ fn Pipelines.wear(mut pipelines: Pipelines, made: [aion.vk.Pipeline]) {
     if made.len == 1 { return }
     pipelines.rigid.raw = made[1]
     pipelines.skinned.raw = made[2]
+    pipelines.crowd.raw = made[3]
 }
 
 fn Pipelines.release(move pipelines: Pipelines, gpu: Gpu) needs { Live } {
-    let Pipelines { sprite, rigid, skinned, layout, art, pose } = pipelines
+    let Pipelines { sprite, rigid, skinned, crowd, layout, art, pose } = pipelines
     sprite.release(gpu)
     rigid.release(gpu)
     skinned.release(gpu)
+    crowd.release(gpu)
     layout.release(gpu)
     art.release(gpu)
     pose.release(gpu)
@@ -421,6 +440,8 @@ fn Gpu.scene(
     let pose = pool.set(mut gpu, pipelines.pose)?
     let sprites = gpu.stream(PAGE, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
     errdefer sprites.release(gpu)
+    let places = gpu.place(PAGE, aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+    errdefer places.release(gpu)
     let widest = if look.len_linear() == 1 { look.view_linear()[0].widest() } else { POSE_BYTES }
     let numbers = gpu.stream(widest, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)?
     errdefer numbers.release(gpu)
@@ -434,6 +455,7 @@ fn Gpu.scene(
         store
         poses: Vec.new_linear()
         sprites
+        places
         numbers
         bones: []
         images
@@ -462,12 +484,13 @@ fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
 }
 
 fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
-    let Scene { store, poses, sprites, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
+    let Scene { store, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
     reel.release(gpu)
     look.drain_with() { move each => each.release(gpu) }
     store.release(gpu)
     poses.drain_with() { move pose => pose.release(gpu) }
     sprites.release(gpu)
+    places.release(gpu)
     numbers.release(gpu)
     release_images(images, gpu)
     sampler.release(gpu)
@@ -540,6 +563,12 @@ fn Scene.upload(
     if scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)? { scene.reel.current = false }
     Upload.sprites(scene.sprites.room(0, sprites), frame.sprites, size(sprites))
     if scene.look.len_linear() == 1 { return scene.dress(mut gpu, frame, target)? }
+    let places = frame.places().len() * PLACE_BYTES
+    if places > scene.places.bytes {
+        let larger = gpu.place(power_of_two(places), aion.vk.BufferUsageFlags.VERTEX_BUFFER)?
+        std.mem.replace(mut scene.places, larger).release(gpu)
+    }
+    Upload.places(scene.places.room(0, places), frame.places(), size(places))
     let joints = scene.lay_bones(frame, gpu.limits.alignment)
     if scene.numbers.grow(gpu, joints + POSE_BYTES, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? {
         gpu.bind_numbers(scene.pose, aion.shaders.scene.BONE, scene.numbers, POSE_BYTES)
@@ -683,6 +712,7 @@ fn Scene.pass(
     pass.view(upward(below(target.extent, 0)))
     scene.paint(mut pass, frame.before)
     scene.models(mut pass, frame)
+    scene.crowds(mut pass, frame)
     scene.paint(mut pass, frame.after)
     pass.end()
 }
@@ -780,5 +810,22 @@ fn Scene.models(scene: Scene, mut pass: Pass, frame: aion.scene.Frame) needs { L
         pass.show(scene.art[mesh.texture])
         pass.stream(0, vertices, offset)
         pass.draw_indexed(mesh.count, mesh.indices)
+    }
+}
+
+fn Scene.crowds(scene: Scene, mut pass: Pass, frame: aion.scene.Frame) needs { Live } {
+    if frame.crowds.is_empty() { return }
+    let view: [u32; 4] = [0; 4]
+    for k in 0..4 { view[k] = frame.camera[k].to_bits() }
+    pass.use(scene.pipelines.crowd)
+    pass.push(aion.vk.ShaderStageFlags.VERTEX, view)
+    pass.indices(scene.store.buffer.raw)
+    pass.stream(1, scene.places.raw, 0)
+    for crowd in frame.crowds {
+        let mesh = scene.meshes[crowd.mesh.to_u64()]
+        if mesh.count == 0 { continue }
+        pass.show(scene.art[mesh.texture])
+        pass.stream(0, scene.store.buffer.raw, mesh.vertices)
+        pass.draw_crowd(mesh.count, mesh.indices, crowd.places)
     }
 }

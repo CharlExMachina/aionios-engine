@@ -11,7 +11,7 @@
 | Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
-The assets of a stage are a plain scene or carry the game's own [look](Look.md), with its shaders, shadows and glow.
+The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
 
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
@@ -20,6 +20,57 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
 
 `Presenter.settle(stage)` works off the ticks that were committed since it last ran, which may be several or none. In a live run it runs before each frame, and when 120 ticks passed without one. A step of a demo, a command stream or a replay ends with it, before the player asks for `cut`, `outcome` or a frame. A window wakes the player about three times for each picture at 60 Hz, so put work there that depends on the stage and is only worth doing for the last tick, such as posing a body. `describe` runs earlier, once for each event.
+
+## Drawing models
+
+A presenter writes each picture into an [`aion.scene.Frame`](../pkg/scene/frame.blood). Models come in two forms, and a picture can use both.
+
+Many models of one mesh are a crowd. Ask the frame for room and write one `Place` for each model:
+
+```blood
+let birds = frame.draw_many(BIRD, 100_000)
+for i in 0..birds.len() {
+    birds[i] = aion.scene.Place.new(at[i], turn[i], size[i], tint[i])
+}
+```
+
+`BIRD` is the position of the mesh in `Assets.meshes`. `at` is the place in the scene, `turn` a unit quaternion as `[x, y, z, w]`, `size` the scale and `tint` a color that multiplies the color of each vertex. Every model has its own four values in every picture. Write all of the places: the room still holds what an earlier picture left there. Models off the screen need no place, so a game may ask for less than it has.
+
+A crowd of 20,000 and more fills faster when several cores share it. Name it in `frame`, and give the presenter the method `place`, which fills any part of it:
+
+```blood
+fn frame(mut p: Self, stage: Art, view: aion.scene.Viewport, mut out: aion.scene.Frame) {
+    out.share_many(BIRD, p.at.len())
+}
+fn place(p: Self, crowd: u64, first: u64, mut places: [aion.scene.Place]) {
+    for i in 0..places.len() {
+        let bird = first + i
+        places[i] = aion.scene.Place.new(p.at[bird], p.turn[bird], p.size[bird], p.tint[bird])
+    }
+}
+```
+
+`crowd` counts the crowds of the picture from 0, in the order in which `frame` named them, and `first` is the model that `places[0]` belongs to. After `frame`, a native player splits each shared crowd into parts of `aion.player.native.SHARE` places and calls `place` for all of them on the cores of the machine. A browser and a movie call it once for the whole crowd. `place` only reads the presenter, and each part has places of its own, so the picture is the same however many cores there are.
+
+A model with joints or with vertices that change is drawn on its own. Push its joints and patches, then name the model:
+
+```blood
+for joint in pose { frame.joints.push(joint) }
+frame.draw_model(instance, FOX, transform)
+```
+
+`transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture.
+
+| | `draw_many` | `draw_model` |
+| --- | --- | --- |
+| Draw calls | One for the crowd | One for each model |
+| Memory a model | 32 bytes | 80 bytes and its joints |
+| Scale | The same on every axis | Any matrix |
+| Joints and changing vertices | No, and a mesh with joints is refused | Yes |
+
+Models in both forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
+
+[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
 
 ## Scenes and runs
 
@@ -204,7 +255,9 @@ The smaller levels of a texture hold the average of the texels they cover, round
 
 #### Packed pictures
 
-A JPEG or a lossy WebP file already lost detail when it was made. From 512 by 512 texels on, such a photo stays packed in BC7 blocks. It takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A photo that is decoded whole is packed level by level. A PNG and a lossless WebP file, sheets of a look, the text mask and small pictures keep every bit. Choose the file type of a picture by that: a photo as JPEG, and lettering, pixel art or data as PNG.
+From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
+
+A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look, the text mask and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
 
 [block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
 
