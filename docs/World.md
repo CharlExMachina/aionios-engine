@@ -80,6 +80,14 @@ world.draw(TOY, aion.world.at([0.0, 0.5, -t]))
 world.pose(REED, aion.world.at([1.5, 0.0, 0.0]), [moved(0.0), moved(wind)])
 ```
 
+**A crowd that walks**, 3 lines. The people are one form with a [clip](#clips), each a little further in its walk than the one before.
+
+```blood
+for i in 0..1000 {
+    world.play(PERSON, aion.world.at([(i % 40).to_f32() - 20.0, 0.0, (i / 40).to_f32() - 12.0]), WALK, t + i.to_f32() * 0.37)
+}
+```
+
 **Ten thousand balls that jump**, 7 lines.
 
 ```blood
@@ -94,7 +102,7 @@ for i in 0..balls.len() {
 
 ## Wishes
 
-Each but the last is a field of the world. Set it once or in every picture.
+Each but the last three is a field of the world. Set it once or in every picture.
 
 | Field | Says | Without a word |
 | --- | --- | --- |
@@ -105,6 +113,8 @@ Each but the last is a field of the world. Set it once or in every picture.
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
+| `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
+| `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
 
 ## Forms
 
@@ -135,6 +145,35 @@ A figure gets everything that a model gets, and its shadow fits its pose. The wo
 A joint may turn, move, mirror and grow evenly. One that grows more in one direction than in another tilts the light on its surface. Set `open` on a form that joints mirror, because its triangles then run the other way round.
 
 A thousand figures of 5,000 triangles and 40 joints, each in its own pose, take 0.28 ms of the processor on [the Linux computer](Vulkan.md#measurement). 0.10 ms of that sends 1.9 MB of joints to the card. A thousand models of the same shape without joints take 0.04 ms there. On the card the bending costs 4 % more than those.
+
+### Clips
+
+A clip is a motion that the card knows from the start. Give it to the skin. `Clip.cycle` begins again when it is over, and `Clip.once` stays at its last moment. Each calls its function for 30 moments of a second when the form is made, and never again. The function returns the joints that `pose` would take. A figure names a clip by its position in the list.
+
+```blood
+form.skin = .Some(aion.world.Skin { joints: 40, influences, clips: [
+    aion.world.Clip.cycle(1.1) { t => walk(t) }
+    aion.world.Clip.cycle(0.7) { t => run(t) }
+] })
+```
+
+```blood
+world.play(PERSON, place, WALK, t)
+```
+
+The card finds the two nearest moments and blends them. So a figure that plays costs the processor about as much as a model without joints, and the card gets 48 bytes for it, however many joints it has. 1,000 of them take 0.04 ms of the processor's time and 10,000 take 0.26 ms, [measured on Linux](Vulkan.md#measurement). Take `play` for a crowd, and `pose` for a figure whose joints the game works out itself. The same form can do both in one picture.
+
+To go from one clip to another without a jump, let the share grow for a moment after the change:
+
+```blood
+world.blend(PERSON, place, (WALK, t), (RUN, t), (t - since) / 0.3)
+```
+
+The world remembers nothing of it, so the game keeps `since`. A share below 0 counts as 0 and one above 1 as 1. A share that follows the speed of a figure makes every gait between a walk and a run. Two clips at once are the most. The blend moves each point on a straight line, so halfway between two clips that hold a limb 60 degrees apart, the limb is 13 % shorter.
+
+A clip takes 48 bytes of the card's memory for each joint and moment. 40 joints and 2 seconds are 117 KB. All clips of a stock together may take 128 MiB.
+
+The world finds a ball around all moments of a clip when the stock is made, and tests with it which pictures and shadow maps the figure is in. A figure that plays counts as moving, also while its seconds stand still, so it is cast in every picture. Pose a crowd that holds still.
 
 ## Shadows
 
