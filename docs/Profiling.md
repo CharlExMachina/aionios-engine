@@ -157,7 +157,7 @@ target/town first FOLDER suite
 
 - `picture` takes the hour and the camera (`standing`, `walking` or `street`) and writes the first picture as a PNG.
 - `measure` also takes whether the models move, the strength of the glow and the number of pictures. It prints `begin` after 60 pictures, waits for a line, draws, prints one line of JSON and waits for another line. `wallMs` is the time from picture to picture. `moveMs` is the movement, which is the game's own work. `showMs` is the standard look on the processor and `drawMs` the renderer. `cardMs` is the median time from the start to the end of one picture on the graphics card. One picture is on its way at a time.
-- `first` prints the time from the start of the renderer to the first picture on the card, with the standard look (`suite`) or as a flat crowd without a look (`plain`).
+- `first` prints the time from the start of the renderer to the first picture on the card, with the standard look (`suite`) or as a flat crowd without a look (`plain`). The shaders are translated before that, as they are in a packed game. Then it waits for a line, so that a script can read the memory of the process.
 
 ## Native Metal
 
