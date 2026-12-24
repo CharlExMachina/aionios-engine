@@ -23,7 +23,7 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 
 ## Drawing models
 
-A presenter writes each picture into an [`aion.scene.Frame`](../pkg/scene/frame.blood). Models come in two forms, and a picture can use both.
+A presenter writes each picture into an [`aion.scene.Frame`](../pkg/scene/frame.blood). Models come in three forms, and a picture can use all of them.
 
 Many models of one mesh are a crowd. Ask the frame for room and write one `Place` for each model:
 
@@ -63,16 +63,68 @@ frame.draw_model(instance, FOX, transform)
 
 `transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture. Where two models have a surface at the same depth, the one named first is seen.
 
-| | `draw_many` | `draw_model` |
-| --- | --- | --- |
-| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model |
-| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints |
-| Scale | The same on every axis | Any matrix |
-| Joints and changing vertices | No, and a mesh with joints is refused | Yes |
+Name the models that follow a rule of time by [a function that the graphics chip runs](#models-that-the-chip-moves).
 
-Models in both forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
+| | `draw_many` | `draw_model` | `move_many` |
+| --- | --- | --- | --- |
+| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model | One for all |
+| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints | None |
+| Work of the processor a model | Its place | Its matrix | None |
+| Scale | The same on every axis | Any matrix | The same on every axis |
+| Joints and changing vertices | No, and a mesh with joints is refused | Yes | No, and a mesh with joints is refused |
+
+Models in all three forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
 
 [aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
+
+### Models that the chip moves
+
+Rain, snow, grass, sparks and flocks move by a rule: the place of each one follows from its number, the time and a few numbers more. Write that rule as one function in Blood, and the graphics chip works out every place while it draws. The processor only names the mesh, the count and the numbers.
+
+```blood
+namespace yard.shaders
+
+const LEVEL: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+
+pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place {
+    let drop = (aion.shaders.place.chance(flake * 3) + time * 0.12).fract()
+    let x = aion.shaders.place.chance(flake * 3 + 1) * 34.0 - 17.0 + wind * drop
+    let z = aion.shaders.place.chance(flake * 3 + 2) * 6.0 - 3.0
+    aion.shaders.place.stand(shade.vec3(x, 9.6 - 19.2 * drop, z), shade.unpack4(LEVEL), 0.05, shade.vec3(1.0, 1.0, 1.0))
+}
+```
+
+1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look, and any browser with WebGL 2 draws it.
+2. `assets` names the function and says how many numbers it takes: `movers: [aion.scene.Mover { name: "yard.shaders.fall_place", numbers: 2 }]`.
+3. `frame` draws with it. `FLAKE` is the mesh and `FALL` the mover, each by its position in the assets:
+
+```blood
+out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
+```
+
+[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
+
+A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers when it opens, and so is a frame that gives another count than its scene says.
+
+**The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits, to place a sound or to test the rule. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
+
+**Time comes from the tick**, as above, so a movie shows the same on every run. A movie blends the numbers between two ticks. A number that jumps from one tick to the next, such as a time that starts again, therefore needs a jump where the motion repeats. An `f32` counts seconds in steps of 1/1000 after two hours and of 1/128 after 18 hours. A game that runs longer starts its time again.
+
+**Every model costs the chip its corners, seen or not.** The engine cannot know where the function puts a model, so it cannot leave out the ones outside the picture. With 90 % of a million birds beside the picture, the chip of an M4 Max still needs 61 % of the cycles that it needs with all of them in view. Draw fewer, or let the function follow the camera: take the camera's position as numbers and wrap each place around it.
+
+The function runs once for each corner of each model, and nothing keeps the places. A million birds of 24 corners on an M4 Max, at 1920 by 1080 with 4 samples and without a display to wait for:
+
+| | `move_many` | `draw_many`, filled by the cores |
+| --- | --- | --- |
+| Pictures a second | 244 | 230 |
+| Processor time a picture, all threads together | 0.12 ms | 8.8 ms |
+| Memory of the program | 1,023 MB | 1,172 MB |
+
+In Chromium on the same Mac the page draws these birds at 265 pictures a second with `move_many`, and at 114 when the presenter works out the places.
+
+[Profiling](Profiling.md#a-crowd-of-models) says how to measure this.
+
+A scene with a [look](Look.md) draws its models with paints of its own and takes no movers.
 
 ## Scenes and runs
 

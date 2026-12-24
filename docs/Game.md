@@ -93,7 +93,9 @@ A game can bring its own shadow, glow, fur or metal as a [look](Look.md). The pr
 "look": { "shaders": ["pkg/shaders"], "files": ["art/brush.webp"] }
 ```
 
-`stage` asks whether this system draws it:
+A game without a look names the folders here that hold its [movers](Player.md#models-that-the-chip-moves).
+
+`stage` asks whether this system draws the look:
 
 ```blood
 let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.webp")?) } else { .None }
