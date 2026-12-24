@@ -8,8 +8,11 @@ A game is one Blood library. It has no `main`, no package for a system and no fo
 | `aionios run --dev` | The same with the debug label, takes and the commands of a developer |
 | `aionios build` | An app on macOS, a folder and an archive on Linux |
 | `aionios build --web` | A folder with a website, from any system |
+| `aionios build --fresh` | The same package, compiled anew for a release to others |
 
-`--dev` works with all of them, and `--project DIR` names another project. Words after `--` go to the game, as in `aionios run --dev -- play --scene docks`.
+`--dev` works with all of them, and `--project DIR` names another project. Words after `--` go to the game, as in `aionios run --dev -- play --scene docks`. `--fresh` works with `--web` too.
+
+`aionios build` gives the same game from the same source, but its bytes may depend on what was built before. `aionios build --fresh` gives the same bytes from the same source on the same system, whatever was built before, so make a release to others with it.
 
 A Mac builds for macOS and the browser, and a Linux computer for Linux and the browser. No system builds the desktop program of the other one, because that needs the other system's libraries. The browser build needs Clang 19 or later. Ubuntu 24.04 has 18 as `clang`, so install `clang-19` and `lld-19` there and set `BLOOD_CC=/usr/lib/llvm-19/bin/clang`.
 
@@ -37,7 +40,7 @@ pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View,
 - `stage` takes the game's files and makes the art that outlives a scene. It may need `std.tasks.Tasks` to use every core. In the browser the same calls run one after another. Ask [`aion.build.has_threads()`](../pkg/build/threads.blood) before the calls that split work, and do it in one piece when the answer is no. The answer is fixed when the program is built, so a page does not carry the code of a thread pool, which is 35 KB of the download of Whisker Crackers. Take shared state with `try_with_mutex`, because `with_mutex` can wait and brings the pool back. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
 - `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
 
-[Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](#try-the-swarm) one that draws a crowd, and [the marble](#try-the-marble) one with light and shadows.
+[Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](../pkg/swarm/sample.blood) one that draws a crowd, and [the marble](../pkg/world-sample/sample.blood) one with light and shadows.
 
 The manifest of the library lists the engine packages that the game names, such as `aion.core`, `aion.game`, `aion.player`, `aion.scene` and `aion.session`, and grants nothing. [Taking the engine by Git](Packages.md) shows the source of such a dependency.
 
@@ -176,17 +179,17 @@ What the game asks for is what `Automatic` means in [the player's own choice](Pr
 
 This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of [a look](Look.md), so also [the standard look](World.md). Stills and movies are always drawn with four samples, so they look the same on every computer.
 
-FXAA reads the picture as the screen shows it, after the tone curve. The words of a look's overlay, and sprites and letters in front of the scene, are drawn afterwards and stay sharp. [aion.shaders.edges](../pkg/shaders/edges.blood) follows FXAA 3.11 by Timothy Lottes of NVIDIA with the settings of its quality preset 12. That program is the reference: [a held pair of pictures](../pkg/shaders/edges_tests.blood) shows what it makes of a drawing with every kind of edge, and the engine's shader gives the same bytes to within 1 of 255. Where two sides of a pixel are exactly alike, the reference leaves the choice to the rounding of the graphics chip. The engine's shader always chooses the same side.
+FXAA reads the picture as the screen shows it, after the tone curve. The words of a look's overlay, and sprites and letters in front of the scene, are drawn afterwards and stay sharp. [aion.shaders.edges](../pkg/shaders/edges.blood) follows FXAA 3.11 by Timothy Lottes of NVIDIA with the settings of its quality preset 12. That program is the reference, and the engine's shader gives the same bytes to within 1 of 255. Where two sides of a pixel are exactly alike, the reference leaves the choice to the rounding of the graphics chip. The engine's shader always chooses the same side.
 
 The shader reads whole pixels and blends them itself, so it does the same with every driver. A driver's own filter may round what it blends. Mesa's software driver rounds down to whole steps of 255, and that is enough to miss the end of an edge.
 
-One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and a renderer without a chip differ in 19 of the 3.7 million pixels of a town for this reason. [The check of the finished picture](../pkg/scene-sample/smooth.blood) therefore works out every pixel on the processor and takes any of four roundings. Three of them send a value to the nearest step, and one within a hundredth of a step of the border to nearest, up or down. The fourth cuts the value to a half float first. Mesa's driver for AMD cards does that, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
+One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and a renderer without a chip differ in 19 of the 3.7 million pixels of a town for this reason. Mesa's driver for AMD cards cuts a value to a half float first, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
 
 On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is two to three times as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
 
 ## What the engine writes
 
-[aion.game.build](../pkg/game-build/commands.blood) makes a workspace in the cache. It holds the game's library, the packages of the project that the library depends on, and a small package for each program. Tests, and packages that the library does not reach, stay out. So a program of your own for one system does not get in the way of the others. The project itself stays as it is.
+[aion.game.build](../pkg/game-build/commands.blood) makes a workspace in the cache. It holds the game's library, the packages of the project that the library depends on, and a small package for each program. Tests of the game, and packages that the library does not reach, stay out. So a program of your own for one system does not get in the way of the others. The project itself stays as it is.
 
 | Part | Where it is decided |
 | --- | --- |
@@ -200,7 +203,9 @@ A native program starts with [the guard](Fatal.md), so a game that stops with an
 
 The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program.
 
-The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart.
+The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart. A build with `--fresh` compiles in a folder of its own, which starts empty and goes when the build ends. The records of the other builds stay as they are, so the next one is as fast as before.
+
+The cache folder of a project also names the project's folder. The first build of a project removes [the cache of every project](../pkg/game-build/cache.blood) whose folder is gone, so deleted checkouts do not fill the disk. It leaves a cache that another build is using and one that names no project. A project on a disk that is not attached counts as gone, and its next build compiles everything again.
 
 A [ledger](../pkg/game-build/ledger.blood) remembers the path, size, identity and change times of every file and folder that the last build read. When all of them stand, the next command skips the copy, the locks, the shaders and the compiler, and starts the program at once. A file that changed in the same clock tick as the build is never trusted, so the command after it reads everything again. A finished build stands in the same way, as long as its art and every file of the package are as the build left them. A step whose own input is the same is skipped too. A change in one source runs the compiler but neither `blood pkg lock` nor the shader translator writes anything new.
 
@@ -213,43 +218,26 @@ A desktop game reads its files beside itself, and an app from its resources. `ai
 Every package is made beside its place, checked and then put there in one step. A build that fails leaves the last good one. A folder or an app that belongs to something else is refused and left alone.
 
 - **macOS.** `artifacts/<title>.app`, signed for this computer. The checks want one executable, only libraries of the system and [no development strings](Build.md#check-c12).
-- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings. The archive has the same bytes on every machine. The two programs stand first in it, because they share code, and `xz` presses it in blocks of 7 MiB on all cores.
+- **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter and the game. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings. The same files give an archive with the same bytes on every machine. The two programs stand first in it, because they share code, and `xz` presses it in blocks of 7 MiB on all cores.
 - **Browser.** A site in the cache, whose path is printed. [Browser player](WebPlayer.md) says what it holds and how to serve it.
 
 `--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
 
 A game with a program of its own can still package it for macOS. `aion.project.Project.at` opens the project and `Game.read` in [aion.game.pack](../pkg/game-pack/app.blood) reads its `modules.game`. `bundled` takes the finished executable, more files, texts and the notes of a review build as `Cargo`, and makes the same app with the same checks. `separate` refuses one that depends on `aion.experiments`, and `reach` lists every package that one depends on. This package brings nothing of a player or a browser into the game's lock.
 
-## Try all six programs
+## Play a sample
 
 ```sh
-BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- SYSTEM FOLDER [CHROMIUM]
+blood run aion.game.plant.main -- marble ~/marble
+cd ~/marble
+export BLOOD_PKG_ALLOW_LOCAL=1
+aionios run
 ```
 
-[aion.game.trial](../pkg/game-trial/main.blood) copies the sample into a new project in `FOLDER` and points it at this repository's last commit. `SYSTEM` is `mac`, `linux` or `web`. It writes the shipped and the development program for that system and holds both against `blood check`, on any computer.
+[aion.game.plant](../pkg/game-plant/main.blood) copies a sample out of this repository into a game project of its own. The project takes the engine by Git from the last commit of this clone, so Blood asks for `BLOOD_PKG_ALLOW_LOCAL=1`. In it `aionios run` opens a window and `aionios build` packages the game, with `--web` for a browser.
 
-For the system of this computer it packages both. The shipped game must refuse a development command with its reason, and the development one must record and verify the demo of each scene. It opens no window on macOS, and no [message](Fatal.md) on either system.
-
-For `web` it builds both sites and checks that a web server may read every file. With the path of a headless Chromium it also [plays them, and a game that dies](WebPlayer.md#play-a-packaged-game-in-chromium).
-
-It is not part of `blood test`, because it builds. Run it after a change to a player, a bundle of layers or the generator.
-
-## Try the swarm
-
-```sh
-BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- swarm FOLDER [CHROMIUM]
-```
-
-This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 2,000,000 birds [that the graphics chip moves](Player.md#models-that-the-chip-moves), in `FOLDER/game`. It checks the programs of all three systems, packages the game for this computer, records and verifies its demo, and builds the site in `FOLDER/site`. With the path of a headless Chromium it plays the site on the machine's own graphics, on a plain and on a bright display. It waits for 100,000 birds, presses the key for fewer until the page shows another number, and saves a picture. `aionios run` in `FOLDER/game` opens the flock in a window.
-
-## Try the marble
-
-```sh
-BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- marble FOLDER [CHROMIUM]
-```
-
-This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md), in `FOLDER/game`. It takes the same steps as for the swarm. In the browser it holds the key for right until the marble has rolled for a second, and the metres on the page must have changed. Then the page must get its [thinner forms](WebPlayer.md#a-page). It runs on macOS and Linux.
-
-## Tests
-
-`blood test pkg/game pkg/game-build pkg/game-look pkg/game-pack pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.
+| Sample | What it shows |
+| --- | --- |
+| `sample` | [aion.game.sample](../pkg/game-sample/sample.blood), a small game with pictures and a plain scene |
+| `swarm` | [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 2,000,000 birds [that the graphics chip moves](Player.md#models-that-the-chip-moves) |
+| `marble` | [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md) |

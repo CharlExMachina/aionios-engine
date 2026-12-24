@@ -25,7 +25,7 @@ A handle is a 32-bit integer. A negative one is lent: it is valid until the curr
 
 A handle from 1 to 5 is always there: `Reflect`, the page's global object, `Object`, `Array` and the helper.
 
-The table of names is the enum [`aion.wasm.Name`](../pkg/wasm/names.blood). A name that is missing there does not compile, and a test compares the enum with the text that is sent. Every page sends the whole table, so a name that only development code calls stays out of it. That code sends the name as text through `Reflect.get`, `Reflect.set` and `Reflect.apply`.
+The table of names is the enum [`aion.wasm.Name`](../pkg/wasm/names.blood). A name that is missing there does not compile. Every page sends the whole table, so a name that only development code calls stays out of it. That code sends the name as text through `Reflect.get`, `Reflect.set` and `Reflect.apply`.
 
 ## A helper beside the page
 
@@ -60,10 +60,6 @@ A trap ends a call into the module with an exception in the script. The browser'
 | 7 | `arena_out_of_memory`, with no expression |
 | 9 | `assertion_failed` |
 
-Blood does not describe these numbers. They are what its native runtime calls by these names, and the script writes `code N` for any other. The trial checks 4 and 7 in a real browser, so a Blood release that changes them fails there. A stack overflow leaves 0, and the browser reports it as an error of its own.
+Blood does not describe these numbers. They are what its native runtime calls by these names, and the script writes `code N` for any other. So look at 4 and 7 in a browser when the engine moves to another Blood release. A stack overflow leaves 0, and the browser reports it as an error of its own.
 
 The script saves the stack that the browser gives, with at most 32 calls. A shipped module holds no names, so a line reads `wasm-function[48]:0x1874`. The numbers are positions in the module, and the same sources give the same module. So build the revision in the log again, run `blood build` in the packager's workspace with `--symbols` and look up the numbers there.
-
-## Tests
-
-`blood test pkg/wasm` calls every foreign function through a fake written in Blood, and checks that the script defines the nine imports and no more. [The trial](WebPlayer.md#play-a-packaged-game-in-chromium) runs the real script in a real browser.
