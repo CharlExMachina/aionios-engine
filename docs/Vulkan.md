@@ -277,9 +277,9 @@ The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same c
 
 | | Models move | The camera walks too | Nothing moves | Models move, no `glow` |
 | --- | --- | --- | --- | --- |
-| Time on the card | 0.89 ms | 0.84 ms | 0.83 ms | 0.86 ms |
+| Time on the card | 0.88 ms | 0.84 ms | 0.83 ms | 0.86 ms |
 | The look and the renderer on the processor | 0.07 ms | 0.09 ms | 0.05 ms | 0.07 ms |
-| Pictures each second | 1,055 | 1,082 | 1,143 | 1,089 |
+| Pictures each second | 1,067 | 1,082 | 1,143 | 1,089 |
 
 The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
 
