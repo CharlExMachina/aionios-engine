@@ -54,6 +54,22 @@ The scene is drawn with four samples per pixel into a half-float image, resolved
 
 A scene with a [look](#looks) is drawn by the game's own shaders into the same image. A [player program](Player.md#native-programs) does not call `SceneWindow` itself. It provides the bundle `aion.vulkan.player.Stage`. The [layers](../pkg/vulkan/layers.blood) in it put the window and the offscreen stage behind the player's services.
 
+## Plain models
+
+A scene without a look draws the models of [`draw_model`](Player.md#drawing-models) in the order in which the game names them. The game does nothing for what follows.
+
+| In the scene | In Vulkan |
+| --- | --- |
+| The models of a picture | One copy into a buffer in the [card's memory](#ownership). The shader reads each model as the attributes of an instance |
+| Models that name the same mesh one after another | One indexed draw with an instance for each model |
+| All draws that show the same texture | One `vkCmdDrawIndexedIndirect` that reads them from the same buffer |
+| Joints | One copy of `frame.joints` into a storage buffer. A model holds the number of its first joint, so models with joints join the same draws |
+| A model whose vertices change | A draw and a vertex buffer of its own |
+
+The card keeps the order of the draws and of the instances in them, so the picture is the same as with a draw for each model.
+
+A picture of 10,000 models that all move and show one mesh takes 0.13 ms of processor time and 0.14 ms of the card, measured on a Ryzen 9 7950X with a Radeon RX 7900 XTX. With one joint in each model the processor takes the same. With 20 joints in each it takes 0.68 ms, nearly all of it to copy the matrices.
+
 ## Looks
 
 [look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built.
@@ -75,7 +91,7 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Four things are extra:
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Five things are extra:
 
 | Missing | What happens |
 | --- | --- |
@@ -83,10 +99,11 @@ Every card that opens the window draws a look, because Vulkan 1.3 promises all t
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
 | A linear filter for depths of 16 bits | A shadow map is compared one texel at a time, and the edges of shadows show small steps. The report for `SmoothShadows` says so. Mesa's driver for the Raspberry Pi is such a one |
+| `multiDrawIndirect` or `drawIndirectFirstInstance` | The renderer names each draw of [plain models](#plain-models) itself. They look the same, and thousands of single models take more of the processor. The report for `DrawLists` says so |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 
-The third one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
+The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
 ## Scaled displays
 
