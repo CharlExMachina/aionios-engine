@@ -41,7 +41,7 @@ out.draw(FINISH, [], .Loose { first: 0, count: 3 })
 
 A frame with `full` set stands alone: it feeds every live stream and repaints every sheet that differs from the one in the look. A window asks for one after a loss, and each still or movie begins with one. Every frame is checked against the look before the GPU sees it. A frame that only draws, feeds and fills blocks allocates nothing.
 
-A scene with a look has no models and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
+A scene with a look has no models, no crowds and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
 
 ## What fits everywhere
 

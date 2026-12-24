@@ -21,6 +21,39 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 
 `Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
 
+## Drawing models
+
+A presenter writes each picture into an [`aion.scene.Frame`](../pkg/scene/frame.blood). Models come in two forms, and a picture can use both.
+
+Many models of one mesh are a crowd. Ask the frame for room and write one `Place` for each model:
+
+```blood
+let birds = frame.draw_many(BIRD, 100_000)
+for i in 0..birds.len() {
+    birds[i] = aion.scene.Place.new(at[i], turn[i], size[i], tint[i])
+}
+```
+
+`BIRD` is the position of the mesh in `Assets.meshes`. `at` is the place in the scene, `turn` a unit quaternion as `[x, y, z, w]`, `size` the scale and `tint` a color that multiplies the color of each vertex. Every model has its own four values in every picture. Write all of the places: the room still holds what an earlier picture left there. Models off the screen need no place, so a game may ask for less than it has.
+
+A model with joints or with vertices that change is drawn on its own. Push its joints and patches, then name the model:
+
+```blood
+for joint in pose { frame.joints.push(joint) }
+frame.draw_model(instance, FOX, transform)
+```
+
+`transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture.
+
+| | `draw_many` | `draw_model` |
+| --- | --- | --- |
+| Draw calls | One for the crowd | One for each model |
+| Memory a model | 32 bytes | 80 bytes and its joints |
+| Scale | The same on every axis | Any matrix |
+| Joints and changing vertices | No, and a mesh with joints is refused | Yes |
+
+Models in both forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
+
 ## Scenes and runs
 
 ```blood
