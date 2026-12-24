@@ -15,6 +15,7 @@ struct Mesh {
     texture: u64
     plain: bool
     open: bool
+    ball: [f32; 4]
 }
 
 linear struct Store {
@@ -31,6 +32,7 @@ linear struct Meshes {
 }
 
 linear struct Mover {
+    seen: aion.metal.WritePipeline
     crowd: aion.metal.RenderPipeline
     plain: aion.metal.RenderPipeline
 }
@@ -64,6 +66,7 @@ pub linear struct SceneResources {
     priv rows: Vec<aion.metal.Row>
     priv numbers: aion.metal.Buffer<aion.metal.Row>
     priv movers: Vec<Mover>
+    priv sieve: Vec<Sieve>
     priv stock: Wardrobe
     priv files: u64
     priv sheets: u64
@@ -119,6 +122,7 @@ fn Meshes.add(mut m: Meshes, mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh])
                 texture: match mesh.texture { .Some(t) => t.to_u64(), .None => m.blank }
                 plain: mesh.texture.is_none()
                 open: mesh.open
+                ball: aion.scene.ball(mesh.vertices)
             }))
         }
         if !mesh.live { vertices += mesh.vertices.len() }
@@ -184,16 +188,19 @@ fn Pipelines.mover(
     samples: u32,
     repeats: bool,
 ) -> Mover needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
-    let library = shaders(gpu, mover.shaders(), repeats)?
+    let library = shaders(gpu, aion.shade.sifted(mover.shaders()), repeats)?
     defer library.release()
+    let seen = gpu.write_pipeline(library, "seen_vertex", [aion.shaders.sift.WORDS])?
+    errdefer seen.release()
     let points = aion.metal.Stream { slot: aion.shaders.scene.POINTS, rate: .Vertex }
     let crowd = lit(gpu, library, pipelines.library, "crowd_vertex", "model_fragment", samples, [points])?
     errdefer crowd.release()
-    Mover { crowd, plain: lit(gpu, library, pipelines.library, "plain_vertex", "plain_fragment", samples, [points])? }
+    Mover { seen, crowd, plain: lit(gpu, library, pipelines.library, "plain_vertex", "plain_fragment", samples, [points])? }
 }
 
 fn Mover.release(move mover: Mover) needs { aion.metal.Live } {
-    let Mover { crowd, plain } = mover
+    let Mover { seen, crowd, plain } = mover
+    seen.release()
     crowd.release()
     plain.release()
 }
@@ -293,6 +300,7 @@ fn SceneResources.new(
         rows: []
         numbers: gpu.zeroed<aion.metal.Row>(NUMBER_ROWS)?
         movers: Vec.new_linear()
+        sieve: Vec.new_linear()
         stock: Wardrobe { textures, meshes, places }
         files: assets.textures.len()
         sheets: assets.sheets()
@@ -320,6 +328,7 @@ fn SceneResources.wear(
     repeats: bool,
 ) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error, aion.scene.Error } {
     for mover in assets.movers { resources.movers.push_linear(pipelines.mover(gpu, mover, canvas.samples, repeats)?) }
+    if !assets.movers.is_empty() { resources.sieve.push_linear(Sieve.new(gpu)?) }
     if assets.look is .Some(look) { resources.look.push_linear(Look.new(mut gpu, look, assets.textures.len(), assets.joints(), canvas, repeats)?) }
 }
 
@@ -352,10 +361,11 @@ fn SceneResources.overlay(resources: SceneResources) -> Option<view aion.metal.T
 }
 
 pub fn SceneResources.release(move resources: SceneResources) needs { aion.metal.Live } {
-    let SceneResources { stock, poses, sprites, joints, models, camera, numbers, movers, look, .. } = resources
+    let SceneResources { stock, poses, sprites, joints, models, camera, numbers, movers, sieve, look, .. } = resources
     let Wardrobe { textures, meshes, places } = stock
     look.drain_with() { move each => each.release() }
     movers.drain_with() { move each => each.release() }
+    sieve.drain_with() { move each => each.release() }
     numbers.release()
     meshes.release()
     poses.drain_with() { move pose => pose.release() }
@@ -405,6 +415,7 @@ fn SceneResources.write(
     }
     fit(mut resources.numbers, gpu, resources.rows.len())?
     resources.numbers.write(mut gpu, 0, resources.rows.view_of())?
+    if !resources.sieve.is_empty() { resources.sift(mut gpu, frame)? }
     if !frame.crowds.is_empty() { resources.stock.stand(mut gpu, frame)? }
     for i in 0..resources.geometry.groups().len() {
         let group = resources.geometry.groups()[i]
@@ -413,6 +424,21 @@ fn SceneResources.write(
         }
     }
 }
+
+fn SceneResources.sift(mut resources: SceneResources, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
+    resources.sieve[0].begin(mut gpu)?
+    for herd in frame.herds {
+        let who = Who { mover: herd.mover, mesh: herd.mesh }
+        if resources.stock.meshes.each[herd.mesh.to_u64()] is .Some(mesh) {
+            resources.sieve[0].offer(who, herd.count, resources.stock.meshes.indices[mesh.indices].count(), mesh.ball)
+        } else {
+            resources.sieve[0].offer(who, 0, 0, [0.0; 4])
+        }
+    }
+    resources.sieve[0].finish(mut gpu)?
+}
+
+fn SceneResources.sifts(resources: SceneResources) -> u64 { if !resources.sieve.is_empty() && resources.sieve[0].picks() { 1 } else { 0 } }
 
 fn Wardrobe.stand(mut w: Wardrobe, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live } fails { aion.metal.Error } {
     fit(mut w.places, gpu, frame.places().len())?
@@ -439,11 +465,11 @@ fn SceneResources.pose(
 }
 
 fn SceneResources.most_passes(resources: SceneResources) -> u64 {
-    if resources.look.len_linear() == 0 { 1 } else { resources.look[0].passes.len() }
+    if resources.look.len_linear() == 0 { 1 + resources.sieve.len_linear() } else { resources.look[0].passes.len() }
 }
 
 fn SceneResources.passes(resources: SceneResources, frame: aion.scene.Frame, after: bool) -> u64 {
-    if resources.look.len_linear() == 0 { return 1 }
+    if resources.look.len_linear() == 0 { return 1 + resources.sifts() }
     resources.look[0].runs(frame) + (if after && !frame.after.is_empty() { 1 } else { 0 })
 }
 
@@ -462,13 +488,19 @@ fn SceneResources.draw(
         if after { resources.caption(mut encoder, pipelines, canvas, frame, entry(timed, resources.look[0].runs(frame)))? }
         return
     }
+    if !resources.sieve.is_empty() {
+        resources.sieve[0].run(mut encoder, entry(timed, 0)) { mut pass, i =>
+            pass.pipeline(resources.movers.view_linear()[frame.herds[i].mover.to_u64()].seen)?
+            pass.buffer(aion.shaders.scene.NUMBERS, resources.numbers, i * NUMBER_ROWS)?
+        }?
+    }
     let light = [
         aion.color.from_srgb(BACKDROP[0]), aion.color.from_srgb(BACKDROP[1]), aion.color.from_srgb(BACKDROP[2]), 1.0
     ]
     encoder.render(aion.metal.Pass {
         color: canvas.smooth(light, canvas.light())
         depth: .Some(canvas.depth)
-        timed: entry(timed, 0)
+        timed: entry(timed, resources.sifts())
     }) { mut pass =>
         pass.fragment_sampler(aion.shaders.scene.BILINEAR, pipelines.sampler)?
         resources.paint(mut pass, pipelines.sprite, frame.before)?
@@ -571,7 +603,7 @@ fn SceneResources.herd(
     }
     resources.surface(mut pass, mesh)?
     pass.vertex_buffer(aion.shaders.scene.NUMBERS, resources.numbers, i * NUMBER_ROWS)?
-    pass.draw_indexed(resources.stock.meshes.indices[mesh.indices], herd.count.to_u32())?
+    resources.sieve[0].draw(mut pass, i, resources.stock.meshes.indices[mesh.indices], herd.count.to_u32())?
 }
 
 fn SceneResources.surface(
