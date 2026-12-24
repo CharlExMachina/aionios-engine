@@ -8,13 +8,19 @@ const WORTH: u64 = 512 * 512
 @derive(Copy)
 pub struct Picture { pub size: (u32, u32), pub levels: u32, pub packed: bool = false }
 
-pub struct Strip { pub level: u32, pub row: u32, pub texels: Vec<u8> }
+@derive(Copy)
+pub struct Strip { pub level: u32, pub row: u32, pub texels: [u8] }
+
+pub struct Strips { priv texels: Vec<u8>, priv places: Vec<Place> }
+
+@derive(Copy)
+struct Place { level: u32, row: u32, start: u64, end: u64 }
 
 pub struct Delivery { priv news: News }
 
 enum News {
     Begun(Picture)
-    Strip(Strip)
+    Strips(Strips)
     Done
     Failed(aion.scene.Error)
 }
@@ -22,62 +28,90 @@ enum News {
 @derive(Copy)
 struct Window { begun: u64 = 0, sent: u64 = 0, taken: u64 = 0, freed: u64 = 0 }
 
-struct Piece { strips: Vec<Strip>, last: Vec<u8> }
+struct Piece { strips: Strips, last: Vec<u8> }
 
 fn Picture.of(size: (u32, u32), packed: bool) -> Picture {
     Picture { size, levels: if halves_evenly(size) && !packed { 1 } else { levels(size) }, packed }
 }
 
-fn all_levels(size: (u32, u32), move texels: Vec<u8>, lanes: u64) -> Vec<Strip> needs { std.tasks.Tasks } {
-    let below: Vec<Vec<u8>> = if halves_evenly(size) { [] } else { smaller(texels, size, lanes) }
-    let strips = [Strip { level: 0, row: 0, texels }]
-    for level in move below { strips.push(Strip { level: strips.len().to_u32(), row: 0, texels: level }) }
-    strips
+fn Strips.new(bytes: u64) -> Strips { Strips { texels: aion.scene.room(bytes), places: [] } }
+
+fn Strips.whole(row: u32, move texels: Vec<u8>) -> Strips { Strips { places: [Place { level: 0, row, start: 0, end: texels.len() }], texels } }
+
+fn Strips.close(mut s: Strips, level: u32, row: u32) {
+    let start = if s.places.is_empty() { 0 } else { s.places[s.places.len() - 1].end }
+    s.places.push(Place { level, row, start, end: s.texels.len() })
 }
 
-fn packed_below(size: (u32, u32), level: u32, texels: [u8]) -> Vec<Strip> needs { std.tasks.Tasks } {
-    let (strips, side): (Vec<Strip>, (u32, u32)) = ([], size)
-    for each in move smaller(texels, size, 4) {
-        side = halved(side)
-        strips.push(Strip { level: level + strips.len().to_u32() + 1, row: 0, texels: packed(each, side) })
+pub fn Strips.each(s: Strips) -> Vec<Strip> from { s } {
+    [Strip { level: place.level, row: place.row, texels: s.texels[place.start..place.end] } for place in s.places]
+}
+
+fn Strips.chain(mut s: Strips, first: u32, size: (u32, u32), move texels: Vec<u8>, lanes: u64, packs: bool) needs { std.tasks.Tasks } {
+    let (above, below, side) = (texels, aion.scene.room<u8>(below_bytes(size, lanes)), size)
+    for level in first..first + levels(size) {
+        if level > first {
+            shrink(above, side, lanes, mut below)
+            std.mem.swap(mut above, mut below)
+            side = halved(side)
+        }
+        if packs { pack(above, side, mut s.texels) } else { s.texels.push_bytes(above) }
+        s.close(level, 0)
     }
+}
+
+fn all_levels(size: (u32, u32), move texels: Vec<u8>, lanes: u64) -> Strips needs { std.tasks.Tasks } {
+    let strips = Strips.whole(0, texels)
+    if halves_evenly(size) { return strips }
+    let first = aion.scene.room(below_bytes(size, lanes))
+    shrink(strips.texels, size, lanes, mut first)
+    strips.chain(1, halved(size), first, lanes, false)
     strips
 }
 
-fn all_packed(size: (u32, u32), texels: [u8]) -> Vec<Strip> needs { std.tasks.Tasks } {
-    let strips: Vec<Strip> = []
-    strips.push(Strip { level: 0, row: 0, texels: packed(texels, size) })
-    strips.append_move(packed_below(size, 0, texels))
+fn all_packed(size: (u32, u32), move texels: Vec<u8>) -> Strips needs { std.tasks.Tasks } {
+    let strips = Strips.new(packed_bytes(size, levels(size)))
+    strips.chain(0, size, texels, 4, true)
     strips
 }
 
 fn band(move texels: Vec<u8>, size: (u32, u32), part: u64) -> Piece {
-    let (strips, side): (Vec<Strip>, (u32, u32)) = ([], size)
-    while true {
-        strips.push(Strip { level: strips.len().to_u32(), row: part.to_u32() * side.1, texels: packed_here(texels, side) })
+    let count = (size.1 / SIDE).trailing_zeros() + 1
+    let strips = Strips.new(packed_bytes(size, count))
+    let (above, below, side) = (texels, aion.scene.room<u8>(below_bytes(size, 4)), size)
+    for level in 0..count {
+        pack_here(above, side, mut strips.texels)
+        strips.close(level, part.to_u32() * side.1)
         if side.1 == SIDE { break }
-        texels = below_here(texels, side, 4)
+        shrink_here(above, side, 4, mut below)
+        std.mem.swap(mut above, mut below)
         side = halved(side)
     }
-    Piece { strips, last: texels }
+    Piece { strips, last: above.view_of().to_vec() }
 }
 
-fn Cut.rest(cut: Cut, last: [u8]) -> Vec<Strip> needs { std.tasks.Tasks } {
+fn Cut.rest(cut: Cut, last: [u8]) -> Strips needs { std.tasks.Tasks } {
     let (level, side) = ((cut.rows / SIDE).trailing_zeros(), cut.size)
     for _ in 0..level { side = halved(side) }
-    packed_below(side, level, last)
+    let first = aion.scene.room(below_bytes(side, 4))
+    shrink(last, side, 4, mut first)
+    let strips = Strips.new(packed_bytes(halved(side), levels(halved(side))))
+    strips.chain(level + 1, halved(side), first, 4, true)
+    strips
 }
 
 fn read(index: u64, texture: aion.scene.Texture, worn: bool, cut: Option<Cut>, part: u64) -> Piece needs { std.tasks.Tasks } fails { aion.scene.Error } {
-    let texels: Vec<u8> = []
     if cut is .Some(c) {
+        let texels = aion.scene.room(c.size.0.to_u64() * c.rows.to_u64() * 4)
         c.open(index, texture, part, mut texels)?
         if packs(texture, worn, c.size) { return band(texels, (c.size.0, c.rows), part) }
-        return Piece { strips: [Strip { level: 0, row: part.to_u32() * c.rows, texels }], last: [] }
+        return Piece { strips: Strips.whole(part.to_u32() * c.rows, texels), last: [] }
     }
     let size = measure(index, texture)?
+    let packs = packs(texture, worn, size)
+    let texels = aion.scene.room(if packs { size.0.to_u64() * size.1.to_u64() * 4 } else { bytes(size, 4) })
     decode(index, texture, mut texels)?
-    Piece { strips: if packs(texture, worn, size) { all_packed(size, texels) } else { all_levels(size, texels, 4) }, last: [] }
+    Piece { strips: if packs { all_packed(size, texels) } else { all_levels(size, texels, 4) }, last: [] }
 }
 
 fn packs(texture: aion.scene.Texture, worn: bool, size: (u32, u32)) -> bool {
@@ -118,8 +152,10 @@ fn say(ready: std.sync.Channel<Delivery>, move news: News) fails { std.sync.Chan
     if ready.send(Delivery { news }) is .Err(_) { fail std.sync.ChannelClosed {} }
 }
 
-fn show(ready: std.sync.Channel<Delivery>, move strips: Vec<Strip>) fails { std.sync.ChannelClosed } {
-    for strip in move strips { say(ready, .Strip(strip))? }
+fn filled(texels: [u8], bytes: u64) -> Vec<u8> {
+    let own = aion.scene.room(std.num.max(bytes, texels.len))
+    own.push_bytes(texels)
+    own
 }
 
 pub fn deliver(assets: aion.scene.Assets, ready: std.sync.Channel<Delivery>) needs { std.tasks.Tasks } {
@@ -128,17 +164,17 @@ pub fn deliver(assets: aion.scene.Assets, ready: std.sync.Channel<Delivery>) nee
         files(assets.textures, worn(assets), ready)?
         if assets.look is .Some(look) {
             for sheet in look.sheets {
-                let (size, texels) = ((sheet.width, sheet.height), sheet.bytes().to_vec())
-                let covers = sheet.lanes() == 1
+                let (size, covers) = ((sheet.width, sheet.height), sheet.lanes() == 1)
+                let texels = filled(sheet.bytes(), if covers { 0 } else { bytes(size, 4) })
                 say(ready, .Begun(if covers { Picture { size, levels: 1 } } else { Picture.of(size, false) }))?
-                show(ready, if covers { [Strip { level: 0, row: 0, texels }] } else { all_levels(size, texels, 4) })?
+                say(ready, .Strips(if covers { Strips.whole(0, texels) } else { all_levels(size, texels, 4) }))?
                 say(ready, .Done)?
             }
         }
         if assets.mask is .Some(mask) {
             let size = (mask.side, mask.side)
             say(ready, .Begun(Picture.of(size, false)))?
-            show(ready, all_levels(size, mask.coverage.to_vec(), 1))?
+            say(ready, .Strips(all_levels(size, filled(mask.coverage, bytes(size, 1)), 1)))?
             say(ready, .Done)?
         }
     } catch { std.sync.ChannelClosed => return }
@@ -179,12 +215,12 @@ fn files(textures: Vec<aion.scene.Texture>, worn: Vec<bool>, ready: std.sync.Cha
                 match move task.join() {
                     .Ok(piece) => {
                         last.append_move(piece.last)
-                        show(ready, piece.strips)?
+                        say(ready, .Strips(piece.strips))?
                     }
                     .Err(problem) => say(ready, .Failed(problem))?,
                 }
             }
-            if cuts[index] is .Some(cut) && last.len() > 0 { show(ready, cut.rest(last))? }
+            if cuts[index] is .Some(cut) && last.len() > 0 { say(ready, .Strips(cut.rest(last)))? }
             say(ready, .Done)?
         }
     }
@@ -201,10 +237,10 @@ pub fn next(ready: std.sync.Channel<Delivery>) -> Option<Picture> fails { aion.s
     }
 }
 
-pub fn strip(ready: std.sync.Channel<Delivery>) -> Option<Strip> fails { aion.scene.Error } {
+pub fn strips(ready: std.sync.Channel<Delivery>) -> Option<Strips> fails { aion.scene.Error } {
     let Delivery { news } = ready.recv() catch { std.sync.ChannelClosed => return .None }
     match move news {
-        .Strip(strip) => .Some(strip),
+        .Strips(strips) => .Some(strips),
         .Failed(problem) => fail problem,
         _ => .None,
     }
