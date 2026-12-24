@@ -78,7 +78,7 @@ A choice works at once: the page loads the scene again, and the game plays on fr
 
 The settings window has `Antialiasing` below the picture quality: Automatic, Off, FXAA and the numbers of samples that the browser draws. Automatic is [what the game asks for](Game.md#smooth-edges), and Off at the picture quality Low. The line below says what it means here and why. A choice of the player counts at every picture quality.
 
-It works and is kept as the picture quality is, except that a choice that draws the same picture loads nothing. F7 stays with the browser, because Firefox moves through text with it. When the browser reports `OUT_OF_MEMORY` for the picture, the page takes [the next lighter way](Present.md#antialiasing), and the line below the choice says so. The choice is hidden in a game with `wish(.SmoothEdges, .Off)`.
+It works as the picture quality does, except that a choice that draws the same picture loads nothing. The browser keeps it once a picture with it was drawn. F7 stays with the browser, because Firefox moves through text with it. When the browser reports `OUT_OF_MEMORY` for the picture, the page takes [the next lighter way](Present.md#antialiasing), and the line below the choice says so. The choice is hidden in a game with `wish(.SmoothEdges, .Off)`.
 
 ## A computer without a graphics chip
 
