@@ -139,6 +139,28 @@ Triangles are seen from the front, where their corners run counter-clockwise, an
 
 Draw each model of a form at the same position among the models of that form in every picture. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again. The forms themselves may come in any order and take turns: the world joins all models of a form into one list, so ten thousand models that alternate between 20 forms cost what they cost form by form.
 
+## Corners that change
+
+Cloth, a rope, a face: a form with `live` set lets the game move its corners while it plays.
+
+```blood
+form.live = true
+```
+
+```blood
+world.reshape(FLAG, 0, 400) { mut corners => wave(t, mut corners) }
+world.draw(FLAG, place)
+```
+
+`reshape(form, start, count)` lends the function `count` corners from `start` on, as the game left them. What it writes there holds until the next change, so a game changes only what moves, and several times in a picture if it likes. The number of corners and the triangles stay as they are. Every model of the form takes the new shape, with its shadow, in the same picture. Two flags that wave in their own ways are two forms.
+
+- A form that changes counts as moving. Once its corners hold still for 60 pictures, it stands again.
+- A form with a [skin](#figures) can change too: the joints then bend the corners as they are now. Change them before the first `pose` of the picture. A live form takes no [clips](#clips).
+- The world measures a form anew when all its corners change at once. A change of some corners lets the measure grow, and never shrink. A form that reaches far for a moment is therefore drawn and cast also where it would not have to be, until all of its corners change.
+- No thinner versions are made of a live form, and it hides nothing behind it.
+
+The world keeps its own copy of the corners, 36 bytes for each, and 20 bytes more for each corner with a skin. A form without `live` pays nothing for any of this.
+
 ## A shader of your own
 
 A form can bring its own shader for its surface. The world still gives it the sun, the shadows, the sky, the lamps, the fog and its place in the picture.
@@ -220,7 +242,7 @@ So a town that stands still costs nothing in its shadows, and a game pays for wh
 
 The library draws a far model with fewer triangles, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form while the game plays. The first pictures draw every triangle, and the thinner versions join in when all are ready. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
 
-A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles and a [form with a skin](#figures) stay as they are.
+A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles, a [form with a skin](#figures) and one [whose corners change](#corners-that-change) stay as they are.
 
 A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
 
