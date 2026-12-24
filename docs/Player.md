@@ -23,7 +23,7 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 
 ## Drawing models
 
-A presenter writes each picture into an [`aion.scene.Frame`](../pkg/scene/frame.blood). Models come in two forms, and a picture can use both.
+A presenter writes each picture into an [`aion.scene.Frame`](../pkg/scene/frame.blood). Models come in three forms, and a picture can use all of them.
 
 Many models of one mesh are a crowd. Ask the frame for room and write one `Place` for each model:
 
@@ -63,20 +63,72 @@ frame.draw_model(instance, FOX, transform)
 
 `transform` is any matrix. `instance` tells apart two models of the same mesh, and stays the same from picture to picture. Where two models have a surface at the same depth, the one named first is seen.
 
-| | `draw_many` | `draw_model` |
+Name the models that follow a rule of time by [a function that the graphics chip runs](#models-that-the-chip-moves).
+
+| | `draw_many` | `draw_model` | `move_many` |
+| --- | --- | --- | --- |
+| Draw calls | One for the crowd | On Linux and macOS one for each run of models that name the same mesh one after another. In a browser one for each model | One for all |
+| Memory a model | 32 bytes | 104 bytes on Linux and macOS and 80 in a browser, and its joints | None |
+| Work of the processor a model | Its place | Its matrix | None |
+| Scale | The same on every axis | Any matrix | The same on every axis |
+| Joints and changing vertices | No, and a mesh with joints is refused | Yes | No, and a mesh with joints is refused |
+
+Models in all three forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
+
+[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd, and [one function](../pkg/swarm/shaders/flock.blood) moves its birds. It flies from 2,500 to 2,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
+
+### Models that the chip moves
+
+Rain, snow, grass, sparks and flocks move by a rule: the place of each one follows from its number, the time and a few numbers more. Write that rule as one function in Blood, and the graphics chip works out every place while it draws. The processor only names the mesh, the count and the numbers.
+
+```blood
+namespace yard.shaders
+
+const LEVEL: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+
+pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place {
+    let drop = (aion.shaders.place.chance(flake * 3) + time * 0.12).fract()
+    let x = aion.shaders.place.chance(flake * 3 + 1) * 34.0 - 17.0 + wind * drop
+    let z = aion.shaders.place.chance(flake * 3 + 2) * 6.0 - 3.0
+    aion.shaders.place.stand(shade.vec3(x, 9.6 - 19.2 * drop, z), shade.unpack4(LEVEL), 0.05, shade.vec3(1.0, 1.0, 1.0))
+}
+```
+
+1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look, and any browser with WebGL 2 draws it.
+2. `assets` names the function and says how many numbers it takes: `movers: [aion.scene.Mover { name: "yard.shaders.fall_place", numbers: 2 }]`.
+3. `frame` draws with it. `FLAKE` is the mesh and `FALL` the mover, each by its position in the assets:
+
+```blood
+out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
+```
+
+[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
+
+A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count than its scene says is refused when it is drawn.
+
+**The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits, to place a sound or to test the rule. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
+
+**Time comes from the tick**, as above, so a movie shows the same on every run. A movie blends the numbers between two ticks. A number that jumps from one tick to the next, such as a time that starts again, therefore needs a jump where the motion repeats. An `f32` counts seconds in steps of 1/1000 after two hours and of 1/128 after 18 hours. A game that runs longer starts its time again.
+
+**Every model costs the chip its corners, seen or not.** The engine cannot know where the function puts a model, so it cannot leave out the ones outside the picture. With 90 % of a million birds beside the picture, the chip of an M4 Max still needs 61 % of the cycles that it needs with all of them in view. Draw fewer, or let the function follow the camera: take the camera's position as numbers and wrap each place around it.
+
+The function runs once for each corner of each model, and nothing keeps the places. A million birds of 24 corners on an M4 Max, at 1920 by 1080 with 4 samples and without a display to wait for:
+
+| | `move_many` | `draw_many`, filled by the cores |
 | --- | --- | --- |
-| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model |
-| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints |
-| Scale | The same on every axis | Any matrix |
-| Joints and changing vertices | No, and a mesh with joints is refused | Yes |
+| Pictures a second | 244 | 230 |
+| Processor time a picture, all threads together | 0.12 ms | 8.8 ms |
+| Memory of the program | 1,023 MB | 1,172 MB |
 
-Models in both forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
+In Chromium on the same Mac the page draws these birds at 265 pictures a second with `move_many`, and at 114 when the presenter works out the places.
 
-[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
+[Profiling](Profiling.md#a-crowd-of-models) says how to measure this.
+
+A scene with a [look](Look.md) takes no `movers`, because its models have paints of their own. In [the standard look](World.md#models-that-the-chip-moves) a form names the same function.
 
 ### Hidden back faces
 
-A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models and for crowds. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves. This helps most in a browser without a graphics chip, where the processor paints every pixel.
 
 A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
 
@@ -273,6 +325,8 @@ The C library gives a freed block back to the system at once when the block came
 
 In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
 
+A smaller block goes back to the heap, and one small block that lives on keeps every page below it with the process. Memory that only loading needs therefore comes from [`aion.scene.room`](../pkg/scene/room.blood), which on Linux gives a list of 64 KiB or more the room of at least 1 MiB, the limit that the starter sets. The system hands out a page when it is first written, so the rest of that room costs nothing, and all of it goes back at once. Decoded pictures, their smaller levels, packed strips and the lists of [`aion.thin`](../pkg/thin/thin.blood) use it. On other systems it is a list with the room that was asked for, because a page in the browser never gives memory back.
+
 ### How a scene loads
 
 Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
@@ -281,9 +335,9 @@ A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into de
 
 A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Other pictures are decoded whole, several at the same time.
 
-A WebP picture has no such marks, so it comes in strips of its own. A `.Webp` texture may hold several WebP files, one directly after another, and is the picture that they make with the first file on top. The files have the same size, and the sides of the whole are powers of two. Every core decodes one of them, and a page hands each to the browser. Files that do not fit together are refused with a reason. A program outside the engine shows the first strip only. The two photos of Whisker Crackers in strips of 128 rows take 1.2% more bytes than whole ones. On a Ryzen 9 7950X the game's first picture comes 15 ms sooner with them, and the most memory that the start takes is 6 MiB lower. After loading the process holds 4 MiB more, because every thread that decodes keeps some of its heap. Give every large photo marks or strips.
+A WebP picture has no such marks, so it comes in strips of its own. A `.Webp` texture may hold several WebP files, one directly after another, and is the picture that they make with the first file on top. The files have the same size, and the sides of the whole are powers of two. Every core decodes one of them, and a page hands each to the browser. Files that do not fit together are refused with a reason. A program outside the engine shows the first strip only. The two photos of Whisker Crackers in strips of 128 rows take 1.2% more bytes than whole ones. On a Ryzen 9 7950X the game's first picture comes 15 ms sooner with them, and the most memory that the start takes is 6 MiB lower. After loading the process holds 2 MiB more, because every core takes part and its thread keeps a little of its heap. Give every large photo marks or strips.
 
-`Picture` tells the renderer the size of the next picture and whether it is packed, and `strip` hands over its rows until there are no more. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
+`Picture` tells the renderer the size of the next picture and whether it is packed, and `strips` hands over its rows until there are no more, all levels of some rows in one block. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
 
 The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.halve`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
@@ -310,7 +364,7 @@ In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the
 
 A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions while the game plays. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work uses nothing but exact arithmetic, so each system gets the same versions. Triangles are neighbours when their corners have the same position to the last bit. A round form must therefore end with the numbers it began with: `sin` of a full turn is not exactly 0, and the thinner versions would tear open there.
 
-The first picture draws every triangle and waits for none of this. Once it is on the screen, one core makes the versions and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle. A browser makes the versions [beside the page](WebPlayer.md#a-page), for games that use `aion.world`.
+The first picture draws every triangle and waits for none of this. Opening the scene only copies the corners and triangles of such meshes into two lists. Once the picture is on the screen, one core cuts the large meshes, makes the versions in memory that it uses again for each and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle. A browser makes the versions [beside the page](WebPlayer.md#a-page), for games that use `aion.world`.
 
 ### What a window does each turn
 

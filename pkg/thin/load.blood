@@ -2,80 +2,136 @@ namespace aion.thin
 
 const LOAD: u64 = 1 << 20
 
+@derive(Copy)
 struct Cut {
     texture: Option<u32>
     open: bool
-    version: Version
+    points: aion.scene.Span
+    corners: aion.scene.Span
+    stray: f32
+    mark: f32
 }
 
 pub struct Load {
     priv cuts: Vec<Cut>
-    priv bytes: u64
+    priv points: Vec<aion.scene.Vertex>
+    priv corners: Vec<u32>
     pub pieces: Option<aion.scene.Pieces>
 }
 
-fn Load.new() -> Load { Load { cuts: [], bytes: 0, pieces: .None } }
+fn Load.new() -> Load { Load { cuts: [], points: [], corners: [], pieces: .None } }
 
-fn Load.add(mut l: Load, job: Job, move version: Version) {
-    l.bytes += version.vertices.len() * std.mem.size_of<aion.scene.Vertex>() + version.indices.len() * 4
-    l.cuts.push(Cut { texture: job.texture, open: job.open, version })
+fn Load.reserve(mut l: Load, forms: Forms) {
+    l.points = aion.scene.room(std.num.min(LOAD / std.mem.size_of<aion.scene.Vertex>(), forms.points.len()))
+    l.corners = aion.scene.room(std.num.min(LOAD / 4, forms.shapes.len() * 3))
+}
+
+fn Load.bytes(l: Load) -> u64 { l.points.len() * std.mem.size_of<aion.scene.Vertex>() + l.corners.len() * 4 }
+
+fn Load.add(mut l: Load, form: Form, points: [aion.scene.Vertex], shapes: [[u32; 3]], stray: f32, mark: f32, mut known: Vec<u32>) {
+    if known.len() < points.len { fit(mut known, points.len, EMPTY) }
+    let (first, start) = (l.points.len(), l.corners.len())
+    for shape in shapes {
+        for v in shape {
+            if known[v.to_u64()] == EMPTY {
+                known[v.to_u64()] = (l.points.len() - first).to_u32()
+                l.points.push(points[v.to_u64()])
+            }
+            l.corners.push(known[v.to_u64()])
+        }
+    }
+    for shape in shapes { for v in shape { known[v.to_u64()] = EMPTY } }
+    l.cuts.push(Cut {
+        texture: form.texture
+        open: form.open
+        points: aion.scene.Span { start: first, count: l.points.len() - first }
+        corners: aion.scene.Span { start, count: l.corners.len() - start }
+        stray
+        mark
+    })
 }
 
 pub fn Load.meshes(l: Load) -> Vec<aion.scene.Mesh> from { l } {
     [aion.scene.Mesh {
         texture: cut.texture
-        vertices: cut.version.vertices.view_of()
+        vertices: cut.points.of(l.points)
         skin: .None
-        indices: cut.version.indices.view_of()
+        indices: cut.corners.of(l.corners)
         open: cut.open
     } for cut in l.cuts]
 }
 
 pub struct Work {
-    priv jobs: Vec<Job>
+    priv forms: Forms
     priv at: u64
+    priv parts: Vec<aion.scene.Span>
+    priv part: u64
+    priv first: u64
+    priv faces: Vec<[u32; 3]>
     priv shrink: Shrink
     priv next: u32
     priv load: Load
-    priv own: Vec<aion.scene.Piece>
     priv pieces: aion.scene.Pieces
 }
 
-pub fn Work.new(move jobs: Vec<Job>, first: u64) -> Work requires !jobs.is_empty() {
-    Work { shrink: Shrink.of(jobs[0]), jobs, at: 0, next: first.to_u32(), load: Load.new(), own: [], pieces: aion.scene.Pieces.new() }
+pub fn Work.new(move forms: Forms, first: u64) -> Work requires !forms.is_empty() {
+    let work = Work { forms, at: 0, parts: [], part: 0, first: 0, faces: [], shrink: Shrink.new(), next: first.to_u32(), load: Load.new(), pieces: aion.scene.Pieces.new() }
+    work.open()
+    work
 }
 
-pub fn Work.is_done(w: Work) -> bool { w.at == w.jobs.len() }
+pub fn Work.is_done(w: Work) -> bool { w.at == w.forms.each.len() }
 
 pub fn Work.go(mut w: Work, tries: u64) -> Option<Load> {
     let left = tries
     while !w.is_done() {
-        left = w.shrink.go(left)
+        left = w.shrink.go(left, w.forms.each[w.at], mut w.load)
         if !w.shrink.is_done { return .None }
-        w.keep()
+        w.close()
+        let is_full = w.is_done() || w.load.bytes() >= LOAD
         if w.is_done() { w.load.pieces = .Some(std.mem.replace(mut w.pieces, aion.scene.Pieces.new())) }
-        if w.is_done() || w.load.bytes >= LOAD { return .Some(std.mem.replace(mut w.load, Load.new())) }
+        let full: Option<Load> = if is_full { .Some(std.mem.replace(mut w.load, Load.new())) } else { .None }
+        if !w.is_done() { w.open() }
+        if is_full { return full }
     }
     .None
 }
 
-fn Work.keep(mut w: Work) {
-    let piece = aion.scene.Piece.whole(w.jobs[w.at].mesh.to_u32(), w.jobs[w.at].ball)
-    let versions: Vec<Version> = []
-    if w.jobs[w.at].is_part {
+fn Work.open(mut w: Work) {
+    if w.part == 0 {
+        w.parts = w.forms.parts(w.at)
+        w.pieces.of.push(aion.scene.Span { start: w.pieces.each.len(), count: w.parts.len() })
+    }
+    if w.load.points.cap() == 0 { w.load.reserve(w.forms) }
+    w.first = w.load.cuts.len()
+    let form = w.forms.each[w.at]
+    let (points, shapes) = (form.points.of(w.forms.points), w.parts[w.part].of(w.forms.shapes))
+    let piece = aion.scene.Piece.whole(w.at.to_u32(), form.ball)
+    if form.is_large() {
+        w.load.add(form, points, shapes, 0.0, 0.0, mut w.shrink.known)
+        let whole = w.load.cuts[w.first]
+        let (points, corners) = (whole.points.of(w.load.points), whole.corners.of(w.load.corners))
+        piece.ball = aion.scene.ball(points)
         piece.versions = 0
-        versions.push(packed(w.jobs[w.at].points.view_of(), w.jobs[w.at].shapes.view_of(), 0.0, 0.0))
-    } else if !w.jobs[w.at].shapes.is_empty() {
-        piece.core = core(w.jobs[w.at].points.view_of(), w.jobs[w.at].shapes.view_of())
+        hold(mut w.faces, shapes.len)
+        for t in 0..shapes.len { w.faces.push(shape(corners, t)) }
+        w.shrink.start(points, w.faces, piece.ball, true, form.glows)
+    } else {
+        if shapes.len > 0 { piece.core = core(points, shapes) }
+        w.shrink.start(points, shapes, piece.ball, false, form.glows)
     }
-    versions.append_move(std.mem.take(mut w.shrink.versions))
-    for version in move versions {
-        piece.add(w.next, version.stray, version.mark)
+    w.pieces.each.push(piece)
+}
+
+fn Work.close(mut w: Work) {
+    let last = w.pieces.each.len() - 1
+    for cut in w.load.cuts[w.first..] {
+        w.pieces.each[last].add(w.next, cut.stray, cut.mark)
         w.next += 1
-        w.load.add(w.jobs[w.at], version)
     }
-    w.own.push(piece)
-    w.at += 1
-    if w.is_done() || w.jobs[w.at].mesh != w.jobs[w.at - 1].mesh { w.pieces.add(std.mem.take(mut w.own)) }
-    if !w.is_done() { w.shrink = Shrink.of(w.jobs[w.at]) }
+    w.part += 1
+    if w.part == w.parts.len() {
+        w.at += 1
+        w.part = 0
+    }
 }

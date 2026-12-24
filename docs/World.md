@@ -108,6 +108,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | Wish | Says | Without a word |
 | --- | --- | --- |
 | `hour` | The time of day from 0 to 24. It moves the sun and sets the colours of the sky and the brightness of the picture. At night the moon shines | 10 |
+| `sun` | Where the sun stands: a direction from the scene toward it, of any length, such as `[1.0, 2.0, 0.5]`. The hour still sets its colour, the sky and the brightness. At night the moon stands there | Where the hour puts it |
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
 | `fog` | How thick the air is. 0 is none | 1, a little haze far away |
 | `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
@@ -118,6 +119,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
+| `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
@@ -160,6 +162,44 @@ world.draw(FLAG, place)
 - No thinner versions are made of a live form, and it hides nothing behind it.
 
 The world keeps its own copy of the corners, 36 bytes for each, and 20 bytes more for each corner with a skin. A form without `live` pays nothing for any of this.
+
+## Models that the chip moves
+
+Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](Player.md#models-that-the-chip-moves), and the graphics chip works out where every model stands while it draws. The form names the function:
+
+```blood
+form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
+```
+
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map that it touches: a million blocks take 4.9 ms a picture on an M4 Max without shadows and 10.9 ms with them, and 100,000 take 1.3 ms and 1.9 ms.
+
+```blood
+world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
+```
+
+The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps that the ball touches. It does not check the ball: a model outside it vanishes when the ball leaves the view.
+
+`around` works out a ball with the same function, on the processor:
+
+```blood
+let ball = form.around(500) { i => fox.meadow.blade_place(i, t, x, z) }
+```
+
+It holds for the numbers that you give it. It runs the function once for each model, so call it once at the start, or in a test that compares it with the ball of the game.
+
+A call is drawn whole or not at all. So cut a lawn into patches with a small ball each, and ask for fewer blades far away:
+
+```blood
+for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0]) }
+```
+
+400 patches, of which 322 are in view, take 0.05 ms of the processor, however many blades they have. [The marble game](../pkg/world-sample/sample.blood) has a lawn of 100,800 blades in 112 patches, and 240 petals that follow the camera. [Both rules](../pkg/world-sample/shaders/meadow.blood) take 34 lines with their constants.
+
+- These models get the sun, the shadows of others, the sky, the lamps, the fog, `contact`, `blur` and the form's own `shader` like all others.
+- With `shadow: true` they are cast in every picture, as far as 170 metres. A map leaves out a form that is smaller than one of its cells. It asks for the size of the form, so let the function turn and move the models and make the form itself as large as they are.
+- They keep their full shape far away, they hide nothing, and joints do not bend them.
+- [`Viewport.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
+- A movie blends the numbers of two ticks. It shows a tick as it is when a call comes into view, leaves it or changes its place in the order from near to far before the next one.
 
 ## A shader of your own
 
@@ -234,9 +274,9 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
-A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So the look-up stands a little off the surface, by an amount that follows its roundness: far off a boulder and close to an arm. A body therefore shows neither its sides nor gaps in the shadow that its own arm casts on it.
+A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
-So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
+So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
 ## Large scenes
 
@@ -285,6 +325,8 @@ What is off costs no time and no memory.
 
 `Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so [tests](../pkg/world/light_tests.blood) run them on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
 
+Models that the chip moves look like the same models placed by the game. On Metal [a test](../pkg/player-metal/world_tests.blood) finds no pixel that differs by more than 0.004 in light, in daylight, with a lamp, with a lens and with a form's own shader. [light.blood](../pkg/world/shaders/light.blood) writes the last step of both out in full, because Metal rounds in another way when two functions share it.
+
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
 The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 30 % too bright.
@@ -292,9 +334,9 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 ## Known limits
 
 - Lamps cast no shadows, so they also light what stands behind a wall.
+- Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
 - Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
-- With `blur`, a lamp out of focus becomes a bright disc, and the edge of a large disc shows small steps.
