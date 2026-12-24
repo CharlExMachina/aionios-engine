@@ -69,7 +69,7 @@ An actor is written once, however many draws show it. A movie blends actors by t
 
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
-macOS and Linux draw them. The browser does not yet. `Look.beyond` says which of these words a look uses, and a page stops at the start with that reason.
+macOS, Linux and the browser draw them, except that a page bends no mesh: it stops at the start and says so. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
 
 ## Pouring a large stream
 
