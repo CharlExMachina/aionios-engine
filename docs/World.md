@@ -171,7 +171,7 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map that it touches: a million blocks take 4.9 ms a picture on an M4 Max without shadows and 10.9 ms with them, and 100,000 take 1.3 ms and 1.9 ms.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map that it touches: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
@@ -196,7 +196,8 @@ for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0])
 400 patches, of which 322 are in view, take 0.05 ms of the processor, however many blades they have. [The marble game](../pkg/world-sample/sample.blood) has a lawn of 100,800 blades in 112 patches, and 240 petals that follow the camera. [Both rules](../pkg/world-sample/shaders/meadow.blood) take 34 lines with their constants.
 
 - These models get the sun, the shadows of others, the sky, the lamps, the fog, `contact`, `blur` and the form's own `shader` like all others.
-- With `shadow: true` they are cast in every picture, as far as 170 metres. A map leaves out a form that is smaller than one of its cells. It asks for the size of the form, so let the function turn and move the models and make the form itself as large as they are.
+- With `shadow: true` they are cast in every picture, as far as 170 metres. [The two nearer maps](#shadows) leave out a form that is smaller than one of their cells. The map beyond 64 metres has cells of 41.5 cm and leaves out a form less than half as wide, so a small mover loses its shadow there.
+- Give the form the size at which it is drawn, and let the function only turn and move it. The world asks for the size of the form and does not know what the function makes of it. A form of 1 metre that the function shrinks to 12 cm is drawn into the third map too, and that costs time.
 - They keep their full shape far away, they hide nothing, and joints do not bend them.
 - [`Viewport.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
 - A movie blends the numbers of two ticks. It shows a tick as it is when a call comes into view, leaves it or changes its place in the order from near to far before the next one.
@@ -301,10 +302,10 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.06 ms |
+| Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
 | Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 114 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 113 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
@@ -312,8 +313,8 @@ These effects have a part in the graphics time:
 
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
-| `glow` | 0.11 ms | 0.03 ms |
-| `contact` | 0.15 ms | 0.10 ms |
+| `glow` | 0.09 ms | 0.03 ms |
+| `contact` | 0.14 ms | 0.10 ms |
 | `blur` | 0.21 ms | 0.16 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
