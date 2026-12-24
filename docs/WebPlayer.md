@@ -29,6 +29,8 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 
 Models carry an instance number. Two copies of one mesh in a frame need different numbers, and each keeps its own deformation from frame to frame. Send every deformed range when a copy appears, comes back or is asked for in full.
 
+A [crowd](Player.md#drawing-models) is one `drawElementsInstanced`. The page hands the places to the graphics chip once for each picture, 32 bytes a model, straight from the memory of the module.
+
 The page shows the engine's text as HTML, so it refuses assets that carry a text mask.
 
 [renderer.blood](../pkg/web/renderer.blood) draws a plain scene and [a look](Look.md) into a target of its own with four samples, and resolves it onto the canvas. The canvas itself has no depth and no antialiasing, so nothing is held twice. [state.blood](../pkg/web/state.blood) remembers the program, buffers, pictures and rules that the context holds and leaves out every call that would change nothing.

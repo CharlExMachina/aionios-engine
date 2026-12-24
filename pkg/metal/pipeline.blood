@@ -34,7 +34,7 @@ pub enum Wrap { Repeat, Clamp }
 pub enum Blend { Normal, Premultiplied }
 
 @derive(Copy, Eq, Show)
-pub enum DepthTest { Ignore, Less, LessEqual }
+pub enum DepthTest { Ignore, Less, LessEqual, GreaterEqual, Replace }
 
 pub struct Recipe {
     pub library: view Library
@@ -48,6 +48,15 @@ pub struct Recipe {
     pub streams: [Stream]
 }
 
+pub struct CastRecipe {
+    pub library: view Library
+    pub vertex: str
+    pub format: Format
+    pub depth: DepthTest
+    pub cull_back: bool = false
+    pub streams: [Stream]
+}
+
 const RELAXED: u64 = 1
 const REFLECT: u64 = 3
 const ONE: u64 = 1
@@ -55,6 +64,7 @@ const SOURCE_ALPHA: u64 = 4
 const ONE_MINUS_SOURCE_ALPHA: u64 = 5
 const LESS: u64 = 1
 const LESS_EQUAL: u64 = 3
+const GREATER_EQUAL: u64 = 6
 const ALWAYS: u64 = 7
 const LINEAR_FILTER: u64 = 1
 const LINEAR_MIPS: u64 = 2
@@ -89,6 +99,12 @@ pub fn Library.release(move library: Library) needs { Live } {
 }
 
 pub fn Gpu.sampler(gpu: Gpu, wrap: Wrap, anisotropy: u32) -> Sampler needs { Live } fails { Error } {
+    gpu.glass(wrap, anisotropy, .None)?
+}
+
+pub fn Gpu.comparer(gpu: Gpu, wrap: Wrap) -> Sampler needs { Live } fails { Error } { gpu.glass(wrap, 1, .Some(GREATER_EQUAL))? }
+
+fn Gpu.glass(gpu: Gpu, wrap: Wrap, anisotropy: u32, compare: Option<u64>) -> Sampler needs { Live } fails { Error } {
     let descriptor = Mtl.new_descriptor(Mtl.sampler_class())
     defer descriptor.release()
     let d = descriptor.borrow()
@@ -100,6 +116,7 @@ pub fn Gpu.sampler(gpu: Gpu, wrap: Wrap, anisotropy: u32) -> Sampler needs { Liv
     Mtl.set_mip_filter(d, LINEAR_MIPS)
     Mtl.set_lod_limit(d, LOD_LIMIT)
     Mtl.set_anisotropy(d, std.num.min(std.num.max(anisotropy, 1), 16).to_u64())
+    if compare is .Some(rule) { Mtl.set_sampler_compare(d, rule) }
     let .Some(raw) = Mtl.new_sampler(gpu.device.borrow(), d) else {
         fail Error { text: "Metal refused a sampler" }
     }
@@ -112,37 +129,67 @@ pub fn Sampler.release(move sampler: Sampler) needs { Live } {
 }
 
 pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { Live } fails { Error } {
-    gpu.owns(recipe.library.owner)?
     if recipe.samples != 1 && recipe.samples != 4 { fail Error { text: "${recipe.samples} samples" } }
-    if recipe.format.is_depth() { fail not_a_color(recipe.format) }
-    let library = recipe.library.raw.borrow()
-    let vertex = function(library, recipe.vertex)?
-    defer vertex.release()
-    let fragment = function(library, recipe.fragment)?
-    defer fragment.release()
+    if !recipe.format.is_target() { fail not_a_target(recipe.format) }
+    let target = Target {
+        format: .Some(recipe.format)
+        width: 0
+        height: 0
+        samples: recipe.samples
+        depth: if recipe.depth is .Some(_) { .Some(.Depth32Float) } else { .None }
+    }
+    gpu.plan(recipe.library, target, recipe.vertex, recipe.fragment, recipe.blend, recipe.depth, recipe.cull_back, recipe.streams)?
+}
+
+pub fn Gpu.cast_pipeline(gpu: Gpu, recipe: CastRecipe) -> RenderPipeline needs { Live } fails { Error } {
+    if !recipe.format.is_depth() { fail Error { text: "${recipe.format.name()} is a color format, not a relief" } }
+    let target = Target { format: .None, width: 0, height: 0, samples: 1, depth: .Some(recipe.format) }
+    gpu.plan(recipe.library, target, recipe.vertex, "", .None, .Some(recipe.depth), recipe.cull_back, recipe.streams)?
+}
+
+fn Gpu.plan(
+    gpu: Gpu,
+    library: Library,
+    target: Target,
+    vertex: str,
+    fragment: str,
+    blend: Option<Blend>,
+    depth: Option<DepthTest>,
+    cull_back: bool,
+    streams: [Stream],
+) -> RenderPipeline needs { Live } fails { Error } {
+    gpu.owns(library.owner)?
     let descriptor = Mtl.new_descriptor(Mtl.render_pipeline_class())
     defer descriptor.release()
     let d = descriptor.borrow()
-    Mtl.set_vertex_function(d, vertex.borrow())
-    Mtl.set_fragment_function(d, fragment.borrow())
-    Mtl.set_raster_samples(d, recipe.samples.to_u64())
-    let depth_state = gpu.depth_state(recipe.depth)?
+    let first = function(library.raw.borrow(), vertex)?
+    defer first.release()
+    Mtl.set_vertex_function(d, first.borrow())
+    if fragment != "" {
+        let last = function(library.raw.borrow(), fragment)?
+        defer last.release()
+        Mtl.set_fragment_function(d, last.borrow())
+    }
+    Mtl.set_raster_samples(d, target.samples.to_u64())
+    let depth_state = gpu.depth_state(depth)?
     errdefer depth_state.release()
     aion.objc.pooled() {
-        let color = Mtl.attachment_at(Mtl.colors(d), 0)
-        Mtl.set_color_format(color, recipe.format.native())
-        if recipe.blend is .Some(blend) {
-            Mtl.set_blending(color, true)
-            Mtl.set_source_rgb(color, match blend { .Normal => SOURCE_ALPHA, .Premultiplied => ONE })
-            Mtl.set_dest_rgb(color, ONE_MINUS_SOURCE_ALPHA)
-            Mtl.set_source_alpha(color, ONE)
-            Mtl.set_dest_alpha(color, ONE_MINUS_SOURCE_ALPHA)
+        if target.format is .Some(format) {
+            let color = Mtl.attachment_at(Mtl.colors(d), 0)
+            Mtl.set_color_format(color, format.native())
+            if blend is .Some(kind) {
+                Mtl.set_blending(color, true)
+                Mtl.set_source_rgb(color, match kind { .Normal => SOURCE_ALPHA, .Premultiplied => ONE })
+                Mtl.set_dest_rgb(color, ONE_MINUS_SOURCE_ALPHA)
+                Mtl.set_source_alpha(color, ONE)
+                Mtl.set_dest_alpha(color, ONE_MINUS_SOURCE_ALPHA)
+            }
         }
-        if recipe.depth is .Some(_) { Mtl.set_depth_format(d, Format.Depth32Float.native()) }
+        if target.depth is .Some(format) { Mtl.set_depth_format(d, format.native()) }
         let reflection: Option<aion.objc.Ref<Reflection>> = .None
         let error: Option<aion.objc.Ref<NSError>> = .None
         let .Some(raw) = Mtl.new_render_pipeline(gpu.device.borrow(), d, REFLECT, mut reflection, mut error) else {
-            fail Error { text: "pipeline ${recipe.vertex}/${recipe.fragment} rejected: ${reason(error)}" }
+            fail Error { text: "pipeline $vertex/$fragment rejected: ${reason(error)}" }
         }
         errdefer raw.release()
         let .Some(seen) = reflection else { fail Error { text: "Metal returned no pipeline reflection" } }
@@ -150,16 +197,10 @@ pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { L
             raw
             depth_state
             owner: gpu.id
-            target: Target {
-                format: recipe.format
-                width: 0
-                height: 0
-                samples: recipe.samples
-                depth: recipe.depth is .Some(_)
-            }
-            cull_back: recipe.cull_back
-            vertex: Stage.reflect(Mtl.vertex_bindings(seen), recipe.streams, "vertex function ${recipe.vertex}: ")?
-            fragment: Stage.reflect(Mtl.fragment_bindings(seen), [], "fragment function ${recipe.fragment}: ")?
+            target
+            cull_back
+            vertex: Stage.reflect(Mtl.vertex_bindings(seen), streams, "vertex function $vertex: ")?
+            fragment: if fragment == "" { Stage {} } else { Stage.reflect(Mtl.fragment_bindings(seen), [], "fragment function $fragment: ")? }
         }
     }
 }
@@ -231,7 +272,7 @@ fn Gpu.depth_state(gpu: Gpu, rule: Option<DepthTest>) -> aion.objc.Retained<MTLD
     defer descriptor.release()
     let d = descriptor.borrow()
     if rule is .Some(depth) {
-        Mtl.set_compare(d, match depth { .Ignore => ALWAYS, .Less => LESS, .LessEqual => LESS_EQUAL })
+        Mtl.set_compare(d, match depth { .Ignore | .Replace => ALWAYS, .Less => LESS, .LessEqual => LESS_EQUAL, .GreaterEqual => GREATER_EQUAL })
         Mtl.set_depth_write(d, depth != DepthTest.Ignore)
     }
     let .Some(state) = Mtl.new_depth_state(gpu.device.borrow(), d) else {
@@ -259,13 +300,14 @@ fn Stage.reflect(
                 align: std.num.max(Mtl.binding_alignment(binding), 4).to_u16()
             }
         } else if kind == TEXTURE_BINDING {
-            if slot >= SLOTS || Mtl.binding_texture_type(binding) != FLAT || Mtl.binding_is_depth(binding)
+            if slot >= SLOTS || Mtl.binding_texture_type(binding) != FLAT
                 || Mtl.binding_array_length(binding) != 1 || Mtl.binding_access(binding) != READ_ONLY {
                 fail refused(
-                    function, "texture ", binding, ": only read-only single-sample color 2D textures bind",
+                    function, "texture ", binding, ": only read-only single-sample 2D textures bind",
                 )
             }
             stage.textures = stage.textures | (1u32 << slot.to_u32())
+            if Mtl.binding_is_depth(binding) { stage.reliefs = stage.reliefs | (1u32 << slot.to_u32()) }
         } else if kind == SAMPLER_BINDING {
             if slot >= SAMPLERS { fail refused(function, "sampler ", binding, "") }
             stage.samplers = stage.samplers | (1u32 << slot.to_u32())

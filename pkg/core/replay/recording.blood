@@ -1,6 +1,7 @@
 namespace aion.core
 
 const MAX_HEADER: u64 = 8_192
+const STRIP: u64 = 64
 
 @derive(Copy)
 priv struct Point {
@@ -60,10 +61,8 @@ pub fn Recording.checkpoints<S, C>(r: Recording<S, C>) -> Vec<u64> {
 
 @inline
 fn Recording.mark<S, C>(r: Recording<S, C>, offset: u64) -> Digest {
-    let bytes: [u8; 32] = [0; 32]
-    let from = offset * Digest.LEN
-    for i in 0..Digest.LEN { bytes[i] = r.marks[from + i] }
-    Digest { bytes }
+    let mark: simd<u8, 32> = std.simd.u8x32.load(r.marks.view_of(), offset * Digest.LEN)
+    Digest { bytes: std.simd.u8x32.to_array(mark) }
 }
 
 pub fn Recording.digest<S, C>(r: Recording<S, C>, tick: u64) -> Option<Digest> {
@@ -138,7 +137,7 @@ pub fn Recording.decode<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E>(scene: 
     Envelope.open(bytes)?.decode(scene)?
 }
 
-pub fn Recording.seek<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
+pub fn Recording.seek<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
     r: Recording<S, C>,
     move scene: Scene<G>,
     tick: u64,
@@ -163,7 +162,7 @@ pub fn Recording.seek<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable,
         batch: r.tape.first_after(from),
         point: next,
     }
-    while p.runtime.tick < tick { let _ = r.advance(mut p)? }
+    r.run(mut p, tick)?
     p
 }
 
@@ -196,7 +195,41 @@ pub fn Recording.advance<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storab
     true
 }
 
-pub fn Recording.replay<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
+priv fn Recording.run<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    r: Recording<S, C>,
+    mut p: Playback<G, S, E>,
+    through: u64,
+) fails { Error } {
+    let strip = Strip.new()
+    while p.runtime.tick < through {
+        let from = p.runtime.tick - r.start
+        let end = std.num.min(from + STRIP, through - r.start)
+        let sealed = p.point < r.points.len() && r.points[p.point].offset <= end
+        if sealed { end = r.points[p.point].offset }
+        let halted: Option<Halt> = .None
+        strip.clear()
+        for offset in from + 1..=end {
+            let commands = r.tape.next(mut p.batch, offset)
+            if (try p.runtime.step(commands)) is .Err(stop) {
+                halted = .Some(stop)
+                break
+            }
+            strip.push(r.mark(offset - 1), p.runtime.tick, commands, p.runtime.state, p.runtime.events.view_of())
+        }
+        strip.seal()
+        for i in 0..strip.len() { expect(r.start + from + 1 + i, r.mark(from + 1 + i), strip.digest(i))? }
+        if halted is .Some(stop) { fail .Halted { tick: p.runtime.tick + 1, reason: stop.reason } }
+        p.digest = r.mark(end)
+        if sealed {
+            if p.sealer.seal(p.runtime.tick, p.digest, strip.last_state()) != r.points[p.point].seal {
+                fail .BadFile("inconsistent checkpoint")
+            }
+            p.point += 1
+        }
+    }
+}
+
+pub fn Recording.replay<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
     r: Recording<S, C>,
     move scene: Scene<G>,
     from: u64,
@@ -204,15 +237,28 @@ pub fn Recording.replay<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storabl
 ) -> Runtime<G, S, E> fails { Error } {
     if through < from || through > r.end() { fail .OutsideRecording(through) }
     let p: Playback<G, S, E> = r.seek(move scene, from)?
-    while p.runtime.tick < through { let _ = r.advance(mut p)? }
+    r.run(mut p, through)?
     p.runtime
 }
 
-pub fn Recording.verify<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
+pub fn Recording.verify<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
     r: Recording<S, C>,
     move scene: Scene<G>,
 ) -> Runtime<G, S, E> fails { Error } {
     r.replay(move scene, r.start, r.end())?
+}
+
+pub fn Recording.parts<S, C>(r: Recording<S, C>) -> u64 {
+    std.num.max(r.points.view_of().partition_point { point => point.offset < r.tape.ticks }, 1)
+}
+
+pub fn Recording.verify_part<G: Game<S, C, E> + std.Clone, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    r: Recording<S, C>,
+    scene: Scene<G>,
+    part: u64,
+) -> Runtime<G, S, E> fails { Error } {
+    let through = if part + 1 == r.parts() { r.end() } else { r.start + r.points[part + 1].offset }
+    r.replay(scene.clone(), r.start + r.points[part].offset, through)?
 }
 
 pub struct Playback<G, S, E> {

@@ -7,6 +7,8 @@ priv const SPRITE_BYTES: f64 = 48.0
 priv const BONES_BYTES: u32 = 16384
 priv const SLOT_BYTES: f64 = 256.0
 priv const PLACEMENT_BYTES: u32 = 80
+priv const PLACE_BYTES: f64 = 32.0
+priv const CAMERA_BYTES: u32 = 16
 priv const PARAMS_BYTES: u32 = 16
 priv const PLACEMENT: u64 = 0
 priv const BONES: u64 = 1
@@ -21,6 +23,7 @@ struct Part {
     weights: Option<aion.wasm.Ref>
     indices: aion.wasm.Ref
     array: aion.wasm.Ref
+    crowd: aion.wasm.Ref
 }
 
 @derive(Copy)
@@ -34,12 +37,14 @@ pub struct Renderer {
     priv state: State
     priv easel: Easel
     priv look: Vec<Look>
-    priv programs: [Program; 9]
+    priv programs: [Program; 11]
     priv textures: Vec<aion.wasm.Ref>
     priv parts: Vec<Part>
     priv poses: Vec<Posed>
     priv white: aion.wasm.Ref
     priv placements: aion.wasm.Ref
+    priv places: aion.wasm.Ref
+    priv camera: aion.wasm.Ref
     priv bones: aion.wasm.Ref
     priv quads: aion.wasm.Ref
     priv bare: aion.wasm.Ref
@@ -57,12 +62,14 @@ pub fn Renderer.new(gl: Gl) -> Renderer {
         state: State.new(),
         easel: Easel.empty(gl),
         look: [],
-        programs: [.Absent; 9],
+        programs: [.Absent; 11],
         textures: [],
         parts: [],
         poses: [],
         white: nothing,
         placements: nothing,
+        places: nothing,
+        camera: nothing,
         bones: nothing,
         quads: nothing,
         bare: nothing,
@@ -84,7 +91,7 @@ pub fn Renderer.close(mut r: Renderer) needs { aion.wasm.Browser } fails { aion.
     r.stock.release()?
     for program in r.programs { if program is .Linking(link) { link.forget() } }
     for look in r.look { look.forget() }
-    r.programs = [.Absent; 9]
+    r.programs = [.Absent; 11]
     r.look.clear()
     r.textures.clear()
     r.parts.clear()
@@ -101,9 +108,15 @@ fn Renderer.vertex_array(mut r: Renderer, vertices: aion.wasm.Ref, weights: Opti
     let gl = r.stock.gl
     let array = r.stock.array()?
     r.state.array = .Some(array)
-    gl.lanes(vertices, POINT_BYTES, POINT)?
-    if weights is .Some(w) { gl.lanes(w, WEIGHT_BYTES, WEIGHT)? }
+    gl.lanes(vertices, 0.0, POINT_BYTES, POINT)?
+    if weights is .Some(w) { gl.lanes(w, 0.0, WEIGHT_BYTES, WEIGHT)? }
     gl.do(.bindBuffer, [.Num(ELEMENT_ARRAY_BUFFER), .Of(indices)])?
+    array
+}
+
+fn Renderer.crowd_array(mut r: Renderer, vertices: aion.wasm.Ref, indices: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let array = r.vertex_array(vertices, .None, indices)?
+    for lane in PLACE { r.stock.gl.do(.vertexAttribDivisor, [.Num(lane.slot), .Num(1.0)])? }
     array
 }
 
@@ -126,7 +139,7 @@ pub fn Renderer.open(mut r: Renderer, assets: aion.scene.Assets) needs { aion.wa
     r.bare = r.stock.array()?
     r.quads = r.stock.array()?
     r.sprites = r.stock.buffer()?
-    gl.lanes(r.sprites, SPRITE_BYTES, SPRITE)?
+    gl.lanes(r.sprites, 0.0, SPRITE_BYTES, SPRITE)?
     for lane in SPRITE { gl.do(.vertexAttribDivisor, [.Num(lane.slot), .Num(1.0)])? }
     if assets.look is .Some(look) { r.look.push(Look.new(mut r.stock, look, assets.textures.len(), !assets.own_words)?) } else { r.shape(assets)? }
     r.settled()?
@@ -135,6 +148,8 @@ pub fn Renderer.open(mut r: Renderer, assets: aion.scene.Assets) needs { aion.wa
 fn Renderer.shape(mut r: Renderer, assets: aion.scene.Assets) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let gl = r.stock.gl
     gl.do(.depthFunc, [.Num(LESS)])?
+    r.places = r.stock.buffer()?
+    r.camera = r.stock.buffer()?
     for mesh in assets.meshes {
         gl.do(.bindVertexArray, [.Of(aion.wasm.NOTHING)])?
         let vertices = r.stock.filled(ARRAY_BUFFER, .Vertices(mesh.vertices), STATIC_DRAW)?
@@ -152,6 +167,7 @@ fn Renderer.shape(mut r: Renderer, assets: aion.scene.Assets) needs { aion.wasm.
             weights,
             indices,
             array: r.vertex_array(vertices, weights, indices)?,
+            crowd: if weights.is_none() { r.crowd_array(vertices, indices)? } else { aion.wasm.NOTHING },
         })
     }
     r.bones = r.stock.buffer()?
@@ -206,6 +222,10 @@ pub fn Renderer.pose(mut r: Renderer, frame: aion.scene.Frame) needs { aion.wasm
         r.slots.push(aion.scene.Matrix { cells: [0.0; 16] })
         r.slots.push(aion.scene.Matrix { cells: [0.0; 16] })
     }
+    if !frame.crowds.is_empty() {
+        gl.store(r.places, ARRAY_BUFFER, .Places(frame.places()), STREAM_DRAW)?
+        gl.store(r.camera, UNIFORM_BUFFER, .Rows([frame.camera]), STREAM_DRAW)?
+    }
     if !r.slots.is_empty() { gl.store(r.placements, UNIFORM_BUFFER, .Matrices(r.slots), STREAM_DRAW)? }
 }
 
@@ -231,13 +251,15 @@ fn Renderer.deform(mut r: Renderer, frame: aion.scene.Frame, i: u64, slot: u64, 
     }
 }
 
-priv const SHADERS: [(aion.shade.Target, str, str); 9] = [
+priv const SHADERS: [(aion.shade.Target, str, str); 11] = [
     (.Glsl, "aion.shaders.scene.sprite_vertex", "aion.shaders.web.sprite_fragment"),
     (.Glsl, "aion.shaders.scene.rigid_vertex", "aion.shaders.web.model_fragment"),
     (.Glsl, "aion.shaders.scene.skinned_vertex", "aion.shaders.web.model_fragment"),
+    (.Glsl, "aion.shaders.scene.crowd_vertex", "aion.shaders.web.model_fragment"),
     (.Glsl, "aion.shaders.scene.sprite_vertex", "aion.shaders.scene.sprite_fragment"),
     (.Glsl, "aion.shaders.scene.rigid_vertex", "aion.shaders.scene.model_fragment"),
     (.Glsl, "aion.shaders.scene.skinned_vertex", "aion.shaders.scene.model_fragment"),
+    (.Glsl, "aion.shaders.scene.crowd_vertex", "aion.shaders.scene.model_fragment"),
     (.GlslPicture, "aion.shaders.scene.sprite_vertex", "aion.shaders.scene.sprite_fragment"),
     (.Glsl, "aion.shaders.present.present_vertex", "aion.shaders.web.canvas_fragment"),
     (.GlslPicture, "aion.shaders.upload.upload_vertex", "aion.shaders.upload.halve_fragment"),
@@ -245,10 +267,11 @@ priv const SHADERS: [(aion.shade.Target, str, str); 9] = [
 priv const SPRITES: u64 = 0
 priv const RIGID: u64 = 1
 priv const SKINNED: u64 = 2
-priv const LINEAR: u64 = 3
-priv const CAPTION: u64 = 6
-priv const CANVAS: u64 = 7
-priv const HALVE: u64 = 8
+priv const CROWD: u64 = 3
+priv const LINEAR: u64 = 4
+priv const CAPTION: u64 = 8
+priv const CANVAS: u64 = 9
+priv const HALVE: u64 = 10
 
 fn Renderer.link(mut r: Renderer, kind: u64) -> Link needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let (target, vertex, fragment) = SHADERS[kind]
@@ -286,6 +309,8 @@ fn Renderer.finish(mut r: Renderer, kind: u64, link: Link) -> Option<aion.wasm.R
     } else if kind == HALVE {
         r.state.run(gl, link.program)?
         gl.bind_image(link.program, "above_", 0)?
+    } else if kind % LINEAR == CROWD {
+        gl.bind_block(link.program, "camera_block", PLACEMENT, CAMERA_BYTES)?
     } else if kind % LINEAR != SPRITES {
         gl.bind_block(link.program, "placement_block", PLACEMENT, PLACEMENT_BYTES)?
         if kind % LINEAR == SKINNED { gl.bind_block(link.program, "bone_block", BONES, BONES_BYTES)? }
@@ -334,10 +359,7 @@ fn Renderer.wipe(r: Renderer, color: [f64; 4], depth: bool) needs { aion.wasm.Br
 fn Renderer.fit(mut r: Renderer, size: (u32, u32), linear: bool, lit: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let format = if linear || !r.look.is_empty() { RGBA16F } else { RGBA8 }
     if r.easel.size == size && r.easel.format == format && (r.easel.lit || !lit) { return }
-    if r.look.is_empty() { r.easel.fit(size, format)? } else {
-        r.easel.hang(r.look[0], size, lit)?
-        r.look[0].kept.forget()
-    }
+    if r.look.is_empty() { r.easel.fit(size, format)? } else { r.easel.hang(r.look[0], size, lit)? }
     r.settled()?
 }
 
@@ -346,9 +368,7 @@ pub fn Renderer.draw(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32),
     r.fit(size, linear, lit)?
     if !r.shrink()? { return false }
     if r.look.is_empty() { return r.model(frame, size, linear)? }
-    let shown = r.compose(frame, size, linear, lit)?
-    if shown { r.look[0].kept.settle() }
-    shown
+    r.compose(frame, size, linear, lit)?
 }
 
 fn Renderer.model(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), linear: bool) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -378,8 +398,25 @@ fn Renderer.model(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), li
         r.state.image(gl, 0, part.texture)?
         gl.do(.drawElements, [.Num(TRIANGLES), .Num(part.count), .Num(UNSIGNED_INT), .Num(0.0)])?
     }
+    if !r.crowds(frame, first + CROWD)? { return false }
     if !r.batches(frame, frame.after, first + SPRITES)? { return false }
     r.easel.resolve(mut r.state, Surface { frame: aion.wasm.NOTHING, size })?
+    true
+}
+
+fn Renderer.crowds(mut r: Renderer, frame: aion.scene.Frame, kind: u64) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if frame.crowds.is_empty() { return true }
+    let gl = r.stock.gl
+    r.state.rules(gl, Rules { depth: true })?
+    if !r.run(kind)? { return false }
+    r.state.range(gl, PLACEMENT, Range { buffer: r.camera, at: 0.0, bytes: CAMERA_BYTES.to_f64() })?
+    for crowd in frame.crowds {
+        let part = r.parts[crowd.mesh.to_u64()]
+        r.state.read(gl, part.crowd)?
+        gl.lanes(r.places, crowd.places.start.to_f64() * PLACE_BYTES, PLACE_BYTES, PLACE)?
+        r.state.image(gl, 0, part.texture)?
+        gl.do(.drawElementsInstanced, [.Num(TRIANGLES), .Num(part.count), .Num(UNSIGNED_INT), .Num(0.0), .Num(crowd.places.count.to_f64())])?
+    }
     true
 }
 
@@ -388,21 +425,17 @@ fn Renderer.compose(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), 
     r.look[0].link(mut r.stock, lit)?
     if !r.look[0].finish(gl, mut r.state)? { return false }
     if r.programs[CAPTION] is .Linking(link) && r.finish(CAPTION, link)?.is_none() { return false }
-    let next: u64 = 0
+    let end: u64 = 0
     let canvas = Surface { frame: aion.wasm.NOTHING, size }
     for i in 0..r.look[0].passes.len() {
-        if r.look[0].front is .Some(front) && front.pass == i || !r.look[0].kept.is_due(i) {
-            while next < frame.draws.len() && r.look[0].brushes[frame.draws[next].paint.to_u64()].pass == i { next += 1 }
-            continue
-        }
+        let first = end
+        while end < frame.draws.len() && r.look[0].brushes[frame.draws[end].paint.to_u64()].pass == i { end += 1 }
         let pass = r.look[0].passes[i]
+        if pass.keep && first == end || r.look[0].front is .Some(front) && front.pass == i { continue }
         let into = r.easel.passes[i]
         r.state.into(gl, if pass.smooth { r.easel.smooth } else { into })?
         r.wipe([pass.clear[0].to_f64(), pass.clear[1].to_f64(), pass.clear[2].to_f64(), pass.clear[3].to_f64()], pass.depth)?
-        while next < frame.draws.len() && r.look[0].brushes[frame.draws[next].paint.to_u64()].pass == i {
-            r.look[0].paint(gl, mut r.state, r.easel, r.textures, frame, frame.draws[next], 0.0)?
-            next += 1
-        }
+        for draw in frame.draws[first..end] { r.look[0].paint(gl, mut r.state, r.easel, r.textures, frame, draw, 0.0)? }
         if pass.smooth { r.easel.resolve(mut r.state, into)? }
     }
     r.state.into(gl, if lit { r.easel.screen } else { canvas })?

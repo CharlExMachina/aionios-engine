@@ -33,7 +33,7 @@ defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
 let resources = scope {
-    let loading = fork { aion.scene.texture.deliver(assets, false, ready) }
+    let loading = fork { aion.scene.texture.deliver(assets, ready) }
     defer loading.join_ok()
     defer ready.close()
     live.prepare(assets, ready)?
@@ -61,22 +61,29 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | In the look | In Vulkan |
 | --- | --- |
 | A pass | One dynamic rendering. A smooth pass has four samples that live only while it draws, in tile memory where the card has it |
-| A picture | An image of its own, made again when the size of the screen changes |
-| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens |
-| A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
-| Streams and nets | One buffer in the card's memory with everything that keeps still, and one with the live streams that the processor [writes straight into](#ownership) |
+| A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. It can [share memory](#ownership) with the four samples of a smooth pass |
+| A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
+| A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour and its pipeline no fragment shader. A sampler that `compares` gives the share of four texels that a depth passes |
+| A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
+| A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
+| A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
+| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. A paint that shows the texture of the mesh has a set for each such texture. The pipelines of a scene compile on every core while its pictures upload |
+| A block | A place in one buffer, at an offset that the card's alignment allows. Two draws that name the same block share the bytes. A block that the [shader compiler](Shaders.md) made push constants is turned back, so that no number of a frame is part of the [commands](#ownership) |
+| Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Four things are extra:
 
 | Missing | What happens |
 | --- | --- |
 | Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+| `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
+| A linear filter for depths of 16 bits | A shadow map is compared one texel at a time, and the edges of shadows show small steps. The report for `SmoothShadows` says so. Mesa's driver for the Raspberry Pi is such a one |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 
-The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
+The third one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
 ## Scaled displays
 
@@ -211,6 +218,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
 | Anisotropic filtering that works, and small pictures without compression | [Softer slopes, and a few points that differ between two draws](#looks) |
+| A linear filter for shadow maps | [Small steps in the edges of shadows](#looks) |
 | Timestamps on the graphics queue, development | Frames have no GPU time |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
@@ -224,15 +232,19 @@ Both windows list these in `status` with the reason for each one that is missing
 
 Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
 
-Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, pictures, vertex buffers, indices, blocks and push constants that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
+The commands of a picture are recorded once and submitted for as long as they still say the right thing. A scene with a look keeps them in a [`Reel`](../pkg/vulkan/recording.blood) with a `Script`: the draws, blocks and batches of the frame they came from. Numbers, vertices and matrices lie in buffers that every frame writes, so a frame with the same draws needs no new command. `Scene.record` records again when the draws differ, when a buffer or an image that the commands name was made anew, and for a frame that repaints a sheet. The commands that bring the picture to the window are a second, short recording for each image of the swapchain, which `Stage.forget` drops when the window, the scene, the title bar or the light of the display changes. In Whisker Crackers at 60 pictures a second, three pictures out of five reuse all commands. With VSync off nearly all do, and a picture takes 58 µs of processor time where recording each one takes 95, measured on a Ryzen 9 7950X with a Radeon RX 7900 XTX.
+
+Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, pictures, vertex buffers, indices and blocks that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
 
 The compositor's events arrive in a list in C memory that belongs to the `Window`. Nothing outside the `Window` knows its address: the stage or worker that draws only presents, and the `Window` asks for the frame callback and the feedback before that. If there is no memory for an event, the list keeps what it holds and the window fails with a reason.
 
 Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
-Meshes and rest poses live in device memory that only the card reaches. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
+Meshes and rest poses live in the card's memory. Where the processor reaches all of that memory, which the firmware calls resizable BAR, it writes them there itself. Otherwise they go through the [loader's buffers](../pkg/vulkan/loader.blood) and a copy on the card, so they never take the small window that such a processor has. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
 
-The vertices that frames change, which are the poses of models and the live streams of a look, lie in memory of the card that the processor can write. A frame writes its changes straight into place. That is safe because the frame before has left the card by then. It needs no copy command, and that matters for smooth play: Mesa's driver for AMD builds a small program for each new size and alignment of a buffer copy when a game first asks for it, which takes about a millisecond. Where the card has no such memory, or it is full, they lie in ordinary memory and the card reads them from there.
+The four samples of a smooth pass take more of the card's memory than any other image, and nothing reads them after the pass. `Look.turn` finds the images of a look that a frame needs only before the smooth passes or only after them: the depth of a shadow, the picture of the screen before it is shown, the words over it. `Gpu.lodge` places these in the memory of the samples, each group from its start, so two images share bytes only when their times in the frame are apart. `Recording.take` lets the passes before finish before such an image begins with new contents. An image that does not fit, needs another kind of memory, or belongs to a pass that can rest (`keep`) gets memory of its own. The screen of a game with a look, at 1280x720 on a Radeon RX 7900 XTX, holds 21.6 MiB less this way.
+
+The vertices that frames change, which are the poses of models, the places of [crowds](Player.md#drawing-models) and the live streams of a look, lie in memory of the card that the processor can write. A frame writes its changes straight into place. That is safe because the frame before has left the card by then. It needs no copy command, and that matters for smooth play: Mesa's driver for AMD builds a small program for each new size and alignment of a buffer copy when a game first asks for it, which takes about a millisecond. Where the card has no such memory, or it is full, they lie in ordinary memory and the card reads them from there.
 
 Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.
 
@@ -261,6 +273,16 @@ FIFO alone is slow on RADV. Measured on a Radeon RX 7900 XTX with Mesa 26.3.1 an
 
 When no image is free, the renderer commits the surface once more to get a callback. That commit carries no FIFO barrier, and the compositor then drops the pictures still queued before it. Without the commit FIFO alone also showed 239.9. With callbacks nothing is queued when the renderer asks, so no picture is lost.
 
+The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 1,000 pictures.
+
+| | Models move | The camera walks too | Nothing moves | Models move, no `glow` |
+| --- | --- | --- | --- | --- |
+| Time on the card | 0.88 ms | 0.84 ms | 0.83 ms | 0.86 ms |
+| The look and the renderer on the processor | 0.07 ms | 0.09 ms | 0.05 ms | 0.07 ms |
+| Pictures each second | 1,067 | 1,082 | 1,143 | 1,089 |
+
+The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
+
 ## Tests
 
 `blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
@@ -279,3 +301,5 @@ The GPU tests start themselves again as a child with the Khronos validation laye
 [The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
 
 The offscreen test compares digests of five pictures with recorded ones. Digests depend on the driver, so it does so only on Mesa's software driver with LLVM 19.1.7 on an ARM machine, as in Debian 13. On every other driver it checks the colours of chosen pixels.
+
+The test of the [standard look](World.md) holds every driver to one picture, [toys.png](../pkg/world-toys/toys.png), and [the test of macOS](../pkg/player-metal/world_tests.blood) uses the same one. It has 64 by 64 pixels in sRGB, and no channel of any pixel may be more than 2 of 255 away from it. A Radeon, Mesa's software driver and an M4 Max differ by 0.9 at most. When the test fails, it leaves the picture that it drew in `target/toys.png`. If the look was meant to change, look at that file and put it in the place of the held one.
