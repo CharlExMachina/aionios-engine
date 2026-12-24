@@ -271,6 +271,16 @@ FIFO alone is slow on RADV. Measured on a Radeon RX 7900 XTX with Mesa 26.3.1 an
 
 When no image is free, the renderer commits the surface once more to get a callback. That commit carries no FIFO barrier, and the compositor then drops the pictures still queued before it. Without the commit FIFO alone also showed 239.9. With callbacks nothing is queued when the renderer asks, so no picture is lost.
 
+The [standard look](World.md) with [the town](Profiling.md#a-town), at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 1,000 pictures.
+
+| | Models move | Nothing moves | Without `glow` |
+| --- | --- | --- | --- |
+| Time on the card | 0.89 ms | 0.82 ms | 0.85 ms |
+| The look and the renderer on the processor | 0.10 to 0.13 ms | 0.07 ms | 0.09 ms |
+| Pictures each second | 1,027 | 1,119 | 1,071 |
+
+The processor needs more when the compiler leaves a call in the loop that picks the moving models, and that differs between two programs with the same look. The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. The driver compiles the shader of the lit surfaces for 17 ms of these on one core.
+
 ## Tests
 
 `blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
