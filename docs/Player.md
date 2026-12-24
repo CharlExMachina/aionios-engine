@@ -75,7 +75,7 @@ Name the models that follow a rule of time by [a function that the graphics chip
 
 Models in all three forms hide one another by depth, and share the light and the texture of the scene. A movie moves each model of a crowd between two ticks, as it does a single one, when both ticks have the same crowds of the same size.
 
-[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd. It flies from 2,500 to 1,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
+[aion.swarm](../pkg/swarm/sample.blood) is a whole game with one crowd, and [one function](../pkg/swarm/shaders/flock.blood) moves its birds. It flies from 2,500 to 2,000,000 birds, and the arrow keys change how many. [Game](Game.md#try-the-swarm) says how to build it.
 
 ### Models that the chip moves
 
