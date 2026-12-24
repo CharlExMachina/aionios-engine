@@ -210,7 +210,7 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
-On [the Linux computer](Vulkan.md#measurement), without `contact`, the card takes 1.16 ms for 1,000 figures with a new pose in every picture, 5.9 ms for 10,000, and 0.58 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
 A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So the look-up stands a little off the surface, by an amount that follows its roundness: far off a boulder and close to an arm. A body therefore shows neither its sides nor gaps in the shadow that its own arm casts on it.
 
@@ -226,11 +226,12 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 ## What it costs
 
-Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display.
+Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display. The numbers are those of an M4 Max. The Radeon RX 7900 XTX is the one in [the Linux computer](Vulkan.md#measurement).
 
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.10 ms from above. With every effect below at once it is 1.11 ms |
+| Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 114 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
@@ -238,14 +239,14 @@ Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of w
 
 These effects have a part in the graphics time:
 
-| | Graphics time |
-| --- | --- |
-| `glow` | 0.11 ms |
-| `contact` | 0.15 ms |
-| `blur` | 0.21 ms |
-| 100 lamps | 0.07 ms |
-| 1,000 models that move | 0.06 ms |
-| `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured |
+| | M4 Max | Radeon RX 7900 XTX |
+| --- | --- | --- |
+| `glow` | 0.11 ms | 0.03 ms |
+| `contact` | 0.15 ms | 0.10 ms |
+| `blur` | 0.21 ms | 0.16 ms |
+| 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
+| 1,000 models that move | 0.06 ms | 0.05 ms |
+| `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
 What is off costs no time and no memory.
 
