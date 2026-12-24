@@ -65,8 +65,8 @@ frame.draw_model(instance, FOX, transform)
 
 | | `draw_many` | `draw_model` |
 | --- | --- | --- |
-| Draw calls | One for the crowd | On Linux one for each run of models that name the same mesh one after another. On macOS and in a browser one for each model |
-| Memory a model | 32 bytes | 104 bytes on Linux and 80 elsewhere, and its joints |
+| Draw calls | One for the crowd | On Linux and macOS one for each run of models that name the same mesh one after another. In a browser one for each model |
+| Memory a model | 32 bytes | 104 bytes on Linux and macOS and 80 in a browser, and its joints |
 | Scale | The same on every axis | Any matrix |
 | Joints and changing vertices | No, and a mesh with joints is refused | Yes |
 
