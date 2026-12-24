@@ -71,7 +71,7 @@ Only facts decide. The page measures no speed, so the same device always gets th
 
 The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there when the look says that it reads the tier, with `Look.tiers`, as [the standard look](World.md) does. With any other game it would change nothing, so it is hidden.
 
-A choice works at once: the page loads the scene again, and the game plays on from where it was. The browser keeps it for each site and `appId`, like the VSync choice.
+A choice works at once: the page loads the scene again, and the game plays on from where it was once two pictures have been drawn. So a slow first picture is no pause, and the same holds for a scene that brings other art. The browser keeps it for each site and `appId`, like the VSync choice.
 
 ## A computer without a graphics chip
 
