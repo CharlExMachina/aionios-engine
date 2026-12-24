@@ -242,3 +242,99 @@ test "a halted runtime reports no events, keeps its tick and never steps again" 
     assert halt.reason == "overdrawn"
     assert runtime.tick() == 1
 }
+
+fn stepped(recording: Recording<i64, i32>, move scene: Scene<Counter>) -> Runtime<Counter, i64, i32> fails { Error } {
+    let playback = recording.seek(move scene, recording.start())?
+    while recording.advance(mut playback)? {}
+    playback.runtime
+}
+
+fn told(end: Result<Runtime<Counter, i64, i32>, Error>) -> str {
+    match end {
+        .Ok(run) => "${run.tick()} ${run.state()} ${run.events().len}",
+        .Err(problem) => "$problem",
+    }
+}
+
+fn in_parts(recording: Recording<i64, i32>, scene: Scene<Counter>) -> Runtime<Counter, i64, i32> fails { Error } {
+    for part in 1..recording.parts() { let _ = recording.verify_part<Counter, i64, i32, i32>(scene, part - 1)? }
+    recording.verify_part(scene, recording.parts() - 1)?
+}
+
+fn agree(recording: Recording<i64, i32>, floor: i64, cue: i32) -> str fails { Invalid } {
+    let scene = above(floor)?
+    scene.game.cue = cue
+    let one = told(try stepped(recording, scene.clone()))
+    assert told(try recording.verify(scene.clone())) == one
+    assert told(try in_parts(recording, scene)) == one
+    one
+}
+
+test "strips and parts of a recording stop where single steps stop, for the same reason" {
+    for save_every in [1u64, 7, 60, 64, 100, 1_000] {
+        let tape: Tape<i32> = Tape.new(400)?
+        tape.push(22, [4])?
+        tape.push(130, [-1_000])?
+        tape.push(400, [4])?
+        let whole = record(docks()?, 0, move tape, save_every)?
+        assert agree(whole, std.i64.MIN, 1)? == "400 -592 1"
+        assert agree(whole, 0, 1)? == "the game stopped at tick 131. stepped below 0"
+        assert agree(whole, 0, 2)?.starts_with("first divergence at tick 22, ")
+        for tick in [1u64, 2, 21, 60, 63, 64, 65, 128, 129, 130, 131, 399, 400] {
+            let bent = whole.clone()
+            bent.marks[tick * Digest.LEN] ^= 1
+            assert agree(bent, 0, 1)?.starts_with(
+                if tick <= 130 { "first divergence at tick $tick, " } else { "the game stopped at tick 131. " },
+            )
+            assert agree(bent, std.i64.MIN, 1)?.starts_with("first divergence at tick $tick, ")
+        }
+        for point in 1..whole.points.len() {
+            if point > 3 && point + 2 < whole.points.len() { continue }
+            let bent = whole.clone()
+            bent.points[point].seal = Digest.of("bent")
+            assert agree(bent, std.i64.MIN, 1)? == "BadFile(\"inconsistent checkpoint\")"
+        }
+    }
+    let still = record(docks()?, 5, Tape.new(0)?, 60)?
+    assert agree(still, std.i64.MIN, 1)? == "0 5 0"
+}
+
+test "worlds sealed side by side keep the digests of their own recordings" {
+    let lengths: [u64; 11] = [40, 1, 40, 7, 40, 40, 13, 40, 40, 40, 39]
+    for count in 1..=lengths.len {
+        let tapes: Vec<Tape<i32>> = []
+        let worlds: Vec<Runtime<Counter, i64, i32>> = []
+        let chains = Chains.new(docks()?)
+        for i in 0..count {
+            let tape: Tape<i32> = Tape.new(lengths[i])?
+            tape.push(1 + i % lengths[i], [4, i.to_i32()])?
+            tapes.push(move tape)
+            worlds.push(Runtime.new(docks()?, i.to_i64()))
+            chains.add(worlds[i])?
+        }
+        for_each_tick_of(tapes) { i, commands => {
+            let _ = worlds[i].step(commands)?
+            chains.observe(i, worlds[i], commands)?
+        } }
+        for i in 0..count {
+            let alone: Recording<i64, i32> = record(docks()?, i.to_i64(), tapes[i].copied(), 0)?
+            assert (count, i, worlds[i].tick()) == (count, i, lengths[i])
+            assert (count, i, chains.digest(i)) == (count, i, alone.final_digest())
+        }
+    }
+}
+
+test "chains refuse a skipped tick, a started world and another scene" {
+    let world: Runtime<Counter, i64, i32> = Runtime.new(docks()?, 0)
+    let other: Runtime<Counter, i64, i32> = Runtime.new(Scene.new("example", "city/docks", counter(5, 1))?, 0)
+    let chains = Chains.new(docks()?)
+    chains.add(world)?
+    assert (try chains.add(other)) is .Err(.Incompatible { .. })
+    let nothing: [i32; 0] = []
+    let _ = other.step(nothing)?
+    assert (try chains.observe(0, other, nothing)) is .Err(.Incompatible { .. })
+    let _ = world.step(nothing)?
+    let _ = world.step(nothing)?
+    assert (try chains.observe(0, world, nothing)) is .Err(.InputOrder(2))
+    assert (try chains.add(world)) is .Err(.OutsideRecording(2))
+}
