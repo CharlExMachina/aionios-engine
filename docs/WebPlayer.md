@@ -38,6 +38,19 @@ The page shows the engine's text as HTML, so it refuses assets that carry a text
 
 A picture that is drawn smaller than it is takes its color from smaller copies of itself. [levels.blood](../pkg/web/levels.blood) draws them with the shader that the Mac uses, once before the first frame that needs them. The browser's own `generateMipmap` rounds in another way, which made a scene a little darker than on the Mac. While a copy is drawn, the texture shows the shader only the copy above it. ANGLE on Vulkan, which Chromium also draws with in software, gives black copies otherwise.
 
+[easel.blood](../pkg/web/easel.blood) holds the pictures of a look. Each is made when a pass first draws into it. Until then a pass that keeps its picture leaves it at one cleared texel, so the shadow maps for moving things take memory only once something moves. A picture of a fixed size stays when the window changes. The smaller copies of a look's picture come from `generateMipmap`, because they hold light in half floats, where its rounding does not show. Paints with the same shaders and the same inputs share one program, so the seven passes that cast the shadows of [the standard look](World.md) compile one.
+
+### Depth
+
+A `reversed` pass counts depth from 0 far away to 1 near, because a float has its finest steps near 0. WebGL maps the depths of a shader from -1 to 1, which moves the far ones away from 0. `EXT_clip_control` turns that off. Chromium 160, Firefox 160 and WebKit 27.2 have it on macOS. The page then takes the line that makes the range from -1 to 1 out of each vertex shader. In a browser without the extension the line stays.
+
+Two surfaces that face the camera 1 cm apart keep their order at these distances, with the nearest visible point at 10 cm:
+
+| Drawn by | With the extension | Without it |
+| --- | --- | --- |
+| Chromium 160 on an M4 Max | 1,600 m, the farthest tried | 800 m |
+| SwiftShader | 1,600 m, the farthest tried | 200 m |
+
 [Extended output](WebOutput.md) goes to a second canvas when the display and the browser pass the test. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
 
 In a development build, a player that records offers a button that saves a [take](Capture.md#record-once) across scene changes. [record.blood](../pkg/web/record.blood) holds all of it. A development page also [times its pictures](Profiling.md#in-the-browser) on the graphics chip. Both hang on `turn_in_development` in [develop.blood](../pkg/web/develop.blood), which needs [`aion.build.Dev`](Build.md#the-dev-token). The generated package calls that function in a development build and `turn` in a production build, so a game does not choose. A service could not carry the recorder, because a service function cannot take the page's own player type. The page keeps no state for the recorder: the button is found by its `id`, and the callback that frees a downloaded take carries its handle.
@@ -48,7 +61,7 @@ A browser without a usable graphics chip draws WebGL on the processor. `failIfMa
 
 Where the processor draws, the page does these things:
 
-- It draws no look and fetches none of a look's files.
+- `files.draws_look()` is false, and it fetches none of a look's files. A game that hands over a look all the same, as every game with [the standard look](World.md) does, gets it drawn.
 - It draws at most 300,000 pixels, and the browser scales the picture up to the stage.
 - It smooths no edges, because four samples a pixel cost more than the pixels themselves.
 - It computes the light of a plain model at each corner, not at each pixel, with the two corner shaders in [web.blood](../pkg/shaders/web.blood). A crowd keeps its light at each pixel, because its cost lies in the corners: with 100,000 birds the same change saved less than 1 percent.
@@ -111,7 +124,7 @@ BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- web FOLDER CHROMIUM
 
 [aion.web.driver](../pkg/web-driver/driver.blood) is the part that drives the browser, and a game can play its own site with it. `Chromium.open(site, display)` starts the browser on the folder that `aionios build --web` wrote. `expect` waits for the page's answer about a display and refuses a wrong one. For a bright display that the browser refused it returns the reason. `until` waits for words on the page, `until_tick` for a tick of the game and `until_restart` for a tick below the one it is given. `until_stopped` waits for a page that stopped and returns its reason, `stops_before` does the same and gives up when the page shows the given words, and `requests` counts what the page has asked for. `watch` waits for anything else that the page's HTML can tell. Every other wait fails with the page's reason when the page stops. A picture can take longer than the game lets a frame take, so a run that goes on after one may have to be resumed first. `hold`, `release` and `press` send keys, `click` clicks an element by its `id`, `picture` returns a PNG, `see` counts its colours and measures its light, and `save` clicks a button and returns the file that it downloads. `recorder` tells whether the page of a game that records offers its recorder, and fails when that does not fit the kind of build. `Drawing.Software` gives the same picture on every machine. `Drawing.Hardware` uses the machine's own graphics.
 
-The sample of [a look](Look.md#the-sample) has a page of its own, [aion.web_lantern](../pkg/web_lantern/page.blood). It draws the sample with the page's renderer, reads the light back and names every pixel that is wrong:
+The sample of [a look](Look.md#the-sample) has a page of its own, [aion.web_lantern](../pkg/web_lantern/page.blood). It draws the sample with the page's renderer, reads the light back and names every pixel that is wrong. It then draws the toys of [the standard look](World.md) and holds them against [the picture](../pkg/world-toys/toys.png) that macOS and Linux are held to. At most 8 of its 4,096 texels may be more than 2 of 255 away, because a renderer without a chip places edges on a coarser grid: SwiftShader misses 4, and an M4 Max none. Last it finds how far two surfaces 1 cm apart keep their order, with `EXT_clip_control` and without it, and fails below 100 metres:
 
 ```sh
 BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- lantern FOLDER CHROMIUM

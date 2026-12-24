@@ -5,6 +5,8 @@ priv const CLOSED: str = "development command unavailable"
 priv const SPACE: aion.web.driver.Key = aion.web.driver.Key { code: "Space", text: " " }
 priv const RESUME: aion.web.driver.Key = aion.web.driver.Key { code: "Enter", text: "" }
 priv const FEWER: aion.web.driver.Key = aion.web.driver.Key { code: "ArrowDown", text: "" }
+priv const ROLL: aion.web.driver.Key = aion.web.driver.Key { code: "ArrowRight", text: "" }
+priv const ROLLING: u64 = 60
 priv const STALLED: str = "Play interrupted"
 priv const LOST: str = "Graphics connection lost"
 priv const RESTORING: str = "Restoring the scene"
@@ -33,18 +35,46 @@ priv fn strike(mut b: aion.web.driver.Browser, key: aion.web.driver.Key, before:
     }
 }
 
+priv fn roll(mut b: aion.web.driver.Browser) needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
+    let still = b.picture()?
+    let rolled = false
+    while !rolled {
+        let _ = recover(mut b)?
+        b.press(RESUME)?
+        b.hold(ROLL)?
+        let goal = b.tick()? + ROLLING
+        b.watch({ page =>
+            rolled = aion.web.driver.shown_tick(page) is .Some(at) && at >= goal
+            rolled || page.contains(STALLED) || is_lost(page)
+        })?
+        b.release(ROLL)?
+    }
+    if b.picture()? == still { fail aion.web.driver.Refused { reason: "the marble does not roll" } }
+}
+
+priv enum Act { Strike { key: aion.web.driver.Key, before: str }, Roll }
+
+priv fn Act.play(a: Act, mut b: aion.web.driver.Browser) needs { std.sys.Fs } fails { aion.web.driver.Refused, std.sys.IoError } {
+    match a {
+        .Strike { key, before } => {
+            b.until(before)?
+            strike(mut b, key, before)?
+        }
+        .Roll => roll(mut b)?
+    }
+}
+
 priv struct Shot { name: str, sight: aion.web.driver.Sight, refused: Option<str> }
 
 priv fn Shot.line(s: Shot) -> str { "${s.name} ${s.sight.colors} colours${if s.refused is .Some(reason) { ", plain because: $reason" } else { "" }}" }
 
-priv fn play(mut b: aion.web.driver.Browser, name: str, display: aion.web.driver.Display, key: aion.web.driver.Key, before: str, to: str) -> Shot
+priv fn play(mut b: aion.web.driver.Browser, name: str, display: aion.web.driver.Display, act: Act, to: str) -> Shot
     needs { std.sys.Fs, std.tasks.Tasks }
     fails { aion.web.driver.Refused, std.sys.IoError }
 {
     b.until("aria-busy=\"false\"")?
     let refused = b.expect(display)?
-    b.until(before)?
-    strike(mut b, key, before)?
+    act.play(mut b)?
     let picture = b.picture()?
     while recover(mut b)? { picture = b.picture()? }
     std.sys.Fs.write("$to.png", picture)?
@@ -72,7 +102,7 @@ priv fn scenes(c: aion.web.driver.Chromium, site: str, display: aion.web.driver.
     let shots: Vec<Shot> = []
     for scene in ["cards", "models"] {
         b.visit("?scene=$scene")?
-        shots.push(play(mut b, scene, display, SPACE, UNHIT, "$to-$scene")?)
+        shots.push(play(mut b, scene, display, .Strike { key: SPACE, before: UNHIT }, "$to-$scene")?)
         let _ = b.recorder()?
     }
     shots
@@ -153,33 +183,30 @@ priv fn checked(project: aion.project.Project, revision: str, system: aion.game.
     say("${system.name()}  the shipped and the development program pass the check")
 }
 
-priv fn lawn(folder: str, repository: str, revision: str) needs { Workshop } fails { aion.project.Refused, std.Malformed, std.sys.IoError } {
-    let plan = marble()
-    plan.plant(repository, revision, "$folder/game")?
-    let project = aion.project.Project.at("$folder/game")?
-    checked(project, revision, aion.game.build.here()?)?
-    native(project, plan, folder, revision)?
-}
-
-priv fn flock(folder: str, repository: str, revision: str, chromium: Option<aion.web.driver.Chromium>)
-    needs { Workshop }
-    fails { aion.project.Refused, aion.web.driver.Refused, std.Malformed, std.sys.IoError }
-{
-    let plan = swarm()
+priv fn everywhere(plan: Plan, folder: str, repository: str, revision: str) -> str needs { Workshop } fails { aion.project.Refused, std.Malformed, std.sys.IoError } {
     plan.plant(repository, revision, "$folder/game")?
     let project = aion.project.Project.at("$folder/game")?
     for system in aion.game.build.System.values() { checked(project, revision, system)? }
     native(project, plan, folder, revision)?
     let site = aion.game.build.site(project, .Some("$folder/site"), revision, .Production)?
     say("production  $site")
+    site
+}
+
+priv fn staged(plan: Plan, folder: str, repository: str, revision: str, chromium: Option<aion.web.driver.Chromium>)
+    needs { Workshop }
+    fails { aion.project.Refused, aion.web.driver.Refused, std.Malformed, std.sys.IoError }
+{
+    let site = everywhere(plan, folder, repository, revision)?
     let .Some(player) = chromium else { return }
+    let act = if plan.name == "swarm" { Act.Strike { key: FEWER, before: FULL } } else { Act.Roll }
     let shots: Vec<Shot> = []
     for display in [aion.web.driver.Display.Plain, .Bright] {
         let b = player.open(site, display)?
         defer b.close()
         b.attach()?
         b.visit("")?
-        shots.push(play(mut b, display.name(), display, FEWER, FULL, "$folder/${display.name()}")?)
+        shots.push(play(mut b, display.name(), display, act, "$folder/${display.name()}")?)
         say(shots[shots.len() - 1].line())
     }
     alike(shots[..1], shots[1..])?
@@ -196,12 +223,12 @@ priv fn attempt(args: Vec<str>) needs { Workshop } fails { aion.project.Refused,
     std.sys.Fs.make_dir_all(args[1])?
     let folder = std.sys.Fs.resolve(args[1])?
     let chromium: Option<aion.web.driver.Chromium> = if args.len() < 3 { .None } else {
-        .Some(aion.web.driver.Chromium { program: args[2].clone(), profile: "$folder/profile", drawing: if args[0] == "swarm" { .Hardware } else { .Software } })
+        .Some(aion.web.driver.Chromium { program: args[2].clone(), profile: "$folder/profile", drawing: if args[0] == "swarm" || args[0] == "marble" { .Hardware } else { .Software } })
     }
     let revision = output("git", ["rev-parse", "HEAD"], repository)?
     if args[0] == "lantern" { return light(chromium ?? fail refuse(USAGE.clone()), repository, revision, "$folder/lantern")? }
-    if args[0] == "marble" { return lawn(folder, repository, revision)? }
-    if args[0] == "swarm" { return flock(folder, repository, revision, chromium)? }
+    if args[0] == "marble" { return staged(marble(), folder, repository, revision, chromium)? }
+    if args[0] == "swarm" { return staged(swarm(), folder, repository, revision, chromium)? }
     let system = named(args[0]) ?? fail refuse(USAGE.clone())
     sample().plant(repository, revision, "$folder/game")?
     let project = aion.project.Project.at("$folder/game")?
