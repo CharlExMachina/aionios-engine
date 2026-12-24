@@ -1,0 +1,104 @@
+namespace aion.metal
+
+const RED: u64 = 1 << 6 | 127 << 7 | 127 << 14 | 127 << 49 | 127 << 56 | 1 << 63
+const RISING: u64 = 1 << 6 | 127 << 14 | 127 << 28 | 127 << 42 | 127 << 56
+const STEPS: u64 = 1 | 1 << 4 | 2 << 8 | 3 << 12 | 4 << 16 | 5 << 20 | 6 << 24 | 7 << 28 | 8 << 32 | 9 << 36 | 10 << 40 | 11 << 44 | 12 << 48 | 13 << 52 | 14 << 56 | 15 << 60
+const RAMP: [u8; 16] = [0, 16, 36, 52, 68, 84, 104, 120, 135, 151, 171, 187, 203, 219, 239, 255]
+
+fn block(low: u64, high: u64) -> [u8; 16] {
+    let bytes: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut bytes, 0, low)
+    std.bytes.store_u64_le_slice(mut bytes, 8, high)
+    bytes
+}
+
+fn seen(mut gpu: Gpu, texture: Texture, width: u32) -> Vec<u8> needs { Live, std.sys.Fs } fails { Error, aion.shade.Error, std.sys.IoError, std.Malformed } {
+    let pack = gpu.compute_pipeline_of("pack_kernel")?
+    defer pack.release()
+    let bytes = gpu.zeroed<[u8; 4]>(width.to_u64() * 4)?
+    defer bytes.release()
+    gpu.wait(gpu.encode() { mut encoder =>
+        encoder.compute() { mut pass =>
+            pass.pipeline(pack)?
+            pass.texture(aion.shaders.probe.ART, texture)?
+            pass.buffer(aion.shaders.probe.PIXELS, bytes, 0)?
+            pass.dispatch([width, 4], [width, 1])?
+        }?
+    }?)?
+    bytes_of(bytes, mut gpu)?
+}
+
+@target(os: "macos")
+test "a texture of blocks shows the colours its blocks spell, level by level" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let (red, rising) = (block(RED, 1), block(RISING, STEPS))
+        let texture = gpu.blocks(8, 4, 4) { mut blocks =>
+            let both: Vec<u8> = [if i < 16 { red[i] } else { rising[i - 16] } for i in 0..32u64]
+            blocks.rows(0, 0, both)?
+            for level in 1..4u32 { blocks.rows(level, 0, red)? }
+        }?
+        defer texture.release()
+        assert texture.shape() == Shape { width: 8, height: 4, format: .Bc7Unorm, mips: 4 }
+        let top = seen(mut gpu, texture, 8)?
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                let (left, right) = ((y * 8 + x) * 4, (y * 8 + x + 4) * 4)
+                assert top[left..left + 4] == [255u8, 1, 1, 255]
+                assert top[right..right + 4] == [RAMP[y * 4 + x]; 4]
+            }
+        }
+        let below = texture.level(1)?
+        defer below.release()
+        assert below.shape() == Shape { width: 4, height: 2, format: .Bc7Unorm }
+        assert seen(mut gpu, below, 4)?[..4] == [255u8, 1, 1, 255]
+    }
+}
+
+@target(os: "macos")
+test "rows of blocks arrive in any order and in parts" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let (red, rising) = (block(RED, 1), block(RISING, STEPS))
+        let texture = gpu.blocks(4, 7, 1) { mut blocks =>
+            blocks.rows(0, 4, red)?
+            blocks.rows(0, 0, rising)?
+        }?
+        defer texture.release()
+        let rows = seen(mut gpu, texture, 4)?
+        for i in 0..16u64 { assert rows[i * 4..i * 4 + 4] == [RAMP[i]; 4] }
+    }
+}
+
+fn answer(mut gpu: Gpu, height: u32, level: u32, first: u32, bytes: [u8]) -> str needs { Live } {
+    try {
+        gpu.blocks(8, height, 1) { mut blocks => blocks.rows(level, first, bytes)? }?.release()
+        "accepted"
+    } catch { Error { text } => text }
+}
+
+@target(os: "macos")
+test "a texture of blocks takes whole rows that fit, and all of them" {
+    provide { aion.objc.Runtime, Mtl, std.sys.SystemFs } {
+        let gpu = open()?
+        defer gpu.close()
+        let row: [u8; 32] = [0; 32]
+        let (flat_one, tall) = ("of a 8x4 Bc7Unorm at 1 mip levels and 1 samples texture", "of a 8x7 Bc7Unorm at 1 mip levels and 1 samples texture")
+        assert answer(mut gpu, 4, 0, 0, row) == "accepted"
+        assert answer(mut gpu, 4, 0, 0, row[..16]) == "16 bytes from row 0 do not fit level 0 $flat_one"
+        assert answer(mut gpu, 4, 0, 0, row[..0]) == "0 bytes from row 0 do not fit level 0 $flat_one"
+        assert answer(mut gpu, 4, 1, 0, row) == "level 1 $flat_one"
+        for first in [2u32, 8] { assert answer(mut gpu, 7, 0, first, row) == "32 bytes from row $first do not fit level 0 $tall" }
+        assert answer(mut gpu, 7, 0, 4, row) == "level 0 $tall has 1 of its 2 rows of blocks"
+        assert try {
+            gpu.texture(flat(4, 4, .Bc7Unorm))?.release()
+            "accepted"
+        } catch { Error { text } => text } == "Bc7Unorm is a packed format, not a color target"
+        assert try {
+            gpu.upload(flat(4, 4, .Bc7Unorm)) { mut _ => }?.release()
+            "accepted"
+        } catch { Error { text } => text } == "only single-sample color textures take pixels"
+    }
+}

@@ -38,6 +38,8 @@ pub linear struct Gpu {
     priv issued: u64
     priv live: Vec<Work>
     priv failures: Vec<Failure>
+    priv filling: Vec<Encoder>
+    priv staged: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -54,6 +56,7 @@ const CPU_UNREAD: str = "sysctl machdep.cpu.brand_string returned no name"
 const COMPLETED: u64 = 4
 const FAILED: u64 = 5
 const STAGE_BOUNDARY: u64 = 0
+const STAGED: u64 = 16 << 20
 
 pub fn Gpu.open() -> Gpu needs { Live, aion.shade.Shaders } fails { Error } {
     let upload = shader("aion.shaders.upload")?
@@ -104,11 +107,14 @@ fn Gpu.on(
         issued: 0
         live: []
         failures: []
+        filling: Vec.new_linear()
+        staged: 0
     }
 }
 
 pub fn Gpu.close(move gpu: Gpu) needs { Live } {
-    let Gpu { device, queue, live, painters, .. } = gpu
+    let Gpu { device, queue, live, painters, filling, .. } = gpu
+    filling.drain_with() { move encoder => encoder.abandon() }
     painters.drain_with() { move painter =>
         let Painter { pipeline, .. } = painter
         pipeline.release()
@@ -162,6 +168,27 @@ pub fn Gpu.submit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } 
 }
 
 fn Gpu.commit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
+    gpu.flush()
+    gpu.send(encoder)
+}
+
+pub fn Gpu.flush(mut gpu: Gpu) needs { Live } {
+    gpu.staged = 0
+    if move gpu.filling.try_remove(0) is .Some(encoder) { let _ = gpu.send(encoder) }
+}
+
+fn Gpu.fill(
+    mut gpu: Gpu,
+    staged: u64,
+    body: (mut Encoder) -> () fails E,
+) needs { Live } fails { E, Error } {
+    if gpu.filling.len_linear() == 0 { gpu.filling.push_linear(gpu.encoder()?) }
+    body(mut gpu.filling[0])?
+    gpu.staged += staged
+    if gpu.staged > STAGED { gpu.flush() }
+}
+
+fn Gpu.send(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
     let Encoder { commands, serial, .. } = encoder
     Mtl.commit(commands)
     for i in 0..gpu.live.len() {

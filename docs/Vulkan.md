@@ -33,7 +33,7 @@ defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
 let resources = scope {
-    let loading = fork { aion.scene.texture.deliver(assets, false, ready) }
+    let loading = fork { aion.scene.texture.deliver(assets, ready) }
     defer loading.join_ok()
     defer ready.close()
     live.prepare(assets, ready)?
@@ -62,21 +62,22 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | --- | --- |
 | A pass | One dynamic rendering. A smooth pass has four samples that live only while it draws, in tile memory where the card has it |
 | A picture | An image of its own, made again when the size of the screen changes |
-| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens |
+| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. The pipelines of a scene compile on every core while its pictures upload |
 | A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
-| Streams and nets | One buffer in the card's memory with everything that keeps still, and one with the live streams that the processor [writes straight into](#ownership) |
+| Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Two things are extra:
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Three things are extra:
 
 | Missing | What happens |
 | --- | --- |
 | Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+| `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 
-The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
+The third one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
 ## Scaled displays
 
@@ -230,7 +231,7 @@ The compositor's events arrive in a list in C memory that belongs to the `Window
 
 Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
-Meshes and rest poses live in device memory that only the card reaches. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
+Meshes and rest poses live in the card's memory. Where the processor reaches all of that memory, which the firmware calls resizable BAR, it writes them there itself. Otherwise they go through the [loader's buffers](../pkg/vulkan/loader.blood) and a copy on the card, so they never take the small window that such a processor has. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
 
 The vertices that frames change, which are the poses of models and the live streams of a look, lie in memory of the card that the processor can write. A frame writes its changes straight into place. That is safe because the frame before has left the card by then. It needs no copy command, and that matters for smooth play: Mesa's driver for AMD builds a small program for each new size and alignment of a buffer copy when a game first asks for it, which takes about a millisecond. Where the card has no such memory, or it is full, they lie in ordinary memory and the card reads them from there.
 
