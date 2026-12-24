@@ -34,7 +34,9 @@ The initial BLAKE3 digest binds the format, scene identity and state. Later dige
 
 Open the bounded `Envelope` and resolve its target and scene before choosing a state decoder. `Envelope.decode` checks the entire identity before reading the anchor or commands. A recording's anchor carries the absolute session tick. Commands and checkpoints use offsets from the anchor. The public seek and digest APIs take absolute ticks.
 
-`Recording.verify` checks every tick from the anchor. `seek` returns a `Playback` from the closest sealed checkpoint at or before the requested tick. Restoring directly on a checkpoint emits no cue. To inspect an event at tick k, seek to k minus one and call `recording.advance(mut playback)`. Each advance checks the next digest before exposing the result. A failed verification leaves the recording available for diagnosis.
+`Recording.verify` checks every tick from the anchor on one core. It plays a strip of up to 64 ticks in place, packs each frame behind the recorded digest of the tick before, hashes the frames side by side with `aion.hash.blake3_each` and compares them in tick order. Every link then holds from the first digest to the last, which is what hashing one tick after the other shows.
+
+`seek` returns a `Playback` from the closest sealed checkpoint at or before the requested tick. Restoring directly on a checkpoint emits no cue. To inspect an event at tick k, seek to k minus one and call `recording.advance(mut playback)`. Each advance checks the next digest before exposing the result. A failed verification leaves the recording available for diagnosis.
 
 ## Cost and failure
 
