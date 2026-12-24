@@ -34,7 +34,7 @@ pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View,
 ```
 
 - `options` holds what the game asks of the player. See [Wishes and answers](#wishes-and-answers).
-- `stage` takes the game's files and makes the art that outlives a scene. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
+- `stage` takes the game's files and makes the art that outlives a scene. It runs on a pool thread while the window opens. A count or a cache that changes while the art is lent sits in a `std.sync.Shared`, because a task cannot return a bare `Cell`, `Atomic` or `Mutex`. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
 - `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
 
 [Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes.

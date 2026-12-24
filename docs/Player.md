@@ -194,7 +194,9 @@ Smaller blocks that were used while a scene loaded would stay in the heap of eac
 
 ### How a scene loads
 
-A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
+`Windows.open` takes the program's name, a size and the wishes, and needs no scene. The program that `aionios` writes for a game opens the window and starts the graphics driver on the main thread while a pool thread runs the game's `stage`, because neither needs the other. The window has its title and its first picture when the scene is prepared. When the art fails to load, the window closes and the reason follows.
+
+A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread uploads them. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
 
 A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 64 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Give them to every large photo. Other pictures are decoded whole, several at the same time.
 
