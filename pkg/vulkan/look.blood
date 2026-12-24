@@ -18,6 +18,11 @@ const RECAST: Use = Use {
     stages: DEPTH_TESTS.with(SAMPLED.stages)
     access: DEPTH_USE.access
 }
+const SETTLED: Use = Use {
+    layout: DEPTH_USE.layout
+    stages: COLOR.stages.with(DEPTH_USE.stages)
+    access: COLOR.access.with(DEPTH_USE.access)
+}
 
 @derive(Copy)
 struct Strip {
@@ -119,6 +124,7 @@ linear struct Look {
     brushes: Vec<Brush>
     skins: Skins
     runs: Vec<aion.scene.Span>
+    settles: Vec<bool>
     pipelines: Vec<Pipeline>
     front: Vec<Front>
     signal: u64
@@ -513,6 +519,7 @@ fn Look.new(
         brushes
         skins
         runs: []
+        settles: []
         pipelines
         front
         signal: 0
@@ -575,7 +582,7 @@ fn Look.table(look: Look, mut gpu: Gpu, numbers: Mapped) needs { Live } {
 }
 
 fn Gpu.picture(mut gpu: Gpu, format: aion.vk.Format) -> Make needs { Live } {
-    if format == RELIEF { return Make { format, usage: CAST_THEN_SEEN } }
+    if format == RELIEF || format == DEPTH { return Make { format, usage: CAST_THEN_SEEN } }
     let make = Make { format, usage: DRAWN_THEN_SEEN }
     if !gpu.limits.exact || format == COLOR_FORMAT { return make }
     gpu.stack.clear()
@@ -591,12 +598,18 @@ fn shrinking(make: Make, size: (u32, u32), smaller: u32) -> Make {
 
 fn Look.divide(mut look: Look, frame: aion.scene.Frame) {
     look.runs.clear()
+    look.settles.clear()
     let end: u64 = 0
     for i in 0..look.passes.len() {
         let start = end
         while end < frame.draws.len() && look.brushes[frame.draws[end].paint.to_u64()].pass == i { end += 1 }
         look.runs.push(aion.scene.Span { start, count: end - start })
+        look.settles.push(look.passes[i].depths is .Some(k) && look.is_read(frame, k))
     }
+}
+
+fn Look.is_read(look: Look, frame: aion.scene.Frame, picture: u32) -> bool {
+    frame.draws.any({ draw => look.brushes[draw.paint.to_u64()].art.any({ piece => piece.from == .Picture(picture) }) })
 }
 
 fn Look.rests(look: Look, pass: u64) -> bool { look.passes[pass].keep && look.runs[pass].count == 0 }
@@ -604,17 +617,21 @@ fn Look.rests(look: Look, pass: u64) -> bool { look.passes[pass].keep && look.ru
 fn Look.turn(look: Look, into: aion.scene.Into) -> Turn {
     let (first, last) = (look.passes.len(), look.passes.len())
     for i in 0..look.passes.len() {
-        if look.passes[i].into == into { first = std.num.min(first, i) }
+        if fills(look.passes[i], into) { first = std.num.min(first, i) }
     }
     if into is .Picture(k) {
         last = first
-        for i in first..look.passes.len() { if look.passes[i].into == into || look.sees(i, k) { last = i } }
+        for i in first..look.passes.len() { if fills(look.passes[i], into) || look.sees(i, k) { last = i } }
     }
     turn_of(look.passes, first, last)
 }
 
 fn Look.sees(look: Look, pass: u64, picture: u32) -> bool {
     look.brushes.any({ brush => brush.pass == pass && brush.art.any({ piece => piece.from == .Picture(picture) }) })
+}
+
+fn fills(pass: aion.scene.Pass, into: aion.scene.Into) -> bool {
+    pass.into == into || (into is .Picture(k) && pass.depths == .Some(k))
 }
 
 fn turn_of(passes: Vec<aion.scene.Pass>, first: u64, last: u64) -> Turn {
@@ -668,19 +685,23 @@ fn Look.resize(mut look: Look, mut gpu: Gpu, size: (u32, u32), target: Canvas) n
 
 fn Look.unroll(mut look: Look, mut gpu: Gpu, screen: (u32, u32)) needs { Live } fails { aion.vk.Refused, Error } {
     for i in 0..look.passes.len() {
-        let .Picture(k) = look.passes[i].into else { continue }
-        let (at, plan) = (k.to_u64(), look.plans[k.to_u64()])
-        let held = look.pictures.view_linear()[at].size
-        if look.rests(i) && held != (0, 0) { continue }
-        let size: (u32, u32) = if look.rests(i) { (1, 1) } else { plan.size.on(screen) }
-        if size == held { continue }
-        look.hung = false
-        let (make, turn) = (gpu.picture(native(plan.format)), look.turn(.Picture(k)))
-        look.pictures[at].fit(gpu, size, if plan.smaller > 0 { shrinking(make, size, plan.smaller) } else { make }, mut look.rooms, turn)?
-        let plate = look.pictures.view_linear()[at]
-        if plate.levels > 1 { let _ = gpu.record_once(look.halvings[at])?.shrink(plate.image.raw, span(size), plate.levels).finish()? }
+        if look.passes[i].depths is .Some(k) { look.stretch(mut gpu, k, look.settles[i], screen)? }
+        if look.passes[i].into is .Picture(k) { look.stretch(mut gpu, k, !look.rests(i), screen)? }
     }
     look.lent = look.rooms.before.at + look.rooms.after.at > 0
+}
+
+fn Look.stretch(mut look: Look, mut gpu: Gpu, picture: u32, used: bool, screen: (u32, u32)) needs { Live } fails { aion.vk.Refused, Error } {
+    let (at, plan) = (picture.to_u64(), look.plans[picture.to_u64()])
+    let held = look.pictures.view_linear()[at].size
+    if !used && held != (0, 0) { return }
+    let size: (u32, u32) = if used { plan.size.on(screen) } else { (1, 1) }
+    if size == held { return }
+    look.hung = false
+    let (make, turn) = (gpu.picture(native(plan.format)), look.turn(.Picture(picture)))
+    look.pictures[at].fit(gpu, size, if plan.smaller > 0 { shrinking(make, size, plan.smaller) } else { make }, mut look.rooms, turn)?
+    let plate = look.pictures.view_linear()[at]
+    if plate.levels > 1 { let _ = gpu.record_once(look.halvings[at])?.shrink(plate.image.raw, span(size), plate.levels).finish()? }
 }
 
 fn Look.hang(mut look: Look, mut gpu: Gpu, images: Vec<Image>) needs { Live } {
@@ -826,7 +847,15 @@ fn Look.draw(
             if !pass.smooth && depths.lodges() { work.take(raw, face(DEPTH), DEPTH_USE) } else {
                 work.barrier(raw, face(DEPTH), if pass.smooth && smoothed { REUSED_DEPTH } else { FRESH }, DEPTH_USE)
             }
-            floor = aion.vk.RenderingAttachmentInfo.place([ground(view, far)], mut gpu.stack)
+            let bed = ground(view, far)
+            if look.settles[i] && pass.depths is .Some(k) {
+                let kept = look.pictures.view_linear()[k.to_u64()].image
+                work.barrier(kept.raw, face(DEPTH), FRESH, SETTLED)
+                bed.resolve_mode = aion.vk.ResolveModeFlags.SAMPLE_ZERO
+                bed.resolve_image_view = kept.view
+                bed.resolve_image_layout = SETTLED.layout
+            }
+            floor = aion.vk.RenderingAttachmentInfo.place([bed], mut gpu.stack)
         }
         smoothed = smoothed || pass.smooth
         let area = below(extent, 0)
@@ -838,6 +867,9 @@ fn Look.draw(
             look.paint(mut on, shelf, meshes, frame, draw)
         }
         work = on.end()
+        if look.settles[i] && pass.depths is .Some(k) {
+            work.barrier(look.pictures.view_linear()[k.to_u64()].image.raw, face(DEPTH), SETTLED, SAMPLED)
+        }
         if pass.into is .Overlay { look.overlay.seen = true }
         if pass.into is .Picture(k) {
             look.pictures[k.to_u64()].seen = true
