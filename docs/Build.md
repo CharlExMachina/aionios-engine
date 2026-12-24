@@ -4,7 +4,7 @@ A dev build is the one a developer plays: it is labelled and keeps diagnostics s
 
 | Package | Holds | Who depends on it |
 | --- | --- | --- |
-| [aion.build](../pkg/build/kind.blood) | the services `Dev`, `Kind` and `Driver`, and the layers `Kind.Production` and `Driver.Off` | engine and game libraries, production entries |
+| [aion.build](../pkg/build/kind.blood) | the services `Dev`, `Kind` and `Driver`, the layers `Kind.Production` and `Driver.Off`, and [whether the program has threads](Game.md) | engine and game libraries, production entries |
 | [aion.build.debug](../pkg/build-debug/debug.blood) | the only layer for `Dev`, the layer `Kind.Debug` and the [last-run store](#last-run) | dev entries and tests, nothing else |
 | [aion.build.scan](../pkg/build-scan/scan.blood) | the [artifact scan](#check-c12) | `aion-check` and the packaging tools |
 
