@@ -1,13 +1,13 @@
 # World
 
-[aion.world](../pkg/world/world.blood) is the standard look of a game with models. A game says which models stand where and where the camera is. It gets a sun, soft shadows, light from the sky, metal and rough materials, fog, glow, smooth edges and the right brightness for a normal and a bright display. It names no pass, no texture format, no buffer and no system.
+[aion.world](../pkg/world/world.blood) is the standard look of a game with models. A game says which models stand where and where the camera is. It gets a sun, soft shadows, light from the sky, shade in corners, metal and rough materials, fog, glow, smooth edges and the right brightness for a normal and a bright display. It names no pass, no texture format, no buffer and no system.
 
 A game that does not list `aion.world` holds none of its code and none of its shaders.
 
 | System | Draws it |
 | --- | --- |
 | macOS, Linux | Yes |
-| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. It draws far models in their full shape. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and slow |
+| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. The [thinner forms](WebPlayer.md#a-page) of far models join in a moment after the first picture. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and [simpler](#on-a-slow-chip) |
 
 ## Three steps
 
@@ -57,12 +57,13 @@ world.draw(TOY, aion.world.at([0.0, 0.5, 0.0]))
 world.hour = 19.5
 ```
 
-**Gold and a light that glows**, 3 lines more.
+**Gold and a lamp**, 4 lines more. The ball with `glow` is the bulb you see, and `lamp` is the light that falls on everything around it.
 
 ```blood
 world.glow = 2.0
 world.draw(GOLD, aion.world.standing([1.5, 0.5, 0.0], 1.0, 0.0, [255, 200, 120, 255]))
-world.draw(BULB, aion.world.at([-1.5, 0.5, 0.0]))
+world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110, 255]))
+world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
 ```
 
 **A walk in the fog**, 4 lines.
@@ -102,35 +103,87 @@ for i in 0..balls.len() {
 
 ## Wishes
 
-Each but the last three is a field of the world. Set it once or in every picture.
+Each is a field of the world, but for the calls at the end. Set a field once or in every picture.
 
-| Field | Says | Without a word |
+| Wish | Says | Without a word |
 | --- | --- | --- |
 | `hour` | The time of day from 0 to 24. It moves the sun and sets the colours of the sky and the brightness of the picture. At night the moon shines | 10 |
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
 | `fog` | How thick the air is. 0 is none | 1, a little haze far away |
 | `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
+| `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
+| `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
+| `warmth` | 1 makes the picture warmer, -1 colder | 0 |
+| `vivid` | The strength of the colours. 0 is black and white | 1 |
+| `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
+| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
 
 ## Forms
 
-A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The last byte of a vertex colour says which kind the vertex has, and 255 is the first. `ball`, `block` and `floor` make the simplest shapes.
+A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The picture holds sRGB colours, as PNG, JPEG and WebP files do, and the colours of the vertices multiply it. The last byte of a vertex colour says which kind the vertex has, and 255 is the first. `ball`, `block` and `floor` make the simplest shapes.
 
 | `Stuff` | Says | Without a word |
 | --- | --- | --- |
 | `rough` | 0 is a mirror, 1 is chalk | 0.7 |
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
-| `glow` | How much light it gives off, in its own colour. It lights nothing else | 0 |
+| `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a leaf, to show and cast with both sides.
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
 Draw each model of a form at the same position among the models of that form in every picture. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again. The forms themselves may come in any order and take turns: the world joins all models of a form into one list, so ten thousand models that alternate between 20 forms cost what they cost form by form.
+
+## Corners that change
+
+Cloth, a rope, a face: a form with `live` set lets the game move its corners while it plays.
+
+```blood
+form.live = true
+```
+
+```blood
+world.reshape(FLAG, 0, 400) { mut corners => wave(t, mut corners) }
+world.draw(FLAG, place)
+```
+
+`reshape(form, start, count)` lends the function `count` corners from `start` on, as the game left them. What it writes there holds until the next change, so a game changes only what moves, and several times in a picture if it likes. The number of corners and the triangles stay as they are. Every model of the form takes the new shape, with its shadow, in the same picture. Two flags that wave in their own ways are two forms.
+
+- A form that changes counts as moving. Once its corners hold still for 60 pictures, it stands again.
+- A form with a [skin](#figures) can change too: the joints then bend the corners as they are now. Change them before the first `pose` of the picture. A live form takes no [clips](#clips).
+- The world measures a form anew when all its corners change at once. A change of some corners lets the measure grow, and never shrink. A form that reaches far for a moment is therefore drawn and cast also where it would not have to be, until all of its corners change.
+- No thinner versions are made of a live form, and it hides nothing behind it.
+
+The world keeps its own copy of the corners, 36 bytes for each, and 20 bytes more for each corner with a skin. A form without `live` pays nothing for any of this.
+
+## A shader of your own
+
+A form can bring its own shader for its surface. The world still gives it the sun, the shadows, the sky, the lamps, the fog and its place in the picture.
+
+```blood
+let form = aion.world.ball(aion.world.Stuff {})
+form.shader = "fox.fur"
+```
+
+The name is the namespace of a [shader file](Shaders.md) in a folder that the project lists under [`look.shaders`](Game.md#a-look-of-the-games-own). The file holds one function, `lit_fragment`. This one gives a surface its own colour and roughness and lets it glow at its edge:
+
+```blood
+namespace fox.fur
+
+pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> simd<f32, 4> {
+    let p = aion.world.light.skin(v, room)
+    let s = aion.world.light.surface(shade.xyz(p.normal), shade.xyz(p.view), shade.xyz(p.color), 0.8, 0.0, p.bend)
+    let edge = (1.0 - s.facing).pow(3.0)
+    aion.world.light.finished(p, s, shade.xyz(p.color) * edge, room)
+}
+```
+
+`skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 22 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`.
 
 ## Figures
 
@@ -179,7 +232,7 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
-On [the Linux computer](Vulkan.md#measurement) the card takes 1.16 ms for 1,000 figures with a new pose in every picture, 5.9 ms for 10,000, and 0.58 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
 A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So the look-up stands a little off the surface, by an amount that follows its roundness: far off a boulder and close to an arm. A body therefore shows neither its sides nor gaps in the shadow that its own arm casts on it.
 
@@ -189,23 +242,44 @@ So a town that stands still costs nothing in its shadows, and a game pays for wh
 
 The library draws a far model with fewer triangles, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form while the game plays. The first pictures draw every triangle, and the thinner versions join in when all are ready. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
 
-A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles and a [form with a skin](#figures) stay as they are.
+A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles, a [form with a skin](#figures) and one [whose corners change](#corners-that-change) stay as they are.
 
 A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
 
+## On a slow chip
+
+`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a computer without a graphics chip and for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
+
+- Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
+- The 8 nearest lamps in view shine, and no others.
+- A shadow has a hard edge, because a pixel reads its map once and not nine times.
+- The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
+
 ## What it costs
 
-Measured on an M4 Max at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display.
+Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display. The numbers are those of an M4 Max. The Radeon RX 7900 XTX is the one in [the Linux computer](Vulkan.md#measurement).
 
 | | |
 | --- | --- |
-| Graphics time at full clock | 0.67 ms from above and 0.55 ms in a street. In full shape it is 1.13 and 0.88 ms |
-| Processor time | 0.14 to 0.15 ms |
-| Pictures and shadow maps | 82 MiB (computed from their sizes). Without `glow` 4 MiB less, and 18 MiB less until something moves |
-| Later first picture | 3 to 5 ms. The thinner versions of the town join in 0.45 s after it |
+| Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.06 ms |
+| Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
+| Processor time | 0.14 to 0.17 ms |
+| Pictures and shadow maps | 114 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 5 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
-About a quarter of the time goes into the triangles. The 1,000 models that move cost about 10 %, and so does the glow.
+These effects have a part in the graphics time:
+
+| | M4 Max | Radeon RX 7900 XTX |
+| --- | --- | --- |
+| `glow` | 0.11 ms | 0.03 ms |
+| `contact` | 0.15 ms | 0.10 ms |
+| `blur` | 0.21 ms | 0.16 ms |
+| 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
+| 1,000 models that move | 0.06 ms | 0.05 ms |
+| `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
+
+What is off costs no time and no memory.
 
 ## How right it is
 
@@ -213,10 +287,14 @@ About a quarter of the time goes into the triangles. The 1,000 models that move 
 
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
+The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 30 % too bright.
+
 ## Known limits
 
-- No lamps, no shade in corners. A form that glows does not light its neighbours.
-- Light from the sky does not know what hides the sky, so the ground under a table is too bright.
+- Lamps cast no shadows, so they also light what stands behind a wall.
+- The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
+- Light does not take on the colour of the walls that it comes from.
+- Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
-- Where the sun only grazes a round surface, the edge of a shadow shows small steps.
+- With `blur`, a lamp out of focus becomes a bright disc, and the edge of a large disc shows small steps.

@@ -64,7 +64,7 @@ The passes that clear and fill textures wait in one encoder and go to the GPU ah
 
 `Gpu.encode` opens an encoder, runs its body and submits the work. When the body fails, the encoder is discarded and nothing reaches the GPU. `Gpu.encoder`, `Gpu.submit` and `Gpu.discard` are the same steps apart. An encoder that is neither submitted nor discarded does not compile.
 
-`Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve the samples into a single-sample texture of the same size and format. With `relief`, the nearest of their depths goes into a 32-bit relief. With `reversed`, the depth starts at 0 and a greater depth is nearer, which keeps far distances exact.
+`Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve the samples into a single-sample texture of the same size and format. With `relief`, the first of their depths goes into a 32-bit relief. A pass with one sample draws its depths straight into the relief. With `reversed`, the depth starts at 0 and a greater depth is nearer, which keeps far distances exact.
 
 `Encoder.shrink` fills every smaller level of a drawn picture from the one above it. Each texel is the mean of the texels it covers. `Gpu.shrinker` makes the pipeline for one format, and `Texture.steps` names the levels of one picture. Make both once and keep them.
 
@@ -232,6 +232,8 @@ AppKit reports modifier keys only as `flagsChanged` events carrying the changed 
 `Gpu.present_pass` builds the final output transform. The scene is relative linear Rec.709 light where 1.0 is reference white, in an RGBA16Float texture of the drawable's size. An optional sRGB-encoded overlay of the same size, with straight or premultiplied alpha (`aion.present.Overlay`), is composited in linear light. Without an overlay the scene reaches the display unchanged. The shader tests each channel's exponent bits and maps NaN and both infinities to 0, so neither reaches the display. Negative light is a colour outside Rec.709. The extended signal keeps it, and sRGB codes end at 0.
 
 For `Signal.Standard` the pass writes sRGB codes. For `Signal.Extended` it writes extended linear sRGB with the shared-gain shoulder from `aion.color` up to the negotiated peak. The shader is written in Blood and belongs to `aion.shaders`. `PresentPass.draw` draws into a drawable or any single-sample texture of the output format, and refuses a scene or overlay whose size differs from the target's. `PresentPass.configure` changes the signal and the overlay when the display is negotiated again. `Gpu.read` copies a single-sample texture back to the CPU and blocks. It is for offline capture and verification, never the interactive loop.
+
+[FXAA](Game.md#smooth-edges) takes the place of this pass in the player. [smooth.blood](../pkg/player-metal/smooth.blood) draws the scene with one sample, writes the codes of the screen into a picture of 4 bytes a pixel, or 8 on a bright display, and smooths them onto the drawable in the same pass that lays the overlay over them.
 
 ## Timing
 

@@ -126,6 +126,20 @@ In Chromium on the same Mac the page draws these birds at 265 pictures a second 
 
 A scene with a [look](Look.md) draws its models with paints of its own and takes no movers.
 
+### Hidden back faces
+
+A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+
+A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
+
+- A closed mesh, such as a stone or a house, needs no word. On a graphics chip its picture stays the same to the last bit, as long as the camera is not inside it. Where the processor draws, a sliver of a back face can show through at an outline. Hiding it brings those pixels nearer to the picture of a chip.
+- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
+- A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
+
+The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it. [The solids](../pkg/scene-sample/solids.blood) are the sample that macOS, Linux and the browser are held to.
+
+[A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
+
 ## Scenes and runs
 
 ```blood
@@ -346,13 +360,24 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 
 In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
-A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions while the game plays. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work uses nothing but exact arithmetic, so each system gets the same versions.
+A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up to four thinner versions while the game plays. [`aion.thin`](../pkg/thin/thin.blood) joins neighbouring corners, always the pair that changes the shape least, and keeps outlines, the seams of a picture, hard edges and the borders between kinds of stuff. A mesh of more than 16,384 triangles is first cut into parts that share their borders in every version. The work uses nothing but exact arithmetic, so each system gets the same versions. Triangles are neighbours when their corners have the same position to the last bit. A round form must therefore end with the numbers it began with: `sin` of a full turn is not exactly 0, and the thinner versions would tear open there.
 
-The first picture draws every triangle and waits for none of this. Once it is on the screen, one core makes the versions and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle.
+The first picture draws every triangle and waits for none of this. Once it is on the screen, one core makes the versions and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle. A browser makes the versions [beside the page](WebPlayer.md#a-page), for games that use `aion.world`.
 
 ### What a window does each turn
 
 A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.
+
+### Play on a slow computer
+
+A game whose pictures take longer than 150 ms plays slowly, on every platform. Each picture moves it by at most 150 ms, and [the time left over is dropped](Session.md#slow-pictures). It does not stop, and no key is lost. Only a gap of more than 30 seconds, as when the computer slept, stops it with `Play interrupted` until the player presses a key.
+
+A game notices little of this:
+
+- Every step is as long as ever and none is skipped. Whatever a game counts in steps, such as a race clock, runs as slowly as the picture.
+- A press and a release within one slow picture reach the same step, in their order. A game that looks only at the keys that are down after a step misses such a tap, so it should act on the press.
+- Sound stays with the picture. In a window it is made from the steps, so it falls silent between two slow pictures and goes on with the next one. In a browser each tone starts with its step and then plays at its own speed.
+- A recording holds the steps and their commands and nothing of the pace, so it plays back at full speed with the same result.
 
 ### Typed text
 
