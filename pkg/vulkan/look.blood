@@ -353,7 +353,7 @@ fn fits(look: aion.scene.Look, slots: Vec<u64>, bounds: Vec<Bound>) fails { Erro
     }
 }
 
-fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint) -> Raster {
+fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint, samples: u32) -> Raster {
     let (inputs, attributes) = standing_inputs(paint)
     for k in 0..paint.lanes.len() {
         let stream = look.streams[paint.lanes[k].stream.to_u64()]
@@ -373,7 +373,7 @@ fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint) -> Raster {
         topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
         depth: if !pass.depth { .Absent } else if paint.depth { .Tested(nearer) } else { .Attached }
         blend: if paint.blend { .Premultiplied } else { .Off }
-        samples: if pass.smooth { SAMPLES } else { aion.vk.SampleCountFlags.COUNT_1 }
+        samples: if pass.smooth { grid(samples) } else { aion.vk.SampleCountFlags.COUNT_1 }
         format: match pass.into { .Screen => COLOR_FORMAT, .Overlay => PRINT.format, .Picture(i) => native(look.pictures[i.to_u64()].format) }
         cull: if !paint.cull_back { .Neither } else if paint.body.is_some() { .Asked } else { .Back }
     }
@@ -422,6 +422,7 @@ fn Look.new(
     move laid: Laid,
     meshes: Vec<Drawn>,
     textures: u64,
+    samples: u32,
     mut recipes: Vec<Recipe>,
 ) -> Look needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
     let suits: Vec<Suit> = []
@@ -482,7 +483,7 @@ fn Look.new(
             layout: layout.raw
             vertex: std.mem.replace(mut suits[i].vertex, [])
             fragment: std.mem.replace(mut suits[i].fragment, [])
-            raster: Raster.of(look, paint)
+            raster: Raster.of(look, paint, samples)
         })
         pipelines.push_linear(layout.blank())
         let rows: Vec<Rows> = []
@@ -531,7 +532,7 @@ fn Look.new(
         live
         ink
         plans: look.pictures.clone()
-        passes: look.passes.clone()
+        passes: look.sampled(samples)
         brushes
         skins
         runs: []
@@ -708,7 +709,7 @@ fn Look.resize(mut look: Look, mut gpu: Gpu, size: (u32, u32), target: Canvas) n
     }
     for i in 0..look.passes.len() {
         let pass = look.passes[i]
-        if !pass.depth || pass.smooth || look.casts(pass) { continue }
+        if !pass.depth || pass.smooth || pass.depths.is_some() || look.casts(pass) { continue }
         let side = if pass.into is .Picture(k) { look.plans[k.to_u64()].size.on(size) } else { size }
         let turn = turn_of(look.passes, i, i)
         look.depths[i].fit(gpu, side, Make { format: DEPTH, usage: DEPTH_ONLY }, mut rooms, turn)?
@@ -723,7 +724,7 @@ fn Look.resize(mut look: Look, mut gpu: Gpu, size: (u32, u32), target: Canvas) n
 
 fn Look.unroll(mut look: Look, mut gpu: Gpu, screen: (u32, u32)) needs { Live } fails { aion.vk.Refused, Error } {
     for i in 0..look.passes.len() {
-        if look.passes[i].depths is .Some(k) { look.stretch(mut gpu, k, look.settles[i], screen)? }
+        if look.passes[i].depths is .Some(k) { look.stretch(mut gpu, k, look.settles[i] || !look.passes[i].smooth, screen)? }
         if look.passes[i].into is .Picture(k) { look.stretch(mut gpu, k, !look.rests(i), screen)? }
     }
     look.lent = look.rooms.before.at + look.rooms.after.at > 0
@@ -879,17 +880,19 @@ fn Look.draw(
             light = aion.vk.RenderingAttachmentInfo.place([lit(pass, view, target)], mut gpu.stack)
         }
         if pass.depth && !casts {
-            let depths = look.depths.view_linear()[i].image
-            let (raw, view) = if pass.smooth { (target.depth.raw, target.depth.view) } else { (depths.raw, depths.view) }
-            if !pass.smooth && depths.lodges() { work.take(raw, face(DEPTH), DEPTH_USE) } else {
+            let own = look.depths.view_linear()[i].image
+            let kept = (own.raw, own.view)
+            if pass.depths is .Some(k) { kept = look.held(k) }
+            let (raw, view) = if pass.smooth { (target.depth.raw, target.depth.view) } else { kept }
+            if !pass.smooth && own.lodges() { work.take(raw, face(DEPTH), DEPTH_USE) } else {
                 work.barrier(raw, face(DEPTH), if pass.smooth && smoothed { REUSED_DEPTH } else { FRESH }, DEPTH_USE)
             }
             let bed = ground(view, far)
-            if look.settles[i] && pass.depths is .Some(k) {
-                let kept = look.pictures.view_linear()[k.to_u64()].image
-                work.barrier(kept.raw, face(DEPTH), FRESH, SETTLED)
+            if look.settles[i] && !pass.smooth { bed.store_op = aion.vk.AttachmentStoreOp.STORE }
+            if look.settles[i] && pass.smooth {
+                work.barrier(kept.0, face(DEPTH), FRESH, SETTLED)
                 bed.resolve_mode = aion.vk.ResolveModeFlags.SAMPLE_ZERO
-                bed.resolve_image_view = kept.view
+                bed.resolve_image_view = kept.1
                 bed.resolve_image_layout = SETTLED.layout
             }
             floor = aion.vk.RenderingAttachmentInfo.place([bed], mut gpu.stack)
@@ -905,7 +908,7 @@ fn Look.draw(
         }
         work = on.end()
         if look.settles[i] && pass.depths is .Some(k) {
-            work.barrier(look.pictures.view_linear()[k.to_u64()].image.raw, face(DEPTH), SETTLED, SAMPLED)
+            work.barrier(look.held(k).0, face(DEPTH), if pass.smooth { SETTLED } else { DEPTH_USE }, SAMPLED)
         }
         if pass.into is .Overlay { look.overlay.seen = true }
         if pass.into is .Picture(k) {
@@ -994,21 +997,13 @@ fn crowded(part: aion.scene.Part) -> Option<(u64, u64)> {
 fn face(format: aion.vk.Format) -> aion.vk.ImageSubresourceRange { mips(aspect(format), 0, 1) }
 
 fn lit(pass: aion.scene.Pass, view: aion.vk.ImageView, target: Canvas) -> aion.vk.RenderingAttachmentInfo {
-    let light = aion.vk.RenderingAttachmentInfo {
+    if pass.smooth { return target.light(view, pass.clear) }
+    aion.vk.RenderingAttachmentInfo {
         image_view: view
         image_layout: COLOR.layout
         load_op: aion.vk.AttachmentLoadOp.CLEAR
         store_op: aion.vk.AttachmentStoreOp.STORE
         clear_value: clear_to(pass.clear)
-    }
-    if !pass.smooth { return light }
-    aion.vk.RenderingAttachmentInfo {
-        image_view: target.color.view
-        resolve_mode: aion.vk.ResolveModeFlags.AVERAGE
-        resolve_image_view: view
-        resolve_image_layout: COLOR.layout
-        store_op: aion.vk.AttachmentStoreOp.DONT_CARE
-        ..light
     }
 }
 
@@ -1034,6 +1029,11 @@ fn Look.target(look: Look, target: Canvas, into: aion.scene.Into) -> (aion.vk.Im
         .Overlay => look.overlay.held(),
         .Picture(i) => look.pictures.view_linear()[i.to_u64()].held(),
     }
+}
+
+fn Look.held(look: Look, picture: u32) -> (aion.vk.Image, aion.vk.ImageView) {
+    let image = look.pictures.view_linear()[picture.to_u64()].image
+    (image.raw, image.view)
 }
 
 fn Look.paint(

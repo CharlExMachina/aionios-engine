@@ -48,7 +48,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 ## Textures
 
-`Gpu.texture` makes a private 2D texture from a `Shape` (size, format, mip levels, 1 or 4 samples). Every level starts as transparent black, so an unwritten overlay composites as nothing. Shapes outside 1 to 16384 pixels, other sample counts and more levels than the size allows are refused before Metal sees them.
+`Gpu.texture` makes a private 2D texture from a `Shape` (size, format, mip levels, and 1, 2, 4 or 8 samples). Every level starts as transparent black, so an unwritten overlay composites as nothing. Shapes outside 1 to 16384 pixels, other sample counts and more levels than the size allows are refused before Metal sees them.
 
 `Gpu.upload` makes a private texture from pixels. Its body calls `Upload.rows` until every row of every level is written. A row left unwritten is an error and makes no texture. The rows go straight into one staging buffer, a render pass draws them into the texture, and the staging buffer is freed when that pass completes. A caller can decode an image a few rows at a time and never hold it whole. The pass keeps every number and both infinities of a half-float texture. A NaN arrives as a NaN, but its payload may change. `Gpu.upload_halved` takes only the rows of level 0 and draws each smaller level from the one above it, as the average of four texels rounded to a whole byte. It accepts byte formats whose sides are even at every level or 1. `Texture.as_mask` turns an `R8Unorm` texture into one that samples as white with its red texel as alpha.
 
@@ -56,7 +56,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 The passes that clear and fill textures wait in one encoder and go to the GPU ahead of the next submission. No more than 16 MiB of staged pixels wait: past that, they are sent at once. A texture is therefore safe to draw from as soon as it exists, and a program that opens many textures submits them together. `Gpu.flush` sends the waiting passes without a submission. The window player calls it when its window is open, because the driver prepares itself during the first pass, and that then happens while the pictures are still being decoded.
 
-`Gpu.transient` makes a 4x multisampled color target and `Gpu.depth` a depth target. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
+`Gpu.transient` makes a multisampled color target and `Gpu.depth` a depth target. `Gpu.sample_counts` lists the sample counts that the chip draws, and another count is refused with a reason. An M4 Max has 1, 2 and 4. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
 
 `Gpu.relief` makes a depth picture that stays in memory and can be read, with 16 bits or 32 a texel. It starts at depth 0, which is farthest when a greater depth is nearer.
 
@@ -64,7 +64,7 @@ The passes that clear and fill textures wait in one encoder and go to the GPU ah
 
 `Gpu.encode` opens an encoder, runs its body and submits the work. When the body fails, the encoder is discarded and nothing reaches the GPU. `Gpu.encoder`, `Gpu.submit` and `Gpu.discard` are the same steps apart. An encoder that is neither submitted nor discarded does not compile.
 
-`Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve four samples into a single-sample texture of the same size and format. With `relief`, the first of the four depths goes into a 32-bit relief. With `reversed`, the depth starts at 0 and a greater depth is nearer, which keeps far distances exact.
+`Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve the samples into a single-sample texture of the same size and format. With `relief`, the first of their depths goes into a 32-bit relief. A pass with one sample draws its depths straight into the relief. With `reversed`, the depth starts at 0 and a greater depth is nearer, which keeps far distances exact.
 
 `Encoder.shrink` fills every smaller level of a drawn picture from the one above it. Each texel is the mean of the texels it covers. `Gpu.shrinker` makes the pipeline for one format, and `Texture.steps` names the levels of one picture. Make both once and keep them.
 
