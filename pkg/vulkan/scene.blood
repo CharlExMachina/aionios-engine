@@ -58,6 +58,7 @@ linear struct Canvas {
 
 @derive(Copy)
 struct Drawn {
+    store: u64
     vertices: u64
     first: u32
     influences: Option<u64>
@@ -79,6 +80,7 @@ struct Call {
 
 @derive(Copy)
 struct Sweep {
+    store: u64
     texture: u64
     slot: Option<u32>
     groups: aion.scene.Span
@@ -96,9 +98,8 @@ linear struct Pipelines {
 linear struct Scene {
     geometry: aion.scene.Geometry
     meshes: Vec<Drawn>
-    corners: u64
     sweeps: Vec<Sweep>
-    store: Store
+    stores: Vec<Store>
     poses: Vec<Mapped>
     sprites: Mapped
     places: Mapped
@@ -384,13 +385,12 @@ fn Pipelines.release(move pipelines: Pipelines, gpu: Gpu) needs { Live } {
 
 struct Plan {
     meshes: Vec<Drawn>
-    corners: u64
     geometry: u64
     laid: Option<Laid>
 }
 
 fn Plan.new(assets: aion.scene.Assets, limits: Limits) -> Plan fails { Error } {
-    let plan = Plan { meshes: [], corners: 0, geometry: 0, laid: .None }
+    let plan = Plan { meshes: [], geometry: 0, laid: .None }
     for i in 0..assets.textures.len() {
         let (width, height) = aion.scene.texture.measure(i, assets.textures[i]) catch { problem => fail Error.asset(problem) }
         if std.num.max(width, height) > limits.side { fail Error.Asset("Texture $i exceeds the device image limit") }
@@ -398,29 +398,36 @@ fn Plan.new(assets: aion.scene.Assets, limits: Limits) -> Plan fails { Error } {
     if assets.mask is .Some(mask) {
         if mask.side > limits.side { fail Error.Asset("The text texture exceeds the device image limit") }
     }
-    let influences: Vec<Option<u64>> = [if mesh.skin is .Some(skin) { .Some(plan.take(skin.influences.len * INFLUENCE_BYTES)) } else { .None } for mesh in assets.meshes]
-    plan.corners = plan.geometry
-    let vertices: Vec<u64> = Vec.filled(assets.meshes.len(), 0)
-    for bends in [true, false] {
-        for i in 0..assets.meshes.len() {
-            if influences[i].is_some() == bends { vertices[i] = plan.take(assets.meshes[i].vertices.len * VERTEX_BYTES) }
-        }
-    }
-    for i in 0..assets.meshes.len() {
-        plan.meshes.push(Drawn {
-            vertices: vertices[i]
-            first: ((vertices[i] - plan.corners) / VERTEX_BYTES).to_u32()
-            influences: influences[i]
-            indices: (plan.take(assets.meshes[i].indices.len * 4) / 4).to_u32()
-            count: assets.meshes[i].indices.len.to_u32()
-            texture: match assets.meshes[i].texture { .Some(t) => t.to_u64(), .None => assets.paints() }
-            open: assets.meshes[i].open
-        })
-    }
+    plan.lay(assets.meshes.view_of(), 0, assets.paints())
     if assets.look is .Some(look) { plan.laid = .Some(Laid.new(mut plan, look, assets, limits)?) }
     plan.geometry = std.num.max(plan.geometry, 4)
     plan
 }
+
+fn Plan.lay(mut plan: Plan, meshes: [aion.scene.Mesh], store: u64, blank: u64) {
+    let influences: Vec<Option<u64>> = [if mesh.skin is .Some(skin) { .Some(plan.take(skin.influences.len * INFLUENCE_BYTES)) } else { .None } for mesh in meshes]
+    let corners = plan.geometry
+    let vertices: Vec<u64> = Vec.filled(meshes.len, 0)
+    for bends in [true, false] {
+        for i in 0..meshes.len {
+            if influences[i].is_some() == bends { vertices[i] = plan.take(meshes[i].vertices.len * VERTEX_BYTES) }
+        }
+    }
+    for i in 0..meshes.len {
+        plan.meshes.push(Drawn {
+            store
+            vertices: vertices[i]
+            first: ((vertices[i] - corners) / VERTEX_BYTES).to_u32()
+            influences: influences[i]
+            indices: (plan.take(meshes[i].indices.len * 4) / 4).to_u32()
+            count: meshes[i].indices.len.to_u32()
+            texture: match meshes[i].texture { .Some(t) => t.to_u64(), .None => blank }
+            open: meshes[i].open
+        })
+    }
+}
+
+fn Drawn.corners(mesh: Drawn) -> u64 { mesh.vertices - mesh.first.to_u64() * VERTEX_BYTES }
 
 fn Plan.take(mut plan: Plan, bytes: u64) -> u64 {
     let at = plan.geometry
@@ -436,10 +443,11 @@ fn Gpu.scene(
 ) -> Scene needs { Live, aion.shade.Shaders, std.tasks.Tasks } fails { aion.vk.Refused, Error } {
     let geometry = aion.scene.Geometry.new(assets) catch { problem => fail Error.asset(problem) }
     let plan = Plan.new(assets, gpu.limits)?
-    let loader = gpu.loader()?
+    let loader = Loader.new()
     defer loader.release(gpu)
-    let store = gpu.store(plan.geometry, reaches(gpu.memory))?
-    errdefer store.release(gpu)
+    let stores: Vec<Store> = Vec.new_linear()
+    errdefer release_stores(stores, gpu)
+    stores.push_linear(gpu.store(plan.geometry, reaches(gpu.memory))?)
     let images: Vec<Image> = Vec.new_linear()
     errdefer release_images(images, gpu)
     let pipelines = gpu.pipelines()?
@@ -458,7 +466,7 @@ fn Gpu.scene(
     let device = gpu.device
     scope {
         let compiling = fork { compiled(device, recipes)? }
-        loader.load(mut gpu, runner, store, plan, assets, ready, mut images, mut coarse) catch { problem => {
+        loader.load(mut gpu, stores.view_linear()[0], plan, assets, ready, mut images, mut coarse) catch { problem => {
             if compiling.join() is .Ok(made) { for raw in made { device.destroy_pipeline(raw) } }
             fail problem
         } }
@@ -494,15 +502,14 @@ fn Gpu.scene(
     errdefer numbers.release(gpu)
     if look.len_linear() == 1 {
         look.view_linear()[0].table(mut gpu, numbers)
-        look.view_linear()[0].enlist(mut gpu, store)
+        look.view_linear()[0].enlist(mut gpu, stores.view_linear()[0])
     } else { gpu.bind_list(pose, aion.shaders.scene.BONE, numbers.raw, 0) }
     let reel = gpu.reel()?
     Scene {
         geometry
         meshes: move plan.meshes
-        corners: plan.corners
         sweeps: []
-        store
+        stores
         poses: Vec.new_linear()
         sprites
         places
@@ -519,6 +526,26 @@ fn Gpu.scene(
     }
 }
 
+fn release_stores(move stores: Vec<Store>, gpu: Gpu) needs { Live } { stores.drain_with() { move store => store.release(gpu) } }
+
+fn Scene.extend(mut scene: Scene, mut gpu: Gpu, meshes: [aion.scene.Mesh]) needs { Live } fails { aion.vk.Refused, Error } {
+    let plan = Plan { meshes: [], geometry: 0, laid: .None }
+    plan.lay(meshes, scene.stores.len_linear(), scene.art.len() - 1)
+    let loader = Loader.new()
+    defer loader.release(gpu)
+    let store = gpu.store(std.num.max(plan.geometry, 4), reaches(gpu.memory))?
+    errdefer store.release(gpu)
+    loader.geometry(mut gpu, store, plan.meshes, meshes)?
+    loader.finish(mut gpu)?
+    scene.geometry.extend(meshes) catch { problem => fail Error.asset(problem) }
+    if scene.look.len_linear() == 1 {
+        scene.look[0].skins.wear(plan.meshes)
+        scene.look[0].laid.outline.extend(meshes)
+    }
+    scene.meshes.append_move(plan.meshes)
+    scene.stores.push_linear(store)
+}
+
 fn is_sheet(assets: aion.scene.Assets, image: u64) -> bool {
     image >= assets.textures.len() && image - assets.textures.len() < assets.sheets()
 }
@@ -533,10 +560,10 @@ fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
 }
 
 fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
-    let Scene { store, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
+    let Scene { stores, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
     reel.release(gpu)
     look.drain_with() { move each => each.release(gpu) }
-    store.release(gpu)
+    release_stores(stores, gpu)
     poses.drain_with() { move pose => pose.release(gpu) }
     sprites.release(gpu)
     places.release(gpu)
@@ -552,7 +579,6 @@ fn size(bytes: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(bytes) }
 fn Loader.load(
     mut loader: Loader,
     mut gpu: Gpu,
-    runner: Runner,
     store: Store,
     plan: Plan,
     assets: aion.scene.Assets,
@@ -560,7 +586,8 @@ fn Loader.load(
     mut images: Vec<Image>,
     mut coarse: Vec<(u64, aion.vk.Extent2D)>,
 ) needs { Live } fails { aion.vk.Refused, Error } {
-    loader.geometry(mut gpu, store, plan, assets)?
+    loader.geometry(mut gpu, store, plan.meshes, assets.meshes.view_of())?
+    if assets.look is .Some(look) && plan.laid is .Some(laid) { loader.fill(mut gpu, store, laid, look)? }
     while (aion.scene.texture.next(ready) catch { problem => fail Error.asset(problem) }) is .Some(picture) {
         let paper = gpu.paper(picture, textile(assets, images.len_linear()))
         if picture.levels < paper.levels(picture.size) {
@@ -568,19 +595,19 @@ fn Loader.load(
         }
         images.push_linear(loader.picture(mut gpu, picture, paper, ready)?)
     }
+    images.push_linear(loader.blank(mut gpu)?)
     loader.finish(mut gpu)?
-    images.push_linear(gpu.texture(runner, loader.staging, WHITE, aion.vk.Extent2D { width: 1, height: 1 }, PRINT)?)
 }
 
 fn Loader.geometry(
     mut loader: Loader,
     mut gpu: Gpu,
     store: Store,
-    plan: Plan,
-    assets: aion.scene.Assets,
-) needs { Live } fails { aion.vk.Refused } {
-    for i in 0..assets.meshes.len() {
-        let (mesh, place) = (assets.meshes[i], plan.meshes[i])
+    places: [Drawn],
+    meshes: [aion.scene.Mesh],
+) needs { Live } fails { aion.vk.Refused, Error } {
+    for i in 0..meshes.len {
+        let (mesh, place) = (meshes[i], places[i])
         loader.pour(mut gpu, store, place.vertices, VERTEX_BYTES, mesh.vertices.len()) { to, a, b => {
             let _ = Upload.vertices(to, mesh.vertices[a..b], size((b - a) * VERTEX_BYTES))
         } }?
@@ -591,7 +618,6 @@ fn Loader.geometry(
             } }?
         }
     }
-    if assets.look is .Some(look) && plan.laid is .Some(laid) { loader.fill(mut gpu, store, laid, look)? }
 }
 
 fn Scene.turn(scene: Scene) -> Turn {
@@ -616,9 +642,11 @@ fn Scene.show(
     view: aion.vk.ImageView,
     area: aion.vk.Rect2D,
 ) -> Recording needs { Live } {
-    let shelf = Shelf { still: scene.store.buffer.raw, places: scene.places.raw }
+    let shelf = Shelf { stores: scene.stores.view_linear(), places: scene.places.raw }
     scene.look.view_linear()[0].show(mut gpu, work, shelf, scene.meshes, frame, view, area, scene.shows(frame))
 }
+
+fn Scene.held(scene: Scene, mesh: Drawn) -> aion.vk.Buffer { scene.stores.view_linear()[mesh.store].buffer.raw }
 
 fn Scene.sign(scene: Scene, signal: [u32; 4]) needs { Live } { scene.look.view_linear()[0].sign(scene.numbers, signal) }
 
@@ -657,13 +685,13 @@ fn Scene.order(mut scene: Scene, most: u64) {
     scene.sweeps.clear()
     for i in 0..scene.geometry.groups().len {
         let group = scene.geometry.groups()[i]
-        let texture = scene.meshes[group.mesh.to_u64()].texture
+        let Drawn { store, texture, .. } = scene.meshes[group.mesh.to_u64()]
         let slot: Option<u32> = match group.source { .Pose { slot, .. } => .Some(slot), .Mesh => .None }
         let last = scene.sweeps.len()
-        if last > 0 && slot.is_none() && scene.sweeps[last - 1].slot.is_none() && scene.sweeps[last - 1].texture == texture && scene.sweeps[last - 1].groups.count != most {
+        if last > 0 && slot.is_none() && scene.sweeps[last - 1].slot.is_none() && scene.sweeps[last - 1].store == store && scene.sweeps[last - 1].texture == texture && scene.sweeps[last - 1].groups.count != most {
             scene.sweeps[last - 1].groups.count += 1
         } else {
-            scene.sweeps.push(Sweep { texture, slot, groups: aion.scene.Span { start: i, count: 1 } })
+            scene.sweeps.push(Sweep { store, texture, slot, groups: aion.scene.Span { start: i, count: 1 } })
         }
     }
 }
@@ -714,7 +742,7 @@ fn Scene.dress(
         }
         scene.script.follow(frame)
     }
-    if scene.look[0].pose(mut gpu, scene.store, frame)? { scene.reel.current = false }
+    if scene.look[0].pose(mut gpu, scene.stores.view_linear()[0], frame)? { scene.reel.current = false }
     scene.look.view_linear()[0].tell(frame, scene.numbers)
     scene.look[0].feed(gpu, frame)?
     overlay
@@ -749,7 +777,7 @@ fn Scene.restore(scene: Scene, mut gpu: Gpu, runner: Runner) needs { Live } fail
     for group in scene.geometry.groups() {
         let .Pose { slot, restart: true } = group.source else { continue }
         let mesh = group.mesh.to_u64()
-        work.raw.copy_buffer(scene.store.buffer.raw, scene.poses.view_linear()[slot.to_u64()].raw, [aion.vk.BufferCopy {
+        work.raw.copy_buffer(scene.held(scene.meshes[mesh]), scene.poses.view_linear()[slot.to_u64()].raw, [aion.vk.BufferCopy {
             src_offset: scene.meshes[mesh].vertices
             size: scene.geometry.shapes()[mesh].vertices * VERTEX_BYTES
         }])
@@ -786,7 +814,7 @@ fn Scene.pass(
 ) -> Recording needs { Live } {
     if scene.look.len_linear() == 1 {
         scene.look.view_linear()[0].repaint(work, scene.images, frame)
-        let shelf = Shelf { still: scene.store.buffer.raw, places: scene.places.raw }
+        let shelf = Shelf { stores: scene.stores.view_linear(), places: scene.places.raw }
         work = scene.look[0].draw(mut gpu, work, shelf, scene.meshes, frame, target)
         if scene.shows(frame) { return work }
         if scene.look.view_linear()[0].front.len_linear() == 1 {
@@ -899,21 +927,21 @@ fn Scene.paint(scene: Scene, mut pass: Pass, batches: Vec<aion.scene.Batch>) nee
 
 fn Scene.models(scene: Scene, mut pass: Pass, frame: aion.scene.Frame, lists: bool) needs { Live } {
     if frame.models.len() == 0 { return }
-    let still = scene.store.buffer.raw
     pass.use(scene.pipelines.model)
     pass.numbers(scene.pose, 0)
-    pass.indices(still)
     let models = frame.places().len() * PLACE_BYTES
     let calls = models + frame.models.len() * MODEL_BYTES
     pass.stream(1, scene.places.raw, models)
     for sweep in scene.sweeps {
+        let mesh = scene.meshes[scene.geometry.groups()[sweep.groups.start].mesh.to_u64()]
+        let still = scene.held(mesh)
         pass.show(scene.art[sweep.texture])
+        pass.indices(still)
         if sweep.slot is .Some(slot) {
-            let mesh = scene.geometry.groups()[sweep.groups.start].mesh
             pass.stream(0, scene.poses.view_linear()[slot.to_u64()].raw, 0)
-            pass.stream(2, still, scene.meshes[mesh.to_u64()].influences ?? 0)
+            pass.stream(2, still, mesh.influences ?? 0)
         } else {
-            pass.stream(0, still, scene.corners)
+            pass.stream(0, still, mesh.corners())
             pass.stream(2, still, 0)
         }
         if lists { pass.draw_all(scene.places.raw, calls + sweep.groups.start * CALL_BYTES, sweep.groups.count.to_u32()) } else {
@@ -925,13 +953,13 @@ fn Scene.models(scene: Scene, mut pass: Pass, frame: aion.scene.Frame, lists: bo
 fn Scene.crowds(scene: Scene, mut pass: Pass, frame: aion.scene.Frame) needs { Live } {
     if frame.crowds.is_empty() { return }
     pass.use(scene.pipelines.crowd)
-    pass.indices(scene.store.buffer.raw)
     pass.stream(1, scene.places.raw, 0)
     for crowd in frame.crowds {
         let mesh = scene.meshes[crowd.mesh.to_u64()]
         if mesh.count == 0 { continue }
         pass.show(scene.art[mesh.texture])
-        pass.stream(0, scene.store.buffer.raw, mesh.vertices)
+        pass.stream(0, scene.held(mesh), mesh.vertices)
+        pass.indices(scene.held(mesh))
         pass.draw_crowd(mesh.count, mesh.indices, crowd.places)
     }
 }
