@@ -61,19 +61,25 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | In the look | In Vulkan |
 | --- | --- |
 | A pass | One dynamic rendering. A smooth pass has four samples that live only while it draws, in tile memory where the card has it |
-| A picture | An image of its own, made again when the size of the screen changes |
-| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. The pipelines of a scene compile on every core while its pictures upload |
+| A picture | An image of its own. It is made for the first frame that draws into it, and again when the size of the screen changes its own. Until then one texel stands in for it |
+| A picture that `shrinks` | Each smaller copy is blitted from the one before it, right after the pass |
+| A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour and its pipeline no fragment shader. A sampler that `compares` gives the share of four texels that a depth passes |
+| A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
+| A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
+| A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
+| A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. A paint that shows the texture of the mesh has a set for each such texture. The pipelines of a scene compile on every core while its pictures upload |
 | A block | The first one of at most 128 bytes is push constants. The others lie in one buffer, at offsets that the card's alignment allows. Two draws that name the same block share the bytes |
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Three things are extra:
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Four things are extra:
 
 | Missing | What happens |
 | --- | --- |
 | Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
+| A linear filter for depths of 16 bits | A shadow map is compared one texel at a time, and the edges of shadows show small steps. The report for `SmoothShadows` says so. Mesa's driver for the Raspberry Pi is such a one |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 
@@ -212,6 +218,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
 | Anisotropic filtering that works, and small pictures without compression | [Softer slopes, and a few points that differ between two draws](#looks) |
+| A linear filter for shadow maps | [Small steps in the edges of shadows](#looks) |
 | Timestamps on the graphics queue, development | Frames have no GPU time |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
