@@ -93,7 +93,9 @@ A game can bring its own shadow, glow, fur or metal as a [look](Look.md). The pr
 "look": { "shaders": ["pkg/shaders"], "files": ["art/brush.webp"] }
 ```
 
-`stage` asks whether this system draws it:
+A game without a look names the folders here that hold its [movers](Player.md#models-that-the-chip-moves).
+
+`stage` asks whether this system draws the look:
 
 ```blood
 let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.webp")?) } else { .None }
@@ -235,7 +237,7 @@ It is not part of `blood test`, because it builds. Run it after a change to a pl
 BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- swarm FOLDER [CHROMIUM]
 ```
 
-This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 1,000,000 birds [drawn with one call](Player.md#drawing-models), in `FOLDER/game`. It checks the programs of all three systems, packages the game for this computer, records and verifies its demo, and builds the site in `FOLDER/site`. With the path of a headless Chromium it plays the site on the machine's own graphics, on a plain and on a bright display. It waits for 100,000 birds, presses the key for fewer until the page shows another number, and saves a picture. `aionios run` in `FOLDER/game` opens the flock in a window.
+This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 2,000,000 birds [that the graphics chip moves](Player.md#models-that-the-chip-moves), in `FOLDER/game`. It checks the programs of all three systems, packages the game for this computer, records and verifies its demo, and builds the site in `FOLDER/site`. With the path of a headless Chromium it plays the site on the machine's own graphics, on a plain and on a bright display. It waits for 100,000 birds, presses the key for fewer until the page shows another number, and saves a picture. `aionios run` in `FOLDER/game` opens the flock in a window.
 
 ## Try the marble
 
