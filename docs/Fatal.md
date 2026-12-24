@@ -184,7 +184,7 @@ The price is a second process while the game runs, and a game whose process numb
 
 ### What arms a Linux game
 
-`aion.start.run()` calls `aion.fatal.attend`, which looks at the starter's standard error and at whether the session has windows, which means that `WAYLAND_DISPLAY` or `DISPLAY` is set and not empty.
+`aion.starter.run()` calls `aion.fatal.attend`, which looks at the starter's standard error and at whether the session has windows, which means that `WAYLAND_DISPLAY` or `DISPLAY` is set and not empty.
 
 | Standard error | Windows | Log | Message | Standard error of the game |
 | --- | --- | --- | --- | --- |
