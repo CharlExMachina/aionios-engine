@@ -306,7 +306,7 @@ The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
 | The look and the renderer on the processor | 0.10 ms | 0.12 ms | 0.07 ms | 0.10 ms |
 | Pictures each second | 1,289 | 1,254 | 1,369 | 1,321 |
 
-[What it costs](World.md#what-it-costs) has the part of each effect. The game holds 323 MiB of the card's memory. 33 MiB of it are for `contact`, 6 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
+[What it costs](World.md#what-it-costs) has the part of each effect. The game holds 331 MiB of the card's memory. 33 MiB of it are for `contact`, 5 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
 
 [Figures](World.md#figures) on the same card, in the light of the standard look with shadows and without `contact`, which adds 0.07 ms to the empty floor, 0.10 ms to 1,000 figures and 0.18 ms to 10,000. Each of the 1,000 has 4,988 triangles and 40 joints, and all of them stand on an empty floor. The camera sees 909. The time in which the game makes the poses is not in the numbers.
 
