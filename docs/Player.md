@@ -196,7 +196,8 @@ A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbco
 2. It reads from the game's file which libraries the game needs and which names it takes from them, and leaves out the ones that belong to the C library. There is no list to keep in step: a game without sound never asks for ALSA, and a tool without a window never asks for Wayland.
 3. It opens each library and looks up each name, as the system will. It calls nothing that it finds.
 4. It sets `MALLOC_MMAP_THRESHOLD_` to 1048576, unless the environment already holds it. See [Freed memory on Linux](#freed-memory-on-linux).
-5. It becomes the game, with the same arguments byte for byte and the rest of the environment as it was. A starter that did not stay has the same process ID as the game. A starter that stays passes requests to end on to the game, and ends as the game does: with its exit code or by the same signal.
+5. It sets `BLOOD_THREADS` to the number of cores that the game may use, unless the environment already holds it. See [Workers on Linux](#workers-on-linux).
+6. It becomes the game, with the same arguments byte for byte and the rest of the environment as it was. A starter that did not stay has the same process ID as the game. A starter that stays passes requests to end on to the game, and ends as the game does: with its exit code or by the same signal.
 
 When a library is missing or too old it names it on standard error, with the system's reason and the package to install on Arch Linux, on Debian and Ubuntu and on Fedora, and exits with 1. When the game's file is missing, damaged or not executable it says that the installation is incomplete and names the file.
 
@@ -225,6 +226,21 @@ let layout = aion.start.Layout.of("$stage/usr", "whisker-crackers")
 The game also works when it is started directly. Then the system's own message is all there is for a missing library, and nobody tells how it ended. A game cannot carry a library in a folder of its own: the starter looks only where the system looks.
 
 `blood test pkg/start pkg/starter` runs copies of [built programs](Fatal.md#helper-programs) in a scratch folder. An empty file in front of a library hides it, and the C library under another name stands in for one that is too old. These runs have no `WAYLAND_DISPLAY` and no `DISPLAY`, so a failed start opens nothing on the desktop of the person who runs the tests. The choice of the window has tests with stand-ins for the three tools. A test also requires the install advice for every library that an engine package links on Linux.
+
+#### Workers on Linux
+
+Work that is split over the cores, such as reading the pictures of a scene, runs on the workers of `PoolTasks`. Blood starts one for each processor that the system lists, and a core that runs two threads is listed twice. The second worker of a core adds little speed, because both share the core's arithmetic and caches, and it costs as much memory as the first.
+
+[The starter counts cores](../pkg/start/cores.blood). It takes the processors that the program may use from `/proc/self/status` and counts those that share a core once, by their `thread_siblings_list` in `/sys/devices/system/cpu`. When the system does not tell, the variable stays unset. Blood reads it when the first worker starts.
+
+| Whisker Crackers on a Ryzen 9 7950X, 1280 by 720, medians | 32 workers | 16 workers |
+| --- | --- | --- |
+| Start to first picture, empty driver cache, 3 runs | 62.1 ms | 59.5 ms |
+| Start to first picture, full driver cache, 12 runs | 46.9 ms | 45.2 ms |
+| Peak of resident memory, 4 runs | 144.9 MiB | 123.3 MiB |
+| Resident memory four seconds after the start, 4 runs | 91.3 MiB | 81.1 MiB |
+
+Moving [a crowd](#drawing-models) of a million birds takes 1.49 ms with 32 workers and 1.45 ms with 16.
 
 #### Freed memory on Linux
 
