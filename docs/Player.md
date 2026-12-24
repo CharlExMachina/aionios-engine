@@ -235,12 +235,12 @@ Work that is split over the cores, such as reading the pictures of a scene, runs
 
 | Whisker Crackers on a Ryzen 9 7950X, 1280 by 720, medians | 32 workers | 16 workers |
 | --- | --- | --- |
-| Start to first picture, empty driver cache, 3 runs | 62.1 ms | 59.5 ms |
-| Start to first picture, full driver cache, 12 runs | 46.9 ms | 45.2 ms |
-| Peak of resident memory, 4 runs | 144.9 MiB | 123.3 MiB |
-| Resident memory four seconds after the start, 4 runs | 91.3 MiB | 81.1 MiB |
+| Start to first picture, empty driver cache, 14 runs | 57.7 ms | 55.3 ms |
+| Start to first picture, full driver cache, 14 runs | 41.2 ms | 41.9 ms |
+| Peak of resident memory, 8 runs | 113.6 MiB | 102.5 MiB |
+| Resident memory four seconds after the start, 8 runs | 76.8 MiB | 70.0 MiB |
 
-Moving [a crowd](#drawing-models) of a million birds takes 1.49 ms with 32 workers and 1.45 ms with 16.
+Moving [a crowd](#drawing-models) of a million birds takes 1.49 ms with 32 workers and 1.45 ms with 16. Checking a recording of the game takes 4.4 ms with 32 workers and 4.9 ms with 16.
 
 #### Freed memory on Linux
 
