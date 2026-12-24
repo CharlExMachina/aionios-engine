@@ -142,7 +142,7 @@ These features are answered today:
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
-| `SmoothShadows` | Not offered | Reported | Not offered |
+| `SmoothShadows`, `DrawLists` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
