@@ -60,7 +60,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Encoder.render` opens a pass and closes it when its body returns. A `Pass` names one color target, an optional `Depth` of the same size and sample count, and optional timestamps. `Texture.stored` keeps what the pass drew. `Texture.resolved` and `Transient.resolved` resolve four samples into a single-sample texture of the same size and format.
 
-The body binds a pipeline whose format, sample count and depth match the pass, buffers by element, single-sample color textures and samplers by slot. It can set a viewport with a matching scissor inside the target. It draws triangles, from `Indices` or not. `draw_indexed_part` draws a run of one index buffer, so many objects can share it. A pass remembers what is bound: binding the same pipeline, buffer, texture or sampler again costs a comparison, and a buffer bound at another element changes only its offset. A renderer therefore binds everything a draw needs and leaves the sorting out. Vertex data is fetched by the shaders from buffers, so there are no vertex descriptors. `Encoder.compute` dispatches a kernel over an exact grid of threads in threadgroups the kernel accepts. `Encoder.read` copies a texture into a buffer.
+The body binds a pipeline whose format, sample count and depth match the pass, buffers by element, single-sample color textures and samplers by slot. It can set a viewport with a matching scissor inside the target. It draws triangles, from `Indices` or not. `draw_indexed_part` draws a run of one index buffer, so many objects can share it. A pass remembers what is bound: binding the same pipeline, buffer, texture or sampler again costs a comparison, and a buffer bound at another element changes only its offset. A renderer therefore binds everything a draw needs and leaves the sorting out. Vertex data is fetched by the shaders from buffers, so there are no vertex descriptors. `Encoder.compute` dispatches a kernel over an exact grid of threads in threadgroups the kernel accepts. `Encoder.read` copies a texture into a `Readback` that `Gpu.readback` made for its size and format, and `Readback.take` gives its rows once the work is done. The copy is a pass that draws into shared memory. It returns every number and both infinities of a half-float texture bit for bit. A NaN stays a NaN, but its payload may change.
 
 A slot number is a type with a range, `Slot` below 31 and `SamplerSlot` below 16, so a literal outside the range does not compile. Every draw and dispatch is checked before Metal sees it. A pipeline is bound, and every buffer, texture and sampler slot its functions use is bound. Each bound buffer offset is a multiple of the slot's alignment. The bytes from the offset to the end of the buffer hold the slot's element, or for a stream one element per vertex, instance or grid thread. An indexed draw counts the vertices its indices were checked against.
 
@@ -72,12 +72,11 @@ A frame that writes buffers, draws and dispatches allocates no heap memory. A te
 
 ## Memory
 
-A Metal process pays for the driver before it pays for the game. On an Apple M4 Max with macOS 27.2, the first completed render pass adds about 228 MiB to the process's footprint, whatever its size. The first blit or compute dispatch adds about 160 MiB more. The process cannot free either while it keeps drawing.
+A Metal process pays for the driver before it pays for the game. On an Apple M4 Max with macOS 27.2, the first completed render pass adds about 228 MiB to the process's footprint, whatever its size. The first blit or compute dispatch would add about 160 MiB more, so the engine draws in place of every blit. The process cannot free either while it keeps drawing.
 
 The rest is up to the game:
 
 - Draw with `transient` and `depth` targets. At 3456 by 2234, a stored 4x half-float target costs about 250 MB. A transient one costs nothing.
-- Upload with `Gpu.upload` and `Buffer.write`. Neither uses the blit engine. `Encoder.read` does, so keep it out of play.
 - Dispatch compute only when it saves more than the memory it costs.
 
 `aion.metal_measure` runs a frame of that size with a 4096 by 4096 texture. Its peak footprint is about 480 MB, and it is the same after 120 frames as after 3000.
