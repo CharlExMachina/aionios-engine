@@ -67,6 +67,7 @@ A scene with a [look](#looks) is drawn by the game's own shaders into the same i
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
 | A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
+| The figures of a form | One indexed draw as well. An instance brings its place and the number of its first joint. All joints of a frame lie in one storage buffer in the card's memory. Only a look that bends has these two buffers |
 | A paint | One pipeline and one descriptor set with its pictures, both made when the scene opens. A paint that shows the texture of the mesh has a set for each such texture. The pipelines of a scene compile on every core while its pictures upload |
 | A paint with `display` | Drawn straight into the image of the window, by the commands that end a picture. Its pipeline fits the format of that image. A frame with sprites in front draws it into the light of the screen |
 | A block | A place in one buffer, at an offset that the card's alignment allows. Two draws that name the same block share the bytes. A block that the [shader compiler](Shaders.md) made push constants is turned back, so that no number of a frame is part of the [commands](#ownership) |
@@ -283,6 +284,19 @@ The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same c
 | Pictures each second | 1,067 | 1,082 | 1,143 | 1,089 |
 
 The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
+
+[Figures](World.md#figures) on the same card, in the light of the standard look with shadows. Each of the 1,000 has 4,988 triangles, 40 joints and a pose of its own, and all of them stand on an empty floor. The camera sees 909. The time in which the game makes the poses is not in the numbers.
+
+| | Time on the card | The look and the renderer on the processor |
+| --- | --- | --- |
+| The town above | 0.88 ms | 0.07 ms |
+| The town and one figure of 19,952 triangles | 0.89 ms | 0.07 ms |
+| The floor alone | 0.20 ms | 0.01 ms |
+| 1,000 figures that change their pose in every picture | 1.22 ms | 0.28 ms |
+| 1,000 figures that hold their pose | 0.72 ms | 0.24 ms |
+| 1,000 models without joints that move | 1.17 ms | 0.04 ms |
+
+A figure that moves is drawn into up to three shadow maps, so the 1,000 make 18 million triangles in each picture. The points are bent again in each map. That costs 0.05 ms, the difference between figures and models without joints.
 
 ## Tests
 
