@@ -34,7 +34,7 @@ for i in 0..birds.len() {
 }
 ```
 
-`BIRD` is the position of the mesh in `Assets.meshes`. `at` is the place in the scene, `turn` a unit quaternion as `[x, y, z, w]`, `size` the scale and `tint` a color that multiplies the color of each vertex. Every model has its own four values in every picture. Write all of the places: the room still holds what an earlier picture left there. Models off the screen need no place, so a game may ask for less than it has.
+`BIRD` is the position of the mesh in `Assets.meshes`. `at` is the place in the scene, `turn` a unit quaternion as `[x, y, z, w]`, `size` the scale and `tint` a color that multiplies the color of each vertex. Every model has its own four values in every picture. `Place.of(matrix, tint)` reads the place, the turn and the size from a matrix that turns and grows a model evenly. Write all of the places: the room still holds what an earlier picture left there. Models off the screen need no place, so a game may ask for less than it has.
 
 Give the mesh of a large crowd a `texture` only when it shows one. The tint of each vertex colors a mesh without one. The pixels of such a crowd read no picture, and its corners hand them only a color and a direction.
 
