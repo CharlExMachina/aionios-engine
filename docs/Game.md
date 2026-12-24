@@ -141,15 +141,35 @@ These features are answered today:
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone or without a graphics chip](WebPlayer.md#fewer-effects-on-a-slow-chip) |
+| [`SmoothEdges`](#smooth-edges) | Yes | Yes | Yes, with a graphics chip |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
 | `SmoothShadows`, `DrawLists` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
-"Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `Readback` and `GpuTimestamps`, which [aionios profile](Profiling.md#games-on-the-engines-player) needs. A development page reports [`GpuTimestamps`](Profiling.md#in-the-browser) too.
+"Yes" means that `.Off` turns the feature off. "Reported" means that the player uses the feature whenever the system has it. The answer says what it found, and `.Off` changes nothing. "Not offered" means that the answer says that the player does not offer the feature, as it does for every feature outside this table. A game that requires such a feature does not start. A development program on Linux also reports `Readback` and `GpuTimestamps`, which [aionios profile](Profiling.md#games-on-the-engines-player) needs. A development page reports [`GpuTimestamps`](Profiling.md#in-the-browser) too.
 
 The three for the keyboard are known when the window first has the keyboard, which is after the start. So a game can prefer them and read the answer, but not require them.
+
+### Smooth edges
+
+Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another number with one line:
+
+```blood
+fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
+```
+
+| `edges` | Samples a pixel | What it gives |
+| --- | --- | --- |
+| `.Off` | 1 | Steps on every edge, and the least work |
+| `.Msaa2` | 2 | One step between the two sides of an edge |
+| `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
+| `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
+
+Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names the number it took, such as `msaa4`, and says why. `wish(.SmoothEdges, .Off)` is the same as `edges(.Off)`, and with `.Required` the game starts only where it gets the number it asked for.
+
+This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of [a look](Look.md), so also [the standard look](World.md). Stills and movies are always drawn with four samples, so they look the same on every computer.
 
 ## What the engine writes
 
