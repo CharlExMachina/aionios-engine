@@ -70,6 +70,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.shade](docs/Shaders.md) | Shaders written in Blood and translated for each GPU |
 | [aion.glyphs](docs/Glyphs.md) | Text shaping and glyph pictures |
 | [aion.settings](pkg/settings/settings.blood) | A player's saved settings |
+| [aion.tune](docs/Tune.md) | One list of the values that a maker turns by hand, for panels and editors, made from the struct that holds them |
 | [aion.fatal](docs/Fatal.md) | A message for the player and a log for the developer when a launched game dies, on macOS, on Linux and in the browser |
 
 ### Development
