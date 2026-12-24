@@ -275,13 +275,13 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 The [standard look](World.md) with [the town](Profiling.md#a-town), at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 1,000 pictures.
 
-| | Models move | Nothing moves | Without `glow` |
-| --- | --- | --- | --- |
-| Time on the card | 0.89 ms | 0.82 ms | 0.85 ms |
-| The look and the renderer on the processor | 0.10 to 0.13 ms | 0.07 ms | 0.09 ms |
-| Pictures each second | 1,027 | 1,119 | 1,071 |
+| | Models move | The camera walks too | Nothing moves | Models move, no `glow` |
+| --- | --- | --- | --- | --- |
+| Time on the card | 0.89 ms | 0.84 ms | 0.83 ms | 0.86 ms |
+| The look and the renderer on the processor | 0.07 ms | 0.09 ms | 0.05 ms | 0.07 ms |
+| Pictures each second | 1,055 | 1,082 | 1,143 | 1,089 |
 
-The processor needs more when the compiler leaves a call in the loop that picks the moving models, and that differs between two programs with the same look. The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. The driver compiles the shader of the lit surfaces for 17 ms of these on one core.
+Another program with the same look can need 0.03 ms more on the processor while models move, because the compiler may leave a call in the loop that picks them. The look adds 39 MiB of card memory to the 229 MiB of the scene. The first picture comes 3 ms later than that of the scene without a look, and 19 ms later when the driver has no compiled pipelines of an earlier run. It then compiles the shader of the lit surfaces for 17 ms on one core.
 
 ## Tests
 
