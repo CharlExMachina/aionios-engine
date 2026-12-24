@@ -228,7 +228,7 @@ The compositor's events arrive in a list in C memory that belongs to the `Window
 
 Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
-Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are decoded one at a time and dropped after upload. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
+Meshes and rest poses live in device memory. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU.
 
 Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.
 

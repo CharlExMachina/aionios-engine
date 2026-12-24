@@ -90,7 +90,7 @@ linear struct Look {
     bounds: Vec<Bound>
     berths: Vec<Berth>
     glasses: Glasses
-    sheets: Vec<(aion.vk.Extent2D, u32)>
+    sheets: Vec<((u32, u32), u64)>
     textures: u64
     pictures: Vec<Plate>
     depths: Vec<Plate>
@@ -168,7 +168,7 @@ fn Laid.new(mut plan: Plan, look: aion.scene.Look, textures: u64, limits: Limits
     let outline = look.outline(textures) catch { problem => fail Error.asset(problem) }
     for sheet in look.sheets {
         if std.num.max(sheet.width, sheet.height) > limits.side { fail Error.Asset("A sheet of the look exceeds the device image limit") }
-        plan.staging = std.num.max(plan.staging, sheet.bytes().len())
+        plan.staging = std.num.max(plan.staging, sheet_bytes((sheet.width, sheet.height), sheet.lanes()))
     }
     for picture in look.pictures {
         let (width, height) = picture.size.on((1, 1))
@@ -338,11 +338,6 @@ fn Look.new(
         brushes.push(Brush { pass: paint.pass.to_u64(), lanes: [lane.stream.to_u64() for lane in paint.lanes], rows, art, wall: pool.set(mut gpu, walls)? })
     }
     let table = pool.set(mut gpu, tables)?
-    let sheets: Vec<(aion.vk.Extent2D, u32)> = []
-    for sheet in look.sheets {
-        let extent = aion.vk.Extent2D { width: sheet.width, height: sheet.height }
-        sheets.push((extent, paper(sheet).levels(extent)))
-    }
     let (pictures, depths): (Vec<Plate>, Vec<Plate>) = (Vec.new_linear(), Vec.new_linear())
     for _ in look.pictures { pictures.push_linear(Plate.empty()) }
     for _ in look.passes { depths.push_linear(Plate.empty()) }
@@ -360,7 +355,7 @@ fn Look.new(
         bounds
         berths: []
         glasses
-        sheets
+        sheets: [((sheet.width, sheet.height), sheet.lanes()) for sheet in look.sheets]
         textures
         pictures
         depths
@@ -467,18 +462,37 @@ fn Look.tell(look: Look, frame: aion.scene.Frame, numbers: Mapped) needs { Live 
     }
 }
 
-fn inked(end: u64, texels: aion.scene.Span) -> u64 { (end + texels.count + 3) / 4 * 4 }
+fn sheet_levels(size: (u32, u32), lanes: u64) -> u32 { if lanes == 1 { 1 } else { aion.scene.texture.levels(size) } }
+
+fn sheet_bytes(size: (u32, u32), lanes: u64) -> u64 {
+    if lanes == 1 { size.0.to_u64() * size.1.to_u64() } else { aion.scene.texture.all_bytes(size, lanes) }
+}
+
+fn Look.inked(look: Look, end: u64, repaint: aion.scene.Repaint) -> u64 {
+    let (size, lanes) = look.sheets[repaint.sheet.to_u64()]
+    (end + sheet_bytes(size, lanes) + 3) / 4 * 4
+}
 
 fn Look.fetch(look: Look, mut changes: Mapped, gpu: Gpu, frame: aion.scene.Frame) needs { Live } fails { aion.vk.Refused, Error } {
     let words = frame.words.len() * 4
     let end = words
-    for repaint in frame.repaints { end = inked(end, repaint.texels) }
+    for repaint in frame.repaints { end = look.inked(end, repaint) }
     let _ = changes.grow(gpu, end, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
     aion.vk.Memory.put_words(changes.room(0, words), frame.words, size(words))
     end = words
     for repaint in frame.repaints {
-        aion.vk.Memory.put_bytes(changes.room(end, repaint.texels.count), repaint.texels.of(frame.texels), size(repaint.texels.count))
-        end = inked(end, repaint.texels)
+        let texels = repaint.texels.of(frame.texels)
+        let (side, lanes) = look.sheets[repaint.sheet.to_u64()]
+        let at = end
+        aion.vk.Memory.put_bytes(changes.room(at, texels.len), texels, size(texels.len))
+        at += texels.len
+        if sheet_levels(side, lanes) > 1 {
+            for level in aion.scene.texture.smaller_here(texels, side, lanes) {
+                aion.vk.Memory.put_bytes(changes.room(at, level.len()), level, size(level.len()))
+                at += level.len()
+            }
+        }
+        end = look.inked(end, repaint)
     }
 }
 
@@ -503,10 +517,11 @@ fn Look.refresh(look: Look, work: Recording, store: Buffer, changes: Mapped, ima
     if frame.feeds.len() > 0 { work.settle(aion.vk.PipelineStageFlags.VERTEX_INPUT, aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ) }
     let at = frame.words.len() * 4
     for repaint in frame.repaints {
-        let (extent, levels) = look.sheets[repaint.sheet.to_u64()]
+        let ((width, height), lanes) = look.sheets[repaint.sheet.to_u64()]
         let image = images.view_linear()[look.textures + repaint.sheet.to_u64()].raw
-        work.print(image, extent, levels, SAMPLED, changes, at)
-        at = inked(at, repaint.texels)
+        let levels = sheet_levels((width, height), lanes)
+        work.print(image, SAMPLED, changes, sheets(aion.vk.Extent2D { width, height }, levels, lanes, at)[0..levels.to_u64()])
+        at = look.inked(at, repaint)
     }
 }
 
