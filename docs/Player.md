@@ -190,8 +190,6 @@ The C library gives a freed block back to the system at once when the block came
 
 In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
 
-Smaller blocks that were used while a scene loaded would stay in the heap of each thread. When a scene is ready, `SceneWindow.prepare` gives them back with `malloc_trim`.
-
 ### How a scene loads
 
 Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
