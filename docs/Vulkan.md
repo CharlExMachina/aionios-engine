@@ -33,7 +33,7 @@ defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
 let resources = scope {
-    let loading = fork { aion.scene.texture.deliver(assets, false, ready) }
+    let loading = fork { aion.scene.texture.deliver_plain(assets, ready) }
     defer loading.join_ok()
     defer ready.close()
     live.prepare(assets, ready)?

@@ -196,6 +196,19 @@ A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into de
 
 The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.texture`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
+#### Packed pictures
+
+A file picture of 512 by 512 texels or more stays packed in memory when the renderer says that it reads BC7 blocks (`Renderer.takes_blocks`). It then takes one byte a texel in place of four, also while the graphics card samples it. The decoding task packs each level after it has computed it, so the levels are the averages described above. Sheets of a look, the text mask and small pictures keep every bit.
+
+[block.blood](../pkg/scene-texture/block.blood) writes mode 6 of BC7: two end colours with 7 bits a channel and one shared low bit, and for every texel one of 16 steps between them. A block whose texels are all opaque stays exactly opaque. A block of one colour is at most one step of 255 off in each channel. One core of an M4 Max packs 1,024 by 1,024 texels in about 5 ms.
+
+| Renderer | Packed pictures |
+| --- | --- |
+| Metal | Yes |
+| Vulkan, WebGL and the software renderer | No, they take the texels as they are |
+
+In seven moments of Whisker Crackers at 2560 by 1440, the packed pictures move a pixel by 0.2 to 0.4 steps of 255 on average. In the moment that differs most, 0.5% of the pixels move by four steps or more. The largest difference is 26 steps, in one pixel.
+
 ### What a window does each turn
 
 A turn waits for input, a controller, the display or a control connection, applies the input, advances the scene to the present and draws one frame if the window can take it. The scene starts to move after its first complete frame is on screen. When the GPU is lost, the player seals the tick, uploads the scene again, waits for a complete frame and goes on from the same tick. After the lists have grown, a turn without events allocates nothing.

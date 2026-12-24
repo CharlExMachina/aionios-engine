@@ -1,0 +1,179 @@
+namespace aion.scene.texture
+
+const SIDE: u32 = 4
+const BLOCK: u64 = 16
+const WORTH: u64 = 512 * 512
+const SOLID: f32 = 255.0
+const MODE: u64 = 1 << 6
+
+@derive(Copy)
+struct Plane { rows: [simd<f32, 4>; 4] }
+
+@derive(Copy)
+struct Tile { red: Plane, green: Plane, blue: Plane, alpha: Plane }
+
+@derive(Copy)
+struct End { steps: simd<u32, 4>, odd: u32 }
+
+fn blocks(size: (u32, u32)) -> (u32, u32) { ((size.0 + SIDE - 1) / SIDE, (size.1 + SIDE - 1) / SIDE) }
+
+fn block_bytes(size: (u32, u32)) -> u64 {
+    let (across, down) = blocks(size)
+    across.to_u64() * down.to_u64() * BLOCK
+}
+
+fn worth_packing(size: (u32, u32)) -> bool { size.0.to_u64() * size.1.to_u64() >= WORTH }
+
+fn pack_levels(size: (u32, u32), move given: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let all: Vec<Vec<u8>> = []
+    let texels = std.mem.take(mut given[0])
+    let above = size
+    for level in 1..levels(size).to_u64() {
+        all.push(packed(texels, above))
+        texels = if level < given.len() { std.mem.take(mut given[level]) } else { below(texels, above, 4) }
+        above = halved(above)
+    }
+    all.push(packed(texels, above))
+    all
+}
+
+fn packed(texels: [u8], size: (u32, u32)) -> Vec<u8> needs { std.tasks.Tasks } requires texels.len() >= size.0.to_u64() * size.1.to_u64() * 4 {
+    let out: Vec<u8> = Vec.filled(block_bytes(size), 0)
+    let row = blocks(size).0.to_u64() * BLOCK
+    let rows = std.num.max(SHARE / row, 1)
+    std.tasks.par_for_chunks_mut(mut out, rows * row) { part, mut into => pack_rows(texels, size, part * rows, mut into) }
+    out
+}
+
+fn pack_rows(texels: [u8], size: (u32, u32), first: u64, mut into: [u8]) {
+    let row = blocks(size).0.to_u64() * BLOCK
+    for y in 0..into.len() / row {
+        for x in 0..row / BLOCK {
+            let (low, high) = pack(Tile.cut(texels, size, x, first + y))
+            std.bytes.store_u64_le_slice(mut into, y * row + x * BLOCK, low)
+            std.bytes.store_u64_le_slice(mut into, y * row + x * BLOCK + 8, high)
+        }
+    }
+}
+
+fn line(texels: [u8], size: (u32, u32), x: u64, y: u64) -> simd<u32, 4> {
+    let (wide, last) = (size.0.to_u64(), size.1.to_u64() - 1)
+    let row = std.num.min(y, last) * wide
+    if x + 4 <= wide { return std.simd.u32x4.load(texels, (row + x) * 4) }
+    let cells: [u32; 4] = [0; 4]
+    for i in 0..4u64 { cells[i] = std.bytes.load_u32_le(texels, (row + std.num.min(x + i, wide - 1)) * 4) }
+    std.simd.u32x4.from_array(cells)
+}
+
+fn Tile.cut(texels: [u8], size: (u32, u32), x: u64, y: u64) -> Tile {
+    let rows = [
+        line(texels, size, x * 4, y * 4), line(texels, size, x * 4, y * 4 + 1)
+        line(texels, size, x * 4, y * 4 + 2), line(texels, size, x * 4, y * 4 + 3)
+    ]
+    Tile { red: Plane.of(rows, 0), green: Plane.of(rows, 8), blue: Plane.of(rows, 16), alpha: Plane.of(rows, 24) }
+}
+
+@inline
+fn Plane.of(rows: [simd<u32, 4>; 4], shift: u32) -> Plane {
+    let (by, byte) = (std.simd.u32x4.splat(shift), std.simd.u32x4.splat(255))
+    Plane { rows: [(rows[0] >> by & byte).to_f32(), (rows[1] >> by & byte).to_f32(), (rows[2] >> by & byte).to_f32(), (rows[3] >> by & byte).to_f32()] }
+}
+
+@inline
+fn Plane.sum(p: Plane) -> f32 { std.simd.f32x4.reduce_add(p.rows[0] + p.rows[1] + (p.rows[2] + p.rows[3])) }
+
+@inline
+fn Plane.with(p: Plane, q: Plane) -> f32 {
+    std.simd.f32x4.reduce_add(p.rows[0] * q.rows[0] + p.rows[1] * q.rows[1] + (p.rows[2] * q.rows[2] + p.rows[3] * q.rows[3]))
+}
+
+@inline
+fn Plane.less(p: Plane, by: f32) -> Plane {
+    let by = std.simd.f32x4.splat(by)
+    Plane { rows: [p.rows[0] - by, p.rows[1] - by, p.rows[2] - by, p.rows[3] - by] }
+}
+
+@inline
+fn Plane.plus(p: Plane, q: Plane, by: f32) -> Plane {
+    let by = std.simd.f32x4.splat(by)
+    Plane { rows: [p.rows[0] + q.rows[0] * by, p.rows[1] + q.rows[1] * by, p.rows[2] + q.rows[2] * by, p.rows[3] + q.rows[3] * by] }
+}
+
+@inline
+fn Tile.less(tile: Tile, by: simd<f32, 4>) -> Tile {
+    Tile { red: tile.red.less(by.lane(0)), green: tile.green.less(by.lane(1)), blue: tile.blue.less(by.lane(2)), alpha: tile.alpha.less(by.lane(3)) }
+}
+
+@inline
+fn Tile.along(tile: Tile, axis: simd<f32, 4>, solid: bool) -> Plane {
+    let none = Plane { rows: [std.simd.f32x4.splat(0.0); 4] }
+    let color = none.plus(tile.red, axis.lane(0)).plus(tile.green, axis.lane(1)).plus(tile.blue, axis.lane(2))
+    if solid { color } else { color.plus(tile.alpha, axis.lane(3)) }
+}
+
+fn Tile.axis(tile: Tile, solid: bool) -> simd<f32, 4> {
+    let (rr, gg, bb) = (tile.red.with(tile.red), tile.green.with(tile.green), tile.blue.with(tile.blue))
+    let (rg, rb, gb) = (tile.red.with(tile.green), tile.red.with(tile.blue), tile.green.with(tile.blue))
+    let (ra, ga, ba, aa) = if solid { (0.0f32, 0.0f32, 0.0f32, 0.0f32) } else {
+        (tile.red.with(tile.alpha), tile.green.with(tile.alpha), tile.blue.with(tile.alpha), tile.alpha.with(tile.alpha))
+    }
+    let spread = [
+        std.simd.f32x4.from_array([rr, rg, rb, ra]), std.simd.f32x4.from_array([rg, gg, gb, ga])
+        std.simd.f32x4.from_array([rb, gb, bb, ba]), std.simd.f32x4.from_array([ra, ga, ba, aa])
+    ]
+    let most = rr.max(gg).max(bb.max(aa))
+    if most == 0.0 { return spread[0] }
+    let widest = spread[if most == rr { 0 } else if most == gg { 1 } else if most == bb { 2 } else { 3 }] / std.simd.f32x4.splat(most)
+    let axis = spread[0] * std.simd.f32x4.splat(widest.lane(0)) + spread[1] * std.simd.f32x4.splat(widest.lane(1))
+        + (spread[2] * std.simd.f32x4.splat(widest.lane(2)) + spread[3] * std.simd.f32x4.splat(widest.lane(3)))
+    axis / std.simd.f32x4.splat(std.simd.f32x4.reduce_add(axis * axis).sqrt())
+}
+
+fn End.of(color: simd<f32, 4>, odd: u32) -> End {
+    let half = (std.simd.f32x4.clamp(color, 0.0, SOLID) - std.simd.f32x4.splat(odd.to_f32())) * std.simd.f32x4.splat(0.5)
+    End { steps: std.simd.f32x4.clamp(half + std.simd.f32x4.splat(0.5), 0.0, 127.0).to_u32(), odd }
+}
+
+fn End.color(end: End) -> simd<f32, 4> { (end.steps << std.simd.u32x4.splat(1) | std.simd.u32x4.splat(end.odd)).to_f32() }
+
+fn End.best(color: simd<f32, 4>) -> End {
+    let (even, odd) = (End.of(color, 0), End.of(color, 1))
+    let (low, high) = (even.color() - color, odd.color() - color)
+    if std.simd.f32x4.reduce_add(low * low) < std.simd.f32x4.reduce_add(high * high) { even } else { odd }
+}
+
+fn ends(near: End, far: End) -> u64 {
+    let word = MODE
+    for lane in 0..4u64 {
+        let at = (7 + lane * 14).to_u32()
+        word |= near.steps.lane(lane).to_u64() << at | far.steps.lane(lane).to_u64() << at + 7
+    }
+    word | near.odd.to_u64() << 63
+}
+
+fn row_of_taps(p: Plane, steps: u32) -> u64 {
+    let half = std.simd.f32x4.splat(0.5)
+    let row = std.simd.f32x4.clamp(p.rows[steps.to_u64()] + half, 0.0, 15.0).to_u32()
+    std.simd.u32x4.reduce_add(row << std.simd.u32x4.from_array([0, 4, 8, 12])).to_u64() << steps * 16
+}
+
+fn pack(tile: Tile) -> (u64, u64) {
+    let centre = std.simd.f32x4.from_array([tile.red.sum(), tile.green.sum(), tile.blue.sum(), tile.alpha.sum()]) * std.simd.f32x4.splat(0.0625)
+    let solid = centre.lane(3) == SOLID
+    let apart = tile.less(centre)
+    let axis = apart.axis(solid)
+    let far = apart.along(axis, solid)
+    let least = std.simd.f32x4.reduce_min(std.simd.f32x4.min(std.simd.f32x4.min(far.rows[0], far.rows[1]), std.simd.f32x4.min(far.rows[2], far.rows[3])))
+    let most = std.simd.f32x4.reduce_max(std.simd.f32x4.max(std.simd.f32x4.max(far.rows[0], far.rows[1]), std.simd.f32x4.max(far.rows[2], far.rows[3])))
+    let (from, to) = (centre + axis * std.simd.f32x4.splat(least), centre + axis * std.simd.f32x4.splat(most))
+    let first = if solid { End.of(from, 1) } else { End.best(from) }
+    let last = if solid { End.of(to, 1) } else { End.best(to) }
+    let (start, along) = (first.color(), last.color() - first.color())
+    let long = std.simd.f32x4.reduce_add(along * along)
+    if long == 0.0 { return (ends(first, last), last.odd.to_u64()) }
+    let there = tile.less(start).along(along * std.simd.f32x4.splat(15.0 / long), solid)
+    let taps = row_of_taps(there, 0) | row_of_taps(there, 1) | row_of_taps(there, 2) | row_of_taps(there, 3)
+    if taps & 8 == 0 { return (ends(first, last), last.odd.to_u64() | taps & ~15 | (taps & 7) << 1) }
+    let back = ~taps
+    (ends(last, first), first.odd.to_u64() | back & ~15 | (back & 7) << 1)
+}

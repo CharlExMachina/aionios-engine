@@ -1,0 +1,102 @@
+namespace aion.scene.texture
+
+const WEIGHTS: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64]
+
+fn bits(low: u64, high: u64, at: u32, count: u32) -> u32 {
+    let word = if at >= 64 { high >> at - 64 } else if at + count <= 64 { low >> at } else { low >> at | high << 64 - at }
+    (word & (1u64 << count) - 1).to_u32()
+}
+
+fn texel(low: u64, high: u64, i: u32) -> [u8; 4] {
+    assert low & 127 == 64
+    let (near, far) = (bits(low, high, 63, 1), bits(low, high, 64, 1))
+    let tap = if i == 0 { bits(low, high, 65, 3) } else { bits(low, high, 64 + i * 4, 4) }
+    let weight = WEIGHTS[tap.to_u64()]
+    let out: [u8; 4] = [0; 4]
+    for lane in 0..4u32 {
+        let from = bits(low, high, 7 + lane * 14, 7) << 1 | near
+        let to = bits(low, high, 14 + lane * 14, 7) << 1 | far
+        out[lane.to_u64()] = ((from * (64 - weight) + to * weight + 32) >> 6).to_u8()
+    }
+    out
+}
+
+fn unpacked(packed: [u8], size: (u32, u32)) -> Vec<u8> {
+    let across = blocks(size).0.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(size.0.to_u64() * size.1.to_u64() * 4)
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let at = ((y / 4).to_u64() * across + (x / 4).to_u64()) * 16
+            for lane in texel(std.bytes.load_u64_le(packed, at), std.bytes.load_u64_le(packed, at + 8), y % 4 * 4 + x % 4) { out.push(lane) }
+        }
+    }
+    out
+}
+
+fn drawn(size: (u32, u32), color: (u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(size.0.to_u64() * size.1.to_u64() * 4)
+    for y in 0..size.1 { for x in 0..size.0 { for lane in color(x, y) { out.push(lane) } } }
+    out
+}
+
+fn gap(a: [u8], b: [u8]) -> u32 {
+    assert a.len() == b.len()
+    let most: u32 = 0
+    for i in 0..a.len() { most = std.num.max(most, std.num.max(a[i], b[i]).to_u32() - std.num.min(a[i], b[i]).to_u32()) }
+    most
+}
+
+test "a block of one colour is off by one at most, and solid stays solid" {
+    provide { std.tasks.PoolTasks } {
+        for v in 0..256u32 {
+            let color = [v.to_u8(), (255 - v).to_u8(), (v * 7 % 256).to_u8(), 255]
+            let paper = drawn((4, 4)) { _, _ => color }
+            let seen = unpacked(packed(paper, (4, 4)), (4, 4))
+            assert gap(paper, seen) <= 1
+            for i in 0..16u64 { assert seen[i * 4 + 3] == 255 }
+        }
+    }
+}
+
+test "clear stays clear" {
+    provide { std.tasks.PoolTasks } {
+        let seen = unpacked(packed(drawn((8, 8)) { _, _ => [0, 0, 0, 0] }, (8, 8)), (8, 8))
+        assert seen.all({ v => v == 0 })
+    }
+}
+
+fn kept(paper: Vec<u8>) -> u32 needs { std.tasks.Tasks } { gap(paper, unpacked(packed(paper, (32, 32)), (32, 32))) }
+
+test "a ramp in any direction keeps every value within three" {
+    provide { std.tasks.PoolTasks } {
+        let side = (32u32, 32u32)
+        assert kept(drawn(side) { x, y => [(x * 6 + y * 2).to_u8(), (x * 3 + y).to_u8(), 40, 255] }) <= 3
+        assert kept(drawn(side) { x, y => [(200 - x * 5).to_u8(), (20 + x * 5).to_u8(), (y * 2).to_u8(), 255] }) <= 3
+        assert kept(drawn(side) { _, y => [90, (y * 7).to_u8(), (220 - y * 7).to_u8(), 255] }) <= 3
+        assert kept(drawn(side) { x, _ => [(x * 7).to_u8(), 128, (230 - x * 7).to_u8(), (x * 8).to_u8()] }) <= 3
+    }
+}
+
+test "a picture whose sides are not whole blocks keeps its last row and column" {
+    provide { std.tasks.PoolTasks } {
+        for size in [(1u32, 1u32), (2, 1), (5, 3), (7, 9), (130, 6)] {
+            let paper = drawn(size) { x, y => [(x + y).to_u8(), (x + y).to_u8(), (x + y).to_u8(), 255] }
+            let small = packed(paper, size)
+            assert small.len() == block_bytes(size)
+            assert gap(paper, unpacked(small, size)) <= 1
+        }
+    }
+}
+
+test "the rows a task packs do not depend on how many it takes" {
+    provide { std.tasks.PoolTasks } {
+        let size = (64u32, 64u32)
+        let paper = drawn(size) { x, y => [(x * y % 251).to_u8(), (x * 4).to_u8(), (y * 4).to_u8(), (255 - x).to_u8()] }
+        let whole = packed(paper, size)
+        for row in 0..16u64 {
+            let one: Vec<u8> = Vec.filled(256, 0)
+            pack_rows(paper, size, row, mut one)
+            assert one[..] == whole[row * 256..(row + 1) * 256]
+        }
+    }
+}
