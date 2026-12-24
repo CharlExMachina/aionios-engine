@@ -104,7 +104,7 @@ out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 
 [aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
 
-A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers when it opens, and so is a frame that gives another count than its scene says.
+A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count than its scene says is refused when it is drawn.
 
 **The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits, to place a sound or to test the rule. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
 
