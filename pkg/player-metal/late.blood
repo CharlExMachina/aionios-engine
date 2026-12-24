@@ -15,7 +15,7 @@ struct Order {
 }
 
 linear struct Job {
-    gpu: aion.metal.Gpu
+    maker: aion.metal.Maker
     look: u64
     order: Order
 }
@@ -31,13 +31,13 @@ linear struct Done {
     made: Made
 }
 
-fn Job.run(move job: Job) -> Done needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
-    let Job { gpu, look, order } = job
-    defer gpu.close()
-    Done { look, made: order.made(mut gpu)? }
+fn Job.run(move job: Job) -> Done needs { aion.metal.Making, aion.shade.Shaders } fails { aion.metal.Error } {
+    let Job { maker, look, order } = job
+    defer maker.release()
+    Done { look, made: order.made(maker)? }
 }
 
-fn Done.release(move done: Done) needs { aion.metal.Live } {
+fn Done.release(move done: Done) needs { aion.metal.Making } {
     let Done { made, .. } = done
     made.release()
 }
@@ -66,24 +66,24 @@ fn Order.worn(order: Order, look: aion.scene.Look) -> Vec<u64> {
     worn
 }
 
-fn Order.made(order: Order, mut gpu: aion.metal.Gpu) -> Made needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+fn Order.made(order: Order, maker: aion.metal.Maker) -> Made needs { aion.metal.Making, aion.shade.Shaders } fails { aion.metal.Error } {
     let front: Vec<Front> = Vec.new_linear()
     errdefer front.drain_with() { move each => each.release() }
-    let pipelines = pipelines(mut gpu, order, mut front)?
+    let pipelines = pipelines(maker, order, mut front)?
     errdefer pipelines.drain_with() { move pipeline => pipeline.release() }
-    for i in 0..front.len_linear() { front[i].face(gpu, order.face)? }
+    for i in 0..front.len_linear() { front[i].face(maker, order.face)? }
     Made { paints: [Late { at: late.at, paint: late.paint.clone() } for late in order.paints], pipelines, front }
 }
 
-fn Made.release(move made: Made) needs { aion.metal.Live } {
+fn Made.release(move made: Made) needs { aion.metal.Making } {
     let Made { pipelines, front, .. } = made
     pipelines.drain_with() { move pipeline => pipeline.release() }
     front.drain_with() { move each => each.release() }
 }
 
-fn Job.release(move job: Job) needs { aion.metal.Live } {
-    let Job { gpu, .. } = job
-    gpu.close()
+fn Job.release(move job: Job) needs { aion.metal.Making } {
+    let Job { maker, .. } = job
+    maker.release()
 }
 
 fn Look.brush(look: Look, paint: u32) -> view Brush from { look } { look.brushes[look.worn[paint.to_u64()]] }
@@ -119,39 +119,50 @@ fn Look.wear(mut look: Look, gpu: aion.metal.Gpu, move made: Made) needs { aion.
     look.face(gpu, format)?
 }
 
-linear struct Bench {
-    jobs: std.sync.Mutex<Vec<Job>>
-    made: std.sync.Mutex<Vec<Done>>
-    bell: std.sync.Channel<bool>
+fn ask(asked: std.sync.Channel<Job>, move job: Job) needs { aion.metal.Making } {
+    match move asked.send(job) {
+        .Ok(_) => (),
+        .Err(.Closed { item } | .Full { item }) => item.release(),
+    }
 }
 
-fn Bench.new() -> Bench {
-    Bench { jobs: std.sync.Mutex.new(Vec.new_linear()), made: std.sync.Mutex.new(Vec.new_linear()), bell: std.sync.Channel.new(0) }
+fn give(made: std.sync.Channel<Done>, move done: Done) needs { aion.metal.Making } {
+    match move made.send(done) {
+        .Ok(_) => (),
+        .Err(.Closed { item } | .Full { item }) => item.release(),
+    }
 }
 
-fn Bench.ask(b: Bench, move job: Job) {
-    b.jobs.with() { mut jobs => jobs.push_linear(job) }
-    let _ = b.bell.send(true)
+fn drop_asked(move asked: std.sync.Channel<Job>) needs { aion.metal.Making } { asked.close_drain() { move job => job.release() } }
+
+fn drop_made(move made: std.sync.Channel<Done>) needs { aion.metal.Making } { made.close_drain() { move done => done.release() } }
+
+pub service Orders {
+    priv fn ask(move job: Job)
+    priv fn done() -> Vec<Done>
+    priv fn close()
 }
 
-fn Bench.work(b: Bench) -> bool needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
-    let _ = b.bell.recv() catch { std.sync.ChannelClosed => return false }
-    let .Some(job) = b.jobs.with() { mut jobs => jobs.try_remove(0) } else { return true }
-    let done = job.run()?
-    b.made.with() { mut made => made.push_linear(done) }
-    true
-}
-
-fn Bench.done(b: Bench) -> Vec<Done> { b.made.with() { mut made => std.mem.replace(mut made, Vec.new_linear()) } }
-
-fn Bench.close(b: Bench) needs { aion.metal.Live } {
-    b.bell.close()
-    b.jobs.with() { mut jobs => std.mem.replace(mut jobs, Vec.new_linear()) }.drain_with() { move job => job.release() }
-}
-
-fn tidy(move bench: Bench) needs { aion.metal.Live } {
-    let Bench { jobs, made, bell } = bench
-    bell.release()
-    std.sync.Mutex.into_inner(jobs).drain_with() { move job => job.release() }
-    std.sync.Mutex.into_inner(made).drain_with() { move done => done.release() }
+pub layer Beside: Orders, aion.player.screen.Workshop needs { aion.metal.Making, aion.shade.Shaders } {
+    let asked: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let made: std.sync.Channel<Done> = std.sync.Channel.new(0)
+    defer drop_asked(move asked)
+    defer drop_made(move made)
+    fn ask(move job: Job) { ask(asked, job) }
+    fn done() -> Vec<Done> {
+        let all: Vec<Done> = Vec.new_linear()
+        let _ = made.drain(mut all)
+        all
+    }
+    fn make() -> bool fails { aion.scene.Error } {
+        let job = asked.recv() catch { std.sync.ChannelClosed => return false }
+        give(made, job.run() catch { problem => fail told(problem) })
+        true
+    }
+    fn close() {
+        asked.close()
+        let left: Vec<Job> = Vec.new_linear()
+        let _ = asked.drain(mut left)
+        left.drain_with() { move job => job.release() }
+    }
 }

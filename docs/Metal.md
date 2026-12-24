@@ -10,13 +10,15 @@ A live player observes Metal disconnect and removal requests by device registry 
 
 Every `Gpu`, buffer, texture, sampler, library, pipeline, encoder and drawable is a linear value. A program that forgets to release one, releases it twice or uses it afterwards does not compile. Each value records the `Gpu` that made it, and using it with another `Gpu`, whose command queue is not ordered with its own, is an error.
 
-All calls to Metal go through one private service in [native.blood](../pkg/metal/native.blood). The package lists its symbols in its manifest, uses no `std.Unsafe` and hands out no raw object except the layer, the device and the drawable that the window package needs.
+All calls to Metal go through two private services in [native.blood](../pkg/metal/native.blood). `Foundry` holds the calls that make libraries and render pipelines, and `aion.metal.Making` names what such work needs. It is shareable: the device, libraries, functions, pipelines and depth states that it works on are the types that Apple's headers mark as `NS_SWIFT_SENDABLE`, safe to share between threads, and each descriptor stays with the call that made it. `Mtl` holds all other calls, so a task that reaches one of them does not compile. The package lists its symbols in its manifest, uses no `std.Unsafe` and hands out no raw object except the layer, the device and the drawable that the window package needs.
 
 ## Shaders and pipelines
 
 Shaders are written in Blood and translated by `aion.shade`. `Gpu.library` compiles the Metal Shading Language text at run time with relaxed math (`MTLMathMode.relaxed`). The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with the exponent bits.
 
 `Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
+
+`gpu.maker().again()` is a `Maker`, a linear value that a task can take along. It makes libraries and render pipelines for the same `Gpu` beside its frames. The window makes the [late paints](Look.md) of a look this way.
 
 Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, array or writable texture, is refused. A slot that compares depths takes only a relief.
 
