@@ -4,50 +4,21 @@ pub struct Recorder<G, S, C, E> {
     priv runtime: Runtime<G, S, E>
     priv digest: Digest
     priv frame: Frame
-    priv sealer: Sealer
     priv staged: Vec<E>
-    priv history: Recording<S, C>
+    priv account: Account<S, C>
     priv limit: u64
-    priv save_every: u64
-    priv retained: u64
-    priv bytes: u64
     priv loss: Option<u64>
 }
-
-@inline
-fn varint_length(x: u64) -> u64 { (70 - (x | 1).leading_zeros()) / 7 }
 
 pub fn Recorder.new<G, S: bind.Pack, C, E>(move runtime: Runtime<G, S, E>, limit: u64, save_every: u64) -> Recorder<G, S, C, E> fails { Error } {
     if runtime.tick != 0 { fail .OutsideRecording(runtime.tick) }
     let digest = initial_digest(runtime.scene.identity, runtime.state)
-    let sealer = Sealer.new(runtime.scene.identity)
-    let (history, bytes): (Recording<S, C>, u64) = anchored(runtime, digest, mut sealer)?
-    Recorder {
-        runtime,
-        digest,
-        frame: Frame.new(),
-        sealer,
-        staged: [],
-        history,
-        limit: std.num.min(limit, MAX_COMMANDS),
-        save_every,
-        retained: 0,
-        bytes,
-        loss: absent(limit, 0),
-    }
+    let account: Account<S, C> = Account.open(runtime, digest, limit, save_every)?
+    Recorder { runtime, digest, frame: Frame.new(), staged: [], account, limit, loss: absent(limit, 0) }
 }
 
 @inline
 priv fn absent(limit: u64, tick: u64) -> Option<u64> { if limit == 0 { .Some(tick) } else { .None } }
-
-priv fn anchored<G, S: bind.Pack, C, E>(r: Runtime<G, S, E>, digest: Digest, mut sealer: Sealer) -> (Recording<S, C>, u64) fails { Error } {
-    let state: buf<u8> = std.buf.new()
-    r.state.pack(mut state)
-    let bytes = sealer.identity_bytes() + varint_length(r.tick) + state.len() + Digest.LEN + MAGIC.len() + 106
-    if bytes > MAX_FILE_BYTES { fail .BadFile("anchor exceeds file limit") }
-    let seal = sealer.seal(r.tick, digest, state.view_of())
-    (Recording.anchor(r.scene.identity.clone(), r.tick, digest, state.view_of(), seal), bytes)
-}
 
 @inline
 pub fn Recorder.runtime<G, S, C, E>(r: Recorder<G, S, C, E>) -> view Runtime<G, S, E> { r.runtime }
@@ -65,22 +36,19 @@ pub fn Recorder.game<G, S, C, E>(r: Recorder<G, S, C, E>) -> view G { r.runtime.
 pub fn Recorder.digest<G, S, C, E>(r: Recorder<G, S, C, E>) -> Digest { r.digest }
 
 @inline
-pub fn Recorder.tape<G, S, C, E>(r: Recorder<G, S, C, E>) -> view Tape<C> { r.history.tape }
+pub fn Recorder.tape<G, S, C, E>(r: Recorder<G, S, C, E>) -> view Tape<C> { r.account.history.tape }
 
 @inline
 pub fn Recorder.lost_at<G, S, C, E>(r: Recorder<G, S, C, E>) -> Option<u64> { r.loss }
 
 pub fn Recorder.begin<G, S: bind.Pack, C, E>(mut r: Recorder<G, S, C, E>) fails { Error } {
-    let (history, bytes): (Recording<S, C>, u64) = anchored(r.runtime, r.digest, mut r.sealer)?
-    r.history = move history
-    r.retained = 0
-    r.bytes = bytes
+    r.account = Account.open(r.runtime, r.digest, r.limit, r.account.save_every)?
     r.loss = absent(r.limit, r.runtime.tick)
 }
 
 pub fn Recorder.recording<G, S, C, E>(r: Recorder<G, S, C, E>) -> view Recording<S, C> from { r } fails { Error } {
     if r.loss is .Some(tick) { fail .Truncated { tick } }
-    r.history
+    r.account.history
 }
 
 @inline
@@ -88,58 +56,17 @@ pub fn Recorder.step<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, 
     mut r: Recorder<G, S, C, E>,
     commands: [C],
 ) -> [E] from { r } fails { Halt } {
-    let offset = r.forward(commands)?
-    if r.loss is .None && r.seal_tick(offset, commands.len()) && !commands.is_empty() {
-        r.history.tape.extend(offset, commands)
+    let state = staged(r.runtime, commands, mut r.staged)?
+    let tick = r.runtime.tick + 1
+    r.digest = r.frame.link(r.digest, tick, commands, state, r.staged.view_of())
+    commit(mut r.runtime, move state, mut r.staged)
+    if r.loss is .None {
+        let turn = Turn { tick, commands: commands.len, command_bytes: r.frame.command_bytes() }
+        if !r.account.enter(turn, r.digest, r.frame.state_bytes()) {
+            r.loss = .Some(tick)
+        } else if !commands.is_empty() {
+            r.account.history.tape.extend(tick - r.account.history.start, commands)
+        }
     }
     r.runtime.events.view_of()
-}
-
-@inline
-priv fn Recorder.forward<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack, E: bind.Pack + std.Storable>(
-    mut r: Recorder<G, S, C, E>,
-    commands: [C],
-) -> u64 fails { Halt } {
-    let state = staged(r.runtime, commands, mut r.staged)?
-    r.digest = r.frame.link(r.digest, r.runtime.tick + 1, commands, state, r.staged.view_of())
-    commit(mut r.runtime, move state, mut r.staged)
-    r.runtime.tick - r.history.start
-}
-
-priv fn Recorder.seal_tick<G, S, C, E>(mut r: Recorder<G, S, C, E>, offset: u64, commands: u64) -> bool {
-    let bytes = r.bytes + Digest.LEN
-    if commands > 0 { bytes += varint_length(offset) + r.frame.command_bytes() }
-    let saving = r.save_every > 0 && offset % r.save_every == 0
-    if saving { bytes += varint_length(offset) + r.frame.state_bytes().len() + Digest.LEN }
-    if r.retained + commands > r.limit || offset > MAX_TICKS || bytes > MAX_FILE_BYTES {
-        r.loss = .Some(r.runtime.tick)
-        return false
-    }
-    if saving {
-        let seal = r.sealer.seal(r.runtime.tick, r.digest, r.frame.state_bytes())
-        r.history.push_point(offset, r.frame.state_bytes(), seal)
-    }
-    r.history.tape.ticks = offset
-    r.history.push_mark(r.digest)
-    r.retained += commands
-    r.bytes = bytes
-    true
-}
-
-pub fn record<G: Game<S, C, E>, S: bind.Pack + std.Clone + std.Storable, C: bind.Pack + std.Storable, E: bind.Pack + std.Storable>(
-    move scene: Scene<G>,
-    move initial: S,
-    move tape: Tape<C>,
-    save_every: u64,
-) -> Recording<S, C> fails { Error } {
-    let recorder: Recorder<G, S, C, E> = Recorder.new(Runtime.new(move scene, move initial), MAX_COMMANDS, save_every)?
-    recorder.history.marks.reserve(tape.ticks * Digest.LEN)
-    let batch: u64 = 0
-    for tick in 1..=tape.ticks {
-        let commands = tape.next(mut batch, tick)
-        let offset = recorder.forward(commands) catch { stop => fail .Halted { tick, reason: stop.reason } }
-        if !recorder.seal_tick(offset, commands.len()) { fail .Truncated { tick } }
-    }
-    recorder.history.tape = move tape
-    recorder.history
 }
