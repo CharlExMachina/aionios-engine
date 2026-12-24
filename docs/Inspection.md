@@ -3,7 +3,7 @@
 Run the analyzer on a saved frame without launching an editor. A successful command exits 0. A failed quality threshold exits 1 and retains the images and JSON. Invalid arguments, unreadable files and missing valid data exit 2. Never interpret a missing check as a pass. Use a fresh directory and check the process status.
 
 ```sh
-blood build pkg/inspect --release --lto full -o target/aion-inspect
+blood build pkg/inspect --release --lto thin -o target/aion-inspect
 inspect=target/aion-inspect
 out=artifacts/chamber
 "$inspect" lab "$out" --size 320 --reference-spp 2048 --candidate-spp 128
