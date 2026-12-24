@@ -11,7 +11,7 @@
 | Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
-The assets of a stage are a plain scene or carry the game's own [look](Look.md), with its shaders, shadows and glow.
+The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
 
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
