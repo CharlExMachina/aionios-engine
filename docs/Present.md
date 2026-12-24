@@ -92,6 +92,20 @@ F6 steps the picture quality through Automatic, High, Medium and Low in a native
 
 A game writes nothing for it, and [the report](#capability-reports) names the choice as `FullEffects`. In a game whose look does not say `tiers` nothing would change, so F6 is an ordinary key there.
 
+## Antialiasing
+
+F7 steps through the ways to smooth edges in a native window: Automatic, Off, FXAA and each number of samples that the graphics chip draws. Automatic is [what the game asks for](Game.md#smooth-edges). The page has the same choice in [its settings](WebPlayer.md#antialiasing) and leaves F7 to the browser. A notice in the picture names the step.
+
+It works at once. The player makes the scene's pictures and programs again, and the game plays on from the same tick.
+
+F7 makes the pictures of a heavier way, their depth among them, before it gives the old ones up. When there is no room for them, the old way goes on, the notice says for example "MSAA 8x is not possible now", and the next press of F7 goes on to the way after it. For a moment both ways need room.
+
+When the graphics memory has no room for the way that is drawn, the player steps down by itself until one fits: 8 samples, 4, 2, FXAA, Off. This happens at the start, when the window grows and when the first picture after F7 is refused, and for Automatic as for a choice. The notice names the way that is drawn, the error output says why, and the report has the reason. The lighter way stays until F7 or the end of the game. Only when a picture without smooth edges finds no room either does the game end with the error.
+
+`Windows.smoothing` says what is drawn, what the player chose and what the computer offers. `Windows.smooth` takes another choice, and it is `true` when the scene has to be prepared again. When it fails, the old choice stands. After a refused picture `Windows.step_down` takes the next lighter way, and it is `false` when the refusal was not about memory or nothing lighter is left. The choice is kept for each game in the file `edges`, beside [`quality`](#picture-quality), once a picture with it was drawn. Stepping down leaves the file as it is, so the kept choice counts again at the next start, for example on a smaller display. It is read before the first picture, so nothing is made twice. A kept choice that another computer does not have becomes the nearest one that it has.
+
+A game writes nothing for it, and [the report](#capability-reports) names the choice as `SmoothEdges`. In a game with `wish(.SmoothEdges, .Off)`, F7 is an ordinary key.
+
 ## Capability reports
 
 `CapabilityReport` has one `Capability` per optional feature: its ID, what the game `wanted` (`off`, `preferred` or `required`), the `selected` path (or none), whether that path `satisfied` the request and the reasons: why the path was chosen and every fallback taken, in order. `off` is reported so the record says the feature was deliberately off. `preferred` is the default. `required` stops a game that cannot have the feature. A game sets them as [wishes](Game.md#wishes-and-answers), and that page lists which features a player answers today.

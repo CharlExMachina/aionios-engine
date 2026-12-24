@@ -7,6 +7,7 @@ A shader is an ordinary Blood file. Blood checks its types, tests call its funct
 | [`shade`](../pkg/shade-vocabulary/vocabulary.blood) | The words a shader uses: vectors, matrices, textures |
 | [`aion.shaders`](../pkg/shaders/scene.blood) | The engine's shaders |
 | [`aion.world`](../pkg/world/shaders/light.blood) | The shaders of [the standard look](World.md) |
+| [`aion.swarm`](../pkg/swarm/shaders/flock.blood) | A function that [moves the birds of a flock](Player.md#models-that-the-chip-moves) |
 | [`aion.scene.sample`](../pkg/scene-sample/shaders/lantern.blood) | The shaders of the sample [look](Look.md) |
 | [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
 | [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
@@ -47,13 +48,15 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on Metal, on Vulkan and in a browser with `WEBGL_provoking_vertex`. In a browser without it the last corner counts, so give all three corners the same value. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
+A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps. An error in the function names its own file and line.
+
 ## Types and words
 
 | Shader | Blood |
 | --- | --- |
 | `float2` | `simd<f32, 2>` |
 | `float3`, `float4` | `simd<f32, 4>`. The translator tracks which one a value is and refuses a mix |
-| `packed_float3`, `uchar4` in a buffer | `[f32; 3]`, `[u8; 4]`, read with `shade.unpack3` and `shade.unpack_bytes` |
+| `packed_float3`, `uchar4` in a buffer | `[f32; 3]`, `[u8; 4]`, read with `shade.unpack3` and `shade.unpack_bytes`, written with `shade.pack3` and `shade.pack_bytes` |
 | `packed_uint4` in a buffer | `[u32; 4]`, read one number at a time |
 | `float3x3`, `float4x4` | `shade.Mat3`, `shade.Mat4`, made from their columns with `shade.mat3` and `shade.mat4` |
 | `half`, `half2`, `half3`, `half4` | `shade.soft1(v)`, `shade.soft2(v)`, `shade.soft(v)` |

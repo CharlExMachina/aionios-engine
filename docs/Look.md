@@ -29,6 +29,17 @@ A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may
 
 A picture takes memory from the first frame that draws into it. So an effect whose passes keep, and that never draws, costs nothing. The `depths` of a pass are kept only in a frame that draws a paint which reads them.
 
+### When a look does not fit
+
+A paint has to hand over what its shader functions read. The types of Blood do not hold the two together, and a mistake can draw well on one system and end the start of the game on the others. So `aionios build` compares every paint of every scene with its shaders for macOS, Linux and the browser, whichever of them it builds on. When something differs, the last package stays as it was and the build says where:
+
+```text
+aionios: the game would stop at its start.
+The harbour. Paint 4 of the look. Slot 6. `yard.shaders.flag.flag_vertex` at pkg/shaders/flag.blood:61 reads `weights` as a list of simd<f32, 4>. The paint hands it stream 5 with [f32; 4]. A list holds only the joints, the actors and the clips of a body. A shader takes a stream as a slice of what one vertex has, such as `[[f32; 4]]`.
+```
+
+[The comparison](../pkg/game-look/fit.blood) looks at the kind, the slot, the name and the size of all that a function reads, at the order of the streams, and at the values that the vertex function gives to the fragment function. A shader has to read every stream of its paint and may leave out the rest. A pass that keeps its `depths` where it cannot is named with the rule it breaks. So is a scene whose [mover](Player.md#models-that-the-chip-moves) no shader file has, or that says another count of numbers for it. Paints count from 0. It opens each scene as a game does, with the files of the look, but without a window or a graphics card. `aionios run` leaves it out.
+
 ## Models in a look
 
 A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because WebGL numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. A mesh with `open` shows its back faces also where the paint hides them.
@@ -39,6 +50,15 @@ out.draw(BIRDS, [air], .Many { mesh: BIRD, places: near })
 ```
 
 `pick(most, choose)` lends room for `most` places. `choose` fills the first ones and returns a `Pick` with the `count` it took. `Pick.stamp(number)` marks which ones these are. A movie blends the places of two ticks only when the marks are equal, so a list that may hold other models in the next frame needs them. Several draws may use the same places.
+
+A `body` without `places` is for models that [the chip moves](Player.md#models-that-the-chip-moves). The vertex function works out the place of each one from `instance_index` and the numbers of a block:
+
+```blood
+let numbers = out.block([[t, wind, 0.0, 0.0]])
+out.draw(SNOW, [numbers], .Moved { mesh: FLAKE, count: 100_000 })
+```
+
+A movie blends the numbers while both ticks draw the same ones in the same order.
 
 A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint. The function takes `points`, `places` and `influences` in this order.
 
@@ -118,7 +138,7 @@ The first block of a shader, up to 8 rows, is the cheapest to change between dra
 
 ## The pass that writes the display
 
-The last full-screen pass of a look can write the picture that the window shows. No further pass then copies the light of the `Screen`, lays the overlay over it and applies the tone curve. On macOS and in the browser that light also needs no picture of its own, which saves 8 bytes a pixel. On Linux its picture lies in [the memory of the four samples](Vulkan.md#ownership) and takes none.
+The last full-screen pass of a look can write the picture that the window shows. No further pass then copies the light of the `Screen`, lays the overlay over it and applies the tone curve. On macOS and in the browser that light also needs no picture of its own, which saves 8 bytes a pixel. On Linux its picture lies in [the memory of the four samples](Vulkan.md#ownership) and takes none. With [FXAA](Game.md#smooth-edges) the same pass writes the picture that FXAA reads: the codes of the screen without the overlay, and their brightness in the fourth lane. `aion.shaders.present.shown` knows what the picture is for, so a look needs no word about it.
 
 ```blood
 aion.scene.Paint {
@@ -157,7 +177,6 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
 - `Viewport.tier` says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The first frame with a new `tier` has `Viewport.full` set.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
-- An opaque paint of a smooth pass returns an alpha of 1 or more. Stills and movies mix edges inside a mesh by [alpha coverage](Metal.md#pictures-that-repeat), so that one frame gives the same bytes twice. A shader that keeps a distance in alpha scales it until it is at least 1.
 - Every picture has its first row at the top.
 - A picture without a sampler in the paint is only read with `read`, never sampled.
 - `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGL and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
@@ -176,7 +195,7 @@ The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |
 | `audible`, `hdr` | How the sound and bright display switches stand |
-| `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, or `Quality` with [the step the player chose](Present.md#picture-quality). It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
+| `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, `Quality` with [the step the player chose](Present.md#picture-quality), `Edges` with [the way to smooth edges](Present.md#antialiasing), or `NoEdges` with a way that the computer refused. It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
 
 `Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
 
@@ -187,3 +206,5 @@ A game that has no font of its own takes the engine's letters: `aion.player.hud.
 [aion.scene.sample](../pkg/scene-sample/lantern.blood) is a small look that uses every kind of picture, pass, stream and paint. `Lantern.faults` computes on the processor what its pixels must be and lists those that differ. The renderers of macOS and Linux are tested with it, and one that learns to draw looks starts there.
 
 [aion.scene.sample.Shards](../pkg/scene-sample/shards.blood) tests the edges of a plain scene in the same way. It holds ten thousand triangles, each a few pixels wide, whose corners never let an edge touch a sample. So the samples that a triangle covers are known without doubt. `Shards.faults` counts them at the places that Vulkan, Metal and OpenGL give 1, 2, 4 and 8 samples, and lists every pixel that is not the mean of their light.
+
+[aion.scene.sample.Solids](../pkg/scene-sample/solids.blood) are closed and open shapes without a look. `Solids.faults` compares a picture of them with one that [hides back faces](Player.md#hidden-back-faces) and names what changed.

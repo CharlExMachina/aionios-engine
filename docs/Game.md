@@ -93,7 +93,9 @@ A game can bring its own shadow, glow, fur or metal as a [look](Look.md). The pr
 "look": { "shaders": ["pkg/shaders"], "files": ["art/brush.webp"] }
 ```
 
-`stage` asks whether this system draws it:
+A game without a look names the folders here that hold its [movers](Player.md#models-that-the-chip-moves).
+
+`stage` asks whether this system draws the look:
 
 ```blood
 let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.webp")?) } else { .None }
@@ -102,7 +104,7 @@ let type = files.font({ font => try Type.read(font) }) ?? Type.own()
 
 - `draws_look` is true on macOS, on Linux and in a browser that has [what a look needs](Look.md). In any other browser the game shows a plain scene, and the player can read why in the settings window of the page.
 - `is_weak` is true where [the processor draws the picture](WebPlayer.md#a-computer-without-a-graphics-chip), which a browser on a computer without a graphics chip does. `draws_look` is then false. A game that wants to stay smooth there makes the same scene with fewer triangles.
-- The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
+- The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list. `aionios build` refuses a look [that does not fit its shaders](Look.md#when-a-look-does-not-fit).
 - `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 
 ## Wishes and answers
@@ -141,7 +143,7 @@ These features are answered today:
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone or without a graphics chip](WebPlayer.md#fewer-effects-on-a-slow-chip) |
-| [`SmoothEdges`](#smooth-edges) | Yes | Yes | Yes, with a graphics chip |
+| [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS. Without a graphics chip only when the player asks for it |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
 | `SmoothShadows`, `DrawLists` | Not offered | Reported | Not offered |
@@ -154,7 +156,7 @@ The three for the keyboard are known when the window first has the keyboard, whi
 
 ### Smooth edges
 
-Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another number with one line:
+Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another way with one line:
 
 ```blood
 fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
@@ -163,13 +165,24 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | `edges` | Samples a pixel | What it gives |
 | --- | --- | --- |
 | `.Off` | 1 | Steps on every edge, and the least work |
+| `.Fxaa` | 1 | One pass over the finished picture finds the steps and blends along them. It also smooths what samples cannot, such as the pattern of a texture, and makes fine patterns a little softer. A line thinner than a pixel stays broken |
 | `.Msaa2` | 2 | One step between the two sides of an edge |
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
 
-Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names the number it took, such as `msaa4`, and says why. `wish(.SmoothEdges, .Off)` is the same as `edges(.Off)`, and with `.Required` the game starts only where it gets the number it asked for.
+Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names what it took, such as `msaa4`, and says why. It also takes a lighter way [when the graphics memory has no room](Present.md#antialiasing). With `.Required` the game starts only where it gets what it asked for.
+
+What the game asks for is what `Automatic` means in [the player's own choice](Present.md#antialiasing). The player can take any other row of the table that the computer has, also in a game that asks for `.Off`. The choice counts as the answer to a `.Required` wish, so it never stops a game. A game that must not be smoothed, such as one with pixel art, says `wish(.SmoothEdges, .Off)`. Then nothing is smoothed and the player has no choice.
 
 This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of [a look](Look.md), so also [the standard look](World.md). Stills and movies are always drawn with four samples, so they look the same on every computer.
+
+FXAA reads the picture as the screen shows it, after the tone curve. The words of a look's overlay, and sprites and letters in front of the scene, are drawn afterwards and stay sharp. [aion.shaders.edges](../pkg/shaders/edges.blood) follows FXAA 3.11 by Timothy Lottes of NVIDIA with the settings of its quality preset 12. That program is the reference: [a held pair of pictures](../pkg/shaders/edges_tests.blood) shows what it makes of a drawing with every kind of edge, and the engine's shader gives the same bytes to within 1 of 255. Where two sides of a pixel are exactly alike, the reference leaves the choice to the rounding of the graphics chip. The engine's shader always chooses the same side.
+
+The shader reads whole pixels and blends them itself, so it does the same with every driver. A driver's own filter may round what it blends. Mesa's software driver rounds down to whole steps of 255, and that is enough to miss the end of an edge.
+
+One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and a renderer without a chip differ in 19 of the 3.7 million pixels of a town for this reason. [The check of the finished picture](../pkg/scene-sample/smooth.blood) therefore works out every pixel on the processor and takes any of four roundings. Three of them send a value to the nearest step, and one within a hundredth of a step of the border to nearest, up or down. The fourth cuts the value to a half float first. Mesa's driver for AMD cards does that, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
+
+On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is two to three times as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
 
 ## What the engine writes
 
@@ -180,9 +193,12 @@ This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of
 | The Mac program | [mac.blood](../pkg/game-build/mac.blood) |
 | The Linux program and its [starter](Player.md#the-starter-on-linux) | [linux.blood](../pkg/game-build/linux.blood) |
 | The browser module | [web.blood](../pkg/game-build/web.blood) |
+| The program that [compares a look with its shaders](Look.md#when-a-look-does-not-fit) | [look.blood](../pkg/game-build/look.blood) |
 | The manifest with every grant | [engine.blood](../pkg/game-build/engine.blood) |
 
 A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator.
+
+The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program.
 
 The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart.
 
@@ -224,7 +240,7 @@ It is not part of `blood test`, because it builds. Run it after a change to a pl
 BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- swarm FOLDER [CHROMIUM]
 ```
 
-This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 1,000,000 birds [drawn with one call](Player.md#drawing-models), in `FOLDER/game`. It checks the programs of all three systems, packages the game for this computer, records and verifies its demo, and builds the site in `FOLDER/site`. With the path of a headless Chromium it plays the site on the machine's own graphics, on a plain and on a bright display. It waits for 100,000 birds, presses the key for fewer until the page shows another number, and saves a picture. `aionios run` in `FOLDER/game` opens the flock in a window.
+This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 2,000,000 birds [that the graphics chip moves](Player.md#models-that-the-chip-moves), in `FOLDER/game`. It checks the programs of all three systems, packages the game for this computer, records and verifies its demo, and builds the site in `FOLDER/site`. With the path of a headless Chromium it plays the site on the machine's own graphics, on a plain and on a bright display. It waits for 100,000 birds, presses the key for fewer until the page shows another number, and saves a picture. `aionios run` in `FOLDER/game` opens the flock in a window.
 
 ## Try the marble
 
@@ -232,8 +248,8 @@ This makes a game of [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 1
 BLOOD_PKG_ALLOW_LOCAL=1 blood run aion.game.trial.main -- marble FOLDER [CHROMIUM]
 ```
 
-This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble on a lawn with [the standard look](World.md), in `FOLDER/game`. It takes the same steps as for the swarm. In the browser it holds the key for right until the marble has rolled for a second, and the picture must have changed. Then the page must get its [thinner forms](WebPlayer.md#a-page). It runs on macOS and Linux.
+This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md), in `FOLDER/game`. It takes the same steps as for the swarm. In the browser it holds the key for right until the marble has rolled for a second, and the metres on the page must have changed. Then the page must get its [thinner forms](WebPlayer.md#a-page). It runs on macOS and Linux.
 
 ## Tests
 
-`blood test pkg/game pkg/game-build pkg/game-pack pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.
+`blood test pkg/game pkg/game-build pkg/game-look pkg/game-pack pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.
