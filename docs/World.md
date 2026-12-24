@@ -169,7 +169,7 @@ world.style = aion.world.Style {
 }
 ```
 
-The world has a second set of paints for the words of the light, for `fog_from`, `fog_low` and `fog_high`, and for a `Stuff` with a `light` of its own. The tints and the colour of `corners` have a last pass of their own. A picture that uses none of them is drawn as if they did not exist. Those the first picture needs are ready with it. When a later change needs more, they are made in the background, and the picture shows the change as soon as they are ready.
+The world has a second set of paints for the words of the light, for `fog_from`, `fog_low` and `fog_high`, and for a `Stuff` with a `light` of its own. Forms with a [second picture](#forms) have a third set. The tints and the colour of `corners` have a last pass of their own. A picture that uses none of them is drawn as if they did not exist. Those the first picture needs are ready with it. When a later change needs more, they are made in the background, and the picture shows the change as soon as they are ready.
 
 [aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
@@ -183,6 +183,20 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
 | `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
 | `light` | `.World` takes the light of the place. `.Flat` shows the painted colour as it is, without light or shade. `.Own(0.8)` lights it by 0.8 with a light that comes with the camera, so a face stays readable in a dark street, and by 0.2 with the light of the place | `.World` |
+
+Brick, bark and scratched steel need more than one number for the whole form. A second picture from the stock says it for each place:
+
+```blood
+form.surface = .Some(aion.world.Surface { picture: BRICK_RELIEF, deep: 0.03 })
+```
+
+| In the second picture | Says |
+| --- | --- |
+| Red | How high the place is. Light, shade and mirrors follow the slopes. The outline of the form and its shadow stay as they are |
+| Green | How rough, as `rough` says it |
+| Blue | How much metal, as `metal` says it |
+
+`deep` says how far the lowest place lies below the highest, as a share of the width of the picture where it lies on the form: 0.02 is plaster, 0.1 is a wall of rough stones. It holds at every size of the model. The picture lies on the form like the first one, and `rough` and `metal` of each `Stuff` do not count. Save it as PNG: the losses of JPEG and WebP show as small steps in the light. A form without a second picture pays nothing for it.
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a leaf, to show and cast with both sides.
 
