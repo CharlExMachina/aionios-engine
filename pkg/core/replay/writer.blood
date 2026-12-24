@@ -1,0 +1,108 @@
+namespace aion.core
+
+const SHEET: u64 = 2_048
+
+@derive(Copy)
+priv struct Line {
+    turn: Turn
+    from: u64
+    state: u64
+    events: u64
+    end: u64
+}
+
+pub struct Sheet {
+    priv frame: Frame
+    priv lines: Vec<Line>
+}
+
+pub fn Sheet.new() -> Sheet { Sheet { frame: Frame.new(), lines: [] } }
+
+@inline
+priv fn Sheet.write<S: bind.Pack, C: bind.Pack, E: bind.Pack>(mut s: Sheet, tick: u64, commands: [C], state: S, events: [E]) {
+    let from = s.frame.bytes.len()
+    s.frame.put_body(tick, commands, state, events)
+    let turn = Turn { tick, commands: commands.len, command_bytes: s.frame.command_bytes() }
+    s.lines.push(Line { turn, from, state: s.frame.state, events: s.frame.events, end: s.frame.bytes.len() })
+}
+
+pub fn Sheet.digests(s: Sheet, previous: Digest) -> Vec<Digest> {
+    let digests: Vec<Digest> = Vec.with_capacity(s.lines.len())
+    let digest = previous
+    for line in s.lines {
+        digest = Digest { bytes: aion.hash.blake3_behind(digest.bytes, s.frame.bytes.slice(line.from, line.end)) }
+        digests.push(digest)
+    }
+    digests
+}
+
+pub struct Writer<G, S, C, E> {
+    priv runtime: Runtime<G, S, E>
+    priv tape: Tape<C>
+    priv batch: u64
+    priv halt: Option<Error>
+}
+
+pub fn Writer.new<G, S, C, E>(move scene: Scene<G>, move initial: S, move tape: Tape<C>) -> Writer<G, S, C, E> {
+    Writer { runtime: Runtime.new(move scene, move initial), tape, batch: 0, halt: .None }
+}
+
+pub fn Writer.play<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(mut w: Writer<G, S, C, E>, mut sheet: Sheet) -> bool {
+    sheet.frame.bytes.clear()
+    sheet.lines.clear()
+    let end = std.num.min(w.runtime.tick + SHEET, w.tape.ticks)
+    while w.halt.is_none() && w.runtime.tick < end {
+        let tick = w.runtime.tick + 1
+        let commands = w.tape.next(mut w.batch, tick)
+        if (try w.runtime.step(commands)) is .Err(stop) {
+            w.halt = .Some(.Halted { tick, reason: stop.reason })
+        } else {
+            sheet.write(tick, commands, w.runtime.state, w.runtime.events.view_of())
+        }
+    }
+    !sheet.lines.is_empty()
+}
+
+pub struct Binder<S, C> {
+    priv digest: Digest
+    priv account: Account<S, C>
+}
+
+pub fn Writer.binder<G, S: bind.Pack, C, E>(w: Writer<G, S, C, E>, save_every: u64) -> Binder<S, C> fails { Error } {
+    let digest = initial_digest(w.runtime.scene.identity, w.runtime.state)
+    let account: Account<S, C> = Account.open(w.runtime, digest, MAX_COMMANDS, save_every)?
+    account.history.marks.reserve(w.tape.ticks * Digest.LEN)
+    Binder { digest, account }
+}
+
+@inline
+pub fn Binder.digest<S, C>(b: Binder<S, C>) -> Digest { b.digest }
+
+pub fn Binder.bind<S, C>(mut b: Binder<S, C>, sheet: Sheet, digests: [Digest]) fails { Error } requires digests.len == sheet.lines.len() {
+    for i in 0..digests.len {
+        let line = sheet.lines[i]
+        if !b.account.enter(line.turn, digests[i], sheet.frame.bytes.slice(line.state, line.events)) {
+            fail .Truncated { tick: line.turn.tick }
+        }
+        b.digest = digests[i]
+    }
+}
+
+pub fn Binder.finish<G, S, C, E>(move b: Binder<S, C>, move w: Writer<G, S, C, E>) -> Recording<S, C> fails { Error } {
+    if w.halt is .Some(halt) { fail halt.clone() }
+    b.account.history.tape = w.tape
+    b.account.history
+}
+
+pub fn record<G: Game<S, C, E>, S: bind.Pack, C: bind.Pack, E: bind.Pack>(
+    move scene: Scene<G>,
+    move initial: S,
+    move tape: Tape<C>,
+    save_every: u64,
+) -> Recording<S, C> fails { Error } {
+    let writer: Writer<G, S, C, E> = Writer.new(move scene, move initial, move tape)
+    let binder = writer.binder(save_every)?
+    let sheet = Sheet.new()
+    while writer.play(mut sheet) { binder.bind(sheet, sheet.digests(binder.digest))? }
+    binder.finish(move writer)?
+}
