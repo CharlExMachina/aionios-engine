@@ -44,16 +44,18 @@ In a development build, a player that records offers a button that saves a [take
 
 A browser without a usable graphics chip draws WebGL on the processor. `failIfMajorPerformanceCaveat` does not reveal that: Chromium gives a context with it all the same. So the page reads the name of the renderer through `WEBGL_debug_renderer_info` and looks for `SwiftShader`, `llvmpipe`, `softpipe`, `Basic Render` and `Software`. A browser that does not tell the name counts as one with a chip.
 
-Where the processor draws, the page does four things:
+Where the processor draws, the page does these things:
 
 - It draws no look and fetches none of a look's files.
 - It draws at most 300,000 pixels, and the browser scales the picture up to the stage.
 - It smooths no edges, because four samples a pixel cost more than the pixels themselves.
+- It computes the light of a plain model at each corner, not at each pixel, with the two corner shaders in [web.blood](../pkg/shaders/web.blood).
+- It reads a picture from one of its sizes, and does not blend two sizes.
 - It tells the game through `files.is_weak()`, so the game can make [a scene with few triangles](Game.md#a-look-of-the-games-own).
 
 The settings window then says `Simple picture. This browser draws without a graphics chip`. Rules, controls and sound stay the same.
 
-SwiftShader on an Apple M4 Max holds 60 pictures a second in a stage of 1308x898 with about 110,000 triangles a picture.
+With SwiftShader on an Apple M4 Max, in a page of 1308x898, a scene of 73,000 triangles costs 1,270 million instructions a picture. The pixels take about half of that, so a game gains as much from parts that hide each other, drawn from near to far, as from fewer triangles.
 
 ## When the game stops
 
