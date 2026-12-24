@@ -273,7 +273,7 @@ The C library gives a freed block back to the system at once when the block came
 
 In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
 
-A smaller block goes back to the heap, and one small block that lives on keeps every page below it with the process. Memory that only loading needs therefore comes from [`aion.scene.room`](../pkg/scene/room.blood), which gives a list of 64 KiB or more the room of at least 1 MiB, the limit that the starter sets. The system hands out a page when it is first written, so the rest of that room costs nothing, and all of it goes back at once. Decoded pictures, their smaller levels, packed strips and the lists of [`aion.thin`](../pkg/thin/thin.blood) use it. On other systems it is a list like any other.
+A smaller block goes back to the heap, and one small block that lives on keeps every page below it with the process. Memory that only loading needs therefore comes from [`aion.scene.room`](../pkg/scene/room.blood), which on Linux gives a list of 64 KiB or more the room of at least 1 MiB, the limit that the starter sets. The system hands out a page when it is first written, so the rest of that room costs nothing, and all of it goes back at once. Decoded pictures, their smaller levels, packed strips and the lists of [`aion.thin`](../pkg/thin/thin.blood) use it. On other systems it is a list with the room that was asked for, because a page in the browser never gives memory back.
 
 ### How a scene loads
 
