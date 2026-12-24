@@ -200,7 +200,12 @@ The smaller levels of a texture hold the average of the texels they cover, round
 
 A file picture of 512 by 512 texels or more stays packed in BC7 blocks. It takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. A picture whose sides are powers of two is packed inside the memory it was decoded into: a task takes a band of 64 rows, packs it and its next four levels, and leaves the blocks at the front of the band. `Picture.blocks` hands them out with their level and row. Sheets of a look, the text mask and small pictures keep every bit.
 
-[block.blood](../pkg/scene-texture/block.blood) writes mode 6 of BC7: two end colours with 7 bits a channel and one shared low bit, and for every texel one of 16 steps between them. A block whose texels are all opaque stays exactly opaque. A block of one colour is at most one step of 255 off in each channel. One core of an M4 Max packs 1,024 by 1,024 texels in about 5 ms.
+[block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
+
+- Mode 6 for most blocks: two end colours with 7 bits a channel and one shared low bit, and for every texel one of 16 steps between them. A block whose texels are all opaque stays exactly opaque. A block of one colour is at most one step of 255 off in each channel.
+- Mode 1 for an opaque block whose colours lie far from one line. It divides the texels in two, in the best of 64 ways, and gives each part a line of its own with 8 steps. The small levels need it, because a block there spans a large part of the picture. It keeps marks that are one texel wide, such as the glint in an eye that HDR shows at full brightness.
+
+One core of an M4 Max packs a block in mode 6 in about 0.05 µs and in mode 1 in about 0.9 µs. The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 2% of the blocks of its largest level and for 70% of those of its level of 64 by 64.
 
 | Renderer | Packed pictures |
 | --- | --- |
@@ -208,7 +213,7 @@ A file picture of 512 by 512 texels or more stays packed in BC7 blocks. It takes
 | Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `Picture.plain` unpacks them, and the report for `PackedPictures` says so |
 | WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
 
-In seven moments of Whisker Crackers at 2560 by 1440, the packed pictures move a pixel by 0.2 to 0.4 steps of 255 on average. In the moment that differs most, 0.5% of the pixels move by four steps or more. The largest difference is 26 steps, in one pixel.
+In seven moments of Whisker Crackers at 2560 by 1440, the packed pictures move a pixel by 0.1 to 0.3 steps of 255 on average. In the moment that differs most, 487 of 3,686,400 pixels move by four steps or more. The largest difference is 10 steps, in one pixel.
 
 ### What a window does each turn
 
