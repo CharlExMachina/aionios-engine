@@ -154,7 +154,7 @@ The three for the keyboard are known when the window first has the keyboard, whi
 
 ### Smooth edges
 
-Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another number with one line:
+Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another way with one line:
 
 ```blood
 fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
@@ -163,6 +163,7 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | `edges` | Samples a pixel | What it gives |
 | --- | --- | --- |
 | `.Off` | 1 | Steps on every edge, and the least work |
+| `.Fxaa` | 1 | One pass over the finished picture finds the steps and blends along them. It also smooths what samples cannot, such as the pattern of a texture, and makes fine patterns a little softer. A line thinner than a pixel stays broken |
 | `.Msaa2` | 2 | One step between the two sides of an edge |
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
@@ -170,6 +171,14 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names the number it took, such as `msaa4`, and says why. `wish(.SmoothEdges, .Off)` is the same as `edges(.Off)`, and with `.Required` the game starts only where it gets the number it asked for.
 
 This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of [a look](Look.md), so also [the standard look](World.md). Stills and movies are always drawn with four samples, so they look the same on every computer.
+
+FXAA reads the picture as the screen shows it, after the tone curve. The words of a look's overlay, and sprites and letters in front of the scene, are drawn afterwards and stay sharp. [aion.shaders.edges](../pkg/shaders/edges.blood) follows FXAA 3.11 by Timothy Lottes of NVIDIA with the settings of its quality preset 12. That program is the reference: [a held pair of pictures](../pkg/shaders/edges_tests.blood) shows what it makes of a drawing with every kind of edge, and the engine's shader gives the same bytes to within 1 of 255. Where two sides of a pixel are exactly alike, the reference leaves the choice to the rounding of the graphics chip. The engine's shader always chooses the same side.
+
+The shader reads whole pixels and blends them itself, so it does the same with every driver. A driver's own filter may round what it blends. Mesa's software driver rounds down to whole steps of 255, and that is enough to miss the end of an edge.
+
+One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and a renderer without a chip differ in 19 of the 3.7 million pixels of a town for this reason. [The check of the finished picture](../pkg/scene-sample/smooth.blood) therefore works out every pixel on the processor and takes any of four roundings. Three of them send a value to the nearest step, and one within a hundredth of a step of the border to nearest, up or down. The fourth cuts the value to a half float first. Mesa's driver for AMD cards does that, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
+
+On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is two to three times as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
 
 ## What the engine writes
 
