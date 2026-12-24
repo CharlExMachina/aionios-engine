@@ -2,7 +2,7 @@
 
 [aion.wasm](../pkg/wasm/bridge.blood) is the only package a browser build reaches JavaScript through. It knows nothing about pages, pictures or games. The [web player](WebPlayer.md) is ordinary Blood that calls the browser through it, and a game never names it.
 
-A browser cannot start a Wasm module, and Wasm cannot reach the page, without a little JavaScript. The bridge is that little: [one generic script](../pkg/wasm/script.blood), held as text and written into the built site as `player.mjs`. It loads the module, turns integer handles into JavaScript values and passes events in. It has no name for a canvas, a texture or a key.
+A browser cannot start a Wasm module, and Wasm cannot reach the page, without a little JavaScript. The bridge is that little: [one generic script](../pkg/wasm/script.blood), held as text and written into the built site as `player.mjs`, after the lines with which the web player [asks the graphics](WebPlayer.md#a-page). It loads the module, turns integer handles into JavaScript values and passes events in. It has no name for a canvas, a texture or a key.
 
 ## Imports
 
@@ -19,9 +19,19 @@ A browser cannot start a Wasm module, and Wasm cannot reach the page, without a 
 
 One verb is enough because `Reflect.get`, `Reflect.set`, `Reflect.construct` and `Reflect.apply` are calls too.
 
+A picture makes some three hundred calls, so `aion_call` is written for them. It reads the records through two views of the whole memory, which it makes again only after the memory has grown, and it passes up to four arguments without building a list.
+
 A handle is a 32-bit integer. A negative one is lent: it is valid until the current event ends, and the table it points into is then emptied, so a frame keeps nothing alive and grows no list. A positive one was kept with `aion_keep`. Zero is `null` or `undefined`. A call that throws returns a positive number, and Blood gets it as the failure `aion.wasm.Thrown`, so an exception is handled like any other failure.
 
+A handle from 1 to 5 is always there: `Reflect`, the page's global object, `Object`, `Array` and the helper.
+
 The table of names is the enum [`aion.wasm.Name`](../pkg/wasm/names.blood). A name that is missing there does not compile, and a test compares the enum with the text that is sent. Every page sends the whole table, so a name that only development code calls stays out of it. That code sends the name as text through `Reflect.get`, `Reflect.set` and `Reflect.apply`.
+
+## A helper beside the page
+
+`aion.wasm.ASIDE` runs one call of the browser in a worker, away from the page's own thread. `run(name, ...args)` calls the global function `name` there and answers with a promise of its result, which has to be something that a worker can hand over, such as an `ImageBitmap`. `close()` ends the worker as soon as nothing is waiting, and the next `run` starts another.
+
+The script starts the worker while it still loads the module, because a worker needs about 40 ms before it can begin. Its few lines come from the script itself through a `blob:` address, so a site has no file for it. A site whose content policy forbids that gets the same results from the page's own thread, and `trouble` then says why. The page shows that reason among its notes.
 
 ## Exports
 

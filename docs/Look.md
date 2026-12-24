@@ -18,7 +18,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` (four samples) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of the four samples, in a `Depth` picture of the screen's size |
-| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays |
+| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
@@ -68,6 +68,18 @@ An actor is written once, however many draws show it. A movie blends actors by t
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
 macOS and Linux draw them. The browser does not yet. `Look.beyond` says which of these words a look uses, and a page stops at the start with that reason.
+
+## Pouring a large stream
+
+A stream that the game computes, such as the walls of a city, would take memory twice: once in the game and once in the graphics. In a browser the page keeps the memory of the first copy until it closes, because the memory of a Wasm module only grows. So a stream may say `poured: bytes` and leave `data` empty. The game then writes it in pieces:
+
+```blood
+fn pour(x: Self, scene: aion.core.Scene<Game>, stream: u32, take: ([[f32; 4]]) -> ()) {
+    for wall in x.walls { take(wall.rows()) }
+}
+```
+
+`aion.player.Stage.pour` is called once for each poured stream, after `assets`. The pieces are rows of four numbers and come in the order of the stream. A browser copies each one into the graphics at once, and a page whose pieces are more or fewer bytes than announced stops and names the stream. macOS and Linux fill one buffer for the whole look, so there `aion.player.whole` gathers the pieces first. The seal of the art is the same either way. A poured stream cannot be `live`.
 
 ## What a frame says
 
