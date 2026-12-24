@@ -104,7 +104,7 @@ let type = files.font({ font => try Type.read(font) }) ?? Type.own()
 
 - `draws_look` is true on macOS, on Linux and in a browser that has [what a look needs](Look.md). In any other browser the game shows a plain scene, and the player can read why in the settings window of the page.
 - `is_weak` is true where [the processor draws the picture](WebPlayer.md#a-computer-without-a-graphics-chip), which a browser on a computer without a graphics chip does. `draws_look` is then false. A game that wants to stay smooth there makes the same scene with fewer triangles.
-- The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list.
+- The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list. `aionios build` refuses a look [that does not fit its shaders](Look.md#when-a-look-does-not-fit).
 - `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 
 ## Wishes and answers
@@ -193,9 +193,12 @@ On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a
 | The Mac program | [mac.blood](../pkg/game-build/mac.blood) |
 | The Linux program and its [starter](Player.md#the-starter-on-linux) | [linux.blood](../pkg/game-build/linux.blood) |
 | The browser module | [web.blood](../pkg/game-build/web.blood) |
+| The program that [compares a look with its shaders](Look.md#when-a-look-does-not-fit) | [look.blood](../pkg/game-build/look.blood) |
 | The manifest with every grant | [engine.blood](../pkg/game-build/engine.blood) |
 
 A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator.
+
+The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program.
 
 The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart.
 
@@ -249,4 +252,4 @@ This makes a game of [aion.world.sample](../pkg/world-sample/sample.blood), a ma
 
 ## Tests
 
-`blood test pkg/game pkg/game-build pkg/game-pack pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.
+`blood test pkg/game pkg/game-build pkg/game-look pkg/game-pack pkg/game-native pkg/game-studio` builds nothing. The packager runs against a file system in memory and stand-ins for `blood` and the tools of the system. The tests hold the text of every program and manifest.

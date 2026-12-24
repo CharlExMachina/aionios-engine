@@ -1,0 +1,242 @@
+namespace aion.game.look
+
+const POINT: str = "[f32; 3], [f32; 3], [f32; 2], [u8; 4]"
+const PLACE: str = "[f32; 3], [u8; 4], [f32; 4]"
+const FIGURE: str = "[f32; 3], [u8; 4], [f32; 4], u32"
+const INFLUENCE: str = "[u8; 4], [f32; 4]"
+const FOUR_FLOATS: str = "simd<f32, 4>"
+const FOUR_NUMBERS: str = "simd<u32, 4>"
+const ROW_BYTES: u64 = 16
+const SLOTS: u64 = 31
+const SAMPLERS: u64 = 16
+const WORLD: str = ".world_"
+const ROWS_ONLY: str = "A list holds only the joints, the actors and the clips of a body. A shader takes a stream as a slice of what one vertex has, such as `[[f32; 4]]`."
+
+struct Hand {
+    socket: aion.shade.Socket
+    slot: u64
+    what: str
+    name: str = ""
+    shape: str = ""
+    bytes: u64 = 0
+}
+
+priv fn spelled(cell: aion.scene.Cell) -> str {
+    match cell {
+        .F32 => "f32"
+        .F32x2 => "[f32; 2]"
+        .F32x3 => "[f32; 3]"
+        .F32x4 => "[f32; 4]"
+        .U8x4 => "[u8; 4]"
+    }
+}
+
+priv fn stream(slot: u64, what: str, shape: str) -> Hand { Hand { socket: .Stream, slot, what: what.clone(), shape: shape.clone() } }
+
+priv fn list(slot: u64, what: str, shape: str) -> Hand { Hand { socket: .List, slot, what: what.clone(), shape: shape.clone() } }
+
+priv fn block(slot: u64, name: str, rows: u32) -> Hand {
+    let bytes = rows.to_u64() * ROW_BYTES
+    Hand { socket: .Block, slot, what: "the block `$name` of $bytes bytes", name: name.clone(), bytes }
+}
+
+priv fn picture(slot: u64, name: str, compares: bool) -> Hand {
+    let (socket, what) = if compares { (aion.shade.Socket.Relief, "`$name` with a sampler that compares") } else { (aion.shade.Socket.Texture, "the picture `$name`") }
+    Hand { socket, slot, what, name: name.clone() }
+}
+
+priv fn limbs(body: aion.scene.Body) -> Vec<Hand> {
+    let hands = [stream(body.points, "the points of its meshes", POINT)]
+    if body.places is .Some(places) {
+        let (what, shape) = match body.bends {
+            .None => ("its places", PLACE)
+            .Some(.Posed { .. }) => ("its figures", FIGURE)
+            .Some(.Played { .. }) => ("the numbers of its actors", "u32")
+        }
+        hands.push(stream(places, what, shape))
+    }
+    match body.bends {
+        .None => {}
+        .Some(.Posed { influences, bones }) => {
+            hands.push(stream(influences, "the skin of its meshes", INFLUENCE))
+            hands.push(list(bones, "the joints of the frame", FOUR_FLOATS))
+        }
+        .Some(.Played { influences, actors, clips }) => {
+            hands.push(stream(influences, "the skin of its meshes", INFLUENCE))
+            hands.push(list(actors, "the actors of the frame", FOUR_NUMBERS))
+            hands.push(list(clips, "the clips of the look", FOUR_FLOATS))
+        }
+    }
+    hands
+}
+
+priv fn is_deep(look: aion.scene.Look, picture: u32) -> bool { look.pictures.get_cloned(picture.to_u64()) is .Some(p) && p.format is .Depth }
+
+fn stray_depths(look: aion.scene.Look) -> Vec<str> {
+    let told: Vec<str> = []
+    for i in 0..look.passes.len() {
+        let pass = look.passes[i]
+        if pass.into is .Picture(p) && is_deep(look, p) { told.push("Pass $i of the look draws into picture $p, a `Depth`. Only the `depths` of a pass fill it.") }
+        let .Some(p) = pass.depths else { continue }
+        if !pass.smooth || !pass.depth { told.push("Pass $i of the look keeps its depths in picture $p. Only a pass with `smooth` and `depth` keeps them.") }
+        if look.pictures.get_cloned(p.to_u64()) != .Some(aion.scene.Picture { format: .Depth, size: .Screen }) {
+            told.push("Pass $i of the look keeps its depths in picture $p, which has to be a `Depth` of the screen's size.")
+        }
+    }
+    for i in 0..look.paints.len() {
+        let paint = look.paints[i]
+        for piece in paint.art {
+            let .Picture(p) = piece.from else { continue }
+            if !is_deep(look, p) { continue }
+            let reads = "Paint $i of the look. Slot ${piece.slot}. `${piece.name}` has the depths of picture $p"
+            if piece.sampler is .Some(_) { told.push("$reads and a sampler. Leave the sampler out, a shader only reads depths.") }
+            if !look.passes[..std.num.min(paint.pass.to_u64(), look.passes.len())].any({ pass => pass.depths == .Some(p) }) { told.push("$reads, and no pass before keeps them.") }
+        }
+    }
+    told
+}
+
+priv fn miscounted(name: str, mark: str, said: str, who: str, readers: [aion.shade.Reader]) -> str {
+    let every = "$name$mark"
+    let at = readers.find_index({ r => r.path.starts_with(every) }) ?? return "No shader file has a `$name`."
+    let rest = "${readers[at].path[every.len()..]}"
+    "`$name` at ${readers[at].file}:${readers[at].line} takes ${rest.split(".")[0]} numbers, and the $who says $said."
+}
+
+fn lost_movers(movers: [aion.scene.Mover], readers: [aion.shade.Reader]) -> Vec<str> {
+    let told: Vec<str> = []
+    for i in 0..movers.len {
+        let wanted = "${movers[i].shaders()}."
+        if readers.any({ r => r.path.starts_with(wanted) }) { continue }
+        told.push("Mover $i of the scene. ${miscounted(movers[i].name, ".takes_", "${movers[i].numbers}", "scene", readers)}")
+    }
+    told
+}
+
+priv fn missing(path: str, readers: [aion.shade.Reader]) -> str {
+    let cut = path.find(WORLD) ?? return "No shader file has a `$path`."
+    let rest = "${path[cut + WORLD.len()..]}"
+    miscounted("${path[..cut]}", WORLD, rest.split(".")[0], "form", readers)
+}
+
+fn hands(look: aion.scene.Look, paint: aion.scene.Paint) -> Vec<Hand> {
+    let hands: Vec<Hand> = if paint.body is .Some(body) { limbs(body) } else { [] }
+    for lane in paint.lanes {
+        let cells = [spelled(cell) for cell in look.streams[lane.stream.to_u64()].cells]
+        hands.push(stream(lane.slot, "stream ${lane.stream}", std.text.join(cells, ", ")))
+    }
+    for each in paint.blocks { hands.push(block(each.slot, each.name, each.rows)) }
+    for piece in paint.art {
+        let compares = piece.sampler is .Some(sampler) && sampler.compares
+        hands.push(picture(piece.slot, piece.name, compares))
+        if piece.sampler is .Some(sampler) { hands.push(Hand { socket: .Sampler, slot: sampler.slot, what: "" }) }
+    }
+    if paint.display is .Some(display) {
+        if display.overlay is .Some(slot) { hands.push(picture(slot, "overlay", false)) }
+        hands.push(block(display.signal, "signal", 1))
+    }
+    hands
+}
+
+priv fn kind(socket: aion.shade.Socket) -> str {
+    match socket {
+        .Stream | .List => "stream"
+        .Block => "block"
+        .Texture | .Relief => "picture"
+        .Sampler => "sampler"
+    }
+}
+
+priv fn shares(a: aion.shade.Socket, b: aion.shade.Socket) -> bool {
+    kind(a) == kind(b) || a is .Stream | .List | .Block && b is .Stream | .List | .Block
+}
+
+priv fn read(r: aion.shade.Reading) -> str {
+    match r.socket {
+        .Stream => "`${r.name}` as a stream of ${r.shape}"
+        .List => "`${r.name}` as a list of ${r.shape}"
+        .Block => "the block `${r.name}` of ${r.bytes} bytes"
+        .Texture => "the picture `${r.name}`"
+        .Relief => "`${r.name}` as a shade.Relief"
+        .Sampler => "the sampler `${r.name}`"
+    }
+}
+
+priv fn Hand.suits(h: Hand, r: aion.shade.Reading) -> bool {
+    match r.socket {
+        .Stream | .List => h.socket == r.socket && h.shape == r.shape
+        .Block => h.name == r.name && r.bytes <= h.bytes
+        .Texture | .Relief => h.socket == r.socket && h.name == r.name
+        .Sampler => true
+    }
+}
+
+priv fn Hand.told(h: Hand) -> str { if h.shape == "" { h.what.clone() } else { "${h.what} with ${h.shape}" } }
+
+priv fn misread(r: aion.shade.Reading, hands: [Hand]) -> Option<str> {
+    let most = if r.socket == .Sampler { SAMPLERS } else { SLOTS }
+    if r.slot >= most { return .Some("The highest slot of a ${kind(r.socket)} is ${most - 1}.") }
+    let at = hands.find_index({ h => h.slot == r.slot && kind(h.socket) == kind(r.socket) }) ?? return .Some("The paint has no ${kind(r.socket)} there.")
+    if hands[at].suits(r) { return .None }
+    let advice = if r.socket == .List && hands[at].socket == .Stream { " $ROWS_ONLY" } else { "" }
+    .Some("The paint hands it ${hands[at].told()}.$advice")
+}
+
+priv fn named(reader: aion.shade.Reader) -> str { "`${reader.path}` at ${reader.file}:${reader.line}" }
+
+priv fn says(reader: aion.shade.Reader, r: aion.shade.Reading) -> str { "Slot ${r.slot}. `${reader.path}` at ${reader.file}:${r.line} reads ${read(r)}" }
+
+fn misplaced(reader: aion.shade.Reader) -> Vec<str> {
+    let told: Vec<str> = []
+    let vertex = reader.path.ends_with("_vertex")
+    for i in 0..reader.reads.len() {
+        let r = reader.reads[i]
+        if vertex && kind(r.socket) == "picture" { told.push("${says(reader, r)}. Only a fragment function reads pictures.") }
+        if !vertex && kind(r.socket) == "stream" { told.push("${says(reader, r)}. Only a vertex function reads streams and lists.") }
+        for other in reader.reads[..i] {
+            if other.slot == r.slot && shares(other.socket, r.socket) {
+                told.push("${says(reader, r)}. It also reads ${read(other)} there, and on macOS they need two slots.")
+            }
+        }
+    }
+    told
+}
+
+priv fn order(reads: [aion.shade.Reading]) -> Vec<u64> { [r.slot for r in reads if r.socket == .Stream] }
+
+fn misfits(look: aion.scene.Look, paint: aion.scene.Paint, readers: [aion.shade.Reader]) -> Vec<str> {
+    let hands = hands(look, paint)
+    let told: Vec<str> = []
+    let found: Vec<u64> = []
+    let paths: Vec<str> = [paint.vertex_path()]
+    if !paint.fragment.is_empty() { paths.push("${paint.shaders}.${paint.fragment}") }
+    for path in paths {
+        let at = readers.find_index({ r => r.path == path }) ?? {
+            told.push(missing(path, readers))
+            continue
+        }
+        found.push(at)
+        told.append_move(misplaced(readers[at]))
+        for r in readers[at].reads {
+            if misread(r, hands) is .Some(fault) { told.push("${says(readers[at], r)}. $fault") }
+        }
+    }
+    if !told.is_empty() { return told }
+    for h in hands {
+        if h.socket != .Stream { continue }
+        if found.any({ at => readers[at].reads.any({ r => r.slot == h.slot && r.socket == h.socket }) }) { continue }
+        told.push("Slot ${h.slot}. The paint hands over ${h.told()}. Neither of its shader functions reads it.")
+    }
+    let first = readers[found[0]]
+    let (taken, handed) = (order(first.reads), [h.slot for h in hands if h.socket == .Stream])
+    if told.is_empty() && taken != handed {
+        told.push("${named(first)} reads its streams in the order of the slots ${listed(taken)}. The paint hands them over in the order ${listed(handed)}.")
+    }
+    if found.len() == 2 && readers[found[1]].crosses != "" && readers[found[1]].crosses != first.crosses {
+        let second = readers[found[1]]
+        told.push("${named(second)} takes `${second.crosses}`. ${named(first)} gives ${if first.crosses == "" { "only a position" } else { "`${first.crosses}`" }}.")
+    }
+    told
+}
+
+priv fn listed(slots: [u64]) -> str { std.text.join(["$slot" for slot in slots], ", ") }
