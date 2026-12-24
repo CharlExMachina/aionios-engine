@@ -83,3 +83,92 @@ test "the last pass of a look and the present pass write the same marks into the
         }
     }
 }
+
+fn smoothed(
+    mut stage: Offscreen,
+    frame: aion.scene.Frame,
+    format: aion.metal.Format,
+    signal: aion.metal.Signal,
+) -> Vec<[f32; 4]> needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error, aion.scene.Error } {
+    let last = stage.gpu.present_pass(format, signal, .Premultiplied)?
+    defer last.release()
+    let coded = format == .Bgra8Srgb
+    let canvas = stage.gpu.texture(aion.metal.Shape { width: PAPER.0, height: PAPER.1, format: if coded { .Bgra8Unorm } else { format } })?
+    defer canvas.release()
+    let views: Vec<aion.metal.Texture> = Vec.new_linear()
+    defer release_all(views)
+    if coded { views.push_linear(canvas.in_light()?) }
+    let target: view aion.metal.Texture = if coded { views[0] } else { canvas }
+    let smoother = Smoother.new(mut stage.gpu, PAPER, canvas.shape().format, true)?
+    defer smoother.release()
+    smoother.face(stage.gpu, format)?
+    if stage.resources.faces_display() { stage.resources.face(stage.gpu, smoother.format())? }
+    stage.resources.write(mut stage.gpu, frame, PAPER)?
+    let encoder = stage.gpu.encoder()?
+    {
+        errdefer stage.gpu.discard(encoder)
+        let glass: Option<Glass> = .Some(Glass { target, signal: last.signal(), last: true })
+        smoother.draw(mut encoder, stage.resources, stage.pipelines, stage.canvas, frame, [], glass)?
+    }
+    stage.gpu.wait(stage.gpu.submit(encoder)?)?
+    stage.gpu.read(canvas)?
+}
+
+@target(os: "macos")
+test "marks lie over the smoothed picture and are not smoothed themselves" {
+    provide { aion.objc.Runtime, aion.metal.Mtl, std.sys.SystemFs, std.tasks.PoolTasks, aion.build.debug.Debug } {
+        let shaders = aion.bake.read(["pkg/shaders", "pkg/scene-sample/shaders"])?
+        provide { aion.shade.Shaders.Source(shaders) } {
+            let desk = Desk.new()?
+            let stage = sampled(desk.assets(), PAPER.0, PAPER.1, .Fxaa)?
+            defer stage.release()
+            let light: Vec<u8> = Vec.filled(PAPER.0.to_u64() * PAPER.1.to_u64() * 8, 0)
+            stage.render(desk.frame(0, false), mut light)?
+            let bare = seen(light)
+            stage.render(desk.frame(0, true), mut light)?
+            assert desk.said(bare, seen(light), false, 0.6) == ""
+            for (format, signal, bright, slack) in [
+                (aion.metal.Format.Bgra8Srgb, aion.metal.Signal.Clamped, false, 2.5f64),
+                (aion.metal.Format.Rgba16Float, aion.metal.Signal.Extended { peak: 4.0 }, true, 0.6),
+            ] {
+                stage.resources.nib(stage.gpu, format)?
+                let bare = lights((smoothed(mut stage, desk.frame(0, false), format, signal)?, []), bright).0
+                let inked = lights((smoothed(mut stage, desk.frame(0, true), format, signal)?, []), bright).0
+                assert desk.said(bare, inked, bright, slack) == ""
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "a scene without a look shows the marks too, and one that draws none keeps its picture" {
+    provide { aion.objc.Runtime, aion.metal.Mtl, std.sys.SystemFs, std.tasks.PoolTasks, aion.build.debug.Debug } {
+        let shaders = aion.bake.read(["pkg/shaders"])?
+        provide { aion.shade.Shaders.Source(shaders) } {
+            let shards = aion.scene.sample.Shards.new()
+            let page = aion.ui.sample.Page.new(0)?
+            let assets = shards.assets()
+            assets.textures = [.Png(page.picture)]
+            let frame = aion.scene.Frame.new()
+            shards.show(mut frame)
+            let light: Vec<u8> = Vec.filled(PAPER.0.to_u64() * PAPER.1.to_u64() * 8, 0)
+            for edges in [aion.present.Edges.Msaa4, .Fxaa] {
+                assets.ink = false
+                let plain = sampled(assets, PAPER.0, PAPER.1, edges)?
+                defer plain.release()
+                plain.render(frame, mut light)?
+                let bare = seen(light)
+                assets.ink = true
+                let stage = sampled(assets, PAPER.0, PAPER.1, edges)?
+                defer stage.release()
+                stage.render(frame, mut light)?
+                assert seen(light) == bare
+                let inked = aion.scene.Frame.new()
+                shards.show(mut inked)
+                inked.ink.repeat(page.ink)
+                stage.render(inked, mut light)?
+                assert std.text.join(page.faults(bare, seen(light), PAPER, false, 0.6), "; ") == ""
+            }
+        }
+    }
+}
