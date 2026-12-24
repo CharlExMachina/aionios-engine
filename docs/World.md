@@ -275,4 +275,3 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 - Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
-- With `blur`, a lamp out of focus becomes a bright disc, and the edge of a large disc shows small steps.
