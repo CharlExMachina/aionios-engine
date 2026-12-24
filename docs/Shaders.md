@@ -100,6 +100,26 @@ It is a constant, so the browser's compiler keeps one of the two ways and drops 
 
 SwiftShader, which draws for Chromium there, runs both sides of every other `if` and throws one result away. It does skip a loop that has no turn left. So work that only some pixels need, such as reading the right one of seven shadow maps, costs least inside a loop.
 
+## Two sides of one shader
+
+A constant that is `false` gives a file a second side, in which it is `true`. Each side is translated by itself and holds nothing of the other, so a pixel never asks which one it has.
+
+```blood
+pub const SNOWY: bool = false
+
+@derive(shade.Kit)
+pub struct Room { pub lamp: Lamp, @shade.Kit(only: "SNOWY") pub snow: Snow }
+
+pub fn lit(room: Room) -> simd<f32, 4> {
+    if SNOWY { return room.snow.color }
+    room.lamp.glow
+}
+```
+
+A paint names the second side with a colon after the namespace: `yard.light:SNOWY`. It holds the fragment functions that ask the constant, also through the functions they call. A field of a kit with `only` is there on that side alone, so only its paints hand it over. Shaders in other files that call such functions have both sides too, without a word of their own. The world draws a [style](World.md#style) this way, and the fur of a game follows it.
+
+A build stores a text once when both sides come out the same.
+
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
