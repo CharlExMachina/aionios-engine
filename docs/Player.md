@@ -190,6 +190,8 @@ The C library gives a freed block back to the system at once when the block came
 
 In the 8 seconds after that no run had more than two page faults, with or without the variable, so no frame pays for it.
 
+Smaller blocks that were used while a scene loaded would stay in the heap of each thread. When a scene is ready, `SceneWindow.prepare` gives them back with `malloc_trim`.
+
 ### How a scene loads
 
 A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
