@@ -76,12 +76,12 @@ macOS, Linux and the browser draw them, except that a page bends no mesh: it sto
 A stream that the game computes, such as the walls of a city, would take memory twice: once in the game and once in the graphics. In a browser the page keeps the memory of the first copy until it closes, because the memory of a Wasm module only grows. So a stream may say `poured: bytes` and leave `data` empty. The game then writes it in pieces:
 
 ```blood
-fn pour(x: Self, scene: aion.core.Scene<Game>, stream: u32, take: ([[f32; 4]]) -> ()) {
-    for wall in x.walls { take(wall.rows()) }
+fn pour(x: Self, scene: aion.core.Scene<Game>, stream: u32, take: ([[u8; 4]]) -> ()) {
+    for wall in x.walls { take(wall.cells()) }
 }
 ```
 
-`aion.player.Stage.pour` is called once for each poured stream, after `assets`. The pieces are rows of four numbers and come in the order of the stream. A browser copies each one into the graphics at once, and a page whose pieces are more or fewer bytes than announced stops and names the stream. macOS and Linux fill one buffer for the whole look, so there `aion.player.whole` gathers the pieces first. The seal of the art is the same either way. A poured stream cannot be `live`.
+`aion.player.Stage.pour` is called once for each poured stream, after `assets`. The pieces are cells of four bytes, whatever the cells of a vertex hold, and come in the order of the stream. A browser copies each one into the graphics at once, and a page whose pieces are more or fewer bytes than announced stops and names the stream. macOS and Linux fill one buffer for the whole look, so there `aion.player.whole` gathers the pieces first. The seal of the art is the same either way. A poured stream cannot be `live`.
 
 ## What a frame says
 
