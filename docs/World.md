@@ -7,7 +7,7 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 | System | Draws it |
 | --- | --- |
 | macOS, Linux | Yes |
-| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. It draws far models in their full shape. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and slow |
+| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. It draws far models in their full shape. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and [simpler](#on-a-slow-chip) |
 
 ## Three steps
 
@@ -192,6 +192,14 @@ The library draws a far model with fewer triangles, and the game says nothing fo
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles and a [form with a skin](#figures) stay as they are.
 
 A model that stands wholly behind a house is not drawn. While the game loads, the library finds the largest solid box inside each closed form, such as the body of a house. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. Shadows still come from every model.
+
+## On a slow chip
+
+`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` and `Light` draw the same picture. `Bare`, for a computer without a graphics chip, differs in three things:
+
+- Bright things have no glow around them.
+- A shadow has a hard edge, because a pixel reads its map once and not nine times.
+- The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
 
 ## What it costs
 
