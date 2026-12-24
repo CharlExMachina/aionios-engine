@@ -140,7 +140,7 @@ The window makes its swapchain when it knows the range, so the first picture is 
 | `set_luminances` in the compositor | HDR with a reference white of 203 cd/m², which PQ implies |
 | `set_mastering_display_primaries` in the compositor | HDR. The compositor learns only the brightest light |
 
-The tests cover the negotiation and compare the codes that the GPU writes with the reference transform. [The HDR chart](Present.md#the-hdr-chart) repeats the comparison in a window on a real display, and lets a person judge the picture.
+[The HDR chart](Present.md#the-hdr-chart) compares the codes that the GPU writes with the reference transform in a window on a real display, and lets a person judge the picture.
 
 In KDE Plasma 6.8 on two HDR displays, every patch of the chart had the exact ten-bit code, apart from [channels that should be black](Present.md#prove-the-codes). KWin converts the picture for the display itself, so an HDR window is never scanned out directly there.
 
@@ -269,7 +269,7 @@ The samples of a smooth pass take more of the card's memory than any other image
 
 The vertices that frames change, which are the poses of models, the places of [crowds](Player.md#drawing-models) and the live streams of a look, lie in memory of the card that the processor can write. A frame writes its changes straight into place. That is safe because the frame before has left the card by then. It needs no copy command, and that matters for smooth play: Mesa's driver for AMD builds a small program for each new size and alignment of a buffer copy when a game first asks for it, which takes about a millisecond. Where the card has no such memory, or it is full, they lie in ordinary memory and the card reads them from there.
 
-Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more. Tests hold this with `@budget(max_heap_allocs: 0)`.
+Once a scene has been shown, `wait` and `present` allocate nothing on the heap in a turn without a key press. The lists for the compositor's events have room for 64 events from the start and grow when one turn brings more.
 
 ## Measurement
 
@@ -325,23 +325,12 @@ The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
 
 A figure that moves is drawn into up to three shadow maps, so the 1,000 make 18 million triangles in each picture. The points are bent again in each map. A clip costs almost nothing beside the triangles themselves: the same models without joints are 0.02 ms faster. A form with a skin has no thinner versions, so a far figure still costs all its triangles.
 
-## Tests
+## Prerequisites
 
-`blood test pkg/vulkan` runs everywhere. Off Linux it covers the schedule, input and swapchain choices. On Linux it also draws, with a software driver if there is no GPU. The window tests need Weston 14 or later. On Debian 13 these packages have everything:
+On Debian 13 these packages have everything that building and running need:
 
 ```sh
-sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev \
-    mesa-vulkan-drivers vulkan-validationlayers weston
-blood pkg fetch
-blood test pkg/vulkan
+sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers
 ```
 
-`blood pkg fetch` downloads the official packages the lock file names. The tests themselves use no network.
-
-The GPU tests start themselves again as a child with the Khronos validation layer and its synchronization checks, and fail on any message. Each Wayland protocol is also tested against [a small compositor](../pkg/vulkan/fake_tests.blood) in Blood, which speaks the protocol to the real `libwayland-client`, offers what a test names and writes down what the window asks for. It shows nothing. The tests of typed text bring small German, French and US keymaps and a Compose table of their own, so they do not depend on what the machine has installed. The window tests start Weston without a screen in a private folder. The folder is gone when Weston ends, whether the test passed, failed or could not start it. Weston draws with OpenGL there, because a hardware driver presents through `linux-dmabuf` and Weston's default headless renderer does not offer it. Weston without a screen tells its times in `CLOCK_MONOTONIC_RAW`, but Mesa asks it to show each picture at a time in `CLOCK_MONOTONIC`. The two drift apart while a machine stays on, so each picture would wait for the difference. The tests set `MESA_VK_WSI_DEBUG=nowlts`, and Mesa then asks for no times. GNOME and KDE tell their times in `CLOCK_MONOTONIC`. Weston also forgets a request to leave full screen that comes before the first full screen picture is on the display, so the tests wait until it is shown. The tests go through every probe, compare what reached the window with `Offscreen`, change to full screen and back, break the device and recover.
-
-[The starter's tests](Player.md#the-starter-on-linux) hide each library and hold what a player reads then.
-
-The offscreen test compares digests of five pictures with recorded ones. Digests depend on the driver, so it does so only on Mesa's software driver with LLVM 19.1.7 on an ARM machine, as in Debian 13. On every other driver it checks the colours of chosen pixels.
-
-The test of the [standard look](World.md) holds every driver to one picture, [toys.png](../pkg/world-toys/toys.png), and [the test of macOS](../pkg/player-metal/world_tests.blood) uses the same one. It has 64 by 64 pixels in sRGB, and no channel of any pixel may be more than 2 of 255 away from it. A Radeon, Mesa's software driver and an M4 Max differ by 0.9 at most. When the test fails, it leaves the picture that it drew in `target/toys.png`. If the look was meant to change, look at that file and put it in the place of the held one.
+A driver without a GPU draws in software. Digests of a picture depend on the driver, so a picture of one driver is compared with a picture of the same driver.

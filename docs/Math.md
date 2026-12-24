@@ -66,12 +66,4 @@ The small helpers carry `@inline(always)`. A failing function that returns a vec
 
 ## Rules fingerprint
 
-`aion.math.RULES` is a digest of the three source files that define the arithmetic. A test fails when a source changes and the digest does not. Put `RULES` into a game's own rules fingerprint, so that a replay recorded with other arithmetic is refused.
-
-## Tests
-
-```sh
-blood test pkg/math
-```
-
-The [parity test](../pkg/math/parity_tests.blood) runs a million random and boundary inputs through every operation and compares the results with recorded digests.
+`aion.math.RULES` is the BLAKE3 digest of the three source files that define the arithmetic: `fixed.blood`, `vec3.blood` and `wide.blood`, each as its length in 8 bytes, the lowest first, and then its bytes. Whoever changes one of them changes the digest too. Put `RULES` into a game's own rules fingerprint, so that a replay recorded with other arithmetic is refused.
