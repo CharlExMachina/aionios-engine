@@ -32,11 +32,11 @@ struct Sheet { image: aion.wasm.Ref, size: (u32, u32), shrinks: bool }
 struct Place { at: u32, rows: u32 }
 
 @derive(Copy)
-struct Front { paint: u64, pass: u64, program: Program }
+struct Front { paint: u64, pass: u64, overlaid: bool, program: Program }
 
 struct Look {
     outline: aion.scene.Outline
-    front: Option<Front>
+    front: Vec<Front>
     worded: bool
     passes: Vec<aion.scene.Pass>
     pictures: Vec<aion.scene.Picture>
@@ -148,9 +148,9 @@ const DEPTHS_ONLY: str = "aion.shaders.web.cast_fragment"
 fn Recipe.of(paint: aion.scene.Paint) -> Recipe {
     let blocks = [("${block.name}_block", block.rows) for block in paint.blocks]
     let names = ["${each.name}_" for each in paint.art]
-    if paint.display.is_some() {
+    if paint.display is .Some(display) {
         blocks.push(("signal_block", 1))
-        names.push("overlay_")
+        if display.overlay.is_some() { names.push("overlay_") }
     }
     if paint.body is .Some(aion.scene.Body { bends: .Some(way), .. }) {
         match way {
@@ -159,7 +159,7 @@ fn Recipe.of(paint: aion.scene.Paint) -> Recipe {
         }
     }
     Recipe {
-        vertex: "${paint.shaders}.${paint.vertex}"
+        vertex: paint.vertex_path()
         fragment: if paint.fragment.is_empty() { DEPTHS_ONLY.clone() } else { "${paint.shaders}.${paint.fragment}" }
         blocks
         names
@@ -212,8 +212,10 @@ fn Look.new(mut stock: Stock, look: aion.scene.Look, samples: u32, textures: u64
     numbers[192] = aion.shaders.present.STRETCHED
     numbers[193] = NO_LIMIT.to_bits()
     numbers[256] = aion.shaders.present.LIGHT
-    let front: Option<Front> = .None
-    if look.shows() is .Some(paint) { front = .Some(Front { paint, pass: look.paints[paint].pass.to_u64(), program: .Absent }) }
+    let front: Vec<Front> = []
+    for i in 0..look.paints.len() {
+        if look.paints[i].display is .Some(display) { front.push(Front { paint: i, pass: look.paints[i].pass.to_u64(), overlaid: display.overlay.is_some(), program: .Absent }) }
+    }
     let bends = [way for paint in look.paints if paint.body is .Some(aion.scene.Body { bends: .Some(way), .. })]
     Look {
         puppets: if bends.any({ way => way is .Posed { .. } }) { [Puppets.new(mut stock)?] } else { [] }
@@ -243,37 +245,43 @@ fn Look.pour(l: Look, mut stock: Stock, stream: u32, at: u64, rows: [[f32; 4]]) 
     stock.count(rows.len() * 16)?
 }
 
-fn Look.lit(l: Look) -> bool { l.worded || l.front.is_none() }
+fn Look.is_read(l: Look, frame: aion.scene.Frame, picture: u32) -> bool {
+    frame.draws.any({ draw => l.brushes[draw.paint.to_u64()].art.any({ piece => piece.from == .Picture(picture) }) })
+}
+
+fn Look.lit(l: Look) -> bool { l.worded || l.front.is_empty() }
 
 fn Look.forget(l: Look) needs { aion.wasm.Browser } {
     for program in l.programs { if program is .Linking(link) { link.forget() } }
-    if l.front is .Some(front) && front.program is .Linking(link) { link.forget() }
+    for front in l.front { if front.program is .Linking(link) { link.forget() } }
 }
 
 fn Look.is_linked(l: Look, gl: Gl) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     for program in l.programs { if program is .Linking(link) && !gl.is_linked(link)? { return false } }
-    if l.front is .Some(front) && front.program is .Linking(link) { return gl.is_linked(link)? }
+    for front in l.front { if front.program is .Linking(link) && !gl.is_linked(link)? { return false } }
     true
 }
 
 fn Look.link(mut l: Look, mut stock: Stock, lit: bool) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
     for i in 0..l.recipes.len() {
-        if !(l.programs[i] is .Absent) || !lit && l.front is .Some(front) && l.brushes[front.paint].recipe == i { continue }
+        if !(l.programs[i] is .Absent) || !lit && l.front.any({ front => l.brushes[front.paint].recipe == i }) { continue }
         l.programs[i] = .Linking(stock.program(.GlslPicture, l.recipes[i].vertex, .GlslPicture, l.recipes[i].fragment)?)
     }
-    if l.front is .Some(front) && front.program is .Absent {
+    for front in mut l.front {
+        if !(front.program is .Absent) { continue }
         let recipe = l.recipes[l.brushes[front.paint].recipe]
-        let link = stock.program(.Glsl, recipe.vertex, .GlslPicture, recipe.fragment)?
-        l.front = .Some(Front { program: .Linking(link), ..front })
+        front.program = .Linking(stock.program(.Glsl, recipe.vertex, .GlslPicture, recipe.fragment)?)
     }
 }
 
 fn Recipe.settle(b: Recipe, gl: Gl, mut state: State, link: Link) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     if !gl.finish(link)? { return false }
+    let given: f64 = 0.0
     for k in 0..b.blocks.len() {
         let (name, rows) = b.blocks[k]
-        gl.bind_block(link.program, name, k, rows * 16)?
+        if gl.gives_block(link.program, name, k, rows * 16)? { given += 1.0 }
     }
+    if gl.blocks(link.program)? > given { fail aion.wasm.thrown("${b.fragment} reads a block that its paint does not name") }
     state.run(gl, link.program)?
     for k in 0..b.names.len() { gl.bind_image(link.program, b.names[k], k)? }
     link.forget()
@@ -286,9 +294,10 @@ fn Look.finish(mut l: Look, gl: Gl, mut state: State) -> bool needs { aion.wasm.
         if !l.recipes[i].settle(gl, mut state, link)? { return false }
         l.programs[i] = .Linked(link.program)
     }
-    if l.front is .Some(front) && front.program is .Linking(link) {
+    for front in mut l.front {
+        let .Linking(link) = front.program else { continue }
         if !l.recipes[l.brushes[front.paint].recipe].settle(gl, mut state, link)? { return false }
-        l.front = .Some(Front { program: .Linked(link.program), ..front })
+        front.program = .Linked(link.program)
     }
     true
 }
@@ -330,8 +339,6 @@ fn Look.write(mut l: Look, mut stock: Stock, mut state: State, frame: aion.scene
     if !l.rows.is_empty() { gl.store(l.uniforms, UNIFORM_BUFFER, .Rows(l.rows), STREAM_DRAW)? }
 }
 
-fn Look.face(l: Look) -> Program { if l.front is .Some(front) { front.program } else { .Absent } }
-
 fn Look.paint(
     l: Look,
     gl: Gl,
@@ -351,7 +358,8 @@ fn Look.paint(
         }
         .Loose { .. } | .Net { .. } => NO_PART
     }
-    let .Linked(program) = (if signal == SHOWN || signal == SHOWN_LINEAR { l.face() } else { l.programs[brush.recipe] }) else { return }
+    let front = l.front.find({ each => each.paint == draw.paint.to_u64() })
+    let .Linked(program) = (if front is .Some(front) && signal != LIT { front.program } else { l.programs[brush.recipe] }) else { return }
     state.run(gl, program)?
     state.read(gl, match draw.part {
         .Many { .. } => part.crowd,
@@ -370,9 +378,11 @@ fn Look.paint(
         })?
         state.lens(gl, unit, piece.lens)?
     }
-    if signal != 0.0 {
-        state.image(gl, brush.art.len(), easel.overlay ?? aion.wasm.NOTHING)?
-        state.lens(gl, brush.art.len(), aion.wasm.NOTHING)?
+    if front is .Some(front) {
+        if front.overlaid {
+            state.image(gl, brush.art.len(), easel.overlay ?? aion.wasm.NOTHING)?
+            state.lens(gl, brush.art.len(), aion.wasm.NOTHING)?
+        }
         state.range(gl, draw.blocks.count, Range { buffer: l.params, at: signal, bytes: 16.0 })?
     }
     for k in 0..draw.blocks.count {
