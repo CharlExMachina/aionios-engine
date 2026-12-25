@@ -34,7 +34,31 @@ world.stuff(street, "Bricks") { mut finish =>
 }?
 ```
 
-A `Finish` has `rough`, `metal`, `glow`, `deep` and `tint`. It starts with what the file says. Where the material has a picture for roughness and metal, `rough` and `metal` multiply it. `deep` is how steep its bumps are. A name that the file does not have is refused with the names that it has.
+A `Finish` has `rough`, `metal`, `glow`, `deep` and `tint`. It starts with what the file says. Where the material has a picture for roughness and metal, `rough` and `metal` multiply it. `glow` is how much light the material gives off, and 0 turns it off. `deep` is how steep its bumps are. A name that the file does not have is refused with the names that it has.
+
+## Motions
+
+A motion is found once by the name it has in the file, in `stage`, and played as often as the game wants:
+
+```blood
+let fox = stock.open(mut files, "fox.glb")?
+let run = stock.cycle(fox, "Run")?
+let leap = stock.once(fox, "Leap")?
+```
+
+```blood
+world.play_model(fox, place, [(run, t)])
+```
+
+`cycle` begins again when it is over, and `once` stays at its last moment. `run.seconds` is how long it takes. A name that the file does not have is refused at the start of the game with the names that it has. `draw_model` shows the model at rest, as the file shows it.
+
+A file often keeps the motions of separate parts apart, such as a door and a fan. Give all that shall play at the same time. A part that none of them moves rests, and a part that two of them move follows the later one:
+
+```blood
+world.play_model(house, place, [(open, t - since), (turn, t)])
+```
+
+`world.blend_model(fox, place, (walk, t), (run, t), share)` goes from one motion to another as [`blend`](World.md#clips) does. A model that plays costs the processor and the graphics chip what a [clip](World.md#clips) costs, and takes as much memory: 48 bytes for each joint and moment, at 30 moments a second. All motions of a file may take 128 MiB, and the build says so when they take more.
 
 ## What a file may hold
 
@@ -44,9 +68,10 @@ A `Finish` has `rough`, `metal`, `glow`, `deep` and `tint`. It starts with what 
 - Both sides of a surface, where the material asks for them.
 - Nodes in nodes, turned, moved, scaled and mirrored. A mesh that stands in several places is held once and drawn in each of them, when that saves more than 64 KiB.
 - Points in floats or packed whole numbers, sparse columns, and pictures that are moved, turned or scaled on their surface.
-- Pictures of roughness and metal, and normal maps, which the engine calls [bumps](World.md#forms).
+- Pictures of roughness and metal, normal maps, which the engine calls [bumps](World.md#forms), and pictures of glow, with the colour and the strength that the material gives them.
+- Skins, and motions of joints and of whole nodes, in steps, straight or along curves. A corner may hang on four joints. Of more it keeps the four strongest.
 
-Glow is one number for each material. Pictures of glow, skins and motions are left out.
+What glows lights nothing around it, so put a [`lamp`](World.md) there. Shapes that change into other shapes keep their first one.
 
 What a file asks for and the engine does not draw is one line in the report that the program prints at its start, with the names of the materials or nodes. It never stops the game. A file that is broken is refused by `aionios run` and `aionios build`, with the name of the file and what is wrong with it.
 

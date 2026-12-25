@@ -12,10 +12,7 @@ const TORN: str = "Pictures that stop at their edge are drawn as tiles"
 const GLASS: str = "See-through surfaces have holes where they are less than half there"
 const LINES: str = "Points and lines are not drawn"
 const SHAPES: str = "Shapes to change into are not drawn, the first shape stays"
-const SKINS: str = "Skins stand as they were modelled"
-const MOTIONS: str = "Motions are not played"
 const EXTRA: str = "The file uses what is not drawn"
-const LAMPS: str = "Pictures of glow are not drawn"
 const SCENES: str = "Only the first scene of the file is drawn, not"
 const COMPRESSED: [str; 2] = ["KHR_draco_mesh_compression", "EXT_meshopt_compression"]
 const PLAIN: str = "no material"
@@ -33,6 +30,7 @@ pub struct Material {
     pub rough: f32 = 1.0
     pub metal: f32 = 1.0
     pub glow: [f32; 3] = [0.0; 3]
+    pub shine: Option<u32> = .None
     pub picture: Option<u32> = .None
     pub surface: Option<u32> = .None
     pub bumps: Option<u32> = .None
@@ -51,6 +49,7 @@ pub struct Part {
     pub material: u32
     pub vertices: Vec<aion.scene.Vertex>
     pub indices: Vec<u32>
+    pub bonds: Vec<Bond>
 }
 
 pub struct Mesh { pub name: str, pub parts: Vec<Part> }
@@ -58,19 +57,23 @@ pub struct Mesh { pub name: str, pub parts: Vec<Part> }
 @derive(Copy)
 pub struct Matrix { pub rows: [[f64; 4]; 3] }
 
-pub struct Stand { pub name: str, pub mesh: u32, pub at: Matrix }
+pub struct Stand { pub name: str, pub mesh: u32, pub at: Matrix, pub node: u32, pub skin: Option<u32> }
 
 pub struct Model {
     pub pictures: Vec<Picture>
     pub materials: Vec<Material>
     pub meshes: Vec<Mesh>
     pub stands: Vec<Stand>
+    pub skins: Vec<Skin>
+    pub motions: Vec<Motion>
     pub said: Vec<str>
+    priv nodes: Vec<Node>
+    priv order: Vec<u64>
 }
 
 pub const STILL: Matrix = Matrix { rows: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]] }
 
-fn Matrix.of(a: Matrix, b: Matrix) -> Matrix {
+pub fn Matrix.of(a: Matrix, b: Matrix) -> Matrix {
     let all = STILL
     for r in 0u64..3 {
         for c in 0u64..4 {
@@ -110,21 +113,18 @@ fn list(values: Option<Vec<f64>>, count: u64, what: str) -> Option<Vec<f64>> fai
     .Some(all.clone())
 }
 
-fn Knot.local(k: Knot) -> Matrix fails { aion.scene.Error } {
-    if list(k.matrix, 16, "a matrix")? is .Some(m) {
-        let all = STILL
-        for r in 0u64..3 { for c in 0u64..4 { all.rows[r][c] = m[c * 4 + r] } }
-        return all
-    }
+fn Knot.fixed(k: Knot) -> Option<Matrix> fails { aion.scene.Error } {
+    let .Some(m) = list(k.matrix, 16, "a matrix")? else { return .None }
+    let all = STILL
+    for r in 0u64..3 { for c in 0u64..4 { all.rows[r][c] = m[c * 4 + r] } }
+    .Some(all)
+}
+
+fn Knot.seat(k: Knot) -> Seat fails { aion.scene.Error } {
     let t = list(k.translation, 3, "a translation")? ?? [0.0, 0.0, 0.0]
     let q = list(k.rotation, 4, "a rotation")? ?? [0.0, 0.0, 0.0, 1.0]
     let s = list(k.scale, 3, "a scale")? ?? [1.0, 1.0, 1.0]
-    let (x, y, z, w) = (q[0], q[1], q[2], q[3])
-    Matrix { rows: [
-        [(1.0 - 2.0 * (y * y + z * z)) * s[0], 2.0 * (x * y - z * w) * s[1], 2.0 * (x * z + y * w) * s[2], t[0]]
-        [2.0 * (x * y + z * w) * s[0], (1.0 - 2.0 * (x * x + z * z)) * s[1], 2.0 * (y * z - x * w) * s[2], t[1]]
-        [2.0 * (x * z - y * w) * s[0], 2.0 * (y * z + x * w) * s[1], (1.0 - 2.0 * (x * x + y * y)) * s[2], t[2]]
-    ] }
+    Seat { at: [t[0], t[1], t[2]], turn: [q[0], q[1], q[2], q[3]], size: [s[0], s[1], s[2]] }
 }
 
 fn chunk(bytes: [u8], at: u64, kind: u32) -> (u64, u64) fails { aion.scene.Error } {
@@ -155,7 +155,12 @@ pub fn read(bytes: [u8]) -> Model fails { aion.scene.Error } {
     if source.file.meshes.any({ solid => solid.primitives.any({ shape => shape.material.is_none() }) }) { materials.push(Material { name: PLAIN }) }
     let meshes: Vec<Mesh> = []
     for i in 0..source.file.meshes.len() { meshes.push(source.mesh(i, materials, mut report)?) }
-    Model { pictures, materials, meshes, stands: source.stands()?, said: report.lines() }
+    let (nodes, order) = source.nodes()?
+    let (skins, motions) = (source.skins()?, source.motions(nodes, mut report)?)
+    let model = Model { pictures, materials, meshes, stands: [], skins, motions, nodes, order, said: [] }
+    model.stands = source.stands(model)?
+    model.said = report.lines()
+    model
 }
 
 const KNOWN: [str; 4] = ["EXT_texture_webp", "KHR_materials_emissive_strength", "KHR_mesh_quantization", "KHR_texture_transform"]
@@ -165,8 +170,6 @@ fn Source.report(s: Source) -> Report {
     for name in s.file.extensions_used { if !KNOWN.any({ known => known == name }) { report.say(EXTRA, name) } }
     let shown = s.file.scene ?? 0
     for i in 0..s.file.scenes.len() { if i != shown { report.say(SCENES, s.file.scenes[i].name ?? "scene $i") } }
-    for i in 0..s.file.animations.len() { report.say(MOTIONS, s.file.animations[i].name ?? "motion $i") }
-    for i in 0..s.file.nodes.len() { if s.file.nodes[i].skin.is_some() { report.say(SKINS, s.file.nodes[i].name ?? "node $i") } }
     report
 }
 
@@ -188,23 +191,36 @@ fn Source.roots(s: Source) -> Vec<u64> fails { aion.scene.Error } {
     stage.nodes.clone()
 }
 
-fn Source.stands(s: Source) -> Vec<Stand> fails { aion.scene.Error } {
-    let (stands, seen): (Vec<Stand>, Vec<bool>) = ([], Vec.filled(s.file.nodes.len(), false))
-    let waiting = [(root, STILL) for root in s.roots()?]
+fn Source.stands(s: Source, model: Model) -> Vec<Stand> fails { aion.scene.Error } {
+    let (stands, seen): (Vec<Stand>, Vec<bool>) = ([], Vec.filled(model.nodes.len(), false))
+    let places = model.pose(.None, 0.0)
+    let waiting = s.roots()?
     waiting.reverse()
-    while (try waiting.pop()) is .Ok((i, above)) {
+    while (try waiting.pop()) is .Ok(i) {
         let .Some(knot) = s.file.nodes.get_view(i) else { fail fault("node $i is missing") }
         if seen[i] { fail fault("node $i hangs in two places") }
         seen[i] = true
-        let at = above.of(knot.local()?)
-        if at.rows.any({ row => row.any({ cell => !(cell.abs() <= FARTHEST) }) }) { fail fault("${knot.name ?? "node $i"} stands too far away or is too large") }
+        let at = places[i]
+        let name = model.nodes[i].name
+        if at.rows.any({ row => row.any({ cell => !(cell.abs() <= FARTHEST) }) }) { fail fault("$name stands too far away or is too large") }
         if knot.mesh is .Some(mesh) {
-            if mesh >= s.file.meshes.len() { fail fault("mesh $mesh is missing") }
-            stands.push(Stand { name: (knot.name ?? "node $i").clone(), mesh: mesh.to_u32(), at })
+            if mesh >= model.meshes.len() { fail fault("mesh $mesh is missing") }
+            let skin = model.worn(knot, mesh, name)?
+            stands.push(Stand { name: name.clone(), mesh: mesh.to_u32(), at, node: i.to_u32(), skin })
         }
-        for k in 0..knot.children.len() { waiting.push((knot.children[knot.children.len() - 1 - k], at)) }
+        for k in 0..knot.children.len() { waiting.push(knot.children[knot.children.len() - 1 - k]) }
     }
     stands
+}
+
+fn Model.worn(m: Model, knot: Knot, mesh: u64, name: str) -> Option<u32> fails { aion.scene.Error } {
+    let skin = knot.skin ?? return .None
+    if skin >= m.skins.len() { fail fault("skin $skin is missing") }
+    let joints = m.skins[skin].joints.len()
+    for part in m.meshes[mesh].parts {
+        if part.bonds.any({ bond => [0u64, 1, 2, 3].any({ i => bond.weights[i] > 0.0 && bond.joints[i].to_u64() >= joints }) }) { fail fault("$name hangs on a joint that its skin does not have") }
+    }
+    .Some(skin.to_u32())
 }
 
 fn Source.worn(s: Source, wish: Option<Use>, mut into: Material, mut first: bool, mut report: Report) -> Option<u32> fails { aion.scene.Error } {
@@ -256,7 +272,8 @@ fn Source.material(s: Source, i: u64, mut report: Report) -> Material fails { ai
     if paint.occlusion_texture.is_some() { report.say(SHADE, m.name) }
     if list(paint.emissive_factor, 3, "a glow")? is .Some(c) && c.any({ lane => lane > 0.0 }) {
         let strong = if paint.extensions is .Some(more) && more.strength is .Some(x) { x.emissive_strength } else { 1.0 }
-        if paint.emissive_texture.is_some() { report.say(LAMPS, m.name) } else { for lane in 0u64..3 { m.glow[lane] = (c[lane] * strong).clamp(0.0, BRIGHTEST).to_f32() } }
+        for lane in 0u64..3 { m.glow[lane] = (c[lane] * strong).clamp(0.0, BRIGHTEST).to_f32() }
+        m.shine = s.worn(paint.emissive_texture, mut m, mut first, mut report)?
     }
     match paint.alpha_mode ?? "OPAQUE" {
         "MASK" => m.holes = .Some((paint.alpha_cutoff ?? 0.5).to_f32())
@@ -332,15 +349,15 @@ fn Source.part(s: Source, shape: Primitive, mode: u64, own: u32, material: Mater
             order.push(v)
         }
     } else { for v in 0..count { order.push(v.to_u32()) } }
-    let indices = faces(order, mode)
+    let (indices, bonds) = (faces(order, mode), s.bonds(shape, count, name, mut report)?)
     if shape.attributes.get_cloned("NORMAL") is .Some(at) {
         let normals = s.numbers(at)?
         normals.wide(3, "the normals of $name")?
         if normals.count != count { fail fault("$name has ${normals.count} normals for $count corners") }
         for v in 0..count { vertices[v].normal = [normals.real(v, 0), normals.real(v, 1), normals.real(v, 2)] }
-        return Part { material: own, vertices, indices }
+        return Part { material: own, vertices, indices, bonds }
     }
-    flat(own, vertices, indices)
+    flat(own, vertices, indices, bonds)
 }
 
 fn faces(move order: Vec<u32>, mode: u64) -> Vec<u32> {
@@ -357,8 +374,8 @@ fn faces(move order: Vec<u32>, mode: u64) -> Vec<u32> {
     out
 }
 
-fn flat(material: u32, corners: Vec<aion.scene.Vertex>, order: Vec<u32>) -> Part {
-    let part = Part { material, vertices: Vec.with_capacity(order.len()), indices: Vec.with_capacity(order.len()) }
+fn flat(material: u32, corners: Vec<aion.scene.Vertex>, order: Vec<u32>, bonds: Vec<Bond>) -> Part {
+    let part = Part { material, vertices: Vec.with_capacity(order.len()), indices: Vec.with_capacity(order.len()), bonds: if bonds.is_empty() { [] } else { [bonds[v.to_u64()] for v in order] } }
     for t in 0..order.len() / 3 {
         let (a, b, c) = (corners[order[t * 3].to_u64()], corners[order[t * 3 + 1].to_u64()], corners[order[t * 3 + 2].to_u64()])
         let (p, q) = ([b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]], [c.position[0] - a.position[0], c.position[1] - a.position[1], c.position[2] - a.position[2]])

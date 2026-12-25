@@ -223,7 +223,19 @@ form.bumps = .Some(aion.world.Bumps { picture: BRICK_BUMPS })
 
 Red and green say how far the place leans along the picture and up in it, as glTF and Blender write them, and 128 is even. `deep` makes the bumps flatter below 1 and steeper above it. With `bumps` the red of `surface` is not drawn, because one place cannot follow two slopes. The program says so at its start, unless `deep` of the `surface` is 0.
 
-These pictures lie on the form like the first one, and with a `surface` the `rough` and `metal` of a `Stuff` say nothing. `glow` and `light` do. Save them as PNG: the losses of JPEG and WebP show as small steps in the light. The card holds a PNG here as it is, 4 bytes for each texel and a third more for its smaller copies, so one of 2,048 by 2,048 takes 21 MiB. They work with a [style](#style), with `holes`, on a figure and with [a shader of your own](#a-shader-of-your-own). A form without them pays nothing for them, and [this](#what-you-can-turn-off) is what the others pay.
+Windows at night, a screen or lava glow only in some places. A picture of the light says where and in which colour, and black gives none:
+
+```blood
+form.glow = .Some(aion.world.Glow { picture: .Some(WINDOWS), bright: 4.0 })
+```
+
+| `Glow` | Says | Without a word |
+| --- | --- | --- |
+| `picture` | Which picture of the stock. Without one the whole form glows | |
+| `tint` | The colour that the light is multiplied by. The colours of the form and of the place it stands in do not change its light | White |
+| `bright` | How much light a white place gives off, as `glow` of a `Stuff` says it | 1 |
+
+These pictures lie on the form like the first one. With any of them the form has the `rough` and `metal` of its first `Stuff`, with a `surface` those of the picture, and with a `glow` the `glow` of a `Stuff` says nothing. Save `surface` and `bumps` as PNG: the losses of JPEG and WebP show as small steps in the light. The card holds a PNG here as it is, 4 bytes for each texel and a third more for its smaller copies, so one of 2,048 by 2,048 takes 21 MiB. They work with a [style](#style), with `holes`, on a figure and with [a shader of your own](#a-shader-of-your-own). A form without them pays nothing for them, and [this](#what-you-can-turn-off) is what the others pay.
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
 
@@ -335,7 +347,7 @@ pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> si
 }
 ```
 
-`skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 22 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`. On a form with a [second picture](#forms) `p.leaning` is the normal with the slopes, and `p.made` holds the height, the roughness and the metal of the place. `aion.world.light.of_stuff(p, room.stuff.kinds[v.kind])` makes the material that the world would take.
+`skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 22 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`. On a form with a [second picture](#forms) `p.leaning` is the normal with the slopes, and `p.made` holds the height, the roughness and the metal of the place. `aion.world.light.of_stuff(p, room.stuff.kinds[v.kind])` makes the material that the world would take, and `aion.world.light.own_light(v, p, room)` is the light that the form gives off.
 
 ## Figures
 
