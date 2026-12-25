@@ -407,7 +407,7 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 | Four samples | 0.10 and 0.07 ms, 82 MiB | 0.17 and 0.12 ms, 147 MiB | 0.50 and 0.33 ms, 320 MiB |
 | Eight samples | 0.22 and 0.13 ms, 180 MiB | 0.50 and 0.38 ms, 323 MiB | 1.20 and 1.13 ms, 704 MiB |
 
-Until a model moves, TAA holds less: 48, 86 and 191 MiB.
+Until a model moves, TAA holds less: 48, 86 and 191 MiB. On an M4 Pro at full clock TAA adds 0.54 ms to a picture of 2560 by 1440, from above and in a street.
 
 What is off costs no time and no memory.
 
