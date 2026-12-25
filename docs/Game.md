@@ -14,6 +14,8 @@ A game is one Blood library. It has no `main`, no package for a system and no fo
 
 `aionios build` gives the same game from the same source, but its bytes may depend on what was built before. `aionios build --fresh` gives the same bytes from the same source on the same system, whatever was built before, so make a release to others with it.
 
+The app needs macOS 27 or later on an Apple chip. An older Mac does not open it and says which version it needs.
+
 A Mac builds for macOS and the browser, and a Linux computer for Linux and the browser. No system builds the desktop program of the other one, because that needs the other system's libraries. The browser build needs Clang 19 or later. Ubuntu 24.04 has 18 as `clang`, so install `clang-19` and `lld-19` there and set `BLOOD_CC=/usr/lib/llvm-19/bin/clang`.
 
 `aionios build` links with `--lto thin`. Blood keeps the parts of a program that did not change, so only the changed ones are built again, on all processor cores. `--lto full` builds the whole program as one piece on one core. For Whisker Crackers on an M4 Max, the program took 2.4 s after one changed line with `thin` and 17.0 s with `full`. The processor time per picture was the same.

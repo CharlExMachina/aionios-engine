@@ -6,8 +6,6 @@
 
 `Gpu.open` takes the system default Metal device and makes one command queue. There is no other API to fall back to. `Gpu.info` names the device. `Gpu.describe` fills the [device record](Present.md#device-record): the model from `sysctl hw.model`, the CPU from `sysctl machdep.cpu.brand_string`, the memory from `NSProcessInfo.physicalMemory` (always `Exact`) and the GPU from `Gpu.info`. A sysctl that returns no name gives `Unknown` with the sysctl's name in the reason.
 
-A live player observes Metal disconnect and removal requests by device registry ID. A loss wakes the event pump and blocks presentation from that device. Seal the session when the player reports the loss. `Gpu.replacement` opens another connected GPU, or fails when there is none. Reconfigure the window, compositor and scene resources before drawing the sealed view. Only a new submission for that session epoch can unlock the resume control. With no replacement, keep the session frozen and use the native window for status and quit. Offscreen hosts do not register for device notifications.
-
 Every `Gpu`, buffer, texture, sampler, library, pipeline, encoder and drawable is a linear value. A program that forgets to release one, releases it twice or uses it afterwards does not compile. Each value records the `Gpu` that made it, and using it with another `Gpu`, whose command queue is not ordered with its own, is an error.
 
 All calls to Metal go through one private service in [native.blood](../pkg/metal/native.blood). The package lists its symbols in its manifest, uses no `std.Unsafe` and hands out no raw object except the layer, the device and the drawable that the window package needs.
@@ -16,11 +14,11 @@ All calls to Metal go through one private service in [native.blood](../pkg/metal
 
 Shaders are written in Blood and translated by `aion.shade`. `Gpu.library` compiles the Metal Shading Language text at run time with relaxed math (`MTLMathMode.relaxed`). The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with the exponent bits.
 
-`Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
+`Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. With `covers` it writes only depths, and the alpha that the fragment function returns says how many samples of the pixel take them. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
 
 Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, array or writable texture, is refused. A slot that compares depths takes only a relief.
 
-`Gpu.cast_pipeline` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one.
+`Gpu.cast_pipeline` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. A `fragment` function in it can throw pixels away. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one.
 
 `Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
 
@@ -52,7 +50,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Gpu.upload` makes a private texture from pixels. Its body calls `Upload.rows` until every row of every level is written. A row left unwritten is an error and makes no texture. The rows go straight into one staging buffer, a render pass draws them into the texture, and the staging buffer is freed when that pass completes. A caller can decode an image a few rows at a time and never hold it whole. The pass keeps every number and both infinities of a half-float texture. A NaN arrives as a NaN, but its payload may change. `Gpu.upload_halved` takes only the rows of level 0 and draws each smaller level from the one above it, as the average of four texels rounded to a whole byte. It accepts byte formats whose sides are even at every level or 1. `Texture.as_mask` turns an `R8Unorm` texture into one that samples as white with its red texel as alpha.
 
-`Gpu.blocks` makes a read-only texture from pixels that are already packed as BC7 blocks. Its body gives whole rows of blocks to `Blocks.rows`, with their level and the row of texels they start at, in any order. Rows that do not fit, or a level without all of its rows, are an error and make no texture. A block holds 4 by 4 texels in 16 bytes, so a packed texture takes a quarter of the memory of RGBA8. The processor writes it where the GPU reads it: there is no staging buffer and no pass. Every Mac with Apple silicon reads BC7. A packed format is not a color target and cannot be read back.
+`Gpu.blocks` makes a read-only texture from pixels that are already packed as BC7 blocks. Its body gives whole rows of blocks to `Blocks.rows`, with their level and the row of texels they start at, in any order. Rows that do not fit, or a level without all of its rows, are an error and make no texture. A block holds 4 by 4 texels in 16 bytes, so a packed texture takes a quarter of the memory of RGBA8. The processor writes it where the GPU reads it: there is no staging buffer and no pass. Every Mac reads BC7. A packed format is not a color target and cannot be read back.
 
 The passes that clear and fill textures wait in one encoder and go to the GPU ahead of the next submission. No more than 16 MiB of staged pixels wait: past that, they are sent at once. A texture is therefore safe to draw from as soon as it exists, and a program that opens many textures submits them together. `Gpu.flush` sends the waiting passes without a submission. The window player calls it when its window is open, because the driver prepares itself during the first pass, and that then happens while the pictures are still being decoded.
 
@@ -122,7 +120,7 @@ The window host is [aion.mac](../pkg/mac/package.blood). A game provides `aion.m
 
 `Window.configure` applies a `Surface` to the layer and keeps the selected sync setting. Display sync starts Off. `Window.display_changed` is true once after AppKit reports a change of the display, the backing properties, the size or fullscreen. Read the size and negotiate the output again when it returns true.
 
-For interactive play, open one `window.player(app_id, gpu)` and follow the [shared display rules](Present.md#vsync). Poll the window, do the game's work, then ask `player.next_turn(window, gpu)`:
+For interactive play, open one `window.player(app_id)` and follow the [shared display rules](Present.md#vsync). Poll the window, do the game's work, then ask `player.next_turn(window, gpu)`:
 
 ```blood
 match move player.next_turn(mut window, mut gpu)? {
