@@ -136,7 +136,7 @@ Nothing of the page lies over the picture while a game plays. [The interface](Pl
 - The window behind the button at the top right has the scene, the keys and the display settings.
 - A cover lies over the stage while the game loads and when the graphics are lost.
 
-Letters and buttons keep a size that can be read and touched: on a narrow stage, such as a phone's, the interface is as large as text of 13 CSS pixels asks for, and its windows then fill more of the picture. `Viewport.least` carries that size.
+Letters and buttons keep a size that can be read and touched. On a small stage, such as a phone's, a unit of the interface is 0.8 CSS pixels: text is 13.6 pixels high, a button 36, and the next button is 47 away. On a stage lower than 352 pixels it is a 440th of the height, so a pause window of six buttons still fits. `Viewport.least` carries that size.
 
 Controllers are read once per callback, before time advances. Each of four slots reports a connection, changes and a loss. A new controller in a slot ends the old one's holds first. After the page was away, a slot must be read again before it counts. A controller without the standard layout is counted and not used, and the settings window says so, as it does when the browser gives no access.
 
