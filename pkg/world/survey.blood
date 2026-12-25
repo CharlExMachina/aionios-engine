@@ -3,6 +3,8 @@ namespace aion.world
 priv const BULKY: f32 = 2.0
 priv const TURNED_AWAY: f32 = -0.2
 priv const NOTHING: f32 = 1e30
+priv const UNKNOWN: f32 = -NOTHING
+priv const LANES: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128]
 
 @derive(Copy)
 struct Survey {
@@ -21,7 +23,8 @@ fn World.survey(mut w: World, sight: Sight, light: Light) -> Survey {
             let seen = within(sight.sees(near), last - herd)
             if seen != 0 { seen &= ~sight.hidden(near, seen) }
             w.crowd.herds.seen[herd] = seen
-            let asked = if seen != 0 { seen & s.asks(near, light) } else { 0 }
+            if seen != 0 { s.low = s.low.min(w.lowest(run, herd, seen) - sight.eye[1]) }
+            let asked = if seen != 0 && s.last < LEVELS - 1 { seen & s.asks_far(near.reach(light)) } else { 0 }
             while asked != 0 {
                 w.measure(run, (herd + asked.trailing_zeros().to_u64()) * WIDE, sight, light, mut s)
                 asked &= asked - 1
@@ -44,13 +47,45 @@ fn World.survey(mut w: World, sight: Sight, light: Light) -> Survey {
 fn Balls.reach(b: Balls, light: Light) -> simd<f32, 8> { b.off(light.across).abs().max(b.off(light.along).abs()).max(b.off(light.toward).abs()) + b.size }
 
 @inline(always)
-fn Survey.asks(s: Survey, b: Balls, light: Light) -> u32 { std.simd.boolx8.bitmask((b.reach(light) > all(s.limits[s.last])) | (b.y - b.size < all(s.low))) }
+fn Herds.lowest(h: Herds, at: u64, seen: u32) -> f32 { std.simd.f32x8.select((many(seen) & std.simd.u32x8.from_array(LANES)) == many(0), all(NOTHING), eight(h.low, at)).reduce_min() }
+
+@inline(always)
+fn World.lowest(mut w: World, run: Run, at: u64, seen: u32) -> f32 {
+    let low = w.crowd.herds.lowest(at, seen)
+    if low > UNKNOWN { return low }
+    let left = seen
+    while left != 0 {
+        let herd = at + left.trailing_zeros().to_u64()
+        left &= left - 1
+        if w.crowd.herds.low[herd] == UNKNOWN { w.crowd.herds.low[herd] = w.sunk(run, herd * WIDE) }
+    }
+    w.crowd.herds.lowest(at, seen)
+}
+
+fn World.sunk(w: World, run: Run, at: u64) -> f32 {
+    let ball = w.crowd.balls(at, [0.0; 3])
+    let bulky = BULKY * w.metre
+    if run.widest <= bulky { return (ball.y - ball.size).reduce_min() }
+    let (low, half) = (NOTHING, w.pieces.each[run.piece].half)
+    for k in 0..WIDE {
+        let size = ball.size.lane(k)
+        let deep = if size > bulky { thickness(w.now[run.form.to_u64()][w.crowd.of[at + k].to_u64()].turn, half, [0.0, 1.0, 0.0]).min(size) } else { size }
+        low = low.min(ball.y.lane(k) - deep)
+    }
+    low
+}
+
+@inline(always)
+fn Survey.asks_far(s: Survey, reach: simd<f32, 8>) -> u32 { std.simd.boolx8.bitmask(reach > all(s.limits[s.last])) }
+
+@inline(always)
+fn Survey.asks(s: Survey, b: Balls, light: Light) -> u32 { s.asks_far(b.reach(light)) | std.simd.boolx8.bitmask(b.y - b.size < all(s.low)) }
 
 @inline(always)
 fn Survey.stretch(mut s: Survey, reach: f32) { while reach > s.limits[s.last] { s.last += 1 } }
 
 fn Survey.judge(mut s: Survey, b: Balls, left: u64, sight: Sight, light: Light) {
-    let asked = s.of_seen(b, left, sight, light)
+    let asked = sight.of_asked(b, within(s.asks(b, light), left))
     while asked != 0 {
         let k = asked.trailing_zeros().to_u64()
         asked &= asked - 1
@@ -60,27 +95,23 @@ fn Survey.judge(mut s: Survey, b: Balls, left: u64, sight: Sight, light: Light) 
 }
 
 @inline(always)
-fn Survey.of_seen(s: Survey, b: Balls, left: u64, sight: Sight, light: Light) -> u32 {
-    let asked = within(s.asks(b, light), left)
-    if asked != 0 { asked &= sight.sees(b) }
-    if asked != 0 { asked &= ~sight.hidden(b, asked) }
-    asked
+fn Sight.of_asked(s: Sight, b: Balls, asked: u32) -> u32 {
+    if asked == 0 { return 0 }
+    let seen = asked & s.sees(b)
+    if seen == 0 { 0 } else { seen & ~s.hidden(b, seen) }
 }
 
 fn World.measure(w: World, run: Run, at: u64, sight: Sight, light: Light, mut s: Survey) {
     let ball = w.crowd.balls(at, sight.eye)
-    let asked = s.of_seen(ball, run.start + run.count - at, sight, light)
     let (piece, reach): (view aion.scene.Piece, simd<f32, 8>) = (w.pieces.each[run.piece], ball.reach(light))
+    let asked = sight.of_asked(ball, within(s.asks_far(reach), run.start + run.count - at))
     while asked != 0 {
         let k = asked.trailing_zeros().to_u64()
         asked &= asked - 1
-        let place = w.now[run.form.to_u64()][w.crowd.of[at + k].to_u64()]
-        let (middle, size) = (ball.y.lane(k), ball.size.lane(k))
-        let is_bulky = size > BULKY * w.metre
-        if middle - size < s.low { s.low = s.low.min(middle - if is_bulky { thickness(place.turn, piece.half, [0.0, 1.0, 0.0]).min(size) } else { size }) }
         if reach.lane(k) <= s.limits[s.last] { continue }
+        let place = w.now[run.form.to_u64()][w.crowd.of[at + k].to_u64()]
         if piece.is_flat() && !w.coats[run.form.to_u64()].own && dot(turned(place.turn, piece.facing), light.toward) < TURNED_AWAY * grown(place.turn) { continue }
-        s.stretch(if is_bulky { sight.farthest(piece, place, light) } else { reach.lane(k) })
+        s.stretch(if ball.size.lane(k) > BULKY * w.metre { sight.farthest(piece, place, light) } else { reach.lane(k) })
     }
 }
 
