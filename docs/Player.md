@@ -140,7 +140,7 @@ A front lists its corners counter-clockwise as the picture shows them. A mesh sa
 
 A mesh is closed when each edge of a triangle meets the same edge of another one that runs the other way. Corners at the same place count as one, whatever their normals and colours. [`aionios build`](Look.md#when-a-look-does-not-fit) looks at every mesh that does not say `open`, and stops with the scene, the number of the mesh and the place of the first gap. No game looks for gaps while it runs.
 
-[A look](Look.md) says for each paint whether it skips backs, with `Paint.cull_back`, and `open` on a mesh means the same there.
+[A look](Look.md) says for each paint whether it skips backs, with `Paint.cull_back`, and `open` on a mesh means the same there. A paint that is `closed` says that none of its meshes is `open`, and the page then makes [no second pipeline](WebPlayer.md#a-page) for them ahead of time.
 
 ## Scenes and runs
 
