@@ -95,9 +95,9 @@ ui.list_by(p.songs, 36.0, { song => song.id }) { mut ui, song =>
 }
 ```
 
-A list makes only the rows that can be seen, so 100,000 of them cost no more than the 20 on the screen. The wheel scrolls it, a finger drags it and lets it glide, the thumb at its side can be drawn, and the focus takes it along.
+A list makes only the rows that can be seen, so 100,000 of them cost no more than the 20 on the screen. The wheel scrolls it, a finger drags it and lets it glide, the bar at its side can be pulled, and the focus takes it along. The arrows go from row to row where each holds a `pick`.
 
-A field takes the letters before any key of the game or the player gets them. The arrows, Home and End move the caret, with Shift they mark, and Control, Option or Command take a word or all of it. A click, a double click and a drag work as everywhere. Control and `A`, `C`, `X` and `V` mark, copy, cut and paste. Escape and Enter leave the field. Enter also presses the button after it, so a window with a field and an `Open` needs no more.
+A field takes the letters before any key of the game or the player gets them. The arrows, Home and End move the caret, with Shift they mark, and Control, Option or Command take a word or all of it. A click sets the caret, a double click marks a word and a drag marks what it passes. Control or Command with `A`, `C`, `X` and `V` marks everything, copies, cuts and pastes. In a window Enter presses the button after the field, so a field and an `Open` need no more, and Escape closes the window. Outside of a window both leave the field. In a `page` Enter begins a new line.
 
 ## Settings
 
@@ -108,7 +108,7 @@ ui.set("Settings", mut p.settings, true)
 ui.settings(mut p.settings)
 ```
 
-The window has rows for the picture quality, the smooth edges, VSync, the bright display, the full screen, the sound, the loudness of everything and of each [group of sounds](Audio.md#groups) that the game played, and the keys. A row whose thing this game or this computer does not have is not there. The player carries out what is chosen and keeps it for the next start. The [pause window](Player.md#the-interface) of a game that writes none has a button for it.
+The window has rows for the picture quality, the smooth edges, VSync, the bright display, the full screen, the sound, the loudness of everything and of each [group of sounds](Audio.md#groups) that the game played, and the keys. A row whose thing this game or this computer does not have is not there. The player carries out what is chosen, and keeps the quality, the edges, VSync, the loudness and the keys for the next start. The [pause window](Player.md#the-interface) of a game that writes none has a button for it.
 
 A game adds rows of its own, takes single rows into a window of its own, or leaves the whole thing out:
 
