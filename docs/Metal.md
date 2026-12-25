@@ -128,7 +128,7 @@ Apple documents `LSEnvironment` but not this variable. A macOS version that does
 
 ## Layer
 
-`Layer.new` makes a `CAMetalLayer` for the window package to attach. `Layer.configure` sets its device, size, format, color space and EDR flag from a `Surface`. `Layer.adopt` takes a drawable that another thread asked for, and `Layer.refusal` says why the layer gives none. `Gpu.present` takes the drawable and the encoder that draws into it. That work waits on the GPU until the display has given the image back, and the picture is presented once, when it is done. The last argument says whether the picture is shown as soon as it is done or takes [its place in the refreshes](#two-ways-to-present).
+`Layer.new` makes a `CAMetalLayer` for the window package to attach. `Layer.configure` sets its device, size, format, color space and EDR flag from a `Surface`. `Layer.adopt` takes a drawable that another thread asked for, and `Layer.refusal` says why the layer gives none. `Gpu.present` takes the drawable and the encoder that draws into it. That work waits on the GPU until the display has given the image back, and the picture is presented once, when it is done. `planned` says whether the picture is shown as soon as it is done or takes [its place in the refreshes](#two-ways-to-present), and `since` is the time from which `Gpu.took` counts what the picture took until the GPU was done with it.
 
 `Offscreen` gives the same frames without a layer: one texture of the configured `Surface`, one live frame at a time, and each new frame waits for the work of the last one.
 
