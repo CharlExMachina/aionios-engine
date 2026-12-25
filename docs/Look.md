@@ -21,7 +21,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
-| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
+| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes) and [draws glass](#glass). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
 
@@ -111,6 +111,19 @@ out.draw(FILL, [air, lamps], .Many { mesh: FERN, places })
 - `Viewport.samples` says how many samples a pixel has. With one, `Cut` keeps every pixel, so its function throws the holes away with [`shade.discard`](Shaders.md#types-and-words). It does the same in a pass into a `Relief`.
 - The engine translates the shaders of a look with `Cut` or `Within` so that the same corners get the same depth in both paints.
 - Where the texture of such a mesh is see-through, the engine gives it the colour of the texels beside it. A leaf cut out of a black picture has no black edge.
+
+### Glass
+
+Two more values of `fill` draw what one can look through. The fragment function of such a paint returns [two colours](Shaders.md#entry-points): the light that the glass adds, and the share of the light behind it that it lets through.
+
+| `fill` | Draws |
+| --- | --- |
+| `Far` | The sides that look away from the eye, whatever the mesh says about `open` |
+| `Near` | The sides that look at the eye |
+
+Both test the depth and leave it alone, and both leave the alpha of the picture alone. Draw them after everything solid and after the sky, from far to near. Panes that do not cover one another on the screen can share a draw. A bottle takes both, first `Far` and then `Near`, so that its back wall is seen through its front wall. A solid block of glass takes `Near` alone.
+
+Where the graphics system cannot blend two colours at once, the renderer takes the first one and its alpha, which is the share of the light behind that is lost. The glass is then as clear or dark as it should be, but grey, and the report for `ColoredGlass` says so.
 
 ## Pouring a large stream
 

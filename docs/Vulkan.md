@@ -92,7 +92,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Five things are extra:
+Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Six things are extra:
 
 | Missing | What happens |
 | --- | --- |
@@ -101,6 +101,7 @@ Every card that opens the window draws a look, because Vulkan 1.3 promises all t
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
 | A linear filter for depths of 16 bits | A shadow map is compared one texel at a time, and the edges of shadows show small steps. The report for `SmoothShadows` says so. Mesa's driver for the Raspberry Pi is such a one |
 | `multiDrawIndirect` or `drawIndirectFirstInstance` | The renderer names each draw of [plain models](#plain-models) itself. They look the same, and thousands of single models take more of the processor. The report for `DrawLists` says so |
+| `dualSrcBlend` | Coloured [glass](World.md#forms) is grey. The report for `ColoredGlass` says so |
 
 The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
 

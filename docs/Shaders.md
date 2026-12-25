@@ -33,7 +33,7 @@ pub fn glow_fragment(v: Lit, art: shade.Texture, linear: shade.Sampler, glow: Gl
 
 ## Entry points
 
-A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads. A `_fragment` function returns the colour of the pixel. One for a pass that keeps only depths, such as a shadow map, returns nothing.
+A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads. A `_fragment` function returns the colour of the pixel. One for a pass that keeps only depths, such as a shadow map, returns nothing. One for [glass](Look.md#glass) returns a struct of two `simd<f32, 4>`: the light to add, and what the colour behind is multiplied by. The alpha of the first is one minus the brightness of the second. WebGL takes the first alone.
 
 | Parameter | Meaning |
 | --- | --- |
