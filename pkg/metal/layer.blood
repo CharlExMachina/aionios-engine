@@ -2,6 +2,7 @@ namespace aion.metal
 
 pub linear struct Layer {
     priv raw: aion.objc.Retained<CAMetalLayer>
+    priv lodging: Option<Lodging>
     priv output: Option<Output>
 }
 
@@ -10,7 +11,12 @@ pub linear struct Drawable {
     pub texture: Texture
 }
 
-@derive(Copy, Eq)
+linear struct Lodging {
+    queue: aion.objc.Retained<MTL4CommandQueue>
+    home: aion.objc.Retained<MTLResidencySet>
+}
+
+@derive(Copy)
 struct Output { format: Format, owner: u64 }
 
 @derive(Eq, Show)
@@ -45,12 +51,27 @@ pub fn Layer.new() -> Layer needs { Live } {
     Mtl.set_layer_sync(layer, false)
     Mtl.set_framebuffer_only(layer, false)
     Mtl.set_opaque(layer, true)
-    Layer { raw, output: .None }
+    Layer { raw, lodging: .None, output: .None }
 }
 
 pub fn Layer.release(move layer: Layer) needs { Live } {
-    let Layer { raw, .. } = layer
+    let Layer { raw, lodging, .. } = layer
+    if move lodging is .Some(old) { old.leave() }
     raw.release()
+}
+
+fn Lodging.new(layer: aion.objc.Ref<CAMetalLayer>, gpu: Gpu) -> Lodging needs { Live } {
+    let queue = gpu.queue.borrow().retain()
+    let home = aion.objc.pooled() { Mtl.layer_home(layer).retain() }
+    Mtl.add_home(queue.borrow(), home.borrow())
+    Lodging { queue, home }
+}
+
+fn Lodging.leave(move lodging: Lodging) needs { Live } {
+    let Lodging { queue, home } = lodging
+    Mtl.remove_home(queue.borrow(), home.borrow())
+    home.release()
+    queue.release()
 }
 
 pub fn Layer.handle(layer: Layer) -> aion.objc.Ref<CAMetalLayer> { layer.raw.borrow() }
@@ -63,7 +84,11 @@ pub fn Layer.set_scale(mut layer: Layer, scale: f64) needs { Live } { Mtl.set_la
 
 pub fn Layer.configure(mut layer: Layer, gpu: Gpu, surface: Surface) needs { Live } {
     let raw = layer.handle()
-    Mtl.set_layer_device(raw, gpu.maker.device.borrow())
+    let known = if layer.output is .Some(last) { last.owner == gpu.maker.owner } else { false }
+    if !known {
+        Mtl.set_layer_device(raw, gpu.maker.device.borrow())
+        if move std.mem.replace(mut layer.lodging, .Some(Lodging.new(raw, gpu))) is .Some(old) { old.leave() }
+    }
     Mtl.set_layer_format(raw, surface.format.native())
     if Mtl.layer_edr(raw) != surface.edr { Mtl.set_layer_edr(raw, surface.edr) }
     let name = string(surface.color_space)
@@ -128,16 +153,19 @@ pub fn Drawable.handle(drawable: Drawable) -> aion.objc.Ref<CAMetalDrawable> { d
 
 pub fn Drawable.release(move drawable: Drawable) needs { Live } {
     let Drawable { raw, texture } = drawable
-    texture.release()
+    let Texture { raw: picture, door, marks, .. } = texture
+    door.close()
+    marks.release()
+    picture.release()
     raw.release()
 }
 
 pub fn Gpu.present(mut gpu: Gpu, move drawable: Drawable) -> Ticket needs { Live } fails { Error } {
     defer drawable.release()
     gpu.owns(drawable.texture.owner)?
-    let encoder = gpu.encoder()?
-    Mtl.present(encoder.commands, drawable.handle())
-    gpu.commit(encoder)
+    Mtl.finish_drawable(gpu.queue.borrow(), drawable.handle())
+    Mtl.present(drawable.handle())
+    Ticket { owner: gpu.maker.owner, serial: gpu.sent }
 }
 
 fn Drawable.wrap(move raw: aion.objc.Retained<CAMetalDrawable>, output: Output) -> Drawable needs { Live } {
@@ -147,7 +175,18 @@ fn Drawable.wrap(move raw: aion.objc.Retained<CAMetalDrawable>, output: Output) 
         height: Mtl.texture_height(texture.borrow()).to_u32()
         format: output.format
     }
-    Drawable { raw, texture: Texture { raw: texture, owner: output.owner, shape } }
+    Drawable {
+        texture: Texture {
+            id: Mtl.texture_id(texture.borrow())
+            raw: texture
+            door: Door.new()
+            owner: output.owner
+            shape
+            marks: std.sync.Shared.new(Marks {})
+            shown: .Some(raw.borrow())
+        }
+        raw
+    }
 }
 
 fn Layer.refusal(layer: Layer) -> Error needs { Live } {

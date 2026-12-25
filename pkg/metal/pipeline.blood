@@ -7,12 +7,15 @@ pub linear struct Library {
 
 pub linear struct Sampler {
     priv raw: aion.objc.Retained<MTLSamplerState>
+    priv id: ResourceId
+    priv door: Door
     priv owner: u64
 }
 
 pub linear struct RenderPipeline {
     priv raw: aion.objc.Retained<MTLRenderPipelineState>
     priv depth_state: aion.objc.Retained<MTLDepthStencilState>
+    priv door: Door
     priv owner: u64
     priv target: Target
     priv cull_back: bool
@@ -22,6 +25,7 @@ pub linear struct RenderPipeline {
 
 pub linear struct ComputePipeline {
     priv raw: aion.objc.Retained<MTLComputePipelineState>
+    priv door: Door
     priv owner: u64
     priv threads: u64
     priv stage: Stage
@@ -62,6 +66,9 @@ pub struct CastRecipe {
 }
 
 const RELAXED: u64 = 1
+const LANGUAGE: u64 = (4 << 16) + 1
+const BLENDING: i64 = 1
+const COVERING: i64 = 1
 const REFLECT: u64 = 3
 const ONE: u64 = 1
 const SOURCE_ALPHA: u64 = 4
@@ -114,15 +121,17 @@ fn Gpu.glass(gpu: Gpu, wrap: Wrap, anisotropy: u32, compare: Option<u64>) -> Sam
     Mtl.set_lod_limit(d, LOD_LIMIT)
     Mtl.set_anisotropy(d, std.num.min(std.num.max(anisotropy, 1), 16).to_u64())
     if compare is .Some(rule) { Mtl.set_sampler_compare(d, rule) }
+    Mtl.set_in_tables(d, true)
     let .Some(raw) = Mtl.new_sampler(gpu.maker.device.borrow(), d) else {
         fail Error { text: "Metal refused a sampler" }
     }
-    Sampler { raw, owner: gpu.maker.owner }
+    Sampler { id: Mtl.sampler_id(raw.borrow()), raw, door: gpu.home.others.another(), owner: gpu.maker.owner }
 }
 
 pub fn Sampler.release(move sampler: Sampler) needs { Live } {
-    let Sampler { raw, .. } = sampler
-    raw.release()
+    let Sampler { raw, door, .. } = sampler
+    door.take(raw)
+    door.close()
 }
 
 pub fn RenderPipeline.reads(pipeline: RenderPipeline, slot: Slot) -> (bool, bool) {
@@ -131,9 +140,10 @@ pub fn RenderPipeline.reads(pipeline: RenderPipeline, slot: Slot) -> (bool, bool
 }
 
 pub fn RenderPipeline.release(move pipeline: RenderPipeline) needs { Making } {
-    let RenderPipeline { raw, depth_state, .. } = pipeline
-    raw.release()
-    depth_state.release()
+    let RenderPipeline { raw, depth_state, door, .. } = pipeline
+    door.take(raw)
+    door.take(depth_state)
+    door.close()
 }
 
 pub fn Gpu.compute_pipeline(
@@ -143,46 +153,35 @@ pub fn Gpu.compute_pipeline(
     per_thread: [Slot],
 ) -> ComputePipeline needs { Live } fails { Error } {
     gpu.owns(library.owner)?
-    let kernel = function(library.raw.borrow(), name)?
+    let kernel = function(library, name)
     defer kernel.release()
     let descriptor = Foundry.new_descriptor(Mtl.compute_pipeline_class())
     defer descriptor.release()
     let d = descriptor.borrow()
     Mtl.set_compute_function(d, kernel.borrow())
+    reflect(d)
     aion.objc.pooled() {
-        let reflection: Option<aion.objc.Ref<Reflection>> = .None
         let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_compute_pipeline(gpu.maker.device.borrow(), d, REFLECT, mut reflection, mut error) else {
+        let .Some(raw) = Mtl.new_compute_pipeline(gpu.maker.compiler.borrow(), d, .None, mut error) else {
             fail Error { text: "kernel ${name} rejected: ${reason(error)}" }
         }
         errdefer raw.release()
-        let .Some(seen) = reflection else { fail Error { text: "Metal returned no kernel reflection" } }
+        let .Some(seen) = Mtl.compute_reflection(raw.borrow()) else { fail Error { text: "Metal returned no kernel reflection" } }
         let stage = Stage.reflect(Mtl.compute_bindings(seen), [], "kernel ${name}: ")?
         for slot in per_thread { stage.stream(slot, .Thread, "kernel ${name}: ")? }
-        ComputePipeline { threads: Mtl.threads_per_group(raw.borrow()), raw, owner: gpu.maker.owner, stage }
+        ComputePipeline { threads: Mtl.threads_per_group(raw.borrow()), raw, door: gpu.home.others.another(), owner: gpu.maker.owner, stage }
     }
 }
 
 pub fn ComputePipeline.release(move pipeline: ComputePipeline) needs { Live } {
-    let ComputePipeline { raw, .. } = pipeline
-    raw.release()
+    let ComputePipeline { raw, door, .. } = pipeline
+    door.take(raw)
+    door.close()
 }
 
 fn RenderPipeline.fits(pipeline: RenderPipeline, target: Target) -> bool {
     let p = pipeline.target
     p.format == target.format && p.samples == target.samples && p.depth == target.depth
-}
-
-fn function(
-    library: aion.objc.Ref<MTLLibrary>,
-    name: str,
-) -> aion.objc.Retained<MTLFunction> needs { Making } fails { Error } {
-    let wanted = string(name)
-    defer wanted.release()
-    let .Some(found) = Foundry.new_function(library, wanted.borrow()) else {
-        fail Error { text: "MSL library has no function ${name}" }
-    }
-    found
 }
 
 fn Stage.reflect(
