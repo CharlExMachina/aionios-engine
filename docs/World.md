@@ -294,7 +294,7 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
-On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
 The edge of a shadow is soft over about three cells. Every point of the picture reads its map five times, at the corners and in the middle of that width, and four times more only where the five disagree. A straight edge and a straight shadow of at least one and a half cells look exactly as if all nine were read everywhere. A thinner one can lose up to 23 % of its darkness in single points.
 
@@ -369,7 +369,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
-| Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
+| Graphics time on the Radeon | 0.71 ms from above and 0.66 ms in a street. In full shape it is 1.03 ms from above. With every effect below at once it is 0.92 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
@@ -381,7 +381,7 @@ These effects have a part in the graphics time:
 | --- | --- | --- |
 | `glow` | 0.09 ms | 0.03 ms |
 | `contact` | 0.11 ms | 0.10 ms |
-| `blur` | 0.21 ms | 0.16 ms |
+| `blur` | 0.21 ms | 0.13 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
@@ -390,11 +390,11 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 
 | | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
 | --- | --- | --- | --- |
-| FXAA | 0.04 and 0.03 ms, 16 MiB | 0.07 and 0.06 ms, 29 MiB | 0.14 and 0.12 ms, 64 MiB |
-| Two samples | 0.07 and 0.05 ms, 37 MiB | 0.11 and 0.09 ms, 62 MiB | 0.29 and 0.23 ms, 132 MiB |
-| TAA | 0.11 and 0.11 ms, 57 MiB | 0.21 and 0.21 ms, 102 MiB | 0.51 and 0.52 ms, 225 MiB |
-| Four samples | 0.10 and 0.08 ms, 82 MiB | 0.20 and 0.14 ms, 147 MiB | 0.54 and 0.44 ms, 320 MiB |
-| Eight samples | 0.23 and 0.15 ms, 180 MiB | 0.56 and 0.48 ms, 323 MiB | 1.53 and 1.62 ms, 704 MiB |
+| FXAA | 0.03 and 0.02 ms, 16 MiB | 0.07 and 0.05 ms, 29 MiB | 0.17 and 0.12 ms, 64 MiB |
+| Two samples | 0.06 and 0.04 ms, 37 MiB | 0.11 and 0.08 ms, 62 MiB | 0.33 and 0.22 ms, 132 MiB |
+| TAA | 0.10 and 0.10 ms, 57 MiB | 0.19 and 0.19 ms, 102 MiB | 0.50 and 0.49 ms, 225 MiB |
+| Four samples | 0.11 and 0.07 ms, 82 MiB | 0.19 and 0.14 ms, 147 MiB | 0.58 and 0.44 ms, 320 MiB |
+| Eight samples | 0.23 and 0.14 ms, 180 MiB | 0.58 and 0.49 ms, 323 MiB | 1.65 and 1.55 ms, 704 MiB |
 
 Until a model moves, TAA holds less: 32, 58 and 128 MiB.
 
@@ -412,7 +412,7 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 
 The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 30 % too bright.
 
-This shade is worked out in a small picture of at most 480 rows, with four rays for each of its points. The points are of 32 kinds, so 128 different rays meet in the mean of 32 neighbours. The neighbours form a wheel that holds each kind once wherever it lies, so no pattern can show. Points of another surface stay out of the mean. Most points of the big picture then read that mean once. Where surfaces meet, a point looks for its own surface in the four nearest blocks of the small picture, and in its four nearest points where no block has one, as in a gap between two leaves. `START` in [light.blood](../pkg/world/shaders/light.blood) says where the 128 rays begin. It is the best of 56 tried against 1,024 rays in a room, under a lintel and in a street, and it held at other hours. The first of its numbers stays 0: then the four rays of neighbours keep to the same side of up and down, and the chip works them out 7 % faster.
+This shade is worked out in a small picture of at most 480 rows, with four rays for each of its points. The points are of 32 kinds, so 128 different rays meet in the mean of 32 neighbours. The neighbours form a wheel that holds each kind once wherever it lies, so hardly any pattern is left: faint dots in dark corners, and at 2160 rows a weave of about 4 steps of 255 on some walls. Points of another surface stay out of the mean. Most points of the big picture then read that mean once. Where surfaces meet, a point looks for its own surface in the four nearest blocks of the small picture, and in its four nearest points where no block has one, as in a gap between two leaves. `START` in [light.blood](../pkg/world/shaders/light.blood) says where the 128 rays begin. It is the best of 56 tried against 1,024 rays in a room, under a lintel and in a street, and it held at other hours. The first of its numbers stays 0: then the four rays of neighbours keep to the same side of up and down, and the chip works them out 7 % faster.
 
 ## Known limits
 
