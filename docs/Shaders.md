@@ -43,7 +43,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | `thread`, `grid: simd<u32, 4>` in a kernel | The thread and grid size in the first two lanes |
 | A struct with `@derive(Copy, shade.Varying)` | The values the vertex stage hands over. It needs a `position` field |
 | A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
-| A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out for Vulkan and WebGPU |
+| A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Volume`, `shade.Cells`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. `@shade.Varying(layer: true)` on a `u32` names the layer of a [texture with depth](Metal.md#textures) that the triangle is drawn into, on Metal alone. Integer fields are always flat. A flat value is the one of the triangle's first corner on every system. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
@@ -102,6 +102,29 @@ fn fifth(x: f32) -> f32 { if shade.is_bare() { x * x * (x * x) * x } else { x.po
 
 It is a constant of the pipeline, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
 
+## Steps that stay apart
+
+A chip likes to join `a * b + c` into one step that rounds once. That is quicker and usually nearer to the truth, but two neighbours that work out the same edge may then round it in two ways. `shade.unfused()` as the first statement of a function keeps every step of that function apart:
+
+```blood
+fn edge(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    shade.unfused()
+    a.lane(0) * b.lane(1) - a.lane(1) * b.lane(0)
+}
+```
+
+It holds for the steps written in that function and not for those of the functions it calls. A word such as `shade.dot` is one step. On the processor it does nothing, because Blood never joins two steps. WebGPU has no word for it, so there the translator hands each product through `min` with 1e37, which no compiler can join with the sum behind it. A product above that number comes out as 1e37.
+
+## A chip that follows rays
+
+`shade.is_traced()` is true in the text for the `traced` route of [a look whose shaders search lists](Look.md#lists-that-a-shader-searches). It is answered while the text is written, so the way not taken and everything that only it reads leave no trace in either text.
+
+```blood
+if shade.is_traced() { return mirrored_sky(p, s, room) }
+```
+
+A namespace whose text comes out the same both ways is kept once.
+
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
@@ -133,7 +156,7 @@ blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
 blood run pkg/bake -- bake whisker.release metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
 ```
 
-Both commands print to standard output. The kinds are `metal`, `wgsl` and `spirv`.
+Both commands print to standard output. The kinds are `metal`, `traced`, `wgsl` and `spirv`. `traced` is the Metal text for [a chip that follows rays](#a-chip-that-follows-rays).
 
 ## Changing a shader
 

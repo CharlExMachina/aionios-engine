@@ -6,6 +6,7 @@ pub enum Format { Light, Height, Color, Relief, Depth }
 @derive(Copy, Eq, Show)
 pub enum Size {
     Screen
+    Half
     Rows(u32)
     Fixed { width: u32, height: u32 }
 }
@@ -38,7 +39,7 @@ pub struct Pass {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Cell { F32, F32x2, F32x3, F32x4, U8x4 }
+pub enum Cell { F32, F32x2, F32x3, F32x4, U8x4, U32x4 }
 
 @derive(Copy)
 pub enum Data {
@@ -47,12 +48,14 @@ pub enum Data {
     F32x3([[f32; 3]])
     F32x4([[f32; 4]])
     U8x4([[u8; 4]])
+    U32x4([[u32; 4]])
 }
 
 pub struct Stream {
     pub cells: Vec<Cell>
     pub data: Data
     pub live: bool = false
+    pub grows: bool = false
     pub poured: u64 = 0
 }
 
@@ -71,6 +74,12 @@ pub struct Sheet {
 
 @derive(Copy, Eq, Show)
 pub struct Lane {
+    pub slot: u64
+    pub stream: u32
+}
+
+pub struct List {
+    pub name: str
     pub slot: u64
     pub stream: u32
 }
@@ -142,6 +151,7 @@ pub struct Paint {
     pub body: Option<Body> = .None
     pub lanes: Vec<Lane> = []
     pub blocks: Vec<Block> = []
+    pub lists: Vec<List> = []
     pub art: Vec<Art> = []
     pub depth: bool = false
     pub blend: bool = false
@@ -168,6 +178,12 @@ pub struct Route {
     pub paints: Vec<Paint>
 }
 
+pub struct Traced {
+    pub plain: Route
+    pub joined: Route
+    pub streams: Vec<Stream>
+}
+
 pub struct Look {
     pub sheets: Vec<Sheet>
     pub pictures: Vec<Picture>
@@ -178,6 +194,8 @@ pub struct Look {
     pub clips: Vec<Clip>
     pub tiers: bool = false
     pub joined: Option<Route> = .None
+    pub traced: Option<Traced> = .None
+    pub traces: bool = false
 }
 
 @derive(Copy)
@@ -192,6 +210,7 @@ struct Brush {
     blocks: Span
     vertices: u64
     body: Option<Body>
+    dyes: bool
 }
 
 @derive(Copy)
@@ -205,11 +224,14 @@ struct Run {
     vertices: u64
     words: u64
     live: bool
+    grows: bool
 }
 
 pub const LONGEST_SIDE: u32 = 4096
+pub const NO_LISTS: str = "This player hands no lists to a look and paints no picture of a mesh"
 const MOST_ROWS: u32 = 1024
 const MOST_BLOCKS: u64 = 8
+const MOST_LISTS: u64 = 8
 const MOST_ART: u64 = 16
 const MOST_CELLS: u64 = 16
 const MOST_CLIPPED: u64 = 1 << 23
@@ -231,6 +253,7 @@ pub fn Size.on(s: Size, screen: (u32, u32)) -> (u32, u32) {
             let shrink = parts(screen.1, most)
             (parts(screen.0, shrink), parts(screen.1, shrink))
         }
+        .Half => (parts(screen.0, 2), parts(screen.1, 2)),
         .Fixed { width, height } => (width, height),
     }
 }
@@ -238,7 +261,7 @@ pub fn Size.on(s: Size, screen: (u32, u32)) -> (u32, u32) {
 pub fn parts(length: u32, each: u32) -> u32 { (length + each - 1) / each }
 
 pub fn Cell.words(c: Cell) -> u64 {
-    match c { .F32 | .U8x4 => 1, .F32x2 => 2, .F32x3 => 3, .F32x4 => 4 }
+    match c { .F32 | .U8x4 => 1, .F32x2 => 2, .F32x3 => 3, .F32x4 | .U32x4 => 4 }
 }
 
 pub fn Stream.words(s: Stream) -> u64 {
@@ -254,6 +277,7 @@ pub fn Data.bytes(d: Data) -> u64 {
         .F32x3(v) => v.len() * 12,
         .F32x4(v) => v.len() * 16,
         .U8x4(v) => v.len() * 4,
+        .U32x4(v) => v.len() * 16,
     }
 }
 
@@ -313,13 +337,25 @@ pub fn Assets.gathered(a: Assets, look: Look, rows: [Vec<[f32; 4]>]) -> Assets f
     Assets { look: .Some(Look { streams, ..look.clone() }), ..a.clone() }
 }
 
-pub fn Assets.drawn_with(a: Assets, edges: aion.present.Edges) -> Assets from { a } {
-    if edges == .Taa && a.look is .Some(look) && look.joined is .Some(route) {
+pub fn Assets.drawn_with(a: Assets, edges: aion.present.Edges, traces: bool = false) -> Assets from { a } {
+    let .Some(look) = a.look else { return Assets { ..a.clone() } }
+    let joins = edges == .Taa
+    if traces && look.traced is .Some(way) {
+        let Route { pictures, passes, paints } = (if joins { way.joined } else { way.plain }).clone()
+        let streams = look.streams.clone()
+        streams.append_cloned(way.streams)
+        return Assets { look: .Some(Look { pictures, passes, paints, streams, traces: true, ..look.clone() }), ..a.clone() }
+    }
+    if joins && look.joined is .Some(route) {
         let Route { pictures, passes, paints } = route.clone()
         return Assets { look: .Some(Look { pictures, passes, paints, ..look.clone() }), ..a.clone() }
     }
     Assets { ..a.clone() }
 }
+
+pub fn Look.reads_lists(l: Look) -> bool { l.paints.any({ paint => !paint.lists.is_empty() || paint.dyes() }) }
+
+pub fn Assets.traces(a: Assets) -> bool { a.look is .Some(look) && look.traced is .Some(_) }
 
 pub fn Look.turns(look: Look, paint: Paint) -> bool {
     paint.art.any({ art => art.from is .Past(_) || art.from is .Picture(i) && look.pictures[i.to_u64()].past })
@@ -350,7 +386,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
         let (words, bytes) = (stream.words(), stream.bytes())
         if stream.poured > 0 && (stream.live || bytes > stream.poured || bytes % 16 != 0) { fail wrong("stream", i) }
         if words == 0 || bytes == 0 || bytes % (words * 4) != 0 || !fits(bytes / 4) { fail wrong("stream", i) }
-        runs.push(Run { vertices: bytes / (words * 4), words, live: stream.live })
+        runs.push(Run { vertices: bytes / (words * 4), words, live: stream.live, grows: stream.grows })
     }
     let nets: Vec<Net> = []
     for i in 0..l.nets.len() {
@@ -361,7 +397,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
     }
     let brushes: Vec<Brush> = []
     let rows: Vec<u32> = []
-    let (blocks, art): (Vec<u64>, Vec<u64>) = ([], [])
+    let (blocks, lists, art): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
     for i in 0..l.paints.len() {
         let paint = l.paints[i]
         if !l.can_paint(paint, textures) { fail wrong("paint", i) }
@@ -372,11 +408,13 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
             pass: paint.pass
             blocks: Span { start: rows.len(), count: paint.blocks.len() }
             body: paint.body
+            dyes: paint.dyes()
         })
         for block in paint.blocks {
             rows.push(block.rows)
             note(mut blocks, block.slot)
         }
+        for list in paint.lists { note(mut lists, list.slot) }
         for each in paint.art { note(mut art, each.slot) }
         if paint.display is .Some(display) {
             note(mut blocks, display.signal)
@@ -384,6 +422,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
         }
     }
     hold("blocks", blocks, MOST_BLOCKS)?
+    hold("lists", lists, MOST_LISTS)?
     hold("pictures", art, MOST_ART)?
     for i in 0..l.clips.len() { if !l.clips[i].is_whole() { fail wrong("clip", i) } }
     if l.clipped() > MOST_CLIPPED { fail Error { reason: "The clips of a look hold ${l.clipped()} rows, and $MOST_CLIPPED is the most" } }
@@ -412,7 +451,7 @@ pub fn Look.heads(l: Look) -> Vec<[f32; 4]> {
 fn Picture.is_drawable(p: Picture) -> bool {
     if p.past && (p.smaller > 0 || p.format is .Relief | .Depth) { return false }
     match p.size {
-        .Screen => true,
+        .Screen | .Half => true,
         .Rows(most) => most > 0,
         .Fixed { width, height } => width > 0 && height > 0 && can_hold(width, height),
     }
@@ -451,15 +490,21 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
     if paint.lanes.any({ lane => lane.stream.to_u64() >= l.streams.len() }) { return false }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
+    if paint.lists.any({ list => list.stream.to_u64() >= l.streams.len() || !l.streams[list.stream.to_u64()].is_list() }) { return false }
+    if paint.dyes() && !paint.lanes.is_empty() { return false }
     if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || l.cells(paint) > MOST_CELLS { return false }
     paint.art.all { art => match art.from {
         .Texture(i) => i.to_u64() < textures,
         .Sheet(i) => i.to_u64() < l.sheets.len() && (art.reads != .Light || l.sheets[i.to_u64()].lanes() == 4),
         .Picture(i) => i.to_u64() < l.pictures.len() && l.is_ready(i, paint.pass) && l.suits(i, art.sampler),
         .Past(i) => i.to_u64() < l.pictures.len() && l.pictures[i.to_u64()].past && l.passes.any({ p => p.into == .Picture(i) }) && l.suits(i, art.sampler),
-        .Mesh => paint.body is .Some(_),
+        .Mesh => true,
     } }
 }
+
+fn Stream.is_list(s: Stream) -> bool { s.poured == 0 && s.cells.len() == 1 && s.cells[0] is .F32x4 | .U32x4 }
+
+fn Paint.dyes(p: Paint) -> bool { p.body.is_none() && p.art.any({ art => art.from is .Mesh }) }
 
 fn Look.can_show(l: Look, paint: Paint, display: Display) -> bool {
     let pass = l.passes[paint.pass.to_u64()]
@@ -500,7 +545,8 @@ pub fn Outline.check(o: Outline, f: Frame) fails { Error } {
         let feed = f.feeds[i]
         let .Some(run) = o.runs.get_cloned(feed.stream.to_u64()) else { fail stray("feed", i) }
         let end = feed.first.to_u64() * run.words + feed.words.count
-        if !run.live || feed.words.count % run.words != 0 || end > run.vertices * run.words { fail stray("feed", i) }
+        let fits = end <= run.vertices * run.words || run.grows && feed.first == 0
+        if !run.live || feed.words.count % run.words != 0 || !fits { fail stray("feed", i) }
     }
     for i in 0..f.repaints.len() { if !o.fits_sheet(f.repaints[i]) { fail stray("sheet", i) } }
 }
@@ -513,7 +559,7 @@ fn stray(what: str, index: u64) -> Error { Error { reason: "Invalid $what $index
 
 fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
     let fits = match brush.body {
-        .None => part is .Loose { .. } | .Net { .. }
+        .None => if brush.dyes { part is .Dyed { .. } } else { part is .Loose { .. } | .Net { .. } }
         .Some(Body { places: .None, .. }) => part is .Moved { .. }
         .Some(Body { bends: .None, .. }) => part is .Many { .. }
         .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
@@ -534,6 +580,7 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
                 && chosen.of(f.chosen()).all({ i => i.to_u64() < f.actors.len() && o.plays(joints, f.actors[i.to_u64()]) })
         }
         .Loose { first, count } => first.to_u64() + count.to_u64() <= brush.vertices,
+        .Dyed { mesh, .. } => mesh.to_u64() < o.joints.len(),
         .Net { net, first, count } => match o.nets.get_cloned(net.to_u64()) {
             .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,
             .None => false,

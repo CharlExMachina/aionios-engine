@@ -14,11 +14,12 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | Field | Says |
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
-| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
+| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, `Half` of it on each side, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
-| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
+| `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays, and one that also `grows` takes more than it began with. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
+| `traced` | Other pictures, passes and paints, and more streams, for [a player that hands lists to a shader](#lists-that-a-shader-searches) |
 | `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
@@ -141,7 +142,7 @@ out.draw(FINISH, [], .Loose { first: 0, count: 3 })
 
 - `block(rows)` puts rows of four numbers into the frame and returns where they begin. `draw` gives a paint one such place for each of its blocks.
 - `draw` adds triangles of a net, or the vertices in order. Draws come in the order of the passes.
-- `feed(stream, first)` replaces vertices of a live stream with the numbers pushed to `out.words`.
+- `feed(stream, first)` replaces vertices of a live stream with the numbers pushed to `out.words`. A stream that `grows` takes a feed of any length from its start on.
 - `reshape(mesh, start)` replaces corners of a mesh from `start` on with the ones pushed to `out.vertices`. The mesh has `live` set, and only a look can draw such a mesh.
 - `repaint(sheet)` replaces a whole sheet with the bytes pushed to `out.texels`. It makes a new texture, so call it when the pixels change and not in every frame.
 
@@ -158,6 +159,7 @@ A look has to stay within what every graphics card and every browser with WebGPU
 | A side of a sheet or a fixed picture | 4,096 texels |
 | Different picture slots in all paints | 16 |
 | Different block slots in all paints | 8 |
+| Different list slots in all paints | 8 |
 | One block | 1,024 rows of four numbers, which are 16 KiB |
 | Cells of all streams in one paint | 16 |
 
@@ -220,6 +222,20 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Stills, movies and [every other picture that is not drawn for a player](Capture.md) take the look's own passes.
 
 [The standard look](World.md#joined-pictures) is the example.
+
+## Lists that a shader searches
+
+A vertex function reads a stream one vertex after the other. A `List` hands the whole of it to both functions of a paint, which then read it at any place. That is how a shader walks [the trees of a scene](Rays.md):
+
+```blood
+lists: [aion.scene.List { name: "nodes", slot: my.game.mirror.NODES, stream: NODES }]
+```
+
+- The stream has one cell, `F32x4` or `U32x4`, and is not poured. The shader takes it as `[simd<f32, 4>]` or `[simd<u32, 4>]`.
+- `traced` holds two routes, `plain` and `joined`, which take the place of the look's own and of [the one for joined pictures](#a-picture-with-a-past). Its `streams` follow those of the look. `Viewport.traces` tells the scene that such a route is drawn.
+- The player on macOS draws it. The players on Linux and in the browser take the other routes, and refuse a look whose own paints have lists.
+
+A paint without a `body` can bind the picture of a mesh too. `.Dyed { mesh, count }` draws `count` corners with the picture of that mesh in `From.Mesh`. So a look can gather the pictures of its models in one picture of its own.
 
 ## Colours, light and numbers
 

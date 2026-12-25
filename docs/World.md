@@ -328,6 +328,22 @@ A land of many triangles can be one form: it is cut into parts, and the camera d
 
 A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
 
+## Mirrors
+
+```blood
+aion.world.Stock.new(forms, pictures, mirrors: true)
+```
+
+Polished metal then mirrors the houses around it, wet stone the lamp post beside it, and a wall in a narrow street no longer gives back a sky that it cannot see. Without the word, every surface mirrors the open sky and the colour of the ground, and nothing of the rest is made or drawn.
+
+Each point of a picture of half the size follows one [ray](Rays.md) to what stands in its mirror. The colour there is the form's own picture, its tints and its glow, in the light of the sun, with its shadow, and of the sky. A rough surface reads a smaller copy of that picture and so sees its neighbours blurred, the more the further away they are.
+
+- It needs a player that [hands lists to a look](Look.md#lists-that-a-shader-searches), which is the one on macOS. Elsewhere the picture is the one without the word.
+- What moves is not in a mirror until it has stood still for a moment, and [figures](#figures) and forms [with holes](#forms), [whose corners change](#corners-that-change) or [that the chip moves](#models-that-the-chip-moves) never are. All of them show mirrors.
+- The lamps do not light what is in a mirror. What glows does glow there.
+- The world holds the trees and the pictures of its forms once more for it, 128 by 128 texels a picture.
+- A player at [the picture quality Low](#on-a-slow-chip) draws none.
+
 ## On a slow chip
 
 `World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
@@ -434,4 +450,4 @@ This shade is worked out in a small picture of at most 480 rows, with four rays 
 - Light does not take on the colour of the walls that it comes from.
 - Every surface is solid, and nothing shines through. A half clear texel is either there or [a hole](#forms).
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
-- Metal mirrors the sky and the colour of the ground, not its neighbours.
+- Without [the word for mirrors](#mirrors), metal mirrors the sky and the colour of the ground, not its neighbours.

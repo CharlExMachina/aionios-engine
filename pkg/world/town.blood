@@ -1,0 +1,128 @@
+namespace aion.world
+
+priv const WHOLE_TURN: f32 = 65535.0
+priv const COALESCED: u32 = 8
+
+struct Town {
+    nodes: Vec<[u32; 4]>
+    blocks: Vec<[u32; 4]>
+    facets: Vec<[u32; 4]>
+    kinds: Vec<[f32; 4]>
+    nobody: Vec<[u32; 4]>
+    tiles: Vec<u32>
+    map: Map
+}
+
+struct Map { wood: aion.rays.Wood, plots: Vec<Option<Plot>> }
+
+@derive(Copy)
+struct Plot { tree: u32, open: bool }
+
+struct Yard {
+    map: Map
+    stands: Vec<Stood>
+    stirred: bool
+    built: Option<u32>
+}
+
+fn Form.stands_still(f: Form) -> bool { f.skin is .None && f.mover is .None && !f.live && !f.holes && !f.indices.is_empty() }
+
+fn Town.of(forms: Vec<Form>) -> Option<Town> {
+    let wood = aion.rays.Wood.new()
+    let plots: Vec<Option<Plot>> = []
+    let (facets, kinds, tiles, shown): (Vec<[u32; 4]>, Vec<[f32; 4]>, Vec<u32>, Vec<Option<u32>>) = ([], [], [], [])
+    for i in 0..forms.len() {
+        let form = forms[i]
+        if !form.stands_still() {
+            plots.push(.None)
+            for row in form.table() { kinds.push(row) }
+            continue
+        }
+        let tile = shown.find_index({ picture => picture == form.picture }) ?? shown.len()
+        if tile == shown.len() {
+            shown.push(form.picture)
+            tiles.push(i.to_u32())
+        }
+        for row in form.table() { kinds.push([row[0], row[1], row[2], tile.to_f32()]) }
+        let tree = aion.rays.Tree.of([aion.rays.Piece { points: form.vertices.view_of(), indices: form.indices.view_of(), place: at([0.0; 3]) }])
+        for pair in tree.numbers { for number in pair { facets.push(form.facet(number)) } }
+        plots.push(.Some(Plot { tree: wood.add(tree), open: form.open }))
+    }
+    if facets.is_empty() { return .None }
+    .Some(Town {
+        nodes: [std.simd.u32x4.to_array(row) for row in wood.nodes]
+        blocks: [std.simd.u32x4.to_array(row) for row in wood.blocks]
+        facets
+        kinds
+        nobody: [std.simd.u32x4.to_array(row) for row in wood.yard([])]
+        tiles
+        map: Map { wood: wood.hollow(), plots }
+    })
+}
+
+fn Form.facet(f: Form, triangle: u32) -> [u32; 4] {
+    let first = triangle.to_u64() * 3
+    let corners = [f.vertices[f.indices[first]], f.vertices[f.indices[first + 1]], f.vertices[f.indices[first + 2]]]
+    let low = [corners[0].uv[0].min(corners[1].uv[0]).min(corners[2].uv[0]).floor(), corners[0].uv[1].min(corners[1].uv[1]).min(corners[2].uv[1]).floor()]
+    let tint: u32 = if corners[0].tint[3].to_u32() < aion.world.light.KINDS { corners[0].tint[3].to_u32() << 24 } else { 0 }
+    for k in 0u64..3 { tint |= (corners[0].tint[k].to_u32() + corners[1].tint[k].to_u32() + corners[2].tint[k].to_u32() + 1) / 3 << (k * 8).to_u32() }
+    [pinned(corners[0].uv, low), pinned(corners[1].uv, low), pinned(corners[2].uv, low), tint]
+}
+
+fn pinned(uv: [f32; 2], low: [f32; 2]) -> u32 {
+    stepped(uv[0] - low[0]) | stepped(uv[1] - low[1]) << 16
+}
+
+fn stepped(v: f32) -> u32 { (v * aion.world.mirror.REPEATS + 0.5).min(WHOLE_TURN).to_u32() }
+
+@derive(Copy, Eq, Ord)
+struct Stood { form: u32, bits: [u32; 8] }
+
+fn Stood.of(form: u32, place: aion.scene.Place) -> Stood {
+    let (at, turn) = halves(place)
+    let (a, b) = (std.simd.u32x4.to_array(at), std.simd.u32x4.to_array(turn))
+    Stood { form, bits: [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]] }
+}
+
+fn Stood.place(s: Stood) -> aion.scene.Place {
+    let of = [std.f32.from_bits(bits) for bits in s.bits]
+    let tint = s.bits[3]
+    aion.scene.Place { at: [of[0], of[1], of[2]], tint: [(tint & 255).to_u8(), (tint >> 8 & 255).to_u8(), (tint >> 16 & 255).to_u8(), (tint >> 24).to_u8()], turn: [of[4], of[5], of[6], of[7]] }
+}
+
+fn Yard.new(move map: Map) -> Yard { Yard { map, stands: [], stirred: true, built: .None } }
+
+fn Yard.lose(mut y: Yard) {
+    y.stirred = true
+    y.built = .None
+}
+
+fn World.standing_still(w: World, plots: Vec<Option<Plot>>) -> Vec<Stood> {
+    let stands: Vec<Stood> = []
+    for run in w.runs {
+        let form = run.form.to_u64()
+        if form >= plots.len() || plots[form].is_none() || run.piece != w.pieces.of[form].start { continue }
+        for i in 0..run.count { if w.crowd.since[w.crowd.slot[run.start + i].to_u64()] + CALM <= w.turn { stands.push(Stood.of(run.form, w.now[form][i])) } }
+    }
+    stands.sort()
+    stands
+}
+
+fn Yard.stand_up(mut y: Yard, w: World, stream: u32, mut out: aion.scene.Frame) -> bool {
+    if !y.stirred || y.built is .Some(turn) && w.turn - turn < COALESCED { return false }
+    let first = y.built.is_none()
+    y.stirred = false
+    y.built = .Some(w.turn)
+    let stands = w.standing_still(y.map.plots)
+    if !first && stands == y.stands { return false }
+    y.stands = stands
+    let standing = [y.map.stand(one) for one in y.stands]
+    for row in y.map.wood.yard(standing) { for word in std.simd.u32x4.to_array(row) { out.words.push(word) } }
+    out.feed(stream, 0)
+    true
+}
+
+fn Map.stand(m: Map, one: Stood) -> aion.rays.Stand {
+    let (tree, open) = if m.plots[one.form.to_u64()] is .Some(plot) { (plot.tree, plot.open) } else { (0u32, false) }
+    aion.rays.Stand { tree, place: one.place(), open, mark: one.form }
+}

@@ -26,6 +26,10 @@ Put every model that stands still and appears once into one tree. In Sponza that
 
 `open` says that a form is seen from both sides, as `aion.scene.Mesh.open` does. It holds for a whole stand, so open and shut forms go into different trees.
 
+`mark` is a number of the caller's own that the shader finds beside the stand, such as which form it is. It has 31 bits. The colour of the place lies in the lane after it.
+
+Once a chip holds the lists, `wood.hollow()` keeps only what a yard needs, 48 bytes a tree. A yard without stands is right too, and every ray leaves it.
+
 When a model moves, build the yard again and leave the trees alone. 393 stands took 0.12 ms on one core of an M4 Pro.
 
 ## Asking
@@ -54,6 +58,8 @@ The number after the ray says which faces count: 0 for all, 1 for those whose fr
 | `side` | The triangle in the lists of the wood, or `NOTHING` |
 | `stand` | Which stand of the yard. `Wood.found` gives its place in the list of stands |
 | `u`, `v` | Where on the triangle. `shares` turns them into one share for each corner of the mesh's own triangle |
+
+`across` is `normal` with the length of twice the triangle's size in the world, in square metres. A shader that picks one of the smaller copies of a picture asks for it.
 
 To go on behind a surface, ask again with the same ray and a least distance just above `far`. To follow a bounce, start at the hit and lift the start a little off the surface along `normal`.
 
