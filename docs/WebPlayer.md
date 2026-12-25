@@ -12,9 +12,9 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,141 | 420 | 376 | 327 |
-| A game on `aion.world` with only a floor | 923 | 334 | 298 | 259 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 699 | 260 | 234 | 206 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,287 | 481 | 431 | 374 |
+| A game on `aion.world` with only a floor | 930 | 337 | 300 | 261 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 846 | 323 | 290 | 253 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports and the production or development build kind. It is built with `--release` for `wasm32-unknown-unknown`. The translated [shaders](Shaders.md) come to the finished module as [a section of their own](Wasm.md#texts-of-a-module).
 
@@ -42,12 +42,12 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 
 | Word | Without it the page leaves out | Code |
 | --- | --- | --- |
-| `influences` | [Figures](World.md#figures) and their clips | 15 KB |
+| `influences` | [Figures](World.md#figures) and their clips | 16 KB |
 | `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 10 KB |
 | `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | 4 KB |
 | `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | 5 KB |
 | `glass` | Glass | 3 KB |
-| `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 12 KB, and 17 KB with `lamp` |
+| `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 13 KB, and 17 KB with `lamp` |
 | `holes` | Holes | 1 KB |
 | `blur` | The blur of what is out of focus | 1 KB |
 
