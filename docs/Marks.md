@@ -5,7 +5,7 @@ A mark is one shape of a player interface: a box, a picture or a letter. All mar
 [`aion.ui`](../pkg/ui/pen.blood) makes marks. [`aion.scene`](../pkg/scene/ink.blood) carries them in `Frame.ink`, and every renderer draws them.
 
 ```blood
-let along = pen.line(mut letters, font, 0, "Lives", [20.0, 40.0], [1.0, 0.0], 24.0, [255; 4])
+let along = pen.line(mut letters, 0, "Lives", [20.0, 40.0], [1.0, 0.0], 24.0, [255; 4])
 pen.put(aion.ui.box([30.0 + along, 22.0, 200.0 * health, 20.0], 6.0, 0.0, [230, 60, 60, 255], [0; 4]))
 pen.hang(aion.ui.picture([20.0, 60.0, 64.0, 64.0], [0.0, 0.0, 1.0, 1.0], 8.0, [255; 4]), .Some(BADGE))
 pen.lay(letters, mut frame.ink)
@@ -17,10 +17,11 @@ Places and sizes are pixels of the window, counted from its top left corner. `BA
 | --- | --- |
 | `aion.ui.box(area, round, line, fill, rim)` | A box with corners of the radius `round` and a rim of the width `line` |
 | `aion.ui.picture(area, source, round, color)` | A part of a picture, times a colour |
-| `pen.line(letters, font, face, words, at, way, size, color)` | A line of letters from `at` in the direction `way`. It answers how long the line is |
+| `letters.load(font)` | The number of a font: `aion.font.LETTERS` or [letters of the game](Glyphs.md#pack-the-letters-of-a-game) |
+| `pen.line(letters, face, words, at, way, size, color)` | A line of letters of the font `face` from `at` in the direction `way`. It answers how long the line is |
 | `pen.lay(letters, ink)` | Hands the marks over and names those that differ from the last frame |
 
-A game that wants marks sets `Assets.ink` and has `aion.ui` among its packages. [A build](Shaders.md#how-a-build-gets-them) then packs the shader of the marks. A game without them ships no byte of it and runs no step for it.
+A game gets marks by listing `aion.ui` in its package. `aionios build` then puts their shaders into the program, and the player sets `Assets.ink`. A game that draws marks and wants no [interface](Player.md#the-interface) of the player answers `Screen.is_own` with true.
 
 ## Colours
 
@@ -32,9 +33,15 @@ The last pass writes the picture and the marks together. A window that shows no 
 
 The strokes of a small letter are thinner than a pixel. Mixed in light alone, dark ones look pale and light ones look fat. So the shader bends the covered part `c` of a pixel to `c + w * c * (1 - c)`. The weight `w` follows the brightness of the letter: 1 for a dark one, 0 for a middle grey, -0.85 for a light one. Lines then carry as much ink as in a browser. The weight is whole up to a size of 16 pixels and fades out until 40. Larger letters keep the exact area. A pixel that is covered fully or not at all never changes.
 
+## Small pictures
+
+A picture may be drawn at any size. Smaller than it is, one read for each pixel would skip most of it, and a moving icon would sparkle. So the shader works out how many points of the picture lie under a pixel. Up to two in a row it reads 4 places, beyond that 16, spread over the pixel, from the smaller copy where at most four points in a row are left. It turns each into light before it adds them up. A picture at its own size or larger costs one read. A Radeon RX 7900 XTX fills 2560 by 1440 pixels with icons at an eighth of their size in 0.27 ms, against 0.09 with one read each.
+
+Parts of one large picture need a gap between them, because a smaller copy mixes neighbours. A gap of 8 points is clean down to an eighth of the size.
+
 ## How a letter is drawn
 
-`Letters` prepares an outline the first time a text needs it. Overlapping parts become one outline, each curve is cut where it turns, and the pieces are sorted into bands. The shader reads the bands a pixel touches and adds up the exact area to the left of each piece. A line in any direction works the same way.
+`Letters` prepares an outline the first time a text needs it. Each curve is cut where it turns, and the pieces are sorted into bands. Overlapping parts became one outline when the letters were [packed](Glyphs.md#pack-the-letters-of-a-game). The shader reads the bands a pixel touches and adds up the exact area to the left of each piece. A line in any direction works the same way.
 
 `Frame.ink` holds the prepared outlines in lists that only grow, so a renderer sends each letter once. Of the marks it sends those that changed. A frame whose marks stand still sends nothing.
 
@@ -46,8 +53,7 @@ A straight edge is exact, also where a box is thinner than a pixel. A round corn
 | --- | --- |
 | Metal | At the end of the pass that writes the window, through a view of it that takes light |
 | Vulkan | At the end of the pass that writes the window. Where the display takes PQ codes, at the end of the light picture before it |
-| WebGL 2, normal canvas | Into a picture that takes light, which is then copied to the canvas. A WebGL canvas mixes sRGB codes |
-| WebGL 2, extended canvas | Straight onto the canvas, which holds light |
+| WebGPU | At the end of the pass that writes the canvas. A game that wants marks draws every picture on a normal canvas through a view that takes light. A bright canvas holds light itself. Where a browser wants a bright canvas in sRGB codes, at the end of the light picture before it |
 
 Smoothing by FXAA comes before the marks, so it never touches a letter.
 

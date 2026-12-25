@@ -38,14 +38,14 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | Parameter | Meaning |
 | --- | --- |
 | `vertex_index: u32`, `instance_index: u32` | The vertex and instance number |
-| `position: simd<f32, 4>` in a fragment | The pixel centre. WebGL counts the second lane from the bottom |
+| `position: simd<f32, 4>` in a fragment | The pixel centre. |
 | `thread`, `grid: simd<u32, 4>` in a kernel | The thread and grid size in the first two lanes |
 | A struct with `@derive(Copy, shade.Varying)` | The values the vertex stage hands over. It needs a `position` field |
 | A struct with `@derive(shade.Fixed)` | Vulkan specialization constants, numbered in field order |
-| A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out for Vulkan and WebGL |
+| A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out for Vulkan and WebGPU |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
-`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on Metal, on Vulkan and in a browser with `WEBGL_provoking_vertex`. In a browser without it the last corner counts, so give all three corners the same value. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
+`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on every system. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
 A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps, and `yard.snow.fall_place.holed_2`, whose `cast_vertex` also hands over where the picture of [a form with holes](World.md#forms) lies. A function that takes numbers also gets `world_2.moved_vertex`, which places the model with the numbers of this picture and with those of the last one, for [joined pictures](World.md#joined-pictures). An error in the function names its own file and line.
 
@@ -68,7 +68,7 @@ A `shade.Relief` is a picture of depths, such as a shadow map. `relief.lit(neare
 
 `v.lane(0)` reads a lane and `shade.xy(v)` picks several. `shade.with_w(v, 1.0)` turns three lanes into four. A lane cannot be assigned, so build a new vector.
 
-The host fills the same `@repr(C)` struct the shader reads. The Metal library asserts each size, and WebGL and Vulkan refuse a uniform struct whose fields would move.
+The host fills the same `@repr(C)` struct the shader reads. The Metal library asserts each size, and the translator refuses a uniform struct whose fields would move for Vulkan or WebGPU.
 
 ## Values with 16 bits
 
@@ -87,26 +87,24 @@ let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
 
 What a vertex function returns costs more than it seems. A Mac GPU keeps these values of every corner in memory until it draws the pixels. For a million models of 24 corners, two `soft` fields of three numbers instead of eight numbers with 32 bits took 1.2 GB instead of 2.7 GB on an M4 Max, and the picture came a quarter faster. Return only what the pixels read.
 
-`soft` leaves the texts for WebGL and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGL's `mediump` is a hint that a browser may ignore. There only fewer fields help.
+`soft` leaves the texts for WebGPU and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGPU has them only with the feature `shader-f16`. There only fewer fields help.
 
 ## A simple way for a slow chip
 
-`shade.is_bare()` is true where [a browser draws without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip). A shader then gives a quick answer in place of an exact one.
+`shade.is_bare()` is true in a browser at [the picture quality Low](WebPlayer.md#the-picture-quality-low). A shader then gives a quick answer in place of an exact one.
 
 ```blood
 fn fifth(x: f32) -> f32 { if shade.is_bare() { x * x * (x * x) * x } else { x.pow(5.0) } }
 ```
 
-It is a constant, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
-
-SwiftShader, which draws for Chromium there, runs both sides of every other `if` and throws one result away. It does skip a loop that has no turn left. So work that only some pixels need, such as reading the right one of seven shadow maps, costs least inside a loop.
+It is a constant of the pipeline, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
 
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
 - `break` ends the innermost loop on every target. There is no `continue`.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
-- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.web` do this.
+- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` does this.
 - Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
 - The translator refuses what a target cannot run, with file, line and column.
 - On the CPU a derivative is zero and mip levels are ignored.
@@ -116,8 +114,7 @@ SwiftShader, which draws for Chromium there, runs both sides of every other `if`
 | Target | Unit | Resources |
 | --- | --- | --- |
 | Metal | A namespace | The slot is the buffer, texture or sampler index. [`aion.shade.APART`](Metal.md#pictures-that-repeat) before the text keeps the triangles of a draw apart |
-| WebGL 2 | An entry point | Texture and block uniforms are named `art_` and `glow_block`. Slices of structs are vertex attributes in field order, and `[u8; 4]` is an integer attribute. WebGL has no storage buffers, so a `[simd<f32, 4>]` or `[simd<u32, 4>]` is a picture named after its slot, such as `list_6`, with 2,048 rows of the list side by side in each of its lines. A shader reads it at any place, as elsewhere. A struct carries its whole namespace, because both stages have to declare a block alike. A canvas shows its last row at the top, and a picture that a later pass reads has its first row there, so a vertex function has a translation for each |
-| WebGPU | An entry point | Textures only, in group 0 |
+| WebGPU | An entry point, as WGSL | Textures in group 0 at their slots and samplers there from 32 on, uniform blocks in group 1 and slices in group 2, each at its slot. A slice is a read-only storage buffer, which a shader reads at any place. Structs in it lie as in memory, because `[f32; 3]` becomes `array<f32, 3>`. A block is bound with an offset, so one buffer holds the blocks of a whole picture |
 | Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order. A `[simd<f32, 4>]` or `[simd<u32, 4>]` is a storage buffer in set 1 at its slot, which a shader reads at any place |
 
 ## How a build gets them
@@ -132,7 +129,7 @@ blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
 blood run pkg/bake -- bake whisker.release metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
 ```
 
-Both commands print to standard output. The kinds are `metal`, `glsl`, `glsl-picture`, `wgsl` and `spirv`. `glsl` draws to a canvas and `glsl-picture` into a picture.
+Both commands print to standard output. The kinds are `metal`, `wgsl` and `spirv`.
 
 ## Changing a shader
 
