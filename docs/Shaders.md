@@ -99,6 +99,19 @@ fn fifth(x: f32) -> f32 { if shade.is_bare() { x * x * (x * x) * x } else { x.po
 
 It is a constant of the pipeline, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
 
+## Steps that stay apart
+
+A chip likes to join `a * b + c` into one step that rounds once. That is quicker and usually nearer to the truth, but two neighbours that work out the same edge may then round it in two ways. `shade.unfused()` as the first statement of a function keeps every step of that function apart:
+
+```blood
+fn edge(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    shade.unfused()
+    a.lane(0) * b.lane(1) - a.lane(1) * b.lane(0)
+}
+```
+
+It holds for the steps written in that function and not for those of the functions it calls. A word such as `shade.dot` is one step. On the processor it does nothing, because Blood never joins two steps. WebGPU has no word for it, so there the translator hands each product through `min` with 1e37, which no compiler can join with the sum behind it. A product above that number comes out as 1e37.
+
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
