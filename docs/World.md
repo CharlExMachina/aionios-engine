@@ -415,7 +415,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
 | Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 113 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
@@ -439,7 +439,7 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | --- | --- | --- | --- | --- |
 | Shadows of the sun | `style.shadows = false` | | 0.16 ms, 52 MiB | The sun lights everything that faces it. `contact` still darkens corners |
 | Shadows of what moves | No model that moves | 0.06 ms | 0.04 ms, 18 MiB | The shadows of what stands. The row above holds these too |
-| Shade in corners | `style.contact = false` | 0.14 ms | 0.11 ms, 33 MiB | The spots of `anchor` |
+| Shade in corners | `style.contact = false` | 0.11 ms | 0.11 ms, 33 MiB | The spots of `anchor` |
 | Shine and the mirrored sky | `Stuff { rough: 1.0 }` on every kind of a form | | 0.08 ms | A faint, even sheen, as on chalk |
 | Lamps | No `lamp` | 0.07 ms | 0.07 ms for 110 of them | The sun and the sky |
 | `glow` | `style.glow = 0.0` | 0.09 ms | 0.03 ms, 5 MiB | Bright things end at their edge |
@@ -481,6 +481,8 @@ Models that the chip moves look like the same models placed by the game. On Meta
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
 The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 30 % too bright.
+
+This shade is worked out in a small picture of at most 480 rows, with four rays for each of its points. The points are of 32 kinds, so 128 different rays meet in the mean of 32 neighbours. The neighbours form a wheel that holds each kind once wherever it lies, so no pattern can show. Points of another surface stay out of the mean. Most points of the big picture then read that mean once. Where surfaces meet, a point looks for its own surface in the four nearest blocks of the small picture, and in its four nearest points where no block has one, as in a gap between two leaves. `START` in [light.blood](../pkg/world/shaders/light.blood) says where the 128 rays begin. It is the best of 56 tried against 1,024 rays in a room, under a lintel and in a street, and it held at other hours. The first of its numbers stays 0: then the four rays of neighbours keep to the same side of up and down, and the chip works them out 7 % faster.
 
 ## Known limits
 

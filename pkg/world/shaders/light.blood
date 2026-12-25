@@ -896,7 +896,7 @@ fn through(uv: simd<f32, 2>, picture: shade.Texture, nooks: shade.Texture, depth
     if c.lane(3) > 1.0 || air.blur.lane(3) > 0.0 { own = depth.read(shade.to_uvec2(at)).lane(0) }
     if c.lane(3) > 1.0 && air.nooks.lane(3) > 0.0 { all = all * (1.0 - (c.lane(3) - 1.0) * (1.0 - unlit(at, c, own, picture, nooks, depth, soft, air))) }
     if air.blur.lane(3) > 0.0 {
-        let there = at / air.nooks.lane(0)
+        let there = at / air.blur.lane(3)
         let share = shade.smoothstep(0.6, 2.4, spread(own, air).abs())
         if share == 0.0 { share = haze.sample_level(soft, there / haze.size(), 0.0).lane(3) }
         if share > 0.0 {
@@ -925,7 +925,7 @@ pub fn spilled(at: simd<f32, 2>, haze: shade.Texture, soft: shade.Sampler) -> si
 pub fn spread(depth: f32, air: Air) -> f32 { ((air.blur.lane(0) - depth) * air.blur.lane(1)).clamp(-air.blur.lane(2), air.blur.lane(2)) }
 
 pub fn focus_fragment(position: simd<f32, 4>, picture: shade.Texture, nooks: shade.Texture, depth: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
-    let step = air.nooks.lane(0)
+    let step = air.blur.lane(3)
     let first = shade.vec2(position.lane(0).floor(), position.lane(1).floor()) * step
     let own = depth.read(texel(first, depth.size())).lane(0)
     let wide = step * (0.25 + 0.25 * shade.saturate1(spread(own, air).abs() / step - 1.0))
@@ -938,7 +938,7 @@ pub fn focus_fragment(position: simd<f32, 4>, picture: shade.Texture, nooks: sha
         weight += calm
     }
     let open: f32 = 1.0
-    if air.nooks.lane(3) > 0.0 { open = nooks.read(shade.to_uvec2(shade.xy(position))).lane(0) }
+    if air.nooks.lane(3) > 0.0 { open = nooks.sample_level(soft, standing(first + 0.5, air) / nooks.size(), 0.0).lane(0) }
     let share = picture.sample_level(soft, (first + step * 0.5) / picture.size(), 0.0).lane(3) - 1.0
     shade.with_w(all / weight * (1.0 - share * (1.0 - open)), spread(own, air) / step)
 }
@@ -950,8 +950,8 @@ pub fn smear_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: sh
     let at = shade.xy(position)
     let size = picture.size()
     let own = picture.read(shade.to_uvec2(at))
-    let most = air.blur.lane(2) / air.nooks.lane(0)
-    let farthest = air.blur.lane(0) * air.blur.lane(1) / air.nooks.lane(0)
+    let most = air.blur.lane(2) / air.blur.lane(3)
+    let farthest = air.blur.lane(0) * air.blur.lane(1) / air.blur.lane(3)
     let disc = farthest.min(own.lane(3).abs() * 2.0).max(nearest(at / size, smalls)).min(most)
     if disc < 0.5 { return shade.with_w(folded(shade.xyz(own)), 0.0) }
     let turns = (TURNS * disc * disc / (most * most)).max(FEWEST_TURNS).floor()
@@ -1010,52 +1010,62 @@ fn unlit(
     soft: shade.Sampler,
     air: Air,
 ) -> f32 {
-    let open = opened(at, own, nooks, soft, air)
-    if open.lane(1) > 3.9 { return open.lane(0) }
-    let size = depth.size()
-    let far = own
-    let way = shade.vec2(0.0, 0.0)
-    for k in 0u32..4 {
-        let step = SIDES[k]
-        let there = depth.read(texel(at + step, size)).lane(0)
-        if there < far {
-            far = there
-            way = step
-        }
-    }
-    if far > own * 0.98 { return open.lane(0) }
-    let back = shade.xyz(picture.read(texel(at + way, size)))
-    let front = shade.xyz(picture.read(texel(at - way, size))) - back
+    let here = standing(at, air)
+    let smooth = nooks.sample_level(soft, here / nooks.size(), 0.0)
+    if calm(smooth, own) { return smooth.lane(0) }
+    let sides = beside(at, depth)
+    let open = opened(here, own, leaning(own, sides), nooks, soft, air)
+    let far = sides.lane(0).min(sides.lane(1)).min(sides.lane(2).min(sides.lane(3)))
+    if far > own * 0.98 { return open }
+    let way = if far == sides.lane(0) { shade.vec2(-1.0, 0.0) } else if far == sides.lane(1) { shade.vec2(1.0, 0.0) } else if far == sides.lane(2) { shade.vec2(0.0, -1.0) } else { shade.vec2(0.0, 1.0) }
+    let back = shade.xyz(picture.read(texel(at + way, picture.size())))
+    let front = shade.xyz(picture.read(texel(at - way, picture.size()))) - back
     let share = shade.saturate1(shade.dot(shade.xyz(c) - back, front) / (shade.dot(front, front) + 0.000001))
-    shade.mix1(opened(at, far, nooks, soft, air).lane(0), open.lane(0), share)
+    shade.mix1(opened(here, far, shade.vec2(0.0, 0.0), nooks, soft, air), open, share)
 }
 
-priv const SIDES: [simd<f32, 2>; 4] = [shade.vec2(-1.0, 0.0), shade.vec2(1.0, 0.0), shade.vec2(0.0, -1.0), shade.vec2(0.0, 1.0)]
+pub fn standing(at: simd<f32, 2>, air: Air) -> simd<f32, 2> { (at - 0.5) / air.nooks.lane(0) + 1.0 }
 
-pub fn opened(at: simd<f32, 2>, own: f32, nooks: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 2> {
-    if own <= 0.0 { return shade.vec2(1.0, 4.0) }
-    let step = air.nooks.lane(0)
-    let here = at / step + 0.5
-    let corner = shade.vec2(here.lane(0).floor(), here.lane(1).floor())
+pub fn calm(smooth: simd<f32, 4>, own: f32) -> bool { smooth.lane(2) > 0.99 && (smooth.lane(1) - own).abs() < 0.002 * own }
+
+pub fn opened(here: simd<f32, 2>, own: f32, slope: simd<f32, 2>, nooks: shade.Texture, soft: shade.Sampler, air: Air) -> f32 {
+    if own <= 0.0 { return 1.0 }
+    let block = shade.vec2(here.lane(0).floor(), here.lane(1).floor())
+    let single = shade.vec2((here.lane(0) - 0.5).floor(), (here.lane(1) - 0.5).floor()) + 1.0
     let all: f32 = 0.0
     let weight: f32 = 0.0
-    for k in 0u32..4 {
-        let spot = corner + AROUND[k]
+    for k in 0u32..8 {
+        if k == 4 && weight > 0.5 { return all / weight }
+        let spot = if k < 4 { block + AROUND[k] } else { single + AROUND[k - 4] * 0.5 }
         let near = nooks.sample_level(soft, spot / nooks.size(), 0.0)
-        let off = at - (spot * step - (step * 0.5 - 0.5))
-        let plane = near.lane(1) * (1.0 + near.lane(2) * off.lane(0) + near.lane(3) * off.lane(1))
-        let w = shade.saturate1(1.0 - (plane - own).abs() / (0.01 * own)) + 0.001
+        let plane = own + shade.dot2(slope, spot - here) * air.nooks.lane(0)
+        let off = (plane - near.lane(1)) / (0.003 * own)
+        let w = 1.0 / (1.0 + off * off)
         all += near.lane(0) * w
         weight += w
     }
-    shade.vec2(all / weight, weight)
+    all / weight
 }
 
 pub fn texel(at: simd<f32, 2>, size: simd<f32, 2>) -> simd<u32, 4> { shade.to_uvec2(at.max(shade.vec2(0.0, 0.0)).min(size - 1.0)) }
 
 fn lean(low: f32, own: f32, high: f32) -> f32 { if (own - low).abs() < (high - own).abs() { own - low } else { high - own } }
 
-priv const RAYS: u32 = 2
+pub fn leaning(own: f32, sides: simd<f32, 4>) -> simd<f32, 2> { shade.vec2(lean(sides.lane(0), own, sides.lane(1)), lean(sides.lane(2), own, sides.lane(3))) }
+
+pub fn beside(at: simd<f32, 2>, depth: shade.Texture) -> simd<f32, 4> {
+    let size = depth.size()
+    let left = depth.read(texel(at - shade.vec2(1.0, 0.0), size)).lane(0)
+    let right = depth.read(texel(at + shade.vec2(1.0, 0.0), size)).lane(0)
+    let high = depth.read(texel(at - shade.vec2(0.0, 1.0), size)).lane(0)
+    let low = depth.read(texel(at + shade.vec2(0.0, 1.0), size)).lane(0)
+    shade.vec4(left, right, high, low)
+}
+
+priv const RAYS: u32 = 4
+priv const WHEELED: u32 = 32
+priv const START: simd<f32, 4> = shade.vec4(0.0, 0.4, 0.847, 0.387)
+priv const STRIDE: simd<f32, 4> = shade.vec4(0.0078125, 0.618034, 0.7548777, 0.5698403)
 priv const KNOWN: f32 = 0.7
 
 pub fn nook_fragment(
@@ -1074,8 +1084,9 @@ pub fn nook_fragment(
     let near = air.clip.w.lane(2)
     let edge = KNOWN * air.above.lane(3)
     if own * edge <= near { return shade.vec4(1.0, own, 0.0, 0.0) }
-    let x = lean(depth.read(texel(at - shade.vec2(1.0, 0.0), size)).lane(0), own, depth.read(texel(at + shade.vec2(1.0, 0.0), size)).lane(0))
-    let y = lean(depth.read(texel(at - shade.vec2(0.0, 1.0), size)).lane(0), own, depth.read(texel(at + shade.vec2(0.0, 1.0), size)).lane(0))
+    let slope = leaning(own, beside(at, depth))
+    let x = slope.lane(0)
+    let y = slope.lane(1)
     let toward = ray(shade.vec4(at.lane(0) + 0.5, at.lane(1) + 0.5, 0.0, 0.0), air)
     let right = shade.xyz(air.right) / shade.dot(shade.xyz(air.right), shade.xyz(air.right))
     let down = shade.xyz(air.down) / shade.dot(shade.xyz(air.down), shade.xyz(air.down))
@@ -1088,9 +1099,6 @@ pub fn nook_fragment(
     let from = toward * far + lift
     let world = shade.xyz(air.eye) + from
     let phase = phase(half.lane(0).to_u32(), half.lane(1).to_u32())
-    let shift = phase.to_f32() + 0.5
-    let turn = shift / 64.0 * 3.1415927
-    let spin = shade.vec2(turn.cos(), turn.sin())
     let side: f32 = if normal.lane(2) < 0.0 { -1.0 } else { 1.0 }
     let a = -1.0 / (side + normal.lane(2))
     let b = normal.lane(0) * normal.lane(1) * a
@@ -1099,13 +1107,14 @@ pub fn nook_fragment(
     let high_up = shade.vec2(0.0, 0.001)
     let low_down = shade.vec2(0.0, 0.0)
     for i in 0u32..RAYS {
-        let k = i.to_f32()
-        let up = (shift * 0.618034 + k * 0.5).fract()
+        let drawn = START + STRIDE * ((phase + i * WHEELED).to_f32() + 0.5)
+        let angle = drawn.lane(0) * 6.2831855
+        let spin = shade.vec2(angle.cos(), angle.sin())
+        let up = drawn.lane(1).fract()
         let out = up.sqrt()
         let d = wide * (spin.lane(0) * out) + high * (spin.lane(1) * out) + normal * (1.0 - up).sqrt()
-        spin = -spin
-        let some = (shift * 0.7548777 + k * 0.5).fract()
-        let other = (shift * 0.5698403 + k * 0.5).fract()
+        let some = drawn.lane(2).fract()
+        let other = drawn.lane(3).fract()
         let hit = behind(from + d * (0.4 * metre * some), 0.5 * metre, at, aside, ahead, right, down, near, depth)
         if d.lane(1) > 0.0 {
             let rise = lid(world + d * (metre * (0.1 + 1.2 * other)), tops, air) - world.lane(1)
@@ -1151,24 +1160,29 @@ fn behind(
 
 fn phase(x: u32, y: u32) -> u32 {
     let a = x ^ y
-    ((a & 1) << 5) | ((y & 1) << 4) | ((a & 2) << 2) | ((y & 2) << 1) | ((a & 4) >> 1) | ((y & 4) >> 2)
+    ((a & 1) << 4) | ((y & 1) << 3) | ((a & 2) << 1) | (y & 2) | ((a & 4) >> 2)
 }
 
-pub fn even_fragment(position: simd<f32, 4>, picture: shade.Texture, air: Air) -> simd<f32, 4> {
+priv const WHEEL: [simd<f32, 2>; 4] = [shade.vec2(-3.0, -1.0), shade.vec2(1.0, -3.0), shade.vec2(-1.0, 3.0), shade.vec2(3.0, 1.0)]
+
+pub fn even_fragment(position: simd<f32, 4>, picture: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
     let at = shade.vec2(position.lane(0).floor(), position.lane(1).floor())
     let own = picture.read(shade.to_uvec2(at))
     if own.lane(1) <= 0.0 { return own }
-    let all = own.lane(0) * 0.001
-    let weight: f32 = 0.001
-    for k in 0u32..4 {
-        let off = AROUND[k] * 2.0
-        let near = picture.read(texel(at + off, picture.size()))
-        let plane = own.lane(1) * (1.0 + (own.lane(2) * off.lane(0) + own.lane(3) * off.lane(1)) * air.nooks.lane(0))
-        let w = shade.saturate1(1.0 - (plane - near.lane(1)).abs() / (0.01 * own.lane(1)))
-        all += near.lane(0) * w
-        weight += w
+    let slope = shade.vec2(own.lane(2), own.lane(3)) * (own.lane(1) * air.nooks.lane(0))
+    let plane = shade.vec3(slope.lane(0), slope.lane(1), own.lane(1) - 0.5 * (slope.lane(0) + slope.lane(1)))
+    let all = shade.vec2(own.lane(0), 1.0) * 0.001
+    for k in 0u32..4 { all = all + alike(AROUND[k], at, plane, own.lane(1), picture, soft) + alike(WHEEL[k], at, plane, own.lane(1), picture, soft) }
+    if all.lane(1) < 1.0 {
+        for k in 0u32..16 { all = all + alike(shade.vec2((k & 3).to_f32(), (k >> 2).to_f32()) - 1.5, at, plane, own.lane(1), picture, soft) }
     }
-    shade.vec4(all / weight, own.lane(1), own.lane(2), own.lane(3))
+    shade.vec4(all.lane(0) / all.lane(1), plane.lane(2), if all.lane(1) > 2.0 { 1.0 } else { 0.0 }, 0.0)
+}
+
+fn alike(to: simd<f32, 2>, at: simd<f32, 2>, plane: simd<f32, 4>, own: f32, picture: shade.Texture, soft: shade.Sampler) -> simd<f32, 2> {
+    let near = picture.sample_level(soft, (at + to) / picture.size(), 0.0)
+    let off = shade.dot2(shade.xy(plane), to) + plane.lane(2) - near.lane(1)
+    shade.vec2(near.lane(0), 1.0) * shade.saturate1(1.0 - off.abs() / (0.01 * own))
 }
 
 fn roofed(at: simd<f32, 4>, level: simd<f32, 4>) -> simd<f32, 4> {
