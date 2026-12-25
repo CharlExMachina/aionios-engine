@@ -109,7 +109,7 @@ A page built with `aionios build --web --dev` times each picture with the WebGPU
 
 - The time covers every command of the frame, on a plain and on [a bright display](WebOutput.md). The browser's own work to put the page together is not in it. What another program or page draws meanwhile is.
 - There are no times for single passes. One stamp goes to the chip in front of the frame, in the same order, and one right after it.
-- A time comes one or two frames later. At most eight frames wait for theirs, and those in between go untimed and are counted. A stamp that is not later than the one before gives no time. Chromium rounds a stamp to 0.1 ms.
+- A time comes one or two frames later. At most eight frames wait for theirs, and those in between go untimed and are counted. A stamp that is not later than the one before gives no time. Chromium moves its stamps in steps of about 0.07 ms.
 - Without the feature the line gives the reason, and so does the game's [answer](Game.md#wishes-and-answers) for `GpuTimestamps`. Not every browser has it.
 
 A production page asks for no timer and holds none of this code.
