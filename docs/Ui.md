@@ -186,7 +186,7 @@ Tools and agents ask the interface instead of a picture: `ui.words()` lists ever
 ## What it does not do yet
 
 - An [input method](WebPlayer.md#input), as for Chinese or Japanese, does not write into a field, and a phone shows no keyboard for it.
-- What is copied in a window can be pasted in the same game, and not in another program. A page pastes from other programs.
+- What is copied in a window of macOS or Linux can be pasted in the same game, and not in another program. A page copies to other programs and pastes from them.
 - The buttons of a controller cannot be changed, only the keys.
 - All rows of a list have one height.
 - Texts that need full shaping, such as Arabic, are [not supported](Glyphs.md#what-it-reads).

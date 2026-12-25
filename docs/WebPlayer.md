@@ -144,7 +144,7 @@ Typed text comes from `KeyboardEvent.key`, so it follows the layout of the perso
 - A held key types again each time the browser repeats it.
 - A dead key types nothing: the browser calls it `Dead`. The next key types what the browser then says it means. That is the letter with its accent where the browser composes outside a text field, and the plain letter where it does not.
 - An input method, as for Chinese or Japanese, writes only into a text field. The page has none, so its keys type nothing, and a phone shows no keyboard.
-- While a field of the interface is typed in, the keys that move, mark, copy and cut reach it with Control, Option or Command too. All other combinations stay with the browser, and it pastes.
+- While a field of the interface is typed in, the keys that move, mark, copy and cut reach it with Control, Option or Command too. All other combinations stay with the browser. What is copied goes to the browser's clipboard, and the browser hands over what is pasted, so both work with other programs. A page inside a frame of another site needs `allow="clipboard-write"` there to copy.
 - A key with Control or Command types nothing, unless `AltGraph` is held too. Windows reports AltGr as Control and Alt together.
 
 Nothing of the page lies over the picture while a game plays. [The interface](Player.md#the-interface) of a game that has it draws all words there, those of the game and the pause window. Around it the page keeps what a browser needs:
