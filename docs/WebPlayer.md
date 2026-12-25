@@ -129,7 +129,7 @@ Typed text comes from `KeyboardEvent.key`, so it follows the layout of the perso
 - An input method, as for Chinese or Japanese, writes only into a text field. The page has none, so its keys type nothing, and a phone shows no keyboard.
 - A key with Control or Command types nothing, unless `AltGraph` is held too. Windows reports AltGr as Control and Alt together.
 
-Nothing of the page lies over the picture while a game plays. [The interface](Player.md#the-interface) draws all words there, those of the game and the pause window. Around it the page keeps what a browser needs:
+Nothing of the page lies over the picture while a game plays. [The interface](Player.md#the-interface) of a game that has it draws all words there, those of the game and the pause window. Around it the page keeps what a browser needs:
 
 - Sound, full screen and pause are in the page's head, because a browser gives sound and full screen only after a press on the page, and a phone has no key for a pause.
 - The controls stand below the stage as buttons with their keys, and as large ones on a phone.

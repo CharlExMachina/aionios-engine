@@ -21,7 +21,7 @@ let letters = aion.glyphs.pack(std.sys.Fs.read("title.ttf")?, codes)?
 std.sys.Fs.write("pkg/game/title.letters", letters)?
 ```
 
-The packed letters are small, because they leave out all that a TrueType file repeats. The 208 characters of `aion.font.LETTERS` take 10.3 KB of a packed page instead of 12.6. Nothing about their shape is rounded.
+The packed letters are small, because they leave out all that a TrueType file repeats. The 208 characters of `aion.font.LETTERS` take 10.3 KB of a packed page instead of 12.6. Their points are the points of the file. Only a new corner, where two parts of a letter cross, goes to the nearest whole unit of the font, which is a 1,000th or a 2,048th of the size of the letters. A character that is not among them shows as `?`.
 
 `Sheet.open(letters)` reads them at the start and answers `sign(code)`, `advance(sign)`, `kern(left, right)` and `outline(sign)`. [player-fonts](../pkg/player-fonts/main.blood) packs several files into one with `Packer`.
 
