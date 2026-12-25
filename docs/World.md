@@ -328,6 +328,24 @@ A land of many triangles can be one form: it is cut into parts, and the camera d
 
 A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
 
+## Bounced light
+
+```blood
+aion.world.Stock.new(forms, pictures, bounce: true)
+```
+
+Light then comes from what stands around a place and not from the open sky alone. A red wall gives the floor before it a red tint, a room with one window is dark at the back, a lamp behind a corner lights the wall across from it, and what glows lights what is near. It goes from wall to wall as often as it can. Without the word nothing of it is made or drawn.
+
+The world keeps a net of points around the camera, five times over. The finest has a point every metre for 16 metres to each side, and each further one twice as far apart, up to 256 metres. Each point knows how much light arrives from the six sides. A few [rays](Rays.md) in every picture find out what a point sees, and their answers are joined with the earlier ones. Points on two sides of a wall do not mix: the net knows for each pair where the wall between them stands.
+
+- After the start and after a cut the light comes in from the camera outwards. Until a part of the net is ready, the next coarser one stands for it, and at last the open sky with the shade of `contact`.
+- A form that comes to rest, or leaves, wakes the points near it. A lamp that is lit, moved or put out wakes those in its reach. The sun and the sky wake all of them when they change.
+- What moves takes the light of the net and gives none until it has stood still for a moment. So it is with [figures](#figures), forms [with holes](#forms), those [whose corners change](#corners-that-change) and those [that the chip moves](#models-that-the-chip-moves).
+- `contact` darkens only the last half metre in a corner, because the net knows the rest. Nothing gets dark twice.
+- How fast the light comes in hangs on the pictures a second, so two machines may differ for a moment. The rules of a game never see it. [Stills and movies](Capture.md) wait until it is finished.
+- It needs a player that [hands lists to a look](Look.md#lists-that-a-shader-searches), which is the one on macOS. Elsewhere the picture is the one without the word.
+- A player at [the picture quality Low](#on-a-slow-chip) draws none.
+
 ## Mirrors
 
 ```blood
@@ -447,7 +465,7 @@ This shade is worked out in a small picture of at most 480 rows, with four rays 
 - Lamps cast no shadows, so they also light what stands behind a wall.
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
-- Light does not take on the colour of the walls that it comes from.
+- Without [the word for bounced light](#bounced-light), light does not take on the colour of the walls that it comes from.
 - Every surface is solid, and nothing shines through. A half clear texel is either there or [a hole](#forms).
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Without [the word for mirrors](#mirrors), metal mirrors the sky and the colour of the ground, not its neighbours.

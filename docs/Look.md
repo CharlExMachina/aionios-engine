@@ -14,8 +14,8 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | Field | Says |
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
-| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, `Half` of it on each side, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
+| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes, `Whole` a whole number of 32 bits for each of four channels. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, `Half` of it on each side, fixed, `Deep` for a [picture with layers](#pictures-with-layers), or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. One with `over` draws on top of what its picture holds. One that is [`aside`](#a-pass-beside-the-next-one) spares the others the wait. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays, and one that also `grows` takes more than it began with. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
@@ -25,7 +25,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Blocks and pictures carry the name of the shader's parameter too, so [a mistake](#when-a-look-does-not-fit) is named by it. List the lanes in the order of the parameters, which is the attribute order of Vulkan.
 
-`Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
+`Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it. A `Fixed` or `Deep` picture may also be read before its pass, and then holds what the last frame left there.
 
 A picture takes memory from the first frame that draws into it. So an effect whose passes keep, and that never draws, costs nothing. The `depths` of a pass are kept only in a frame that draws a paint which reads them.
 
@@ -199,6 +199,24 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
 - The time of a pass is listed only for frames that drew it.
+
+## A pass beside the next one
+
+On macOS every pass waits until the ones before it are done, because it may read what they drew. A pass whose picture nobody reads in the same frame can say `aside: true`. The passes after it then start at once, and the card works on both. A few long rays do not hold back a whole picture that way.
+
+- It draws into a picture, without `depth` and without `smooth`.
+- `Look.outline` refuses a paint that reads its picture later in the same frame. Read it in the next frame, in an earlier pass.
+- On Linux and in the browser it is an ordinary pass.
+
+## Pictures with layers
+
+A `Deep` picture has a width, a height and a depth. A shader takes one as a `shade.Volume`, which it can sample between eight texels, or as `shade.Cells` when its format is `Whole`. No pass draws into the layers one by one. A pass paints a flat picture, and a paint with `pours` then copies boxes of it into the layers:
+
+```blood
+aion.scene.Paint { pass: KEEP, shaders: "", vertex: "", fragment: "", pours: .Some(FRESH) }
+```
+
+`.Poured { row, count, depth }` pours `count` boxes. For each box `Frame.rows` holds two rows from `row` on: the place and size in the flat picture, then the place in the deep one and how many layers there are. The flat picture has one box of layers after the other, from left to right. The pass of the paint keeps its picture and says `over`.
 
 ## A pass that paints every point
 
