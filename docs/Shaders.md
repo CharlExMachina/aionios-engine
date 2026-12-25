@@ -82,6 +82,8 @@ let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
 
 - A soft value stays soft through operators, words and function calls, as long as everything it meets is soft or a constant.
 - Where it meets a value with 32 bits, the result has 32 bits. A soft local takes such a result only through another `shade.soft`, and the translator names the line that forgets it.
+- A picture whose every read stands directly inside `shade.soft1`, `shade.soft2` or `shade.soft`, as in the example, becomes a `texture2d<half>` in Metal, also through the functions it is handed to. One read without it, and the picture hands out 32 bits everywhere. A soft swizzle such as `shade.soft(shade.xyz(art.read(at)))` counts.
+- Mix colours with 32 bits where the result is kept and read again in the next picture. The differences between neighbours can stay soft.
 - `soft` holds colours, normals and factors up to about 100. Places in the world, texture coordinates and distances need 32 bits.
 - Give a normal the length 1 before it goes into a `soft` field. A model that is drawn very small or very large otherwise leaves the range of 16 bits.
 
