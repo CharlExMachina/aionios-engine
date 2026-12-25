@@ -319,6 +319,8 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
+A roof, a wall or a floor casts its shadow however large it is and however few triangles it has. The card holds what reaches out of the depth of a map at the edge of that depth. The report calls this `WideCasters`. In a browser without `depth-clip-control` a form that reaches out of that depth can cast no shadow. There, make a wide floor of smaller triangles.
+
 The edge of a shadow is soft over about three cells. Every point of the picture reads its map five times, at the corners and in the middle of that width, and four times more only where the five disagree. A straight edge and a straight shadow of at least one and a half cells look exactly as if all nine were read everywhere. A thinner one can lose up to 23 % of its darkness in single points.
 
 A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
