@@ -73,6 +73,16 @@ Measured on an M4 Pro. Sponza has 262,267 triangles.
 | Scattered rays, one core | 1.4 million a second | 3.0 million a second |
 | Any hit toward the sun, one core | 2.9 million a second | 4.4 million a second |
 
+Measured on a PC, in million rays a second. The hall is one of 223,368 triangles, nearly all in one tree. The town has 10,021 stands of 24 forms and 6.8 million triangles. Both pictures ask 1920 by 1080 rays.
+
+| | Hall, one core of a Ryzen 9 7950X | Town, the same core | Hall, Radeon RX 7900 XTX | Town, the same card |
+| --- | --- | --- | --- | --- |
+| Rays from the eye | 2.6 | 1.9 | 1,645 | 1,571 |
+| Scattered rays | 2.6 | 2.0 | 1,308 | 901 |
+| Any hit toward the sun | 5.3 | 3.7 | 3,247 | 3,003 |
+
+The walk sorts the boxes of a node and the sides of a block in four lanes. The lesser of two single numbers has to be right for a number that is none, which takes a processor about ten steps and a branch. For four lanes at once it is one step.
+
 `Tree.of` reads nothing but its arguments, so several can be built at once on different threads.
 
 ## How a tree is kept
