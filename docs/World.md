@@ -494,7 +494,7 @@ These effects have a part in the graphics time:
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
 | `glow` | 0.09 ms | 0.03 ms |
-| `contact` | 0.11 ms | 0.10 ms |
+| `contact` | 0.11 ms | 0.12 ms |
 | `blur` | 0.21 ms | 0.13 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | Shadows of 32 lamps that stand still | 0.08 ms | 0.06 ms |
@@ -563,7 +563,11 @@ Beside a path tracer, a lawn with three balls and a block has the right brightne
 
 The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 30 % too bright.
 
-This shade is worked out in a small picture of at most 480 rows, with four rays for each of its points. The points are of 32 kinds, so 128 different rays meet in the mean of 32 neighbours. The neighbours form a wheel that holds each kind once wherever it lies, so hardly any pattern is left: faint dots in dark corners, and at 2160 rows a weave of about 4 steps of 255 on some walls. Points of another surface stay out of the mean. Most points of the big picture then read that mean once. Where surfaces meet, a point looks for its own surface in the four nearest blocks of the small picture, and in its four nearest points where no block has one, as in a gap between two leaves. `START` in [light.blood](../pkg/world/shaders/light.blood) says where the 128 rays begin. It is the best of 56 tried against 1,024 rays in a room, under a lintel and in a street, and it held at other hours. The first of its numbers stays 0: then the four rays of neighbours keep to the same side of up and down, and the chip works them out 7 % faster.
+This shade is worked out in a small picture of at most 480 rows, with four rays for each of its points. The points are of 32 kinds, so 128 different rays meet in the mean of 32 neighbours. The neighbours form a wheel that holds each kind once wherever it lies. Only points of the same surface count, flat or round. Beside an edge the wheel loses a half, and with it half of the kinds. There a block of eight by four points takes its place, which lies against the edge and holds each kind once too. The rows next to the edge count more in it, so a corner stays as dark as it is. A point with hardly any neighbour on its own surface, as on a small leaf, takes what lies about as far away.
+
+A point of the big picture then reads the mean of its four nearest points, and beside an edge only of those on its own surface. A pixel that two surfaces share takes the shade of both, each by its part of the pixel. So the edge of a window in a dim wall is smooth. The axes of the rays turn with the camera and not with the world, so no wall stands where they jump.
+
+`START` and `STRIDE` in [light.blood](../pkg/world/shaders/light.blood) say which 128 rays they are. They are the best of about 770 sets tried against 8,192 rays in a room, a court, a street, a hall, under a lintel and under a balcony, and they held in five views that were not part of the choice. In a dim hall 99.9 % of a plain wall is within 4 steps of 255 of those rays, at 1080, 1440 and 2160 rows, still and walking. The rest lies beside its corners and is off by up to 6 steps. Eight rays for each point would bring all of the wall within 4 steps, for 0.02 to 0.05 ms more at 1440 rows on the Radeon.
 
 ## Known limits
 
