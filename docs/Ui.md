@@ -105,7 +105,7 @@ screen(mut ui)
 ui.finish(mut frame.ink)
 ```
 
-`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. A renderer draws marks when the program holds the shaders of [`aion.shaders.ink`](../pkg/shaders/ink.blood).
+`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. A renderer draws marks when the program holds the shaders of [`aion.shaders.ink`](../pkg/shaders/ink.blood), on a Mac those of [`aion.shaders.ink_metal`](../pkg/shaders/ink_metal.blood).
 
 ## What it costs
 
