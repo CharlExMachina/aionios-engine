@@ -88,6 +88,20 @@ out.draw(CROWD, [air], .Played { mesh: DANCER, chosen })
 
 An actor is written once, however many draws show it. A movie blends actors by their position in the list, so `choose` needs no mark.
 
+`Bends.Kept` is for models that never move and are too many to write into every picture. The chip holds their places on a shelf, and a draw names the ones to show. The paint names two slots:
+
+- `shelf` holds the places as `[simd<u32, 4>]`, two rows for each `Place`: its middle with the tint, then its turn.
+- `places` holds the numbers of the places that this draw shows, as `[u32]`. The function takes `points` and `places` in this order. The mesh has no joints.
+
+```blood
+out.shelves.push(aion.scene.Shelf { room: 100_000, count: trees.len() })
+if out.full { out.load(0, 0, trees) }
+let chosen = out.choose(trees.len()) { mut room => in_view(mut room) }
+out.draw(FOREST, [air], .Kept { mesh: TREE, shelf: 0, chosen })
+```
+
+Every frame names every shelf, at most `SHELVES` of them, with the room it has and the places that are on it. `load` puts places on a shelf once, behind those that are there. What is on a shelf stays as it is until a frame with `full` set brings all of it again. The room of a shelf is fixed, so a game that needs more adds the next shelf. [`world.keep`](World.md#districts-that-stand-still) does all of this for a game on `aion.world`.
+
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. One that names a fragment function does so to throw pixels away, and a chip from Apple then takes longer for that draw. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
 macOS, Linux and the browser draw them. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
@@ -138,7 +152,7 @@ out.draw(FINISH, [], .Loose { first: 0, count: 3 })
 - `reshape(mesh, start)` replaces corners of a mesh from `start` on with the ones pushed to `out.vertices`. The mesh has `live` set, and only a look can draw such a mesh.
 - `repaint(sheet)` replaces a whole sheet with the bytes pushed to `out.texels`. It makes a new texture, so call it when the pixels change and not in every frame.
 
-A frame with `full` set stands alone: it feeds every live stream, sends all corners of every live mesh and repaints every sheet that differs from the one in the look. A window asks for one after a loss, and each still or movie begins with one. Every frame is checked against the look before the GPU sees it. A frame that only draws, feeds and fills blocks allocates nothing.
+A frame with `full` set stands alone: it feeds every live stream, sends all corners of every live mesh, loads every shelf and repaints every sheet that differs from the one in the look. A window asks for one after a loss, and each still or movie begins with one. Every frame is checked against the look before the GPU sees it. A frame that only draws, feeds and fills blocks allocates nothing.
 
 A scene with a look draws its models through its paints. It has no plain models, no plain crowds and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
 

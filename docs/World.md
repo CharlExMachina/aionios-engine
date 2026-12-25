@@ -120,6 +120,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
+| `stand(district)` | [A district that stands still](#districts-that-stand-still). Say it in every picture, like `draw` | None |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
@@ -301,6 +302,36 @@ The library draws a far model with fewer triangles, and the game says nothing fo
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles, a [form with a skin](#figures) and one [whose corners change](#corners-that-change) stay as they are.
 
 A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture on the screen stays the same.
+
+### Districts that stand still
+
+A model that a game draws is copied and compared in every picture, also when it never moves. That is nothing for a few thousand models. A city of a hundred thousand is better kept: the world takes the places once, the chip holds on to them, and a picture only names the ones in view.
+
+```blood
+let form = house()
+form.kept = true
+```
+
+```blood
+let quarter = world.keep([(HOUSE, houses), (TREE, trees)])
+world.stand(quarter)
+```
+
+`keep` is said once and gives a `District`. `stand` is said in every picture in which the district is there. A kept model looks like a drawn one: it gets the light, the lamps, the thinner versions and its form's own `shader`, casts the same shadow and hides what stands behind it.
+
+- `stand_without(quarter, [12, 340])` leaves models out, for a tree that was felled or a house that the game now draws itself. The numbers count through the lists that `keep` got, one list after the other, and `quarter.count` is how many there are.
+- A form with `kept` can also be drawn, posed models and drawn ones share the picture with kept ones, and a district may come at any time. A form with joints, with `live` or with a `mover` cannot be kept.
+- Make a district as large as a block of a city, a few hundred to ten thousand models that stand together. The world asks first whether a district is in view, then a block of 64 models, and only at the edge each model.
+- `keep` takes 0.15 ms for 9,000 models, and the picture in which they first stand takes 0.4 ms more. A game that opens a large world while it is played brings one district a picture.
+- The places of a district stay for as long as the world does.
+
+It is worth it from about ten thousand models. This is the time of the processor for a picture of the harbour town below with 1,000 moving models, on the Linux computer, with what the game itself does to draw them. The picture is the same and the graphics chip takes the same time for it, within 2 %.
+
+| Standing models | Street, drawn | Street, kept | From above, drawn | From above, kept |
+| --- | --- | --- | --- | --- |
+| 9,000 | 0.06 ms | 0.05 ms | 0.07 ms | 0.04 ms |
+| 90,000 | 0.28 ms | 0.10 ms | 0.33 ms | 0.09 ms |
+| 1,000,000 | 4.5 ms | 0.40 ms | 5.7 ms | 0.29 ms |
 
 ## On a slow chip
 
