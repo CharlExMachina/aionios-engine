@@ -119,7 +119,7 @@ Processor time of one picture on a Ryzen 9 7950X, in microseconds, the median of
 
 The first picture of a screen takes 0.1 to 0.6 ms.
 
-Nothing is asked from memory after the first pictures. A page grows by 45 KB packed, 10 of them the letters, and a Linux player by 0.13 MB. [A game without the interface](Player.md#a-game-without-the-interface) gets none of it.
+Nothing is asked from memory after the first pictures. A page grows by 42 KB packed, 10 of them the letters, and a Linux player by 0.14 MB. [A game without the interface](Player.md#a-game-without-the-interface) gets none of it.
 
 A Radeon RX 7900 XTX draws 1,000 marks in 0.01 ms at 2560 by 1440, and 10,000 in 0.06.
 
