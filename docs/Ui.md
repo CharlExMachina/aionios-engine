@@ -121,7 +121,7 @@ The first picture of a screen takes 0.1 to 0.6 ms.
 
 Nothing is asked from memory after the first pictures. A page grows by about 45 KB packed, 10 of them the letters, and a Linux player by 0.15 MB. [A game without the interface](Player.md#a-game-without-the-interface) gets none of it.
 
-A Radeon RX 7900 XTX draws 1,000 marks in 0.001 ms at 2560 by 1440, 10,000 in 0.01 and 100,000 in 0.11. While a text changes its size its letters come [from their curves](Marks.md#how-a-letter-is-drawn), and 10,000 take 0.06 ms.
+A Radeon RX 7900 XTX draws 1,000 marks in 0.001 ms at 2560 by 1440, 10,000 in 0.01 and 100,000 in 0.11. While a text changes its size its letters come [from their curves](Marks.md#how-a-letter-is-drawn), and 10,000 take 0.06 ms. An M4 Max draws 1,000 in 0.03 ms, 10,000 in 0.06 and 100,000 in 0.18, and 10,000 from their curves in 0.17.
 
 ## Reading a screen
 
