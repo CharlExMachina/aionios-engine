@@ -9,6 +9,13 @@ const NARROW: f32 = 1.2
 const LONG: f32 = 4.0
 const ROUND: f32 = 2.5
 const FINE: u32 = aion.world.light.STANDING_CELLS
+const BROAD: u32 = aion.world.light.STANDING_FAR_CELLS
+const LOOSE: u32 = aion.world.light.MOVING_FAR_CELLS
+const NEAR: u32 = 0
+const MID: u32 = 1
+const FAR: u32 = 2
+const FARTHEST: u32 = 3
+const STRAYS: u32 = 4
 
 @derive(Copy)
 struct Foot { across: simd<f32, 2>, down: simd<f32, 2> }
@@ -37,10 +44,36 @@ fn cut(light: f32, slope: simd<f32, 2>, steep: f32, f: Foot) -> f32 {
     shade.saturate1((light - 0.5) * (steep.min(1.0 / change.max(0.0001))).max(1.0) + 0.5)
 }
 
-fn seen(still: shade.Texture, moving: shade.Texture, stirred: bool, exact: shade.Sampler, corner: simd<f32, 2>) -> simd<f32, 4> {
-    let depths = still.gather(exact, corner)
-    if stirred { depths = depths.max(moving.gather(exact, corner)) }
+@derive(Copy)
+struct Depths { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4> }
+
+fn Depths.nearer(u: Depths, v: Depths) -> Depths { Depths { a: u.a.max(v.a), b: u.b.max(v.b), c: u.c.max(v.c), d: u.d.max(v.d) } }
+
+fn gathered_from(map: shade.Texture, exact: shade.Sampler, left: f32, right: f32, high: f32, low: f32) -> Depths {
+    Depths { a: map.gather(exact, shade.vec2(left, high)), b: map.gather(exact, shade.vec2(right, high)), c: map.gather(exact, shade.vec2(left, low)), d: map.gather(exact, shade.vec2(right, low)) }
+}
+
+fn seen(room: aion.world.light.Room, map: u32, stirred: bool, left: f32, right: f32, high: f32, low: f32) -> Depths {
+    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let depths = Depths { a: none, b: none, c: none, d: none }
+    if map == NEAR {
+        depths = gathered_from(room.standing_near, room.exact, left, right, high, low)
+        if stirred { depths = depths.nearer(gathered_from(room.moving_near, room.exact, left, right, high, low)) }
+    } else {
+        if map == MID {
+            depths = gathered_from(room.standing_mid, room.exact, left, right, high, low)
+            if stirred { depths = depths.nearer(gathered_from(room.moving_mid, room.exact, left, right, high, low)) }
+        } else {
+            if map == FAR { depths = gathered_from(room.standing_far, room.exact, left, right, high, low) }
+            if map == FARTHEST { depths = gathered_from(room.standing_farthest, room.exact, left, right, high, low) }
+            if map == STRAYS { depths = gathered_from(room.moving_far, room.exact, left, right, high, low) }
+        }
+    }
     depths
+}
+
+fn around(room: aion.world.light.Room, map: u32, stirred: bool, n: aion.world.light.Net, x: f32, high: f32, low: f32, cells: f32) -> Depths {
+    seen(room, map, stirred, (n.base.lane(0) - x) / cells, (n.base.lane(0) + x) / cells, (n.base.lane(1) + high) / cells, (n.base.lane(1) + low) / cells)
 }
 
 fn beyond(t: aion.world.light.Target, off: f32, open: f32) -> f32 { if off * t.to > 0.0 { t.depth + off * t.fold * open } else { 0.0 } }
@@ -57,10 +90,6 @@ fn crossed(n: aion.world.light.Net, t: aion.world.light.Target, depths: simd<f32
         shade.mix1(part.lane(0) - part.lane(3), part.lane(1) - part.lane(2), n.off.lane(0))
     )
     cut(shade.mix1(aion.world.light.across(n, -1.0, part), aion.world.light.across(n, 1.0, part), n.off.lane(1)), slope * share, steep, f)
-}
-
-fn around(still: shade.Texture, moving: shade.Texture, stirred: bool, exact: shade.Sampler, n: aion.world.light.Net, x: f32, y: f32, cells: f32) -> simd<f32, 4> {
-    seen(still, moving, stirred, exact, (n.base + shade.vec2(x, y)) / cells)
 }
 
 fn sum(v: simd<f32, 4>) -> f32 { v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3) }
@@ -156,8 +185,7 @@ fn turned(first: Row, second: Row, third: Row, fourth: Row, off: simd<f32, 2>) -
     over / shade.dot2(over, over).max(0.0001).sqrt()
 }
 
-fn edged(still: shade.Texture, moving: shade.Texture, stirred: bool, s: aion.world.light.Spot, level: simd<f32, 4>, count: u32, wide: f32, f: Foot, exact: shade.Sampler) -> f32 {
-    let cells = count.to_f32()
+fn edged(room: aion.world.light.Room, map: u32, stirred: bool, s: aion.world.light.Spot, level: simd<f32, 4>, cells: f32, wide: f32, f: Foot) -> f32 {
     let share = cells * 0.5 * level.lane(3)
     let asked = wide * share
     let raised = aion.world.light.Spot { at: s.at, lean: s.lean, rise: if shade.is_bare() { s.rise } else { s.rise * (MOST / CLEAN) }, fold: s.fold, radius: s.radius, step: s.step }
@@ -168,25 +196,16 @@ fn edged(still: shade.Texture, moving: shade.Texture, stirred: bool, s: aion.wor
     let t = aion.world.light.Target { at: seat.at, depth, tilt: seat.tilt, fold: seat.fold, to: seat.to, way: 0 }
     let thin = 1.0 / asked.max(0.0001)
     let n = aion.world.light.net(t)
-    if shade.is_bare() { return crossed(n, t, seen(still, moving, stirred, exact, n.base / cells), RAMP_ONCE * thin, share, f) }
-    let b = around(still, moving, stirred, exact, n, -1.0, -t.to, cells)
-    let c = around(still, moving, stirred, exact, n, 1.0, -t.to, cells)
-    let d = around(still, moving, stirred, exact, n, -1.0, t.to, cells)
-    let e = around(still, moving, stirred, exact, n, 1.0, t.to, cells)
+    if shade.is_bare() { return crossed(n, t, around(room, map, stirred, n, 0.0, 0.0, 0.0, cells).a, RAMP_ONCE * thin, share, f) }
+    let inner = around(room, map, stirred, n, 1.0, -t.to, t.to, cells)
     let is_clean = asked <= CLEAN
-    let light = agreed(n, 1.0, t.to, b, c, d, e)
+    let light = agreed(n, 1.0, t.to, inner.a, inner.b, inner.c, inner.d)
     if is_clean && (light <= 0.0 || light >= 16.0) { return light / 16.0 }
     let far = -3.0 * t.to
-    let g = around(still, moving, stirred, exact, n, -1.0, far, cells)
-    let h = around(still, moving, stirred, exact, n, 1.0, far, cells)
-    let i = around(still, moving, stirred, exact, n, -3.0, -t.to, cells)
-    let j = around(still, moving, stirred, exact, n, 3.0, -t.to, cells)
-    let k = around(still, moving, stirred, exact, n, -3.0, t.to, cells)
-    let l = around(still, moving, stirred, exact, n, 3.0, t.to, cells)
-    let o = around(still, moving, stirred, exact, n, -1.0, -far, cells)
-    let q = around(still, moving, stirred, exact, n, 1.0, -far, cells)
+    let ends = around(room, map, stirred, n, 1.0, far, -far, cells)
+    let sides = around(room, map, stirred, n, 3.0, -t.to, t.to, cells)
     if !is_clean {
-        light += agreed(n, 1.0, -far, g, h, o, q) + agreed(n, 3.0, t.to, i, j, k, l)
+        light += agreed(n, 1.0, -far, ends.a, ends.b, ends.c, ends.d) + agreed(n, 3.0, t.to, sides.a, sides.b, sides.c, sides.d)
         if light <= 0.0 || light >= 48.0 { return light / 48.0 }
     }
     let steep = s.lean * s.lean
@@ -195,13 +214,14 @@ fn edged(still: shade.Texture, moving: shade.Texture, stirred: bool, s: aion.wor
     let flat = 1.0 - ((asked - MOST) / MOST).clamp(0.0, BROADEST / MOST - 1.0)
     let whole = reach.lane(0) * reach.lane(1) * flat * (2.0 - flat)
     let closes = CLOSES / (whole * whole)
-    let one = row(n, t, far, 0.0, around(still, moving, stirred, exact, n, -3.0, far, cells), g, h, around(still, moving, stirred, exact, n, 3.0, far, cells))
+    let corners = around(room, map, stirred, n, 3.0, far, -far, cells)
+    let one = row(n, t, far, 0.0, corners.a, ends.a, ends.b, corners.b)
     let all = gathered(one, n.off, reach, flat)
-    let two = row(n, t, -t.to, (1.0 - (all.lane(3) - all.lane(0)) * closes).max(0.0), i, b, c, j)
+    let two = row(n, t, -t.to, (1.0 - (all.lane(3) - all.lane(0)) * closes).max(0.0), sides.a, inner.a, inner.b, sides.b)
     all = all + gathered(two, n.off, reach, flat)
     let open = (1.0 - (all.lane(3) - all.lane(0)) * closes).max(0.0)
-    let three = row(n, t, t.to, open, k, d, e, l)
-    let four = row(n, t, -far, open, around(still, moving, stirred, exact, n, -3.0, -far, cells), o, q, around(still, moving, stirred, exact, n, 3.0, -far, cells))
+    let three = row(n, t, t.to, open, sides.c, inner.c, inner.d, sides.d)
+    let four = row(n, t, -far, open, corners.c, ends.c, ends.d, corners.d)
     if !is_clean {
         all = all + gathered(three, n.off, reach, flat) + gathered(four, n.off, reach, flat)
         return cut(all.lane(0) / all.lane(3), shade.vec2(all.lane(1), all.lane(2)) * (share / all.lane(3)), MOST * thin, f)
@@ -213,18 +233,35 @@ fn edged(still: shade.Texture, moving: shade.Texture, stirred: bool, s: aion.wor
 }
 
 pub fn sun_reaches(p: aion.world.light.Skin, s: aion.world.light.Spot, room: aion.world.light.Room) -> f32 {
-    let wide = room.dress.own_key.lane(3)
     let f = foot(p, room.air)
+    let map = FARTHEST
+    let level = room.air.farthest
+    let cells = BROAD.to_f32()
+    let stirred = false
     if s.step * room.air.near.lane(3) < aion.world.light.REACH && room.dress.darks.lane(3) == 0.0 {
-        return edged(room.standing_near, room.moving_near, room.air.corner.lane(3) > 0.0, s, room.air.near, FINE, wide, f, room.exact)
+        map = NEAR
+        level = room.air.near
+        cells = FINE.to_f32()
+        stirred = room.air.corner.lane(3) > 0.0
+    } else {
+        if s.step * room.air.mid.lane(3) < aion.world.light.REACH {
+            map = MID
+            level = room.air.mid
+            cells = FINE.to_f32()
+            stirred = room.air.right.lane(3) > 0.0
+        } else {
+            if s.step * room.air.far.lane(3) < aion.world.light.REACH {
+                map = FAR
+                level = room.air.far
+            }
+        }
     }
-    if s.step * room.air.mid.lane(3) < aion.world.light.REACH {
-        return edged(room.standing_mid, room.moving_mid, room.air.right.lane(3) > 0.0, s, room.air.mid, FINE, wide, f, room.exact)
+    let sun: f32 = 1.0
+    for _ in 0u32..2 {
+        sun = sun.min(edged(room, map, stirred, s, level, cells, room.dress.own_key.lane(3), f))
+        if map != FAR || room.air.down.lane(3) <= 0.0 || sun <= 0.0 { return sun }
+        map = STRAYS
+        cells = LOOSE.to_f32()
     }
-    if s.step * room.air.far.lane(3) >= aion.world.light.REACH {
-        return edged(room.standing_farthest, room.moving_far, false, s, room.air.farthest, aion.world.light.STANDING_FAR_CELLS, wide, f, room.exact)
-    }
-    let sun = edged(room.standing_far, room.moving_far, false, s, room.air.far, aion.world.light.STANDING_FAR_CELLS, wide, f, room.exact)
-    if room.air.down.lane(3) <= 0.0 || sun <= 0.0 { return sun }
-    sun.min(edged(room.moving_far, room.moving_far, false, s, room.air.far, aion.world.light.MOVING_FAR_CELLS, wide, f, room.exact))
+    sun
 }
