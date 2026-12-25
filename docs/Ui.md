@@ -37,7 +37,7 @@ impl aion.ui.Screen<Art, Order> for View {
 | `picture(picture)` | A picture of `Assets.textures`. Say the sizes of the pictures once with `ui.know` |
 | `space()` | Nothing, and it takes the room that is left |
 | `button(words, action)` | A button that orders `action` from the game |
-| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand |
+| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand. A game without `aion.audio` has no sound, so there `Sound` shows nothing |
 | `set(words, mut value, to)` | A button that gives a value of the screen another one, for example to open a window |
 | `toggle(words, mut on)` | A switch |
 
@@ -105,7 +105,7 @@ screen(mut ui)
 ui.finish(mut frame.ink)
 ```
 
-`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. The program sets `Assets.ink` once.
+`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. A renderer draws marks when the program holds the shaders of [`aion.shaders.ink`](../pkg/shaders/ink.blood), on a Mac those of [`aion.shaders.ink_metal`](../pkg/shaders/ink_metal.blood).
 
 ## What it costs
 
@@ -113,15 +113,15 @@ Processor time of one picture on a Ryzen 9 7950X, in microseconds, the median of
 
 | Screen | Nothing changed | A clock ticks | A number changes its width | Everything moves |
 | --- | --- | --- | --- | --- |
-| A HUD: a star, two texts, two buttons and two bars | 0.23 | 0.60 | | 1.9 |
-| A menu of 40 buttons, a switch and a clock | 0.50 | 1.2 | 1.3 | 10 |
-| 100 rows of 9 texts, 1,000 elements | 4.5 | 4.5 | 6.7 | 190 |
+| A HUD: a star, two texts, two buttons and two bars | 0.23 | 0.55 | | 1.7 |
+| A menu of 40 buttons, a switch and a clock | 0.47 | 1.1 | 1.1 | 8.8 |
+| 100 rows of 9 texts, 1,000 elements | 4.1 | 4.4 | 6.4 | 175 |
 
 The first picture of a screen takes 0.1 to 0.6 ms.
 
 Nothing is asked from memory after the first pictures. A page grows by about 45 KB packed, 10 of them the letters, and a Linux player by 0.15 MB. [A game without the interface](Player.md#a-game-without-the-interface) gets none of it.
 
-A Radeon RX 7900 XTX draws 1,000 marks in 0.01 ms at 2560 by 1440, and 10,000 in 0.06.
+A Radeon RX 7900 XTX draws 1,000 marks in 0.001 ms at 2560 by 1440, 10,000 in 0.01 and 100,000 in 0.11. While a text changes its size its letters come [from their curves](Marks.md#how-a-letter-is-drawn), and 10,000 take 0.06 ms. An M4 Max draws 1,000 in 0.03 ms, 10,000 in 0.06 and 100,000 in 0.18, and 10,000 from their curves in 0.17.
 
 ## Reading a screen
 

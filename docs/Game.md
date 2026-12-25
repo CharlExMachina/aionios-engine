@@ -81,7 +81,7 @@ The manifest of the library lists the engine packages that the game names, such 
 | `package` | The library with the three functions. |
 | `devPackage` | Optional. A library with the same three functions for development, for example with more scenes. |
 | `icon` | A square PNG, best at 1024 × 1024. The engine makes every size that a system wants, each a picture of at most 256 colours, and writes the macOS icon file itself. That file holds 32 to 1024 pixels: macOS shows noise for a PNG in its own entries for 16 and 32 points, and shrinks the next picture well where they are absent. |
-| `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
+| `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. Files that end in `.wav` or `.flac` are the game's [sounds](Audio.md#play-a-sound), and the player opens them. |
 | `look` | Optional. What only a system that draws [looks](Look.md) needs. `shaders` lists folders of the project with the game's own shaders, and `files` lists files that `stage` takes there. |
 
 A game that registers `modules.game` and no `modules.player` needs nothing else for `aionios scenes`, `aionios play` and [`aionios capture`](Capture.md). They use the development program that `aionios run --dev` builds.
@@ -145,10 +145,12 @@ These features are answered today:
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
+| [`WideCasters`](World.md#shadows) | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone](WebPlayer.md#fewer-effects-on-a-slow-chip) |
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS, with [one or four samples](WebPlayer.md#antialiasing) |
 | `ExactPictures` | Not offered | Reported with [Mesa's driver for Radeon](Vulkan.md#looks), otherwise not offered | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
+| `ColoredGlass` | Reported | Reported | Reported |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
@@ -202,18 +204,18 @@ Automatic stays at four samples, because they are closer to the true picture whi
 | The Mac program | [mac.blood](../pkg/game-build/mac.blood) |
 | The Linux program and its [starter](Player.md#the-starter-on-linux) | [linux.blood](../pkg/game-build/linux.blood) |
 | The browser module | [web.blood](../pkg/game-build/web.blood) |
-| The program that [compares a look with its shaders](Look.md#when-a-look-does-not-fit) | [look.blood](../pkg/game-build/look.blood) |
+| The program that [compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) | [look.blood](../pkg/game-build/look.blood) |
 | The manifest with every grant | [engine.blood](../pkg/game-build/engine.blood) |
 
 A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator.
 
-The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program.
+The program that compares the scenes with the shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program.
 
 The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart. A build with `--fresh` compiles in a folder of its own, which starts empty and goes when the build ends. The records of the other builds stay as they are, so the next one is as fast as before.
 
 The cache folder of a project also names the project's folder. The first build of a project removes [the cache of every project](../pkg/game-build/cache.blood) whose folder is gone, so deleted checkouts do not fill the disk. It leaves a cache that another build is using and one that names no project. A project on a disk that is not attached counts as gone, and its next build compiles everything again.
 
-A [ledger](../pkg/game-build/ledger.blood) remembers the path, size, identity and change times of every file and folder that the last build read. When all of them stand, the next command skips the copy, the locks, the shaders and the compiler, and starts the program at once. A file that changed in the same clock tick as the build is never trusted, so the command after it reads everything again. A finished build stands in the same way, as long as its art and every file of the package are as the build left them. A step whose own input is the same is skipped too. A change in one source runs the compiler but neither `blood pkg lock` nor the shader translator writes anything new.
+A [ledger](../pkg/game-build/ledger.blood) remembers the path, size, identity and change times of every file and folder that the last build read, and of the folder in Blood's package cache that holds the engine's shaders. So a build after that cache was cleared fetches the packages again. When all of them stand, the next command skips the copy, the locks, the shaders and the compiler, and starts the program at once. A file that changed in the same clock tick as the build is never trusted, so the command after it reads everything again. A finished build stands in the same way, as long as its art and every file of the package are as the build left them. A step whose own input is the same is skipped too. A change in one source runs the compiler but neither `blood pkg lock` nor the shader translator writes anything new.
 
 The packages are read from the folders and not from Git. A new source file counts as soon as it is saved, as it does for `blood check`. Folders that start with a dot stay out, and so does `artifacts`.
 
@@ -244,6 +246,6 @@ aionios run
 
 | Sample | What it shows |
 | --- | --- |
-| `sample` | [aion.game.sample](../pkg/game-sample/sample.blood), a small game with pictures and a plain scene |
+| `sample` | [aion.game.sample](../pkg/game-sample/sample.blood), a small game with pictures, a plain scene and a bell from a file |
 | `swarm` | [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 2,000,000 birds [that the graphics chip moves](Player.md#models-that-the-chip-moves) |
-| `marble` | [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md) |
+| `marble` | [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md), which rolls louder and higher the faster it goes |

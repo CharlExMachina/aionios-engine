@@ -12,7 +12,7 @@ pub enum Role { Built(Built), Slot(u32), Stage, Fixed }
 @derive(Copy, Eq)
 pub enum Origin { Value, Bound, Input(u32) }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Sense { Plain, Input(u32), Const(u32), Word(u32), Body(u32), Swizzle }
 
 pub struct Local { pub name: str, pub type: Type, pub origin: Origin }
@@ -21,6 +21,7 @@ pub struct Marks { pub first: u64, pub types: Vec<Type>, pub senses: Vec<Sense> 
 
 pub struct Body {
     pub decl: u32
+    pub turn: u64
     pub params: Vec<Local>
     pub result: Type
     pub marks: Marks
@@ -28,9 +29,9 @@ pub struct Body {
 
 pub struct Member { pub name: str, pub type: Type, pub centroid: bool, pub flat: bool }
 
-pub struct Record { pub decl: u64, pub space: str, pub name: str, pub varying: bool, pub fixed: bool, pub fields: Vec<Member> }
+pub struct Record { pub decl: u64, pub turn: u64, pub space: str, pub name: str, pub varying: bool, pub fixed: bool, pub fields: Vec<Member> }
 
-pub struct Global { pub decl: u32, pub type: Type, pub marks: Marks }
+pub struct Global { pub decl: u32, pub turn: u64, pub type: Type, pub marks: Marks }
 
 pub struct Input { pub name: str, pub called: str, pub type: Type, pub role: Role, pub idle: bool, pub at: At }
 
@@ -134,8 +135,8 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
     for i in c.reads { inputs[i.to_u64()].idle = false }
     let result = c.unit.bodies[body].result
     let fits = match stage {
-        .Vertex => result == F4 || result is .Record(r) && c.unit.records[r].varying
-        .Fragment => result == .Unit || result.when(false) == F4
+        .Vertex => result == F4 || result is .Record(r) && c.unit.records[r].varying || result == .Unit && inputs.any({ input => input.type is .Slice { writable: true, .. } })
+        .Fragment => result == .Unit || result.when(false) == F4 || c.unit.is_glass(result)
         .Kernel => result == .Unit
     }
     if !fits { refuse<()>(f.at, "`${f.name}` gives ${result.show(c.unit)}, which its stage cannot return")? }
@@ -143,6 +144,12 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
 }
 
 fn part(kit: str, field: str) -> str { "${kit}_$field" }
+
+fn Unit.is_glass(u: Unit, result: Type) -> bool {
+    result is .Record(r) && !u.records[r].varying && u.records[r].fields.len() == 2 && u.records[r].fields.all({ field => field.type == F4 })
+}
+
+fn Unit.tints(u: Unit, r: u32) -> bool { u.entries.any({ entry => entry.stage == .Fragment && u.bodies[entry.body].result == .Record(r) }) }
 
 priv fn supplies(stage: Stage, role: Role) -> bool {
     match role {
@@ -192,7 +199,7 @@ priv fn Tree.find_fn(t: Tree, space: str, name: str) -> Option<u64> {
     .None
 }
 
-priv fn Tree.find_const(t: Tree, space: str, name: str) -> Option<u64> {
+fn Tree.find_const(t: Tree, space: str, name: str) -> Option<u64> {
     for i in 0..t.consts.len() {
         if reaches(t.consts[i].path, space, name) { return .Some(i) }
     }
@@ -276,7 +283,7 @@ priv fn Checker.members(mut c: Checker, t: Tree, decl: u64) -> Record fails { Re
         let type = c.spelled(t, d.space, f.spelled, f.at)?
         fields.push(Member { name: f.name.clone(), type: if f.soft { type.when(c.made == .Library) } else { type }, centroid: f.centroid, flat: f.flat })
     }
-    Record { decl, space: d.space.clone(), name: d.name.clone(), varying: d.varying, fixed: d.fixed, fields }
+    Record { decl, turn: c.unit.records.count({ r => r.name == d.name }), space: d.space.clone(), name: d.name.clone(), varying: d.varying, fixed: d.fixed, fields }
 }
 
 priv fn Checker.enter(mut c: Checker, move marks: Marks, move locals: Vec<Local>, move space: str) -> (Marks, Vec<Local>, str) {
@@ -318,7 +325,8 @@ priv fn Checker.instance(mut c: Checker, t: Tree, decl: u64, move args: Vec<Loca
     let (done, _, _) = c.enter(marks, locals, space)
     c.result = result
     c.turns = turns
-    c.unit.bodies.push(Body { decl: decl.to_u32(), params, result: gives, marks: done })
+    let turn = c.unit.bodies.count({ b => t.fns[b.decl].symbol() == f.symbol() })
+    c.unit.bodies.push(Body { decl: decl.to_u32(), turn, params, result: gives, marks: done })
     c.unit.bodies.len().to_u32() - 1
 }
 
@@ -330,7 +338,8 @@ priv fn Checker.constant(mut c: Checker, t: Tree, k: u64) -> (Type, Sense) fails
     let (marks, locals, space) = c.enter(blank(d.first, d.end), [], d.space.clone())
     let type = c.value(t, d.value)?
     let (done, _, _) = c.enter(marks, locals, space)
-    c.unit.globals.push(Global { decl: k.to_u32(), type, marks: done })
+    let turn = c.unit.globals.count({ g => t.consts[g.decl].name == d.name })
+    c.unit.globals.push(Global { decl: k.to_u32(), turn, type, marks: done })
     (type, .Const(c.unit.globals.len().to_u32() - 1))
 }
 
@@ -578,7 +587,11 @@ priv fn Checker.call(mut c: Checker, t: Tree, base: Option<u64>, name: str, args
     if path is .Some(space) {
         let full = if space == "" { name.clone() } else { "$space.$name" }
         if t.find_fn(c.space, full) is .Some(decl) { return c.apply(t, decl, args, at)? }
-        if word_for(full, .None) is .Some(w) { return (c.speak(t, w, .Unit, args, args, at)?, .Word(w.to_u32())) }
+        if word_for(full, .None) is .Some(w) {
+            let type = c.speak(t, w, .Unit, args, args, at)?
+            if full == USES { let _ = c.unit.part(t, c.marks, args[0])? }
+            return (type, .Word(w.to_u32()))
+        }
         if args.len() == 0 || !full.starts_with("shade.") { return refuse<(Type, Sense)>(at, "a shader cannot call `$full`")? }
         let owner = c.value(t, args[0])?
         return c.method(t, full, name, owner, args, args[1..args.len()].to_vec(), at)?

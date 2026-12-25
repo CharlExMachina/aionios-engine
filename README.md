@@ -6,7 +6,7 @@ A game picks a fixed tick rate and writes one state transition, which runs on th
 
 ## Start here
 
-You need Git and Blood 0.0.20, the version that [workspace.blood](workspace.blood) names.
+You need Git and Blood 0.0.23, the version that [workspace.blood](workspace.blood) names.
 
 A Mac also needs Apple clang 21 or later, which `clang --version` prints. An older one compiles without an error, but the program then sends the wrong Objective-C messages and ends when it opens a window.
 
@@ -55,6 +55,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.world](docs/World.md) | The standard look of a game with models: sun, soft shadows, sky light, materials, fog and glow without setup |
 | [aion.player](docs/Player.md) | Playing one scene catalog in a native window or a browser. A game binds its assets, input, poses, HUD and sound once |
 | [aion.game](docs/Game.md) | What a game says about itself and which optional features it wishes for. `aionios run` and `aionios build` write its program for macOS, Linux and the browser |
+| [aion.audio](docs/Audio.md) | Sound: files and tones, groups, fades and a mix that never clips, with one line for each sound |
 | [aion.input](docs/Input.md) | Timestamp queues, axis calibration and button ownership |
 | [aion.gamepad](docs/Input.md) | Controllers on macOS and Linux |
 | [aion.present](docs/Present.md) | VSync, redraw scheduling, HDR output selection, window events, key codes, capability reports and frame timing, with no GPU or window dependency |

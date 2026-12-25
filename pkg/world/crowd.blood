@@ -9,6 +9,7 @@ struct Run {
     start: u64
     count: u64
     widest: f32
+    backdrop: bool
 }
 
 @derive(Copy)
@@ -28,6 +29,7 @@ struct Crowd {
     slot: Vec<u32>
     herds: Herds
     picks: [Vec<Handful>; 5]
+    far: [f32; 5]
     loose: Vec<u32>
     strays: Vec<aion.scene.Span>
 }
@@ -37,6 +39,8 @@ struct Herds {
     y: Vec<f32>
     z: Vec<f32>
     size: Vec<f32>
+    low: Vec<f32>
+    seen: Vec<u32>
     who: Vec<u32>
     turn: Vec<u32>
     moved: Vec<u32>
@@ -54,8 +58,9 @@ fn Crowd.new(count: u64, runs: u64) -> Crowd {
         version: Vec.with_capacity(room)
         of: Vec.with_capacity(room)
         slot: Vec.filled(room, 0)
-        herds: Herds { x: Vec.filled(herds, 0.0), y: Vec.filled(herds, 0.0), z: Vec.filled(herds, 0.0), size: Vec.filled(herds, 0.0), who: Vec.filled(herds, 0), turn: Vec.filled(herds, NEVER), moved: Vec.with_capacity(herds) }
+        herds: Herds { x: Vec.filled(herds, 0.0), y: Vec.filled(herds, 0.0), z: Vec.filled(herds, 0.0), size: Vec.filled(herds, 0.0), low: Vec.filled(herds, UNKNOWN), seen: Vec.filled(herds, 0), who: Vec.filled(herds, 0), turn: Vec.filled(herds, NEVER), moved: Vec.with_capacity(herds) }
         picks: [Vec.with_capacity(herds), Vec.with_capacity(herds), Vec.with_capacity(herds), Vec.with_capacity(herds), Vec.with_capacity(herds)]
+        far: [0.0; 5]
         loose: []
         strays: []
     }
@@ -91,8 +96,10 @@ fn Crowd.gather(mut c: Crowd, herd: u64) {
     c.herds.y[herd] = middle[1]
     c.herds.z[herd] = middle[2]
     c.herds.size[herd] = ((x * x + y * y + z * z).sqrt() * all(1.0001) + b.size).reduce_max()
+    c.herds.low[herd] = UNKNOWN
 }
 
+@inline(always)
 fn Crowd.ball(c: Crowd, i: u64) -> [f32; 4] { [c.x[i], c.y[i], c.z[i], c.size[i]] }
 
 fn Crowd.move_to(mut c: Crowd, i: u64, ball: [f32; 4], turn: u32) {
@@ -133,6 +140,8 @@ fn Level.near(level: Level, light: Light, ball: [f32; 4]) -> bool {
 
 @inline fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
 
+@inline(always) fn unsigned(x: simd<f32, 8>) -> simd<f32, 8> { x.max(all(0.0) - x) }
+
 @inline fn many(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
 
 @inline fn turns(from: Vec<u32>, at: u64) -> simd<u32, 8> { std.simd.u32x8.load_slice(from, at) }
@@ -158,11 +167,13 @@ fn Herds.balls(h: Herds, at: u64, eye: [f32; 3]) -> Balls {
     Balls { x: eight(h.x, at) - all(eye[0]), y: eight(h.y, at) - all(eye[1]), z: eight(h.z, at) - all(eye[2]), size: eight(h.size, at) }
 }
 
+@inline(always) fn Herds.along(h: Herds, i: u64, d: [f32; 3]) -> f32 { h.x[i] * d[0] + h.y[i] * d[1] + h.z[i] * d[2] }
+
 @inline fn within(seen: u32, left: u64) -> u32 { if left < WIDE { seen & ((1u32 << left.to_u32()) - 1) } else { seen } }
 
 @inline fn along(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>, d: [f32; 3]) -> simd<f32, 8> { x * all(d[0]) + y * all(d[1]) + z * all(d[2]) }
 
-fn Level.small(level: Level) -> f32 { level.cell(aion.world.light.STANDING_CELLS) * 0.5 }
+@inline(always) fn Level.small(level: Level) -> f32 { level.cell(aion.world.light.STANDING_CELLS) * 0.5 }
 
 @inline(always)
 fn Crowd.near(c: Crowd, at: u64, level: Level, light: Light) -> u32 { c.balls(at, [0.0; 3]).near(level, light) }
@@ -171,8 +182,8 @@ fn Crowd.near(c: Crowd, at: u64, level: Level, light: Light) -> u32 { c.balls(at
 fn Balls.near(b: Balls, level: Level, light: Light) -> u32 {
     let (m, reach) = (level.middle, all(level.half) + b.size)
     std.simd.boolx8.bitmask((b.size >= all(level.small()))
-        & ((b.off(light.across) - all(m[0])).abs() < reach)
-        & ((b.off(light.along) - all(m[1])).abs() < reach)
+        & (unsigned(b.off(light.across) - all(m[0])) < reach)
+        & (unsigned(b.off(light.along) - all(m[1])) < reach)
         & (b.off(light.toward) - all(m[2]) + all(level.half * 0.5 * aion.world.light.DEPTHS) + b.size > all(0.0)))
 }
 
@@ -210,12 +221,29 @@ fn Crowd.moving<T: Copy>(c: Crowd, own: [T], strays: aion.scene.Span, level: Lev
     pick
 }
 
-fn Crowd.before<T: Copy>(mut c: Crowd, own: [T], run: Run, piece: aion.scene.Piece, mut sight: Sight, mut ends: [u64; 5], mut room: [T], turning: Option<u32>, mut traced: Vec<Traced>) -> aion.scene.Pick {
+fn Crowd.piled(mut c: Crowd, version: u64, widest: f32, sight: Sight) -> bool {
+    let (from, share, deeps): (f32, f32, f32) = (dot(sight.eye, sight.ahead), 0.0, 0.0)
+    for each in c.picks[version] {
+        let deep = c.herds.along(each.at.to_u64() / WIDE, sight.ahead) - from
+        let reach = widest / deep.max(widest).max(std.f32.MIN_POSITIVE)
+        share += reach * reach
+        deeps += reach * reach * deep
+    }
+    c.far[version] = deeps / share.max(std.f32.MIN_POSITIVE) + widest
+    share > sight.piled && c.picks[version].len() > 1
+}
+
+fn Crowd.before<T: Copy>(mut c: Crowd, own: [T], run: Run, piece: aion.scene.Piece, mut sight: Sight, mut queue: Queue, mut ends: [u64; 5], mut room: [T], turning: Option<u32>, mut traced: Vec<Traced>) -> aion.scene.Pick {
     c.sift(run, piece, mut sight)
     let pick = aion.scene.Pick {}
     for k in 0..piece.versions.to_u64() {
         if turning is .Some(turn) { c.moved_at(run, piece.meshes[k], k, turn, mut traced) }
-        for each in c.picks[k] { c.pick(own, each.at.to_u64(), each.seen, mut room, mut pick) }
+        if sight.near_first && c.piled(k, run.widest, sight) {
+            let from = dot(sight.eye, sight.ahead)
+            for i in 0..c.picks[k].len() { queue.push(i.to_u32(), c.herds.along(c.picks[k][i].at.to_u64() / WIDE, sight.ahead) - from) }
+            queue.line_up()
+            for i in queue.order { c.pick(own, c.picks[k][i.to_u64()].at.to_u64(), c.picks[k][i.to_u64()].seen, mut room, mut pick) }
+        } else { for each in c.picks[k] { c.pick(own, each.at.to_u64(), each.seen, mut room, mut pick) } }
         c.picks[k].clear()
         ends[k] = pick.count
     }
@@ -260,9 +288,7 @@ fn Crowd.sift(mut c: Crowd, run: Run, piece: aion.scene.Piece, mut sight: Sight)
     let bulk = if piece.ball[3] > 0.0 { piece.core.bulk() / piece.ball[3] } else { 0.0 }
     let (herd, last) = (run.start / WIDE, (run.start + run.count + WIDE - 1) / WIDE)
     while herd < last {
-        let near = c.herds.balls(herd, eye)
-        let herds = within(sight.sees(near), last - herd)
-        if herds != 0 { herds &= ~sight.hidden(near, herds) }
+        let herds = c.herds.seen[herd]
         while herds != 0 {
             let at = (herd + herds.trailing_zeros().to_u64()) * WIDE
             herds &= herds - 1
@@ -313,43 +339,71 @@ fn cast_by(piece: aion.scene.Piece, size: f32, stray: f32) -> u32 {
     [place.at[0] + off[0], place.at[1] + off[1], place.at[2] + off[2], form[3] * size]
 }
 
-@inline fn halves(p: aion.scene.Place) -> (simd<u32, 4>, simd<u32, 4>) {
+@inline(always) fn halves(p: aion.scene.Place) -> (simd<u32, 4>, simd<u32, 4>) {
     (
         std.simd.u32x4.from_array([p.at[0].to_bits(), p.at[1].to_bits(), p.at[2].to_bits(), std.bytes.load_u32_le(p.tint, 0)]),
         std.simd.u32x4.from_array([p.turn[0].to_bits(), p.turn[1].to_bits(), p.turn[2].to_bits(), p.turn[3].to_bits()]),
     )
 }
 
-@inline fn stays(a: aion.scene.Place, b: aion.scene.Place) -> bool {
+@inline(always) fn change(a: aion.scene.Place, b: aion.scene.Place) -> simd<u32, 4> {
     let ((a0, a1), (b0, b1)) = (halves(a), halves(b))
-    ((a0 == b0) & (a1 == b1)).all()
+    (a0 ^ b0) | (a1 ^ b1)
+}
+
+@inline(always) fn is_none(change: simd<u32, 4>) -> bool { (change == std.simd.u32x4.splat(0)).all() }
+
+@inline(always) fn next_moved(now: [aion.scene.Place], before: [aion.scene.Place], from: u64) -> u64 {
+    let i = from
+    while i < now.len {
+        if !is_none(change(now[i], before[i])) { return i }
+        i += 1
+        while i + 4 <= now.len {
+            let (a, b) = (now[i..i + 4], before[i..i + 4])
+            if !is_none(change(a[0], b[0]) | change(a[1], b[1]) | change(a[2], b[2]) | change(a[3], b[3])) { break }
+            i += 4
+        }
+    }
+    i
 }
 
 fn World.follow(mut w: World) {
     w.past.still = w.used == w.held
     if w.used != w.held { w.regroup() }
     let light = w.shadow_light()
-    let oldest = w.turn
-    for level in w.levels[0..MOVING_LEVELS] { oldest = std.num.min(oldest, level.drawn) }
-    w.crowd.loose.clear()
-    w.crowd.strays.clear()
-    let least = (oldest + 1).saturating_sub(CALM)
     for r in 0..w.runs.len() {
         let run = w.runs[r]
         let (form, reshaped) = (run.form.to_u64(), w.is_reshaped(run.form))
-        for i in 0..run.count {
-            if !reshaped && stays(w.now[form][i], w.before[form][i]) { continue }
+        let i: u64 = 0
+        while true {
+            if !reshaped { i = next_moved(w.now[form][0..run.count], w.before[form][0..run.count], i) }
+            if i == run.count { break }
             w.past.still = false
             let k = w.crowd.slot[run.start + i].to_u64()
             w.leave(light, k)
             w.crowd.move_to(k, bounds(w.pieces.each[run.piece].ball, w.now[form][i]), w.turn)
             run.widest = run.widest.max(w.crowd.size[k])
+            i += 1
         }
         w.runs[r].widest = run.widest
         while (try w.crowd.herds.moved.pop()) is .Ok(herd) { w.crowd.gather(herd.to_u64()) }
+    }
+}
+
+fn World.rouse(mut w: World, last: u64, sight: Sight, light: Light) {
+    let oldest = w.turn
+    for level in w.levels[0..std.num.min(last + 1, MOVING_LEVELS)] { oldest = std.num.min(oldest, level.drawn) }
+    w.crowd.loose.clear()
+    w.crowd.strays.clear()
+    let least = (oldest + 1).saturating_sub(CALM)
+    let far = std.num.min(last, MOVING_LEVELS - 1)
+    let spare = (LIFTED + REACHES[far] / aion.world.light.REACH * 2.0 / cells(MOVING + far.to_u32()).to_f32() * SPREAD) * w.metre
+    for r in 0..w.runs.len() {
         let start = w.crowd.loose.len()
-        w.crowd.awake(run, least)
-        w.crowd.strays.push(aion.scene.Span { start, count: w.crowd.loose.len() - start })
+        w.crowd.awake(w.runs[r], least)
+        let count = w.crowd.loose.len() - start
+        w.crowd.strays.push(aion.scene.Span { start, count })
+        w.runs[r].backdrop = count > 0 && w.is_backdrop(r, sight, light, spare)
     }
 }
 
@@ -366,6 +420,7 @@ fn World.leave(mut w: World, light: Light, i: u64) {
         let light = if k < LEVELS { light } else { DOWN }
         if !w.levels[k].stale && stood(w.crowd.since[i], w.levels[k]) && w.levels[k].near(light, w.crowd.ball(i)) { w.levels[k].stale = true }
     }
+    w.shadows.leave(w.crowd.since[i], w.crowd.ball(i))
 }
 
 fn World.regroup(mut w: World) {
@@ -386,7 +441,7 @@ fn World.regroup(mut w: World) {
         w.before[form].truncate(kept)
         for place in w.now[form][kept..count] { w.before[form].push(place) }
         for p in 0..if count > 0 { pieces.count } else { 0 } {
-            let run = Run { form: form.to_u32(), piece: pieces.start + p, start: fresh.x.len(), count, widest: 0.0 }
+            let run = Run { form: form.to_u32(), piece: pieces.start + p, start: fresh.x.len(), count, widest: 0.0, backdrop: false }
             if kept > 0 {
                 let was = w.runs[old + p]
                 for k in was.start..was.start + was.count { if w.crowd.of[k].to_u64() < kept { fresh.push(w.crowd.of[k].to_u64(), w.crowd.ball(k), w.crowd.since[k], w.crowd.version[k]) } }
@@ -419,10 +474,10 @@ fn World.neighbours(w: World, run: Run, from: u64) -> Vec<u32> {
         }
     }
     let wide = (high[0] - low[0]).max(high[2] - low[2]).max(std.f32.MIN_POSITIVE)
-    let order: Vec<(u32, u32)> = []
-    for i in 0..at.len() { order.push((spread((at[i][0] - low[0]) / wide) | spread((at[i][2] - low[2]) / wide) << 1, (from + i).to_u32())) }
+    let order: Vec<u64> = []
+    for i in 0..at.len() { order.push((spread((at[i][0] - low[0]) / wide) | spread((at[i][2] - low[2]) / wide) << 1).to_u64() << 32 | from + i) }
     order.sort()
-    [one.1 for one in order]
+    [(one & std.u32.MAX.to_u64()).to_u32() for one in order]
 }
 
 fn spread(part: f32) -> u32 {

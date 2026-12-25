@@ -1,0 +1,256 @@
+namespace aion.player.metal
+
+const ROW: u64 = aion.metal.TOLD + 1
+const MODELS: u64 = 1
+const OF: u64 = 5
+const UNTOLD: u32 = 4294967295
+const TALLY: u64 = 0
+const LINE_UP: u64 = 1
+const PICK: u64 = 2
+const WORD_BYTES: u64 = 4 + 4 * aion.shaders.sift.WORD.to_u64()
+
+@derive(Copy, Eq)
+struct Who {
+    want: u64
+    mesh: u32
+    tile: Option<aion.scene.Tile>
+}
+
+@derive(Copy)
+struct Call {
+    who: Who
+    picture: u64
+    habit: Habit
+}
+
+@derive(Copy)
+struct Batch {
+    draw: u64 = 0
+    want: u64 = 0
+    call: u64 = 0
+    words: u64 = 0
+    groups: u64 = 0
+    word: u64 = 0
+    group: u64 = 0
+    picked: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum Word { Sent, Ready, Heard }
+
+linear struct Count {
+    told: aion.metal.Buffer<u32>
+    calls: u64
+    picture: u64
+    word: Word
+}
+
+linear struct Sieve {
+    writes: Vec<aion.metal.WritePipeline>
+    draws: Vec<aion.metal.RenderPipeline>
+    sees: Vec<u64>
+    asks: aion.metal.Buffer<aion.shaders.sift.Ask>
+    words: aion.metal.Scratch<u32>
+    sums: aion.metal.Scratch<u32>
+    picked: aion.metal.Scratch<u32>
+    counts: Vec<Count>
+    current: u64
+    picture: u64
+    calls: Vec<Call>
+    batches: Vec<Batch>
+    rows: Vec<u32>
+    lines: Vec<u32>
+}
+
+fn Sieve.new(
+    mut gpu: aion.metal.Gpu,
+    mut written: Vec<aion.metal.Later<aion.metal.Runs>>,
+    mut drawn: Vec<aion.metal.Later<aion.metal.Plan>>,
+    move sees: Vec<u64>,
+) -> Sieve needs { aion.metal.Live } fails { aion.metal.Error } {
+    let writes: Vec<aion.metal.WritePipeline> = Vec.new_linear()
+    errdefer writes.drain_with() { move each => each.release() }
+    while move written.try_remove(0) is .Some(later) { writes.push_linear(later.write_pipeline(gpu)?) }
+    let draws: Vec<aion.metal.RenderPipeline> = Vec.new_linear()
+    errdefer draws.drain_with() { move each => each.release() }
+    while move drawn.try_remove(0) is .Some(later) { draws.push_linear(later.pipeline(gpu)?) }
+    let asks = gpu.zeroed<aion.shaders.sift.Ask>(1)?
+    errdefer asks.release()
+    let words = gpu.scratch<u32>(1)?
+    errdefer words.release()
+    let sums = gpu.scratch<u32>(1)?
+    errdefer sums.release()
+    Sieve {
+        writes, draws, sees, asks, words, sums, picked: gpu.scratch<u32>(1)?, counts: Vec.new_linear()
+        current: 0, picture: 0, calls: [], batches: [], rows: [], lines: []
+    }
+}
+
+fn Sieve.release(move sieve: Sieve) needs { aion.metal.Live } {
+    let Sieve { writes, draws, asks, words, sums, picked, counts, .. } = sieve
+    writes.drain_with() { move each => each.release() }
+    draws.drain_with() { move each => each.release() }
+    asks.release()
+    words.release()
+    sums.release()
+    picked.release()
+    counts.drain_with() { move count =>
+        let Count { told, .. } = count
+        told.release()
+    }
+}
+
+fn Count.row(count: Count, mut gpu: aion.metal.Gpu, call: u64) -> Option<(u64, u64)> needs { aion.metal.Live } fails { aion.metal.Error } {
+    if count.word != Word.Ready || call >= count.calls { return .None }
+    let seen = count.number(mut gpu, call * ROW + MODELS)?
+    if seen == UNTOLD { .None } else { .Some((seen.to_u64(), count.number(mut gpu, call * ROW + OF)?.to_u64())) }
+}
+
+fn Count.number(count: Count, mut gpu: aion.metal.Gpu, at: u64) -> u32 needs { aion.metal.Live } fails { aion.metal.Error } {
+    let bytes = [0u8; 4]
+    count.told.read(mut gpu, at * 4, mut bytes)?
+    bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+}
+
+fn Sieve.begin(mut s: Sieve, mut gpu: aion.metal.Gpu) needs { aion.metal.Live } fails { aion.metal.Error } {
+    s.picture += 1
+    for k in 0..s.counts.len_linear() {
+        if s.counts.view_linear()[k].word == Word.Sent && s.counts[k].told.is_idle(mut gpu)? { s.counts[k].word = .Ready }
+    }
+    for i in 0..s.calls.len() {
+        let (newest, seen, of) = (0u64, 0u64, 0u64)
+        for k in 0..s.counts.len_linear() {
+            let picture = s.counts.view_linear()[k].picture
+            if picture < newest { continue }
+            if s.counts[k].row(mut gpu, i)? is .Some(row) {
+                newest = picture
+                seen = row.0
+                of = row.1
+            }
+        }
+        if newest > 0 { s.calls[i].habit.hear(s.picture, newest, seen, of) }
+    }
+    for k in 0..s.counts.len_linear() { if s.counts.view_linear()[k].word == Word.Ready { s.counts[k].word = .Heard } }
+    s.batches.clear()
+    s.rows.clear()
+    s.lines.clear()
+}
+
+fn Sieve.batch(s: Sieve, draw: u64) -> Option<Batch> { s.batches.find({ batch => batch.draw == draw }) }
+
+fn Sieve.picks(s: Sieve) -> bool { !s.batches.is_empty() }
+
+fn Sieve.last(s: Sieve) -> Batch { if s.picks() { s.batches[s.batches.len() - 1] } else { Batch {} } }
+
+fn Sieve.call(mut s: Sieve, who: Who) -> u64 {
+    let now = s.picture
+    let i = s.calls.find_index({ call => call.who == who && call.picture != now }) ?? s.calls.len()
+    if i == s.calls.len() { s.calls.push(Call { who, picture: now, habit: Habit { since: now } }) }
+    s.calls[i].picture = now
+    i
+}
+
+fn words(models: u64) -> u64 { (models + aion.shaders.sift.WORD.to_u64() - 1) / aion.shaders.sift.WORD.to_u64() }
+
+fn groups(words: u64) -> u64 { (words + aion.shaders.sift.GROUP.to_u64() - 1) / aion.shaders.sift.GROUP.to_u64() }
+
+fn listed(models: u64) -> u64 { words(models) * WORD_BYTES + groups(words(models)) * 4 }
+
+fn Sieve.offer(mut s: Sieve, draw: u64, who: Who, models: u64, indices: u32, ball: [f32; 4]) {
+    let call = s.call(who)
+    if !s.calls[call].habit.next() { return }
+    while s.rows.len() < (call + 1) * ROW { s.rows.push(UNTOLD) }
+    let row = [indices, UNTOLD, 0, 0, 0, models.to_u32()]
+    for k in 0..row.len { s.rows[call * ROW + k] = row[k] }
+    let words = words(models)
+    let groups = groups(words)
+    let last = s.last()
+    s.batches.push(Batch {
+        draw
+        want: who.want
+        call
+        words
+        groups
+        word: last.word + last.words
+        group: last.group + last.groups
+        picked: last.picked + last.words * aion.shaders.sift.WORD.to_u64()
+    })
+    for edge in ball { s.lines.push(edge.to_bits()) }
+    for word in [models.to_u32(), words.to_u32(), groups.to_u32(), 0] { s.lines.push(word) }
+}
+
+fn Sieve.finish(mut s: Sieve, mut gpu: aion.metal.Gpu, listing: aion.scene.Listing) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if !s.picks() { return }
+    let last = s.last()
+    let words = last.word + last.words
+    let most = words + listing.left / WORD_BYTES
+    fit(mut s.asks, gpu, s.batches.len())?
+    s.asks.write(mut gpu, 0, s.lines.view_of())?
+    stretch(mut s.words, mut gpu, words, most)?
+    stretch(mut s.sums, mut gpu, last.group + last.groups, std.u64.MAX)?
+    stretch(mut s.picked, mut gpu, words * aion.shaders.sift.WORD.to_u64(), most * aion.shaders.sift.WORD.to_u64())?
+    s.current = s.idle(mut gpu)?
+    fit(mut s.counts[s.current].told, gpu, s.rows.len())?
+    s.counts[s.current].told.write(mut gpu, 0, s.rows.view_of())?
+    s.counts[s.current].calls = s.rows.len() / ROW
+    s.counts[s.current].picture = s.picture
+    s.counts[s.current].word = .Sent
+}
+
+fn stretch<T>(
+    mut scratch: aion.metal.Scratch<T>,
+    mut gpu: aion.metal.Gpu,
+    count: u64,
+    most: u64,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if scratch.count() >= count { return }
+    std.mem.replace(mut scratch, gpu.scratch(std.num.min(power_above(count), most))?).release()
+}
+
+fn Sieve.idle(mut s: Sieve, mut gpu: aion.metal.Gpu) -> u64 needs { aion.metal.Live } fails { aion.metal.Error } {
+    for k in 0..s.counts.len_linear() { if s.counts.view_linear()[k].word == Word.Heard { return k } }
+    s.counts.push_linear(Count { told: gpu.answers<u32>(ROW)?, calls: 0, picture: 0, word: .Heard })
+    s.counts.len_linear() - 1
+}
+
+fn Sieve.run(
+    s: Sieve,
+    mut encoder: aion.metal.Encoder,
+    timed: Option<aion.metal.Timed>,
+    numbers: (mut aion.metal.WritePass, u64) -> () fails E,
+) needs { aion.metal.Live } fails { E, aion.metal.Error } {
+    encoder.write(timed) { mut pass =>
+        for i in 0..s.batches.len() {
+            let batch = s.batches[i]
+            pass.pipeline(s.writes[s.sees[batch.want]])?
+            numbers(mut pass, batch.draw)?
+            pass.buffer(aion.shaders.sift.ASK, s.asks, i)?
+            pass.scratch(aion.shaders.sift.WORDS, s.words, batch.word)?
+            pass.run(batch.words.to_u32())?
+            pass.pipeline(s.writes[TALLY])?
+            pass.buffer(aion.shaders.sift.ASK, s.asks, i)?
+            pass.scratch(aion.shaders.sift.WORDS, s.words, batch.word)?
+            pass.scratch(aion.shaders.sift.SUMS, s.sums, batch.group)?
+            pass.run(batch.groups.to_u32())?
+            pass.pipeline(s.writes[LINE_UP])?
+            pass.buffer(aion.shaders.sift.ASK, s.asks, i)?
+            pass.scratch(aion.shaders.sift.SUMS, s.sums, batch.group)?
+            pass.buffer(aion.shaders.sift.TOLD, s.counts[s.current].told, batch.call * ROW + MODELS)?
+            pass.run(1)?
+            pass.pipeline(s.writes[PICK])?
+            pass.scratch(aion.shaders.sift.WORDS, s.words, batch.word)?
+            pass.scratch(aion.shaders.sift.SUMS, s.sums, batch.group)?
+            pass.scratch(aion.shaders.sift.PICKED, s.picked, batch.picked)?
+            pass.run(batch.words.to_u32())?
+        }
+    }?
+}
+
+fn Sieve.wear(s: Sieve, mut pass: aion.metal.RenderPass, batch: Batch) needs { aion.metal.Live } fails { aion.metal.Error } {
+    pass.pipeline(s.draws[batch.want])?
+}
+
+fn Sieve.draw(s: Sieve, mut pass: aion.metal.RenderPass, batch: Batch, indices: aion.metal.Indices, models: u32) needs { aion.metal.Live } fails { aion.metal.Error } {
+    pass.vertex_scratch(aion.shaders.sift.PICKED, s.picked, batch.picked)?
+    pass.draw_indexed_told(indices, s.counts[s.current].told, batch.call * ROW, models)?
+}

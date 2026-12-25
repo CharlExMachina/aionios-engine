@@ -6,7 +6,7 @@ enum Sort { Smooth, Exact, Many, Relief }
 @derive(Copy, Eq)
 enum Place {
     Picture { slot: u32, sort: Sort }
-    Lens { slot: u32, compares: bool }
+    Lens { slot: u32, sort: Sort }
     Block { slot: u32, rows: u32 }
     List { slot: u32, shades: bool }
 }
@@ -25,7 +25,7 @@ fn Place.entry(p: Place) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { ai
             let type = text(match sort { .Smooth => "float", .Exact | .Many => "unfilterable-float", .Relief => "depth" })
             (slot, PIXELS_SEE, aion.wasm.Name.texture, made_of([(.sampleType, type), (.multisampled, flag(sort == .Many))])?)
         }
-        .Lens { slot, compares } => (aion.shade.FIRST_SAMPLER + slot, PIXELS_SEE, aion.wasm.Name.sampler, made_of([(.type, text(if compares { "comparison" } else { "filtering" }))])?)
+        .Lens { slot, sort } => (aion.shade.FIRST_SAMPLER + slot, PIXELS_SEE, aion.wasm.Name.sampler, made_of([(.type, text(match sort { .Smooth => "filtering", .Exact | .Many => "non-filtering", .Relief => "comparison" }))])?)
         .Block { slot, rows } => (slot, VERTICES_SEE + PIXELS_SEE, aion.wasm.Name.buffer, made_of([(.type, .Word(.uniform)), (.hasDynamicOffset, flag(true)), (.minBindingSize, .Num(rows.to_f64() * 16.0))])?)
         .List { slot, shades } => (slot, if shades { PIXELS_SEE } else { VERTICES_SEE }, aion.wasm.Name.buffer, made_of([(.type, text("read-only-storage"))])?)
     }
@@ -53,7 +53,10 @@ fn Layouts.join(mut l: Layouts, mut stock: Stock, groups: [u64; 3]) -> aion.wasm
 enum Rule { Less, LessEqual, GreaterEqual, Equal, Always }
 
 @derive(Copy, Eq)
-struct Deep { grain: Grain, rule: Rule }
+struct Deep { grain: Grain, rule: Rule, writes: bool = true, clamps: bool = false }
+
+@derive(Copy, Eq)
+enum Cull { Neither, Back, Front }
 
 @derive(Eq)
 struct Recipe {
@@ -63,8 +66,8 @@ struct Recipe {
     blend: Blend = .Off
     deep: Option<Deep> = .None
     samples: u32 = 1
-    cull: bool = false
-    fill: aion.scene.Fill = .Whole
+    cull: Cull = .Neither
+    cuts: bool = false
     still: bool = false
     groups: [u64; 3] = [0; 3]
     many: Vec<str> = []
@@ -73,7 +76,7 @@ struct Recipe {
 @derive(Copy)
 enum Work { Absent, Coming, Made(aion.wasm.Ref) }
 
-struct Module { path: str, many: Vec<str>, still: bool, made: aion.wasm.Ref, bare: bool }
+struct Module { path: str, many: Vec<str>, still: bool, held: bool, made: aion.wasm.Ref, bare: bool }
 
 struct Works {
     layouts: Layouts
@@ -92,14 +95,16 @@ fn Works.plan(mut w: Works, move recipe: Recipe) -> u64 {
     w.works.len() - 1
 }
 
-fn Works.module(mut w: Works, mut stock: Stock, path: str, many: [str], still: bool) -> aion.wasm.Arg needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let at = w.modules.find_index({ known => known.path == path && known.many == many && known.still == still }) ?? {
+fn Works.module(mut w: Works, mut stock: Stock, path: str, many: [str], still: bool, held: bool) -> aion.wasm.Arg needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let at = w.modules.find_index({ known => known.path == path && known.many == many && known.still == still && known.held == held }) ?? {
         let code = aion.shade.Shaders.text(.Wgsl, path) catch { e => fail aion.wasm.thrown(e.text()) }
         let bare = w.bare && code.contains(aion.shade.SWITCH)
         for name in many { code = aion.shade.many(code, name) }
+        if held { code = aion.shade.held_wgsl(code) }
         if still { code = aion.shade.still_wgsl(code) }
+        if !stock.gpu.tints && code.starts_with(aion.shade.TINTS) { code = aion.shade.grey(code) }
         let made = stock.hold(stock.gpu.device.call(.createShaderModule, [made_of([(.code, text(code))])?])?)
-        w.modules.push(Module { path: path.clone(), many: many.to_vec(), still, made, bare })
+        w.modules.push(Module { path: path.clone(), many: many.to_vec(), still, held, made, bare })
         w.modules.len() - 1
     }
     let module = w.modules[at]
@@ -108,10 +113,16 @@ fn Works.module(mut w: Works, mut stock: Stock, path: str, many: [str], still: b
     .Of(stage)
 }
 
-fn mixed(blend: Blend) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let rest = text("one-minus-src-alpha")
-    let color = made_of([(.srcFactor, if blend is .Straight { text("src-alpha") } else { .Word(.one) }), (.dstFactor, rest)])?
-    made_of([(.color, color), (.alpha, made_of([(.srcFactor, .Word(.one)), (.dstFactor, rest)])?)])?
+fn mixed(blend: Blend, tints: bool) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (one, rest, none): (aion.wasm.Arg, aion.wasm.Arg, aion.wasm.Arg) = (.Word(.one), text("one-minus-src-alpha"), text("zero"))
+    let (over, under, own, held) = match blend {
+        .Straight => (text("src-alpha"), rest, one, rest)
+        .Off | .Premultiplied => (one, rest, one, rest)
+        .Glass => (one, if tints { text("src1") } else { rest }, none, one)
+        .Stain => (none, text("src"), one, one)
+    }
+    let alpha = made_of([(.operation, text(if blend is .Stain { "max" } else { "add" })), (.srcFactor, own), (.dstFactor, held)])?
+    made_of([(.color, made_of([(.srcFactor, over), (.dstFactor, under)])?), (.alpha, alpha)])?
 }
 
 fn Rule.word(t: Rule) -> str { match t { .Less => "less", .LessEqual => "less-equal", .GreaterEqual => "greater-equal", .Equal => "equal", .Always => "always" } }
@@ -122,23 +133,24 @@ fn Works.start(mut w: Works, mut stock: Stock, at: u64, era: u32) needs { aion.s
     let recipe = w.recipes[at].clone()
     let gpu = stock.gpu
     let layout = w.layouts.join(mut stock, recipe.groups)?
+    let clamps = recipe.deep is .Some(Deep { clamps: true, .. })
     let options = aion.wasm.record([
         (.layout, .Of(layout)),
-        (.vertex, w.module(mut stock, recipe.vertex, [], recipe.still)?),
-        (.primitive, made_of([(.cullMode, if recipe.cull { .Word(.back) } else { .Word(.none) })])?),
-        (.multisample, made_of([(.count, .Num(recipe.samples.to_f64())), (.alphaToCoverageEnabled, flag(recipe.fill == .Cut && recipe.samples > 1))])?),
+        (.vertex, w.module(mut stock, recipe.vertex, [], recipe.still, clamps && !gpu.clamps)?),
+        (.primitive, made_of([(.cullMode, match recipe.cull { .Neither => .Word(.none), .Back => .Word(.back), .Front => text("front") }), (.unclippedDepth, flag(clamps && gpu.clamps))])?),
+        (.multisample, made_of([(.count, .Num(recipe.samples.to_f64())), (.alphaToCoverageEnabled, flag(recipe.cuts && recipe.samples > 1))])?),
     ])?
     if recipe.deep is .Some(deep) {
-        options.set(.depthStencil, made_of([(.format, gpu.word(deep.grain)), (.depthWriteEnabled, flag(!(deep.rule is .Always | .Equal))), (.depthCompare, text(deep.rule.word()))])?)?
+        options.set(.depthStencil, made_of([(.format, gpu.word(deep.grain)), (.depthWriteEnabled, flag(deep.writes)), (.depthCompare, text(deep.rule.word()))])?)?
     }
     let targets: Vec<aion.wasm.Arg> = []
     if recipe.into is .Some(grain) {
         let target = aion.wasm.record([(.format, gpu.word(grain))])?
-        if recipe.blend != .Off { target.set(.blend, mixed(recipe.blend)?)? }
-        if recipe.fill == .Cut { target.set(.writeMask, .Num(0.0))? }
+        if recipe.blend != .Off { target.set(.blend, mixed(recipe.blend, gpu.tints)?)? }
+        if recipe.cuts { target.set(.writeMask, .Num(0.0))? }
         targets.push(.Of(target))
     }
-    let .Of(stage) = w.module(mut stock, recipe.fragment, recipe.many, false)? else { return }
+    let .Of(stage) = w.module(mut stock, recipe.fragment, recipe.many, false, false)? else { return }
     stage.set(.targets, listed_of(targets)?)?
     options.set(.fragment, .Of(stage))?
     settle(gpu.device.call(.createRenderPipelineAsync, [.Of(options)])?, .Pipeline, .Refused, era << WORK_BITS | at.to_u32())?
