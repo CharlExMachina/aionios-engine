@@ -310,13 +310,13 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view, which the [thinner versions](World.md#large-scenes) of far models make 1.4 million. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 800 pictures.
 
-The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
+The driver chooses the clock of the card, here 2.3 to 2.5 GHz.
 
 | | Models move | The camera walks too | Nothing moves | In a street |
 | --- | --- | --- | --- | --- |
-| Time on the card | 0.71 ms | 0.69 ms | 0.68 ms | 0.66 ms |
+| Time on the card | 0.61 ms | 0.60 ms | 0.58 ms | 0.42 ms |
 | The look and the renderer on the processor | 0.10 ms | 0.12 ms | 0.07 ms | 0.10 ms |
-| Pictures each second | 1,320 | 1,297 | 1,403 | 1,409 |
+| Pictures each second | 1,511 | 1,479 | 1,622 | 2,089 |
 
 [What it costs](World.md#what-it-costs) has the part of each effect. The game holds 322 MiB of the card's memory. 25 MiB of it are for `contact`, 5 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
 
@@ -334,6 +334,8 @@ The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
 | 10,000 figures that play a clip | 6.45 ms | 0.26 ms |
 | 10,000 figures between two clips | 8.20 ms | 0.31 ms |
 | 10,000 figures with a new pose in every picture | 5.93 ms | 2.79 ms |
+
+The rows were measured with the forms in the order of memory. With [near things first](World.md#what-it-costs), as in a window, 1,000 figures that play a clip take 4 % less, because they are drawn before the floor, and 10,000 take 1 % less.
 
 A figure that moves is drawn into up to three shadow maps, so the 1,000 make 18 million triangles in each picture. The points are bent again in each map. A clip costs almost nothing beside the triangles themselves: the same models without joints are 0.02 ms faster. A form with a skin has no thinner versions, so a far figure still costs all its triangles.
 
