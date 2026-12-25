@@ -48,7 +48,9 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Buffer.read` copies bytes back. Reading a buffer that submitted work still uses is an error, and so is touching a buffer that a kernel may still write. Call `Gpu.wait` on that work first. `Buffer.is_idle` says whether the work is over, and never waits.
 
-`Gpu.scratch` makes a buffer of zeros that vertex functions fill. Only a pass that `Encoder.write` opens writes into it, and only vertex functions read it there. Fragment functions and kernels cannot bind one. The program itself may write or read it while no work uses it.
+`Gpu.scratch` makes a `Scratch<T>`, private memory that only vertex functions use. A pass that `Encoder.write` opens writes into it, and later passes read it there. It has no `write` and no `read`, so the program never touches it. It starts as zeros, and the GPU clears it ahead of the next submission. On an M4 Max the processor needs 12 ms to clear 256 MB.
+
+`Gpu.answers` makes a buffer of zeros that vertex functions write and the program reads, for example the numbers of a draw that the GPU decides. The program may write or read it while no work uses it. Fragment functions and kernels cannot bind one.
 
 ## Textures
 
@@ -58,7 +60,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Gpu.blocks` makes a read-only texture from pixels that are already packed as BC7 blocks. Its body gives whole rows of blocks to `Blocks.rows`, with their level and the row of texels they start at, in any order. Rows that do not fit, or a level without all of its rows, are an error and make no texture. A block holds 4 by 4 texels in 16 bytes, so a packed texture takes a quarter of the memory of RGBA8. The processor writes it where the GPU reads it: there is no staging buffer and no pass. Every Mac reads BC7. A packed format is not a color target and cannot be read back.
 
-The passes that clear and fill textures wait in one encoder and go to the GPU ahead of the next submission. No more than 16 MiB of staged pixels wait: past that, they are sent at once. A texture is therefore safe to draw from as soon as it exists, and a program that opens many textures submits them together. `Gpu.flush` sends the waiting passes without a submission. The window player calls it when its window is open and the player without a window before it builds its pipelines, because the driver prepares itself during the first pass, and that then happens while the game still loads.
+The passes that clear and fill textures, or clear a scratch, wait in one encoder and go to the GPU ahead of the next submission. No more than 16 MiB of staged pixels wait: past that, they are sent at once. A texture is therefore safe to draw from as soon as it exists, and a program that opens many textures submits them together. `Gpu.flush` sends the waiting passes without a submission. The window player calls it when its window is open and the player without a window before it builds its pipelines, because the driver prepares itself during the first pass, and that then happens while the game still loads.
 
 `Gpu.transient` makes a multisampled color target and `Gpu.depth` a depth target. `Gpu.sample_counts` lists the sample counts that the chip draws, and another count is refused with a reason. An M4 Max has 1, 2 and 4. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
 
