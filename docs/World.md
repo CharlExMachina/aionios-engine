@@ -350,7 +350,7 @@ A player who takes [TAA](Game.md#taa) gets one sample a pixel. Each picture is d
 
 Two things differ from the talk of 2014. The join comes last, after the shade in corners, the glow, the lens and the tone curve, so a bright point weighs what the eye sees, and no effect spreads a pixel that flickers. And where the five pixels are nearly alike, most of the colour comes from the new picture. It is moved back to the middle of the pixel with the help of the four neighbours at its sides. That keeps fine patterns sharp while the camera walks, and there is no edge to smooth.
 
-The numbers below say how far a picture of the harbour town at 2560 by 1440 is from the true one, which has 256 samples a pixel. They are [FLIP](https://research.nvidia.com/publication/flip), a measure of what an eye notices when it switches between two pictures: 0 is no difference. The second number of a pair counts only the pixels at edges. A row with a walk is the mean of 30 moments of it.
+The numbers below say how far a picture of the harbour town at 2560 by 1440 is from the true one, which has 256 samples a pixel. They are [FLIP](https://research.nvidia.com/publication/flip), a measure of what an eye notices when it switches between two pictures: 0 is no difference. The second number of a pair counts only the pixels at edges. A row with a walk is the mean of 30 pictures in a row.
 
 | | FXAA | Four samples | TAA |
 | --- | --- | --- | --- |
@@ -361,7 +361,7 @@ The numbers below say how far a picture of the harbour town at 2560 by 1440 is f
 | The camera walks in a street | 0.0112, 0.1155 | 0.0083, 0.0640 | 0.0109, 0.0755 |
 | The camera walks at night | 0.0111, 0.0803 | 0.0065, 0.0338 | 0.0087, 0.0527 |
 
-[ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) judges half a second of a walk as a film, where flicker counts too. 10 means that nobody sees a difference to the true one:
+[ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) judges the same half second of a walk as a film, where flicker counts too. 10 means that nobody sees a difference to the true one:
 
 | | Off | FXAA | Four samples | TAA |
 | --- | --- | --- | --- | --- |
@@ -369,7 +369,7 @@ The numbers below say how far a picture of the harbour town at 2560 by 1440 is f
 | The camera walks in a street | 9.73 | 9.74 | 9.92 | 9.80 |
 | The camera walks at night | 9.70 | 9.66 | 9.80 | 9.77 |
 
-So joined pictures are the best choice for a view that stands, and four samples for one that moves. An upright edge that slides by 0.37 of a pixel in each picture keeps half of its contrast up to 0.37 cycles a pixel, and up to 0.63 with four samples.
+So joined pictures are the best choice while nothing moves, and four samples while the camera walks. An upright edge that slides by 0.37 of a pixel in each picture keeps half of its contrast up to 0.37 cycles a pixel, and up to 0.63 with four samples.
 
 The words and marks of a game are drawn after the join and never mix with an older picture. The past starts anew after a new size, after a new scene and wherever it lies outside the last picture. So edges show plain steps for about four pictures after a cut. The world remembers what moved by the order in which the game draws it, so a model that is drawn in another order than before is joined as if it had come from the place of the other one, and the hold takes most of that away.
 
