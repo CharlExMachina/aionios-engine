@@ -8,7 +8,7 @@ A take is a single `.aion` file containing the committed simulation history and 
 
 [Install the launcher](Tool.md#install-the-launcher) once per machine. In a game checkout it installs and runs the revision the game pins. The project supplies one built player executable. See [Connect a game](#connect-a-game).
 
-Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tries libx265 and then VideoToolbox when available. For SDR install libx264. On Linux a player needs a Vulkan 1.3 driver, and a window needs a Wayland compositor. Building one there also takes `clang`, `lld` and the development files of Vulkan, the Wayland client and ALSA, which Debian and Ubuntu call `libvulkan-dev`, `libwayland-dev` and `libasound2-dev`. Offscreen export runs without a window. macOS uses Metal and AppKit.
+Play and recording work without codecs. Movie export needs FFmpeg with AAC, FFprobe and a GPU supported by the player. For HDR install MediaInfo and a Main 10 HEVC encoder in FFmpeg. The tool tries libx265 and then VideoToolbox when available. For SDR install libx264. On Linux a player needs a Vulkan 1.4 driver, and a window needs a Wayland compositor. Building one there also takes `clang`, `lld` and the development files of Vulkan, the Wayland client and ALSA, which Debian and Ubuntu call `libvulkan-dev`, `libwayland-dev` and `libasound2-dev`. Offscreen export runs without a window. macOS uses Metal and AppKit.
 
 ## Find a scene
 

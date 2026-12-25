@@ -67,6 +67,8 @@ pub struct World {
     priv wings: Vec<Option<Wing>>
     priv numbers: Vec<[f32; 4]>
     priv flocks: Vec<Flock>
+    priv past: Past
+    priv tracing: Tracing
 }
 
 fn World.over(move balls: Vec<[f32; 4]>, move stuff: Vec<[f32; 4]>, move coats: Vec<Coat>) -> World {
@@ -112,6 +114,8 @@ fn World.over(move balls: Vec<[f32; 4]>, move stuff: Vec<[f32; 4]>, move coats: 
         wings: []
         numbers: []
         flocks: []
+        past: Past.new()
+        tracing: Tracing { stiff: [0; 2], bent: [0; 2], played: [0; 2], flocks: [] }
     }
 }
 
@@ -149,7 +153,7 @@ struct Gaze {
     aside: [f32; 2]
 }
 
-fn Gaze.of(w: World, view: aion.scene.Viewport) -> Gaze {
+fn Gaze.of(w: World, view: aion.scene.Viewport, shift: [f32; 2] = [0.0; 2]) -> Gaze {
     let off = sum(w.to, w.eye, -1.0)
     let ahead: [f32; 3] = if dot(off, off) > 0.0 { unit(off) } else { [0.0, 0.0, -1.0] }
     let steep = ahead[1].abs() > 0.9999
@@ -159,7 +163,7 @@ fn Gaze.of(w: World, view: aion.scene.Viewport) -> Gaze {
     let pixel = 2.0 * high / view.height.to_f32().max(1.0)
     let wide = 0.5 * pixel * view.width.to_f32().max(1.0)
     let up = cross(right, ahead)
-    let aside = [view.center[0] * view.zoom, view.center[1] * view.zoom]
+    let aside = [view.center[0] * view.zoom + shift[0] * pixel / wide, view.center[1] * view.zoom - shift[1] * pixel / high]
     Gaze { ahead: sum(sum(ahead, right, aside[0] * wide), up, aside[1] * high), right, up, wide, high, pixel, aside }
 }
 
@@ -187,7 +191,8 @@ pub fn World.show(mut w: World, view: aion.scene.Viewport, tick: u64, mut out: a
     w.gather(mut out)
     w.turn += 1
     let day = Day.at(w.hour, w.sun, shade.pack3(aion.world.light.painted(w.ground)))
-    let gaze = Gaze.of(w, view)
+    let shift: [f32; 2] = if view.joins { w.past.shift() } else { [0.0; 2] }
+    let gaze = Gaze.of(w, view, shift)
     let shown = w.effects(view.tier)
     if view.full {
         w.pieces = if out.pieces.of.is_empty() { w.whole.clone() } else { out.pieces.clone() }
@@ -206,8 +211,9 @@ pub fn World.show(mut w: World, view: aion.scene.Viewport, tick: u64, mut out: a
     let stirred = w.shade(light, gaze, shown, numbers, mut out)
     let air = w.air(view, day, gaze, light, shown, stirred, mut out)
     let lamps = w.light_up(gaze, view, shown.lamps, mut out)
-    w.model(gaze, stuff, numbers, air, lamps, mut out)
+    w.model(gaze, stuff, numbers, air, lamps, view.joins, mut out)
     out.draw(SKY, [air], SHEET)
+    if view.joins { w.trail(air, shift, view, mut out) }
     if shown.contact {
         out.draw(NOOK, [air], SHEET)
         out.draw(EVEN, [air], SHEET)
@@ -224,7 +230,10 @@ pub fn World.show(mut w: World, view: aion.scene.Viewport, tick: u64, mut out: a
         out.draw(SHRINK, [], SHEET)
     }
     if shown.glow > 0.0 { out.draw(WIDEN, [], SHEET) }
-    out.draw(if shown.contact || shown.blur > 0.0 { DEEP } else { FINISH }, [air], SHEET)
+    if view.joins {
+        out.draw(JOIN, [air, w.past.row], SHEET)
+        out.draw(SHOW, [], SHEET)
+    } else { out.draw(if shown.contact || shown.blur > 0.0 { DEEP } else { FINISH }, [air], SHEET) }
     std.mem.swap(mut w.now, mut w.before)
     std.mem.swap(mut w.used, mut w.held)
     for count in mut w.used { count = 0 }
@@ -361,20 +370,26 @@ fn World.sift(mut w: World, air: u32, lamps: Option<u32>, mut out: aion.scene.Fr
     w.sieves.clear()
 }
 
-fn World.model(mut w: World, gaze: Gaze, stuff: u32, numbers: u32, air: u32, lamps: Option<u32>, mut out: aion.scene.Frame) {
+fn World.turning(w: World, r: u64, tracks: bool) -> Option<u32> { if tracks && w.crowd.strays[r].count > 0 { .Some(w.turn) } else { .None } }
+
+fn World.model(mut w: World, gaze: Gaze, stuff: u32, numbers: u32, air: u32, lamps: Option<u32>, tracks: bool, mut out: aion.scene.Frame) {
     let sight = Sight.of(w.eye, gaze, UNSEEN * gaze.pixel, NEAREST * w.metre)
     for wall in w.walls { sight.shade(w.pieces.each[wall.piece].core, w.now[wall.form.to_u64()][wall.place]) }
     for r in 0..w.runs.len() {
         let run = w.runs[r]
         if w.bends(run.form) {
-            w.model_bent(run, mut sight, stuff, air, lamps, mut out)
+            w.model_bent(run, mut sight, stuff, air, lamps, w.turning(r, tracks), mut out)
             continue
         }
         let ends: [u64; 5] = [0; 5]
-        let holed = w.coats[run.form.to_u64()].cut is .Some(_)
+        let (holed, turning) = (w.coats[run.form.to_u64()].cut is .Some(_), w.turning(r, tracks))
         let places = out.pick(run.count) { mut room =>
             let (own, piece): (view [aion.scene.Place], view aion.scene.Piece) = (w.now[run.form.to_u64()][0..run.count], w.pieces.each[run.piece])
-            if holed { w.crowd.nearest_first(own, run, piece, mut sight, mut w.queue, mut ends, mut room) } else { w.crowd.before(own, run, piece, mut sight, mut ends, mut room) }
+            if holed {
+                w.crowd.nearest_first(own, run, piece, mut sight, mut w.queue, mut ends, mut room, turning, mut w.past.traced)
+            } else {
+                w.crowd.before(own, run, piece, mut sight, mut ends, mut room, turning, mut w.past.traced)
+            }
         }
         if holed { out.name(places, w.queue.order) }
         let start = places.start
@@ -387,8 +402,8 @@ fn World.model(mut w: World, gaze: Gaze, stuff: u32, numbers: u32, air: u32, lam
             start = end
         }
     }
-    w.model_actors(sight, stuff, air, lamps, mut out)
-    w.model_flocks(sight, numbers, stuff, air, lamps, mut out)
+    w.model_actors(sight, stuff, air, lamps, tracks, mut out)
+    w.model_flocks(sight, numbers, stuff, air, lamps, tracks, mut out)
     w.sift(air, lamps, mut out)
     w.walls.clear()
     for wall in sight.walls { if wall.broad > BROAD { w.walls.push(wall) } }
