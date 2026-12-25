@@ -383,7 +383,7 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | Effect | Leave it out with | M4 Max | Radeon RX 7900 XTX | What stays |
 | --- | --- | --- | --- | --- |
 | Shadows of the sun | `style.shadows = false` | | 0.16 ms, 52 MiB | The sun lights everything that faces it. `contact` still darkens corners |
-| Shadows of what moves | No model that moves | 0.06 ms | 0.03 ms, 18 MiB | The shadows of what stands. The row above holds these too |
+| Shadows of what moves | No model that moves | 0.06 ms | 0.04 ms, 18 MiB | The shadows of what stands. The row above holds these too |
 | Shade in corners | `style.contact = false` | 0.14 ms | 0.11 ms, 33 MiB | The spots of `anchor` |
 | Shine and the mirrored sky | `Stuff { rough: 1.0 }` on every kind of a form | | 0.08 ms | A faint, even sheen, as on chalk |
 | Lamps | No `lamp` | 0.07 ms | 0.07 ms for 110 of them | The sun and the sky |
