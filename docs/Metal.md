@@ -88,7 +88,7 @@ A submission is recorded into a `Recorder`: a command allocator, a command buffe
 
 ### Resources in use
 
-Metal 4 reads only memory that a residency set names. Each `Gpu` keeps one set, puts every buffer and texture into it when it is made, and commits it only when something came or went. A released resource leaves the set and is freed when the submissions that may use it are done. Memoryless pictures need no entry, and the images of a window are in a set of their layer.
+Metal 4 reads only memory that a residency set names. Each `Gpu` keeps one set, puts every buffer and texture into it when it is made, and commits it only when something came or went. A picture above 16 MiB is taken in before its pixels are written, because Metal prepares fresh memory faster than memory that is already full. A released resource leaves the set and is freed when the submissions that may use it are done. Memoryless pictures need no entry, and the images of a window are in a set of their layer.
 
 ## Memory
 
