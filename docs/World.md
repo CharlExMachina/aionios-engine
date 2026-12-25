@@ -343,7 +343,7 @@ A lamp shines through walls until the game says one word to its stock, before th
 stock.lamp_shadows = true
 ```
 
-A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 9 KB of a compressed page and 37 KB of a Linux archive.
+A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 1 KB of a compressed page and 3 KB of a Linux archive, because it holds what they share with the plain ones [only once](Shaders.md#how-a-build-gets-them).
 
 Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun.
 
@@ -375,7 +375,7 @@ stock.tinted_light = true
 
 A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole.
 
-A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders all the same, 27 KB of a compressed page and 45 KB of a Linux archive. With the word, one picture of 64 MiB holds the colours. The game makes it when the first glass comes near a light, and only the parts of the picture near glass read it. The world draws a part of it anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
+A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders and their code all the same, 8 KB of a compressed page and 15 KB of a Linux archive. With the word, one picture of 64 MiB holds the colours. The game makes it when the first glass comes near a light, and only the parts of the picture near glass read it. The world draws a part of it anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
 
 | Light | Width of a cell |
 | --- | --- |
