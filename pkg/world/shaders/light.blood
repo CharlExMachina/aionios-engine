@@ -41,7 +41,7 @@ pub struct Lamps {
     pub across: [simd<u32, 4>; 128]
     pub down: [simd<u32, 4>; 128]
     pub deep: [simd<u32, 4>; 256]
-    pub each: [simd<f32, 4>; 256]
+    pub each: [simd<u32, 4>; 256]
 }
 
 @repr(C) @derive(Copy)
@@ -100,6 +100,7 @@ pub const GLOW: u32 = 18
 pub const BLUR: u32 = 19
 pub const RAISED: u32 = 20
 pub const BEAMS: u32 = 21
+pub const AIMS: u32 = 24
 
 @derive(Copy, shade.Varying)
 pub struct Seen {
@@ -171,6 +172,8 @@ pub const BULB_STAINS: u32 = 4
 pub const BAND: u32 = 1024
 pub const MARGIN: u32 = 2
 pub const GLAZED: u32 = 15
+pub const AIMED: u32 = 1 << 22
+pub const ONE_SIDED: u32 = 1 << 30
 
 priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0, -1.0), shade.vec2(-1.0, 3.0)]
 
@@ -752,7 +755,7 @@ pub fn slice(distance: f32) -> u32 {
 
 pub const NEAREST_SLICE: f32 = 0.0625
 priv const FIRST_SLICE: u32 = 1968
-const BULB: f32 = 0.002
+const BULB: f32 = 0.03
 priv const FLAT: f32 = 64.0
 priv const EVEN: f32 = 0.999
 priv const SMALL: f32 = 0.01
@@ -829,7 +832,7 @@ fn stain(at: simd<f32, 2>, depth: f32, room: Room) -> simd<f32, 4> {
 }
 
 fn bulb_stain(p: Skin, off: simd<f32, 4>, code: u32, room: Room) -> simd<f32, 4> {
-    if (code >> GLAZED) == 0 { return shade.splat3(1.0) }
+    if (code & (63 << GLAZED)) == 0 { return shade.splat3(1.0) }
     let tile = stain_tile(BULB_STAINS)
     let t = through(p, off, 0.0, code, tile.lane(2), room.lamps.size.lane(3))
     if (code >> (GLAZED + t.way) & 1) == 0 { return shade.splat3(1.0) }
@@ -924,21 +927,52 @@ fn globe_adds(p: Skin, s: Surface, off: simd<f32, 4>, color: simd<f32, 4>, code:
     all + add * lit
 }
 
+pub fn way_of(folded: u32) -> simd<f32, 4> {
+    let flat = shade.vec2((folded & 4095).to_f32() - 2047.0, (folded >> 12 & 4095).to_f32() - 2047.0) / 2047.0
+    let up = 1.0 - flat.lane(0).abs() - flat.lane(1).abs()
+    let over = (-up).max(0.0)
+    shade.normalize(shade.vec3(flat.lane(0) - (if flat.lane(0) < 0.0 { -over } else { over }), up, flat.lane(1) - (if flat.lane(1) < 0.0 { -over } else { over })))
+}
+
+pub fn edge_of(bits: u32) -> f32 { let root = bits.to_f32() / 255.0; root * root }
+
+pub fn is_aimed(own: simd<u32, 4>) -> bool { shade.uses(AIMS) && (shade.from_bits(own).lane(3).to_u32() & AIMED) != 0 }
+
+pub fn color_of(own: simd<u32, 4>) -> simd<f32, 4> {
+    if !is_aimed(own) { return shade.xyz(shade.from_bits(own)) }
+    let tint = shade.vec3((own.lane(1) & 1023).to_f32(), (own.lane(1) >> 10 & 1023).to_f32(), (own.lane(1) >> 20 & 1023).to_f32())
+    tint * (shade.from_bits(own).lane(0) / 1023.0)
+}
+
+pub fn share_of(own: simd<u32, 4>, ahead: f32) -> f32 {
+    let inner = edge_of(own.lane(2) >> 24)
+    let outer = edge_of(own.lane(0) & 255)
+    let share = shade.saturate1((outer - 1.0 + ahead) / (outer - inner).max(0.001))
+    share * (if (own.lane(1) & ONE_SIDED) != 0 { 1.0 } else { share })
+}
+
+pub fn shine_of(own: simd<u32, 4>, off: simd<f32, 4>) -> simd<f32, 4> {
+    if !is_aimed(own) { return color_of(own) }
+    color_of(own) * share_of(own, -shade.dot(off, way_of(own.lane(2))) / shade.dot(off, off).sqrt())
+}
+
 fn lamp_adds(p: Skin, s: Surface, off: simd<f32, 4>, share: f32, lamp: u32, all: simd<f32, 4>, room: Room) -> simd<f32, 4> {
-    let shine = room.lamps.each[lamp + 1]
-    let code = shine.lane(3).to_u32()
+    let shine = shine_of(room.lamps.each[lamp + 1], off)
+    if shade.uses(AIMS) && highest(shine) <= 0.0 { return all }
+    let code = shade.from_bits(room.lamps.each[lamp + 1]).lane(3).to_u32()
     let fall = 1.0 - share * share
+    let metre = shade.from_bits(room.lamps.each[lamp]).lane(3)
     if SIZES {
         let size = room.shapes.each[lamp / 2].lane(0)
-        if size > 0.0 { return globe_adds(p, s, off, shade.xyz(shine) * (fall * fall / share.max(size * size * room.lamps.each[lamp].lane(3))), code, size, all, room) }
+        if size > 0.0 { return globe_adds(p, s, off, shine * (fall * fall / share.max(size * size * metre)), code, size, all, room) }
     }
-    let light = fall * fall / (share + BULB)
-    if STYLED { return aion.world.dress.lamp_adds(p, s, off, light, lamp, all, room) }
+    let light = fall * fall / (share + BULB * BULB * metre)
+    if STYLED { return aion.world.dress.lamp_adds(p, s, off, light, lamp, shine, all, room) }
     if BULBS {
         light *= bulb_reaches(p, off, code, room)
         if light <= 0.0 { return all }
     }
-    let color = shade.xyz(shine) * light
+    let color = shine * light
     if PANED { color = color * bulb_stain(p, off, code, room) }
     all + beam(s, off / shade.dot(off, off).sqrt(), color)
 }
@@ -950,7 +984,7 @@ fn lit_by(p: Skin, s: Surface, left: u32, first: u32, room: Room) -> simd<f32, 4
         if still == 0 { return all }
         let lamp = (first + still.trailing_zeros()) * 2
         still = still & (still - 1)
-        let bulb = room.lamps.each[lamp]
+        let bulb = shade.from_bits(room.lamps.each[lamp])
         let off = shade.xyz(bulb) - shade.xyz(p.world)
         let share = shade.dot(off, off) * bulb.lane(3)
         let up = shade.dot(off, shade.xyz(s.normal))
