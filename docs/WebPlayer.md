@@ -183,9 +183,9 @@ A browser that ends the whole tab, because the computer has no memory or the tab
 
 ## Input
 
-A key is a `KeyboardEvent.code`. The page hands each one to the player and consumes it only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes. Repeats go to [the interface](Player.md#the-interface) while one of its windows is open and are ignored otherwise. A mouse, a finger or a pen on the picture is an `Input.Pointer`, which works the buttons of the interface and else reaches the game. Each button below the stage captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
+A key is a `KeyboardEvent.code`. The page hands each one to the player and consumes it only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes. Repeats go to [the interface](Player.md#the-interface) while one of its windows is open and are ignored otherwise. A mouse, a finger or a pen on the picture is an `Input.Pointer`, which works the buttons of the interface and else reaches the game. The wheel is an `Input.Wheel`, and the page around the picture scrolls only when the game did not take it. Each button below the stage captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
 
-Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
+Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen. While the page builds its pictures anew, as after a change of the smooth edges, it keeps what is pressed and hands it over with the first new picture.
 
 The sound starts off, because a browser lets a page sound only after a press. The page's switch, and the key of the `Sound` role, turn it on and off and tell the player through `aion.scene.Player.tell` how it went. When the sound could not start, the next press tries again. Without an [AudioWorklet](Audio.md#the-device) the page's button is off for good, and a game without sound has no such button.
 
@@ -196,13 +196,14 @@ Typed text comes from `KeyboardEvent.key`, so it follows the layout of the perso
 - A held key types again each time the browser repeats it.
 - A dead key types nothing: the browser calls it `Dead`. The next key types what the browser then says it means. That is the letter with its accent where the browser composes outside a text field, and the plain letter where it does not.
 - An input method, as for Chinese or Japanese, writes only into a text field. The page has none, so its keys type nothing, and a phone shows no keyboard.
+- While a field of the interface is typed in, the keys that move, mark, copy and cut reach it with Control, Option or Command too. All other combinations stay with the browser. What is copied goes to the browser's clipboard, and the browser hands over what is pasted, so both work with other programs. A page inside a frame of another site needs `allow="clipboard-write"` there to copy.
 - A key with Control or Command types nothing, unless `AltGraph` is held too. Windows reports AltGr as Control and Alt together.
 
 Nothing of the page lies over the picture while a game plays. [The interface](Player.md#the-interface) of a game that has it draws all words there, those of the game and the pause window. Around it the page keeps what a browser needs:
 
 - Sound, full screen and pause are in the page's head, because a browser gives sound and full screen only after a press on the page, and a phone has no key for a pause.
 - The controls stand below the stage as buttons with their keys, and as large ones on a phone.
-- The window behind the button at the top right has the scene, the keys and the display settings.
+- The window behind the button at the top right has the scene, the keys and the display settings. [The settings](Ui.md#settings) of the interface change the same ones, and both show what is chosen.
 - A cover lies over the stage while the game loads and when the graphics are lost.
 
 Letters and buttons keep a size that can be read and touched. On a small stage, such as a phone's, a unit of the interface is 0.8 CSS pixels: text is 13.6 pixels high, a button 36, and the next button is 47 away. On a stage lower than 352 pixels it is a 440th of the height, so a pause window of six buttons still fits. `Viewport.least` carries that size.

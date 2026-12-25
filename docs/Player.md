@@ -198,7 +198,7 @@ A control with a role is a key that the player answers itself:
 | `Sound` | Turns the sound off and on, and tries the speakers again if there were none. A line at the bottom, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
 | `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
 
-The page works its own switches for sound and bright display when a key of these two roles or a button of the interface asks for it.
+The page works its own switches when a key of these two roles or [the settings](Ui.md#settings) of the interface ask for it.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
@@ -456,12 +456,13 @@ The player says some things itself, below the words of the game in the code and 
 
 | Shows | When | In its place |
 | --- | --- | --- |
-| Resume, Restart, the next scene, the keys, sound, bright display and Quit | Play is paused | `ui.paused(title)` in `screen` |
-| Each control with its keys | The key of the role `Help`, or the button in the window above | `ui.help(title)` in `screen` |
+| Resume, Restart, the next scene, the keys, the settings and Quit | Play is paused | `ui.paused(title)` in `screen` |
+| [The settings](Ui.md#settings) | The button in the window above | `ui.settings(mut open)` in a window of the game |
+| Each control with its keys, which can be changed there | The key of the role `Help`, or the button in the window above | `ui.help(title)` in `screen` |
 | A line at the bottom, such as `Sound off` | A setting changed, or a controller has to come to rest | |
 | The [label of a development build](Build.md#native-player) and `REC` | In a development window | |
 
-A button that a game cannot use is left out: the next scene and bright display need a control with that role, sound needs a game that lists `aion.audio`, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
+A button that a game cannot use is left out: the next scene needs a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
 
 `Screen.font` hands over other letters, [packed](Glyphs.md#pack-the-letters-of-a-game) from a TrueType file. They have to hold ← ↑ → ↓, which name keys in the list of controls. Its default is [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Their [license](../pkg/player-fonts/fonts/UFL.txt) lies beside the font. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
 

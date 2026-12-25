@@ -303,6 +303,7 @@ A movie may show a moment between two ticks. The player blends the numbers in bl
 | `audible` | How the switch for sound stands. It is `None` when the game has [no sound](Audio.md), and then there is no such switch to show. A still or movie shows it on |
 | `hdr` | How the switch for bright display stands |
 | `quits` | The game can end here, as in a window |
+| `settings` | What the player can set and how it stands: `quality`, `edges`, `vsync`, `bright`, `full` and `loud`. Each is `None` when this game or this computer does not have it. A `Wish` of the same name changes it |
 | `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, `Quality` with [the step the player chose](Present.md#picture-quality), `Edges` with [the way to smooth edges](Present.md#antialiasing), or `NoEdges` with a way that the computer refused. It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
 
 [`aion.font.Pen`](../pkg/font/pen.blood) writes the letters of the engine into a picture, the same on every system.
