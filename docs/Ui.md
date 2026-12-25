@@ -1,4 +1,4 @@
-# The interface of a game: words, bars, buttons and windows
+# The interface of a game: words, controls, windows and settings
 
 `aion.ui` is the engine's own interface. A game says what its screen shows, anew for every picture, in the order it reads. The engine keeps the last screen, compares, and touches only what differs. It works with a mouse, a finger, a keyboard and any number of controllers. The [player](Player.md#the-interface) holds it, hands it the input and shows the pause window with it.
 
@@ -40,6 +40,12 @@ impl aion.ui.Screen<Art, Order> for View {
 | `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand. A game without `aion.audio` has no sound, so there `Sound` shows nothing |
 | `set(words, mut value, to)` | A button that gives a value of the screen another one, for example to open a window |
 | `toggle(words, mut on)` | A switch |
+| `slider(words, mut value, low, high)` | A track with a knob, and the value beside it. `slider_as` takes a `Scale` with steps or doubling, and a unit |
+| `choice(words, mut value)` | One of the names of an enum that derives `std.Name` and `std.Variants`, with an arrow on each side |
+| `choice_of(words, mut at, names)` | One of the `names`, by its place |
+| `field(words, mut text)` | A line to type in |
+| `page(words, mut text)` | Four rows to type in. `page_as` says how many. A longer text scrolls |
+| `close(words)` | A button that closes the window it stands in |
 
 These hold others:
 
@@ -47,6 +53,9 @@ These hold others:
 | --- | --- |
 | `row`, `column` | Things side by side, or below each other |
 | `panel` | A column on a ground of its own |
+| `pick(mut chosen, to)` | Things that together are one button. A press gives `chosen` the value `to`, and the one that is chosen stands out |
+| `scroll` | A column that scrolls where it finds no room. A window scrolls by itself |
+| `list_by(items, high, key)` | A row of the height `high` for each item. `key` says what stays the same about an item when the list changes its order |
 | `at(place)` | Things at one of nine places of the screen |
 | `over(point)` | Things over a point of the scene, through the camera of `ui.look(eye)` |
 | `player(slot, of)` | The part of the screen of one player, played with that player's controller |
@@ -76,6 +85,53 @@ ui.bar_as(LIFE, cat.life)
 `ui.style` holds the looks of everything that says nothing else. Change it once and the whole interface follows.
 
 Sizes are units, not pixels. A window is at least 1110 units wide and 620 high, whatever its pixels, so one layout fits a small window and a 4K display. The stage of a phone is about 470 wide and as high as its shape gives, because letters and buttons have to be [read and touched](WebPlayer.md#input) there. Two groups in the top corners need to fit into that. `Host.text` makes everything larger for a player who wants that. Letters, corners and shapes come from their outlines and stay exact at any size, see [Marks](Marks.md). `ui.since(start, seconds)` runs from 0 to 1 for something that moves in.
+
+## Lists and text
+
+```blood
+ui.field("Search", mut p.search)
+ui.list_by(p.songs, 36.0, { song => song.id }) { mut ui, song =>
+    ui.pick(mut p.chosen, song.id) { mut ui => ui.text(song.name) }
+}
+```
+
+A list makes only the rows that can be seen, so 100,000 of them cost no more than the 20 on the screen. The wheel scrolls it, a finger drags it and lets it glide, the thumb at its side can be drawn, and the focus takes it along.
+
+A field takes the letters before any key of the game or the player gets them. The arrows, Home and End move the caret, with Shift they mark, and Control, Option or Command take a word or all of it. A click, a double click and a drag work as everywhere. Control and `A`, `C`, `X` and `V` mark, copy, cut and paste. Escape and Enter leave the field. Enter also presses the button after it, so a window with a field and an `Open` needs no more.
+
+## Settings
+
+One line shows the settings that every game needs. Another line opens them:
+
+```blood
+ui.set("Settings", mut p.settings, true)
+ui.settings(mut p.settings)
+```
+
+The window has rows for the picture quality, the smooth edges, VSync, the bright display, the full screen, the sound, the loudness of everything and of each [group of sounds](Audio.md#groups) that the game played, and the keys. A row whose thing this game or this computer does not have is not there. The player carries out what is chosen and keeps it for the next start. The [pause window](Player.md#the-interface) of a game that writes none has a button for it.
+
+A game adds rows of its own, takes single rows into a window of its own, or leaves the whole thing out:
+
+```blood
+ui.settings_with(mut p.settings) { mut ui => ui.toggle("Shake the screen", mut p.shake) }
+
+ui.window("Sound", mut p.sound) { mut ui =>
+    ui.setting(.Loudness)
+    ui.setting_as(aion.ui.Look {}, "The band", .Music)
+}
+```
+
+`ui.keys()` shows each control with its keys as buttons. A press on one waits for the next key, and that key then does what the old one did. The two change places, so no control is left without a key. `Usual keys` brings back what the game says. The game hears its own keys as before and knows nothing of it.
+
+## Turning the values of a game
+
+A struct that derives [`aion.tune.Tune`](Tune.md) gets a panel in one line:
+
+```blood
+ui.tune(mut p.feel)
+```
+
+Each number is a slider with its range and unit, each `bool` a switch, each enum a choice and each colour unfolds into red, green, blue and alpha, with the sentence of the field below it. A new field shows up by itself. Outside of a window the panel stands at the top right, inside of one it is part of it. `Back to the start` brings back the defaults of the struct, and `ui.tune_from(mut p.feel, start)` those of a preset.
 
 ## Input
 
@@ -129,5 +185,8 @@ Tools and agents ask the interface instead of a picture: `ui.words()` lists ever
 
 ## What it does not do yet
 
-- Sliders, text fields, choices, lists and scrolling are not built.
+- An [input method](WebPlayer.md#input), as for Chinese or Japanese, does not write into a field, and a phone shows no keyboard for it.
+- What is copied in a window can be pasted in the same game, and not in another program. A page pastes from other programs.
+- The buttons of a controller cannot be changed, only the keys.
+- All rows of a list have one height.
 - Texts that need full shaping, such as Arabic, are [not supported](Glyphs.md#what-it-reads).

@@ -70,6 +70,8 @@ for row in p.rows {
 }
 ```
 
+A game with [`aion.ui`](Ui.md#turning-the-values-of-a-game) has this panel ready: `ui.tune(mut p.feel)`.
+
 ## As text
 
 `write(rows)` gives one line for each row, and `read(text)` gives the changes that `take` makes. A file, a message from another program and a person all write the same:

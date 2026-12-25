@@ -60,6 +60,8 @@ A word about a voice that has ended does nothing. A number that is not finite co
 
 `MUSIC`, `EFFECTS`, `VOICES` and `MENU` have names. `aion.audio.group(0)` to `aion.audio.group(11)` are the game's own. The volume and the pitch of a group multiply those of its sounds.
 
+The player of the game has a loudness of its own for each group and for everything, in [the settings](Ui.md#settings). It lies on top of what the game says, and the game does not see it. Half way is 12 dB quieter, about half as loud to an ear.
+
 A paused game holds every group but `MENU`. `p.sound.rests(aion.audio.MUSIC, false)` lets music play on during a pause. A hidden window or page holds all of them. When a scene ends or starts again its sounds stop, and the groups go back to their start.
 
 ## Settings
