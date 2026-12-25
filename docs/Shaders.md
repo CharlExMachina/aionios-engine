@@ -138,6 +138,7 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
+- `break` ends the innermost loop on every target. There is no `continue`.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
 - One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.web` do this.
 - Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
