@@ -509,17 +509,17 @@ They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves 
 
 Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.6 ms, and 3.1 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
 
-[Light through glass](#light-through-glass) adds this to the same street with ten coloured windows of 1.6 metres, on the same card, graphics and processor:
+[Light through glass](#light-through-glass) adds this to the same street with ten coloured windows of 1.6 metres, graphics and processor:
 
-| | Adds |
-| --- | --- |
-| By day | 0.03 and 0.00 ms |
-| By day, the camera walks | 0.04 and 0.01 ms |
-| At night, 8 lamps with shadows | 0.05 and 0.00 ms |
-| At night, 32 lamps with shadows | 0.05 and 0.00 ms |
-| The same 8 lamps swing | 0.05 and 0.02 ms |
+| | Radeon | M4 Max |
+| --- | --- | --- |
+| By day | 0.03 and 0.00 ms | 0.05 and 0.01 ms |
+| By day, the camera walks | 0.04 and 0.01 ms | 0.11 and 0.02 ms |
+| At night, 8 lamps with shadows | 0.05 and 0.00 ms | 0.13 and 0.01 ms |
+| At night, 32 lamps with shadows | 0.05 and 0.00 ms | 0.16 and 0.01 ms |
+| The same 8 lamps swing | 0.05 and 0.02 ms | 0.15 and 0.02 ms |
 
-It takes 64 MiB as soon as glass is near a light. A street without glass takes the same time and memory with the word as without it.
+It takes 64 MiB as soon as glass is near a light, and on the M4 Max the whole game takes 66 to 74 MB more. A street without glass takes the same time and memory with the word as without it.
 
 ## How right it is
 
@@ -539,6 +539,7 @@ This shade is worked out in a small picture of at most 480 rows, with four rays 
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
+- One triangle that is far longer than the sun's nearest shadow map reaches, as in a floor or a roof of 300 metres made of two, is missing in that map. The sun shines through it, and [coloured glass](#light-through-glass) behind it tints the light in front of it. Build such a thing from parts of at most 60 metres.
 - [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. The colour of [light through glass](#light-through-glass) lies on surfaces and not in the fog. A thing that moves between two coloured panes, such as a person between two windows, takes the colours of both. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
 - A texel of a form with holes is there or not. Leaves let no light through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, a shadow map is cast again, or a moving lamp with a [shadow](#shadows-of-lamps) comes near another model, the pictures up to the next tick show the first of the two. So a film of such a lamp can move in steps of a tick.
