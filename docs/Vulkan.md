@@ -1,6 +1,6 @@
 # Vulkan on Wayland
 
-[`aion.vulkan`](../pkg/vulkan/live.blood) opens the Linux window, reads its input and draws with Vulkan 1.3. It has three entry points.
+[`aion.vulkan`](../pkg/vulkan/live.blood) opens the Linux window, reads its input and draws with Vulkan 1.4. It has three entry points.
 
 | Type | Use |
 | --- | --- |
@@ -8,7 +8,14 @@
 | [`Host`](../pkg/vulkan/host.blood) | A window for a game that draws one triangle mesh with many instances. Its GPU work runs on a worker |
 | [`Offscreen`](../pkg/vulkan/offscreen.blood) | Development builds only. It draws a scene frame without a window and returns linear light |
 
-Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libxkbcommon.so.0`, `libvulkan.so.1`, and a Vulkan 1.3 device with dynamic rendering, a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
+Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libxkbcommon.so.0`, `libvulkan.so.1`, and a Vulkan 1.4 device with a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
+
+| Vulkan 1.4 comes with | On |
+| --- | --- |
+| Mesa 25.0 or later | AMD cards from the third generation of GCN on, Intel chips from Skylake on, and NVIDIA cards from Turing on |
+| NVIDIA's own driver | Cards from the GeForce GTX 750 on |
+
+Ubuntu 24.04, with its updates, and Debian 13 have such a Mesa. A computer with an older card or driver starts the game, and the player reads that it needs Vulkan 1.4 and that a newer graphics driver may bring it. The engine calls no command that is new in 1.4 by its name, so the loader may be older than the driver, as it is on Ubuntu 24.04.
 
 A program that draws is linked to these libraries, as any C program is, and calls their functions by name. So it cannot start without them. The [starter](Player.md#the-starter-on-linux) that a game ships in front of it looks for them first and says what to install.
 
@@ -62,7 +69,7 @@ A scene without a look draws the models of [`draw_model`](Player.md#drawing-mode
 | --- | --- |
 | The models of a picture | One copy into a buffer in the [card's memory](#ownership). The shader reads each model as the attributes of an instance |
 | Models that name the same mesh one after another | One indexed draw with an instance for each model |
-| All draws that show the same texture | One `vkCmdDrawIndexedIndirect` that reads them from the same buffer |
+| All draws that show the same texture | One `vkCmdDrawIndexedIndirect` that reads them from the same buffer. A card without `multiDrawIndirect` takes a command for each draw |
 | Joints | One copy of `frame.joints` into a storage buffer. A model holds the number of its first joint, so models with joints join the same draws |
 | A model whose vertices change | A draw and a vertex buffer of its own |
 
@@ -77,10 +84,10 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | In the look | In Vulkan |
 | --- | --- |
 | A pass | One dynamic rendering. A smooth pass has [several samples](Game.md#smooth-edges) that live only while it draws, in tile memory where the card has it. With one sample it draws straight into its picture. [FXAA](Game.md#smooth-edges) adds two passes at the end, in [smooth.blood](../pkg/vulkan/smooth.blood) |
-| A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. It can [share memory](#ownership) with the samples of a smooth pass |
+| A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. The depth that its pass draws with has the same size. It can [share memory](#ownership) with the samples of a smooth pass |
 | The `depths` of a pass | The card takes them from the first of the samples when the pass ends. With one sample the pass draws them straight into their picture. The depth image of the samples is made for the first frame, and made again when a later frame is the first one whose passes read the depths. From then on shaders may read it. Mesa's driver for Radeon packs any other depth image in a form that only the depth test reads and would unpack all of it before it takes the depths. At 2560 by 1440 on a Radeon RX 7900 XTX that took 0.10 ms, and now it takes 0.03 ms. An image that shaders may read makes the depth test 0.01 ms slower, so a look that reads no depths does not get one |
 | A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
-| A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour and its pipeline no fragment shader. A sampler that `compares` gives the share of four texels that a depth passes |
+| A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour, and its pipeline has a fragment shader only for forms with [holes](Look.md#holes). A sampler that `compares` gives the share of four texels that a depth passes |
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
 | A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
@@ -92,19 +99,14 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.3 promises all that it takes. Five things are extra:
+Every card that opens the window draws a look, because Vulkan 1.4 promises all that it takes. Two things are extra:
 
 | Missing | What happens |
 | --- | --- |
-| Anisotropic filtering, or a driver that does it right | Pictures on slanted surfaces look softer. The report for `AnisotropicFiltering` says so and names the reason |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
-| A linear filter for depths of 16 bits | A shadow map is compared one texel at a time, and the edges of shadows show small steps. The report for `SmoothShadows` says so. Mesa's driver for the Raspberry Pi is such a one |
-| `multiDrawIndirect` or `drawIndirectFirstInstance` | The renderer names each draw of [plain models](#plain-models) itself. They look the same, and thousands of single models take more of the processor. The report for `DrawLists` says so |
 
-The first one is also about a fault of one driver. On a computer without a graphics card, Mesa draws with its software driver. In Mesa 25.0, which Debian 13 comes with, the filter of that driver divides by zero where a surface reads the same point of a picture for many pixels, and the colour is lost. The renderer knows this release by the driver's ID and version text and leaves the filter out there. Older releases and Mesa 25.1 and later keep it, because they do not have the fault.
-
-The second one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
+The first one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 
 ## Scaled displays
 
@@ -240,9 +242,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
-| Anisotropic filtering that works, and small pictures without compression | [Softer slopes, and a few points that differ between two draws](#looks) |
-| A linear filter for shadow maps | [Small steps in the edges of shadows](#looks) |
-| Timestamps on the graphics queue, development | Frames have no GPU time |
+| Small pictures without compression | [A few points that differ between two draws](#looks) |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
 | A Compose table for the locale | Dead keys type nothing |

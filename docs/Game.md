@@ -14,6 +14,8 @@ A game is one Blood library. It has no `main`, no package for a system and no fo
 
 `aionios build` gives the same game from the same source, but its bytes may depend on what was built before. `aionios build --fresh` gives the same bytes from the same source on the same system, whatever was built before, so make a release to others with it.
 
+The app needs macOS 27 or later on an Apple chip. An older Mac does not open it and says which version it needs.
+
 A Mac builds for macOS and the browser, and a Linux computer for Linux and the browser. No system builds the desktop program of the other one, because that needs the other system's libraries. The browser build needs Clang 19 or later. Ubuntu 24.04 has 18 as `clang`, so install `clang-19` and `lld-19` there and set `BLOOD_CC=/usr/lib/llvm-19/bin/clang`.
 
 `aionios build` links with `--lto thin`. Blood keeps the parts of a program that did not change, so only the changed ones are built again, on all processor cores. `--lto full` builds the whole program as one piece on one core. For Whisker Crackers on an M4 Max, the program took 2.4 s after one changed line with `thin` and 17.0 s with `full`. The processor time per picture was the same.
@@ -149,7 +151,6 @@ These features are answered today:
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS. Without a graphics chip only when the player asks for it |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
-| `SmoothShadows`, `DrawLists` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
@@ -170,6 +171,7 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | `.Off` | 1 | Steps on every edge, and the least work |
 | `.Fxaa` | 1 | One pass over the finished picture finds the steps and blends along them. It also smooths what samples cannot, such as the pattern of a texture, and makes fine patterns a little softer. A line thinner than a pixel stays broken |
 | `.Msaa2` | 2 | One step between the two sides of an edge |
+| `.Taa` | 1 | Every picture is drawn from a place a fraction of a pixel away and joined with the ones before it. A picture that stands still comes closer to the true one than with 8 samples. What moves is a little softer than with four |
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
 
@@ -186,6 +188,12 @@ The shader reads whole pixels and blends them itself, so it does the same with e
 One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and a renderer without a chip differ in 19 of the 3.7 million pixels of a town for this reason. Mesa's driver for AMD cards cuts a value to a half float first, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
 
 On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is two to three times as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
+
+### TAA
+
+[The standard look](World.md) can join its last pictures, and so can [a look of the game's own](Look.md#a-picture-with-a-past) that says how. Plain scenes cannot. Where a player or a game asks for `.Taa` and the scene has no such way, four samples are drawn, and the report says "This scene cannot join its last pictures."
+
+Automatic stays at four samples, because they are closer to the true picture while the camera moves. [How the pictures are joined](World.md#joined-pictures) has the measurements. [What it costs](World.md#what-it-costs) has the price of every way. Stills and movies never join pictures, so they look the same wherever they start.
 
 ## What the engine writes
 
