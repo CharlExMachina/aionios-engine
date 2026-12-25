@@ -34,7 +34,7 @@ world.stuff(street, "Bricks") { mut finish =>
 }?
 ```
 
-A `Finish` has `rough`, `metal`, `glow` and `tint`. It starts with what the file says. A name that the file does not have is refused with the names that it has.
+A `Finish` has `rough`, `metal`, `glow`, `deep` and `tint`. It starts with what the file says. Where the material has a picture for roughness and metal, `rough` and `metal` multiply it. `deep` is how steep its bumps are. A name that the file does not have is refused with the names that it has.
 
 ## What a file may hold
 
@@ -44,8 +44,9 @@ A `Finish` has `rough`, `metal`, `glow` and `tint`. It starts with what the file
 - Both sides of a surface, where the material asks for them.
 - Nodes in nodes, turned, moved, scaled and mirrored. A mesh that stands in several places is held once and drawn in each of them, when that saves more than 64 KiB.
 - Points in floats or packed whole numbers, sparse columns, and pictures that are moved, turned or scaled on their surface.
+- Pictures of roughness and metal, and normal maps, which the engine calls [bumps](World.md#forms).
 
-Roughness, metal and glow are one number for each material. The pictures of a file for roughness, metal and bumps go into the pack, but they are not drawn and not loaded. Pictures of glow, skins and motions are left out.
+Glow is one number for each material. Pictures of glow, skins and motions are left out.
 
 What a file asks for and the engine does not draw is one line in the report that the program prints at its start, with the names of the materials or nodes. It never stops the game. A file that is broken is refused by `aionios run` and `aionios build`, with the name of the file and what is wrong with it.
 
@@ -59,5 +60,7 @@ The program that ships does not hold the `.glb`. `aionios` turns it into a [pack
 - Everything lies in pieces of 256 KiB, each pressed with zstd where that makes it smaller. Every core opens some of them.
 
 The packs lie in the build cache of the game, one for each file. A file that did not change costs nothing at the next build. In a file that did change only the changed pictures are made again. The same file gives the same bytes. A game that lists no `.glb` holds nothing that reads a pack.
+
+The first start of a new game on a Mac takes longer, because macOS reads the whole program once before it runs: about half a second for every 100 MB. Every later start is as fast as the pack allows.
 
 A program of a game's own provides [`aion.scene.Shelves`](Packages.md#what-a-game-writes): `aion.scene.NoShelves`, or `aion.pack.disk.Disk` when it opens models.

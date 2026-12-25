@@ -215,7 +215,15 @@ form.surface = .Some(aion.world.Surface { picture: BRICK_RELIEF, deep: 0.03 })
 | `deep` | How far the lowest place lies below the highest, as a share of the width of the picture where it lies on the form. 0.02 is plaster, 0.1 is a wall of rough stones. It holds at every size of the model. At 0 the form is even and pays nothing for the red | 0.02 |
 | `rough`, `metal` | What the green and the blue are multiplied by, so one picture serves wet and dry stone | 1 |
 
-The second picture lies on the form like the first one, and `rough` and `metal` of a `Stuff` say nothing there. `glow` and `light` do. Save it as PNG: the losses of JPEG and WebP show as small steps in the light. The card holds a PNG here as it is, 4 bytes for each texel and a third more for its smaller copies, so one of 2,048 by 2,048 takes 21 MiB. It works with a [style](#style), with `holes`, on a figure and with [a shader of your own](#a-shader-of-your-own). A form without a second picture pays nothing for it, and [this](#what-you-can-turn-off) is what the others pay.
+A picture of slopes, which other programs call a normal map, holds finer bumps than a height:
+
+```blood
+form.bumps = .Some(aion.world.Bumps { picture: BRICK_BUMPS })
+```
+
+Red and green say how far the place leans along the picture and up in it, as glTF and Blender write them, and 128 is even. `deep` makes the bumps flatter below 1 and steeper above it. With `bumps` the red of `surface` is not drawn, because one place cannot follow two slopes. The program says so at its start, unless `deep` of the `surface` is 0.
+
+These pictures lie on the form like the first one, and with a `surface` the `rough` and `metal` of a `Stuff` say nothing. `glow` and `light` do. Save them as PNG: the losses of JPEG and WebP show as small steps in the light. The card holds a PNG here as it is, 4 bytes for each texel and a third more for its smaller copies, so one of 2,048 by 2,048 takes 21 MiB. They work with a [style](#style), with `holes`, on a figure and with [a shader of your own](#a-shader-of-your-own). A form without them pays nothing for them, and [this](#what-you-can-turn-off) is what the others pay.
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
 
