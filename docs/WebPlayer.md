@@ -12,8 +12,8 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,398 | 465 | 398 | 346 |
-| A game on `aion.world` with only a floor | 1,148 | 387 | 333 | 289 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,141 | 420 | 376 | 327 |
+| A game on `aion.world` with only a floor | 923 | 334 | 298 | 259 |
 | [Sample](../pkg/game-sample/sample.blood), a plain scene | 813 | 303 | 271 | 238 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports and the production or development build kind. It is built with `--release` for `wasm32-unknown-unknown`. The translated [shaders](Shaders.md) come to the finished module as [a section of their own](Wasm.md#texts-of-a-module).
@@ -30,7 +30,9 @@ A shipped page holds the code and the shaders that its game can use, and no othe
 - **What the scenes show.** [The program that compares a look with its shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
 - **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
 
-What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. A page made with `--dev` holds everything, because its game changes all the time, and a word that comes or goes would make it wait for the compiler.
+A shipped program for Linux or macOS leaves out the same code, and one for Linux the same shaders, which lie in [a file beside it](Shaders.md#how-a-build-gets-them).
+
+What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. A page made with `--dev` and a game started with `aionios run` hold everything, because such a game changes all the time, and a word that comes or goes would make it wait for the compiler.
 
 A game that lists no `aion.world` and names no `look.shaders` in its `aionios.json` has no look, and its page holds no code for looks either. The build knows this before the compiler starts, so it provides `aion.web.Looks.Bare` to the page in the place of `aion.web.Looks.Worn`. If a scene of such a game shows a look all the same, the page says what to list.
 
@@ -41,14 +43,15 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 | Word | Without it the page leaves out | Packed |
 | --- | --- | --- |
 | `influences` | [Figures](World.md#figures) and their clips | 16 KB |
-| `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 12 KB |
+| `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 10 KB |
 | `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | 4 KB |
 | `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | 5 KB |
-| `glass` | Glass | 3 KB |
+| `glass` | Glass | 4 KB |
+| `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 14 KB, and 20 KB with `lamp` |
 | `holes` | Holes | 2 KB |
 | `lamp`, `blur` | Their shaders | Up to 1 KB |
 
-[The marble](Game.md#play-a-sample) uses all of these but figures and lamp shadows.
+[The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows and light through glass.
 
 The sources are those of the game's own packages, those of every library that is not the engine's, and those of an engine package that itself uses `aion.world`. So the word is in reach whether a game lights a lamp in a struct, a closure, a trait, a service or a library from elsewhere. Blood reaches a field or a function only by its name and has no macros.
 
