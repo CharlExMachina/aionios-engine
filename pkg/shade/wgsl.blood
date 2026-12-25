@@ -1,0 +1,116 @@
+namespace aion.shade
+
+pub const ART_GROUP: u32 = 0
+pub const BLOCK_GROUP: u32 = 1
+pub const LIST_GROUP: u32 = 2
+pub const FIRST_SAMPLER: u32 = 32
+pub const SWITCH: str = "override BARE: bool = false;\n"
+
+priv const AIDS: [(str, str); 6] = [
+    ("unpack2_", "fn unpack2_(a: array<f32, 2>) -> vec2<f32> { return vec2<f32>(a[0], a[1]); }"),
+    ("unpack3_", "fn unpack3_(a: array<f32, 3>) -> vec3<f32> { return vec3<f32>(a[0], a[1], a[2]); }"),
+    ("unpack4_", "fn unpack4_(a: array<f32, 4>) -> vec4<f32> { return vec4<f32>(a[0], a[1], a[2], a[3]); }"),
+    ("pack3_", "fn pack3_(v: vec3<f32>) -> array<f32, 3> { return array<f32, 3>(v.x, v.y, v.z); }"),
+    ("pack4_", "fn pack4_(v: vec4<f32>) -> array<f32, 4> { return array<f32, 4>(v.x, v.y, v.z, v.w); }"),
+    ("pack_bytes_", "fn pack_bytes_(v: vec4<f32>) -> u32 { let b = vec4<u32>(v); return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u); }"),
+]
+
+pub fn Tree.wgsl(t: Tree, path: str) -> str fails { Error } {
+    try { webgpu(t, path)? } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+}
+
+pub fn many(source: str, name: str) -> str { source.replace("${name}_: texture_2d<f32>;", "${name}_: texture_multisampled_2d<f32>;") }
+
+priv fn webgpu(whole: Tree, name: str) -> str fails { Refusal } {
+    let (tree, path) = whole.one_way(name)?
+    let unit = check(tree, [tree.entry(path)?], .Entry)?
+    let entry = unit.entries[0]
+    if entry.stage == .Kernel { refuse<()>(START, "the browser runs no kernel")? }
+    let p = Pen { dialect: .Wgsl, out: "", depth: 0 }
+    for r in 0..unit.records.len() { unit.wgsl_record(mut p, r.to_u32()) }
+    let compares = comparing(tree, unit)
+    let params: Vec<str> = []
+    for i in 0..entry.inputs.len() {
+        let input = entry.inputs[i]
+        match input.role {
+            .Slot(slot) => if !input.idle { p.line(unit.bound(input, slot, compares.contains(i.to_u32()))?) }
+            .Built(.VertexIndex) => params.push("@builtin(vertex_index) ${input.called}_: u32")
+            .Built(.InstanceIndex) => params.push("@builtin(instance_index) ${input.called}_: u32")
+            .Built(_) => params.push("@builtin(position) ${input.called}_: vec4<f32>")
+            .Fixed => refuse<()>(input.at, FIXED)?
+            .Stage => params.push("${input.called}_: ${p.dialect.type(unit, input.type)}")
+        }
+    }
+    p.uses(unit)
+    globals(tree, unit, mut p)?
+    for k in 0..unit.bodies.len() {
+        if k != entry.body.to_u64() { function(tree, unit, mut p, k)? }
+    }
+    let body = unit.bodies[entry.body]
+    let kind = if entry.stage == .Vertex { "@vertex" } else { "@fragment" }
+    let gives = if body.result == .Unit { "" } else if entry.stage == .Fragment { "-> @location(0) vec4<f32> " } else if body.result is .Record(_) { "-> ${p.dialect.type(unit, body.result)} " } else { "-> @builtin(position) vec4<f32> " }
+    p.open("$kind fn ${entry.name}(${std.text.join(params, ", ")}) $gives{")
+    steps(tree, unit, body.marks, mut p, tree.fns[body.decl].body, true)?
+    p.close("}")
+    "${unit.heading(p.out)}${p.out}"
+}
+
+priv fn Unit.heading(u: Unit, text: str) -> str {
+    let lines = ""
+    if u.speaks(["sample", "shade.dfdx", "shade.dfdy", "shade.fwidth"]) { lines.push("diagnostic(off, derivative_uniformity);\n") }
+    if u.speaks(["shade.is_bare"]) { lines.push(SWITCH) }
+    for (name, aid) in AIDS { if text.replace("un$name(", "").contains("$name(") { lines.push("$aid\n") } }
+    lines
+}
+
+priv fn Unit.speaks(u: Unit, names: [str]) -> bool {
+    u.bodies.any({ body => body.marks.senses.any({ sense => sense is .Word(w) && names.any({ name => name == WORDS[w].name }) }) })
+}
+
+priv fn Unit.wgsl_record(u: Unit, mut p: Pen, r: u32) {
+    let record = u.records[r]
+    p.open("struct ${p.dialect.type(u, .Record(r))} {")
+    let location = 0u32
+    for f in record.fields {
+        let place = ""
+        if record.varying && f.name == "position" {
+            place = "@builtin(position) "
+        } else if record.varying {
+            place = "@location($location) ${if f.flat || f.type == U1 { "@interpolate(flat) " } else if f.centroid { "@interpolate(perspective, centroid) " } else { "" }}"
+            location += 1
+        }
+        p.line("$place${f.name}_: ${p.dialect.type(u, if record.varying { f.type.spread() } else { f.type })},")
+    }
+    p.close("}")
+}
+
+fn Type.spread(type: Type) -> Type { if type is .Packed { lane, width } { .Lanes { lane, width } } else { type } }
+
+priv fn comparing(tree: Tree, unit: Unit) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for body in unit.bodies {
+        let f = tree.fns[body.decl]
+        for e in f.first..f.end {
+            if tree.nodes[e] is .Call { args, .. } && body.marks.sense(e) is .Word(w) && WORDS[w].name == "lit" && body.marks.sense(args[0]) is .Input(i) { found.push(i) }
+        }
+    }
+    found
+}
+
+priv fn Unit.bound(u: Unit, input: Input, slot: u32, compares: bool) -> str fails { Refusal } {
+    let (group, binding, space, type) = match input.type {
+        .Texture => (ART_GROUP, slot, "", "texture_2d<f32>")
+        .Relief => (ART_GROUP, slot, "", "texture_depth_2d")
+        .Sampler => (ART_GROUP, FIRST_SAMPLER + slot, "", if compares { "sampler_comparison" } else { "sampler" })
+        .Record(r) => {
+            if u.offsets(r, .C) != u.offsets(r, .Block) || u.layout(input.type, .C).size != u.layout(input.type, .Block).size {
+                refuse<()>(input.at, "`${u.records[r].name}` does not have the layout of a uniform block")?
+            }
+            (BLOCK_GROUP, slot, "<uniform>", Dialect.Wgsl.type(u, input.type))
+        }
+        .Matrix(_) => (BLOCK_GROUP, slot, "<uniform>", Dialect.Wgsl.type(u, input.type))
+        .Slice { element, writable: false } => (LIST_GROUP, slot, "<storage, read>", "array<${Dialect.Wgsl.type(u, u.nested[element])}>")
+        _ => refuse<(u32, u32, str, str)>(input.at, "a shader in the browser writes no buffer")?
+    }
+    "@group($group) @binding($binding) var$space ${input.name}_: $type;"
+}

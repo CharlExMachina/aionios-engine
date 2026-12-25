@@ -2,7 +2,7 @@
 
 [aion.wasm](../pkg/wasm/bridge.blood) is the only package a browser build reaches JavaScript through. It knows nothing about pages, pictures or games. The [web player](WebPlayer.md) is ordinary Blood that calls the browser through it, and a game never names it.
 
-A browser cannot start a Wasm module, and Wasm cannot reach the page, without a little JavaScript. The bridge is that little: [one generic script](../pkg/wasm/script.blood), held as text and written into the built site as `player.mjs`, after the lines with which the web player [asks the graphics](WebPlayer.md#a-page). It loads the module, turns integer handles into JavaScript values and passes events in. It has no name for a canvas, a texture or a key.
+A browser cannot start a Wasm module, and Wasm cannot reach the page, without a little JavaScript. The bridge is that little: [one generic script](../pkg/wasm/script.blood), held as text and written into the built site as `player.mjs`. It loads the module, turns integer handles into JavaScript values and passes events in. It has no name for a canvas, a texture or a key.
 
 ## Imports
 
@@ -19,7 +19,7 @@ A browser cannot start a Wasm module, and Wasm cannot reach the page, without a 
 
 One verb is enough because `Reflect.get`, `Reflect.set`, `Reflect.construct` and `Reflect.apply` are calls too.
 
-A picture makes between a hundred and five hundred calls, so `aion_call` is written for them. It reads the records through two views of the whole memory, which it makes again only after the memory has grown, and it passes up to six arguments without building a list. A draw of many models takes five.
+A picture makes a hundred calls and more, so `aion_call` is written for them. It reads the records through two views of the whole memory, which it makes again only after the memory has grown, and it passes up to six arguments without building a list. A draw takes five.
 
 A handle is a 32-bit integer. A negative one is lent: it is valid until the current event ends, and the table it points into is then emptied, so a frame keeps nothing alive and grows no list. A positive one was kept with `aion_keep`. Zero is `null` or `undefined`. A call that throws returns a positive number, and Blood gets it as the failure `aion.wasm.Thrown`, so an exception is handled like any other failure.
 
