@@ -8,6 +8,14 @@ Run `aionios build --web` in the project. It prints the folder of a static site.
 
 Serve the folder over HTTP or HTTPS, with `player.mjs` served as JavaScript. Every address in the page is relative, and the page contacts nothing but its own folder. Its icon is part of the page, so no browser looks for one at the root of the server. The page needs none of the headers that isolate it from other origins, such as `Cross-Origin-Opener-Policy`. Chromium starts a new process for a page with that header, which costs 10 ms before the first picture.
 
+Let the host send `game.wasm` packed with Brotli, which takes a quarter off what gzip leaves. The packager writes the file plain. Run `brotli -q 11 game.wasm` once and set the host to send the `game.wasm.br` beside it, with `Content-Encoding: br` and still as `application/wasm`. In Caddy that is `file_server { precompressed br gzip }`, and in nginx with its Brotli module `brotli_static on;`. A host that packs each time at a middle level, as many do without being asked, gives away half of the gain:
+
+| Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
+| --- | --- | --- | --- | --- |
+| [Marble](../pkg/world-sample/sample.blood) | 1,267 | 410 | 347 | 301 |
+| A game on `aion.world` with only a floor | 1,165 | 392 | 338 | 293 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 660 | 237 | 212 | 186 |
+
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
 
 The site is made beside its destination: `index.html`, `style.css`, `player.mjs`, `game.wasm` and the project's files, each under its last name. The page's head asks for the module and the game's `files` at once, so they load side by side. [The checker](Check.md) reads the module's imports and exports, looks for development strings and looks for comments. It also refuses a site whose page or script lacks [the fatal path](Fatal.md#guard). Only a site that passes is put in place, and it is exchanged with the old one in one step, so a visitor never sees half a site. A folder that holds anything the packager did not write, or another game's site, is refused and left alone.
@@ -28,7 +36,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 - **Leave.** A hidden page, a stage scrolled out of view, a lost focus and an open settings window stop the callback and release what is held. Coming back starts the clock again at that moment.
 - **Lost graphics.** The page seals a recovery tick, asks for a new device, uploads everything again, waits for one full frame of that epoch and offers Resume. A frame from before cannot resume play, and a pause the player chose stays. Graphics can also go before the scene has started. Callbacks then go on until two frames are drawn and finished, so the page counts as loaded and offers Resume. When recovery is used up, the page says so and stops. That is no crash: the session stays open for inspection, and there is no log. An error that the device reports for a call is a fault of the page and stops it with the browser's words.
 
-`?scene=docks` in the address opens a scene, and the settings window has a menu of them. A scene that shares the art of the one before keeps it on the GPU. The player hashes the art of both scenes to tell. It does so when the scene changes and not before, so a start hashes nothing.
+`?scene=docks` in the address opens a scene, and the settings window has a menu of them. A scene that shares the art of the one before keeps it on the GPU. When the scene changes, the player lays the art of both side by side and compares it byte by byte, down to the first difference. Art with a stream that the game [pours](Look.md#pouring-a-large-stream) counts as different and is loaded again.
 
 Models carry an instance number. Two copies of one mesh in a frame need different numbers, and each keeps its own deformation from frame to frame. Send every deformed range when a copy appears, comes back or is asked for in full.
 

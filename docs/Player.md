@@ -15,7 +15,7 @@ The assets of a stage are a plain scene, carry [the standard look](World.md) wit
 
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
-`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
+`Stage.assets` must show the same art for a scene each time. A finished game never hashes it. [The development player](#production-and-development) does so once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
 `Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and closes it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
 
@@ -165,10 +165,10 @@ let page = aion.player.Browser.new(move scenes, move stage, move play)
 | Page | `Browser` | `Studio` |
 | Native program | `aion.player.native.run` | `aion.player.studio.develop` |
 | Diary | `Silent<E>` keeps nothing | `Notes<E>` keeps events, markers and draws for a take |
-| Session record | none | up to the session's `record_limit` |
+| Recorder | none, so no tick is packed or hashed | [the digest of every tick](Session.md#recording) and a recording of up to 262,144 commands |
 | Take | `recording unavailable` | `Reel` |
 
-The diary is a type parameter of `Scenes`, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
+The diary is a type parameter of `Scenes`, and `Diary.records` says whether a run gets a recorder. `Silent` answers no, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
 
 ## Native programs
 
