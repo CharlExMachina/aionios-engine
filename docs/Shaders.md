@@ -33,7 +33,7 @@ pub fn glow_fragment(v: Lit, art: shade.Texture, linear: shade.Sampler, glow: Gl
 
 ## Entry points
 
-A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads. A `_fragment` function returns the colour of the pixel. One for a pass that keeps only depths, such as a shadow map, returns nothing.
+A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads. A `_fragment` function returns the colour of the pixel. One for a pass that keeps only depths, such as a shadow map, returns nothing. One for [glass](Look.md#glass) returns a struct of two `simd<f32, 4>`: the light to add, and what the colour behind is multiplied by. The alpha of the first is one minus the brightness of the second. A browser without `dual-source-blending` uses the first alone.
 
 | Parameter | Meaning |
 | --- | --- |
@@ -47,7 +47,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 
 `@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on every system. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
 
-A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps, and `yard.snow.fall_place.holed_2`, whose `cast_vertex` also hands over where the picture of [a form with holes](World.md#forms) lies. A function that takes numbers also gets `world_2.moved_vertex`, which places the model with the numbers of this picture and with those of the last one, for [joined pictures](World.md#joined-pictures). An error in the function names its own file and line.
+A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. For Metal it also writes `yard.snow.fall_place.sifted_2` with three functions for large crowds: `seen_vertex` writes down which models are in view, [sift.blood](../pkg/shaders/sift.blood) makes a list of them, and `crowd_picked_vertex` and `plain_picked_vertex` draw the models on that list. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps, `yard.snow.fall_place.holed_2`, whose `cast_vertex` also hands over where the picture of [a form with holes](World.md#forms) lies, and `yard.snow.fall_place.stained_2`, whose `cast_vertex` draws glass for [the light that passes it](World.md#light-through-glass). A function that takes numbers also gets `world_2.moved_vertex`, which places the model with the numbers of this picture and with those of the last one, for [joined pictures](World.md#joined-pictures). For Metal `sifted_world_2` goes with `world_2` in the same way. An error in the function names its own file and line.
 
 ## Types and words
 
@@ -62,7 +62,7 @@ A `pub fn` whose name ends in `_place` is no entry point. It [says where a model
 
 Operators and the methods Blood gives numbers and vectors keep their form, such as `x.max(0.0)` and `v.clamp(0.0, 1.0)`. Everything else is a function in `shade`, because a fetched package cannot add methods to a vector. A name that ends in 1 or 2 takes one or two lanes, such as `shade.mix1` and `shade.dot2`. The plain name takes three.
 
-A `shade.Relief` is a picture of depths, such as a shadow map. `relief.lit(nearer, uv, depth)` gives the share of the four nearest texels that the depth passes, so 1 is full light. A greater depth is nearer. To read the depths themselves, bind the same picture as a `shade.Texture` and read lane 0.
+A `shade.Relief` is a picture of depths, such as a shadow map. `relief.lit(nearer, uv, depth)` gives the share of the four nearest texels that the depth passes, so 1 is full light. A greater depth is nearer. To read the depths themselves, bind the same picture as a `shade.Texture` and read lane 0. `texture.gather(exact, uv)` reads lane 0 of the four texels around a place at once, in the order lower left, lower right, upper right and upper left, where lower means a greater `uv`. A picture of depths needs a sampler that is [`exact`](Look.md#models-in-a-look) for it.
 
 `shade.discard()` in a fragment function throws the pixel away, with its colour and its depth. On the CPU it does nothing.
 
@@ -86,6 +86,8 @@ let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
 - Give a normal the length 1 before it goes into a `soft` field. A model that is drawn very small or very large otherwise leaves the range of 16 bits.
 
 What a vertex function returns costs more than it seems. A Mac GPU keeps these values of every corner in memory until it draws the pixels. For a million models of 24 corners, two `soft` fields of three numbers instead of eight numbers with 32 bits took 1.2 GB instead of 2.7 GB on an M4 Max, and the picture came a quarter faster. Return only what the pixels read.
+
+Each pixel pays for them too, also for `flat` ones. On an M4 Max 1,667 boxes took 54 µs, and a shader that only read their 18 flat numbers took 48. `aion.shaders.ink_metal` therefore hands over the colours and the number of a mark, and a pixel reads what it needs of the mark from the list.
 
 `soft` leaves the texts for WebGPU and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGPU has them only with the feature `shader-f16`. There only fewer fields help.
 
@@ -115,7 +117,7 @@ pub fn lit(room: Room) -> simd<f32, 4> {
 }
 ```
 
-A paint names the second side with a colon after the namespace: `yard.light:SNOWY`. It holds the fragment functions that ask the constant, also through the functions they call. A field of a kit with `only` is there on that side alone, so only its paints hand it over. Shaders in other files that call such functions have both sides too, without a word of their own. The world draws a [style](World.md#style) this way, and the fur of a game follows it.
+A paint names the second side with a colon after the namespace: `yard.light:SNOWY`. It holds the vertex and fragment functions that ask the constant, also through the functions they call. A field of a kit with `only` is there on that side alone, so only its paints hand it over. Shaders in other files that call such functions have both sides too, without a word of their own. The world draws a [style](World.md#style) this way, and the fur of a game follows it.
 
 Each such constant is a side of its own. A constant can take another one as its value: with `pub const COLD: bool = SNOWY` beside the lines above, the side `SNOWY` is cold as well, and `COLD` alone is a third side without snow.
 
@@ -137,11 +139,10 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 
 ## Rules
 
-- A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
+- A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name. An entry point is a function too, so another one may call it.
 - `break` ends the innermost loop on every target. There is no `continue`.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
-- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` does this.
-- Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
+- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.ink_metal` do this.
 - The translator refuses what a target cannot run, with file, line and column.
 - On the CPU a derivative is zero and mip levels are ignored.
 
@@ -157,8 +158,10 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
-- Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
-- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. The words of a SPIR-V shader are a constant table there, which a program carries as data: 146 KB for the 37 shaders of Whisker Crackers. A list inside the function would be code that stores one word after the other, 2.5 MB of it. Its package needs only `aion.shade`, with no capabilities.
+- Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`. `fetched` asks Blood where the package lies. The manifest of the game grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Env, .Fs, .Process, .Stdio] }`.
+- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. Its package needs only `aion.shade`, with no capabilities.
+
+The shaders of a game have most of their functions in common, so the file holds each function once, and for each shader the list of its parts. `aion.shade.told` and `aion.shade.linked` join them when a game asks for the shader. The parts are constant tables, which a program carries as data. As SPIR-V the 89 different shaders of a planted marble take 430 KB, and 1,073 KB if each is whole. As the 94 texts of its page they take 144 KB in the place of 628 KB. Two shaders share a function only when it reads the same in both. So a number behind a name counts only what has that name, and one bake gives equal things in its SPIR-V modules the same id.
 
 ```sh
 blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
