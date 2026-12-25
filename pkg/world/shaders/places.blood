@@ -44,6 +44,7 @@ priv const COARSER: u32 = 2
 priv const ROUGH: u32 = 64
 priv const MARK: u32 = 0x400000
 priv const LAST: u32 = 3
+priv const STRAIGHT: f32 = 0.93
 priv const SHIFT: f32 = 0.0371
 priv const LIFT: f32 = 0.004
 priv const SPOT: f32 = 0.3
@@ -55,7 +56,7 @@ priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0,
 pub struct Point { pub position: simd<f32, 4>, @shade.Varying(flat: true) pub row: [f32; 4] }
 
 @derive(Copy)
-struct Cell { at: simd<f32, 4>, kind: u32, hash: u32 }
+struct Cell { at: simd<f32, 4>, kind: u32, tilt: u32, hash: u32 }
 
 fn floored(v: simd<f32, 4>) -> simd<f32, 4> { shade.vec3(v.lane(0).floor(), v.lane(1).floor(), v.lane(2).floor()) }
 
@@ -95,9 +96,32 @@ fn mixed(at: simd<f32, 4>, kind: u32) -> u32 {
 fn grid(at: simd<f32, 4>, kind: u32, air: aion.world.light.Air) -> simd<f32, 4> { (shade.xyz(at) + shade.splat3(SHIFT * metre(air))) / width(kind, air) }
 
 fn cell(at: simd<f32, 4>, kind: u32, air: aion.world.light.Air) -> Cell {
-    let corner = floored(grid(at, kind, air))
-    Cell { at: shade.with_w(corner, 0.0), kind, hash: mixed(corner, kind) }
+    known_as(floored(grid(at, kind, air)), kind, 0)
 }
+
+fn known_as(corner: simd<f32, 4>, kind: u32, tilt: u32) -> Cell { Cell { at: shade.with_w(corner, 0.0), kind, tilt, hash: mixed(corner, kind | tilt << 8) } }
+
+fn second(n: simd<f32, 4>, first: u32) -> u32 {
+    let x = if first >> 1 == 0 { -1.0 } else { n.lane(0).abs() }
+    let y = if first >> 1 == 1 { -1.0 } else { n.lane(1).abs() }
+    let z = if first >> 1 == 2 { -1.0 } else { n.lane(2).abs() }
+    if x >= y && x >= z {
+        if n.lane(0) < 0.0 { 1 } else { 0 }
+    } else if y >= z {
+        if n.lane(1) < 0.0 { 3 } else { 2 }
+    } else {
+        if n.lane(2) < 0.0 { 5 } else { 4 }
+    }
+}
+
+fn leaning(first: u32, to: u32) -> u32 { (if to >> 1 == ((first >> 1) + 1) % 3 { 1u32 } else { 3u32 }) + (to & 1) }
+
+fn tilt(n: simd<f32, 4>, first: u32) -> u32 {
+    let ahead = if first >> 1 == 0 { n.lane(0) } else if first >> 1 == 1 { n.lane(1) } else { n.lane(2) }
+    if ahead.abs() >= STRAIGHT { 0 } else { leaning(first, second(n, first)) }
+}
+
+fn middle_of(own: Cell, air: aion.world.light.Air) -> simd<f32, 4> { (shade.xyz(own.at) + 0.5) * width(own.kind, air) - shade.splat3(SHIFT * metre(air)) }
 
 fn tag(hash: u32) -> f32 { ((hash >> 16) % 2047 + 1).to_f32() }
 
@@ -135,6 +159,7 @@ fn normal_of(info: f32) -> simd<f32, 4> {
 fn holds(row: simd<f32, 4>, wanted: Cell, air: aion.world.light.Air) -> bool {
     if row.lane(3) == 0.0 { return false }
     if kind_of(row.lane(3)) != wanted.kind { return false }
+    if !is_rough(row.lane(3)) && tilt(normal_of(row.lane(3)), wanted.kind & 7) != wanted.tilt { return false }
     let own = floored(grid(row, wanted.kind, air))
     own.lane(0) == wanted.at.lane(0) && own.lane(1) == wanted.at.lane(1) && own.lane(2) == wanted.at.lane(2)
 }
@@ -180,7 +205,8 @@ pub fn seek_vertex(vertex_index: u32, depth: shade.Texture, placed: shade.Textur
     let spot = aion.world.light.nook_at(at, own, depth, air)
     let far = long(shade.xyz(spot.from))
     let kind = side(shade.xyz(spot.normal)) | (level(far, air) + (if rough { COARSER } else { 0 })) << 3 | (if rough { ROUGH } else { 0 })
-    let wanted = cell(shade.xyz(spot.world), kind, air)
+    let info = told(shade.xyz(spot.normal), kind)
+    let wanted = known_as(floored(grid(spot.world, kind, air)), kind, if rough { 0 } else { tilt(normal_of(info), kind & 7) })
     let start = first(wanted.hash)
     let slot = 0xffffffff
     let worst = far
@@ -203,12 +229,12 @@ pub fn seek_vertex(vertex_index: u32, depth: shade.Texture, placed: shade.Textur
         }
     }
     if slot == 0xffffffff { return nowhere() }
-    let middle = (shade.xyz(wanted.at) + 0.5) * width(kind, air) - shade.splat3(SHIFT * metre(air))
+    let middle = middle_of(wanted, air)
     let close = 1.0 - (long(shade.xyz(spot.world) - middle) / width(kind, air)).min(1.0)
     let near = if rough { 0.5 + 0.49 * close } else { 0.01 + 0.48 * close }
     Point {
         position: dot_on(slot, SIDE.to_f32(), SIDE.to_f32(), vertex_index % 3, near)
-        row: shade.pack4(shade.with_w(shade.xyz(spot.world), told(shade.xyz(spot.normal), kind)))
+        row: shade.pack4(shade.with_w(shade.xyz(spot.world), info))
     }
 }
 
@@ -394,8 +420,8 @@ fn around(world: simd<f32, 4>, normal: simd<f32, 4>, kind: u32, sky: Heaven, pla
         let v = top + to.lane(1)
         let rise = -((u + 0.5 - p.lane(0)) * n.lane(0) + (v + 0.5 - p.lane(1)) * n.lane(1)) / n.lane(2)
         let at = swung_back(shade.vec3(u, v, (p.lane(2) + rise).floor()), axis)
-        let hash = mixed(at, kind)
-        let near = Cell { at: shade.with_w(at, 0.0), kind, hash }
+        let near = known_as(at, kind, if kind >= ROUGH { 0 } else { tilt(normal, kind & 7) })
+        let hash = near.hash
         for i in 0u32..NEAREST {
             let slot = first(hash) + i
             let row = placed.read(texel(slot))
