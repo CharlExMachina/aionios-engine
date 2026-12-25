@@ -347,7 +347,7 @@ A lamp shines through walls until the game says one word to its stock, before th
 stock.lamp_shadows = true
 ```
 
-A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 1 KB of a compressed page and 3 KB of a Linux archive, because it holds what they share with the plain ones [only once](Shaders.md#how-a-build-gets-them).
+A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build for a desktop carries the other shaders all the same, 3 KB of a Linux archive, because it holds what they share with the plain ones [only once](Shaders.md#how-a-build-gets-them). Its page holds [neither the shaders nor the code](WebPlayer.md#what-a-page-leaves-out).
 
 Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun.
 
@@ -493,7 +493,7 @@ In a browser they cost the graphics as much as in a window. With 12 lamps and pe
 
 Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.6 ms, and 3.1 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
 
-A game without glass and lamp shadows does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB.
+A game without glass, figures, flocks, holes or lamp shadows does not pay for them while it plays, and [its page holds none of their code](WebPlayer.md#the-words). A desktop game holds all of it.
 
 ## How right it is
 

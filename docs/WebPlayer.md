@@ -14,21 +14,53 @@ The site is made beside its destination: `index.html`, `style.css`, `player.mjs`
 
 The package's `open` makes the stage and the player, and `aion.web.open` takes them with the game's [wishes](Game.md#wishes-and-answers). The player may be linear, so it can own files. The engine gives it back whenever the page ends: a frame that failed, a scene that refused to open, a browser that lost what the page needs.
 
-### The shaders that a page holds
+### What a page leaves out
 
-A shipped page holds the shaders that its game can draw with, and no others. A game says nothing for it. The build finds out from three things:
+A shipped page holds the code and the shaders that its game can use, and no others. A game says nothing for it. The build finds out from three things:
 
+- **What the game's code writes.** The build reads every source of the game before the compiler starts and looks for the words of [uses.blood](../pkg/world/uses.blood), such as `glass`, `lamp` or `blur`. When a word stands nowhere, its line in that file becomes `false`. The compiler then leaves out the code behind it, and no paint asks for its shaders.
 - **What the scenes show.** [The program that compares a look with its shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
-- **What the game's code writes.** No scene shows whether a game will light a lamp later. Such a paint names the words that wake it with `wakes`, as the lamplight of [aion.world](World.md) does with `lamp`, which stands for `World.lamp`. The build looks for the word after a dot, as in `world.lamp(at, color, reach)` or `world.blur = 0.5`, in every source of the packages that the game reaches and that are not the engine's. Blood reaches a field or a method only through a dot and its name, and it has no reflection and no macros, so no struct, closure, trait or helper can hide the word. Spaces, line ends and comments between the two and a name written as `r#lamp` count too. When no source has one of its words, the shaders of the paint stay out. A word in a comment, a word that is only read or the same word of another type counts as well, which costs less than 1 KB and never a picture.
 - **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
 
-What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. The page makes no pipeline for a paint that it does not hold. A page made with `--dev` holds every shader, because its game changes all the time.
+What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. A page made with `--dev` holds everything, because its game changes all the time, and a word that comes or goes would make it wait for the compiler.
 
 A game that lists no `aion.world` and names no `look.shaders` in its `aionios.json` has no look, and its page holds no code for looks either. The build knows this before the compiler starts, so it provides `aion.web.Looks.Bare` to the page in the place of `aion.web.Looks.Worn`. If a scene of such a game shows a look all the same, the page says what to list.
 
-The compiler works while the build finds this out. The shaders are written into the finished module after both, so the list is always the one of this build and no list compiles anything again.
+#### The words
 
-[words.blood](../pkg/game-build/words.blood) finds the words and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. An engine function that lights a lamp for a game is a word of its own, so it belongs in the `wakes` of the paint too.
+A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form { glass: true }`, in a text or in a comment. A word that means something else costs a few KB and never a picture.
+
+| Word | Without it the page leaves out | Packed |
+| --- | --- | --- |
+| `influences` | [Figures](World.md#figures) and their clips | @FIGURES@ KB |
+| `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | @BULBS@ KB |
+| `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | @LAMPS@ KB |
+| `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | @FLOCKS@ KB |
+| `glass` | Glass | @GLASS@ KB |
+| `holes` | Holes | @HOLES@ KB |
+| `lamp`, `blur` | Their shaders | Up to 1 KB |
+
+[The marble](Game.md#play-a-sample) uses all of these but figures and lamp shadows.
+
+The sources are those of the game's own packages, those of every library that is not the engine's, and those of an engine package that itself uses `aion.world`. So the word is in reach whether a game lights a lamp in a struct, a closure, a trait, a service or a library from elsewhere. Blood reaches a field or a function only by its name and has no macros.
+
+One thing could name a field without its word: a deriver that goes through the fields of a type. Each one gives back a `DerivePlan`, so that word in a source keeps everything. No type of `aion.world` with one of these fields can be unpacked from bytes or [tuned by its name](Tune.md). Whoever makes one so adds the word that does it to the table.
+
+#### A line for another effect
+
+A line is a constant whose name in small letters is the word:
+
+```blood
+const HOLES: bool = true
+const LAMP: bool = true
+const SHADER: bool = true
+
+const LAMPS: bool = LAMP || SHADER
+```
+
+The code of the effect asks for the constant, as in `if aion.world.uses.HOLES`. An effect that hangs on several words has a constant of its own below them. A paint that is never drawn without its word says so with `idle`. An engine package has a table of its own when it holds a `uses.blood` with its own namespace, and an engine function that turns an effect on by another name needs that name in the table.
+
+The compiler sees the constants only when the package with the table lies in the workspace as a folder. So the build [copies such a package](Game.md#what-the-engine-writes) out of the project's `package.lock`, together with every library that depends on it. [uses.blood](../pkg/game-build/uses.blood) of the build finds the words, [copies.blood](../pkg/game-build/copies.blood) makes the folders and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. The shaders are written into the finished module, so the compiler and the list work at the same time.
 
 ## A page
 

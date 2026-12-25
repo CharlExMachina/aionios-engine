@@ -208,7 +208,9 @@ Automatic stays at four samples, because they are closer to the true picture whi
 
 A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator.
 
-The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program. For a shipped page it also tells [which shaders the page holds](WebPlayer.md#the-shaders-that-a-page-holds).
+The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program. For a shipped page it also tells [which shaders the page holds](WebPlayer.md#what-a-page-leaves-out).
+
+For the browser the workspace also holds a copy of each engine package that has [a table of words](WebPlayer.md#the-words), and of each library that depends on one, as `aionios-aion-world` for `aion.world`. The engine takes them from the project's `package.lock`, as the game does. The copied manifest names the same revisions, and the game's own manifest names the folder.
 
 The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`, with one folder for each project and system. It stays, so a second build compiles only what changed. Each program has its own compiler records there, so a development run and a shipped build do not undo each other's work. A file lock keeps two builds of one project apart. A build with `--fresh` compiles in a folder of its own, which starts empty and goes when the build ends. The records of the other builds stay as they are, so the next one is as fast as before.
 
