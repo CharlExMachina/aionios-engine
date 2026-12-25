@@ -151,6 +151,7 @@ These features are answered today:
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS. Without a graphics chip only when the player asks for it |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
+| `ColoredGlass` | Reported | Reported | Reported. It is grey there |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 

@@ -1,0 +1,404 @@
+namespace aion.world
+
+priv const PLACES: u64 = 84
+priv const WAYS: u64 = 6
+priv const UNPLACED: u32 = 255
+priv const CLOSE: f32 = 0.04
+priv const ROOM: f32 = 1.25
+priv const TOUCH: f32 = 0.25
+priv const THIN: f32 = 0.12
+priv const SMALL: f32 = 0.5
+priv const RESTS: u32 = 1
+priv const STIRS: u32 = 2
+
+@derive(Copy)
+struct Shelf {
+    first: u64
+    side: u32
+    top: u32
+    wanted: u64
+    from: u64
+    to: u64
+}
+
+priv const SHELVES: [Shelf; 4] = [
+    Shelf { first: 0, side: 512, top: 0, wanted: 3, from: 0, to: 4 }
+    Shelf { first: 4, side: 256, top: 1536, wanted: 16, from: 2, to: 18 }
+    Shelf { first: 20, side: 128, top: 3072, wanted: 40, from: 13, to: 45 }
+    Shelf { first: 52, side: 64, top: 3840, wanted: 64, from: 36, to: 68 }
+]
+
+@derive(Copy)
+struct Shadow {
+    at: [f32; 3] = [0.0; 3]
+    reach: f32 = 0.0
+    moved: u32 = NEVER
+    drawn: u32 = NEVER
+    seen: u32 = NEVER
+    stale: bool = true
+}
+
+@derive(Copy)
+struct Girth {
+    middle: [f32; 3]
+    half: [f32; 3]
+    slim: f32
+    shines: bool
+}
+
+struct Shadows {
+    twins: Vec<u32>
+    girths: Vec<Girth>
+    each: Vec<Shadow>
+    held: Vec<u32>
+    of: Vec<u32>
+    order: Vec<(u32, u32)>
+    close: Vec<u64>
+    falls: bool
+}
+
+@derive(Copy)
+struct Face {
+    at: [f32; 3]
+    reach: f32
+    right: [f32; 3]
+    up: [f32; 3]
+    ahead: [f32; 3]
+    side: u32
+    spread: f32
+    spare: f32
+}
+
+@derive(Copy, Eq)
+enum Who { Resting, Stirred, Everyone }
+
+fn Shadows.new() -> Shadows { Shadows { twins: [], girths: [], each: [], held: [], of: [], order: [], close: [], falls: false } }
+
+fn shelf(place: u64) -> u64 { if place < SHELVES[1].first { 0 } else if place < SHELVES[2].first { 1 } else if place < SHELVES[3].first { 2 } else { 3 } }
+
+fn wanted(rank: u64) -> Option<u64> { SHELVES.find_index({ shelf => rank < shelf.wanted }) }
+
+fn tile(place: u64) -> aion.scene.Tile {
+    let shelf = SHELVES[shelf(place)]
+    let (row, k, side) = ((aion.world.light.BULB_CELLS / (shelf.side * 2)).to_u64(), place - shelf.first, shelf.side)
+    aion.scene.Tile { x: (k % row).to_u32() * side * 2, y: shelf.top + (k / row).to_u32() * side * 3, width: side * 2, height: side * 3 }
+}
+
+fn code(place: u64, casts: u32) -> f32 {
+    let tile = tile(place)
+    (casts | tile.x / 128 << 2 | tile.y / 64 << 7 | shelf(place).to_u32() << 13).to_f32()
+}
+
+fn Shadow.touches(s: Shadow, ball: [f32; 4]) -> bool {
+    let off = sum([ball[0], ball[1], ball[2]], s.at, -1.0)
+    dot(off, off) < (s.reach + ball[3]) * (s.reach + ball[3])
+}
+
+@inline fn Shadow.near(s: Shadow, ball: Balls) -> u32 {
+    let reach = all(s.reach) + ball.size
+    std.simd.boolx8.bitmask(ball.x * ball.x + ball.y * ball.y + ball.z * ball.z < reach * reach)
+}
+
+fn Shadow.waits(s: Shadow, at: [f32; 3], turn: u32) -> bool { s.at == at && s.reach > 0.0 && s.seen != turn }
+
+fn Shadow.rests(s: Shadow, turn: u32) -> bool { s.moved == NEVER || s.moved + CALM <= turn }
+
+fn Shadows.leave(mut s: Shadows, since: u32, ball: [f32; 4]) {
+    for shadow in mut s.each { if !shadow.stale && since + CALM <= shadow.drawn && shadow.touches(ball) { shadow.stale = true } }
+}
+
+fn World.come_to_rest(mut w: World) {
+    for one in w.crowd.loose {
+        let at = one.to_u64()
+        let rested = std.simd.boolx8.bitmask(turns(w.crowd.since, at) + many(CALM) == many(w.turn))
+        if rested == 0 { continue }
+        for shadow in mut w.shadows.each { if !shadow.stale && shadow.near(w.crowd.balls(at, shadow.at)) & rested != 0 { shadow.stale = true } }
+    }
+}
+
+fn World.find_places(mut w: World) {
+    let (count, last) = (w.lamps.lit.len(), w.turn - 1)
+    w.shadows.order.clear()
+    w.shadows.of.clear()
+    while w.shadows.held.len() < w.lamps.each.len() { w.shadows.held.push(UNPLACED) }
+    for k in 0..count {
+        let lamp = w.lamps.each[w.lamps.lit[k]]
+        let off = sum(lamp.at, w.eye, -1.0)
+        w.shadows.order.push(((dot(off, off) / (lamp.reach * lamp.reach)).to_bits(), k.to_u32()))
+        let held = w.shadows.held[w.lamps.lit[k]].to_u64()
+        let found: Option<u64> = if held < PLACES && w.shadows.each[held].waits(lamp.at, w.turn) { .Some(held) } else { w.shadows.each.find_index({ shadow => shadow.waits(lamp.at, w.turn) }) }
+        if found is .Some(place) { w.shadows.each[place].seen = w.turn }
+        w.shadows.of.push((found ?? UNPLACED.to_u64()).to_u32())
+    }
+    for k in 0..count {
+        let held = w.shadows.held[w.lamps.lit[k]].to_u64()
+        if w.shadows.of[k] != UNPLACED || held >= PLACES || w.shadows.each[held].seen != last { continue }
+        w.shadows.each[held] = Shadow { at: w.lamps.each[w.lamps.lit[k]].at, moved: w.turn, seen: w.turn, ..w.shadows.each[held] }
+        w.shadows.of[k] = held.to_u32()
+    }
+    w.shadows.order.sort()
+}
+
+fn World.settle(mut w: World) {
+    w.find_places()
+    let count = w.lamps.lit.len()
+    let moved: Vec<u32> = []
+    for rank in 0..count {
+        let place = w.shadows.of[w.shadows.order[rank].1.to_u64()].to_u64()
+        moved.push(if place < PLACES { w.shadows.each[place].moved } else { NEVER })
+        if place >= PLACES { continue }
+        let shelf = SHELVES[shelf(place)]
+        if rank >= shelf.from && rank < shelf.to { continue }
+        w.shadows.each[place].seen = w.turn - 1
+        w.shadows.of[w.shadows.order[rank].1.to_u64()] = UNPLACED
+    }
+    for rank in 0..count {
+        let k = w.shadows.order[rank].1.to_u64()
+        let lamp = w.lamps.lit[k]
+        if w.shadows.of[k] == UNPLACED && wanted(rank) is .Some(shelf) {
+            let place = w.shadows.take(shelf)
+            w.shadows.each[place] = Shadow { at: w.lamps.each[lamp].at, moved: moved[rank], seen: w.turn }
+            w.shadows.of[k] = place.to_u32()
+        }
+        w.shadows.held[lamp] = w.shadows.of[k]
+        if w.shadows.of[k] != UNPLACED { w.shadows.each[w.shadows.of[k].to_u64()].fit(w.lamps.each[lamp].reach) }
+    }
+}
+
+fn Shadows.take(s: Shadows, shelf: u64) -> u64 {
+    let best = SHELVES[shelf].first
+    for i in best..if shelf + 1 < SHELVES.len { SHELVES[shelf + 1].first } else { PLACES } { if s.each[i].seen < s.each[best].seen { best = i } }
+    best
+}
+
+fn Shadow.fit(mut s: Shadow, reach: f32) {
+    if reach <= s.reach && reach * ROOM * ROOM >= s.reach { return }
+    s.reach = reach * ROOM
+    s.stale = true
+}
+
+fn World.darken(mut w: World, numbers: u32, mut out: aion.scene.Frame) {
+    w.shadows.falls = false
+    if w.shadows.twins.is_empty() { return }
+    if w.shadows.each.is_empty() {
+        if w.lamps.lit.is_empty() { return }
+        w.shadows.each = Vec.filled(PLACES, Shadow {})
+    }
+    w.come_to_rest()
+    w.settle()
+    let casts: Vec<u32> = Vec.filled(w.lamps.lit.len(), 0)
+    for k in 0..casts.len() {
+        let place = w.shadows.of[k].to_u64()
+        if place >= PLACES || !w.shadows.each[place].rests(w.turn) { continue }
+        casts[k] = RESTS
+        if !w.shadows.each[place].stale { continue }
+        w.shadows.each[place] = Shadow { drawn: w.turn, stale: false, ..w.shadows.each[place] }
+        out.draw_in(tile(place), w.shadows.twins[w.shadows.twins.len() - 1], [], SHEET)
+        let _ = w.throw(place, .Resting, numbers, mut out)
+    }
+    for k in 0..casts.len() {
+        let place = w.shadows.of[k].to_u64()
+        if place >= PLACES { continue }
+        if w.throw(place, if casts[k] == 0 { .Everyone } else { .Stirred }, numbers, mut out) { casts[k] |= STIRS }
+    }
+    for k in 0..casts.len() {
+        if casts[k] == 0 { continue }
+        w.lamps.rows[FIRST_LAMP + k * 2 + 1][3] = code(w.shadows.of[k].to_u64(), casts[k])
+        w.shadows.falls = true
+    }
+}
+
+fn World.has_guests(w: World, shadow: Shadow) -> bool {
+    for cast in w.casts { for i in 0..cast.actors.len() { if shadow.touches([cast.x[i], cast.y[i], cast.z[i], cast.size[i]]) { return true } } }
+    w.flocks.any({ flock => shadow.touches(flock.ball) })
+}
+
+fn World.is_close(w: World, r: u64, shadow: Shadow, who: Who) -> bool {
+    if who == .Stirred {
+        for one in w.crowd.strays[r].of(w.crowd.loose) {
+            let at = one.to_u64()
+            if shadow.near(w.crowd.balls(at, shadow.at)) & ~w.crowd.rested(at, shadow.drawn) != 0 { return true }
+        }
+        return false
+    }
+    let (herd, last) = (w.runs[r].start / WIDE, (w.runs[r].start + w.runs[r].count + WIDE - 1) / WIDE)
+    while herd < last {
+        if within(shadow.near(w.crowd.herds.balls(herd, shadow.at)), last - herd) != 0 { return true }
+        herd += WIDE
+    }
+    false
+}
+
+@inline fn Crowd.rested(c: Crowd, at: u64, drawn: u32) -> u32 { std.simd.boolx8.bitmask(turns(c.since, at) + many(CALM) <= many(drawn)) }
+
+fn Face.new(k: u64, shadow: Shadow, side: u32) -> Face {
+    let sign: f32 = if k < 3 { 1.0 } else { -1.0 }
+    let (ahead, right, up) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+    ahead[k % 3] = sign
+    right[(k + 2) % 3] = sign
+    up[(k + 1) % 3] = 1.0
+    let spread = 1.0 / (1.0 - 2.0 * aion.world.light.RIM / side.to_f32())
+    Face { at: shadow.at, reach: shadow.reach, right, up, ahead, side, spread, spare: (1.0 + spread * spread).sqrt() }
+}
+
+fn Face.sheet(f: Face, near: f32) -> [[f32; 4]; 3] {
+    let flat = 1.0 / (f.spread * near)
+    [
+        row(sum([0.0; 3], f.right, flat), -dot(f.right, f.at) * flat)
+        row(sum([0.0; 3], f.up, flat), -dot(f.up, f.at) * flat)
+        row(sum([0.0; 3], f.ahead, 1.0 / near), -dot(f.ahead, f.at) / near)
+    ]
+}
+
+@inline fn Face.sees(f: Face, b: Balls) -> u32 {
+    let deep = b.off(f.ahead)
+    let (wide, reach) = (deep * all(f.spread) + b.size * all(f.spare), all(f.reach) + b.size)
+    std.simd.boolx8.bitmask((deep > -b.size) & (unsigned(b.off(f.right)) < wide) & (unsigned(b.off(f.up)) < wide)
+        & (b.x * b.x + b.y * b.y + b.z * b.z < reach * reach) & (b.size * all(f.side.to_f32()) > deep))
+}
+
+fn World.throw(mut w: World, place: u64, who: Who, numbers: u32, mut out: aion.scene.Frame) -> bool {
+    let (whole, shadow, thrown) = (tile(place), w.shadows.each[place], false)
+    let part: u32 = if who == .Resting { 1 } else { 2 }
+    let side = whole.width / 2 / part
+    let guests = who != .Resting && w.has_guests(shadow)
+    let kept = who != .Stirred && w.has_kept_near(shadow)
+    w.shadows.close.clear()
+    for r in 0..w.runs.len() { if w.is_close(r, shadow, who) { w.shadows.close.push(r) } }
+    if w.shadows.close.is_empty() && !guests && !kept { return false }
+    for k in 0..WAYS {
+        let face = Face.new(k, shadow, side)
+        let into = aion.scene.Tile { x: whole.x / part + (k / 3).to_u32() * side, y: whole.y / part + (k % 3).to_u32() * side, width: side, height: side }
+        let sheet = out.block(face.sheet(CLOSE * w.metre))
+        for r in w.shadows.close { thrown = w.throw_run(r, face, who, shadow.drawn, into, sheet, mut out) || thrown }
+        if kept { thrown = w.throw_kept(face, who, into, sheet, mut out) || thrown }
+        if !guests { continue }
+        thrown = w.throw_actors(face, into, sheet, mut out) || thrown
+        thrown = w.throw_flocks(face, into, sheet, numbers, mut out) || thrown
+    }
+    thrown
+}
+
+fn World.bulb_caster(w: World, coat: Coat, who: Who, map: u32 = MOVING) -> u32 { w.shadows.twins[(coat.caster + map).to_u64()] + if who == .Resting { 0 } else { 1 } }
+
+fn World.throw_run(w: World, r: u64, face: Face, who: Who, drawn: u32, into: aion.scene.Tile, sheet: u32, mut out: aion.scene.Frame) -> bool {
+    let run = w.runs[r]
+    let (coat, form) = (w.coats[run.form.to_u64()], run.form.to_u64())
+    if coat.sides > 0 { return false }
+    let paint = w.bulb_caster(coat, who)
+    if w.bends(run.form) {
+        let troupe = form - w.troupes.len()
+        let figures = out.pick_figures(run.count) { mut room => w.crowd.around(w.troupes[troupe].figures[0..run.count], run, face, who, drawn, { _ => false }, mut room) }
+        if figures.count > 0 { out.draw_in(into, paint, [sheet], .Bent { mesh: troupe.to_u32(), figures }) }
+        return figures.count > 0
+    }
+    let girth = w.shadows.girths[form]
+    if girth.shines { return false }
+    let places = out.pick(run.count) { mut room => w.crowd.around(w.now[form][0..run.count], run, face, who, drawn, { place => girth.holds(face.at, place, w.metre) }, mut room) }
+    if places.count == 0 { return false }
+    out.draw_in(into, paint, [sheet], .Many { mesh: cast_by(w.pieces.each[run.piece], run.widest, face.reach / face.side.to_f32() * BLURRED), places })
+    true
+}
+
+fn World.throw_actors(w: World, face: Face, into: aion.scene.Tile, sheet: u32, mut out: aion.scene.Frame) -> bool {
+    let any = false
+    for form in 0..w.casts.len() {
+        let cast: view Cast = w.casts[form]
+        let coat = w.coats[w.acting(form).to_u64()]
+        if cast.actors.is_empty() || coat.sides > 0 { continue }
+        let chosen = out.choose(cast.actors.len()) { mut room =>
+            let (count, at) = (0u64, 0u64)
+            while at < cast.actors.len() {
+                let near = within(face.sees(cast.balls(at, face.at)), cast.actors.len() - at)
+                while near != 0 {
+                    room[count] = cast.actors[at + near.trailing_zeros().to_u64()]
+                    count += 1
+                    near &= near - 1
+                }
+                at += WIDE
+            }
+            count
+        }
+        if chosen.count == 0 { continue }
+        out.draw_in(into, w.bulb_caster(coat, .Stirred), [sheet], .Played { mesh: form.to_u32(), chosen })
+        any = true
+    }
+    any
+}
+
+fn World.throw_flocks(w: World, face: Face, into: aion.scene.Tile, sheet: u32, numbers: u32, mut out: aion.scene.Frame) -> bool {
+    let any = false
+    for flock in w.flocks {
+        let .Some(wing) = w.wings[flock.form.to_u64()] else { continue }
+        if !wing.shadow || face.sees(alone(flock.ball, face.at)) == 0 { continue }
+        let (paint, part) = (w.bulb_caster(wing.coat, .Stirred), aion.scene.Part.Moved { mesh: flock.form, count: flock.count })
+        if wing.row(numbers, flock) is .Some(own) { out.draw_in(into, paint, [sheet, own], part) } else { out.draw_in(into, paint, [sheet], part) }
+        any = true
+    }
+    any
+}
+
+@inline(always)
+fn Face.meets(f: Face, e: Eight) -> u32 {
+    let deep = e.at.off(f.ahead) + e.wide(f.ahead)
+    e.touches(f.reach) & std.simd.boolx8.bitmask((deep > all(0.0)) & (unsigned(e.at.off(f.right)) - e.wide(f.right) < deep * all(f.spread)) & (unsigned(e.at.off(f.up)) - e.wide(f.up) < deep * all(f.spread)))
+}
+
+@inline(always)
+fn Balls.holders(b: Balls, near: u32, holds: (u64) -> bool) -> u32 {
+    let reach = b.size + all(TOUCH)
+    let (holders, around) = (0u32, near & std.simd.boolx8.bitmask(b.x * b.x + b.y * b.y + b.z * b.z < reach * reach))
+    while around != 0 {
+        let k = around.trailing_zeros()
+        if holds(k.to_u64()) { holders |= 1 << k }
+        around &= around - 1
+    }
+    holders
+}
+
+fn Crowd.around<T: Copy>(c: Crowd, own: [T], run: Run, face: Face, who: Who, drawn: u32, holds: (T) -> bool, mut room: [T]) -> aion.scene.Pick {
+    let pick = aion.scene.Pick {}
+    let (herd, last) = (run.start / WIDE, (run.start + run.count + WIDE - 1) / WIDE)
+    while herd < last {
+        let herds = within(face.sees(c.herds.balls(herd, face.at)), last - herd)
+        while herds != 0 {
+            let at = (herd + herds.trailing_zeros().to_u64()) * WIDE
+            herds &= herds - 1
+            let ball = c.balls(at, face.at)
+            let near = within(face.sees(ball), run.start + run.count - at)
+            if who == .Resting { near &= c.rested(at, drawn) } else if who == .Stirred { near &= ~c.rested(at, drawn) }
+            near &= ~ball.holders(near, { k => holds(own[c.of[at + k].to_u64()]) })
+            c.pick(own, at, near, mut room, mut pick)
+        }
+        herd += WIDE
+    }
+    pick
+}
+
+fn Girth.holds(g: Girth, lamp: [f32; 3], place: aion.scene.Place, metre: f32) -> bool {
+    let q = place.turn
+    let size = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    let half = sum([0.0; 3], g.half, size)
+    if sum_of(half) - half[0].max(half[1]).max(half[2]) - half[0].min(half[1]).min(half[2]) > g.slim * metre { return false }
+    let off = turned([-q[0], -q[1], -q[2], q[3]], sum(lamp, place.at, -1.0))
+    for k in 0u64..3 { if (off[k] / size - g.middle[k] * size).abs() > half[k] + TOUCH * metre { return false } }
+    true
+}
+
+fn sum_of(v: [f32; 3]) -> f32 { v[0] + v[1] + v[2] }
+
+fn Form.girth(f: Form) -> Girth {
+    let (low, high): ([f32; 3], [f32; 3]) = ([std.f32.MAX; 3], [std.f32.MIN; 3])
+    for v in f.vertices {
+        for k in 0u64..3 {
+            low[k] = low[k].min(v.position[k])
+            high[k] = high[k].max(v.position[k])
+        }
+    }
+    Girth {
+        middle: sum(sum([0.0; 3], low, 0.5), high, 0.5)
+        half: sum(sum([0.0; 3], high, 0.5), low, -0.5)
+        slim: if f.stuff.any({ stuff => stuff.glow > 0.0 }) { SMALL } else { THIN }
+        shines: !f.stuff.is_empty() && f.stuff.all({ stuff => stuff.glow > 0.0 })
+    }
+}
