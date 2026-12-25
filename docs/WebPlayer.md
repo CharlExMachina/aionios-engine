@@ -12,9 +12,9 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,393 | 469 | 396 | 345 |
-| A game on `aion.world` with only a floor | 1,162 | 391 | 337 | 291 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 802 | 301 | 269 | 236 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,398 | 465 | 398 | 346 |
+| A game on `aion.world` with only a floor | 1,148 | 387 | 333 | 289 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 813 | 303 | 271 | 238 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
 
