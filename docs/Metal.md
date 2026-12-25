@@ -190,13 +190,13 @@ With sync On every picture gets a place in the refreshes, whatever the window is
 
 ### When a picture starts
 
-A picture with a place in the refreshes starts when at most two before it have not reached the glass. It also starts as soon as the GPU has finished the last one, if that one was late. A picture is late when the GPU finishes it more than a refresh after the newest picture that was on the glass when it began. A sixteenth of a refresh is allowed on top, because a picture starts a little after the glass that lets it start.
+A picture with a place in the refreshes starts when at most two before it have not reached the glass. After a late picture the next ones do not wait for the glass: each starts as soon as it has its image, until the GPU finishes one in time. A picture is late when the GPU finishes it more than a refresh after the newest picture that was on the glass when it began. A sixteenth of a refresh is allowed on top, because a picture starts a little after the glass that lets it start.
 
 The window server takes a Metal 4 picture only when it is finished, and shows it at the earliest about 14 ms later. Three pictures under way leave the processor and the GPU about 8 ms together for each, so a light game shows a picture about 25 ms after its start on a 120 Hz display. Under heavy pictures the wait for the glass would leave the GPU without work, and there the second half of the rule keeps it busy. One heavy picture among light ones costs about two refreshes. With Metal 3 it was one, because the window server took a picture that was still being drawn.
 
 Both times come from Metal: `presentedTime` of the drawable and `GPUEndTime` of the commit. `aion.metal` compares them when the GPU reports the picture, and wakes the main run loop only for a late one.
 
-Every comparison here, and in the look for a free window, is between times that Metal reported for pictures that are already over, never with the present time. It only decides how the next picture goes out. The game waits for the report itself, from the glass or from the GPU, and no time has to pass for it to go on.
+Every comparison here, and in the look for a free window, is between times that Metal reported for pictures that are already over, never with the present time. It only decides when and how the next picture goes out. The game waits for the report itself, from the glass or from the GPU, and no time has to pass for it to go on.
 
 Each picture is known by the number that the layer gave its drawable (`drawableID`). The newest one that came back settles all before it, so a report that is left out is made good by the next. Metal also reports a picture that never reached the glass, with the time 0. It can hold back the last report or two of a hidden window until the window is shown again or the next picture goes out. Apple does not promise a report for every picture, so any change of the window, be it size, place, screen, hidden or shown again, ends the wait for all pictures under way.
 
