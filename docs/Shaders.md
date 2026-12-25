@@ -87,6 +87,8 @@ let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
 
 What a vertex function returns costs more than it seems. A Mac GPU keeps these values of every corner in memory until it draws the pixels. For a million models of 24 corners, two `soft` fields of three numbers instead of eight numbers with 32 bits took 1.2 GB instead of 2.7 GB on an M4 Max, and the picture came a quarter faster. Return only what the pixels read.
 
+Each pixel pays for them too, also for `flat` ones. On an M4 Max 1,667 boxes took 54 µs, and a shader that only read their 18 flat numbers took 48. `aion.shaders.ink_metal` therefore hands over the colours and the number of a mark, and a pixel reads what it needs of the mark from the list.
+
 `soft` leaves the texts for WebGPU and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGPU has them only with the feature `shader-f16`. There only fewer fields help.
 
 ## A simple way for a slow chip
@@ -104,7 +106,7 @@ It is a constant of the pipeline, so the browser's compiler keeps one of the two
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
 - `break` ends the innermost loop on every target. There is no `continue`.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
-- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` does this.
+- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.ink_metal` do this.
 - The translator refuses what a target cannot run, with file, line and column.
 - On the CPU a derivative is zero and mip levels are ignored.
 
