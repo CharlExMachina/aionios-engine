@@ -280,6 +280,7 @@ Say `.Light` for a surface that is lit, and do not call `linear_light` on it aga
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
 - `Viewport.tier` says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The first frame with a new `tier` has `Viewport.full` set.
+- `Viewport.near_first` says that the chip saves work when near things are drawn first. It is `true` in a window on Linux and in a page on any chip that does not call itself one from Apple, and `false` on macOS and in films, stills and captures. [The standard look](World.md#what-it-costs) follows it. A look of your own can follow it too.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - Every picture has its first row at the top.
 - A picture without a sampler in the paint is only read with `read`, never sampled.

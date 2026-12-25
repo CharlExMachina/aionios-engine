@@ -1,10 +1,10 @@
 namespace aion.vulkan
 
 const INK_VERTEX: str = "aion.shaders.ink.ink_vertex"
-const INK_FRAGMENT: str = "aion.shaders.ink.ink_fragment"
 const MARK_BYTES: u64 = 48
 const SHEET_BYTES: u32 = 16
 const LISTED: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.STORAGE_BUFFER
+const NIBS: [str; 2] = ["aion.shaders.ink.ink_fragment", "aion.shaders.ink.flat_fragment"]
 const STREAMED: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.VERTEX_BUFFER
 
 linear struct Quill {
@@ -18,6 +18,7 @@ linear struct Quill {
     ends: Mapped
     mids: Mapped
     bands: Mapped
+    cells: Mapped
     held: aion.scene.Inked
     drawn: Vec<aion.scene.Stretch>
     paints: u64
@@ -28,13 +29,13 @@ linear struct Quill {
 fn has_marks() -> bool needs { aion.shade.Shaders } { (try aion.shade.Shaders.words(INK_VERTEX)).is_ok() }
 
 fn Gpu.quill(mut gpu: Gpu, art: SetLayout, paints: u64) -> Quill needs { Live } fails { aion.vk.Refused, Error } {
-    let slots: Vec<u64> = [aion.shaders.ink.ENDS, aion.shaders.ink.BANDS, aion.shaders.ink.MIDS]
+    let slots: Vec<u64> = [aion.shaders.ink.ENDS, aion.shaders.ink.BANDS, aion.shaders.ink.MIDS, aion.shaders.ink.CELLS]
     let kind = aion.vk.DescriptorType.STORAGE_BUFFER
     let lists = gpu.set_layout(bindings(slots, kind, aion.vk.ShaderStageFlags.FRAGMENT))?
     errdefer lists.release(gpu)
     let layout = gpu.layout([art.raw, lists.raw], aion.vk.PushConstantRange { stage_flags: BOTH_STAGES, size: SHEET_BYTES })?
     errdefer layout.release(gpu)
-    let pool = gpu.pool(1, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: 3 }])?
+    let pool = gpu.pool(1, [aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: slots.len().to_u32() }])?
     errdefer pool.release(gpu)
     let table = pool.set(mut gpu, lists)?
     let marks = gpu.place(PAGE, STREAMED)?
@@ -44,9 +45,12 @@ fn Gpu.quill(mut gpu: Gpu, art: SetLayout, paints: u64) -> Quill needs { Live } 
     let mids = gpu.place(PAGE, LISTED)?
     errdefer mids.release(gpu)
     let bands = gpu.place(PAGE, LISTED)?
+    errdefer bands.release(gpu)
+    let cells = gpu.place(PAGE, LISTED)?
     gpu.bind_list(table, aion.shaders.ink.ENDS, ends.raw, 0)
     gpu.bind_list(table, aion.shaders.ink.MIDS, mids.raw, 0)
     gpu.bind_list(table, aion.shaders.ink.BANDS, bands.raw, 0)
+    gpu.bind_list(table, aion.shaders.ink.CELLS, cells.raw, 0)
     Quill {
         layout
         lists
@@ -58,6 +62,7 @@ fn Gpu.quill(mut gpu: Gpu, art: SetLayout, paints: u64) -> Quill needs { Live } 
         ends
         mids
         bands
+        cells
         held: aion.scene.Inked.new()
         drawn: []
         paints
@@ -67,23 +72,24 @@ fn Gpu.quill(mut gpu: Gpu, art: SetLayout, paints: u64) -> Quill needs { Live } 
 }
 
 fn Quill.release(move quill: Quill, gpu: Gpu) needs { Live } {
-    let Quill { layout, lists, pool, faces, marks, ends, mids, bands, .. } = quill
+    let Quill { layout, lists, pool, faces, marks, ends, mids, bands, cells, .. } = quill
     faces.drain_with() { move face => face.release(gpu) }
     marks.release(gpu)
     ends.release(gpu)
     mids.release(gpu)
     bands.release(gpu)
+    cells.release(gpu)
     pool.release(gpu)
     layout.release(gpu)
     lists.release(gpu)
 }
 
-fn Quill.recipe(quill: Quill, format: aion.vk.Format) -> Recipe needs { aion.shade.Shaders } fails { Error } {
+fn Quill.recipe(quill: Quill, nib: str, format: aion.vk.Format) -> Recipe needs { aion.shade.Shaders } fails { Error } {
     let four = aion.vk.Format.R32G32B32A32_SFLOAT
     Recipe {
         layout: quill.layout.raw
         vertex: module(INK_VERTEX)?
-        fragment: module(INK_FRAGMENT)?
+        fragment: module(nib)?
         raster: Raster {
             inputs: [stream(0, MARK_BYTES.to_u32(), aion.vk.VertexInputRate.INSTANCE)]
             attributes: [attribute(0, 0, four, 0), attribute(1, 0, four, 16), attribute(2, 0, aion.vk.Format.R32G32B32A32_UINT, 32)]
@@ -97,8 +103,12 @@ fn Quill.recipe(quill: Quill, format: aion.vk.Format) -> Recipe needs { aion.sha
     }
 }
 
-fn Quill.wear(mut quill: Quill, raw: aion.vk.Pipeline, format: aion.vk.Format) {
-    quill.faces.push_linear(Pipeline { raw, layout: quill.layout.raw })
+fn Quill.recipes(quill: Quill, format: aion.vk.Format) -> Vec<Recipe> needs { aion.shade.Shaders } fails { Error } {
+    [quill.recipe(nib, format)? for nib in NIBS]
+}
+
+fn Quill.wear(mut quill: Quill, raw: [aion.vk.Pipeline], format: aion.vk.Format) {
+    for each in raw { quill.faces.push_linear(Pipeline { raw: each, layout: quill.layout.raw }) }
     quill.formats.push(format)
 }
 
@@ -107,7 +117,12 @@ fn Quill.adapt(
     gpu: Gpu,
     format: aion.vk.Format,
 ) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
-    if format != aion.vk.Format.UNDEFINED && !quill.formats.contains(format) { quill.wear(quill.recipe(format)?.compile(gpu.device)?, format) }
+    if format == aion.vk.Format.UNDEFINED || quill.formats.contains(format) { return }
+    let recipes = quill.recipes(format)?
+    let full = recipes[0].compile(gpu.device)?
+    errdefer gpu.device.destroy_pipeline(full)
+    let flat = recipes[1].compile(gpu.device)?
+    quill.wear([full, flat], format)
 }
 
 fn Mapped.hold(
@@ -133,14 +148,17 @@ fn Quill.write(mut quill: Quill, mut gpu: Gpu, ink: aion.scene.Ink) needs { Live
     let (longer, ends) = quill.ends.hold(gpu, ink.ends.len(), ROW_BYTES, LISTED, due.rows)?
     let (fuller, mids) = quill.mids.hold(gpu, ink.mids.len(), ROW_BYTES, LISTED, due.rows)?
     let (taller, bands) = quill.bands.hold(gpu, ink.bands.len(), ROW_BYTES, LISTED, due.bands)?
+    let (deeper, cells) = quill.cells.hold(gpu, ink.cells.len(), ROW_BYTES, LISTED, due.cells)?
     let _ = Upload.marks(quill.marks.room(marks.start * MARK_BYTES, marks.count * MARK_BYTES), marks.of(ink.marks), size(marks.count * MARK_BYTES))
     let _ = Upload.rows(quill.ends.room(ends.start * ROW_BYTES, ends.count * ROW_BYTES), ends.of(ink.ends), size(ends.count * ROW_BYTES))
     let _ = Upload.rows(quill.mids.room(mids.start * ROW_BYTES, mids.count * ROW_BYTES), mids.of(ink.mids), size(mids.count * ROW_BYTES))
     let _ = Upload.bands(quill.bands.room(bands.start * ROW_BYTES, bands.count * ROW_BYTES), bands.of(ink.bands), size(bands.count * ROW_BYTES))
+    let _ = Upload.bands(quill.cells.room(cells.start * ROW_BYTES, cells.count * ROW_BYTES), cells.of(ink.cells), size(cells.count * ROW_BYTES))
     if longer { gpu.bind_list(quill.table, aion.shaders.ink.ENDS, quill.ends.raw, 0) }
     if fuller { gpu.bind_list(quill.table, aion.shaders.ink.MIDS, quill.mids.raw, 0) }
     if taller { gpu.bind_list(quill.table, aion.shaders.ink.BANDS, quill.bands.raw, 0) }
-    quill.moved = quill.moved || wider || longer || fuller || taller
+    if deeper { gpu.bind_list(quill.table, aion.shaders.ink.CELLS, quill.cells.raw, 0) }
+    quill.moved = quill.moved || wider || longer || fuller || taller || deeper
 }
 
 fn Pass.relay(mut pass: Pass, layout: Layout) {
@@ -161,7 +179,6 @@ fn Quill.draw(
 ) needs { Live } {
     let .Some(face) = quill.formats.find_index({ known => known == format }) else { return }
     pass.relay(quill.layout)
-    pass.use(quill.faces.view_linear()[face])
     pass.push(BOTH_STAGES, [
         (2.0 / area.extent.width.to_f32()).to_bits(), (2.0 / area.extent.height.to_f32()).to_bits(), (0.0 - area.offset.y.to_f32()).to_bits(), 1.0f32.to_bits(),
     ])
@@ -169,6 +186,7 @@ fn Quill.draw(
     pass.stream(0, quill.marks.raw, 0)
     for stretch in ink.stretches {
         if stretch.marks.count == 0 { continue }
+        pass.use(quill.faces.view_linear()[face * NIBS.len + (if stretch.curved { 0 } else { 1 })])
         pass.show(if stretch.texture is .Some(t) { art[t.to_u64()] } else { art[art.len() - 1] })
         pass.draw(6, stretch.marks.count.to_u32(), stretch.marks.start.to_u32())
     }
