@@ -6,7 +6,7 @@ A game picks a fixed tick rate and writes one state transition, which runs on th
 
 ## Start here
 
-You need Git and Blood 0.0.20, the version that [workspace.blood](workspace.blood) names.
+You need Git and Blood 0.0.23, the version that [workspace.blood](workspace.blood) names.
 
 A Mac also needs Apple clang 21 or later, which `clang --version` prints. An older one compiles without an error, but the program then sends the wrong Objective-C messages and ends when it opens a window.
 
