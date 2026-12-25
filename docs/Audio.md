@@ -2,7 +2,7 @@
 
 [aion.audio](../pkg/audio/sound.blood) plays, stops, fades and groups the sounds of a game, with one line each. A sound is a file or a run of tones. The same mixer runs on macOS, on Linux and in the browser, and it is written in Blood alone. The whole mix never gets louder than a ceiling that the game sets.
 
-A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 149 kB in the browser when it lists the package, 62 kB of it on the way with gzip, and its Mac program grows by 132 kB.
+A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 167 kB in the browser when it lists the package, 66 kB of it on the way with gzip, and its Mac program grows by 165 kB.
 
 ## Play a sound
 
@@ -94,7 +94,7 @@ A step of more than 343 metres a second is a jump, and the sound is then simply 
 - **Speed.** The pitch is f (c − l) / (c − s), as in OpenAL 1.1, with c = 343.3 m/s, l for the speed of the ear and s for that of the sound along the line between them.
 - **Speakers.** The panner of [ITU-R BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127), section 6.1, for the layouts 0+2+0, 0+5+0, 0+7+0 and 4+7+0 of BS.2051.
 
-A game that never says `.at` holds none of this, neither in its page nor in its program. The packager looks whether anything calls the word. In a game that does, the ears and their code add 250 kB to a page, 212 kB of it on the way with gzip. A sound without a place costs the same there and has the same samples to the last bit.
+A game that never says `.at` holds none of this, neither in its page nor in its program. The packager looks whether anything calls the word. In a game that does, the ears and their code add 263 kB to a page, 223 kB of it on the way with gzip, and 263 kB to a Mac program. A sound without a place has the same samples there to the last bit.
 
 ### Headphones and speakers
 
@@ -152,17 +152,17 @@ A point that moves straight through the head jumps from one side to the other. T
 
 ### What a place costs
 
-The part of one core of an M4 Pro that the mix takes, over three runs of 20,000 blocks with no other work running. A block lasts 2.67 ms. Moving means a new place in every block, 375 times a second, which is more than a game asks for.
+The part of one core of an M4 Pro that the mix takes, over three runs of 20,000 blocks. The third run had some other work beside it. A block lasts 2.67 ms. Moving means a new place in every block, 375 times a second, which is more than a game asks for.
 
-| Sounds | Playing | Heard | Part of one core | Slowest block |
+| Sounds | Playing | Heard | Part of one core | 999 of 1,000 blocks within |
 | --- | --- | --- | --- | --- |
-| Without a place | 64 | 64 | 0.20 to 0.21 % | 0.07 ms |
-| One, on headphones | 1 | 1 | 0.10 to 0.11 % | 0.02 ms |
-| On headphones, standing | 64 | 64 | 1.05 to 1.06 % | 0.59 ms |
-| On headphones, all moving | 64 | 64 | 3.78 to 3.79 % | 0.37 ms |
-| Through 7.1.4, all moving | 64 | 64 | 2.21 to 2.24 % | 0.15 ms |
-| On headphones, all moving | 256 | 242 | 12.69 to 12.76 % | 1.73 ms |
-| Through 7.1.4, all moving | 256 | 242 | 6.05 to 6.08 % | 0.44 ms |
+| Without a place | 64 | 64 | 0.21 to 0.22 % | 0.02 ms |
+| One, on headphones | 1 | 1 | 0.10 % | 0.01 ms |
+| On headphones, standing | 64 | 64 | 1.06 to 1.14 % | 0.16 ms |
+| On headphones, all moving | 64 | 64 | 3.81 to 4.03 % | 0.35 ms |
+| Through 7.1.4, all moving | 64 | 64 | 2.26 to 2.39 % | 0.28 ms |
+| On headphones, all moving | 256 | 242 | 12.79 to 13.10 % | 0.75 ms |
+| Through 7.1.4, all moving | 256 | 242 | 6.20 to 6.45 % | 0.59 ms |
 
 A sound that stands still keeps its filters. One that moves gets new ones and fades over to them, so it costs about three and a half times as much on headphones. The mix takes no memory for either.
 
