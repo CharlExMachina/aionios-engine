@@ -2,11 +2,11 @@
 
 [aion.audio](../pkg/audio/sound.blood) plays, stops, fades and groups the sounds of a game, with one line each. A sound is a file or a run of tones. The same mixer runs on macOS, on Linux and in the browser, and it is written in Blood alone. The whole mix never gets louder than a ceiling that the game sets.
 
-A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 149 kB in the browser when it lists the package, 62 kB of it on the way with gzip, and its Mac program grows by 132 kB.
+A game that does not name the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 149 kB in the browser when it names the package, 62 kB of it on the way with gzip, and its Mac program grows by 132 kB.
 
 ## Play a sound
 
-Put the file into the `files` of [aionios.json](Game.md#the-game-in-aioniosjson), beside the pictures. List `aion.audio` in the manifest of the game. Then keep an `aion.audio.Sound` in the presenter and hand on what it was told:
+Put the file into the `files` of [aionios.json](Game.md#the-game-in-aioniosjson), beside the pictures. Then keep an `aion.audio.Sound` in the presenter and hand on what it was told:
 
 ```blood
 pub struct View {

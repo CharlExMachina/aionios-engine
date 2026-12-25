@@ -2,7 +2,7 @@
 
 [aion.world](../pkg/world/world.blood) is the standard look of a game with models. A game says which models stand where and where the camera is. It gets a sun, soft shadows, light from the sky, shade in corners, metal and rough materials, fog, glow, smooth edges and the right brightness for a normal and a bright display. It names no pass, no texture format, no buffer and no system.
 
-A game that does not list `aion.world` holds none of its code and none of its shaders.
+A game that does not name `aion.world` holds none of its code and none of its shaders.
 
 | System | Draws it |
 | --- | --- |

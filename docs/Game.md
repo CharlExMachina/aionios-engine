@@ -48,7 +48,25 @@ pub fn catalog() -> aion.player.Scenes<Rules> fails { aion.scene.Error } {
 
 [Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](../pkg/swarm/sample.blood) one that draws a crowd, and [the marble](../pkg/world-sample/sample.blood) one with light and shadows.
 
-The manifest of the library lists the engine packages that the game names, such as `aion.core`, `aion.game`, `aion.player`, `aion.scene` and `aion.session`, and grants nothing. [Taking the engine by Git](Packages.md) shows the source of such a dependency.
+The manifest of the library lists one engine package, `aion.game`, and grants nothing:
+
+```blood
+Package {
+    name: "canopy"
+    src: "."
+    deps: [
+        Dep {
+            name: "aion.game"
+            source: .Git { url: "https://github.com/CharlExMachina/aionios-engine.git", rev: "REVISION", path: "pkg/game" }
+        }
+    ]
+    caps: []
+}
+```
+
+It brings everything a game names: `aion.audio`, `aion.core`, `aion.player`, `aion.scene`, `aion.session`, `aion.ui`, `aion.world` and [the rest of its list](../pkg/game/package.blood). The other packages of the project name them too and list no engine package. This line is the only place that holds the engine's revision, and [one command](Tool.md#the-pinned-revision) moves it.
+
+The program holds only what the game uses. `aionios build` looks for `aion.world.`, `aion.audio.` and `aion.ui.` in the sources of the game's packages, and leaves the standard look, the sound or the interface out when none of them names it.
 
 ## The game in aionios.json
 
@@ -56,7 +74,6 @@ The manifest of the library lists the engine packages that the game names, such 
 {
   "schema": 1,
   "project": "Canopy",
-  "toolchain": { "revision": "..." },
   "modules": {
     "game": {
       "appId": "canopy",
@@ -92,7 +109,7 @@ A game that registers `modules.game` and no `modules.player` needs nothing else 
 
 ## The standard look
 
-A game that lists [aion.world](World.md) gets sun, shadows, sky light and glow for its models. Its shaders come with it: a build translates them when the library reaches that package, and the project names nothing. `aionios.json` needs a `look` only for the folder of [shaders of your own](World.md#a-shader-of-your-own).
+A game that names [aion.world](World.md) gets sun, shadows, sky light and glow for its models. Its shaders come with it: a build translates them when the game names that package, and the project lists nothing. `aionios.json` needs a `look` only for the folder of [shaders of your own](World.md#a-shader-of-your-own).
 
 ## A look of the game's own
 

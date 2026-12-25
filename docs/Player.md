@@ -426,7 +426,7 @@ The player goes on without a controller it cannot read. It prints the reason on 
 
 ### The interface
 
-A game chooses [`aion.ui`](Ui.md) with one line in its package, `Dep { name: "aion.ui" }`. `aionios build` then puts [aion.player.ui](../pkg/player-ui/spoken.blood) around the player, with the letters and the [marks](Marks.md) it needs. Without the line [the program holds none of it](#a-game-without-the-interface).
+A game chooses [`aion.ui`](Ui.md) by naming it in its sources. `aionios build` then puts [aion.player.ui](../pkg/player-ui/spoken.blood) around the player, with the letters and the [marks](Marks.md) it needs. Without it [the program holds none of it](#a-game-without-the-interface).
 
 The player then holds one interface for each window or page. It hands over every press, draws what stands on the screen over the picture at the end of the last pass, and gives the game what the interface did not take. A game passes no input by hand. Its presenter says its screen:
 
@@ -440,7 +440,7 @@ impl aion.ui.Screen<Art, Order> for View {
 }
 ```
 
-Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` looks for `aion.ui.Screen<` in the sources of the game.
+Each function of `Screen` has a default. A game that wants only the words of the player below writes `impl aion.ui.Screen<Art, Order> for View {}`.
 
 `view.title` is the title that the catalog gives the scene. `Order` is the command type of the game, the same that its bindings push.
 
@@ -462,13 +462,13 @@ A button that a game cannot use is left out: the next scene needs a control with
 
 `Screen.font` hands over other letters, [packed](Glyphs.md#pack-the-letters-of-a-game) from a TrueType file. They have to hold ← ↑ → ↓, which name keys in the list of controls. Its default is [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Their [license](../pkg/player-fonts/fonts/UFL.txt) lies beside the font. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
 
-A game that lists `aion.ui` only for its [marks](Marks.md) answers `Screen.is_own` with true. The player then says nothing and hands all input to the bindings.
+A game that names `aion.ui` only for its [marks](Marks.md) answers `Screen.is_own` with true. The player then says nothing and hands all input to the bindings.
 
 A still or movie shows the words of the game and none of the player's. Its interface starts anew, so a window that was open in play is closed there.
 
 ### A game without the interface
 
-A game that does not list `aion.ui` plays as before, and the player writes no word into the picture. [`Viewport`](Look.md#words-of-the-games-own) says what there is to say, and the game may draw it.
+A game that does not name `aion.ui` plays as before, and the player writes no word into the picture. [`Viewport`](Look.md#words-of-the-games-own) says what there is to say, and the game may draw it.
 
 - The keys of [the roles](#native-programs) work. `Pause` stops play and the same key goes on, `Help` stops it so that the game can show its keys, and a window or tab that loses the focus stops it too.
 - The page keeps the buttons above the picture, see [the page](WebPlayer.md#input).

@@ -11,7 +11,7 @@ A game depends on engine packages with a `.Git` source and one pinned revision. 
 
 ## What a game writes
 
-A game that is [one library](Game.md) lists the engine packages that it names, without `caps` and without grants, and names its Blood version as below. `aionios` writes the manifest of the program with every grant. A game with a program of its own writes them itself:
+A game that is [one library](Game.md) lists `aion.game`, without `caps` and without grants, and names its Blood version as below. `aionios` writes the manifest of the program with every grant. A game with a program of its own writes them itself:
 
 - The program lists each engine package it names, with that package's `caps` and `allow_ffi: true` when the package reaches a foreign service. That is every package with an `ffi` block or with a `Dep` of its own that carries `allow_ffi: true`, so `aion.tap` needs it too. Without it Blood refuses the package: "`aion.tap.Tap.compare` needs `aion.metal.Mtl` (`.Ffi`), which its external package was not granted".
 - It also lists each package whose foreign services it wires through a layer. A window on macOS needs `aion.mac`, `aion.metal` and `aion.objc`, the bundle `aion.player.metal.Stage` needs `aion.gamepad` as well, and the program names `aion.metal.Live` in the needs of the function that shows it. A window on Linux needs `aion.vulkan` and `aion.vk`, the bundle `aion.vulkan.player.Stage` needs `aion.vulkan.player` and `aion.gamepad` as well, and the function names `aion.vk.Live`. That is the only thing of `aion.vk` that a game [may name](Check.md#raw-vulkan).

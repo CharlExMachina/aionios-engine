@@ -28,11 +28,11 @@ export BLOOD_PKG_ALLOW_LOCAL=1
 aionios run
 ```
 
-In a game checkout the launcher reads the engine revision that the game's `aionios.json` pins, installs that revision with `aion-check` when it is missing and runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts reach the pinned tools through `aionios toolchain path`, as in `"$(aionios toolchain path)/aion-check"`. [The aionios tool](docs/Tool.md) covers the pin, the version, exit codes and what a script can rely on.
+In a game checkout the launcher reads the engine revision in the game's `package.lock`, installs that revision with `aion-check` when it is missing and runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts reach the pinned tools through `aionios toolchain path`, as in `"$(aionios toolchain path)/aion-check"`. [The aionios tool](docs/Tool.md) covers the pin, the version, exit codes and what a script can rely on.
 
 ## Compose the game
 
-A game depends on the packages it uses and on nothing else. A 2D game can use simulation and replay without any graphics package. Bounds, actions, the tick order, asset bindings and the choice of a physics solver belong to the game. [Make a game](docs/Game.md) shows how one library becomes a game for macOS, Linux and the browser, and [Taking the engine by Git](docs/Packages.md) what a manifest holds.
+A game takes the engine as one package, `aion.game`, and its program holds only what the game names. A 2D game can use simulation and replay without any graphics. Bounds, actions, the tick order, asset bindings and the choice of a physics solver belong to the game. [Make a game](docs/Game.md) shows how one library becomes a game for macOS, Linux and the browser, and [Taking the engine by Git](docs/Packages.md) what a manifest holds.
 
 ### Simulation
 

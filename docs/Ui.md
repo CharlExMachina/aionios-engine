@@ -2,7 +2,7 @@
 
 `aion.ui` is the engine's own interface. A game says what its screen shows, anew for every picture, in the order it reads. The engine keeps the last screen, compares, and touches only what differs. It works with a mouse, a finger, a keyboard and any number of controllers. The [player](Player.md#the-interface) holds it, hands it the input and shows the pause window with it.
 
-A game that lists `aion.ui` in its package gets the interface. A game that does not list it gets a program without it: no code, no letters and no shaders of it.
+A game that names `aion.ui` in its sources gets the interface. A game that does not name it gets a program without it: no code, no letters and no shaders of it.
 
 ```blood
 impl aion.ui.Screen<Art, Order> for View {

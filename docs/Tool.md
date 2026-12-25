@@ -27,7 +27,15 @@ Uncommitted edits in the clone take no part. The build starts from a fresh check
 
 ## The pinned revision
 
-A game's `aionios.json` names one engine commit under `toolchain.revision`, written in full. In that game every module and every command the launcher does not know runs in the `aionios` of that commit, so a launcher serves games on any revision, later ones included.
+A game's `package.lock` holds the engine commit that the game takes, because Blood writes it there for every `aion.*` package. That commit is the pin, and the project says it nowhere else. In that game every module and every command the launcher does not know runs in the `aionios` of that commit, so a launcher serves games on any revision, later ones included.
+
+One command in the folder of the game's package moves the pin. Blood writes the new commit into `package.blood` and `package.lock`:
+
+```sh
+blood pkg add https://github.com/CharlExMachina/aionios-engine.git --rev REVISION --path pkg/game --name aion.game
+```
+
+A lock that takes two `aion.*` packages from two commits is refused with the names of both.
 
 When the commit is not on the machine, the launcher installs it first. It fetches that one commit, builds both tools with Blood and moves them into `~/.local/share/aionios/toolchains/REVISION/bin` in one step. The sources and the compiler's records of that build are removed with it. A lock file makes a second request wait and then use the same result. A failed or interrupted install leaves no toolchain, and the next request starts over. The first use of a revision needs the network and takes a minute or two. Later uses take a few milliseconds and no network.
 
@@ -46,7 +54,7 @@ Scripts and workflows reach the pinned tools through the launcher, never through
 No pinned tool can report another commit than its own:
 
 - The install writes the name of the commit it checked out into [revision.blood](../pkg/project/revision.blood) before it builds. The commit comes from Git, not from the request.
-- A pin that Git resolves to a commit with another name, such as a tag object, is refused with the name to pin.
+- A pin that Git resolves to a commit with another name, such as a tag object, is refused with the name to take.
 - The finished tool is asked for its version. If it names another commit, the install is refused and leaves nothing.
 - A tool that is asked to hand over to itself refuses and says which folder to remove.
 
