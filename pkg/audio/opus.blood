@@ -1,0 +1,198 @@
+namespace aion.audio
+
+pub struct OpusPackets {
+    channels: u64
+    silk: Silk = Silk {}
+    celt: Celt = Celt {}
+    previous: Option<Coding> = .None
+    redundant: bool = false
+}
+
+pub fn OpusPackets.new(channels: u64) -> OpusPackets fails { Unreadable } {
+    if channels != 1 && channels != 2 { fail unreadable("Opus output needs one or two channels") }
+    OpusPackets { channels }
+}
+
+struct Bridge {
+    left: [f32; 240] = [0.0; 240]
+    right: [f32; 240] = [0.0; 240]
+}
+
+struct Pcm {
+    left: [f32; 2880] = [0.0; 2880]
+    right: [f32; 2880] = [0.0; 2880]
+}
+
+fn OpusPackets.bridge(mut d: OpusPackets, bytes: [u8], frames: OpusFrame, mut extra: Bridge) -> u32 fails { Unreadable } {
+    let f = frames
+    f.coding = .Celt
+    f.config = if frames.config < 4 { 16 } else if frames.config < 12 { 20 } else if frames.config < 14 { 24 } else { 28 }
+    f.samples = 240
+    let e = Entropy.new(bytes)
+    d.celt.decode(mut e, f, d.channels, mut extra.left, mut extra.right)
+    if e.invalid || e.used() > e.size * 8 { fail unreadable("the redundant Opus frame is damaged") }
+    e.range.to_u32()
+}
+
+fn OpusPackets.frame(mut d: OpusPackets, bytes: [u8], f: OpusFrame, mut left: [f32], mut right: [f32]) -> u32 fails { Unreadable } {
+    if bytes.len <= 1 {
+        if d.previous is .Some(coding) && coding == f.coding {
+            if !(coding is .Celt) { d.silk.pause(f, d.channels, mut left, mut right) }
+            if !(coding is .Silk) { d.celt.pause(f, d.channels, mut left, mut right) }
+        }
+        return 0
+    }
+    let e = Entropy.new(bytes)
+    let (count, before) = (0u64, false)
+    if !(f.coding is .Celt) {
+        if d.previous is .Some(.Celt) { d.silk = Silk {} }
+        d.silk.decode(mut e, f, d.channels, mut left, mut right)
+        let hybrid = f.coding is .Hybrid
+        let required = if hybrid { 37u64 } else { 17 }
+        if e.used() + required <= e.size * 8 && (!hybrid || e.flag(12)) {
+            before = e.flag(1)
+            count = if hybrid { e.uniform(256) + 2 } else { e.size - (e.used() + 7) / 8 }
+            if count + (e.used() + 7) / 8 > e.size { fail unreadable("the redundant Opus frame runs past the packet") }
+            e.size -= count
+        }
+    }
+    let extra = Bridge {}
+    let range = 0u32
+    if before { range = d.bridge(bytes[e.size..], f, mut extra)? }
+    if !(f.coding is .Silk) {
+        if d.previous is .Some(old) {
+            if old != f.coding && !d.redundant { d.celt = Celt {} }
+        }
+        d.celt.decode(mut e, f, d.channels, mut left, mut right)
+    } else if d.previous is .Some(.Hybrid) && !(before && d.redundant) {
+        let quiet = Entropy.new([255, 255])
+        let tail = f
+        tail.coding = .Celt
+        tail.config = 28
+        tail.samples = 120
+        d.celt.decode(mut quiet, tail, d.channels, mut left, mut right)
+    }
+    if e.invalid || (!(f.coding is .Silk) && e.used() > e.size * 8) { fail unreadable("the Opus frame has invalid entropy data") }
+    if count != 0 {
+        if !before {
+            d.celt = Celt {}
+            range = d.bridge(bytes[e.size..], f, mut extra)?
+        }
+        joined(mut left, extra.left, f.samples, before)
+        if d.channels == 2 { joined(mut right, extra.right, f.samples, before) }
+    }
+    d.previous = .Some(f.coding)
+    d.redundant = count != 0 && !before
+    e.range.to_u32() ^ range
+}
+
+fn OpusPackets.unpack(mut d: OpusPackets, bytes: [u8], f: OpusFrames, gain: f32, first: u64, end: u64, mut out: Packet) -> u32 fails { Unreadable } {
+    let range = 0u32
+    let pcm = Pcm {}
+    let samples = f.frame.samples
+    for j in 0..f.count {
+        if j > 0 {
+            std.slice.fill(mut pcm.left[..samples], 0.0)
+            std.slice.fill(mut pcm.right[..samples], 0.0)
+        }
+        range = d.frame(bytes[f.offsets[j]..f.offsets[j + 1]], f.frame, mut pcm.left[..samples], mut pcm.right[..samples])?
+        let at = j * samples
+        let (from, to) = (std.num.min(first.saturating_sub(at), samples), std.num.min(samples, end.saturating_sub(at)))
+        if from >= to { continue }
+        given(mut pcm.left[from..to], gain, mut out.left)?
+        if d.channels == 2 { given(mut pcm.right[from..to], gain, mut out.right)? }
+    }
+    range
+}
+
+fn bounded(x: [f32]) -> bool {
+    let whole = x.len / 8
+    for v in 0..whole { if !std.simd.boolx8.all(std.simd.f32x8.abs(eight(x, 8 * v)) <= wide(GREATEST)) { return false } }
+    for i in 8 * whole..x.len { if !(x[i].abs() <= GREATEST) { return false } }
+    true
+}
+
+fn given(mut pcm: [f32], gain: f32, mut out: Vec<f32>) fails { Unreadable } {
+    scale_band(mut pcm, gain)
+    if !bounded(pcm) { fail unreadable("an Opus sample is outside the mixer's range") }
+    append(mut out, pcm)
+}
+
+fn joined(mut pcm: [f32], extra: [f32], samples: u64, before: bool) {
+    if before { let _ = pcm.copy_from(extra[..120]) }
+    let at = if before { 120 } else { samples - 120 }
+    for i in 0u64..120 {
+        let t = OPUS_WINDOW[i] * OPUS_WINDOW[i]
+        let weight = if before { 1.0 - t } else { t }
+        pcm[at + i] = weight * extra[120 + i] + (1.0 - weight) * pcm[at + i]
+    }
+}
+
+pub fn OpusPackets.decode(mut d: OpusPackets, bytes: [u8], mut out: Packet) -> u32 fails { Unreadable } {
+    let f = opus_frames(bytes)?
+    out.clear()
+    d.unpack(bytes, f, 1.0, 0, f.frame.samples * f.count, mut out)?
+}
+
+const SETTLE: u64 = 48_000
+
+struct OpusState {
+    cursor: Ogg
+    decoded: u64 = 0
+    target: u64
+    packets: OpusPackets
+}
+
+pub struct Opus {
+    stream: OpusStream
+    bytes: Vec<u8>
+    state: Vec<OpusState>
+}
+
+fn Opus.open(file: [u8], known: u64) -> Opus fails { Unreadable } {
+    let stream = opus_stream(file, known)?
+    let packets = OpusPackets { channels: stream.shape.channels.to_u64() }
+    let state = OpusState { cursor: stream.start, target: stream.skip, packets }
+    Opus { stream, bytes: Vec.with_capacity(1276), state: [state] }
+}
+
+fn OpusState.read(mut d: OpusState, stream: OpusStream, file: [u8], mut bytes: Vec<u8>, mut packet: Packet) -> bool fails { Unreadable } {
+    let end = stream.skip + stream.shape.frames
+    if d.target >= end { return false }
+    let skipped = false
+    while d.decoded < end {
+        d.cursor.packet(file, mut bytes, .Play)?
+        let f = opus_frames(bytes)?
+        let begin = d.decoded
+        d.decoded += f.count * f.frame.samples
+        if d.decoded + SETTLE <= d.target {
+            skipped = true
+            continue
+        }
+        if skipped { d.packets = OpusPackets { channels: d.packets.channels } }
+        skipped = false
+        let _ = d.packets.unpack(bytes, f, stream.gain, d.target.saturating_sub(begin), end - begin, mut packet)?
+        if d.decoded > d.target { return true }
+    }
+    false
+}
+
+impl Decoder for Opus {
+    fn shape(d: Self) -> Shape { d.stream.shape }
+
+    fn next(mut d: Self, file: [u8], mut packet: Packet) -> bool fails { Unreadable } {
+        d.state[0].read(d.stream, file, mut d.bytes, mut packet)?
+    }
+
+    fn seek(mut d: Self, _file: [u8], frame: u64) -> u64 fails { Unreadable } {
+        let found = std.num.min(frame, d.stream.shape.frames)
+        let target = d.stream.skip + found
+        if target < d.state[0].decoded {
+            d.state[0].decoded = 0
+            d.state[0].cursor = d.stream.start
+            d.state[0].packets = OpusPackets { channels: d.stream.shape.channels.to_u64() }
+        }
+        d.state[0].target = target
+        found
+    }
+}

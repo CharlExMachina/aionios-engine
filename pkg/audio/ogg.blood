@@ -1,0 +1,148 @@
+namespace aion.audio
+
+const OGG_CRC: [u32; 256] = ogg_crc_table()
+
+@budget(max_steps: 200000)
+@overflow(wrap)
+fn ogg_crc_table() -> [u32; 256] {
+    let table: [u32; 256] = [0; 256]
+    for i in 0u64..256 {
+        let value = i.to_u32() << 24
+        for _ in 0..8 { value = (value << 1) ^ if value >> 31 == 0 { 0 } else { 0x04c11db7 } }
+        table[i] = value
+    }
+    table
+}
+
+@overflow(wrap)
+fn ogg_checksum(page: [u8]) -> u32 {
+    let value: u32 = 0
+    for i in 0..page.len {
+        let byte = if i >= 22 && i < 26 { 0 } else { page[i].to_u32() }
+        value = (value << 8) ^ OGG_CRC[((value >> 24) ^ byte).to_u64()]
+    }
+    value
+}
+
+@derive(Copy)
+struct Ogg {
+    serial: u32
+    sequence: u32 = 0
+    lace: u64 = 0
+    body: u64 = 0
+    at: u64 = 0
+    granule: u64 = 0
+    last: bool = false
+    completed: u64 = 0
+}
+
+priv fn Ogg.page(mut o: Ogg, file: [u8], continued: bool, check: bool) fails { Unreadable } {
+    let p = o.at
+    if o.last || p + 27 > file.len { fail cut() }
+    if !std.bytes.starts_with(file[p..], b"OggS") || file[p + 4] != 0 { fail unreadable("an Ogg page has a broken header") }
+    let flags = file[p + 5]
+    if flags > 7 || (flags & 1 != 0) != continued || (flags & 2 != 0) != (p == 0) {
+        fail unreadable("the Ogg pages do not join")
+    }
+    if std.bytes.load_u32_le(file, p + 14) != o.serial || std.bytes.load_u32_le(file, p + 18) != o.sequence {
+        fail unreadable("an Ogg page is missing or belongs to another stream")
+    }
+    o.sequence = o.sequence.wrapping_add(1)
+    o.last = flags & 4 != 0
+    o.granule = std.bytes.load_u64_le(file, p + 6)
+    o.lace = p + 27
+    o.body = o.lace + file[p + 26].to_u64()
+    if o.body > file.len { fail cut() }
+    o.at = o.body
+    let end = o.body
+    o.completed = 0
+    for size in file[o.lace..o.body] {
+        end += size.to_u64()
+        if size != 255 { o.completed += 1 }
+    }
+    if end > file.len { fail cut() }
+    if check && ogg_checksum(file[p..end]) != std.bytes.load_u32_le(file, p + 22) { fail unreadable("an Ogg page has a bad checksum") }
+    if o.last != (end == file.len) { fail unreadable("the Ogg stream has no single final page") }
+    if o.completed == 0 {
+        if o.last || o.granule != std.u64.MAX { fail unreadable("an unfinished Ogg packet has a playback position") }
+    } else if o.granule > 0x7fff_ffff_ffff_ffff {
+        fail unreadable("an Ogg page has no playback position")
+    }
+}
+
+@derive(Copy)
+enum OggRead { Validate, SkipTags, Play }
+
+fn Ogg.packet(mut o: Ogg, file: [u8], mut bytes: Vec<u8>, mode: OggRead) fails { Unreadable } {
+    bytes.clear()
+    let continued = false
+    loop {
+        if o.lace == o.body {
+            o.page(file, continued, !(mode is .Play))?
+            if o.lace == o.body { continue }
+        }
+        if o.lace >= file.len { fail cut() }
+        let size = file[o.lace].to_u64()
+        o.lace += 1
+        if o.at + size > file.len { fail cut() }
+        if !(mode is .SkipTags) && bytes.len() + size > 61440 { fail unreadable("an Opus packet exceeds 61440 bytes") }
+        let take = if mode is .SkipTags { std.num.min(size, 16 - bytes.len()) } else { size }
+        append(mut bytes, file[o.at..o.at + take])
+        o.at += size
+        if size < 255 {
+            if o.completed == 0 { fail unreadable("an Ogg packet ends early") }
+            o.completed -= 1
+            return
+        }
+        continued = true
+    }
+}
+
+struct OpusStream {
+    start: Ogg
+    shape: Shape
+    skip: u64
+    gain: f32
+}
+
+fn opus_stream(file: [u8], known: u64) -> OpusStream fails { Unreadable } {
+    if file.len < 27 { fail cut() }
+    let ogg = Ogg { serial: std.bytes.load_u32_le(file, 14) }
+    let bytes: Vec<u8> = []
+    ogg.packet(file, mut bytes, .Validate)?
+    if ogg.sequence != 1 || ogg.granule != 0 || ogg.body != ogg.lace || bytes.len() < 19 || !std.bytes.starts_with(bytes, b"OpusHead") {
+        fail unreadable("the first Ogg page must hold just the Opus header")
+    }
+    if bytes[8] > 15 { fail unreadable("its Opus version is unknown") }
+    let channels = bytes[9].to_u32()
+    if channels == 0 || channels > 2 { fail unreadable("it has $channels channels, and a sound has one or two") }
+    if bytes[18] != 0 { fail unreadable("only Opus channel mapping family zero is supported") }
+    let skip = std.bytes.load_u16_le(bytes, 10).to_u64()
+    let gain = aion.libm.exp(std.bytes.load_u16_le(bytes, 16).to_i16().to_f64() * (2.302585092994046 / 5120.0)).to_f32()
+    ogg.packet(file, mut bytes, .SkipTags)?
+    if ogg.granule != 0 || ogg.body != ogg.lace || bytes.len() < 16 || !std.bytes.starts_with(bytes, b"OpusTags") {
+        fail unreadable("the Opus tags are missing or do not end their page")
+    }
+    let start = ogg
+    if known > 0 { return OpusStream { start, skip, gain, shape: Shape { rate: 48000, channels, bits: 32, frames: known } } }
+    let (total, previous, on_page) = (0u64, 0u64, 0u64)
+    loop {
+        ogg.packet(file, mut bytes, .Validate)?
+        let frames = opus_frames(bytes)?
+        on_page += frames.count * frames.frame.samples
+        if ogg.completed > 0 { continue }
+        let position = ogg.granule
+        if position < previous { fail unreadable("an Ogg page moves backwards") }
+        let length = if total == 0 && position > on_page { on_page } else { position - previous }
+        if length > on_page || !ogg.last && length != on_page { fail unreadable("the Opus packets do not match their page duration") }
+        total += length
+        if ogg.last {
+            if ogg.lace != ogg.body { fail cut() }
+            break
+        }
+        previous = position
+        on_page = 0
+    }
+    if total <= skip { fail unreadable("the Opus stream holds no samples after pre-skip") }
+    OpusStream { start, skip, gain, shape: Shape { rate: 48000, channels, bits: 32, frames: total - skip } }
+}
