@@ -180,7 +180,7 @@ A place does not yet know walls. They follow with one word more, and it is the o
 p.sound.play(aion.audio.file("bell.flac").at(tower).traced())
 ```
 
-The walls are the forms that the game draws, where they stand in that tick. So a door that shuts takes the sound away, and a hall rings longer than a cellar.
+The walls are the forms that the game draws, where they stand at that tick. So a door that shuts takes the sound away, and a hall rings longer than a cellar.
 
 The word itself is not in the engine yet, and no player traces a sound. What stands is [aion.audio.traced](../pkg/audio-traced/scout.blood), everything between a list of forms and the samples, and a program that holds each part against a formula that is known.
 
@@ -222,14 +222,26 @@ The engine does not guess the material from the look. Roughness and colour are a
 
 | What | Against | Result |
 | --- | --- | --- |
-| Echoes of up to three walls in a box of 7.1 × 3.3 × 5.2 m, 200 places of ear and sound | The mirror pictures of Allen and Berkley, J. Acoust. Soc. Am. 65 (4), 1979, 62 for each place | With 2,048 rays 12,396 of 12,400 found and none false. The four missed ones are 22 dB under the sound at 1 m or quieter. Time within 0.0014 samples, level within 0.00002 dB |
+| Echoes of up to three walls in a box of 7.1 × 3.3 × 5.2 m, 200 places of ear and sound | The mirror pictures of Allen and Berkley, J. Acoust. Soc. Am. 65 (4), 1979, 62 for each place | With 2,048 rays 12,399 of 12,400 found and none false. The missed one is 24 dB under the sound at 1 m. Time within 0.002 samples, level within 0.00002 dB |
+| The same box leaning, 228 m from the middle of the world, built of tiles of 0.3 m | The same | 12,397 found and none false. Time within 0.1 samples, level within 0.0004 dB |
+| The leaning box with the sound on the floor right under the ear | The same | 12,074 found, one false. The missed ones are 15 dB under the sound at 1 m or quieter |
 | The same in an L with a screen and a window, three places | A list made by trying every row of walls | With 2,048 rays all 60, none false |
 | What one wall takes away, 10, 100 and 400 kg/m², straight and at 60 degrees | The mass law | 0.0 dB off |
 | Sheets, slabs, houses, a sound inside a solid, 30 cases | The same, by hand | 0.0 dB off |
 | A real brick wall of 591 kg/m² | Report BMS 144 of the National Bureau of Standards, 1955, panel 307 | The law lets 10 to 24 dB less through than the wall did. Real walls bend and leak |
+| Around the rim of a thin wall, 0.5 to 130 degrees into the shadow | The exact answer for a half plane, the integral of MacDonald. The formula in use is that of Kouyoumjian and Pathak, NASA CR-2401, 1974 | Within 0.009 dB |
+| Around a corner of 90 degrees, 0.5 to 69 degrees into the shadow | The exact answer for a wedge, as an integral and as a series | Within 0.024 dB |
+| Over a rim at 1 kHz, Fresnel number 0.1, 1 and 10 | Maekawa, 10 log(3 + 20 N), an average of measured barriers | 2.3, 1.7 and 0.5 dB quieter than that |
+| Over a wall of 0.3 and of 6 m, two edges | A sum of boundary elements, 125 Hz to 1 kHz | The thick one within 0.5 dB, the thin one up to 1.8 dB too loud |
+| The time a room rings, a living room and a hall, walls that scatter fully | Eyring, J. Acoust. Soc. Am. 1, 1930 | The hall within 1.4 %. The living room 2.1 to 6.5 % longer. Eyring takes all ways between walls as equally long. With the correction of Kuttruff, Room Acoustics, as the help of Strutt and Prawda et al. 2020 give it, both rooms agree within 0.4 % |
+| A living room with a soft ceiling and hard walls | Sabine and Eyring | Both formulas fail there, Eyring by up to 12 % with full scatter and by 42 to 178 % with a tenth of it. They assume that sound meets every wall alike. A second program of rays, written apart, agrees within 2.7 % |
+| What the air takes, six octaves | ISO 9613-1, table as the Wikibook Outdoor Sound Propagation prints it | Within 0.2 % |
+| The tail as samples, three rooms of 0.4 to 6 s | The seconds and the level asked, read back after Schroeder, J. Acoust. Soc. Am. 37, 1965 | Seconds within 3.2 %, level within 0.88 dB, the two ears unlike each other to 0.12 |
+| A room that rings much shorter in the middle octaves | The same | Seconds up to 7.7 % and level up to 1.29 dB off. 5 % and 1 dB are the limits |
+| A minute of full noise at 20 s and the loudest setting, also with a wild change each 2 s | It may not grow | It does not. 29.8 dB louder where 30 were asked |
 | A click in a room of 7.1 × 3.3 × 5.2 m of `Plain`, played by the mixer on headphones | Eyring, J. Acoust. Soc. Am. 1, 1930, read from the samples between −5 and −35 dB after Schroeder, J. Acoust. Soc. Am. 37, 1965 | The ringing is 1.4 to 5.2 % longer in the six octaves. 5 % is what an ear can tell |
 | The loudness of its tail | 16 π / A, with A for what the walls take | 1 to 4 dB quieter, beside a sound that comes from the side of one ear |
-| Echoes from 32 directions, each octave | The same sound at that place | @PAN@ |
+| Echoes from 45 directions, each octave | The same sound at that place | Within 0.1 dB on the mean of each octave. One direction alone up to 1.9 dB off from 125 Hz to 1 kHz, 3.4 dB at 2 kHz and 5.3 dB at 4 kHz |
 | A way without a wall, against a sound at a place | The mix without the word | The same samples to the last bit |
 | Eight answers of a worker | The same questions answered in line | The same to the last bit |
 
@@ -241,6 +253,9 @@ The engine does not guess the material from the look. Roughness and colour are a
 - A beam shapes the straight way alone. The echoes of a horn come back as if it sounded to all sides.
 - Echoes arrive from 12 directions around the head, mixed between the three nearest. The straight way keeps the exact one.
 - The tail is one for all sounds, that of the room where the ear is. A sound in the next room rings with it too, as much of it as gets through.
+- At the border of the shadow the sound drops by up to 6 dB at one step, spread over the 85 ms of the fade. In truth it begins to drop a little before.
+- Of several edges only the loudest counts. Near the corner of a free sheet that is up to 7 dB too quiet. Past the end of an edge its neighbour is taken as loud as itself, a rule of this engine and not of a paper.
+- Edges are hard, whatever they are made of.
 
 ### Texts that are sold
 
