@@ -96,6 +96,8 @@ List `bell.opus` in the game files and play it with `p.sound.play(aion.audio.fil
 
 The [reader](../pkg/audio/ogg.blood) checks every page and its checksum once, when the game opens. That takes 1.6 ms for each MB on a Ryzen 9 7950X. Each play after that reads the two header pages alone. A broken page or a gap in the page numbers makes the file silent. If a later packet fails to decode, the voice stops and the player reports the reason. The reader drops the samples named by pre-skip and the padding past the last granule. It applies the gain in the header.
 
+The last page can be empty. If the end mark is missing, the reader plays through the last complete packet on a checked page. It drops any unfinished packet. A page cut short cannot pass its checksum.
+
 An encoder may leave out quiet frames, which then hold one byte or none. The decoder keeps its filters and fills such a pause with noise at the level of the background before it. A file that begins with one is silent until the first whole frame.
 
 [Opus](../pkg/audio/opus.blood) keeps the past samples and filters of each voice in 12 KB, and has room for a packet of 1,276 bytes. A packet that holds more than one frame may be larger, and the room grows once for it. Nothing else takes memory while a voice plays. A jump passes the packets up to one second before its place without unpacking them, and unpacks that second so that the filters settle. In 300 jumps music came out the same to the last bit and speech within 0.0015 of full scale. A place within a second of the head or of the last packet gives the samples of play from the beginning.
