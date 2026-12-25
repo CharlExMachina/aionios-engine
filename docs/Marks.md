@@ -62,7 +62,7 @@ A straight edge is exact, also where a box is thinner than a pixel. A round corn
 
 | Target | Way |
 | --- | --- |
-| Metal | At the end of the pass that writes the window, through a view of it that takes light. |
+| Metal | At the end of the pass that writes the window, through a view of it that takes light |
 | Vulkan | At the end of the pass that writes the window. Where the display takes PQ codes, at the end of the light picture before it |
 | WebGPU | At the end of the pass that writes the canvas. A game that wants marks draws every picture on a normal canvas through a view that takes light. A bright canvas holds light itself. Where a browser wants a bright canvas in sRGB codes, at the end of the light picture before it |
 
