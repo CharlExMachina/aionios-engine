@@ -4,13 +4,17 @@ namespace aion.ui
 enum Task {
     Press
     Shut
+    Step
+    Slide
+    Edit
 }
 
 @derive(Copy)
 struct Due {
     task: Task
-    name: u64
-    target: Option<Target>
+    name: u64 = 0
+    target: Option<Target> = .None
+    amount: f32 = 0.0
 }
 
 @derive(Copy)
@@ -26,6 +30,17 @@ struct Held {
     target: Target
     is_over: bool
     is_lost: bool
+    grasp: Grasp
+    from: [f32; 2]
+    is_twice: bool
+}
+
+@derive(Copy, Eq)
+enum Grasp {
+    Press
+    Wait
+    Slide
+    Write
 }
 
 @derive(Copy)
@@ -35,6 +50,8 @@ struct Hand {
     deaf: u32
     is_numb: bool
     lean: Option<Way>
+    held: Option<Way>
+    since: Option<f64>
 }
 
 @derive(Copy)
@@ -54,19 +71,41 @@ struct Core {
     rooms: Vec<Room>
     next: u64
     next_room: u64
+    next_list: u64
     untitled: u64
     seat: u32
     room: u32
     window: u64
+    row: u64
+    lists: u32
+    listed: Vec<Listed>
+    rolls: Vec<Roll>
+    drag: Option<Drag>
+    edits: Vec<Edit>
+    writes: Option<Key>
+    loose: Option<Target>
+    clip: str
+    is_followed: bool
+    rows: Vec<aion.tune.Row>
+    unfolded: u64
+    resets: bool
+    bound: Vec<Bound>
+    asks: Option<Key>
+    caught: Option<(Key, str)>
+    shows_keys: bool
+    time: f64
     is_rekeyed: bool
     now: Sight
     last: Sight
     foci: Vec<Focus>
     held: Option<Held>
+    clicked: Option<(u64, [f32; 2])>
     due: Option<Due>
     mouse: Option<[f32; 2]>
     by_keys: bool
     is_shifted: bool
+    is_led: bool
+    is_worded: bool
     lit: Vec<(u32, u32)>
     unlit: Vec<(u32, u32)>
     keys: Vec<str>
@@ -89,19 +128,41 @@ fn Core.new() -> Core {
         rooms: []
         next: 0
         next_room: 0
+        next_list: 0
         untitled: 0
         seat: 0
         room: NOWHERE
         window: 0
+        row: 0
+        lists: 0
+        listed: []
+        rolls: []
+        drag: .None
+        edits: []
+        writes: .None
+        loose: .None
+        clip: ""
+        is_followed: false
+        rows: []
+        unfolded: 0
+        resets: false
+        bound: []
+        asks: .None
+        caught: .None
+        shows_keys: false
+        time: 0.0
         is_rekeyed: false
         now: Sight.new()
         last: Sight.new()
         foci: []
         held: .None
+        clicked: .None
         due: .None
         mouse: .None
         by_keys: false
         is_shifted: false
+        is_led: false
+        is_worded: false
         lit: []
         unlit: []
         keys: []
@@ -127,33 +188,46 @@ fn named(seed: u64, words: str) -> u64 {
 }
 
 fn Core.start(mut k: Core, host: Host) {
+    let before = k.board.screen
     k.board.look_at(host)
+    if k.board.screen != before { k.now.stretch([k.board.screen[X] / before[X], k.board.screen[Y] / before[Y]]) }
     k.has_paused = false
     k.has_help = false
     k.next = 0
     k.next_room = 0
+    k.next_list = 0
     k.untitled = 0
     k.seat = 0
     k.room = NOWHERE
     k.window = 0
+    k.row = 0
+    k.lists = 0
     k.is_rekeyed = false
+    k.shows_keys = false
+    let seconds = std.num.min(std.num.max(host.time - k.time, 0.0), LONGEST).to_f32()
+    k.time = host.time
+    k.roll_on(seconds)
+    k.hold_on()
     k.board.start()
 }
 
 fn Core.finish(mut k: Core, style: Style, mut ink: aion.scene.Ink) {
     k.board.leave()
     k.board.dress(style)
-    if k.controls.len() > k.next || k.rooms.len() > k.next_room {
+    if k.controls.len() > k.next || k.rooms.len() > k.next_room || k.listed.len() > k.next_list {
         k.controls.truncate(k.next)
         k.rooms.truncate(k.next_room)
+        k.listed.truncate(k.next_list)
         k.is_rekeyed = true
     }
     if k.board.is_cut || k.board.is_moved { k.board.settle() }
+    k.measure_rolls()
     if k.board.is_rearranged || k.is_rekeyed { k.look_around() }
     k.expect()
     k.light()
     k.board.redraw()
     k.board.pour(mut ink)
+    if !k.shows_keys { k.asks = .None }
     k.wants = std.mem.replace(mut k.is_late, false)
     let later = std.mem.take(mut k.later)
     for l in move later { k.hear(move l.input, l.at_us) }
@@ -162,6 +236,10 @@ fn Core.finish(mut k: Core, style: Style, mut ink: aion.scene.Ink) {
 fn Core.forget(mut k: Core) {
     k.held = .None
     k.due = .None
+    k.drag = .None
+    k.asks = .None
+    k.caught = .None
+    k.edits.clear()
     k.keys.clear()
     k.fingers.clear()
     k.later.clear()
@@ -172,7 +250,26 @@ fn Core.forget(mut k: Core) {
 fn Core.shown(mut k: Core, at_us: u64) { if k.now.from_us == UNSEEN { k.now.from_us = at_us } }
 
 fn Core.hear(mut k: Core, move input: Option<aion.scene.Input>, at_us: u64) {
-    if k.due.is_some() { k.later.push(Later { input, at_us }) } else { k.weigh(move input, at_us) }
+    if k.later.is_empty() && k.joins(input) { return k.weigh(move input, at_us) }
+    let last = k.later.len()
+    if last > 0 && moves_on(k.later[last - 1].input, input) { k.later[last - 1] = Later { input, at_us } } else { k.later.push(Later { input, at_us }) }
+}
+
+fn moves_on(before: Option<aion.scene.Input>, input: Option<aion.scene.Input>) -> bool {
+    let .Some(.Pointer { id, phase: .Move, .. }) = input else { return false }
+    let .Some(.Pointer { id: same, phase: .Move, .. }) = before else { return false }
+    id == same
+}
+
+fn Core.joins(k: Core, input: Option<aion.scene.Input>) -> bool {
+    let .Some(due) = k.due else { return true }
+    match input {
+        .Some(.Pointer { id, phase: .Move, .. }) => if due.task is .Slide && k.held is .Some(held) { held.id == id } else { false },
+        .Some(.Text(_)) => due.task is .Edit,
+        .Some(.Key { code, down, .. }) => due.task is .Edit && (!down || is_joined(code)),
+        .Some(.Repeat(code)) => due.task is .Edit && is_joined(code),
+        _ => false,
+    }
 }
 
 fn Core.look_around(mut k: Core) {
@@ -181,22 +278,26 @@ fn Core.look_around(mut k: Core) {
     k.now.rooms.clear()
     k.now.rooms.append_copy(k.rooms)
     k.now.targets.clear()
-    let (window, buttons, toggles) = (0u64, 0u32, 0u32)
+    k.see_panes()
+    let (window, counts) = (0u64, [0u32; 20])
     for c in k.controls {
         let node = c.node.to_u64()
         if c.key.window != window {
             window = c.key.window
-            buttons = 0
-            toggles = 0
+            counts = [0; 20]
         }
-        let nth = if k.board.said[node].kind is .Toggle { toggles * 2 + 1 } else { buttons * 2 }
-        if c.key.act is .Mine(_) { if nth % 2 == 1 { toggles += 1 } else { buttons += 1 } }
+        let kind = k.board.said[node].kind
+        let nth = counts[kind.code().to_u64()]
+        if c.key.act is .Mine(_) && c.key.row == 0 { counts[kind.code().to_u64()] += 1 }
         let area = k.board.area(node)
         k.now.targets.push(Target {
             key: c.key
+            kind
             node: c.node
             room: c.room
             nth
+            pane: k.pane_of(k.board.spots[node].pane)
+            grip: if kind is .Slider | .Choice { k.board.grip(node, area) } else { [0.0, 0.0] }
             is_live: k.now.rules(c.room) && k.board.spots[node].fade > 0.0
             is_off: k.board.spots[node].look.off
             area: [area.left, area.top, area.wide, area.high]
@@ -208,19 +309,33 @@ fn Core.look_around(mut k: Core) {
         if place is .Some(i) && k.now.targets[i].is_open() { next.target = k.now.targets[i] } else { next.is_lost = true }
         k.held = .Some(next)
     }
+    if k.loose is .Some(old) {
+        let place = k.now.like(old)
+        k.loose = if place is .Some(i) && k.now.targets[i].is_open() { .Some(k.now.targets[i]) } else { .None }
+    }
     k.refocus()
     k.hush()
 }
 
 fn Core.refocus(mut k: Core) {
     k.foci.retain { f => !f.is_gone }
+    for r in 0..k.now.rooms.len() {
+        let name = k.now.rooms[r].name
+        if k.foci.any({ f => f.name == name }) { continue }
+        if k.now.first(r.to_u32()) is .Some(i) && !k.in_view(k.now.targets[i]) { k.set_focus(k.now.targets[i]) }
+    }
     for i in 0..k.foci.len() {
         let f = k.foci[i]
         let room = k.now.rooms.find_index { r => r.name == f.name }
         if room is .Some(r) {
             let place = k.now.like(f.target)
             let kept = if place is .Some(p) && k.now.targets[p].room == r.to_u32() && !k.now.targets[p].is_off { place } else { k.nearest(f.target, r.to_u32()) }
-            if kept is .Some(p) { k.foci[i].target = k.now.targets[p] } else { k.foci[i].is_gone = true }
+            if kept is .Some(p) {
+                let target = k.now.targets[p]
+                k.foci[i].target = if !k.in_view(target) && k.in_place_of(target) is .Some(seen) { k.now.targets[seen] } else { target }
+            } else {
+                k.foci[i].is_gone = true
+            }
         } else {
             k.foci[i].is_gone = true
         }
@@ -229,19 +344,54 @@ fn Core.refocus(mut k: Core) {
 
 fn Core.nearest(k: Core, target: Target, room: u32) -> Option<u64> {
     let .Some(from) = k.last.find(target.key) else { return k.now.first(room) }
-    for i in from + 1..k.last.targets.len() { if k.stands(i, target.room) is .Some(p) { return .Some(p) } }
+    let old = k.last.targets[from]
+    if old.pane != NOWHERE {
+        if k.neighbour(from, true) is .Some(p) { return .Some(p) }
+        let name = k.last.panes[old.pane.to_u64()].name
+        if k.now.panes.find_index({ p => p.name == name }) is .Some(pane) && k.in_place_of(Target { room, pane: pane.to_u32(), ..old }) is .Some(p) { return .Some(p) }
+    }
+    if k.neighbour(from, false) is .Some(p) { .Some(p) } else { k.now.first(room) }
+}
+
+fn Core.neighbour(k: Core, from: u64, in_pane: bool) -> Option<u64> {
+    for i in from + 1..k.last.targets.len() { if k.stands(i, from, in_pane) is .Some(p) { return .Some(p) } }
     let i = from
     while i > 0 {
         i -= 1
-        if k.stands(i, target.room) is .Some(p) { return .Some(p) }
+        if k.stands(i, from, in_pane) is .Some(p) { return .Some(p) }
     }
-    k.now.first(room)
+    .None
 }
 
-fn Core.stands(k: Core, i: u64, room: u32) -> Option<u64> {
-    if k.last.targets[i].room != room { return .None }
-    let place = k.now.find(k.last.targets[i].key)
+fn Core.stands(k: Core, i: u64, from: u64, in_pane: bool) -> Option<u64> {
+    let (each, old) = (k.last.targets[i], k.last.targets[from])
+    if each.room != old.room || in_pane && each.pane != old.pane { return .None }
+    let place = k.now.find(each.key)
     if place is .Some(p) && !k.now.targets[p].is_off { place } else { .None }
+}
+
+fn Core.in_view(k: Core, t: Target) -> bool {
+    if t.pane == NOWHERE || t.kind is .Field | .Page { return true }
+    let pane = k.now.panes[t.pane.to_u64()]
+    let from = t.area[1]
+    if k.roll_of(pane.name) is .Some(i) { from += (k.rolls[i].at - k.rolls[i].to) * k.board.unit }
+    let (top, end) = (std.num.max(from, pane.area[1]), std.num.min(from + t.area[3], pane.area[1] + pane.area[3]))
+    end - top >= 0.5 * std.num.min(t.area[3], pane.area[3])
+}
+
+fn Core.in_place_of(k: Core, old: Target) -> Option<u64> {
+    let (best, is_seen, least): (Option<u64>, bool, f32) = (.None, false, 0.0)
+    for i in 0..k.now.targets.len() {
+        let t = k.now.targets[i]
+        if t.room != old.room || t.pane != old.pane || t.is_off { continue }
+        let (sees, away) = (k.in_view(t), (t.area[1] - old.area[1]).abs())
+        if best.is_none() || sees && !is_seen || sees == is_seen && away < least {
+            best = .Some(i)
+            is_seen = sees
+            least = away
+        }
+    }
+    best
 }
 
 fn Core.expect(mut k: Core) {
@@ -252,16 +402,19 @@ fn Core.expect(mut k: Core) {
     } else if !k.now.rooms.any({ r => r.name == due.name }) {
         k.due = .None
     }
+    if k.due.is_none() { k.edits.clear() }
 }
 
 fn Core.light(mut k: Core) {
     let (was, lit) = (std.mem.take(mut k.lit), std.mem.take(mut k.unlit))
     lit.clear()
     if k.held is .Some(held) && !held.is_lost && held.is_over { shine(mut lit, held.target.node, HELD) }
-    if k.mouse is .Some(at) && k.now.hit(at) is .Some(i) && k.now.targets[i].is_open() { shine(mut lit, k.now.targets[i].node, HOVER) }
+    if k.mouse is .Some(share) && k.now.hit(k.spot(share)) is .Some(i) && k.now.targets[i].is_open() { shine(mut lit, k.now.targets[i].node, HOVER) }
+    k.hold_pen()
+    if k.board.caret is .Some(caret) { shine(mut lit, caret.node, WRITES) }
     if k.by_keys {
         for r in 0..k.now.rooms.len() {
-            if k.now.rules(r.to_u32()) && k.focus_of(r.to_u32()) is .Some(target) { shine(mut lit, target.node, FOCUS) }
+            if k.now.rules(r.to_u32()) && k.focus_of(r.to_u32()) is .Some(target) && k.writes != .Some(target.key) { shine(mut lit, target.node, FOCUS) }
         }
     }
     for w in was { shine(mut lit, w.0, 0) }
@@ -294,8 +447,40 @@ fn Core.meet(mut k: Core, sign: u64, asked: Asked, words: str, act: Act) {
     let (node, c) = (k.board.at, k.next)
     let reply = k.board.meet(sign, asked, words)
     k.next = c + 1
-    if reply is .Same && c < k.controls.len() && k.controls[c].node == node && k.controls[c].room == k.room && k.controls[c].key.window == k.window { return }
-    let control = Control { key: Key { window: k.window, act }, node, room: k.room, is_off: asked.look.off }
+    if reply is .Same && k.is_held_by(c, node) { return }
+    k.register(c, node, act, asked.look.off)
+}
+
+@inline(always)
+fn Core.is_held_by(k: Core, c: u64, node: u32) -> bool {
+    c < k.controls.len() && k.controls[c].node == node && k.controls[c].room == k.room && k.controls[c].key.window == k.window && k.controls[c].key.row == k.row
+}
+
+fn Core.steps_over(mut k: Core, sign: u64) -> bool {
+    if !k.board.is_same(sign) || !k.is_held_by(k.next, k.board.at) { return false }
+    k.board.at += 1
+    k.next += 1
+    true
+}
+
+fn Core.meet_two(mut k: Core, sign: u64, asked: Asked, words: str, more: str, act: Act) {
+    let (node, c) = (k.board.at, k.next)
+    let reply = k.board.meet_two(sign, asked, words, more)
+    k.next = c + 1
+    if reply is .Same && k.is_held_by(c, node) { return }
+    k.register(c, node, act, asked.look.off)
+}
+
+fn Core.step_in(mut k: Core, sign: u64, asked: Asked, act: Act) {
+    let (node, c) = (k.board.at, k.next)
+    k.board.step_in(sign, asked)
+    k.next = c + 1
+    k.register(c, node, act, asked.look.off)
+}
+
+@inline(never)
+fn Core.register(mut k: Core, c: u64, node: u32, act: Act, is_off: bool) {
+    let control = Control { key: k.key(act), node, room: k.room, is_off }
     if c < k.controls.len() {
         if k.controls[c] == control { return }
         k.controls[c] = control
@@ -304,6 +489,8 @@ fn Core.meet(mut k: Core, sign: u64, asked: Asked, words: str, act: Act) {
     }
     k.is_rekeyed = true
 }
+
+fn Core.key(k: Core, act: Act) -> Key { Key { window: k.window, row: k.row, act } }
 
 fn Core.order_here(k: Core) -> Option<u32> {
     if k.next < k.controls.len() && k.controls[k.next].key.act is .Send(id) { .Some(id) } else { .None }
@@ -316,19 +503,21 @@ fn Core.mark_orders(k: Core, mut is_used: Vec<bool>) {
     for t in k.last.targets { note(t.key, mut is_used) }
     for f in k.foci { note(f.target.key, mut is_used) }
     if k.held is .Some(held) { note(held.target.key, mut is_used) }
+    if k.due is .Some(due) && due.target is .Some(target) { note(target.key, mut is_used) }
     for i in k.read..k.out.len() { if k.out[i].what is .Order(id) { is_used[id.to_u64()] = true } }
 }
 
 @inline(never)
 fn note(key: Key, mut is_used: Vec<bool>) { if key.act is .Send(id) { is_used[id.to_u64()] = true } }
 
-fn Core.is_due(mut k: Core, act: Act) -> bool {
-    let .Some(due) = k.due else { return false }
-    let .Some(target) = due.target else { return false }
-    if target.key != (Key { window: k.window, act }) { return false }
+fn Core.is_due(mut k: Core, act: Act) -> bool { k.take_due(act).is_some() }
+
+fn Core.take_due(mut k: Core, act: Act) -> Option<Due> {
+    let due = k.due?
+    if due.target?.key != k.key(act) { return .None }
     k.due = .None
     k.is_late = true
-    true
+    .Some(due)
 }
 
 fn Core.is_shut(mut k: Core, name: u64) -> bool {
@@ -353,7 +542,11 @@ fn Core.open_room(mut k: Core, name: u64, look: Look, title: str, closes: Closes
     }
     k.room = r.to_u32()
     k.window = name
-    let window = Asked { kind: .Window, look }
+    k.row = 0
+    k.lists = 0
+    let roll = k.roll_named(name)
+    k.note_list(name, k.board.at)
+    let window = Asked { kind: .Window, look, share: [roll.at, 0.0, 0.0] }
     k.board.step_in(window.sum(), window)
     if !title.is_empty() { let _ = k.board.say(Asked { kind: .Text, what: TITLE }, title) }
 }
