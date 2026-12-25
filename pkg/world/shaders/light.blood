@@ -1142,11 +1142,11 @@ fn nearest(uv: simd<f32, 2>, smalls: shade.Texture) -> f32 {
     let third = halved(second)
     let size = halved(third)
     let left = second.lane(0) + third.lane(0)
-    let at = uv * size - 0.5
+    let at = uv * size - 1.0
     let base = shade.vec2(at.lane(0).floor(), at.lane(1).floor())
     let near: f32 = 0.0
-    for k in 0u32..4 {
-        let cell = (base + shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())).max(shade.vec2(0.0, 0.0)).min(size - 1.0)
+    for k in 0u32..9 {
+        let cell = (base + shade.vec2((k % 3).to_f32(), (k / 3).to_f32())).max(shade.vec2(0.0, 0.0)).min(size - 1.0)
         near = near.min(smalls.read(shade.to_uvec2(cell + shade.vec2(left, 0.0))).lane(3))
     }
     -near
@@ -1249,14 +1249,10 @@ fn lensed(uv: simd<f32, 2>, picture: shade.Texture, nooks: shade.Texture, depth:
     all
 }
 
-priv const WHOLLY_BLURRED: f32 = 2.6
-
 pub fn blurred(depth: f32, before: f32, air: Air) -> f32 {
-    let sharp = shade.saturate1(1.0 - spread(depth, air).abs() / (WHOLLY_BLURRED * air.blur.lane(3)))
-    shade.saturate1((1.0 - sharp * sharp).max(before))
+    let own = shade.soft1(shade.saturate1(spread(depth, air).abs() / (1.6 * air.blur.lane(3)) - 0.15))
+    1.0 - (1.0 - own) * (1.0 - shade.saturate1(before))
 }
-
-pub fn folded(c: simd<f32, 4>) -> simd<f32, 4> { c / (1.0 + highest(c)) }
 
 pub fn spilled(at: simd<f32, 2>, haze: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
     let base = shade.vec2((at.lane(0) - 0.5).floor(), (at.lane(1) - 0.5).floor())
@@ -1267,8 +1263,7 @@ pub fn spilled(at: simd<f32, 2>, haze: shade.Texture, soft: shade.Sampler) -> si
     let far = 1.0 - near
     let top = haze.sample_level(soft, low, 0.0) * near.lane(0) + haze.sample_level(soft, shade.vec2(high.lane(0), low.lane(1)), 0.0) * far.lane(0)
     let under = haze.sample_level(soft, shade.vec2(low.lane(0), high.lane(1)), 0.0) * near.lane(0) + haze.sample_level(soft, high, 0.0) * far.lane(0)
-    let all = top * near.lane(1) + under * far.lane(1)
-    shade.with_w(shade.xyz(all) / (1.0 - highest(all).min(0.999)), all.lane(3))
+    top * near.lane(1) + under * far.lane(1)
 }
 
 pub fn spread(depth: f32, air: Air) -> f32 { ((air.blur.lane(0) - depth) * air.blur.lane(1)).clamp(-air.blur.lane(2), air.blur.lane(2)) }
@@ -1277,52 +1272,80 @@ pub fn focus_fragment(position: simd<f32, 4>, picture: shade.Texture, nooks: sha
     let step = air.blur.lane(3)
     let first = shade.vec2(position.lane(0).floor(), position.lane(1).floor()) * step
     let turn = ((position.lane(0).to_u32() + position.lane(1).to_u32()) & 1).to_f32()
-    let own = depth.read(texel(first + turn * (step - 1.0), depth.size())).lane(0)
-    let wide = step * (0.25 + 0.25 * shade.saturate1(spread(own, air).abs() / step - 1.0))
-    let all = shade.splat3(0.0)
+    let near = depth.read(texel(first + turn * (step - 1.0), depth.size())).lane(0)
+    let own = spread(near, air) / step
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
     let weight: f32 = 0.0
-    let share: f32 = -1.0
     for k in 0u32..4 {
-        let c = picture.sample_level(soft, (first + step * 0.5 + AROUND[k] * wide) / picture.size(), 0.0)
-        let calm = 1.0 / (1.0 + highest(c))
-        all = all + shade.xyz(c) * calm
-        weight += calm
-        share += c.lane(3) * 0.25
+        let at = texel(first + (AROUND[k] * 0.25 + 0.5) * step, picture.size())
+        let alike = shade.saturate1(1.0 - (spread(depth.read(at).lane(0), air) / step - own).abs()) + 0.001
+        all = all + picture.read(at) * alike
+        weight += alike
     }
+    all = all / weight
     let open: f32 = 1.0
-    if air.nooks.lane(3) > 0.0 { open = opened(standing(first + step * 0.5, air), own, shade.vec2(0.0, 0.0), nooks, air) }
-    shade.with_w(all / weight * (1.0 - share * (1.0 - open)), spread(own, air) / step)
+    if air.nooks.lane(3) > 0.0 { open = opened(standing(first + step * 0.5, air), near, shade.vec2(0.0, 0.0), nooks, air) }
+    shade.with_w(shade.xyz(all) * (1.0 - (all.lane(3) - 1.0) * (1.0 - open)), own)
 }
 
-priv const TURNS: f32 = 24.0
 priv const FEWEST_TURNS: f32 = 8.0
+priv const MOST_TURNS: f32 = 32.0
+priv const FILLS: u32 = 8
 
-pub fn smear_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
+struct Disc {
+    wide: f32
+    turns: f32
+    gap: f32
+    less: f32
+}
+
+fn disc_at(at: simd<f32, 2>, own: f32, size: simd<f32, 2>, smalls: shade.Texture) -> Disc {
+    let wide = own.abs().max(nearest(at / size, smalls)).max(2.0)
+    let turns = -(-(wide * wide * 0.8 + 4.0)).floor()
+    turns = turns.clamp(FEWEST_TURNS, MOST_TURNS)
+    let gap = 0.9 * wide / turns.sqrt()
+    Disc { wide: wide - 0.55 * gap, turns, gap, less: 0.55 * gap }
+}
+
+fn unsharp(own: f32) -> f32 { shade.saturate1(own.abs() * 1.25 - 0.4) }
+
+fn thinned(own: f32, less: f32) -> f32 {
+    let wide = (own.abs() - less).max(0.7)
+    1.0 / (wide * wide)
+}
+
+pub fn smear_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: shade.Texture) -> simd<f32, 4> {
     let at = shade.xy(position)
     let size = picture.size()
     let own = picture.read(shade.to_uvec2(at))
-    let most = air.blur.lane(2) / air.blur.lane(3)
-    let farthest = air.blur.lane(0) * air.blur.lane(1) / air.blur.lane(3)
-    let disc = farthest.min(own.lane(3).abs() * 2.0).max(nearest(at / size, smalls)).min(most)
-    let turns = (TURNS * disc * disc / (most * most)).max(FEWEST_TURNS)
-    let all = shade.xyz(own)
-    let weight: f32 = 1.0
-    let before: f32 = 0.0
+    let disc = disc_at(at, own.lane(3), size, smalls)
+    let back = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let front = back
+    if own.lane(3) < -0.5 { front = shade.with_w(own, 1.0) * thinned(own.lane(3), disc.less) } else { back = shade.with_w(own, 1.0) * (unsharp(own.lane(3)) * thinned(own.lane(3), disc.less) + 0.00001) }
     let phase = ((at.lane(0).to_u32() & 1) * 2 + (at.lane(1).to_u32() & 1)).to_f32()
-    let way = shade.vec2((phase * 2.3999632).cos(), (phase * 2.3999632).sin())
-    for k in 0u32..(-(-turns).floor()).to_u32() {
-        let part = (turns - k.to_f32()).min(1.0)
-        let out = ((k.to_f32() + (phase + 0.5) * 0.25 * part) / turns).sqrt() * disc
-        let c = picture.sample_level(soft, (at + way * out) / size, 0.0)
-        let wide = c.lane(3).abs()
-        let reach = if c.lane(3) > own.lane(3) { wide.min(own.lane(3).abs() * 2.0) } else { wide }
-        let share = shade.smoothstep(out - 1.0, out + 1.0, reach)
-        all = all + shade.mix(all / weight, shade.xyz(c), share) * part
-        weight += part
-        before += part * share * shade.saturate1(-2.0 * c.lane(3) - 1.0) / (wide * wide).max(0.25)
-        way = shade.vec2(way.lane(0) * -0.9847135 + way.lane(1) * 0.174182, way.lane(0) * -0.174182 - way.lane(1) * 0.9847135)
+    let way = shade.vec2((phase * 0.5999908).cos(), (phase * 0.5999908).sin())
+    for k in 1u32..disc.turns.to_u32() {
+        let out = ((k.to_f32() + (phase - 1.5) * 0.25) / disc.turns).sqrt() * disc.wide
+        let c = picture.read(texel(at + way * out, size))
+        let share = shade.saturate1(c.lane(3).abs() - disc.less - out + 0.5) * thinned(c.lane(3), disc.less)
+        if c.lane(3) < -0.5 { front = front + shade.with_w(c, 1.0) * share } else { back = back + shade.with_w(c, 1.0) * (share * unsharp(c.lane(3)) + 0.00001) }
+        way = shade.vec2(way.lane(0) * -0.7373688 - way.lane(1) * 0.6754903, way.lane(0) * 0.6754903 - way.lane(1) * 0.7373688)
     }
-    shade.with_w(folded(all / weight), before * 2.0 * disc * disc / turns)
+    let covered = shade.saturate1(front.lane(3) * disc.wide * disc.wide / disc.turns)
+    let open = unsharp(own.lane(3)).max(0.02) * (1.0 - covered)
+    shade.with_w((shade.xyz(back) * (open / back.lane(3).max(0.000001)) + shade.xyz(front) * (covered / front.lane(3).max(0.000001))) / (open + covered), covered)
+}
+
+pub fn fill_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: shade.Texture, haze: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let at = shade.xy(position)
+    let size = haze.size()
+    let disc = disc_at(at, picture.read(shade.to_uvec2(at)).lane(3), size, smalls)
+    let all = haze.read(shade.to_uvec2(at))
+    for k in 0u32..FILLS {
+        let turn = k.to_f32() * 0.7853982
+        all = all + haze.sample_level(soft, (at + shade.vec2(turn.cos(), turn.sin()) * disc.gap) / size, 0.0)
+    }
+    all / (FILLS + 1).to_f32()
 }
 
 fn spread_halo(c: simd<f32, 4>, uv: simd<f32, 2>, halo: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
