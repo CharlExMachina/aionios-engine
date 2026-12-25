@@ -56,6 +56,10 @@ priv fn Projector.due(p: Projector, part: u64, tick: u64) -> bool {
     !p.finished() && p.frames[p.next].at.segment == part && p.frames[p.next].at.local.tick == tick
 }
 
+priv fn Projector.looks_past(p: Projector, part: u64, tick: u64) -> bool {
+    p.frames.any({ shown => shown.at.segment == part && shown.at.local.tick == tick && shown.at.local.fraction > 0 })
+}
+
 priv fn Projector.emit(
     mut p: Projector,
     mut surface: Surface,
@@ -123,13 +127,13 @@ priv fn Projector.exact(
     mut surface: Surface,
     current: Picture,
     part: u64,
-    last: u64,
+    stop: u64,
 ) -> bool needs { Lamp } fails { aion.scene.Error } {
     let tick = current.frame.tick
     while p.due(part, tick) {
         if p.frames[p.next].at.local.fraction == 0 {
             p.emit(mut surface, current, .Exact)?
-        } else if tick == last {
+        } else if tick == stop {
             p.emit(mut surface, current, .Held)?
         } else {
             return true
@@ -146,8 +150,10 @@ priv fn Projector.segment<X: ?Discard, R, F: aion.player.Running + aion.player.S
     mut film: F,
     part: u64,
     last: u64,
+    stop: u64,
     history: aion.capture.History,
-) needs { Lamp } fails { aion.scene.Error } {
+) -> Ending needs { Lamp } fails { aion.scene.Error } {
+    let ending: Option<Ending> = .None
     while aion.player.Running.tick(film) < last && !p.due(part, aion.player.Running.tick(film) + 1) {
         aion.player.Filmed.step(mut film, stage)?
     }
@@ -159,18 +165,29 @@ priv fn Projector.segment<X: ?Discard, R, F: aion.player.Running + aion.player.S
         surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()))
         mix.hear(std.mem.take(mut current.frame.film), false)
         let held = false
-        while aion.player.Running.tick(film) < last {
+        while aion.player.Running.tick(film) < stop {
+            if aion.player.Running.tick(film) == last { ending = .Some(ended<X, F>(film)) }
             aion.player.Filmed.step(mut film, stage)?
             if !held && !p.due(part, aion.player.Running.tick(film)) { continue }
             current.direct(history, aion.player.Running.tick(film))
             surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()))
             mix.hear(std.mem.take(mut current.frame.film), aion.player.Running.cut(film))
             if held { p.gaps(mut surface, mut film, stage, mix, before, current, mut between, part)? }
-            held = p.exact(mut surface, current, part, last)?
+            held = p.exact(mut surface, current, part, stop)?
             if held { std.mem.swap(mut before, mut current) }
         }
     }
     require(p.finished() || p.frames[p.next].at.segment > part, "unrendered picture in segment $part")?
+    ending ?? ended<X, F>(film)
+}
+
+struct Ending {
+    digest: str
+    outcome: Option<bool>
+}
+
+priv fn ended<X: ?Discard, F: aion.player.Running + aion.player.Filmed<X>>(film: F) -> Ending {
+    Ending { digest: "${aion.player.Filmed.digest(film)}", outcome: aion.player.Running.outcome(film) }
 }
 
 priv fn soundtrack(
@@ -205,6 +222,10 @@ priv fn supplied<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aio
     let take = aion.capture.Take.decode(bytes) catch { problem => fail capture(problem) }
     place(path, bytes)?
     take
+}
+
+priv fn until(history: aion.capture.History, last: u64) -> [aion.capture.Event] from { history } {
+    history.events[..history.events.view_of().partition_point { event => event.tick <= last }]
 }
 
 fn movie<
@@ -249,15 +270,14 @@ fn movie<
         )?
         let last = if index == end.segment { end.local.tick } else { segment.end() - 1 }
         let history: view aion.capture.History = segment.history()
-        projector.segment<X, R, F, T>(scenes, at, stage, mut film, index, last, history)?
-        let expected = history.events[..history.events.view_of().partition_point { event => event.tick <= last }]
-        require(aion.player.Filmed.history(film).events.view_of() == expected, "event history differs for $scene")?
-        let outcome = aion.player.Running.outcome(film)
+        let stop = if last + 1 < segment.end() && projector.looks_past(index, last) { last + 1 } else { last }
+        let Ending { digest, outcome } = projector.segment<X, R, F, T>(scenes, at, stage, mut film, index, last, stop, history)?
+        require(until(aion.player.Filmed.history(film), last) == until(history, last), "event history differs for $scene")?
         if outcome is .Some(won) { gameplay = .Some((gameplay ?? true) && won) }
         parts.push(aion.capture.RenderedScene {
             scene,
             tick: last,
-            digest: "${aion.player.Filmed.digest(film)}",
+            digest,
             appearance: "$appearance",
             recorded_appearance: "${segment.appearance().digest}",
             appearance_matched: matched,
