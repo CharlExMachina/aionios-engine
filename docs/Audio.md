@@ -183,7 +183,7 @@ When play ends the player prints how many blocks were missed, if there were any.
 | `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches |
 | `same` | The hash that has to be the same on every system |
 
-[aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how long a press took and how many blocks were missed.
+[aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how many blocks were missed and how long a press took. It looks for the moment when the device takes the sound, so it prints two times, its last look before and its first look after. They are the same on a quiet computer and lie apart on a busy one, where the program does not always get a core to look with.
 
 ```sh
 blood build --release aion.audio_device.main -o target/audio_device
