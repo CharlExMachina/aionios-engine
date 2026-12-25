@@ -1,0 +1,97 @@
+namespace aion.pack.make
+
+const WORTH: u64 = 512 * 512
+const SMOOTH: u32 = 4
+const SAME: f32 = 0.001
+
+@derive(Copy, Eq)
+enum Use {
+    Color
+    Holes(u32, bool)
+    Stained(u32)
+    Surface
+    Bumps
+}
+
+@derive(Copy, Eq)
+struct Wish { picture: u32, use: Use }
+
+struct Painted { mark: u64, size: (u32, u32), packed: bool, holes: bool, parts: Vec<Held> }
+
+fn kind(bytes: [u8]) -> aion.scene.Texture from { bytes } {
+    if bytes.starts_with([0xffu8, 0xd8]) { .Jpeg(bytes) } else if bytes.starts_with("RIFF") { .Webp(bytes) } else { .Png(bytes) }
+}
+
+fn Use.code(u: Use) -> (u32, u32) { match u { .Color => (0, 0), .Holes(edge, false) => (1, edge), .Surface => (2, 0), .Bumps => (3, 0), .Holes(edge, true) => (4, edge), .Stained(stain) => (5, stain) } }
+
+fn Wish.mark(w: Wish, bytes: [u8]) -> u64 {
+    let (code, edge) = w.use.code()
+    std.hash.xxh64(bytes, code.to_u64() << 32 | edge.to_u64())
+}
+
+fn packs(size: (u32, u32)) -> bool { size.0.to_u64() * size.1.to_u64() >= WORTH && size.0 % SMOOTH == 0 && size.1 % SMOOTH == 0 }
+
+fn Use.is_color(u: Use) -> bool { !(u is .Surface | .Bumps) }
+
+fn Use.mend(u: Use, mut texels: Vec<u8>, size: (u32, u32), light: aion.scene.texture.Light) -> bool {
+    if u is .Holes(edge, soft) { return cut(mut texels, size, std.f32.from_bits(edge) * 255.0, soft, light) }
+    if u is .Stained(stain) {
+        aion.scene.texture.bleed(mut texels, size, true, light)
+        dye(mut texels, stain)
+        return false
+    }
+    for i in 0..texels.len() / 4 {
+        texels[i * 4 + 3] = 255
+        if u == .Surface { texels[i * 4] = 0 }
+    }
+    false
+}
+
+fn dye(mut texels: Vec<u8>, stain: u32) {
+    let share = (stain >> 24).to_f64() / 255.0
+    for lane in 0u64..3 {
+        let own = share * aion.color.from_srgb((stain >> (lane.to_u32() * 8) & 255).to_f64() / 255.0)
+        let codes = [(coded(1.0 - share + own * aion.color.from_srgb(code.to_f64() / 255.0)) * 255.0 + 0.5).to_u8() for code in 0u32..256]
+        for i in 0..texels.len() / 4 { texels[i * 4 + lane] = codes[texels[i * 4 + lane].to_u64()] }
+    }
+}
+
+fn cut(mut texels: Vec<u8>, size: (u32, u32), edge: f32, soft: bool, light: aion.scene.texture.Light) -> bool {
+    let least = (edge - SAME).ceil()
+    let alphas = [texels[i * 4 + 3].to_f32() for i in 0..texels.len() / 4]
+    if alphas.all({ alpha => alpha >= least }) {
+        for i in 0..alphas.len() { texels[i * 4 + 3] = 255 }
+        return false
+    }
+    aion.scene.texture.bleed(mut texels, size, true, light)
+    for i in 0..alphas.len() {
+        let inside = if soft { alphas[i] * 0.5 / edge } else { 0.5 + (alphas[i] - least + 0.5) / slope(alphas, i, size).max(1.0) }
+        texels[i * 4 + 3] = (inside.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8()
+    }
+    true
+}
+
+fn slope(alphas: Vec<f32>, i: u64, size: (u32, u32)) -> f32 {
+    let (wide, here) = (size.0.to_u64(), alphas[i])
+    let (x, across, down) = (i % wide, 0.0f32, 0.0f32)
+    if x > 0 { across = (here - alphas[i - 1]).abs() }
+    if x + 1 < wide { across = across.max((here - alphas[i + 1]).abs()) }
+    if i >= wide { down = (here - alphas[i - wide]).abs() }
+    if i + wide < alphas.len() { down = down.max((here - alphas[i + wide]).abs()) }
+    (across * across + down * down).sqrt()
+}
+
+fn Wish.paint(w: Wish, name: str, bytes: [u8], size: (u32, u32), mark: u64) -> Painted needs { std.tasks.Tasks } fails { aion.scene.Error } {
+    let (packed, holes, light) = (packs(size), false, aion.scene.texture.Light.new())
+    let all = aion.scene.texture.prepared(w.picture.to_u64(), kind(bytes), size, packed, w.use.is_color(), light, { mut texels => holes = w.use.mend(mut texels, size, light) }) catch { problem => fail unread(name, problem) }
+    let pane = aion.scene.Pane { size, packed }
+    let parts: Vec<Held> = []
+    for part in 0..pane.parts() {
+        let (from, to) = pane.part(part)
+        let start = pane.span(0, from)
+        parts.push(Held.of(all[start..start + pane.span(from, to)]))
+    }
+    Painted { mark, size, packed, holes, parts }
+}
+
+fn unread(name: str, problem: aion.scene.Error) -> aion.scene.Error { aion.scene.Error { reason: "The picture $name cannot be read. ${problem.reason}" } }
