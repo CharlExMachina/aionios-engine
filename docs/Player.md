@@ -9,6 +9,7 @@
 | Game rules | `aion.core.Game`, `aion.session.Controls`, `aion.core.Fresh` | The simulation, what to rest, and an owned copy of the rules for a new run. |
 | Stage | `aion.player.Stage<G, S, P>` | Art that outlives a run: title, controls, appearance bytes, assets. `stage(scene, state)` makes a presenter. |
 | Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
+| Screen | `aion.ui.Screen<X, C>` | Says what stands over the picture. A game with [the interface](#the-interface) may have one, and its presenter is it. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
 The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
@@ -191,11 +192,11 @@ A control with a role is a key that the player answers itself:
 | Role | Effect |
 | --- | --- |
 | `Pause`, `Resume`, `Restart`, `Next` | Pauses, goes on, starts again, opens the next scene |
-| `Help` | Halts play so that the game can show its keys. `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
-| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. The hint, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
+| `Help` | Halts play and opens [the window of the keys](#the-interface). `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
+| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. A line at the bottom, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
 | `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
 
-The page has its own switches for sound and bright display. The keys of these two roles work them, and the hint or `Viewport.notice` says the same words as in a window.
+The page works its own switches for sound and bright display when a key of these two roles or a button of the interface asks for it.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
@@ -346,7 +347,7 @@ In the texture of a mesh with [`holes`](Look.md#holes) the pool first gives each
 
 From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the means described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
 
-A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look, the text mask and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
+A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
 
 [block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
 
@@ -418,9 +419,54 @@ A window has the focus when the system says that keys go to it: `wl_keyboard.ent
 
 The player goes on without a controller it cannot read. It prints the reason on standard error after its first look at the controllers, and once more when it ends if the reason is another one by then. A controller plugged in later is unreadable for a moment, until the system has set its permissions, so the player does not report that at once.
 
-### Heads-up display
+### The interface
 
-A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Otherwise [aion.player.hud](../pkg/player-hud/page.blood) draws the labels and the touch controls. The recording badge and the [label of a development build](Build.md#native-player) come from it in every game. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). `Pen` in the same package writes a line at an exact size for the [title bar](Vulkan.md#title-bar) of a Linux window. To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
+A game chooses [`aion.ui`](Ui.md) with one line in its package, `Dep { name: "aion.ui" }`. `aionios build` then puts [aion.player.ui](../pkg/player-ui/spoken.blood) around the player, with the letters and the [marks](Marks.md) it needs. Without the line [the program holds none of it](#a-game-without-the-interface).
+
+The player then holds one interface for each window or page. It hands over every press, draws what stands on the screen over the picture at the end of the last pass, and gives the game what the interface did not take. A game passes no input by hand. Its presenter says its screen:
+
+```blood
+impl aion.ui.Screen<Art, Order> for View {
+    fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
+        ui.at(.TopLeft) { mut ui => ui.panel() { mut ui => ui.text("${p.stars} / 14") } }
+        ui.at(.BottomRight) { mut ui => ui.button("Swap", .Swap) }
+        ui.window("Map", mut p.map) { mut ui => ui.picture(MAP) }
+    }
+}
+```
+
+Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` looks for `aion.ui.Screen<` in the sources of the game.
+
+`Order` is the command type of the game, the same that its bindings push.
+
+- **A button is a command.** What it orders joins the tick of its time, in order with the keys and controllers. A take holds it and plays it again. An order given while play is paused ends the pause and joins the next tick.
+- **What only the screen shows stays out.** An open window, a switch such as `mut p.shake`, the focus and a pause leave no byte in a take. Two runs with the same commands give the same take, whatever menus the player opened.
+- **The rest reaches the game as before**, in order of time: keys, repeated keys, pointers, text and controllers. While a window is open, the game hears a release for all that it held and nothing more. The keys of [the roles](#native-programs) work there too.
+
+The player says some things itself, below the words of the game in the code and over them in the picture:
+
+| Shows | When | In its place |
+| --- | --- | --- |
+| Resume, Restart, the next scene, the keys, sound, bright display and Quit | Play is paused | `ui.paused(title)` in `screen` |
+| Each control with its keys | The key of the role `Help`, or the button in the window above | `ui.help(title)` in `screen` |
+| A line at the bottom, such as `Sound off` | A setting changed, or a controller has to come to rest | |
+| The [label of a development build](Build.md#native-player) and `REC` | In a development window | |
+
+A button that a game cannot use is left out: the next scene and bright display need a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
+
+`Screen.font` hands over other letters, [packed](Glyphs.md#pack-the-letters-of-a-game) from a TrueType file. They have to hold ← ↑ → ↓, which name keys in the list of controls. Its default is [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Their [license](../pkg/player-fonts/fonts/UFL.txt) lies beside the font. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
+
+A game that lists `aion.ui` only for its [marks](Marks.md) answers `Screen.is_own` with true. The player then says nothing and hands all input to the bindings.
+
+A still or movie shows the words of the game and none of the player's. Its interface starts anew, so a window that was open in play is closed there.
+
+### A game without the interface
+
+A game that does not list `aion.ui` plays as before, and the player writes no word into the picture. [`Viewport`](Look.md#words-of-the-games-own) says what there is to say, and the game may draw it.
+
+- The keys of [the roles](#native-programs) work. `Pause` stops play and the same key goes on, `Help` stops it so that the game can show its keys, and a window or tab that loses the focus stops it too.
+- The page keeps the buttons above the picture, see [the page](WebPlayer.md#input).
+- A development build names itself on the page and in the title of its window, not in the picture.
 
 ### Sound
 
