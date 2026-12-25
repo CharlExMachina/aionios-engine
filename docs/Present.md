@@ -14,7 +14,7 @@
 - **On** asks for synchronized delivery. Metal takes the drawable from a display link. Wayland paces Mailbox by the compositor's frame callback, and FIFO the same way where Mailbox is missing. A missed refresh never adds an extra render.
 - **Browser managed** preserves the requested setting and reports the browser's control of presentation.
 
-[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings.adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. The files `quality`, `edges`, `loudness` and `keys` beside it hold the other choices of [the settings window](Ui.md#settings). Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
+[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings.adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. The files `quality`, `edges`, `sound`, `loudness` and `keys` beside it hold the other choices of [the settings window](Ui.md#settings). Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
 
 ## Timing
 
@@ -156,7 +156,7 @@ A backend records a path that provides the feature with `Capability.select` and 
 
 - `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. A repeat carries `text` like the first press. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty. With Control or Command it is empty. On Wayland it follows the keyboard's layout, [dead keys included](Vulkan.md#typed-text).
 - `Pointer` is the primary pointer in logical points from the top left of the content area, with a `PointerPhase`: `Down` (primary button pressed), `Drag` (moved while held) or `Up` (released).
-- `Wheel` is how far the wheel turned, in notches, positive toward the hand. A touchpad gives parts of a notch.
+- `Wheel` is how far the wheel turned, in notches, positive toward the hand. A touchpad gives parts of a notch: 100 points of a finger's way are one notch on macOS, as 100 pixels are in a browser.
 - `Focus(false)` tells the host to cancel active actions before it accepts new input.
 - `Fullscreen` is the user asking to enter or leave full screen with the shortcut of the platform. It is a request: the window changes only when the host asks for it.
 - `Quit` is the user or the system asking to close the window or end the application. The process keeps running until the host returns, so it can save first.
