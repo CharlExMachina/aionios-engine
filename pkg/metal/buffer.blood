@@ -3,6 +3,7 @@ namespace aion.metal
 @derive(Copy)
 struct Store {
     raw: aion.objc.Ref<MTLBuffer>
+    address: u64
     base: u64
     used: u64 = 0
     stale_from: u64 = 0
@@ -11,15 +12,17 @@ struct Store {
 
 pub linear struct Buffer<T> {
     priv now: Store
-    priv used: std.cell.Cell<u64>
-    priv computed: std.cell.Cell<bool>
+    priv marks: Marks
     priv spare: Vec<Store>
+    priv door: Door
     priv owner: u64
     priv count: u64
 }
 
 pub linear struct Indices {
     priv raw: aion.objc.Ref<MTLBuffer>
+    priv address: u64
+    priv door: Door
     priv owner: u64
     priv count: u32
     priv vertices: u32
@@ -27,6 +30,7 @@ pub linear struct Indices {
 
 pub linear struct IndexWriter {
     priv store: Store
+    priv door: Door
     priv count: u64
     priv vertices: u32
     priv written: u64
@@ -65,19 +69,20 @@ pub fn Gpu.write_indices(
 ) -> Indices needs { Live } fails { E, Error } {
     if count > 4294967295 { fail Error { text: "more than u32::MAX indices" } }
     if count == 0 { fail Error { text: "an index buffer holds at least one index" } }
-    let writer = IndexWriter { store: Store.allocate(gpu, sized(gpu, count, 4)?)?, count, vertices, written: 0 }
+    let writer = IndexWriter { store: Store.allocate(gpu, sized(gpu, count, 4)?)?, door: gpu.home.tenants.another(), count, vertices, written: 0 }
     errdefer writer.abandon()
     body(mut writer)?
     if writer.written != count {
         fail Error { text: "an index buffer of ${count} indices got ${writer.written}" }
     }
-    let IndexWriter { store, .. } = writer
-    Indices { raw: store.raw, owner: gpu.id, count: count.to_u32(), vertices }
+    let IndexWriter { store, door, .. } = writer
+    Indices { raw: store.raw, address: store.address, door, owner: gpu.id, count: count.to_u32(), vertices }
 }
 
 fn IndexWriter.abandon(move writer: IndexWriter) needs { Live } {
-    let IndexWriter { store, .. } = writer
-    Mtl.release(store.raw.any())
+    let IndexWriter { store, door, .. } = writer
+    door.leave(store.raw)
+    door.close()
 }
 
 pub fn IndexWriter.push(mut writer: IndexWriter, indices: [u32]) needs { Live } fails { Error } {
@@ -96,8 +101,9 @@ pub fn IndexWriter.push(mut writer: IndexWriter, indices: [u32]) needs { Live } 
 }
 
 pub fn Indices.release(move indices: Indices) needs { Live } {
-    let Indices { raw, .. } = indices
-    Mtl.release(raw.any())
+    let Indices { raw, door, .. } = indices
+    door.leave(raw)
+    door.close()
 }
 
 pub fn Buffer.count<T>(buffer: Buffer<T>) -> u64 { buffer.count }
@@ -125,14 +131,14 @@ fn Buffer.claim<T>(
     let start = first.saturating_mul(std.mem.size_of<T>())
     let end = written(start, bytes, buffer.bytes())?
     if bytes == 0 { return start }
-    if !gpu.is_done(buffer.used.get()) {
-        if buffer.computed.get() {
+    if !gpu.is_done(serial_of(buffer.marks.used.load(.Relaxed))) {
+        if buffer.marks.wrote.load(.Relaxed) != 0 {
             fail Error { text: "the GPU may still write this buffer: wait for its work first" }
         }
         buffer.rename(mut gpu, start, end)?
     }
     for store in mut buffer.spare { store = store.outdated(start, end) }
-    buffer.computed.set(false)
+    buffer.marks.wrote.store(0, .Relaxed)
     start
 }
 
@@ -145,7 +151,7 @@ pub fn Buffer.fill_from<T>(
     count: u64,
 ) needs { Live } fails { Error } {
     gpu.owns(source.owner)?
-    if source.computed.get() && !gpu.is_done(source.used.get()) {
+    if source.marks.wrote.load(.Relaxed) != 0 && !gpu.is_done(serial_of(source.marks.used.load(.Relaxed))) {
         fail Error { text: "the GPU may still write the copied buffer: wait for its work first" }
     }
     if from > source.count || count > source.count - from {
@@ -161,24 +167,25 @@ pub fn Buffer.read<T>(buffer: Buffer<T>, mut gpu: Gpu, at: u64, mut out: [u8]) n
     if at > buffer.bytes() || out.len() > buffer.bytes() - at {
         fail Error { text: "read of ${out.len()} bytes at ${at} runs past a ${buffer.bytes()} byte buffer" }
     }
-    if !gpu.is_done(buffer.used.get()) {
+    if !gpu.is_done(serial_of(buffer.marks.used.load(.Relaxed))) {
         fail Error { text: "the GPU may still use this buffer: wait for its work first" }
     }
     let _ = Mtl.get_bytes(mut out, buffer.now.base + at, out.len())
 }
 
 pub fn Buffer.release<T>(move buffer: Buffer<T>) needs { Live } {
-    let Buffer { now, spare, .. } = buffer
-    Mtl.release(now.raw.any())
-    for store in spare { Mtl.release(store.raw.any()) }
+    let Buffer { now, spare, door, .. } = buffer
+    door.leave(now.raw)
+    for store in spare { door.leave(store.raw) }
+    door.close()
 }
 
-fn Buffer.over<T>(gpu: Gpu, store: Store, count: u64) -> Buffer<T> {
+fn Buffer.over<T>(gpu: Gpu, store: Store, count: u64) -> Buffer<T> needs { Live } {
     Buffer<T> {
         now: store
-        used: std.cell.Cell.new(0)
-        computed: std.cell.Cell.new(false)
+        marks: Marks {}
         spare: []
+        door: gpu.home.tenants.another()
         owner: gpu.id
         count
     }
@@ -190,9 +197,9 @@ fn Buffer.rename<T>(mut buffer: Buffer<T>, mut gpu: Gpu, start: u64, end: u64) n
     if next.stale_from < before { next.catch_up(buffer.now, next.stale_from, before) }
     let after = std.num.max(end, next.stale_from)
     if after < next.stale_to { next.catch_up(buffer.now, after, next.stale_to) }
-    buffer.spare.push(Store { raw: buffer.now.raw, base: buffer.now.base, used: buffer.used.get() })
-    buffer.now = Store { raw: next.raw, base: next.base }
-    buffer.used.set(0)
+    buffer.spare.push(Store { raw: buffer.now.raw, address: buffer.now.address, base: buffer.now.base, used: serial_of(buffer.marks.used.load(.Relaxed)) })
+    buffer.now = Store { raw: next.raw, address: next.address, base: next.base }
+    buffer.marks.used.store(0, .Relaxed)
 }
 
 fn Buffer.idle_store<T>(mut buffer: Buffer<T>, mut gpu: Gpu) -> Store needs { Live } fails { Error } {
@@ -212,7 +219,9 @@ fn Store.allocate(gpu: Gpu, bytes: u64) -> Store needs { Live } fails { Error } 
     let .Some(raw) = Mtl.new_buffer(gpu.device.borrow(), bytes, SHARED) else {
         fail Error { text: "Metal could not allocate ${bytes} bytes", full: true }
     }
-    Store { raw, base: Mtl.contents(raw) }
+    errdefer Mtl.release(raw.any())
+    gpu.home.take(raw)?
+    Store { raw, address: Mtl.address(raw), base: Mtl.contents(raw) }
 }
 
 fn Store.outdated(store: Store, start: u64, end: u64) -> Store {
