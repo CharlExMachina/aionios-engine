@@ -259,7 +259,7 @@ The engine does not guess the material from the look. Roughness and colour are a
 
 ### What a room costs
 
-An answer is worked out ten times a second by a thread of its own, so the game does not wait for it. One answer on an M4 Pro, alone in its turn, the middle of 15 in each of two runs:
+A place is asked ten times a second. A worker can find the answers beside the game, with the same bits. One answer on an M4 Pro, alone in its turn, the middle of 15 in each of two runs:
 
 | Sounds | A room of 6 forms | A town of 2,401 forms |
 | --- | --- | --- |
@@ -278,7 +278,7 @@ In the mixer each traced sound here has 17 ways and all share one tail. The part
 | 8 | 0.24 % | 2.1 to 2.2 % | 0.02 ms | 0.16 ms |
 | 32 | 0.63 to 0.64 % | 6.0 % | 0.05 ms | 0.40 ms |
 
-One block of 48,000 took 2.5 ms. The mixer holds 4.6 MB with rooms and 3.6 MB with places alone. `aion.audio_measure traced price` prints all of this.
+One of the 48,000 traced blocks took 2.5 ms, the others 0.8 ms at most. The mixer holds 4.6 MB with rooms and 3.6 MB with places alone. `aion.audio_measure traced price` prints all of this.
 
 ### What a room does not do yet
 
