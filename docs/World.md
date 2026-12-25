@@ -586,7 +586,7 @@ Lamps that stand close together cost more, because each point is lit by many of 
 
 On the M4 Max a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 82 MiB of the Radeon's memory as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
 
-A game without glass, figures, flocks, holes or lamp shadows does not pay for them while it plays, and [its page and its program hold none of their code](WebPlayer.md#the-words). A game without [districts](#districts-that-stand-still) does not pay for them while it plays either, but its page holds 38 KB of their code, compressed.
+A game without glass, figures, flocks, holes, lamp shadows or [districts](#districts-that-stand-still) does not pay for them while it plays, and [its page and its program hold none of their code](WebPlayer.md#the-words).
 
 ## How right it is
 

@@ -12,9 +12,9 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,287 | 481 | 431 | 374 |
-| A game on `aion.world` with only a floor | 930 | 337 | 300 | 261 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 846 | 323 | 290 | 253 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,298 | 487 | 435 | 378 |
+| A game on `aion.world` with only a floor | 945 | 343 | 306 | 266 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 851 | 325 | 291 | 254 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports and the production or development build kind. It is built with `--release` for `wasm32-unknown-unknown`. The translated [shaders](Shaders.md) come to the finished module as [a section of their own](Wasm.md#texts-of-a-module).
 
@@ -43,6 +43,7 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 | Word | Without it the page leaves out | Code |
 | --- | --- | --- |
 | `influences` | [Figures](World.md#figures) and their clips | 16 KB |
+| `keep` and `kept` | [Districts that stand still](World.md#districts-that-stand-still) | 38 KB |
 | `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 10 KB |
 | `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | 4 KB |
 | `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | 5 KB |
@@ -51,7 +52,7 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 | `holes` | Holes | 1 KB |
 | `blur` | The blur of what is out of focus | 1 KB |
 
-[The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows and light through glass.
+[The marble](Game.md#play-a-sample) uses all of these but districts, figures, lamp shadows and light through glass.
 
 The sources are those of the game's own packages, those of every library that is not the engine's, and those of an engine package that itself uses `aion.world`. So the word is in reach whether a game lights a lamp in a struct, a closure, a trait, a service or a library from elsewhere. Blood reaches a field or a function only by its name and has no macros.
 
