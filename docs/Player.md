@@ -16,7 +16,7 @@ The assets of a stage are a plain scene, carry [the standard look](World.md) wit
 
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
-`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
+`Stage.assets` must show the same art for a scene each time. A finished game never hashes it. [The development player](#production-and-development) does so once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
 `Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and closes it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
 
@@ -115,7 +115,7 @@ A function that takes other parameters is refused with its file and line when th
 
 **On macOS a large crowd costs what its visible part costs.** From 100,000 models in a call on, the chip first finds the ones in view and then draws only those. It does so while fewer than 60 % of them are in view, because finding them costs more than it saves when most of them are. How many there are it counted itself in an earlier picture, and nothing waits for that count. The picture has the same bytes either way, and a game says nothing for it. The shaders for this are made when a call reaches 100,000 models for the first time, beside the game, and until they are ready the crowd is drawn whole. A game with smaller crowds never makes them. On an M4 Max, at 1920 by 1080 with one bird in seven in view, a million birds take 0.6 ms a picture, and drawing them all takes 2.1 ms. For 100,000 birds it is 0.11 ms and 0.23 ms.
 
-**In a smaller crowd, on Linux and in a browser every model costs the chip its corners, seen or not.** WebGL 2 cannot leave out the hidden ones without waiting for the chip. Draw fewer there, or let the function follow the camera: take the camera's position as numbers and wrap each place around it.
+**In a smaller crowd, on Linux and in a browser every model costs the chip its corners, seen or not.** Draw fewer there, or let the function follow the camera: take the camera's position as numbers and wrap each place around it.
 
 The function runs once for each corner of each model, and nothing keeps the places. A million birds of 24 corners on an M4 Max, at 1920 by 1080 with 4 samples and without a display to wait for:
 
@@ -168,10 +168,10 @@ let page = aion.player.Browser.new(move scenes, move stage, move play)
 | Page | `Browser` | `Studio` |
 | Native program | `aion.player.native.run` | `aion.player.studio.develop` |
 | Diary | `Silent<E>` keeps nothing | `Notes<E>` keeps events, markers and draws for a take |
-| Session record | none | up to the session's `record_limit` |
+| Recorder | none, so no tick is packed or hashed | [the digest of every tick](Session.md#recording) and a recording of up to 262,144 commands |
 | Take | `recording unavailable` | `Reel` |
 
-The diary is a type parameter of `Scenes`, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
+The diary is a type parameter of `Scenes`, and `Diary.records` says whether a run gets a recorder. `Silent` answers no, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
 
 ## Native programs
 
@@ -334,7 +334,9 @@ A smaller block goes back to the heap, and one small block that lives on keeps e
 
 Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shader of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
 
-A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
+A picture is a PNG, a JPEG or a WebP file, or plain pixels that the game painted, as `aion.scene.Texture.Plain`: rows from the top left, four bytes a pixel for red, green, blue and opacity. Do not pack such pixels into a file. The player would only unpack it again, and [the page](WebPlayer.md#a-page) would carry the packer.
+
+The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
 
 A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Other pictures are decoded whole, several at the same time.
 
@@ -350,7 +352,7 @@ In the texture of a mesh with [`holes`](Look.md#holes) the pool first gives each
 
 From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the means described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
 
-A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
+Plain pixels, a PNG or a lossless WebP file that no mesh names keep every bit, and so do the sheets of a look and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
 
 [block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
 
