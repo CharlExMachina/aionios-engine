@@ -1,0 +1,194 @@
+namespace aion.metal
+
+pub linear struct Maker {
+    priv device: aion.objc.Retained<MTLDevice>
+    priv compiler: aion.objc.Retained<MTL4Compiler>
+    priv door: Door
+    priv owner: u64
+}
+
+pub fn Maker.again(maker: Maker) -> Maker needs { Making } {
+    Maker { device: maker.device.borrow().retain(), compiler: maker.compiler.borrow().retain(), door: maker.door.another(), owner: maker.owner }
+}
+
+pub fn Maker.release(move maker: Maker) needs { Making } {
+    let Maker { device, compiler, door, .. } = maker
+    door.close()
+    compiler.release()
+    device.release()
+}
+
+fn Maker.owns(maker: Maker, owner: u64) fails { Error } { if owner != maker.owner { fail foreign() } }
+
+fn Maker.takes(maker: Maker, samples: u32) needs { Making } fails { Error } {
+    if !Foundry.draws_samples(maker.device.borrow(), samples.to_u64()) { fail Error { text: "this graphics chip does not draw $samples samples a pixel" } }
+}
+
+fn sheet(source: str, still: bool) -> aion.objc.Retained<Descriptor> needs { Making } {
+    let options = Foundry.new_descriptor(Foundry.compile_options_class())
+    defer options.release()
+    Foundry.set_math_mode(options.borrow(), RELAXED)
+    Foundry.set_language(options.borrow(), LANGUAGE)
+    if still { Foundry.set_invariance(options.borrow(), true) }
+    let msl = string(source)
+    defer msl.release()
+    let descriptor = Foundry.new_descriptor(Foundry.library_class())
+    Foundry.set_source(descriptor.borrow(), msl.borrow())
+    Foundry.set_options(descriptor.borrow(), options.borrow())
+    descriptor
+}
+
+pub fn Maker.library(maker: Maker, source: str, still: bool = false) -> Library needs { Making } fails { Error } {
+    let descriptor = sheet(source, still)
+    defer descriptor.release()
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Foundry.new_library(maker.compiler.borrow(), descriptor.borrow(), mut error) else {
+            fail Error { text: "MSL rejected: ${reason(error)}" }
+        }
+        Library { raw, owner: maker.owner }
+    }
+}
+
+pub fn Maker.render_pipeline(maker: Maker, recipe: Recipe) -> RenderPipeline needs { Making } fails { Error } {
+    maker.compile(recipe.corners(), recipe.library, maker.plan(recipe)?)?
+}
+
+fn Recipe.corners(recipe: Recipe) -> view Library from { recipe } { if recipe.vertices is .Some(other) { other } else { recipe.library } }
+
+fn Maker.plan(maker: Maker, recipe: Recipe) -> Plan needs { Making } fails { Error } {
+    maker.takes(recipe.samples)?
+    if !recipe.format.is_target() { fail not_a_target(recipe.format) }
+    let target = Target {
+        format: .Some(recipe.format)
+        width: 0
+        height: 0
+        samples: recipe.samples
+        depth: if recipe.depth is .Some(_) { .Some(.Depth32Float) } else { .None }
+        deep: recipe.deep
+    }
+    Plan {
+        target, vertex: recipe.vertex.clone(), fragment: recipe.fragment.clone(), blend: recipe.blend, depth: recipe.depth
+        cull_back: recipe.cull_back, covers: recipe.covers, streams: recipe.streams.to_vec()
+    }
+}
+
+pub fn Maker.cast_pipeline(maker: Maker, recipe: CastRecipe) -> RenderPipeline needs { Making } fails { Error } {
+    maker.compile(recipe.corners(), recipe.library, recipe.plan()?)?
+}
+
+fn CastRecipe.corners(recipe: CastRecipe) -> view Library from { recipe } { if recipe.vertices is .Some(other) { other } else { recipe.library } }
+
+fn CastRecipe.plan(recipe: CastRecipe) -> Plan fails { Error } {
+    if !recipe.format.is_depth() { fail Error { text: "${recipe.format.name()} is a color format, not a relief" } }
+    let target = Target { format: .None, width: 0, height: 0, samples: 1, depth: .Some(recipe.format) }
+    Plan {
+        target, vertex: recipe.vertex.clone(), fragment: recipe.fragment.clone(), blend: .None, depth: .Some(recipe.depth)
+        cull_back: recipe.cull_back, covers: false, streams: recipe.streams.to_vec()
+    }
+}
+
+fn Plan.descriptor(plan: Plan, vertices: Library, fragments: Library) -> aion.objc.Retained<Descriptor> needs { Making } {
+    let descriptor = Foundry.new_descriptor(Foundry.render_pipeline_class())
+    let d = descriptor.borrow()
+    let first = function(vertices, plan.vertex)
+    defer first.release()
+    Foundry.set_vertex_function(d, first.borrow())
+    if plan.fragment != "" {
+        let last = function(fragments, plan.fragment)
+        defer last.release()
+        Foundry.set_fragment_function(d, last.borrow())
+    }
+    Foundry.set_raster_samples(d, plan.target.samples.to_u64())
+    if plan.target.deep { Foundry.set_topology(d, TRIANGLES) }
+    reflect(d)
+    if plan.covers { Foundry.set_coverage(d, COVERING) }
+    if plan.target.format is .Some(format) {
+        aion.objc.pooled() {
+            let color = Foundry.attachment_at(Foundry.colors(d), 0)
+            Foundry.set_color_format(color, format.native())
+            if plan.covers { Foundry.set_write_mask(color, NO_CHANNEL) }
+            if plan.blend is .Some(kind) {
+                Foundry.set_blending(color, BLENDING)
+                let factors = kind.factors()
+                Foundry.set_source_rgb(color, factors[0])
+                Foundry.set_dest_rgb(color, factors[1])
+                Foundry.set_source_alpha(color, factors[2])
+                Foundry.set_dest_alpha(color, factors[3])
+                if kind == .Stain { Foundry.set_alpha_operation(color, GREATEST) }
+            }
+        }
+    }
+    descriptor
+}
+
+fn Maker.compile(maker: Maker, vertices: Library, fragments: Library, plan: Plan) -> RenderPipeline needs { Making } fails { Error } {
+    maker.owns(vertices.owner)?
+    maker.owns(fragments.owner)?
+    let descriptor = plan.descriptor(vertices, fragments)
+    defer descriptor.release()
+    let raw = aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Foundry.new_render_pipeline(maker.compiler.borrow(), descriptor.borrow(), .None, mut error) else {
+            fail Error { text: "pipeline ${plan.vertex}/${plan.fragment} rejected: ${reason(error)}" }
+        }
+        raw
+    }
+    maker.dress(raw, plan)?
+}
+
+fn Maker.dress(maker: Maker, move raw: aion.objc.Retained<MTLRenderPipelineState>, plan: Plan) -> RenderPipeline needs { Making } fails { Error } {
+    errdefer raw.release()
+    let depth_state = maker.depth_state(plan.depth, plan.blend == .Some(.Glass))?
+    errdefer depth_state.release()
+    let Plan { vertex, fragment, target, cull_back, streams, .. } = plan
+    aion.objc.pooled() {
+        let .Some(seen) = Foundry.render_reflection(raw.borrow()) else { fail Error { text: "Metal returned no pipeline reflection" } }
+        let corners = Stage.reflect(Foundry.vertex_bindings(seen), streams, "vertex function $vertex: ")?
+        let texels = if fragment == "" { Stage {} } else { Stage.reflect(Foundry.fragment_bindings(seen), [], "fragment function $fragment: ")? }
+        if corners.written | texels.written != 0 { fail Error { text: "pipeline $vertex/$fragment writes a buffer, which only a write pass does" } }
+        RenderPipeline { raw, depth_state, door: maker.door.another(), owner: maker.owner, target, cull_back, vertex: corners, fragment: texels }
+    }
+}
+
+fn Maker.depth_state(maker: Maker, rule: Option<DepthTest>, kept: bool) -> aion.objc.Retained<MTLDepthStencilState> needs {
+    Making,
+} fails { Error } {
+    let descriptor = Foundry.new_descriptor(Foundry.depth_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    if rule is .Some(depth) {
+        Foundry.set_compare(d, match depth { .Ignore | .Replace => ALWAYS, .Less => LESS, .LessEqual => LESS_EQUAL, .GreaterEqual => GREATER_EQUAL, .Equal => EQUAL })
+        Foundry.set_depth_write(d, !kept && depth != DepthTest.Ignore && depth != DepthTest.Equal)
+    }
+    let .Some(state) = Foundry.new_depth_state(maker.device.borrow(), d) else {
+        fail Error { text: "Metal refused a depth state" }
+    }
+    state
+}
+
+fn compiler_of(device: aion.objc.Ref<MTLDevice>) -> aion.objc.Retained<MTL4Compiler> needs { Making } fails { Error } {
+    let descriptor = Foundry.new_descriptor(Foundry.compiler_class())
+    defer descriptor.release()
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Foundry.new_compiler(device, descriptor.borrow(), mut error) else { fail Error { text: "Metal refused a compiler: ${reason(error)}" } }
+        raw
+    }
+}
+
+fn function(library: Library, name: str) -> aion.objc.Retained<Descriptor> needs { Making } {
+    let wanted = string(name)
+    defer wanted.release()
+    let descriptor = Foundry.new_descriptor(Foundry.function_class())
+    Foundry.set_name(descriptor.borrow(), wanted.borrow())
+    Foundry.set_library(descriptor.borrow(), library.raw.borrow())
+    descriptor
+}
+
+fn reflect(pipeline: aion.objc.Ref<Descriptor>) needs { Making } {
+    let options = Foundry.new_descriptor(Foundry.pipeline_options_class())
+    defer options.release()
+    Foundry.set_reflection(options.borrow(), REFLECT)
+    Foundry.set_options(pipeline, options.borrow())
+}

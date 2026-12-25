@@ -99,7 +99,7 @@ Gameplay identity includes the resolved scene, rules, tick frequency, seed and o
 
 The appearance of a scene with [a look](Look.md) covers every field of the look and of its meshes, except the rows that a game [pours](Look.md#pouring-a-large-stream) into a stream. A game whose poured rows can change puts them into the appearance bytes of its [stage](Player.md). A field that stands at its default leaves the appearance as it is, so an engine that gains a field keeps matching the takes that never set it. A field at another value is a mismatch.
 
-In a scene with [models that the chip moves](Player.md#models-that-the-chip-moves), the appearance also covers the name of each mover and how many numbers it takes.
+In a scene with [models that the chip moves](Player.md#models-that-the-chip-moves), the appearance also covers the name of each mover.
 
 ## Inspect the result
 

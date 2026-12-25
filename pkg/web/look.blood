@@ -1,6 +1,6 @@
 namespace aion.web
 
-struct Paint { pass: u64, brush: Brush, rows: Vec<u32>, art: Vec<Seen> }
+struct Paint { pass: u64, brush: Brush, recipe: Recipe, rows: Vec<u32>, art: Vec<Seen> }
 
 @derive(Copy)
 struct Front { paint: u64, faces: [u64; 3] }
@@ -11,6 +11,10 @@ struct Look {
     pictures: Vec<aion.scene.Picture>
     paints: Vec<Paint>
     front: Vec<Front>
+    fits: aion.scene.Fits
+    exact: Vec<[u64; 2]>
+    asked: Vec<aion.scene.Fit>
+    is_drawn: bool
     net: aion.wasm.Ref
     nets: Vec<u32>
     bends: bool
@@ -24,6 +28,7 @@ fn seen(from: aion.scene.From, pictures: [aion.scene.Picture]) -> Seen {
         .Picture(i) => if pictures[i.to_u64()].past { .Now(i) } else { .Picture(i) }
         .Past(i) => .Before(i)
         .Mesh => .Mesh
+        .Worn(i) => .Worn(i)
     }
 }
 
@@ -42,11 +47,11 @@ fn gives(paint: aion.scene.Paint) -> Vec<(u32, Give)> {
 
 fn sampled(passes: [aion.scene.Pass], picture: u32, samples: u32) -> u32 { if passes.any({ pass => pass.smooth && pass.depths == .Some(picture) }) { samples } else { 1 } }
 
-fn Paint.new(mut d: Desk, look: aion.scene.Look, passes: [aion.scene.Pass], paint: aion.scene.Paint) -> (Paint, Recipe) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Paint.new(mut d: Desk, look: aion.scene.Look, passes: [aion.scene.Pass], paint: aion.scene.Paint) -> Paint needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let pass = passes[paint.pass.to_u64()]
     let (pieces, many): (Vec<Piece>, Vec<str>) = ([], [])
     for art in paint.art {
-        let sort: Sort = if art.sampler is .Some(lens) { if lens.compares { .Relief } else { .Smooth } } else { .Exact }
+        let sort: Sort = if art.sampler is .Some(lens) { sorted(lens) } else { .Exact }
         if art.from is .Picture(i) && sampled(passes, i, d.easel.samples) > 1 {
             many.push(art.name.clone())
             sort = .Many
@@ -64,21 +69,24 @@ fn Paint.new(mut d: Desk, look: aion.scene.Look, passes: [aion.scene.Pass], pain
     let nearer: Rule = if pass.reversed { .GreaterEqual } else { .LessEqual }
     let into: Option<Grain> = if cast { .None } else { .Some(match pass.into { .Screen => .Light, .Overlay => .Color, .Picture(i) => native(look.pictures[i.to_u64()].format) }) }
     let art = [piece.from for piece in pieces]
+    let glass = paint.fill.is_glass()
+    let rule: Rule = if paint.fill == .Within { .Equal } else if paint.fill == .Wipe { .Always } else if paint.depth { nearer } else { .Always }
     let (recipe, brush) = d.brush(Recipe {
         vertex: paint.vertex_path()
         fragment: if paint.fragment.is_empty() { "aion.shaders.scene.depth_fragment" } else { "${paint.shaders}.${paint.fragment}" }
         into
-        blend: if paint.blend { .Premultiplied } else { .Off }
-        deep: if pass.depth { .Some(Deep { grain: if cast { .Relief } else { .Depth }, rule: if paint.fill == .Within { .Equal } else if paint.depth { nearer } else { .Always } }) } else { .None }
+        blend: if glass { .Glass } else if paint.fill == .Stain { .Stain } else if paint.blend { .Premultiplied } else { .Off }
+        deep: if pass.depth { .Some(Deep { grain: if cast { .Relief } else { .Depth }, rule, writes: paint.depth && paint.fill != .Within && !glass, clamps: pass.clamps }) } else { .None }
         samples: if pass.smooth { d.easel.samples } else { 1 }
-        cull: paint.cull_back
-        fill: paint.fill
+        cull: if paint.fill == .Far { .Front } else if paint.fill == .Near || paint.cull_back { .Back } else { .Neither }
+        cuts: paint.fill == .Cut
         still: paint.is_still()
         many
     }, move pieces, move slots, gives(paint))?
-    brush.works[0] = d.works.plan(recipe.clone())
-    brush.works[1] = d.works.plan(Recipe { cull: false, ..recipe.clone() })
-    (Paint { pass: paint.pass.to_u64(), brush, rows: [block.rows for block in paint.blocks], art }, recipe)
+    let works = d.works.pair(recipe)
+    brush.works[0] = works[0]
+    brush.works[1] = works[1]
+    Paint { pass: paint.pass.to_u64(), brush, recipe, rows: [block.rows for block in paint.blocks], art }
 }
 
 fn Desk.net(mut d: Desk, nets: [[u32]]) -> (aion.wasm.Ref, Vec<u32>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -113,15 +121,17 @@ fn Look.new(mut d: Desk, look: aion.scene.Look, textures: u64, numbers: [bool], 
     let (paints, front): (Vec<Paint>, Vec<Front>) = ([], [])
     let turning = Vec.filled(passes.len() + 1, false)
     for i in 0..look.paints.len() {
-        let (paint, recipe) = Paint.new(mut d, look, passes, look.paints[i])?
-        if look.paints[i].display.is_some() { front.push(Front { paint: i, faces: d.faces(recipe) }) }
+        let paint = Paint.new(mut d, look, passes, look.paints[i])?
+        if look.paints[i].display.is_some() { front.push(Front { paint: i, faces: d.faces(paint.recipe) }) }
         if look.turns(look.paints[i]) { turning[if look.paints[i].display.is_some() { passes.len() } else { paint.pass }] = true }
         paints.push(paint)
     }
     for i in 0..look.sheets.len() { d.sheet(look.sheets[i], look.sheets[i].texels is .Color(_) && !numbers[textures + i])? }
     d.lists.open(mut d.stock, look)?
     let (net, nets) = d.net(look.nets)?
-    Look { outline, passes, pictures: look.pictures.clone(), paints, front, net, nets, bends: look.paints.any({ paint => paint.body is .Some(aion.scene.Body { bends: .Some(_), .. }) }), turning }
+    let fits = aion.scene.Fits.new(look)
+    let exact: Vec<[u64; 2]> = [[0; 2] for _ in paints.len()..fits.seats()]
+    Look { outline, passes, pictures: look.pictures.clone(), paints, front, fits, exact, asked: [], is_drawn: false, net, nets, bends: look.paints.any({ paint => paint.body is .Some(aion.scene.Body { bends: .Some(_), .. }) }), turning }
 }
 
 fn Look.takes_turns(l: Look) -> bool { l.pictures.any({ picture => picture.past }) }
@@ -131,7 +141,7 @@ fn Look.key(l: Look, d: Desk, run: u64) -> u64 { if l.turning[run] && d.easel.si
 fn Look.is_overlaid(l: Look) -> bool { l.passes.any({ pass => pass.into is .Overlay }) }
 
 fn Look.is_read(l: Look, frame: aion.scene.Frame, picture: u32) -> bool {
-    frame.draws.any({ draw => l.paints[draw.paint.to_u64()].art.any({ from => from == .Picture(picture) }) })
+    frame.draws.any({ draw => l.paints[l.fits.paint(draw)].art.any({ from => from == .Picture(picture) }) })
 }
 
 fn Look.is_front(l: Look, pass: u64) -> bool { l.front.any({ front => l.paints[front.paint].pass == pass }) }
@@ -144,15 +154,42 @@ fn Look.past(l: Look, frame: aion.scene.Frame, pass: u64, first: u64) -> u64 {
 
 fn Way.front(w: Way) -> Grain { if w.lit { .Light } else if w.fxaa { w.show.codes() } else { w.show.grain() } }
 
-fn Look.wanted(l: Look, d: Desk, way: Way) -> Vec<u64> {
-    let wanted: Vec<u64> = []
-    for i in 0..l.paints.len() {
-        if l.is_front(l.paints[i].pass) { continue }
-        wanted.push(l.paints[i].brush.works[0])
-        if d.props.has_open() { wanted.push(l.paints[i].brush.works[1]) }
+fn Look.works(l: Look, seat: u64) -> [u64; 2] {
+    if seat >= l.paints.len() { return l.exact[seat - l.paints.len()] }
+    let works = l.paints[seat].brush.works
+    [works[0], works[1]]
+}
+
+fn Look.needs(l: Look, d: Desk, way: Way, seats: Vec<u64>) -> Vec<u64> {
+    let needs: Vec<u64> = []
+    for seat in seats {
+        if l.front.find({ front => front.paint == seat }) is .Some(front) { needs.push(front.faces[face(way.front())]) }
+        if l.is_front(l.paints[l.fits.owner(seat)].pass) { continue }
+        needs.push(l.works(seat)[0])
+        if d.props.has_open() { needs.push(l.works(seat)[1]) }
     }
-    for front in l.front { wanted.push(front.faces[face(way.front())]) }
-    wanted
+    needs
+}
+
+fn Look.wanted(l: Look, d: Desk, way: Way) -> Vec<u64> { l.needs(d, way, [seat for seat in 0..l.fits.seats() if l.fits.is_made(seat)]) }
+
+fn Look.ordered(l: Look, d: Desk, way: Way) -> Vec<u64> { l.needs(d, way, [fit.seat for fit in l.asked]) }
+
+fn Look.is_making(l: Look) -> bool { !l.asked.is_empty() }
+
+fn Look.ask(mut l: Look, mut d: Desk, frame: aion.scene.Frame) {
+    if l.is_drawn && l.is_making() { return }
+    let fits = if l.is_drawn { l.fits.later(frame) } else { l.fits.now(frame, false) }
+    for fit in fits {
+        if fit.seat < l.paints.len() { continue }
+        l.exact[fit.seat - l.paints.len()] = d.works.pair(Recipe { uses: fit.uses, ..l.paints[fit.paint].recipe.clone() })
+    }
+    l.asked.append_move(fits)
+}
+
+fn Look.wear(mut l: Look) {
+    l.fits.arrive(l.asked)
+    l.asked.clear()
 }
 
 fn Look.unroll(l: Look, mut d: Desk, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -177,10 +214,11 @@ fn Look.lay(l: Look, mut d: Desk, frame: aion.scene.Frame) needs { aion.wasm.Bro
 }
 
 fn Look.stroke(l: Look, mut d: Desk, frame: aion.scene.Frame, draw: aion.scene.Draw, faced: Option<u64>, signal: Signal) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let brush = l.paints[draw.paint.to_u64()].brush
-    let dress = Dress { signal }
+    let brush = l.paints[l.fits.paint(draw)].brush
+    let dress = Dress { signal, tile: if draw.tile is .Some(tile) { tiled(tile) } else { [0; 4] } }
     for k in 0..draw.blocks.count { dress.offsets[k] = d.ledger.places[frame.blocks[draw.blocks.start + k].to_u64()].0 }
-    let work = faced ?? brush.works[0]
+    let works = l.works(l.fits.seat(draw))
+    let work = faced ?? works[0]
     let (mesh, from, times) = match draw.part {
         .Loose { first, count } => return d.stroke(brush, work, dress, Stroke { pipeline: aion.wasm.NOTHING, first, count })?
         .Net { net, first, count } => return d.stroke(brush, work, dress, Stroke { pipeline: aion.wasm.NOTHING, indices: l.net, first: l.nets[net.to_u64()] + first, count })?
@@ -188,7 +226,7 @@ fn Look.stroke(l: Look, mut d: Desk, frame: aion.scene.Frame, draw: aion.scene.D
         .Dyed { .. } | .Poured { .. } => return
         .Many { mesh, places: span } | .Bent { mesh, figures: span } | .Played { mesh, chosen: span } => (mesh.to_u64(), span.start, span.count)
     }
-    d.stand(brush, if d.props.parts[mesh].open { brush.works[1] } else { work }, dress, mesh, .None, from, times)?
+    d.stand(brush, if d.props.parts[mesh].open { works[1] } else { work }, dress, mesh, .None, from, times)?
 }
 
 fn Look.suit(l: Look, pass: aion.scene.Pass, samples: u32) -> Suit {
@@ -213,7 +251,8 @@ fn Look.compose(l: Look, mut d: Desk, frame: aion.scene.Frame, way: Way, canvas:
             d.run(l.key(d, i), d.easel.blank(l, i)?, Suit { into: .None }, start)
         } else {
             for draw in frame.draws.view_of()[first..end] { l.stroke(mut d, frame, draw, .None, .Coded)? }
-            d.run(l.key(d, i), d.easel.paper(l, i, pass.depths is .Some(p) && l.is_read(frame, p))?, l.suit(pass, d.easel.samples), start)
+            let second = if pass.cover == .Kept { d.easel.is_drawn(pass.into) } else { pass.depths is .Some(p) && l.is_read(frame, p) }
+            d.run(l.key(d, i), d.easel.paper(l, i, second)?, l.suit(pass, d.easel.samples), start)
         }
         let .Picture(p) = pass.into else { continue }
         let plate = d.easel.now(p)
@@ -224,7 +263,7 @@ fn Look.compose(l: Look, mut d: Desk, frame: aion.scene.Frame, way: Way, canvas:
     let start = d.ledger.strokes.len()
     let signal = if way.lit { Signal.Light } else if way.fxaa { way.show.judged() } else { way.show.front() }
     for draw in frame.draws {
-        if l.front.find_index({ front => front.paint == draw.paint.to_u64() }) is .Some(at) { l.stroke(mut d, frame, draw, .Some(l.front[at].faces[face(way.front())]), signal)? }
+        if l.front.find_index({ front => front.paint == l.fits.paint(draw) }) is .Some(at) { l.stroke(mut d, frame, draw, .Some(l.front[at].faces[face(way.front())]), signal)? }
     }
     d.run(l.key(d, l.passes.len()), if way.lit { d.easel.light.clean } else if way.fxaa { d.easel.codes.clean } else { canvas }, Suit { into: .Some(way.front()) }, start)
 }

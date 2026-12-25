@@ -5,13 +5,14 @@ enum Depth {
     Absent
     Attached
     Tested(aion.vk.CompareOp)
-    Matched
+    Kept(aion.vk.CompareOp)
 }
 
 @derive(Copy, Eq)
 enum Cull {
     Neither
     Back
+    Front
     Asked
 }
 
@@ -20,12 +21,35 @@ enum Blend {
     Off
     Normal
     Premultiplied
+    Glass
+    Grey
+    Stain
+}
+
+fn Blend.factors(b: Blend) -> [aion.vk.BlendFactor; 4] {
+    let (none, one, own, rest) = (aion.vk.BlendFactor.ZERO, aion.vk.BlendFactor.ONE, aion.vk.BlendFactor.SRC_ALPHA, aion.vk.BlendFactor.ONE_MINUS_SRC_ALPHA)
+    match b {
+        .Off | .Normal => [own, rest, one, rest]
+        .Premultiplied => [one, rest, one, rest]
+        .Glass => [one, aion.vk.BlendFactor.SRC1_COLOR, none, one]
+        .Grey => [one, rest, none, one]
+        .Stain => [none, aion.vk.BlendFactor.SRC_COLOR, one, one]
+    }
+}
+
+fn Cull.mode(c: Cull) -> aion.vk.CullModeFlags {
+    match c {
+        .Back => aion.vk.CullModeFlags.BACK
+        .Front => aion.vk.CullModeFlags.FRONT
+        .Neither | .Asked => aion.vk.CullModeFlags.NONE
+    }
 }
 
 struct Raster {
     inputs: Vec<aion.vk.VertexInputBindingDescription>
     attributes: Vec<aion.vk.VertexInputAttributeDescription>
     constants: Vec<f32>
+    uses: u32 = aion.scene.EVERYTHING
     topology: aion.vk.PrimitiveTopology
     depth: Depth
     blend: Blend
@@ -33,6 +57,7 @@ struct Raster {
     format: aion.vk.Format
     cull: Cull = .Neither
     covers: bool = false
+    clamps: bool = false
 }
 
 struct Recipe {
@@ -122,7 +147,7 @@ fn Recipe.compile(recipe: Recipe, device: aion.vk.Device) -> aion.vk.Pipeline ne
             stage: aion.vk.ShaderStageFlags.FRAGMENT
             module: fragment
             name: entry
-            specialization_info: specialize(raster.constants, mut stack)
+            specialization_info: specialize(raster, mut stack)
         },
     ][0..if bare { 1 } else { 2 }]
     let vertex_input = aion.vk.PipelineVertexInputStateCreateInfo.place([aion.vk.PipelineVertexInputStateCreateInfo {
@@ -138,8 +163,9 @@ fn Recipe.compile(recipe: Recipe, device: aion.vk.Device) -> aion.vk.Pipeline ne
         [aion.vk.PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 }], mut stack,
     )
     let rasterization = aion.vk.PipelineRasterizationStateCreateInfo.place([aion.vk.PipelineRasterizationStateCreateInfo {
+        depth_clamp_enable: if raster.clamps { ON } else { 0 }
         polygon_mode: aion.vk.PolygonMode.FILL
-        cull_mode: if raster.cull == .Back { aion.vk.CullModeFlags.BACK } else { aion.vk.CullModeFlags.NONE }
+        cull_mode: raster.cull.mode()
         front_face: aion.vk.FrontFace.COUNTER_CLOCKWISE
         line_width: 1.0
     }], mut stack)
@@ -147,14 +173,15 @@ fn Recipe.compile(recipe: Recipe, device: aion.vk.Device) -> aion.vk.Pipeline ne
         [aion.vk.PipelineMultisampleStateCreateInfo { rasterization_samples: raster.samples, alpha_to_coverage_enable: if raster.covers { ON } else { 0 } }], mut stack,
     )
     let depth = aion.vk.PipelineDepthStencilStateCreateInfo.place([raster.depth.state()], mut stack)
+    let factors = raster.blend.factors()
     let target = aion.vk.PipelineColorBlendAttachmentState.place([aion.vk.PipelineColorBlendAttachmentState {
         blend_enable: if raster.blend is .Off { 0 } else { ON }
-        src_color_blend_factor: if raster.blend is .Premultiplied { aion.vk.BlendFactor.ONE } else { aion.vk.BlendFactor.SRC_ALPHA }
-        dst_color_blend_factor: aion.vk.BlendFactor.ONE_MINUS_SRC_ALPHA
+        src_color_blend_factor: factors[0]
+        dst_color_blend_factor: factors[1]
         color_blend_op: aion.vk.BlendOp.ADD
-        src_alpha_blend_factor: aion.vk.BlendFactor.ONE
-        dst_alpha_blend_factor: aion.vk.BlendFactor.ONE_MINUS_SRC_ALPHA
-        alpha_blend_op: aion.vk.BlendOp.ADD
+        src_alpha_blend_factor: factors[2]
+        dst_alpha_blend_factor: factors[3]
+        alpha_blend_op: if raster.blend is .Stain { aion.vk.BlendOp.MAX } else { aion.vk.BlendOp.ADD }
         color_write_mask: if raster.covers { aion.vk.ColorComponentFlags {} } else { EVERY_CHANNEL }
     }], mut stack)
     let blend = aion.vk.PipelineColorBlendStateCreateInfo.place(
@@ -202,21 +229,24 @@ fn Depth.state(depth: Depth) -> aion.vk.PipelineDepthStencilStateCreateInfo {
             depth_write_enable: ON
             depth_compare_op: rule
         },
-        .Matched => aion.vk.PipelineDepthStencilStateCreateInfo { depth_test_enable: ON, depth_compare_op: aion.vk.CompareOp.EQUAL },
+        .Kept(rule) => aion.vk.PipelineDepthStencilStateCreateInfo { depth_test_enable: ON, depth_compare_op: rule },
         _ => aion.vk.PipelineDepthStencilStateCreateInfo {},
     }
 }
 
-fn specialize(values: [f32], mut stack: aion.vk.Stack) -> aion.vk.SpecializationInfo.Ref needs { Live } {
-    if values.len == 0 { return aion.vk.SpecializationInfo.Ref {} }
-    let entries: Vec<aion.vk.SpecializationMapEntry> = []
-    for i in 0..values.len.to_u32() {
-        entries.push(aion.vk.SpecializationMapEntry { constant_id: i, offset: i * 4, size: 4 })
+fn specialize(raster: Raster, mut stack: aion.vk.Stack) -> aion.vk.SpecializationInfo.Ref needs { Live } {
+    let words = [value.to_bits() for value in raster.constants]
+    let entries = [aion.vk.SpecializationMapEntry { constant_id: i, offset: i * 4, size: 4 } for i in 0..words.len().to_u32()]
+    for part in 0u32..32 {
+        if raster.uses >> part & 1 == 1 { continue }
+        entries.push(aion.vk.SpecializationMapEntry { constant_id: aion.shade.FIRST_USE + part, offset: words.len().to_u32() * 4, size: 4 })
+        words.push(0)
     }
+    if entries.is_empty() { return aion.vk.SpecializationInfo.Ref {} }
     aion.vk.SpecializationInfo.place([aion.vk.SpecializationInfo {
         map_entry_count: entries.len().to_u32()
         map_entries: aion.vk.SpecializationMapEntry.place(entries, mut stack)
-        data_size: values.len * 4
-        data: stack.floats(values)
+        data_size: words.len() * 4
+        data: stack.words(words)
     }], mut stack)
 }
