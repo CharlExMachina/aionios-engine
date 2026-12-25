@@ -13,26 +13,52 @@ fn address(on: aion.scene.Heard) -> u64 {
 
 fn addressed(word: u64) -> aion.scene.Heard { if word < GROUP { .Voice { id: word.to_u32() } } else { .Group { id: (word - GROUP).to_u8() } } }
 
+fn bits(all: aion.scene.Point) -> [u64; 3] { [all.x.to_bits().to_u64(), all.y.to_bits().to_u64(), all.z.to_bits().to_u64()] }
+
+fn moved(act: u64, voice: u32, to: aion.scene.Point) -> [u64; 7] {
+    let all = bits(to);
+    [act, voice.to_u64(), all[0], all[1], all[2], 0, 0]
+}
+
 fn line(order: aion.scene.Order, from: u64) -> [u64; 7] {
     match order {
-        .Play { voice, group, volume, pitch, loops, .. } => [0, voice.to_u64(), group.to_u64(), volume.to_bits(), pitch.to_bits(), flag(loops), from],
+        .Play { voice, group, volume, pitch, loops, spot, .. } => [0, voice.to_u64(), group.to_u64(), volume.to_bits(), pitch.to_bits(), flag(loops) + 2 * flag(spot.is_some()), from],
         .Turn { on, dial, to, ms } => [1, address(on), flag(dial is .Pitch), to.to_bits(), ms, 0, 0],
         .Hold { on, held } => [2, address(on), flag(held), 0, 0, 0, 0],
         .Stop { on, ms } => [3, address(on), ms, 0, 0, 0, 0],
         .Rest { group, rests } => [4, group.to_u64(), flag(rests), 0, 0, 0, 0],
-        .Tune { heard, ceiling, release } => [5, heard.to_u64(), ceiling.to_bits(), release.to_bits(), 0, 0, 0],
+        .Tune { heard, ceiling, release, doppler } => [5, heard.to_u64(), ceiling.to_bits(), release.to_bits(), doppler.to_bits(), 0, 0],
+        .Move { voice, to } => moved(6, voice, to),
+        .Aim { voice, toward } => moved(7, voice, toward),
+        .Hear { .. } => [8, 0, 0, 0, 0, 0, 0],
     }
 }
 
 fn put(mut out: std.bytes.Bytes, words: [u64]) { for word in words { out.push_u64_le(word) } }
 
+fn put_ear(mut out: std.bytes.Bytes, ear: aion.scene.Ear) {
+    for all in [ear.at, ear.ahead, ear.up, aion.scene.Point { x: ear.metre }] { put(mut out, bits(all)) }
+}
+
+fn put_spot(mut out: std.bytes.Bytes, spot: aion.scene.Spot) {
+    let aion.scene.Spot { at, near, fall, size, beam } = spot
+    let (kind, far, steep) = match fall { .Inverse { steep } => (0u64, 0.0f32, steep), .Linear { far, steep } => (1u64, far, steep), .Exponential { steep } => (2u64, 0.0f32, steep) }
+    let aion.scene.Beam { toward, inner, outer, outside } = beam ?? aion.scene.Beam { toward: aion.scene.Point {}, inner: 0.0, outer: 0.0, outside: 0.0 }
+    put(mut out, [kind, flag(beam.is_some())])
+    for all in [at, aion.scene.Point { x: near, y: far, z: steep }, toward, aion.scene.Point { x: inner, y: outer, z: outside }, aion.scene.Point { x: size }] { put(mut out, bits(all)) }
+}
+
 fn write(ask: aion.web.Ask) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let rest: u64 = match ask.moment.rest { .Plays => 0, .Paused => 1, .Away => 2 }
-    put(mut out, [flag(ask.leaves), flag(ask.moment.anew), rest, flag(ask.moment.muted)])
+    put(mut out, [flag(ask.leaves), flag(ask.moment.anew), rest, flag(ask.moment.muted), flag(ask.moment.ear.is_some())])
+    if ask.moment.ear is .Some(ear) { put_ear(mut out, ear) }
     for cued in ask.orders {
         put(mut out, line(cued.order, cued.from))
-        let .Play { noise, .. } = cued.order else { continue }
+        put(mut out, [cued.at])
+        if cued.order is .Hear { ear } { put_ear(mut out, ear) }
+        let .Play { noise, spot, .. } = cued.order else { continue }
+        if spot is .Some(spot) { put_spot(mut out, spot) }
         match noise {
             .File { name } => {
                 put(mut out, [NAME, name.len()])
@@ -48,6 +74,30 @@ fn write(ask: aion.web.Ask) -> Vec<u8> {
 }
 
 fn word(mut from: std.bytes.Reader) -> u64 fails { Unread } { from.u64_le() ?? fail Unread {} }
+
+fn point(x: u64, y: u64, z: u64) -> aion.scene.Point {
+    let part = std.u32.MAX.to_u64()
+    aion.scene.Point { x: std.f32.from_bits((x & part).to_u32()), y: std.f32.from_bits((y & part).to_u32()), z: std.f32.from_bits((z & part).to_u32()) }
+}
+
+fn three(mut from: std.bytes.Reader) -> aion.scene.Point fails { Unread } { point(word(mut from)?, word(mut from)?, word(mut from)?) }
+
+fn ear(mut from: std.bytes.Reader) -> aion.scene.Ear fails { Unread } {
+    aion.scene.Ear { at: three(mut from)?, ahead: three(mut from)?, up: three(mut from)?, metre: three(mut from)?.x }
+}
+
+fn spot(mut from: std.bytes.Reader) -> aion.scene.Spot fails { Unread } {
+    let (kind, aimed) = (word(mut from)?, word(mut from)? == 1)
+    let (at, falls, toward, cone, size) = (three(mut from)?, three(mut from)?, three(mut from)?, three(mut from)?, three(mut from)?)
+    let steep = falls.z
+    aion.scene.Spot {
+        at
+        near: falls.x
+        fall: match kind { 0 => .Inverse { steep }, 1 => .Linear { far: falls.y, steep }, _ => .Exponential { steep } }
+        size: size.x
+        beam: if aimed { .Some(aion.scene.Beam { toward, inner: cone.x, outer: cone.y, outside: cone.z }) } else { .None }
+    }
+}
 
 fn noise(mut from: std.bytes.Reader) -> aion.scene.Noise fails { Unread } {
     let count = word(mut from)?
@@ -68,28 +118,37 @@ fn noise(mut from: std.bytes.Reader) -> aion.scene.Noise fails { Unread } {
     .Tones { all }
 }
 
-fn order(mut from: std.bytes.Reader) -> (aion.scene.Order, u64) fails { Unread } {
+fn order(mut from: std.bytes.Reader) -> (aion.scene.Order, u64, u64) fails { Unread } {
     let (act, on, a, b, c, d, start) = (word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?, word(mut from)?)
+    let at = word(mut from)?
+    let to = point(a, b, c)
     let order: aion.scene.Order = match act {
-        0 => .Play { voice: on.to_u32(), noise: noise(mut from)?, group: a.to_u8(), volume: std.f64.from_bits(b), pitch: std.f64.from_bits(c), loops: d == 1 },
+        0 => {
+            let spot: Option<aion.scene.Spot> = if d >= 2 { .Some(spot(mut from)?) } else { .None };
+            .Play { voice: on.to_u32(), noise: noise(mut from)?, group: a.to_u8(), volume: std.f64.from_bits(b), pitch: std.f64.from_bits(c), loops: d % 2 == 1, spot }
+        }
         1 => .Turn { on: addressed(on), dial: if a == 1 { .Pitch } else { .Volume }, to: std.f64.from_bits(b), ms: c },
         2 => .Hold { on: addressed(on), held: a == 1 },
         3 => .Stop { on: addressed(on), ms: a },
         4 => .Rest { group: on.to_u8(), rests: a == 1 },
-        _ => .Tune { heard: on.to_u32(), ceiling: std.f64.from_bits(a), release: std.f64.from_bits(b) },
+        5 => .Tune { heard: on.to_u32(), ceiling: std.f64.from_bits(a), release: std.f64.from_bits(b), doppler: std.f64.from_bits(c) },
+        6 => .Move { voice: on.to_u32(), to },
+        7 => .Aim { voice: on.to_u32(), toward: to },
+        _ => .Hear { ear: ear(mut from)? },
     }
-    (order, start)
+    (order, start, at)
 }
 
-fn read(mut studio: aion.audio.Studio, letter: [u8]) fails { Unread } {
+fn read<A: aion.audio.Around + std.Storable>(mut studio: aion.audio.Studio<A>, letter: [u8]) fails { Unread } {
     let from = std.bytes.Reader.new(letter)
     if word(mut from)? == 1 { studio.leave() }
     if word(mut from)? == 1 { studio.clear() }
     let rest: aion.scene.Rest = match word(mut from)? { 0 => .Plays, 1 => .Paused, _ => .Away }
     let muted = word(mut from)? == 1
+    if word(mut from)? == 1 { studio.hear(ear(mut from)?) }
     while !from.is_empty() {
-        let (order, start) = order(mut from)?
-        studio.obey(order, start)
+        let (order, start, at) = order(mut from)?
+        studio.obey(order, start, at)
     }
     studio.rest(rest)
     studio.mute(muted)
