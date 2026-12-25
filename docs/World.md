@@ -197,6 +197,26 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
 | `light` | `.World` takes the light of the place. `.Flat` shows the painted colour as it is, without light or shade. `.Own(0.8)` lights it by 0.8 with a light that comes with the camera, so a face stays readable in a dark street, and by 0.2 with the light of the place | `.World` |
 
+Brick, bark and scratched steel need more than one number for the whole form. A second picture from the stock says it for each place:
+
+```blood
+form.surface = .Some(aion.world.Surface { picture: BRICK_RELIEF, deep: 0.03 })
+```
+
+| In the second picture | Says |
+| --- | --- |
+| Red | How high the place is. Light, shade and mirrors follow the slopes. The outline of the form and its shadow stay as they are |
+| Green | How rough, as `rough` says it |
+| Blue | How much metal, as `metal` says it |
+
+| `Surface` | Says | Without a word |
+| --- | --- | --- |
+| `picture` | Which picture of the stock | |
+| `deep` | How far the lowest place lies below the highest, as a share of the width of the picture where it lies on the form. 0.02 is plaster, 0.1 is a wall of rough stones. It holds at every size of the model. At 0 the form is even and pays nothing for the red | 0.02 |
+| `rough`, `metal` | What the green and the blue are multiplied by, so one picture serves wet and dry stone | 1 |
+
+The second picture lies on the form like the first one, and `rough` and `metal` of a `Stuff` say nothing there. `glow` and `light` do. Save it as PNG: the losses of JPEG and WebP show as small steps in the light. The card holds a PNG here as it is, 4 bytes for each texel and a third more for its smaller copies, so one of 2,048 by 2,048 takes 21 MiB. It works with a [style](#style), with `holes`, on a figure and with [a shader of your own](#a-shader-of-your-own). A form without a second picture pays nothing for it, and [this](#what-you-can-turn-off) is what the others pay.
+
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
 
 A leaf, a wire fence or hair can be a flat form with its outline in the picture:
@@ -297,7 +317,7 @@ pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> si
 }
 ```
 
-`skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 22 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`.
+`skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 22 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`. On a form with a [second picture](#forms) `p.leaning` is the normal with the slopes, and `p.made` holds the height, the roughness and the metal of the place. `aion.world.light.of_stuff(p, room.stuff.kinds[v.kind])` makes the material that the world would take.
 
 ## Figures
 
@@ -455,6 +475,7 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | `glow` | `style.glow = 0.0` | 0.09 ms | 0.03 ms, 5 MiB | Bright things end at their edge |
 | `blur` | `style.blur = 0.0`, as it is without a word | 0.21 ms | 0.08 ms, 15 MiB | All is sharp |
 | Haze | `style.fog = 0.0` | | 0.01 ms | Clear air as far as the eye reaches |
+| [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
 | The light of the sky | `style.shade` and `style.sunlight` at full opacity | | 0.03 ms | Two painted tones |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 
