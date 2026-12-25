@@ -35,6 +35,10 @@ The script starts the worker while it still loads the module, because a worker n
 
 `run('twin', module, topic, given)` starts the game's own module a second time in the worker. `ASIDE.module` is the compiled module, so the browser compiles nothing again. This twin has a memory of its own and gets one event with that topic. Its value is a record: `given` holds the bytes of the blob that the page sent, and `made` is an empty list. The module puts a blob into `made` for each result, and the page gets them as a list of buffers, which move from one side to the other without a copy. The two share no memory, so a site needs no special headers. The page's own thread never runs a twin: where the browser refuses a worker, the promise fails with the reason. It also fails when the twin has no memory left or stops with [a trap](#traps).
 
+## Texts of a module
+
+A module can bring texts that its code never holds. They are in a custom section with the name `texts`, which every browser and every tool skips. It is one record of JSON: `parts` is a list of texts, and `plan` gives each name the numbers of its parts. `ASIDE.text(name)` joins the parts, or gives nothing when the plan has no such name. The section is read when the first text is asked for. A tool can write it after the compiler has finished. The [web packager](../pkg/game-build/site.blood) does so with the shaders of a page, so other shaders need no other compile, and the module's memory holds only the text that it works on.
+
 ## Exports
 
 | Export | Meaning |

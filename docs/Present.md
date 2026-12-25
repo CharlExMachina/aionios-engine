@@ -86,11 +86,11 @@ F10 turns HDR off and on again while a game runs, in a native window and in the 
 
 ## Picture quality
 
-F6 steps the picture quality through Automatic, High, Medium and Low in a native window, and the page has the same choice in [its settings](WebPlayer.md#fewer-effects-on-a-slow-chip). A notice in the picture names the step. It works at once: the next frame has the new [`Viewport.tier`](Look.md#rules-for-the-shaders) and `Viewport.full` set. Automatic is High on macOS and Linux.
+F6 steps the picture quality through Automatic, High, Medium and Low in a native window, and the page has the same choice in [its settings](WebPlayer.md#fewer-effects-on-a-slow-chip). A notice in the picture names the step. It works at once: the next frame has the new [`Frame.tier`](Look.md#rules-for-the-shaders) and `Viewport.full` set. Automatic is High on macOS and Linux.
 
 [aion.settings](../pkg/settings/settings.blood) keeps the choice for each game in the file `quality`, beside `vsync`. `Windows.kept` and `Windows.keep` read and write such a word by its name. Stills and movies are always High.
 
-A game writes nothing for it, and [the report](#capability-reports) names the choice as `FullEffects`. In a game whose look does not say `tiers` nothing would change, so F6 is an ordinary key there.
+A game writes nothing for it, and [the report](#capability-reports) names the choice as `FullEffects`. The choice is there while the game asks for `Frame.tier` when it draws. In any other game nothing would change, so F6 is an ordinary key there.
 
 ## Antialiasing
 

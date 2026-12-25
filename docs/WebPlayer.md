@@ -16,11 +16,27 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 | A game on `aion.world` with only a floor | 1,148 | 387 | 333 | 289 |
 | [Sample](../pkg/game-sample/sample.blood), a plain scene | 813 | 303 | 271 | 238 |
 
-[aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
+[aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports and the production or development build kind. It is built with `--release` for `wasm32-unknown-unknown`. The translated [shaders](Shaders.md) come to the finished module as [a section of their own](Wasm.md#texts-of-a-module).
 
 The site is made beside its destination: `index.html`, `style.css`, `player.mjs`, `game.wasm` and the project's files, each under its last name. The page's head asks for the module and the game's `files` at once, so they load side by side. [The checker](Check.md) reads the module's imports and exports, looks for development strings and looks for comments. It also refuses a site whose page or script lacks [the fatal path](Fatal.md#guard). Only a site that passes is put in place, and it is exchanged with the old one in one step, so a visitor never sees half a site. A folder that holds anything the packager did not write, or another game's site, is refused and left alone.
 
 The package's `open` makes the stage and the player, and `aion.web.open` takes them with the game's [wishes](Game.md#wishes-and-answers). The player may be linear, so it can own files. The engine gives it back whenever the page ends: a frame that failed, a scene that refused to open, a browser that lost what the page needs.
+
+### The shaders that a page holds
+
+A shipped page holds the shaders that its game can draw with, and no others. A game says nothing for it. The build finds out from three things:
+
+- **What the scenes show.** [The program that compares a look with its shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
+- **What the game's code writes.** No scene shows whether a game will light a lamp later. Such a paint names the words that wake it with `wakes`, as the lamplight of [aion.world](World.md) does with `lamp`, which stands for `World.lamp`. The build looks for the word after a dot, as in `world.lamp(at, color, reach)` or `world.blur = 0.5`, in every source of the packages that the game reaches and that are not the engine's. Blood reaches a field or a method only through a dot and its name, and it has no reflection and no macros, so no struct, closure, trait or helper can hide the word. Spaces, line ends and comments between the two and a name written as `r#lamp` count too. When no source has one of its words, the shaders of the paint stay out. A word in a comment, a word that is only read or the same word of another type counts as well, which costs less than 1 KB and never a picture.
+- **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
+
+What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. The page makes no pipeline for a paint that it does not hold. A page made with `--dev` holds every shader, because its game changes all the time.
+
+A game that lists no `aion.world` and names no `look.shaders` in its `aionios.json` has no look, and its page holds no code for looks either. The build knows this before the compiler starts, so it provides `aion.web.Looks.Bare` to the page in the place of `aion.web.Looks.Worn`. If a scene of such a game shows a look all the same, the page says what to list.
+
+The compiler works while the build finds this out. The shaders are written into the finished module after both, so the list is always the one of this build and no list compiles anything again.
+
+[words.blood](../pkg/game-build/words.blood) finds the words and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. An engine function that lights a lamp for a game is a word of its own, so it belongs in the `wakes` of the paint too.
 
 ## A page
 
@@ -82,9 +98,9 @@ A page draws with WebGPU on a graphics chip. There is no second way. A page that
 
 ## Fewer effects on a slow chip
 
-The page says how many effects it asks for. The game gets the answer in `Viewport.tier` with every frame, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
+The page says how many effects it asks for. The game gets the answer from `Frame.tier` when it draws, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
 
-| `Viewport.tier` | The player reads | Chosen by itself | Pixels drawn at most |
+| `Frame.tier` | The player reads | Chosen by itself | Pixels drawn at most |
 | --- | --- | --- | --- |
 | `Full` | High | On a computer | 8,400,000 |
 | `Light` | Medium | On a phone or a tablet, known by its main pointer: the page asks for `(pointer: coarse)` | 2,100,000 |
@@ -92,7 +108,7 @@ The page says how many effects it asks for. The game gets the answer in `Viewpor
 
 Only facts decide. The page measures no speed, so the same device always gets the same picture.
 
-The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there when the look says that it reads the tier, with `Look.tiers`, as [the standard look](World.md) does. With any other game it would change nothing, so it is hidden.
+The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there from the first picture for which the game asks for the tier, as [the standard look](World.md) does, or whose shaders have [a simple way](Shaders.md#a-simple-way-for-a-slow-chip). With any other game it would change nothing, so it is hidden.
 
 A choice works at once: the page loads the scene again, and the game plays on from where it was once two pictures have been drawn. So a slow first picture is no pause, and the same holds for a scene that brings other art. The browser keeps it for each site and `appId`, like the VSync choice.
 
