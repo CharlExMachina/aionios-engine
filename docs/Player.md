@@ -130,17 +130,16 @@ A scene with a [look](Look.md) takes no `movers`, because its models have paints
 
 ### Hidden back faces
 
-A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
+Most shapes are closed: nobody can see their inside, and drawing it costs time. So a scene without a look skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
 
-A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
+A front lists its corners counter-clockwise as the picture shows them. A mesh says nothing for it, unless its backs can be seen:
 
-- A closed mesh, such as a stone or a house, needs no word. Its picture stays the same to the last bit, as long as the camera is not inside it.
-- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
-- A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
+- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open: true` and keeps both sides.
+- A mesh that a matrix or a joint mirrors says `open: true` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
 
-The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it.
+A mesh is closed when each edge of a triangle meets the same edge of another one that runs the other way. Corners at the same place count as one, whatever their normals and colours. [`aionios build`](Look.md#when-a-look-does-not-fit) looks at every mesh that does not say `open`, and stops with the scene, the number of the mesh and the place of the first gap. No game looks for gaps while it runs.
 
-[A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
+[A look](Look.md) says for each paint whether it skips backs, with `Paint.cull_back`, and `open` on a mesh means the same there.
 
 ## Scenes and runs
 
