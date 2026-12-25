@@ -98,7 +98,7 @@ pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place 
 ```
 
 1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look.
-2. `assets` names the function and says how many numbers it takes: `movers: [aion.scene.Mover { name: "yard.shaders.fall_place", numbers: 2 }]`.
+2. `assets` names the function: `movers: ["yard.shaders.fall_place"]`.
 3. `frame` draws with it. `FLAKE` is the mesh and `FALL` the mover, each by its position in the assets:
 
 ```blood
@@ -107,7 +107,7 @@ out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 
 [aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
 
-A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count than its scene says is refused when it is drawn.
+A function that takes other parameters is refused with its file and line when the game is built. A scene that names a function which no shader file has is refused with that name by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count of numbers than the function takes is refused with the name and both counts when it is drawn.
 
 **The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits or to place a sound. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
 
@@ -131,17 +131,16 @@ A scene with a [look](Look.md) takes no `movers`, because its models have paints
 
 ### Hidden back faces
 
-A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
+Most shapes are closed: nobody can see their inside, and drawing it costs time. So a scene without a look skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
 
-A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
+A front lists its corners counter-clockwise as the picture shows them. A mesh says nothing for it, unless its backs can be seen:
 
-- A closed mesh, such as a stone or a house, needs no word. Its picture stays the same to the last bit, as long as the camera is not inside it.
-- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
-- A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
+- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open: true` and keeps both sides.
+- A mesh that a matrix or a joint mirrors says `open: true` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
 
-The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it.
+A mesh is closed when each edge of a triangle meets the same edge of another one that runs the other way. Corners at the same place count as one, whatever their normals and colours. [`aionios build`](Look.md#when-a-look-does-not-fit) looks at every mesh that does not say `open`, and stops with the scene, the number of the mesh and the place of the first gap. No game looks for gaps while it runs.
 
-[A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
+[A look](Look.md) says for each paint whether it skips backs, with `Paint.cull_back`, and `open` on a mesh means the same there.
 
 ## Scenes and runs
 
