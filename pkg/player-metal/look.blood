@@ -46,6 +46,7 @@ struct Brush {
     skin: Option<Skin>
     cull_back: bool
     fill: aion.scene.Fill
+    want: Option<u64>
 }
 
 linear struct Easel {
@@ -89,6 +90,7 @@ pub linear struct Look {
     brushes: Vec<Brush>
     strides: Vec<u64>
     pipelines: Vec<aion.metal.RenderPipeline>
+    packer: Packer
     front: Vec<Front>
     glasses: Glasses
     shrinkers: Vec<aion.metal.Shrinker>
@@ -136,6 +138,7 @@ fn Brush.new(
     paint: aion.scene.Paint,
     pipeline: aion.metal.RenderPipeline,
     mut glasses: Glasses,
+    want: Option<u64>,
     gpu: aion.metal.Gpu,
 ) -> Brush needs { aion.metal.Live } fails { aion.metal.Error } {
     let rows: Vec<Rows> = []
@@ -162,7 +165,7 @@ fn Brush.new(
         }),
         .None => .None,
     }
-    Brush { pass: paint.pass.to_u64(), lanes: [Lane.of(l)? for l in paint.lanes], rows, art, body, skin, cull_back: paint.cull_back, fill: paint.fill }
+    Brush { pass: paint.pass.to_u64(), lanes: [Lane.of(l)? for l in paint.lanes], rows, art, body, skin, cull_back: paint.cull_back, fill: paint.fill, want }
 }
 
 fn Look.format(passes: [aion.scene.Pass], pictures: [aion.scene.Picture], pass: u64) -> aion.metal.Format {
@@ -179,24 +182,25 @@ fn shaders(
     repeats: bool,
     still: bool = false,
 ) -> aion.metal.Library needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
-    let source = try { aion.shade.Shaders.text(.Metal, name)? } catch {
+    gpu.library(source(name, repeats, still)?, still)?
+}
+
+fn source(name: str, repeats: bool, still: bool) -> str needs { aion.shade.Shaders } fails { aion.metal.Error } {
+    let text = try { aion.shade.Shaders.text(.Metal, name)? } catch {
         aion.shade.Error { path, line, column, message } => {
             fail aion.metal.Error { text: aion.shade.Error { path, line, column, message }.text() }
         }
     }
-    let whole = if repeats { "${aion.shade.APART}$source" } else { source }
-    gpu.library(if still { aion.shade.still_metal(whole) } else { whole }, still)?
+    let whole = if repeats { "${aion.shade.APART}$text" } else { text }
+    if still { aion.shade.still_metal(whole) } else { whole }
 }
 
-fn pipeline(
-    gpu: aion.metal.Gpu,
-    libraries: [aion.metal.Library],
-    from: (u64, u64),
+fn Cut.of(
     paint: aion.scene.Paint,
     pass: aion.scene.Pass,
     format: aion.metal.Format,
     samples: u32,
-) -> aion.metal.RenderPipeline needs { aion.metal.Live } fails { aion.metal.Error } {
+) -> Cut fails { aion.metal.Error } {
     let nearer: aion.metal.DepthTest = if pass.reversed { .GreaterEqual } else { .LessEqual }
     let depth: Option<aion.metal.DepthTest> = if !pass.depth { .None } else if paint.fill == .Within { .Some(.Equal) } else if paint.depth { .Some(nearer) } else { .Some(.Ignore) }
     let blend: Option<aion.metal.Blend> = if paint.fill.is_glass() { .Some(.Glass) } else if paint.blend { .Some(.Premultiplied) } else { .None }
@@ -209,31 +213,32 @@ fn pipeline(
             streams.push(aion.metal.Stream { slot: influences, rate: .Vertex })
         }
     }
-    if format.is_depth() {
-        return gpu.cast_pipeline(aion.metal.CastRecipe {
-            library: libraries[from.1]
-            vertices: .Some(libraries[from.0])
-            format
-            vertex: paint.vertex_name().to_owned()
-            fragment: paint.fragment.clone()
-            depth: if paint.fill == .Wipe { .Replace } else { nearer }
-            cull_back: paint.cull_back
-            streams: streams.view_of()
-        })?
-    }
-    gpu.render_pipeline(aion.metal.Recipe {
-        library: libraries[from.1]
-        vertices: .Some(libraries[from.0])
+    Cut {
         vertex: paint.vertex_name().to_owned()
         fragment: paint.fragment.clone()
         format
         blend
-        depth
+        depth: if !format.is_depth() { depth } else if paint.fill == .Wipe { .Some(.Replace) } else { .Some(nearer) }
         samples: if pass.smooth { samples } else { 1 }
         cull_back: paint.cull_back
         covers: paint.fill == .Cut && pass.smooth
-        streams: streams.view_of()
-    })?
+        streams
+    }
+}
+
+fn Want.of(
+    paint: aion.scene.Paint,
+    pass: aion.scene.Pass,
+    format: aion.metal.Format,
+    samples: u32,
+) -> Option<Want> fails { aion.metal.Error } {
+    let plain = paint.vertex_home().to_owned()
+    let home = aion.shade.sifted(plain)
+    if home == plain { return .None }
+    let cut = Cut.of(paint, pass, format, samples)?
+    let seen = cut.vertex.replace("_vertex", "_seen_vertex")
+    cut.vertex = cut.vertex.replace("_vertex", "_picked_vertex")
+    .Some(Want { home, seen, fragments: paint.shaders.clone(), cut })
 }
 
 fn Front.new(
@@ -305,7 +310,8 @@ fn pipelines(
             names.push(name)
         }
         let format = Look.format(passes, look.pictures, paint.pass.to_u64())
-        made.push_linear(pipeline(gpu, libraries.view_linear(), (at[0], at[1]), paint, passes[paint.pass.to_u64()], format, samples)?)
+        let cut = Cut.of(paint, passes[paint.pass.to_u64()], format, samples)?
+        made.push_linear(cut.make(gpu, libraries[at[0]], libraries[at[1]])?)
         if paint.display is .Some(display) { front.push_linear(Front.new(mut gpu, paint, i, display, libraries[at[1]], libraries[at[0]])?) }
     }
     made
@@ -344,7 +350,13 @@ fn Look.new(
     let glasses = Glasses { kinds: [], each: Vec.new_linear() }
     errdefer glasses.release()
     let brushes: Vec<Brush> = []
-    for i in 0..look.paints.len() { brushes.push(Brush.new(look.paints[i], pipelines[i], mut glasses, gpu)?) }
+    let wants: Vec<Want> = []
+    for i in 0..look.paints.len() {
+        let paint = look.paints[i]
+        let want = Want.of(paint, passes[paint.pass.to_u64()], Look.format(passes, look.pictures, paint.pass.to_u64()), canvas.samples)?
+        brushes.push(Brush.new(paint, pipelines[i], mut glasses, if want is .Some(_) { .Some(wants.len()) } else { .None }, gpu)?)
+        if move want is .Some(want) { wants.push(want) }
+    }
     let streams: Vec<aion.metal.Buffer<u32>> = Vec.new_linear()
     errdefer streams.drain_with() { move each => each.release() }
     for each in look.streams { streams.push_linear(stream(gpu, each.data)?) }
@@ -378,6 +390,7 @@ fn Look.new(
         outline
         brushes
         pipelines
+        packer: Packer.new(wants, repeats, look.paints.any({ paint => paint.is_still() }))
         front
         glasses
         shrinkers
@@ -387,8 +400,9 @@ fn Look.new(
 }
 
 fn Look.release(move look: Look) needs { aion.metal.Live } {
-    let Look { pipelines, front, glasses, shrinkers, streams, nets, rows, puppets, company, shelves, easel, .. } = look
+    let Look { pipelines, packer, front, glasses, shrinkers, streams, nets, rows, puppets, company, shelves, easel, .. } = look
     pipelines.drain_with() { move pipeline => pipeline.release() }
+    packer.release()
     front.drain_with() { move each => each.release() }
     glasses.release()
     shrinkers.drain_with() { move shrinker => shrinker.release() }
@@ -493,7 +507,7 @@ fn Look.past(look: Look, frame: aion.scene.Frame, pass: u64, first: u64) -> u64 
 }
 
 fn Look.runs(look: Look, frame: aion.scene.Frame) -> u64 {
-    let (first, runs) = (0u64, 0u64)
+    let (first, runs) = (0u64, look.packer.passes())
     for i in 0..look.passes.len() {
         let end = look.past(frame, i, first)
         if !look.passes[i].keep || first < end { runs += 1 }
@@ -556,6 +570,30 @@ fn Look.write(
     }
 }
 
+fn Look.sift(
+    mut look: Look,
+    mut gpu: aion.metal.Gpu,
+    meshes: Meshes,
+    frame: aion.scene.Frame,
+) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if look.packer.wants.is_empty() || !look.packer.begin(mut gpu, frame.draws.any({ draw => draw.part is .Moved { count, .. } && count >= LARGE }))? { return }
+    let listing = aion.scene.Listing {}
+    for i in 0..frame.draws.len() {
+        let draw = frame.draws[i]
+        let .Moved { mesh, count } = draw.part else { continue }
+        let .Some(want) = look.brushes[draw.paint.to_u64()].want else { continue }
+        let .Some(shape) = meshes.each[mesh.to_u64()] else { continue }
+        if count < LARGE || shape.live is .Some(_) || !listing.takes(draw, listed(count)) { continue }
+        look.packer.sieve[0].offer(i, Who { want, mesh, tile: draw.tile }, count, meshes.indices[shape.indices].count(), shape.ball)
+    }
+    look.packer.sieve[0].finish(mut gpu, listing)?
+}
+
+fn Look.number(look: Look, mut pass: aion.metal.WritePass, frame: aion.scene.Frame, draw: aion.scene.Draw) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let brush = look.brushes[draw.paint.to_u64()]
+    for k in 0..brush.rows.len() { if brush.rows[k].vertex { pass.buffer(brush.rows[k].slot, look.rows, frame.blocks[draw.blocks.start + k].to_u64())? } }
+}
+
 fn repainted(mut gpu: aion.metal.Gpu, shape: aion.metal.Shape, colors: bool, texels: [u8]) -> aion.metal.Texture needs { aion.metal.Live } fails { aion.metal.Error } {
     if shape.mips == 1 { gpu.upload(shape) { mut upload => upload.rows(0, 0, texels)? }? } else { gpu.upload_halved(shape, colors) { mut upload => upload.rows(0, 0, texels)? }? }
 }
@@ -596,7 +634,8 @@ fn Look.draw(
     timed: [aion.metal.Timed],
     glass: Option<Glass>,
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
-    let (first, depths, runs) = (0u64, 0u64, 0u64)
+    let (first, depths, runs) = (0u64, 0u64, look.packer.passes())
+    look.packer.run(mut encoder, entry(timed, 0)) { mut pass, i => look.number(mut pass, frame, frame.draws[i])? }?
     for i in 0..look.passes.len() {
         let pass = look.passes[i]
         let end = look.past(frame, i, first)
@@ -651,7 +690,7 @@ fn Look.show(
         if overlay is .Some(slot) { to.fragment_texture(slot, look.easel.overlay[0])? }
         to.fragment_buffer(signal, glass.signal, 0)?
         look.dip(mut to, from.textures, paint, 0)?
-        for draw in frame.draws { if draw.paint.to_u64() == paint { look.stroke(mut to, from, frame, draw)? } }
+        for i in 0..frame.draws.len() { if frame.draws[i].paint.to_u64() == paint { look.stroke(mut to, from, frame, i)? } }
         if glass.last { from.scribe(mut to, frame.ink, glass.target.shape().format)? }
     }?
 }
@@ -674,7 +713,7 @@ fn Look.paint(
             held = .Some((draw.paint, at))
         }
         if draw.tile is .Some(tile) { to.viewport(tile.x, tile.y, tile.width, tile.height)? }
-        look.stroke(mut to, from, frame, draw)?
+        look.stroke(mut to, from, frame, i)?
     }
 }
 
@@ -683,8 +722,9 @@ fn Look.stroke(
     mut to: aion.metal.RenderPass,
     from: Wardrobe,
     frame: aion.scene.Frame,
-    draw: aion.scene.Draw,
+    i: u64,
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let draw = frame.draws[i]
     let brush = look.brushes[draw.paint.to_u64()]
     for k in 0..brush.rows.len() {
         let rows = brush.rows[k]
@@ -696,7 +736,7 @@ fn Look.stroke(
         .Loose { count, .. } => to.draw(count, 1)?,
         .Net { net, first, count } => to.draw_indexed_part(look.nets[net.to_u64()], first, count)?,
         .Many { mesh, places } => brush.stand(mut to, from, mesh, places)?,
-        .Moved { mesh, count } => brush.wear(mut to, from, mesh, count)?,
+        .Moved { mesh, count } => look.herd(mut to, from, i, draw.paint.to_u64(), mesh, count)?,
         .Bent { mesh, figures } | .Played { mesh, chosen: figures } => look.bend(brush, mut to, from, mesh, figures)?,
         .Kept { mesh, shelf, chosen } => look.set_out(brush, mut to, from, mesh, shelf, chosen)?,
     }
@@ -711,7 +751,26 @@ fn Brush.stand(
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
     if places.count == 0 { return }
     if brush.body is .Some(Body { places: .Some(slot), .. }) { to.vertex_buffer(slot, from.places, places.start)? }
-    brush.wear(mut to, from, mesh, places.count)?
+    if brush.wear(mut to, from, mesh)? is .Some(at) { to.draw_indexed(from.meshes.indices[at], places.count.to_u32())? }
+}
+
+fn Look.herd(
+    look: Look,
+    mut to: aion.metal.RenderPass,
+    from: Wardrobe,
+    draw: u64,
+    paint: u64,
+    mesh: u32,
+    count: u64,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let brush = look.brushes[paint]
+    if count >= LARGE && look.packer.batch(draw) is .Some(batch) {
+        look.packer.sieve[0].wear(mut to, batch)?
+        if brush.wear(mut to, from, mesh)? is .Some(at) { look.packer.sieve[0].draw(mut to, batch, from.meshes.indices[at], count.to_u32())? }
+        to.pipeline(look.pipelines[paint])?
+        return
+    }
+    if brush.wear(mut to, from, mesh)? is .Some(at) { to.draw_indexed(from.meshes.indices[at], count.to_u32())? }
 }
 
 fn Brush.wear(
@@ -719,15 +778,13 @@ fn Brush.wear(
     mut to: aion.metal.RenderPass,
     from: Wardrobe,
     mesh: u32,
-    count: u64,
-) needs { aion.metal.Live } fails { aion.metal.Error } {
-    let (.Some(body), .Some(shape)) = (brush.body, from.meshes.each[mesh.to_u64()]) else { return }
-    if count == 0 { return }
+) -> Option<u64> needs { aion.metal.Live } fails { aion.metal.Error } {
+    let (.Some(body), .Some(shape)) = (brush.body, from.meshes.each[mesh.to_u64()]) else { return .None }
     let points: view aion.metal.Buffer<aion.shaders.scene.Point> = if shape.live is .Some(at) { from.meshes.live[at] } else { from.meshes.stores[shape.store].points }
     to.vertex_buffer(body.points, points, shape.points)?
     if brush.skin is .Some(skin) { to.fragment_texture(skin.slot, from.textures.seen(shape.texture, skin.light))? }
     if brush.fill == .Far { to.hide_front() } else { to.hide_back(brush.fill == .Near || brush.cull_back && !shape.open) }
-    to.draw_indexed(from.meshes.indices[shape.indices], count.to_u32())?
+    .Some(shape.indices)
 }
 
 fn Look.dip(
