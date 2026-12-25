@@ -70,7 +70,7 @@ Name the models that follow a rule of time by [a function that the graphics chip
 | | `draw_many` | `draw_model` | `move_many` |
 | --- | --- | --- | --- |
 | Draw calls | One for the crowd | On Linux and macOS one for each run of models that name the same mesh one after another. In a browser one for each model | One for all |
-| Memory a model | 32 bytes | 104 bytes on Linux and macOS and 80 in a browser, and its joints | None |
+| Memory a model | 32 bytes | 104 bytes, and its joints | None |
 | Work of the processor a model | Its place | Its matrix | None |
 | Scale | The same on every axis | Any matrix | The same on every axis |
 | Joints and changing vertices | No, and a mesh with joints is refused | Yes | No, and a mesh with joints is refused |
@@ -96,7 +96,7 @@ pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place 
 }
 ```
 
-1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look, and any browser with WebGL 2 draws it.
+1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look.
 2. `assets` names the function and says how many numbers it takes: `movers: [aion.scene.Mover { name: "yard.shaders.fall_place", numbers: 2 }]`.
 3. `frame` draws with it. `FLAKE` is the mesh and `FALL` the mover, each by its position in the assets:
 
@@ -130,11 +130,11 @@ A scene with a [look](Look.md) takes no `movers`, because its models have paints
 
 ### Hidden back faces
 
-A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
 
 A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
 
-- A closed mesh, such as a stone or a house, needs no word. On a graphics chip its picture stays the same to the last bit, as long as the camera is not inside it. Where the processor draws, a sliver of a back face can show through at an outline. Hiding it brings those pixels nearer to the picture of a chip.
+- A closed mesh, such as a stone or a house, needs no word. Its picture stays the same to the last bit, as long as the camera is not inside it.
 - A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
 - A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
 
@@ -339,13 +339,13 @@ A WebP picture has no such marks, so it comes in strips of its own. A `.Webp` te
 
 `Picture` tells the renderer the size of the next picture and whether it is packed, and `strips` hands over its rows until there are no more, all levels of some rows in one block. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
 
-The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.halve`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
+The smaller levels of a texture hold the mean light of the texels they cover, rounded to a whole sRGB byte. White lines on a black wall therefore stay as bright from afar as they are from near. The mean of the bytes would be too dark: half black and half white give the byte 188 and not 128. Alpha stays the mean of its numbers, and so does every lane of a picture that [the look reads as numbers](Look.md#colours-light-and-numbers). When every side halves evenly down to one texel, the graphics card computes the levels, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.halve`](../pkg/vulkan/shrink.blood). It turns the bytes into light when it reads them and back when it writes, so `aion.shaders.upload.halve_light_fragment` only adds. For other sizes the pool computes them next to the decoding, from [tables](../pkg/scene-texture/light.blood) that round exactly. A card may round the last step of a byte the other way. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
-In the texture of a mesh with [`holes`](Look.md#holes) the pool first gives each see-through texel [the colour of its nearest neighbours that show](../pkg/scene-texture/bleed.blood), so that no colour from a hole reaches the smaller levels. Such a file is decoded whole and not in strips.
+In the texture of a mesh with [`holes`](Look.md#holes) the pool first gives each see-through texel [the colour of its nearest neighbours that show](../pkg/scene-texture/bleed.blood), so that no colour from a hole reaches the smaller levels. Neighbours mix as light too. Such a file is decoded whole and not in strips.
 
 #### Packed pictures
 
-From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
+From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the means described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
 
 A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look, the text mask and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
 
@@ -360,7 +360,7 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 | --- | --- |
 | Metal | Yes, every Mac reads them |
 | Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `unpacked` opens each strip before it is uploaded, and the report for `PackedPictures` says so |
-| WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
+| WebGPU | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
 
 In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
