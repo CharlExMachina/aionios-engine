@@ -7,7 +7,7 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 | System | Draws it |
 | --- | --- |
 | macOS, Linux | Yes |
-| Browser | Yes, where WebGL 2 has what [a look](Look.md) needs. Elsewhere the game stops at the start and says what the browser lacks. The [thinner forms](WebPlayer.md#a-page) of far models are made beside the page. [Without a graphics chip](WebPlayer.md#a-computer-without-a-graphics-chip) the picture is smaller and [simpler](#on-a-slow-chip) |
+| Browser | Yes, [with WebGPU](WebPlayer.md#what-a-browser-needs). The [thinner forms](WebPlayer.md#a-page) of far models are made beside the page. At the picture quality Low the picture is smaller and [simpler](#on-a-slow-chip) |
 
 ## Three steps
 
@@ -175,6 +175,16 @@ form.glass = true
 The colours of its model, its corners and its picture say what light passes, so white is clear and red lets only red through. It mirrors the sky, the sun and the lamps, and more of them the flatter one looks at it. Several panes behind one another look right from every side, in whatever order the game draws them. `rough` blurs what it mirrors, and glass without any `stuff` is polished. `glow` adds light of its own. Where the alpha of its picture is 0 there is no glass. Set `open` for a pane that one sees from both sides and for a bottle whose back wall shows through its front. Glass casts no shadow, and what stands behind it is neither bent nor blurred. In a browser coloured glass is grey, because WebGL cannot tint and add in one step.
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
+
+A crowd that turns in every picture takes lists. `standing_each` is `standing` for many, bit for bit, and fills the places that `draw_many` gives:
+
+```blood
+aion.libm.atan2f_each(dx, dz, mut headings)
+let places = world.draw_many(PERSON, spots.len())
+aion.world.standing_each(spots, sizes, headings, tints, mut places)
+```
+
+Here `dx` and `dz` say where each one walks, and the form looks along its z axis. 5,000 places take 12 µs, and 49 µs with `standing` in a loop. In Chromium they take 24 µs and 64 µs. Both are one core of a Ryzen 9 7950X.
 
 Draw each model of a form at the same position among the models of that form in every picture. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again. The forms themselves may come in any order and take turns: the world joins all models of a form into one list, so ten thousand models that alternate between 20 forms cost what they cost form by form.
 
@@ -412,7 +422,7 @@ It is worth it from about ten thousand models. This is the time of the processor
 
 ## On a slow chip
 
-`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a computer without a graphics chip and for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
+`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
 
 - Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.
