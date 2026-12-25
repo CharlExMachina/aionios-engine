@@ -1,0 +1,115 @@
+namespace aion.gltf
+
+const MOST: u64 = 1 << 31
+
+fn fault(reason: str) -> aion.scene.Error { aion.scene.Error { reason: reason.clone() } }
+
+@derive(Copy, Eq)
+enum Cell { I8, U8, I16, U16, U32, F32 }
+
+fn Cell.of(code: u64) -> Cell fails { aion.scene.Error } {
+    match code {
+        5120 => .I8
+        5121 => .U8
+        5122 => .I16
+        5123 => .U16
+        5125 => .U32
+        5126 => .F32
+        _ => fail fault("the number format $code does not exist")
+    }
+}
+
+fn Cell.bytes(c: Cell) -> u64 { match c { .I8 | .U8 => 1, .I16 | .U16 => 2, .U32 | .F32 => 4 } }
+
+fn lanes_of(kind: str) -> u64 fails { aion.scene.Error } {
+    match kind {
+        "SCALAR" => 1
+        "VEC2" => 2
+        "VEC3" => 3
+        "VEC4" => 4
+        "MAT4" => 16
+        _ => fail fault("numbers of the kind $kind are not read")
+    }
+}
+
+struct Numbers {
+    bin: view [u8]
+    at: Option<u64>
+    cell: Cell
+    lanes: u64
+    stride: u64
+    count: u64
+    share: bool
+    patches: Map<u64, u64>
+    patch: u64
+}
+
+struct Source { file: File, bin: view [u8] }
+
+struct Run { at: u64, count: u64, stride: u64 }
+
+fn Run.part(r: Run, start: u64, count: u64, what: str) -> u64 fails { aion.scene.Error } {
+    if start > r.count || count > r.count - start { fail fault("$what runs past the end of its data") }
+    r.at + start
+}
+
+fn Source.range(s: Source, i: u64) -> Run fails { aion.scene.Error } {
+    let .Some(range) = s.file.buffer_views.get_view(i) else { fail fault("buffer view $i is missing") }
+    let .Some(store) = s.file.buffers.get_view(range.buffer) else { fail fault("buffer ${range.buffer} is missing") }
+    if range.buffer != 0 || store.uri.is_some() { fail fault("the file keeps its data in other files. Export it as one binary file (.glb)") }
+    let whole = Run { at: 0, count: s.bin.len, stride: 0 }
+    Run { at: whole.part(range.byte_offset ?? 0, range.byte_length, "buffer view $i")?, count: range.byte_length, stride: range.byte_stride ?? 0 }
+}
+
+fn Source.numbers(s: Source, i: u64) -> Numbers from { s } fails { aion.scene.Error } {
+    let .Some(column) = s.file.accessors.get_view(i) else { fail fault("accessor $i is missing") }
+    let (cell, lanes) = (Cell.of(column.component_type)?, lanes_of(column.kind)?)
+    let size = cell.bytes() * lanes
+    if column.count == 0 || column.count > MOST { fail fault("accessor $i holds ${column.count} rows") }
+    let numbers = Numbers { bin: s.bin, at: .None, cell, lanes, stride: size, count: column.count, share: column.normalized ?? false, patches: Map.new(), patch: 0 }
+    if column.buffer_view is .Some(home) {
+        let run = s.range(home)?
+        if run.stride != 0 {
+            if run.stride < size || run.stride % cell.bytes() != 0 { fail fault("accessor $i has rows that overlap") }
+            numbers.stride = run.stride
+        }
+        numbers.at = .Some(run.part(column.byte_offset ?? 0, numbers.stride * (column.count - 1) + size, "accessor $i")?)
+    } else if column.sparse.is_none() { fail fault("accessor $i has no data") }
+    if column.sparse is .Some(sparse) {
+        if sparse.count > column.count { fail fault("accessor $i changes more rows than it holds") }
+        let code = Cell.of(sparse.indices.component_type ?? 0)?
+        let places = s.range(sparse.indices.buffer_view)?.part(sparse.indices.byte_offset ?? 0, code.bytes() * sparse.count, "accessor $i")?
+        numbers.patch = s.range(sparse.values.buffer_view)?.part(sparse.values.byte_offset ?? 0, size * sparse.count, "accessor $i")?
+        for k in 0..sparse.count { numbers.patches.insert(code.load(s.bin, places + k * code.bytes()).to_u64(), k) }
+    }
+    numbers
+}
+
+fn Cell.load(c: Cell, bytes: [u8], at: u64) -> u32 {
+    match c {
+        .I8 | .U8 => bytes[at].to_u32()
+        .I16 | .U16 => std.bytes.load_u16_le(bytes, at).to_u32()
+        .U32 | .F32 => std.bytes.load_u32_le(bytes, at)
+    }
+}
+
+fn Numbers.whole(n: Numbers, row: u64, lane: u64) -> u32 {
+    let size = n.cell.bytes()
+    if n.patches.len() > 0 && n.patches.get_view(row) is .Some(k) { return n.cell.load(n.bin, n.patch + (k.clone() * n.lanes + lane) * size) }
+    match n.at { .Some(at) => n.cell.load(n.bin, at + row * n.stride + lane * size), .None => 0 }
+}
+
+fn Numbers.real(n: Numbers, row: u64, lane: u64) -> f32 {
+    let raw = n.whole(row, lane)
+    let value: f32 = match n.cell {
+        .F32 => std.f32.from_bits(raw)
+        .U8 | .U16 | .U32 => raw.to_f32()
+        .I8 => (if raw > 127 { raw.to_i32() - 256 } else { raw.to_i32() }).to_f32()
+        .I16 => (if raw > 32767 { raw.to_i32() - 65536 } else { raw.to_i32() }).to_f32()
+    }
+    if !n.share { return value }
+    let most: f32 = match n.cell { .I8 => 127.0, .U8 => 255.0, .I16 => 32767.0, .U16 => 65535.0, .U32 | .F32 => 1.0 }
+    (value / most).max(-1.0)
+}
+
+fn Numbers.wide(n: Numbers, lanes: u64, what: str) fails { aion.scene.Error } { if n.lanes < lanes { fail fault("$what holds ${n.lanes} numbers a row, and $lanes are needed") } }
