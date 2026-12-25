@@ -244,7 +244,7 @@ for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0])
 - With `shadow: true` they are cast in every picture in which their shadow can fall into the view, as far as 170 metres. [The two nearer maps](#shadows) leave out a form that is smaller than one of their cells. The map beyond 64 metres has cells of 41.5 cm and leaves out a form less than half as wide, so a small mover loses its shadow there.
 - Give the form the size at which it is drawn, and let the function only turn and move it. The world asks for the size of the form and does not know what the function makes of it. A form of 1 metre that the function shrinks to 12 cm is drawn into the third map too, and that costs time.
 - They keep their full shape far away, they hide nothing, and joints do not bend them.
-- [`Viewport.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
+- [`Frame.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
 - A movie blends the numbers of two ticks. It shows a tick as it is when a call comes into view, leaves it or changes its place in the order from near to far before the next one.
 
 ## A shader of your own
@@ -387,7 +387,7 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 ## On a slow chip
 
-`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
+`World.show` reads [`Frame.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
 
 - Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.

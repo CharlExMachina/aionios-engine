@@ -87,9 +87,9 @@ A page draws with WebGPU on a graphics chip. There is no second way. A page that
 
 ## Fewer effects on a slow chip
 
-The page says how many effects it asks for. The game gets the answer in `Viewport.tier` with every frame, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
+The page says how many effects it asks for. The game gets the answer from `Frame.tier` when it draws, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
 
-| `Viewport.tier` | The player reads | Chosen by itself | Pixels drawn at most |
+| `Frame.tier` | The player reads | Chosen by itself | Pixels drawn at most |
 | --- | --- | --- | --- |
 | `Full` | High | On a computer | 8,400,000 |
 | `Light` | Medium | On a phone or a tablet, known by its main pointer: the page asks for `(pointer: coarse)` | 2,100,000 |
@@ -97,7 +97,7 @@ The page says how many effects it asks for. The game gets the answer in `Viewpor
 
 Only facts decide. The page measures no speed, so the same device always gets the same picture.
 
-The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there when the look says that it reads the tier, with `Look.tiers`, as [the standard look](World.md) does. With any other game it would change nothing, so it is hidden.
+The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there from the first picture for which the game asks for the tier, as [the standard look](World.md) does, or whose shaders have [a simple way](Shaders.md#a-simple-way-for-a-slow-chip). With any other game it would change nothing, so it is hidden.
 
 A choice works at once: the page loads the scene again, and the game plays on from where it was once two pictures have been drawn. So a slow first picture is no pause, and the same holds for a scene that brings other art. The browser keeps it for each site and `appId`, like the VSync choice.
 
