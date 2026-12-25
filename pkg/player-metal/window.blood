@@ -5,7 +5,6 @@ pub linear struct SceneWindow {
     priv player: aion.mac.Player
     priv gpu: aion.metal.Gpu
     priv output: Output
-    priv pipelines: Pipelines
     priv scene: Vec<SceneResources>
     priv edges: aion.present.EdgeWish
     priv full: bool
@@ -40,17 +39,17 @@ fn sized(mut gpu: aion.metal.Gpu, size: (u32, u32), samples: u32) -> Canvas need
 
 fn configure(
     mut window: aion.mac.Window,
-    gpu: aion.metal.Gpu,
+    mut gpu: aion.metal.Gpu,
     hdr: bool,
 ) -> (aion.mac.Output, (u32, u32)) needs { aion.mac.Kit } fails { aion.metal.Error } {
     let output = aion.mac.Output.negotiate(window.screen_edr(), aion.present.Preferences { hdr, ..aion.present.Preferences.default() })
     let size = window.pixels()
-    window.configure(gpu, output.surface(size.0, size.1) catch { problem => fail aion.metal.Error { text: problem.message() } })
+    window.configure(mut gpu, output.surface(size.0, size.1) catch { problem => fail aion.metal.Error { text: problem.message() } })
     (output, size)
 }
 
 fn Output.open(mut window: aion.mac.Window, mut gpu: aion.metal.Gpu, hdr: bool, edges: aion.present.EdgeWish) -> Output needs { Playing } fails { aion.metal.Error } {
-    let (output, size) = configure(mut window, gpu, hdr)?
+    let (output, size) = configure(mut window, mut gpu, hdr)?
     let pass = gpu.present_pass(output.format(), output.signal(), .Premultiplied)?
     let smoothing = edges.settle(gpu.sample_counts(), .None, false)
     Output { pass, lit: Vec.new_linear(), canvas: Vec.new_linear(), smoother: Vec.new_linear(), size, answer: output.report(), smoothing }
@@ -107,14 +106,11 @@ pub fn SceneWindow.open(
         let output = Output.open(mut window, mut gpu, hdr, edges)?
         errdefer output.release()
         gpu.flush()
-        let pipelines = Pipelines.new(gpu, output.smoothing.taken.samples(), false)?
-        errdefer pipelines.release()
         SceneWindow {
             player: window.player(app_id)?
             window
             gpu
             output
-            pipelines
             scene: Vec.new_linear()
             edges
             full: false
@@ -128,11 +124,10 @@ pub fn SceneWindow.open(
 }
 
 pub fn SceneWindow.close(move live: SceneWindow) needs { Playing } {
-    let SceneWindow { window, player, gpu, output, pipelines, scene, .. } = live
+    let SceneWindow { window, player, gpu, output, scene, .. } = live
     player.release(mut window)
     Gauge.close()
     scene.drain_with() { move resources => resources.release() }
-    pipelines.release()
     output.release()
     gpu.close()
     window.close()
@@ -156,6 +151,7 @@ pub fn SceneWindow.prepare(
         let _ = live.output.fit(mut live.gpu)?
         live.furnish(assets.drawn_with(live.output.smoothing.taken), ready)?
         live.face()?
+        live.scene[0].stock.forge.start(live.gpu)?
     } catch {
         aion.metal.Error { text, full } => {
             live.full = full
@@ -170,9 +166,9 @@ fn SceneWindow.furnish(
     assets: aion.scene.Assets,
     ready: std.sync.Channel<aion.scene.texture.Delivery>,
 ) needs { Playing } fails { aion.metal.Error, aion.scene.Error } {
-    let resources = SceneResources.new(mut live.gpu, assets, ready)?
+    let resources = SceneResources.new(mut live.gpu, assets, ready, false)?
     errdefer resources.release()
-    resources.wear(mut live.gpu, assets, live.pipelines, live.output.canvas[0], false)?
+    resources.wear(mut live.gpu, assets, live.output.canvas[0])?
     Gauge.open(live.gpu, resources.most_passes().to_u32() + 4)
     live.scene.push_linear(resources)
 }
@@ -210,8 +206,6 @@ fn SceneWindow.wish(mut live: SceneWindow, edges: aion.present.EdgeWish) -> bool
 }
 
 fn SceneWindow.refit(mut live: SceneWindow, edges: aion.present.Edges) needs { Playing } fails { aion.metal.Error } {
-    let pipelines = Pipelines.new(live.gpu, edges.samples(), false)?
-    errdefer pipelines.release()
     let (size, format) = (live.output.size, live.output.pass.format())
     let canvas: Vec<Canvas> = Vec.new_linear()
     errdefer canvas.drain_with() { move each => each.release() }
@@ -224,7 +218,6 @@ fn SceneWindow.refit(mut live: SceneWindow, edges: aion.present.Edges) needs { P
     live.clear()
     std.mem.replace(mut live.output.canvas, canvas).drain_with() { move each => each.release() }
     std.mem.replace(mut live.output.smoother, smoother).drain_with() { move each => each.release() }
-    std.mem.replace(mut live.pipelines, pipelines).release()
 }
 
 pub fn SceneWindow.step_down(mut live: SceneWindow) -> bool needs { Playing } fails { aion.scene.Error } {
@@ -254,7 +247,7 @@ pub fn SceneWindow.wait(
 ) needs { Playing } fails { aion.scene.Error } {
     live.player.request_redraw()
     try {
-        live.player.wait_or_hear(mut live.window, external)?
+        live.player.wait_or_hear(mut live.window, mut live.gpu, external)?
         let across = live.window.points()
         let flips = false
         live.window.poll() { move timed => if !takes(timed.event, mut flips) { emit(placed(timed.event, across)) } }
@@ -272,7 +265,7 @@ fn placed(move event: aion.present.WindowEvent, across: (f64, f64)) -> aion.pres
 }
 
 fn SceneWindow.reconfigure(mut live: SceneWindow) needs { Playing } fails { aion.metal.Error } {
-    let (output, size) = configure(mut live.window, live.gpu, live.hdr)?
+    let (output, size) = configure(mut live.window, mut live.gpu, live.hdr)?
     live.output.answer = output.report()
     live.negotiated += 1
     if output.format() == live.output.pass.format() {
@@ -305,6 +298,7 @@ pub fn SceneWindow.answers(live: SceneWindow, mut seen: u64) -> Option<aion.pres
     report.record(live.output.answer.capability())
     report.record(aion.present.Capability.new(.AnisotropicFiltering, .Preferred).select("max_anisotropy"))
     report.record(aion.present.Capability.new(.PackedPictures, .Preferred).select("bc7"))
+    report.record(aion.present.Capability.new(.ColoredGlass, .Preferred).select("source1_color"))
     report.record(aion.present.Capability.new(.FullEffects, .Preferred).select("full"))
     report.record(aion.present.Capability.new(.WideCasters, .Preferred).select("depth_clip_mode"))
     report.record(live.output.smoothing.answer.clone())
@@ -337,6 +331,8 @@ pub fn SceneWindow.present(
     try {
         if live.output.fit(mut live.gpu)? { live.face()? }
         live.scene[0].fit_look(mut live.gpu, live.output.size)?
+        live.scene[0].heat(live.gpu, frame)?
+        for i in 0..live.output.smoother.len_linear() { live.output.smoother[i].heat(live.gpu)? }
         match move live.player.next_turn(mut live.window, mut live.gpu)? {
             .Draw(turn) => {
                 let drawn = try live.draw(turn, frame)
@@ -358,7 +354,7 @@ fn SceneWindow.draw(
     mut live: SceneWindow,
     turn: aion.mac.Frame,
     frame: aion.scene.Frame,
-) needs { aion.metal.Live, Gauge } fails { aion.metal.Error } {
+) needs { aion.metal.Live, aion.shade.Shaders, Gauge } fails { aion.metal.Error } {
     live.scene[0].write(mut live.gpu, frame, live.output.size) catch {
         aion.scene.Error { reason } => fail aion.metal.Error { text: reason },
         _ => ?,
@@ -369,7 +365,7 @@ fn SceneWindow.draw(
     defer release_all(inked)
     let last: view aion.metal.PresentPass = live.output.pass
     if !frame.ink.is_blank() && live.scene[0].inks() && last.format() == .Bgra8Unorm {
-        inked.push_linear(turn.target().in_light()?)
+        inked.push_linear(live.gpu.in_light(turn.target())?)
         last = live.output.lit[0]
     }
     let target: view aion.metal.Texture = if inked.is_empty() { turn.target() } else { inked[0] }
@@ -381,9 +377,9 @@ fn SceneWindow.draw(
         let glass: Option<Glass> = if shows || smooths && frame.after.is_empty() { .Some(Glass { target, signal: last.signal(), last: true }) } else { .None }
         Gauge.time(encoder, turn.id().get(), if glass.is_some() { passes } else { passes + 1 }, mut live.timed)
         if smooths {
-            live.output.smoother[0].draw(mut encoder, live.scene[0], live.pipelines, live.output.canvas[0], frame, live.timed, glass)?
+            live.output.smoother[0].draw(mut encoder, live.scene[0], live.output.canvas[0], frame, live.timed, glass)?
         } else {
-            live.scene[0].draw(mut encoder, live.pipelines, live.output.canvas[0], frame, live.timed, glass, true)?
+            live.scene[0].draw(mut encoder, live.output.canvas[0], frame, live.timed, glass, true)?
         }
         if glass.is_none() {
             last.draw_under(mut encoder, target, live.output.canvas[0].light(), live.scene[0].overlay(), entry(live.timed, passes)) { mut pass =>
