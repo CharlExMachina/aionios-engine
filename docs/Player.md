@@ -8,7 +8,8 @@
 | --- | --- | --- |
 | Game rules | `aion.core.Game`, `aion.session.Controls`, `aion.core.Fresh` | The simulation, what to rest, and an owned copy of the rules for a new run. |
 | Stage | `aion.player.Stage<G, S, P>` | Art that outlives a run: title, controls, appearance bytes, assets. `stage(scene, state)` makes a presenter. |
-| Presenter | `aion.player.Presenter<X, S, C, E, B>` | Watches committed ticks, writes each frame and says what stands on the screen. |
+| Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
+| Screen | `aion.ui.Screen<X, C>` | Says what stands over the picture. Only a game with [the interface](#the-interface) has one, and its presenter is it. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
 The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
@@ -20,8 +21,6 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 `Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and closes it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
 
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
-
-`Presenter.screen(stage, view, mut ui)` says the words, bars, buttons and windows over the picture, see [The interface](#the-interface). Its default says nothing.
 
 `Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
 
@@ -423,15 +422,21 @@ The player goes on without a controller it cannot read. It prints the reason on 
 
 ### The interface
 
-The player holds one [`aion.ui`](Ui.md) for each window or page. It hands over every press, draws what stands on the screen over the picture at the end of the last pass, and gives the game what the interface did not take. A game passes no input by hand. It says its screen in `Presenter.screen`:
+A game chooses [`aion.ui`](Ui.md) with one line in its package, `Dep { name: "aion.ui" }`. `aionios build` then puts [aion.player.ui](../pkg/player-ui/spoken.blood) around the player, with the letters and the [marks](Marks.md) it needs. Without the line [the program holds none of it](#a-game-without-the-interface).
+
+The player then holds one interface for each window or page. It hands over every press, draws what stands on the screen over the picture at the end of the last pass, and gives the game what the interface did not take. A game passes no input by hand. Its presenter says its screen:
 
 ```blood
-fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
-    ui.at(.TopLeft) { mut ui => ui.panel() { mut ui => ui.text("${p.stars} / 14") } }
-    ui.at(.BottomRight) { mut ui => ui.button("Swap", .Swap) }
-    ui.window("Map", mut p.map) { mut ui => ui.picture(MAP) }
+impl aion.ui.Screen<Art, Order> for View {
+    fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
+        ui.at(.TopLeft) { mut ui => ui.panel() { mut ui => ui.text("${p.stars} / 14") } }
+        ui.at(.BottomRight) { mut ui => ui.button("Swap", .Swap) }
+        ui.window("Map", mut p.map) { mut ui => ui.picture(MAP) }
+    }
 }
 ```
+
+Each function of `Screen` has a default. `impl aion.ui.Screen<Art, Order> for View {}` gives a game the words of the player below and none of its own.
 
 `Order` is the command type of the game, the same that its bindings push.
 
@@ -450,11 +455,19 @@ The player says some things itself, below the words of the game in the code and 
 
 A button that a game cannot use is left out: the next scene and bright display need a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
 
-`Stage.font()` hands over another font as a TrueType file. It has to hold ← ↑ → ↓, which name keys in the list of controls. Without it the interface writes [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Its [license](../pkg/player-fonts/fonts/UFL.txt) lies beside it. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
+`Screen.font` hands over other letters, [packed](Glyphs.md#pack-the-letters-of-a-game) from a TrueType file. They have to hold ← ↑ → ↓, which name keys in the list of controls. Its default is [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Their [license](../pkg/player-fonts/fonts/UFL.txt) lies beside the font. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
 
-A game with an interface of its own says `has_ui` false in its stage. The player then makes none, hands all input to the bindings and writes no word on the screen. [`Viewport`](Look.md#words-of-the-games-own) says what such a game has to show.
+A game that lists `aion.ui` only for its [marks](Marks.md) answers `Screen.is_own` with true. The player then says nothing and hands all input to the bindings.
 
 A still or movie shows the words of the game and none of the player's. Its interface starts anew, so a window that was open in play is closed there.
+
+### A game without the interface
+
+A game that does not list `aion.ui` plays as before, and the player writes no word into the picture. [`Viewport`](Look.md#words-of-the-games-own) says what there is to say, and the game may draw it.
+
+- The keys of [the roles](#native-programs) work. `Pause` stops play and the same key goes on, `Help` stops it so that the game can show its keys, and a window or tab that loses the focus stops it too.
+- The page keeps the buttons above the picture, see [the page](WebPlayer.md#input).
+- A development build names itself on the page and in the title of its window, not in the picture.
 
 ### Sound
 

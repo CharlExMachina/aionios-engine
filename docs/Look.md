@@ -228,7 +228,7 @@ A movie may show a moment between two ticks. The player blends the numbers in bl
 
 ## Words of the game's own
 
-[The interface](Player.md#the-interface) draws words and buttons over any look. A game with an interface of its own says `has_ui` false in its stage and draws in the overlay, or as [marks](Marks.md) in `Frame.ink`. `Viewport` says what it has to show:
+[The interface](Player.md#the-interface) draws words and buttons over any look. [A game without it](Player.md#a-game-without-the-interface) draws its words in the overlay. `Viewport` says what it has to show:
 
 | Field | Says |
 | --- | --- |
@@ -240,5 +240,5 @@ A movie may show a moment between two ticks. The player blends the numbers in bl
 | `quits` | The game can end here, as in a window |
 | `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, `Quality` with [the step the player chose](Present.md#picture-quality), `Edges` with [the way to smooth edges](Present.md#antialiasing), or `NoEdges` with a way that the computer refused. It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
 
-[`aion.font.LETTERS`](../pkg/font/pen.blood) is a small TrueType font for [aion.glyphs](Glyphs.md), the same on every system.
+[`aion.font.Pen`](../pkg/font/pen.blood) writes the letters of the engine into a picture, the same on every system.
 

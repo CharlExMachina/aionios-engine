@@ -1,6 +1,6 @@
 # Glyphs
 
-`aion.glyphs` reads TrueType outlines and turns them into 8-bit coverage. Its coverage, metrics and character maps have the bits fontdue 0.9.5 gives, because games compare HUD pixels with stored digests. The player HUD and games share this one rasterizer.
+`aion.glyphs` reads TrueType outlines and turns them into 8-bit coverage. Its coverage, metrics and character maps have the bits fontdue 0.9.5 gives, because games compare HUD pixels with stored digests.
 
 ## Read a font
 
@@ -10,7 +10,20 @@ A `Font` answers `glyph(code)`, `advance(glyph)`, `kern(left, right)` and `units
 
 ## Draw a glyph
 
-`Raster.trace(font, glyph)` takes the outline from a font. `begin(units)` and `dot(point)` take it from anywhere else, such as the player HUD's committed points. After either one, `draw(em)` gives the `Metrics` at one pixel size and `coverage` calls a closure with the column, the row and the value of each pixel, row by row. The same trace can be drawn at many sizes. A `Raster` keeps its buffers, so a glyph no larger than an earlier one allocates nothing.
+`Raster.trace(font, glyph)` takes the outline from a font. `begin(units)` and `dot(point)` take it from anywhere else, such as [packed letters](#pack-the-letters-of-a-game). After either one, `draw(em)` gives the `Metrics` at one pixel size and `coverage` calls a closure with the column, the row and the value of each pixel, row by row. The same trace can be drawn at many sizes. A `Raster` keeps its buffers, so a glyph no larger than an earlier one allocates nothing.
+
+## Pack the letters of a game
+
+`pack(data, codes)` turns a TrueType file into the letters that [the interface](Ui.md) and [marks](Marks.md) read. It keeps the characters in `codes`, their joined letters, the space between each two and the four shapes of the interface. Overlapping parts of a letter become one outline, so a letter that shines through has no seam. Run it once and keep the bytes with the game:
+
+```blood
+let letters = aion.glyphs.pack(std.sys.Fs.read("title.ttf")?, codes)?
+std.sys.Fs.write("pkg/game/title.letters", letters)?
+```
+
+The packed letters are small, because they leave out all that a TrueType file repeats. The 208 characters of `aion.font.LETTERS` take 10.3 KB of a packed page instead of 12.6. Nothing about their shape is rounded.
+
+`Sheet.open(letters)` reads them at the start and answers `sign(code)`, `advance(sign)`, `kern(left, right)` and `outline(sign)`. [player-fonts](../pkg/player-fonts/main.blood) packs several files into one with `Packer`.
 
 ## What it reads
 

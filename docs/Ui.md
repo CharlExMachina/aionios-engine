@@ -1,22 +1,26 @@
 # The interface of a game: words, bars, buttons and windows
 
-`aion.ui` is the engine's own interface. A game says what its screen shows, anew for every picture, in the order it reads. The engine keeps the last screen, compares, and touches only what differs. It works with a mouse, a finger, a keyboard and any number of controllers. The [player](Player.md#the-interface) holds it, hands it the input and shows the pause window with it. A game with an interface of its own turns it off.
+`aion.ui` is the engine's own interface. A game says what its screen shows, anew for every picture, in the order it reads. The engine keeps the last screen, compares, and touches only what differs. It works with a mouse, a finger, a keyboard and any number of controllers. The [player](Player.md#the-interface) holds it, hands it the input and shows the pause window with it.
+
+A game that lists `aion.ui` in its package gets the interface. A game that does not list it gets a program without it: no code, no letters and no shaders of it.
 
 ```blood
-fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
-    ui.at(.TopLeft) { mut ui =>
-        ui.panel() { mut ui =>
-            ui.row() { mut ui =>
-                ui.shape(.Star)
-                ui.text("${p.stars} / 14")
+impl aion.ui.Screen<Art, Order> for View {
+    fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
+        ui.at(.TopLeft) { mut ui =>
+            ui.panel() { mut ui =>
+                ui.row() { mut ui =>
+                    ui.shape(.Star)
+                    ui.text("${p.stars} / 14")
+                }
             }
         }
-    }
-    ui.at(.BottomLeft) { mut ui => ui.bar(p.life) }
-    ui.paused("Paused") { mut ui =>
-        ui.toggle("Shake the screen", mut p.shake)
-        ui.button("Play again", .Again)
-        ui.ask("Resume", .Resume)
+        ui.at(.BottomLeft) { mut ui => ui.bar(p.life) }
+        ui.paused("Paused") { mut ui =>
+            ui.toggle("Shake the screen", mut p.shake)
+            ui.button("Play again", .Again)
+            ui.ask("Resume", .Resume)
+        }
     }
 }
 ```
@@ -89,12 +93,19 @@ The player takes what was heard with `ui.take()`: an `Order` of the game, a `Wis
 A program that does not use [aion.player](Player.md) makes a `Ui` and draws it itself:
 
 ```blood
+let ui: aion.ui.Ui<Order> = aion.ui.Ui.new()
+ui.load(aion.font.LETTERS)?
+```
+
+Then, for each picture:
+
+```blood
 ui.start(aion.ui.Host { size: [width, height], time, paused })
 screen(mut ui)
 ui.finish(mut frame.ink)
 ```
 
-`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(event, at_us)` hands over input as it comes. The program sets `Assets.ink` once.
+`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. The program sets `Assets.ink` once.
 
 ## What it costs
 

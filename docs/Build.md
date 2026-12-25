@@ -39,7 +39,7 @@ Its device line is what a browser tells: the memory from `navigator.deviceMemory
 
 A development program with [`aion.player.studio`](Player.md#native-programs) shows the label at the bottom right of the picture: the name of the build, then the machine. On Linux it reads for example `Debug build · my game · X670E Taichi · ≥ 93.37 GB RAM · CPU AMD Ryzen 9 7950X 16-Core Processor · GPU AMD Radeon RX 7900 XTX (RADV NAVI31)`. The model comes from the firmware, the memory from `/proc/meminfo` as a lower bound, because the kernel leaves out what it keeps for itself, the CPU from `/proc/cpuinfo` and the GPU from the driver. On macOS it reads for example `Debug build · my game · Mac16,5 · 36 GB RAM · CPU Apple M4 Max · GPU Apple M4 Max`. A value that the system does not tell is `unknown`.
 
-The label is a line of [the interface](Player.md#the-interface), so it looks the same on every system and in a game whose stage leaves the interface out it is missing. Takes, stills and movies do not have it. The machine comes from `aion.player.screen.Watch.gear`, which only the layers of a development build answer. The label names the build alone where `gear` answers `.None`.
+The label is a line of [the interface](Player.md#the-interface), so it looks the same on every system. A game [without the interface](Player.md#a-game-without-the-interface) shows no label in the picture. Takes, stills and movies do not have it. The machine comes from `aion.player.screen.Watch.gear`, which only the layers of a development build answer. The label names the build alone where `gear` answers `.None`.
 
 A window of [`aion.vulkan.Host`](Vulkan.md) draws a game's own meshes and has no such scene. It prints the label on standard error.
 
