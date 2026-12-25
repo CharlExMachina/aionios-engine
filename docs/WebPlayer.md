@@ -12,21 +12,72 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,398 | 465 | 398 | 346 |
-| A game on `aion.world` with only a floor | 1,148 | 387 | 333 | 289 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 813 | 303 | 271 | 238 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,287 | 481 | 431 | 374 |
+| A game on `aion.world` with only a floor | 930 | 337 | 300 | 261 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 846 | 323 | 290 | 253 |
 
-[aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
+[aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports and the production or development build kind. It is built with `--release` for `wasm32-unknown-unknown`. The translated [shaders](Shaders.md) come to the finished module as [a section of their own](Wasm.md#texts-of-a-module).
 
 The site is made beside its destination: `index.html`, `style.css`, `player.mjs`, `game.wasm` and the project's files, each under its last name. The page's head asks for the module and the game's `files` at once, so they load side by side. [The checker](Check.md) reads the module's imports and exports, looks for development strings and looks for comments. It also refuses a site whose page or script lacks [the fatal path](Fatal.md#guard). Only a site that passes is put in place, and it is exchanged with the old one in one step, so a visitor never sees half a site. A folder that holds anything the packager did not write, or another game's site, is refused and left alone.
 
 The package's `open` makes the stage and the player, and `aion.web.open` takes them with the game's [wishes](Game.md#wishes-and-answers).
 
+### What a page leaves out
+
+A shipped page holds the code and the shaders that its game can use, and no others. A game says nothing for it. The build finds out from three things:
+
+- **What the game's code writes.** The build reads every source of the game before the compiler starts and looks for the words of [uses.blood](../pkg/world/uses.blood), such as `glass`, `lamp` or `blur`. When a word stands nowhere, its line in that file becomes `false`. The compiler then leaves out the code behind it, and no paint asks for its shaders.
+- **What the scenes show.** [The program that compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
+- **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
+
+A shipped program for macOS or Linux leaves out the same code and the same shaders. Its shaders lie in [a file of their own](Shaders.md#how-a-build-gets-them).
+
+What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. A page made with `--dev` and a game started with `aionios run` hold everything, because such a game changes all the time, and a word that comes or goes would make it wait for the compiler.
+
+A game that lists no `aion.world` and names no `look.shaders` in its `aionios.json` has no look, and its page holds no code for looks either. The build knows this before the compiler starts, so it provides `aion.web.Looks.Bare` to the page in the place of `aion.web.Looks.Worn`. If a scene of such a game shows a look all the same, the page says what to list.
+
+#### The words
+
+A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form { glass: true }`, in a text or in a comment. A word that means something else costs a few KB and never a picture. The last column is the code alone, packed with gzip. The shaders behind a word come on top.
+
+| Word | Without it the page leaves out | Code |
+| --- | --- | --- |
+| `influences` | [Figures](World.md#figures) and their clips | 16 KB |
+| `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 10 KB |
+| `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | 4 KB |
+| `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | 5 KB |
+| `glass` | Glass | 3 KB |
+| `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 13 KB, and 17 KB with `lamp` |
+| `holes` | Holes | 1 KB |
+| `blur` | The blur of what is out of focus | 1 KB |
+
+[The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows and light through glass.
+
+The sources are those of the game's own packages, those of every library that is not the engine's, and those of an engine package that itself uses `aion.world`. So the word is in reach whether a game lights a lamp in a struct, a closure, a trait, a service or a library from elsewhere. Blood reaches a field or a function only by its name and has no macros.
+
+One thing could name a field without its word: a deriver that goes through the fields of a type. Each one gives back a `DerivePlan`, so that word in a source keeps everything. No type of `aion.world` with one of these fields can be unpacked from bytes or [tuned by its name](Tune.md). Whoever makes one so adds the word that does it to the table.
+
+#### A line for another effect
+
+A line is a constant whose name in small letters is the word:
+
+```blood
+const HOLES: bool = true
+const LAMP: bool = true
+const SHADER: bool = true
+
+const LAMPS: bool = LAMP || SHADER
+```
+
+The code of the effect asks for the constant, as in `if aion.world.uses.HOLES`. An effect that hangs on several words has a constant of its own below them. A paint that is never drawn without its word says so with `idle`. An engine package has a table of its own when it holds a `uses.blood` with its own namespace, and an engine function that turns an effect on by another name needs that name in the table.
+
+The compiler sees the constants only when the package with the table lies in the workspace as a folder. So the build [copies such a package](Game.md#what-the-engine-writes) out of the project's `package.lock`, together with every library that depends on it or shares the start of its name, as `far.deep` does with `far`. [uses.blood](../pkg/game-build/uses.blood) of the build finds the words, [copies.blood](../pkg/game-build/copies.blood) makes the folders and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. The shaders are written into the finished module, so the compiler and the list work at the same time.
+
 ## A page
 
 [page.blood](../pkg/web/page.blood) turns browser events into the calls of `aion.scene.Player`. It works out of one animation callback and one box of state.
 
-- **Ask.** The page asks WebGPU for the fast adapter and then for a device, while the files are on their way. It asks the device for the adapter's largest pictures and buffers, so a scene that fits on the chip fits in the page. A browser that gives no adapter, or one that draws on the processor, ends the start with [one sentence](#what-a-browser-needs).
+- **Ask.** The page asks WebGPU for the fast adapter and then for a device, while the files are on their way. It asks the device for the adapter's largest pictures and buffers, so a scene that fits on the chip fits in the page. It also asks for `dual-source-blending` where the adapter has it, because coloured [glass](Look.md#glass) needs it. A browser that gives no adapter, or one that draws on the processor, ends the start with [one sentence](#what-a-browser-needs).
 - **Load.** The files arrive, the game makes its stage and the player opens, the images are decoded by the browser and go to the GPU. A picture [in strips](Player.md#how-a-scene-loads) is put together there. No decoded copy stays in memory.
 - **Pipelines.** The page asks for all pipelines of the scene at once, while the images are still being decoded. The browser compiles them side by side, away from the page's own thread, and the first picture waits for the last one. Paints with the same shaders and the same inputs share one pipeline, so the seven passes that cast the shadows of [the standard look](World.md) compile one. Pipelines may also share their shaders and differ only in the side they hide or the format they write. The page asks for one of each kind first and for its twins last, so the browser compiles no text twice at the same moment. Safari 27.2 compiles the pipelines one after the other. For the second pipeline of a shader module it writes a slightly different Metal text, which Metal compiles anew. So a module serves each pipeline layout once, a twin gets modules of its own, and Metal knows its text again. The modules are gone when all pipelines are asked for. On an M4 Max a small game plays 7 s after a first visit begins there, and after 13 s with one module for each shader.
 - **Pictures.** A file that ends in `.png`, `.jpg`, `.jpeg` or `.webp` is decoded the moment it arrives, in [a helper](Wasm.md#a-helper-beside-the-page), so the browser works on it while the game makes its stage. The page knows such a file by its length and a 64-bit hash of its bytes. A texture with the same bytes takes the finished image, and any other texture is decoded when the player shows it. The strips of a WebP picture are such files one by one, so the browser decodes several at the same time. So a picture starts sooner as a file of its own than inside another file. [early.blood](../pkg/web/early.blood) holds this. An image that no texture asked for is closed. [Plain pixels](Player.md#how-a-scene-loads) go straight to the GPU and wait for nothing.
@@ -50,7 +101,7 @@ A picture is one command buffer, and few calls lead to it:
 - The numbers of all paints lie side by side in one list. [stroke.blood](../pkg/web/stroke.blood) puts them there, and a draw says where its own begin.
 - [props.blood](../pkg/web/props.blood) lays the indices of all meshes that arrive together into one buffer, by [the same rule as on Linux](Vulkan.md#ownership): 2 bytes each for up to 65,535 corners, and no mesh touches more lines of 128 bytes than its size needs.
 - [kit.blood](../pkg/web/kit.blood) keeps the bind groups. A picture that repeats makes none. New ones are made when a list has outgrown its buffer or the window has another size.
-- [desk.blood](../pkg/web/desk.blood) compares the draws of a pass with those of the picture before. When they are the same, it records them as a render bundle, and from then on the pass is one call. The numbers may change all the same, because the bundle only knows where they lie.
+- [desk.blood](../pkg/web/desk.blood) compares the draws of a pass with those of the picture before. When they are the same, it records them as a render bundle, and from then on the pass is one call. The numbers may change all the same, because the bundle only knows where they lie. A pass that draws [many small pictures in one](Look.md#many-small-pictures-in-one) is never a bundle, because a bundle holds no viewport.
 - Safari 27.2 asks three things more than the standard. A pipeline lists no empty group behind the last one it uses. A pass that only writes depth has a fragment stage with nothing in it, because Safari puts no other pipeline into a bundle. A bundle names the place of the numbers for each draw, because Safari forgets it after one.
 - With [TAA](World.md#joined-pictures) two pictures take turns. Each has bind groups and bundles of its own, so nothing is made anew from one picture to the next. Any other way keeps one set.
 
@@ -85,9 +136,9 @@ A page draws with WebGPU on a graphics chip. There is no second way. A page that
 
 ## Fewer effects on a slow chip
 
-The page says how many effects it asks for. The game gets the answer in `Viewport.tier` with every frame, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
+The page says how many effects it asks for. The game gets the answer from `Frame.tier` when it draws, and with its reason as [`FullEffects`](Game.md#wishes-and-answers).
 
-| `Viewport.tier` | The player reads | Chosen by itself | Pixels drawn at most |
+| `Frame.tier` | The player reads | Chosen by itself | Pixels drawn at most |
 | --- | --- | --- | --- |
 | `Full` | High | On a computer | 8,400,000 |
 | `Light` | Medium | On a phone or a tablet, known by its main pointer: the page asks for `(pointer: coarse)` | 2,100,000 |
@@ -95,7 +146,7 @@ The page says how many effects it asks for. The game gets the answer in `Viewpor
 
 Only facts decide. The page measures no speed, so the same device always gets the same picture.
 
-The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there when the look says that it reads the tier, with `Look.tiers`, as [the standard look](World.md) does. With any other game it would change nothing, so it is hidden.
+The settings window has the choice as `Picture quality`, first under `Display`: Automatic, High, Medium and Low. Automatic is the table above, and a line below says what it means here. A game writes nothing for it. The choice is there from the first picture for which the game asks for the tier, as [the standard look](World.md) does, or whose shaders have [a simple way](Shaders.md#a-simple-way-for-a-slow-chip). With any other game it would change nothing, so it is hidden.
 
 A choice works at once: the page loads the scene again, and the game plays on from where it was once two pictures have been drawn. So a slow first picture is no pause, and the same holds for a scene that brings other art. The browser keeps it for each site and `appId`, like the VSync choice.
 
