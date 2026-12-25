@@ -158,6 +158,16 @@ The form and its shadow then end where the alpha of the picture falls below one 
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
+A crowd that turns in every picture takes lists. `standing_each` is `standing` for many, bit for bit, and fills the places that `draw_many` gives:
+
+```blood
+aion.libm.atan2f_each(dx, dz, mut headings)
+let places = world.draw_many(PERSON, spots.len())
+aion.world.standing_each(spots, sizes, headings, tints, mut places)
+```
+
+Here `dx` and `dz` say where each one walks, and the form looks along its z axis. 5,000 places take 12 µs, and 49 µs with `standing` in a loop. In Chromium they take 24 µs and 64 µs. Both are one core of a Ryzen 9 7950X.
+
 Draw each model of a form at the same position among the models of that form in every picture. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again. The forms themselves may come in any order and take turns: the world joins all models of a form into one list, so ten thousand models that alternate between 20 forms cost what they cost form by form.
 
 ## Corners that change
