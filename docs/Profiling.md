@@ -107,8 +107,8 @@ A graphics chip with little to do runs slower, so a light picture takes longer i
 
 A page built with `aionios build --web --dev` times each picture with the WebGPU feature `timestamp-query`. The last line of the settings window sums up sixty frames, for example `Graphics: 2.43 ms a frame, 4.58 ms at most, from 60 of the last 60 frames.` An agent reads the newest time, in nanoseconds, from `data-gpu` on the element `#game`. The commands above do not run a page.
 
-- The time covers every command of the frame, on a plain and on [a bright display](WebOutput.md). The browser's own work to put the page together is not in it.
-- There are no times for single passes. One stamp stands before the frame and one after it, each in a command buffer of its own.
+- The time covers every command of the frame, on a plain and on [a bright display](WebOutput.md). The browser's own work to put the page together is not in it. What another program or page draws meanwhile is.
+- There are no times for single passes. One stamp goes to the chip in front of the frame, in the same order, and one right after it.
 - A time comes one or two frames later. At most eight frames wait for theirs, and those in between go untimed and are counted. A stamp that is not later than the one before gives no time. Chromium rounds a stamp to 0.1 ms.
 - Without the feature the line gives the reason, and so does the game's [answer](Game.md#wishes-and-answers) for `GpuTimestamps`. Not every browser has it.
 
