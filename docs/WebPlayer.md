@@ -32,12 +32,12 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 
 | Word | Without it the page leaves out | Packed |
 | --- | --- | --- |
-| `influences` | [Figures](World.md#figures) and their clips | @FIGURES@ KB |
-| `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | @BULBS@ KB |
-| `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | @LAMPS@ KB |
-| `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | @FLOCKS@ KB |
-| `glass` | Glass | @GLASS@ KB |
-| `holes` | Holes | @HOLES@ KB |
+| `influences` | [Figures](World.md#figures) and their clips | 16 KB |
+| `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 12 KB |
+| `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | 4 KB |
+| `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | 5 KB |
+| `glass` | Glass | 3 KB |
+| `holes` | Holes | 2 KB |
 | `lamp`, `blur` | Their shaders | Up to 1 KB |
 
 [The marble](Game.md#play-a-sample) uses all of these but figures and lamp shadows.
@@ -60,7 +60,7 @@ const LAMPS: bool = LAMP || SHADER
 
 The code of the effect asks for the constant, as in `if aion.world.uses.HOLES`. An effect that hangs on several words has a constant of its own below them. A paint that is never drawn without its word says so with `idle`. An engine package has a table of its own when it holds a `uses.blood` with its own namespace, and an engine function that turns an effect on by another name needs that name in the table.
 
-The compiler sees the constants only when the package with the table lies in the workspace as a folder. So the build [copies such a package](Game.md#what-the-engine-writes) out of the project's `package.lock`, together with every library that depends on it. [uses.blood](../pkg/game-build/uses.blood) of the build finds the words, [copies.blood](../pkg/game-build/copies.blood) makes the folders and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. The shaders are written into the finished module, so the compiler and the list work at the same time.
+The compiler sees the constants only when the package with the table lies in the workspace as a folder. So the build [copies such a package](Game.md#what-the-engine-writes) out of the project's `package.lock`, together with every library that depends on it or shares the start of its name, as `far.deep` does with `far`. [uses.blood](../pkg/game-build/uses.blood) of the build finds the words, [copies.blood](../pkg/game-build/copies.blood) makes the folders and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. The shaders are written into the finished module, so the compiler and the list work at the same time.
 
 ## A page
 
