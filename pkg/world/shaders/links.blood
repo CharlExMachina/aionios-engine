@@ -1,0 +1,387 @@
+namespace aion.world.links
+
+pub const AIR: u64 = 4
+pub const SEND: u64 = 5
+pub const YARD: u64 = 12
+pub const NODES: u64 = 13
+pub const BLOCKS: u64 = 14
+pub const LEAVES: u64 = 15
+pub const MASKS: u64 = 16
+pub const HEADS: u64 = 17
+pub const SPOTS: u64 = 18
+pub const KEYS: u64 = 19
+pub const STANDING_NEAR: u64 = 1
+pub const STANDING_MID: u64 = 2
+pub const STANDING_FAR: u64 = 3
+pub const PLACED: u64 = 4
+pub const FOUND: u64 = 5
+pub const QUEUE: u64 = 6
+pub const LINKS: u64 = 7
+pub const TIES: u64 = 8
+pub const LENT: u64 = 9
+pub const NEARER: u64 = 1
+
+pub const FOUND_WIDE: u32 = 64
+pub const FOUND_HIGH: u32 = 32
+pub const LINKS_SIDE: u32 = 1024
+pub const TIES_WIDE: u32 = 1024
+pub const TIES_HIGH: u32 = 256
+pub const LENT_SIDE: u32 = 256
+
+priv const EDGE: u32 = 4
+priv const RING: f32 = 16.0
+priv const FARTHEST: f32 = 300.0
+priv const HALF: f32 = 64.0
+priv const SKIN: f32 = 0.02
+priv const BEFORE: f32 = 0.25
+priv const SPREAD: f32 = 1.5
+priv const EVEN: f32 = 1023.0
+priv const KEY_ROWS: u32 = 32768
+priv const LIFT: f32 = 0.004
+priv const FAR: f32 = 1.0e30
+priv const NOBODY: u32 = 0xffffffff
+priv const SHORTEST: f32 = 0.05
+priv const STEPS: f32 = 157.875
+priv const GOLDEN: f32 = 0.6180339887
+priv const OWN: u32 = 16
+priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0, -1.0), shade.vec2(-1.0, 3.0)]
+priv const SPOT: f32 = 0.3
+
+@repr(C) @derive(Copy)
+pub struct Send { pub middle: simd<f32, 4>, pub turn: simd<f32, 4> }
+
+@derive(Copy, shade.Varying)
+pub struct Point { pub position: simd<f32, 4>, pub from: u32 }
+
+fn floored(v: simd<f32, 4>) -> simd<f32, 4> { shade.vec3(v.lane(0).floor(), v.lane(1).floor(), v.lane(2).floor()) }
+
+fn along(v: simd<f32, 4>, axis: u32) -> f32 { if axis == 0 { v.lane(0) } else if axis == 1 { v.lane(1) } else { v.lane(2) } }
+
+fn swung(normal: simd<f32, 4>, a: f32, b: f32) -> simd<f32, 4> {
+    let out = a.sqrt()
+    let up = (1.0 - a).max(0.0).sqrt()
+    let turn = 6.28318531 * b
+    let back = if normal.lane(2) < 0.0 { -1.0 } else { 1.0 }
+    let c = -1.0 / (back + normal.lane(2))
+    let d = normal.lane(0) * normal.lane(1) * c
+    let x = shade.vec3(1.0 + back * normal.lane(0) * normal.lane(0) * c, back * d, -back * normal.lane(0))
+    let y = shade.vec3(d, back + normal.lane(1) * normal.lane(1) * c, -normal.lane(1))
+    x * (out * turn.cos()) + y * (out * turn.sin()) + shade.xyz(normal) * up
+}
+
+fn drawn(normal: simd<f32, 4>, seed: u32, j: u32, count: f32) -> simd<f32, 4> {
+    let a = (aion.shaders.place.chance(seed) + (j.to_f32() + 0.5) / count).fract()
+    let b = (aion.shaders.place.chance(seed ^ 0x5bd1e995) + j.to_f32() * GOLDEN).fract()
+    swung(normal, a, b)
+}
+
+fn folded(n: simd<f32, 4>) -> u32 {
+    let flat = shade.vec2(n.lane(0), n.lane(2)) / (n.lane(0).abs() + n.lane(1).abs() + n.lane(2).abs())
+    let x = flat.lane(0)
+    let y = flat.lane(1)
+    if n.lane(1) < 0.0 {
+        x = (1.0 - flat.lane(1).abs()) * (if flat.lane(0) < 0.0 { -1.0 } else { 1.0 })
+        y = (1.0 - flat.lane(0).abs()) * (if flat.lane(1) < 0.0 { -1.0 } else { 1.0 })
+    }
+    ((x * 0.5 + 0.5) * 255.0 + 0.5).to_u32() | ((y * 0.5 + 0.5) * 255.0 + 0.5).to_u32() << 8
+}
+
+fn unfolded(code: u32) -> simd<f32, 4> {
+    let x = (code & 255).to_f32() / 127.5 - 1.0
+    let y = (code >> 8 & 255).to_f32() / 127.5 - 1.0
+    let up = 1.0 - x.abs() - y.abs()
+    let under = (-up).max(0.0)
+    shade.normalize(shade.vec3(if x < 0.0 { x + under } else { x - under }, up, if y < 0.0 { y + under } else { y - under }))
+}
+
+@overflow(wrap)
+fn scattered(key: u32) -> u32 {
+    let a = (key ^ key >> 15) * 0x2c1b3c6d
+    let b = (a ^ a >> 12) * 0x297a2d39
+    b ^ b >> 15
+}
+
+fn wide(key: u32) -> f32 { (1 << (key >> 24)).to_f32() }
+
+fn key_of(at: simd<f32, 4>, front: simd<f32, 4>, send: Send) -> u32 {
+    let off = (at - shade.xyz(send.middle)).abs()
+    let far = off.lane(0).max(off.lane(2)).max(off.lane(1) * 2.0)
+    if far >= FARTHEST { return NOBODY }
+    let ring: u32 = if far < RING { 0 } else if far < RING * 2.0 { 1 } else if far < RING * 4.0 { 2 } else { 3 }
+    let cell = (1 << ring).to_f32()
+    let corner = floored((at + front * SKIN) / cell) - floored(shade.xyz(send.middle) / cell) + HALF
+    ring << 24 | corner.lane(0).to_u32() << 17 | corner.lane(1).to_u32() << 10 | corner.lane(2).to_u32() << 3 | aion.world.places.side(front)
+}
+
+fn corner_of(key: u32, send: Send) -> simd<f32, 4> {
+    shade.vec3((key >> 17 & 127).to_f32(), (key >> 10 & 127).to_f32(), (key >> 3 & 127).to_f32()) - HALF + floored(shade.xyz(send.middle) / wide(key))
+}
+
+fn sender_at(at: simd<f32, 4>, front: simd<f32, 4>, heads: [simd<u32, 4>], keys: [simd<u32, 4>], send: Send) -> u32 {
+    let key = key_of(at, front, send)
+    if key == NOBODY { return 0 }
+    let hash = scattered(key)
+    let own = along(at, (key & 7) >> 1)
+    let best = 0u32
+    let nearest = FAR
+    let row = hash & (KEY_ROWS - 1)
+    let more = true
+    while more {
+        let four = keys[row]
+        for k in 0u32..4 {
+            let word = aion.rays.shut.one(four, k)
+            if word == 0 { more = false } else if word >> 16 == hash >> 16 {
+                let head = heads[word & 0xffff]
+                let gap = (shade.from_bits(head).lane(1) - own).abs()
+                if head.lane(0) == key && gap < nearest {
+                    nearest = gap
+                    best = word & 0xffff
+                }
+            }
+        }
+        row = (row + 1) & (KEY_ROWS - 1)
+    }
+    best
+}
+
+fn foot(word: u32, corner: simd<f32, 4>, cell: f32) -> simd<f32, 4> {
+    let part = shade.vec3((word & 1023).to_f32(), (word >> 10 & 1023).to_f32(), (word >> 20 & 1023).to_f32()) * (SPREAD / EVEN)
+    (corner + part - BEFORE) * cell
+}
+
+fn worth(word: u32, look: u32, corner: simd<f32, 4>, cell: f32, at: simd<f32, 4>, front: simd<f32, 4>) -> f32 {
+    let off = (foot(word, corner, cell) - at) / cell
+    shade.dot(off, off) + (1.0 - shade.dot(unfolded(look), front)) * 0.25
+}
+
+fn spot_at(who: u32, at: simd<f32, 4>, front: simd<f32, 4>, heads: [simd<u32, 4>], spots: [simd<u32, 4>], send: Send) -> u32 {
+    let head = heads[who]
+    let corner = corner_of(head.lane(0), send)
+    let cell = wide(head.lane(0))
+    let best = 0u32
+    let least = FAR
+    for r in 0u32..(head.lane(2) + 1) / 2 {
+        let two = spots[who * 8 + r]
+        let a = worth(two.lane(0), two.lane(1), corner, cell, at, front)
+        if a < least {
+            least = a
+            best = r * 2
+        }
+        if r * 2 + 1 < head.lane(2) {
+            let b = worth(two.lane(2), two.lane(3), corner, cell, at, front)
+            if b < least {
+                least = b
+                best = r * 2 + 1
+            }
+        }
+    }
+    best
+}
+
+fn open_in(map: shade.Relief, level: simd<f32, 4>, seen: simd<f32, 4>, nearer: shade.Sampler) -> f32 {
+    let off = (seen - shade.xyz(level)) * level.lane(3)
+    if off.lane(0).abs().max(off.lane(1).abs()) > 0.98 || off.lane(2).abs() > 1.5 { return -1.0 }
+    map.lit(nearer, shade.vec2(0.5 + off.lane(0) * 0.5, 0.5 - off.lane(1) * 0.5), 0.5 + off.lane(2) / aion.world.light.DEPTHS)
+}
+
+fn seen_from_sun(at: simd<f32, 4>, front: simd<f32, 4>, cell: f32, air: aion.world.light.Air) -> simd<f32, 4> {
+    let p = at + front * (2.0 * cell) + shade.xyz(air.sun) * cell
+    shade.vec3(shade.dot(p, shade.xyz(air.across)), shade.dot(p, shade.xyz(air.along)), shade.dot(p, shade.xyz(air.sun)))
+}
+
+fn sunny(at: simd<f32, 4>, front: simd<f32, 4>, standing_near: shade.Relief, standing_mid: shade.Relief, standing_far: shade.Relief, nearer: shade.Sampler, air: aion.world.light.Air) -> bool {
+    if shade.dot(front, shade.xyz(air.sun)) <= 0.0 { return false }
+    let near = open_in(standing_near, air.near, seen_from_sun(at, front, 2.0 / (air.near.lane(3) * 2048.0), air), nearer)
+    if near >= 0.0 { return near > 0.5 }
+    let mid = open_in(standing_mid, air.mid, seen_from_sun(at, front, 2.0 / (air.mid.lane(3) * 2048.0), air), nearer)
+    if mid >= 0.0 { return mid > 0.5 }
+    if air.finish.lane(3) < 2.0 { return true }
+    let far = open_in(standing_far, air.far, seen_from_sun(at, front, 2.0 / (air.far.lane(3) * 4096.0), air), nearer)
+    far < 0.0 || far > 0.5
+}
+
+fn tied(
+    from: simd<f32, 4>,
+    d: simd<f32, 4>,
+    yard: [simd<u32, 4>],
+    nodes: [simd<u32, 4>],
+    blocks: [simd<u32, 4>],
+    leaves: [simd<u32, 4>],
+    masks: [simd<u32, 4>],
+    heads: [simd<u32, 4>],
+    spots: [simd<u32, 4>],
+    keys: [simd<u32, 4>],
+    standing_near: shade.Relief,
+    standing_mid: shade.Relief,
+    standing_far: shade.Relief,
+    nearer: shade.Sampler,
+    air: aion.world.light.Air,
+    send: Send,
+) -> u32 {
+    let met = aion.rays.shut.met(yard, nodes, blocks, leaves, masks, from, d, FAR)
+    if met.far >= FAR { return folded(d) << 16 }
+    let at = from + d * met.far
+    let front = shade.normalize(shade.xyz(met.front))
+    if shade.dot(front, d) > 0.0 { front = -front }
+    let who = sender_at(at, front, heads, keys, send)
+    if who == 0 { return 0 }
+    let lit = if sunny(at, front, standing_near, standing_mid, standing_far, nearer, air) { 1u32 } else { 0u32 }
+    let far = ((met.far / SHORTEST).max(1.0).log2() * STEPS + 0.5).min(2047.0).to_u32()
+    who | spot_at(who, at, front, heads, spots, send) << 16 | lit << 20 | far << 21
+}
+
+fn is_sky(word: u32) -> bool { (word & 0xffff) == 0 && word != 0 }
+
+fn thrown(word: u32, spots: [simd<u32, 4>], lent: shade.Texture, air: aion.world.light.Air) -> simd<f32, 4> {
+    let who = word & 0xffff
+    if who == 0 { return shade.splat3(0.0) }
+    let spot = word >> 16 & 15
+    let two = spots[who * 8 + (spot >> 1)]
+    let look = if (spot & 1) == 0 { two.lane(1) } else { two.lane(3) }
+    let dye = shade.vec3((look >> 16 & 31).to_f32() / 31.0, (look >> 21 & 63).to_f32() / 63.0, (look >> 27).to_f32() / 31.0)
+    let light = shade.xyz(lent.read(shade.uvec2(who & 255, who >> 8)))
+    if (word >> 20 & 1) == 1 { light = light + shade.xyz(air.sunlight) * shade.dot(unfolded(look), shade.xyz(air.sun)).max(0.0) }
+    dye * dye * light
+}
+
+fn asked_slot(i: u32, queue: shade.Texture) -> simd<u32, 4> {
+    let x = i % FOUND_WIDE
+    let y = i / FOUND_WIDE
+    let taken = y / EDGE * (FOUND_WIDE / EDGE) + x / EDGE
+    let asked = queue.read(shade.uvec2(taken, x >> 1 & 1 | (y >> 1 & 1) << 1))
+    if asked.lane(0) == 0.0 { return shade.uvec4(0, 0, 0, 0) }
+    let edge: u32 = if asked.lane(1) > 1.5 { 2 } else { 4 }
+    shade.uvec4(taken * aion.world.places.HEAP + asked.lane(0).to_u32(), edge, x % edge, y % edge)
+}
+
+pub fn find_fragment(
+    position: simd<f32, 4>,
+    placed: shade.Numbers,
+    queue: shade.Texture,
+    standing_near: shade.Relief,
+    standing_mid: shade.Relief,
+    standing_far: shade.Relief,
+    nearer: shade.Sampler,
+    air: aion.world.light.Air,
+    send: Send,
+    yard: [simd<u32, 4>],
+    nodes: [simd<u32, 4>],
+    blocks: [simd<u32, 4>],
+    leaves: [simd<u32, 4>],
+    masks: [simd<u32, 4>],
+    heads: [simd<u32, 4>],
+    spots: [simd<u32, 4>],
+    keys: [simd<u32, 4>],
+) -> simd<u32, 4> {
+    let own = asked_slot(position.lane(1).to_u32() * FOUND_WIDE + position.lane(0).to_u32(), queue)
+    if own.lane(0) == 0 { return shade.uvec4(0, 0, 0, 0) }
+    let row = aion.world.places.placed_at(placed, own.lane(0) - 1)
+    let normal = aion.world.places.normal_of(row.info)
+    let lift = LIFT * air.nooks.lane(2) + 0.0005 * aion.world.places.long(shade.xyz(row.at) - shade.xyz(air.eye))
+    let from = shade.xyz(row.at) + normal * lift
+    let seed = aion.world.places.cell(row.at, aion.world.places.kind_of(row.info), air).hash
+    let first = (own.lane(3) * own.lane(1) + own.lane(2)) * 4
+    let count = (own.lane(1) * own.lane(1) * 4).to_f32()
+    let words = [0u32; 4]
+    for k in 0u32..4 { words[k] = tied(from, drawn(normal, seed, first + k, count), yard, nodes, blocks, leaves, masks, heads, spots, keys, standing_near, standing_mid, standing_far, nearer, air, send) }
+    shade.uvec4(words[0], words[1], words[2], words[3])
+}
+
+fn dot_on(x: u32, y: u32, side: f32, corner: u32) -> simd<f32, 4> {
+    let off = CORNERS[corner] * SPOT
+    shade.vec4((x.to_f32() + 0.5 + off.lane(0)) / side * 2.0 - 1.0, 1.0 - (y.to_f32() + 0.5 + off.lane(1)) / side * 2.0, 0.0, 1.0)
+}
+
+fn nowhere() -> Point { Point { position: shade.vec4(2.0, 2.0, 0.0, 1.0), from: 0 } }
+
+pub fn file_vertex(vertex_index: u32, queue: shade.Texture) -> Point {
+    let own = asked_slot(vertex_index / 3, queue)
+    if own.lane(0) == 0 { return nowhere() }
+    let slot = own.lane(0) - 1
+    Point { position: dot_on((slot & 255) * EDGE + own.lane(2), (slot >> 8) * EDGE + own.lane(3), LINKS_SIDE.to_f32(), vertex_index % 3), from: vertex_index / 3 }
+}
+
+pub fn file_fragment(v: Point, found: shade.Numbers) -> simd<u32, 4> { found.read(shade.uvec2(v.from % FOUND_WIDE, v.from / FOUND_WIDE)) }
+
+pub fn bind_fragment(
+    position: simd<f32, 4>,
+    standing_near: shade.Relief,
+    standing_mid: shade.Relief,
+    standing_far: shade.Relief,
+    nearer: shade.Sampler,
+    air: aion.world.light.Air,
+    send: Send,
+    yard: [simd<u32, 4>],
+    nodes: [simd<u32, 4>],
+    blocks: [simd<u32, 4>],
+    leaves: [simd<u32, 4>],
+    masks: [simd<u32, 4>],
+    heads: [simd<u32, 4>],
+    spots: [simd<u32, 4>],
+    keys: [simd<u32, 4>],
+) -> simd<u32, 4> {
+    let x = position.lane(0).to_u32()
+    let who = position.lane(1).to_u32() * LENT_SIDE + x / EDGE
+    if who == 0 || who.to_f32() >= send.middle.lane(3) { return shade.uvec4(0, 0, 0, 0) }
+    let head = heads[who]
+    let corner = corner_of(head.lane(0), send)
+    let cell = wide(head.lane(0))
+    let words = [0u32; 4]
+    for k in 0u32..4 {
+        let j = x % EDGE * 4 + k
+        let spot = (j + who) % head.lane(2)
+        let two = spots[who * 8 + (spot >> 1)]
+        let normal = unfolded(if (spot & 1) == 0 { two.lane(1) } else { two.lane(3) })
+        let from = foot(if (spot & 1) == 0 { two.lane(0) } else { two.lane(2) }, corner, cell) + normal * (0.002 + 0.002 * cell)
+        words[k] = tied(from, drawn(normal, who, j, OWN.to_f32()), yard, nodes, blocks, leaves, masks, heads, spots, keys, standing_near, standing_mid, standing_far, nearer, air, send)
+    }
+    shade.uvec4(words[0], words[1], words[2], words[3])
+}
+
+pub fn lend_fragment(position: simd<f32, 4>, ties: shade.Numbers, lent: shade.Texture, air: aion.world.light.Air, send: Send, spots: [simd<u32, 4>]) -> simd<f32, 4> {
+    let x = position.lane(0).to_u32()
+    let y = position.lane(1).to_u32()
+    let who = y * LENT_SIDE + x
+    if who == 0 || who.to_f32() >= send.turn.lane(0) { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let all = shade.splat3(0.0)
+    for i in 0u32..EDGE {
+        let four = ties.read(shade.uvec2(x * EDGE + i, y))
+        for k in 0u32..4 {
+            let word = aion.rays.shut.one(four, k)
+            all = all + (if is_sky(word) { aion.world.light.sky(air, unfolded(word >> 16), 0.0) } else { thrown(word, spots, lent, air) })
+        }
+    }
+    shade.with_w(all / OWN.to_f32(), 1.0)
+}
+
+pub fn keep_fragment(position: simd<f32, 4>, lent: shade.Texture) -> simd<f32, 4> { lent.read(shade.to_uvec2(shade.xy(position))) }
+
+pub fn glean_vertex(vertex_index: u32, queue: shade.Texture) -> Point {
+    let i = vertex_index / 3
+    let asked = queue.read(shade.uvec2(i % aion.world.places.TAKEN, i / aion.world.places.TAKEN))
+    if asked.lane(0) == 0.0 || asked.lane(1) < 1.5 && i >= aion.world.places.TAKEN { return nowhere() }
+    let slot = i % aion.world.places.TAKEN * aion.world.places.HEAP + asked.lane(0).to_u32() - 1
+    Point { position: dot_on(slot & 255, slot >> 8, aion.world.places.SIDE.to_f32(), vertex_index % 3), from: slot }
+}
+
+fn gleaned(slot: u32, placed: shade.Numbers, links: shade.Numbers, lent: shade.Texture, spots: [simd<u32, 4>], air: aion.world.light.Air) -> simd<f32, 4> {
+    let info = placed.read(shade.uvec2(slot & 255, slot >> 8)).lane(3)
+    if info == 0 { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let edge: u32 = if aion.world.places.is_rough(info) { 2 } else { 4 }
+    let all = shade.splat3(0.0)
+    for i in 0u32..edge * edge {
+        let four = links.read(shade.uvec2((slot & 255) * EDGE + i % edge, (slot >> 8) * EDGE + i / edge))
+        for k in 0u32..4 {
+            let word = aion.rays.shut.one(four, k)
+            let d = unfolded(word >> 16)
+            all = all + (if !is_sky(word) { thrown(word, spots, lent, air) } else if d.lane(1) < 0.0 { aion.world.light.sky(air, d, 0.0) } else { shade.splat3(0.0) })
+        }
+    }
+    shade.with_w(all / (edge * edge * 4).to_f32(), 1.0)
+}
+
+pub fn glean_fragment(v: Point, placed: shade.Numbers, links: shade.Numbers, lent: shade.Texture, air: aion.world.light.Air, spots: [simd<u32, 4>]) -> simd<f32, 4> { gleaned(v.from, placed, links, lent, spots, air) }
+
+pub fn glow_fragment(position: simd<f32, 4>, placed: shade.Numbers, links: shade.Numbers, lent: shade.Texture, air: aion.world.light.Air, spots: [simd<u32, 4>]) -> simd<f32, 4> {
+    gleaned(position.lane(1).to_u32() * aion.world.places.SIDE + position.lane(0).to_u32(), placed, links, lent, spots, air)
+}
