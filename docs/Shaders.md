@@ -157,18 +157,18 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
 - Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`. `fetched` asks Blood where the package lies. The manifest of the game grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Env, .Fs, .Process, .Stdio] }`.
-- A release for macOS or Linux provides `aion.shade.Shaders.Packed(aion.game.native.shaders()?)`. The Metal texts or the SPIR-V lie in [a file of their own](../pkg/shade/pack.blood), which `Tree.pack` writes, with the program's name and `.shaders`. It lies beside the program, and in an app in `Contents/Resources`. So the compiler does not wait for the translator, a changed shader does not run the compiler, and the program holds no translator. When the file is missing or cut, the game stops and says so.
+- A release for macOS or Linux provides `aion.shade.Shaders.Packed(aion.game.native.shaders(stamp)?)`. The Metal texts or the SPIR-V lie in [a file of their own](../pkg/shade/pack.blood), which `Tree.pack` writes, with the program's name and `.shaders`. It lies beside the program, and in an app in `Contents/Resources`. So the compiler does not wait for the translator, a changed shader does not run the compiler, and the program holds no translator. The file ends in a BLAKE3 seal over the stamp and all its bytes. The stamp is the engine revision and the version of the game, which the build writes into the program too. So a game whose file is missing, damaged or left over from another version stops and says so. A new shader needs a new version of the game for this, or a player whose update stopped half way sees the old shader.
 - A page provides `aion.web.Packed`. Its texts are [a section of the module](Wasm.md#texts-of-a-module), which `Tree.packed` writes in the same way: each function once, and for each shader the list of its parts.
 
 The shaders of a game have most of their functions in common, so each of these files holds a function once, and for each shader the list of its parts. They are joined when a game asks for the shader. As SPIR-V the 45 shaders that a planted marble ships take 283 KB, and 449 KB if each is whole. As the 49 texts of its page they take 114 KB in the place of 256 KB. As the 15 texts of its Mac app they take 169 KB in the place of 254 KB. Two shaders share a function only when it reads the same in both. So a number behind a name counts only what has that name, and one file gives equal things in its SPIR-V modules the same id.
 
 ```sh
 blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
-blood run pkg/bake -- pack metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
-blood run pkg/bake -- pack spirv:aion.shaders.vulkan.sprite_vertex spirv:whisker.shaders.street.wall_fragment pkg/shaders ../game/pkg/shaders
+blood run pkg/bake -- pack "$STAMP" metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
+blood run pkg/bake -- pack "$STAMP" spirv:aion.shaders.vulkan.sprite_vertex spirv:whisker.shaders.street.wall_fragment pkg/shaders ../game/pkg/shaders
 ```
 
-The commands print to standard output. The kinds are `metal`, `wgsl` and `spirv`.
+The commands print to standard output. `STAMP` is the text that the program passes to `aion.game.native.shaders`. The kinds are `metal`, `wgsl` and `spirv`.
 
 ## Changing a shader
 

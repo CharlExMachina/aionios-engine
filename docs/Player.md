@@ -218,7 +218,7 @@ One bundle for each system holds all but the sound. `aion.player.metal.Stage` an
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        let shaders = aion.game.native.shaders() catch { problem => return aion.fatal.stopped(problem) }
+        let shaders = aion.game.native.shaders(my.game.STAMP) catch { problem => return aion.fatal.stopped(problem) }
         provide { aion.mac.Live, aion.player.speakers.Live, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
                 provide { aion.player.metal.Stage } {
@@ -237,7 +237,7 @@ The same program for Linux:
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        let shaders = aion.game.native.shaders() catch { problem => return aion.fatal.stopped(problem) }
+        let shaders = aion.game.native.shaders(my.game.STAMP) catch { problem => return aion.fatal.stopped(problem) }
         provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.vulkan.player.Stage, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
                 let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
