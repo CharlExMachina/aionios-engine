@@ -115,7 +115,7 @@ A function that takes other parameters is refused with its file and line when th
 
 **On macOS a large crowd costs what its visible part costs.** From 100,000 models in a call on, the chip first finds the ones in view and then draws only those. It does so while fewer than 60 % of them are in view, because finding them costs more than it saves when most of them are. How many there are it counted itself in an earlier picture, and nothing waits for that count. The picture has the same bytes either way, and a game says nothing for it. The shaders for this are made when a call reaches 100,000 models for the first time, beside the game, and until they are ready the crowd is drawn whole. A game with smaller crowds never makes them. On an M4 Max, at 1920 by 1080 with one bird in seven in view, a million birds take 0.6 ms a picture, and drawing them all takes 2.1 ms. For 100,000 birds it is 0.11 ms and 0.23 ms.
 
-**In a smaller crowd, on Linux and in a browser every model costs the chip its corners, seen or not.** WebGL 2 cannot leave out the hidden ones without waiting for the chip. Draw fewer there, or let the function follow the camera: take the camera's position as numbers and wrap each place around it.
+**In a smaller crowd, on Linux and in a browser every model costs the chip its corners, seen or not.** Draw fewer there, or let the function follow the camera: take the camera's position as numbers and wrap each place around it.
 
 The function runs once for each corner of each model, and nothing keeps the places. A million birds of 24 corners on an M4 Max, at 1920 by 1080 with 4 samples and without a display to wait for:
 
