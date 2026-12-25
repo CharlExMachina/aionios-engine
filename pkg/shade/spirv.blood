@@ -1,6 +1,6 @@
 namespace aion.shade
 
-priv struct Known { words: Vec<u32>, id: u32 }
+struct Book { ids: Map<Vec<u32>, u32> }
 
 priv enum Held {
     Value(u32)
@@ -10,12 +10,15 @@ priv enum Held {
 }
 
 priv struct Module {
+    book: Book
+    scope: u32
+    turn: u32
     bound: u32
     names: Vec<u32>
     decorations: Vec<u32>
     globals: Vec<u32>
     functions: Vec<u32>
-    known: Vec<Known>
+    known: Set<u32>
     interface: Vec<u32>
     held: Vec<Held>
     bodies: Vec<u32>
@@ -41,6 +44,9 @@ const PUSH: u32 = 9
 const STORAGE: u32 = 12
 priv const PUSH_LIMIT: u32 = 128
 priv const LAID: u32 = 1
+priv const LOCAL: u32 = 0
+priv const FIRST: u32 = 2
+priv const BUILT_IN: u32 = 1 << 16
 const NAME: u32 = 5
 const POINTER: u32 = 32
 priv const SPEC_TRUE: u32 = 48
@@ -49,8 +55,10 @@ const VARIABLE: u32 = 59
 const DECORATE: u32 = 71
 const DECORATE_MEMBER: u32 = 72
 
-pub fn Tree.spirv(t: Tree, path: str) -> Vec<u32> fails { Error } {
-    try { vulkan(t, path)? } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+pub fn Tree.spirv(t: Tree, path: str) -> Vec<u32> fails { Error } { t.spirv_by(path, Book.new())?.0 }
+
+fn Tree.spirv_by(t: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails { Error } {
+    try { vulkan(t, path, book)? } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
 }
 
 fn write(mut to: Vec<u32>, op: u32, words: [u32]) {
@@ -72,18 +80,26 @@ priv fn letters(text: str) -> Vec<u32> {
     out
 }
 
+fn Book.new() -> Book { Book { ids: Map.new() } }
+
+priv fn Module.number(mut m: Module, key: Vec<u32>) -> u32 {
+    let next = m.book.ids.len().to_u32() + FIRST
+    let id = m.book.ids.get(key) ?? next
+    if id == next { m.book.ids.insert(key.clone(), id) }
+    m.bound = std.num.max(m.bound, id + 1)
+    id
+}
+
 priv fn Module.fresh(mut m: Module) -> u32 {
-    m.bound += 1
-    m.bound - 1
+    m.turn += 1
+    m.number([LOCAL, m.scope, m.turn])
 }
 
 priv fn Module.once(mut m: Module, op: u32, typed: bool, words: Vec<u32>, tag: u32) -> (u32, bool) {
     let key: Vec<u32> = [op, tag]
     key.append_copy(words)
-    for k in m.known {
-        if k.words == key { return (k.id, false) }
-    }
-    let id = m.fresh()
+    let id = m.number(key)
+    if !m.known.insert(id) { return (id, false) }
     let full: Vec<u32> = []
     if typed { full.push(words[0]) }
     full.push(id)
@@ -91,7 +107,6 @@ priv fn Module.once(mut m: Module, op: u32, typed: bool, words: Vec<u32>, tag: u
         if i > 0 || !typed { full.push(words[i]) }
     }
     write(mut m.globals, op, full)
-    m.known.push(Known { words: key, id })
     (id, true)
 }
 
@@ -191,16 +206,16 @@ priv fn Module.decorate(mut m: Module, id: u32, d: Decor, value: u32) {
     if d is .Block | .Flat | .Centroid { write(mut m.decorations, DECORATE, [id, d.number()]) } else { write(mut m.decorations, DECORATE, [id, d.number(), value]) }
 }
 
-priv fn Module.variable(mut m: Module, class: u32, type: u32) -> u32 {
+priv fn Module.variable(mut m: Module, class: u32, type: u32, place: u32) -> u32 {
     let pointer = m.kind(POINTER, [class, type])
-    let id = m.fresh()
+    let id = m.number([VARIABLE, class, pointer, place])
     write(mut m.globals, VARIABLE, [pointer, id, class])
     m.interface.push(id)
     id
 }
 
 priv fn Module.builtin(mut m: Module, class: u32, type: u32, number: u32) -> u32 {
-    let id = m.variable(class, type)
+    let id = m.variable(class, type, BUILT_IN | number)
     m.decorate(id, .Builtin, number)
     id
 }
@@ -215,7 +230,7 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, mut locatio
     match input.type {
         .Texture | .Relief => {
             let (_, both) = m.sampled(input.type is .Relief)
-            let id = m.variable(UNIFORM_CONSTANT, both)
+            let id = m.variable(UNIFORM_CONSTANT, both, slot)
             m.decorate(id, .Set, 0)
             m.decorate(id, .Binding, slot)
             .Texture(id)
@@ -244,11 +259,11 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, mut locatio
 }
 
 priv fn Module.uniform(mut m: Module, type: u32, slot: u32, push: bool) -> Held {
-    if push { .Block { pointer: m.variable(PUSH, type), class: PUSH } } else { m.held_at(UNIFORM, type, slot) }
+    if push { .Block { pointer: m.variable(PUSH, type, slot), class: PUSH } } else { m.held_at(UNIFORM, type, slot) }
 }
 
 priv fn Module.held_at(mut m: Module, class: u32, type: u32, slot: u32) -> Held {
-    let id = m.variable(class, type)
+    let id = m.variable(class, type, slot)
     m.decorate(id, .Set, 1)
     m.decorate(id, .Binding, slot)
     .Block { pointer: id, class }
@@ -271,7 +286,7 @@ priv fn locations(type: Type) -> u32 { if type is .Matrix(n) { n } else { 1 } }
 
 priv fn Module.attribute(mut m: Module, u: Unit, type: Type, mut location: u32) -> u32 {
     let plain = m.type(u, type)
-    let id = m.variable(INPUT, plain)
+    let id = m.variable(INPUT, plain, location)
     m.decorate(id, .Location, location)
     location += locations(type)
     id
@@ -286,7 +301,7 @@ priv fn Module.varyings(mut m: Module, u: Unit, r: u32, class: u32) -> Vec<u32> 
             out.push(m.builtin(class, type, if class == OUTPUT { 0 } else { 15 }))
             continue
         }
-        let id = m.variable(class, type)
+        let id = m.variable(class, type, location)
         m.decorate(id, .Location, location)
         location += 1
         if class == INPUT && (f.flat || f.type == U1) { m.decorate(id, .Flat, 0) }
@@ -300,7 +315,7 @@ priv fn Module.colors(mut m: Module) -> Vec<u32> {
     let four = m.vector(.F32, 4)
     let out: Vec<u32> = []
     for i in 0u32..2 {
-        let id = m.variable(OUTPUT, four)
+        let id = m.variable(OUTPUT, four, i)
         m.decorate(id, .Location, 0)
         m.decorate(id, .Index, i)
         out.push(id)
@@ -778,6 +793,9 @@ priv fn assigned(tree: Tree, d: FnDecl) -> Vec<str> {
 
 priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, b: Body) -> u32 fails { Refusal } {
     let d = tree.fns[b.decl]
+    let outer = (m.scope, m.turn)
+    m.enter("${d.path}_${b.turn}")
+    let id = m.scope
     let f = Routine { spots: [], stored: assigned(tree, d), variables: [], code: [], end: 0, open: true }
     let result = m.type(u, b.result)
     let kinds: Vec<u32> = [result]
@@ -791,7 +809,6 @@ priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, b: Body) -> u32 fails
         f.spots.push(Spot { name: p.name.clone(), id, stored: false })
     }
     let kind = m.kind(33, kinds)
-    let id = m.fresh()
     m.steps(tree, u, b.marks, mut f, d.body, true)?
     if f.open { f.op(253, []) }
     write(mut m.functions, FUNCTIONS, [result, id, 0, kind])
@@ -800,15 +817,23 @@ priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, b: Body) -> u32 fails
     m.functions.append_copy(f.variables)
     m.functions.append_copy(f.code)
     write(mut m.functions, 56, [])
+    m.scope = outer.0
+    m.turn = outer.1
     id
 }
 
-priv fn vulkan(whole: Tree, name: str) -> Vec<u32> fails { Refusal } {
+priv fn Module.enter(mut m: Module, name: str) {
+    m.scope = m.number(joined([FUNCTIONS], letters(name)))
+    m.turn = 0
+}
+
+priv fn vulkan(whole: Tree, name: str, move book: Book) -> (Vec<u32>, Book) fails { Refusal } {
     let (tree, path) = whole.one_way(name)?
     let u = check(tree, [tree.entry(path)?], .Entry)?
     let entry = u.entries[0]
     if entry.stage == .Kernel { refuse<()>(START, "the Vulkan renderer runs no kernel")? }
-    let m = Module { bound: 2, names: [], decorations: [], globals: [], functions: [], known: [], interface: [], held: [], bodies: [], math: 1 }
+    let m = Module { book, scope: 0, turn: 0, bound: FIRST, names: [], decorations: [], globals: [], functions: [], known: Set.new(), interface: [], held: [], bodies: [], math: 1 }
+    m.enter(path)
     let f = Routine { spots: [], stored: [], variables: [], code: [], end: 0, open: true }
     let args: Vec<u32> = []
     let location = 0u32
@@ -857,17 +882,18 @@ priv fn vulkan(whole: Tree, name: str) -> Vec<u32> fails { Refusal } {
             f.op(62, [to[i], v])
         }
     } else if result != .Unit {
-        let to = if entry.stage == .Vertex { m.builtin(OUTPUT, gives, 0) } else { m.variable(OUTPUT, gives) }
+        let to = if entry.stage == .Vertex { m.builtin(OUTPUT, gives, 0) } else { m.variable(OUTPUT, gives, 0) }
         if entry.stage == .Fragment { m.decorate(to, .Location, 0) }
         f.op(62, [to, out])
     }
-    m.finished(entry.stage, f)
+    let words = m.finished(entry.stage, f)
+    (words, m.book)
 }
 
 priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> Vec<u32> {
     let nothing = m.kind(19, [])
     let kind = m.kind(33, [nothing])
-    let main = m.fresh()
+    let main = m.scope
     let label = m.fresh()
     let out: Vec<u32> = [0x07230203, 0x00010600, 0, m.bound, 0]
     write(mut out, 17, [1])

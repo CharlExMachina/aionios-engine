@@ -147,7 +147,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 
 ## Forms
 
-A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The picture holds sRGB colours, as PNG, JPEG and WebP files do, and the colours of the vertices multiply it. The last byte of a vertex colour says which kind the vertex has, and 255 is the first. `ball`, `block` and `floor` make the simplest shapes.
+A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The picture holds sRGB colours, as PNG, JPEG and WebP files do, and the colours of the vertices multiply it. It is [read as light](Look.md#colours-light-and-numbers), so fine bright detail keeps its brightness from afar. The last byte of a vertex colour says which kind the vertex has, and 255 is the first. `ball`, `block` and `floor` make the simplest shapes.
 
 | `Stuff` | Says | Without a word |
 | --- | --- | --- |
@@ -172,7 +172,7 @@ A window, a bottle or a visor is glass:
 form.glass = true
 ```
 
-The colours of its model, its corners and its picture say what light passes, so white is clear and red lets only red through. It mirrors the sky, the sun and the lamps, and more of them the flatter one looks at it. Several panes behind one another look right from every side, in whatever order the game draws them. `rough` blurs what it mirrors, and glass without any `stuff` is polished. `glow` adds light of its own. Where the alpha of its picture is 0 there is no glass. Set `open` for a pane that one sees from both sides and for a bottle whose back wall shows through its front. Glass casts no shadow, and what stands behind it is neither bent nor blurred. In a browser coloured glass is grey, because WebGL cannot tint and add in one step.
+The colours of its model, its corners and its picture say what light passes, so white is clear and red lets only red through. It mirrors the sky, the sun and the lamps, and more of them the flatter one looks at it. Several panes behind one another look right from every side, in whatever order the game draws them. `rough` blurs what it mirrors, and glass without any `stuff` is polished. `glow` adds light of its own. Where the alpha of its picture is 0 there is no glass. Set `open` for a pane that one sees from both sides and for a bottle whose back wall shows through its front. Glass casts no shadow, and what stands behind it is neither bent nor blurred. Coloured glass needs a card and a browser that tint and add in one step. Without them it is [grey](Look.md#glass), and the report for `ColoredGlass` says so.
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
@@ -351,7 +351,7 @@ A lamp shines through walls until the game says one word to its stock, before th
 stock.lamp_shadows = true
 ```
 
-A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 9 KB of a compressed page and 37 KB of a Linux archive.
+A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 1 KB of a compressed page and 3 KB of a Linux archive, because it holds what they share with the plain ones [only once](Shaders.md#how-a-build-gets-them).
 
 Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun, and a model or a district that appears joins it at once.
 
@@ -473,7 +473,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
-| Graphics time on the Radeon | 0.71 ms from above and 0.66 ms in a street. In full shape it is 1.03 ms from above. With every effect below at once it is 0.92 ms |
+| Graphics time on the Radeon | 0.69 ms from above and 0.64 ms in a street. In full shape it is 1.01 ms from above. With every effect below at once it is 0.90 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 34 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
@@ -495,11 +495,11 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 
 | | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
 | --- | --- | --- | --- |
-| FXAA | 0.03 and 0.02 ms, 16 MiB | 0.07 and 0.05 ms, 29 MiB | 0.17 and 0.12 ms, 64 MiB |
-| Two samples | 0.06 and 0.04 ms, 37 MiB | 0.11 and 0.08 ms, 62 MiB | 0.33 and 0.22 ms, 132 MiB |
-| TAA | 0.10 and 0.10 ms, 57 MiB | 0.19 and 0.19 ms, 102 MiB | 0.50 and 0.49 ms, 225 MiB |
-| Four samples | 0.11 and 0.07 ms, 82 MiB | 0.19 and 0.14 ms, 147 MiB | 0.58 and 0.44 ms, 320 MiB |
-| Eight samples | 0.23 and 0.14 ms, 180 MiB | 0.58 and 0.49 ms, 323 MiB | 1.65 and 1.55 ms, 704 MiB |
+| FXAA | 0.03 and 0.03 ms, 16 MiB | 0.06 and 0.05 ms, 29 MiB | 0.17 and 0.11 ms, 64 MiB |
+| Two samples | 0.06 and 0.05 ms, 37 MiB | 0.10 and 0.08 ms, 62 MiB | 0.29 and 0.17 ms, 132 MiB |
+| TAA | 0.10 and 0.10 ms, 57 MiB | 0.18 and 0.18 ms, 102 MiB | 0.49 and 0.47 ms, 225 MiB |
+| Four samples | 0.10 and 0.07 ms, 82 MiB | 0.17 and 0.12 ms, 147 MiB | 0.50 and 0.33 ms, 320 MiB |
+| Eight samples | 0.22 and 0.13 ms, 180 MiB | 0.50 and 0.38 ms, 323 MiB | 1.20 and 1.13 ms, 704 MiB |
 
 Until a model moves, TAA holds less: 32, 58 and 128 MiB.
 
@@ -524,7 +524,11 @@ Glass costs by the pixels that it covers. On the Radeon a pane that fills the sc
 
 They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves near a lamp. On the M4 Max the whole game takes 51 to 66 MB more.
 
+In a browser they cost the graphics as much as in a window. With 12 lamps and people who walk past them a picture takes 0.53 ms more in Chromium and 0.43 ms more in a window, which is 55 % and 54 % of the picture without them. There the Radeon ran at a low clock, because 60 pictures a second leave it idle most of the time. The processor takes 0.08 ms more in the page.
+
 Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.6 ms, and 3.1 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
+
+A game without glass and lamp shadows does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB.
 
 ## How right it is
 

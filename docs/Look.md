@@ -15,7 +15,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
@@ -174,7 +174,7 @@ out.draw(FINISH, [], .Loose { first: 0, count: 3 })
 
 A frame with `full` set stands alone: it feeds every live stream, sends all corners of every live mesh, loads every shelf and repaints every sheet that differs from the one in the look. A window asks for one after a loss, and each still or movie begins with one. Every frame is checked against the look before the GPU sees it. A frame that only draws, feeds and fills blocks allocates nothing.
 
-A scene with a look draws its models through its paints. It has no plain models, no plain crowds and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
+A scene with a look draws its models through its paints. It has no plain models, no plain crowds and no sprites, and a frame that has some is refused.
 
 ## What fits everywhere
 
@@ -213,7 +213,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 - The pass is the only one of the `Screen`. All its paints have `display`, and a frame draws one of them. They have no streams, depth, smooth edges, blending or hidden back faces.
 - A look without an `Overlay` leaves `overlay` out and gives `shown` four zeros in its place.
 - The renderer draws it after all other passes, wherever it stands in the list, because it reads the finished overlay.
-- A still, a movie and a frame with sprites in front need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
+- A still and a movie need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
 
 ## A pass that keeps its picture
 
@@ -243,6 +243,17 @@ out.draw_in(tile, CASTER, [light], .Many { mesh: FERN, places })
 
 The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile with a paint whose `fill` is `Wipe`. It writes its own depth over whatever is there. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
 
+## A pass that paints every point
+
+`paints_every_point: true` says that a pass leaves no point of its picture out. A sky behind everything does that, and so does one sheet over the whole picture. What `clear` puts there is then never seen, and the card need not write it. Linux makes use of it. On macOS and in the browser the pass starts from `clear` all the same.
+
+- It has to hold in every frame that draws in the pass, with every setting of the game. A point that is left out shows whatever lay in the memory.
+- It says nothing about depth, which starts afresh in any case.
+- A frame that draws nothing in the pass still starts from `clear`. So keep the `clear` right.
+- A pass that a game sometimes [empties](#a-pass-that-keeps-its-picture) does not paint every point then, so it goes without the word.
+
+[aion.world](World.md) says it for its scene, whose sky covers what no model does, and for every pass that is one sheet. With four samples at 3840 by 2160 a Radeon RX 7900 XTX draws its harbour town in 1.46 ms, and in 1.55 ms without the word. Without samples it also makes up for [a picture that stays uncompressed](Vulkan.md#looks).
+
 ## A picture with a past
 
 [TAA](Game.md#taa) joins the picture of a frame with the ones before it. A look offers it with `joined`, a `Route` of `pictures`, `passes` and `paints` that takes the place of the look's own while the player joins pictures. The rest of the look stays: its sheets, streams, nets and clips.
@@ -254,6 +265,18 @@ The clip space of a draw is its tile, and nothing is drawn outside of it. In a p
 - Stills, movies and [every other picture that is not drawn for a player](Capture.md) take the look's own passes.
 
 [The standard look](World.md#joined-pictures) is the example.
+
+## Colours, light and numbers
+
+The `reads` of an `Art` says what its picture holds and what the shader gets. The files of a game hold sRGB bytes, and those are no measure of light: 128 is a fifth of the light of 255.
+
+| `reads` | The picture | The shader gets | Smaller copies |
+| --- | --- | --- | --- |
+| `.Colors`, the default | sRGB colours | the bytes as they are | the mean light |
+| `.Light` | sRGB colours | light, mixed as light between texels and between copies | the mean light |
+| `.Numbers` | height, roughness, metal, directions, noise | the numbers as they are | the mean of the numbers |
+
+Say `.Light` for a surface that is lit, and do not call `linear_light` on it again. The card does that work when it reads, so the shader gets shorter and fine detail keeps its brightness from every distance. Say `.Numbers` for a picture that holds no colours. Alpha is a number in all three. A picture that several paints read holds numbers only when each of them says so. A sheet of one lane holds numbers and is never `.Light`. The word means nothing for a picture that a pass has drawn.
 
 ## Rules for the shaders
 
@@ -270,16 +293,17 @@ A movie may show a moment between two ticks. The player blends the numbers in bl
 
 ## Words of the game's own
 
-The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud`. A game with letters and buttons of its own draws them in the overlay and sets `Assets.own_words`. The engine then draws no words but the recording badge of a development program, and a shipped game never loads the letters for them. `Viewport` says what such a display has to show:
+[The interface](Player.md#the-interface) draws words and buttons over any look. [A game without it](Player.md#a-game-without-the-interface) draws its words in the overlay. `Viewport` says what it has to show:
 
 | Field | Says |
 | --- | --- |
-| `words` | False when a still or movie wants no words, and on a page [too small for them](WebPlayer.md#input) |
+| `words` | False when a still or movie wants no words |
+| `least` | The smallest scale at which [the interface](Ui.md#how-it-looks) can still be read and touched, in pixels for each of its units. It is 0 in a window |
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |
 | `audible`, `hdr` | How the sound and bright display switches stand |
+| `quits` | The game can end here, as in a window |
 | `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, `Quality` with [the step the player chose](Present.md#picture-quality), `Edges` with [the way to smooth edges](Present.md#antialiasing), or `NoEdges` with a way that the computer refused. It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
 
-`Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
+[`aion.font.Pen`](../pkg/font/pen.blood) writes the letters of the engine into a picture, the same on every system.
 
-A game that has no font of its own takes the engine's letters: `aion.player.hud.letter(code, sink)` gives the outline of one, for [aion.glyphs.Raster](../pkg/glyphs/raster.blood) to draw at any size. They are the same on every system.
