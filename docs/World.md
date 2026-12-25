@@ -170,8 +170,6 @@ form.holes = true
 
 The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. In the distance each leaf keeps a share of the samples according to how much of the pixel it covers. Its texture coordinates and the first corner of the triangle in the unposed model pick which samples. Leaves that lie one behind another can fill each other’s gaps. A shadow map keeps one sample per cell in the same way. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, and the nearest models come first. Still [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
 
-For a dense crown, set `form.shader = "aion.world.leaves"` on the leaves. Keep the usual shader on cutouts such as fences. Sunlight on the back passes through in the colour of the leaf, with six parts transmitted for seven reflected by the matt surface. The front keeps its shine. The shader uses the share of sunlight that reaches the leaf as an estimate of the open sky, also for the reflection. Under cover it allows for one more leaf scattering light. A building that blocks the sun can therefore darken a crown that has open sky to one side. Lamps still light only the facing side.
-
 Leave a millimetre between cards that lie on each other, such as leaves on a floor or ivy on a wall. In exactly the same plane they flicker into each other, and the clear part of one can paint its colour on the other.
 
 A window, a bottle or a visor is glass:
