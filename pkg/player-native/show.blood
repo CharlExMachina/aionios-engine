@@ -5,19 +5,35 @@ const QUALITY: str = "quality"
 const AUTOMATIC: str = "automatic"
 const NO_ART: str = "the game shows no art. Its stage may free its memory only when the player asks for it"
 
+@derive(Copy)
+enum Press {
+    Answered
+    Heard
+    Due(u64)
+}
+
+fn Press.after(p: Press, tick: u64) -> Press {
+    match p {
+        .Heard => .Due(tick + 1),
+        .Due(at) if tick < at => p,
+        _ => .Answered,
+    }
+}
+
 pub struct Show<R> {
     pub play: aion.player.Interactive<R>
-    priv letters: Letters
-    priv badges: bool
+    priv tiers: bool
+    priv joins: bool
     priv frame: aion.scene.Frame
     priv origin: u64
     priv full: bool
-    priv audible: bool
+    priv audible: Option<bool>
+    priv pending: aion.player.audio.Pending
     priv muted: bool
+    priv press: Press
     priv bright: bool
     priv quality: Option<aion.scene.Tier>
     priv regraded: bool
-    priv touched: Option<str>
     priv seats: Seats
     priv sources: Vec<i32>
     priv has_polled: bool
@@ -28,10 +44,12 @@ pub struct Show<R> {
     priv unsaved: Option<str>
     priv seen: u64
     priv fitting: aion.player.screen.Fitting
+    priv is_done: bool
 }
 
 struct Loaded {
-    letters: Letters
+    tiers: bool
+    joins: bool
     begun: aion.player.screen.Begun
 }
 
@@ -44,66 +62,43 @@ pub struct Painted {
 pub enum Asked {
     Quit
     Fullscreen
-    Nothing
     Record
-    Sound
-    Bright
     Quality
     Edges
     Orders(Vec<aion.scene.Command>)
 }
-
-struct Letters {
-    page: Option<aion.player.hud.Page>
-    texture: u32
-    own_words: bool
-    tiers: bool
-    joins: bool
-}
-
-fn Letters.tier(l: Letters, chosen: Option<aion.scene.Tier>) -> aion.scene.Tier { if l.tiers { chosen ?? .Full } else { .Full } }
 
 priv fn load<X: ?Discard, R, T: aion.player.Roster<X, R>>(
     scenes: T,
     at: u64,
     stage: X,
     opens: Option<view aion.present.Wishes>,
-    badges: bool,
 ) -> Option<Loaded> needs { aion.player.screen.Renderer, aion.player.screen.Windows, std.tasks.Tasks } fails { aion.scene.Error } {
     let identity = aion.player.Roster.info(scenes, at).identity
-    let letters = Letters { page: .None, texture: 0, own_words: false, tiers: false, joins: false }
+    let tiers = false
     let shown: Option<Result<aion.player.screen.Begun, aion.scene.Error>> = .None
     aion.player.Roster.lend(scenes, at, stage) { assets =>
-        letters.texture = assets.textures.len().to_u32()
-        letters.own_words = assets.own_words
-        letters.tiers = assets.look is .Some(look) && look.tiers
-        let coverage: Vec<u8> = []
-        if badges || !assets.own_words {
-            let (page, drawn) = aion.player.hud.Page.draw()
-            letters.page = .Some(page)
-            coverage = drawn
-        }
-        let covered = aion.player.hud.covered(assets, coverage)
+        tiers = assets.look is .Some(look) && look.tiers
         shown = .Some(try {
             if opens is .Some(wishes) {
-                aion.player.screen.open(identity.target.text(), aion.player.Roster.title(scenes, at, stage), OPENING, covered, wishes)?
+                aion.player.screen.open(identity.target.text(), aion.player.Roster.title(scenes, at, stage), OPENING, assets, wishes)?
             } else {
-                aion.player.screen.prepare(covered)?
+                aion.player.screen.prepare(assets)?
             }
         })
     }
     let .Some(opened) = shown else { return .None }
     let begun = opened?
-    letters.joins = aion.player.screen.Windows.smoothing().taken == .Taa
-    .Some(Loaded { letters, begun })
+    .Some(Loaded { tiers, joins: aion.player.screen.Windows.smoothing().taken == .Taa, begun })
 }
 
-priv fn sounds() -> bool needs { aion.player.audio.Speakers, std.sys.Stdio } {
+priv fn sounds() -> Option<bool> needs { aion.player.audio.Speakers, std.sys.Stdio } {
+    if !aion.player.audio.Speakers.plays() { return .None }
     aion.player.audio.Speakers.open() catch { problem => {
         std.sys.Stdio.eprintln("Speaker output unavailable. ${problem.reason}")
-        return false
+        return .Some(false)
     } }
-    true
+    .Some(true)
 }
 
 priv fn learn<R: aion.player.Running>(
@@ -131,42 +126,42 @@ pub fn Show.open<X: ?Discard, R: aion.player.Running, T: aion.player.Roster<X, R
     stage: X,
     scene: Option<view str>,
     wishes: aion.present.Wishes,
-    badges: bool,
 ) -> Show<R> needs {
     aion.player.audio.Speakers, aion.player.screen.Pads, aion.player.screen.Renderer, aion.player.screen.Windows, std.sys.Clock,
     std.sys.Stdio, std.tasks.Tasks,
 } fails { aion.scene.Error } {
     let play: aion.player.Interactive<R> = aion.player.Interactive.open(scenes, stage, scene)?
-    let audible = false
+    let audible: Option<bool> = .None
     let loaded: Result<Option<Loaded>, aion.scene.Error> = scope {
         let sounding = fork { sounds() }
-        let loaded = try { load<X, R, T>(scenes, play.at(), stage, .Some(wishes), badges)? }
+        let loaded = try { load<X, R, T>(scenes, play.at(), stage, .Some(wishes))? }
         audible = sounding.join_ok()
         loaded
     }
-    if loaded is .Err(_) && audible { aion.player.audio.Speakers.close() }
-    let .Some(Loaded { letters, begun }) = loaded? else { fail refuse(NO_ART) }
+    if loaded is .Err(_) && audible == .Some(true) { aion.player.audio.Speakers.close() }
+    let .Some(Loaded { tiers, joins, begun }) = loaded? else { fail refuse(NO_ART) }
     let kept: Option<aion.scene.Tier> = if aion.player.screen.Windows.kept(QUALITY) is .Some(word) { aion.scene.Tier.from_name(word) } else { .None }
     let (seen, bright) = (0u64, false)
-    learn(mut play, wishes, letters.tier(kept), false, mut seen, mut bright) catch { problem => {
-        if audible { aion.player.audio.Speakers.close() }
+    learn(mut play, wishes, if tiers { kept ?? .Full } else { .Full }, false, mut seen, mut bright) catch { problem => {
+        if audible == .Some(true) { aion.player.audio.Speakers.close() }
         aion.player.screen.Windows.close()
         fail problem
     } }
     aion.player.screen.Pads.open()
     let show: Show<R> = Show {
         play,
-        letters,
-        badges,
+        tiers,
+        joins,
         frame: aion.scene.Frame.new(),
         origin: std.sys.Clock.now(),
         full: true,
         audible,
+        pending: aion.player.audio.Pending.new(),
         muted: false,
+        press: .Answered,
         bright,
         quality: kept,
         regraded: false,
-        touched: .None,
         seats: Seats.new(),
         sources: [],
         has_polled: false,
@@ -177,6 +172,7 @@ pub fn Show.open<X: ?Discard, R: aion.player.Running, T: aion.player.Roster<X, R
         unsaved: .None,
         seen,
         fitting: aion.player.screen.Fitting.new(begun),
+        is_done: false,
     }
     show.excuse()
     show
@@ -187,7 +183,7 @@ pub fn Show.close<R>(mut s: Show<R>) needs {
 } {
     s.explain()
     aion.player.screen.Pads.close()
-    if s.audible { aion.player.audio.Speakers.close() }
+    if s.is_heard() { hush() }
     aion.player.screen.Windows.close()
 }
 
@@ -208,17 +204,20 @@ fn Show.excuse<R>(mut s: Show<R>) needs { aion.player.screen.Windows, std.sys.St
     s.lack = now.lack
 }
 
+fn Show.is_heard<R>(s: Show<R>) -> bool { s.audible == .Some(true) }
+
 fn Show.plays_pads<R>(s: Show<R>) -> bool { s.seats.in_front && s.play.status().phase is .Live }
 
 pub fn Show.wait<R>(
     mut s: Show<R>,
     external: Option<i32>,
     mut events: Vec<aion.present.WindowEvent>,
-) needs { aion.player.screen.Pads, aion.player.screen.Windows } fails { aion.scene.Error } {
+) needs { aion.player.audio.Speakers, aion.player.screen.Pads, aion.player.screen.Windows } fails { aion.scene.Error } {
     events.clear()
     s.sources.clear()
     if external is .Some(source) { s.sources.push(source) }
     if s.plays_pads() && aion.player.screen.Pads.wakes() is .Some(source) { s.sources.push(source) }
+    if s.is_heard() && aion.player.audio.Speakers.wakes() is .Some(source) { s.sources.push(source) }
     aion.player.screen.Windows.wait(s.sources, mut events)?
 }
 
@@ -242,7 +241,7 @@ pub fn Show.update<X: ?Discard, R: aion.player.Running + aion.player.Playing<X>,
     scenes: T,
     stage: X,
     move command: aion.scene.Command,
-) -> aion.player.Turn needs { aion.player.audio.Speakers, std.sys.Stdio } fails { aion.scene.Error } {
+) -> aion.player.Turn needs { aion.player.audio.Speakers, aion.player.screen.Windows, std.sys.Stdio } fails { aion.scene.Error } {
     match command {
         .Focus { .. } => {
             s.seats.in_front = true
@@ -251,21 +250,54 @@ pub fn Show.update<X: ?Discard, R: aion.player.Running + aion.player.Playing<X>,
         .Suspend { .. } => s.seats.in_front = false,
         _ => {}
     }
+    let advances = command is .Advance { .. }
+    let pressed = command is .Input { event, .. } && event.input is .Key { down: true, cancel: false, .. }
     let (epoch, paused) = (s.play.status().epoch, s.play.status().paused)
     let turn = s.play.update(stage, aion.player.Roster.scenes(scenes), move command)?
     if s.play.status().epoch != epoch || s.play.status().paused != paused { s.seats.renews = true }
-    if s.audible && turn is .Played(status) {
-        let hz = aion.player.Running.identity(s.play.run).hz
-        let heard = if s.muted { 0 } else { status.events.len() }
-        aion.player.audio.Speakers.commit(status.tick, hz, status.events[..heard]) catch { problem => {
-            std.sys.Stdio.eprintln("Speaker output unavailable. ${problem.reason}")
-            s.audible = false
-            aion.player.audio.Speakers.close()
-            s.play.tell(.NoSound)
-        } }
+    if turn is .Played(status) && s.audible.is_some() {
+        let now = aion.player.audio.time(status.tick, aion.player.Running.identity(s.play.run).hz)
+        s.pending.add(now, status.orders.clone())
+        if pressed && status.accepted { s.press = .Heard }
+        if advances { s.press = s.press.after(status.tick) }
+        if s.is_heard() { s.sound(status.paused) }
     }
+    if turn is .Played(status) { for wish in status.wishes { s.grant(wish) } }
     turn
 }
+
+fn Show.sound<R>(mut s: Show<R>, paused: bool) needs { aion.player.audio.Speakers, std.sys.Stdio } {
+    let rest: aion.scene.Rest = if s.play.is_hidden() { .Away } else if paused { .Paused } else { .Plays }
+    let score = s.pending.hand(aion.player.audio.Speakers.heard())
+    let moment = aion.player.audio.Moment { rest, muted: s.muted, rings: s.press is .Due(_) && rest is .Plays, anew: score.anew }
+    aion.player.audio.Speakers.commit(moment, score.orders) catch { problem => {
+        std.sys.Stdio.eprintln("Speaker output unavailable. ${problem.reason}")
+        s.audible = .Some(false)
+        aion.player.audio.Speakers.close()
+        s.pending.lose()
+        s.play.tell(.NoSound)
+        return
+    } }
+    for remark in aion.player.audio.Speakers.remarks() { std.sys.Stdio.eprintln(remark) }
+}
+
+fn hush() needs { aion.player.audio.Speakers, std.sys.Stdio } {
+    let report = aion.player.audio.Speakers.report()
+    if report.missed > 0 { std.sys.Stdio.eprintln("The sound broke off ${report.missed} times, because its device waited too long. ${report.turn.text()}") }
+    if report.starved > 0 { std.sys.Stdio.eprintln("A long sound had gaps in ${report.starved} blocks, because its file was read too late.") }
+    aion.player.audio.Speakers.close()
+}
+
+fn Show.grant<R>(mut s: Show<R>, wish: aion.scene.Wish) needs { aion.player.audio.Speakers, aion.player.screen.Windows, std.sys.Stdio } {
+    match wish {
+        .Quit => s.is_done = true,
+        .Sound => s.toggle_sound(),
+        .Bright => toggle_bright(),
+        _ => {}
+    }
+}
+
+pub fn Show.is_done<R>(s: Show<R>) -> bool { s.is_done }
 
 fn Show.dress<X: ?Discard, R, T: aion.player.Roster<X, R>>(
     mut s: Show<R>,
@@ -273,9 +305,10 @@ fn Show.dress<X: ?Discard, R, T: aion.player.Roster<X, R>>(
     stage: X,
     at: u64,
 ) -> bool needs { aion.player.screen.Renderer, aion.player.screen.Windows, std.sys.Stdio, std.tasks.Tasks } fails { aion.scene.Error } {
-    let .Some(Loaded { letters, begun }) = load<X, R, T>(scenes, at, stage, .None, s.badges)? else { return false }
+    let .Some(Loaded { tiers, joins, begun }) = load<X, R, T>(scenes, at, stage, .None)? else { return false }
     s.excuse()
-    s.letters = letters
+    s.tiers = tiers
+    s.joins = joins
     s.fitting.renew(begun)
     s.frame.pieces = aion.scene.Pieces.new()
     s.full = true
@@ -315,56 +348,24 @@ pub fn Show.enter<R: aion.player.Running>(
     let now = s.now()
     let _ = s.play.switch(move run, at, now)?
     s.seats.renews = true
-    if s.audible { aion.player.audio.Speakers.reset() }
+    s.pending.leave()
+    s.press = .Answered
+    if s.is_heard() { aion.player.audio.Speakers.leave() }
 }
 
-priv fn switch(controls: [aion.scene.Control], code: str) -> Option<Asked> {
-    for control in controls {
-        if !control.keys.contains(code) { continue }
-        if control.role is .Some(.Sound) { return .Some(.Sound) }
-        if control.role is .Some(.Bright) { return .Some(.Bright) }
-    }
-    .None
-}
-
-fn Show.touch<R: aion.player.Running>(mut s: Show<R>, x: f64, y: f64, phase: aion.present.PointerPhase) -> Option<str> {
-    if phase is .Drag { return .None }
-    let under: Option<str> = if s.play.button(x.to_f32(), y.to_f32()) is .Some(code) { .Some(code.to_owned()) } else { .None }
-    let pressed = std.mem.replace(mut s.touched, .None)
-    if phase is .Down {
-        s.touched = under
-        return .None
-    }
-    if pressed == under { under } else { .None }
-}
-
-pub fn Show.asked<X: ?Discard, R: aion.player.Running, T: aion.player.Roster<X, R>>(
-    mut s: Show<R>,
-    scenes: T,
-    stage: X,
-    event: aion.present.WindowEvent,
-    now: u64,
-) -> Asked {
-    let controls = aion.player.Roster.controls(scenes, s.play.at(), stage)
-    if event is .Key { key, down: true, repeat: false, .. } && switch(controls, key.name()) is .Some(asked) { return asked }
+pub fn Show.asked<R>(s: Show<R>, event: aion.present.WindowEvent, now: u64) -> Asked {
     match event {
-        .Pointer { x, y, phase } => {
-            let .Some(code) = s.touch(x, y, phase) else { return .Nothing }
-            switch(controls, code) ?? .Orders([pressed(code, true, now), pressed(code, false, now)])
-        }
+        .Pointer { x, y, phase } => .Orders([input(.Pointer { id: 0, at: [x.to_f32(), y.to_f32()], phase }, now)]),
         .Quit => .Quit,
         .Fullscreen => .Fullscreen,
         .Focus(true) => .Orders([.Focus { now }]),
         .Focus(false) => .Orders([.Suspend { now, time_us: now }]),
         .Key { key: .F9, down: true, repeat: false, .. } => .Record,
-        .Key { key, down: true, repeat: false, .. } if key == aion.present.QUALITY_KEY && s.letters.tiers => .Quality,
+        .Key { key, down: true, repeat: false, .. } if key == aion.present.QUALITY_KEY && s.tiers => .Quality,
         .Key { key, down: true, repeat: false, .. } if key == aion.present.EDGES_KEY && !s.wishes.edges().fixed => .Edges,
         .Key { key, down, repeat, text, .. } => {
-            let orders: Vec<aion.scene.Command> = []
-            if !repeat { orders.push(pressed(key.name(), down, now)) }
-            if down && is_written(text) {
-                orders.push(.Input { now, event: aion.scene.Sample { time_us: now, input: .Text(text.clone()) } })
-            }
+            let orders: Vec<aion.scene.Command> = [if repeat { input(.Repeat(key.name().clone()), now) } else { pressed(key.name(), down, now) }]
+            if down && is_written(text) { orders.push(input(.Text(text.clone()), now)) }
             .Orders(orders)
         }
     }
@@ -376,21 +377,21 @@ pub fn toggle_fullscreen() needs { aion.player.screen.Windows, std.sys.Stdio } {
     }
 }
 
-pub fn toggle_bright() needs { aion.player.screen.Windows, std.sys.Stdio } {
+fn toggle_bright() needs { aion.player.screen.Windows, std.sys.Stdio } {
     aion.player.screen.Windows.toggle_bright() catch { problem =>
         std.sys.Stdio.eprintln("Bright display unavailable. ${problem.reason}")
     }
 }
 
-pub fn Show.toggle_sound<R>(mut s: Show<R>) needs { aion.player.audio.Speakers, std.sys.Stdio } {
-    if s.audible {
+fn Show.toggle_sound<R>(mut s: Show<R>) needs { aion.player.audio.Speakers, std.sys.Stdio } {
+    if s.audible.is_none() { return }
+    if s.is_heard() {
         s.muted = !s.muted
-        if s.muted { aion.player.audio.Speakers.reset() }
     } else {
         s.audible = sounds()
         s.muted = false
     }
-    s.play.tell(if !s.audible { .NoSound } else if s.muted { .SoundOff } else { .SoundOn })
+    s.play.tell(if !s.is_heard() { .NoSound } else if s.muted { .SoundOff } else { .SoundOn })
 }
 
 pub fn Show.step_quality<R>(mut s: Show<R>) needs { aion.player.screen.Windows, std.sys.Stdio } {
@@ -430,9 +431,9 @@ priv fn is_written(text: str) -> bool {
     text >= " " && text != "\u{7f}" && !(text >= "\u{f700}" && text < "\u{f900}")
 }
 
-pub fn pressed(code: str, down: bool, now: u64) -> aion.scene.Command {
-    .Input { now, event: aion.scene.Sample { time_us: now, input: .Key { code: code.clone(), down } } }
-}
+fn input(move input: aion.scene.Input, now: u64) -> aion.scene.Command { .Input { now, event: aion.scene.Sample { time_us: now, input } } }
+
+pub fn pressed(code: str, down: bool, now: u64) -> aion.scene.Command { input(.Key { code: code.clone(), down }, now) }
 
 fn Show.fit<R>(mut s: Show<R>, thinner: aion.player.screen.Thinner) needs { aion.player.screen.Windows, std.sys.Stdio } fails { aion.scene.Error } {
     let made = s.fitting.take(thinner) catch { problem => {
@@ -450,20 +451,16 @@ pub fn Show.paint<X: ?Discard, R: aion.player.Running + aion.player.Shown<X>>(
     mut s: Show<R>,
     stage: X,
     thinner: aion.player.screen.Thinner,
-    badge: str,
-    label: str,
+    sign: str,
 ) -> Option<Painted> needs { aion.player.screen.Windows, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { aion.scene.Error } {
     let (width, height) = aion.player.screen.Windows.size()
-    let tier = s.letters.tier(s.quality)
+    let tier: aion.scene.Tier = if s.tiers { s.quality ?? .Full } else { .Full }
     learn(mut s.play, s.wishes, tier, std.mem.replace(mut s.regraded, false), mut s.seen, mut s.bright)?
     s.fit(thinner)?
     let samples = aion.player.screen.Windows.smoothing().taken.samples()
-    let view = aion.scene.Viewport { width, height, full: s.full, hdr: s.bright, audible: s.audible && !s.muted, tier, joins: s.letters.joins, samples }
-    s.play.frame(stage, view, mut s.frame)
+    let view = aion.scene.Viewport { width, height, full: s.full, hdr: s.bright, audible: s.audible.map({ move on => on && !s.muted }), quits: true, tier, joins: s.joins, samples }
+    s.play.frame(stage, view, sign, mut s.frame)
     fill(s.play.run, mut s.frame)
-    if s.letters.page is .Some(page) {
-        page.paint(mut s.frame, s.letters.texture, width, height, s.letters.own_words, badge, label)
-    }
     let submitted_us = s.now()
     s.full = !aion.player.screen.Windows.present(s.frame)?
     if s.full { return .None }
@@ -478,7 +475,7 @@ pub fn Show.settle<X: ?Discard, R: aion.player.Running + aion.player.Playing<X>,
     mut s: Show<R>,
     scenes: T,
     stage: X,
-) needs { aion.player.audio.Speakers, std.sys.Clock, std.sys.Stdio } fails { aion.scene.Error } {
+) needs { aion.player.audio.Speakers, aion.player.screen.Windows, std.sys.Clock, std.sys.Stdio } fails { aion.scene.Error } {
     if s.play.status().phase is .WaitingForFrame {
         let _ = s.update(scenes, stage, .FrameReady { epoch: s.frame.epoch, tick: s.frame.tick })?
     }

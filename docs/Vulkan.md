@@ -89,6 +89,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
 | A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour, and its pipeline has a fragment shader only for forms with [holes](Look.md#holes). A sampler that `compares` gives the share of four texels that a depth passes |
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
+| A pass with `paints_every_point` | In a frame that draws in it, the card is told that it need not clear the picture |
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
 | A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
 | The figures of a form | One indexed draw as well. An instance brings its place and the number of its first joint. All joints of a frame lie in one storage buffer in the card's memory. Only a look that bends has these two buffers |
@@ -103,10 +104,18 @@ Every card that opens the window draws a look, because Vulkan 1.4 promises all t
 
 | Missing | What happens |
 | --- | --- |
-| `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
+| `VK_EXT_image_compression_control` on Mesa's driver for Radeon | All pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
 
-The first one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
+The first one is about a fault of one driver, which the renderer knows by the `driverID` that Vulkan gives. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. One or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow with 2 bytes a texel that happened in about one of a hundred draws, and never in 9,600 draws without the compression. So on this driver no picture of a look with 2 bytes a texel is compressed.
+
+The same holds for 4 bytes a texel, although 3,500 draws of a harbour town into such a picture were all alike. Mesa takes the same path for 2, 4 and 8 bytes there. It decides to compress without a look at the size of a texel, and then sets the same tiling, the same block sizes and the same kind of clear. Only the way from the shader to the picture differs: the card writes texels of up to 4 bytes in pairs, and those of 8 bytes one by one. The fault comes up both ways, with 2 bytes and with 8.
+
+A picture with 8 bytes a texel has the fault when the shapes of a scene are drawn into it with one sample, which is the case without smooth edges, with FXAA and with TAA. In a harbour town 150 of 5,000 draws of one frame had such a point, and with TAA it stays for the pictures after it. With several samples it never came up. So there the picture of a `smooth` pass is not compressed while the pass draws with one sample.
+
+On every other driver all pictures stay compressed, and `ExactPictures` is not in its report. The rule can go when a newer Mesa draws one frame of a town 5,000 times alike with the compression on.
+
+A look whose `smooth` pass draws straight into the `Screen` keeps the compression there. `paints_every_point` spares that pass the clear and does nothing else for it.
 
 ## Scaled displays
 
@@ -242,7 +251,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
-| Small pictures without compression | [A few points that differ between two draws](#looks) |
+| Pictures without compression, on Mesa's driver for Radeon | [A few points that differ between two draws](#looks) |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
 | A Compose table for the locale | Dead keys type nothing |
@@ -302,13 +311,13 @@ The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
 
 | | Models move | The camera walks too | Nothing moves | In a street |
 | --- | --- | --- | --- | --- |
-| Time on the card | 0.72 ms | 0.71 ms | 0.69 ms | 0.70 ms |
+| Time on the card | 0.71 ms | 0.69 ms | 0.68 ms | 0.66 ms |
 | The look and the renderer on the processor | 0.10 ms | 0.12 ms | 0.07 ms | 0.10 ms |
-| Pictures each second | 1,289 | 1,254 | 1,369 | 1,321 |
+| Pictures each second | 1,320 | 1,297 | 1,403 | 1,409 |
 
-[What it costs](World.md#what-it-costs) has the part of each effect. The game holds 331 MiB of the card's memory. 33 MiB of it are for `contact`, 5 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
+[What it costs](World.md#what-it-costs) has the part of each effect. The game holds 322 MiB of the card's memory. 25 MiB of it are for `contact`, 5 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
 
-[Figures](World.md#figures) on the same card, in the light of the standard look with shadows and without `contact`, which adds 0.07 ms to the empty floor, 0.10 ms to 1,000 figures and 0.18 ms to 10,000. Each of the 1,000 has 4,988 triangles and 40 joints, and all of them stand on an empty floor. The camera sees 909. The time in which the game makes the poses is not in the numbers.
+[Figures](World.md#figures) on the same card, in the light of the standard look with shadows and without `contact`, which adds 0.05 ms to the empty floor, 0.11 ms to 1,000 figures and 0.14 ms to 10,000. Each of the 1,000 has 4,988 triangles and 40 joints, and all of them stand on an empty floor. The camera sees 909. The time in which the game makes the poses is not in the numbers.
 
 | | Time on the card | The look and the renderer on the processor |
 | --- | --- | --- |
