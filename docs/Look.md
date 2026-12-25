@@ -263,6 +263,7 @@ A movie may show a moment between two ticks. The player blends the numbers in bl
 | --- | --- |
 | `title` | The title that the catalog gives this scene. `Stage.title` names the window and the page |
 | `words` | False when a still or movie wants no words |
+| `free` | [The part of the picture beside the words](Ui.md#the-picture-beside-the-words) of the interface. The whole picture without it |
 | `least` | The smallest scale at which [the interface](Ui.md#how-it-looks) can still be read and touched, in pixels for each of its units. It is 0 in a window |
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |

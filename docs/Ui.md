@@ -86,6 +86,19 @@ ui.bar_as(LIFE, cat.life)
 
 Sizes are units, not pixels. A window is at least 1110 units wide and 620 high, whatever its pixels, so one layout fits a small window and a 4K display. The stage of a phone is about 470 wide and as high as its shape gives, because letters and buttons have to be [read and touched](WebPlayer.md#input) there. Two groups in the top corners need to fit into that. `Host.text` makes everything larger for a player who wants that. Letters, corners and shapes come from their outlines and stay exact at any size, see [Marks](Marks.md). `ui.since(start, seconds)` runs from 0 to 1 for something that moves in.
 
+## The picture beside the words
+
+`view.free` is the part of the picture that no panel of the game covers. Its `left`, `top`, `right` and `bottom` are shares of the picture, from 0 at the top left to 1. A game that keeps something in sight measures nothing itself:
+
+```blood
+let low = (1.0 - view.free.bottom) * 6.0
+p.world.look([x, 2.6 - low, 9.0], [x, 1.4 - low, 0.0])
+```
+
+Each panel at an edge or a corner takes the strip that costs the picture the least, so a line in a corner takes a strip along the top and not a column. What stands in the middle, over a point of the scene or in a window takes nothing, and neither do the player's own words. The part glides to its new size in about half a second when a panel comes or goes, so a camera can use it as it is. It is the whole picture in a still or movie without words, in a game without the interface and in the parts of a screen that `player` shares out.
+
+[The marble](../pkg/world-sample/sample.blood) lifts its picture above the hint at the bottom this way.
+
 ## Lists and text
 
 ```blood
