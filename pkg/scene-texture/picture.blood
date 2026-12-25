@@ -4,6 +4,7 @@ const HELD: u64 = 16 << 20
 const READ: u64 = 80 << 20
 const AT_ONCE: u64 = 128
 const WORTH: u64 = 512 * 512
+const SMALL: u64 = 1 << 20
 
 @derive(Copy)
 pub struct Picture { pub size: (u32, u32), pub levels: u32, pub packed: bool = false, pub colors: bool = false }
@@ -11,12 +12,12 @@ pub struct Picture { pub size: (u32, u32), pub levels: u32, pub packed: bool = f
 @derive(Copy)
 pub struct Strip { pub level: u32, pub row: u32, pub texels: [u8] }
 
-pub struct Strips { priv texels: Vec<u8>, priv places: Vec<Place> }
+pub struct Strips { priv texels: Vec<u8>, priv places: Vec<Place>, priv lent: bool = false }
 
 @derive(Copy)
 struct Place { level: u32, row: u32, start: u64, end: u64 }
 
-pub struct Delivery { priv news: News }
+pub struct Feed { priv news: std.sync.Channel<News>, priv spare: std.sync.Mutex<Vec<Vec<u8>>> }
 
 enum News {
     Begun(Picture)
@@ -97,8 +98,8 @@ fn Cut.rest(cut: Cut, last: [u8], colors: bool, light: Light) -> Strips needs { 
     strips
 }
 
-fn stored(kept: aion.scene.Stored, part: u64) -> Strips needs { aion.scene.Shelves } fails { aion.scene.Error } {
-    let strips = Strips { texels: aion.scene.Shelves.open(kept.place, kept.parts[part])?, places: [] }
+fn stored(kept: aion.scene.Stored, part: u64, feed: Feed) -> Strips needs { aion.scene.Shelves } fails { aion.scene.Error } {
+    let strips = Strips { texels: aion.scene.Shelves.open(kept.place, kept.parts[part], feed.sheet(kept.parts[part].size))?, places: [], lent: true }
     let ((from, to), start) = (kept.pane.part(part), 0u64)
     for level in from..to {
         let end = start + kept.pane.bytes(level)
@@ -108,8 +109,8 @@ fn stored(kept: aion.scene.Stored, part: u64) -> Strips needs { aion.scene.Shelv
     strips
 }
 
-fn read(index: u64, texture: aion.scene.Texture, wear: Wear, light: Light, cut: Option<Cut>, part: u64) -> Piece needs { std.tasks.Tasks, aion.scene.Shelves } fails { aion.scene.Error } {
-    if texture is .Stored(kept) { return Piece { strips: stored(kept, part)?, last: [] } }
+fn read(index: u64, texture: aion.scene.Texture, wear: Wear, light: Light, cut: Option<Cut>, part: u64, feed: Feed) -> Piece needs { std.tasks.Tasks, aion.scene.Shelves } fails { aion.scene.Error } {
+    if texture is .Stored(kept) { return Piece { strips: stored(kept, part, feed)?, last: [] } }
     if cut is .Some(c) {
         let texels = aion.scene.room(c.size.0.to_u64() * c.rows.to_u64() * 4)
         c.open(index, texture, part, mut texels)?
@@ -172,8 +173,36 @@ fn begun(texture: aion.scene.Texture, wear: Wear, size: (u32, u32)) -> Picture {
     if texture is .Stored(kept) { Picture { size, levels: kept.pane.levels(), packed: kept.pane.packed, colors: wear.colors } } else { Picture.of(size, packs(texture, wear, size), wear.colors) }
 }
 
-fn say(ready: std.sync.Channel<Delivery>, move news: News) fails { std.sync.ChannelClosed } {
-    if ready.send(Delivery { news }) is .Err(_) { fail std.sync.ChannelClosed {} }
+pub fn Feed.new() -> Feed { Feed { news: std.sync.Channel.new(1), spare: std.sync.Mutex.new([]) } }
+
+pub fn Feed.close(f: Feed) { f.news.close() }
+
+pub fn Feed.release(move f: Feed) {
+    let Feed { news, spare } = f
+    news.release()
+    let _ = spare.into_inner()
+}
+
+pub fn Feed.back(f: Feed, move strips: Strips) {
+    let Strips { texels, lent, .. } = strips
+    if lent { f.spare.with() { mut spare => spare.push(std.mem.take(mut texels)) } }
+}
+
+fn Feed.sheet(f: Feed, size: u64) -> Vec<u8> {
+    let own: Vec<u8> = f.spare.with() { mut spare => {
+        for i in 0..spare.len() {
+            if spare[i].cap() < size || spare[i].cap() / 2 >= std.num.max(size, SMALL) { continue }
+            let .Some(fits) = spare.try_remove(i) else { assert false }
+            return fits
+        }
+        aion.scene.room(size)
+    } }
+    own.clear()
+    own
+}
+
+fn say(ready: Feed, move news: News) fails { std.sync.ChannelClosed } {
+    if ready.news.send(news) is .Err(_) { fail std.sync.ChannelClosed {} }
 }
 
 fn filled(texels: [u8], bytes: u64) -> Vec<u8> {
@@ -182,7 +211,7 @@ fn filled(texels: [u8], bytes: u64) -> Vec<u8> {
     own
 }
 
-pub fn deliver(assets: aion.scene.Assets, ready: std.sync.Channel<Delivery>) needs { std.tasks.Tasks, aion.scene.Shelves } {
+pub fn deliver(assets: aion.scene.Assets, ready: Feed) needs { std.tasks.Tasks, aion.scene.Shelves } {
     defer ready.close()
     try {
         let light = Light.new()
@@ -207,7 +236,7 @@ pub fn deliver(assets: aion.scene.Assets, ready: std.sync.Channel<Delivery>) nee
     } catch { std.sync.ChannelClosed => return }
 }
 
-fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: Light, ready: std.sync.Channel<Delivery>) needs { std.tasks.Tasks, aion.scene.Shelves } fails { std.sync.ChannelClosed } {
+fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: Light, ready: Feed) needs { std.tasks.Tasks, aion.scene.Shelves } fails { std.sync.ChannelClosed } {
     let cuts: Vec<Option<Cut>> = [if wear[index].holes { .None } else { Cut.of(textures[index]) } for index in 0..textures.len()]
     let (files, pieces): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
     for index in 0..textures.len() {
@@ -230,12 +259,12 @@ fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: Light, ready
             for _ in 0..parts(textures[index], cuts[index]) {
                 while ahead.may_begin(file_weights, READ) {
                     let (file, part) = files[ahead.begun]
-                    reading.push_linear(fork { read(file, textures[file], wear[file], light, .None, part)? })
+                    reading.push_linear(fork { read(file, textures[file], wear[file], light, .None, part, ready)? })
                     ahead.begun += 1
                 }
                 while along.may_begin(piece_weights, HELD) {
                     let (file, part) = pieces[along.begun]
-                    cutting.push_linear(fork { read(file, textures[file], wear[file], light, cuts[file], part)? })
+                    cutting.push_linear(fork { read(file, textures[file], wear[file], light, cuts[file], part, ready)? })
                     along.begun += 1
                 }
                 let task = if cuts[index].is_none() { ahead.takes(mut reading) } else { along.takes(mut cutting) }
@@ -253,9 +282,9 @@ fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: Light, ready
     }
 }
 
-pub fn next(ready: std.sync.Channel<Delivery>) -> Option<Picture> fails { aion.scene.Error } {
+pub fn next(ready: Feed) -> Option<Picture> fails { aion.scene.Error } {
     loop {
-        let Delivery { news } = ready.recv() catch { std.sync.ChannelClosed => return .None }
+        let news = ready.news.recv() catch { std.sync.ChannelClosed => return .None }
         match move news {
             .Begun(picture) => return .Some(picture),
             .Failed(problem) => fail problem,
@@ -264,8 +293,8 @@ pub fn next(ready: std.sync.Channel<Delivery>) -> Option<Picture> fails { aion.s
     }
 }
 
-pub fn strips(ready: std.sync.Channel<Delivery>) -> Option<Strips> fails { aion.scene.Error } {
-    let Delivery { news } = ready.recv() catch { std.sync.ChannelClosed => return .None }
+pub fn strips(ready: Feed) -> Option<Strips> fails { aion.scene.Error } {
+    let news = ready.news.recv() catch { std.sync.ChannelClosed => return .None }
     match move news {
         .Strips(strips) => .Some(strips),
         .Failed(problem) => fail problem,
