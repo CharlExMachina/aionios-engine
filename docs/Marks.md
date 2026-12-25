@@ -21,7 +21,7 @@ Places and sizes are pixels of the window, counted from its top left corner. `BA
 | `pen.line(letters, face, words, at, way, size, color)` | A line of letters of the font `face` from `at` in the direction `way`. It answers how long the line is |
 | `pen.lay(mut letters, ink)` | Hands the marks over and names those that differ from the last frame |
 
-A game gets marks by listing `aion.ui` in its package. `aionios build` then puts their shaders into the program, and the player sets `Assets.ink`. A game that draws marks and wants no [interface](Player.md#the-interface) of the player answers `Screen.is_own` with true.
+A game gets marks by listing `aion.ui` in its package. `aionios build` then puts their shaders into the program, and by them the renderer knows that marks can come. A game that draws marks and wants no [interface](Player.md#the-interface) of the player answers `Screen.is_own` with true.
 
 ## Colours
 

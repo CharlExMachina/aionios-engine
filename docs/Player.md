@@ -16,7 +16,7 @@ The assets of a stage are a plain scene, carry [the standard look](World.md) wit
 
 A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
 
-`Stage.assets` must show the same art for a scene each time. The player hashes it once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
+`Stage.assets` must show the same art for a scene each time. A finished game never hashes it. [The development player](#production-and-development) does so once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
 `Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and closes it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
 
@@ -98,7 +98,7 @@ pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place 
 ```
 
 1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look.
-2. `assets` names the function and says how many numbers it takes: `movers: [aion.scene.Mover { name: "yard.shaders.fall_place", numbers: 2 }]`.
+2. `assets` names the function: `movers: ["yard.shaders.fall_place"]`.
 3. `frame` draws with it. `FLAKE` is the mesh and `FALL` the mover, each by its position in the assets:
 
 ```blood
@@ -107,7 +107,7 @@ out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 
 [aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
 
-A function that takes other parameters is refused with its file and line when the game is built. A scene that says another count than the function takes is refused with both numbers by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count than its scene says is refused when it is drawn.
+A function that takes other parameters is refused with its file and line when the game is built. A scene that names a function which no shader file has is refused with that name by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count of numbers than the function takes is refused with the name and both counts when it is drawn.
 
 **The same function runs on the processor.** Call `yard.shaders.fall_place(7, time, wind).at` to see what the pointer hits or to place a sound. The chip rounds in its own way, above all in `sin`, `cos` and `pow`, so the two agree to the eye but not to the last bit. Rules that decide a game use only the processor's answer.
 
@@ -131,17 +131,16 @@ A scene with a [look](Look.md) takes no `movers`, because its models have paints
 
 ### Hidden back faces
 
-A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
+Most shapes are closed: nobody can see their inside, and drawing it costs time. So a scene without a look skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
 
-A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
+A front lists its corners counter-clockwise as the picture shows them. A mesh says nothing for it, unless its backs can be seen:
 
-- A closed mesh, such as a stone or a house, needs no word. Its picture stays the same to the last bit, as long as the camera is not inside it.
-- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
-- A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
+- A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open: true` and keeps both sides.
+- A mesh that a matrix or a joint mirrors says `open: true` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
 
-The engine does not look for holes. When a mesh is not closed and does not say `open`, its inner side is not drawn: one looks through the hole at what stands behind it. So a game that turns `cull_back` on compares its pictures with those it has without it.
+A mesh is closed when each edge of a triangle meets the same edge of another one that runs the other way. Corners at the same place count as one, whatever their normals and colours. [`aionios build`](Look.md#when-a-look-does-not-fit) looks at every mesh that does not say `open`, and stops with the scene, the number of the mesh and the place of the first gap. No game looks for gaps while it runs.
 
-[A look](Look.md) says the same for each paint with `Paint.cull_back`, and `open` on a mesh means the same there.
+[A look](Look.md) says for each paint whether it skips backs, with `Paint.cull_back`, and `open` on a mesh means the same there.
 
 ## Scenes and runs
 
@@ -166,14 +165,14 @@ let page = aion.player.Browser.new(move scenes, move stage, move play)
 | Page | `Browser` | `Studio` |
 | Native program | `aion.player.native.run` | `aion.player.studio.develop` |
 | Diary | `Silent<E>` keeps nothing | `Notes<E>` keeps events, markers and draws for a take |
-| Session record | none | up to the session's `record_limit` |
+| Recorder | none, so no tick is packed or hashed | [the digest of every tick](Session.md#recording) and a recording of up to 262,144 commands |
 | Take | `recording unavailable` | `Reel` |
 
-The diary is a type parameter of `Scenes`, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
+The diary is a type parameter of `Scenes`, and `Diary.records` says whether a run gets a recorder. `Silent` answers no, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
+[aion.player.native](../pkg/player-native/play.blood) opens a window and plays a scene with its sounds. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
 
 A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, wishes, job)` is the only function that takes one:
 
@@ -208,16 +207,17 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.layers.Watched` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.layers.Drawn` |
 | `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped` |
+| `aion.player.audio.Track`, development | `aion.player.speakers.Taped` | `aion.player.speakers.Taped` |
 | `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-One bundle for each system holds them all. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures, the sound and the controllers. A bundle opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
+One bundle for each system holds all but the sound. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures and the controllers. The layers for sound stand beside them, because they take the paths of the game's sound files. A game without sound provides `aion.player.audio.Quiet` for both of them. A bundle or a layer opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
         provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
-            provide { aion.gamepad.Apple } {
+            provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
                 provide { aion.player.metal.Stage } {
                     let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                     if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
@@ -235,7 +235,7 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
         provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
-            provide { aion.vulkan.player.Stage } {
+            provide { aion.vulkan.player.Stage, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
                 let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                 if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
             }
@@ -246,9 +246,9 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
 
 The outer blocks name the parts of the system that the bundle calls. On macOS these are AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live` and Game Controller in `aion.gamepad.Apple`. On Linux they are Vulkan and Wayland in `aion.vulkan.Production`, the device files of the controllers in `aion.gamepad.Linux` and ALSA in `aion.player.speakers.Wired`. A layer that opens and closes something can only use the system's functions from a block around it, so the bundle stands inside them. `aion.gamepad.Apple` stands inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
 
-A development program provides `aion.build.debug.Debug` and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`. `aion.player.metal.Studio` also brings `aion.player.metal.Gauge.Development`, which times the passes of a frame, and `Stage` the layer `Gauge.Production`, which times nothing. A program that provides `aion.player.metal.Shown` on its own provides one of the two beside it.
+A development program provides `aion.build.debug.Debug`, `aion.player.speakers.Taped` with the same paths, which mixes the sound of a movie, and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`. `aion.player.metal.Studio` also brings `aion.player.metal.Gauge.Development`, which times the passes of a frame, and `Stage` the layer `Gauge.Production`, which times nothing. A program that provides `aion.player.metal.Shown` on its own provides one of the two beside it.
 
-A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` uses as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a Linux game without sound provides `aion.vulkan.layers.Vulkan`, `aion.vulkan.layers.Shown` and its own `Speakers` instead of the bundle, and then never asks for ALSA.
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` uses as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a game without sound does not list `aion.player.speakers`, and then never asks for ALSA.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
@@ -332,7 +332,9 @@ A smaller block goes back to the heap, and one small block that lives on keeps e
 
 Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shaders of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
 
-A picture is a PNG, a JPEG or a WebP file. The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
+A picture is a PNG, a JPEG or a WebP file, or plain pixels that the game painted, as `aion.scene.Texture.Plain`: rows from the top left, four bytes a pixel for red, green, blue and opacity. Do not pack such pixels into a file. The player would only unpack it again, and [the page](WebPlayer.md#a-page) would carry the packer.
+
+The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
 
 A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Other pictures are decoded whole, several at the same time.
 
@@ -348,7 +350,7 @@ In the texture of a mesh with [`holes`](Look.md#holes) the pool first gives each
 
 From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the means described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
 
-A PNG or a lossless WebP file that no mesh names keeps every bit, and so do the sheets of a look and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
+Plain pixels, a PNG or a lossless WebP file that no mesh names keep every bit, and so do the sheets of a look and small pictures. Draw lettering, signs, pixel art and data from such a picture, with sprites or with the art of a look.
 
 [block.blood](../pkg/scene-texture/block.blood) writes two kinds of BC7 block:
 
@@ -383,7 +385,7 @@ A game notices little of this:
 
 - Every step is as long as ever and none is skipped. Whatever a game counts in steps, such as a race clock, runs as slowly as the picture.
 - A press and a release within one slow picture reach the same step, in their order. A game that looks only at the keys that are down after a step misses such a tap, so it should act on the press.
-- Sound stays with the picture. In a window it is made from the steps, so it falls silent between two slow pictures and goes on with the next one. In a browser each tone starts with its step and then plays at its own speed.
+- Sound does not wait for the picture. A sound starts with its step and then plays at its own speed.
 - A recording holds the steps and their commands and nothing of the pace, so it plays back at full speed with the same result.
 
 ### Typed text
@@ -453,7 +455,7 @@ The player says some things itself, below the words of the game in the code and 
 | A line at the bottom, such as `Sound off` | A setting changed, or a controller has to come to rest | |
 | The [label of a development build](Build.md#native-player) and `REC` | In a development window | |
 
-A button that a game cannot use is left out: the next scene and bright display need a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
+A button that a game cannot use is left out: the next scene and bright display need a control with that role, sound needs a game that lists `aion.audio`, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
 
 `Screen.font` hands over other letters, [packed](Glyphs.md#pack-the-letters-of-a-game) from a TrueType file. They have to hold ← ↑ → ↓, which name keys in the list of controls. Its default is [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Their [license](../pkg/player-fonts/fonts/UFL.txt) lies beside the font. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
 
@@ -471,10 +473,4 @@ A game that does not list `aion.ui` plays as before, and the player writes no wo
 
 ### Sound
 
-[aion.player.audio](../pkg/player-audio/mixer.blood) turns the tones of a scene's events into 48 kHz samples. The same ticks give the same samples on every system, and a movie's sound track comes from the same mixer.
-
-- On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
-- A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
-- On Linux, the player hands each block to ALSA's `default` device as soon as the scene has made it, and never waits for the device. What the device has no room for stays in a queue of 24 blocks (256 ms) and goes first the next time. So a device that takes nothing never holds up a frame, and a full queue is reported once. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. After an underrun or a suspend the player prepares the device once, and the device then collects those frames again. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
-- The device opens while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.
-- Without a working device the player prints the reason and goes on without sound.
+[Sound](Audio.md) says how a game plays files and tones, what the device does on each system and how long a press takes to be heard. The player opens the device while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.
