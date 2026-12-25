@@ -4,7 +4,7 @@
 
 ## Device
 
-`Gpu.open` takes the system default Metal device and makes one command queue. There is no other API to fall back to. `Gpu.info` names the device. `Gpu.describe` fills the [device record](Present.md#device-record): the model from `sysctl hw.model`, the CPU from `sysctl machdep.cpu.brand_string`, the memory from `NSProcessInfo.physicalMemory` (always `Exact`) and the GPU from `Gpu.info`. A sysctl that returns no name gives `Unknown` with the sysctl's name in the reason.
+`Gpu.open` takes the system default Metal device and makes one Metal 4 command queue (`MTL4CommandQueue`), one compiler and one residency set. There is no other API to fall back to. `Gpu.info` names the device. `Gpu.describe` fills the [device record](Present.md#device-record): the model from `sysctl hw.model`, the CPU from `sysctl machdep.cpu.brand_string`, the memory from `NSProcessInfo.physicalMemory` (always `Exact`) and the GPU from `Gpu.info`. A sysctl that returns no name gives `Unknown` with the sysctl's name in the reason.
 
 Every `Gpu`, buffer, texture, sampler, library, pipeline, encoder and drawable is a linear value. A program that forgets to release one, releases it twice or uses it afterwards does not compile. Each value records the `Gpu` that made it, and using it with another `Gpu`, whose command queue is not ordered with its own, is an error.
 
@@ -77,6 +77,18 @@ A stream access indexes its slot by the vertex index, the instance index or the 
 A submission returns a `Ticket`. `Gpu.progress` reports `Running`, `Done` or `Failed` for it, and `Gpu.wait` blocks until it completes and fails when it failed. `Gpu.finish` waits for all earlier work. Waiting is for uploads, captures and teardown, never for the interactive loop. Work that nobody asks about is forgotten once it completes.
 
 A frame that writes buffers, draws and dispatches allocates no heap memory.
+
+### Order
+
+Metal 4 does not track which pass reads what another one wrote. [order.blood](../pkg/metal/order.blood) is the one place that does. Every buffer and every texture carries the number of the pass that wrote it last and of the pass that used it last, and a texture shares its numbers with its views. When a draw or a dispatch binds something that an earlier pass wrote, the engine makes the stage that reads wait for the stages that write. It does so once for each stage and pass, and not at all when an earlier wait already covers it. A game names no barrier, and a pass that shares nothing with the ones before it waits for none of them.
+
+### Recorders
+
+A submission is recorded into a `Recorder`: a command allocator, a command buffer, one argument table for vertex functions and kernels and one for fragment functions. When the GPU has finished with a recorder, the next submission takes it again. A program therefore makes as many as it has submissions under way at once, and each costs about 2.3 MB of memory.
+
+### Resources in use
+
+Metal 4 reads only memory that a residency set names. Each `Gpu` keeps one set, puts every buffer and texture into it when it is made, and commits it only when something came or went. A released resource leaves the set and is freed when the submissions that may use it are done. Memoryless pictures need no entry, and the images of a window are in a set of their layer.
 
 ## Memory
 
@@ -235,13 +247,13 @@ For `Signal.Standard` the pass writes sRGB codes. For `Signal.Extended` it write
 
 ## Timing
 
-`GpuTimer` records GPU pass timestamps without stalling the frame loop. `Gpu.timer` fails with an `Off` reason when the device lacks stage-boundary timestamps (`Unsupported`), the pass count is zero or above `MAX_PASSES` (`Passes`) or Metal refuses a counter sample buffer (`Allocation`) or a fence (`Fence`). The caller records `Off.message` and draws untimed.
+`GpuTimer` records GPU pass timestamps without stalling the frame loop. `Gpu.timer` fails with an `Off` reason when the pass count is zero or above `MAX_PASSES` (`Passes`) or Metal refuses a counter heap (`Allocation`) or a fence (`Fence`). The caller records `Off.message` and draws untimed.
 
-Each frame takes one of 16 counter sample buffers. A burst of eleven present submissions can precede the first readback on a ProMotion display, and 16 slots bound that backlog. When no slot is free, `begin` returns false and the frame is skipped. `pass` gives the timestamps for one render pass: the start of its vertex stage and the end of its fragment stage. It also records the encoder that will write them, so a frame split over several submissions tracks every one. A pass beyond the declared count gets no timestamps and marks its frame incomplete. `resolve` closes the frame. Calling `begin` again without `resolve` abandons the open frame.
+Each frame takes one of 16 counter heaps. A burst of eleven present submissions can precede the first readback on a ProMotion display, and 16 slots bound that backlog. When no slot is free, `begin` returns false and the frame is skipped. `pass` gives the timestamps for one render pass: the start of its vertex stage and the end of its fragment stage. It also records the encoder that will write them, so a frame split over several submissions tracks every one. A pass beyond the declared count gets no timestamps and marks its frame incomplete. `resolve` closes the frame. Calling `begin` again without `resolve` abandons the open frame.
 
-A frame's total runs from the start of its first timed pass to the latest end of any pass. Metal orders two passes only when they share a tracked resource, so without more the GPU may start an independent later pass first, and the total then has no valid start. Each timer therefore owns one `MTLFence`. The frame's first timed pass updates it after its vertex stage, and every later timed pass waits for it before its own vertex stage. Fragment work still overlaps.
+A frame's total runs from the start of its first timed pass to the latest end of any pass. The engine orders two passes only when one uses what the other wrote, so without more the GPU may start an independent later pass first, and the total then has no valid start. Each timer therefore owns one `MTLFence`. The frame's first timed pass updates it after its vertex stage, and every later timed pass waits for it before its own vertex stage. Fragment work still overlaps.
 
-A slot is free again only after every submission that wrote to it has completed, failed or been discarded. Counters are read on the CPU only then, because Metal's end-of-fragment counter can still hold the previous sample when read inside the same command buffer. `collect` reports every frame whose submissions all completed, even when several finish between polls, and reads only the pairs that frame registered, so a reused slot never reports an older sample. A frame with a failed or discarded submission, or an abandoned frame, is never reported, so a missing frame ID is a gap. A sample with all bits set (`MTLCounterErrorValue`) gives its pass no interval and the frame an invalid counter. Timestamps are nanoseconds on Apple GPUs. Intel GPUs tick every 83.333 ns.
+A slot is free again only after every submission that wrote to it has completed, failed or been discarded. Counters are read on the CPU only then, because Metal's end-of-fragment counter can still hold the previous sample when read inside the same command buffer. `collect` reports every frame whose submissions all completed, even when several finish between polls, and reads only the pairs that frame registered, so a reused slot never reports an older sample. A frame with a failed or discarded submission, or an abandoned frame, is never reported, so a missing frame ID is a gap. A sample with all bits set (`MTLCounterErrorValue`) gives its pass no interval and the frame an invalid counter. The counters tick at the rate that the device names, 24 MHz on an M4 Max, so a time is a multiple of 41.67 ns.
 
 `drain` waits for the GPU and is for capture teardown. To keep other work out of a pass's interval, encode that pass alone and wait for its ticket. That is a diagnostic, not a frame-pacing benchmark. See [Profiling](Profiling.md#native-metal) for how a player uses the records.
 
@@ -252,4 +264,4 @@ blood run --release aion.metal_measure.main -- timing
 blood run --release aion.metal_measure.main -- cost
 ```
 
-[aion.metal_measure](../pkg/metal_measure/main.blood) needs a Mac and opens no window. `timing` shows that the timer sees a known fragment load, which needs a device that samples at stage boundaries. `cost` reports the CPU time and the heap allocations of a frame that draws a mesh, sprites, a compute kernel and every present signal.
+[aion.metal_measure](../pkg/metal_measure/main.blood) needs a Mac and opens no window. `timing` shows that the timer sees a known fragment load. `cost` reports the CPU time and the heap allocations of a frame that draws a mesh, sprites, a compute kernel and every present signal.
