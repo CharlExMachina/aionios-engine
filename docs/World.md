@@ -438,7 +438,7 @@ These effects have a part in the graphics time:
 | `contact` | 0.11 ms | 0.10 ms |
 | `blur` | 0.21 ms | 0.16 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
-| Shadows of 32 lamps that stand still | Not measured | 0.06 ms |
+| Shadows of 32 lamps that stand still | 0.08 ms | 0.06 ms |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
@@ -460,17 +460,20 @@ A form with holes costs more than one without, on Apple's chips above all. On an
 
 Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the 0.70 ms of the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. A game without glass compiles none of its shaders.
 
-[Shadows of lamps](#shadows-of-lamps) add this to a street at night, on the Radeon at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
+[Shadows of lamps](#shadows-of-lamps) add this to a street at night at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
 
 | Lamps with a shadow | 1 | 8 | 32 |
 | --- | --- | --- | --- |
-| All stands still | 0.04 and 0.00 ms | 0.04 and 0.00 ms | 0.06 and 0.00 ms |
-| People walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
-| Every lamp swings | 0.05 and 0.03 ms | 0.10 and 0.10 ms | 0.25 and 0.26 ms |
+| Radeon, all stands still | 0.04 and 0.00 ms | 0.04 and 0.00 ms | 0.06 and 0.00 ms |
+| Radeon, people walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
+| Radeon, every lamp swings | 0.05 and 0.03 ms | 0.10 and 0.10 ms | 0.25 and 0.26 ms |
+| M4 Max, all stands still | 0.07 and 0.01 ms | 0.07 and 0.01 ms | 0.08 and 0.00 ms |
+| M4 Max, people walk past them | 0.07 and 0.04 ms | 0.10 and 0.06 ms | 0.11 and 0.08 ms |
+| M4 Max, every lamp swings | 0.09 and 0.07 ms | 0.10 and 0.17 ms | 0.13 and 0.38 ms |
 
-They take 33 MiB, and up to 43 MiB while something moves near a lamp.
+They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves near a lamp. On the M4 Max the whole game takes 52 to 66 MB more.
 
-Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
+Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.5 ms, and 3.0 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
 
 ## How right it is
 
