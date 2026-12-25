@@ -14,11 +14,11 @@ All calls to Metal go through one private service in [native.blood](../pkg/metal
 
 Shaders are written in Blood and translated by `aion.shade`. `Gpu.library` compiles the Metal Shading Language text at run time with relaxed math (`MTLMathMode.relaxed`). The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with the exponent bits.
 
-`Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
+`Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. With `covers` it writes only depths, and the alpha that the fragment function returns says how many samples of the pixel take them. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
 
 Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, array or writable texture, is refused. A slot that compares depths takes only a relief.
 
-`Gpu.cast_pipeline` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one.
+`Gpu.cast_pipeline` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. A `fragment` function in it can throw pixels away. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one.
 
 `Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
 
