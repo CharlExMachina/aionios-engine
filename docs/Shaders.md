@@ -119,7 +119,7 @@ A paint names the second side with a colon after the namespace: `yard.light:SNOW
 
 Each such constant is a side of its own. A constant can take another one as its value: with `pub const COLD: bool = SNOWY` beside the lines above, the side `SNOWY` is cold as well, and `COLD` alone is a third side without snow.
 
-A build stores a text once when both sides come out the same.
+A build stores a text once when both sides come out the same. It leaves out the sides of the world for [other pictures of a form](World.md#forms) when the game opens no model and none of its sources names `Surface` or `Bumps`.
 
 ## Parts that a picture leaves out
 
