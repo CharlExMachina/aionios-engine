@@ -1,0 +1,202 @@
+namespace aion.shade
+
+priv const READERS: [str; 4] = ["sample", "shade.dfdx", "shade.dfdy", "shade.fwidth"]
+priv const DROP: str = "shade.discard"
+priv const EVERY: u32 = 0xffffffff
+
+priv struct Value { name: str, differs: u32 }
+
+priv struct Walk {
+    values: Vec<Value>
+    branch: Option<At>
+    left: Option<At>
+    broken: Option<At>
+    turns: bool
+    gives: u32
+    drops: bool
+}
+
+priv fn reads(word: str) -> bool { READERS.any({ reader => reader == word }) }
+
+priv fn Walk.apart(w: Walk) -> Option<At> { if w.branch.is_some() { w.branch } else if w.left.is_some() { w.left } else { w.broken } }
+
+priv fn Walk.parted(w: Walk) -> u32 { if w.apart().is_some() { EVERY } else { 0 } }
+
+priv fn whole_or_none(differs: u32) -> u32 { if differs == 0 { 0 } else { EVERY } }
+
+priv fn bit(field: u32) -> u32 { 1 << std.num.min(field, 31) }
+
+priv fn Unit.smooth(u: Unit, r: u32) -> u32 {
+    let differs = 0u32
+    for i in 0..u.records[r].fields.len() {
+        let f = u.records[r].fields[i]
+        if !f.flat && f.type != U1 { differs = differs | bit(i.to_u32()) }
+    }
+    differs
+}
+
+priv fn Unit.readers(u: Unit) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for body in u.bodies {
+        let found: Option<str> = .None
+        for sense in body.marks.senses {
+            if sense is .Word(w) && reads(WORDS[w].name) { found = .Some(WORDS[w].name.clone()) }
+            if sense is .Body(b) && out[b].is_some() { found = out[b].clone() }
+        }
+        out.push(found)
+    }
+    out
+}
+
+fn Unit.keeps_neighbours(u: Unit, t: Tree, entry: Entry) fails { Refusal } {
+    let readers = u.readers()
+    if readers[entry.body].is_none() { return }
+    let given: Vec<u32> = []
+    for p in u.bodies[entry.body].params {
+        let differs = 0u32
+        for input in entry.inputs {
+            if input.called != p.name { continue }
+            if input.role == .Built(.Position) { differs = EVERY }
+            if input.role == .Stage && input.type is .Record(r) { differs = u.smooth(r) }
+        }
+        given.push(differs)
+    }
+    let _ = u.walked(t, readers, entry.body, given, .None)?
+}
+
+priv fn Unit.walked(u: Unit, t: Tree, readers: Vec<Option<str>>, b: u32, given: Vec<u32>, branch: Option<At>) -> Walk fails { Refusal } {
+    let body = u.bodies[b]
+    let values = [Value { name: body.params[i].name.clone(), differs: if i < given.len() { given[i] } else { 0 } } for i in 0..body.params.len()]
+    let w = Walk { values, branch, left: .None, broken: .None, turns: false, gives: 0, drops: false }
+    let tail = u.follow(t, readers, body.marks, mut w, t.fns[body.decl].body)?
+    w.gives = w.gives | tail | w.parted()
+    w
+}
+
+priv fn Tree.far(t: Tree, reader: Option<str>, called: str, w: Walk, at: At) fails { Refusal } {
+    let .Some(reader) = reader else { return }
+    let .Some(branch) = w.apart() else { return }
+    let (who, whose, place) = if called == "" { ("`$reader`", reader.clone(), "here") } else { ("`$called` calls `$reader`, which", called.clone(), "in it") }
+    let instead = if reader == "sample" { ", or `sample_level` $place" } else { "" }
+    refuse<()>(at, "$who compares neighbouring pixels, and the branch in line ${t.line(branch)} keeps some of them from this line: call `$whose` before the branch$instead")?
+}
+
+priv fn Unit.follow(u: Unit, t: Tree, readers: Vec<Option<str>>, m: Marks, mut w: Walk, e: u64) -> u32 fails { Refusal } {
+    let at = t.places[e]
+    match t.nodes[e] {
+        .Float(_) | .Int(_) | .Truth(_) => 0
+        .Name(name) => {
+            for value in w.values { if value.name == name { return value.differs } }
+            0
+        }
+        .Field { base, name } => {
+            if m.sense(e) is .Const(_) || m.type(base) is .Kit(_) { return 0 }
+            let owner = u.follow(t, readers, m, mut w, base)?
+            if m.type(base) is .Record(_) { whole_or_none(owner & bit(u.place(m.type(base), name))) } else { whole_or_none(owner) }
+        }
+        .Index { base, index } => {
+            let either = u.follow(t, readers, m, mut w, base)? | u.follow(t, readers, m, mut w, index)?
+            if m.type(base) is .Slice { writable: true, .. } { EVERY } else { whole_or_none(either) }
+        }
+        .Minus(inner) | .Not(inner) => u.follow(t, readers, m, mut w, inner)?
+        .Binary { op, left, right } => {
+            let one = u.follow(t, readers, m, mut w, left)?
+            let outer = w.branch
+            if op is .And | .Or && one != 0 { w.branch = .Some(outer ?? at) }
+            let two = u.follow(t, readers, m, mut w, right)?
+            w.branch = outer
+            one | two
+        }
+        .If { cond, yes, no } => {
+            let split = whole_or_none(u.follow(t, readers, m, mut w, cond)?)
+            let outer = w.branch
+            if split != 0 { w.branch = .Some(outer ?? at) }
+            let before = [value.differs for value in w.values]
+            let one = u.follow(t, readers, m, mut w, yes)?
+            let after = [value.differs for value in w.values]
+            for i in 0..before.len() { w.values[i].differs = before[i] }
+            let two = if no is .Some(other) { u.follow(t, readers, m, mut w, other)? } else { 0 }
+            for i in 0..after.len() { w.values[i].differs = w.values[i].differs | after[i] }
+            w.branch = outer
+            split | one | two
+        }
+        .Block(steps) => {
+            let outer = w.values.len()
+            let last = 0u32
+            for step in steps { last = u.follow(t, readers, m, mut w, step)? }
+            w.values.truncate(outer)
+            last
+        }
+        .Make { fields, .. } => {
+            let differs = 0u32
+            for f in fields { if u.follow(t, readers, m, mut w, f.value)? != 0 { differs = differs | bit(u.place(m.type(e), f.name)) } }
+            differs
+        }
+        .List(items) => {
+            let differs = 0u32
+            for item in items { differs = differs | u.follow(t, readers, m, mut w, item)? }
+            whole_or_none(differs)
+        }
+        .Let { name, value } => {
+            let differs = u.follow(t, readers, m, mut w, value)?
+            w.values.push(Value { name: name.clone(), differs })
+            0
+        }
+        .Assign { op, place, value } => {
+            let held = u.follow(t, readers, m, mut w, place)?
+            let differs = u.follow(t, readers, m, mut w, value)? | w.parted() | (if op.is_some() || w.turns { held } else { 0 })
+            if t.nodes[place] is .Name(name) { for value in mut w.values { if value.name == name { value.differs = differs } } }
+            0
+        }
+        .For { name, from, to, body } => {
+            let bounds = u.follow(t, readers, m, mut w, from)? | u.follow(t, readers, m, mut w, to)?
+            let (branch, broken, turns) = (w.branch, w.broken, w.turns)
+            if bounds != 0 { w.branch = .Some(branch ?? at) }
+            w.turns = true
+            w.values.push(Value { name: name.clone(), differs: bounds })
+            loop {
+                let before = [value.differs for value in w.values]
+                let whole = w.apart().is_none()
+                let _ = u.follow(t, readers, m, mut w, body)?
+                if whole == w.apart().is_none() && before == [value.differs for value in w.values] { break }
+            }
+            w.values.truncate(w.values.len() - 1)
+            w.branch = branch
+            w.broken = broken
+            w.turns = turns
+            0
+        }
+        .Break => {
+            if w.broken.is_none() { w.broken = w.apart() }
+            0
+        }
+        .Return(value) => {
+            w.gives = w.gives | u.follow(t, readers, m, mut w, value)? | w.parted()
+            if w.left.is_none() { w.left = w.apart() }
+            0
+        }
+        .Call { base, args, .. } => {
+            let given: Vec<u32> = []
+            if base is .Some(b) && m.type(b) != .Unit { given.push(u.follow(t, readers, m, mut w, b)?) }
+            for a in args { given.push(u.follow(t, readers, m, mut w, a)?) }
+            if m.sense(e) is .Body(b) {
+                t.far(readers[b], t.fns[u.bodies[b].decl].name, w, at)?
+                let inside = u.walked(t, readers, b, given, w.apart())?
+                if inside.drops {
+                    w.drops = true
+                    w.left = .Some(w.apart() ?? at)
+                }
+                return inside.gives
+            }
+            if m.sense(e) is .Word(k) {
+                let word = WORDS[k].name
+                if reads(word) { t.far(.Some(word.clone()), "", w, at)? }
+                if word == DROP && w.apart().is_some() {
+                    w.drops = true
+                    w.left = w.apart()
+                }
+            }
+            whole_or_none(given.fold(0u32) { all, each => all | each })
+        }
+    }
+}
