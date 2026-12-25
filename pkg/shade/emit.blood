@@ -1,7 +1,7 @@
 namespace aion.shade
 
 @derive(Copy, Eq)
-pub enum Dialect { Metal, Glsl, Wgsl }
+pub enum Dialect { Metal, Wgsl }
 
 struct Pen {
     dialect: Dialect
@@ -36,14 +36,6 @@ priv fn Dialect.lanes(d: Dialect, lane: Lane, width: u32) -> str {
             }
             if width == 1 { root } else { "$root$width" }
         }
-        .Glsl => {
-            let (root, many) = match lane {
-                .F32 => ("float", "vec")
-                .Bool => ("bool", "bvec")
-                _ => ("uint", "uvec")
-            }
-            if width == 1 { root } else { "$many$width" }
-        }
         .Wgsl => {
             let root = match lane {
                 .F32 => "f32"
@@ -66,14 +58,12 @@ fn Dialect.type(d: Dialect, u: Unit, type: Type) -> str {
             (.Metal, _) => "packed_float$width"
             (.Wgsl, .U8) => "u32"
             (.Wgsl, _) => "array<${d.lanes(lane, 1)}, $width>"
-            _ => d.lanes(lane, width)
         }
         .Matrix(n) => match d {
             .Metal => "float${n}x$n"
-            .Glsl => "mat$n"
             .Wgsl => "mat${n}x$n<f32>"
         }
-        .Record(r) => if d is .Glsl { "${u.records[r].space.replace(".", "_")}_${u.records[r].name}" } else { "${u.records[r].name}_$r" }
+        .Record(r) => "${u.records[r].name}_$r"
         .Kit(k) => u.kits[k].name.clone()
         .Texture => "texture2d<float>"
         .Relief => "depth2d<float>"
@@ -90,17 +80,6 @@ fn Dialect.type(d: Dialect, u: Unit, type: Type) -> str {
 fn Dialect.field(d: Dialect, u: Unit, m: Member) -> str {
     let suffix = if m.type is .Array { length, .. } { "[$length]" } else { "" }
     "${d.type(u, m.type)} ${m.name}_$suffix"
-}
-
-priv fn glsl_compare(op: Op) -> str {
-    match op {
-        .Lt => "lessThan"
-        .Le => "lessThanEqual"
-        .Gt => "greaterThan"
-        .Ge => "greaterThanEqual"
-        .Eq => "equal"
-        _ => "notEqual"
-    }
 }
 
 priv fn Op.text(op: Op) -> str {
@@ -146,7 +125,6 @@ priv fn fill(template: str, slots: Vec<str>, result: str) -> str {
 pub fn Word.template(w: Word, d: Dialect) -> str {
     let own = match d {
         .Metal => w.metal
-        .Glsl => w.glsl
         .Wgsl => w.wgsl
     }
     if own == "" { w.metal.clone() } else { own.clone() }
@@ -186,12 +164,6 @@ priv fn text(tree: Tree, unit: Unit, m: Marks, d: Dialect, e: u64) -> str fails 
             if d == .Wgsl && unit.crosses(m.type(base)) && m.type(e) is .Packed { width, .. } { "pack${width}_($owner.${name}_)" } else { "$owner.${name}_" }
         }
         .Index { base, index } => {
-            if d == .Glsl && m.sense(base) is .Input(i) && m.type(base) is .Slice { element, .. } && !(unit.nested[element] is .Matrix(_)) {
-                if unit.nested[element].fills_row() && unit.entries[0].inputs[i].role is .Slot(slot) {
-                    return "texelFetch(${list_name(slot)}, cell(${text(tree, unit, m, d, index)?}), 0)"
-                }
-                return attribute(tree, unit, i, unit.nested[element], index)?
-            }
             "${text(tree, unit, m, d, base)?}[${text(tree, unit, m, d, index)?}]"
         }
         .Minus(inner) => "(-${text(tree, unit, m, d, inner)?})"
@@ -222,7 +194,6 @@ priv fn text(tree: Tree, unit: Unit, m: Marks, d: Dialect, e: u64) -> str fails 
             let inner = std.text.join(parts, ", ")
             match d {
                 .Metal => "{$inner}"
-                .Glsl => "${d.type(unit, m.type(e))}[${items.len()}]($inner)"
                 .Wgsl => "${d.type(unit, m.type(e))}($inner)"
             }
         }
@@ -258,7 +229,9 @@ priv fn applied(tree: Tree, unit: Unit, m: Marks, d: Dialect, k: u32, given: Vec
 
 fn FnDecl.symbol(f: FnDecl) -> str { f.name.replace(".", "_") }
 
-fn Local.passed(l: Local, d: Dialect) -> bool { !(l.type is .Kit(_)) && (d == .Metal || !(l.origin is .Input(_)) && !resource(l.type)) }
+fn Local.is_told(l: Local) -> bool { !(l.type is .Kit(_)) && !(l.origin is .Input(_)) && !resource(l.type) }
+
+priv fn Local.passed(l: Local, d: Dialect) -> bool { if d == .Metal { !(l.type is .Kit(_)) } else { l.is_told() } }
 
 priv fn spoken(tree: Tree, unit: Unit, m: Marks, d: Dialect, w: u32, given: Vec<u64>, result: Type, at: At) -> str fails { Refusal } {
     let word = WORDS[w]
@@ -281,16 +254,7 @@ priv fn binary(tree: Tree, unit: Unit, m: Marks, d: Dialect, op: Op, left: u64, 
     let level = if compares(op) || whole(op) { most } else { 1 }
     let soft = unit.is_soft(tree, m, [left, right])
     let (a, b) = (wide(tree, unit, m, d, left, level, soft)?, wide(tree, unit, m, d, right, level, soft)?)
-    if d == .Glsl && compares(op) && most > 1 { "${glsl_compare(op)}($a, $b)" } else { "($a ${op.text()} $b)" }
-}
-
-priv fn attribute(tree: Tree, unit: Unit, input: u32, type: Type, index: u64) -> str fails { Refusal } {
-    let known = tree.nodes[index] is .Name(name) && (name == "vertex_index" || name == "instance_index")
-    if !known { refuse<()>(tree.places[index], "a vertex buffer is read at `vertex_index` or `instance_index` on this target")? }
-    let root = unit.entries[0].inputs[input].name.clone()
-    let .Record(r) = type else { return "${root}_" }
-    let parts = ["${root}_${f.name}" for f in unit.records[r].fields]
-    "${Dialect.Glsl.type(unit, type)}(${std.text.join(parts, ", ")})"
+    "($a ${op.text()} $b)"
 }
 
 fn steps(tree: Tree, unit: Unit, m: Marks, mut p: Pen, block: u64, gives: bool) fails { Refusal } {
@@ -348,7 +312,6 @@ fn globals(tree: Tree, unit: Unit, mut p: Pen) fails { Refusal } {
             (.Metal, .Sampler) => p.line("constexpr sampler $name$value;")
             (_, .Sampler) => {}
             (.Metal, _) => p.line("constant ${d.type(unit, g.type)} $name$suffix = $value;")
-            (.Glsl, _) => p.line("const ${d.type(unit, g.type)} $name$suffix = $value;")
             (.Wgsl, _) => p.line("const $name = $value;")
         }
     }
@@ -365,12 +328,11 @@ fn function(tree: Tree, unit: Unit, mut p: Pen, k: u64) fails { Refusal } {
         parts.push(match d {
             .Wgsl => "${l.name}_: $type"
             .Metal => if l.origin != .Value && !resource(l.type) { "constant $type& ${l.name}_" } else { "$type ${l.name}_" }
-            .Glsl => "$type ${l.name}_"
         })
     }
     let name = "${f.symbol()}_$k(${std.text.join(parts, ", ")})"
     let result = d.type(unit, b.result)
-    p.open(if d == .Wgsl { "fn $name${if b.result == .Unit { "" } else { " -> $result" }} {" } else if d == .Metal { "static $result $name {" } else { "$result $name {" })
+    p.open(if d == .Wgsl { "fn $name${if b.result == .Unit { "" } else { " -> $result" }} {" } else { "static $result $name {" })
     steps(tree, unit, b.marks, mut p, f.body, true)?
     p.close("}")
 }
