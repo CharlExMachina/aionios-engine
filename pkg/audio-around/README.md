@@ -13,10 +13,10 @@ The database is Copyright 2018, University of York, and licensed `SPDX-License-I
 3. The set was made 3.74 dB louder. On average over all directions, 200 Hz to 16 kHz, a sound with a place is as loud as one without.
 4. The samples were rounded to steps as coarse as they may be for a line from 100 Hz to 16 kHz to stay within 0.08 dB of the measurement, and packed with a Rice code.
 
-| Directions | As many as an even net of | Size | Time between the ears, off by, middle and 95 % | Level between the ears, off by, middle and 95 % |
-| --- | --- | --- | --- | --- |
-| 441 | 8 degrees | 206 kB | 1.2 and 6.2 µs | 0.12 and 0.56 dB |
-| 621 | 6 degrees | 290 kB | 0.9 and 4.0 µs | 0.09 and 0.39 dB |
-| 863 | 5 degrees | 402 kB | 0.6 and 2.3 µs | 0.06 and 0.25 dB |
+| Directions | As many as an even net of | Size | Time between the ears, off by | Level between the ears, off by | Level of one ear in a third of an octave, off by |
+| --- | --- | --- | --- | --- | --- |
+| 441 | 8 degrees | 206 kB | 1.2, 6.2 and 13.0 µs | 0.15, 0.59 and 1.53 dB | 7.0 dB, 102 degrees to the left and 25 up |
+| 621 | 6 degrees | 290 kB | 0.9, 4.0 and 11.3 µs | 0.12, 0.43 and 1.00 dB | 5.3 dB, 92 degrees to the left and 15 up |
+| 863 | 5 degrees | 402 kB | 0.6, 2.3 and 7.4 µs | 0.09, 0.31 and 0.83 dB | 3.5 dB, 100 degrees to the right and level |
 
-The errors are those of the directions that were left out, against their own measurement. The limits set for the choice were 10 µs and 1 dB in the middle, and the smallest set is far inside them.
+The errors are those of the directions that were left out, in what the mixer writes, against their own measurement. Time and level between the ears have the middle, the value at 95 % and the worst. The last column has the worst direction alone, in the ear that is turned away. The limits set for the choice were 10 µs and 1 dB in the middle, and the smallest set is far inside them.
