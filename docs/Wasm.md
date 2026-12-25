@@ -13,7 +13,7 @@ A browser cannot start a Wasm module, and Wasm cannot reach the page, without a 
 | `aion_bytes(at, count, stride)` | A view of module memory. It copies nothing. It is good until the memory grows, so a list of views gets its room before the first one is made. |
 | `aion_call(on, name, at, count)` | Calls `on[name](...args)`. Every argument is one 16-byte record: a number, a value or a name. |
 | `aion_number(id)` | A value as a number. |
-| `aion_read(id, at, room)` | Copies a string or a buffer into the module and returns its whole length. |
+| `aion_read(id, at, room)` | Copies a string or a buffer into the module and returns its whole length. `Ref.drain` reads a buffer once and gives its memory back with `transfer(0)`. Without that it stays until the browser next collects, which takes 12 s and more in a game that makes little waste. |
 | `aion_keep(id)`, `aion_free(id)` | Holds a value past the current event, and lets it go. |
 | `aion_listen(topic, detail)` | A function that reports an event with those two numbers. |
 
