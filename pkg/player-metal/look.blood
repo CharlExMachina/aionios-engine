@@ -94,6 +94,7 @@ pub linear struct Look {
     rows: aion.metal.Buffer<aion.metal.Row>
     puppets: Vec<Puppets>
     company: Vec<Company>
+    shelves: Vec<Shelves>
     easel: Easel
     sheets: u64
 }
@@ -164,7 +165,7 @@ fn Look.format(passes: [aion.scene.Pass], pictures: [aion.scene.Picture], pass: 
     }
 }
 
-fn is_still(look: aion.scene.Look) -> bool { look.paints.any({ paint => paint.is_still() }) }
+fn is_still(look: aion.scene.Look) -> bool { look.paints.any({ paint => paint.is_still() || paint.body is .Some(body) && body.bends is .Some(.Kept { .. }) }) }
 
 fn source(name: str, repeats: bool, still: bool) -> str needs { aion.shade.Shaders } fails { aion.metal.Error } {
     let text = try { aion.shade.Shaders.text(.Metal, name)? } catch {
@@ -190,7 +191,9 @@ fn Cut.of(
     if paint.body is .Some(body) {
         streams.push(aion.metal.Stream { slot: slot(body.points)?, rate: .Vertex })
         if body.places is .Some(places) { streams.push(aion.metal.Stream { slot: slot(places)?, rate: .Instance }) }
-        if body.bends is .Some(way) { streams.push(aion.metal.Stream { slot: Bends.of(way)?.influences(), rate: .Vertex }) }
+        if body.bends is .Some(way) && Bends.of(way)?.influences() is .Some(influences) {
+            streams.push(aion.metal.Stream { slot: influences, rate: .Vertex })
+        }
     }
     Cut {
         vertex: paint.vertex_name().to_owned()
@@ -313,6 +316,9 @@ fn Look.new(
     let company: Vec<Company> = Vec.new_linear()
     errdefer company.drain_with() { move each => each.release() }
     if brushes.any({ brush => brush.body is .Some(body) && body.bends is .Some(.Played { .. }) }) { company.push_linear(Company.new(mut gpu, look)?) }
+    let shelves: Vec<Shelves> = Vec.new_linear()
+    errdefer shelves.drain_with() { move each => each.release() }
+    if brushes.any({ brush => brush.body is .Some(body) && body.bends is .Some(.Played { .. } | .Kept { .. }) }) { shelves.push_linear(Shelves.new(gpu)?) }
     let shrinkers: Vec<aion.metal.Shrinker> = Vec.new_linear()
     errdefer shrinkers.drain_with() { move shrinker => shrinker.release() }
     for picture in look.pictures { if picture.smaller > 0 { shrinkers.push_linear(gpu.shrinker(native(picture.format))?) } }
@@ -324,6 +330,7 @@ fn Look.new(
         sheets: textures
         puppets
         company
+        shelves
         easel
         outline
         brushes
@@ -337,7 +344,7 @@ fn Look.new(
 }
 
 fn Look.release(move look: Look) needs { aion.metal.Live } {
-    let Look { packer, front, glasses, shrinkers, streams, nets, rows, puppets, company, easel, .. } = look
+    let Look { packer, front, glasses, shrinkers, streams, nets, rows, puppets, company, shelves, easel, .. } = look
     packer.release()
     front.drain_with() { move each => each.release() }
     glasses.release()
@@ -347,6 +354,7 @@ fn Look.release(move look: Look) needs { aion.metal.Live } {
     rows.release()
     puppets.drain_with() { move each => each.release() }
     company.drain_with() { move each => each.release() }
+    shelves.drain_with() { move each => each.release() }
     easel.release()
 }
 
@@ -397,13 +405,13 @@ fn Look.unroll(mut look: Look, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame)
     let first: u64 = 0
     for i in 0..look.passes.len() {
         let end = look.past(frame, i, first)
-        let runs = !look.passes[i].keep || first < end
+        let (runs, from) = (!look.passes[i].keep || first < end, first)
         first = end
         if look.passes[i].depths is .Some(p) && look.is_read(frame, end, p) { look.hang(mut gpu, p.to_u64())? }
         let .Picture(p) = look.passes[i].into else { continue }
         if runs { look.hang(mut gpu, p.to_u64())? }
         let seen = look.easel.seen[p.to_u64()]
-        look.easel.starts[i] = if !runs { if seen { .Rests } else { .Blank } } else if look.passes[i].cover == .Kept && seen { .Kept } else { .Clear }
+        look.easel.starts[i] = if !runs { if seen { .Rests } else { .Blank } } else if look.passes[i].cover == .Kept && seen && !look.is_wiped(p.to_u64(), frame.draws[from]) { .Kept } else { .Clear }
         look.easel.seen[p.to_u64()] = true
         if !runs { continue }
         if look.pictures[p.to_u64()].past {
@@ -411,6 +419,11 @@ fn Look.unroll(mut look: Look, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame)
             std.mem.swap(mut look.easel.pictures[p.to_u64()], mut look.easel.before[behind])
         }
     }
+}
+
+fn Look.is_wiped(look: Look, at: u64, draw: aion.scene.Draw) -> bool {
+    let (width, height) = look.pictures[at].size.on(look.easel.size)
+    look.brushes[draw.paint.to_u64()].fill == .Wipe && draw.tile == .Some(aion.scene.Tile { x: 0, y: 0, width, height })
 }
 
 fn Look.behind(look: Look, at: u64) -> u64 {
@@ -505,6 +518,7 @@ fn Look.write(
     look.rows.write(mut gpu, 0, frame.rows.view_of())?
     if look.puppets.len_linear() == 1 { look.puppets[0].pose(mut gpu, frame)? }
     if look.company.len_linear() == 1 { look.company[0].play(mut gpu, frame)? }
+    if look.shelves.len_linear() == 1 { look.shelves[0].fill(mut gpu, frame)? }
     for feed in frame.feeds {
         let stream = feed.stream.to_u64()
         look.streams[stream].write(mut gpu, feed.first.to_u64() * look.strides[stream], feed.words.of(frame.words))?
@@ -701,6 +715,7 @@ fn Look.stroke(
         .Many { mesh, places } => brush.stand(mut to, from, mesh, places)?,
         .Moved { mesh, count } => look.herd(mut to, from, i, draw.paint.to_u64(), mesh, count)?,
         .Bent { mesh, figures } | .Played { mesh, chosen: figures } => look.bend(brush, mut to, from, mesh, figures)?,
+        .Kept { mesh, shelf, chosen } => look.set_out(brush, mut to, from, mesh, shelf, chosen)?,
     }
 }
 
