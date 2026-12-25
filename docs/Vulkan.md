@@ -91,6 +91,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
 | A pass with `paints_every_point` | In a frame that draws in it, the card is told that it need not clear the picture |
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
+| A pass that [`clamps`](Look.md#a-shadow-map-that-clamps) | Its pipelines set `depthClampEnable`, which every card with Vulkan 1.4 has |
 | A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
 | The figures of a form | One indexed draw as well. An instance brings its place and the number of its first joint. All joints of a frame lie in one storage buffer in the card's memory. Only a look that bends has these two buffers |
 | The figures that play a clip | One indexed draw as well. An instance brings one number, which says the figure of the frame. The figures lie in one storage buffer, 48 bytes each, and the clips beside the meshes in the card's memory. Only a look with clips has these buffers |
