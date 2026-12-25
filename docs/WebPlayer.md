@@ -135,7 +135,7 @@ A key is a `KeyboardEvent.code`. The page hands each one to the player and consu
 
 Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
 
-The sound starts off, because a browser lets a page sound only after a press. The page's switch, and the key of the `Sound` role, turn it on and off and tell the player through `aion.scene.Player.tell` how it went. When the sound could not start, the next press tries again. Without `AudioContext` the page's button is off for good.
+The sound starts off, because a browser lets a page sound only after a press. The page's switch, and the key of the `Sound` role, turn it on and off and tell the player through `aion.scene.Player.tell` how it went. When the sound could not start, the next press tries again. Without an [AudioWorklet](Audio.md#the-device) the page's button is off for good, and a game without sound has no such button.
 
 Space and Enter on a page button that has the keyboard's focus press that button. The game does not get them, even when it uses them itself.
 

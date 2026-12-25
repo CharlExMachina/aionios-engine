@@ -1,0 +1,151 @@
+namespace aion.audio
+
+pub const BLOCK: u64 = 128
+const PAIRS: u64 = 32
+const FEW: u64 = 16
+const FINE: u64 = 512
+const BEFORE: u64 = 4
+const TALLEST: u64 = 3
+const ONE: i64 = 1 << 32
+const SIDE: [f32; 32] = side()
+
+fn bessel(x: f64) -> f64 {
+    let (sum, term, k) = (1.0f64, 1.0f64, 1.0f64)
+    while term > sum * 1.0e-17 {
+        term *= x * x / (4.0 * k * k)
+        sum += term
+        k += 1.0
+    }
+    sum
+}
+
+fn ideal(x: f64, half: f64, beta: f64, crown: f64) -> f64 {
+    let u = x / half
+    if u.abs() >= 1.0 { return 0.0 }
+    let turn = std.f64.PI * x
+    let wave = if x == 0.0 { 1.0 } else { aion.libm.sin(turn) / turn }
+    wave * bessel(beta * (1.0 - u * u).sqrt()) / crown
+}
+
+@budget(max_steps: 2000000)
+fn side() -> [f32; 32] {
+    let out: [f32; 32] = [0.0; 32]
+    let (sum, crown) = (0.0f64, bessel(10.0))
+    for k in 0..PAIRS { sum += 2.0 * ideal(k.to_f64() + 0.5, PAIRS.to_f64(), 10.0, crown) }
+    for k in 0..PAIRS { out[k] = (ideal(k.to_f64() + 0.5, PAIRS.to_f64(), 10.0, crown) / sum).to_f32() }
+    out
+}
+
+fn rows() -> [f32; 8208] {
+    let out: [f32; 8208] = [0.0; 8208]
+    let crown = bessel(12.0)
+    for p in 0..FINE + 1 {
+        let part = p.to_f64() / FINE.to_f64()
+        let row: [f64; 16] = [0.0; 16]
+        let sum: f64 = 0.0
+        for k in 0..FEW {
+            row[k] = ideal(k.to_f64() - 7.0 - part, 8.0, 12.0, crown)
+            sum += row[k]
+        }
+        for k in 0..FEW { out[p * FEW + k] = (row[k] / sum).to_f32() }
+    }
+    out
+}
+
+@inline(always)
+fn eight(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+@inline(always)
+fn wide(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+fn total(v: simd<f32, 8>) -> f32 {
+    let a = std.simd.f32x8.to_array(v);
+    ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]))
+}
+
+@derive(Copy)
+@repr(C)
+struct Path {
+    at: i64
+    step: i64
+    grow: i64
+    grew: i64
+}
+
+@inline(always)
+@overflow(wrap)
+fn Path.place(p: Path, j: i64, finer: i64) -> i64 {
+    let curve = if j < 0 { 0 - p.grew } else { p.grow }
+    p.at + (p.step * j >> finer) + (curve * j * j >> (2 * finer + 1))
+}
+
+@inline(always)
+@overflow(wrap)
+fn Path.moved(p: Path) -> Path {
+    Path { at: p.place(BLOCK.to_i64(), 0), step: p.step + p.grow * BLOCK.to_i64(), grow: 0, grew: p.grow }
+}
+
+fn Path.is_straight(p: Path) -> bool { p.step == ONE && p.grow == 0 && p.grew == 0 && p.at & (ONE - 1) == 0 }
+
+@repr(C)
+struct Bench {
+    raw: [f32; 2048]
+    dense: [f32; 4096]
+    fine: [f32; 2048]
+    odd: [f32; 1024]
+    rows: [f32; 8208]
+}
+
+@inline(always)
+@overflow(wrap)
+fn between(from: [f32], count: u64, mut to: [f32]) {
+    for v in 0..(count + 7) / 8 {
+        let k = 8 * v
+        let sum = wide(0.0)
+        for j in 0u64..32 { sum = sum + wide(SIDE[j]) * (eight(from, k + 31 - j) + eight(from, k + 32 + j)) }
+        std.simd.f32x8.store_slice(sum, mut to, k)
+    }
+}
+
+@overflow(wrap)
+fn Bench.halve(mut b: Bench, count: u64) {
+    for j in 0..count + 63 { b.dense[j] = b.fine[2 * j] }
+    between(b.dense, count, mut b.odd)
+    for i in 0..count { b.fine[i] = 0.5 * (b.fine[2 * i + 63] + b.odd[i]) }
+}
+
+@overflow(wrap)
+fn Bench.read(mut b: Bench, path: Path, mut out: [f32; 128], fetch: (i64, mut [f32]) -> ()) {
+    let fastest = std.num.max(path.step, path.step + path.grow * BLOCK.to_i64())
+    let finer: i64 = 0
+    while finer < TALLEST.to_i64() && fastest > ONE << finer { finer += 1 }
+    let margin = 63 * ((1u64 << finer.to_u64()) - 1)
+    let count = (BLOCK << finer.to_u64()) + 2 * margin
+    let from = 0 - margin.to_i64()
+    let first = (path.place(from, finer) >> 32) - BEFORE.to_i64()
+    let last = path.place(from + count.to_i64() - 1, finer) >> 32
+    let whole = (last - first).to_u64() + 6
+    fetch(first - 31, mut b.raw[0..whole + 2 * PAIRS])
+    between(b.raw, whole, mut b.fine)
+    for k in 0..whole {
+        b.dense[2 * k] = b.raw[k + 31]
+        b.dense[2 * k + 1] = b.fine[k]
+    }
+    for i in 0..count {
+        let place = path.place(from + i.to_i64(), finer) - (first << 32) << 1
+        let near = (place >> 32).to_u64() - 7
+        let part = place.to_u64() & 0xffff_ffff
+        let row = (part >> 23) * FEW
+        let f = wide((part & 0x7f_ffff).to_f32() * 1.1920929e-7)
+        let (a, c) = (eight(b.rows, row), eight(b.rows, row + 8))
+        let left = eight(b.dense, near) * (a + (eight(b.rows, row + 16) - a) * f)
+        let right = eight(b.dense, near + 8) * (c + (eight(b.rows, row + 24) - c) * f)
+        b.fine[i] = total(left + right)
+    }
+    while count > BLOCK {
+        count = (count - 126) / 2
+        b.halve(count)
+    }
+    for i in 0..BLOCK { out[i] = b.fine[i] }
+}

@@ -12,7 +12,7 @@ All calls to Metal go through one private service in [native.blood](../pkg/metal
 
 ## Shaders and pipelines
 
-Shaders are written in Blood and translated by `aion.shade`. `Gpu.library` compiles the Metal Shading Language text at run time with relaxed math (`MTLMathMode.relaxed`). The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with the exponent bits.
+Shaders are written in Blood and translated by `aion.shade`. `Gpu.library` compiles the text at run time as Metal Shading Language 4.0, with relaxed math (`MTLMathMode.relaxed`). Language 4.1 draws the same picture at the same speed, but Metal translates to it more slowly. On the first start of a game with `aion.world` on an M4 Pro, the four texts take 765 ms with 4.1 and 421 ms with 4.0. The compiler may reassociate and contract arithmetic, but NaN and infinities still propagate, and `isnan`, `isinf` and `isfinite` keep their meaning. A self-comparison such as `x != x` may be folded away, so a shader tests finiteness with the exponent bits.
 
 `Gpu.render_pipeline` builds a pipeline from a `Recipe`: vertex and fragment function names, the color format (never a depth format), an optional blend (`Normal` is straight alpha), an optional depth test, the sample count, back-face culling with counter-clockwise front faces and the vertex function's `streams`. With `covers` it writes only depths, and the alpha that the fragment function returns says how many samples of the pixel take them. A stream is a buffer slot that the function reads once per vertex or once per instance. `Gpu.compute_pipeline` builds a kernel with the buffer slots it reads or writes once per grid thread.
 
@@ -211,7 +211,7 @@ A development tool can ask its user for a file or a few words. `aion.mac.Dialogs
 
 `Picked.Nothing` means that the user cancelled, and `Picked.Elsewhere` that the choice is not a file on this Mac. Each call runs AppKit's modal loop and returns with the answer, so the game must pause first. The window reports the change of focus at its next `poll`.
 
-`Clips.load(files)` takes whole sound files, such as WAV, and gives nothing when AppKit cannot read one of them. `clips.play(i)` starts that clip from its beginning, also while it still plays, and is false when no output device takes it. Different clips sound together. `clips.silence()` stops them all, and `clips.release()` does the same before it frees them. A program provides `SoundKit` beside the window's bundle. [aion.player.speakers](Player.md#sound) is the other way to play sound: it mixes tones by tick, for a game whose sound must equal its replay sample by sample.
+`Clips.load(files)` takes whole sound files, such as WAV, and gives nothing when AppKit cannot read one of them. `clips.play(i)` starts that clip from its beginning, also while it still plays, and is false when no output device takes it. Different clips sound together. `clips.silence()` stops them all, and `clips.release()` does the same before it frees them. A program provides `SoundKit` beside the window's bundle. It is for a program with a window of its own. A game on the engine's player plays its files and tones with [aion.audio](Audio.md), on every system.
 
 ## Modifier keys
 

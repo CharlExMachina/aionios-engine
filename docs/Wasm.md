@@ -10,7 +10,7 @@ A browser cannot start a Wasm module, and Wasm cannot reach the page, without a 
 | --- | --- |
 | `aion_names(at, count)` | Hands over the list of property and method names, once, so a call sends a number instead of text. |
 | `aion_text(at, count)` | A string made from UTF-8 bytes. |
-| `aion_bytes(at, count, stride)` | A view of module memory. It copies nothing. It is good until the memory grows, so a list of views gets its room before the first one is made. |
+| `aion_bytes(at, count, stride)` | A view of module memory. It copies nothing. It is good until the memory grows, so a list of views gets its room before the first one is made. It also ends with the memory it shows. Blood gives a local's memory back after its last use, so a function takes the bytes that it lends as a parameter. |
 | `aion_call(on, name, at, count)` | Calls `on[name](...args)`. Every argument is one 16-byte record: a number, a value or a name. |
 | `aion_number(id)` | A value as a number. |
 | `aion_read(id, at, room)` | Copies a string or a buffer into the module and returns its whole length. |
@@ -34,6 +34,12 @@ The table of names is the enum [`aion.wasm.Name`](../pkg/wasm/names.blood). A na
 The script starts the worker while it still loads the module, because a worker needs about 40 ms before it can begin. Its few lines come from the script itself through a `blob:` address, so a site has no file for it. A site whose content policy forbids that gets the same results from the page's own thread, and `trouble` then says why. The page shows that reason among its notes.
 
 `run('twin', module, topic, given)` starts the game's own module a second time in the worker. `ASIDE.module` is the compiled module, so the browser compiles nothing again. This twin has a memory of its own and gets one event with that topic. Its value is a record: `given` holds the bytes of the blob that the page sent, and `made` is an empty list. The module puts a blob into `made` for each result, and the page gets them as a list of buffers, which move from one side to the other without a copy. The two share no memory, so a site needs no special headers. The page's own thread never runs a twin: where the browser refuses a worker, the promise fails with the reason. It also fails when the twin has no memory left or stops with [a trap](#traps).
+
+## A second copy for the sound
+
+A game with [sound](Audio.md) gets [a few more lines](../pkg/wasm/hearing.blood) at the end of the script, and the helper gets `hear(names, topic, remarked, broken)` from them, which starts the sound. It opens an `AudioContext`, fetches the files and starts a second instance of the same module in an AudioWorklet. That instance has a memory of its own and the same imports and exports, so nothing is added to the lists on this page. It gets `aion_open` once and then only `aion_event` with `topic`: first detail 0 with the files, and then detail 1 for each block of 128 frames, with the messages since the last block, a view of each side of the block and a list for remarks.
+
+The answer is the node of the worklet. The page sends its messages to its `port` and reads from its `context` how far the sound has played. `remarked` gets the remarks, and `broken` the reason when the worklet stops. A worklet has no `TextEncoder` and no `TextDecoder`, so the script brings two short ones along.
 
 ## Exports
 
