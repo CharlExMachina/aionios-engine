@@ -89,7 +89,7 @@ A step of more than 343 metres a second is a jump, and the sound is then simply 
 
 ### What it is built from
 
-- **Ears.** The way a head and its ears change a sound was measured by the University of York for its [SADIE II](https://www.york.ac.uk/sadie-project/database.html) set, licensed under Apache 2.0. The engine holds 441 of the 8,802 directions of its head D1, a Neumann KU 100, closer together where a head changes a sound most. [Its notice](../pkg/audio-around/README.md) has the licence, the changes and the sizes of larger sets. Between the directions the engine mixes the three nearest. Each is kept as the shortest filter with the same strength at every pitch, and the time between the two ears stands beside it and is mixed on its own. So two neighbours never cancel each other.
+- **Ears.** The way a head and its ears change a sound was measured by the University of York for its [SADIE II](https://www.york.ac.uk/sadie-project/database.html) set, licensed under Apache 2.0. The engine holds 441 of the 8,802 directions of its head D1, a Neumann KU 100, closer together where a head changes a sound most. [Its notice](../pkg/audio-around/README.md) has the licence and the changes. Between the directions the engine mixes the three nearest. Three things of the measurement are kept: how strong each ear hears each pitch, how strong the two ears are against each other, and how much sooner one hears it. Each ear is the shortest filter with its measured strength, a minimum phase, and the time stands beside it and is mixed on its own. So two neighbours never cancel each other. The price is that the phase inside one ear is not the measured one.
 - **Distance and beams.** The laws of the [Web Audio API](https://webaudio.github.io/web-audio-api/#Spatialization), `inverse`, `linear` and `exponential` and its two cones.
 - **Speed.** The pitch is f (c − l) / (c − s), as in OpenAL 1.1, with c = 343.3 m/s, l for the speed of the ear and s for that of the sound along the line between them.
 - **Speakers.** The panner of [ITU-R BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127), section 6.1, for the layouts 0+2+0, 0+5+0, 0+7+0 and 4+7+0 of BS.2051.
@@ -118,6 +118,47 @@ Two ears need two different mixes. With headphones each ear gets what it would h
 `Report` in [aion.player.audio](../pkg/player-audio/speakers.blood) tells what the player uses, in `through`, and what the device said, in `worn`. When a game asks for speakers that are not there, the player prints it once and takes the nearest layout that is. A menu of a game can offer the choice, and hands it on with `through`.
 
 Sounds without a place, such as music, stay in the two speakers in front. The channel for the lowest tones stays silent, as BS.2127 has it for sounds with a place. The four speakers above 5.1 and 7.1 are missing, so there a sound from above comes from around.
+
+### How close it comes
+
+Each row was measured on what the mixer writes, against a text or a program that is not the engine's.
+
+| What | Against | Result |
+| --- | --- | --- |
+| The 441 directions that the engine holds | The set as it was published | Level within 0.081 dB from 100 Hz to 16 kHz. What is not the sound stays 70.7 dB below it |
+| 8,361 directions between them, time between the ears | The same | 1.2 µs in the middle, 6.2 µs at 95 % and 13.0 µs at most, 48 degrees to the right and 18 down |
+| The same, level between the ears | The same | 0.15 dB, 0.59 dB and 1.53 dB at most, 26 degrees to the right and 75 down |
+| The same, level of one ear in a third of an octave | The same | At 1 kHz 0.1 dB in the middle and 0.8 at 95 %, at 5 kHz 0.2 and 1.0, at 16 kHz 0.4 and 2.1. At most 7.0 dB, at 16 kHz in the right ear with the sound 102 degrees to the left and 25 up |
+| Distance and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
+| The same, 636 cases | The panner of Chrome 159 | 0.0002 dB at most |
+| Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear |
+| Speakers, 1,764 directions in each of the four layouts | The [reference program](https://github.com/ebu/ebu_adm_renderer) of the EBU for BS.2127 | The same gains to six digits, and all speakers at the same sample |
+
+The largest errors sit in the ear that is turned away. The worst one is at a pitch that this ear hears 18 dB quieter than its loudest.
+
+The engine holds 441 directions because twice as many would take twice the room in a page, and the time between the ears is already closer than a listener tells in 95 of 100 directions.
+
+| Directions | Size | Time between the ears, off by, middle, 95 % and most | Level between the ears, the same |
+| --- | --- | --- | --- |
+| **441**, as 8 degrees | 206 kB | 1.2, 6.2 and 13.0 µs | 0.15, 0.59 and 1.53 dB |
+| 621, as 6 degrees | 290 kB | 0.9, 4.0 and 11.3 µs | 0.12, 0.43 and 1.00 dB |
+| 863, as 5 degrees | 402 kB | 0.6, 2.3 and 7.4 µs | 0.09, 0.31 and 0.83 dB |
+
+With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears is off by less than that. This holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
+
+A point that moves straight through the head jumps from one side to the other. The loudest step in 5 cm is 1.0 dB there, 0.4 dB with a size of 1 m and 0.3 dB with 3 m.
+
+### What a room will need
+
+A place does not yet know walls. What a wall takes away and what a room gives back follow with sound that is traced. Its judges are three texts that are sold, and the engine's limits stand on what is free to read of them:
+
+| Text | Edition | What was read | What was not |
+| --- | --- | --- | --- |
+| ISO 3382-1, how a room rings | First edition, 2009-06-15 | The first 6 pages, clauses 1 to 5.2.1, in the publisher's preview. The steps an ear can tell apart come from [table 1 of a paper by Odeon](https://odeon.dk/pdf/ISRA2013_Paper_The_ISO_3382_parameters_Can_we_simulate_them_Can_we_measure_them.pdf), ISRA 2013, which names the standard as its source | Annex A, which has those steps itself |
+| ISO 9613-1, what air takes away | 1993 | What it covers, in its summary: 50 Hz to 10 kHz, −20 to 50 °C | The formula and its tables |
+| AES17, how a change of rate or pitch is measured | 2020 | The title page and the list of contents, and descriptions of the edition of 1998 by others | Every clause |
+
+So no result of the engine claims to follow one of the three.
 
 ## Groups
 
@@ -192,7 +233,13 @@ The signals of EBU Tech 3341 and 3342 that can be made from their description re
 
 ## The same samples everywhere
 
-The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 8989795430168968841 on every system.
+The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples:
+
+| | On every system |
+| --- | --- |
+| `same flat`, `same silent` | 8989795430168968841 |
+| `same placed` | 15562369237841750382 |
+| `same speakers` | 17086910919371318099 |
 
 The order that a scene's tick gives begins with the next block that the device asks for, so what the player hears live also depends on when that was. A [movie](Capture.md) begins each order in the block of its tick, and gives the same track each time.
 
@@ -291,14 +338,14 @@ When play ends the player prints how many blocks were missed, if there were any.
 | `flac FILE...` | Whether each file gives the samples whose digest it carries |
 | `loudness FILE...` | How loud each file is |
 | `render SCORE.json OUT.wav BLOCKS FILE...` | Writes what the mixer makes of a list of orders |
-| `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches |
-| `same` | The hash that has to be the same on every system |
+| `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches, `placed` at places, `moving` at places that change, and `speakers` the same through 7.1.4 |
+| `same flat` | The hash that has to be the same on every system. `silent` plays the same with the ears there and no place given, `placed` with places on headphones and `speakers` through 7.1.4 |
 
 [aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how many blocks were missed, which turn the thread got and how long a press took. It looks for the moment when the device takes the sound, so it prints two times, its last look before and its first look after. They are the same on a quiet computer and lie apart on a busy one, where the program does not always get a core to look with. Each look ends with the next beat, so the program also ends when the device stands still. It then prints how many presses never reached the device.
 
 ```sh
 blood build --release aion.audio_device.main -o target/audio_device
-beats | target/audio_device 60 64 4 music.flac
+beats | target/audio_device 60 64 4 device music.flac
 ```
 
-`beats` stands for any program that writes one byte for each picture, and the letter `k` for a press. `60` is the rate of the ticks, `64` how many times the file plays at once, and `4` how many blocks a Linux device holds ready.
+`beats` stands for any program that writes one byte for each picture, and the letter `k` for a press. `60` is the rate of the ticks, `64` how many times the file plays at once, `4` how many blocks a Linux device holds ready, and `device` what the sounds are made for. With `headphones`, `stereo`, `5.1`, `7.1` or `7.1.4` in its place the sounds move around the listener, and the program prints which of them the device took.
