@@ -73,7 +73,7 @@ The ear is the camera of [the world](World.md), and follows it without a word fr
 | --- | --- | --- |
 | `.near(8.0)` | Keeps the full volume up to this distance in metres. From there on twice the distance halves it | 1 m |
 | `.falls(fall)` | Chooses another law of distance, as an `aion.scene.Fall`: `Inverse`, `Linear` or `Exponential` | `Inverse` with `steep` 1 |
-| `.wide(3.0)` | Gives it a size in metres, so a waterfall does not sit in one point | A point |
+| `.wide(3.0)` | Gives it a size in metres, so a waterfall does not sit in one point | A point, which [closer than 2 m](#how-close-it-comes) is 10 cm wide |
 | `.aimed(beam)` | Makes it loud on one side only, as a horn is. An `aion.audio.Beam` has a direction, two angles and the volume behind | Alike all round |
 
 | Word of `Sound` | Does |
@@ -89,7 +89,7 @@ A step of more than 343 metres a second is a jump, and the sound is then simply 
 
 ### What it is built from
 
-- **Ears.** The way a head and its ears change a sound was measured by the University of York for its [SADIE II](https://www.york.ac.uk/sadie-project/database.html) set, licensed under Apache 2.0. The engine holds 441 of the 8,802 directions of its head D1, a Neumann KU 100, closer together where a head changes a sound most. [Its notice](../pkg/audio-around/README.md) has the licence and the changes. Between the directions the engine mixes the three nearest. Three things of the measurement are kept: how strong each ear hears each pitch, how strong the two ears are against each other, and how much sooner one hears it. Each ear is the shortest filter with its measured strength, a minimum phase, and the time stands beside it and is mixed on its own. So two neighbours never cancel each other. The price is that the phase inside one ear is not the measured one.
+- **Ears.** The way a head and its ears change a sound was measured by the University of York for its [SADIE II](https://www.york.ac.uk/sadie-project/database.html) set, licensed under Apache 2.0. The engine holds 441 of the 8,802 directions of its head D1, a Neumann KU 100, closer together where a head changes a sound most. [Its notice](../pkg/audio-around/README.md) has the licence and the changes, and the packager puts the [licence and the credit to the university](../pkg/audio-around/LICENSE.txt) into every game that says `.at`, as `SADIE-II-LICENSE.txt`. Between the directions the engine mixes the three nearest. Three things of the measurement are kept: how strong each ear hears each pitch, how strong the two ears are against each other, and how much sooner one hears it. Each ear is the shortest filter with its measured strength, a minimum phase, and the time stands beside it and is mixed on its own. So two neighbours never cancel each other. The price is that the phase inside one ear is not the measured one.
 - **Distance and beams.** The laws of the [Web Audio API](https://webaudio.github.io/web-audio-api/#Spatialization), `inverse`, `linear` and `exponential` and its two cones.
 - **Speed.** The pitch is f (c − l) / (c − s), as in OpenAL 1.1, with c = 343.3 m/s, l for the speed of the ear and s for that of the sound along the line between them.
 - **Speakers.** The panner of [ITU-R BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127), section 6.1, for the layouts 0+2+0, 0+5+0, 0+7+0 and 4+7+0 of BS.2051.
@@ -112,10 +112,12 @@ Two ears need two different mixes. With headphones each ear gets what it would h
 | | What it says | Without an answer |
 | --- | --- | --- |
 | macOS | Whether it is worn, stands in the room or is a screen's, and which speakers it has. The player asks again when another device takes over | Headphones |
-| Linux | Nothing. ALSA's `default` device takes what the sound server is given, and names neither | Headphones. With a choice of speakers the player opens as many channels, and falls back to stereo where they are refused |
+| Linux | Nothing. ALSA's `default` device takes what the sound server is given, and names neither | Headphones. With a choice of speakers the player takes the widest layout up to it for which the device names each channel, and stereo when it names none |
 | Browser | How many channels it takes. The Web Audio API names speakers only up to 5.1, so a page goes no further | Headphones with two channels, 5.1 with six or more |
 
 `Report` in [aion.player.audio](../pkg/player-audio/speakers.blood) tells what the player uses, in `through`, and what the device said, in `worn`. When a game asks for speakers that are not there, the player prints it once and takes the nearest layout that is. A menu of a game can offer the choice, and hands it on with `through`.
+
+PipeWire 1.6.12 names the channels of 5.1 and 7.1, but none of 7.1.4. So on Linux a game that asks for 7.1.4 plays through 7.1. The sound server mixes the channels down to the speakers of the output, also when another output takes over during play. The player does not learn which speakers that output has.
 
 Sounds without a place, such as music, stay in the two speakers in front. The channel for the lowest tones stays silent, as BS.2127 has it for sounds with a place. The four speakers above 5.1 and 7.1 are missing, so there a sound from above comes from around.
 
@@ -125,20 +127,22 @@ Each row was measured on what the mixer writes, against a text or a program that
 
 | What | Against | Result |
 | --- | --- | --- |
-| The 441 directions that the engine holds | The set as it was published | Level within 0.081 dB from 100 Hz to 16 kHz. What is not the sound stays 70.7 dB below it |
-| 8,361 directions between them, time between the ears | The same | 1.2 µs in the middle, 6.2 µs at 95 % and 13.0 µs at most, 48 degrees to the right and 18 down |
+| The 441 directions that the engine holds | The set as it was published | Level within 0.082 dB at every 47 Hz from 100 Hz to 16 kHz, and within 0.011 dB in thirds of an octave. Read finer, gaps that lie 75 dB under the loudest pitch differ by up to 4.5 dB. Above 18 kHz the engine is quieter, by 1 to 9 dB in the third of an octave at 20 kHz. What is not the sound stays 70.7 dB below it |
+| 8,361 directions between them, time between the ears, as the peak of their cross-correlation up to 1,500 Hz | The same | 1.2 µs in the middle, 6.2 µs at 95 % and 13.0 µs at most, 48 degrees to the right and 18 down |
+| The same, for the pitches in a third of an octave alone | The same | At 250 Hz 20 µs in the middle, 55 at 95 % and 88 at most, at 500 Hz 10, 27 and 44, at 1 kHz 6, 19 and 34 |
 | The same, level between the ears | The same | 0.15 dB, 0.59 dB and 1.53 dB at most, 26 degrees to the right and 75 down |
 | The same, level of one ear in a third of an octave | The same | At 1 kHz 0.1 dB in the middle and 0.8 at 95 %, at 5 kHz 0.2 and 1.0, at 16 kHz 0.4 and 2.1. At most 7.0 dB, at 16 kHz in the right ear with the sound 102 degrees to the left and 25 up |
-| Distance and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
+| Distance from 2.5 m on and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
 | The same, 636 cases | The panner of Chrome 159 | 0.0002 dB at most |
 | Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear, and there 0.9 with 90 |
 | Speakers, 1,764 directions in each of the four layouts | The [reference program](https://github.com/ebu/ebu_adm_renderer) of the EBU for BS.2127 | The same gains to six digits, and all speakers at the same sample |
+| Speakers on Linux, a noise that goes around the listener in 24 s, in stereo, 5.1 and 7.1 | The same rule, worked out beside it for the speakers in the table above | The share of each channel within 0.009, read from an output of PipeWire that leads nowhere |
 
-A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole number of samples. What lies beside the tone is then only 5 dB under it with 144 ticks a second and 12 dB with 165. Up to 100 m/s it is at least 44 dB under it, and with 60 or 120 ticks at least 53 dB at every speed.
+A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole number of samples. What lies beside the tone is then only 4 dB under it with 90 ticks a second, 5 dB with 144 and 12 dB with 165. Up to 100 m/s it is at least 42 dB under it, and with 60 or 120 ticks at least 53 dB at every speed.
 
 The largest errors sit in the ear that is turned away. The worst one is at a pitch that this ear hears 18 dB quieter than its loudest.
 
-The engine holds 441 directions because twice as many would take twice the room in a page, and the time between the ears is already closer than a listener tells in 95 of 100 directions.
+The engine holds 441 directions because twice as many would take twice the room in a page, and the time between the ears, taken over all pitches up to 1,500 Hz, is already closer than a listener tells in 95 of 100 directions.
 
 | Directions | Size | Time between the ears, off by, middle, 95 % and most | Level between the ears, the same |
 | --- | --- | --- | --- |
@@ -146,9 +150,11 @@ The engine holds 441 directions because twice as many would take twice the room 
 | 621, as 6 degrees | 290 kB | 0.9, 4.0 and 11.3 µs | 0.12, 0.43 and 1.00 dB |
 | 863, as 5 degrees | 402 kB | 0.6, 2.3 and 7.4 µs | 0.09, 0.31 and 0.83 dB |
 
-With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears is off by less than that. This holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
+With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears as a whole is off by less than that. A single low tone can be off by more, because each ear is a minimum phase: around 500 Hz 15 of 100 directions are off by more than 20 µs, around 1 kHz 5 of 100. More directions do not cure that, for the 441 that the engine holds are off as much. All this holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
 
-A point that moves straight through the head jumps from one side to the other. The loudest step in 5 cm is 1.0 dB there, 0.4 dB with a size of 1 m and 0.3 dB with 3 m.
+A point closer than 2 m counts as 10 cm wide, so that it does not leap about near the head. From there on its level leaves the formula, in 95 of 100 directions by at most 0.5 dB down to 1 m, 0.6 dB at 0.5 m, 1.1 dB at 0.2 m and 3.7 dB at 0.1 m. The step at 2 m itself is 0.2 dB in the middle and 1.1 dB at most. The ears were measured from 1.2 m, and nothing closer is known of them. A real sound right beside an ear is much louder in that ear than one from afar. Here the two ears come closer to each other instead, by 0.9 dB in the middle of all directions at 0.2 m and 6 dB at 0.1 m.
+
+A point that moves straight through the head jumps from one side to the other. On eight lines through its middle or 3 cm beside it the loudest step in 5 cm is 2.4 dB, 0.9 dB with a size of 1 m and less than 0.1 dB with 3 m.
 
 ### What a place costs
 
@@ -377,7 +383,7 @@ The press counts from the moment when the engine receives it. A keyboard, wirele
 ## The device
 
 - **macOS.** The mix runs inside the call in which Core Audio asks for samples. A thread of the engine's own beside that call was no better and one more thing to go wrong. The call asks for no memory and takes no lock. The player asks for blocks of 128 frames, which is 2.7 ms.
-- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. The player and the thread count for each other with the semaphores of the C library: one counts the orders that are ready, one the places that are free. The thread never waits for the player, only for the device. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
+- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. The player and the thread count for each other with the semaphores of the C library: one counts the orders that are ready, one the places that are free. With more than two channels the player asks the device which speaker each channel belongs to and mixes in that order, because PipeWire has its own order and takes no other. The thread never waits for the player, only for the device. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
 - **Browser.** The mix runs in an [AudioWorklet](https://webaudio.github.io/web-audio-api/#AudioWorklet), on the browser's thread for sound. The page starts a second copy of the game's own module there and sends it the orders. So a slow picture does not disturb the sound. A page needs `https` or `localhost` for it. Without an AudioWorklet the page's button is off and says so, and the game plays on.
 
 The thread on Linux has to get a core every 2.7 ms. It asks the system for a turn before others in this order, and `turn` in `aion.player.audio.Report` says which one it got. The player prints it when blocks were missed.
