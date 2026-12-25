@@ -7,12 +7,15 @@ pub linear struct Library {
 
 pub linear struct Sampler {
     priv raw: aion.objc.Retained<MTLSamplerState>
+    priv id: ResourceId
+    priv door: Door
     priv owner: u64
 }
 
 pub linear struct RenderPipeline {
     priv raw: aion.objc.Retained<MTLRenderPipelineState>
     priv depth_state: aion.objc.Retained<MTLDepthStencilState>
+    priv door: Door
     priv owner: u64
     priv target: Target
     priv cull_back: bool
@@ -22,6 +25,7 @@ pub linear struct RenderPipeline {
 
 pub linear struct ComputePipeline {
     priv raw: aion.objc.Retained<MTLComputePipelineState>
+    priv door: Door
     priv owner: u64
     priv threads: u64
     priv stage: Stage
@@ -62,6 +66,9 @@ pub struct CastRecipe {
 }
 
 const RELAXED: u64 = 1
+const LANGUAGE: u64 = (4 << 16) + 1
+const BLENDING: i64 = 1
+const COVERING: i64 = 1
 const REFLECT: u64 = 3
 const ONE: u64 = 1
 const SOURCE_ALPHA: u64 = 4
@@ -86,12 +93,17 @@ pub fn Gpu.library(gpu: Gpu, source: str, still: bool = false) -> Library needs 
     let options = Mtl.new_descriptor(Mtl.compile_options_class())
     defer options.release()
     Mtl.set_math_mode(options.borrow(), RELAXED)
+    Mtl.set_language(options.borrow(), LANGUAGE)
     if still { Mtl.set_invariance(options.borrow(), true) }
     let msl = string(source)
     defer msl.release()
+    let descriptor = Mtl.new_descriptor(Mtl.library_class())
+    defer descriptor.release()
+    Mtl.set_source(descriptor.borrow(), msl.borrow())
+    Mtl.set_options(descriptor.borrow(), options.borrow())
     aion.objc.pooled() {
         let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_library(gpu.device.borrow(), msl.borrow(), options.borrow(), mut error) else {
+        let .Some(raw) = Mtl.new_library(gpu.compiler.borrow(), descriptor.borrow(), mut error) else {
             fail Error { text: "MSL rejected: ${reason(error)}" }
         }
         Library { raw, owner: gpu.id }
@@ -124,15 +136,17 @@ fn Gpu.glass(gpu: Gpu, wrap: Wrap, anisotropy: u32, compare: Option<u64>) -> Sam
     Mtl.set_lod_limit(d, LOD_LIMIT)
     Mtl.set_anisotropy(d, std.num.min(std.num.max(anisotropy, 1), 16).to_u64())
     if compare is .Some(rule) { Mtl.set_sampler_compare(d, rule) }
+    Mtl.set_in_tables(d, true)
     let .Some(raw) = Mtl.new_sampler(gpu.device.borrow(), d) else {
         fail Error { text: "Metal refused a sampler" }
     }
-    Sampler { raw, owner: gpu.id }
+    Sampler { id: Mtl.sampler_id(raw.borrow()), raw, door: gpu.home.others.another(), owner: gpu.id }
 }
 
 pub fn Sampler.release(move sampler: Sampler) needs { Live } {
-    let Sampler { raw, .. } = sampler
-    raw.release()
+    let Sampler { raw, door, .. } = sampler
+    door.leave(raw.keep())
+    door.close()
 }
 
 pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { Live } fails { Error } {
@@ -174,16 +188,17 @@ fn Gpu.plan(
     let descriptor = Mtl.new_descriptor(Mtl.render_pipeline_class())
     defer descriptor.release()
     let d = descriptor.borrow()
-    let first = function(vertices.raw.borrow(), vertex)?
+    let first = function(vertices, vertex)
     defer first.release()
     Mtl.set_vertex_function(d, first.borrow())
     if fragment != "" {
-        let last = function(fragments.raw.borrow(), fragment)?
+        let last = function(fragments, fragment)
         defer last.release()
         Mtl.set_fragment_function(d, last.borrow())
     }
     Mtl.set_raster_samples(d, target.samples.to_u64())
-    if covers { Mtl.set_coverage(d, true) }
+    reflect(d)
+    if covers { Mtl.set_coverage(d, COVERING) }
     let depth_state = gpu.depth_state(depth)?
     errdefer depth_state.release()
     aion.objc.pooled() {
@@ -192,24 +207,23 @@ fn Gpu.plan(
             Mtl.set_color_format(color, format.native())
             if covers { Mtl.set_write_mask(color, NO_CHANNEL) }
             if blend is .Some(kind) {
-                Mtl.set_blending(color, true)
+                Mtl.set_blending(color, BLENDING)
                 Mtl.set_source_rgb(color, match kind { .Normal => SOURCE_ALPHA, .Premultiplied => ONE })
                 Mtl.set_dest_rgb(color, ONE_MINUS_SOURCE_ALPHA)
                 Mtl.set_source_alpha(color, ONE)
                 Mtl.set_dest_alpha(color, ONE_MINUS_SOURCE_ALPHA)
             }
         }
-        if target.depth is .Some(format) { Mtl.set_depth_format(d, format.native()) }
-        let reflection: Option<aion.objc.Ref<Reflection>> = .None
         let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_render_pipeline(gpu.device.borrow(), d, REFLECT, mut reflection, mut error) else {
+        let .Some(raw) = Mtl.new_render_pipeline(gpu.compiler.borrow(), d, .None, mut error) else {
             fail Error { text: "pipeline $vertex/$fragment rejected: ${reason(error)}" }
         }
         errdefer raw.release()
-        let .Some(seen) = reflection else { fail Error { text: "Metal returned no pipeline reflection" } }
+        let .Some(seen) = Mtl.render_reflection(raw.borrow()) else { fail Error { text: "Metal returned no pipeline reflection" } }
         RenderPipeline {
             raw
             depth_state
+            door: gpu.home.others.another()
             owner: gpu.id
             target
             cull_back
@@ -225,9 +239,10 @@ pub fn RenderPipeline.reads(pipeline: RenderPipeline, slot: Slot) -> (bool, bool
 }
 
 pub fn RenderPipeline.release(move pipeline: RenderPipeline) needs { Live } {
-    let RenderPipeline { raw, depth_state, .. } = pipeline
-    raw.release()
-    depth_state.release()
+    let RenderPipeline { raw, depth_state, door, .. } = pipeline
+    door.leave(raw.keep())
+    door.leave(depth_state.keep())
+    door.close()
 }
 
 pub fn Gpu.compute_pipeline(
@@ -237,29 +252,30 @@ pub fn Gpu.compute_pipeline(
     per_thread: [Slot],
 ) -> ComputePipeline needs { Live } fails { Error } {
     gpu.owns(library.owner)?
-    let kernel = function(library.raw.borrow(), name)?
+    let kernel = function(library, name)
     defer kernel.release()
     let descriptor = Mtl.new_descriptor(Mtl.compute_pipeline_class())
     defer descriptor.release()
     let d = descriptor.borrow()
     Mtl.set_compute_function(d, kernel.borrow())
+    reflect(d)
     aion.objc.pooled() {
-        let reflection: Option<aion.objc.Ref<Reflection>> = .None
         let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_compute_pipeline(gpu.device.borrow(), d, REFLECT, mut reflection, mut error) else {
+        let .Some(raw) = Mtl.new_compute_pipeline(gpu.compiler.borrow(), d, .None, mut error) else {
             fail Error { text: "kernel ${name} rejected: ${reason(error)}" }
         }
         errdefer raw.release()
-        let .Some(seen) = reflection else { fail Error { text: "Metal returned no kernel reflection" } }
+        let .Some(seen) = Mtl.compute_reflection(raw.borrow()) else { fail Error { text: "Metal returned no kernel reflection" } }
         let stage = Stage.reflect(Mtl.compute_bindings(seen), [], "kernel ${name}: ")?
         for slot in per_thread { stage.stream(slot, .Thread, "kernel ${name}: ")? }
-        ComputePipeline { threads: Mtl.threads_per_group(raw.borrow()), raw, owner: gpu.id, stage }
+        ComputePipeline { threads: Mtl.threads_per_group(raw.borrow()), raw, door: gpu.home.others.another(), owner: gpu.id, stage }
     }
 }
 
 pub fn ComputePipeline.release(move pipeline: ComputePipeline) needs { Live } {
-    let ComputePipeline { raw, .. } = pipeline
-    raw.release()
+    let ComputePipeline { raw, door, .. } = pipeline
+    door.leave(raw.keep())
+    door.close()
 }
 
 fn RenderPipeline.fits(pipeline: RenderPipeline, target: Target) -> bool {
@@ -267,16 +283,30 @@ fn RenderPipeline.fits(pipeline: RenderPipeline, target: Target) -> bool {
     p.format == target.format && p.samples == target.samples && p.depth == target.depth
 }
 
-fn function(
-    library: aion.objc.Ref<MTLLibrary>,
-    name: str,
-) -> aion.objc.Retained<MTLFunction> needs { Live } fails { Error } {
+fn compiler_of(device: aion.objc.Ref<MTLDevice>) -> aion.objc.Retained<MTL4Compiler> needs { Live } fails { Error } {
+    let descriptor = Mtl.new_descriptor(Mtl.compiler_class())
+    defer descriptor.release()
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Mtl.new_compiler(device, descriptor.borrow(), mut error) else { fail Error { text: "Metal refused a compiler: ${reason(error)}" } }
+        raw
+    }
+}
+
+fn function(library: Library, name: str) -> aion.objc.Retained<Descriptor> needs { Live } {
     let wanted = string(name)
     defer wanted.release()
-    let .Some(found) = Mtl.new_function(library, wanted.borrow()) else {
-        fail Error { text: "MSL library has no function ${name}" }
-    }
-    found
+    let descriptor = Mtl.new_descriptor(Mtl.function_class())
+    Mtl.set_name(descriptor.borrow(), wanted.borrow())
+    Mtl.set_library(descriptor.borrow(), library.raw.borrow())
+    descriptor
+}
+
+fn reflect(pipeline: aion.objc.Ref<Descriptor>) needs { Live } {
+    let options = Mtl.new_descriptor(Mtl.pipeline_options_class())
+    defer options.release()
+    Mtl.set_reflection(options.borrow(), REFLECT)
+    Mtl.set_options(pipeline, options.borrow())
 }
 
 fn Gpu.depth_state(gpu: Gpu, rule: Option<DepthTest>) -> aion.objc.Retained<MTLDepthStencilState> needs {
