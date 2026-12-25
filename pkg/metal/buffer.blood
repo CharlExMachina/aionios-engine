@@ -17,6 +17,7 @@ pub linear struct Buffer<T> {
     priv door: Door
     priv owner: u64
     priv count: u64
+    priv answers: bool
 }
 
 pub linear struct Indices {
@@ -36,11 +37,17 @@ pub linear struct IndexWriter {
     priv written: u64
 }
 
-pub fn Gpu.zeroed<T>(gpu: Gpu, count: u64) -> Buffer<T> needs { Live } fails { Error } {
+pub fn Gpu.zeroed<T>(gpu: Gpu, count: u64) -> Buffer<T> needs { Live } fails { Error } { gpu.blank(count, false)? }
+
+pub fn Gpu.answers<T>(gpu: Gpu, count: u64) -> Buffer<T> needs { Live } fails { Error } { gpu.blank(count, true)? }
+
+pub fn Buffer.sibling<T>(buffer: Buffer<T>, gpu: Gpu, count: u64) -> Buffer<T> needs { Live } fails { Error } { gpu.blank(count, buffer.answers)? }
+
+fn Gpu.blank<T>(gpu: Gpu, count: u64, answers: bool) -> Buffer<T> needs { Live } fails { Error } {
     let bytes = sized(gpu, count, std.mem.size_of<T>())?
-    let store = Store.allocate(gpu, bytes)?
+    let store = Store.allocate(gpu, bytes, SHARED)?
     let _ = Mtl.zero(store.base, 0, bytes)
-    Buffer.over(gpu, store, count)
+    Buffer.over(gpu, store, count, answers)
 }
 
 pub fn Gpu.buffer<T: Element + std.Copy>(gpu: Gpu, values: [T]) -> Buffer<T> needs { Live } fails { Error } {
@@ -52,9 +59,9 @@ pub fn Gpu.buffer_of<T, E: Element + std.Copy>(gpu: Gpu, values: [E]) -> Buffer<
     if bytes % std.mem.size_of<T>() != 0 {
         fail Error { text: "${bytes} bytes are not whole elements of ${std.mem.size_of<T>()} bytes" }
     }
-    let store = Store.allocate(gpu, bytes)?
+    let store = Store.allocate(gpu, bytes, SHARED)?
     put(Element.lanes(values), store.base, bytes)
-    Buffer.over(gpu, store, bytes / std.mem.size_of<T>())
+    Buffer.over(gpu, store, bytes / std.mem.size_of<T>(), false)
 }
 
 pub fn Gpu.indices(gpu: Gpu, indices: [u32], vertices: u32) -> Indices needs { Live } fails { Error } {
@@ -69,7 +76,7 @@ pub fn Gpu.write_indices(
 ) -> Indices needs { Live } fails { E, Error } {
     if count > 4294967295 { fail Error { text: "more than u32::MAX indices" } }
     if count == 0 { fail Error { text: "an index buffer holds at least one index" } }
-    let writer = IndexWriter { store: Store.allocate(gpu, sized(gpu, count, 4)?)?, door: gpu.home.tenants.another(), count, vertices, written: 0 }
+    let writer = IndexWriter { store: Store.allocate(gpu, sized(gpu, count, 4)?, SHARED)?, door: gpu.home.tenants.another(), count, vertices, written: 0 }
     errdefer writer.abandon()
     body(mut writer)?
     if writer.written != count {
@@ -105,6 +112,8 @@ pub fn Indices.release(move indices: Indices) needs { Live } {
     door.leave(raw)
     door.close()
 }
+
+pub fn Indices.count(indices: Indices) -> u32 { indices.count }
 
 pub fn Buffer.count<T>(buffer: Buffer<T>) -> u64 { buffer.count }
 
@@ -173,6 +182,20 @@ pub fn Buffer.read<T>(buffer: Buffer<T>, mut gpu: Gpu, at: u64, mut out: [u8]) n
     let _ = Mtl.get_bytes(mut out, buffer.now.base + at, out.len())
 }
 
+pub fn Buffer.is_idle<T>(buffer: Buffer<T>, mut gpu: Gpu) -> bool needs { Live } fails { Error } {
+    gpu.owns(buffer.owner)?
+    gpu.is_done(serial_of(buffer.marks.used.load(.Relaxed)))
+}
+
+fn Buffer.read_by_vertices<T>(buffer: Buffer<T>, now: u64) -> u64 {
+    let wrote = buffer.marks.reads(now)
+    if buffer.answers { 0 } else { wrote }
+}
+
+fn Buffer.shared<T>(buffer: Buffer<T>) fails { Error } {
+    if buffer.answers { fail Error { text: "only vertex functions use a buffer that vertex functions write" } }
+}
+
 pub fn Buffer.release<T>(move buffer: Buffer<T>) needs { Live } {
     let Buffer { now, spare, door, .. } = buffer
     door.leave(now.raw)
@@ -180,7 +203,7 @@ pub fn Buffer.release<T>(move buffer: Buffer<T>) needs { Live } {
     door.close()
 }
 
-fn Buffer.over<T>(gpu: Gpu, store: Store, count: u64) -> Buffer<T> needs { Live } {
+fn Buffer.over<T>(gpu: Gpu, store: Store, count: u64, answers: bool) -> Buffer<T> needs { Live } {
     Buffer<T> {
         now: store
         marks: Marks {}
@@ -188,6 +211,7 @@ fn Buffer.over<T>(gpu: Gpu, store: Store, count: u64) -> Buffer<T> needs { Live 
         door: gpu.home.tenants.another()
         owner: gpu.id
         count
+        answers
     }
 }
 
@@ -212,16 +236,16 @@ fn Buffer.idle_store<T>(mut buffer: Buffer<T>, mut gpu: Gpu) -> Store needs { Li
             return store
         }
     }
-    Store { stale_to: buffer.bytes(), ..Store.allocate(gpu, buffer.bytes())? }
+    Store { stale_to: buffer.bytes(), ..Store.allocate(gpu, buffer.bytes(), SHARED)? }
 }
 
-fn Store.allocate(gpu: Gpu, bytes: u64) -> Store needs { Live } fails { Error } {
-    let .Some(raw) = Mtl.new_buffer(gpu.device.borrow(), bytes, SHARED) else {
+fn Store.allocate(gpu: Gpu, bytes: u64, storage: u64) -> Store needs { Live } fails { Error } {
+    let .Some(raw) = Mtl.new_buffer(gpu.device.borrow(), bytes, storage << STORAGE) else {
         fail Error { text: "Metal could not allocate ${bytes} bytes", full: true }
     }
     errdefer Mtl.release(raw.any())
     gpu.home.take(raw)?
-    Store { raw, address: Mtl.address(raw), base: Mtl.contents(raw) }
+    Store { raw, address: Mtl.address(raw), base: if storage == SHARED { Mtl.contents(raw) } else { 0 } }
 }
 
 fn Store.outdated(store: Store, start: u64, end: u64) -> Store {

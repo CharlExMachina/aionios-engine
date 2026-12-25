@@ -216,7 +216,7 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map in which its shadow can be seen: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the crowd again for each shadow map in which its shadow can be seen. With the camera in the middle of a million blocks of 12 cm, a picture takes 0.8 ms on an M4 Max without shadows and 5.4 ms with them. With 100,000 blocks it takes 0.3 ms and 0.7 ms. Every lamp [with shadows](#shadows-of-lamps) that reaches the crowd adds up to six maps: 100,000 blocks around eight lamps take 4.3 ms, and a million take 27 ms and 250 MB more memory, because the list of each map holds 4 bytes a model. All lamps together get at most 256 MB for their lists, the nearest first, and a lamp beyond that draws the whole crowd: its shadows look the same and only take longer.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
@@ -232,7 +232,9 @@ let ball = form.around(500) { i => fox.meadow.blade_place(i, t, x, z) }
 
 It holds for the numbers that you give it. It runs the function once for each model, so call it once at the start.
 
-A call is drawn whole or not at all. So cut a lawn into patches with a small ball each, and ask for fewer blades far away:
+On macOS the chip draws only the models in view of a call of 100,000 or more, and only those that a shadow map covers, [as in a plain scene](Player.md#models-that-the-chip-moves). A form with `live` set is left out of this, and so are the shadows of a form with holes.
+
+A smaller call, and any call on Linux and in a browser, is drawn whole or not at all. So cut a lawn into patches with a small ball each, and ask for fewer blades far away:
 
 ```blood
 for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0]) }
