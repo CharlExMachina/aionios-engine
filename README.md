@@ -53,6 +53,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | --- | --- |
 | [aion.scene](docs/Look.md) | What one frame shows: a plain scene, or a look with the game's own shaders, shadow and glow |
 | [aion.world](docs/World.md) | The standard look of a game with models: sun, soft shadows, sky light, materials, fog and glow without setup |
+| [aion.pack](docs/Models.md) | Models from a `.glb` file, made ready for the graphics chip while the game is built |
 | [aion.player](docs/Player.md) | Playing one scene catalog in a native window or a browser. A game binds its assets, input, poses, HUD and sound once |
 | [aion.game](docs/Game.md) | What a game says about itself and which optional features it wishes for. `aionios run` and `aionios build` write its program for macOS, Linux and the browser |
 | [aion.input](docs/Input.md) | Timestamp queues, axis calibration and button ownership |
