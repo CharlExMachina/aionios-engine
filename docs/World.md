@@ -491,6 +491,8 @@ They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves 
 
 Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.6 ms, and 3.1 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
 
+A game without glass and lamp shadows does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB.
+
 ## How right it is
 
 `Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
