@@ -149,7 +149,6 @@ These features are answered today:
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS, with [one or four samples](WebPlayer.md#antialiasing) |
 | `ExactPictures` | Not offered | Reported | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
-| `SmoothShadows`, `DrawLists` | Not offered | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
 
