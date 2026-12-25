@@ -3,7 +3,6 @@
 [aion.world](../pkg/world/world.blood) lights, shades and thins what a game draws. Nothing warns you about these.
 
 - `draw_many` lends places that still hold what an earlier picture left there. Write every one of them.
-- `move_many` believes the ball that you give it. A model outside the ball vanishes when the ball leaves the view. Give the form the size at which it is drawn, because the world does not see what the function makes of it.
 - Draw the models of a form in the same order in every picture. In another order every shadow is cast again and TAA smears.
 - Build a floor or a roof from parts of at most 60 metres. The sun shines through one triangle that is much longer. `ground` has no end, so put nothing under it.
 - Leave a millimetre between flat things that lie on each other.
