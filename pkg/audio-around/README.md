@@ -19,4 +19,4 @@ The database is Copyright 2018, University of York, and licensed `SPDX-License-I
 | 621 | 6 degrees | 290 kB | 0.9, 4.0 and 11.3 µs | 0.12, 0.43 and 1.00 dB | 5.3 dB, 92 degrees to the left and 15 up |
 | 863 | 5 degrees | 402 kB | 0.6, 2.3 and 7.4 µs | 0.09, 0.31 and 0.83 dB | 3.5 dB, 100 degrees to the right and level |
 
-The errors are those of the directions that were left out, in what the mixer writes, against their own measurement. Time and level between the ears have the middle, the value at 95 % and the worst. The last column has the worst direction alone, in the ear that is turned away. The limits set for the choice were 10 µs and 1 dB in the middle, and the smallest set is far inside them.
+The errors are those of the directions that were left out, in what the mixer writes, against their own measurement. The time is the peak of the cross-correlation of the two ears up to 1,500 Hz. Time and level between the ears have the middle, the value at 95 % and the worst. The last column has the worst direction alone, in the ear that is turned away. The limits set for the choice were 10 µs and 1 dB in the middle, and the smallest set is far inside them.

@@ -126,7 +126,8 @@ Each row was measured on what the mixer writes, against a text or a program that
 | What | Against | Result |
 | --- | --- | --- |
 | The 441 directions that the engine holds | The set as it was published | Level within 0.081 dB from 100 Hz to 16 kHz. What is not the sound stays 70.7 dB below it |
-| 8,361 directions between them, time between the ears | The same | 1.2 µs in the middle, 6.2 µs at 95 % and 13.0 µs at most, 48 degrees to the right and 18 down |
+| 8,361 directions between them, time between the ears, as the peak of their cross-correlation up to 1,500 Hz | The same | 1.2 µs in the middle, 6.2 µs at 95 % and 13.0 µs at most, 48 degrees to the right and 18 down |
+| The same, for the pitches in a third of an octave alone | The same | At 250 Hz 20 µs in the middle, 55 at 95 % and 88 at most, at 500 Hz 10, 27 and 44, at 1 kHz 6, 19 and 34 |
 | The same, level between the ears | The same | 0.15 dB, 0.59 dB and 1.53 dB at most, 26 degrees to the right and 75 down |
 | The same, level of one ear in a third of an octave | The same | At 1 kHz 0.1 dB in the middle and 0.8 at 95 %, at 5 kHz 0.2 and 1.0, at 16 kHz 0.4 and 2.1. At most 7.0 dB, at 16 kHz in the right ear with the sound 102 degrees to the left and 25 up |
 | Distance and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
@@ -138,7 +139,7 @@ A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole
 
 The largest errors sit in the ear that is turned away. The worst one is at a pitch that this ear hears 18 dB quieter than its loudest.
 
-The engine holds 441 directions because twice as many would take twice the room in a page, and the time between the ears is already closer than a listener tells in 95 of 100 directions.
+The engine holds 441 directions because twice as many would take twice the room in a page, and the time between the ears, taken over all pitches up to 1,500 Hz, is already closer than a listener tells in 95 of 100 directions.
 
 | Directions | Size | Time between the ears, off by, middle, 95 % and most | Level between the ears, the same |
 | --- | --- | --- | --- |
@@ -146,7 +147,7 @@ The engine holds 441 directions because twice as many would take twice the room 
 | 621, as 6 degrees | 290 kB | 0.9, 4.0 and 11.3 µs | 0.12, 0.43 and 1.00 dB |
 | 863, as 5 degrees | 402 kB | 0.6, 2.3 and 7.4 µs | 0.09, 0.31 and 0.83 dB |
 
-With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears is off by less than that. This holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
+With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears as a whole is off by less than that. A single low tone can be off by more, because each ear is a minimum phase: around 500 Hz 15 of 100 directions are off by more than 20 µs, around 1 kHz 5 of 100. More directions do not cure that, for the 441 that the engine holds are off as much. All this holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
 
 A point that moves straight through the head jumps from one side to the other. The loudest step in 5 cm is 1.0 dB there, 0.4 dB with a size of 1 m and 0.3 dB with 3 m.
 
