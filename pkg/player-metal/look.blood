@@ -49,12 +49,17 @@ struct Brush {
     want: Option<u64>
 }
 
+@derive(Copy)
+enum Start { Rests, Blank, Clear, Kept }
+
 linear struct Easel {
     size: (u32, u32)
     pictures: Vec<aion.metal.Texture>
     before: Vec<aion.metal.Texture>
     steps: Vec<aion.metal.Steps>
     ready: Vec<bool>
+    seen: Vec<bool>
+    starts: Vec<Start>
     depths: Vec<aion.metal.Depth>
     overlay: Vec<aion.metal.Texture>
 }
@@ -443,7 +448,7 @@ fn Easel.new(
     if passes.any({ pass => pass.into is .Overlay }) {
         overlay.push_linear(gpu.texture(aion.metal.Shape { width: size.0, height: size.1, format: .Rgba8Unorm })?)
     }
-    Easel { overlay, size, pictures: made, before, steps, ready: [false for _ in pictures], depths }
+    Easel { overlay, size, pictures: made, before, steps, ready: [false for _ in pictures], seen: [false for _ in pictures], starts: [.Clear for _ in passes], depths }
 }
 
 fn is_cast(pass: aion.scene.Pass, pictures: [aion.scene.Picture]) -> bool {
@@ -458,8 +463,11 @@ fn Look.unroll(mut look: Look, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame)
         first = end
         if look.passes[i].depths is .Some(p) && look.is_read(frame, end, p) { look.hang(mut gpu, p.to_u64())? }
         let .Picture(p) = look.passes[i].into else { continue }
+        if runs { look.hang(mut gpu, p.to_u64())? }
+        let seen = look.easel.seen[p.to_u64()]
+        look.easel.starts[i] = if !runs { if seen { .Rests } else { .Blank } } else if look.passes[i].cover == .Kept && seen { .Kept } else { .Clear }
+        look.easel.seen[p.to_u64()] = true
         if !runs { continue }
-        look.hang(mut gpu, p.to_u64())?
         if look.pictures[p.to_u64()].past {
             let behind = look.behind(p.to_u64())
             std.mem.swap(mut look.easel.pictures[p.to_u64()], mut look.easel.before[behind])
@@ -485,6 +493,7 @@ fn Look.hang(mut look: Look, mut gpu: aion.metal.Gpu, at: u64) needs { aion.meta
     let steps = look.easel.pictures[at].steps()?
     std.mem.replace(mut look.easel.steps[at], steps).release()
     look.easel.ready[at] = true
+    look.easel.seen[at] = false
 }
 
 fn Look.is_read(look: Look, frame: aion.scene.Frame, from: u64, picture: u32) -> bool {
@@ -529,6 +538,7 @@ fn Look.fit(mut look: Look, mut gpu: aion.metal.Gpu, size: (u32, u32)) needs { a
         }
         std.mem.swap(mut fresh.steps[i], mut look.easel.steps[i])
         fresh.ready[i] = true
+        fresh.seen[i] = look.easel.seen[i]
     }
     std.mem.replace(mut look.easel, fresh).release()
 }
@@ -601,6 +611,10 @@ fn Look.overlay(look: Look) -> Option<view aion.metal.Texture> from { look } {
 
 fn clear(color: [f32; 4]) -> [f64; 4] { [color[0].to_f64(), color[1].to_f64(), color[2].to_f64(), color[3].to_f64()] }
 
+fn empty(mut encoder: aion.metal.Encoder, into: aion.metal.Texture, pass: aion.scene.Pass, cast: bool) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if cast { encoder.cast(aion.metal.Cast { relief: into, load: .Flat(0.0) }) { mut _to => }? } else { encoder.render(aion.metal.Pass { color: into.stored(.Clear(clear(pass.clear))) }) { mut _to => }? }
+}
+
 fn Look.target(look: Look, canvas: Canvas, into: aion.scene.Into) -> view aion.metal.Texture from { look, canvas } {
     match into {
         .Screen => canvas.light(),
@@ -641,14 +655,17 @@ fn Look.draw(
             depth = .Some(look.easel.depths[depths])
             depths += 1
         }
-        if pass.keep && first == end { continue }
-        let into = look.target(canvas, pass.into)
+        let (into, start) = (look.target(canvas, pass.into), look.easel.starts[i])
+        if pass.keep && first == end {
+            if start is .Blank { empty(mut encoder, into, pass, cast)? }
+            continue
+        }
         let timed = entry(timed, runs)
         runs += 1
         if cast {
-            encoder.cast(aion.metal.Cast { relief: into, load: if pass.cover == .Kept { .Keep } else { .Flat(0.0) }, clamps: pass.clamps, timed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
+            encoder.cast(aion.metal.Cast { relief: into, load: if start is .Kept { .Keep } else { .Flat(0.0) }, clamps: pass.clamps, timed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
         } else {
-            let color = if pass.smooth { canvas.smooth(clear(pass.clear), into) } else { into.stored(if pass.cover == .Kept { .Keep } else { .Clear(clear(pass.clear)) }) }
+            let color = if pass.smooth { canvas.smooth(clear(pass.clear), into) } else { into.stored(if start is .Kept { .Keep } else { .Clear(clear(pass.clear)) }) }
             let relief: Option<view aion.metal.Texture> = .None
             if pass.depths is .Some(p) && look.is_read(frame, end, p) { relief = .Some(look.easel.pictures[p.to_u64()]) }
             encoder.render(aion.metal.Pass { color, depth, relief, reversed: pass.reversed, timed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
