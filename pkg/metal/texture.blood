@@ -11,8 +11,14 @@ pub struct Shape {
 
 pub linear struct Texture {
     priv raw: aion.objc.Retained<MTLTexture>
+    priv id: ResourceId
+    priv door: Door
     priv owner: u64
     priv shape: Shape
+    priv marks: std.sync.Shared<Marks>
+    priv passing: bool = false
+    priv under: Option<aion.objc.Ref<MTLTexture>> = .None
+    priv shown: Option<aion.objc.Ref<CAMetalDrawable>> = .None
 }
 
 pub linear struct Transient { priv texture: Texture }
@@ -50,9 +56,7 @@ pub fn Gpu.relief(mut gpu: Gpu, width: u32, height: u32, format: Format) -> Text
     if !format.is_depth() { fail Error { text: "${format.name()} is a color format, not a relief" } }
     let texture = Texture.allocate(gpu, Shape { width, height, format }, PRIVATE)?
     errdefer texture.release()
-    let encoder = gpu.encoder()?
-    encoder.flatten(texture)
-    let _ = gpu.submit(encoder)?
+    gpu.fill(0) { mut encoder => encoder.flatten(texture) }?
     texture
 }
 
@@ -66,14 +70,14 @@ pub fn Gpu.depth(gpu: Gpu, width: u32, height: u32, samples: u32) -> Depth needs
 }
 
 pub fn Texture.as_mask(move texture: Texture) -> Texture needs { Live } fails { Error } {
-    let Texture { raw, owner, shape } = texture
-    defer raw.release()
-    let every = Range { start: 0, count: shape.mips.to_u64() }
+    errdefer texture.release()
+    let every = Range { start: 0, count: texture.shape.mips.to_u64() }
     let one = Range { start: 0, count: 1 }
-    let .Some(view) = Mtl.new_view(raw.borrow(), shape.format.native(), FLAT, every, one, COVERAGE) else {
-        fail Error { text: "Metal refused a mask of a ${shape.line()} texture" }
+    let .Some(view) = Mtl.new_view(texture.raw.borrow(), texture.shape.format.native(), FLAT, every, one, COVERAGE) else {
+        fail Error { text: "Metal refused a mask of a ${texture.shape.line()} texture" }
     }
-    Texture { raw: view, owner, shape }
+    let Texture { raw, door, owner, shape, marks, .. } = texture
+    Texture { id: Mtl.texture_id(view.borrow()), raw: view, door, owner, shape, marks, under: .Some(raw.keep()) }
 }
 
 fn Texture.level(texture: Texture, level: u32) -> Texture needs { Live } fails { Error } {
@@ -83,12 +87,22 @@ fn Texture.level(texture: Texture, level: u32) -> Texture needs { Live } fails {
     let .Some(view) = Mtl.new_view(texture.raw.borrow(), texture.shape.format.native(), FLAT, own, one, PLAIN) else {
         fail Error { text: "Metal refused level ${level} of a ${texture.shape.line()} texture" }
     }
-    Texture { raw: view, owner: texture.owner, shape: Shape { width, height, mips: 1, ..texture.shape } }
+    Texture {
+        id: Mtl.texture_id(view.borrow())
+        raw: view
+        door: texture.door.another()
+        owner: texture.owner
+        shape: Shape { width, height, mips: 1, ..texture.shape }
+        marks: texture.marks.share()
+    }
 }
 
 pub fn Texture.release(move texture: Texture) needs { Live } {
-    let Texture { raw, .. } = texture
-    raw.release()
+    let Texture { raw, door, marks, under, .. } = texture
+    door.leave(raw.keep())
+    if under is .Some(allocation) { door.leave(allocation) }
+    door.close()
+    marks.release()
 }
 
 pub fn Transient.release(move transient: Transient) needs { Live } {
@@ -130,7 +144,21 @@ fn Texture.made(gpu: Gpu, shape: Shape, storage: u64, usage: u64) -> Texture nee
     let .Some(raw) = Mtl.new_texture(gpu.device.borrow(), d) else {
         fail Error { text: "Metal could not allocate a ${shape.line()} texture", full: true }
     }
-    Texture { raw, owner: gpu.id, shape }
+    let passing = storage == MEMORYLESS
+    if !passing { gpu.home.take(raw.borrow()) }
+    Texture.over(gpu, raw, shape, passing)
+}
+
+fn Texture.over(gpu: Gpu, move raw: aion.objc.Retained<MTLTexture>, shape: Shape, passing: bool) -> Texture needs { Live } {
+    Texture {
+        id: Mtl.texture_id(raw.borrow())
+        raw
+        door: gpu.home.tenants.another()
+        owner: gpu.id
+        shape
+        marks: std.sync.Shared.new(Marks {})
+        passing
+    }
 }
 
 fn Shape.describe(shape: Shape, descriptor: aion.objc.Ref<Descriptor>, usage: u64) needs { Live } {
