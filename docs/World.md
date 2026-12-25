@@ -321,7 +321,9 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.1 ms on the Radeon and the later ones 1.9 ms. With 90,000 models around the camera it takes 9.5 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
 
-On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.60 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+
+A roof, a wall or a floor casts its shadow however large it is and however few triangles it has. The card holds what reaches out of the depth of a map at the edge of that depth. The report calls this `WideCasters`. In a browser without `depth-clip-control` a form that reaches out of that depth can cast no shadow. There, make a wide floor of smaller triangles.
 
 The edge of a shadow is soft over about three cells. Every point of the picture reads its map five times, at the corners and in the middle of that width, and four times more only where the five disagree. A straight edge and a straight shadow of at least one and a half cells look exactly as if all nine were read everywhere. A thinner one can lose up to 23 % of its darkness in single points.
 
@@ -396,7 +398,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
-| Graphics time on the Radeon | 0.69 ms from above and 0.64 ms in a street. In full shape it is 1.01 ms from above. With every effect below at once it is 0.90 ms |
+| Graphics time on the Radeon | 0.61 ms from above and 0.42 ms in a street. In full shape it is 0.96 ms from above. With every effect below at once it is 0.80 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 34 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
@@ -407,21 +409,21 @@ These effects have a part in the graphics time:
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
 | `glow` | 0.09 ms | 0.03 ms |
-| `contact` | 0.11 ms | 0.10 ms |
-| `blur` | 0.21 ms | 0.13 ms |
-| 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
-| 1,000 models that move | 0.06 ms | 0.05 ms |
+| `contact` | 0.11 ms | 0.09 ms |
+| `blur` | 0.21 ms | 0.12 ms |
+| 100 lamps | 0.07 ms | 0.13 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
+| 1,000 models that move | 0.06 ms | 0.04 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
 The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without any, on the Radeon while the camera walks. The two times are those from above and in a street, and the memory is the card's:
 
 | | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
 | --- | --- | --- | --- |
-| FXAA | 0.03 and 0.03 ms, 16 MiB | 0.06 and 0.05 ms, 29 MiB | 0.17 and 0.11 ms, 64 MiB |
-| Two samples | 0.06 and 0.05 ms, 37 MiB | 0.10 and 0.08 ms, 62 MiB | 0.29 and 0.17 ms, 132 MiB |
-| TAA | 0.10 and 0.10 ms, 57 MiB | 0.18 and 0.18 ms, 102 MiB | 0.49 and 0.47 ms, 225 MiB |
-| Four samples | 0.10 and 0.07 ms, 82 MiB | 0.17 and 0.12 ms, 147 MiB | 0.50 and 0.33 ms, 320 MiB |
-| Eight samples | 0.22 and 0.13 ms, 180 MiB | 0.50 and 0.38 ms, 323 MiB | 1.20 and 1.13 ms, 704 MiB |
+| FXAA | 0.02 and 0.03 ms, 16 MiB | 0.05 and 0.04 ms, 29 MiB | 0.13 and 0.11 ms, 64 MiB |
+| Two samples | 0.04 and 0.04 ms, 37 MiB | 0.08 and 0.06 ms, 62 MiB | 0.26 and 0.18 ms, 132 MiB |
+| TAA | 0.09 and 0.08 ms, 57 MiB | 0.17 and 0.17 ms, 102 MiB | 0.49 and 0.49 ms, 225 MiB |
+| Four samples | 0.07 and 0.05 ms, 82 MiB | 0.15 and 0.09 ms, 147 MiB | 0.49 and 0.33 ms, 320 MiB |
+| Eight samples | 0.17 and 0.08 ms, 180 MiB | 0.48 and 0.32 ms, 323 MiB | 1.16 and 1.06 ms, 704 MiB |
 
 Until a model moves, TAA holds less: 32, 58 and 128 MiB.
 
@@ -429,7 +431,9 @@ What is off costs no time and no memory.
 
 A form with holes costs more than one without, on Apple's chips above all. Such a chip first finds out what each pixel shows and then runs one shader for it. Where a form may have a hole it has to run the shader to know, so leaves behind leaves cost their share. The world therefore draws the models of a form with holes nearest first, and most of what stands behind is left out by its depth.
 
-On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.28 ms and 0.32 ms, a hedge that fills half the screen in 0.38 ms and 0.48 ms, and the wood in 0.67 ms and 0.48 ms.
+A chip like the Radeon does not find that out by itself: it lights every surface that is nearer than all drawn before it. For such a chip the world draws the forms without holes nearest first too. It orders the forms by how far away their models are, and within a form that can cover much of the picture it orders the models, in groups of eight neighbours. Without that the town costs the Radeon 0.69 ms from above and 0.63 ms in a street. To find the order takes the processor 1 to 3 µs in the town and up to 12 µs for 20,000 small things in view. An Apple chip has no use for it, so there the models are drawn as they lie in memory and nothing is ordered. [`Viewport.near_first`](Look.md#rules-for-the-shaders) says which of the two it is. Films, stills and captures leave it off, so a model keeps its place in the list from one tick to the next. Where two surfaces have exactly the same depth, the one drawn last is seen, so a single pixel there can show the other one.
+
+On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.26 ms and 0.32 ms, a hedge that fills half the screen in 0.33 ms and 0.48 ms, and the wood in 0.38 ms and 0.47 ms.
 
 ## How right it is
 
