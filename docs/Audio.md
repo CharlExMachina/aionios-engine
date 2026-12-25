@@ -2,7 +2,7 @@
 
 [aion.audio](../pkg/audio/sound.blood) plays, stops, fades and groups the sounds of a game, with one line each. A sound is a file or a run of tones. The same mixer runs on macOS, on Linux and in the browser, and it is written in Blood alone. The whole mix never gets louder than a ceiling that the game sets.
 
-A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 193 kB in the browser when it lists the package, 82 kB of it on the way with gzip, and its Mac program grows by 165 kB.
+A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 231 kB in the browser when it lists the package, 99 kB of it on the way with gzip, and its Mac program grows by 165 kB.
 
 ## Play a sound
 
@@ -148,14 +148,15 @@ A game with more ticks a second gets the first part down.
 
 The second part stands in place of the wait for the next picture, which is up to 16.7 ms on a display of 60 Hz. The device wakes the player at each block only while a press waits for its tick, so play without a press costs nothing more.
 
-The real play loop on the real device of an M4 Pro, muted, with 45 presses at 60 pictures a second:
+The real play loop on the real device of an M4 Pro, muted and with nothing else to do, with 135 presses at 60 pictures a second:
 
 | | 60 ticks a second | 120 ticks a second |
 | --- | --- | --- |
-| From the press to the end of its tick, most | 17.5 ms | 9.8 ms |
-| From the press to the device, middle | 13.8 ms | 8.8 ms |
-| From the press to the device, most | 21.5 ms | 14.1 ms |
-| With the delay that the device reports, most | 26.5 ms | 19.0 ms |
+| From the press to the end of its tick, most | 18.8 ms | 13.3 ms |
+| From the press to the device, middle | 15.8 ms | 10.2 ms |
+| From the press to the device, 95 % | 21.6 ms | 14.0 ms |
+| From the press to the device, most | 23.3 ms | 16.0 ms |
+| With the delay that the device reports, most | 28.2 ms | 20.9 ms |
 
 A machine with too much to do takes longer. Ten minutes at 60 ticks a second, beside whole compiler runs that wanted more than twice the 12 cores, gave 224,970 blocks and none was missed. Of 1,655 presses 95 % reached the device within 24.7 ms. The slowest took at least 25.8 ms and at most 71.9 ms. The measuring program loses its core there too, so it can only name two bounds. The end of the tick itself came up to 23.0 ms after the press, because the player got its turn late.
 
