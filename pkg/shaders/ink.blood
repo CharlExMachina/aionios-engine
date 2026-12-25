@@ -11,8 +11,8 @@ pub struct Inked {
     pub position: simd<f32, 4>
     @shade.Varying(flat: true) pub area: simd<f32, 4>
     @shade.Varying(flat: true) pub at: simd<f32, 4>
-    @shade.Varying(flat: true) pub tint: simd<f32, 4>
-    @shade.Varying(flat: true) pub rim: simd<f32, 4>
+    @shade.Varying(flat: true, soft: true) pub tint: simd<f32, 4>
+    @shade.Varying(flat: true, soft: true) pub rim: simd<f32, 4>
     @shade.Varying(flat: true) pub word: simd<u32, 4>
 }
 
@@ -21,6 +21,7 @@ pub const SHEET: u64 = 1
 pub const ENDS: u64 = 2
 pub const BANDS: u64 = 3
 pub const MIDS: u64 = 4
+pub const CELLS: u64 = 5
 pub const ART: u64 = 0
 pub const LINEAR: u64 = 0
 
@@ -28,6 +29,7 @@ pub const LETTER: u32 = 0
 pub const TURNED: u32 = 1
 pub const BOX: u32 = 2
 pub const PICTURE: u32 = 3
+pub const PRINT: u32 = 4
 
 priv const STRIP: [u32; 6] = [0, 1, 2, 2, 1, 3]
 priv const THIN_SIZE: f32 = 16.0
@@ -242,16 +244,17 @@ pub fn weight(c: u32, eighths: u32) -> f32 {
     ((0.5 - bright) * 4.0).clamp(-0.85, 1.0) * small
 }
 
-pub fn ink_vertex(vertex_index: u32, instance_index: u32, marks: [Mark], sheet: Sheet) -> Inked {
-    let mark = marks[instance_index]
-    let rim = light(mark.word.lane(2))
-    if mark.word.lane(0) & 255 <= TURNED { rim = shade.vec4(weight(mark.word.lane(1), mark.word.lane(0) >> 16), 0.0, 0.0, 0.0) }
-    let k = STRIP[vertex_index]
+fn ceiling(v: f32) -> f32 { -(-v).floor() }
+
+pub fn laid(k: u32, mark: Mark, sheet: Sheet) -> Inked {
+    let kind = mark.word.lane(0) & 255
+    let rim = if kind == BOX { light(mark.word.lane(2)) } else { shade.vec4(weight(mark.word.lane(1), mark.word.lane(0) >> 16), 0.0, 0.0, 0.0) }
     let corner = shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())
-    let spread = shade.zw(mark.area)
-    let place = shade.xy(mark.area) + spread * corner
-    if mark.word.lane(0) & 255 == TURNED {
-        let reach = (spread + 2.0) * corner - 1.0
+    let from = shade.xy(mark.area)
+    let end = from + shade.zw(mark.area)
+    let place = shade.vec2(if k & 1 == 0 { from.lane(0).floor() } else { ceiling(end.lane(0)) }, if k < 2 { from.lane(1).floor() } else { ceiling(end.lane(1)) })
+    if kind == TURNED {
+        let reach = (shade.zw(mark.area) + 2.0) * corner - 1.0
         let way = shade.xy(mark.area)
         place = shade.xy(mark.at) + way * reach.lane(0) + shade.vec2(-way.lane(1), way.lane(0)) * reach.lane(1)
     }
@@ -265,7 +268,7 @@ pub fn ink_vertex(vertex_index: u32, instance_index: u32, marks: [Mark], sheet: 
     }
 }
 
-fn overlap(middle: f32, half: f32) -> f32 { ((middle + 0.5).min(half) - (middle - 0.5).max(-half)).clamp(0.0, 1.0) }
+pub fn ink_vertex(vertex_index: u32, instance_index: u32, marks: [Mark], sheet: Sheet) -> Inked { laid(STRIP[vertex_index], marks[instance_index], sheet) }
 
 fn slanted(way: simd<f32, 2>, deep: f32) -> f32 {
     let long = way.lane(0).max(way.lane(1))
@@ -275,26 +278,71 @@ fn slanted(way: simd<f32, 2>, deep: f32) -> f32 {
     if deep > 0.0 { 1.0 - cut } else { cut }
 }
 
-fn covered(from: simd<f32, 2>, half: simd<f32, 2>, round: f32) -> f32 {
-    let straight = overlap(from.lane(0), half.lane(0)) * overlap(from.lane(1), half.lane(1))
-    let d = from - half + round
-    if d.lane(0).min(d.lane(1)) <= 0.0 { return straight }
-    let far = shade.length2(d)
-    straight.min(slanted(d / far, round - far))
+fn straight(d: simd<f32, 2>, size: simd<f32, 2>) -> f32 {
+    let share = shade.vec2((0.5 - d.lane(0)).min(size.lane(0)), (0.5 - d.lane(1)).min(size.lane(1))).clamp(0.0, 1.0)
+    share.lane(0) * share.lane(1)
 }
 
 pub fn boxed(pixel: simd<f32, 2>, area: simd<f32, 4>, round: f32, line: f32, tint: simd<f32, 4>, rim: simd<f32, 4>) -> simd<f32, 4> {
-    let half = shade.zw(area) * 0.5 - 1.0
-    let from = (pixel - shade.xy(area) - shade.zw(area) * 0.5).abs()
-    let d = from - half
+    let size = shade.zw(area)
+    let d = (pixel - shade.xy(area) - size * 0.5).abs() - size * 0.5
     if d.lane(0).min(d.lane(1)) <= -round && d.lane(0).max(d.lane(1)) <= -line - 0.5 { return tint }
-    let cover = covered(from, half, round)
-    if line <= 0.0 { return tint * cover }
-    let inner = covered(from, half - line, (round - line).max(0.0))
-    tint * inner + rim * (cover - inner)
+    let cover = straight(d, size)
+    let inner = straight(d + line, size - 2.0 * line)
+    let bend = d + round
+    if bend.lane(0).min(bend.lane(1)) > 0.0 {
+        let far = shade.length2(bend)
+        cover = cover.min(slanted(bend / far, round - far))
+        inner = inner.min(slanted(bend / far, round - line - far))
+    }
+    if line <= 0.0 { return tint * shade.soft1(cover) }
+    tint * shade.soft1(inner) + rim * shade.soft1(cover - inner)
 }
 
 fn thickened(cover: f32, weight: f32) -> f32 { cover + weight * cover * (1.0 - cover) }
+
+pub fn kept(pixel: simd<f32, 2>, area: simd<f32, 4>, start: u32, cells: [simd<u32, 4>]) -> f32 {
+    let at = shade.to_uvec2(pixel - shade.xy(area))
+    let i = start + at.lane(1) * shade.zw(area).lane(0).to_u32() + at.lane(0)
+    let row = cells[i >> 3]
+    let half = if i & 4 == 0 { shade.uvec2(row.lane(0), row.lane(1)) } else { shade.uvec2(row.lane(2), row.lane(3)) }
+    let pair = if i & 2 == 0 { half.lane(0) } else { half.lane(1) }
+    (pair >> ((i & 1) << 4) & 0xffff).to_f32() / 65535.0
+}
+
+pub fn flat(pixel: simd<f32, 2>, v: Inked, cells: [simd<u32, 4>], art: shade.Texture, linear: shade.Sampler) -> simd<f32, 4> {
+    let kind = v.word.lane(0) & 255
+    if kind == PRINT { return v.tint * shade.soft1(thickened(kept(pixel, v.area, v.word.lane(2), cells), v.rim.lane(0))) }
+    let box = kind == BOX
+    let shape = boxed(pixel, v.area, if box { v.at.lane(0) } else { v.word.lane(3).to_f32() / 256.0 }, if box { v.at.lane(1) } else { 0.0 }, v.tint, v.rim)
+    if box { return shape }
+    shade.soft(painted(pixel, v, art, linear)) * shape
+}
+
+fn lit(seen: simd<f32, 4>) -> simd<f32, 4> {
+    shade.with_w(aion.shaders.present.to_linear(shade.xyz(seen)) * seen.lane(3), seen.lane(3))
+}
+
+pub fn painted(pixel: simd<f32, 2>, v: Inked, art: shade.Texture, linear: shade.Sampler) -> simd<f32, 4> {
+    let size = shade.zw(v.area)
+    let place = ((pixel - shade.xy(v.area)) / size).clamp(0.0, 1.0)
+    let ratio = (shade.zw(v.at) * art.size()).abs() / size
+    let most = ratio.lane(0).max(ratio.lane(1))
+    if most <= 1.0 { return lit(art.sample_level(linear, shade.xy(v.at) + shade.zw(v.at) * place, 0.0)) }
+    let count: u32 = if most <= 2.0 { 2 } else { 4 }
+    let level = (most.log2() - 2.0).max(0.0)
+    let wide = (ratio / level.exp2()).clamp(1.0, count.to_f32())
+    let step = (1.0 - 1.0 / wide) / (size * (count - 1).to_f32())
+    let first = place - 0.5 * (count - 1).to_f32() * step
+    let sum = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for i in 0..count * count {
+        let at = (first + step * shade.vec2((i % count).to_f32(), (i / count).to_f32())).clamp(0.0, 1.0)
+        sum = sum + lit(art.sample_level(linear, shade.xy(v.at) + shade.zw(v.at) * at, level))
+    }
+    sum / (count * count).to_f32()
+}
+
+fn spot(v: Inked, sheet: Sheet) -> simd<f32, 2> { shade.vec2(v.position.lane(0), sheet.size.lane(2) + sheet.size.lane(3) * v.position.lane(1)) }
 
 pub fn inked(
     pixel: simd<f32, 2>,
@@ -302,18 +350,14 @@ pub fn inked(
     ends: [simd<f32, 4>],
     mids: [simd<f32, 4>],
     bands: [simd<u32, 4>],
-    seen: simd<f32, 4>,
+    cells: [simd<u32, 4>],
+    art: shade.Texture,
+    linear: shade.Sampler,
 ) -> simd<f32, 4> {
     let kind = v.word.lane(0) & 255
-    if kind == LETTER { return v.tint * thickened(letter(pixel, v.at, v.word, ends, mids, bands), v.rim.lane(0)) }
-    if kind == TURNED { return v.tint * thickened(leaning(pixel, shade.xy(v.area), v.at, v.word, ends, mids, bands), v.rim.lane(0)) }
-    if kind == BOX { return boxed(pixel, v.area, v.at.lane(0), v.at.lane(1), v.tint, v.rim) }
-    let paint = shade.with_w(aion.shaders.present.to_linear(shade.xyz(seen)) * seen.lane(3), seen.lane(3))
-    paint * boxed(pixel, v.area, v.word.lane(3).to_f32() / 256.0, 0.0, v.tint, v.tint)
-}
-
-pub fn spot(pixel: simd<f32, 2>, v: Inked) -> simd<f32, 2> {
-    shade.xy(v.at) + shade.zw(v.at) * ((pixel - shade.xy(v.area) - 1.0) / (shade.zw(v.area) - 2.0)).clamp(0.0, 1.0)
+    if kind == LETTER { return v.tint * shade.soft1(thickened(letter(pixel, v.at, v.word, ends, mids, bands), v.rim.lane(0))) }
+    if kind == TURNED { return v.tint * shade.soft1(thickened(leaning(pixel, shade.xy(v.area), v.at, v.word, ends, mids, bands), v.rim.lane(0))) }
+    flat(pixel, v, cells, art, linear)
 }
 
 pub fn ink_fragment(
@@ -321,12 +365,10 @@ pub fn ink_fragment(
     ends: [simd<f32, 4>],
     mids: [simd<f32, 4>],
     bands: [simd<u32, 4>],
+    cells: [simd<u32, 4>],
     art: shade.Texture,
     linear: shade.Sampler,
     sheet: Sheet,
-) -> simd<f32, 4> {
-    let pixel = shade.vec2(v.position.lane(0), sheet.size.lane(2) + sheet.size.lane(3) * v.position.lane(1))
-    let seen = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    if v.word.lane(0) & 255 == PICTURE { seen = art.sample_level(linear, spot(pixel, v), 0.0) }
-    inked(pixel, v, ends, mids, bands, seen)
-}
+) -> simd<f32, 4> { inked(spot(v, sheet), v, ends, mids, bands, cells, art, linear) }
+
+pub fn flat_fragment(v: Inked, cells: [simd<u32, 4>], art: shade.Texture, linear: shade.Sampler, sheet: Sheet) -> simd<f32, 4> { flat(spot(v, sheet), v, cells, art, linear) }
