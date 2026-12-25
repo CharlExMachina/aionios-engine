@@ -18,7 +18,7 @@ A named snapshot of the experiment. The project names one active edition. An ear
 
 **Catalog**
 
-The frozen record of an edition. It connects each variant to its settings, the common test and the results the game must reproduce.
+The frozen record of an edition. It connects each variant to its settings, the common run and the results the game must reproduce.
 
 **Reference**
 

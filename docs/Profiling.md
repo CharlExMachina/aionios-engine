@@ -23,7 +23,7 @@ The reported `fps` is a budget target. Changing it leaves the simulation rate, d
 | `--require-gpu` | Hardware timing with at least 30 valid samples and at least 95% of attempted queries resolved in **every** section. A partial GPU measurement must be labelled. |
 | `--require-budget` | All hardware checks, full frame scope and each section's p95 GPU time at or below its own frame budget. |
 
-Exit 3 indicates a failed gate. Exit 2 indicates a tool, adapter or evidence error. Read `verdict` to distinguish `within-budget`, `over-budget`, `partial`, `software`, `unidentified-device`, `unavailable` and `insufficient`. Thresholds are screening rules. The adapter should measure long enough to characterize slow frames, run multiple trials, and report uncertainty for performance claims.
+Exit 3 indicates a failed gate. Exit 2 indicates a tool, adapter or evidence error. Read `verdict` to distinguish `within-budget`, `over-budget`, `partial`, `software`, `unidentified-device`, `unavailable` and `insufficient`. Thresholds are screening rules. The adapter should measure long enough to characterize slow frames, run several times, and report uncertainty for performance claims.
 
 ## Add a game
 
@@ -67,7 +67,7 @@ This abbreviated example deliberately contains too few samples for a gate.
 }
 ```
 
-- Read the actual device. Set `deviceKind` to `hardware`, `software` or `unknown`. Report actual quality, resolution, signal, driver, asset and build identity, warm-up, test scenario and active passes in `details` or referenced traces.
+- Read the actual device. Set `deviceKind` to `hardware`, `software` or `unknown`. Report actual quality, resolution, signal, driver, asset and build identity, warm-up, scenario and active passes in `details` or referenced traces.
 - `timer` accepts `elapsed`, `timestamp`, `command-buffer` and `none`. CPU time, fence waits, redraw rate and query latency have different meanings. Record them separately in `context`.
 - `scope` is `frame` only for an interval bracketing all timed rendering of a frame on the GPU. If a second queue presents HDR outside that interval, report `partial`. Record the excluded work. Never add overlapping passes or per-queue p95s. Use `none` with `timer: none` when unavailable.
 - Give every required workload a unique section. `draws` includes intentionally unsampled draws. `gpuNs` has one entry for **every scheduled whole-frame query**, including failures. Valid readings are positive integer nanoseconds. Record `null` for disjoint, stale, reversed, lost, dropped or unresolved results. Reject zeroes. Report the reason in context.
@@ -119,13 +119,9 @@ A production page asks for no timer and holds none of this code.
 
 The host writes `artifacts/profiles/ID/summary.json`. `inspect` verifies the saved measurement's BLAKE3 digest before recalculating. It never starts a renderer or overwrites the first summary. The digest detects accidental edits to the sample file. It does not authenticate a game or attest to the driver's accuracy.
 
-## Verify the contract
+## Check an adapter
 
-```sh
-blood test pkg/profile
-```
-
-The [command tests](../pkg/profile/commands_tests.blood) give the commands a scripted adapter in an in-memory project. They check unknown devices, unavailable and incomplete data, target mismatches, artifact damage and independent re-analysis. One [adapter test](../pkg/profile/adapter_tests.blood) starts a real process, and a [parity test](../pkg/profile/parity_tests.blood) holds the exact bytes of one analysis. Each real adapter should also run a known injected GPU workload, an uninstrumented control and context recovery tests.
+Each adapter should also run a known injected GPU workload, an uninstrumented control and a recovery from a lost context.
 
 ## A crowd of models
 
