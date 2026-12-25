@@ -71,7 +71,7 @@ ui.bar_as(LIFE, cat.life)
 
 `ui.style` holds the looks of everything that says nothing else. Change it once and the whole interface follows.
 
-Sizes are units, not pixels. A screen is at least 1110 units wide and 620 high, whatever its pixels, so one layout fits a phone and a 4K display. `Host.text` makes everything larger for a player who wants that. Letters, corners and shapes come from their outlines and stay exact at any size, see [Marks](Marks.md). `ui.since(start, seconds)` runs from 0 to 1 for something that moves in.
+Sizes are units, not pixels. A window is at least 1110 units wide and 620 high, whatever its pixels, so one layout fits a small window and a 4K display. The stage of a phone is about 470 wide and as high as its shape gives, because letters and buttons have to be [read and touched](WebPlayer.md#input) there. Two groups in the top corners need to fit into that. `Host.text` makes everything larger for a player who wants that. Letters, corners and shapes come from their outlines and stay exact at any size, see [Marks](Marks.md). `ui.since(start, seconds)` runs from 0 to 1 for something that moves in.
 
 ## Input
 

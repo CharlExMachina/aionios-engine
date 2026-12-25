@@ -450,7 +450,7 @@ The player says some things itself, below the words of the game in the code and 
 
 A button that a game cannot use is left out: the next scene and bright display need a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
 
-`Stage.font()` hands over another font as a TrueType file. Without it the interface writes [`aion.font.LETTERS`](../pkg/font/pen.blood), which come from Ubuntu Light and Noto Emoji. Their files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
+`Stage.font()` hands over another font as a TrueType file. It has to hold ← ↑ → ↓, which name keys in the list of controls. Without it the interface writes [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Its [license](../pkg/player-fonts/fonts/UFL.txt) lies beside it. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
 
 A game with an interface of its own says `has_ui` false in its stage. The player then makes none, hands all input to the bindings and writes no word on the screen. [`Viewport`](Look.md#words-of-the-games-own) says what such a game has to show.
 
