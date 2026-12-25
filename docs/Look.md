@@ -65,7 +65,7 @@ let numbers = out.block([[t, wind, 0.0, 0.0]])
 out.draw(SNOW, [numbers], .Moved { mesh: FLAKE, count: 100_000 })
 ```
 
-A movie blends the numbers while both ticks draw the same ones in the same order. Rows that hold bits and not amounts, such as the marks that say which lamps reach a part of the picture, must not be blended. Push their `Span` of `out.rows` to `out.bits`, and a picture between two ticks gets every bit that is set in one of them.
+A movie blends the numbers while both ticks draw the same ones in the same order.
 
 A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint. The function takes `points`, `places` and `influences` in this order.
 
