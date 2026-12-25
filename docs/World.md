@@ -354,9 +354,9 @@ The numbers below say how far a picture of the harbour town at 2560 by 1440 is f
 
 | | FXAA | Four samples | TAA |
 | --- | --- | --- | --- |
-| Nothing moves, after 64 pictures | 0.0207, 0.1115 | 0.0111, 0.0383 | 0.0051, 0.0067 |
-| The same in a street | 0.0124, 0.1114 | 0.0095, 0.0465 | 0.0047, 0.0090 |
-| The camera stands, people and birds move | 0.0206, 0.1118 | 0.0111, 0.0383 | 0.0122, 0.0472 |
+| Nothing moves, after 64 pictures | 0.0207, 0.1115 | 0.0111, 0.0383 | 0.0049, 0.0065 |
+| The same in a street | 0.0124, 0.1114 | 0.0095, 0.0465 | 0.0044, 0.0082 |
+| The camera stands, people and birds move | 0.0206, 0.1118 | 0.0111, 0.0383 | 0.0109, 0.0496 |
 | The camera walks | 0.0176, 0.0888 | 0.0096, 0.0366 | 0.0123, 0.0511 |
 | The camera walks in a street | 0.0069, 0.0767 | 0.0049, 0.0354 | 0.0066, 0.0605 |
 | The camera walks at night | 0.0079, 0.0433 | 0.0052, 0.0223 | 0.0068, 0.0327 |
@@ -403,11 +403,11 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 | --- | --- | --- | --- |
 | FXAA | 0.03 and 0.03 ms, 16 MiB | 0.06 and 0.05 ms, 29 MiB | 0.17 and 0.11 ms, 64 MiB |
 | Two samples | 0.06 and 0.05 ms, 37 MiB | 0.10 and 0.08 ms, 62 MiB | 0.29 and 0.17 ms, 132 MiB |
-| TAA | 0.10 and 0.10 ms, 57 MiB | 0.18 and 0.18 ms, 102 MiB | 0.49 and 0.47 ms, 225 MiB |
+| TAA | 0.10 and 0.10 ms, 73 MiB | 0.18 and 0.18 ms, 130 MiB | 0.49 and 0.47 ms, 288 MiB |
 | Four samples | 0.10 and 0.07 ms, 82 MiB | 0.17 and 0.12 ms, 147 MiB | 0.50 and 0.33 ms, 320 MiB |
 | Eight samples | 0.22 and 0.13 ms, 180 MiB | 0.50 and 0.38 ms, 323 MiB | 1.20 and 1.13 ms, 704 MiB |
 
-Until a model moves, TAA holds less: 32, 58 and 128 MiB.
+Until a model moves, TAA holds less: 48, 86 and 191 MiB. On an M4 Pro at full clock it adds 0.5 ms at 2560 by 1440, from above and in a street.
 
 What is off costs no time and no memory.
 
