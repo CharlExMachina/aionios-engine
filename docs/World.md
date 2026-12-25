@@ -333,7 +333,7 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 A model that appears stands at once. It is cast on top of what the maps hold and gives [shade in corners](#known-limits) in its first picture. So a game may leave out what is far away or behind the camera: the world knows the models that stay by their places, wherever they are in the list. One case waits. When another model of the same form moved within the last 60 pictures, as with bullets or a crowd that walks, the new one counts as moving too until it has stood still for 60 pictures. Until then it is cast in every picture and gives no shade in corners.
 
-Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.1 ms on the Radeon and the later ones 1.9 ms. With 90,000 models around the camera it takes 9.5 ms, so one picture is missed, or 7.7 ms when they [are kept](#districts-that-stand-still). A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
+Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.3 ms on the Radeon and the later ones 1.9 ms. With 90,000 models around the camera it takes 9.9 ms, so one picture is missed, or 7.5 to 8 ms when they [are kept](#districts-that-stand-still). A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
@@ -416,9 +416,9 @@ It is worth it from about ten thousand models. This is the time of the processor
 
 | Standing models | Street, drawn | Street, kept | From above, drawn | From above, kept |
 | --- | --- | --- | --- | --- |
-| 9,000 | 0.05 ms | 0.05 ms | 0.06 ms | 0.04 ms |
-| 90,000 | 0.20 ms | 0.10 ms | 0.24 ms | 0.09 ms |
-| 1,000,000 | 4.0 ms | 0.39 ms | 5.2 ms | 0.31 ms |
+| 9,000 | 0.06 ms | 0.05 ms | 0.06 ms | 0.05 ms |
+| 90,000 | 0.20 ms | 0.11 ms | 0.26 ms | 0.11 ms |
+| 1,000,000 | 3.6 ms | 0.38 ms | 4.6 ms | 0.31 ms |
 
 ## On a slow chip
 
