@@ -9,7 +9,7 @@
 | Game rules | `aion.core.Game`, `aion.session.Controls`, `aion.core.Fresh` | The simulation, what to rest, and an owned copy of the rules for a new run. |
 | Stage | `aion.player.Stage<G, S, P>` | Art that outlives a run: title, controls, appearance bytes, assets. `stage(scene, state)` makes a presenter. |
 | Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
-| Screen | `aion.ui.Screen<X, C>` | Says what stands over the picture. Only a game with [the interface](#the-interface) has one, and its presenter is it. |
+| Screen | `aion.ui.Screen<X, C>` | Says what stands over the picture. A game with [the interface](#the-interface) may have one, and its presenter is it. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
 The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
@@ -436,7 +436,7 @@ impl aion.ui.Screen<Art, Order> for View {
 }
 ```
 
-Each function of `Screen` has a default. `impl aion.ui.Screen<Art, Order> for View {}` gives a game the words of the player below and none of its own.
+Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` looks for `aion.ui.Screen<` in the sources of the game.
 
 `Order` is the command type of the game, the same that its bindings push.
 
