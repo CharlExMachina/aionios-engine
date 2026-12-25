@@ -2,7 +2,7 @@
 
 [aion.audio](../pkg/audio/sound.blood) plays, stops, fades and groups the sounds of a game, with one line each. A sound is a file or a run of tones. The same mixer runs on macOS, on Linux and in the browser, and it is written in Blood alone. The whole mix never gets louder than a ceiling that the game sets.
 
-A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 167 kB in the browser when it lists the package, 66 kB of it on the way with gzip, and its Mac program grows by 165 kB.
+A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 155 kB in the browser when it lists the package, 63 kB of it on the way with gzip, and its Mac program grows by 149 kB.
 
 ## Play a sound
 
@@ -94,7 +94,7 @@ A step of more than 343 metres a second is a jump, and the sound is then simply 
 - **Speed.** The pitch is f (c − l) / (c − s), as in OpenAL 1.1, with c = 343.3 m/s, l for the speed of the ear and s for that of the sound along the line between them.
 - **Speakers.** The panner of [ITU-R BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127), section 6.1, for the layouts 0+2+0, 0+5+0, 0+7+0 and 4+7+0 of BS.2051.
 
-A game that never says `.at` holds none of this, neither in its page nor in its program. The packager looks whether anything calls the word. In a game that does, the ears and their code add 263 kB to a page, 223 kB of it on the way with gzip, and 263 kB to a Mac program. A sound without a place has the same samples there to the last bit.
+A game that never says `.at` holds none of this, neither in its page nor in its program. The packager looks whether anything calls the word. In a game that does, the ears and their code add 283 kB to a page, 227 kB of it on the way with gzip, and 279 kB to a Mac program. A sound without a place has the same samples there to the last bit.
 
 ### Headphones and speakers
 
