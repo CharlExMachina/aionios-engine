@@ -372,11 +372,11 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 
 | | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
 | --- | --- | --- | --- |
-| FXAA | 0.03 and 0.03 ms, 16 MiB | 0.07 and 0.05 ms, 29 MiB | 0.14 and 0.12 ms, 64 MiB |
-| Two samples | 0.07 and 0.05 ms, 37 MiB | 0.11 and 0.08 ms, 62 MiB | 0.29 and 0.23 ms, 132 MiB |
-| TAA | 0.11 and 0.11 ms, 57 MiB | 0.21 and 0.21 ms, 102 MiB | 0.50 and 0.52 ms, 225 MiB |
-| Four samples | 0.10 and 0.09 ms, 82 MiB | 0.20 and 0.14 ms, 147 MiB | 0.54 and 0.44 ms, 320 MiB |
-| Eight samples | 0.23 and 0.15 ms, 180 MiB | 0.56 and 0.46 ms, 323 MiB | 1.51 and 1.55 ms, 704 MiB |
+| FXAA | 0.04 and 0.03 ms, 16 MiB | 0.07 and 0.06 ms, 29 MiB | 0.14 and 0.12 ms, 64 MiB |
+| Two samples | 0.07 and 0.05 ms, 37 MiB | 0.11 and 0.09 ms, 62 MiB | 0.29 and 0.23 ms, 132 MiB |
+| TAA | 0.11 and 0.11 ms, 57 MiB | 0.21 and 0.21 ms, 102 MiB | 0.51 and 0.52 ms, 225 MiB |
+| Four samples | 0.10 and 0.08 ms, 82 MiB | 0.20 and 0.14 ms, 147 MiB | 0.54 and 0.44 ms, 320 MiB |
+| Eight samples | 0.23 and 0.15 ms, 180 MiB | 0.56 and 0.48 ms, 323 MiB | 1.53 and 1.62 ms, 704 MiB |
 
 Until a model moves, TAA holds less: 32, 58 and 128 MiB.
 
