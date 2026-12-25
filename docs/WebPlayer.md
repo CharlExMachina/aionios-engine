@@ -134,7 +134,7 @@ A browser that ends the whole tab, because the computer has no memory or the tab
 
 A key is a `KeyboardEvent.code`. The page hands each one to the player and consumes it only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes. Repeats go to [the interface](Player.md#the-interface) while one of its windows is open and are ignored otherwise. A mouse, a finger or a pen on the picture is an `Input.Pointer`, which works the buttons of the interface and else reaches the game. The wheel is an `Input.Wheel`, and the page around the picture scrolls only when the game did not take it. Each button below the stage captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
 
-Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
+Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen. While the page builds its pictures anew, as after a change of the smooth edges, it keeps what is pressed and hands it over with the first new picture.
 
 The sound starts off, because a browser lets a page sound only after a press. The page's switch, and the key of the `Sound` role, turn it on and off and tell the player through `aion.scene.Player.tell` how it went. When the sound could not start, the next press tries again. Without an [AudioWorklet](Audio.md#the-device) the page's button is off for good, and a game without sound has no such button.
 
