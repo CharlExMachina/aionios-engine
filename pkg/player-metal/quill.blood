@@ -5,9 +5,8 @@ const NIBS: [str; 2] = ["ink_fragment", "flat_fragment"]
 const CORNERS: [u32; 6] = [0, 1, 2, 2, 1, 3]
 
 linear struct Quill {
-    library: aion.metal.Library
     formats: Vec<aion.metal.Format>
-    faces: Vec<aion.metal.RenderPipeline>
+    faces: Vec<u64>
     sampler: aion.metal.Sampler
     sheet: aion.metal.Buffer<aion.shaders.ink.Sheet>
     size: (u32, u32)
@@ -25,9 +24,7 @@ linear struct Quill {
 
 fn has_marks() -> bool needs { aion.shade.Shaders } { (try aion.shade.Shaders.text(.Metal, INK)).is_ok() }
 
-fn Quill.new(gpu: aion.metal.Gpu, assets: aion.scene.Assets, repeats: bool) -> Quill needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
-    let library = shaders(gpu.maker(), INK, aion.scene.EVERYTHING, repeats)?
-    errdefer library.release()
+fn Quill.new(gpu: aion.metal.Gpu, assets: aion.scene.Assets) -> Quill needs { aion.metal.Live } fails { aion.metal.Error } {
     let sampler = gpu.sampler(.Clamp, 1)?
     errdefer sampler.release()
     let sheet = gpu.zeroed<aion.shaders.ink.Sheet>(1)?
@@ -44,9 +41,8 @@ fn Quill.new(gpu: aion.metal.Gpu, assets: aion.scene.Assets, repeats: bool) -> Q
     errdefer cells.release()
     Quill {
         corners: gpu.indices(CORNERS, 4)?
-        library
         formats: []
-        faces: Vec.new_linear()
+        faces: []
         sampler
         sheet
         size: (0, 0)
@@ -63,9 +59,7 @@ fn Quill.new(gpu: aion.metal.Gpu, assets: aion.scene.Assets, repeats: bool) -> Q
 }
 
 fn Quill.release(move quill: Quill) needs { aion.metal.Live } {
-    let Quill { library, faces, sampler, sheet, marks, ends, mids, bands, cells, corners, .. } = quill
-    library.release()
-    faces.drain_with() { move face => face.release() }
+    let Quill { sampler, sheet, marks, ends, mids, bands, cells, corners, .. } = quill
     sampler.release()
     sheet.release()
     marks.release()
@@ -76,33 +70,41 @@ fn Quill.release(move quill: Quill) needs { aion.metal.Live } {
     corners.release()
 }
 
-fn Quill.face(mut quill: Quill, gpu: aion.metal.Gpu, format: aion.metal.Format) needs { aion.metal.Live } fails { aion.metal.Error } {
+fn Quill.face(
+    mut quill: Quill,
+    mut forge: Forge,
+    gpu: aion.metal.Gpu,
+    format: aion.metal.Format,
+) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
     if quill.formats.contains(format) { return }
-    let made: Vec<aion.metal.RenderPipeline> = Vec.new_linear()
-    errdefer made.drain_with() { move each => each.release() }
-    for each in NIBS { made.push_linear(nib(gpu, quill.library, each, format)?) }
-    made.drain_with() { move each => quill.faces.push_linear(each) }
+    for each in NIBS { quill.faces.push(forge.order(gpu, nib(each, format))?) }
     quill.formats.push(format)
 }
 
-fn nib(gpu: aion.metal.Gpu, library: aion.metal.Library, fragment: str, format: aion.metal.Format) -> aion.metal.RenderPipeline needs { aion.metal.Live } fails { aion.metal.Error } {
-    gpu.render_pipeline(aion.metal.Recipe {
-        library
-        vertex: "ink_vertex"
-        fragment: fragment.clone()
-        format
-        blend: .Some(.Premultiplied)
-        streams: [aion.metal.Stream { slot: aion.shaders.ink_metal.MARKS, rate: .Instance }]
-    })?
+fn nib(fragment: str, format: aion.metal.Format) -> Mold {
+    Mold {
+        home: INK.clone()
+        fragments: INK.clone()
+        cut: Cut {
+            vertex: "ink_vertex"
+            fragment: fragment.clone()
+            format
+            blend: .Some(.Premultiplied)
+            depth: .None
+            samples: 1
+            streams: [aion.metal.Stream { slot: aion.shaders.ink_metal.MARKS, rate: .Instance }]
+        }
+    }
 }
 
 fn rehearse() needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
     if !has_marks() { return }
     let gpu = aion.metal.Gpu.open()?
     defer gpu.close()
-    let library = shaders(gpu.maker(), INK, aion.scene.EVERYTHING, false)?
-    defer library.release()
-    for format in [aion.metal.Format.Bgra8Srgb, .Rgba16Float] { for each in NIBS { nib(gpu, library, each, format)?.release() } }
+    let forge = Forge.new(false)
+    defer forge.release()
+    for format in [aion.metal.Format.Bgra8Srgb, .Rgba16Float] { for each in NIBS { let _ = forge.order(gpu, nib(each, format))? } }
+    forge.heat(gpu, Vec.filled(forge.count(), true))?
 }
 
 fn pour<T, E: aion.metal.Element + std.Copy>(
@@ -140,12 +142,13 @@ fn Wardrobe.scribe(
     ink: aion.scene.Ink,
     format: aion.metal.Format,
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
-    if !ink.is_blank() && !from.quill.is_empty() { from.quill[0].draw(mut to, from.textures, ink, format)? }
+    if !ink.is_blank() && !from.quill.is_empty() { from.quill[0].draw(mut to, from.forge, from.textures, ink, format)? }
 }
 
 fn Quill.draw(
     quill: Quill,
     mut to: aion.metal.RenderPass,
+    forge: Forge,
     textures: Hangings,
     ink: aion.scene.Ink,
     format: aion.metal.Format,
@@ -160,7 +163,7 @@ fn Quill.draw(
     let worn: Option<bool> = .None
     for stretch in ink.stretches {
         if stretch.marks.count == 0 { continue }
-        if worn != .Some(stretch.curved) { to.pipeline(quill.faces[face * NIBS.len + (if stretch.curved { 0 } else { 1 })])? }
+        if worn != .Some(stretch.curved) { to.pipeline(forge.plate(quill.faces[face * NIBS.len + (if stretch.curved { 0 } else { 1 })]))? }
         worn = .Some(stretch.curved)
         let art = if stretch.texture is .Some(t) { hung(t.to_u64(), quill.files, quill.sheets) } else { textures.lit.len() - 1 }
         to.fragment_texture(aion.shaders.ink_metal.ART, textures.each[art])?

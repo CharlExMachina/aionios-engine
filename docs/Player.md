@@ -105,7 +105,7 @@ pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place 
 out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 ```
 
-[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
+[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `along(x, y, z)` is the same turn for a mover that already has all three axes, each of length 1 and at right angles to the others, with `z` the cross product of `x` and `y`. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
 
 A function that takes other parameters is refused with its file and line when the game is built. A scene that names a function which no shader file has is refused with that name by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count of numbers than the function takes is refused with the name and both counts when it is drawn.
 
@@ -212,15 +212,16 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.audio.Track`, development | `aion.player.speakers.Taped` | `aion.player.speakers.Taped` |
 | `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-One bundle for each system holds all but the sound. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures and the controllers. The layers for sound stand beside them, because they take the paths of the game's sound files. A game without sound provides `aion.player.audio.Quiet` for both of them. `aion.scene.NoShelves` stands there too. A game that opens [a model from a file](Models.md) provides `aion.pack.disk.Disk` in its place. A bundle or a layer opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
+One bundle for each system holds all but the sound. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures and the controllers. The layers for sound stand beside them, because they take the paths of the game's sound files. A game without sound provides `aion.player.audio.Quiet` for both of them. A bundle or a layer opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
+        let shaders = aion.game.native.shaders(my.game.STAMP) catch { problem => return aion.fatal.stopped(problem) }
+        provide { aion.mac.Live, aion.player.speakers.Live, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
-                provide { aion.player.metal.Stage, aion.scene.NoShelves } {
+                provide { aion.player.metal.Stage } {
                     let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                     if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
                 }
@@ -236,8 +237,9 @@ The same program for Linux:
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
-            provide { aion.vulkan.player.Stage, aion.scene.NoShelves, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
+        let shaders = aion.game.native.shaders(my.game.STAMP) catch { problem => return aion.fatal.stopped(problem) }
+        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, aion.shade.Shaders.Packed(shaders) } {
+            provide { aion.vulkan.player.Stage, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
                 let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                 if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
             }
@@ -261,7 +263,7 @@ A Linux game ships two programs. The player sees the first and never the second.
 | File | Program |
 | --- | --- |
 | `bin/<game>` | The starter |
-| `libexec/<game>/player` | The game |
+| `libexec/<game>/player` | The game. `player.shaders` beside it holds [its shaders](Shaders.md#how-a-build-gets-them) |
 
 A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.starter](../pkg/starter/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
@@ -334,17 +336,17 @@ A smaller block goes back to the heap, and one small block that lives on keeps e
 
 Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shaders of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
 
+On macOS a new game compiles its shaders on the player's computer, once. [The player](../pkg/player-metal/forge.blood) asks for the shaders of a scene all at once, except for those of [late paints](Look.md#what-a-look-holds), and Metal [translates them side by side](Metal.md#shaders-and-pipelines). A picture waits only for those that it draws with. So the first picture shows everything that belongs in it, and the shaders for later views get ready behind it.
+
 A picture is a PNG, a JPEG or a WebP file, or plain pixels that the game painted, as `aion.scene.Texture.Plain`: rows from the top left, four bytes a pixel for red, green, blue and opacity. Do not pack such pixels into a file. The player would only unpack it again, and [the page](WebPlayer.md#a-page) would carry the packer.
 
 The time to open a scene goes into decoding its pictures. `aion.player.screen.open`, `prepare` and `easel` therefore decode the pictures on the pool's threads while the calling thread opens the window or the stage. [`aion.scene.texture.deliver`](../pkg/scene-texture/picture.blood) sends them through a channel in the order of `Assets.textures`, with the text mask last. The renderer uploads each one as it arrives, so an error names the same picture as decoding one after another would.
-
-A picture of [a model from a file](Models.md#the-pack) is ready for the graphics card. Its texture is `.Stored`: where the bytes lie and how large each part is. `aion.scene.Shelves` reads the parts, several at the same time, each on a pool thread, and at most 80 MiB of them wait for the renderer. The renderer gives each part `back` when the card has it, and the next part of about the same size is opened into the same memory. The system therefore hands out and clears that memory once, and not once for every part: a street with 1.3 GB of pictures starts in 235 ms and not in 312 on a Ryzen 9 7950X with a Radeon RX 7900 XTX. Its shape is a `Kept` in the mesh and comes the same way while the window opens.
 
 A photo with restart marks is [cut](../pkg/scene-texture/cut.blood) into strips of 32 rows, and every core decodes one. The strips hold the same bytes as the whole. This needs a baseline JPEG with sides that are powers of two, no smaller colour rows than brightness rows, and a restart interval that divides a row of blocks. `jpegtran -restart 1` adds the marks to a photo without touching its colours. Other pictures are decoded whole, several at the same time.
 
 A WebP picture has no such marks, so it comes in strips of its own. A `.Webp` texture may hold several WebP files, one directly after another, and is the picture that they make with the first file on top. The files have the same size, and the sides of the whole are powers of two. Every core decodes one of them, and a page hands each to the browser. Files that do not fit together are refused with a reason. A program outside the engine shows the first strip only. The two photos of Whisker Crackers in strips of 128 rows take 1.2% more bytes than whole ones. On a Ryzen 9 7950X the game's first picture comes 15 ms sooner with them, and the most memory that the start takes is 6 MiB lower. After loading the process holds 2 MiB more, because every core takes part and its thread keeps a little of its heap. Give every large photo marks or strips.
 
-Pictures come through a `Feed`. `Picture` tells the renderer the size of the next picture and whether it is packed, and `strips` hands over its rows until there are no more, all levels of some rows in one block. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
+`Picture` tells the renderer the size of the next picture and whether it is packed, and `strips` hands over its rows until there are no more, all levels of some rows in one block. Decoded pictures that wait for the renderer take at most 16 MiB, and strips that wait take another 16 MiB. A picture that is larger is decoded alone. On Linux the rows go to the card through two buffers of 4 MiB that [take turns](../pkg/vulkan/loader.blood), so a photo of 4096 by 4096 texels never lies in memory as a whole.
 
 The smaller levels of a texture hold the mean light of the texels they cover, rounded to a whole sRGB byte. White lines on a black wall therefore stay as bright from afar as they are from near. The mean of the bytes would be too dark: half black and half white give the byte 188 and not 128. Alpha stays the mean of its numbers, and so does every lane of a picture that [the look reads as numbers](Look.md#colours-light-and-numbers). When every side halves evenly down to one texel, the graphics card computes the levels, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.halve`](../pkg/vulkan/shrink.blood). It turns the bytes into light when it reads them and back when it writes, so `aion.shaders.upload.halve_light_fragment` only adds. For other sizes the pool computes them next to the decoding, from [tables](../pkg/scene-texture/light.blood) that round exactly. A card may round the last step of a byte the other way. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
@@ -442,7 +444,7 @@ impl aion.ui.Screen<Art, Order> for View {
 }
 ```
 
-Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` looks for `aion.ui.Screen<` in the sources of the game.
+Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` asks the compiler whether a package of the game implements `Screen`. The compiler works on that answer while the build reads the shaders. However the name is written, it counts, and a comment or a text that holds it does not.
 
 `Order` is the command type of the game, the same that its bindings push.
 

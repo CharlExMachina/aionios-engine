@@ -18,9 +18,8 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point), and one with `clamps` keeps [what reaches out of a shadow map](#a-shadow-map-that-clamps) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
-| `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
 | `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
-| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes) and [draws glass](#glass). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
+| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes) and [draws glass](#glass). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display). `idle` is for a package that brings a look, as aion.world does: no frame draws the paint in this build, so [a page leaves its shaders out](WebPlayer.md#what-a-page-leaves-out) |
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Blocks and pictures carry the name of the shader's parameter too, so [a mistake](#when-a-look-does-not-fit) is named by it. List the lanes in the order of the parameters, which is the attribute order of Vulkan.
 
@@ -45,7 +44,7 @@ The harbour. Paint 4 of the look. Slot 6. `yard.shaders.flag.flag_vertex` at pkg
 
 ## Models in a look
 
-A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because Vulkan numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. `From.Worn(0)`, `From.Worn(1)` and `From.Worn(2)` bind its other pictures, `Mesh.worn`, in the same way, and only a paint that names one has a place for it. A mesh with `open` shows its back faces also where the paint hides them.
+A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because Vulkan numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. `From.Worn(0)` binds its second picture, `Mesh.worn[0]`, in the same way, and only a paint that names it has a place for it. A mesh with `open` shows its back faces also where the paint hides them.
 
 ```blood
 let near = out.pick(birds.len()) { mut room => nearest(birds, mut room) }
@@ -69,7 +68,7 @@ let numbers = out.block([[t, wind, 0.0, 0.0]])
 out.draw(SNOW, [numbers], .Moved { mesh: FLAKE, count: 100_000 })
 ```
 
-A movie blends the numbers while both ticks draw the same ones in the same order. Rows that hold bits and not amounts, such as the marks that say which lamps reach a part of the picture, must not be blended. Push their `Span` of `out.rows` to `out.bits`, and a picture between two ticks gets every bit that is set in one of them.
+A movie blends the numbers while both ticks draw the same ones in the same order.
 
 A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint. The function takes `points`, `places` and `influences` in this order.
 
@@ -88,7 +87,7 @@ A movie finds each figure of a tick in the next one by its joints, so the ticks 
 `Bends.Played` is for figures whose motion the card knows already. The look carries it in `clips`. A `Clip` is the number of its joints and its bones, joint by joint, with all moments of a joint side by side. The paint names three slots:
 
 - `clips` holds all clips as `[simd<f32, 4>]`. First comes one row for each clip, which says where its bones begin, how many steps lie between its first and its last moment, and how many rows a joint takes. The bones follow, three rows for each.
-- `actors` holds the figures of the frame as `[simd<u32, 4>]`, three rows for each `Actor`: its place, two clips, how far it is through the moments of each from 0 to 1, and the share of the second.
+- `actors` holds the figures of the frame as `[simd<u32, 4>]`, three rows for each `Actor`: its place, two clips, how far it is in each from 0 to 1, and the share of the second.
 - `places` holds the numbers of the actors that this draw shows, as `[u32]`. The function takes `points`, `places` and `influences` in this order.
 
 ```blood
@@ -214,6 +213,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 A pass with `keep` costs nothing in a frame that draws nothing in it. The game knows best when its picture is still right, so it draws the pass when one of its inputs changed and leaves it out otherwise.
 
 - Draw all of the pass, not only the part that changed. It starts from `clear`.
+- Until something draws in it, the picture is one pixel of `clear`.
 - To empty the picture, draw nothing in it: `.Loose { first: 0, count: 0 }`.
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
@@ -233,7 +233,7 @@ out.draw_in(tile, CASTER, [light], .Many { mesh: FERN, places })
 | --- | --- |
 | `Whole` | Clear. The draws have no tile. This is what a pass does without a word |
 | `Tiles` | Clear, so a frame draws all the tiles that it reads |
-| `Kept` | As the last frame left it, so a frame draws only the tiles that changed |
+| `Kept` | As the last frame left it, and `clear` where nothing was drawn yet. A frame draws only the tiles that changed |
 
 The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile. In a `Relief` a paint whose `fill` is `Wipe` does that and writes its own depth over whatever is there. In a picture of colours any paint without `blend` does. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
 
@@ -284,7 +284,7 @@ Say `.Light` for a surface that is lit, and do not call `linear_light` on it aga
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
-- `Viewport.tier` says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The first frame with a new `tier` has `Viewport.full` set.
+- `out.tier()` of the frame says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The player can choose as soon as a game asks, so the game says nothing else about it. The first frame with a new tier has `Viewport.full` set.
 - `Viewport.near_first` says that the chip saves work when near things are drawn first. It is `true` in a window on Linux and in a page on any chip that does not call itself one from Apple, and `false` on macOS and in films, stills and captures. [The standard look](World.md#what-it-costs) follows it. A look of your own can follow it too.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - Every picture has its first row at the top.

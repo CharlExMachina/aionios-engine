@@ -30,14 +30,14 @@ The entry provides one of two bundles. Each holds the libraries of the system an
 | `Production` | Shipped builds. Measurement layers do nothing |
 | `Development` | [Development builds](Build.md). Adds the probes, traces, GPU timing and readback |
 
-The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Shaders` with the translated words in shipped builds, or with the translator in development.
+The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Shaders` with [the packed words](Shaders.md#how-a-build-gets-them) in shipped builds, or with the translator in development.
 
 ## Scene window
 
 ```blood
 let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720), aion.present.Preferences.default())?
 defer live.close()
-let ready = aion.scene.texture.Feed.new()
+let ready = std.sync.Channel.new(1)
 defer ready.release()
 let resources = scope {
     let loading = fork { aion.scene.texture.deliver(assets, ready) }
@@ -53,7 +53,7 @@ while running {
 
 `wait` sleeps until the compositor, the display schedule or one of the file descriptors in the list has news, then passes on the input. It does not read them, so the caller reads each one that it lists, [a controller's](Input.md#gamepads) for example, or the next `wait` returns at once. `present` returns false when no image was available.
 
-`prepare` uploads a scene and returns a token. It takes the pictures from the feed while another thread [decodes them](Player.md#how-a-scene-loads). The old scene stays usable until the first `present` with the new token, so a scene that fails to load leaves the current one on screen. The window holds at most two scenes.
+`prepare` uploads a scene and returns a token. It takes the pictures from the channel while another thread [decodes them](Player.md#how-a-scene-loads). The old scene stays usable until the first `present` with the new token, so a scene that fails to load leaves the current one on screen. The window holds at most two scenes.
 
 When the device or the surface is lost, `wait` or `present` fails with `DeviceLost` or `SurfaceLost` and the tokens are spent. Call `prepare` again to rebuild. The window stays open.
 
@@ -79,7 +79,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 
 ## Looks
 
-[look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built.
+[look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built. A paint that is `idle`, because [the game never draws with it](WebPlayer.md#what-a-page-leaves-out), has none, and no pipeline either.
 
 | In the look | In Vulkan |
 | --- | --- |
@@ -275,6 +275,8 @@ The compositor's events arrive in a list in C memory that belongs to the `Window
 Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses it gives out are plain numbers. The compiler does not check how long they are used, because Blood refuses to pass a structure that holds a view to a C function. Each address therefore goes straight into the structure of the next call, before anything clears the `Stack`.
 
 Meshes and rest poses live in the card's memory. Where the processor reaches all of that memory, which the firmware calls resizable BAR, it writes them there itself. Otherwise they go through the [loader's buffers](../pkg/vulkan/loader.blood) and a copy on the card, so they never take the small window that such a processor has. The loader makes a buffer of 4 MB when the first bytes need one and a second when that is full, so the [further meshes](Player.md#how-a-scene-loads) of a running game ask for neither where the processor writes them itself. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
+
+The indices of a mesh with up to 65,535 corners take 2 bytes each, those of a larger one 4. A Radeon reads indices in lines of 128 bytes, and it reads them again for every model of a crowd. [`Mesh.index_room`](../pkg/scene/indices.blood) therefore starts a mesh on the next line when it would otherwise touch one line more than its size needs. Small meshes share a line, and the gap in front of a mesh is always smaller than the mesh's own indices. A Radeon RX 7900 XTX draws 10.07 million birds of 12 triangles 120 times a second at 1920x1080, when [the card moves them](Player.md#models-that-the-chip-moves). If the same 72 bytes of a bird lie across two lines, it is 7.3 million.
 
 The samples of a smooth pass take more of the card's memory than any other image, and nothing reads them after the pass. `Look.turn` finds the images of a look that a frame needs only before the smooth passes or only after them: the depth of a shadow, the picture of the screen before it is shown, the words over it. `Gpu.lodge` places these in the memory of the samples, each group from its start, so two images share bytes only when their times in the frame are apart. `Recording.take` lets the passes before finish before such an image begins with new contents. An image that does not fit, needs another kind of memory, or belongs to a pass that can rest (`keep`) gets memory of its own. The screen of a game with a look, at 1280x720 on a Radeon RX 7900 XTX, holds 21.6 MiB less this way.
 
