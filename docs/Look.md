@@ -23,6 +23,10 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Blocks and pictures carry the name of the shader's parameter too, so [a mistake](#when-a-look-does-not-fit) is named by it. List the lanes in the order of the parameters, which is the attribute order of Vulkan.
 
+`meanwhile` names another paint that can draw the same things until this one is ready. Such a paint is made when a frame first names it: at once for the first picture, later beside the frames. The late paints of one pass change over together. Both have the same pass, body, streams, `fill` and tests, and the blocks of the other come first in this one.
+
+`uses` has a bit for each [part of the shader that a picture can leave out](Shaders.md#parts-that-a-picture-leaves-out). A frame sets `Frame.uses` before it draws. The first picture, a still and a movie have the paint for exactly these parts at once. When the parts change while a game plays, the whole paint draws the next pictures, and the exact one is made beside them and takes over. Each paint keeps the exact paints of four such sets. A fifth takes the place of the one that has gone undrawn for the longest time, and of none that was drawn in the last four pictures. Until a place is free, the whole paint draws.
+
 `Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
 
 A picture takes memory from the first frame that draws into it. So an effect whose passes keep, and that never draws, costs nothing. The `depths` of a pass are kept only in a frame that draws a paint which reads them.
@@ -259,6 +263,7 @@ A browser without `depth-clip-control` limits the corners all the same and says 
 - A picture with `past: true` is two pictures that take turns. A pass draws into one, and a paint reads the other, which the frame before drew, as `.Past(picture)`. `.Picture(picture)` is the one of this frame, once its pass is done. It has no smaller copies and holds no depths, and its pass does not `keep`.
 - Both are empty at the start and after a new size. Keep a count in the fourth lane: 0 says that nothing was joined yet.
 - `Viewport.joins` tells the scene that this route is drawn, so its frame names the paints of the route.
+- `Viewport.making` is true while a paint is [made beside the frames](#what-a-look-holds). The picture then changes when the paint is ready, though nothing in the scene does. So count many pictures of a view that stands only while it is false.
 - The paints of both have the same number where they are the same, so one frame function can serve both.
 - Stills, movies and [every other picture that is not drawn for a player](Capture.md) take the look's own passes.
 

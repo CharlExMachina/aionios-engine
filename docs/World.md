@@ -72,7 +72,7 @@ world.hour = 19.5
 **Gold and a lamp**, 4 lines more. The ball with `glow` is the bulb you see, and `lamp` is the light that falls on everything around it.
 
 ```blood
-world.glow = 2.0
+world.style.glow = 2.0
 world.draw(GOLD, aion.world.standing([1.5, 0.5, 0.0], 1.0, 0.0, [255, 200, 120, 255]))
 world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110, 255]))
 world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
@@ -93,7 +93,7 @@ stock.tinted_light = true
 **A walk in the fog**, 4 lines.
 
 ```blood
-world.fog = 8.0
+world.style.fog = 8.0
 world.look([0.0, 2.0, 6.0 - t], [0.0, 0.5, -t])
 world.draw(LAWN, aion.world.at([0.0, 0.0, 0.0]))
 world.draw(TOY, aion.world.at([0.0, 0.5, -t]))
@@ -134,20 +134,70 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `hour` | The time of day from 0 to 24. It moves the sun and sets the colours of the sky and the brightness of the picture. At night the moon shines | 10 |
 | `sun` | Where the sun stands: a direction from the scene toward it, of any length, such as `[1.0, 2.0, 0.5]`. The hour still sets its colour, the sky and the brightness. At night the moon stands there | Where the hour puts it |
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
-| `fog` | How thick the air is. 0 is none | 1, a little haze far away |
-| `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
-| `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
-| `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
-| `warmth` | 1 makes the picture warmer, -1 colder | 0 |
-| `vivid` | The strength of the colours. 0 is black and white | 1 |
-| `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). They [cast shadows](#shadows-of-lamps) when the stock says so | No lamp |
+| `anchor(at, size)` | Where something touches the ground, such as a paw, and how wide it is. The ground gets darker there, on every chip and with `contact` off too. Say it in every picture, like `draw`. The 8 nearest to the eye count | None |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
+
+## Style
+
+How the picture looks is one plain value, `world.style`. It says nothing about what happens in the game. Set a part of it, or give the whole value a name and hand it over:
+
+```blood
+world.style.fog = 8.0
+world.style = aion.world.Style { vivid: 1.4, contrast: 1.2 }
+```
+
+Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much of the colour counts. At 0 the hour of the day decides alone, at 255 your colour stands at every hour, and only its brightness still follows the day.
+
+| The light | Says | Without a word |
+| --- | --- | --- |
+| `sunlight` | The colour of a white wall in the sun | Opacity 0 |
+| `shade` | The colour of a white wall in the shade. It and `sunlight` each count by their own opacity | Opacity 0 |
+| `edge` | The colour of a white wall where light turns to shade | Opacity 0 |
+| `steps` | In how many steps light turns to shade, 1 to 8. It shows once `soft` is below 1 | 1 |
+| `soft` | How soft each step is. 0 is a cut, 1 has no steps | 1 |
+| `wrap` | How far the light reaches around a round thing, 0 to 0.6 | 0 |
+| `lift` | How much light even black paint gives back in the shade, 0 to 0.3. Metal keeps its own | 0 |
+| `rim` | A light edge on things that the sun reaches | 0 |
+
+| The air | Says | Without a word |
+| --- | --- | --- |
+| `fog` | How thick the air is. At 1 half of a thing is gone at 580 m, at 10 at 58 m. 0 is none | 1 |
+| `fog_from` | How far you see before the air begins, in metres | 0 |
+| `fog_low`, `fog_high` | The colour of the air near the ground and high up. The sky behind it takes the high colour at the horizon | Opacity 0 |
+| `fog_rise` | The height where the air has its high colour, in metres | 20 |
+
+| The picture | Says | Without a word |
+| --- | --- | --- |
+| `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
+| `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
+| `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
+| `bright` | How bright the whole picture is, 0.05 to 4 | 1 |
+| `warmth` | 1 makes the picture warmer, -1 colder | 0 |
+| `vivid` | The strength of the colours. 0 is black and white | 1 |
+| `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
+| `darks`, `middles`, `brights` | A tint for each part of the picture. It changes the colour and keeps the brightness | Opacity 0 |
+| `corners` | The colour laid over the corners of the picture | A little black |
+
+This is a painted afternoon with lilac shade and a rose horizon:
+
+```blood
+world.style = aion.world.Style {
+    sunlight: [255, 240, 216, 255], shade: [160, 143, 198, 255], lift: 0.05, wrap: 0.3, soft: 0.65, rim: 0.8
+    fog: 3.0, fog_from: 60.0, fog_low: [82, 100, 199, 255], fog_high: [247, 131, 123, 255], fog_rise: 60.0, vivid: 1.1
+}
+```
+
+A word costs chip time only while it says something. The world finds out which words of the light and the air do, and draws with a paint that is made for exactly these. There is nothing to choose or to list. The first picture has its paint at once. While a game plays, the full paint shows every change in the next picture, and the exact one [takes over](Look.md#what-a-look-holds) when it is ready. Both give the same picture.
+
+A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints and the colour of `corners` have a last pass of their own, and with [TAA](#joined-pictures) a join of their own. Both are made in the same way.
+
+[aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
 ## Forms
 
@@ -158,6 +208,7 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | `rough` | 0 is a mirror, 1 is chalk | 0.7 |
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
 | `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
+| `light` | `.World` takes the light of the place. `.Flat` shows the painted colour as it is, without light or shade. `.Own(0.8)` lights it by 0.8 with a light that comes with the camera, so a face stays readable in a dark street, and by 0.2 with the light of the place. Glass always takes the light of the place | `.World` |
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
 
@@ -406,7 +457,7 @@ Light passes [glass](#forms) as if it were not there until the game says one wor
 stock.tinted_light = true
 ```
 
-A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole.
+A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole. The pane colours the `sunlight` of a [style](#style) in the same way, and where it lets little light through, the floor keeps the tone of `shade`.
 
 A game without the word, or without a form that is `glass`, pays nothing for it, and [its page and its program](WebPlayer.md#what-a-page-leaves-out) hold none of it. With the word, one picture of 64 MiB holds the colours, and the panes pass through a second one of 16 MiB on their way into it. The game makes both when the first glass comes near a light, and only the parts of the picture near glass read the colours. The world draws a part of them anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. Of the sun's maps it draws only the places where glass is or was. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
 
@@ -454,7 +505,7 @@ A player who takes [TAA](Game.md#taa) gets one sample a pixel. Each picture is d
 - **Finding the past.** The depth of a pixel and the camera of the last picture say where its surface was. A pixel takes the way of the nearest of the nine around it, so an edge moves with the thing it belongs to. Models that move are drawn once more into a picture of where each point was: models that the game places, posed figures, figures that play a clip and models that the chip moves with the numbers of the last picture. [Holes](#forms) are cut out there too, so what shows through a leaf keeps its own way.
 - **Reading it.** A sharp cubic filter in five reads, [as Jorge Jimenez does](https://advances.realtimerendering.com/s2016/), keeps a picture that is read again and again from getting soft.
 - **Holding it.** Something may have covered the place a picture ago. So the past may leave the mean of the nine pixels by at most 1.25 times their spread, [as Marco Salvi proposes](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf), in a space that keeps brightness apart from colour. The further it had to be pulled, the fewer pictures it counts for.
-- **Mixing.** Each pixel counts its pictures, up to 8 while something moves and 64 while nothing in the picture changes. The newest gets its share. A picture that has 64 stands still to the last bit.
+- **Mixing.** Each pixel counts its pictures, up to 8 while something moves or a word of the [style](#style) does, and until its paint is ready. While nothing in the picture changes it counts up to 64. The newest gets its share. A picture that has 64 stands still to the last bit.
 - **Thinning leaves.** Far away the share of a pixel that a form with holes covers decides in how many pixels it is drawn. The pattern of these pixels changes with each picture, so the join makes an even tone of it.
 
 Two things differ from the talk of 2014. The join comes last, after the shade in corners, the glow, the lens and the tone curve, so a bright point weighs what the eye sees, and no effect spreads a pixel that flickers. And where the nine pixels are nearly alike, most of the colour comes from the new picture, read at the middle of the pixel. That keeps fine patterns sharp while the camera walks, and there is no edge to smooth.
@@ -488,10 +539,11 @@ The words and marks of a game are drawn after the join and never mix with an old
 
 A [movie](Capture.md) can have more pictures than the game has ticks. For a moment between two ticks the world takes what the game said at both, blends it and draws that moment like any other picture. So it finds for the moment itself what is in view, how fine each model is, what casts a shadow and which lamps light which part of the picture. The game says nothing for it. The program that makes movies brings the code along, so a shipped game neither runs nor holds any of it.
 
-The models have no names. The movie lays the two lists of a form side by side and finds what was taken out and what was put in between them: the way that moves all models the least. What is left over is paired with the nearest one, wherever it stands in the list. It does the same for figures, for calls of `move_many` and for lamps.
+The models have no names. The movie lays the two lists of a form side by side and finds what was taken out and what was put in between them: the way that moves all models the least. What is left over is paired with the nearest one, wherever it stands in the list. It does the same for figures, for calls of `move_many`, for lamps and for every `anchor`.
 
 - A model that is only in the first of the two ticks stays where it was until the second. One that is only in the second appears there.
 - A model never moves farther from one tick to the next than half its own width, or than four times its last step. So a car that starts again at the other end of its road does not fly across the picture. A bullet that moves many times its own size in a tick stands still in its first tick and flies from the second on.
+- The numbers and colours of `style` blend too. `steps` and `contact` change on a tick.
 - A picture that falls on a tick is the same as a still of that tick.
 
 ## What it costs
@@ -532,6 +584,28 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 Until a model moves, TAA holds less: 32, 58 and 128 MiB.
 
 What is off costs no time and no memory.
+
+The words of a [style](#style) cost this much, each alone, on the Radeon. The town is seen from above with 110 lamps, and the plain look takes 0.79 ms there. A word at its neutral value costs nothing.
+
+| Word | Graphics time |
+| --- | --- |
+| `shade` at full opacity | 0.011 ms less. Two painted tones take the place of the light of the sky |
+| `shade` and `sunlight`, both at full opacity | 0.034 ms less |
+| `sunlight` | 0.015 ms |
+| `edge` | 0.012 ms |
+| `soft` | 0.013 ms, and as much with `steps` |
+| `wrap` | 0.016 ms. More of each round thing asks for its shadow |
+| `rim` | 0.012 ms |
+| `lift` | 0.009 ms |
+| `fog_low`, `fog_high` | 0.006 ms |
+| `fog_from` | 0.009 ms |
+| `darks`, `middles`, `brights`, `corners` | 0.005 ms together |
+
+0.006 ms of each row but the last is the price of the first word, and the next ones do not pay it again. The painted afternoon above takes 0.012 ms less than the plain look, and a grey one with an `edge`, a hard `soft`, thick fog and a tint 0.022 ms less. The full paint, which draws for a moment after a change, takes 0.058 ms more than the plain look. With [TAA](Game.md#taa) the last touch is worked out for nine pixels in place of one. There a tint or a colour for `corners` takes 0.047 ms, any of `warmth`, `vivid` and `contrast` 0.033 ms, and the two groups together 0.083 ms.
+
+`wrap` costs the most of these words, and a street pays more for it than a view from above. On the Radeon, at 2560 by 1440 with four samples, a picture with `wrap` alone takes 2.0 to 2.3 % more than the plain look when the town is seen from above, by day and at night, and 3.2 % more in a street at night, with 8 lamps as with 32. The painted afternoon as a whole takes 1.4 to 1.8 % less than the plain look.
+
+On an M4 Pro the plain look takes 1.84 ms there. `wrap` adds 0.03 ms, which is 1.5 %, `soft` 0.01 ms and `lift` less than that, and the painted afternoon takes 0.01 ms less than the plain look.
 
 A form with holes costs more than one without, on Apple's chips above all. Such a chip first finds out what each pixel shows and then runs one shader for it. Where a form may have a hole it has to run the shader to know, so leaves behind leaves cost their share. The world therefore draws the models of a form with holes nearest first, and most of what stands behind is left out by its depth.
 
