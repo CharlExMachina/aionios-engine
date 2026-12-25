@@ -45,7 +45,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out for Vulkan and WebGPU |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
-`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on every system. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
+`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on every system. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`. A fragment may write through a `mut` slice as well, for WebGPU.
 
 A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps, and `yard.snow.fall_place.holed_2`, whose `cast_vertex` also hands over where the picture of [a form with holes](World.md#forms) lies. A function that takes numbers also gets `world_2.moved_vertex`, which places the model with the numbers of this picture and with those of the last one, for [joined pictures](World.md#joined-pictures). An error in the function names its own file and line.
 
@@ -103,6 +103,7 @@ It is a constant of the pipeline, so the browser's compiler keeps one of the two
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
 - `break` ends the innermost loop on every target. There is no `continue`.
+- For WebGPU a loop over constant bounds is written out turn by turn, up to 16 turns with the loops inside it. A loop with a `break` of its own stays a loop. Safari 27.2 adds [a counter in memory](https://github.com/WebKit/WebKit/blob/WebKit-7625.2.8.11.9/Source/WebGPU/WGSL/Metal/MetalFunctionWriter.cpp#L3039) to every loop, and Metal then unrolls none. On an M4 Max the lit surfaces of a small scene took about 190 MB of stack for it and three times the work of the chip. So give a loop constant bounds where you can.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
 - One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` does this.
 - Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
@@ -114,7 +115,7 @@ It is a constant of the pipeline, so the browser's compiler keeps one of the two
 | Target | Unit | Resources |
 | --- | --- | --- |
 | Metal | A namespace | The slot is the buffer, texture or sampler index. [`aion.shade.APART`](Metal.md#pictures-that-repeat) before the text keeps the triangles of a draw apart |
-| WebGPU | An entry point, as WGSL | Textures in group 0 at their slots and samplers there from 32 on, uniform blocks in group 1 and slices in group 2, each at its slot. A slice is a read-only storage buffer, which a shader reads at any place. Structs in it lie as in memory, because `[f32; 3]` becomes `array<f32, 3>`. A block is bound with an offset, so one buffer holds the blocks of a whole picture |
+| WebGPU | An entry point, as WGSL | Textures in group 0 at their slots and samplers there from 32 on, uniform blocks in group 1, slices in group 2 and `mut` slices of a fragment in group 3, each at its slot. A slice is a storage buffer, which a shader reads at any place, and only a `mut` one is written. Structs in it lie as in memory, because `[f32; 3]` becomes `array<f32, 3>`. A block is bound with an offset, so one buffer holds the blocks of a whole picture |
 | Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order. A `[simd<f32, 4>]` or `[simd<u32, 4>]` is a storage buffer in set 1 at its slot, which a shader reads at any place |
 
 ## How a build gets them
