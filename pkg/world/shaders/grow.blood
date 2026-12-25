@@ -30,11 +30,16 @@ priv const NARROW: f32 = 2.29
 priv const SHARP: f32 = 0.5
 priv const WIDE: f32 = 1.2
 priv const FEWER: f32 = 0.4
+priv const BRISK: f32 = 0.1
+priv const STIRS: f32 = 2.0
 priv const EVEN: f32 = 0.02
 priv const ROUGH: f32 = 0.08
 priv const FRESH: f32 = 0.6
 priv const GUESSED: f32 = 0.25
 priv const SPAN: f32 = 0.5
+priv const CLOSE: f32 = 3.0
+priv const REACH: f32 = 1.0
+priv const ASLANT: f32 = 0.5
 
 pub fn fine_fragment(
     v: aion.world.light.Spread,
@@ -53,14 +58,15 @@ pub fn fine_fragment(
 fn close(d: simd<f32, 2>, k: f32) -> f32 { (0.0 - k * shade.dot2(d, d)).exp() }
 
 @derive(Copy)
-struct Hold { mean: simd<f32, 4>, vary: simd<f32, 4>, toward: simd<f32, 2> }
+struct Hold { mean: simd<f32, 4>, vary: simd<f32, 4>, toward: simd<f32, 2>, slope: simd<f32, 2> }
 
-fn hold(base: simd<f32, 2>, aside: simd<f32, 2>, small: simd<f32, 2>, fine: shade.Texture) -> Hold {
+fn hold(base: simd<f32, 2>, aside: simd<f32, 2>, span: f32, small: simd<f32, 2>, fine: shade.Texture) -> Hold {
     let near: f32 = -1.0
     let toward = shade.vec2(0.0, 0.0)
     let mean = shade.splat3(0.0)
     let square = shade.splat3(0.0)
     let whole: f32 = 0.0
+    let slope = shade.vec2(0.0, 0.0)
     for k in 0u32..9 {
         let o = AROUND[k]
         let c = fine.read(aion.world.light.texel(base + o, small))
@@ -68,13 +74,14 @@ fn hold(base: simd<f32, 2>, aside: simd<f32, 2>, small: simd<f32, 2>, fine: shad
             near = c.lane(3)
             toward = o
         }
-        let w = close(aside - o, SPAN)
+        let w = close(aside - o, span)
         mean = mean + shade.xyz(c) * w
         square = square + shade.xyz(c) * shade.xyz(c) * w
         whole += w
+        slope = slope + o * c.lane(0)
     }
     mean = mean / whole
-    Hold { mean: shade.with_w(mean, near), vary: shade.with_w((square / whole - mean * mean).max(shade.splat3(0.0)), 0.0), toward }
+    Hold { mean: shade.with_w(mean, near), vary: shade.with_w((square / whole - mean * mean).max(shade.splat3(0.0)), 0.0), toward, slope }
 }
 
 fn beyond(old: simd<f32, 4>, h: Hold, wide: f32) -> f32 {
@@ -93,7 +100,7 @@ pub fn track_fragment(
 ) -> simd<f32, 4> {
     let small = fine.size()
     let at = shade.vec2(position.lane(0).floor(), position.lane(1).floor())
-    let h = hold(at, shade.vec2(0.0, 0.0), small, fine)
+    let h = hold(at, shade.vec2(0.0, 0.0), SPAN, small, fine)
     let near = h.mean.lane(3)
     let spot = at + h.toward + 0.5
     let line = aion.world.light.ray(shade.vec4(spot.lane(0), spot.lane(1), 0.0, 0.0), air) * air.clip.w.lane(2)
@@ -104,13 +111,17 @@ pub fn track_fragment(
         small
     )
     let go = then - spot - shade.xy(past.shift)
+    let stirs: f32 = 0.0
     if past.rule.lane(1) > 0.0 {
         let m = moves.read(aion.world.light.texel(at + h.toward, small))
-        if m.lane(3) > 0.0 && (m.lane(2) - near).abs() < 0.003 * near { go = shade.xy(m) }
+        if m.lane(3) > 0.0 && (m.lane(2) - near).abs() < 0.003 * near {
+            go = shade.xy(m)
+            stirs = STIRS
+        }
     }
     let old = aion.world.past.coded(shade.xyz(before.sample_level(soft, (at + 0.5 + shade.xy(past.shift) + go) / small, 0.0)))
     let edge = ((aion.world.light.highest(shade.xyz(h.vary)) / (h.mean.lane(0).max(0.0) + 0.0005)).sqrt() - EVEN) / (ROUGH - EVEN)
-    shade.vec4(go.lane(0), go.lane(1), beyond(old, h, past.rest.lane(3)).min(1000.0), 1.0 - edge.clamp(0.0, 1.0))
+    shade.vec4(go.lane(0), go.lane(1), beyond(old, h, past.rest.lane(3)).min(1000.0), 1.0 - edge.clamp(0.0, 1.0) + stirs)
 }
 
 pub fn grow_fragment(
@@ -155,16 +166,23 @@ pub fn grow_fragment(
     let was = aion.world.past.kept(before, soft, back, size, SHARP)
     let old = aion.world.past.coded(shade.xyz(was))
     let count = was.lane(3)
-    if track.lane(2) > 1.0 {
-        let h = hold(base, aside, small, fine)
-        let far = beyond(old, h, past.rest.lane(3) * (1.0 + (WIDE - 1.0) * (count / (most * FEWER)).min(1.0)))
+    let stirs = track.lane(3) >= STIRS
+    if stirs || track.lane(2) > 1.0 {
+        let h = hold(base, aside, if stirs { CLOSE } else { SPAN }, small, fine)
+        let far = beyond(old, h, past.rest.lane(3) * (if stirs { 1.0 } else { 1.0 + (WIDE - 1.0) * (count / (most * FEWER)).min(1.0) }))
         if far > 1.0 {
             old = shade.xyz(h.mean) + (old - shade.xyz(h.mean)) / far.sqrt()
             count = count / far
         }
+        if stirs {
+            let along = shade.vec2(0.0 - h.slope.lane(1), h.slope.lane(0)) * (REACH / (shade.dot2(h.slope, h.slope) + 0.000000000001).sqrt())
+            let both = (shade.xyz(fine.sample_level(soft, (q + along) / small, 0.0)) + shade.xyz(fine.sample_level(soft, (q - along) / small, 0.0))) * 0.5
+            guess = shade.mix(guess, both, ASLANT)
+            sum = shade.mix(sum, both * weight, ASLANT)
+        }
     }
-    count = count.min(most * FEWER).max(0.0)
-    let even = track.lane(3)
+    count = count.min(most * (if stirs { BRISK } else { FEWER })).max(0.0)
+    let even = if stirs { track.lane(3) - STIRS } else { track.lane(3) }
     let here = shade.mix(sum / weight, guess, even.max(1.0 - count).clamp(0.0, 1.0))
     shade.with_w(aion.world.past.rounded(aion.world.past.plain(shade.mix(old, here, (weight / (count + weight)).max(FRESH * even)))), count + weight)
 }
