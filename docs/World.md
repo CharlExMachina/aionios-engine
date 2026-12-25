@@ -500,19 +500,19 @@ The first number of each pair is the FLIP of the whole picture at 3840 by 2160, 
 
 | | TAA | 77 % | 67 % | Stretched |
 | --- | --- | --- | --- | --- |
-| Nothing moves, after 160 pictures | 0.0076, 0.0166 | 0.0090, 0.0154 | 0.0092, 0.0162 | 0.0162, 0.0614 |
-| The same in a street | 0.0177, 0.0284 | 0.0181, 0.0280 | 0.0183, 0.0286 | 0.0197, 0.0519 |
-| The camera stands, people and birds move | 0.0126, 0.0441 | 0.0142, 0.0428 | 0.0146, 0.0447 | 0.0205, 0.0874 |
-| The camera walks | 0.0141, 0.0544 | 0.0161, 0.0584 | 0.0168, 0.0627 | 0.0221, 0.0969 |
-| The camera walks in a street | 0.0208, 0.0644 | 0.0219, 0.0720 | 0.0224, 0.0777 | 0.0235, 0.0955 |
-| The camera walks at night | 0.0119, 0.0398 | 0.0125, 0.0473 | 0.0125, 0.0516 | 0.0127, 0.0550 |
-| The camera walks among leaves | 0.0779, 0.1219 | 0.0785, 0.1243 | 0.0795, 0.1311 | 0.0821, 0.1525 |
+| Nothing moves, after 160 pictures | 0.0076, 0.0166 | 0.0083, 0.0154 | 0.0085, 0.0162 | 0.0162, 0.0614 |
+| The same in a street | 0.0177, 0.0284 | 0.0180, 0.0279 | 0.0182, 0.0286 | 0.0197, 0.0519 |
+| The camera stands, people and birds move | 0.0126, 0.0441 | 0.0142, 0.0424 | 0.0146, 0.0444 | 0.0205, 0.0874 |
+| The camera walks | 0.0141, 0.0544 | 0.0160, 0.0582 | 0.0168, 0.0625 | 0.0221, 0.0969 |
+| The camera walks in a street | 0.0208, 0.0644 | 0.0219, 0.0717 | 0.0223, 0.0775 | 0.0235, 0.0955 |
+| The camera walks at night | 0.0119, 0.0398 | 0.0125, 0.0472 | 0.0125, 0.0515 | 0.0127, 0.0550 |
+| The camera walks among leaves | 0.0779, 0.1219 | 0.0784, 0.1239 | 0.0794, 0.1308 | 0.0821, 0.1525 |
 
-Flicker is how much the error changes from one picture to the next, in codes of 255. While the camera stands and people move it is 0.94 at 67 % and 1.36 with TAA. While it walks it is 2.21 against 1.91, and in the stretched picture 2.81.
+Flicker is how much the error changes from one picture to the next, in codes of 255. While the camera stands and people move it is 0.95 at 67 % and 1.36 with TAA. While it walks it is 2.21 against 1.91, and in the stretched picture 2.81.
 
 What stays rougher than with TAA while the camera moves is what is thinner than a pixel of the small picture, such as the wires of a fence, and the rim of what a leaf or a blade has just uncovered.
 
-On a lawn where nothing moves, 67 % is further from the true picture: 0.0315 and 0.0480, against 0.0255 and 0.0398 with TAA. Most of that is the grid of the blur, which lies in the same place of the screen with TAA and in the true picture. Beside a true picture drawn with 256 such grids it is 0.0328 and 0.0475 against 0.0342 and 0.0483.
+On a lawn where nothing moves, 67 % is further from the true picture: 0.0309 and 0.0479, against 0.0255 and 0.0398 with TAA. Most of that is the grid of the blur, which lies in the same place of the screen with TAA and in the true picture. Beside a true picture drawn with 256 such grids it is 0.0323 and 0.0474 against 0.0342 and 0.0483.
 
 There is no share below 67 %. At 2160 rows a moving picture at 50 % beats one at 67 % that the screen stretches in the open town and under a lintel. In a street, at night, on a lawn and among leaves it flickers more, and in a room and at night its edges are further from the true ones.
 
@@ -558,15 +558,15 @@ Until a model moves, TAA holds less: 48, 86 and 191 MiB. On an M4 Pro at full cl
 | | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
 | --- | --- | --- | --- |
 | Off | 0.31 and 0.31 ms | 0.50 and 0.48 ms | 1.00 and 0.96 ms |
-| TAA | 0.41 and 0.40 ms, 73 MiB | 0.65 and 0.63 ms, 130 MiB | 1.47 and 1.44 ms, 288 MiB |
-| 77 % | 0.36 and 0.36 ms, 57 MiB | 0.54 and 0.55 ms, 104 MiB | 1.16 and 1.15 ms, 228 MiB |
-| 67 % | 0.33 and 0.32 ms, 45 MiB | 0.48 and 0.48 ms, 81 MiB | 0.94 and 0.94 ms, 178 MiB |
+| TAA | 0.40 and 0.40 ms, 73 MiB | 0.64 and 0.63 ms, 130 MiB | 1.48 and 1.44 ms, 288 MiB |
+| 77 % | 0.36 and 0.35 ms, 57 MiB | 0.54 and 0.54 ms, 104 MiB | 1.17 and 1.14 ms, 228 MiB |
+| 67 % | 0.33 and 0.31 ms, 45 MiB | 0.48 and 0.48 ms, 81 MiB | 0.95 and 0.93 ms, 178 MiB |
 
 The memory is what comes to that of Off. The higher the screen, the more there is to win: at 2160 rows a picture at 67 % is done 36 % sooner than one with TAA at the full size, at 1440 rows 25 %.
 
-**At 1080 rows 67 % gains nothing on a chip as fast as this one.** The picture takes as long as one that is drawn whole without smoothing, and 0.08 ms less than one with TAA, which looks better. On such a chip `.Quality` is for screens of more rows.
+**At 1080 rows 67 % gains nothing on a chip as fast as this one.** The picture takes as long as one that is drawn whole without smoothing, and 0.07 ms less than one with TAA, which looks better. On such a chip `.Quality` is for screens of more rows.
 
-The reason is that the join has a price of its own, and it grows with the screen. At 2160 rows it is 0.30 ms more than TAA takes on the same small picture, and 0.44 ms more than the small picture alone. Where leaves fill the screen it is 0.32 ms more than TAA.
+The reason is that the join has a price of its own, and it grows with the screen. At 2160 rows it is 0.31 ms more than TAA takes on the same small picture, and 0.45 ms more than the small picture alone. Where leaves fill the screen it is 0.33 ms more than TAA.
 
 What is off costs no time and no memory.
 
