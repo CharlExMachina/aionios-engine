@@ -28,9 +28,11 @@ Put every model that stands still and appears once into one tree. In Sponza that
 
 `mark` is a number of the caller's own that the shader finds beside the stand, such as which form it is. It has 31 bits. The colour of the place lies in the lane after it.
 
-Once a chip holds the lists, `wood.hollow()` keeps only what a yard needs, 48 bytes a tree. A yard without stands is right too, and every ray leaves it.
+Once a chip holds the lists, `wood.hollow()` keeps only what a yard needs, 17 KB a tree at most. A yard without stands is right too, and every ray leaves it.
 
-When a model moves, build the yard again and leave the trees alone. 393 stands took 0.12 ms on one core of an M4 Pro.
+A form that reaches across a whole town would make every ray walk its tree, wherever the ray goes. So the yard opens large trees: it takes the boxes inside them in place of the box around them, the largest first, up to 1,024 boxes more than there are stands. The answers keep every bit. In a town of 120 forms that each reach across it, with 2.5 million triangles, one core of an M4 Pro then follows 1.8 times as many scattered rays a second and 2.1 times as many toward the sun. A yard with a single stand is left as it is.
+
+When a model moves, build the yard again and leave the trees alone. That took 0.45 ms on the same core for this town, and 0.5 ms for 393 stands.
 
 ## Asking
 
@@ -74,10 +76,10 @@ Measured on an M4 Pro. Sponza has 262,267 triangles.
 | | Sponza | A street of 6,836 triangles |
 | --- | --- | --- |
 | Trees and yard | 7.6 MiB, 30.5 bytes a triangle | 0.19 MiB, 29.6 bytes a triangle |
-| Building, one core | 60 ms | 1.3 ms |
-| Rays from the eye, one core | 1.9 million a second | 3.6 million a second |
-| Scattered rays, one core | 1.4 million a second | 3.0 million a second |
-| Any hit toward the sun, one core | 2.9 million a second | 4.4 million a second |
+| Building, one core | 54 ms | 1.1 ms |
+| Rays from the eye, one core | 2.4 million a second | 5.0 million a second |
+| Scattered rays, one core | 1.7 million a second | 3.8 million a second |
+| Any hit toward the sun, one core | 3.5 million a second | 5.7 million a second |
 
 Measured on a PC, in million rays a second. The hall is one of 223,368 triangles, nearly all in one tree. The town has 10,021 stands of 24 forms and 6.8 million triangles. Both pictures ask 1920 by 1080 rays.
 
@@ -99,7 +101,7 @@ A node takes four rows. The first three hold the lower and upper bounds of its f
 
 A block takes two rows. It holds two triangles that share an edge, or one alone. Each of its four corners has 21 bits for each axis on the grid of the tree, so a tree 30 metres wide places a corner to 0.015 mm. The last four bits say how the two triangles were turned.
 
-The yard begins with four rows that say how the world becomes its grid and where the walk starts. With a single stand that is the stand itself. The nodes over the stands follow, then the stands. A stand takes four rows: three that turn a place in the world into one on the grid of its tree, and one that names the first node, the stand and whether it is open.
+The yard begins with four rows that say how the world becomes its grid and where the walk starts. With a single stand that is the stand itself. The nodes over the stands follow, then the stands. A stand takes four rows: three that turn a place in the world into one on the grid of its tree, and one that names the first node, the stand and whether it is open. An opened stand takes four rows for each box that it was opened into, and they differ in the first node alone.
 
 The walk keeps up to 96 children for later. The builder never makes a tree or a yard that needs more, whatever the shape of the forms.
 
