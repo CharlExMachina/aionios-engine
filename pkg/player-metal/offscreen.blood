@@ -7,6 +7,7 @@ pub linear struct Offscreen {
     priv resources: SceneResources
     priv readback: aion.metal.Readback
     priv join: aion.metal.RenderPipeline
+    priv sealed: Vec<Sealed>
     priv smoother: Vec<Smoother>
 }
 
@@ -21,6 +22,17 @@ fn joining(gpu: aion.metal.Gpu) -> aion.metal.RenderPipeline needs { aion.metal.
         blend: .Some(.Premultiplied)
         streams: []
     })?
+}
+
+linear struct Sealed {
+    pass: aion.metal.PresentPass
+    picture: aion.metal.Texture
+}
+
+fn Sealed.release(move sealed: Sealed) needs { aion.metal.Live } {
+    let Sealed { pass, picture } = sealed
+    pass.release()
+    picture.release()
 }
 
 pub fn Offscreen.new(
@@ -61,7 +73,15 @@ fn easel(
         let smoother: Vec<Smoother> = Vec.new_linear()
         errdefer smoother.drain_with() { move each => each.release() }
         if edges == .Fxaa { smoother.push_linear(Smoother.new(mut gpu, (width, height), .Rgba16Float, true)?) }
-        Offscreen { join: joining(gpu)?, gpu, pipelines, canvas, resources, readback, smoother }
+        let sealed: Vec<Sealed> = Vec.new_linear()
+        errdefer sealed.drain_with() { move each => each.release() }
+        if assets.ink {
+            resources.nib(gpu, .Rgba16Float)?
+            let pass = gpu.present_pass(.Rgba16Float, .Clamped, .Premultiplied)?
+            errdefer pass.release()
+            sealed.push_linear(Sealed { picture: gpu.texture(aion.metal.Shape { width, height, format: .Rgba16Float })?, pass })
+        }
+        Offscreen { join: joining(gpu)?, gpu, pipelines, canvas, resources, readback, smoother, sealed }
     } catch {
         aion.metal.Error { text } => fail aion.scene.Error { reason: text },
         _ => ?,
@@ -84,7 +104,9 @@ fn Offscreen.render(
     frame: aion.scene.Frame,
     mut light: [u8],
 ) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error, aion.scene.Error } {
-    stage.resources.write(mut stage.gpu, frame)?
+    stage.resources.write(mut stage.gpu, frame, stage.canvas.size)?
+    let inks = !frame.ink.is_blank() && !stage.sealed.is_empty()
+    if inks { stage.sealed[0].pass.configure(mut stage.gpu, if frame.ink.bright { .Light } else { .Clamped }, .Premultiplied)? }
     let encoder = stage.gpu.encoder()?
     {
         errdefer stage.gpu.discard(encoder)
@@ -100,14 +122,23 @@ fn Offscreen.render(
                 pass.draw(3, 1)?
             }?
         }
-        encoder.read(stage.canvas.light(), stage.readback)?
+        if inks {
+            let picture = stage.sealed[0].picture
+            stage.sealed[0].pass.draw_under(mut encoder, picture, stage.canvas.light(), .None, .None) { mut pass =>
+                stage.resources.stock.scribe(mut pass, frame.ink, .Rgba16Float)?
+            }?
+            encoder.read(picture, stage.readback)?
+        } else {
+            encoder.read(stage.canvas.light(), stage.readback)?
+        }
     }
     stage.gpu.wait(stage.gpu.submit(encoder)?)?
     stage.readback.take(mut stage.gpu, mut light)?
 }
 
 pub fn Offscreen.release(move stage: Offscreen) needs { aion.metal.Live } {
-    let Offscreen { gpu, pipelines, canvas, resources, readback, join, smoother } = stage
+    let Offscreen { gpu, pipelines, canvas, resources, readback, join, smoother, sealed } = stage
+    sealed.drain_with() { move each => each.release() }
     smoother.drain_with() { move each => each.release() }
     join.release()
     readback.release()
