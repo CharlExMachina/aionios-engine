@@ -436,7 +436,7 @@ impl aion.ui.Screen<Art, Order> for View {
 }
 ```
 
-Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` looks for `aion.ui.Screen<` in the sources of the game.
+Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` asks the compiler whether a package of the game implements `Screen`. The compiler works on that answer while the build reads the shaders. However the name is written, it counts, and a comment or a text that holds it does not.
 
 `Order` is the command type of the game, the same that its bindings push.
 
