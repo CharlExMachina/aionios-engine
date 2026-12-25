@@ -464,7 +464,7 @@ What stays rougher than with TAA while the camera moves is what is thinner than 
 
 On a lawn where nothing moves, 67 % is further from the true picture: 0.0297 and 0.0417, against 0.0240 and 0.0336 with TAA. Most of that is the grid of the blur, which lies in the same place of the screen with TAA and in the true picture. Beside a true picture drawn with 256 such grids it is 0.0306 and 0.0416 against 0.0329 and 0.0418.
 
-There is no share below 67 %. At 50 % a picture that moves flickers more in a street, at night, on a lawn and among leaves than one at 67 % that the screen stretches, and it is hardly closer to the true one or further from it.
+There is no share below 67 %. At 2160 rows a moving picture at 50 % beats one at 67 % that the screen stretches in the open town and under a lintel. In a street, at night, on a lawn and among leaves it flickers more, and in a room and at night its edges are further from the true ones.
 
 ## What it costs
 
