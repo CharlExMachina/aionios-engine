@@ -477,19 +477,19 @@ A game pays for the effects that it shows and for no others. Each row says how t
 
 | Effect | Leave it out with | M4 Max | Radeon RX 7900 XTX | What stays |
 | --- | --- | --- | --- | --- |
-| Shadows of the sun | `style.shadows = false` | | 0.16 ms, 52 MiB | The sun lights everything that faces it. `contact` still darkens corners |
+| Shadows of the sun | `style.shadows = false` | 0.43 ms on an M4 Pro | 0.16 ms, 52 MiB | The sun lights everything that faces it. `contact` still darkens corners |
 | Shadows of what moves | No model that moves | 0.06 ms | 0.04 ms, 18 MiB | The shadows of what stands. The row above holds these too |
 | Shade in corners | `style.contact = false` | 0.11 ms | 0.10 ms, 25 MiB | The spots of `anchor` |
-| Shine and the mirrored sky | `Stuff { rough: 1.0 }` on every kind of a form | | 0.08 ms | A faint, even sheen, as on chalk |
+| Shine and the mirrored sky | `Stuff { rough: 1.0 }` on every kind of a form | 0.08 ms on an M4 Pro | 0.08 ms | A faint, even sheen, as on chalk |
 | Lamps | No `lamp` | 0.07 ms | 0.07 ms for 110 of them | The sun and the sky |
 | `glow` | `style.glow = 0.0` | 0.09 ms | 0.03 ms, 5 MiB | Bright things end at their edge |
 | `blur` | `style.blur = 0.0`, as it is without a word | 0.21 ms | 0.08 ms, 15 MiB | All is sharp |
-| Haze | `style.fog = 0.0` | | 0.01 ms | Clear air as far as the eye reaches |
+| Haze | `style.fog = 0.0` | 0.04 ms on an M4 Pro | 0.01 ms | Clear air as far as the eye reaches |
 | [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
-| The light of the sky | `style.shade` and `style.sunlight` at full opacity | | 0.03 ms | Two painted tones |
+| The light of the sky | `style.shade` and `style.sunlight` at full opacity | 0.07 ms on an M4 Pro | 0.03 ms | Two painted tones |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 
-The numbers of the Radeon are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.78 ms, with TAA 0.36 ms instead of 0.74 ms, and the game holds 240 MiB of the card's memory instead of 322 MiB.
+The numbers of the Radeon are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.78 ms, with TAA 0.36 ms instead of 0.74 ms, and the game holds 240 MiB of the card's memory instead of 322 MiB. An M4 Pro, which takes about 2.2 times as long as an M4 Max, needs 0.69 ms instead of 1.84 ms, and with TAA 1.62 ms instead of 2.80 ms.
 
 A part that is left out is not in the paint at all. A game that leaves one out from its first picture draws with the full paint for a moment, so it does not start later, and the [exact one](Look.md#what-a-look-holds) takes over. The sky behind everything has no word of its own. It is drawn last and only where nothing stands in front of it.
 
@@ -510,6 +510,8 @@ The words of a [style](#style) cost this much, each alone, on the Radeon. The to
 | `darks`, `middles`, `brights`, `corners` | 0.005 ms together |
 
 0.006 ms of each row but the last is the price of the first word, and the next ones do not pay it again. The painted afternoon above takes 0.013 ms less than the plain look, and a grey one with an `edge`, a hard `soft`, thick fog and a tint 0.022 ms less. The full paint, which draws for a moment after a change, takes 0.058 ms more than the plain look. With [TAA](Game.md#taa) the last touch is worked out for nine pixels in place of one. There a tint or a colour for `corners` takes 0.047 ms, any of `warmth`, `vivid` and `contrast` 0.033 ms, and the two groups together 0.083 ms.
+
+On an M4 Pro the plain look takes 1.84 ms there. `wrap` adds 0.03 ms, `soft` 0.01 ms and `lift` less than that, and the painted afternoon takes 0.01 ms less than the plain look.
 
 A form with holes costs more than one without, on Apple's chips above all. Such a chip first finds out what each pixel shows and then runs one shader for it. Where a form may have a hole it has to run the shader to know, so leaves behind leaves cost their share. The world therefore draws the models of a form with holes nearest first, and most of what stands behind is left out by its depth.
 
