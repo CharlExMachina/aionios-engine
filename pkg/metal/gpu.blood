@@ -23,7 +23,8 @@ linear struct Painter {
 
 pub linear struct Gpu {
     priv device: aion.objc.Retained<MTLDevice>
-    priv queue: aion.objc.Retained<MTL4CommandQueue>
+    priv line: aion.objc.Retained<Line>
+    priv queue: aion.objc.Ref<MTL4CommandQueue>
     priv compiler: aion.objc.Retained<MTL4Compiler>
     priv home: Home
     priv idle: Vec<Recorder>
@@ -64,18 +65,23 @@ fn Gpu.on(
 ) -> Gpu needs { Live } fails { Error } {
     let raw = device.borrow()
     errdefer device.release()
-    let .Some(queue) = Mtl.new_queue(raw) else { fail Error { text: "no Metal command queue" } }
-    errdefer queue.release()
-    let home = Home.new(raw, queue.borrow())?
-    errdefer home.release()
     let compiler = compiler_of(raw)?
+    errdefer compiler.release()
+    let first = Recorder.new(raw)?
+    errdefer first.release()
+    let set = residency(raw)?
+    errdefer set.release()
+    let line = line_to(raw)?
+    let queue = commands_of(line.borrow())
+    let home = Home.new(raw, queue, set)
     let info = aion.objc.pooled() { Info { name: text(Mtl.device_name(raw)) } }
     Gpu {
         device
+        line
         queue
         compiler
         home
-        idle: []
+        idle: [first]
         id: std.sync.next_unique_id()
         info
         limit: Mtl.buffer_limit(raw)
@@ -90,8 +96,8 @@ fn Gpu.on(
 }
 
 pub fn Gpu.close(move gpu: Gpu) needs { Live } {
-    let Gpu { device, queue, compiler, home, idle, live, painters, filling, .. } = gpu
-    filling.drain_with() { move encoder => encoder.abandon() }
+    let Gpu { device, line, compiler, home, idle, live, painters, filling, .. } = gpu
+    filling.drain_with() { move encoder => idle.push(encoder.abandon()) }
     painters.drain_with() { move painter =>
         let Painter { pipeline, .. } = painter
         pipeline.release()
@@ -99,13 +105,13 @@ pub fn Gpu.close(move gpu: Gpu) needs { Live } {
     for work in live {
         if work.recorder is .Some(recorder) {
             recorder.wait()
-            recorder.release()
+            idle.push(recorder)
         }
     }
-    for recorder in idle { recorder.release() }
     home.release()
+    hang_up(line, mut idle[0])
+    for recorder in idle { recorder.release() }
     compiler.release()
-    queue.release()
     device.release()
 }
 
@@ -148,7 +154,7 @@ pub fn Gpu.encoder(mut gpu: Gpu) -> Encoder needs { Live } fails { Error } {
 
 pub fn Gpu.submit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } fails { Error } {
     if encoder.owner != gpu.id {
-        encoder.abandon()
+        encoder.abandon().release()
         fail foreign()
     }
     gpu.commit(encoder)
@@ -184,15 +190,14 @@ fn Gpu.fill(
 fn Gpu.send(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
     let Encoder { recorder, serial, .. } = encoder
     gpu.home.settle(serial)
-    recorder.commit(gpu.queue.borrow())
+    recorder.commit(gpu.queue)
     if gpu.place_of(serial) is .Some(at) { gpu.live[at].recorder = .Some(recorder) }
     Ticket { owner: gpu.id, serial }
 }
 
 pub fn Gpu.discard(mut gpu: Gpu, move encoder: Encoder) needs { Live } {
-    let Encoder { recorder, serial, .. } = encoder
-    Mtl.end(recorder.commands)
-    gpu.idle.push(recorder)
+    let serial = encoder.serial
+    gpu.idle.push(encoder.abandon())
     gpu.live.retain() { work => work.serial != serial }
     gpu.record_failure(serial, "the work was discarded before it was submitted")
 }

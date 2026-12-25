@@ -2,7 +2,7 @@
 
 [aion.audio](../pkg/audio/sound.blood) plays, stops, fades and groups the sounds of a game, with one line each. A sound is a file or a run of tones. The same mixer runs on macOS, on Linux and in the browser, and it is written in Blood alone. The whole mix never gets louder than a ceiling that the game sets.
 
-A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 149 kB in the browser when it lists the package, 62 kB of it on the way with gzip, and its Mac program grows by 132 kB.
+A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 155 kB in the browser when it lists the package, 63 kB of it on the way with gzip, and its Mac program grows by 149 kB.
 
 ## Play a sound
 
@@ -37,6 +37,7 @@ impl aion.player.Presenter<Art, World, Hit, Keys> for View {
 | `.pitched(1.2)` | Sets the pitch and the speed together, 0.125 to 8 |
 | `.loops()` | Begins again without a gap at the end. Tones do not loop |
 | `.on(aion.audio.MUSIC)` | Puts the sound into a group. Without the word it is in `EFFECTS` |
+| `.at([x, y, z])` | Lets it come from [a place](#sound-at-a-place) in the world |
 
 | Word of `Sound` | Does |
 | --- | --- |
@@ -56,6 +57,145 @@ A sound that follows the play is a loop whose volume and pitch the game sets aga
 
 A word about a voice that has ended does nothing. A number that is not finite counts as silence for a volume and as 1 for a pitch. A volume or a pitch outside of its range takes the nearest value inside.
 
+## Sound at a place
+
+One word more gives a sound a place in the world, in the same lengths as the forms:
+
+```blood
+let bell = p.sound.play(aion.audio.file("bell.flac").at(tower))
+```
+
+It then comes from that side, above or below, and gets quieter with the distance. A sound that comes nearer sounds higher, and one that leaves sounds lower. A stereo file becomes one sound, its two sides mixed.
+
+The ear is the camera of [the world](World.md), and follows it without a word from the game. A game without a world, or one that wants the ear elsewhere, such as at the head of its hero, says `hears` once or in every tick. From then on the ear is the game's until the scene ends.
+
+| Word after `.at` | Does | Without it |
+| --- | --- | --- |
+| `.near(8.0)` | Keeps the full volume up to this distance in metres. From there on twice the distance halves it | 1 m |
+| `.falls(fall)` | Chooses another law of distance, as an `aion.scene.Fall`: `Inverse`, `Linear` or `Exponential` | `Inverse` with `steep` 1 |
+| `.wide(3.0)` | Gives it a size in metres, so a waterfall does not sit in one point | A point, which [closer than 2 m](#how-close-it-comes) is 10 cm wide |
+| `.aimed(beam)` | Makes it loud on one side only, as a horn is. An `aion.audio.Beam` has a direction, two angles and the volume behind | Alike all round |
+
+| Word of `Sound` | Does |
+| --- | --- |
+| `place(voice, to)` | Moves it. Said in each tick, the sound glides from one place to the next |
+| `aim(voice, toward)` | Turns its beam |
+| `hears(ear)` | Puts the ear at an `aion.audio.Ear`: a place, where it looks, what is up, and how long a metre is |
+| `through(aion.scene.Through)` | Says what the player listens with. Without it the device says so, see [below](#headphones-and-speakers) |
+
+`near` is the word to set first. A camera often stands ten metres from what it shows, and a sound with the usual 1 m is then 20 dB quieter than the same sound without a place.
+
+A step of more than 343 metres a second is a jump, and the sound is then simply there. `doppler` in [the settings](#settings) says how strongly a movement bends the pitch. 0 turns it off.
+
+### What it is built from
+
+- **Ears.** The way a head and its ears change a sound was measured by the University of York for its [SADIE II](https://www.york.ac.uk/sadie-project/database.html) set, licensed under Apache 2.0. The engine holds 441 of the 8,802 directions of its head D1, a Neumann KU 100, closer together where a head changes a sound most. [Its notice](../pkg/audio-around/README.md) has the licence and the changes, and the packager puts the [licence and the credit to the university](../pkg/audio-around/LICENSE.txt) into every game that says `.at`, as `SADIE-II-LICENSE.txt`. Between the directions the engine mixes the three nearest. Three things of the measurement are kept: how strong each ear hears each pitch, how strong the two ears are against each other, and how much sooner one hears it. Each ear is the shortest filter with its measured strength, a minimum phase, and the time stands beside it and is mixed on its own. So two neighbours never cancel each other. The price is that the phase inside one ear is not the measured one.
+- **Distance and beams.** The laws of the [Web Audio API](https://webaudio.github.io/web-audio-api/#Spatialization), `inverse`, `linear` and `exponential` and its two cones.
+- **Speed.** The pitch is f (c − l) / (c − s), as in OpenAL 1.1, with c = 343.3 m/s, l for the speed of the ear and s for that of the sound along the line between them.
+- **Speakers.** The panner of [ITU-R BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127), section 6.1, for the layouts 0+2+0, 0+5+0, 0+7+0 and 4+7+0 of BS.2051.
+
+A game that never says `.at` holds none of this, neither in its page nor in its program. The packager looks whether anything calls the word. In a game that does, the ears and their code add 283 kB to a page, 227 kB of it on the way with gzip, and 279 kB to a Mac program. A sound without a place has the same samples there to the last bit.
+
+### Headphones and speakers
+
+Two ears need two different mixes. With headphones each ear gets what it would hear. Through speakers the room and the listener's own head do that, so the sound goes to the speakers that stand around its direction.
+
+| `Through` | Places are made for |
+| --- | --- |
+| `Device` | What the device says it is |
+| `Headphones` | Headphones |
+| `Stereo` | Two speakers, 30 degrees to each side |
+| `Surround51` | Three in front, two at 110 degrees |
+| `Surround71` | Three in front, two at 90 and two at 135 degrees |
+| `Surround714` | The same and four above, 30 degrees up |
+
+| | What it says | Without an answer |
+| --- | --- | --- |
+| macOS | Whether it is worn, stands in the room or is a screen's, and which speakers it has. The player asks again when another device takes over | Headphones |
+| Linux | Nothing. ALSA's `default` device takes what the sound server is given, and names neither | Headphones. With a choice of speakers the player takes the widest layout up to it for which the device names each channel, and stereo when it names none |
+| Browser | How many channels it takes. The Web Audio API names speakers only up to 5.1, so a page goes no further | Headphones with two channels, 5.1 with six or more |
+
+`Report` in [aion.player.audio](../pkg/player-audio/speakers.blood) tells what the player uses, in `through`, and what the device said, in `worn`. When a game asks for speakers that are not there, the player prints it once and takes the nearest layout that is. A menu of a game can offer the choice, and hands it on with `through`.
+
+PipeWire 1.6.12 names the channels of 5.1 and 7.1, but none of 7.1.4. So on Linux a game that asks for 7.1.4 plays through 7.1. The sound server mixes the channels down to the speakers of the output, also when another output takes over during play. The player does not learn which speakers that output has.
+
+Sounds without a place, such as music, stay in the two speakers in front. The channel for the lowest tones stays silent, as BS.2127 has it for sounds with a place. The four speakers above 5.1 and 7.1 are missing, so there a sound from above comes from around.
+
+### How close it comes
+
+Each row was measured on what the mixer writes, against a text or a program that is not the engine's.
+
+| What | Against | Result |
+| --- | --- | --- |
+| The 441 directions that the engine holds | The set as it was published | Level within 0.082 dB at every 47 Hz from 100 Hz to 16 kHz, and within 0.011 dB in thirds of an octave. Read finer, gaps that lie 75 dB under the loudest pitch differ by up to 4.5 dB. Above 18 kHz the engine is quieter, by 1 to 9 dB in the third of an octave at 20 kHz. What is not the sound stays 70.7 dB below it |
+| 8,361 directions between them, time between the ears, as the peak of their cross-correlation up to 1,500 Hz | The same | 1.2 µs in the middle, 6.2 µs at 95 % and 13.0 µs at most, 48 degrees to the right and 18 down |
+| The same, for the pitches in a third of an octave alone | The same | At 250 Hz 20 µs in the middle, 55 at 95 % and 88 at most, at 500 Hz 10, 27 and 44, at 1 kHz 6, 19 and 34 |
+| The same, level between the ears | The same | 0.15 dB, 0.59 dB and 1.53 dB at most, 26 degrees to the right and 75 down |
+| The same, level of one ear in a third of an octave | The same | At 1 kHz 0.1 dB in the middle and 0.8 at 95 %, at 5 kHz 0.2 and 1.0, at 16 kHz 0.4 and 2.1. At most 7.0 dB, at 16 kHz in the right ear with the sound 102 degrees to the left and 25 up |
+| Distance from 2.5 m on and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
+| The same, 636 cases | The panner of Chrome 159 | 0.0002 dB at most |
+| Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear, and there 0.9 with 90 |
+| Speakers, 1,764 directions in each of the four layouts | The [reference program](https://github.com/ebu/ebu_adm_renderer) of the EBU for BS.2127 | The same gains to six digits, and all speakers at the same sample |
+| Speakers on Linux, a noise that goes around the listener in 24 s, in stereo, 5.1 and 7.1 | The same rule, worked out beside it for the speakers in the table above | The share of each channel within 0.009, read from an output of PipeWire that leads nowhere |
+
+A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole number of samples. What lies beside the tone is then only 4 dB under it with 90 ticks a second, 5 dB with 144 and 12 dB with 165. Up to 100 m/s it is at least 42 dB under it, and with 60 or 120 ticks at least 53 dB at every speed.
+
+The largest errors sit in the ear that is turned away. The worst one is at a pitch that this ear hears 18 dB quieter than its loudest.
+
+The engine holds 441 directions because twice as many would take twice the room in a page, and the time between the ears, taken over all pitches up to 1,500 Hz, is already closer than a listener tells in 95 of 100 directions.
+
+| Directions | Size | Time between the ears, off by, middle, 95 % and most | Level between the ears, the same |
+| --- | --- | --- | --- |
+| **441**, as 8 degrees | 206 kB | 1.2, 6.2 and 13.0 µs | 0.15, 0.59 and 1.53 dB |
+| 621, as 6 degrees | 290 kB | 0.9, 4.0 and 11.3 µs | 0.12, 0.43 and 1.00 dB |
+| 863, as 5 degrees | 402 kB | 0.6, 2.3 and 7.4 µs | 0.09, 0.31 and 0.83 dB |
+
+With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears as a whole is off by less than that. A single low tone can be off by more, because each ear is a minimum phase: around 500 Hz 15 of 100 directions are off by more than 20 µs, around 1 kHz 5 of 100. More directions do not cure that, for the 441 that the engine holds are off as much. All this holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
+
+A point closer than 2 m counts as 10 cm wide, so that it does not leap about near the head. From there on its level leaves the formula, in 95 of 100 directions by at most 0.5 dB down to 1 m, 0.6 dB at 0.5 m, 1.1 dB at 0.2 m and 3.7 dB at 0.1 m. The step at 2 m itself is 0.2 dB in the middle and 1.1 dB at most. The ears were measured from 1.2 m, and nothing closer is known of them. A real sound right beside an ear is much louder in that ear than one from afar. Here the two ears come closer to each other instead, by 0.9 dB in the middle of all directions at 0.2 m and 6 dB at 0.1 m.
+
+A point that moves straight through the head jumps from one side to the other. On eight lines through its middle or 3 cm beside it the loudest step in 5 cm is 2.4 dB, 0.9 dB with a size of 1 m and less than 0.1 dB with 3 m.
+
+### What a place costs
+
+The part of one core of an M4 Pro that the mix takes, over three runs of 20,000 blocks. The third run had some other work beside it. A block lasts 2.67 ms. Moving means a new place in every block, 375 times a second, which is more than a game asks for.
+
+| Sounds | Playing | Heard | Part of one core | 999 of 1,000 blocks within |
+| --- | --- | --- | --- | --- |
+| Without a place | 64 | 64 | 0.21 to 0.22 % | 0.02 ms |
+| One, on headphones | 1 | 1 | 0.10 % | 0.01 ms |
+| On headphones, standing | 64 | 64 | 1.06 to 1.14 % | 0.16 ms |
+| On headphones, all moving | 64 | 64 | 3.81 to 4.03 % | 0.35 ms |
+| Through 7.1.4, all moving | 64 | 64 | 2.26 to 2.39 % | 0.28 ms |
+| On headphones, all moving | 256 | 242 | 12.79 to 13.10 % | 0.75 ms |
+| Through 7.1.4, all moving | 256 | 242 | 6.20 to 6.45 % | 0.59 ms |
+
+A sound that stands still keeps its filters. One that moves gets new ones and fades over to them, so it costs about three and a half times as much on headphones. The mix takes no memory for either.
+
+The same on a Ryzen 9 7950X with Linux 7.3, alone on the machine, over five runs, with the roll of the world sample as the sound:
+
+| Sounds | Playing | Heard | Part of one core | 999 of 1,000 blocks within |
+| --- | --- | --- | --- | --- |
+| Without a place | 64 | 64 | 0.16 to 0.17 % | 0.01 ms |
+| One, on headphones | 1 | 1 | 0.08 % | 0.01 ms |
+| On headphones, standing | 64 | 64 | 0.92 to 0.93 % | 0.05 ms |
+| On headphones, all moving | 64 | 64 | 3.38 to 3.42 % | 0.15 ms |
+| Through 7.1.4, all moving | 64 | 64 | 2.19 to 2.20 % | 0.10 ms |
+| On headphones, all moving | 256 | 190 | 10.07 to 10.13 % | 0.44 ms |
+| Through 7.1.4, all moving | 256 | 190 | 5.89 to 6.57 % | 0.39 ms |
+
+### What a room will need
+
+A place does not yet know walls. What a wall takes away and what a room gives back follow with sound that is traced. Its judges are three texts that are sold, and the engine's limits stand on what is free to read of them:
+
+| Text | Edition | What was read | What was not |
+| --- | --- | --- | --- |
+| ISO 3382-1, how a room rings | First edition, 2009-06-15 | The first 6 pages, clauses 1 to 5.2.1, in the publisher's preview. The steps an ear can tell apart come from [table 1 of a paper by Odeon](https://odeon.dk/pdf/ISRA2013_Paper_The_ISO_3382_parameters_Can_we_simulate_them_Can_we_measure_them.pdf), ISRA 2013, which names the standard as its source | Annex A, which has those steps itself |
+| ISO 9613-1, what air takes away | 1993 | What it covers, in its summary: 50 Hz to 10 kHz, −20 to 50 °C | The formula and its tables |
+| AES17, how a change of rate or pitch is measured | 2020 | The title page and the list of contents, and descriptions of the edition of 1998 by others | Every clause |
+
+So no result of the engine claims to follow one of the three.
+
 ## Groups
 
 `MUSIC`, `EFFECTS`, `VOICES` and `MENU` have names. `aion.audio.group(0)` to `aion.audio.group(11)` are the game's own. The volume and the pitch of a group multiply those of its sounds.
@@ -71,6 +211,7 @@ A paused game holds every group but `MENU`. `p.sound.rests(aion.audio.MUSIC, fal
 | `heard` | How many sounds are heard at once | 1 to 256 | 64 |
 | `ceiling` | The highest peak of the whole mix | −20 to −1 dBTP | −1 dBTP |
 | `release` | How long the mix takes to get loud again after a peak | 0.05 to 2 s | 0.2 s |
+| `doppler` | How strongly a movement bends the pitch, 1 as in the air | 0 to 4 | 1 |
 
 The volume of a group belongs in a struct of the game that derives `aion.tune.Tune`. The game then calls `p.sound.volume(aion.audio.MUSIC, feel.music)` when the value changes.
 
@@ -100,7 +241,7 @@ The part of one core of an M4 Pro that the mix takes, over three runs with nothi
 | Playing | Heard | At pitch 1 | At other pitches |
 | --- | --- | --- | --- |
 | 1 | 1 | 0.06 % | 0.08 % |
-| 64 | 64 | 0.19 % | 1.66 to 1.72 % |
+| 64 | 64 | 0.21 to 0.22 % | 1.66 to 1.72 % |
 | 1,000 | 64 | 0.64 to 0.66 % | 2.12 to 2.22 % |
 | 1,000 | 1 | | 0.56 % |
 | 1,000 | 256 | | 6.88 to 7.03 % |
@@ -128,7 +269,13 @@ The signals of EBU Tech 3341 and 3342 that can be made from their description re
 
 ## The same samples everywhere
 
-The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 8989795430168968841 on every system.
+The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples:
+
+| | On every system |
+| --- | --- |
+| `same flat`, `same silent` | 8989795430168968841 |
+| `same placed` | 15562369237841750382 |
+| `same speakers` | 17086910919371318099 |
 
 The order that a scene's tick gives begins with the next block that the device asks for, so what the player hears live also depends on when that was. A [movie](Capture.md) begins each order in the block of its tick, and gives the same track each time.
 
@@ -173,12 +320,14 @@ The same loop on a Ryzen 9 7950X with Linux 7.3 and PipeWire 1.6.12, muted, with
 
 The bar is 25 ms at 60 ticks a second, and it stands for a machine that is not overloaded. Beside builds the thread that runs the game waits for a core like every other, and no code for sound cures that. At 60 ticks 1 or 2 of about 600 presses came later than 25 ms there, and up to 6 in another ten minutes with twice as much of the machine busy. What the sound can do there is miss no block, and that is what [the turn of its thread](#the-device) is for.
 
+Places change none of this. Eight players on that machine, each with 64 loops that go around the listener, on headphones, in stereo, 5.1 and 7.1, played 299,922 blocks in 100 quiet seconds and missed none. Beside twelve whole compiler runs at once, which wanted more than five times the 32 threads, players whose loops had a place missed 15 of 741,811 blocks and players whose loops had none missed 16 of 741,987. Beside four compiler runs, with three quarters of the machine busy, neither missed one. When the player changes to other speakers the sound is silent for 3 to 88 ms.
+
 The press counts from the moment when the engine receives it. A keyboard, wireless headphones and the air add their own time.
 
 ## The device
 
 - **macOS.** The mix runs inside the call in which Core Audio asks for samples. A thread of the engine's own beside that call was no better and one more thing to go wrong. The call asks for no memory and takes no lock. The player asks for blocks of 128 frames, which is 2.7 ms.
-- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. The player and the thread count for each other with the semaphores of the C library: one counts the orders that are ready, one the places that are free. The thread never waits for the player, only for the device. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
+- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. The player and the thread count for each other with the semaphores of the C library: one counts the orders that are ready, one the places that are free. With more than two channels the player asks the device which speaker each channel belongs to and mixes in that order, because PipeWire has its own order and takes no other. The thread never waits for the player, only for the device. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
 - **Browser.** The mix runs in an [AudioWorklet](https://webaudio.github.io/web-audio-api/#AudioWorklet), on the browser's thread for sound. The page starts a second copy of the game's own module there and sends it the orders. So a slow picture does not disturb the sound. A page needs `https` or `localhost` for it. Without an AudioWorklet the page's button is off and says so, and the game plays on.
 
 The thread on Linux has to get a core every 2.7 ms. It asks the system for a turn before others in this order, and `turn` in `aion.player.audio.Report` says which one it got. The player prints it when blocks were missed.
@@ -214,6 +363,10 @@ The player keeps a picture of what should sound: for each sound its place in the
 
 A device that makes no block for half a second of game time counts as gone. When it comes back the mixer first forgets what it played and then gets the whole picture. In a shorter gap the orders wait. A sound that is up to 0.1 s late then plays from its beginning, and one that is later joins in where it would be.
 
+On Linux the sound server can die while a game plays. ALSA gives no notice of its return, but the write that fails is notice of its death. The player prints one line, closes the device and opens it again at once, on a thread of its own, so the game never waits. systemd holds PipeWire's socket while PipeWire is down, so the request stays there until a server takes it. A new server has no output in its first moments, and WirePlumber then turns a stream away. So the player sets `node.linger` for each stream after its first through the variable `PIPEWIRE_ALSA`, unless the user has set that variable. The stream stays, and `snd_pcm_hw_params` returns when it has an output. No clock runs, and while all is well the player only compares one number for each picture. A change between stereo, 5.1 and 7.1 during play takes the same thread. It too waits for an output when there is none, and in 2 of 12 changes the sound was away for one picture more.
+
+With PipeWire 1.6.12, WirePlumber 0.5.19 and a server that starts at once the sound was back 0.05 s after the old one was killed. When the output came a second after the server, the sound was there 0.03 s after the output. A circle through 7.1 went on at the angle where it would have been. The game's own thread spent less than 1 ms on it. While no server returns the game plays on in silence, and it still ends at once. Without a held socket, as when the server was started by hand, the device does not open, and the player prints that and goes on without sound. It does the same when the new server dies before it took five blocks.
+
 An hour at 120 ticks a second without a listener, in which a rolling marble sets the volume and the pitch of its loop in every tick, left no order waiting and no file open. On an M4 Pro a tick's orders took 90 ns on average and 26 µs at most, and the process stayed at 8 MB. Music was one block of 2.7 ms from its place when the device started. A loop whose pitch never stops changing was 0.85 s from its place after 50 minutes.
 
 When play ends the player prints how many blocks were missed, if there were any. A block is missed when the device had to play without it.
@@ -227,14 +380,14 @@ When play ends the player prints how many blocks were missed, if there were any.
 | `flac FILE...` | Whether each file gives the samples whose digest it carries |
 | `loudness FILE...` | How loud each file is |
 | `render SCORE.json OUT.wav BLOCKS FILE...` | Writes what the mixer makes of a list of orders |
-| `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches |
-| `same` | The hash that has to be the same on every system |
+| `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches, `placed` at places, `moving` at places that change, and `speakers` the same through 7.1.4 |
+| `same flat` | The hash that has to be the same on every system. `silent` plays the same with the ears there and no place given, `placed` with places on headphones and `speakers` through 7.1.4 |
 
 [aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how many blocks were missed, which turn the thread got and how long a press took. It looks for the moment when the device takes the sound, so it prints two times, its last look before and its first look after. They are the same on a quiet computer and lie apart on a busy one, where the program does not always get a core to look with. Each look ends with the next beat, so the program also ends when the device stands still. It then prints how many presses never reached the device.
 
 ```sh
 blood build --release aion.audio_device.main -o target/audio_device
-beats | target/audio_device 60 64 4 music.flac
+beats | target/audio_device 60 64 4 device music.flac
 ```
 
-`beats` stands for any program that writes one byte for each picture, and the letter `k` for a press. `60` is the rate of the ticks, `64` how many times the file plays at once, and `4` how many blocks a Linux device holds ready.
+`beats` stands for any program that writes one byte for each picture, and the letter `k` for a press. `60` is the rate of the ticks, `64` how many times the file plays at once, `4` how many blocks a Linux device holds ready, and `device` what the sounds are made for. With `headphones`, `stereo`, `5.1`, `7.1` or `7.1.4` in its place the sounds move around the listener, and the program prints which of them the device took.
