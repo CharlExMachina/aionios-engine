@@ -9,7 +9,7 @@ A shader is an ordinary Blood file. Blood checks its types, a program can call i
 | [`aion.world`](../pkg/world/shaders/light.blood) | The shaders of [the standard look](World.md) |
 | [`aion.swarm`](../pkg/swarm/shaders/flock.blood) | A function that [moves the birds of a flock](Player.md#models-that-the-chip-moves) |
 | [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
-| [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
+| [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or packs translated shaders |
 
 ```blood
 namespace whisker.shaders.glow
@@ -45,7 +45,7 @@ A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry po
 | A struct with `@derive(shade.Kit)` | Several resources under one name, for shaders that hand many of them to helpers. Each field is a resource with its slot in the namespace of the struct. One that no function reads is left out for Vulkan and WebGPU |
 | Any other struct, slice, `shade.Texture`, `shade.Relief`, `shade.Sampler` | A resource. Parameter `art` takes its slot from `pub const ART: u64` |
 
-`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on every system. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`.
+`@shade.Varying(centroid: true)` and `@shade.Varying(flat: true)` on a field set how it interpolates. `@shade.Varying(soft: true)` hands it over with 16 bits. Integer fields are always flat. A flat value is the one of the triangle's first corner on every system. A kernel writes through `mut plane: [u32]` and reports through `mut fault: shade.Flag`. A fragment may write through a `mut` slice as well, for WebGPU.
 
 A `pub fn` whose name ends in `_place` is no entry point. It [says where a model is](Player.md#models-that-the-chip-moves), and the translator writes the two vertex functions around it: one for meshes with a picture and one for meshes without. They get a namespace of their own, named after the function and the count of its numbers, such as `yard.snow.fall_place.takes_2`. For Metal it also writes `yard.snow.fall_place.sifted_2` with three functions for large crowds: `seen_vertex` writes down which models are in view, [sift.blood](../pkg/shaders/sift.blood) makes a list of them, and `crowd_picked_vertex` and `plain_picked_vertex` draw the models on that list. Beside the shaders of [the standard look](World.md#models-that-the-chip-moves) it writes a second pair, `yard.snow.fall_place.world_2`, with `lit_vertex` for the picture and `cast_vertex` for the shadow maps, `yard.snow.fall_place.holed_2`, whose `cast_vertex` also hands over where the picture of [a form with holes](World.md#forms) lies, and `yard.snow.fall_place.stained_2`, whose `cast_vertex` draws glass for [the light that passes it](World.md#light-through-glass). A function that takes numbers also gets `world_2.moved_vertex`, which places the model with the numbers of this picture and with those of the last one, for [joined pictures](World.md#joined-pictures). For Metal `sifted_world_2` goes with `world_2` in the same way. An error in the function names its own file and line.
 
@@ -139,6 +139,8 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name. An entry point is a function too, so another one may call it.
 - `break` ends the innermost loop on every target. There is no `continue`.
+- For WebGPU a loop over constant bounds is written out turn by turn, up to 8 turns with the loops inside it. A loop with a `break` of its own stays a loop. Safari 27.2 adds [a counter in memory](https://github.com/WebKit/WebKit/blob/WebKit-7625.2.8.11.9/Source/WebGPU/WGSL/Metal/MetalFunctionWriter.cpp#L3039) to every loop, and Metal then unrolls none. On an M4 Max the lit surfaces of a small scene took about 190 MB of stack for it and three times the work of the chip. So give a loop constant bounds where you can. More than 8 turns cost a first visit too much: with 16, Chromium on a Radeon RX 7900 XTX showed the first picture of a small scene after 1,010 ms instead of 570. Cut a longer loop into two, and put a `return` between them. Inside the loop, every turn would carry it.
+- WebGPU and Vulkan get a function that takes a texture once for each texture that it is given. So work out before the call what is the same for all of them, and leave only the reads inside. The light reads one of seven shadow maps this way, and its text is a fifth shorter for it.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
 - One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.ink_metal` do this.
 - The translator refuses what a target cannot run, with file, line and column.
@@ -149,7 +151,7 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 | Target | Unit | Resources |
 | --- | --- | --- |
 | Metal | A namespace | The slot is the buffer, texture or sampler index. [`aion.shade.APART`](Metal.md#pictures-that-repeat) before the text keeps the triangles of a draw apart |
-| WebGPU | An entry point, as WGSL | Textures in group 0 at their slots and samplers there from 32 on, uniform blocks in group 1 and slices in group 2, each at its slot. A slice is a read-only storage buffer, which a shader reads at any place. Structs in it lie as in memory, because `[f32; 3]` becomes `array<f32, 3>`. A block is bound with an offset, so one buffer holds the blocks of a whole picture |
+| WebGPU | An entry point, as WGSL | Textures in group 0 at their slots and samplers there from 32 on, uniform blocks in group 1, slices in group 2 and `mut` slices of a fragment in group 3, each at its slot. A slice is a storage buffer, which a shader reads at any place, and only a `mut` one is written. Structs in it lie as in memory, because `[f32; 3]` becomes `array<f32, 3>`. A block is bound with an offset, so one buffer holds the blocks of a whole picture |
 | Vulkan | An entry point, as SPIR-V 1.6 | Textures in set 0 and uniform blocks in set 1, each at its slot. The first uniform struct of at most 128 bytes is push constants instead. Slices of structs are vertex attributes in field order. A `[simd<f32, 4>]` or `[simd<u32, 4>]` is a storage buffer in set 1 at its slot, which a shader reads at any place |
 
 ## How a build gets them
@@ -157,16 +159,18 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
 - Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`. `fetched` asks Blood where the package lies. The manifest of the game grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Env, .Fs, .Process, .Stdio] }`.
-- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. Its package needs only `aion.shade`, with no capabilities.
+- A release for macOS or Linux provides `aion.shade.Shaders.Packed(aion.game.native.shaders(stamp)?)`. The Metal texts or the SPIR-V lie in [a file of their own](../pkg/shade/pack.blood), which `Tree.pack` writes, with the program's name and `.shaders`. It lies beside the program, and in an app in `Contents/Resources`. So the compiler does not wait for the translator, a changed shader does not run the compiler, and the program holds no translator. The file ends in a BLAKE3 seal over the stamp and all its bytes. The stamp is the `appId` and the version of the game and the engine revision, which the build writes into the program too. So a game whose file is missing, damaged or left over from another version stops and says so. A new shader needs a new version of the game for this, or a player whose update stopped half way sees the old shader.
+- A page provides `aion.web.Packed`. Its texts are [a section of the module](Wasm.md#texts-of-a-module), which `Tree.packed` writes in the same way: each function once, and for each shader the list of its parts.
 
-The shaders of a game have most of their functions in common, so the file holds each function once, and for each shader the list of its parts. `aion.shade.told` and `aion.shade.linked` join them when a game asks for the shader. The parts are constant tables, which a program carries as data. As SPIR-V the 90 different shaders of a planted marble take 434 KB, and 990 KB if each is whole. As the 95 texts of its page they take 147 KB in the place of 591 KB. Two shaders share a function only when it reads the same in both. So a number behind a name counts only what has that name, and one bake gives equal things in its SPIR-V modules the same id.
+The shaders of a game have most of their functions in common, so each of these files holds a function once, and for each shader the list of its parts. They are joined when a game asks for the shader. As SPIR-V the 45 shaders that a planted marble ships take 283 KB, and 449 KB if each is whole. As the 49 texts of its page they take 114 KB in the place of 256 KB. As the 15 texts of its Mac app they take 169 KB in the place of 254 KB. Two shaders share a function only when it reads the same in both. So a number behind a name counts only what has that name, and one file gives equal things in its SPIR-V modules the same id.
 
 ```sh
 blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
-blood run pkg/bake -- bake whisker.release metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
+blood run pkg/bake -- pack "$STAMP" metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
+blood run pkg/bake -- pack "$STAMP" spirv:aion.shaders.vulkan.sprite_vertex spirv:whisker.shaders.street.wall_fragment pkg/shaders ../game/pkg/shaders
 ```
 
-Both commands print to standard output. The kinds are `metal`, `wgsl` and `spirv`.
+The commands print to standard output. `STAMP` is the text that the program passes to `aion.game.native.shaders`. The kinds are `metal`, `wgsl` and `spirv`.
 
 ## Changing a shader
 
