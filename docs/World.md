@@ -479,7 +479,9 @@ The words of a [style](#style) cost this much, each alone, on the Radeon. The to
 
 0.006 ms of each row but the last is the price of the first word, and the next ones do not pay it again. The painted afternoon above takes 0.012 ms less than the plain look, and a grey one with an `edge`, a hard `soft`, thick fog and a tint 0.022 ms less. The full paint, which draws for a moment after a change, takes 0.058 ms more than the plain look. With [TAA](Game.md#taa) the last touch is worked out for nine pixels in place of one. There a tint or a colour for `corners` takes 0.047 ms, any of `warmth`, `vivid` and `contrast` 0.033 ms, and the two groups together 0.083 ms.
 
-On an M4 Pro the plain look takes 1.84 ms there. `wrap` adds 0.03 ms, `soft` 0.01 ms and `lift` less than that, and the painted afternoon takes 0.01 ms less than the plain look.
+`wrap` costs the most of these words, and a street pays more for it than a view from above. On the Radeon, at 2560 by 1440 with four samples, a picture with `wrap` alone takes 2.0 to 2.3 % more than the plain look when the town is seen from above, by day and at night, and 3.2 % more in a street at night, with 8 lamps as with 32. The painted afternoon as a whole takes 1.4 to 1.8 % less than the plain look.
+
+On an M4 Pro the plain look takes 1.84 ms there. `wrap` adds 0.03 ms, which is 1.5 %, `soft` 0.01 ms and `lift` less than that, and the painted afternoon takes 0.01 ms less than the plain look.
 
 A form with holes costs more than one without, on Apple's chips above all. Such a chip first finds out what each pixel shows and then runs one shader for it. Where a form may have a hole it has to run the shader to know, so leaves behind leaves cost their share. The world therefore draws the models of a form with holes nearest first, and most of what stands behind is left out by its depth.
 
