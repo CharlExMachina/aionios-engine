@@ -118,6 +118,7 @@ linear struct Scene {
     pose: aion.vk.DescriptorSet
     pipelines: Pipelines
     look: Vec<Look>
+    quill: Vec<Quill>
     script: Script
     reel: Reel
 }
@@ -125,11 +126,10 @@ linear struct Scene {
 struct Script {
     draws: Vec<aion.scene.Draw>
     blocks: Vec<u32>
-    after: Vec<aion.scene.Batch>
 }
 
 fn Script.tells(script: Script, frame: aion.scene.Frame) -> bool {
-    script.draws == frame.draws && script.blocks == frame.blocks && script.after == frame.after
+    script.draws == frame.draws && script.blocks == frame.blocks
 }
 
 fn Script.follow(mut script: Script, frame: aion.scene.Frame) {
@@ -137,8 +137,6 @@ fn Script.follow(mut script: Script, frame: aion.scene.Frame) {
     script.draws.append_copy(frame.draws)
     script.blocks.clear()
     script.blocks.append_copy(frame.blocks)
-    script.after.clear()
-    script.after.append_copy(frame.after)
 }
 
 fn Rooms.image(
@@ -310,8 +308,8 @@ fn Gpu.pipelines(mut gpu: Gpu, movers: u64) -> Pipelines needs { Live } fails { 
 }
 
 fn Pipelines.recipes(pipelines: Pipelines, assets: aion.scene.Assets, samples: u32) -> Vec<Recipe> needs { aion.shade.Shaders } fails { Error } {
+    if assets.look.is_some() { return [] }
     let layout = pipelines.layout.raw
-    let dressed = assets.look.is_some()
     let four = aion.vk.Format.R32G32B32A32_SFLOAT
     let sprite = Recipe {
         layout
@@ -322,13 +320,12 @@ fn Pipelines.recipes(pipelines: Pipelines, assets: aion.scene.Assets, samples: u
             attributes: [attribute(0, 0, four, 0), attribute(1, 0, four, 16), attribute(2, 0, four, 32)]
             constants: []
             topology: aion.vk.PrimitiveTopology.TRIANGLE_STRIP
-            depth: if dressed { .Absent } else { .Attached }
+            depth: .Attached
             blend: .Normal
-            samples: if dressed { aion.vk.SampleCountFlags.COUNT_1 } else { grid(samples) }
+            samples: grid(samples)
             format: COLOR_FORMAT
         }
     }
-    if dressed { return [sprite] }
     let recipes = [
         sprite,
         model(layout, "aion.shaders.scene.model_vertex", "aion.shaders.scene.model_fragment", samples, listed_streams().to_vec(), listed())?,
@@ -419,8 +416,8 @@ fn model(
 }
 
 fn Pipelines.wear(mut pipelines: Pipelines, made: [aion.vk.Pipeline]) {
+    if made.len == 0 { return }
     pipelines.sprite.raw = made[0]
-    if made.len == 1 { return }
     pipelines.model.raw = made[1]
     pipelines.crowd.raw = made[2]
     pipelines.plain.raw = made[3]
@@ -452,10 +449,7 @@ fn Plan.new(assets: aion.scene.Assets, limits: Limits) -> Plan fails { Error } {
         let (width, height) = aion.scene.texture.measure(i, assets.textures[i]) catch { problem => fail Error.asset(problem) }
         if std.num.max(width, height) > limits.side { fail Error.Asset("Texture $i exceeds the device image limit") }
     }
-    if assets.mask is .Some(mask) {
-        if mask.side > limits.side { fail Error.Asset("The text texture exceeds the device image limit") }
-    }
-    plan.lay(assets.meshes.view_of(), 0, assets.paints())
+    plan.lay(assets.meshes.view_of(), 0, assets.textures.len())
     if assets.look is .Some(look) { plan.laid = .Some(Laid.new(mut plan, look, assets, limits)?) }
     plan.geometry = std.num.max(plan.geometry, 4)
     plan
@@ -504,6 +498,7 @@ fn Gpu.scene(
     assets: aion.scene.Assets,
     ready: std.sync.Channel<aion.scene.texture.Delivery>,
     samples: u32,
+    nib: aion.vk.Format,
 ) -> Scene needs { Live, aion.shade.Shaders, std.tasks.Tasks } fails { aion.vk.Refused, Error } {
     let geometry = aion.scene.Geometry.new(assets) catch { problem => fail Error.asset(problem) }
     let plan = Plan.new(assets, gpu.limits)?
@@ -520,14 +515,21 @@ fn Gpu.scene(
     defer halver.release(gpu)
     let recipes = pipelines.recipes(assets, samples)?
     let own = recipes.len()
-    recipes.push(halver.brush.recipe(PRINT.format)?)
+    recipes.push(halver.paint.recipe(PAINT.light)?)
+    let quill: Vec<Quill> = Vec.new_linear()
+    errdefer quill.drain_with() { move each => each.release(gpu) }
+    if assets.ink {
+        quill.push_linear(gpu.quill(pipelines.art, assets.textures.len())?)
+        recipes.push(quill.view_linear()[0].recipe(nib)?)
+    }
+    let worn = recipes.len()
     let look: Vec<Look> = Vec.new_linear()
     errdefer look.drain_with() { move each => each.release(gpu) }
     if assets.look is .Some(worn) && plan.laid is .Some(laid) {
-        look.push_linear(Look.new(mut gpu, worn, laid.clone(), plan.meshes, assets.textures.len(), samples, mut recipes)?)
+        look.push_linear(Look.new(mut gpu, worn, laid.clone(), plan.meshes, assets.textures.len(), assets.numbers(), samples, mut recipes)?)
         for i in 0..plan.meshes.len() { if plan.meshes[i].live { look.view_linear()[0].reshape(plan.meshes[i], 0, assets.meshes[i].vertices) } }
     }
-    let coarse: Vec<(u64, aion.vk.Extent2D)> = []
+    let coarse: Vec<(u64, aion.vk.Extent2D, Paper)> = []
     let device = gpu.device
     scope {
         let compiling = fork { compiled(device, recipes)? }
@@ -537,10 +539,11 @@ fn Gpu.scene(
         } }
         let made = compiling.join()?
         pipelines.wear(made[0..own])
-        halver.brush.wear(gpu, made[own], PRINT.format)
-        if look.len_linear() == 1 { look[0].wear(made[own + 1..made.len()]) }
+        halver.paint.wear(gpu, made[own], PAINT.light)
+        if quill.len_linear() == 1 { quill[0].wear(made[own + 1], nib) }
+        if look.len_linear() == 1 { look[0].wear(made[worn..made.len()]) }
     }
-    for (i, extent) in coarse { halver.halve(mut gpu, runner, images.view_linear()[i], extent, textile(assets, i))? }
+    for (i, extent, paper) in coarse { halver.halve(mut gpu, runner, images.view_linear()[i], extent, paper)? }
     let sampler = gpu.sampler(.Clamp, 1)?
     errdefer sampler.release(gpu)
     let count = images.len().to_u32()
@@ -569,7 +572,7 @@ fn Gpu.scene(
         look.view_linear()[0].table(mut gpu, numbers)
         look.view_linear()[0].enlist(mut gpu, stores.view_linear()[0])
     } else { gpu.bind_list(pose, aion.shaders.scene.BONE, numbers.raw, 0) }
-    let reel = gpu.reel()?
+    let reel = gpu.reel(if look.len_linear() == 1 { look.view_linear()[0].sides() } else { 1 })?
     Scene {
         geometry
         meshes: move plan.meshes
@@ -587,7 +590,8 @@ fn Gpu.scene(
         pose
         pipelines
         look
-        script: Script { draws: [], blocks: [], after: [] }
+        quill
+        script: Script { draws: [], blocks: [] }
         reel
     }
 }
@@ -617,8 +621,7 @@ fn is_sheet(assets: aion.scene.Assets, image: u64) -> bool {
 }
 
 fn textile(assets: aion.scene.Assets, image: u64) -> Paper {
-    if image < assets.textures.len() { return PRINT }
-    if is_sheet(assets, image) && assets.look is .Some(look) { paper(look.sheets[image - assets.textures.len()]) } else { MASK }
+    if is_sheet(assets, image) && assets.look is .Some(look) { paper(look.sheets[image - assets.textures.len()]) } else { PRINT }
 }
 
 fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
@@ -626,8 +629,9 @@ fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
 }
 
 fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
-    let Scene { stores, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
+    let Scene { stores, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, quill, reel, .. } = scene
     reel.release(gpu)
+    quill.drain_with() { move each => each.release(gpu) }
     look.drain_with() { move each => each.release(gpu) }
     release_stores(stores, gpu)
     poses.drain_with() { move pose => pose.release(gpu) }
@@ -650,14 +654,14 @@ fn Loader.load(
     assets: aion.scene.Assets,
     ready: std.sync.Channel<aion.scene.texture.Delivery>,
     mut images: Vec<Image>,
-    mut coarse: Vec<(u64, aion.vk.Extent2D)>,
+    mut coarse: Vec<(u64, aion.vk.Extent2D, Paper)>,
 ) needs { Live } fails { aion.vk.Refused, Error } {
     loader.geometry(mut gpu, store, plan.meshes, assets.meshes.view_of())?
     if assets.look is .Some(look) && plan.laid is .Some(laid) { loader.fill(mut gpu, store, laid, look)? }
     while (aion.scene.texture.next(ready) catch { problem => fail Error.asset(problem) }) is .Some(picture) {
         let paper = gpu.paper(picture, textile(assets, images.len_linear()))
         if picture.levels < paper.levels(picture.size) {
-            coarse.push((images.len_linear(), aion.vk.Extent2D { width: picture.size.0, height: picture.size.1 }))
+            coarse.push((images.len_linear(), aion.vk.Extent2D { width: picture.size.0, height: picture.size.1 }, paper))
         }
         images.push_linear(loader.picture(mut gpu, picture, paper, ready)?)
     }
@@ -694,9 +698,13 @@ fn Scene.turn(scene: Scene) -> Turn {
 
 fn Scene.faces_display(scene: Scene) -> bool { scene.look.len_linear() == 1 && scene.look.view_linear()[0].faces_display() }
 
-fn Scene.shows(scene: Scene, frame: aion.scene.Frame) -> bool { frame.after.len() == 0 && scene.faces_display() }
+fn Scene.shows(scene: Scene, frame: aion.scene.Frame) -> bool { !scene.inks_light(frame) && scene.faces_display() }
 
-fn Scene.is_restaged(scene: Scene) -> bool { scene.faces_display() && !scene.reel.current }
+fn Scene.sides(scene: Scene) -> u64 { scene.reel.raw.len() }
+
+fn Scene.side(scene: Scene) -> u64 { if scene.look.len_linear() == 1 && scene.look.view_linear()[0].late { 1 } else { 0 } }
+
+fn Scene.is_restaged(scene: Scene) -> bool { scene.faces_display() && !scene.reel.current[scene.side()] }
 
 fn Scene.face(mut scene: Scene, gpu: Gpu, format: aion.vk.Format) needs { Live } fails { aion.vk.Refused } {
     if scene.look.len_linear() == 1 && format != aion.vk.Format.UNDEFINED { scene.look[0].face(gpu, format)? }
@@ -709,9 +717,12 @@ fn Scene.show(
     frame: aion.scene.Frame,
     view: aion.vk.ImageView,
     area: aion.vk.Rect2D,
+    last: Option<aion.vk.Format>,
 ) -> Recording needs { Live } {
     let shelf = Shelf { stores: scene.stores.view_linear(), places: scene.places.raw }
-    scene.look.view_linear()[0].show(mut gpu, work, shelf, scene.meshes, frame, view, area, scene.shows(frame))
+    scene.look.view_linear()[0].show(mut gpu, work, shelf, scene.meshes, frame, view, area, scene.shows(frame)) { mut pass =>
+        if last is .Some(format) { scene.scribe(mut pass, frame, format, area, false) }
+    }
 }
 
 fn Scene.held(scene: Scene, mesh: Drawn) -> aion.vk.Buffer { scene.stores.view_linear()[mesh.store].buffer.raw }
@@ -727,11 +738,15 @@ fn Scene.upload(
     frame: aion.scene.Frame,
     mut target: Canvas,
 ) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
+    if scene.quill.len_linear() == 1 {
+        scene.quill[0].write(mut gpu, frame.ink)?
+        if scene.is_reinked() { scene.reel.forget() }
+    }
     let sprites = frame.sprites.len() * SPRITE_BYTES
-    if scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)? { scene.reel.current = false }
+    if scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)? { scene.reel.forget() }
     Upload.sprites(scene.sprites.room(0, sprites), frame.sprites, size(sprites))
     let (places, models) = (frame.places().len() * PLACE_BYTES, frame.models.len() * MODEL_BYTES)
-    if scene.places.widen(gpu, places + models + frame.models.len() * CALL_BYTES, STANDS)? { scene.reel.current = false }
+    if scene.places.widen(gpu, places + models + frame.models.len() * CALL_BYTES, STANDS)? { scene.reel.forget() }
     let line = scene.places.room(places, models)
     scene.geometry.update_each(frame) { share =>
         let _ = Upload.models(aion.vk.Address { raw: line.raw + share.start * MODEL_BYTES }, share.of(frame.models), size(share.count * MODEL_BYTES))
@@ -796,7 +811,7 @@ fn Scene.list_calls(scene: Scene, at: u64) needs { Live } {
 }
 
 fn Scene.fit(mut scene: Scene, mut gpu: Gpu, target: Canvas) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
-    if scene.look.view_linear()[0].size != (target.extent.width, target.extent.height) { scene.reel.current = false }
+    if scene.look.view_linear()[0].size != (target.extent.width, target.extent.height) { scene.reel.forget() }
     scene.look[0].fit(mut gpu, scene.images, target)?
 }
 
@@ -813,21 +828,22 @@ fn Scene.dress(
 ) -> Option<aion.vk.ImageView> needs { Live } fails { aion.vk.Refused, Error } {
     scene.look.view_linear()[0].laid.outline.check(frame) catch { aion.scene.Error { reason } => fail Error.Frame(reason) }
     scene.look[0].divide(frame)
-    if scene.deepen(gpu, mut target)? { scene.reel.current = false }
+    if scene.deepen(gpu, mut target)? { scene.reel.forget() }
     let overlay = scene.fit(mut gpu, target)?
-    if frame.repaints.len() > 0 { scene.reel.current = false }
+    if frame.repaints.len() > 0 { scene.reel.forget() }
     if !scene.script.tells(frame) {
-        scene.reel.current = false
+        scene.reel.forget()
         let numbers = scene.look[0].lay(frame, gpu.limits.alignment) + scene.look.view_linear()[0].widest()
         if scene.numbers.grow(gpu, numbers, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? {
             scene.look.view_linear()[0].table(mut gpu, scene.numbers)
         }
         scene.script.follow(frame)
     }
-    if scene.look[0].pose(mut gpu, scene.stores.view_linear()[0], frame)? { scene.reel.current = false }
+    if scene.look[0].pose(mut gpu, scene.stores.view_linear()[0], frame)? { scene.reel.forget() }
     scene.look.view_linear()[0].tell(frame, scene.numbers)
     scene.look[0].feed(gpu, frame)?
     for reshape in frame.reshapes { scene.look.view_linear()[0].reshape(scene.meshes[reshape.mesh.to_u64()], reshape.start, reshape.vertices.of(frame.vertices)) }
+    scene.look[0].take_turns()
     overlay
 }
 
@@ -881,11 +897,13 @@ fn Scene.record(
     open: |Recording| -> (),
 ) -> Recorded needs { Live } fails { aion.vk.Refused } {
     if scene.look.len_linear() == 1 && !scene.shows(frame) { scene.sign([aion.shaders.present.LIGHT, 0, 0, 0]) }
-    if scene.reel.again() is .Some(recorded) { return recorded }
-    let work = gpu.keep(scene.reel.raw)?
+    let side = scene.side()
+    if scene.reel.again(side) is .Some(recorded) { return recorded }
+    let keeps = scene.look.len_linear() == 1 && scene.look.view_linear()[0].has_past() && frame.repaints.len() == 0
+    let work = gpu.keep(scene.reel.raw[side])?
     open(work)
     let recorded = scene.pass(mut gpu, work, frame, target, smoothers).finish()?
-    scene.reel.current = scene.look.len_linear() == 1 && frame.repaints.len() == 0
+    scene.reel.current[side] = keeps
     recorded
 }
 
@@ -905,10 +923,10 @@ fn Scene.pass(
         if scene.look.view_linear()[0].front.len_linear() > 0 {
             let whole = mips(aion.vk.ImageAspectFlags.COLOR, 0, 1)
             if target.resolve.lodges() { work.take(target.resolve.raw, whole, COLOR) } else { work.barrier(target.resolve.raw, whole, FRESH, COLOR) }
-            work = scene.show(mut gpu, work, frame, target.resolve.view, below(target.extent, 0))
+            work = scene.show(mut gpu, work, frame, target.resolve.view, below(target.extent, 0), .None)
         }
         for smoother in smoothers { work = smoother.lighten(mut gpu, work, target) }
-        return scene.caption(mut gpu, work, frame, target)
+        return scene.caption(mut gpu, work, [], frame, target)
     }
     let color = aion.vk.ImageAspectFlags.COLOR
     if target.samples > 1 { work.barrier(target.color.raw, mips(color, 0, 1), FRESH, COLOR) }
@@ -930,25 +948,27 @@ fn Scene.pass(
     scene.herds(mut pass, frame)
     if smoothers.len == 0 {
         scene.paint(mut pass, frame.after)
-        return pass.end()
+        return scene.caption(mut gpu, pass.end(), [], frame, target)
     }
     work = pass.end()
     for smoother in smoothers { work = smoother.lighten(mut gpu, work, target) }
-    scene.caption(mut gpu, work, frame, target)
+    scene.caption(mut gpu, work, frame.after, frame, target)
 }
 
 fn Scene.caption(
     scene: Scene,
     mut gpu: Gpu,
     move work: Recording,
+    after: Vec<aion.scene.Batch>,
     frame: aion.scene.Frame,
     target: Canvas,
 ) -> Recording needs { Live } {
-    if frame.after.len() == 0 { return work }
+    if after.is_empty() && !scene.inks_light(frame) { return work }
     let area = below(target.extent, 0)
     let pass = work.over(mut gpu, target, scene.pipelines.layout)
     pass.view(upward(area))
-    scene.paint(mut pass, frame.after)
+    scene.paint(mut pass, after)
+    scene.scribe(mut pass, frame, COLOR_FORMAT, area, true)
     pass.end()
 }
 

@@ -43,7 +43,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.session](docs/Session.md) | One interactive host for any game: tick clock and rate, timed input, paused edits, recording, focus loss and recovery from a lost display |
 | [aion.math](docs/Math.md) | Checked Q32.32 scalars and vectors with integer roots and one rounding per operation |
 | [aion.linear](docs/Linear.md) | `f32` and `f64` vectors, quaternions and matrices with fixed bits |
-| [aion.libm](pkg/libm/package.blood) | Sines, exponentials, logarithms and powers with the same bits on every target |
+| [aion.libm](pkg/libm/package.blood) | Sines, exponentials, logarithms and powers with the same bits on every target, and sines and arctangents of whole lists |
 | [aion.hash](pkg/hash/seal.blood) | Sealed BLAKE3 digests of recorded values |
 | [aion.recovery](docs/Replay.md) | Pausing interactive play on display loss and gating an explicit resume |
 
@@ -62,10 +62,11 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.metal and aion.mac](docs/Metal.md) | The AppKit window and the Metal renderer on macOS, in HDR and SDR |
 | [aion.vulkan](docs/Vulkan.md) | The Wayland window and the Vulkan renderer on Linux |
 | [aion.start](docs/Player.md#the-starter-on-linux) | The small program that a Linux game ships in front of itself. It says which library is missing and what to install, and tells how the game ended |
-| [aion.web](docs/WebPlayer.md) | The browser player for WebGPU and WebGL. |
+| [aion.web](docs/WebPlayer.md) | The browser player. It draws with WebGPU |
 | [aion.wasm](docs/Wasm.md) | The one boundary between a browser build and the page |
 | [aion.shade](docs/Shaders.md) | Shaders written in Blood and translated for each GPU |
 | [aion.glyphs](docs/Glyphs.md) | Text shaping and glyph pictures |
+| [aion.ui](docs/Ui.md) | The interface of a game: words, bars, buttons and windows for mouse, touch, keyboard and controllers, sharp at every size. [Marks](docs/Marks.md) are the ground it stands on, for an interface of your own |
 | [aion.settings](pkg/settings/settings.blood) | A player's saved settings |
 | [aion.tune](docs/Tune.md) | One list of the values that a maker turns by hand, for panels and editors, made from the struct that holds them |
 | [aion.fatal](docs/Fatal.md) | A message for the player and a log for the developer when a launched game dies, on macOS, on Linux and in the browser |
