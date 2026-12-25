@@ -81,7 +81,7 @@ The manifest of the library lists the engine packages that the game names, such 
 | `package` | The library with the three functions. |
 | `devPackage` | Optional. A library with the same three functions for development, for example with more scenes. |
 | `icon` | A square PNG, best at 1024 × 1024. The engine makes every size that a system wants, each a picture of at most 256 colours, and writes the macOS icon file itself. That file holds 32 to 1024 pixels: macOS shows noise for a PNG in its own entries for 16 and 32 points, and shrinks the next picture well where they are absent. |
-| `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
+| `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. Files that end in `.wav` or `.flac` are the game's [sounds](Audio.md#play-a-sound), and the player opens them. |
 | `look` | Optional. What only a system that draws [looks](Look.md) needs. `shaders` lists folders of the project with the game's own shaders, and `files` lists files that `stage` takes there. |
 
 A game that registers `modules.game` and no `modules.player` needs nothing else for `aionios scenes`, `aionios play` and [`aionios capture`](Capture.md). They use the development program that `aionios run --dev` builds.
@@ -203,12 +203,12 @@ Automatic stays at four samples, because they are closer to the true picture whi
 | The Mac program | [mac.blood](../pkg/game-build/mac.blood) |
 | The Linux program and its [starter](Player.md#the-starter-on-linux) | [linux.blood](../pkg/game-build/linux.blood) |
 | The browser module | [web.blood](../pkg/game-build/web.blood) |
-| The program that [compares a look with its shaders](Look.md#when-a-look-does-not-fit) | [look.blood](../pkg/game-build/look.blood) |
+| The program that [compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) | [look.blood](../pkg/game-build/look.blood) |
 | The manifest with every grant | [engine.blood](../pkg/game-build/engine.blood) |
 
 A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator. On Linux they lie beside the program, and a shipped game has [only those that it can draw with](WebPlayer.md#what-a-page-leaves-out).
 
-The program that compares a look with its shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program. For a shipped page and a shipped Linux game it also tells [which shaders they hold](WebPlayer.md#what-a-page-leaves-out).
+The program that compares the scenes with the shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program. For a shipped page and a shipped Linux game it also tells [which shaders they hold](WebPlayer.md#what-a-page-leaves-out).
 
 The workspace also holds a copy of each engine package that has [a table of words](WebPlayer.md#the-words), and of each library that depends on one, as `aionios-aion-world` for `aion.world`. The engine takes them from the project's `package.lock`, as the game does. The copied manifest names the same revisions, and the game's own manifest names the folder.
 
@@ -247,6 +247,6 @@ aionios run
 
 | Sample | What it shows |
 | --- | --- |
-| `sample` | [aion.game.sample](../pkg/game-sample/sample.blood), a small game with pictures and a plain scene |
+| `sample` | [aion.game.sample](../pkg/game-sample/sample.blood), a small game with pictures, a plain scene and a bell from a file |
 | `swarm` | [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 2,000,000 birds [that the graphics chip moves](Player.md#models-that-the-chip-moves) |
-| `marble` | [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md) |
+| `marble` | [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md), which rolls louder and higher the faster it goes |

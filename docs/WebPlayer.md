@@ -27,7 +27,7 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 A shipped page holds the code and the shaders that its game can use, and no others. A game says nothing for it. The build finds out from three things:
 
 - **What the game's code writes.** The build reads every source of the game before the compiler starts and looks for the words of [uses.blood](../pkg/world/uses.blood), such as `glass`, `lamp` or `blur`. When a word stands nowhere, its line in that file becomes `false`. The compiler then leaves out the code behind it, and no paint asks for its shaders.
-- **What the scenes show.** [The program that compares a look with its shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
+- **What the scenes show.** [The program that compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
 - **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
 
 A shipped program for Linux or macOS leaves out the same code, and one for Linux the same shaders, which lie in [a file beside it](Shaders.md#how-a-build-gets-them).
@@ -184,7 +184,7 @@ A key is a `KeyboardEvent.code`. The page hands each one to the player and consu
 
 Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
 
-The sound starts off, because a browser lets a page sound only after a press. The page's switch, and the key of the `Sound` role, turn it on and off and tell the player through `aion.scene.Player.tell` how it went. When the sound could not start, the next press tries again. Without `AudioContext` the page's button is off for good.
+The sound starts off, because a browser lets a page sound only after a press. The page's switch, and the key of the `Sound` role, turn it on and off and tell the player through `aion.scene.Player.tell` how it went. When the sound could not start, the next press tries again. Without an [AudioWorklet](Audio.md#the-device) the page's button is off for good, and a game without sound has no such button.
 
 Space and Enter on a page button that has the keyboard's focus press that button. The game does not get them, even when it uses them itself.
 
