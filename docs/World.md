@@ -168,7 +168,7 @@ form.picture = .Some(FERN)
 form.holes = true
 ```
 
-The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. In the distance each leaf keeps a share of the samples according to how much of the pixel it covers. Its texture coordinates and the first corner of the triangle in the unposed model pick which samples. Leaves that lie one behind another can fill each other’s gaps. A shadow map keeps one sample per cell in the same way. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, and the nearest models come first. Still [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
+The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. Far away the leaves of a tree grow thin and pale together and do not vanish. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, and the nearest models come first. Still [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
 
 Leave a millimetre between cards that lie on each other, such as leaves on a floor or ivy on a wall. In exactly the same plane they flicker into each other, and the clear part of one can paint its colour on the other.
 
@@ -455,7 +455,7 @@ A player who takes [TAA](Game.md#taa) gets one sample a pixel. Each picture is d
 - **Reading it.** A sharp cubic filter in five reads, [as Jorge Jimenez does](https://advances.realtimerendering.com/s2016/), keeps a picture that is read again and again from getting soft.
 - **Holding it.** Something may have covered the place a picture ago. So the past may leave the mean of the nine pixels by at most 1.25 times their spread, [as Marco Salvi proposes](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf), in a space that keeps brightness apart from colour. The further it had to be pulled, the fewer pictures it counts for.
 - **Mixing.** Each pixel counts its pictures, up to 8 while something moves and 64 while nothing in the picture changes. The newest gets its share. A picture that has 64 stands still to the last bit.
-- **Leaves.** The pattern of holes stays with the surface. As the join shifts the view by a fraction of a pixel, the samples fall at different places on the leaf.
+- **Thinning leaves.** Far away the share of a pixel that a form with holes covers decides in how many pixels it is drawn. The pattern of these pixels changes with each picture, so the join makes an even tone of it.
 
 Two things differ from the talk of 2014. The join comes last, after the shade in corners, the glow, the lens and the tone curve, so a bright point weighs what the eye sees, and no effect spreads a pixel that flickers. And where the nine pixels are nearly alike, most of the colour comes from the new picture, read at the middle of the pixel. That keeps fine patterns sharp while the camera walks, and there is no edge to smooth.
 
