@@ -1,0 +1,371 @@
+namespace aion.audio
+
+@derive(Copy)
+struct Phasor {
+    real: f32 = 0.0
+    imag: f32 = 0.0
+}
+
+const QUARTER: [f32; 1924] = quarter()
+
+@budget(max_steps: 30000000)
+fn quarter() -> [f32; 1924] {
+    let values: [f32; 1924] = [0.0; 1924]
+    for i in 0u64..1924 { values[i % 4 * 481 + i / 4] = aion.libm.sin(i.to_f64() * std.f64.PI / 3840.0).to_f32() }
+    values
+}
+
+@inline(always)
+fn near_sin(phase: u64) -> f32 { QUARTER[phase % 4 * 481 + phase / 4] }
+
+fn turn_sin(phase: u64) -> f32 {
+    let x = phase % 3840
+    let y = near_sin(std.num.min(x, 3840 - x))
+    if phase % 7680 >= 3840 { 0.0 - y } else { y }
+}
+
+fn turned(phase: u64) -> Phasor { Phasor { real: turn_sin(phase + 1920), imag: turn_sin(phase) } }
+
+const SPOKES: [Phasor; 46] = spokes()
+
+@budget(max_steps: 100000)
+fn spokes() -> [Phasor; 46] {
+    let all = [Phasor {}; 46]
+    for k in 0u64..4 { for r in 0u64..4 { all[4 * k + r] = turned((k + 1) * (r + 1) * 1536) } }
+    for i in 0u64..15 { for r in 0u64..2 { all[16 + 2 * i + r] = turned((r + 1) * i * 512) } }
+    all
+}
+
+const RIMS: [f32; 1472] = rims()
+
+@budget(max_steps: 1000000)
+fn rims() -> [f32; 1472] {
+    let all: [f32; 1472] = [0.0; 1472]
+    for scale in [1u64, 2, 4, 8] {
+        for r in 0u64..3 {
+            for j in 0..16 * scale {
+                let turn = turned((r + 1) * j * (128 / scale))
+                let at = 96 * (scale - 1) + 32 * scale * r + j
+                all[at] = turn.real
+                all[at + 16 * scale] = turn.imag
+            }
+        }
+    }
+    for j in 0u64..16 {
+        let turn = turned(j * 256)
+        all[1440 + j] = turn.real
+        all[1456 + j] = turn.imag
+    }
+    all
+}
+
+struct Points {
+    real: [f32; 512] = [0.0; 512]
+    imag: [f32; 512] = [0.0; 512]
+}
+
+struct Wheel {
+    a: Points = Points {}
+    b: Points = Points {}
+    line: [f32; 2048] = [0.0; 2048]
+}
+
+@derive(Copy)
+struct Lanes {
+    real: simd<f32, 8>
+    imag: simd<f32, 8>
+}
+
+@inline(always)
+fn Points.at(p: Points, i: u64) -> Lanes { Lanes { real: eight(p.real, i), imag: eight(p.imag, i) } }
+
+@inline(always)
+fn Points.put(mut p: Points, i: u64, v: Lanes) {
+    std.simd.f32x8.store_slice(v.real, mut p.real, i)
+    std.simd.f32x8.store_slice(v.imag, mut p.imag, i)
+}
+
+@inline(always)
+fn Lanes.plus(a: Lanes, b: Lanes) -> Lanes { Lanes { real: a.real + b.real, imag: a.imag + b.imag } }
+
+@inline(always)
+fn Lanes.rotated(v: Lanes, c: simd<f32, 8>, s: simd<f32, 8>) -> Lanes { Lanes { real: v.real * c - v.imag * s, imag: v.real * s + v.imag * c } }
+
+@inline(always)
+fn Lanes.spoke(v: Lanes, i: u64) -> Lanes { v.rotated(wide(SPOKES[i].real), wide(SPOKES[i].imag)) }
+
+@inline(always)
+fn Lanes.rim(v: Lanes, at: u64, gap: u64) -> Lanes { v.rotated(eight(RIMS, at), eight(RIMS, at + gap)) }
+
+@inline(always)
+fn backward(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([x[7], x[6], x[5], x[4], x[3], x[2], x[1], x[0]])
+}
+
+@inline(always)
+fn evens(v: simd<f32, 8>, w: simd<f32, 8>) -> simd<f32, 8> {
+    let (x, y) = (std.simd.f32x8.to_array(v), std.simd.f32x8.to_array(w))
+    std.simd.f32x8.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]])
+}
+
+@inline(always)
+fn odds(v: simd<f32, 8>, w: simd<f32, 8>) -> simd<f32, 8> {
+    let (x, y) = (std.simd.f32x8.to_array(v), std.simd.f32x8.to_array(w))
+    std.simd.f32x8.from_array([x[1], x[3], x[5], x[7], y[1], y[3], y[5], y[7]])
+}
+
+@inline(always)
+fn woven(v: simd<f32, 8>, w: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (x, y) = (std.simd.f32x8.to_array(v), std.simd.f32x8.to_array(w));
+    (
+        std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]]),
+        std.simd.f32x8.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]]),
+    )
+}
+
+@overflow(wrap)
+fn fifths(x: Points, mut y: Points, count: u64) {
+    let row = count / 5
+    for v in 0..row / 8 {
+        let b = 8 * v
+        let (first, one, two, three, four) = (x.at(b), x.at(row + b), x.at(2 * row + b), x.at(3 * row + b), x.at(4 * row + b))
+        y.put(b, first.plus(one).plus(two).plus(three).plus(four))
+        for k in 0u64..4 {
+            y.put((k + 1) * row + b, first.plus(one.spoke(4 * k)).plus(two.spoke(4 * k + 1)).plus(three.spoke(4 * k + 2)).plus(four.spoke(4 * k + 3)))
+        }
+    }
+}
+
+@overflow(wrap)
+fn thirds(x: Points, mut y: Points, count: u64) {
+    let row = count / 15
+    for j in 0u64..5 {
+        for v in 0..row / 8 {
+            let b = 8 * v
+            let (first, one, two) = (x.at(3 * j * row + b), x.at((3 * j + 1) * row + b), x.at((3 * j + 2) * row + b))
+            for k in 0u64..3 {
+                let i = 5 * k + j
+                y.put(i * row + b, first.plus(one.spoke(16 + 2 * i)).plus(two.spoke(17 + 2 * i)))
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn crossed_eight(x: [f32], at: u64, row: u64, mut y: [f32], to: u64) {
+    let (a, b) = (woven(eight(x, at), eight(x, at + 4 * row)), woven(eight(x, at + 2 * row), eight(x, at + 6 * row)))
+    let (c, d) = (woven(eight(x, at + row), eight(x, at + 5 * row)), woven(eight(x, at + 3 * row), eight(x, at + 7 * row)))
+    let (e, f) = (woven(a.0, b.0), woven(a.1, b.1))
+    let (g, h) = (woven(c.0, d.0), woven(c.1, d.1))
+    let (i, j, k, l) = (woven(e.0, g.0), woven(e.1, g.1), woven(f.0, h.0), woven(f.1, h.1))
+    let rows = [i.0, i.1, j.0, j.1, k.0, k.1, l.0, l.1]
+    for r in 0u64..8 { std.simd.f32x8.store_slice(rows[r], mut y, to + 16 * r) }
+}
+
+@overflow(wrap)
+fn crossed(x: Points, mut y: Points, count: u64) {
+    let row = count / 15
+    for v in 0..row / 8 {
+        for half in 0u64..2 {
+            let (from, to) = (8 * half * row + 8 * v, 128 * v + 8 * half)
+            crossed_eight(x.real, from, row, mut y.real, to)
+            crossed_eight(x.imag, from, row, mut y.imag, to)
+        }
+    }
+}
+
+@overflow(wrap)
+fn halves(x: Points, mut y: Points, count: u64) {
+    let groups = count / 30
+    for g in 0..groups {
+        for j in [8u64, 0] {
+            let (a, b) = (x.at(16 * g + j), x.at(16 * (groups + g) + j).rim(1440 + j, 16))
+            y.put(32 * g + j, a.plus(b))
+            y.put(32 * g + 15 + j, Lanes { real: a.real - b.real, imag: a.imag - b.imag })
+        }
+    }
+}
+
+@overflow(wrap)
+fn fourths(x: Points, mut y: Points, m: u64, count: u64) {
+    let (groups, scale) = (count / (4 * m), m / 15)
+    let (row, rim) = (if m <= 30 { 16 * scale } else { m }, 96 * (scale - 1))
+    let chunks = (m + 7) / 8
+    for g in 0..groups {
+        for v in 0..chunks {
+            let j = 8 * (chunks - 1 - v)
+            let a = x.at(g * row + j)
+            let b = x.at((groups + g) * row + j).rim(rim + j, 16 * scale)
+            let c = x.at((2 * groups + g) * row + j).rim(rim + 32 * scale + j, 16 * scale)
+            let d = x.at((3 * groups + g) * row + j).rim(rim + 64 * scale + j, 16 * scale)
+            let at = 4 * m * g + j
+            y.put(at, a.plus(b).plus(c).plus(d))
+            y.put(at + m, Lanes { real: a.real - b.imag - c.real + d.imag, imag: a.imag + b.real - c.imag - d.real })
+            y.put(at + 2 * m, Lanes { real: a.real - b.real + c.real - d.real, imag: a.imag - b.imag + c.imag - d.imag })
+            y.put(at + 3 * m, Lanes { real: a.real + b.imag - c.real - d.imag, imag: a.imag - b.real - c.imag + d.real })
+        }
+    }
+}
+
+@overflow(wrap)
+fn Points.open(mut p: Points, freq: [f32], blocks: u64, lanes: u64) {
+    let size = freq.len / blocks / 2
+    let step = 480 / size
+    for j in 0..size {
+        let (s, c) = (QUARTER[j * step], QUARTER[480 - j * step])
+        for t in 0..lanes {
+            let from = t % blocks
+            let (real, imag) = (freq[2 * j * blocks + from], 0.0 - freq[(2 * size - 1 - 2 * j) * blocks + from])
+            p.real[j * lanes + t] = real * c - imag * s
+            p.imag[j * lanes + t] = real * s + imag * c
+        }
+    }
+}
+
+@overflow(wrap)
+fn Points.open_long(mut p: Points, freq: [f32]) {
+    for v in 0u64..60 {
+        let i = 8 * v
+        let real = evens(eight(freq, 2 * i), eight(freq, 2 * i + 8))
+        let imag = wide(0.0) - backward(odds(eight(freq, 944 - 2 * i), eight(freq, 952 - 2 * i)))
+        p.put(i, Lanes { real, imag }.rotated(backward(eight(QUARTER, 473 - i)), eight(QUARTER, i)))
+    }
+}
+
+@derive(Copy)
+struct Comb {
+    lag: u64 = 15
+    scale: f32 = 0.0
+    taps: u64 = 0
+}
+
+fn Comb.read(mut e: Entropy) -> Comb {
+    let octave = e.uniform(6)
+    let lag = (16u64 << octave) + e.raw(4 + octave) - 1
+    let scale = 0.09375f32 * (1 + e.raw(3)).to_f32()
+    let taps = if e.used() + 2 <= e.size * 8 { e.symbol([2,1,0], 2) } else { 0 }
+    Comb { lag, scale, taps }
+}
+
+const COMB_TAPS: [f32; 9] = [0.306640625, 0.2170410156, 0.1296386719, 0.4638671875, 0.2680664062, 0.0, 0.7998046875, 0.1000976562, 0.0]
+
+@inline(always)
+@overflow(wrap)
+fn Comb.at(f: Comb, history: [f32], i: u64) -> simd<f32, 8> {
+    let (j, row) = (i - f.lag, 3 * f.taps)
+    let sum = wide(COMB_TAPS[row]) * eight(history, j) + wide(COMB_TAPS[row + 1]) * (eight(history, j - 1) + eight(history, j + 1))
+    wide(f.scale) * (sum + wide(COMB_TAPS[row + 2]) * (eight(history, j - 2) + eight(history, j + 2)))
+}
+
+struct Synthesis {
+    overlap: [f32; 120] = [0.0; 120]
+    history: [f32; 1024] = [0.0; 1024]
+    emphasis: f32 = 0.0
+}
+
+@overflow(wrap)
+fn Synthesis.fold(mut s: Synthesis, p: Points, blocks: u64, size: u64, mut line: [f32; 2048]) {
+    let step = 480 / size
+    for b in 0..blocks {
+        let at = 1084 + 2 * size * b
+        for j in 0..size {
+            let (real, imag, phase) = (p.real[b * size + j], p.imag[b * size + j], (4 * j + 1) * step)
+            let (sin, cos) = (near_sin(phase), near_sin(1920 - phase))
+            line[at + 2 * j] = 0.0 - (real * sin + imag * cos)
+            line[at + 2 * size - 1 - 2 * j] = 0.0 - (real * cos - imag * sin)
+        }
+        s.lap(at, 2 * size, mut line)
+    }
+}
+
+@overflow(wrap)
+fn Synthesis.fold_long(mut s: Synthesis, mut p: Points, mut line: [f32; 2048]) {
+    for v in 0u64..60 {
+        let i = 8 * v
+        p.put(i, p.at(i).rotated(backward(eight(QUARTER, 1915 - i)), eight(QUARTER, 481 + i)))
+    }
+    for v in 0u64..60 {
+        let i = 8 * v
+        let (low, high) = woven(eight(p.imag, i), backward(eight(p.real, 472 - i)))
+        std.simd.f32x8.store_slice(wide(0.0) - low, mut line, 1084 + 2 * i)
+        std.simd.f32x8.store_slice(wide(0.0) - high, mut line, 1092 + 2 * i)
+    }
+    s.lap(1084, 960, mut line)
+}
+
+@overflow(wrap)
+fn Synthesis.lap(mut s: Synthesis, at: u64, n: u64, mut line: [f32; 2048]) {
+    for i in 0u64..60 {
+        let value = line[at + i]
+        line[at + i] = s.overlap[60 + i] + OPUS_WINDOW[60 + i] * value
+        line[at - 1 - i] = s.overlap[59 - i] - OPUS_WINDOW[59 - i] * value
+    }
+    for i in 0u64..60 {
+        let value = line[at + n - 60 + i]
+        s.overlap[i] = OPUS_WINDOW[119 - i] * value
+        s.overlap[119 - i] = OPUS_WINDOW[i] * value
+    }
+}
+
+@overflow(wrap)
+fn Comb.blend(old: Comb, new: Comb, first: u64, mut line: [f32; 2048]) {
+    if old.scale == 0.0 && new.scale == 0.0 { return }
+    for v in 0u64..15 {
+        let i = 1024 + first + 8 * v
+        let w = eight(OPUS_WINDOW, 8 * v)
+        let value = (wide(1.0) - w * w) * old.at(line, i) + w * w * new.at(line, i)
+        std.simd.f32x8.store_slice(eight(line, i) + value, mut line, i)
+    }
+}
+
+@overflow(wrap)
+fn Synthesis.render(mut s: Synthesis, mut w: Wheel, freq: [f32], blocks: u64, filters: [Comb; 3], mut out: [f32]) {
+    let size = out.len / blocks / 2
+    let lanes = if out.len == 120 { 2 } else { blocks }
+    let count = lanes * size
+    if size == 480 { w.a.open_long(freq) } else { w.a.open(freq[..out.len], blocks, lanes) }
+    let _ = std.slice.copy_from(mut w.line[..1024], s.history)
+    fifths(w.a, mut w.b, count)
+    thirds(w.b, mut w.a, count)
+    crossed(w.a, mut w.b, count)
+    match size {
+        60 => {
+            fourths(w.b, mut w.a, 15, count)
+            s.fold(w.a, blocks, size, mut w.line)
+        }
+        120 => {
+            halves(w.b, mut w.a, count)
+            fourths(w.a, mut w.b, 30, count)
+            s.fold(w.b, blocks, size, mut w.line)
+        }
+        240 => {
+            fourths(w.b, mut w.a, 15, count)
+            fourths(w.a, mut w.b, 60, count)
+            s.fold(w.b, blocks, size, mut w.line)
+        }
+        _ => {
+            halves(w.b, mut w.a, count)
+            fourths(w.a, mut w.b, 30, count)
+            fourths(w.b, mut w.a, 120, count)
+            s.fold_long(mut w.a, mut w.line)
+        }
+    }
+    filters[0].blend(filters[1], 0, mut w.line)
+    if out.len > 120 { filters[1].blend(filters[2], 120, mut w.line) }
+    if out.len > 240 && filters[2].scale != 0.0 {
+        for v in 0..(out.len - 240) / 8 {
+            let i = 1264 + 8 * v
+            std.simd.f32x8.store_slice(eight(w.line, i) + filters[2].at(w.line, i), mut w.line, i)
+        }
+    }
+    let emphasis = s.emphasis
+    for j in 0..out.len {
+        let pcm = w.line[1024 + j] + emphasis
+        emphasis = 0.8500061 * pcm
+        out[j] += pcm / 32768.0
+    }
+    s.emphasis = emphasis
+    let _ = s.history.copy_from(w.line[out.len..out.len + 1024])
+}
