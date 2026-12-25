@@ -210,6 +210,8 @@ fn options() -> aion.game.Options { aion.game.Options.new().upscale(.Quality) }
 | `.Ultra` | 77 % | 59 % |
 | `.Quality` | 67 % | 44 % |
 
+It pays on a large screen or a slow chip. At 1080 rows `.Quality` gains nothing on a card as fast as a Radeon RX 7900 XTX: the picture takes as long as one that is drawn whole without smoothing, and it is rougher than with [TAA](#taa).
+
 It smooths the edges too, so nothing else has to be chosen: while it is on, `edges` waits. Words, marks and [the interface](Ui.md) are drawn at the full size and stay sharp. The pictures on models are read as finely as at the full size.
 
 A view that stands comes about as close to the true picture with `.Quality` as with [TAA](#taa) at the full size. While the camera moves, edges are a little rougher, most of all those of leaves, grass and thin bars. [How it works](World.md#a-picture-with-fewer-pixels) has the measurements and the price.
