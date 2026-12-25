@@ -79,9 +79,30 @@ fn Dress.of(file: aion.gltf.Model) -> Dress {
     dress
 }
 
-pub fn pack(source: str, out: str, maker: str) needs { std.sys.Fs, std.tasks.Tasks } fails { aion.scene.Error, std.sys.IoError } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(source))?
-    defer { let _ = try std.ReadMap.close(move map) }
+fn beside(source: str, name: str) -> str { std.path.join(std.path.parent(source) ?? "", name) }
+
+fn opened(source: str, name: str) -> std.ReadMap needs { std.sys.Fs } fails { aion.scene.Error, std.sys.IoError } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(beside(source, name))) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail aion.scene.Error { reason: "$name is missing. The model needs it in its own folder" }
+        _ => ?
+    }
+}
+
+pub fn pack(source: str, out: str, maker: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { aion.scene.Error, std.sys.IoError } {
+    let maps: Vec<std.ReadMap> = Vec.new_linear()
+    defer maps.drain_with() { move map => let _ = try std.ReadMap.close(move map) }
+    maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(source))?)
+    let (book, homes) = aion.gltf.open(maps[0].view_of())?
+    let others: Vec<str> = []
+    for home in move homes {
+        match move home {
+            .Within(bytes) => maps.push_linear(std.ReadMap.from_vec(bytes))
+            .Beside(name) => {
+                maps.push_linear(opened(source, name)?)
+                others.push(beside(source, name))
+            }
+        }
+    }
     let before = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(out)) catch {
         std.sys.IoError { kind: .NotFound, .. } => std.ReadMap.empty()
         _ => ?
@@ -90,12 +111,14 @@ pub fn pack(source: str, out: str, maker: str) needs { std.sys.Fs, std.tasks.Tas
     let (side, far) = ("$out.new", "$out.far")
     defer { let _ = try std.sys.Fs.remove(far) }
     errdefer { let _ = try std.sys.Fs.remove(side) }
-    write(map.view_of(), Old.of(before.view_of(), maker), maker, side, far)?
+    let views: Vec<[u8]> = [map.view_of() for map in maps]
+    write(views, book, Old.of(before.view_of(), maker), maker, side, far)?
     std.sys.Fs.rename(side, out)?
+    others
 }
 
-fn write(bytes: [u8], old: Option<Old>, maker: str, side: str, far: str) needs { std.sys.Fs, std.tasks.Tasks } fails { aion.scene.Error, std.sys.IoError } {
-    let file = aion.gltf.read(bytes)?
+fn write(homes: Vec<[u8]>, move book: aion.gltf.Book, old: Option<Old>, maker: str, side: str, far: str) needs { std.sys.Fs, std.tasks.Tasks } fails { aion.scene.Error, std.sys.IoError } {
+    let file = book.read(homes)?
     let behind = std.sys.Fs.open(far, .ReadWriteCreateTrunc)?
     defer std.sys.Fs.close_quiet(move behind)
     let (front, bodies): (Vec<u8>, Vec<aion.pack.Body>) = ([], [])
@@ -116,7 +139,7 @@ fn write(bytes: [u8], old: Option<Old>, maker: str, side: str, far: str) needs {
     let troupes = stage.troupes(file, walks, mut front)
     let motions = [aion.pack.Motion { name: file.motions[k].name.clone(), times: [moment.seconds.to_f32() for moment in walks[k]] } for k in 0..walks.len()]
     let Dress { materials, wishes } = Dress.of(file)
-    let pictures = hang(bytes, file, wishes, old, mut front, behind)?
+    let pictures = hang(homes, file, wishes, old, mut front, behind)?
     for picture in mut pictures { for i in 1..picture.parts.len() { picture.parts[i].at += front.len() } }
     for m in mut materials { if m.picture is .Some(i) { m.holes = m.holes && pictures[i.to_u64()].holes } }
     let lamps = [aion.pack.Lamp { at: (lamp.at[0], lamp.at[1], lamp.at[2]), light: (lamp.light[0], lamp.light[1], lamp.light[2]), range: lamp.range } for lamp in file.lamps]
@@ -138,19 +161,23 @@ fn eldest(mut begun: Vec<std.tasks.Task<Painted, aion.scene.Error>>) -> std.task
     first
 }
 
-fn hang(bytes: [u8], file: aion.gltf.Model, wishes: Vec<Wish>, old: Option<Old>, mut front: Vec<u8>, behind: std.os.Fd) -> Vec<aion.pack.Picture>
+fn drawn(homes: Vec<[u8]>, file: aion.gltf.Model, wish: Wish) -> [u8] from { homes } {
+    let picture = file.pictures[wish.picture.to_u64()]
+    picture.span.of(homes[picture.home])
+}
+
+fn hang(homes: Vec<[u8]>, file: aion.gltf.Model, wishes: Vec<Wish>, old: Option<Old>, mut front: Vec<u8>, behind: std.os.Fd) -> Vec<aion.pack.Picture>
     needs { std.sys.Fs, std.tasks.Tasks }
     fails { aion.scene.Error, std.sys.IoError }
 {
-    let homes = [aion.scene.Span { start: file.pictures[wish.picture.to_u64()].start, count: file.pictures[wish.picture.to_u64()].count } for wish in wishes]
     let sizes: Vec<(u32, u32)> = []
     for i in 0..wishes.len() {
         let name = file.pictures[wishes[i].picture.to_u64()].name
-        let size = aion.scene.texture.measure(i, kind(homes[i].of(bytes))) catch { problem => fail unread(name, problem) }
+        let size = aion.scene.texture.measure(i, kind(drawn(homes, file, wishes[i]))) catch { problem => fail unread(name, problem) }
         if size.0 == 0 || size.1 == 0 || size.0 > aion.pack.LARGEST || size.1 > aion.pack.LARGEST { fail unread(name, aion.scene.Error { reason: "${size.0}x${size.1} pixels are too many" }) }
         sizes.push(size)
     }
-    let marks = std.tasks.par_map_dynamic([i for i in 0..wishes.len()], 1) { i => wishes[i].mark(homes[i].of(bytes)) }
+    let marks = std.tasks.par_map_dynamic([i for i in 0..wishes.len()], 1) { i => wishes[i].mark(drawn(homes, file, wishes[i])) }
     let pictures: Vec<aion.pack.Picture> = []
     let (next, held, long) = (0u64, 0u64, 0u64)
     scope {
@@ -159,7 +186,7 @@ fn hang(bytes: [u8], file: aion.gltf.Model, wishes: Vec<Wish>, old: Option<Old>,
         for i in 0..wishes.len() {
             while next < wishes.len() && (next == i || held < IN_HAND) {
                 let k = next
-                begun.push_linear(fork { known(old, marks[k]) ?? wishes[k].paint(file.pictures[wishes[k].picture.to_u64()].name, homes[k].of(bytes), sizes[k], marks[k])? })
+                begun.push_linear(fork { known(old, marks[k]) ?? wishes[k].paint(file.pictures[wishes[k].picture.to_u64()].name, drawn(homes, file, wishes[k]), sizes[k], marks[k])? })
                 held += aion.scene.texture.all_bytes(sizes[k], 5)
                 next += 1
             }
