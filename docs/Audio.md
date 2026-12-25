@@ -157,6 +157,8 @@ The real play loop on the real device of an M4 Pro, muted, with 45 presses at 60
 | From the press to the device, most | 21.5 ms | 14.1 ms |
 | With the delay that the device reports, most | 26.5 ms | 19.0 ms |
 
+A machine with too much to do takes longer. Ten minutes at 60 ticks a second, beside whole compiler runs that wanted more than twice the 12 cores, gave 224,970 blocks and none was missed. Of 1,655 presses 95 % reached the device within 24.7 ms. The slowest took at least 25.8 ms and at most 71.9 ms. The measuring program loses its core there too, so it can only name two bounds. The end of the tick itself came up to 23.0 ms after the press, because the player got its turn late.
+
 The press counts from the moment when the engine receives it. A keyboard, wireless headphones and the air add their own time.
 
 ## The device
