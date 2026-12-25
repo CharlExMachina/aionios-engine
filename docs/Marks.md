@@ -28,6 +28,10 @@ A colour is sRGB, as in any drawing program. Marks mix with the picture in light
 
 The last pass writes the picture and the marks together. A window that shows no bright range and draws marks lets the graphics chip turn light into sRGB, which can move a colour by 1 of 255.
 
+## Small letters
+
+The strokes of a small letter are thinner than a pixel. Mixed in light alone, dark ones look pale and light ones look fat. So the shader bends the covered part `c` of a pixel to `c + w * c * (1 - c)`. The weight `w` follows the brightness of the letter: 1 for a dark one, 0 for a middle grey, -0.85 for a light one. Lines then carry as much ink as in a browser. The weight is whole up to a size of 16 pixels and fades out until 40. Larger letters keep the exact area. A pixel that is covered fully or not at all never changes.
+
 ## How a letter is drawn
 
 `Letters` prepares an outline the first time a text needs it. Overlapping parts become one outline, each curve is cut where it turns, and the pieces are sorted into bands. The shader reads the bands a pixel touches and adds up the exact area to the left of each piece. A line in any direction works the same way.
