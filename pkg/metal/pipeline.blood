@@ -65,6 +65,19 @@ pub struct CastRecipe {
     pub streams: [Stream]
 }
 
+pub struct Written { priv owner: u64 }
+
+pub struct Plan {
+    priv target: Target
+    priv vertex: str
+    priv fragment: str
+    priv blend: Option<Blend>
+    priv depth: Option<DepthTest>
+    priv cull_back: bool
+    priv covers: bool
+    priv streams: Vec<Stream>
+}
+
 const RELAXED: u64 = 1
 const LANGUAGE: u64 = (4 << 16) + 1
 const BLENDING: i64 = 1
@@ -89,7 +102,7 @@ const SAMPLER_BINDING: u64 = 3
 const READ_ONLY: u64 = 0
 const NO_CHANNEL: u64 = 0
 
-pub fn Gpu.library(gpu: Gpu, source: str, still: bool = false) -> Library needs { Live } fails { Error } {
+fn sheet(source: str, still: bool) -> aion.objc.Retained<Descriptor> needs { Live } {
     let options = Mtl.new_descriptor(Mtl.compile_options_class())
     defer options.release()
     Mtl.set_math_mode(options.borrow(), RELAXED)
@@ -98,9 +111,14 @@ pub fn Gpu.library(gpu: Gpu, source: str, still: bool = false) -> Library needs 
     let msl = string(source)
     defer msl.release()
     let descriptor = Mtl.new_descriptor(Mtl.library_class())
-    defer descriptor.release()
     Mtl.set_source(descriptor.borrow(), msl.borrow())
     Mtl.set_options(descriptor.borrow(), options.borrow())
+    descriptor
+}
+
+pub fn Gpu.library(gpu: Gpu, source: str, still: bool = false) -> Library needs { Live } fails { Error } {
+    let descriptor = sheet(source, still)
+    defer descriptor.release()
     aion.objc.pooled() {
         let error: Option<aion.objc.Ref<NSError>> = .None
         let .Some(raw) = Mtl.new_library(gpu.compiler.borrow(), descriptor.borrow(), mut error) else {
@@ -108,6 +126,18 @@ pub fn Gpu.library(gpu: Gpu, source: str, still: bool = false) -> Library needs 
         }
         Library { raw, owner: gpu.id }
     }
+}
+
+pub fn Gpu.library_later(gpu: Gpu, source: str, still: bool = false) -> Later<Written> needs { Live } {
+    let descriptor = sheet(source, still)
+    defer descriptor.release()
+    Later.of(Written { owner: gpu.id }) { call => Mtl.ask_library(gpu.compiler.borrow(), descriptor.borrow(), call) }
+}
+
+pub fn Later.library(move later: Later<Written>) -> Library needs { Live } fails { Error } {
+    let (made, written) = later.end("MSL rejected")?
+    defer made.release()
+    Library { raw: Mtl.library_at(made.borrow(), MADE).retain(), owner: written.owner }
 }
 
 pub fn Library.again(library: Library) -> Library needs { Live } { Library { raw: library.raw.borrow().retain(), owner: library.owner } }
@@ -150,6 +180,16 @@ pub fn Sampler.release(move sampler: Sampler) needs { Live } {
 }
 
 pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { Live } fails { Error } {
+    gpu.compile(recipe.corners(), recipe.library, gpu.plan(recipe)?)?
+}
+
+pub fn Gpu.render_pipeline_later(gpu: Gpu, recipe: Recipe) -> Later<Plan> needs { Live } fails { Error } {
+    gpu.compile_later(recipe.corners(), recipe.library, gpu.plan(recipe)?)?
+}
+
+fn Recipe.corners(recipe: Recipe) -> view Library from { recipe } { if recipe.vertices is .Some(other) { other } else { recipe.library } }
+
+fn Gpu.plan(gpu: Gpu, recipe: Recipe) -> Plan needs { Live } fails { Error } {
     gpu.takes(recipe.samples)?
     if !recipe.format.is_target() { fail not_a_target(recipe.format) }
     let target = Target {
@@ -159,54 +199,51 @@ pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { L
         samples: recipe.samples
         depth: if recipe.depth is .Some(_) { .Some(.Depth32Float) } else { .None }
     }
-    let vertices = if recipe.vertices is .Some(other) { other } else { recipe.library }
-    gpu.plan(vertices, recipe.library, target, recipe.vertex, recipe.fragment, recipe.blend, recipe.depth, recipe.cull_back, recipe.covers, recipe.streams)?
+    Plan {
+        target, vertex: recipe.vertex.clone(), fragment: recipe.fragment.clone(), blend: recipe.blend, depth: recipe.depth
+        cull_back: recipe.cull_back, covers: recipe.covers, streams: recipe.streams.to_vec()
+    }
 }
 
 pub fn Gpu.cast_pipeline(gpu: Gpu, recipe: CastRecipe) -> RenderPipeline needs { Live } fails { Error } {
-    if !recipe.format.is_depth() { fail Error { text: "${recipe.format.name()} is a color format, not a relief" } }
-    let target = Target { format: .None, width: 0, height: 0, samples: 1, depth: .Some(recipe.format) }
-    let vertices = if recipe.vertices is .Some(other) { other } else { recipe.library }
-    gpu.plan(vertices, recipe.library, target, recipe.vertex, recipe.fragment, .None, .Some(recipe.depth), recipe.cull_back, false, recipe.streams)?
+    gpu.compile(recipe.corners(), recipe.library, recipe.plan()?)?
 }
 
-fn Gpu.plan(
-    gpu: Gpu,
-    vertices: Library,
-    fragments: Library,
-    target: Target,
-    vertex: str,
-    fragment: str,
-    blend: Option<Blend>,
-    depth: Option<DepthTest>,
-    cull_back: bool,
-    covers: bool,
-    streams: [Stream],
-) -> RenderPipeline needs { Live } fails { Error } {
-    gpu.owns(vertices.owner)?
-    gpu.owns(fragments.owner)?
+pub fn Gpu.cast_pipeline_later(gpu: Gpu, recipe: CastRecipe) -> Later<Plan> needs { Live } fails { Error } {
+    gpu.compile_later(recipe.corners(), recipe.library, recipe.plan()?)?
+}
+
+fn CastRecipe.corners(recipe: CastRecipe) -> view Library from { recipe } { if recipe.vertices is .Some(other) { other } else { recipe.library } }
+
+fn CastRecipe.plan(recipe: CastRecipe) -> Plan fails { Error } {
+    if !recipe.format.is_depth() { fail Error { text: "${recipe.format.name()} is a color format, not a relief" } }
+    let target = Target { format: .None, width: 0, height: 0, samples: 1, depth: .Some(recipe.format) }
+    Plan {
+        target, vertex: recipe.vertex.clone(), fragment: recipe.fragment.clone(), blend: .None, depth: .Some(recipe.depth)
+        cull_back: recipe.cull_back, covers: false, streams: recipe.streams.to_vec()
+    }
+}
+
+fn Plan.descriptor(plan: Plan, vertices: Library, fragments: Library) -> aion.objc.Retained<Descriptor> needs { Live } {
     let descriptor = Mtl.new_descriptor(Mtl.render_pipeline_class())
-    defer descriptor.release()
     let d = descriptor.borrow()
-    let first = function(vertices, vertex)
+    let first = function(vertices, plan.vertex)
     defer first.release()
     Mtl.set_vertex_function(d, first.borrow())
-    if fragment != "" {
-        let last = function(fragments, fragment)
+    if plan.fragment != "" {
+        let last = function(fragments, plan.fragment)
         defer last.release()
         Mtl.set_fragment_function(d, last.borrow())
     }
-    Mtl.set_raster_samples(d, target.samples.to_u64())
+    Mtl.set_raster_samples(d, plan.target.samples.to_u64())
     reflect(d)
-    if covers { Mtl.set_coverage(d, COVERING) }
-    let depth_state = gpu.depth_state(depth)?
-    errdefer depth_state.release()
-    aion.objc.pooled() {
-        if target.format is .Some(format) {
+    if plan.covers { Mtl.set_coverage(d, COVERING) }
+    if plan.target.format is .Some(format) {
+        aion.objc.pooled() {
             let color = Mtl.attachment_at(Mtl.colors(d), 0)
             Mtl.set_color_format(color, format.native())
-            if covers { Mtl.set_write_mask(color, NO_CHANNEL) }
-            if blend is .Some(kind) {
+            if plan.covers { Mtl.set_write_mask(color, NO_CHANNEL) }
+            if plan.blend is .Some(kind) {
                 Mtl.set_blending(color, BLENDING)
                 Mtl.set_source_rgb(color, match kind { .Normal => SOURCE_ALPHA, .Premultiplied => ONE })
                 Mtl.set_dest_rgb(color, ONE_MINUS_SOURCE_ALPHA)
@@ -214,11 +251,45 @@ fn Gpu.plan(
                 Mtl.set_dest_alpha(color, ONE_MINUS_SOURCE_ALPHA)
             }
         }
+    }
+    descriptor
+}
+
+fn Gpu.compile(gpu: Gpu, vertices: Library, fragments: Library, plan: Plan) -> RenderPipeline needs { Live } fails { Error } {
+    gpu.owns(vertices.owner)?
+    gpu.owns(fragments.owner)?
+    let descriptor = plan.descriptor(vertices, fragments)
+    defer descriptor.release()
+    let raw = aion.objc.pooled() {
         let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_render_pipeline(gpu.compiler.borrow(), d, .None, mut error) else {
-            fail Error { text: "pipeline $vertex/$fragment rejected: ${reason(error)}" }
+        let .Some(raw) = Mtl.new_render_pipeline(gpu.compiler.borrow(), descriptor.borrow(), .None, mut error) else {
+            fail Error { text: "pipeline ${plan.vertex}/${plan.fragment} rejected: ${reason(error)}" }
         }
-        errdefer raw.release()
+        raw
+    }
+    gpu.dress(raw, plan)?
+}
+
+fn Gpu.compile_later(gpu: Gpu, vertices: Library, fragments: Library, move plan: Plan) -> Later<Plan> needs { Live } fails { Error } {
+    gpu.owns(vertices.owner)?
+    gpu.owns(fragments.owner)?
+    let descriptor = plan.descriptor(vertices, fragments)
+    defer descriptor.release()
+    Later.of(plan) { call => Mtl.ask_render_pipeline(gpu.compiler.borrow(), descriptor.borrow(), .None, call) }
+}
+
+pub fn Later.pipeline(move later: Later<Plan>, gpu: Gpu) -> RenderPipeline needs { Live } fails { Error } {
+    let (made, plan) = later.end("pipeline rejected")?
+    defer made.release()
+    gpu.dress(Mtl.pipeline_at(made.borrow(), MADE).retain(), plan)?
+}
+
+fn Gpu.dress(gpu: Gpu, move raw: aion.objc.Retained<MTLRenderPipelineState>, plan: Plan) -> RenderPipeline needs { Live } fails { Error } {
+    errdefer raw.release()
+    let depth_state = gpu.depth_state(plan.depth)?
+    errdefer depth_state.release()
+    let Plan { vertex, fragment, target, cull_back, streams, .. } = plan
+    aion.objc.pooled() {
         let .Some(seen) = Mtl.render_reflection(raw.borrow()) else { fail Error { text: "Metal returned no pipeline reflection" } }
         let corners = Stage.reflect(Mtl.vertex_bindings(seen), streams, "vertex function $vertex: ")?
         let texels = if fragment == "" { Stage {} } else { Stage.reflect(Mtl.fragment_bindings(seen), [], "fragment function $fragment: ")? }
