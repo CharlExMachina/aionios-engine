@@ -15,7 +15,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
@@ -229,6 +229,17 @@ out.draw_in(tile, CASTER, [light], .Many { mesh: FERN, places })
 
 The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile with a paint whose `fill` is `Wipe`. It writes its own depth over whatever is there. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
 
+## A pass that paints every point
+
+`paints_every_point: true` says that a pass leaves no point of its picture out. A sky behind everything does that, and so does one sheet over the whole picture. What `clear` puts there is then never seen, and the card need not write it. Linux makes use of it. On macOS and in the browser the pass starts from `clear` all the same.
+
+- It has to hold in every frame that draws in the pass, with every setting of the game. A point that is left out shows whatever lay in the memory.
+- It says nothing about depth, which starts afresh in any case.
+- A frame that draws nothing in the pass still starts from `clear`. So keep the `clear` right.
+- A pass that a game sometimes [empties](#a-pass-that-keeps-its-picture) does not paint every point then, so it goes without the word.
+
+[aion.world](World.md) says it for its scene, whose sky covers what no model does, and for every pass that is one sheet. With four samples at 3840 by 2160 a Radeon RX 7900 XTX draws its harbour town in 1.46 ms, and in 1.55 ms without the word. Without samples it also makes up for [a picture that stays uncompressed](Vulkan.md#looks).
+
 ## A picture with a past
 
 [TAA](Game.md#taa) joins the picture of a frame with the ones before it. A look offers it with `joined`, a `Route` of `pictures`, `passes` and `paints` that takes the place of the look's own while the player joins pictures. The rest of the look stays: its sheets, streams, nets and clips.
@@ -240,6 +251,18 @@ The clip space of a draw is its tile, and nothing is drawn outside of it. In a p
 - Stills, movies and [every other picture that is not drawn for a player](Capture.md) take the look's own passes.
 
 [The standard look](World.md#joined-pictures) is the example.
+
+## Colours, light and numbers
+
+The `reads` of an `Art` says what its picture holds and what the shader gets. The files of a game hold sRGB bytes, and those are no measure of light: 128 is a fifth of the light of 255.
+
+| `reads` | The picture | The shader gets | Smaller copies |
+| --- | --- | --- | --- |
+| `.Colors`, the default | sRGB colours | the bytes as they are | the mean light |
+| `.Light` | sRGB colours | light, mixed as light between texels and between copies | the mean light |
+| `.Numbers` | height, roughness, metal, directions, noise | the numbers as they are | the mean of the numbers |
+
+Say `.Light` for a surface that is lit, and do not call `linear_light` on it again. The card does that work when it reads, so the shader gets shorter and fine detail keeps its brightness from every distance. Say `.Numbers` for a picture that holds no colours. Alpha is a number in all three. A picture that several paints read holds numbers only when each of them says so. A sheet of one lane holds numbers and is never `.Light`. The word means nothing for a picture that a pass has drawn.
 
 ## Rules for the shaders
 
