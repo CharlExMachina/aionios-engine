@@ -114,3 +114,5 @@ blood build aion.build.title.debug.main -o target/title-debug
 aion-check build target/title production
 aion-check build target/title-debug dev
 ```
+
+On a Mac, a program built by hand like this names Blood's own oldest macOS, unless `MACOSX_DEPLOYMENT_TARGET=27.0` is set.
