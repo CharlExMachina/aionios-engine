@@ -1,97 +1,76 @@
 namespace aion.game.build
 
-const WORLD: str = "aion.world.World"
-const WRITTEN: str = "written"
-const PACKED: str = "packed"
+const RAW: str = "r#"
+const NOTE: str = "//"
 
-@derive(std.Json)
-struct Caller { name: str }
+fn is_space(c: u8) -> bool { c == ' ' || c >= '\t' && c <= '\r' }
 
-@derive(std.Json)
-struct Callers { callers: Vec<Caller> }
+fn is_letter(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
 
-@derive(std.Json)
-struct Definition { text: str }
-
-@derive(std.Json)
-struct Definitions { items: Vec<Definition> }
-
-struct Reach { packages: Vec<aion.game.pack.Package>, needed: Set<str>, engine: Set<str> }
-
-fn Shop.reach(s: Shop) -> Reach needs { std.sys.Fs } fails { aion.project.Refused, std.sys.IoError } {
-    let lock = std.text.from_utf8_lossy(std.sys.Fs.read("${s.root}/${aion.game.pack.LOCK}")?)
-    let engine = Engine.locked(lock) catch { std.NotFound => fail aion.game.pack.refuse("the project's package.lock has no $NEEDED") }
-    let tree = Tree.read(s.root)?
-    let packages = aion.game.pack.locked(lock)
-    for home in tree.homes { packages.push(home.package.clone()) }
-    Reach { packages, needed: tree.reach(lock, [s.game.library(.Production)])?, engine: engine.packages(lock) }
+fn passed(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        if text[at..].starts_with(NOTE) {
+            while at < text.len() && text.byte(at) != '\n' && text.byte(at) != '\r' { at += 1 }
+        } else if is_space(text.byte(at)) { at += 1 } else { break }
+    }
+    at
 }
 
-fn Reach.is_own(r: Reach, definition: str) -> bool {
-    let home = ""
-    for package in r.packages { if package.name.len() > home.len() && definition.starts_with("${package.name}.") { home = package.name.clone() } }
-    r.needed.contains(home) && !r.engine.contains(home)
-}
-
-fn Shop.ask<T: std.Json>(s: Shop, words: [str]) -> T needs { aion.game.pack.Tools } fails { aion.project.Refused } {
-    let all: Vec<str> = ["show", "--json", "--db", "${s.work}/$WRITTEN.$RECORDS"]
-    for word in words { all.push(word.clone()) }
-    let told = aion.game.pack.Tools.run_quietly(COMPILER, all, s.source())?
-    std.json.decode<T>(told) catch { problem => fail aion.game.pack.refuse("$COMPILER show: $problem") }
-}
-
-fn dotted(text: str, mut words: Vec<str>) {
-    for part in text.split(".")[1..] {
-        let end: u64 = 0
-        while end < part.len() && is_letter(part.byte(end)) { end += 1 }
-        if end > 0 { words.push(part[..end].clone()) }
+fn dotted(text: str, mut words: Set<str>) {
+    for part in 0..text.len() {
+        if text.byte(part) != '.' { continue }
+        let from = passed(text, part + 1)
+        if text[from..].starts_with(RAW) { from += RAW.len() }
+        let end = from
+        while end < text.len() && is_letter(text.byte(end)) { end += 1 }
+        if end > from { words.insert(text[from..end].clone()) }
     }
 }
 
-fn is_letter(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' }
-
-fn Shop.words(s: Shop, reach: Reach, stock: str) -> Vec<str> needs { aion.game.pack.Tools, std.sys.Fs } fails { aion.project.Refused } {
-    let words: Vec<str> = []
-    if !reach.needed.contains(SUITE) { return words }
-    let ledger = "${s.work}/$WRITTEN"
-    if standing(ledger, stock) is .Some(known) { return known.lines() }
-    let callers: Callers = s.ask(["--callers", "--all", WORLD])?
-    let names = [each.name.clone() for each in callers.callers if reach.is_own(each.name)]
-    if !names.is_empty() {
-        names.push(names[0].clone())
-        let definitions: Definitions = s.ask(names)?
-        for each in definitions.items { dotted(each.text, mut words) }
-        words.sort()
-        words.dedup()
+fn Shop.words(s: Shop, tree: Tree, lock: str, needed: Set<str>) -> Set<str> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError } {
+    let places = ["${s.root}/$source" for source in tree.sources(needed)]
+    let ours = Engine.locked(lock)?.packages(lock)
+    for package in aion.game.pack.locked(lock) {
+        if !needed.contains(package.name) || ours.contains(package.name) { continue }
+        for file in std.fs_ops.walk_dir("${s.source()}/${aion.bake.folder(lock, package.name)?}")? {
+            if file.path.ends_with(".blood") { places.push(file.path.clone()) }
+        }
     }
-    settled(try Ledger { key: stock.clone(), result: std.text.join(words, "\n"), seen: [] }.keep(ledger))?
+    let words: Set<str> = Set.new()
+    for place in places { dotted(std.text.from_utf8_lossy(std.sys.Fs.read(place)?), mut words) }
     words
 }
 
-fn woken(needs: [str], words: [str]) -> Vec<str> {
+fn woken(needs: [str], words: Set<str>) -> Vec<str> {
     let names: Vec<str> = []
     for need in needs {
         let parts = need.split(" ")
-        if (parts[1].is_empty() || parts[1..].any({ word => words.any({ known => known == word }) })) && !names.contains(parts[0]) { names.push(parts[0].clone()) }
+        if parts[1].is_empty() || parts[1..].any({ word => words.contains(word) }) { names.push(parts[0].clone()) }
     }
     names.sort()
+    names.dedup()
     names
 }
 
-fn Shop.pack(s: Shop, stock: str) -> str needs { aion.game.pack.Tools, std.sys.Fs, std.tasks.Tasks } fails { aion.project.Refused, std.sys.IoError } {
-    let reach = s.reach()?
-    let (words, needs) = all {
-        try s.words(reach, stock)
-        try s.needs(.Production, stock)
+fn Shop.texts(s: Shop, build: aion.build.scan.Build, stock: str) -> str needs { aion.game.pack.Tools, std.sys.Fs } fails { aion.project.Refused } {
+    try {
+        let tree = Tree.read(s.root)?
+        let lock = std.text.from_utf8_lossy(std.sys.Fs.read("${s.source()}/${aion.game.pack.LOCK}")?)
+        let needed = tree.reach(lock, [s.game.library(build)])?
+        let (shaders, spaces) = s.shaders(needed)?
+        let wants: Vec<aion.shade.Want> = []
+        if build is .Production {
+            for name in woken(s.needs(build, stock)?, s.words(tree, lock, needed)?) { wants.push(.Text(.Wgsl, name.clone())) }
+        } else {
+            s.fits(build, stock)?
+            wants = s.wants(shaders, spaces, build, needed.contains(INTERFACE))?
+        }
+        shaders.packed(wants)?
+    } catch {
+        aion.project.Refused { reason } => fail aion.game.pack.refuse(reason)
+        aion.shade.Error { path, line, column, message } => fail aion.game.pack.refuse(aion.shade.Error { path, line, column, message }.text())
+        std.NotFound => fail aion.game.pack.refuse("package.lock does not name every package of the game")
+        problem => fail aion.game.pack.refuse("$problem")
     }
-    let names = woken(needs?, words?)
-    let key = "$stock ${std.text.join(names, " ")}"
-    let ledger = "${s.work}/$PACKED"
-    if standing(ledger, key) is .Some(_) { return key }
-    let (shaders, _) = s.shaders(reach.needed)?
-    let baked = shaders.bake(SHIPPED, [.Text(.Wgsl, name.clone()) for name in names]) catch { problem => fail aion.game.pack.refuse(problem.text()) }
-    let place = "${s.source()}/${SHIPPED.replace("_", "-")}/$BAKED"
-    std.sys.Fs.write(place, std.bytes.of_str(baked))?
-    Ledger { key: key.clone(), result: "", seen: [Sight.of(place)?] }.keep(ledger)?
-    key
 }
