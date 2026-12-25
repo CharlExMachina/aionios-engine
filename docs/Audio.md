@@ -164,10 +164,22 @@ The press counts from the moment when the engine receives it. A keyboard, wirele
 ## The device
 
 - **macOS.** The mix runs inside the call in which Core Audio asks for samples. A thread of the engine's own beside that call was no better and one more thing to go wrong. The call asks for no memory and takes no lock. The player asks for blocks of 128 frames, which is 2.7 ms.
-- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
+- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. The player and the thread count for each other with the semaphores of the C library: one counts the orders that are ready, one the places that are free. The thread never waits for the player, only for the device. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
 - **Browser.** The mix runs in an [AudioWorklet](https://webaudio.github.io/web-audio-api/#AudioWorklet), on the browser's thread for sound. The page starts a second copy of the game's own module there and sends it the orders. So a slow picture does not disturb the sound. A page needs `https` or `localhost` for it. Without an AudioWorklet the page's button is off and says so, and the game plays on.
 
-An ordinary Linux user may not ask for a thread that runs before all others. The limits `RLIMIT_RTPRIO` and `RLIMIT_NICE` are 0 unless the administrator raises them, and the kernel then refuses a real-time priority and a higher one. Since Linux 6.12 [every thread may ask](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) for a shorter slice of time, down to 0.1 ms, which brings its turn sooner. Many desktops also run [RealtimeKit](https://github.com/heftig/rtkit), a service that gives a real-time priority over D-Bus. The engine asks for neither. The blocks that the device holds ready are what covers a late turn.
+The thread on Linux has to get a core every 2.7 ms. It asks the system for a turn before others in this order, and `turn` in `aion.player.audio.Report` says which one it got. The player prints it when blocks were missed.
+
+| `turn` | The thread has | The system grants it |
+| --- | --- | --- |
+| `.RealTime` | `SCHED_FIFO` at level 1, the lowest real-time priority. It goes before every ordinary program | When the user's limit `RLIMIT_RTPRIO` is above 0. The kernel starts it at 0, and a distribution or the administrator raises it. `ulimit -r` prints it |
+| `.Short` | A slice of 0.1 ms, which brings its turn sooner | To [every thread](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) since Linux 6.12 |
+| `.Ordinary` | What every thread has | Always |
+
+Core Audio and the browser call the mix themselves, so there `turn` is `.Asked`. The engine does not ask [RealtimeKit](https://github.com/heftig/rtkit), a service that gives a real-time priority over D-Bus.
+
+A thread in real time must not hold a core. It mixes one block and then waits until the device has room for the next. A device that takes 1,024 blocks without a single wait keeps no time, as ALSA's `null` does. The thread ends then, the player prints the reason, and play goes on without sound.
+
+When play ends the player drops what the device still holds. So it also ends at once when the sound server stands still or its output is gone.
 
 ## Nobody listens yet
 
@@ -193,7 +205,7 @@ When play ends the player prints how many blocks were missed, if there were any.
 | `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches |
 | `same` | The hash that has to be the same on every system |
 
-[aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how many blocks were missed and how long a press took. It looks for the moment when the device takes the sound, so it prints two times, its last look before and its first look after. They are the same on a quiet computer and lie apart on a busy one, where the program does not always get a core to look with.
+[aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how many blocks were missed, which turn the thread got and how long a press took. It looks for the moment when the device takes the sound, so it prints two times, its last look before and its first look after. They are the same on a quiet computer and lie apart on a busy one, where the program does not always get a core to look with. Each look ends with the next beat, so the program also ends when the device stands still. It then prints how many presses never reached the device.
 
 ```sh
 blood build --release aion.audio_device.main -o target/audio_device

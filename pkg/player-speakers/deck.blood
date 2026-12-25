@@ -1,22 +1,5 @@
 namespace aion.player.speakers
 
-const CELL: u64 = 8
-const SENT: u64 = 0
-const TAKEN: u64 = 1
-const BLOCKS: u64 = 2
-const MISSED: u64 = 3
-const STARVED: u64 = 4
-const STOPPED: u64 = 5
-const FAULT: u64 = 6
-const RINGS: u64 = 7
-const RUNG: u64 = 8
-const COMMANDS: u64 = 9
-const QUEUED: u64 = 4_096
-const FROM: u64 = 0
-const TO: u64 = 1
-const PLACE: u64 = 2
-const HEAD: u64 = 64
-const ORDERED: i32 = 5
 const STEREO: u64 = 8
 
 @repr(C)
@@ -28,63 +11,72 @@ pub struct Deck {
     priv bell: i32
     priv left: u64
     priv next: f64
+    priv running: u64
 }
 
 fn command_bytes() -> u64 { std.mem.size_of<aion.audio.Command>() }
 
-fn read(at: u64, cell: u64) -> u64 needs { Memory } { Memory.load(at + cell * CELL, ORDERED) }
+fn order_bytes() -> u64 { NUMBER + command_bytes() }
 
-fn write(at: u64, cell: u64, value: u64) needs { Memory } { Memory.store(at + cell * CELL, value, ORDERED) }
-
-fn order_at(cells: u64, index: u64) -> u64 { cells + COMMANDS * CELL + index % QUEUED * command_bytes() }
+fn order_at(cells: u64, index: u64) -> u64 { cells + COMMANDS * CELL + index % QUEUED * order_bytes() }
 
 fn Deck.new(cells: u64, pcm: u64, bell: i32) -> Deck {
-    Deck { mixer: aion.audio.Mixer.new(), ready: [0.0; 256], cells, pcm, bell, left: 0, next: -1.0 }
+    Deck { mixer: aion.audio.Mixer.new(), ready: [0.0; 256], cells, pcm, bell, left: 0, next: -1.0, running: 0 }
 }
 
-fn Deck.read(d: Deck, cell: u64) -> u64 needs { Memory } { Memory.load(d.cells + cell * CELL, ORDERED) }
+fn Deck.add(d: Deck, cell: u64) needs { Counts, Memory } { if std.os.target() is .Linux { post(d.cells, cell) } else { write(d.cells, cell, read(d.cells, cell) + 1) } }
 
-fn Deck.add(d: Deck, cell: u64) needs { Memory } { write(d.cells, cell, read(d.cells, cell) + 1) }
+fn Deck.sent(d: Deck, taken: u64) -> u64 needs { Counts, Memory } {
+    if !(std.os.target() is .Linux) { return read(d.cells, SENT) }
+    let sent = taken
+    while take(d.cells, SENT) { sent += read(order_at(d.cells, sent), 0) }
+    sent
+}
 
-fn Deck.obey(mut d: Deck) needs { Memory } {
-    let (taken, sent) = (d.read(TAKEN), d.read(SENT))
+fn Deck.obey(mut d: Deck) needs { Counts, Memory } {
+    let taken = read(d.cells, TAKEN)
     let command = aion.audio.Command.still()
-    while taken < sent {
-        let _ = Memory.get_command(mut command, order_at(d.cells, taken), command_bytes())
-        d.mixer.obey(command) { wave, place => write(wave, PLACE, place) }
-        taken += 1
+    for i in taken..d.sent(taken) {
+        let _ = Memory.get_command(mut command, order_at(d.cells, i) + NUMBER, command_bytes())
+        d.mixer.obey(command) { wave, place => tell(wave, place) }
+        write(d.cells, TAKEN, i + 1)
+        if std.os.target() is .Linux { post(d.cells, TAKEN) }
     }
-    write(d.cells, TAKEN, taken)
 }
 
-fn Deck.ring(d: Deck) needs { Bell, Memory } {
-    if d.read(RINGS) == 0 || d.read(RUNG) == 1 { return }
+fn Deck.asked(d: Deck) -> bool needs { Counts, Memory } {
+    if std.os.target() is .Linux { take(d.cells, RINGS) } else { read(d.cells, RINGS) != 0 && read(d.cells, RUNG) == 0 }
+}
+
+fn Deck.ring(d: Deck) needs { Bell, Counts, Memory } {
+    if !d.asked() { return }
     let struck: [u8; 1] = [1]
-    if Bell.strike(d.bell, struck, 1) == 1 { write(d.cells, RUNG, 1) }
+    if Bell.strike(d.bell, struck, 1) == 1 { d.add(RUNG) }
 }
 
-fn Deck.fill(mut d: Deck) needs { Bell, Memory } {
+fn Deck.fill(mut d: Deck) needs { Bell, Counts, Memory } {
     d.obey()
+    let starved = d.mixer.starved()
     let ready: [f32; 256] = [0.0; 256]
     d.mixer.mix(
         mut ready,
         { wave, first, mut into => { let _ = Memory.get_samples(mut into, wave + HEAD + 4 * first, 4 * into.len) } },
-        { wave => (read(wave, FROM), read(wave, TO)) },
-        { wave, place => write(wave, PLACE, place) },
+        { wave => span(wave) },
+        { wave, place => tell(wave, place) },
     )
     d.ready = ready
     d.left = aion.audio.BLOCK
-    write(d.cells, STARVED, d.mixer.starved())
+    for _ in starved..d.mixer.starved() { d.add(STARVED) }
     d.add(BLOCKS)
     d.ring()
 }
 
-fn Deck.watch(mut d: Deck, sample: f64, frames: u64) needs { Memory } {
+fn Deck.watch(mut d: Deck, sample: f64, frames: u64) needs { Counts, Memory } {
     if d.next >= 0.0 && sample != d.next { d.add(MISSED) }
     d.next = sample + frames.to_f64()
 }
 
-fn Deck.pour(mut d: Deck, to: u64, frames: u64) needs { Bell, Memory } {
+fn Deck.pour(mut d: Deck, to: u64, frames: u64) needs { Bell, Counts, Memory } {
     let done: u64 = 0
     while done < frames {
         if d.left == 0 { d.fill() }

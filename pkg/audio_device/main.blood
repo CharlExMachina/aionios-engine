@@ -24,7 +24,25 @@ fn spread(what: str, move times: Vec<u64>) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("$what: middle ${told[0]} ms, 95 % ${told[1]} ms, most ${told[2]} ms, ${times.len()} presses")
 }
 
-layer Timed: aion.player.audio.Speakers needs { Log, aion.player.audio.Speakers, std.sys.Clock, std.sys.Stdio } {
+fn beats(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let heard: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut heard, .Some(0))? > 0
+}
+
+fn taken(mut looked: u64) -> bool needs { aion.player.audio.Speakers, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let watched = try {
+        std.sys.Poll.register(mut poller, 0, TYPED, .of(.Readable))?
+        while aion.player.audio.Speakers.report().waiting > 0 && !beats(mut poller)? { looked = std.sys.Clock.now() }
+    }
+    std.sys.Poll.close(mut poller)?
+    watched?
+    aion.player.audio.Speakers.report().waiting == 0
+}
+
+layer Timed: aion.player.audio.Speakers needs { Log, aion.player.audio.Speakers, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let pressed: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let looked: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
     let ticked: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
     let least: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
     let most: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
@@ -35,14 +53,22 @@ layer Timed: aion.player.audio.Speakers needs { Log, aion.player.audio.Speakers,
     fn leave() { aion.player.audio.Speakers.leave() }
     fn commit(moment: aion.player.audio.Moment, orders: [aion.player.audio.Cued]) fails { aion.player.audio.Refused } {
         aion.player.audio.Speakers.commit(aion.player.audio.Moment { muted: true, ..moment }, orders)?
-        if !orders.any({ cued => sings(cued.order) }) { return }
-        let committed = std.sys.Clock.now()
-        let waited = committed
-        while aion.player.audio.Speakers.report().waiting > 0 { waited = std.sys.Clock.now() }
+        if orders.any({ cued => sings(cued.order) }) {
+            let committed = std.sys.Clock.now()
+            looked.with() { mut last => last = committed }
+            for at in Log.presses() {
+                ticked.with() { mut times => times.push((committed - at) / 1_000) }
+                pressed.with() { mut times => times.push(at) }
+            }
+        }
+        if pressed.with({ mut times => times.is_empty() }) { return }
+        let last = looked.with() { mut last => last }
+        let done = taken(mut last) catch { problem => fail aion.player.audio.Refused { reason: "$problem" } }
+        looked.with() { mut kept => kept = last }
+        if !done { return }
         let handed = std.sys.Clock.now()
-        for at in Log.presses() {
-            ticked.with() { mut times => times.push((committed - at) / 1_000) }
-            least.with() { mut times => times.push((waited - at) / 1_000 + LIMITER_US) }
+        for at in pressed.with({ mut times => std.mem.take(mut times) }) {
+            least.with() { mut times => times.push((last - at) / 1_000 + LIMITER_US) }
             most.with() { mut times => times.push((handed - at) / 1_000 + LIMITER_US) }
         }
     }
@@ -51,14 +77,17 @@ layer Timed: aion.player.audio.Speakers needs { Log, aion.player.audio.Speakers,
     fn report() -> aion.player.audio.Report { aion.player.audio.Speakers.report() }
     fn remarks() -> Vec<str> { aion.player.audio.Speakers.remarks() }
     fn close() {
-        let aion.player.audio.Report { blocks, missed, starved, delay, .. } = aion.player.audio.Speakers.report()
+        let aion.player.audio.Report { blocks, missed, starved, delay, turn, .. } = aion.player.audio.Speakers.report()
         aion.player.audio.Speakers.close()
         spread("from the press to the end of its tick", ticked.with() { mut times => std.mem.take(mut times) })
         spread("from the press to the device, no earlier than", least.with() { mut times => std.mem.take(mut times) })
         let whole = most.with() { mut times => std.mem.take(mut times) }
         spread("from the press to the device, no later than", whole.clone())
         spread("the same with the delay that the device reports", [time + delay * 1_000 / 48 for time in whole])
+        let lost = pressed.with({ mut times => std.mem.take(mut times).len() }) + Log.presses().len()
+        if lost > 0 { std.sys.Stdio.eprintln("presses that never reached the device: $lost") }
         std.sys.Stdio.eprintln("$blocks blocks, $missed missed, $starved starved")
+        std.sys.Stdio.eprintln(turn.text())
     }
 }
 
