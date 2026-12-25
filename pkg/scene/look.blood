@@ -182,6 +182,7 @@ pub struct Route {
     pub pictures: Vec<Picture>
     pub passes: Vec<Pass>
     pub paints: Vec<Paint>
+    pub kernels: Vec<Kernel> = []
 }
 
 @derive(Eq)
@@ -190,6 +191,7 @@ pub struct Look {
     pub pictures: Vec<Picture> = []
     pub passes: Vec<Pass>
     pub paints: Vec<Paint>
+    pub kernels: Vec<Kernel> = []
     pub streams: Vec<Stream> = []
     pub nets: Vec<[u32]> = []
     pub clips: Vec<Clip> = []
@@ -233,6 +235,9 @@ const MOST_CLIPPED: u64 = 1 << 23
 
 pub struct Outline {
     priv brushes: Vec<Brush>
+    priv drills: Vec<Drill>
+    priv turning: Vec<Turning>
+    priv pictures: u64
     priv rows: Vec<u32>
     priv nets: Vec<Net>
     priv runs: Vec<Run>
@@ -288,25 +293,28 @@ pub fn Assets.numbers(a: Assets) -> Vec<bool> {
     let numbers: Vec<bool> = Vec.filled(a.textures.len() + a.sheets(), false)
     if a.look is .Some(look) {
         for holds in [true, false] {
-            a.note_numbers(look.paints, holds, mut numbers)
-            if look.joined is .Some(route) { a.note_numbers(route.paints, holds, mut numbers) }
+            a.note_numbers(look.paints, look.kernels, holds, mut numbers)
+            if look.joined is .Some(route) { a.note_numbers(route.paints, route.kernels, holds, mut numbers) }
         }
     }
     numbers
 }
 
-fn Assets.note_numbers(a: Assets, paints: Vec<Paint>, holds: bool, mut numbers: Vec<bool>) {
-    for paint in paints {
-        for art in paint.art {
-            if (art.reads == .Numbers) != holds { continue }
-            let seen: Vec<u64> = match art.from {
-                .Texture(i) => [i.to_u64()],
-                .Sheet(i) => [a.textures.len() + i.to_u64()],
-                .Mesh => [texture.to_u64() for mesh in a.meshes if mesh.texture is .Some(texture)],
-                .Picture(_) | .Past(_) => [],
-            }
-            for at in seen { if at < numbers.len() { numbers[at] = holds } }
+fn Assets.note_numbers(a: Assets, paints: Vec<Paint>, kernels: Vec<Kernel>, holds: bool, mut numbers: Vec<bool>) {
+    for paint in paints { a.note_art(paint.art, holds, mut numbers) }
+    for kernel in kernels { a.note_art(kernel.art, holds, mut numbers) }
+}
+
+fn Assets.note_art(a: Assets, all: Vec<Art>, holds: bool, mut numbers: Vec<bool>) {
+    for art in all {
+        if (art.reads == .Numbers) != holds { continue }
+        let seen: Vec<u64> = match art.from {
+            .Texture(i) => [i.to_u64()],
+            .Sheet(i) => [a.textures.len() + i.to_u64()],
+            .Mesh => [texture.to_u64() for mesh in a.meshes if mesh.texture is .Some(texture)],
+            .Picture(_) | .Past(_) => [],
         }
+        for at in seen { if at < numbers.len() { numbers[at] = holds } }
     }
 }
 
@@ -332,17 +340,17 @@ pub fn Assets.gathered(a: Assets, look: Look, rows: [Vec<[f32; 4]>]) -> Assets f
 
 pub fn Assets.drawn_with(a: Assets, edges: aion.present.Edges) -> Assets from { a } {
     if edges == .Taa && a.look is .Some(look) && look.joined is .Some(route) {
-        let Route { pictures, passes, paints } = route.clone()
-        return Assets { look: .Some(Look { pictures, passes, paints, ..look.clone() }), ..a.clone() }
+        let Route { pictures, passes, paints, kernels } = route.clone()
+        return Assets { look: .Some(Look { pictures, passes, paints, kernels, ..look.clone() }), ..a.clone() }
     }
     Assets { ..a.clone() }
 }
 
-pub fn Look.turns(look: Look, paint: Paint) -> bool {
-    paint.art.any({ art => art.from is .Past(_) || art.from is .Picture(i) && look.pictures[i.to_u64()].past })
+pub fn Look.turns(look: Look, all: Vec<Art>) -> bool {
+    all.any({ art => art.from is .Past(_) || art.from is .Picture(i) && look.pictures[i.to_u64()].past })
 }
 
-pub fn Look.sides(look: Look, paint: Paint) -> u64 { if look.turns(paint) { 2 } else { 1 } }
+pub fn Look.sides(look: Look, paint: Paint) -> u64 { if look.turns(paint.art) { 2 } else { 1 } }
 
 pub fn Assets.joins(a: Assets) -> bool { a.look is .Some(look) && look.joined is .Some(_) }
 
@@ -401,11 +409,18 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
             if display.overlay is .Some(slot) { note(mut art, slot) }
         }
     }
+    let drills: Vec<Drill> = []
+    for i in 0..l.kernels.len() {
+        let kernel = l.kernels[i]
+        l.can_run(i, textures)?
+        drills.push(Drill { group: kernel.group, blocks: Span { start: rows.len(), count: kernel.blocks.len() } })
+        for block in kernel.blocks { rows.push(block.rows) }
+    }
     hold("blocks", blocks, MOST_BLOCKS)?
     hold("pictures", art, MOST_ART)?
     for i in 0..l.clips.len() { if !l.clips[i].is_whole() { fail wrong("clip", i) } }
     if l.clipped() > MOST_CLIPPED { fail Error { reason: "The clips of a look hold ${l.clipped()} rows, and $MOST_CLIPPED is the most" } }
-    Outline { brushes, rows, nets, runs, sheets, joints: joints.to_vec(), clips: [clip.joints for clip in l.clips] }
+    Outline { brushes, drills, turning: l.turning(), pictures: l.pictures.len(), rows, nets, runs, sheets, joints: joints.to_vec(), clips: [clip.joints for clip in l.clips] }
 }
 
 fn Clip.is_whole(c: Clip) -> bool { c.joints > 0 && c.bones.len() % c.joints.to_u64() == 0 && c.bones.len() / c.joints.to_u64() > 1 }
@@ -486,13 +501,18 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
     if paint.lanes.any({ lane => lane.stream.to_u64() >= l.streams.len() }) { return false }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
     if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || l.cells(paint) > MOST_CELLS { return false }
-    paint.art.all { art => match art.from {
+    let done = Done { passes: paint.pass.to_u64(), kernels: l.kernels.count({ k => k.before <= paint.pass }) }
+    paint.art.all({ art => if art.from == .Mesh { paint.body is .Some(_) } else { !(art.from is .Picture(i) && pass.into == .Picture(i)) && l.can_see(art, done, textures) } })
+}
+
+fn Look.can_see(l: Look, art: Art, done: Done, textures: u64) -> bool {
+    match art.from {
         .Texture(i) => i.to_u64() < textures,
         .Sheet(i) => i.to_u64() < l.sheets.len() && (art.reads != .Light || l.sheets[i.to_u64()].lanes() == 4),
-        .Picture(i) => i.to_u64() < l.pictures.len() && l.is_ready(i, paint.pass) && l.suits(i, art.sampler),
-        .Past(i) => i.to_u64() < l.pictures.len() && l.pictures[i.to_u64()].past && l.passes.any({ p => p.into == .Picture(i) }) && l.suits(i, art.sampler),
-        .Mesh => paint.body is .Some(_),
-    } }
+        .Picture(i) => i.to_u64() < l.pictures.len() && l.is_ready(i, done) && l.suits(i, art.sampler),
+        .Past(i) => i.to_u64() < l.pictures.len() && l.pictures[i.to_u64()].past && l.is_filled(i, Done { passes: l.passes.len(), kernels: l.kernels.len() }) && l.suits(i, art.sampler),
+        .Mesh => false,
+    }
 }
 
 fn Look.can_show(l: Look, paint: Paint, display: Display) -> bool {
@@ -503,9 +523,12 @@ fn Look.can_show(l: Look, paint: Paint, display: Display) -> bool {
         && l.passes.any({ p => p.into == .Overlay }) == display.overlay.is_some()
 }
 
-fn Look.is_ready(l: Look, picture: u32, pass: u32) -> bool {
-    pass.to_u64() > 0 && l.passes[0..pass.to_u64()].any({ p => p.into == .Picture(picture) || p.depths == .Some(picture) })
-        && l.passes[pass.to_u64()].into != .Picture(picture)
+fn Look.is_ready(l: Look, picture: u32, done: Done) -> bool {
+    l.is_filled(picture, done) || l.passes[0..done.passes].any({ p => p.depths == .Some(picture) })
+}
+
+fn Look.is_filled(l: Look, picture: u32, done: Done) -> bool {
+    l.passes[0..done.passes].any({ p => p.into == .Picture(picture) }) || l.kernels[0..done.kernels].any({ k => k.canvases.any({ canvas => canvas.picture == picture }) })
 }
 
 fn Look.suits(l: Look, picture: u32, sampler: Option<Sampler>) -> bool {
@@ -523,13 +546,10 @@ pub fn Outline.check(o: Outline, f: Frame) fails { Error } {
     for i in 0..f.draws.len() {
         let draw = f.draws[i]
         let .Some(brush) = o.brushes.get_cloned(draw.paint.to_u64()) else { fail stray("draw", i) }
-        if brush.pass < pass || draw.blocks.count != brush.blocks.count || !o.holds(brush, draw.part, f) || !brush.frames(draw.tile) { fail stray("draw", i) }
+        if brush.pass < pass || !o.lays(brush.blocks, draw.blocks, f) || !o.holds(brush, draw.part, f) || !brush.frames(draw.tile) { fail stray("draw", i) }
         pass = brush.pass
-        for k in 0..draw.blocks.count {
-            let first = f.blocks[draw.blocks.start + k].to_u64()
-            if first + o.rows[brush.blocks.start + k].to_u64() > f.rows.len() { fail stray("draw", i) }
-        }
     }
+    o.launches(f)?
     for i in 0..f.feeds.len() {
         let feed = f.feeds[i]
         let .Some(run) = o.runs.get_cloned(feed.stream.to_u64()) else { fail stray("feed", i) }
