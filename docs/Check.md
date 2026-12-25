@@ -13,7 +13,7 @@ Each finding is one line with the check, the path and the line, separated by tab
 
 `game-without-tests` is `game` with one more check, C14, which the engine always has. [No automated tests](#no-automated-tests) says what it refuses.
 
-The second form reads one built file and reports what [Check C12](Build.md#check-c12) finds in it.
+The second form reads one built file and reports what Check C12 finds in it.
 
 The files are what `git ls-files` names, tracked and new, without the ignored ones. A folder that is no repository is walked instead.
 
@@ -26,7 +26,7 @@ A submodule or another repository inside the folder is a C1 finding, because Git
 | `scan(root, repo, bans_tests)` | every finding in a repository, sorted by check, path and line. `bans_tests` turns C14 on |
 | `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
 | `scan_build(artifact, build)` | the dev strings an executable, a Wasm module or a page holds or lacks |
-| `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the [bridge](Wasm.md) |
+| `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the bridge |
 | `paths(root)` | the files Git tracks or would track, or every file when `root` is no repository |
 
 ## How it reads files
