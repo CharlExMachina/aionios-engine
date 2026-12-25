@@ -1,6 +1,6 @@
 # Marks: boxes, pictures and letters over a scene
 
-A mark is one shape of a player interface: a box, a picture or a letter. All marks of a frame lie over everything else the frame shows, and one shader draws them. It works out how much of each pixel a shape covers from the shape itself, so an edge is as clean at 2,000 pixels as at 10, and no picture of letters has to be made or stored.
+A mark is one shape of a player interface: a box, a picture or a letter. All marks of a frame lie over everything else the frame shows. How much of each pixel a shape covers is worked out from the shape itself, so an edge is as clean at 2,000 pixels as at 10. Small letters that stand still are worked out once and kept.
 
 [`aion.ui`](../pkg/ui/pen.blood) makes marks. [`aion.scene`](../pkg/scene/ink.blood) carries them in `Frame.ink`, and every renderer draws them.
 
@@ -8,7 +8,7 @@ A mark is one shape of a player interface: a box, a picture or a letter. All mar
 let along = pen.line(mut letters, 0, "Lives", [20.0, 40.0], [1.0, 0.0], 24.0, [255; 4])
 pen.put(aion.ui.box([30.0 + along, 22.0, 200.0 * health, 20.0], 6.0, 0.0, [230, 60, 60, 255], [0; 4]))
 pen.hang(aion.ui.picture([20.0, 60.0, 64.0, 64.0], [0.0, 0.0, 1.0, 1.0], 8.0, [255; 4]), .Some(BADGE))
-pen.lay(letters, mut frame.ink)
+pen.lay(mut letters, mut frame.ink)
 ```
 
 Places and sizes are pixels of the window, counted from its top left corner. `BADGE` is the place of a picture in `Assets.textures`. A later mark covers an earlier one.
@@ -19,7 +19,7 @@ Places and sizes are pixels of the window, counted from its top left corner. `BA
 | `aion.ui.picture(area, source, round, color)` | A part of a picture, times a colour |
 | `letters.load(font)` | The number of a font: `aion.font.LETTERS` or [letters of the game](Glyphs.md#pack-the-letters-of-a-game) |
 | `pen.line(letters, face, words, at, way, size, color)` | A line of letters of the font `face` from `at` in the direction `way`. It answers how long the line is |
-| `pen.lay(letters, ink)` | Hands the marks over and names those that differ from the last frame |
+| `pen.lay(mut letters, ink)` | Hands the marks over and names those that differ from the last frame |
 
 A game gets marks by listing `aion.ui` in its package. `aionios build` then puts their shaders into the program, and the player sets `Assets.ink`. A game that draws marks and wants no [interface](Player.md#the-interface) of the player answers `Screen.is_own` with true.
 
@@ -41,9 +41,20 @@ Parts of one large picture need a gap between them, because a smaller copy mixes
 
 ## How a letter is drawn
 
-`Letters` prepares an outline the first time a text needs it. Each curve is cut where it turns, and the pieces are sorted into bands. Overlapping parts became one outline when the letters were [packed](Glyphs.md#pack-the-letters-of-a-game). The shader reads the bands a pixel touches and adds up the exact area to the left of each piece. A line in any direction works the same way.
+`Letters` prepares an outline the first time a text needs it. Each curve is cut where it turns, and the pieces are sorted into bands. Overlapping parts became one outline when the letters were [packed](Glyphs.md#pack-the-letters-of-a-game). The exact area to the left of each piece, added up over the pieces a pixel touches, is what the letter covers of it. There are two ways to that sum:
 
-`Frame.ink` holds the prepared outlines in lists that only grow, so a renderer sends each letter once. Of the marks it sends those that changed. A frame whose marks stand still sends nothing.
+| Letter | Way |
+| --- | --- |
+| Up to 64 pixels, level, on a whole row of pixels, at a size that has held for a picture | From memory: the processor works out the letter once, with 16 bits for each pixel, and the shader reads them |
+| Larger, turned, moving, between two rows, or at a size that is new in this picture | From the curves: the shader works out each pixel in each picture |
+
+Both give the same letter, to 1 of 255. A kept letter belongs to one size and is never stretched, so nothing blurs while a page zooms. Each size of a zoom is new, so its letters come from the curves, and the first picture that keeps the size has them from memory.
+
+A kept letter starts at the nearest eighth of a pixel, so it stands at most a sixteenth of a pixel beside its exact place. `aion.ui` moves a text by whole pixels when it stands still and by exact places while it moves.
+
+At most 64 letters are worked out in one picture, the others come from the curves until their turn. On a Ryzen 9 7950X that takes 0.15 ms at a size of 12 pixels, 0.22 at 24 and 0.6 at 64. The kept letters take 2 MB at most. When they are full they start again from nothing.
+
+`Frame.ink` holds the outlines and the kept letters in lists that grow at their end, so a renderer sends each letter once. Of the marks it sends those that changed. A frame whose marks stand still sends nothing.
 
 A straight edge is exact, also where a box is thinner than a pixel. A round corner differs from the true area by at most 0.021 of a pixel from a radius of 4 pixels on, and by 0.041 at a radius of 2.
 
@@ -59,4 +70,4 @@ Smoothing by FXAA comes before the marks, so it never touches a letter.
 
 ## At the start
 
-A graphics driver compiles the shader of the marks once and keeps the result, on a Mac in about 50 ms. No player waits for it: on macOS another core compiles it while the game loads, on Linux it is compiled beside the pictures, and a browser compiles it beside the other shaders of the page.
+The marks have two shaders: one for all of them, and one without the curves for stretches of boxes, pictures and kept letters. A graphics driver compiles them once and keeps the result. No player waits for it: on macOS another core compiles it while the game loads, on Linux it is compiled beside the pictures, and a browser compiles it beside the other shaders of the page.
