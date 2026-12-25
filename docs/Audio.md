@@ -363,6 +363,10 @@ The player keeps a picture of what should sound: for each sound its place in the
 
 A device that makes no block for half a second of game time counts as gone. When it comes back the mixer first forgets what it played and then gets the whole picture. In a shorter gap the orders wait. A sound that is up to 0.1 s late then plays from its beginning, and one that is later joins in where it would be.
 
+On Linux the sound server can die while a game plays. ALSA has no notice for its return, but the write that fails is notice of its death. The player says so in one line, closes the device and opens it again at once, on a thread of its own, so the game never waits. systemd holds PipeWire's socket while PipeWire is down. So the new request stays there until a server takes it, and `snd_pcm_hw_params` returns when that server has an output for it. No clock runs, and while all is well the player only compares one number for each picture.
+
+With PipeWire 1.6.12 and a server that starts at once the sound was back 0.04 s after the old one was killed. A circle through 7.1 went on at the angle where it would have been. The game's own thread spent less than 1 ms on it. While no server returns the game plays on in silence, and it still ends at once. Without a held socket, as when the server was started by hand, the device does not open, and the player prints that and goes on without sound. It does the same when the new device fails before it took five blocks, so a server that dies again and again does not keep the player busy.
+
 An hour at 120 ticks a second without a listener, in which a rolling marble sets the volume and the pitch of its loop in every tick, left no order waiting and no file open. On an M4 Pro a tick's orders took 90 ns on average and 26 µs at most, and the process stayed at 8 MB. Music was one block of 2.7 ms from its place when the device started. A loop whose pitch never stops changing was 0.85 s from its place after 50 minutes.
 
 When play ends the player prints how many blocks were missed, if there were any. A block is missed when the device had to play without it.
