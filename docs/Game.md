@@ -33,14 +33,18 @@ pub fn stage(mut files: aion.scene.Files) -> Art fails { aion.scene.Error } {
     Art { sky: files.take("sky.png")?, tiles: files.take("tiles.png")? }
 }
 
-pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View, aion.player.Silent<Hit>> fails { aion.scene.Error } {
-    my_scenes()
+pub fn catalog() -> aion.player.Scenes<Rules> fails { aion.scene.Error } {
+    let scenes = aion.player.Scenes.new("canopy")?
+    scenes.add("oak", "The old oak", Rules {}, World.new())?
+    let demo: [(u64, Move)] = [(30, .Climb), (240, .Rest)]
+    scenes.demo("oak", 480, demo)?
+    scenes
 }
 ```
 
 - `options` holds what the game asks of the player. See [Wishes and answers](#wishes-and-answers).
 - `stage` takes the game's files and makes the art that outlives a scene. It may need `std.tasks.Tasks` to use every core. In the browser the same calls run one after another. Ask [`aion.build.has_threads()`](../pkg/build/threads.blood) before the calls that split work, and do it in one piece when the answer is no. The answer is fixed when the program is built, so a page does not carry the code of a thread pool, which is 35 KB of the download of Whisker Crackers. Take shared state with `try_with_mutex`, because `with_mutex` can wait and brings the pool back.
-- `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
+- `catalog` lists the scenes, and the first one opens when nobody names another. `add` takes the ID, the title, the rules and the first state. `demo` is optional and gives one scene a tape for `aionios capture`: how many ticks it runs, and in which tick each command comes. `add_scene` takes an `aion.core.Scene` that you made yourself, for a scene with [a seed or start options](Replay.md).
 
 [Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](../pkg/swarm/sample.blood) one that draws a crowd, and [the marble](../pkg/world-sample/sample.blood) one with light and shadows.
 

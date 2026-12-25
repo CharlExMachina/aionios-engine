@@ -145,16 +145,18 @@ A mesh is closed when each edge of a triangle meets the same edge of another one
 ## Scenes and runs
 
 ```blood
-let catalog = aion.core.Catalog.new("carousel", "carousel")?
-catalog.add(aion.player.Entry.new(move scene, "Carousel", initial, .None))?
-let scenes = aion.player.Scenes.new(move catalog)
-let play = aion.player.Interactive.open(scenes, stage, .None)?
-let page = aion.player.Browser.new(move scenes, move stage, move play)
+let scenes = aion.player.Scenes.new("carousel")?
+scenes.add("carousel", "Carousel", Rules {}, initial)?
+let cast = scenes.silent({ mut files => try stage(mut files) })
+let play = aion.player.Interactive.open(cast, stage, .None)?
+let page = aion.player.Browser.new(move cast, move stage, move play)
 ```
+
+A game writes only the type of its rules, as in `Scenes<Rules>`. `silent` and `noted` join the scenes with the stage, and find the state, the commands, the events, the bindings and the presenter in what the stage and the rules implement. They ask for the function that makes the stage to know its type and do not call it. The answer is a `Cast`, which every runner takes.
 
 `Studio.new(move page, build)` wraps a `Browser`.
 
-`Roster.open(scenes, at, stage, mode)` returns a run. `.Live` takes input. `.Demo` steps the entry's tape and refuses live input. A replay is another type: `Archive.film(scenes, at, stage, bytes)` returns a `Film` that can only step and draw, so nothing can record over it. `Archive.seek` replays to one tick and returns its state, events and digest as JSON.
+`Roster.open(cast, at, stage, mode)` returns a run. `.Live` takes input. `.Demo` steps the entry's tape and refuses live input. A replay is another type: `Archive.film(cast, at, stage, bytes)` returns a `Film` that can only step and draw, so nothing can record over it. `Archive.seek` replays to one tick and returns its state, events and digest as JSON.
 
 `Interactive` holds what a window or page needs around a run: focus, epochs across scene changes, the full redraw after a loss, and the opening event. When play asks for another scene, `Interactive.update` returns `Turn.Switch { at, now }` and the host opens that scene and calls `Interactive.switch`. Only the host knows what a scene change costs, so the GPU work is its decision.
 
@@ -168,18 +170,18 @@ let page = aion.player.Browser.new(move scenes, move stage, move play)
 | Recorder | none, so no tick is packed or hashed | [the digest of every tick](Session.md#recording) and a recording of up to 262,144 commands |
 | Take | `recording unavailable` | `Reel` |
 
-The diary is a type parameter of `Scenes`, and `Diary.records` says whether a run gets a recorder. `Silent` answers no, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
+`Scenes.silent` makes a cast that keeps nothing and `Scenes.noted` one with notes. `Diary.records` says whether a run gets a recorder. `Silent` answers no, so a production entry holds no recording code and its memory does not grow with play time. `Studio.new` needs `aion.build.Dev`. After the lists have grown, a frame with no event touches the heap neither in `update` nor in `frame`.
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window and plays a scene with its sounds. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
+[aion.player.native](../pkg/player-native/play.blood) opens a window and plays a scene with its sounds. Its `run(cast, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
 
-A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, wishes, job)` is the only function that takes one:
+A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(cast, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(cast, stage, build, wishes, job)` is the only function that takes one:
 
 ```blood
-match aion.player.studio.ask(scenes, std.os.args()) {
+match aion.player.studio.ask(cast, std.os.args()) {
     .Answered(code) => code,
-    .Stage(job) => aion.player.studio.develop(scenes, my.game.Stage.open()?, "my game", wishes, move job),
+    .Stage(job) => aion.player.studio.develop(cast, my.game.Stage.open()?, "my game", wishes, move job),
 }
 ```
 
@@ -219,7 +221,7 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
         provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
             provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
                 provide { aion.player.metal.Stage } {
-                    let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
+                    let ended: Result<(), aion.scene.Error> = try aion.player.native.run(cast, stage, wishes, std.os.args())
                     if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
                 }
             }
@@ -236,7 +238,7 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
         aion.fatal.guard(my.game.ENGINE)
         provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
             provide { aion.vulkan.player.Stage, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
-                let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
+                let ended: Result<(), aion.scene.Error> = try aion.player.native.run(cast, stage, wishes, std.os.args())
                 if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
             }
         }
