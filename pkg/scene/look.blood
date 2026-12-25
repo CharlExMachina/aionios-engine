@@ -1,7 +1,7 @@
 namespace aion.scene
 
 @derive(Copy, Eq, Show)
-pub enum Format { Light, Height, Color, Relief, Depth }
+pub enum Format { Light, Height, Color, Whole, Relief, Depth }
 
 @derive(Copy, Eq, Show)
 pub enum Size {
@@ -9,6 +9,7 @@ pub enum Size {
     Half
     Rows(u32)
     Fixed { width: u32, height: u32 }
+    Deep { width: u32, height: u32, depth: u32 }
 }
 
 @derive(Copy, Eq, Show)
@@ -34,6 +35,7 @@ pub struct Pass {
     pub depth: bool = false
     pub reversed: bool = false
     pub keep: bool = false
+    pub over: bool = false
     pub paints_every_point: bool = false
     pub depths: Option<u32> = .None
 }
@@ -158,6 +160,7 @@ pub struct Paint {
     pub cull_back: bool = false
     pub fill: Fill = .Whole
     pub display: Option<Display> = .None
+    pub pours: Option<u32> = .None
 }
 
 pub fn Paint.vertex_home(p: Paint) -> view str from { p } {
@@ -211,7 +214,11 @@ struct Brush {
     vertices: u64
     body: Option<Body>
     dyes: bool
+    pours: Option<Pour>
 }
+
+@derive(Copy)
+struct Pour { from: (u32, u32), into: (u32, u32, u32) }
 
 @derive(Copy)
 struct Net {
@@ -228,8 +235,9 @@ struct Run {
 }
 
 pub const LONGEST_SIDE: u32 = 4096
-pub const NO_LISTS: str = "This player hands no lists to a look and paints no picture of a mesh"
+pub const NO_LISTS: str = "This player hands no lists to a look, paints no picture of a mesh and keeps no pictures with depth"
 const MOST_ROWS: u32 = 1024
+const DEEPEST: u32 = 2048
 const MOST_BLOCKS: u64 = 8
 const MOST_LISTS: u64 = 8
 const MOST_ART: u64 = 16
@@ -254,9 +262,11 @@ pub fn Size.on(s: Size, screen: (u32, u32)) -> (u32, u32) {
             (parts(screen.0, shrink), parts(screen.1, shrink))
         }
         .Half => (parts(screen.0, 2), parts(screen.1, 2)),
-        .Fixed { width, height } => (width, height),
+        .Fixed { width, height } | .Deep { width, height, .. } => (width, height),
     }
 }
+
+pub fn Size.is_kept(s: Size) -> bool { s is .Fixed { .. } | .Deep { .. } }
 
 pub fn parts(length: u32, each: u32) -> u32 { (length + each - 1) / each }
 
@@ -353,7 +363,9 @@ pub fn Assets.drawn_with(a: Assets, edges: aion.present.Edges, traces: bool = fa
     Assets { ..a.clone() }
 }
 
-pub fn Look.reads_lists(l: Look) -> bool { l.paints.any({ paint => !paint.lists.is_empty() || paint.dyes() }) }
+pub fn Look.reads_lists(l: Look) -> bool {
+    l.paints.any({ paint => !paint.lists.is_empty() || paint.dyes() }) || l.pictures.any({ picture => picture.size is .Deep { .. } })
+}
 
 pub fn Assets.traces(a: Assets) -> bool { a.look is .Some(look) && look.traced is .Some(_) }
 
@@ -409,6 +421,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Er
             blocks: Span { start: rows.len(), count: paint.blocks.len() }
             body: paint.body
             dyes: paint.dyes()
+            pours: l.pour(paint)
         })
         for block in paint.blocks {
             rows.push(block.rows)
@@ -449,11 +462,15 @@ pub fn Look.heads(l: Look) -> Vec<[f32; 4]> {
 }
 
 fn Picture.is_drawable(p: Picture) -> bool {
-    if p.past && (p.smaller > 0 || p.format is .Relief | .Depth) { return false }
+    if p.past && (p.smaller > 0 || p.format is .Relief | .Depth) || p.format == .Whole && !(p.size is .Deep { .. }) { return false }
     match p.size {
         .Screen | .Half => true,
         .Rows(most) => most > 0,
         .Fixed { width, height } => width > 0 && height > 0 && can_hold(width, height),
+        .Deep { width, height, depth } => {
+            let (least, most) = (std.num.min(std.num.min(width, height), depth), std.num.max(std.num.max(width, height), depth))
+            least > 0 && most <= DEEPEST && !p.past && p.smaller == 0 && p.format is .Light | .Whole
+        }
     }
 }
 
@@ -467,13 +484,15 @@ fn Look.cells(l: Look, paint: Paint) -> u64 {
 
 fn Look.draws_into(l: Look, pass: Pass) -> bool {
     if pass.depths is .Some(i) && (!pass.smooth || !pass.depth || l.pictures.get_cloned(i.to_u64()) != .Some(Picture { format: .Depth, size: .Screen })) { return false }
+    if pass.over && (!(pass.into is .Picture(_)) || pass.smooth || pass.depth) { return false }
     match pass.into {
         .Screen => true,
         .Overlay => !pass.smooth && !pass.depth,
         .Picture(i) => match l.pictures.get_cloned(i.to_u64()) {
             .Some(Picture { format: .Relief, smaller, .. }) => pass.depth && pass.reversed && !pass.smooth && smaller == 0,
             .Some(Picture { format: .Depth, .. }) => false,
-            .Some(picture) => !(picture.past && pass.keep) && (!pass.smooth || picture == (Picture { format: .Light, size: .Screen })),
+            .Some(Picture { size: .Deep { .. }, .. }) => !pass.smooth && !pass.depth,
+            .Some(picture) => !(picture.past && (pass.keep || pass.over)) && (!pass.smooth || picture == (Picture { format: .Light, size: .Screen })),
             .None => false,
         },
     }
@@ -483,6 +502,7 @@ fn Look.is_cast(l: Look, pass: Pass) -> bool { pass.into is .Picture(i) && l.pic
 
 fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
     let .Some(pass) = l.passes.get_cloned(paint.pass.to_u64()) else { return false }
+    if paint.pours is .Some(_) { return l.pour(paint).is_some() && paint.shaders.is_empty() && paint.art.is_empty() && paint.blocks.is_empty() && paint.body.is_none() }
     if paint.depth && !pass.depth || paint.display is .Some(display) && !l.can_show(paint, display) { return false }
     if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
     if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass)) { return false }
@@ -505,6 +525,21 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
 fn Stream.is_list(s: Stream) -> bool { s.poured == 0 && s.cells.len() == 1 && s.cells[0] is .F32x4 | .U32x4 }
 
 fn Paint.dyes(p: Paint) -> bool { p.body.is_none() && p.art.any({ art => art.from is .Mesh }) }
+
+fn Look.pour(l: Look, paint: Paint) -> Option<Pour> {
+    let .Some(from) = paint.pours else { return .None }
+    let pass = l.passes[paint.pass.to_u64()]
+    let (.Some(source), .Picture(i)) = (l.pictures.get_cloned(from.to_u64()), pass.into) else { return .None }
+    let target = l.pictures[i.to_u64()]
+    let .Deep { width, height, depth } = target.size else { return .None }
+    if !pass.over || from == i || source.format != target.format || !source.size.is_kept() { return .None }
+    .Some(Pour { from: source.size.on((0, 0)), into: (width, height, depth) })
+}
+
+pub fn Look.poured_into(l: Look, paint: Paint) -> [f32; 4] {
+    let .Some(pour) = l.pour(paint) else { return [0.0; 4] }
+    [pour.into.0.to_f32(), pour.into.1.to_f32(), pour.into.2.to_f32(), 0.0]
+}
 
 fn Look.can_show(l: Look, paint: Paint, display: Display) -> bool {
     let pass = l.passes[paint.pass.to_u64()]
@@ -559,7 +594,7 @@ fn stray(what: str, index: u64) -> Error { Error { reason: "Invalid $what $index
 
 fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
     let fits = match brush.body {
-        .None => if brush.dyes { part is .Dyed { .. } } else { part is .Loose { .. } | .Net { .. } }
+        .None => if brush.dyes { part is .Dyed { .. } } else if brush.pours.is_some() { part is .Poured { .. } } else { part is .Loose { .. } | .Net { .. } }
         .Some(Body { places: .None, .. }) => part is .Moved { .. }
         .Some(Body { bends: .None, .. }) => part is .Many { .. }
         .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
@@ -581,11 +616,23 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
         }
         .Loose { first, count } => first.to_u64() + count.to_u64() <= brush.vertices,
         .Dyed { mesh, .. } => mesh.to_u64() < o.joints.len(),
+        .Poured { row, count, depth } => brush.pours is .Some(pour) && pour.takes(f, row.to_u64(), count.to_u64(), depth),
         .Net { net, first, count } => match o.nets.get_cloned(net.to_u64()) {
             .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,
             .None => false,
         },
     }
+}
+
+fn Pour.takes(p: Pour, f: Frame, row: u64, count: u64, depth: u32) -> bool {
+    if row + count * 2 > f.rows.len() { return false }
+    for i in 0..count {
+        let (from, into) = (f.rows[row + i * 2], f.rows[row + i * 2 + 1])
+        let holds = from[0] + from[2] * into[3] <= p.from.0.to_f32() && from[1] + from[3] <= p.from.1.to_f32()
+            && into[0] + from[2] <= p.into.0.to_f32() && into[1] + from[3] <= p.into.1.to_f32() && into[2] + into[3] <= p.into.2.to_f32()
+        if !holds || into[3] > depth.to_f32() { return false }
+    }
+    true
 }
 
 @inline fn Outline.plays(o: Outline, joints: u32, actor: Actor) -> bool {

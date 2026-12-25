@@ -1,0 +1,133 @@
+namespace aion.world.net
+
+pub const LEVELS: u32 = 5
+pub const WIDE: u32 = 32
+pub const TALL: u32 = 16
+pub const SLICES: u32 = 33
+pub const FACES: u32 = 6
+pub const SHIFT: simd<f32, 4> = shade.vec3(0.37, 0.41, 0.33)
+pub const RIM: f32 = 0.5
+pub const LEAST: f32 = 0.001
+
+priv const LEAN: f32 = 0.03
+priv const FAINT: f32 = 0.004
+priv const STEPS: f32 = 31.0
+priv const UPPER: u32 = 0xffc00
+priv const FIVE: u32 = 31
+
+@repr(C) @derive(Copy)
+pub struct Net { pub rows: [simd<f32, 4>; 16] }
+
+pub fn floored(v: simd<f32, 4>) -> simd<f32, 4> { v - shade.fract(v) }
+
+pub fn zxy(v: simd<f32, 4>) -> simd<f32, 4> { shade.yzx(shade.yzx(v)) }
+
+pub fn inward(axis: u32, v: simd<f32, 4>) -> simd<f32, 4> { if axis == 0 { shade.yzx(v) } else if axis == 1 { zxy(v) } else { v } }
+
+pub fn outward(axis: u32, v: simd<f32, 4>) -> simd<f32, 4> { if axis == 0 { zxy(v) } else if axis == 1 { shade.yzx(v) } else { v } }
+
+fn wrapped(a: f32, n: f32) -> f32 { a - (a / n).floor() * n }
+
+pub fn slab(level: u32, face: u32) -> u32 { (level * FACES + face) * SLICES }
+
+pub fn texel(level: u32, face: u32, at: simd<f32, 4>) -> simd<u32, 4> {
+    let deep = wrapped(at.lane(2), WIDE.to_f32()).to_u32() + slab(level, face)
+    shade.uvec3(wrapped(at.lane(0), WIDE.to_f32()).to_u32(), wrapped(at.lane(1), TALL.to_f32()).to_u32(), deep)
+}
+
+fn fives(a: u32) -> simd<f32, 4> { shade.soft(shade.uvec4(a & FIVE, (a >> 5) & FIVE, (a >> 10) & FIVE, (a >> 15) & FIVE).to_f32()) / STEPS }
+
+fn slopes(x: simd<f32, 4>, to: simd<f32, 4>, back: simd<f32, 4>) -> simd<f32, 4> { ((x - to) / (back - to).max(shade.vec4(LEAST, LEAST, LEAST, LEAST))).clamp(0.0, 1.0) }
+
+fn between(at: simd<f32, 4>, to: u32, back: u32) -> simd<f32, 2> {
+    let w = slopes(shade.soft(shade.vec4(at.lane(0), at.lane(0), at.lane(1), at.lane(1))), fives(to), fives(back))
+    let rise = w.lane(1) - w.lane(0)
+    let lean = w.lane(3) - w.lane(2)
+    let turn = 1.0 - rise * lean
+    let across: f32 = if rise > 0.0 { if at.lane(0) + at.lane(1) > 1.0 { 1.0 } else { 0.0 } } else { if at.lane(0) > at.lane(1) { 1.0 } else { 0.0 } }
+    let s = if turn > FAINT { shade.soft1((w.lane(0) + rise * w.lane(2)) / turn) } else { shade.soft1(across) }
+    shade.soft2(shade.vec2(s, w.lane(2) + lean * s))
+}
+
+fn risen(w: simd<f32, 4>, at: simd<f32, 2>) -> f32 { shade.mix1(shade.mix1(w.lane(0), w.lane(1), at.lane(0)), shade.mix1(w.lane(2), w.lane(3), at.lane(0)), at.lane(1)) }
+
+pub fn place(net: Net, level: u32, axis: u32, down: bool, p: simd<f32, 4>, walls: shade.Cells) -> simd<f32, 4> {
+    let face = axis * 2 + if down { 1 } else { 0 }
+    let q = p * net.rows[level * 3].lane(3) - SHIFT
+    let base = floored(q)
+    let at = inward(axis, q - base)
+    let e = walls.read(texel(level, face, base))
+    let low_to = e.lane(0) >> 20 | ((e.lane(2) << 10) & UPPER)
+    let low_back = e.lane(1) >> 20 | ((e.lane(3) << 10) & UPPER)
+    let high_to = e.lane(2) >> 10
+    let high_back = e.lane(3) >> 10
+    let deep = shade.soft1(at.lane(2))
+    let w = slopes(shade.soft(shade.vec4(at.lane(2), at.lane(2), at.lane(2), at.lane(2))), fives(e.lane(0)), fives(e.lane(1)))
+    let spot = between(at, low_to, low_back)
+    let over = risen(w, spot)
+    if low_to != high_to || low_back != high_back {
+        let other = between(at, high_to, high_back)
+        let turn = 1.0 - risen(w, other) + over
+        if turn > FAINT { over = over / turn } else { over = if deep > 0.5 { shade.soft1(1.0) } else { shade.soft1(0.0) } }
+        if over > 0.5 { spot = other }
+    }
+    let off = outward(axis, shade.vec3(spot.lane(0), spot.lane(1), over))
+    let turned = (base.lane(2) / WIDE.to_f32()).floor() * WIDE.to_f32()
+    let depth = base.lane(2) - turned + off.lane(2) + slab(level, face).to_f32()
+    shade.vec3((base.lane(0) + off.lane(0) + 0.5) / WIDE.to_f32(), (base.lane(1) + off.lane(1) + 0.5) / TALL.to_f32(), (depth + 0.5) / (LEVELS * FACES * SLICES).to_f32())
+}
+
+pub fn heeds(n: simd<f32, 4>) -> simd<f32, 4> {
+    let square = shade.xyz(n * n) - LEAN
+    square * shade.step(square, FAINT)
+}
+
+fn sampled(net: Net, level: u32, p: simd<f32, 4>, n: simd<f32, 4>, heed: simd<f32, 4>, light: shade.Volume, walls: shade.Cells, wrap: shade.Sampler) -> simd<f32, 4> {
+    let all = shade.splat3(0.0)
+    if heed.lane(0) > 0.0 { all = all + shade.xyz(light.sample_level(wrap, place(net, level, 0, n.lane(0) < 0.0, p, walls), 0.0)) * heed.lane(0) }
+    if heed.lane(1) > 0.0 { all = all + shade.xyz(light.sample_level(wrap, place(net, level, 1, n.lane(1) < 0.0, p, walls), 0.0)) * heed.lane(1) }
+    if heed.lane(2) > 0.0 { all = all + shade.xyz(light.sample_level(wrap, place(net, level, 2, n.lane(2) < 0.0, p, walls), 0.0)) * heed.lane(2) }
+    all
+}
+
+pub fn inside(net: Net, level: u32, p: simd<f32, 4>) -> f32 {
+    let q = p * net.rows[level * 3].lane(3) - SHIFT
+    let a = (q - shade.xyz(net.rows[level * 3])).min(shade.xyz(net.rows[level * 3 + 1]) - q)
+    a.lane(0).min(a.lane(1)).min(a.lane(2))
+}
+
+pub fn fallen(net: Net, p: simd<f32, 4>, n: simd<f32, 4>, light: shade.Volume, walls: shade.Cells, wrap: shade.Sampler) -> simd<f32, 4> {
+    let heed = heeds(n)
+    let whole = heed.lane(0) + heed.lane(1) + heed.lane(2)
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let left: f32 = 1.0
+    for level in 0u32..LEVELS {
+        let deep = inside(net, level, p) - RIM
+        if deep > 0.0 {
+            let part = left * (deep.min(1.0) * net.rows[level * 3 + 2].lane(3))
+            all = all + shade.with_w(sampled(net, level, p, n, heed, light, walls, wrap) * (part / whole), part)
+            left -= part
+            if left < FAINT { return all }
+        }
+    }
+    all
+}
+
+pub fn arrived(net: Net, p: simd<f32, 4>, n: simd<f32, 4>, light: shade.Volume, lamps: shade.Volume, walls: shade.Cells, wrap: shade.Sampler) -> simd<f32, 4> {
+    let heed = heeds(n)
+    let whole = heed.lane(0) + heed.lane(1) + heed.lane(2)
+    for level in 0u32..LEVELS {
+        if inside(net, level, p) > RIM {
+            let all = shade.splat3(0.0)
+            if heed.lane(0) > 0.0 { all = all + both(place(net, level, 0, n.lane(0) < 0.0, p, walls), light, lamps, wrap) * heed.lane(0) }
+            if heed.lane(1) > 0.0 { all = all + both(place(net, level, 1, n.lane(1) < 0.0, p, walls), light, lamps, wrap) * heed.lane(1) }
+            if heed.lane(2) > 0.0 { all = all + both(place(net, level, 2, n.lane(2) < 0.0, p, walls), light, lamps, wrap) * heed.lane(2) }
+            return shade.with_w(all / whole, 1.0)
+        }
+    }
+    shade.vec4(0.0, 0.0, 0.0, 0.0)
+}
+
+fn both(at: simd<f32, 4>, light: shade.Volume, lamps: shade.Volume, wrap: shade.Sampler) -> simd<f32, 4> {
+    shade.xyz(light.sample_level(wrap, at, 0.0)).max(shade.splat3(0.0)) + shade.xyz(lamps.sample_level(wrap, at, 0.0))
+}
