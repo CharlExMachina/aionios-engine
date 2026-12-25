@@ -196,6 +196,10 @@ The window server takes a Metal 4 picture only when it is finished, and shows it
 
 Both times come from Metal: `presentedTime` of the drawable and `GPUEndTime` of the commit. `aion.metal` compares them when the GPU reports the picture, and wakes the main run loop only for a late one.
 
+Every comparison here, and in the look for a free window, is between times that Metal reported for pictures that are already over, never with the present time. It only decides how the next picture goes out. The game waits for the report itself, from the glass or from the GPU, and no time has to pass for it to go on.
+
+Each picture is known by the number that the layer gave its drawable (`drawableID`). The newest one that came back settles all before it, so a report that is left out is made good by the next. Metal also reports a picture that never reached the glass, with the time 0. It can hold back the last report or two of a hidden window until the window is shown again or the next picture goes out. Apple does not promise a report for every picture, so any change of the window, be it size, place, screen, hidden or shown again, ends the wait for all pictures under way.
+
 ## Termination
 
 Without an application delegate, AppKit's `terminate:` ends the process at once and the game is never told. `Window.open` therefore installs one terminator object for the process: it becomes the application delegate, and handles the core `quit` Apple event in place of AppKit's own handler. `Window.open` also reports SIGINT and SIGTERM as `Quit`, on screen and offscreen. The object lives as long as the process, because AppKit holds the delegate weakly and the Apple event manager does not retain its handler.
