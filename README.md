@@ -6,7 +6,7 @@ A game engine written in [Blood](https://github.com/anomalyco/blood). A game is 
 
 You need Git and Blood 0.0.23, the version that [workspace.blood](workspace.blood) names.
 
-- **Linux** needs a Vulkan 1.4 driver and a Wayland desktop. On Debian and Ubuntu: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers`
+- **Linux** needs a Vulkan 1.4 driver and a Wayland desktop. On Debian and Ubuntu: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers xz-utils`
 - **macOS** needs version 27, an Apple chip and Xcode 26.4 or later, or its command line tools.
 
 ```sh
