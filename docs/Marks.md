@@ -62,9 +62,11 @@ A straight edge is exact, also where a box is thinner than a pixel. A round corn
 
 | Target | Way |
 | --- | --- |
-| Metal | At the end of the pass that writes the window, through a view of it that takes light. [The shaders](../pkg/shaders/ink_metal.blood) let each pixel read its mark from the list, which a Mac does faster than handing the numbers over |
+| Metal | At the end of the pass that writes the window, through a view of it that takes light. |
 | Vulkan | At the end of the pass that writes the window. Where the display takes PQ codes, at the end of the light picture before it |
 | WebGPU | At the end of the pass that writes the canvas. A game that wants marks draws every picture on a normal canvas through a view that takes light. A bright canvas holds light itself. Where a browser wants a bright canvas in sRGB codes, at the end of the light picture before it |
+
+On Metal and in a browser [the shaders](../pkg/shaders/ink_numbered.blood) let each pixel read its mark from the list. A Mac does that faster than handing the numbers over.
 
 Smoothing by FXAA comes before the marks, so it never touches a letter.
 
