@@ -151,6 +151,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | The picture | Says | Without a word |
 | --- | --- | --- |
 | `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
+| `shadows` | The shadows that things throw in the sun. `false` turns them off, and then no shadow map is cast or kept | `true` |
 | `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
 | `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
 | `bright` | How bright the whole picture is, 0.05 to 4 | 1 |
@@ -333,6 +334,8 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
+`world.style.shadows = false` turns all of them off. The sun then lights everything that faces it, and `contact` still darkens the corners. They can come back in any picture.
+
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
@@ -373,18 +376,26 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
-These effects have a part in the graphics time:
+### What you can turn off
 
-| | M4 Max | Radeon RX 7900 XTX |
-| --- | --- | --- |
-| `glow` | 0.09 ms | 0.03 ms |
-| `contact` | 0.14 ms | 0.10 ms |
-| `blur` | 0.21 ms | 0.16 ms |
-| 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
-| 1,000 models that move | 0.06 ms | 0.05 ms |
-| `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
+A game pays for the effects that it shows and for no others. Each row says how to leave one out, what it costs while it is on, and what the picture has without it.
 
-What is off costs no time and no memory.
+| Effect | Leave it out with | M4 Max | Radeon RX 7900 XTX | What stays |
+| --- | --- | --- | --- | --- |
+| Shadows of the sun | `style.shadows = false` | | 0.16 ms, 52 MiB | The sun lights everything that faces it. `contact` still darkens corners |
+| Shadows of what moves | No model that moves | 0.06 ms | 0.03 ms, 18 MiB | The shadows of what stands. The row above holds these too |
+| Shade in corners | `style.contact = false` | 0.14 ms | 0.11 ms, 33 MiB | The spots of `anchor` |
+| Shine and the mirrored sky | `Stuff { rough: 1.0 }` on every kind of a form | | 0.08 ms | A faint, even sheen, as on chalk |
+| Lamps | No `lamp` | 0.07 ms | 0.07 ms for 110 of them | The sun and the sky |
+| `glow` | `style.glow = 0.0` | 0.09 ms | 0.03 ms, 5 MiB | Bright things end at their edge |
+| `blur` | `style.blur = 0.0`, as it is without a word | 0.21 ms | 0.08 ms, 15 MiB | All is sharp |
+| Haze | `style.fog = 0.0` | | 0.01 ms | Clear air as far as the eye reaches |
+| The light of the sky | `style.shade` and `style.sunlight` at full opacity | | 0.03 ms | Two painted tones |
+| `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
+
+The numbers of the Radeon are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.79 ms, and the game holds 240 MiB of the card's memory instead of 330 MiB.
+
+A part that is left out is not in the paint at all. A game that leaves one out from its first picture draws with the full paint for a moment, so it does not start later, and the [exact one](Look.md#what-a-look-holds) takes over. The sky behind everything has no word of its own. It is drawn last and only where nothing stands in front of it.
 
 The words of a [style](#style) cost this much, each alone, on the Radeon. The town is seen from above with 110 lamps, and the plain look takes 0.79 ms there. A word at its neutral value costs nothing.
 
