@@ -354,20 +354,20 @@ The numbers below say how far a picture of the harbour town at 2560 by 1440 is f
 
 | | FXAA | Four samples | TAA |
 | --- | --- | --- | --- |
-| Nothing moves, after 64 pictures | 0.0207, 0.1115 | 0.0111, 0.0383 | 0.0049, 0.0065 |
-| The same in a street | 0.0124, 0.1114 | 0.0095, 0.0465 | 0.0044, 0.0082 |
-| The camera stands, people and birds move | 0.0206, 0.1118 | 0.0111, 0.0383 | 0.0109, 0.0496 |
-| The camera walks | 0.0176, 0.0888 | 0.0096, 0.0366 | 0.0123, 0.0511 |
-| The camera walks in a street | 0.0069, 0.0767 | 0.0049, 0.0354 | 0.0066, 0.0605 |
-| The camera walks at night | 0.0079, 0.0433 | 0.0052, 0.0223 | 0.0068, 0.0327 |
+| Nothing moves, after 64 pictures | 0.0207, 0.1159 | 0.0110, 0.0532 | 0.0050, 0.0159 |
+| The same in a street | 0.0122, 0.1128 | 0.0091, 0.0614 | 0.0044, 0.0190 |
+| The camera stands, people and birds move | 0.0206, 0.1161 | 0.0110, 0.0532 | 0.0109, 0.0640 |
+| The camera walks | 0.0206, 0.1172 | 0.0112, 0.0544 | 0.0145, 0.0780 |
+| The camera walks in a street | 0.0112, 0.1155 | 0.0083, 0.0640 | 0.0109, 0.0755 |
+| The camera walks at night | 0.0111, 0.0803 | 0.0065, 0.0338 | 0.0087, 0.0527 |
 
 [ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) judges half a second of a walk as a film, where flicker counts too. 10 means that nobody sees a difference to the true one:
 
 | | Off | FXAA | Four samples | TAA |
 | --- | --- | --- | --- | --- |
-| The camera walks | 9.45 | 9.44 | 9.71 | 9.61 |
-| The camera walks in a street | 9.72 | 9.73 | 9.87 | 9.77 |
-| The camera walks at night | 9.67 | 9.64 | 9.74 | 9.74 |
+| The camera walks | 9.48 | 9.48 | 9.80 | 9.64 |
+| The camera walks in a street | 9.73 | 9.74 | 9.92 | 9.80 |
+| The camera walks at night | 9.70 | 9.66 | 9.80 | 9.77 |
 
 So joined pictures are the best choice for a view that stands, and four samples for one that moves. An upright edge that slides by 0.37 of a pixel in each picture keeps half of its contrast up to 0.37 cycles a pixel, and up to 0.63 with four samples.
 
