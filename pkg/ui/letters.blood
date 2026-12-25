@@ -3,6 +3,10 @@ namespace aion.ui
 const FULL: f64 = 2097151.0
 const MOST_BANDS: u64 = 32
 const SHAPES: u64 = 0xffffffff << 32
+const FIRST_STEPS: u64 = 1024
+const SMALL_F: u32 = 0x66
+const FORMS: u32 = 0xfb00
+const TAILS: [(str, u64); 5] = [("fi", 3), ("fl", 4), ("f", 0), ("i", 1), ("l", 2)]
 const EIGHTHS: f32 = 8.0
 const MOST_EIGHTHS: f32 = 65535.0
 
@@ -21,11 +25,24 @@ pub struct Letter {
     pub row: u32
 }
 
+@derive(Copy)
+struct Step {
+    key: u64
+    letter: u32
+    kern: f32
+}
+
+const NO_STEP: Step = Step { key: 0, letter: 0, kern: 0.0 }
+
 pub struct Letters {
     pub ends: Vec<[f32; 4]>
     pub mids: Vec<[f32; 4]>
     pub bands: Vec<[u32; 4]>
-    priv known: Map<u64, Letter>
+    priv sheet: Vec<Letter>
+    priv known: Map<u64, u32>
+    priv forms: Map<u32, [u32; 5]>
+    priv steps: Vec<Step>
+    priv taken: u64
     priv dots: Vec<aion.glyphs.Dot>
     priv pieces: Vec<Curve>
     priv joiner: Joiner
@@ -33,15 +50,90 @@ pub struct Letters {
 }
 
 pub fn Letters.new() -> Letters {
-    Letters { ends: [], mids: [], bands: [], known: [], dots: [], pieces: [], joiner: Joiner.new(), sorted: [] }
+    Letters {
+        ends: [],
+        mids: [],
+        bands: [],
+        sheet: [],
+        known: [],
+        forms: [],
+        steps: Vec.filled(FIRST_STEPS, NO_STEP),
+        taken: 0,
+        dots: [],
+        pieces: [],
+        joiner: Joiner.new(),
+        sorted: [],
+    }
 }
 
 pub fn Letters.letter(mut l: Letters, font: aion.glyphs.Font, face: u32, code: u32) -> Letter {
+    let i = l.place(font, face, code)
+    l.sheet[i.to_u64()]
+}
+
+fn Letters.place(mut l: Letters, font: aion.glyphs.Font, face: u32, code: u32) -> u32 {
     let key = face.to_u64() << 32 | code.to_u64()
-    if l.known.get_view(key) is .Some(letter) { return letter.to_owned() }
-    let letter = l.prepare(font, code)
-    l.known.insert(key, letter)
-    letter
+    if l.known.get_view(key) is .Some(i) { return i.to_owned() }
+    let form = code.wrapping_sub(FORMS).to_u64()
+    let glyph = if form < TAILS.len { l.joins(font, face)[form] } else { 0 }
+    let letter = l.prepare(font, if glyph == 0 { font.glyph(code) } else { glyph })
+    l.keep(key, letter)
+}
+
+fn Letters.joins(mut l: Letters, font: aion.glyphs.Font, face: u32) -> [u32; 5] {
+    if l.forms.get_view(face) is .Some(forms) { return forms.to_owned() }
+    let (f, i, n) = (font.glyph(SMALL_F), font.glyph(0x69), font.glyph(0x6c))
+    let forms = [font.joined([f, f]), font.joined([f, i]), font.joined([f, n]), font.joined([f, f, i]), font.joined([f, f, n])]
+    l.forms.insert(face, forms)
+    forms
+}
+
+@inline(never)
+fn Letters.join(mut l: Letters, font: aion.glyphs.Font, face: u32, words: [u8], mut at: u64) -> u32 {
+    for (tail, form) in TAILS {
+        if !words[at..].starts_with(std.bytes.of_str(tail)) || l.joins(font, face)[form] == 0 { continue }
+        at += tail.len()
+        return FORMS + form.to_u32()
+    }
+    SMALL_F
+}
+
+fn Letters.keep(mut l: Letters, key: u64, letter: Letter) -> u32 {
+    let i = l.sheet.len().to_u32()
+    l.sheet.push(letter)
+    l.known.insert(key, i)
+    i
+}
+
+fn slot_of(steps: [Step], key: u64) -> u64 {
+    let last = steps.len() - 1
+    let slot = key.wrapping_mul(ODD) >> 32 & last
+    while steps[slot].key != 0 && steps[slot].key != key { slot = (slot + 1) & last }
+    slot
+}
+
+fn Letters.step(mut l: Letters, font: aion.glyphs.Font, face: u32, before: u32, code: u32) -> Step {
+    let key = 1u64 << 63 | face.to_u64() << 42 | before.to_u64() << 21 | code.to_u64()
+    let step = l.steps[slot_of(l.steps, key)]
+    if step.key == key { step } else { l.learn(font, face, before, code, key) }
+}
+
+@inline(never)
+fn Letters.learn(mut l: Letters, font: aion.glyphs.Font, face: u32, before: u32, code: u32, key: u64) -> Step {
+    let letter = l.place(font, face, code)
+    let kern = if before == 0 { 0.0f32 } else {
+        let left = l.letter(font, face, before).glyph
+        font.kern(left, l.sheet[letter.to_u64()].glyph).to_f32() / font.units().to_f32()
+    }
+    l.taken += 1
+    if l.taken * 2 > l.steps.len() {
+        let wider = Vec.filled(l.steps.len() * 2, NO_STEP)
+        for step in l.steps { if step.key != 0 { wider[slot_of(wider, step.key)] = step } }
+        l.steps = wider
+    }
+    let step = Step { key, letter, kern }
+    l.steps[slot_of(l.steps, key)] = step
+    step
 }
 
 fn code_at(words: [u8], mut at: u64) -> u32 {
@@ -61,11 +153,14 @@ pub fn Letters.walk(mut l: Letters, font: aion.glyphs.Font, face: u32, words: [u
     let (at, along, before) = (0u64, 0.0f32, 0u32)
     while at < words.len() {
         let from = at
-        let letter = l.letter(font, face, code_at(words, mut at))
-        if from > 0 { along += font.kern(before, letter.glyph).to_f32() / font.units().to_f32() }
+        let code = code_at(words, mut at)
+        if code == SMALL_F { code = l.join(font, face, words, mut at) }
+        let taken = l.step(font, face, before, code)
+        let letter = l.sheet[taken.letter.to_u64()]
+        along += taken.kern
         step(from, letter, along)
         along += letter.advance
-        before = letter.glyph
+        before = code
     }
     along
 }
@@ -134,8 +229,7 @@ struct Grid {
 
 fn Grid.on(g: Grid, s: Spot) -> Spot { Spot { x: on_grid((s.x - g.left) * g.scale), y: on_grid((s.y - g.top) * g.scale) } }
 
-fn Letters.prepare(mut l: Letters, font: aion.glyphs.Font, code: u32) -> Letter {
-    let glyph = font.glyph(code)
+fn Letters.prepare(mut l: Letters, font: aion.glyphs.Font, glyph: u32) -> Letter {
     let units = font.units().to_f64()
     l.trace(font, glyph)
     l.sort_out(glyph, units, (font.advance(glyph).to_f64() / units).to_f32())
@@ -143,11 +237,14 @@ fn Letters.prepare(mut l: Letters, font: aion.glyphs.Font, code: u32) -> Letter 
 
 fn Letters.shape(mut l: Letters, shape: u32) -> Letter {
     let key = SHAPES | shape.to_u64()
-    if l.known.get_view(key) is .Some(letter) { return letter.to_owned() }
+    if l.known.get_view(key) is .Some(i) {
+        let i = i.to_owned()
+        return l.sheet[i.to_u64()]
+    }
     l.pieces.clear()
     Shape.outline(shape) { c => l.add(c) }
     let letter = l.sort_out(shape, 1.0, 1.0)
-    l.known.insert(key, letter)
+    let _ = l.keep(key, letter)
     letter
 }
 
