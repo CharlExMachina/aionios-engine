@@ -18,9 +18,8 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point), and one with `clamps` keeps [what reaches out of a shadow map](#a-shadow-map-that-clamps) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
-| `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
 | `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
-| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes) and [draws glass](#glass). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
+| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes) and [draws glass](#glass). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display). `idle` is for a package that brings a look, as aion.world does: no frame draws the paint in this build, so [a page leaves its shaders out](WebPlayer.md#what-a-page-leaves-out) |
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Blocks and pictures carry the name of the shader's parameter too, so [a mistake](#when-a-look-does-not-fit) is named by it. List the lanes in the order of the parameters, which is the attribute order of Vulkan.
 
@@ -210,6 +209,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 A pass with `keep` costs nothing in a frame that draws nothing in it. The game knows best when its picture is still right, so it draws the pass when one of its inputs changed and leaves it out otherwise.
 
 - Draw all of the pass, not only the part that changed. It starts from `clear`.
+- Until something draws in it, the picture is one pixel of `clear`.
 - To empty the picture, draw nothing in it: `.Loose { first: 0, count: 0 }`.
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
@@ -229,7 +229,7 @@ out.draw_in(tile, CASTER, [light], .Many { mesh: FERN, places })
 | --- | --- |
 | `Whole` | Clear. The draws have no tile. This is what a pass does without a word |
 | `Tiles` | Clear, so a frame draws all the tiles that it reads |
-| `Kept` | As the last frame left it, so a frame draws only the tiles that changed |
+| `Kept` | As the last frame left it, and `clear` where nothing was drawn yet. A frame draws only the tiles that changed |
 
 The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile. In a `Relief` a paint whose `fill` is `Wipe` does that and writes its own depth over whatever is there. In a picture of colours any paint without `blend` does. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
 
@@ -279,7 +279,7 @@ Say `.Light` for a surface that is lit, and do not call `linear_light` on it aga
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
-- `Viewport.tier` says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The first frame with a new `tier` has `Viewport.full` set.
+- `out.tier()` of the frame says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The player can choose as soon as a game asks, so the game says nothing else about it. The first frame with a new tier has `Viewport.full` set.
 - `Viewport.near_first` says that the chip saves work when near things are drawn first. It is `true` in a window on Linux and in a page on any chip that does not call itself one from Apple, and `false` on macOS and in films, stills and captures. [The standard look](World.md#what-it-costs) follows it. A look of your own can follow it too.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - Every picture has its first row at the top.

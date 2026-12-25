@@ -218,7 +218,8 @@ One bundle for each system holds all but the sound. `aion.player.metal.Stage` an
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
+        let shaders = aion.game.native.shaders() catch { problem => return aion.fatal.stopped(problem) }
+        provide { aion.mac.Live, aion.player.speakers.Live, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
                 provide { aion.player.metal.Stage } {
                     let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
@@ -236,7 +237,8 @@ The same program for Linux:
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
+        let shaders = aion.game.native.shaders() catch { problem => return aion.fatal.stopped(problem) }
+        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.vulkan.player.Stage, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
                 let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                 if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
@@ -261,7 +263,7 @@ A Linux game ships two programs. The player sees the first and never the second.
 | File | Program |
 | --- | --- |
 | `bin/<game>` | The starter |
-| `libexec/<game>/player` | The game |
+| `libexec/<game>/player` | The game. `player.shaders` beside it holds [its shaders](Shaders.md#how-a-build-gets-them) |
 
 A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.starter](../pkg/starter/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 
@@ -333,6 +335,8 @@ A smaller block goes back to the heap, and one small block that lives on keeps e
 ### How a scene loads
 
 Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shaders of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
+
+On macOS a new game compiles its shaders on the player's computer, once. [The player](../pkg/player-metal/forge.blood) asks for the shaders of a scene all at once, and Metal [translates them side by side](Metal.md#shaders-and-pipelines). A picture waits only for those that it draws with. So the first picture shows everything that belongs in it, and the shaders for later views get ready behind it.
 
 A picture is a PNG, a JPEG or a WebP file, or plain pixels that the game painted, as `aion.scene.Texture.Plain`: rows from the top left, four bytes a pixel for red, green, blue and opacity. Do not pack such pixels into a file. The player would only unpack it again, and [the page](WebPlayer.md#a-page) would carry the packer.
 
@@ -440,7 +444,7 @@ impl aion.ui.Screen<Art, Order> for View {
 }
 ```
 
-Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` looks for `aion.ui.Screen<` in the sources of the game.
+Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` asks the compiler whether a package of the game implements `Screen`. The compiler works on that answer while the build reads the shaders. However the name is written, it counts, and a comment or a text that holds it does not.
 
 `Order` is the command type of the game, the same that its bindings push.
 

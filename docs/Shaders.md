@@ -9,7 +9,7 @@ A shader is an ordinary Blood file. Blood checks its types, a program can call i
 | [`aion.world`](../pkg/world/shaders/light.blood) | The shaders of [the standard look](World.md) |
 | [`aion.swarm`](../pkg/swarm/shaders/flock.blood) | A function that [moves the birds of a flock](Player.md#models-that-the-chip-moves) |
 | [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
-| [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
+| [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or packs translated shaders |
 
 ```blood
 namespace whisker.shaders.glow
@@ -159,16 +159,18 @@ The answer is a constant for the compiler of the chip, so a part that is not nee
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
 - Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`. `fetched` asks Blood where the package lies. The manifest of the game grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Env, .Fs, .Process, .Stdio] }`.
-- A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. Its package needs only `aion.shade`, with no capabilities.
+- A release for macOS or Linux provides `aion.shade.Shaders.Packed(aion.game.native.shaders()?)`. The Metal texts or the SPIR-V lie in [a file of their own](../pkg/shade/pack.blood), which `Tree.pack` writes, with the program's name and `.shaders`. It lies beside the program, and in an app in `Contents/Resources`. So the compiler does not wait for the translator, a changed shader does not run the compiler, and the program holds no translator. When the file is missing or cut, the game stops and says so.
+- A page provides `aion.web.Packed`. Its texts are [a section of the module](Wasm.md#texts-of-a-module), which `Tree.packed` writes in the same way: each function once, and for each shader the list of its parts.
 
-The shaders of a game have most of their functions in common, so the file holds each function once, and for each shader the list of its parts. `aion.shade.told` and `aion.shade.linked` join them when a game asks for the shader. The parts are constant tables, which a program carries as data. As SPIR-V the 89 different shaders of a planted marble take 430 KB, and 1,073 KB if each is whole. As the 94 texts of its page they take 144 KB in the place of 628 KB. Two shaders share a function only when it reads the same in both. So a number behind a name counts only what has that name, and one bake gives equal things in its SPIR-V modules the same id.
+The shaders of a game have most of their functions in common, so each of these files holds a function once, and for each shader the list of its parts. They are joined when a game asks for the shader. As SPIR-V the 45 shaders that a planted marble ships take 283 KB, and 449 KB if each is whole. As the 49 texts of its page they take 114 KB in the place of 256 KB. As the 15 texts of its Mac app they take 169 KB in the place of 254 KB. Two shaders share a function only when it reads the same in both. So a number behind a name counts only what has that name, and one file gives equal things in its SPIR-V modules the same id.
 
 ```sh
 blood run pkg/bake -- show metal:aion.shaders.scene pkg/shaders
-blood run pkg/bake -- bake whisker.release metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
+blood run pkg/bake -- pack metal:aion.shaders.scene metal:whisker.shaders.street pkg/shaders ../game/pkg/shaders
+blood run pkg/bake -- pack spirv:aion.shaders.vulkan.sprite_vertex spirv:whisker.shaders.street.wall_fragment pkg/shaders ../game/pkg/shaders
 ```
 
-Both commands print to standard output. The kinds are `metal`, `wgsl` and `spirv`.
+The commands print to standard output. The kinds are `metal`, `wgsl` and `spirv`.
 
 ## Changing a shader
 
