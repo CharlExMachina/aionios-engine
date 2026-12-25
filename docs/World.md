@@ -15,7 +15,7 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 pub struct Art { priv stock: aion.world.Stock }
 pub struct View { priv world: aion.world.World, priv tick: u64 }
 
-fn assets(x: Self, _scene: aion.core.Scene<Rules>, show: (aion.scene.Assets) -> ()) { x.stock.show("Lawn", [], show) }
+fn assets(x: Self, _scene: aion.core.Scene<Rules>, show: (aion.scene.Assets) -> ()) { x.stock.show(show) }
 fn stage(x: Self, _scene: aion.core.Scene<Rules>, _state: State) -> View { View { world: x.stock.world(), tick: 0 } }
 fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scene.Frame) {
     a_ball_on_a_lawn(mut p.world, p.tick.to_f32() / 60.0)
@@ -34,6 +34,8 @@ fn free_memory(mut x: Self) { x.stock.free_memory() }
 ```
 
 The graphics card holds its own copy of every shape and picture. Without the line the game keeps a second one that it hardly ever needs. With it that copy goes [once the first picture is on the screen](Player.md#what-a-game-provides). In a scene with 10 MB of shapes the game then takes 69 MiB instead of 77, and every picture comes as fast as before. For the game itself nothing changes: `stock.world()` works as before, and a stock takes no new forms after `Stock.new` with or without the line.
+
+A [large scene](#large-scenes) can use it as well. The world measures every form before the shapes go, and those measures are all it asks for when it decides what a picture can leave out. The thinner versions and the parts of a large form are cut from a copy that the window makes when it loads the art and drops when they are done, so they join in later as before.
 
 The price comes when the card needs the shapes once more, for another scene, for other [edges](Game.md#smooth-edges) or after it was lost. The game's `stage` then runs again, so it must be able to run more than once. In that scene the change to another one takes 18 ms instead of 9, and from then on the game takes 5 MiB less and not 8. Leave the line out in a game that changes scenes in the middle of play. All these numbers are from Linux. On macOS the game can use the freed memory again, but the system keeps counting it, so the game looks as large as before. In a browser the line does nothing.
 
@@ -213,13 +215,13 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map that it touches: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map in which its shadow can be seen: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
 ```
 
-The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps that the ball touches. It does not check the ball: a model outside it vanishes when the ball leaves the view.
+The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps in which its shadow can be seen. It does not check the ball: a model outside it vanishes when the ball leaves the view.
 
 `around` works out a ball with the same function, on the processor:
 
@@ -253,7 +255,7 @@ let form = aion.world.ball(aion.world.Stuff {})
 form.shader = "fox.fur"
 ```
 
-A moving model whose shadow misses the picture is in no shadow map, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
+A moving model is in the shadow maps only where its shadow meets a surface of the picture, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
 
 The name is the namespace of a [shader file](Shaders.md) in a folder that the project lists under [`look.shaders`](Game.md#a-look-of-the-games-own). The file holds one function, `lit_fragment`. This one gives a surface its own colour and roughness and lets it glow at its edge:
 
@@ -315,7 +317,9 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+
+Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.1 ms on the Radeon and the later ones 1.9 ms. With 90,000 models around the camera it takes 9.5 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
@@ -339,7 +343,7 @@ A [form with a skin](#figures), one [with holes](#forms) and one [whose corners 
 
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. That leaves the picture as it is, so it happens to a full form too.
 
-A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
+A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture on the screen stays the same.
 
 ## On a slow chip
 
@@ -394,9 +398,9 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
 | Graphics time on the Radeon | 0.69 ms from above and 0.64 ms in a street. In full shape it is 1.01 ms from above. With every effect below at once it is 0.90 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 34 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
-| Memory asked for while a game plays | None, once the thinner versions have joined in |
+| Memory asked for while a game plays | None, once the thinner versions have joined in and [the camera has seen far](#shadows). Until then the shadow maps ask for 16, 10 and 8 MiB in the first pictures that look farther than 24, 64 and 170 metres |
 
 These effects have a part in the graphics time:
 

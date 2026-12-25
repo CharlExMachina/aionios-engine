@@ -106,7 +106,6 @@ It is a constant of the pipeline, so the browser's compiler keeps one of the two
 - For WebGPU a loop over constant bounds is written out turn by turn, up to 16 turns with the loops inside it. A loop with a `break` of its own stays a loop. Safari 27.2 adds [a counter in memory](https://github.com/WebKit/WebKit/blob/WebKit-7625.2.8.11.9/Source/WebGPU/WGSL/Metal/MetalFunctionWriter.cpp#L3039) to every loop, and Metal then unrolls none. On an M4 Max the lit surfaces of a small scene took about 190 MB of stack for it and three times the work of the chip. So give a loop constant bounds where you can.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
 - One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` does this.
-- Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
 - The translator refuses what a target cannot run, with file, line and column.
 - On the CPU a derivative is zero and mip levels are ignored.
 
