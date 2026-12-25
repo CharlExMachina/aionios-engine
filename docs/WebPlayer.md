@@ -14,6 +14,17 @@ The site is made beside its destination: `index.html`, `style.css`, `player.mjs`
 
 The package's `open` makes the stage and the player, and `aion.web.open` takes them with the game's [wishes](Game.md#wishes-and-answers). The player may be linear, so it can own files. The engine gives it back whenever the page ends: a frame that failed, a scene that refused to open, a browser that lost what the page needs.
 
+### The shaders that a page holds
+
+A shipped page holds the shaders that its game can draw with, and no others. A game says nothing for it. The build finds out from two things:
+
+- **What the scenes show.** [The program that compares a look with its shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes, its movers and whether it shows the interface. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
+- **What the game's code writes.** No scene shows whether a game will light a lamp later. Such a paint names the words that wake it with `wakes`, as the lamplight of [aion.world](World.md) does with `lamp`, which stands for `World.lamp`. The build asks the compiler which functions of the game can hold a `World`, however they came by it, and looks for the word after a dot in them, as in `world.lamp(at, color, reach)` or `world.blur = 0.5`. When no function has one of its words, the shaders of the paint stay out. A word in a comment or a word that is only read counts as well, which costs a few bytes and never a picture.
+
+What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. The page makes no pipeline for a paint that it does not hold. A page made with `--dev` holds every shader, because its game changes all the time.
+
+[words.blood](../pkg/game-build/words.blood) asks the compiler and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. An engine function that lights a lamp for a game is a word of its own, so it belongs in the `wakes` of the paint too.
+
 ## A page
 
 [page.blood](../pkg/web/page.blood) turns browser events into the calls of `aion.scene.Player`. It works out of one animation callback and one box of state.
