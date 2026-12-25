@@ -325,12 +325,12 @@ world.stand(quarter)
 - `keep` takes 0.15 ms for 9,000 models, and the picture in which they first stand takes 0.4 ms more. A game that opens a large world while it is played brings one district a picture.
 - The places of a district stay for as long as the world does.
 
-It is worth it from about ten thousand models. This is the time of the processor for a picture of the harbour town below with 1,000 moving models, on the Linux computer, with what the game itself does to draw them. The picture is the same and the graphics chip takes the same time for it, within 2 %.
+It is worth it from about ten thousand models. This is the time of the processor for a picture of the harbour town below with 1,000 moving models, on the Linux computer, with what the game itself does to draw them. The picture is the same, and the graphics chip takes up to 3 % longer for it.
 
 | Standing models | Street, drawn | Street, kept | From above, drawn | From above, kept |
 | --- | --- | --- | --- | --- |
 | 9,000 | 0.06 ms | 0.05 ms | 0.07 ms | 0.04 ms |
-| 90,000 | 0.28 ms | 0.10 ms | 0.33 ms | 0.09 ms |
+| 90,000 | 0.27 ms | 0.10 ms | 0.33 ms | 0.09 ms |
 | 1,000,000 | 4.5 ms | 0.40 ms | 5.7 ms | 0.29 ms |
 
 ## On a slow chip
