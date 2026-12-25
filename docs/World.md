@@ -143,6 +143,14 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
 
+## Clear sky
+
+At noon a level patch of ground in sun gets about 7.1 times as much light as one in open shade. Near sunset the light spreads along the horizon. The sky overhead stays blue as the sun sets. Once the sun is 4 degrees below the horizon the sky fades into moonlight, reaching it at about 7 degrees.
+
+A surface shader can call [aion.world.light.sky](../pkg/world/shaders/light.blood) with the air, a unit direction and a blur. Use 0 for the view in a mirror and 1 for the light on a matt surface with that normal. The sun disc and the direct beam are separate. The ground colour supplies the light from below.
+
+[Seven rows](../pkg/world/day.blood) follow the sine of the sun's height. Direct and diffuse light follow [Jones and Condit, Table IV](https://doi.org/10.1364/JOSA.38.000123), with [CIE clear sky type 12](https://publications.ibpsa.org/proceedings/bs/2019/papers/BS2019_210626.pdf#page=7) for a wall facing away from the sun. The sun's colour follows [Hošek and Wilkie](https://cgg.mff.cuni.cz/projects/SkylightModelling/). The view of the sky fits the [Prague model](https://cgg.mff.cuni.cz/publications/skymodel-2021/) at 59.4 km visibility over ground that reflects 20 percent. The diffuse light at dusk follows [field spectra](https://doi.org/10.1038/srep26756). The sharp view and the light on a matt surface have independent fits.
+
 ## Style
 
 How the picture looks is one plain value, `world.style`. It says nothing about what happens in the game. Set a part of it, or give the whole value a name and hand it over:
