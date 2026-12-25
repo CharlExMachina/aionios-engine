@@ -194,7 +194,7 @@ On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a
 
 [The standard look](World.md) can join its last pictures, and so can [a look of the game's own](Look.md#a-picture-with-a-past) that says how. Plain scenes cannot. Where a player or a game asks for `.Taa` and the scene has no such way, four samples are drawn, and the report says "This scene cannot join its last pictures."
 
-Automatic stays at four samples, because they are closer to the true picture while the camera moves. [How the pictures are joined](World.md#joined-pictures) has the measurements. Stills and movies never join pictures, so they look the same wherever they start.
+Automatic stays at four samples, because they are closer to the true picture while the camera moves. [How the pictures are joined](World.md#joined-pictures) has the measurements. [What it costs](World.md#what-it-costs) has the price of every way. Stills and movies never join pictures, so they look the same wherever they start.
 
 ## What the engine writes
 

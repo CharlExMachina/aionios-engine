@@ -330,7 +330,7 @@ The numbers below say how far a picture of the harbour town at 2560 by 1440 is f
 
 So joined pictures are the best choice for a view that stands, and four samples for one that moves. An upright edge that slides by 0.37 of a pixel in each picture keeps half of its contrast up to 0.37 cycles a pixel, and up to 0.63 with four samples.
 
-The words and marks of a game are drawn after the join and never mix with an older picture. The past starts anew after a new size, after a new scene and wherever it lies outside the last picture. The world remembers what moved by the order in which the game draws it, so a model that is drawn in another order than before is joined as if it had come from the place of the other one, and the hold takes most of that away.
+The words and marks of a game are drawn after the join and never mix with an older picture. The past starts anew after a new size, after a new scene and wherever it lies outside the last picture. So edges show plain steps for about four pictures after a cut. The world remembers what moved by the order in which the game draws it, so a model that is drawn in another order than before is joined as if it had come from the place of the other one, and the hold takes most of that away.
 
 ## What it costs
 
@@ -355,6 +355,18 @@ These effects have a part in the graphics time:
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
+
+The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without any, on the Radeon while the camera walks. The two times are those from above and in a street, and the memory is the card's:
+
+| | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
+| --- | --- | --- | --- |
+| FXAA | 0.03 and 0.03 ms, 16 MiB | 0.07 and 0.05 ms, 29 MiB | 0.14 and 0.12 ms, 64 MiB |
+| Two samples | 0.07 and 0.05 ms, 37 MiB | 0.11 and 0.08 ms, 62 MiB | 0.29 and 0.23 ms, 132 MiB |
+| TAA | 0.11 and 0.11 ms, 57 MiB | 0.21 and 0.21 ms, 102 MiB | 0.50 and 0.52 ms, 225 MiB |
+| Four samples | 0.10 and 0.09 ms, 82 MiB | 0.20 and 0.14 ms, 147 MiB | 0.54 and 0.44 ms, 320 MiB |
+| Eight samples | 0.23 and 0.15 ms, 180 MiB | 0.56 and 0.46 ms, 323 MiB | 1.51 and 1.55 ms, 704 MiB |
+
+Until a model moves, TAA holds less: 32, 58 and 128 MiB.
 
 What is off costs no time and no memory.
 
