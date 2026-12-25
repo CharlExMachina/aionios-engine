@@ -1,0 +1,223 @@
+namespace aion.audio
+
+const HALF: f32 = 0.70710677
+
+@inline(always)
+fn mirrored(v: simd<f32, 8>, step: u64) -> simd<f32, 8> {
+    let x = std.simd.f32x8.to_array(v)
+    match step {
+        1 => std.simd.f32x8.from_array([x[1], x[0], x[3], x[2], x[5], x[4], x[7], x[6]]) + v * std.simd.f32x8.from_array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]),
+        2 => std.simd.f32x8.from_array([x[2], x[3], x[0], x[1], x[6], x[7], x[4], x[5]]) + v * std.simd.f32x8.from_array([1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0]),
+        _ => std.simd.f32x8.from_array([x[4], x[5], x[6], x[7], x[0], x[1], x[2], x[3]]) + v * std.simd.f32x8.from_array([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]),
+    }
+}
+
+@overflow(wrap)
+fn haar(mut x: [f32], step: u64) {
+    let whole = if step < 8 { x.len / 8 } else { 0 }
+    for v in 0..whole { std.simd.f32x8.store_slice(mirrored(eight(x, 8 * v) * wide(HALF), step), mut x, 8 * v) }
+    for j in 8 * whole / (2 * step)..x.len / (2 * step) {
+        for i in 2 * j * step..(2 * j + 1) * step {
+            let (a, b) = (x[i] * HALF, x[i + step] * HALF)
+            x[i] = a + b
+            x[i + step] = a - b
+        }
+    }
+}
+
+const ORDER: [u8; 30] = [1,0,3,0,2,1,7,0,4,3,6,1,5,2,15,0,8,7,12,3,11,4,14,1,9,6,13,2,10,5]
+
+@overflow(wrap)
+priv fn reorder(mut x: [f32], stride: u64, long: bool, inverse: bool) {
+    let tmp: [f32; 176] = [0.0; 176]
+    let _ = tmp.copy_from(x)
+    let n = x.len / stride
+    for i in 0..stride {
+        let row = n * if long { ORDER[stride - 2 + i].to_u64() } else { i }
+        if inverse {
+            let from = tmp[row..row + n]
+            for j in 0..n { x[j * stride + i] = from[j] }
+        } else {
+            for j in 0..n { x[row + j] = tmp[j * stride + i] }
+        }
+    }
+}
+
+fn Pyramid.band(mut p: Pyramid, mut e: Entropy, mut x: [f32], mut low: [f32], bits: i64, a: Allocation, gain: f32, mask: u64) -> u64 {
+    if x.len == 1 {
+        let negative = p.remaining >= 8 && e.raw(1) != 0
+        if p.remaining >= 8 { p.remaining -= 8 }
+        x[0] = if negative { -1.0 } else { 1.0 }
+        return 1
+    }
+    let change = a.tf[p.index]
+    let original = if a.short { 1u64 << a.lm } else { 1 }
+    let join = std.num.max(0, change).to_u64()
+    let fill = mask
+    for k in 0..join {
+        haar(mut low, 1 << k)
+        let next = 0u64
+        for j in 0u64..4 { if (fill >> (2 * j)) & 3 != 0 { next = next | (1 << j) } }
+        fill = next
+    }
+    let blocks = original >> join
+    let first = blocks
+    while x.len / blocks % 2 == 0 && change < 0 {
+        haar(mut low, blocks)
+        fill = fill | (fill << blocks)
+        blocks *= 2
+        change += 1
+    }
+    if blocks > 1 { reorder(mut low, blocks << join, original == 1, false) }
+    let result = p.partition(mut e, mut x, low, bits, blocks, a.lm.to_i64(), gain, fill)
+    if blocks > 1 { reorder(mut x, blocks << join, original == 1, true) }
+    while blocks > first {
+        blocks /= 2
+        result = result | (result >> blocks)
+        haar(mut x, blocks)
+    }
+    for k in 0..join {
+        let next = 0u64
+        for j in 0u64..4 { if result & (1 << j) != 0 { next = next | (3 << (2 * j)) } }
+        result = next
+        haar(mut x, 1 << k)
+    }
+    result & ((1 << original) - 1)
+}
+
+struct Spectrum {
+    x: [[f32; 960]; 2] = [[0.0; 960]; 2]
+    norm: [[f32; 800]; 2] = [[0.0; 800]; 2]
+    masks: [[u64; 21]; 2] = [[0; 21]; 2]
+}
+
+fn Spectrum.stereo(mut s: Spectrum, mut p: Pyramid, mut e: Entropy, a: Allocation, bits: i64, at: u64, n: u64, mut low: [f32], fill: u64) -> u64 {
+    let angle = p.angle(mut e, n, bits, if a.short { 1 << a.lm } else { 1 }, a.lm.to_i64(), true)
+    let total = bits - angle.cost
+    let mask = 0u64
+    if n == 2 {
+        let both = angle.theta != 0 && angle.theta != 16384
+        let sign = if both && e.raw(1) != 0 { -1.0f32 } else { 1.0 }
+        if both {
+            p.remaining -= 8
+            total -= 8
+        }
+        let c = if angle.theta > 8192 { 1u64 } else { 0 }
+        mask = p.band(mut e, mut s.x[c][at..at + n], mut low, total, a, 1.0, fill)
+        s.x[1 - c][at] = 0.0 - sign * s.x[c][at + 1]
+        s.x[1 - c][at + 1] = sign * s.x[c][at]
+        for j in at..at + n {
+            s.norm[0][j] = 1.41421356 * s.x[c][j]
+            s.x[1][j] *= angle.side
+        }
+    } else {
+        let left = std.num.max(0, std.num.min(total, (total - angle.delta) / 2))
+        let budget = [left, total - left]
+        let start = if left >= total - left { 0u64 } else { 1 }
+        for j in 0u64..2 {
+            let c = start ^ j
+            let before = p.remaining
+            if c == 0 {
+                mask = mask | p.band(mut e, mut s.x[0][at..at + n], mut low, budget[0], a, 1.0, if angle.theta == 16384 { 0 } else { fill })
+                scaled(s.x[0][at..at + n], n.to_f32().sqrt(), mut s.norm[0][at..at + n])
+            } else {
+                mask = mask | p.band(mut e, mut s.x[1][at..at + n], mut low[..0], budget[1], a, angle.side, 0)
+            }
+            if j == 0 && (if c == 0 { angle.theta != 0 } else { angle.theta != 16384 }) {
+                budget[1 - c] += std.num.max(0, budget[c] - (before - p.remaining) - 24)
+            }
+        }
+    }
+    let (dot, side) = (0.0f32, 0.0f32)
+    for j in at..at + n {
+        dot += s.x[0][j] * s.x[1][j]
+        side += s.x[1][j] * s.x[1][j]
+    }
+    let base = angle.mid * angle.mid + side
+    let (l, r) = (base - 2.0 * angle.mid * dot, base + 2.0 * angle.mid * dot)
+    if n == 2 {
+        for j in at..at + 2 {
+            let (m, y) = (angle.mid * s.x[0][j], s.x[1][j])
+            s.x[0][j] = m - y
+            s.x[1][j] = m + y
+        }
+    } else if l < 0.0006 || r < 0.0006 {
+        for j in at..at + n { s.x[1][j] = s.x[0][j] }
+    } else { s.part(angle.mid, l.sqrt(), r.sqrt(), at, n) }
+    if angle.invert { for j in at..at + n { s.x[1][j] = 0.0 - s.x[1][j] } }
+    mask
+}
+
+@overflow(wrap)
+fn Spectrum.part(mut s: Spectrum, mid: f32, left: f32, right: f32, at: u64, n: u64) {
+    for v in 0..n / 8 {
+        let j = at + 8 * v
+        let (m, y) = (wide(mid) * eight(s.x[0], j), eight(s.x[1], j))
+        std.simd.f32x8.store_slice((m - y) / wide(left), mut s.x[0], j)
+        std.simd.f32x8.store_slice((m + y) / wide(right), mut s.x[1], j)
+    }
+    for j in at + n / 8 * 8..at + n {
+        let (m, y) = (mid * s.x[0][j], s.x[1][j])
+        s.x[0][j] = (m - y) / left
+        s.x[1][j] = (m + y) / right
+    }
+}
+
+@overflow(wrap)
+fn scaled(x: [f32], gain: f32, mut y: [f32]) {
+    let whole = x.len / 8
+    for v in 0..whole { std.simd.f32x8.store_slice(wide(gain) * eight(x, 8 * v), mut y, 8 * v) }
+    for i in 8 * whole..x.len { y[i] = gain * x[i] }
+}
+
+fn Spectrum.decode(mut s: Spectrum, a: Allocation, mut e: Entropy, mut p: Pyramid) {
+    let m = 1u64 << a.lm
+    let blocks = if a.short { m } else { 1 }
+    let (balance, offset, update, dual) = (a.balance, 0u64, true, a.dual)
+    let total = 64 * e.size.to_i64() - if a.anti { 8 } else { 0 }
+    let begin = m * EDGES[a.start]
+    let low: [[f32; 176]; 2] = [[0.0; 176]; 2]
+    for i in a.start..a.end {
+        let (at, n) = (m * EDGES[i], m * width(i))
+        let tell = e.eighths()
+        if i != a.start { balance -= tell }
+        p.index = i
+        p.remaining = total - tell - 1
+        let bits = if i >= a.coded { 0i64 } else { std.num.max(0, std.num.min(16383, std.num.min(p.remaining + 1, a.bits[i] + balance / std.num.min(3, a.coded - i).to_i64()))) }
+        if (at >= begin + n && (update || offset == 0)) || i == a.start + 1 { offset = i }
+        if i == a.start + 1 && n > at - begin {
+            let extra = n - (at - begin)
+            for c in 0..a.channels { for j in 0..extra { s.norm[c][at + j] = s.norm[c][at - extra + j] } }
+        }
+        let fill = [(1u64 << blocks) - 1; 2]
+        let size = 0u64
+        if offset != 0 && (a.spread != 3 || blocks > 1 || a.tf[i] < 0) {
+            let start = std.num.max(begin, (m * EDGES[offset]).saturating_sub(n))
+            size = n
+            for c in 0..a.channels {
+                let _ = low[c].copy_from(s.norm[c][start..start + n])
+                fill[c] = 0
+                for j in a.start..i {
+                    if m * EDGES[j + 1] > start && m * EDGES[j] < start + n { fill[c] = fill[c] | s.masks[c][j] }
+                }
+            }
+        }
+        if dual && i == a.intensity {
+            dual = false
+            for j in begin..at { s.norm[0][j] = 0.5 * (s.norm[0][j] + s.norm[1][j]) }
+            for j in 0..size { low[0][j] = 0.5 * (low[0][j] + low[1][j]) }
+        }
+        if a.channels == 2 && !dual && n > 1 {
+            let mask = s.stereo(mut p, mut e, a, bits, at, n, mut low[0][..size], fill[0] | fill[1])
+            s.masks[0][i] = mask
+            s.masks[1][i] = mask
+        } else {
+            for c in 0..a.channels {
+                s.masks[c][i] = p.band(mut e, mut s.x[c][at..at + n], mut low[c][..size], bits / a.channels.to_i64(), a, 1.0, fill[c])
+                scaled(s.x[c][at..at + n], n.to_f32().sqrt(), mut s.norm[c][at..at + n])
+            }
+        }
+        balance += a.bits[i] + tell
+        update = bits > n.to_i64() * 8
+    }
+}
