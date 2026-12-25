@@ -37,7 +37,7 @@ The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Sh
 ```blood
 let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720), aion.present.Preferences.default())?
 defer live.close()
-let ready = std.sync.Channel.new(1)
+let ready = aion.scene.texture.Feed.new()
 defer ready.release()
 let resources = scope {
     let loading = fork { aion.scene.texture.deliver(assets, ready) }
@@ -53,7 +53,7 @@ while running {
 
 `wait` sleeps until the compositor, the display schedule or one of the file descriptors in the list has news, then passes on the input. It does not read them, so the caller reads each one that it lists, [a controller's](Input.md#gamepads) for example, or the next `wait` returns at once. `present` returns false when no image was available.
 
-`prepare` uploads a scene and returns a token. It takes the pictures from the channel while another thread [decodes them](Player.md#how-a-scene-loads). The old scene stays usable until the first `present` with the new token, so a scene that fails to load leaves the current one on screen. The window holds at most two scenes.
+`prepare` uploads a scene and returns a token. It takes the pictures from the feed while another thread [decodes them](Player.md#how-a-scene-loads). The old scene stays usable until the first `present` with the new token, so a scene that fails to load leaves the current one on screen. The window holds at most two scenes.
 
 When the device or the surface is lost, `wait` or `present` fails with `DeviceLost` or `SurfaceLost` and the tokens are spent. Call `prepare` again to rebuild. The window stays open.
 
