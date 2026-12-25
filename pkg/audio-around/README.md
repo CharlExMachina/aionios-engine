@@ -16,7 +16,7 @@ The database is Copyright 2018, University of York, and licensed `SPDX-License-I
 | Directions | As many as an even net of | Size | Time between the ears, off by, middle and 95 % | Level between the ears, off by, middle and 95 % |
 | --- | --- | --- | --- | --- |
 | 441 | 8 degrees | 206 kB | 1.2 and 6.2 µs | 0.12 and 0.56 dB |
-| 621 | 6 degrees | 289 kB | 0.9 and 4.0 µs | 0.09 and 0.39 dB |
-| 863 | 5 degrees | 401 kB | 0.6 and 2.3 µs | 0.06 and 0.25 dB |
+| 621 | 6 degrees | 290 kB | 0.9 and 4.0 µs | 0.09 and 0.39 dB |
+| 863 | 5 degrees | 402 kB | 0.6 and 2.3 µs | 0.06 and 0.25 dB |
 
 The errors are those of the directions that were left out, against their own measurement. The limits set for the choice were 10 µs and 1 dB in the middle, and the smallest set is far inside them.
