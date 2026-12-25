@@ -1,0 +1,162 @@
+namespace aion.audio
+
+@inline(always)
+fn sat16(x: i64) -> i64 { if x > 32767 { 32767 } else if x < -32768 { -32768 } else { x } }
+
+@inline(always)
+fn sat32(x: i64) -> i64 { if x > 2147483647 { 2147483647 } else if x < -2147483648 { -2147483648 } else { x } }
+
+fn stable_lsf(mut x: [i64], gaps: [i16]) {
+    let gap: [i64; 17] = [0; 17]
+    for i in 0..gaps.len { gap[i] = gaps[i].to_i64() }
+    let n = x.len
+    for _ in 0..20 {
+        let (index, worst) = (0u64, x[0] - gap[0])
+        for i in 1..n + 1 {
+            let room = (if i == n { 32768 } else { x[i] }) - x[i - 1] - gap[i]
+            if room < worst {
+                index = i
+                worst = room
+            }
+        }
+        if worst >= 0 { return }
+        if index == 0 { x[0] = gap[0] } else if index == n { x[n - 1] = 32768 - gap[n] } else {
+            let lo = gap[index] / 2
+            let hi = 32768 - (gap[index] + 1) / 2
+            for i in 0..index { lo += gap[i] }
+            for i in index + 1..n + 1 { hi -= gap[i] }
+            let center = std.num.clamp((x[index - 1] + x[index] + 1) / 2, lo, hi)
+            x[index - 1] = center - gap[index] / 2
+            x[index] = x[index - 1] + gap[index]
+        }
+    }
+    for i in 1..n {
+        let j = i
+        let value = x[i]
+        while j > 0 && x[j - 1] > value {
+            x[j] = x[j - 1]
+            j -= 1
+        }
+        x[j] = value
+    }
+    let prev = 0i64
+    for i in 0..n {
+        x[i] = std.num.max(x[i], prev + gap[i])
+        prev = x[i]
+    }
+    prev = 32768
+    for j in 0..n {
+        let i = n - 1 - j
+        x[i] = std.num.min(x[i], prev - gap[i + 1])
+        prev = x[i]
+    }
+}
+
+fn silk_root(x: i64) -> i64 {
+    let zeros = 32 - ilog(x.to_u64()).to_i64()
+    let frac = (x >> (24 - zeros)) & 127
+    let y = (if zeros & 1 != 0 { 32768i64 } else { 46214 }) >> (zeros / 2)
+    y + ((y * 213 * frac) >> 16)
+}
+
+fn silk_lsf(mut e: Entropy, voiced: bool, mut x: [i64]) {
+    let wide = x.len == 16
+    let start = if voiced { 32u64 } else { 0 }
+    let code = if wide { e.index(NLSF_CB1_ICDF_WB[start..]) } else { e.index(NLSF_CB1_ICDF_NB_MB[start..]) }
+    let (res, pred) = ([0i64; 16], [0i64; 16])
+    for i in 0..x.len {
+        let k = code * x.len + i
+        let entry = (if wide { NLSF_CB2_SELECT_WB[k / 2].to_i64() } else { NLSF_CB2_SELECT_NB_MB[k / 2].to_i64() }) >> (4 * (i % 2).to_i64())
+        let row = 9 * ((entry >> 1) & 7).to_u64()
+        let index = if wide { e.index(NLSF_CB2_ICDF_WB[row..]) } else { e.index(NLSF_CB2_ICDF_NB_MB[row..]) }
+        let value = index.to_i64() - 4
+        if index == 0 { value -= e.index(NLSF_EXT_ICDF).to_i64() }
+        if index == 8 { value += e.index(NLSF_EXT_ICDF).to_i64() }
+        res[i] = value * 1024 - std.num.clamp(value, -1, 1) * 102
+        let j = i + (entry & 1).to_u64() * (x.len - 1)
+        if i + 1 < x.len { pred[i] = if wide { NLSF_PRED_WB_Q8[j].to_i64() } else { NLSF_PRED_NB_MB_Q8[j].to_i64() } }
+        x[i] = 128 * if wide { NLSF_CB1_WB_Q8[k].to_i64() } else { NLSF_CB1_NB_MB_Q8[k].to_i64() }
+    }
+    let (last, right) = (0i64, 32768i64)
+    for j in 0..x.len {
+        let i = x.len - j - 1
+        last = ((last * pred[i]) >> 8) + ((res[i] * if wide { 9830 } else { 11796 }) >> 16)
+        let left = if i == 0 { 0 } else { x[i - 1] }
+        let weight = 131072 / (x[i] - left) + 131072 / (right - x[i])
+        right = x[i]
+        x[i] = std.num.clamp(x[i] + last * 16384 / silk_root(weight << 16), 0, 32767)
+    }
+    if wide { stable_lsf(mut x, NLSF_DELTA_MIN_WB_Q15) } else { stable_lsf(mut x, NLSF_DELTA_MIN_NB_MB_Q15) }
+}
+
+fn polynomial(cos: [i64], n: u64) -> [i64; 9] {
+    let p = [0i64; 9]
+    p[0] = 65536
+    p[1] = 0 - cos[0]
+    for k in 1..n {
+        let f = cos[2 * k]
+        p[k + 1] = 2 * p[k - 1] - ((f * p[k] + 32768) >> 16)
+        for j in 1..k {
+            let i = k + 1 - j
+            p[i] += p[i - 2] - ((f * p[i - 1] + 32768) >> 16)
+        }
+        p[1] -= f
+    }
+    p
+}
+
+fn widen(mut a: [i64], scale: i64) {
+    let factor = scale
+    for x in mut a {
+        x = (x * factor) >> 16
+        factor += (factor * (scale - 65536) + 32768) >> 16
+    }
+}
+
+fn stable_prediction(coef: [i64]) -> bool {
+    let a = [0.0f64; 16]
+    for i in 0..coef.len { a[i] = coef[i].to_f64() / 4096.0 }
+    let gain = 1.0f64
+    for k in 0..coef.len {
+        let i = coef.len - 1 - k
+        let reflect = a[i]
+        let scale = 1.0 - reflect * reflect
+        gain *= scale
+        if gain < 0.0001 { return false }
+        let old = a
+        for j in 0..i { a[j] = (old[j] + reflect * old[i - 1 - j]) / scale }
+    }
+    true
+}
+
+fn silk_lpc(lsf: [i64]) -> [i64; 16] {
+    let order = [0u64,15,8,7,4,11,12,3,2,13,10,5,6,9,14,1]
+    let small = [0u64,9,6,3,4,5,8,1,2,7]
+    let cos = [0i64; 16]
+    for i in 0..lsf.len {
+        let j = lsf[i].to_u64() / 256
+        let value = LSF_COS[j].to_i64() * 256 + (LSF_COS[j + 1].to_i64() - LSF_COS[j].to_i64()) * (lsf[i] & 255)
+        cos[if lsf.len == 16 { order[i] } else { small[i] }] = (value + 8) >> 4
+    }
+    let half = lsf.len / 2
+    let (p, q) = (polynomial(cos, half), polynomial(cos[1..], half))
+    let (a, result) = ([0i64; 16], [0i64; 16])
+    for i in 0..half {
+        let (even, odd) = (p[i + 1] + p[i], q[i + 1] - q[i])
+        a[i] = 0 - odd - even
+        a[lsf.len - 1 - i] = odd - even
+    }
+    for _ in 0..10 {
+        let peak = 0u64
+        for i in 1..lsf.len { if a[i].abs() > a[peak].abs() { peak = i } }
+        let high = std.num.min(163838, (a[peak].abs() + 16) >> 5)
+        if high <= 32767 { break }
+        widen(mut a[..lsf.len], 65470 - (high - 32767) * 16384 / ((high * (peak.to_i64() + 1)) >> 2))
+    }
+    for j in 0i64..17 {
+        for i in 0..lsf.len { result[i] = sat16((a[i] + 16) >> 5) }
+        if stable_prediction(result[..lsf.len]) { break }
+        widen(mut a[..lsf.len], std.num.max(0, 65536 - (2 << j)))
+    }
+    result
+}
