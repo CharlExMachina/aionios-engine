@@ -19,16 +19,20 @@ blood run aion.install.main
 This puts `aionios` into `~/.local/bin`. Now make a game and play it:
 
 ```sh
-aionios new marble ~/marble
-cd ~/marble
+aionios new my-game
+cd my-game
 aionios run
 ```
+
+This is a ground, a block and a key, in [one file](pkg/world-empty/game.blood). Its folder, package, title and window carry the name you gave.
 
 `aionios` without words lists everything else: websites, takes, movies, measurements and experiments.
 
 ## Learn from the samples
 
-| Sample | Shows |
+A word after the name begins with more, as in `aionios new my-game marble`.
+
+| Word | Shows |
 | --- | --- |
 | [marble](pkg/world-sample/sample.blood) | A world with sun, lamps, glass, grass, sound and a shader of its own |
 | [sample](pkg/game-sample/sample.blood) | Two plain scenes with sprites and models |
@@ -57,5 +61,5 @@ blood run aion.check_tool.main -- . engine
 A game takes the engine by Git, and Blood is stricter with a fetched package than with this workspace. So commit, plant a sample and play it:
 
 ```sh
-blood run aion.game.plant.main -- marble ~/marble-try
+blood run aion.game.plant.main -- ~/marble-try marble
 ```
