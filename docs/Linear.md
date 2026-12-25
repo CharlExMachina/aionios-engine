@@ -1,6 +1,6 @@
 # Linear algebra
 
-`aion.linear` is the vector, quaternion and matrix math of the engine and its games. The bits of every result are fixed, because stored fixtures and digests hash them. So a change to the order in which a function rounds is a change to every fixture. The package holds only what the engine and the games call.
+`aion.linear` is the vector, quaternion and matrix math of the engine and its games. The bits of every result are fixed, because stored fixtures and digests hash them. So a change to the order in which a function rounds is a change to every fixture. The package holds what the engine and the games call, and the plain `f64` vector operations that belong beside those.
 
 It adds two things to Blood's own `math` package: the `f64` types, which `math` does not have, and the `f32` operations whose last bits differ in `math`.
 
