@@ -234,7 +234,8 @@ The same program for Linux:
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
+        let shaders = aion.game.native.shaders() catch { problem => return aion.fatal.stopped(problem) }
+        provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.vulkan.player.Stage } {
                 let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                 if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
@@ -259,7 +260,7 @@ A Linux game ships two programs. The player sees the first and never the second.
 | File | Program |
 | --- | --- |
 | `bin/<game>` | The starter |
-| `libexec/<game>/player` | The game |
+| `libexec/<game>/player` | The game. `player.shaders` beside it holds [its shaders](Shaders.md#how-a-build-gets-them) |
 
 A game with a window is linked to `libvulkan`, `libwayland-client` and `libxkbcommon`, and one with sound to `libasound`. The system refuses to start a program when a library it is linked to is missing, before the program can say anything. [aion.starter](../pkg/starter/run.blood) links nothing but the C library. It finds the game from the real path of its own file, so a symbolic link to it works, and does this:
 

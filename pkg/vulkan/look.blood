@@ -69,6 +69,7 @@ struct Brush {
     hides: bool
     skinned: bool
     turns: bool
+    sleeps: bool
     walls: Vec<aion.vk.DescriptorSet>
 }
 
@@ -306,20 +307,24 @@ fn tells(paint: aion.scene.Paint, slot: u32) -> bool { sent(paint).any({ block =
 
 fn unlisted(paint: u64) -> Error { Error.Asset("Paint $paint of the look lists other slots than its shaders read") }
 
-fn unpushed(look: aion.scene.Look, index: u64, path: str) -> Vec<u32> needs { aion.shade.Shaders } fails { Error } {
+fn unpushed(look: aion.scene.Look, index: u64, path: str) -> Option<Vec<u32>> needs { aion.shade.Shaders } fails { Error } {
     let paint = look.paints[index]
-    let words = module(path)?
-    let .Some(pushed) = aion.shade.Face.of(words).pushed else { return words }
+    let .Some(words) = held(path)? else {
+        if paint.wakes.is_empty() { fail missing(path) }
+        return .None
+    }
+    let .Some(pushed) = aion.shade.Face.of(words).pushed else { return .Some(words) }
     let blocks = sent(paint)
     let at = blocks.find_index({ b => b.name == pushed }) ?? { fail unlisted(index) }
-    aion.shade.unpushed(words, blocks[at].slot.to_u32())
+    .Some(aion.shade.unpushed(words, blocks[at].slot.to_u32()))
 }
 
 fn Suit.of(look: aion.scene.Look, index: u64) -> Suit needs { aion.shade.Shaders } fails { Error } {
     let paint = look.paints[index]
-    let moves = unpushed(look, index, paint.vertex_path())?
+    let .Some(moves) = unpushed(look, index, paint.vertex_path())? else { return Suit.asleep() }
     let vertex = if paint.is_still() { aion.shade.still_words(moves) } else { moves }
-    let fragment = if paint.fragment.is_empty() { [] } else { unpushed(look, index, "${paint.shaders}.${paint.fragment}")? }
+    let shades: Option<Vec<u32>> = if paint.fragment.is_empty() { .Some([]) } else { unpushed(look, index, "${paint.shaders}.${paint.fragment}")? }
+    let .Some(fragment) = shades else { return Suit.asleep() }
     let first = aion.shade.Face.of(vertex)
     let second = aion.shade.Face.of(fragment)
     let bound = first.blocks.clone()
@@ -333,6 +338,10 @@ fn Suit.of(look: aion.scene.Look, index: u64) -> Suit needs { aion.shade.Shaders
     if !listed { fail unlisted(index) }
     Suit { vertex, fragment, bound }
 }
+
+fn Suit.asleep() -> Suit { Suit { vertex: [], fragment: [], bound: [] } }
+
+fn Suit.sleeps(suit: Suit) -> bool { suit.vertex.is_empty() }
 
 fn Suit.reads(suit: Suit, block: aion.scene.Block) -> bool { suit.bound.contains(block.slot.to_u32()) }
 
@@ -493,7 +502,8 @@ fn Look.new(
     let brushes: Vec<Brush> = []
     for i in 0..suits.len() {
         let paint = look.paints[i]
-        if paint.display is .Some(display) {
+        let sleeps = suits[i].sleeps()
+        if !sleeps && paint.display is .Some(display) {
             front.push_linear(Front {
                 bound: bounds.find_index({ b => b.slot == display.signal })
                 overlay: display.overlay
@@ -505,12 +515,14 @@ fn Look.new(
                 paint: i
             })
         }
-        recipes.push(Recipe {
-            layout: layout.raw
-            vertex: std.mem.replace(mut suits[i].vertex, [])
-            fragment: std.mem.replace(mut suits[i].fragment, [])
-            raster: Raster.of(look, paint, samples, gpu.limits.tints)
-        })
+        if !sleeps {
+            recipes.push(Recipe {
+                layout: layout.raw
+                vertex: std.mem.replace(mut suits[i].vertex, [])
+                fragment: std.mem.replace(mut suits[i].fragment, [])
+                raster: Raster.of(look, paint, samples, gpu.limits.tints)
+            })
+        }
         pipelines.push_linear(layout.blank())
         let rows: Vec<Rows> = []
         for block in paint.blocks {
@@ -530,6 +542,7 @@ fn Look.new(
             hides: paint.cull_back
             skinned: is_skinned(paint)
             turns: look.turns(paint)
+            sleeps
             walls: sets
         })
     }
@@ -604,7 +617,14 @@ fn is_skinned(paint: aion.scene.Paint) -> bool { paint.art.any({ piece => piece.
 
 fn Skins.walls(skins: Skins, paint: aion.scene.Paint) -> u64 { if is_skinned(paint) { skins.each.len() } else { 1 } }
 
-fn Look.wear(mut look: Look, made: [aion.vk.Pipeline]) { for i in 0..made.len { look.pipelines[i].raw = made[i] } }
+fn Look.wear(mut look: Look, made: [aion.vk.Pipeline]) {
+    let next: u64 = 0
+    for i in 0..look.brushes.len() {
+        if look.brushes[i].sleeps { continue }
+        look.pipelines[i].raw = made[next]
+        next += 1
+    }
+}
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
     let Look { live, ink, troupe, company, pipelines, front, layout, walls, tables, pool, glasses, pictures, others, once, depths, overlay, .. } = look
@@ -990,7 +1010,7 @@ fn Look.draw(
         let on = work.begin(look.layout, area, light, floor)
         on.view(upward(area))
         for draw in look.runs[i].of(frame.draws) {
-            if !draws_any(draw.part, meshes) { continue }
+            if !look.paints_any(draw, meshes) { continue }
             if draw.tile is .Some(tile) { on.frame(tile) }
             on.use(look.pipelines.view_linear()[draw.paint.to_u64()])
             look.paint(mut on, shelf, meshes, frame, draw)
@@ -1063,13 +1083,14 @@ fn Look.show(
     on.view(upward(area))
     if direct { on.use(look.front.view_linear()[at].face) } else { on.use(look.pipelines.view_linear()[paint]) }
     if bound is .Some(at) { on.place(at, look.signal.to_u32()) }
-    for draw in run.of(frame.draws) { look.paint(mut on, shelf, meshes, frame, draw) }
+    for draw in run.of(frame.draws) { if look.paints_any(draw, meshes) { look.paint(mut on, shelf, meshes, frame, draw) } }
     over(mut on)
     on.end()
 }
 
-fn draws_any(part: aion.scene.Part, meshes: Vec<Drawn>) -> bool {
-    if crowded(part) is .Some((mesh, count)) { count > 0 && meshes[mesh].count > 0 } else { true }
+fn Look.paints_any(look: Look, draw: aion.scene.Draw, meshes: Vec<Drawn>) -> bool {
+    let filled = if crowded(draw.part) is .Some((mesh, count)) { count > 0 && meshes[mesh].count > 0 } else { true }
+    filled && !look.brushes[draw.paint.to_u64()].sleeps
 }
 
 fn crowded(part: aion.scene.Part) -> Option<(u64, u64)> {

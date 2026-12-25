@@ -24,6 +24,8 @@ A shipped page holds the shaders that its game can draw with, and no others. A g
 
 What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. The page makes no pipeline for a paint that it does not hold. A page made with `--dev` holds every shader, because its game changes all the time.
 
+A Linux game ships by the same list, in [a file beside the program](Shaders.md#how-a-build-gets-them).
+
 The compiler works while the build finds this out. The shaders are written into the finished module after both, so the list is always the one of this build and no list compiles anything again.
 
 [words.blood](../pkg/game-build/words.blood) finds the words and [shaders.blood](../pkg/web-page/shaders.blood) lists what a scene needs. An engine function that lights a lamp for a game is a word of its own, so it belongs in the `wakes` of the paint too.
