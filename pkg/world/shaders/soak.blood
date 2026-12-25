@@ -1,17 +1,21 @@
 namespace aion.world.soak
 
-pub const TAPS: u32 = 20
+pub const TAPS: u32 = 32
 priv const TURN: simd<f32, 2> = shade.vec2(-0.7373688, 0.6754903)
 priv const ROUND: f32 = 0.5641896
 priv const ENOUGH: f32 = 0.96
 priv const DEEP_STEPS: f32 = 0.002
+priv const DARKEST: f32 = 0.04
+priv const CLEAREST: f32 = 0.99
+priv const NEAREST: f32 = 0.000001
 
 @derive(Copy)
 pub struct Soaked { pub near: simd<f32, 4>, pub light: simd<f32, 4> }
 
-pub fn run(color: simd<f32, 4>, far: simd<f32, 4>) -> simd<f32, 4> {
-    let off = color - shade.splat3(0.8)
-    (shade.xyz(far) / (off * off * 3.5 + 1.9 - color)).max(shade.splat3(0.000001))
+fn run(v: aion.world.light.Seen, far: simd<f32, 4>, room: aion.world.light.Room) -> simd<f32, 4> {
+    let off = shade.unpack3(v.color) * shade.xyz(room.art.sample(room.sharp, v.uv)) - shade.splat3(0.33)
+    let even = off * off
+    (shade.xyz(far) / (even * even * 100.0 + 3.5)).max(shade.splat3(NEAREST))
 }
 
 fn exp3(v: simd<f32, 4>) -> simd<f32, 4> { shade.vec3(v.lane(0).exp(), v.lane(1).exp(), v.lane(2).exp()) }
@@ -21,45 +25,78 @@ fn left(run: simd<f32, 4>, r: f32) -> simd<f32, 4> {
     far * (far * far * 0.25 + 0.75)
 }
 
-pub fn beyond(run: simd<f32, 4>, level: f32, thick: f32) -> simd<f32, 4> { left(run, thick) * shade.saturate1(-level) }
+pub fn beyond(p: aion.world.light.Skin, level: f32, thick: f32) -> simd<f32, 4> {
+    let color = shade.xyz(p.color).clamp(DARKEST, CLEAREST)
+    let kept = shade.splat3(1.0) - color * color
+    let past = exp3(shade.splat3(-thick) / shade.xyz(p.matter.far).max(shade.splat3(NEAREST)))
+    kept * past / (color * (shade.splat3(1.0) - color * color * past * past)) * shade.saturate1(-level)
+}
 
 pub fn none() -> Soaked { Soaked { near: shade.vec4(1.0, 1.0, 1.0, 0.0), light: shade.vec4(0.0, 0.0, 0.0, 0.0) } }
 
-pub fn gathered(position: simd<f32, 4>, run: simd<f32, 4>, room: aion.world.light.Room) -> Soaked {
-    let part = room.air.nooks.lane(0)
-    let deep = 1.0 / position.lane(3)
-    let cell = room.air.ground.lane(3) * part * deep
-    let past = left(run, cell * ROUND)
-    let widest = aion.world.light.highest(run)
-    let most = aion.world.light.highest(past)
-    if most < 1.0 - ENOUGH { return none() }
-    let at = shade.xy(position) / part
+fn cell(deep: f32, room: aion.world.light.Room) -> f32 { room.air.ground.lane(3) * room.air.nooks.lane(0) * deep }
+
+pub fn soaked(v: aion.world.light.Seen, room: aion.world.light.Room) -> Soaked {
+    let far = aion.world.matter.far(v.kind, room)
+    if far.lane(3) <= 0.0 { return none() }
+    let deep = 1.0 / v.position.lane(3)
+    let wide = cell(deep, room)
+    let past = left(run(v, far, room), wide * ROUND)
+    if aion.world.light.highest(past) < 1.0 - ENOUGH { return none() }
+    let x = v.position.lane(0) / room.air.nooks.lane(0)
+    let y = v.position.lane(1) / room.air.nooks.lane(0)
     let edge = room.soak.size() - shade.vec2(1.0, 1.0)
-    let seed = (52.982918 * (position.lane(0).floor() * 0.06711056 + position.lane(1).floor() * 0.00583715).fract()).fract() * 6.2831853
-    let way = shade.vec2(seed.cos(), seed.sin())
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for i in 0u32..9 {
+        let right = (i % 3).to_f32() - 1.0
+        let down = (i / 3).to_f32() - 1.0
+        let tap = room.soak.read(shade.to_uvec2(shade.vec2(x.floor() + right, y.floor() + down).clamp(0.0, 1.0e9).min(edge)))
+        if tap.lane(3) > 0.0 {
+            let step = (tap.lane(3) - deep) / (2.0 * wide)
+            let same = 1.0 / (1.0 + step * step)
+            let share = (0.5 - 0.25 * right.abs() + 0.5 * right * (x.fract() - 0.5)) * (0.5 - 0.25 * down.abs() + 0.5 * down * (y.fract() - 0.5)) * same * same
+            all = all + shade.with_w(shade.xyz(tap) * share, share)
+        }
+    }
+    if all.lane(3) <= 0.0 { return none() }
+    Soaked { near: shade.with_w(shade.splat3(1.0) - past, 0.0), light: shade.with_w(shade.xyz(all) / all.lane(3) * past, 0.0) }
+}
+
+pub fn spread(v: aion.world.light.Seen, room: aion.world.light.Room) -> simd<f32, 4> {
+    let nothing = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let far = aion.world.matter.far(v.kind, room)
+    if far.lane(3) <= 0.0 { return nothing }
+    let deep = 1.0 / v.position.lane(3)
+    let wide = cell(deep, room)
+    let run = run(v, far, room)
+    let widest = aion.world.light.highest(run)
+    let most = aion.world.light.highest(left(run, wide * ROUND))
+    if most < 1.0 - ENOUGH { return nothing }
+    let edge = room.soak.size() - shade.vec2(1.0, 1.0)
+    let phase = (v.position.lane(0).to_u32() % 2 + v.position.lane(1).to_u32() % 2 * 2).to_f32()
+    let way = shade.vec2((phase * 1.5707963).cos(), (phase * 1.5707963).sin())
     let light = shade.splat3(0.0)
     let whole = shade.splat3(0.0)
     let count = TAPS.to_f32()
     for i in 0u32..TAPS {
-        let u = most * (1.0 - (i.to_f32() + 0.5) / count)
+        let u = most * (1.0 - (i.to_f32() + phase * 0.25 + 0.125) / count)
         let g = (2.0 * u + (1.0 + 4.0 * u * u).sqrt()).pow(0.33333333)
         let t = g - 1.0 / g
         let r = -2.0794415 * t.log2() * widest
-        let off = way * (r / cell)
-        let tap = room.soak.read(shade.to_uvec2((at + off).clamp(0.0, 1.0e9).min(edge)))
+        let off = way * (r / wide)
+        let tap = room.soak.read(shade.to_uvec2((shade.xy(v.position) + off).clamp(0.0, 1.0e9).min(edge)))
         way = shade.vec2(way.lane(0) * TURN.lane(0) - way.lane(1) * TURN.lane(1), way.lane(0) * TURN.lane(1) + way.lane(1) * TURN.lane(0))
         if tap.lane(3) > 0.0 {
             let step = ((tap.lane(3) - deep).abs() - deep * DEEP_STEPS).max(0.0)
             let long = (r * r + step * step).sqrt()
-            let far = exp3(shade.splat3(-long / 3.0) / run)
-            let share = far * (far * far + 1.0) / run * (widest * r / (long * t * (t * t + 1.0)))
+            let part = exp3(shade.splat3(-long / 3.0) / run)
+            let share = part * (part * part + 1.0) / run * (widest * r / (long * t * (t * t + 1.0)))
             light = light + shade.xyz(tap) * share
             whole = whole + share
         }
     }
-    if whole.lane(0) <= 0.0 { return none() }
-    let kept = shade.splat3(1.0) - past
-    Soaked { near: shade.with_w(kept, 0.0), light: shade.with_w(light / whole.max(shade.splat3(0.0000001)) * past, 0.0) }
+    if whole.lane(0) <= 0.0 { return nothing }
+    shade.with_w(light / whole.max(shade.splat3(0.0000001)), deep)
 }
 
 fn dull(p: aion.world.light.Skin) -> aion.world.light.Surface {
