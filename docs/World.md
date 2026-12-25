@@ -60,7 +60,7 @@ world.hour = 19.5
 **Gold and a lamp**, 4 lines more. The ball with `glow` is the bulb you see, and `lamp` is the light that falls on everything around it.
 
 ```blood
-world.glow = 2.0
+world.style.glow = 2.0
 world.draw(GOLD, aion.world.standing([1.5, 0.5, 0.0], 1.0, 0.0, [255, 200, 120, 255]))
 world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110, 255]))
 world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
@@ -69,7 +69,7 @@ world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
 **A walk in the fog**, 4 lines.
 
 ```blood
-world.fog = 8.0
+world.style.fog = 8.0
 world.look([0.0, 2.0, 6.0 - t], [0.0, 0.5, -t])
 world.draw(LAWN, aion.world.at([0.0, 0.0, 0.0]))
 world.draw(TOY, aion.world.at([0.0, 0.5, -t]))
@@ -110,20 +110,70 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `hour` | The time of day from 0 to 24. It moves the sun and sets the colours of the sky and the brightness of the picture. At night the moon shines | 10 |
 | `sun` | Where the sun stands: a direction from the scene toward it, of any length, such as `[1.0, 2.0, 0.5]`. The hour still sets its colour, the sky and the brightness. At night the moon stands there | Where the hour puts it |
 | `ground` | The colour of the ground. It lights everything from below, metal mirrors it, and it reaches the horizon where the game draws no floor | Brown earth |
-| `fog` | How thick the air is. 0 is none | 1, a little haze far away |
-| `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
-| `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
-| `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
-| `warmth` | 1 makes the picture warmer, -1 colder | 0 |
-| `vivid` | The strength of the colours. 0 is black and white | 1 |
-| `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
+| `anchor(at, size)` | Where something touches the ground, such as a paw, and how wide it is. The ground gets darker there, on every chip and with `contact` off too. Say it in every picture, like `draw`. The 8 nearest to the eye count | None |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
+
+## Style
+
+How the picture looks is one plain value, `world.style`. It says nothing about what happens in the game. Set a part of it, or give the whole value a name and hand it over:
+
+```blood
+world.style.fog = 8.0
+world.style = aion.world.Style { vivid: 1.4, contrast: 1.2 }
+```
+
+Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much of the colour counts. At 0 the hour of the day decides alone, at 255 your colour stands at every hour, and only its brightness still follows the day.
+
+| The light | Says | Without a word |
+| --- | --- | --- |
+| `sunlight` | The colour of a white wall in the sun | Opacity 0 |
+| `shade` | The colour of a white wall in the shade. It and `sunlight` each count by their own opacity | Opacity 0 |
+| `edge` | The colour of a white wall where light turns to shade | Opacity 0 |
+| `steps` | In how many steps light turns to shade, 1 to 8. It shows once `soft` is below 1 | 1 |
+| `soft` | How soft each step is. 0 is a cut, 1 has no steps | 1 |
+| `wrap` | How far the light reaches around a round thing, 0 to 0.6 | 0 |
+| `lift` | How much light even black paint gives back in the shade, 0 to 0.3. Metal keeps its own | 0 |
+| `rim` | A light edge on things that the sun reaches | 0 |
+
+| The air | Says | Without a word |
+| --- | --- | --- |
+| `fog` | How thick the air is. At 1 half of a thing is gone at 580 m, at 10 at 58 m. 0 is none | 1 |
+| `fog_from` | How far you see before the air begins, in metres | 0 |
+| `fog_low`, `fog_high` | The colour of the air near the ground and high up. The sky behind it takes the high colour at the horizon | Opacity 0 |
+| `fog_rise` | The height where the air has its high colour, in metres | 20 |
+
+| The picture | Says | Without a word |
+| --- | --- | --- |
+| `glow` | How much bright things shine beyond their edge. 0 is none, and then its passes do not run | 1 |
+| `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
+| `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
+| `bright` | How bright the whole picture is, 0.05 to 4 | 1 |
+| `warmth` | 1 makes the picture warmer, -1 colder | 0 |
+| `vivid` | The strength of the colours. 0 is black and white | 1 |
+| `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
+| `darks`, `middles`, `brights` | A tint for each part of the picture. It changes the colour and keeps the brightness | Opacity 0 |
+| `corners` | The colour laid over the corners of the picture | A little black |
+
+This is a painted afternoon with lilac shade and a rose horizon:
+
+```blood
+world.style = aion.world.Style {
+    sunlight: [255, 240, 216, 255], shade: [160, 143, 198, 255], lift: 0.05, wrap: 0.3, soft: 0.65, rim: 0.8
+    fog: 3.0, fog_from: 60.0, fog_low: [82, 100, 199, 255], fog_high: [247, 131, 123, 255], fog_rise: 60.0, vivid: 1.1
+}
+```
+
+A word costs chip time only while it says something. The world finds out which words of the light and the air do, and draws with a paint that is made for exactly these. There is nothing to choose or to list. The first picture has its paint at once. While a game plays, the full paint shows every change in the next picture, and the exact one [takes over](Look.md#what-a-look-holds) when it is ready. Both give the same picture.
+
+A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints and the colour of `corners` have a last pass of their own, which is made in the same way.
+
+[aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
 ## Forms
 
@@ -134,6 +184,7 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | `rough` | 0 is a mirror, 1 is chalk | 0.7 |
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
 | `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
+| `light` | `.World` takes the light of the place. `.Flat` shows the painted colour as it is, without light or shade. `.Own(0.8)` lights it by 0.8 with a light that comes with the camera, so a face stays readable in a dark street, and by 0.2 with the light of the place | `.World` |
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
 
@@ -334,6 +385,24 @@ These effects have a part in the graphics time:
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
 What is off costs no time and no memory.
+
+The words of a [style](#style) cost this much, each alone, on the Radeon. The town is seen from above with 110 lamps, and the plain look takes 0.79 ms there. A word at its neutral value costs nothing.
+
+| Word | Graphics time |
+| --- | --- |
+| `shade` at full opacity | 0.011 ms less. Two painted tones take the place of the light of the sky |
+| `shade` and `sunlight`, both at full opacity | 0.034 ms less |
+| `sunlight` | 0.015 ms |
+| `edge` | 0.012 ms |
+| `soft` | 0.013 ms, and as much with `steps` |
+| `wrap` | 0.016 ms. More of each round thing asks for its shadow |
+| `rim` | 0.012 ms |
+| `lift` | 0.009 ms |
+| `fog_low`, `fog_high` | 0.006 ms |
+| `fog_from` | 0.009 ms |
+| `darks`, `middles`, `brights`, `corners` | 0.005 ms together |
+
+0.006 ms of each row but the last is the price of the first word, and the next ones do not pay it again. The painted afternoon above takes 0.012 ms less than the plain look, and a grey one with an `edge`, a hard `soft`, thick fog and a tint 0.022 ms less. The full paint, which draws for a moment after a change, takes 0.058 ms more than the plain look.
 
 A form with holes costs more than one without, on Apple's chips above all. On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.95 ms with whole cards and in 1.24 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.24 ms and in 2.50 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.29 ms and 0.32 ms, a hedge that fills half the screen in 0.38 ms and 0.47 ms, and the wood in 0.70 ms and 0.69 ms.
 
