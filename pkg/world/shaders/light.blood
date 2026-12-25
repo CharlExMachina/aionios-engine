@@ -1025,7 +1025,7 @@ pub fn daylight(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
 
 pub fn highest(c: simd<f32, 4>) -> f32 { c.lane(0).max(c.lane(1)).max(c.lane(2)) }
 
-fn bright(c: simd<f32, 4>) -> f32 { shade.dot(c, shade.vec3(0.2126, 0.7152, 0.0722)) }
+pub fn bright(c: simd<f32, 4>) -> f32 { shade.dot(c, shade.vec3(0.2126, 0.7152, 0.0722)) }
 
 pub fn lamplight(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
     if !shade.uses(LAMPLIGHT) { return shade.splat3(0.0) }
@@ -1256,17 +1256,30 @@ pub fn deep_fragment(
     soft: shade.Sampler,
     air: Air,
     signal: aion.shaders.present.Signal,
+) -> simd<f32, 4> { deep(v, shade.splat3(0.0), picture, halo, nooks, depth, haze, soft, air, signal) }
+
+pub fn deep(
+    v: Spread,
+    hue: simd<f32, 4>,
+    picture: shade.Texture,
+    halo: shade.Texture,
+    nooks: shade.Texture,
+    depth: shade.Texture,
+    haze: shade.Texture,
+    soft: shade.Sampler,
+    air: Air,
+    signal: aion.shaders.present.Signal,
 ) -> simd<f32, 4> {
-    framed(lensed(v.uv, picture, nooks, depth, haze, soft, air), v.uv, halo, soft, air, signal)
+    framed(lensed(v.uv, hue, picture, nooks, depth, haze, soft, air), v.uv, halo, soft, air, signal)
 }
 
-fn lensed(uv: simd<f32, 2>, picture: shade.Texture, nooks: shade.Texture, depth: shade.Texture, haze: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
+fn lensed(uv: simd<f32, 2>, hue: simd<f32, 4>, picture: shade.Texture, nooks: shade.Texture, depth: shade.Texture, haze: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
     let at = uv * picture.size()
     let c = picture.read(shade.to_uvec2(at))
     let all = shade.xyz(c)
     let own: f32 = 0.0
     if c.lane(3) > 1.0 || air.blur.lane(3) > 0.0 { own = depth.read(shade.to_uvec2(at)).lane(0) }
-    if c.lane(3) > 1.0 && air.nooks.lane(3) > 0.0 { all = all * (1.0 - (c.lane(3) - 1.0) * (1.0 - unlit(at, c, own, picture, nooks, depth, soft, air))) }
+    if c.lane(3) > 1.0 && air.nooks.lane(3) > 0.0 { all = all * (1.0 - (c.lane(3) - 1.0) * (1.0 - (hue + unlit(at, c, own, picture, nooks, depth, soft, air)).max(shade.splat3(0.0)))) }
     if air.blur.lane(3) > 0.0 {
         let around = spilled(at / air.blur.lane(3), haze, soft)
         all = shade.mix(all, shade.xyz(around), blurred(own, around.lane(3), air))
@@ -1542,13 +1555,34 @@ pub fn nook_fragment(
     nearer: shade.Sampler,
     air: Air,
 ) -> simd<f32, 4> {
-    let size = depth.size()
     let half = shade.vec2(position.lane(0).floor(), position.lane(1).floor())
     let at = half * air.nooks.lane(0)
-    let own = depth.read(texel(at, size)).lane(0)
-    let near = air.clip.w.lane(2)
-    let edge = KNOWN * air.above.lane(3)
-    if own * edge <= near { return shade.vec4(1.0, own, 0.0, 0.0) }
+    let own = depth.read(texel(at, depth.size())).lane(0)
+    if own * KNOWN * air.above.lane(3) <= air.clip.w.lane(2) { return shade.vec4(1.0, own, 0.0, 0.0) }
+    nooked(half, nook_at(at, own, depth, air), UNKNOWN, depth, tops, above, standing_near, standing_mid, standing_far, nearer, air)
+}
+
+@derive(Copy)
+pub struct Known { pub open: f32, pub low: f32 }
+
+priv const UNKNOWN: Known = Known { open: -1.0, low: 1.0 }
+
+@derive(Copy)
+pub struct Nook {
+    pub at: simd<f32, 2>
+    pub own: f32
+    pub far: f32
+    pub slope: simd<f32, 2>
+    pub aside: simd<f32, 2>
+    pub ahead: simd<f32, 4>
+    pub right: simd<f32, 4>
+    pub down: simd<f32, 4>
+    pub normal: simd<f32, 4>
+    pub from: simd<f32, 4>
+    pub world: simd<f32, 4>
+}
+
+pub fn nook_at(at: simd<f32, 2>, own: f32, depth: shade.Texture, air: Air) -> Nook {
     let slope = sloping(at, depth)
     let x = slope.lane(0)
     let y = slope.lane(1)
@@ -1558,10 +1592,47 @@ pub fn nook_fragment(
     let aside = shade.vec2(shade.dot(toward, right), shade.dot(toward, down))
     let ahead = toward - shade.xyz(air.right) * aside.lane(0) - shade.xyz(air.down) * aside.lane(1)
     let normal = -shade.normalize(right * x + down * y + ahead * (own - x * aside.lane(0) - y * aside.lane(1)))
-    let far = near / own
+    let far = air.clip.w.lane(2) / own
+    let from = toward * far
+    Nook {
+        at
+        own
+        far
+        slope
+        aside
+        ahead: shade.with_w(ahead, 0.0)
+        right: shade.with_w(right, 0.0)
+        down: shade.with_w(down, 0.0)
+        normal: shade.with_w(normal, 0.0)
+        from: shade.with_w(from, 0.0)
+        world: shade.with_w(shade.xyz(air.eye) + from, 0.0)
+    }
+}
+
+pub fn nooked(
+    half: simd<f32, 2>,
+    spot: Nook,
+    known: Known,
+    depth: shade.Texture,
+    tops: shade.Texture,
+    above: shade.Relief,
+    standing_near: shade.Relief,
+    standing_mid: shade.Relief,
+    standing_far: shade.Relief,
+    nearer: shade.Sampler,
+    air: Air,
+) -> simd<f32, 4> {
+    let near = air.clip.w.lane(2)
+    let at = spot.at
+    let own = spot.own
+    let far = spot.far
+    let aside = spot.aside
+    let ahead = shade.xyz(spot.ahead)
+    let right = shade.xyz(spot.right)
+    let down = shade.xyz(spot.down)
+    let normal = shade.xyz(spot.normal)
     let metre = air.nooks.lane(2)
-    let lift = normal * (0.01 * metre + 0.002 * far)
-    let from = toward * far + lift
+    let from = shade.xyz(spot.from) + normal * (0.01 * metre + 0.002 * far)
     let world = shade.xyz(air.eye) + from
     let phase = phase(half.lane(0).to_u32(), half.lane(1).to_u32())
     let r = shade.normalize(shade.xyz(air.right))
@@ -1580,30 +1651,38 @@ pub fn nook_fragment(
         let up = drawn.lane(1).fract()
         let out = up.sqrt()
         let d = wide * (spin.lane(0) * out) + high * (spin.lane(1) * out) + normal * (1.0 - up).sqrt()
-        let some = drawn.lane(2).fract()
-        let other = drawn.lane(3).fract()
-        let hit = behind(from + d * (0.4 * metre * some), 0.5 * metre, at, aside, ahead, right, down, near, depth)
-        if d.lane(1) > 0.0 {
-            let rise = lid(world + d * (metre * (0.1 + 1.2 * other)), tops, air) - world.lane(1)
-            if rise > 0.02 * metre {
-                let under = below(rise, air) / d.lane(1).max(0.05)
-                hit = hit.max(over(world + d * under, above, nearer, air))
-                hit = hit.max(behind(from + d * (under.min(6.0 * metre) * some), 4.0 * metre, at, aside, ahead, right, down, near, depth))
+        if d.lane(1) <= 0.0 || known.open < 0.0 {
+            let some = drawn.lane(2).fract()
+            let other = drawn.lane(3).fract()
+            let hit = behind(from + d * (0.4 * metre * some), 0.5 * metre, at, aside, ahead, right, down, near, depth)
+            if d.lane(1) > 0.0 {
+                let rise = lid(world + d * (metre * (0.1 + 1.2 * other)), tops, air) - world.lane(1)
+                if rise > 0.02 * metre {
+                    let under = below(rise, air) / d.lane(1).max(0.05)
+                    hit = hit.max(over(world + d * under, above, nearer, air))
+                    hit = hit.max(behind(from + d * (under.min(6.0 * metre) * some), 4.0 * metre, at, aside, ahead, right, down, near, depth))
+                } else {
+                    hit = hit.max(over(world + d * (metre * (6.0 + 14.0 * some)), above, nearer, air))
+                }
+                hit = hit.max(over(world + d * (metre * (3.0 + 6.0 * other)), above, nearer, air))
+                high_up = high_up + shade.vec2(1.0 - hit, 1.0)
             } else {
-                hit = hit.max(over(world + d * (metre * (6.0 + 14.0 * some)), above, nearer, air))
+                let q = world + d * (metre * (0.5 + 5.0 * other))
+                let dark = 1.0 - air.nooks.lane(1) * shaded(q, standing_near, standing_mid, standing_far, nearer, air)
+                let inside = over(q, above, nearer, air)
+                low_down = low_down + shade.vec2(1.0 - inside, (1.0 - LOST) * inside) * (dark * (1.0 - 0.5 * hit))
             }
-            hit = hit.max(over(world + d * (metre * (3.0 + 6.0 * other)), above, nearer, air))
-            high_up = high_up + shade.vec2(1.0 - hit, 1.0)
-        } else {
-            let q = world + d * (metre * (0.5 + 5.0 * other))
-            let dark = 1.0 - air.nooks.lane(1) * shaded(q, standing_near, standing_mid, standing_far, nearer, air)
-            let inside = over(q, above, nearer, air)
-            low_down = low_down + shade.vec2(1.0 - inside, (1.0 - LOST) * inside) * (dark * (1.0 - 0.5 * hit))
         }
+    }
+    if known.open >= 0.0 {
+        let dim = shade.mix1(1.0, (known.open / (0.5 + 0.5 * normal.lane(1)).max(0.001)).min(1.0), 0.7)
+        let low = (low_down.lane(0) * dim + low_down.lane(1)) * known.low / RAYS.to_f32()
+        return shade.vec4(known.open + low, own, spot.slope.lane(0) / own, spot.slope.lane(1) / own)
     }
     let dim = if high_up.lane(1) > 1.0 { shade.mix1(1.0, high_up.lane(0) / high_up.lane(1), 0.7) } else { 1.0 }
     let open = (high_up.lane(0) + low_down.lane(0) * dim + low_down.lane(1)) / RAYS.to_f32()
-    shade.vec4(shade.mix1(open, 1.0, shade.smoothstep(0.7 * edge, edge, far)), own, x / own, y / own)
+    let edge = KNOWN * air.above.lane(3)
+    shade.vec4(shade.mix1(open, 1.0, shade.smoothstep(0.7 * edge, edge, far)), own, spot.slope.lane(0) / own, spot.slope.lane(1) / own)
 }
 
 priv const LOST: f32 = 0.75

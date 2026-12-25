@@ -1,0 +1,257 @@
+namespace aion.ray.debug
+
+pub const FOLDERS: [str; 3] = ["pkg/shaders", "pkg/rays/shaders", "pkg/ray_debug/shaders"]
+pub const HIGH: u32 = 128
+pub const EACH: u64 = 32768
+pub const VIEWS: [str; 2] = ["street", "tree"]
+pub const WAYS: [str; 6] = ["holes", "cards", "solid", "dense", "nearest", "floor"]
+priv const MARK: u32 = 0x53594152
+priv const NOBODY: aion.scene.Place = aion.scene.Place { at: [0.0; 3], tint: [255; 4], turn: [0.0, 0.0, 0.0, 1.0] }
+priv const DENSE_BYTES: u64 = 3145824
+
+struct Reader { bytes: Vec<u8>, at: u64 }
+
+fn Reader.u32(mut r: Reader) -> u32 {
+    let v = std.bytes.load_u32_le(r.bytes, r.at)
+    r.at += 4
+    v
+}
+
+fn Reader.f32(mut r: Reader) -> f32 { std.f32.from_bits(r.u32()) }
+
+fn Reader.take(mut r: Reader, count: u64) -> Vec<u8> {
+    r.at += count
+    r.bytes[r.at - count..r.at].to_vec()
+}
+
+fn Reader.form(mut r: Reader, corners: u64, triangles: u64, marked: bool) -> Form {
+    let form = Form { points: Vec.with_capacity(corners), indices: Vec.with_capacity(triangles * 3) }
+    for _ in 0..corners { form.points.push(aion.scene.Vertex { position: [r.f32(), r.f32(), r.f32()], normal: [0.0; 3], uv: [0.0; 2], tint: [0; 4] }) }
+    if marked { for i in 0..corners { form.points[i].uv = [r.f32(), r.f32()] } }
+    for _ in 0..triangles * 3 { form.indices.push(r.u32()) }
+    form
+}
+
+struct Form { points: Vec<aion.scene.Vertex>, indices: Vec<u32> }
+
+fn Form.uv(f: Form, i: u64) -> [f32; 2] { f.points[f.indices[i]].uv }
+
+@derive(Copy)
+pub struct View { pub places: aion.scene.Span, pub pictures: aion.scene.Span, pub rays: u64 }
+
+pub struct Grove {
+    pub yard: Vec<u8>
+    pub solid: Vec<u8>
+    pub nodes: Vec<u8>
+    pub blocks: Vec<u8>
+    pub leaves: Vec<u8>
+    pub masks: Vec<u8>
+    pub told: str
+}
+
+pub struct Shelf {
+    grove: Grove
+    dense: Vec<u8>
+    places: Vec<u8>
+    asks: Vec<u8>
+    truths: Vec<f32>
+    leafy: Vec<bool>
+    answers: Vec<u8>
+    pub views: Vec<View>
+    pub told: str
+}
+
+fn poured(rows: [simd<u32, 4>]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(rows.len * 16, 0)
+    for i in 0..rows.len { for k in 0u64..4 { std.bytes.store_u32_le_slice(mut out, i * 16 + k * 4, std.simd.u32x4.to_array(rows[i])[k]) } }
+    out
+}
+
+struct Skin { rows: Vec<simd<u32, 4>>, torn: u64 }
+
+fn skin(tree: aion.rays.Tree, form: Form, own: Vec<u32>) -> Skin {
+    let out = Skin { rows: Vec.with_capacity(tree.numbers.len()), torn: 0 }
+    for b in 0..tree.numbers.len() {
+        let (a, z) = (std.simd.u32x4.to_array(tree.blocks[b * 2]), std.simd.u32x4.to_array(tree.blocks[b * 2 + 1]))
+        let code = (a[1] >> 31 | a[3] >> 31 << 1 | z[1] >> 31 << 2 | z[3] >> 31 << 3).to_u64()
+        let (one, two) = (tree.numbers[b][0].to_u64() * 3, tree.numbers[b][1].to_u64() * 3)
+        let (r, j) = if code == 0 { (0u64, 0u64) } else { ((code - 1) / 3, (code - 1) % 3) }
+        let four = [form.uv(one + r), form.uv(one + (r + 1) % 3), form.uv(one + (r + 2) % 3), if code == 0 { form.uv(one + 2) } else { form.uv(two + (j + 2) % 3) }]
+        if code > 0 && (own[one / 3] != own[two / 3] || !near(form.uv(two + j), four[0]) || !near(form.uv(two + (j + 1) % 3), four[2])) { out.torn += 1 }
+        let (low, high) = ([1.0e9f32; 2], [-1.0e9f32; 2])
+        for uv in four {
+            for d in 0u64..2 {
+                low[d] = low[d].min(uv[d])
+                high[d] = high[d].max(uv[d])
+            }
+        }
+        let (u, v, wide) = (low[0].floor(), low[1].floor(), 0u32)
+        while wide < 7 && (1u32 << wide).to_f32() < (high[0] - u).max(high[1] - v) { wide += 1 }
+        let scale = 4096.0 / (1u32 << wide).to_f32()
+        let words = [0u32; 4]
+        for k in 0u64..4 { words[k] = std.num.min(4095, ((four[k][0] - u) * scale).to_u32()) | std.num.min(4095, ((four[k][1] - v) * scale).to_u32()) << 12 }
+        words[0] = words[0] | own[one / 3] << 24
+        words[1] = words[1] | wide << 24
+        out.rows.push(std.simd.u32x4.from_array(words))
+    }
+    out
+}
+
+fn near(a: [f32; 2], b: [f32; 2]) -> bool { (a[0] - b[0]).abs() < 0.001 && (a[1] - b[1]).abs() < 0.001 }
+
+fn mib(bytes: u64) -> str { "${((bytes.to_f64() / 104857.6).round() / 10.0)} MiB" }
+
+fn Reader.grove(mut r: Reader) -> Grove fails { std.NotFound } {
+    if r.u32() != MARK { fail std.NotFound {} }
+    let (corners, triangles, tips, cards, masks) = (r.u32().to_u64(), r.u32().to_u64(), r.u32().to_u64(), r.u32().to_u64(), r.u32().to_u64())
+    let _ = r.take(8)
+    let walls = r.form(corners, triangles, false)
+    let crowns = r.form(tips, cards, true)
+    let own = [r.u32() for _ in 0..cards]
+    let masks = r.take(masks * 8192)
+    let from = std.perf.now_ns()
+    let hard = aion.rays.Tree.of([aion.rays.Piece { points: walls.points, indices: walls.indices, place: NOBODY }])
+    let soft = aion.rays.Tree.of([aion.rays.Piece { points: crowns.points, indices: crowns.indices, place: NOBODY }])
+    let built = (std.perf.now_ns() - from) / 1000000
+    let skin = skin(soft, crowns, own)
+    let wood = aion.rays.Wood.new()
+    let (hard_bytes, soft_bytes) = ((hard.nodes.len() + hard.blocks.len()) * 16, (soft.nodes.len() + soft.blocks.len()) * 16)
+    let one = aion.rays.Stand { tree: wood.add(hard), place: NOBODY, open: true }
+    let first = (wood.blocks.len() / 2).to_u32()
+    let two = aion.rays.Stand { tree: wood.add(soft), place: NOBODY, open: true, mark: first }
+    let (yard, solid) = (wood.yard([one, two]), wood.yard([one]))
+    let told = "$triangles solid triangles in ${mib(hard_bytes)}, $cards with holes in ${mib(soft_bytes)}, their pictures ${mib(skin.rows.len() * 16 + masks.len())}. Built in $built ms on one core. ${skin.torn} of ${skin.rows.len()} pairs of leaves cross a seam"
+    Grove { yard: poured(yard), solid: poured(solid), nodes: poured(wood.nodes), blocks: poured(wood.blocks), leaves: poured(skin.rows), masks, told }
+}
+
+pub fn Grove.read(path: str) -> Grove needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let r = Reader { bytes: std.sys.Fs.read(path)?, at: 0 }
+    r.grove()?
+}
+
+pub fn Shelf.read(path: str) -> Shelf needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let r = Reader { bytes: std.sys.Fs.read(path)?, at: 0 }
+    let grove = r.grove()?
+    let counts = [r.u32().to_u64() for _ in 0u64..8]
+    let told = "${grove.told}. Density ${mib(DENSE_BYTES)}"
+    let dense = r.take(DENSE_BYTES * 2)
+    let (n, all) = (counts[0] + counts[3], counts[2] + counts[5])
+    let places = r.take(n * 32)
+    let asks = r.take(all * 4)
+    let truths = [r.f32() for _ in 0..n]
+    let leafy = [r.u32() == 1 for _ in 0..n]
+    let answers = r.take(all)
+    let views: Vec<View> = [
+        View { places: aion.scene.Span { start: 0, count: counts[0] }, pictures: aion.scene.Span { start: 0, count: counts[2] / EACH }, rays: counts[1] },
+        View { places: aion.scene.Span { start: counts[0], count: counts[3] }, pictures: aion.scene.Span { start: counts[2] / EACH, count: counts[5] / EACH }, rays: counts[4] },
+    ]
+    Shelf { grove, dense, places, asks, truths, leafy, answers, views, told }
+}
+
+fn listed(slots: [u64]) -> Vec<aion.scene.List> { [aion.scene.List { slot: slots[i], stream: (slots[i] - aion.ray.debug.asked.YARD).to_u32() } for i in 0..slots.len] }
+
+fn painted(way: str) -> aion.scene.Paint {
+    let ground = [aion.ray.debug.asked.PLACES, aion.ray.debug.asked.ASKS]
+    let tree: Vec<u64> = [aion.ray.debug.asked.NODES, aion.ray.debug.asked.BLOCKS]
+    let lists: Vec<u64> = ground.to_vec()
+    if way != "floor" { lists.append_copy(tree) }
+    if way == "holes" || way == "cards" || way == "solid" || way == "dense" { lists.append_copy([aion.ray.debug.asked.LEAVES, aion.ray.debug.asked.MASKS]) }
+    if way == "dense" { lists.push(aion.ray.debug.asked.DENSE) }
+    if way == "solid" || way == "dense" { lists.push(aion.ray.debug.asked.SOLID) } else if way != "floor" { lists.push(aion.ray.debug.asked.YARD) }
+    aion.scene.Paint {
+        pass: 0
+        shaders: "aion.ray.debug.asked"
+        vertex: "whole_vertex"
+        fragment: "${way}_fragment"
+        blocks: [aion.scene.Block { name: "turn", slot: aion.ray.debug.asked.TURN, rows: 2 }]
+        lists: listed(lists)
+    }
+}
+
+pub fn Shelf.show(s: Shelf, show: (aion.scene.Assets) -> ()) {
+    let streams = [aion.scene.Stream { cells: [.F32x4], data: .U8(bytes) } for bytes in [s.grove.yard.view_of(), s.grove.solid.view_of(), s.grove.nodes.view_of(), s.grove.blocks.view_of(), s.grove.leaves.view_of(), s.grove.masks.view_of(), s.dense.view_of(), s.places.view_of(), s.asks.view_of()]]
+    show(aion.scene.Assets {
+        textures: []
+        meshes: []
+        look: .Some(aion.scene.Look {
+            sheets: []
+            pictures: []
+            passes: [aion.scene.Pass { into: .Screen, clear: [0.0; 4] }]
+            paints: [painted(way) for way in WAYS]
+            streams
+            nets: []
+            clips: []
+        })
+    })
+}
+
+pub fn Shelf.picture(s: Shelf, way: u64, view: u64, picture: u64, mut frame: aion.scene.Frame) {
+    frame.begin(false, picture, 0, [0.0, 0.0, 1.0, 1.0])
+    let at = s.views[view].pictures.start + picture % s.views[view].pictures.count
+    let block = frame.block([[at.to_f32() * HIGH.to_f32(), 0.0, 0.0, 0.0], [(view * DENSE_BYTES / 16).to_f32(), 0.0, 0.0, 0.0]])
+    frame.draw(way.to_u32(), [block], .Loose { first: 0, count: 3 })
+}
+
+fn half(low: u8, high: u8) -> f32 {
+    let bits = low.to_u32() | high.to_u32() << 8
+    let (power, part) = (bits >> 10 & 31, bits & 1023)
+    if power == 0 { part.to_f32() / 16777216.0 } else { std.f32.from_bits(power + 112 << 23 | part << 13) }
+}
+
+pub struct Sum { open: Vec<f64>, all: Vec<f64>, other: u64, rays: u64 }
+
+pub fn Shelf.sum(s: Shelf) -> Sum { Sum { open: Vec.filled(s.truths.len(), 0.0), all: Vec.filled(s.truths.len(), 0.0), other: 0, rays: 0 } }
+
+fn spot(i: u64) -> u64 {
+    let own = i % 64
+    let x = i / 64 % 32 * 8 + (own & 1 | own >> 1 & 2 | own >> 2 & 4)
+    let y = i / 2048 * 8 + (own >> 1 & 1 | own >> 2 & 2 | own >> 3 & 4)
+    y * aion.ray.debug.asked.WIDE.to_u64() + x
+}
+
+pub fn Shelf.count(s: Shelf, view: u64, picture: u64, light: [u8], mut sum: Sum) {
+    for i in 0..EACH {
+        if picture * EACH + i >= s.views[view].rays { return }
+        let ask = (s.views[view].pictures.start + picture) * EACH + i
+        let place = std.bytes.load_u32_le(s.asks, ask * 4) >> 8
+        let at = spot(i) * 8
+        sum.open[place] += half(light[at], light[at + 1]).to_f64()
+        sum.all[place] += half(light[at + 2], light[at + 3]).to_f64()
+        if half(light[at + 4], light[at + 5]) > 0.5 != (s.answers[ask] == 1) { sum.other += 1 }
+        sum.rays += 1
+    }
+}
+
+@derive(Copy)
+struct Miss { off: f64 = 0.0, lean: f64 = 0.0, light: f64 = 0.0 }
+
+fn Miss.text(m: Miss) -> str { "${share(m.off, m.light)} % (bias ${share(m.lean, m.light)} %)" }
+
+fn share(part: f64, whole: f64) -> f64 { (part / whole.max(1.0e-9) * 1000.0).round() / 10.0 }
+
+pub fn Shelf.miss(s: Shelf, view: u64, sum: Sum) -> str {
+    let (all, leaves) = (Miss {}, Miss {})
+    for i in s.views[view].places.start..s.views[view].places.start + s.views[view].places.count {
+        let up = std.f32.from_bits(std.bytes.load_u32_le(s.places, i * 32 + 20)).to_f64()
+        let light = if sum.all[i] > 0.0 { sum.open[i] / sum.all[i] * (0.5 + 0.5 * up) } else { 0.0 }
+        let truth = s.truths[i].to_f64()
+        all.add(light, truth)
+        if s.leafy[i] { leaves.add(light, truth) }
+    }
+    "sky light missed ${all.text()}, on leaves ${leaves.text()}, ${share(sum.other.to_f64(), sum.rays.to_f64())} % of the rays answer otherwise than the processor's"
+}
+
+fn Miss.add(mut m: Miss, light: f64, truth: f64) {
+    m.off += (light - truth).abs()
+    m.lean += light - truth
+    m.light += truth
+}
+
+pub fn line(way: u64, view: u64, round: u64, mut card: Vec<u64>) -> str {
+    let sum: u64 = 0
+    for ns in card { sum += ns }
+    let n = card.len()
+    card.sort()
+    let mean = sum.to_f64() / n.to_f64() / 1.0e6
+    "{\"way\":\"${WAYS[way]}\",\"view\":\"${VIEWS[view]}\",\"round\":$round,\"pictures\":$n,\"mean\":$mean,\"median\":${card[n / 2].to_f64() / 1.0e6},\"worst\":${card[n - 1].to_f64() / 1.0e6},\"mrays\":${EACH.to_f64() / mean / 1000.0}}\n"
+}
