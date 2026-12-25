@@ -1,0 +1,332 @@
+namespace aion.shaders.ink
+
+@repr(C) @derive(Copy)
+pub struct Sheet { pub size: simd<f32, 4> }
+
+@repr(C) @derive(Copy)
+pub struct Mark { pub area: simd<f32, 4>, pub at: simd<f32, 4>, pub word: simd<u32, 4> }
+
+@derive(Copy, shade.Varying)
+pub struct Inked {
+    pub position: simd<f32, 4>
+    @shade.Varying(flat: true) pub area: simd<f32, 4>
+    @shade.Varying(flat: true) pub at: simd<f32, 4>
+    @shade.Varying(flat: true) pub tint: simd<f32, 4>
+    @shade.Varying(flat: true) pub rim: simd<f32, 4>
+    @shade.Varying(flat: true) pub word: simd<u32, 4>
+}
+
+pub const MARKS: u64 = 0
+pub const SHEET: u64 = 1
+pub const ENDS: u64 = 2
+pub const BANDS: u64 = 3
+pub const MIDS: u64 = 4
+pub const ART: u64 = 0
+pub const LINEAR: u64 = 0
+
+pub const LETTER: u32 = 0
+pub const TURNED: u32 = 1
+pub const BOX: u32 = 2
+pub const PICTURE: u32 = 3
+
+priv const STRIP: [u32; 6] = [0, 1, 2, 2, 1, 3]
+priv const THIN_SIZE: f32 = 16.0
+priv const FULL_SIZE: f32 = 40.0
+priv const TINY: f32 = 0.0000000000000000001
+
+fn root(k: f32, b: f32, a: f32, way: f32) -> f32 { way * k / (way * b + (b * b + a * k).max(0.0).sqrt()).max(TINY) }
+
+pub fn crossed(p: simd<f32, 4>, m: simd<f32, 2>, low: f32, high: f32) -> f32 {
+    let bx = m.lane(0) - p.lane(0)
+    let by = m.lane(1) - p.lane(2)
+    let ax = p.lane(0) - 2.0 * m.lane(0) + p.lane(1)
+    let ay = p.lane(2) - 2.0 * m.lane(1) + p.lane(3)
+    let up = if p.lane(3) > p.lane(2) { 1.0 } else { -1.0 }
+    let right = if p.lane(1) >= p.lane(0) { 1.0 } else { -1.0 }
+    let first = if low == p.lane(2) { 0.0 } else { root(low - p.lane(2), by, ay, up).clamp(0.0, 1.0) }
+    let last = if high == p.lane(3) { 1.0 } else { root(high - p.lane(2), by, ay, up).clamp(0.0, 1.0) }
+    let enter = root(-p.lane(0), bx, ax, right).clamp(first, last)
+    let leave = root(1.0 - p.lane(0), bx, ax, right).clamp(first, last)
+    let whole = p.lane(2) + (2.0 * by + ay * leave) * leave
+    let full = if right > 0.0 { high - whole } else { whole - low }
+    let half = 0.5 * (leave - enter).abs()
+    let middle = 0.5 * (leave + enter)
+    let step = half * 0.57735026
+    let s = middle - step
+    let t = middle + step
+    let one = (p.lane(0) + (2.0 * bx + ax * s) * s) * (by + ay * s)
+    let two = (p.lane(0) + (2.0 * bx + ax * t) * t) * (by + ay * t)
+    full + 2.0 * half * (one + two)
+}
+
+fn above(q0: f32, bq: f32, aq: f32, by: f32, ay: f32, from: f32, to: f32) -> f32 {
+    let deep = bq * bq - aq * q0
+    let wide = deep.max(0.0).sqrt()
+    let r = -(bq + (if bq >= 0.0 { wide } else { -wide }))
+    let near = if aq.abs() < TINY { 2.0 } else { r / aq }
+    let far = if r.abs() < TINY { 2.0 } else { q0 / r }
+    let lower = near.min(far).clamp(from, to)
+    let upper = near.max(far).clamp(from, to)
+    let sum = 0.0
+    for k in 0u32..3 {
+        let a = if k == 0 { from } else if k == 1 { lower } else { upper }
+        let b = if k == 0 { lower } else if k == 1 { upper } else { to }
+        let half = 0.5 * (b - a)
+        let middle = 0.5 * (a + b)
+        if q0 + (2.0 * bq + aq * middle) * middle > 0.0 && half > 0.0 {
+            let step = half * 0.57735026
+            let s = middle - step
+            let t = middle + step
+            let one = (q0 + (2.0 * bq + aq * s) * s) * (by + ay * s)
+            let two = (q0 + (2.0 * bq + aq * t) * t) * (by + ay * t)
+            sum += 2.0 * half * (one + two)
+        }
+    }
+    sum
+}
+
+fn edge(x: simd<f32, 4>, y: simd<f32, 4>, a: simd<f32, 2>, b: simd<f32, 2>) -> f32 {
+    let y0 = y.lane(0)
+    let y2 = y.lane(2)
+    let floor = a.lane(1).min(b.lane(1))
+    let top = a.lane(1).max(b.lane(1))
+    if top <= floor { return 0.0 }
+    let low = y0.clamp(floor, top)
+    let high = y2.clamp(floor, top)
+    if low == high { return 0.0 }
+    let slope = (b.lane(0) - a.lane(0)) / (b.lane(1) - a.lane(1))
+    let line = a.lane(0) - slope * a.lane(1)
+    let q0 = x.lane(0) - slope * y.lane(0) - line
+    let q1 = x.lane(1) - slope * y.lane(1) - line
+    let q2 = x.lane(2) - slope * y.lane(2) - line
+    let by = y.lane(1) - y0
+    let ay = y0 - 2.0 * y.lane(1) + y2
+    let up = if y2 > y0 { 1.0 } else { -1.0 }
+    let first = root(low - y0, by, ay, up).clamp(0.0, 1.0)
+    let last = root(high - y0, by, ay, up).clamp(0.0, 1.0)
+    above(q0, q1 - q0, q0 - 2.0 * q1 + q2, by, ay, first, last)
+}
+
+pub fn turned(p: simd<f32, 4>, m: simd<f32, 2>, u: simd<f32, 2>, v: simd<f32, 2>) -> f32 {
+    let reach = 0.5 * (u.lane(1).abs() + v.lane(1).abs())
+    if p.lane(2).max(p.lane(3)) <= -reach || p.lane(2).min(p.lane(3)) >= reach { return 0.0 }
+    let bx = m.lane(0) - p.lane(0)
+    let by = m.lane(1) - p.lane(2)
+    let ax = p.lane(0) - 2.0 * m.lane(0) + p.lane(1)
+    let ay = p.lane(2) - 2.0 * m.lane(1) + p.lane(3)
+    let up = if p.lane(3) > p.lane(2) { 1.0 } else { -1.0 }
+    let floor = p.lane(2).min(p.lane(3))
+    let top = p.lane(2).max(p.lane(3))
+    let start = (-reach * up).clamp(floor, top)
+    let stop = (reach * up).clamp(floor, top)
+    let first = if start == p.lane(2) { 0.0 } else { root(start - p.lane(2), by, ay, up).clamp(0.0, 1.0) }
+    let last = if stop == p.lane(3) { 1.0 } else { root(stop - p.lane(2), by, ay, up).clamp(first, 1.0) }
+    let part = last - first
+    let gx = bx + ax * first
+    let x0 = p.lane(0) + (bx + gx) * first
+    let x = shade.vec3(x0, x0 + gx * part, x0 + (2.0 * gx + ax * part) * part)
+    let y = shade.vec3(start, start + (by + ay * first) * part, stop)
+    let a = u * -0.5 - v * 0.5
+    let b = u * 0.5 - v * 0.5
+    let hand = if u.lane(0) * v.lane(1) - u.lane(1) * v.lane(0) > 0.0 { 1.0 } else { -1.0 }
+    let sum = 0.0
+    for k in 0u32..4 {
+        let from = if k == 0 { a } else if k == 1 { b } else if k == 2 { -a } else { -b }
+        let to = if k == 0 { b } else if k == 1 { -a } else if k == 2 { -b } else { a }
+        let sense = if to.lane(1) < from.lane(1) { hand } else { 0.0 - hand }
+        sum += edge(x, y, from, to) * sense
+    }
+    sum
+}
+
+pub fn letter(
+    pixel: simd<f32, 2>,
+    at: simd<f32, 4>,
+    word: simd<u32, 4>,
+    ends: [simd<f32, 4>],
+    mids: [simd<f32, 4>],
+    bands: [simd<u32, 4>],
+) -> f32 {
+    let scale = at.lane(2)
+    let unit = 1.0 / scale
+    let middle = (pixel - shade.xy(at)) * unit
+    let width = word.lane(3).to_f32()
+    let far = middle.lane(0) * 2.0 < width
+    let origin = shade.vec2(if far { width - middle.lane(0) } else { middle.lane(0) }, middle.lane(1)) - 0.5 * unit
+    let share = at.lane(3)
+    let last = ((word.lane(0) >> 8 & 255) - 1).to_f32()
+    let first = (origin.lane(1) * share).floor().clamp(0.0, last).to_u32()
+    let end = ((origin.lane(1) + unit) * share).floor().clamp(0.0, last).to_u32()
+    let place = shade.vec4(origin.lane(0), origin.lane(0), origin.lane(1), origin.lane(1)) * scale
+    let sum = 0.0
+    let begin = bands[word.lane(2) + first]
+    let base = if far { begin.lane(1) } else { begin.lane(0) }
+    let near: u32 = 0
+    let late: u32 = 0
+    let count: u32 = 0
+    for b in first..end + 1 {
+        let row = bands[word.lane(2) + b]
+        let start = if far { row.lane(1) } else { row.lane(0) }
+        let stop = if far { row.lane(2) } else { row.lane(1) }
+        for i in start..stop {
+            let p = ends[i] * scale - place
+            if p.lane(0).max(p.lane(1)) <= 0.0 { break }
+            let low = p.lane(2).clamp(0.0, 1.0)
+            let high = p.lane(3).clamp(0.0, 1.0)
+            let whole = p.lane(0).min(p.lane(1)) >= 1.0
+            if whole { sum += high - low }
+            if !whole && low != high {
+                if count == 8 || i - base > 255 {
+                    sum += crossed(p, shade.xy(mids[i]) * scale - shade.vec2(place.lane(0), place.lane(2)), low, high)
+                } else {
+                    late = late << 8 | near >> 24
+                    near = near << 8 | (i - base)
+                    count += 1
+                }
+            }
+        }
+    }
+    for _ in 0..count {
+        let i = base + (near & 255)
+        near = near >> 8 | late << 24
+        late = late >> 8
+        let p = ends[i] * scale - place
+        sum += crossed(p, shade.xy(mids[i]) * scale - shade.vec2(place.lane(0), place.lane(2)), p.lane(2).clamp(0.0, 1.0), p.lane(3).clamp(0.0, 1.0))
+    }
+    sum.abs().min(1.0)
+}
+
+pub fn leaning(
+    pixel: simd<f32, 2>,
+    way: simd<f32, 2>,
+    at: simd<f32, 4>,
+    word: simd<u32, 4>,
+    ends: [simd<f32, 4>],
+    mids: [simd<f32, 4>],
+    bands: [simd<u32, 4>],
+) -> f32 {
+    let scale = at.lane(2)
+    let unit = 1.0 / scale
+    let d = (pixel - shade.xy(at)) * unit
+    let u = shade.vec2(way.lane(0), -way.lane(1))
+    let v = shade.vec2(way.lane(1), way.lane(0))
+    let middle = u * d.lane(0) + v * d.lane(1)
+    let reach = 0.5 * unit * (u.lane(1).abs() + v.lane(1).abs())
+    let last = ((word.lane(0) >> 8 & 255) - 1).to_f32()
+    let first = ((middle.lane(1) - reach) * at.lane(3)).floor().clamp(0.0, last).to_u32()
+    let end = ((middle.lane(1) + reach) * at.lane(3)).floor().clamp(0.0, last).to_u32()
+    let place = shade.vec4(middle.lane(0), middle.lane(0), middle.lane(1), middle.lane(1)) * scale
+    let side = 0.5 * (u.lane(0).abs() + v.lane(0).abs())
+    let sum = 0.0
+    for b in first..end + 1 {
+        let row = bands[word.lane(2) + b]
+        for i in row.lane(0)..row.lane(1) {
+            let p = ends[i] * scale - place
+            if p.lane(0).max(p.lane(1)) <= -side { break }
+            sum += turned(p, shade.xy(mids[i]) * scale - shade.vec2(place.lane(0), place.lane(2)), u, v)
+        }
+    }
+    sum.abs().min(1.0)
+}
+
+fn code(c: u32) -> simd<f32, 4> { shade.vec4((c & 255).to_f32(), (c >> 8 & 255).to_f32(), (c >> 16 & 255).to_f32(), (c >> 24).to_f32()) / 255.0 }
+
+fn light(c: u32) -> simd<f32, 4> {
+    let all = code(c)
+    shade.with_w(aion.shaders.present.to_linear(shade.xyz(all)) * all.lane(3), all.lane(3))
+}
+
+pub fn weight(c: u32, eighths: u32) -> f32 {
+    let bright = shade.dot(shade.xyz(code(c)), shade.vec3(0.299, 0.587, 0.114))
+    let small = ((FULL_SIZE - eighths.to_f32() * 0.125) / (FULL_SIZE - THIN_SIZE)).clamp(0.0, 1.0)
+    ((0.5 - bright) * 4.0).clamp(-0.85, 1.0) * small
+}
+
+pub fn ink_vertex(vertex_index: u32, instance_index: u32, marks: [Mark], sheet: Sheet) -> Inked {
+    let mark = marks[instance_index]
+    let rim = light(mark.word.lane(2))
+    if mark.word.lane(0) & 255 <= TURNED { rim = shade.vec4(weight(mark.word.lane(1), mark.word.lane(0) >> 16), 0.0, 0.0, 0.0) }
+    let k = STRIP[vertex_index]
+    let corner = shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())
+    let spread = shade.zw(mark.area)
+    let place = shade.xy(mark.area) + spread * corner
+    if mark.word.lane(0) & 255 == TURNED {
+        let reach = (spread + 2.0) * corner - 1.0
+        let way = shade.xy(mark.area)
+        place = shade.xy(mark.at) + way * reach.lane(0) + shade.vec2(-way.lane(1), way.lane(0)) * reach.lane(1)
+    }
+    Inked {
+        position: shade.vec4(place.lane(0) * sheet.size.lane(0) - 1.0, 1.0 - place.lane(1) * sheet.size.lane(1), 0.0, 1.0)
+        area: mark.area
+        at: mark.at
+        tint: light(mark.word.lane(1))
+        rim
+        word: mark.word
+    }
+}
+
+fn overlap(middle: f32, half: f32) -> f32 { ((middle + 0.5).min(half) - (middle - 0.5).max(-half)).clamp(0.0, 1.0) }
+
+fn slanted(way: simd<f32, 2>, deep: f32) -> f32 {
+    let long = way.lane(0).max(way.lane(1))
+    let short = way.lane(0).min(way.lane(1))
+    let rest = (0.5 * (long + short) - deep.abs()).max(0.0)
+    let cut = if deep.abs() <= 0.5 * (long - short) { 0.5 - deep.abs() / long } else { rest * rest / (2.0 * long * short).max(TINY) }
+    if deep > 0.0 { 1.0 - cut } else { cut }
+}
+
+fn covered(from: simd<f32, 2>, half: simd<f32, 2>, round: f32) -> f32 {
+    let straight = overlap(from.lane(0), half.lane(0)) * overlap(from.lane(1), half.lane(1))
+    let d = from - half + round
+    if d.lane(0).min(d.lane(1)) <= 0.0 { return straight }
+    let far = shade.length2(d)
+    straight.min(slanted(d / far, round - far))
+}
+
+pub fn boxed(pixel: simd<f32, 2>, area: simd<f32, 4>, round: f32, line: f32, tint: simd<f32, 4>, rim: simd<f32, 4>) -> simd<f32, 4> {
+    let half = shade.zw(area) * 0.5 - 1.0
+    let from = (pixel - shade.xy(area) - shade.zw(area) * 0.5).abs()
+    let d = from - half
+    if d.lane(0).min(d.lane(1)) <= -round && d.lane(0).max(d.lane(1)) <= -line - 0.5 { return tint }
+    let cover = covered(from, half, round)
+    if line <= 0.0 { return tint * cover }
+    let inner = covered(from, half - line, (round - line).max(0.0))
+    tint * inner + rim * (cover - inner)
+}
+
+fn thickened(cover: f32, weight: f32) -> f32 { cover + weight * cover * (1.0 - cover) }
+
+pub fn inked(
+    pixel: simd<f32, 2>,
+    v: Inked,
+    ends: [simd<f32, 4>],
+    mids: [simd<f32, 4>],
+    bands: [simd<u32, 4>],
+    seen: simd<f32, 4>,
+) -> simd<f32, 4> {
+    let kind = v.word.lane(0) & 255
+    if kind == LETTER { return v.tint * thickened(letter(pixel, v.at, v.word, ends, mids, bands), v.rim.lane(0)) }
+    if kind == TURNED { return v.tint * thickened(leaning(pixel, shade.xy(v.area), v.at, v.word, ends, mids, bands), v.rim.lane(0)) }
+    if kind == BOX { return boxed(pixel, v.area, v.at.lane(0), v.at.lane(1), v.tint, v.rim) }
+    let paint = shade.with_w(aion.shaders.present.to_linear(shade.xyz(seen)) * seen.lane(3), seen.lane(3))
+    paint * boxed(pixel, v.area, v.word.lane(3).to_f32() / 256.0, 0.0, v.tint, v.tint)
+}
+
+pub fn spot(pixel: simd<f32, 2>, v: Inked) -> simd<f32, 2> {
+    shade.xy(v.at) + shade.zw(v.at) * ((pixel - shade.xy(v.area) - 1.0) / (shade.zw(v.area) - 2.0)).clamp(0.0, 1.0)
+}
+
+pub fn ink_fragment(
+    v: Inked,
+    ends: [simd<f32, 4>],
+    mids: [simd<f32, 4>],
+    bands: [simd<u32, 4>],
+    art: shade.Texture,
+    linear: shade.Sampler,
+    sheet: Sheet,
+) -> simd<f32, 4> {
+    let pixel = shade.vec2(v.position.lane(0), sheet.size.lane(2) + sheet.size.lane(3) * v.position.lane(1))
+    let seen = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if v.word.lane(0) & 255 == PICTURE { seen = art.sample_level(linear, spot(pixel, v), 0.0) }
+    inked(pixel, v, ends, mids, bands, seen)
+}
