@@ -296,6 +296,8 @@ Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands s
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.71 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
+The edge of a shadow is soft over about three cells. Every point of the picture reads its map five times, at the corners and in the middle of that width, and four times more only where the five disagree. A straight edge and a straight shadow of at least one and a half cells look exactly as if all nine were read everywhere. A thinner one can lose up to 23 % of its darkness in single points.
+
 A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
@@ -322,7 +324,7 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 - Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.
-- A shadow has a hard edge, because a pixel reads its map once and not nine times.
+- A shadow has a hard edge, because a pixel reads its map once and not five to nine times.
 - The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
 
 ## What it costs
