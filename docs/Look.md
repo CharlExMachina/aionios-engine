@@ -45,7 +45,7 @@ The harbour. Paint 4 of the look. Slot 6. `yard.shaders.flag.flag_vertex` at pkg
 
 ## Models in a look
 
-A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because Vulkan numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. `From.Worn(0)` binds its second picture, `Mesh.worn[0]`, in the same way, and only a paint that names it has a place for it. A mesh with `open` shows its back faces also where the paint hides them.
+A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because Vulkan numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. `From.Worn(0)` and `From.Worn(1)` bind its other pictures, `Mesh.worn`, in the same way, and only a paint that names one has a place for it. A mesh with `open` shows its back faces also where the paint hides them.
 
 ```blood
 let near = out.pick(birds.len()) { mut room => nearest(birds, mut room) }
