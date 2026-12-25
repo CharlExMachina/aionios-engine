@@ -147,7 +147,7 @@ These features are answered today:
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone](WebPlayer.md#fewer-effects-on-a-slow-chip) |
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS, with [one or four samples](WebPlayer.md#antialiasing) |
-| `ExactPictures` | Not offered | Reported | Not offered |
+| `ExactPictures` | Not offered | Reported with [Mesa's driver for Radeon](Vulkan.md#looks), otherwise not offered | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
@@ -169,6 +169,7 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | `.Off` | 1 | Steps on every edge, and the least work |
 | `.Fxaa` | 1 | One pass over the finished picture finds the steps and blends along them. It also smooths what samples cannot, such as the pattern of a texture, and makes fine patterns a little softer. A line thinner than a pixel stays broken |
 | `.Msaa2` | 2 | One step between the two sides of an edge |
+| `.Taa` | 1 | Every picture is drawn from a place a fraction of a pixel away and joined with the ones before it. A picture that stands still comes closer to the true one than with 8 samples. What moves is a little softer than with four |
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
 
@@ -178,13 +179,19 @@ What the game asks for is what `Automatic` means in [the player's own choice](Pr
 
 This changes [plain scenes](Player.md#drawing-models) and the `smooth` passes of [a look](Look.md), so also [the standard look](World.md). Stills and movies are always drawn with four samples, so they look the same on every computer.
 
-FXAA reads the picture as the screen shows it, after the tone curve. The words of a look's overlay, and sprites and letters in front of the scene, are drawn afterwards and stay sharp. [aion.shaders.edges](../pkg/shaders/edges.blood) follows FXAA 3.11 by Timothy Lottes of NVIDIA with the settings of its quality preset 12. That program is the reference, and the engine's shader gives the same bytes to within 1 of 255. Where two sides of a pixel are exactly alike, the reference leaves the choice to the rounding of the graphics chip. The engine's shader always chooses the same side.
+FXAA reads the picture as the screen shows it, after the tone curve. The words of a look's overlay and [the interface](Ui.md) are drawn afterwards and stay sharp. Sprites in front of a plain scene are smoothed with it. [aion.shaders.edges](../pkg/shaders/edges.blood) follows FXAA 3.11 by Timothy Lottes of NVIDIA with the settings of its quality preset 12. That program is the reference, and the engine's shader gives the same bytes to within 1 of 255. Where two sides of a pixel are exactly alike, the reference leaves the choice to the rounding of the graphics chip. The engine's shader always chooses the same side.
 
 The shader reads whole pixels and blends them itself, so it does the same with every driver. A driver's own filter may round what it blends. Mesa's software driver rounds down to whole steps of 255, and that is enough to miss the end of an edge.
 
 One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and Mesa's software driver differ in 19 of the 3.7 million pixels of a town for this reason. Mesa's driver for AMD cards cuts a value to a half float first, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
 
 On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is two to three times as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
+
+### TAA
+
+[The standard look](World.md) can join its last pictures, and so can [a look of the game's own](Look.md#a-picture-with-a-past) that says how. Plain scenes cannot. Where a player or a game asks for `.Taa` and the scene has no such way, four samples are drawn, and the report says "This scene cannot join its last pictures."
+
+Automatic stays at four samples, because they are closer to the true picture while the camera moves. [How the pictures are joined](World.md#joined-pictures) has the measurements. [What it costs](World.md#what-it-costs) has the price of every way. Stills and movies never join pictures, so they look the same wherever they start.
 
 ## What the engine writes
 

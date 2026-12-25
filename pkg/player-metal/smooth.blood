@@ -1,10 +1,10 @@
 namespace aion.player.metal
 
 linear struct Smoother {
-    display: aion.metal.Format
     judge: aion.metal.RenderPipeline
-    onto_display: aion.metal.RenderPipeline
-    onto_light: aion.metal.RenderPipeline
+    library: aion.metal.Library
+    formats: Vec<aion.metal.Format>
+    faces: Vec<aion.metal.RenderPipeline>
     judged: aion.metal.Buffer<aion.shaders.present.Signal>
     lit: aion.metal.Buffer<aion.shaders.present.Signal>
     blank: aion.metal.Texture
@@ -34,27 +34,39 @@ fn Smoother.new(
 ) -> Smoother needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
     let (format, least, most) = judging(display)
     let library = shaders(gpu, "aion.shaders.edges", repeats)?
-    defer library.release()
+    errdefer library.release()
     let judge = whole(gpu, library, "judged_fragment", format)?
     errdefer judge.release()
-    let onto_display = whole(gpu, library, "smooth_fragment", display)?
-    errdefer onto_display.release()
-    let onto_light = whole(gpu, library, "smooth_fragment", .Rgba16Float)?
-    errdefer onto_light.release()
     let judged = gpu.buffer_of<aion.shaders.present.Signal, u32>([aion.shaders.present.JUDGED, 0, least.to_bits(), most.to_bits()])?
     errdefer judged.release()
     let lit = gpu.buffer_of<aion.shaders.present.Signal, u32>([aion.shaders.present.LIGHT, 0, 0, 0])?
     errdefer lit.release()
     let blank = gpu.texture(aion.metal.Shape { width: 1, height: 1, format: .Rgba8Unorm })?
     errdefer blank.release()
-    Smoother { picture: gpu.texture(aion.metal.Shape { width: size.0, height: size.1, format })?, display, judge, onto_display, onto_light, judged, lit, blank }
+    let picture = gpu.texture(aion.metal.Shape { width: size.0, height: size.1, format })?
+    errdefer picture.release()
+    let faces: Vec<aion.metal.RenderPipeline> = Vec.new_linear()
+    errdefer faces.drain_with() { move face => face.release() }
+    faces.push_linear(whole(gpu, library, "smooth_fragment", .Rgba16Float)?)
+    let formats: Vec<aion.metal.Format> = [.Rgba16Float]
+    if display != .Rgba16Float {
+        faces.push_linear(whole(gpu, library, "smooth_fragment", display)?)
+        formats.push(display)
+    }
+    Smoother { judge, library, formats, faces, judged, lit, blank, picture }
+}
+
+fn Smoother.face(mut s: Smoother, gpu: aion.metal.Gpu, format: aion.metal.Format) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if s.formats.contains(format) { return }
+    s.faces.push_linear(whole(gpu, s.library, "smooth_fragment", format)?)
+    s.formats.push(format)
 }
 
 fn Smoother.release(move s: Smoother) needs { aion.metal.Live } {
-    let Smoother { judge, onto_display, onto_light, judged, lit, blank, picture, .. } = s
+    let Smoother { judge, library, faces, judged, lit, blank, picture, .. } = s
     judge.release()
-    onto_display.release()
-    onto_light.release()
+    library.release()
+    faces.drain_with() { move face => face.release() }
     judged.release()
     lit.release()
     blank.release()
@@ -69,7 +81,7 @@ fn Smoother.fit(mut s: Smoother, mut gpu: aion.metal.Gpu, size: (u32, u32)) need
 }
 
 fn Smoother.passes(resources: SceneResources, frame: aion.scene.Frame) -> u64 {
-    resources.passes(frame, false) + (if resources.faces_display() { 1 } else { 2 }) + (if frame.after.is_empty() { 0 } else { 1 })
+    resources.passes(frame) + (if resources.faces_display() { 1 } else { 2 })
 }
 
 fn Smoother.draw(
@@ -83,9 +95,9 @@ fn Smoother.draw(
     display: Option<Glass>,
 ) needs { aion.metal.Live } fails { aion.metal.Error } {
     let faces = resources.faces_display()
-    let judged: Option<Glass> = if faces { .Some(Glass { target: s.picture, signal: s.judged }) } else { .None }
+    let judged: Option<Glass> = if faces { .Some(Glass { target: s.picture, signal: s.judged, last: false }) } else { .None }
     resources.draw(mut encoder, pipelines, canvas, frame, timed, judged, false)?
-    let done = resources.passes(frame, false)
+    let done = resources.passes(frame)
     if !faces {
         encoder.render(aion.metal.Pass { color: s.picture.stored(.Clear([0.0; 4])), timed: entry(timed, done) }) { mut pass =>
             pass.pipeline(s.judge)?
@@ -95,9 +107,11 @@ fn Smoother.draw(
         }?
         done += 1
     }
-    let glass = display ?? Glass { target: canvas.light(), signal: s.lit }
+    let glass = display ?? Glass { target: canvas.light(), signal: s.lit, last: false }
+    let format = glass.target.shape().format
+    let .Some(face) = s.formats.find_index({ known => known == format }) else { fail aion.metal.Error { text: "the smoothing pass was not made for ${format.name()}" } }
     encoder.render(aion.metal.Pass { color: glass.target.stored(.Clear([0.0, 0.0, 0.0, 1.0])), timed: entry(timed, done) }) { mut pass =>
-        if glass.target.shape().format == s.display { pass.pipeline(s.onto_display)? } else { pass.pipeline(s.onto_light)? }
+        pass.pipeline(s.faces[face])?
         pass.fragment_texture(aion.shaders.edges.PICTURE, s.picture)?
         match resources.overlay() {
             .Some(words) => pass.fragment_texture(aion.shaders.edges.HUD, words)?
@@ -105,6 +119,6 @@ fn Smoother.draw(
         }
         pass.fragment_buffer(aion.shaders.edges.SIGNAL, glass.signal, 0)?
         pass.draw(3, 1)?
+        if glass.last { resources.stock.scribe(mut pass, frame.ink, format)? } else { resources.caption(mut pass, pipelines, frame)? }
     }?
-    resources.caption(mut encoder, pipelines, canvas, frame, entry(timed, done + 1))?
 }

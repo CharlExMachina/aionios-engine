@@ -1,6 +1,9 @@
 namespace aion.glyphs
 
 const DEEPEST: u32 = 32
+const PAIRS: Use = Use { feature: 0x6b65_726e, kind: 2, far: 9 }
+const JOINS: Use = Use { feature: 0x6c69_6761, kind: 4, far: 7 }
+const ADVANCE: u64 = 4
 
 @derive(Eq, Show)
 pub struct Error { pub reason: str }
@@ -19,6 +22,19 @@ struct Map {
     wide: bool
 }
 
+@derive(Copy)
+struct Use {
+    feature: u64
+    kind: u64
+    far: u64
+}
+
+@derive(Copy)
+struct Rule {
+    at: u64
+    lookup: u64
+}
+
 pub struct Face {
     priv units: u32
     priv maps: [Map; 4]
@@ -29,6 +45,8 @@ pub struct Face {
     priv long: bool
     priv outlines: Table
     priv pairs: Table
+    priv rules: Vec<Rule>
+    priv joins: Vec<Rule>
 }
 
 @derive(Copy)
@@ -107,6 +125,8 @@ pub fn Face.open(data: [u8]) -> Face fails { Error } {
         long: u16_at(data, head + 50) == 1
         outlines: table(data, "glyf")?
         pairs: if find(data, "kern") is .Some(kern) { pairs(data, kern.at) } else { NONE }
+        rules: if find(data, "GPOS") is .Some(place) { rules(data, place.at, PAIRS) } else { [] }
+        joins: if find(data, "GSUB") is .Some(place) { rules(data, place.at, JOINS) } else { [] }
     }
     face.survey(data, table(data, "cmap")?.at)
     if face.units == 0 { fail refuse("the font has no units per em") }
@@ -146,6 +166,40 @@ fn pairs(data: [u8], kern: u64) -> Table {
         at += length
     }
     NONE
+}
+
+fn rules(data: [u8], place: u64, use: Use) -> Vec<Rule> {
+    let (features, lookups) = (place + u16_at(data, place + 6), place + u16_at(data, place + 8))
+    let named: Vec<u64> = []
+    for i in 0..u16_at(data, features) {
+        let record = features + 2 + 6 * i
+        if u32_at(data, record) != use.feature { continue }
+        let feature = features + u16_at(data, record + 4)
+        for k in 0..u16_at(data, feature + 2) {
+            let lookup = u16_at(data, feature + 4 + 2 * k)
+            if named.contains(lookup) { continue }
+            let at = named.len()
+            named.push(lookup)
+            while at > 0 && lookup < named[at - 1] {
+                named[at] = named[at - 1]
+                at -= 1
+            }
+            named[at] = lookup
+        }
+    }
+    let rules: Vec<Rule> = []
+    for lookup in named {
+        let table = lookups + u16_at(data, lookups + 2 + 2 * lookup)
+        let kind = u16_at(data, table)
+        for i in 0..u16_at(data, table + 4) {
+            let at = table + u16_at(data, table + 6 + 2 * i)
+            let is_far = kind == use.far
+            if (if is_far { u16_at(data, at + 2) } else { kind }) == use.kind {
+                rules.push(Rule { at: if is_far { at + u32_at(data, at + 4) } else { at }, lookup })
+            }
+        }
+    }
+    rules
 }
 
 @inline
@@ -215,16 +269,87 @@ pub fn Font.advance(f: Font, glyph: u32) -> u32 {
 }
 
 pub fn Font.kern(f: Font, left: u32, right: u32) -> i32 {
-    let key = left.to_u64() << 16 | right.to_u64()
-    let (low, high) = (0u64, (f.face.pairs.end - f.face.pairs.at) / 6)
+    if f.face.rules.is_empty() { return f.listed(left.to_u64() << 16 | right.to_u64()).to_i32() }
+    let (sum, met): (i64, Option<u64>) = (0, .None)
+    for rule in f.face.rules {
+        if met == .Some(rule.lookup) { continue }
+        if f.ruled(rule.at, left.to_u64(), right.to_u64()) is .Some(by) {
+            sum += by
+            met = .Some(rule.lookup)
+        }
+    }
+    sum.to_i32()
+}
+
+fn Font.listed(f: Font, pair: u64) -> i64 {
+    let count = (f.face.pairs.end - f.face.pairs.at) / 6
+    let i = f.first(f.face.pairs.at, 6, count) { at => f.u32(at) >= pair }
+    let at = f.face.pairs.at + 6 * i
+    if i < count && f.u32(at) == pair { f.i16(at + 4) } else { 0 }
+}
+
+fn Font.first(f: Font, at: u64, step: u64, count: u64, reaches: (u64) -> bool) -> u64 {
+    let (low, high) = (0u64, count)
     while low < high {
         let middle = (low + high) / 2
-        let at = f.face.pairs.at + 6 * middle
-        let pair = f.u32(at)
-        if pair == key { return f.i16(at + 4).to_i32() }
-        if pair < key { low = middle + 1 } else { high = middle }
+        if reaches(at + step * middle) { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+fn Font.ruled(f: Font, at: u64, left: u64, right: u64) -> Option<i64> {
+    let .Some(index) = f.covered(at + f.u16(at + 2), left) else { return .None }
+    let (one, two) = (f.u16(at + 4), f.u16(at + 6))
+    let size = 2 * ((one & 0xff).popcount() + (two & 0xff).popcount())
+    let value = if f.u16(at) == 1 {
+        let set = at + f.u16(at + 10 + 2 * index)
+        let count = f.u16(set)
+        let i = f.first(set + 2, 2 + size, count) { at => f.u16(at) >= right }
+        let record = set + 2 + (2 + size) * i
+        if i == count || f.u16(record) != right { return .None }
+        record + 2
+    } else {
+        let (row, column) = (f.class(at + f.u16(at + 8), left), f.class(at + f.u16(at + 10), right))
+        at + 16 + size * (row * f.u16(at + 14) + column)
+    }
+    .Some(if one & ADVANCE != 0 { f.i16(value + 2 * (one & (ADVANCE - 1)).popcount()) } else { 0 })
+}
+
+pub fn Font.joined(f: Font, glyphs: [u32]) -> u32 {
+    for rule in f.face.joins {
+        let .Some(index) = f.covered(rule.at + f.u16(rule.at + 2), glyphs[0].to_u64()) else { continue }
+        let set = rule.at + f.u16(rule.at + 6 + 2 * index)
+        for i in 0..f.u16(set) {
+            let form = set + f.u16(set + 2 + 2 * i)
+            if f.u16(form + 2) != glyphs.len() { continue }
+            let same = true
+            for k in 1..glyphs.len() { if f.u16(form + 2 + 2 * k) != glyphs[k].to_u64() { same = false } }
+            if same { return f.u16(form).to_u32() }
+        }
     }
     0
+}
+
+fn Font.covered(f: Font, at: u64, glyph: u64) -> Option<u64> {
+    let count = f.u16(at + 2)
+    if f.u16(at) == 1 {
+        let i = f.first(at + 4, 2, count) { at => f.u16(at) >= glyph }
+        return if i < count && f.u16(at + 4 + 2 * i) == glyph { .Some(i) } else { .None }
+    }
+    let i = f.first(at + 4, 6, count) { at => f.u16(at + 2) >= glyph }
+    let range = at + 4 + 6 * i
+    if i < count && f.u16(range) <= glyph { .Some(f.u16(range + 4) + glyph - f.u16(range)) } else { .None }
+}
+
+fn Font.class(f: Font, at: u64, glyph: u64) -> u64 {
+    if f.u16(at) == 1 {
+        let start = f.u16(at + 2)
+        return if glyph >= start && glyph - start < f.u16(at + 4) { f.u16(at + 6 + 2 * (glyph - start)) } else { 0 }
+    }
+    let count = f.u16(at + 2)
+    let i = f.first(at + 4, 6, count) { at => f.u16(at + 2) >= glyph }
+    let range = at + 4 + 6 * i
+    if i < count && f.u16(range) <= glyph { f.u16(range + 4) } else { 0 }
 }
 
 fn Font.span(f: Font, glyph: u64) -> Table {

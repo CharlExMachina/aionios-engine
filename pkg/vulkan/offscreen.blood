@@ -7,7 +7,30 @@ pub linear struct Offscreen {
     priv target: Canvas
     priv joined: Vec<Composite>
     priv smoothers: Vec<Smoother>
+    priv sealed: Vec<Sealed>
     priv readback: Mapped
+}
+
+linear struct Sealed { composite: Composite, picture: Image }
+
+fn Sealed.release(move sealed: Sealed, gpu: Gpu) needs { Live } {
+    let Sealed { composite, picture } = sealed
+    composite.release(gpu)
+    picture.release(gpu)
+}
+
+fn Gpu.sealed(mut gpu: Gpu, target: Canvas) -> Sealed needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let composite = gpu.composite(Finish {
+        fragment: "aion.shaders.present.present_fragment"
+        art: [aion.shaders.present.SCENE, aion.shaders.present.HUD]
+        push: 16
+        blend: .Off
+    })?
+    errdefer composite.release(gpu)
+    composite.adapt(gpu, COLOR_FORMAT)?
+    for slot in [aion.shaders.present.SCENE, aion.shaders.present.HUD] { composite.hang(mut gpu, slot, target.resolve.view) }
+    let usage = aion.vk.ImageUsageFlags.COLOR_ATTACHMENT.with(aion.vk.ImageUsageFlags.TRANSFER_SRC)
+    Sealed { picture: gpu.image(target.extent, Make { format: COLOR_FORMAT, usage })?, composite }
 }
 
 pub fn Offscreen.new(
@@ -37,7 +60,8 @@ fn Gpu.offscreen(
     let runner = gpu.runner()?
     errdefer runner.release(gpu)
     let samples = edges.samples()
-    let scene = gpu.scene(runner, assets, ready, samples)?
+    let assets = assets.drawn_with(edges)
+    let scene = gpu.scene(runner, assets, ready, samples, COLOR_FORMAT)?
     errdefer scene.release(gpu)
     let target = gpu.target(extent, samples, aion.vk.ImageUsageFlags.TRANSFER_SRC.with(aion.vk.ImageUsageFlags.SAMPLED), scene.turn())?
     errdefer target.release(gpu)
@@ -53,8 +77,11 @@ fn Gpu.offscreen(
         smoothers.push_linear(gpu.smoother(runner, true)?)
         smoothers[0].fit(mut gpu, target)?
     }
+    let sealed: Vec<Sealed> = Vec.new_linear()
+    errdefer sealed.drain_with() { move each => each.release(gpu) }
+    if assets.ink { sealed.push_linear(gpu.sealed(target)?) }
     let readback = gpu.readback(extent.width.to_u64() * extent.height.to_u64() * 8)?
-    Offscreen { runner, scene, target, joined, smoothers, readback, gpu }
+    Offscreen { runner, scene, target, joined, smoothers, sealed, readback, gpu }
 }
 
 fn laid() -> Finish {
@@ -77,8 +104,15 @@ fn Offscreen.render(mut offscreen: Offscreen, frame: aion.scene.Frame) needs { L
     let painted = offscreen.scene.record(mut offscreen.gpu, frame, offscreen.target, offscreen.smoothers.view_linear()) { _ => {} }?
     let work = offscreen.gpu.record(offscreen.runner.raw)?
     work = offscreen.cover(work)
+    let color = mips(aion.vk.ImageAspectFlags.COLOR, 0, 1)
     let picture = offscreen.target.resolve.raw
-    work.barrier(picture, mips(aion.vk.ImageAspectFlags.COLOR, 0, 1), COLOR, COPY)
+    if offscreen.scene.inks(frame) {
+        work.barrier(picture, color, COLOR, SAMPLED)
+        picture = offscreen.sealed.view_linear()[0].picture.raw
+        work.barrier(picture, color, FRESH, COLOR)
+        work = offscreen.seal(work, frame)
+    }
+    work.barrier(picture, color, COLOR, COPY)
     work.download(picture, offscreen.target.extent, offscreen.readback)
     offscreen.gpu.submit([painted, work.finish()?], [], offscreen.runner.done)?
     offscreen.gpu.wait(offscreen.runner.done)?
@@ -101,12 +135,24 @@ fn Offscreen.cover(mut offscreen: Offscreen, move work: Recording) -> Recording 
     pass.end()
 }
 
+fn Offscreen.seal(mut offscreen: Offscreen, move work: Recording, frame: aion.scene.Frame) -> Recording needs { Live } {
+    let sealed: view Sealed = offscreen.sealed.view_linear()[0]
+    let scene: view Scene = offscreen.scene
+    let mode = if frame.ink.bright { aion.shaders.present.LIGHT } else { aion.shaders.present.CLAMPED }
+    let area = below(offscreen.target.extent, 0)
+    offscreen.gpu.stack.clear()
+    sealed.composite.cover_under(mut offscreen.gpu, work, sealed.composite.set, sealed.picture.view, area, [mode, 0, 0, 0]) { mut pass =>
+        scene.scribe(mut pass, frame, COLOR_FORMAT, area, false)
+    }
+}
+
 pub fn Offscreen.release(move offscreen: Offscreen) needs { Live } {
-    let Offscreen { gpu, runner, scene, target, joined, smoothers, readback } = offscreen
+    let Offscreen { gpu, runner, scene, target, joined, smoothers, sealed, readback } = offscreen
     let _ = gpu.idle()
     readback.release(gpu)
     joined.drain_with() { move each => each.release(gpu) }
     smoothers.drain_with() { move each => each.release(gpu) }
+    sealed.drain_with() { move each => each.release(gpu) }
     target.release(gpu)
     scene.release(gpu)
     runner.release(gpu)
