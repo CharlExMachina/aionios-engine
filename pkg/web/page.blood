@@ -20,7 +20,9 @@ pub struct Page<P> {
     priv player: P
     priv app: str
     priv dom: Dom
-    priv gl: Gl
+    priv door: Door
+    priv gpu: Gpu
+    priv fault: aion.wasm.Ref
     priv driver: aion.present.Driver
     priv storage: Option<aion.wasm.Ref>
     priv warning: str
@@ -48,8 +50,7 @@ pub struct Page<P> {
     priv range: aion.wasm.Ref
     priv label: Option<Label>
     priv gauge: Option<Gauge>
-    priv texture_limit: f64
-    priv buffer_limit: f64
+    priv limit: f64
     priv begun: bool
     priv course: Course
     priv primed: bool
@@ -71,57 +72,46 @@ pub struct Page<P> {
 
 struct Outside {
     dom: Dom
-    gl: Gl
+    door: Door
+    gpu: Gpu
+    output: Output
     storage: Option<aion.wasm.Ref>
     vsync: aion.present.VSync
     pads: Pads
     sound: Sound
     step: aion.wasm.Ref
     range: aion.wasm.Ref
-    texture_limit: f64
-    buffer_limit: f64
+    limit: f64
 }
 
-struct Graphics { dom: Dom, gl: Gl }
-
-fn Graphics.open() -> Graphics needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Outside.open(app: str, gpu: Gpu, move door: Door) -> Outside needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let dom = Dom.open()?
-    let canvas = dom.at(.World)
-    for (event, topic) in [("webglcontextlost", Topic.Lost), ("webglcontextrestored", Topic.Restored)] {
-        let _ = canvas.call(.addEventListener, [text(event), .Of(listen(topic, 0))])?
-    }
-    let context = canvas.call(.getContext, [.Word(.webgl2)])?
-    if context.is_none() {
-        fail aion.wasm.thrown("WebGL 2 is required. Check browser graphics acceleration or try another browser.")
-    }
-    Graphics { dom, gl: Gl { context: keep(context) } }
-}
-
-fn Outside.open(app: str, move graphics: Graphics) -> Outside needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let Graphics { dom, gl } = graphics
     let (storage, vsync) = saved_vsync(app)
     Outside {
-        gl,
+        door,
+        gpu,
+        output: Output.open(dom, gpu)?,
         storage,
         vsync,
         pads: Pads.open()?,
         sound: Sound.open(dom)?,
         step: keep(listen(.Drawn, 0)),
         range: keep(aion.wasm.GLOBAL.call(.matchMedia, [text("(dynamic-range: high)")])?),
-        texture_limit: gl.limit(TEXTURE_LIMIT)?,
-        buffer_limit: gl.limit(RENDERBUFFER_LIMIT)?,
+        limit: gpu.limit(.maxTextureDimension2D)?,
         dom,
     }
 }
 
 fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, quality: Quality, wishes: aion.present.Wishes, edges: Option<aion.present.Edges> = .None) -> Page<P> {
-    let Outside { dom, gl, storage, vsync, pads, sound, step, range, texture_limit, buffer_limit } = outside
+    let Outside { dom, door, gpu, output, storage, vsync, pads, sound, step, range, limit } = outside
     let directory = aion.scene.Player.catalog(player)
     Page {
         player,
         app: app.clone(),
         dom,
-        gl,
+        door,
+        gpu,
+        fault: aion.wasm.NOTHING,
         driver: aion.present.Driver.new(vsync),
         warning: if storage.is_none() { UNREAD } else { "" },
         storage,
@@ -130,8 +120,8 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         pad_line: "",
         samples: [],
         sound,
-        output: Output.new(gl),
-        renderer: Renderer.new(gl, aion.present.EdgeWish { player: edges, ..wishes.edges() }),
+        output,
+        renderer: Renderer.new(gpu, aion.present.EdgeWish { player: edges, ..wishes.edges() }),
         early,
         load: 0,
         waiting: 0,
@@ -158,8 +148,7 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         range,
         label: .None,
         gauge: .None,
-        texture_limit,
-        buffer_limit,
+        limit,
         begun: false,
         course: .Opening,
         primed: false,
@@ -236,7 +225,7 @@ pub fn Page.prepare<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aio
 }
 
 fn Page.compile<P: ?Discard>(mut p: Page<P>) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    if p.waiting > 0 { let _ = p.renderer.prepare(false)? }
+    if p.waiting > 0 { let _ = p.renderer.prepare(p.renderer.plain(), false)? }
 }
 
 pub fn Page.stop<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -246,10 +235,9 @@ pub fn Page.stop<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails 
 
 fn Page.load<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.unload()?
-    if p.gl.is_lost()? { return }
     let (strips, thins) = hand_over(p.player, mut p.renderer, mut p.early, p.load, mut p.quality)?
     for unused in std.mem.take(mut p.early) { expect(unused.bitmap, UNUSED)? }
-    let early = thins && p.gl.keeps_peak()?
+    let early = thins && p.output.gpu.keeps_peak()?
     p.waiting = strips.len() + (if early { 1 } else { 0 })
     if thins { p.thinning = if early { .First } else { .Due } }
     p.strips = strips
@@ -281,7 +269,7 @@ fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, mut ea
         if failure is .Some(problem) { fail problem }
         if at != bytes { fail aion.wasm.thrown("The game poured $at of $bytes bytes into stream $stream") }
     }
-    r.settled()?
+    r.seal()?
     (strips, thins)
 }
 
@@ -322,7 +310,7 @@ fn Page.image<P: ?Discard + aion.scene.Player>(mut p: Page<P>, bitmap: aion.wasm
     }
     let (texture, strip) = p.strips[(detail & (1 << INDEX_BITS) - 1).to_u64()]
     let (width, height, rows) = (bitmap.number(.width)?, bitmap.number(.height)?, strip.rows.to_f64())
-    let scale = p.texture_limit / width.max(height * rows)
+    let scale = p.limit / width.max(height * rows)
     if !shrunk && scale < 1.0 {
         let size = ((width * scale).round().max(1.0), ((height * rows * scale).round() / rows).floor().max(1.0))
         let smaller = aion.wasm.GLOBAL.call(.createImageBitmap, [.Of(bitmap), .Of(decoding(.Some(size))?)])?
@@ -482,7 +470,7 @@ fn Page.look<P: ?Discard + aion.scene.Player>(mut p: Page<P>, at: Option<u64>) n
 fn Page.resize<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let stage = p.dom.at(.Stage)
     let (width, height) = (stage.number(.clientWidth)?, stage.number(.clientHeight)?)
-    p.view = fitted(width, height, aion.wasm.GLOBAL.number(.devicePixelRatio)?, p.quality.pixels(p.reduced), p.buffer_limit)
+    p.view = fitted(width, height, aion.wasm.GLOBAL.number(.devicePixelRatio)?, p.quality.pixels(p.reduced), p.limit)
     if !p.begun { return }
     p.look(.None)?
     p.redraw()?
@@ -523,7 +511,7 @@ fn Page.consult<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wa
     let .Some(active) = p.driver.status().active else { return }
     let report = active.capabilities.clone()
     report.record(shown.capability())
-    report.record(p.gl.sharpness(p.quality)?)
+    report.record(p.quality.sharpness())
     report.record(p.quality.answer())
     if p.renderer.smoothing is .Some(smoothing) { report.record(smoothing.answer.clone()) }
     if p.gauge is .Some(gauge) { report.record(gauge.answer.clone()) }

@@ -100,16 +100,14 @@ A game can bring its own shadow, glow, fur or metal as a [look](Look.md). The pr
 
 A game without a look names the folders here that hold its [movers](Player.md#models-that-the-chip-moves).
 
-`stage` asks whether this system draws the look:
+`stage` takes the files of the look like any other:
 
 ```blood
-let brush: Option<Vec<u8>> = if files.draws_look() { .Some(files.take("brush.webp")?) } else { .None }
+let brush = files.take("brush.webp")?
 let type = files.font({ font => try Type.read(font) }) ?? Type.own()
 ```
 
-- `draws_look` is true on macOS, on Linux and in a browser that has [what a look needs](Look.md). In any other browser the game shows a plain scene, and the player can read why in the settings window of the page.
-- `is_weak` is true where [the processor draws the picture](WebPlayer.md#a-computer-without-a-graphics-chip), which a browser on a computer without a graphics chip does. `draws_look` is then false. A game that wants to stay smooth there makes the same scene with fewer triangles.
-- The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches those files only when the browser can draw them, after the module has asked. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list. `aionios build` refuses a look [that does not fit its shaders](Look.md#when-a-look-does-not-fit).
+- The Mac app, the Linux program and the site hold the shaders and the files of the look. A page fetches them side by side with the module. Every namespace in the folders that has an entry point is translated, so a new shader file needs no list. `aionios build` refuses a look [that does not fit its shaders](Look.md#when-a-look-does-not-fit).
 - `font` hands over the fonts of the system, the best first, until one can be read. It answers `.None` where the engine knows no font, as on Linux and in the browser today, and a game then uses [the engine's letters](Look.md#words-of-the-games-own). A font that could not be read is reported and does not end the start.
 
 ## Wishes and answers
@@ -147,9 +145,9 @@ These features are answered today:
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
-| `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone or without a graphics chip](WebPlayer.md#fewer-effects-on-a-slow-chip) |
-| [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS. Without a graphics chip only when the player asks for it |
-| `ExactPictures` | Not offered | Reported | Not offered |
+| `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone](WebPlayer.md#fewer-effects-on-a-slow-chip) |
+| [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS, with [one or four samples](WebPlayer.md#antialiasing) |
+| `ExactPictures` | Not offered | Reported with [Mesa's driver for Radeon](Vulkan.md#looks), otherwise not offered | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |
@@ -175,7 +173,7 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
 
-Not every graphics chip draws every number. An M4 Max has 2 and 4, and so have the browsers on it. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names what it took, such as `msaa4`, and says why. It also takes a lighter way [when the graphics memory has no room](Present.md#antialiasing). With `.Required` the game starts only where it gets what it asked for.
+Not every graphics chip draws every number. An M4 Max has 2 and 4, and a browser has 4 alone. The player then takes the next smaller number, or the smallest one there is. The report for `SmoothEdges` names what it took, such as `msaa4`, and says why. It also takes a lighter way [when the graphics memory has no room](Present.md#antialiasing). With `.Required` the game starts only where it gets what it asked for.
 
 What the game asks for is what `Automatic` means in [the player's own choice](Present.md#antialiasing). The player can take any other row of the table that the computer has, also in a game that asks for `.Off`. The choice counts as the answer to a `.Required` wish, so it never stops a game. A game that must not be smoothed, such as one with pixel art, says `wish(.SmoothEdges, .Off)`. Then nothing is smoothed and the player has no choice.
 
@@ -185,7 +183,7 @@ FXAA reads the picture as the screen shows it, after the tone curve. The words o
 
 The shader reads whole pixels and blends them itself, so it does the same with every driver. A driver's own filter may round what it blends. Mesa's software driver rounds down to whole steps of 255, and that is enough to miss the end of an edge.
 
-One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and a renderer without a chip differ in 19 of the 3.7 million pixels of a town for this reason. Mesa's driver for AMD cards cuts a value to a half float first, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
+One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and Mesa's software driver differ in 19 of the 3.7 million pixels of a town for this reason. Mesa's driver for AMD cards cuts a value to a half float first, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
 
 On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is two to three times as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
 

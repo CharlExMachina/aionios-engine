@@ -71,7 +71,7 @@ Name the models that follow a rule of time by [a function that the graphics chip
 | | `draw_many` | `draw_model` | `move_many` |
 | --- | --- | --- | --- |
 | Draw calls | One for the crowd | On Linux and macOS one for each run of models that name the same mesh one after another. In a browser one for each model | One for all |
-| Memory a model | 32 bytes | 104 bytes on Linux and macOS and 80 in a browser, and its joints | None |
+| Memory a model | 32 bytes | 104 bytes, and its joints | None |
 | Work of the processor a model | Its place | Its matrix | None |
 | Scale | The same on every axis | Any matrix | The same on every axis |
 | Joints and changing vertices | No, and a mesh with joints is refused | Yes | No, and a mesh with joints is refused |
@@ -97,7 +97,7 @@ pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place 
 }
 ```
 
-1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look, and any browser with WebGL 2 draws it.
+1. The name ends in `_place`. The function takes the number of the model as a `u32`, then up to 28 numbers as `f32`, and gives an `aion.shaders.scene.Place`. It stands in a folder of [shaders](Shaders.md) that [`aionios.json` names](Game.md#a-look-of-the-games-own) under `look`. The scene itself needs no look.
 2. `assets` names the function and says how many numbers it takes: `movers: [aion.scene.Mover { name: "yard.shaders.fall_place", numbers: 2 }]`.
 3. `frame` draws with it. `FLAKE` is the mesh and `FALL` the mover, each by its position in the assets:
 
@@ -131,11 +131,11 @@ A scene with a [look](Look.md) takes no `movers`, because its models have paints
 
 ### Hidden back faces
 
-A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves. This helps most in a browser without a graphics chip, where the processor paints every pixel.
+A model without a look shows both sides of every triangle. Most shapes are closed: nobody can see their inside, and drawing it costs time. With `Assets.cull_back` every renderer skips each triangle that shows its back, for single models, for crowds and for models that the chip moves.
 
 A front lists its corners counter-clockwise as the picture shows them. The game decides, once for all its meshes, and says for each mesh whether that holds:
 
-- A closed mesh, such as a stone or a house, needs no word. On a graphics chip its picture stays the same to the last bit, as long as the camera is not inside it. Where the processor draws, a sliver of a back face can show through at an outline. Hiding it brings those pixels nearer to the picture of a chip.
+- A closed mesh, such as a stone or a house, needs no word. Its picture stays the same to the last bit, as long as the camera is not inside it.
 - A mesh that is not closed, such as a flag, a wing or a cup without a bottom, says `open` and keeps both sides.
 - A mesh that a matrix or a joint mirrors says `open` too, because its triangles then run the other way round. A `Place` of a crowd cannot mirror.
 
@@ -361,7 +361,7 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 | --- | --- |
 | Metal | Yes, every Mac reads them |
 | Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `unpacked` opens each strip before it is uploaded, and the report for `PackedPictures` says so |
-| WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
+| WebGPU | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
 
 In five moments of Whisker Crackers at 2560 by 1440 on a Radeon RX 7900 XTX, the packed coat changes 1% of the pixels or fewer. At most 168 of 3,686,400 pixels move by more than two steps of 255. The largest difference is 9 steps, in one pixel.
 
