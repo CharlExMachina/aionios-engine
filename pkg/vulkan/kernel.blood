@@ -1,0 +1,348 @@
+namespace aion.vulkan
+
+const COMPUTE: aion.vk.PipelineBindPoint = aion.vk.PipelineBindPoint.COMPUTE
+const COMPUTING: aion.vk.PipelineStageFlags = aion.vk.PipelineStageFlags.COMPUTE_SHADER
+const REWRITTEN: aion.vk.AccessFlags = aion.vk.AccessFlags.SHADER_READ.with(aion.vk.AccessFlags.SHADER_WRITE)
+const CANVAS: Use = Use {
+    layout: aion.vk.ImageLayout.GENERAL
+    stages: COMPUTING
+    access: aion.vk.AccessFlags.SHADER_WRITE
+}
+
+struct Stamp {
+    layout: aion.vk.PipelineLayout
+    words: Vec<u32>
+    group: [u32; 2]
+}
+
+linear struct Mill {
+    kernel: aion.scene.Kernel
+    blocks: Vec<u64>
+    art: Vec<Hanging>
+    walls: SetLayout
+    tables: SetLayout
+    layout: Layout
+    pipeline: Pipeline
+    pool: Pool
+    sides: Vec<aion.vk.DescriptorSet>
+    table: aion.vk.DescriptorSet
+}
+
+fn Stamp.compile(stamp: Stamp, device: aion.vk.Device) -> aion.vk.Pipeline needs { Live } fails { aion.vk.Refused } {
+    let stack = aion.vk.Stack.new(STACK)
+    defer stack.free()
+    let program = shader(device, stamp.words)?
+    defer device.destroy_shader_module(program)
+    let entries = [aion.vk.SpecializationMapEntry { constant_id: aion.shade.FIRST_GROUP + i, offset: i * 4, size: 4 } for i in 0u32..2]
+    let sizes = aion.vk.SpecializationInfo.place([aion.vk.SpecializationInfo {
+        map_entry_count: 2
+        map_entries: aion.vk.SpecializationMapEntry.place(entries, mut stack)
+        data_size: 8
+        data: stack.words(stamp.group)
+    }], mut stack)
+    device.create_compute_pipelines(aion.vk.PipelineCache {}, [aion.vk.ComputePipelineCreateInfo {
+        stage: aion.vk.PipelineShaderStageCreateInfo {
+            stage: aion.vk.ShaderStageFlags.COMPUTE
+            module: program
+            name: stack.text("main")
+            specialization_info: sizes
+        }
+        layout: stamp.layout
+    }])?[0]
+}
+
+fn built(device: aion.vk.Device, recipes: [Recipe], stamps: [Stamp]) -> Vec<aion.vk.Pipeline> needs { Live, std.tasks.Tasks } fails { aion.vk.Refused } {
+    let made = compiled(device, recipes)?
+    if !aion.scene.Kernels.are_kept() { return made }
+    errdefer { for raw in made { device.destroy_pipeline(raw) } }
+    made.append_move(gathered(device, std.tasks.par_map_dynamic(stamps, 1) { stamp => try stamp.compile(device) })?)
+    made
+}
+
+fn checked(kernel: aion.scene.Kernel) -> Vec<u32> needs { aion.shade.Shaders } fails { Error } {
+    let words = module(kernel.path())?
+    let face = aion.shade.Face.of(words)
+    let listed = face.blocks.all({ slot => kernel.blocks.any({ block => block.slot == slot.to_u64() }) })
+        && face.art.all({ slot => kernel.art.any({ piece => piece.slot == slot.to_u64() }) })
+        && face.canvases.all({ slot => kernel.canvases.any({ canvas => canvas.slot == slot.to_u64() }) })
+        && face.lists.all({ slot => kernel.reads.any({ list => list.slot == slot.to_u64() }) })
+        && face.written.all({ slot => kernel.writes.any({ list => list.slot == slot.to_u64() }) })
+    if !listed { fail Error.Asset("Kernel `${kernel.name}` of the look lists other slots than its shader takes, or lists in `reads` what the shader writes") }
+    words
+}
+
+fn Gpu.mill(
+    mut gpu: Gpu,
+    look: aion.scene.Look,
+    kernel: aion.scene.Kernel,
+    mut glasses: Glasses,
+    mut stamps: Vec<Stamp>,
+) -> Mill needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
+    let words = checked(kernel)?
+    let (seen, drawn) = ([piece.slot for piece in kernel.art], [canvas.slot for canvas in kernel.canvases])
+    let lists = kernel.reads.clone()
+    lists.append_copy(kernel.writes)
+    let stage = aion.vk.ShaderStageFlags.COMPUTE
+    let shown = bindings(seen, aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, stage)
+    shown.append_copy(bindings(drawn, aion.vk.DescriptorType.STORAGE_IMAGE, stage))
+    let walls = gpu.set_layout(shown)?
+    errdefer walls.release(gpu)
+    let numbered = bindings([block.slot for block in kernel.blocks], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, stage)
+    numbered.append_copy(bindings([list.slot for list in lists], aion.vk.DescriptorType.STORAGE_BUFFER, stage))
+    let tables = gpu.set_layout(numbered)?
+    errdefer tables.release(gpu)
+    let layout = gpu.layout([walls.raw, tables.raw], aion.vk.PushConstantRange { stage_flags: stage, size: 8 })?
+    errdefer layout.release(gpu)
+    let art = kernel.art.clone()
+    for canvas in kernel.canvases { art.push(aion.scene.Art { name: "", slot: canvas.slot, from: .Picture(canvas.picture) }) }
+    let sides: u32 = if look.turns(art) { 2 } else { 1 }
+    let sizes: Vec<aion.vk.DescriptorPoolSize> = []
+    for (kind, count) in [
+        (aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, seen.len().to_u32() * sides),
+        (aion.vk.DescriptorType.STORAGE_IMAGE, drawn.len().to_u32() * sides),
+        (aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, kernel.blocks.len().to_u32()),
+        (aion.vk.DescriptorType.STORAGE_BUFFER, lists.len().to_u32()),
+    ] { if count > 0 { sizes.push(aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: count }) } }
+    let pool = gpu.pool(sides + 1, sizes)?
+    errdefer pool.release(gpu)
+    let sets: Vec<aion.vk.DescriptorSet> = []
+    for _ in 0..sides { sets.push(pool.set(mut gpu, walls)?) }
+    let blocks = [i for i in 0..kernel.blocks.len()]
+    blocks.sort_by({ a, b => kernel.blocks[a].slot.cmp(kernel.blocks[b].slot) })
+    stamps.push(Stamp { layout: layout.raw, words, group: kernel.group })
+    let hung: Vec<Hanging> = []
+    for piece in kernel.art { hung.push(Hanging { slot: piece.slot, from: piece.from, glass: glasses.find(gpu, piece.sampler)?, light: piece.reads == .Light }) }
+    Mill {
+        table: pool.set(mut gpu, tables)?
+        kernel: kernel.clone()
+        blocks
+        art: hung
+        pipeline: layout.blank()
+        walls
+        tables
+        layout
+        pool
+        sides: sets
+    }
+}
+
+fn Mill.release(move mill: Mill, gpu: Gpu) needs { Live } {
+    let Mill { walls, tables, layout, pipeline, pool, .. } = mill
+    pipeline.release(gpu)
+    layout.release(gpu)
+    pool.release(gpu)
+    walls.release(gpu)
+    tables.release(gpu)
+}
+
+fn Mill.lists(mill: Mill) -> Vec<aion.scene.List> {
+    let lists = mill.kernel.reads.clone()
+    lists.append_copy(mill.kernel.writes)
+    lists
+}
+
+fn Mill.sees(mill: Mill, picture: u32) -> bool { mill.art.any({ piece => piece.from == .Picture(picture) }) }
+
+fn Mill.paints(mill: Mill, picture: u32) -> bool { mill.kernel.canvases.any({ canvas => canvas.picture == picture }) }
+
+fn Look.is_milled(look: Look, picture: u32) -> bool needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return false }
+    for mill in look.mills.view_linear() { if mill.sees(picture) || mill.paints(picture) || mill.art.any({ piece => piece.from == .Past(picture) }) { return true } }
+    false
+}
+
+fn Look.is_painted(look: Look, picture: u32) -> bool needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return false }
+    for mill in look.mills.view_linear() { if mill.paints(picture) { return true } }
+    false
+}
+
+fn Look.shows(look: Look, picture: u32) -> Use needs { aion.scene.Kernels } {
+    if look.is_milled(picture) { Use { stages: SAMPLED.stages.with(COMPUTING), ..SAMPLED } } else { SAMPLED }
+}
+
+fn Look.meets(look: Look, into: aion.scene.Into) -> Use needs { aion.scene.Kernels } { if into is .Picture(k) { look.shows(k) } else { SAMPLED } }
+
+fn Look.canvas(look: Look, picture: u32, make: Make) -> Make needs { aion.scene.Kernels } {
+    if look.is_painted(picture) { Make { usage: make.usage.with(aion.vk.ImageUsageFlags.STORAGE), ..make } } else { make }
+}
+
+fn Look.wear_mills(mut look: Look, made: [aion.vk.Pipeline]) needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return }
+    for i in 0..look.mills.len_linear() { look.mills[i].pipeline.raw = made[i] }
+}
+
+fn evened(at: u64) -> u64 { (at + EVEN - 1) / EVEN * EVEN }
+
+fn Look.is_primed(look: Look) -> bool needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return true }
+    for k in 0u32..look.plans.len().to_u32() {
+        if look.is_painted(k) && !look.leaf(k, look.late).seen { return false }
+    }
+    true
+}
+
+fn Look.prime(mut look: Look, mut gpu: Gpu, move work: Recording) -> Recording needs { Live } {
+    if !aion.scene.Kernels.are_kept() { return work }
+    for k in 0u32..look.plans.len().to_u32() {
+        if !look.is_painted(k) { continue }
+        for late in [false, true] { if !look.leaf(k, late).seen { work = look.empty(mut gpu, work, k, late) } }
+    }
+    work
+}
+
+fn Look.plan_launches(mut look: Look, frame: aion.scene.Frame) needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return }
+    look.launches.clear()
+    look.painted.clear()
+    for launch in frame.launches { for canvas in look.mills.view_linear()[launch.kernel.to_u64()].kernel.canvases.clone() { look.painted.push(canvas.picture) } }
+    let end: u64 = 0
+    for i in 0..look.passes.len() {
+        let start = end
+        while end < frame.launches.len() && look.mills.view_linear()[frame.launches[end].kernel.to_u64()].kernel.before.to_u64() == i { end += 1 }
+        look.launches.push(aion.scene.Span { start, count: end - start })
+    }
+}
+
+fn Look.unroll_canvases(mut look: Look, mut gpu: Gpu, screen: (u32, u32)) needs { Live } fails { aion.vk.Refused, Error } {
+    for k in 0u32..look.plans.len().to_u32() { if look.is_painted(k) { look.stretch(mut gpu, k, look.painted.contains(k), screen)? } }
+}
+
+fn Look.is_computed_from(look: Look, frame: aion.scene.Frame, picture: u32) -> bool needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return false }
+    for launch in frame.launches { if look.mills.view_linear()[launch.kernel.to_u64()].sees(picture) { return true } }
+    false
+}
+
+fn Look.lay_launches(mut look: Look, frame: aion.scene.Frame) needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return }
+    for launch in frame.launches {
+        let blocks = look.mills.view_linear()[launch.kernel.to_u64()].kernel.blocks.clone()
+        for k in 0..blocks.len() {
+            let first = frame.blocks[launch.blocks.start + k].to_u64()
+            look.berths[first].rows = std.num.max(look.berths[first].rows, blocks[k].rows.to_u64())
+        }
+    }
+}
+
+fn Look.widest_launched(look: Look, most: u64) -> u64 needs { aion.scene.Kernels } {
+    if !aion.scene.Kernels.are_kept() { return most }
+    let widest = most
+    for mill in look.mills.view_linear() { for block in mill.kernel.blocks { widest = std.num.max(widest, block.rows.to_u64() * ROW_BYTES) } }
+    widest
+}
+
+fn Look.table_mills(look: Look, mut gpu: Gpu, numbers: Mapped) needs { Live } {
+    if !aion.scene.Kernels.are_kept() { return }
+    for mill in look.mills.view_linear() {
+        for block in mill.kernel.blocks { gpu.bind_numbers(mill.table, block.slot, numbers, block.rows.to_u64() * ROW_BYTES) }
+    }
+}
+
+fn Look.stock_mills(look: Look, mut gpu: Gpu, store: Store) needs { Live } {
+    if !aion.scene.Kernels.are_kept() { return }
+    for mill in look.mills.view_linear() {
+        for list in mill.lists() {
+            let strip = look.laid.strips[list.stream.to_u64()]
+            gpu.bind_list(mill.table, list.slot, if strip.live { look.live.raw } else { store.buffer.raw }, strip.at, strip.bytes)
+        }
+    }
+}
+
+fn Look.hang_mills(look: Look, mut gpu: Gpu, images: Vec<Image>) needs { Live } {
+    if !aion.scene.Kernels.are_kept() { return }
+    for mill in look.mills.view_linear() {
+        for k in 0..mill.sides.len() {
+            for piece in mill.art { gpu.bind_image(mill.sides[k], piece.slot, piece.glass, look.shown(images, piece, 0, k == 1)) }
+            for canvas in mill.kernel.canvases { gpu.bind_canvas(mill.sides[k], canvas.slot, look.leaf(canvas.picture, k == 1).whole) }
+        }
+    }
+}
+
+fn Gpu.bind_canvas(mut gpu: Gpu, set: aion.vk.DescriptorSet, slot: u64, view: aion.vk.ImageView) needs { Live } {
+    gpu.stack.clear()
+    gpu.device.update_descriptor_sets([aion.vk.WriteDescriptorSet {
+        dst_set: set
+        dst_binding: slot.to_u32()
+        descriptor_count: 1
+        descriptor_type: aion.vk.DescriptorType.STORAGE_IMAGE
+        image_info: aion.vk.DescriptorImageInfo.place([aion.vk.DescriptorImageInfo { image_view: view, image_layout: CANVAS.layout }], mut gpu.stack)
+    }], [])
+}
+
+fn Look.is_met(look: Look, frame: aion.scene.Frame, at: u64, before: u64, picture: u32) -> bool {
+    for i in 0..before { if look.passes[i].into == .Picture(picture) || look.sees(i, picture) { return true } }
+    for launch in frame.launches[0..at] {
+        let mill = look.mills.view_linear()[launch.kernel.to_u64()]
+        if mill.sees(picture) || mill.paints(picture) { return true }
+    }
+    false
+}
+
+fn Look.is_laned(look: Look, stream: u32, before: u64) -> bool {
+    look.brushes.any({ brush => brush.pass < before && brush.lanes.contains(stream.to_u64()) })
+}
+
+fn Look.is_taken(look: Look, frame: aion.scene.Frame, at: u64, stream: u32) -> bool {
+    for launch in frame.launches[0..at] { if look.mills.view_linear()[launch.kernel.to_u64()].kernel.takes(stream) { return true } }
+    false
+}
+
+fn Look.launch(mut look: Look, work: Recording, frame: aion.scene.Frame, pass: u64, cold: bool) needs { Live } {
+    if !aion.scene.Kernels.are_kept() { return }
+    let run = look.launches[pass]
+    for at in run.start..run.start + run.count {
+        look.await(work, frame, at, pass, cold)
+        look.dispatch(work, frame, frame.launches[at])
+        look.settle(work, frame.launches[at].kernel.to_u64())
+    }
+}
+
+fn Look.await(look: Look, work: Recording, frame: aion.scene.Frame, at: u64, pass: u64, cold: bool) needs { Live } {
+    let mill = look.mills.view_linear()[frame.launches[at].kernel.to_u64()]
+    for canvas in mill.kernel.canvases {
+        let shown = look.shows(canvas.picture)
+        let stages = if cold || look.is_met(frame, at, pass, canvas.picture) { shown.stages } else { FRESH.stages }
+        work.barrier(look.leaf(canvas.picture, look.late).held.0, one(0), Use { stages, access: aion.vk.AccessFlags.NONE, ..shown }, CANVAS)
+    }
+    let stages = aion.vk.PipelineStageFlags {}
+    for list in mill.kernel.writes {
+        if look.is_laned(list.stream, pass) { stages = stages.with(aion.vk.PipelineStageFlags.VERTEX_INPUT) }
+        if look.is_taken(frame, at, list.stream) { stages = stages.with(COMPUTING) }
+    }
+    if stages.raw != 0 { work.raw.pipeline_barrier(stages, COMPUTING, aion.vk.DependencyFlags {}, [], [], []) }
+}
+
+fn Look.dispatch(look: Look, work: Recording, frame: aion.scene.Frame, launch: aion.scene.Launch) needs { Live } {
+    let mill = look.mills.view_linear()[launch.kernel.to_u64()]
+    let threads = match launch.grid {
+        .Of { wide, high } => (wide, high)
+        .Over(picture) => look.pictures.view_linear()[picture.to_u64()].size
+    }
+    let groups = mill.kernel.groups(threads)
+    let places = [look.berths[frame.blocks[launch.blocks.start + k].to_u64()].at.to_u32() for k in mill.blocks]
+    work.raw.bind_pipeline(COMPUTE, mill.pipeline.raw)
+    work.raw.bind_descriptor_sets(COMPUTE, mill.layout.raw, 0, [mill.sides[if look.late { mill.sides.len() - 1 } else { 0 }], mill.table], places)
+    work.raw.push_constants(mill.layout.raw, aion.vk.ShaderStageFlags.COMPUTE, 0, [threads.0, threads.1])
+    work.raw.dispatch(groups.0, groups.1, 1)
+}
+
+fn Look.settle(mut look: Look, work: Recording, at: u64) needs { Live } {
+    let (canvases, writes) = (look.mills.view_linear()[at].kernel.canvases.clone(), look.mills.view_linear()[at].kernel.writes.clone())
+    for canvas in canvases {
+        work.barrier(look.leaf(canvas.picture, look.late).held.0, one(0), CANVAS, look.shows(canvas.picture))
+        look.see(canvas.picture, look.late)
+    }
+    if writes.is_empty() { return }
+    let (stages, access) = (COMPUTING, REWRITTEN)
+    if writes.any({ list => look.is_laned(list.stream, look.passes.len()) }) {
+        stages = stages.with(aion.vk.PipelineStageFlags.VERTEX_INPUT)
+        access = access.with(aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ)
+    }
+    work.raw.pipeline_barrier(COMPUTING, stages, aion.vk.DependencyFlags {}, [aion.vk.MemoryBarrier { src_access_mask: CANVAS.access, dst_access_mask: access }], [], [])
+}
+
+fn Look.settle_sheets(look: Look, work: Recording) needs { Live } {
+    if !aion.scene.Kernels.are_kept() || look.mills.len_linear() == 0 { return }
+    work.raw.pipeline_barrier(SAMPLED.stages, COMPUTING, aion.vk.DependencyFlags {}, [aion.vk.MemoryBarrier { dst_access_mask: SAMPLED.access }], [], [])
+}
