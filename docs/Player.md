@@ -430,8 +430,8 @@ The player then holds one interface for each window or page. It hands over every
 
 ```blood
 impl aion.ui.Screen<Art, Order> for View {
-    fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
-        ui.at(.TopLeft) { mut ui => ui.panel() { mut ui => ui.text("${p.stars} / 14") } }
+    fn screen(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
+        ui.at(.TopLeft) { mut ui => ui.panel() { mut ui => ui.text("${view.title}, ${p.stars} / 14") } }
         ui.at(.BottomRight) { mut ui => ui.button("Swap", .Swap) }
         ui.window("Map", mut p.map) { mut ui => ui.picture(MAP) }
     }
@@ -440,7 +440,7 @@ impl aion.ui.Screen<Art, Order> for View {
 
 Each function of `Screen` has a default. A game that writes no `Screen` shows the words of the player below and none of its own. Nothing has to say so: `aionios build` looks for `aion.ui.Screen<` in the sources of the game.
 
-`Order` is the command type of the game, the same that its bindings push.
+`view.title` is the title that the catalog gives the scene. `Order` is the command type of the game, the same that its bindings push.
 
 - **A button is a command.** What it orders joins the tick of its time, in order with the keys and controllers. A take holds it and plays it again. An order given while play is paused ends the pause and joins the next tick.
 - **What only the screen shows stays out.** An open window, a switch such as `mut p.shake`, the focus and a pause leave no byte in a take. Two runs with the same commands give the same take, whatever menus the player opened.
