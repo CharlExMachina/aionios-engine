@@ -19,6 +19,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
+| `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Blocks and pictures carry the name of the shader's parameter too, so [a mistake](#when-a-look-does-not-fit) is named by it. List the lanes in the order of the parameters, which is the attribute order of Vulkan.
@@ -188,6 +189,18 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
 - The time of a pass is listed only for frames that drew it.
+
+## A picture with a past
+
+[TAA](Game.md#taa) joins the picture of a frame with the ones before it. A look offers it with `joined`, a `Route` of `pictures`, `passes` and `paints` that takes the place of the look's own while the player joins pictures. The rest of the look stays: its sheets, streams, nets and clips.
+
+- A picture with `past: true` is two pictures that take turns. A pass draws into one, and a paint reads the other, which the frame before drew, as `.Past(picture)`. `.Picture(picture)` is the one of this frame, once its pass is done. It has no smaller copies and holds no depths, and its pass does not `keep`.
+- Both are empty at the start and after a new size. Keep a count in the fourth lane: 0 says that nothing was joined yet.
+- `Viewport.joins` tells the scene that this route is drawn, so its frame names the paints of the route.
+- The paints of both have the same number where they are the same, so one frame function can serve both.
+- Stills, movies and [every other picture that is not drawn for a player](Capture.md) take the look's own passes.
+
+[The standard look](World.md#joined-pictures) is the example.
 
 ## Rules for the shaders
 

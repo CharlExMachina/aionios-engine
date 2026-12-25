@@ -44,6 +44,7 @@ A picture is one command buffer, and few calls lead to it:
 - The numbers of all paints lie side by side in one list. [stroke.blood](../pkg/web/stroke.blood) puts them there, and a draw says where its own begin.
 - [kit.blood](../pkg/web/kit.blood) keeps the bind groups. A picture that repeats makes none. New ones are made when a list has outgrown its buffer or the window has another size.
 - [desk.blood](../pkg/web/desk.blood) compares the draws of a pass with those of the picture before. When they are the same, it records them as a render bundle, and from then on the pass is one call. The numbers may change all the same, because the bundle only knows where they lie.
+- With [TAA](World.md#joined-pictures) two pictures take turns. Each has bind groups and bundles of its own, so nothing is made anew from one picture to the next. Any other way keeps one set.
 
 A picture that is drawn smaller than it is takes its color from smaller copies of itself. [levels.blood](../pkg/web/levels.blood) draws them with the shader that the Mac uses, once before the first frame that needs them, so a far surface has the same color on both. For the picture of a form with [holes](Look.md#holes) a second pass goes from the smallest copy to the largest and gives each see-through texel the color of the copy below. Its shaders are compiled only for a scene that has such a form.
 
@@ -90,7 +91,7 @@ A choice works at once: the page loads the scene again, and the game plays on fr
 
 ## Antialiasing
 
-The settings window has `Antialiasing` below the picture quality: Automatic, Off, FXAA and MSAA 4x. WebGPU offers one and four samples and nothing between or above, so a game that asks for two or for eight gets four. The line below names what is drawn. Automatic is [what the game asks for](Game.md#smooth-edges), and Off at the picture quality Low. The line below says what it means here and why. A choice of the player counts at every picture quality.
+The settings window has `Antialiasing` below the picture quality: Automatic, Off, FXAA, [TAA](Game.md#taa) in a scene that can join its last pictures, and MSAA 4x. WebGPU offers one and four samples and nothing between or above, so a game that asks for two or for eight gets four. Automatic is [what the game asks for](Game.md#smooth-edges), and Off at the picture quality Low. The line below names what is drawn and says why. A choice of the player counts at every picture quality.
 
 It works as the picture quality does, except that a choice that draws the same picture loads nothing. The browser keeps it once a picture with it was drawn. F7 stays with the browser, because Firefox moves through text with it. When the graphics have no memory for the picture, the page takes [the next lighter way](Present.md#antialiasing), and the line below the choice says so. The choice is hidden in a game with `wish(.SmoothEdges, .Off)`.
 
