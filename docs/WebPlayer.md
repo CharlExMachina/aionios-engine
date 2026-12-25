@@ -16,10 +16,11 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 
 ### The shaders that a page holds
 
-A shipped page holds the shaders that its game can draw with, and no others. A game says nothing for it. The build finds out from two things:
+A shipped page holds the shaders that its game can draw with, and no others. A game says nothing for it. The build finds out from three things:
 
-- **What the scenes show.** [The program that compares a look with its shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes, its movers and whether it shows the interface. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
+- **What the scenes show.** [The program that compares a look with its shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
 - **What the game's code writes.** No scene shows whether a game will light a lamp later. Such a paint names the words that wake it with `wakes`, as the lamplight of [aion.world](World.md) does with `lamp`, which stands for `World.lamp`. The build looks for the word after a dot, as in `world.lamp(at, color, reach)` or `world.blur = 0.5`, in every source of the packages that the game reaches and that are not the engine's. Blood reaches a field or a method only through a dot and its name, and it has no reflection and no macros, so no struct, closure, trait or helper can hide the word. Spaces, line ends and comments between the two and a name written as `r#lamp` count too. When no source has one of its words, the shaders of the paint stay out. A word in a comment, a word that is only read or the same word of another type counts as well, which costs less than 1 KB and never a picture.
+- **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
 
 What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. The page makes no pipeline for a paint that it does not hold. A page made with `--dev` holds every shader, because its game changes all the time.
 
