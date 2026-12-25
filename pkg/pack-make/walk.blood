@@ -1,0 +1,141 @@
+namespace aion.pack.make
+
+const STRAY: f64 = 0.0014
+const DENSE: f64 = 1.001 / 24.0
+const SHORTEST: f64 = 0.001
+const MOST_MOTION: u64 = 1 << 27
+
+@derive(Copy)
+struct Room { low: [f64; 3], high: [f64; 3] }
+
+const NOWHERE: Room = Room { low: [std.f64.MAX; 3], high: [std.f64.MIN; 3] }
+
+fn Room.take(mut r: Room, at: [f64; 3]) {
+    for k in 0u64..3 {
+        r.low[k] = r.low[k].min(at[k])
+        r.high[k] = r.high[k].max(at[k])
+    }
+}
+
+fn Room.wide(r: Room) -> f64 { (r.high[0] - r.low[0]).max(r.high[1] - r.low[1]).max(r.high[2] - r.low[2]).max(0.0) }
+
+fn Room.corners(r: Room, by: aion.gltf.Matrix) -> [[f64; 3]; 8] {
+    let all: [[f64; 3]; 8] = [[0.0; 3]; 8]
+    for i in 0u64..8 {
+        for row in 0u64..3 {
+            all[i][row] = by.rows[row][3]
+            for k in 0u64..3 { all[i][row] += by.rows[row][k] * (if i >> k & 1 == 0 { r.low[k] } else { r.high[k] }) }
+        }
+    }
+    all
+}
+
+struct Crew { joints: Vec<Joint>, rooms: Vec<Room>, moved: Vec<bool>, long: f64, bodies: Vec<u64>, ways: Vec<Room> }
+
+fn Crew.of(t: Troupe) -> Crew {
+    let bodies = [t.joints[..j].find_index({ joint => joint.skin != RIGID && joint.skin == t.joints[j].skin }) ?? j for j in 0..t.joints.len()]
+    Crew { joints: t.joints.clone(), rooms: Vec.filled(t.joints.len(), NOWHERE), moved: t.moved.clone(), long: 0.0, bodies, ways: Vec.filled(t.joints.len(), NOWHERE) }
+}
+
+fn Stage.crews(s: Stage, file: aion.gltf.Model) -> Vec<Crew> {
+    let crews = [Crew.of(troupe) for troupe in s.troupes]
+    for puppet in s.puppets {
+        for v in 0..puppet.vertices.len() {
+            let (at, bond) = (puppet.vertices[v].position, puppet.influences[v])
+            for i in 0u64..4 { if bond.weights[i] > 0.0 { crews[puppet.troupe].rooms[bond.joints[i].to_u64()].take([at[0].to_f64(), at[1].to_f64(), at[2].to_f64()]) } }
+        }
+    }
+    for crew in mut crews { crew.measure(s.rest) }
+    for k in 0..file.motions.len() {
+        for key in file.keys(k) {
+            let places = file.pose(.Some((k, moment(key.seconds))))
+            for crew in mut crews { if crew.moved[k] { crew.measure(places) } }
+        }
+    }
+    crews
+}
+
+fn Crew.measure(mut c: Crew, places: Vec<aion.gltf.Matrix>) {
+    let whole = NOWHERE
+    for j in 0..c.joints.len() {
+        for corner in c.rooms[j].corners(places[c.joints[j].node].of(c.joints[j].after)) {
+            whole.take(corner)
+            c.ways[c.bodies[j]].take(corner)
+        }
+    }
+    c.long = c.long.max(whole.wide())
+}
+
+fn Crew.reach(c: Crew, joint: u64) -> f64 { c.long.min(c.ways[c.bodies[joint]].wide()) }
+
+fn Crew.gap(c: Crew, first: Vec<aion.gltf.Matrix>, last: Vec<aion.gltf.Matrix>, share: f64, own: Vec<aion.gltf.Matrix>) -> f64 {
+    let most: f64 = 0.0
+    for j in 0..c.joints.len() {
+        let (node, long, off) = (c.joints[j].node, c.reach(j), aion.gltf.STILL)
+        if long == 0.0 { continue }
+        for r in 0u64..3 { for i in 0u64..4 { off.rows[r][i] = first[node].rows[r][i] * (1.0 - share) + last[node].rows[r][i] * share - own[node].rows[r][i] } }
+        for corner in c.rooms[j].corners(off.of(c.joints[j].after)) { most = most.max((corner[0] * corner[0] + corner[1] * corner[1] + corner[2] * corner[2]) / (long * long)) }
+    }
+    most.sqrt()
+}
+
+fn moment(seconds: f64) -> aion.gltf.Moment { aion.gltf.Moment { seconds, early: false } }
+
+fn quarters(from: f64, to: f64) -> Vec<f64> { [from + (to - from) * k.to_f64() * 0.25 for k in 1u64..4] }
+
+fn strays(file: aion.gltf.Model, motion: u64, crews: Vec<Crew>, from: f64, to: f64, times: Vec<f64>) -> f64 {
+    let (first, last) = (file.pose(.Some((motion, moment(from)))), file.pose(.Some((motion, aion.gltf.Moment { seconds: to, early: true }))))
+    let most: f64 = 0.0
+    for time in times {
+        let own = file.pose(.Some((motion, moment(time))))
+        for crew in crews { if crew.moved[motion] { most = most.max(crew.gap(first, last, (time - from) / (to - from), own)) } }
+    }
+    most
+}
+
+fn endless() -> aion.scene.Error { aion.scene.Error { reason: "Its motions take more than ${MOST_MOTION >> 20} MB. Export fewer or shorter ones" } }
+
+fn step(mut walk: Vec<aion.gltf.Moment>, next: aion.gltf.Moment, most: u64) fails { aion.scene.Error } {
+    if walk.len() >= most { fail endless() }
+    walk.push(next)
+}
+
+fn walked(file: aion.gltf.Model, motion: u64, crews: Vec<Crew>, most: u64) -> Vec<aion.gltf.Moment> fails { aion.scene.Error } {
+    let (keys, walk, i): (Vec<aion.gltf.Key>, Vec<aion.gltf.Moment>, u64) = (file.keys(motion), [moment(0.0)], 0)
+    while i + 1 < keys.len() {
+        let (from, next) = (keys[i].seconds, i + 1)
+        while next + 1 < keys.len() && !keys[next].jumps && keys[next + 1].seconds - from <= DENSE {
+            let times = quarters(from, keys[next + 1].seconds)
+            for key in keys[i + 1..next + 1] { times.push(key.seconds) }
+            if strays(file, motion, crews, from, keys[next + 1].seconds, times) > STRAY { break }
+            next += 1
+        }
+        while from < keys[next].seconds {
+            let to = keys[next].seconds
+            let off = strays(file, motion, crews, from, to, quarters(from, to))
+            while off > STRAY && to - from > SHORTEST {
+                to = from + (to - from) * ((STRAY / off).sqrt() * 0.97).clamp(0.3, 0.95)
+                off = strays(file, motion, crews, from, to, quarters(from, to))
+            }
+            if to == keys[next].seconds && keys[next].jumps { step(mut walk, aion.gltf.Moment { seconds: to, early: true }, most)? }
+            step(mut walk, moment(to), most)?
+            from = to
+        }
+        i = next
+    }
+    walk
+}
+
+fn walks(file: aion.gltf.Model, crews: Vec<Crew>) -> Vec<Vec<aion.gltf.Moment>> fails { aion.scene.Error } {
+    let (all, left): (Vec<Vec<aion.gltf.Moment>>, u64) = ([], MOST_MOTION / aion.pack.BONE)
+    for k in 0..file.motions.len() {
+        let (moving, still) = (0u64, 0u64)
+        for crew in crews { if crew.moved[k] { moving += crew.joints.len() } else { still += crew.joints.len() * 2 } }
+        if still > left { fail endless() }
+        left -= still
+        let walk = walked(file, k, crews, if moving == 0 { std.u64.MAX } else { left / moving })?
+        left -= walk.len() * moving
+        all.push(walk)
+    }
+    all
+}
