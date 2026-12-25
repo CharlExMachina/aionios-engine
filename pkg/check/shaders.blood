@@ -1,0 +1,131 @@
+namespace aion.check
+
+priv const SHELF: str = "aion.shaders"
+priv const SUITE: str = "aion.world"
+priv const SHADERS: str = "shaders"
+priv const DEEPEST: u64 = 32
+
+@derive(Eq, Ord)
+priv struct Refused { path: str, line: u32, message: str, tongue: aion.shade.Tongue }
+
+priv struct Asked { want: aion.shade.Want, tongue: aion.shade.Tongue, pair: Option<u64> }
+
+priv fn called(tongue: aion.shade.Tongue) -> str {
+    match tongue {
+        .Metal => "Metal"
+        .Wgsl => "WebGPU"
+        .Spirv => "Vulkan"
+    }
+}
+
+priv fn is_loose_shader(c: Code, path: str, k: u64) -> bool {
+    if !c.ident(k, "fn") || !c.kind(k + 1, .Ident) || in_shaders(path) { return false }
+    ["_vertex", "_fragment"].any({ stage => c.spelling(k + 1).ends_with(stage) })
+}
+
+priv fn in_shaders(path: str) -> bool { base_name(std.path.parent(path) ?? "").eq(SHADERS) }
+
+priv fn named_folders(files: Files) -> Vec<str> {
+    let out: Vec<str> = []
+    for file in files.files {
+        if !(file.kind is .Blood) || !in_shaders(file.path) { continue }
+        let folder = std.path.parent(file.path) ?? continue
+        if !out.contains(folder) { out.push(folder) }
+    }
+    out
+}
+
+priv fn listed_folders(project: std.json.Value) -> Vec<str> {
+    let at = project.clone()
+    for key in ["modules", "game", "look", SHADERS] { at = at.get(key) ?? return [] }
+    let out: Vec<str> = []
+    if at is .List { items } { for k in 0..items.len() { if items[k] is .Str { value } { out.push(value.clone()) } } }
+    out
+}
+
+priv fn asked_folders(files: Files) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    if !files.files.any({ file => file.path == PROJECT_FILE }) { return [] }
+    try { listed_folders(std.json.decode_value_bytes(std.sys.Fs.read("${files.root}/$PROJECT_FILE")?, DEEPEST)?) } catch {
+        std.sys.IoError { kind, .. } => fail .Io { path: PROJECT_FILE.clone(), kind }
+        _ => fail .Project
+    }
+}
+
+priv fn pinned_folder(files: Files, package: str) -> str needs { std.sys.Process } fails { Error } {
+    let command = std.sys.command("blood")
+    command.args = aion.bake.asked(package)
+    command.cwd = files.root.clone()
+    try { aion.bake.told(std.sys.Process.run(command)?.stdout)? } catch {
+        std.sys.Nonzero { output } => fail .Unfetched { package: package.clone(), said: output.stderr.trim_end() }
+        std.sys.IoError { kind, .. } => fail .Unfetched { package: package.clone(), said: "blood does not start, $kind" }
+        std.NotFound { .. } | std.json.Bad { .. } => fail .Unfetched { package: package.clone(), said: "blood names no folder for it" }
+    }
+}
+
+priv fn borrowed_folders(files: Files) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let lock = "${files.root}/$LOCK_FILE"
+    let text = std.sys.Fs.read(lock) catch { e => fail io(lock, e) }
+    let out = [pinned_folder(files, SHELF)?]
+    if holds(text, "\"$SUITE\"") { out.push("${pinned_folder(files, SUITE)?}/$SHADERS") }
+    out
+}
+
+priv fn asked(t: aion.shade.Tree, space: str, tongue: aion.shade.Tongue) -> Vec<Asked> fails { aion.shade.Error } {
+    let pair = ONE_SIDED.find_index({ side => side.0 == space && side.1 == tongue })
+    [Asked { want: want.clone(), tongue, pair } for want in t.wants([space.clone()], tongue)?]
+}
+
+priv fn conclude_shaders(world: World, mut out: Vec<Finding>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    let own = named_folders(world.files)
+    if world.repo is .Game { for folder in asked_folders(world.files)? { if !own.contains(folder) { own.push(folder.clone()) } } }
+    if own.is_empty() { return }
+    let looks = ["${world.files.root}/$folder" for folder in own]
+    let folders = if world.repo is .Engine { [] } else { borrowed_folders(world.files)? }
+    for look in looks {
+        if !(std.sys.Fs.exists(look) catch { e => fail io(look, e) }) { fail .Io { path: look.clone(), kind: .NotFound } }
+        folders.push(look.clone())
+    }
+    let refused: Vec<Refused> = []
+    try {
+        let tree = aion.bake.read(folders)?
+        let sides: Vec<(str, aion.shade.Tongue)> = []
+        for space in tree.spaces(looks) { for tongue in aion.shade.TONGUES { sides.push((space.clone(), tongue)) } }
+        let all: Vec<Asked> = []
+        let found = std.tasks.par_map_dynamic(sides, 1) { side => try asked(tree, side.0, side.1) }
+        for each in move found { all.append_move(each?) }
+        let told = std.tasks.par_map_dynamic(all, 1) { each => (try tree.translates(each.want)).err() }
+        let needed = Vec.filled(ONE_SIDED.len(), false)
+        for k in 0..all.len() {
+            let .Some(e) = told[k] else { continue }
+            if all[k].pair is .Some(pair) { needed[pair] = true } else { refused.push(refusal_of(world, e, all[k].tongue)) }
+        }
+        if world.repo is .Engine {
+            for pair in 0..needed.len() { if !needed[pair] { out.push(Finding { breach: .StaleSide, path: POLICY.clone(), line: 0, told: " (${ONE_SIDED[pair].0}, ${called(ONE_SIDED[pair].1)})" }) } }
+        }
+    } catch {
+        aion.shade.Error { path, line, column, message } => {
+            for tongue in aion.shade.TONGUES { refused.push(refusal_of(world, aion.shade.Error { path: path.clone(), line, column, message: message.clone() }, tongue)) }
+        }
+        std.sys.IoError { kind, .. } => fail .Io { path: SHADERS.clone(), kind }
+        std.Malformed { .. } => fail .Encoding { path: SHADERS.clone() }
+    }
+    conclude_refused(refused, mut out)
+}
+
+priv fn refusal_of(world: World, e: aion.shade.Error, tongue: aion.shade.Tongue) -> Refused {
+    Refused { path: std.text.strip_prefix(e.path, "${world.files.root}/") ?? e.path.clone(), line: e.line.to_u32(), message: e.message.clone(), tongue }
+}
+
+priv fn conclude_refused(move refused: Vec<Refused>, mut out: Vec<Finding>) {
+    refused.sort()
+    refused.dedup()
+    let from: u64 = 0
+    while from < refused.len() {
+        let first = refused[from]
+        let to = from + 1
+        while to < refused.len() && refused[to].path == first.path && refused[to].line == first.line && refused[to].message == first.message { to += 1 }
+        let tongues = [called(refused[k].tongue) for k in from..to]
+        out.push(Finding { breach: .Untranslated, path: first.path.clone(), line: first.line, told: " for ${std.text.join(tongues, ", ")}: ${first.message}" })
+        from = to
+    }
+}
