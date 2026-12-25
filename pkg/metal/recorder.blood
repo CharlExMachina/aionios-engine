@@ -1,26 +1,51 @@
 namespace aion.metal
 
+@derive(Copy) pub struct Report {}
+
+const BELL: u64 = 0
+const FAULT: u64 = 1
+const ENDED: u64 = 2
+const DUE: u64 = 3
+
+const ORDERED: i32 = 5
+
 struct Recorder {
     commands: aion.objc.Ref<MTL4CommandBuffer>
+    scene: aion.objc.Ref<MTL4CommandBuffer>
+    has_scene: bool
     allocator: aion.objc.Ref<MTL4CommandAllocator>
     options: aion.objc.Ref<MTL4CommitOptions>
     vertex: aion.objc.Ref<MTL4ArgumentTable>
     fragment: aion.objc.Ref<MTL4ArgumentTable>
-    bell: aion.objc.Ref<DispatchObject>
+    report: aion.objc.Ref<Report>
     call: aion.objc.Block
+    scene_report: aion.objc.Ref<Report>
+    scene_call: aion.objc.Block
 }
 
 const AT_ONCE: u64 = 0
 const FOREVER: u64 = 18446744073709551615
 
 @c_fn("aion_metal_finished")
-pub fn finished(
-    work: aion.objc.Block,
-    feedback: aion.objc.Ref<MTL4CommitFeedback>,
-) needs { Mtl } {
-    let bell = work.owner<DispatchObject>()
-    if Mtl.error(feedback) is .Some(error) { Mtl.answer(bell, .Some(Mtl.keep(error))) }
-    let _ = Mtl.signal(bell)
+pub fn finished(work: aion.objc.Block, feedback: aion.objc.Ref<MTL4CommitFeedback>) needs { Mtl } {
+    let report = Mtl.cells(work.owner<aion.objc.Object>())
+    if Mtl.error(feedback) is .Some(error) { Mtl.leave(report.at(FAULT), Mtl.retain(error.any()), ORDERED) }
+    let ended = (Mtl.end_time(feedback) * 1000000000.0).round().to_u64()
+    Mtl.store(report.at(ENDED), ended, ORDERED)
+    let _ = Mtl.signal(Mtl.bell(report.at(BELL), ORDERED))
+    if is_late(ended, Mtl.load(report.at(DUE), ORDERED)) { Mtl.send(Mtl.main_queue(), .None, Mtl.nothing()) }
+}
+
+fn is_late(ended: u64, due: u64) -> bool { due != 0 && ended >= due }
+
+fn new_report() -> aion.objc.Ref<Report> needs { Live } {
+    let report = aion.objc.Class.define(c"AionCommitReport", 0, []).instance<Report>(4)
+    report.borrow().cell(BELL).put(Mtl.new_semaphore(0))
+    report.keep()
+}
+
+fn call(report: aion.objc.Ref<Report>) -> aion.objc.Block needs { Live } {
+    aion.objc.Block.on(report, aion.objc.Imp.of(Mtl.finished_imp()))
 }
 
 fn Recorder.new(device: aion.objc.Ref<MTLDevice>) -> Recorder needs { Live } fails { Error } {
@@ -28,23 +53,29 @@ fn Recorder.new(device: aion.objc.Ref<MTLDevice>) -> Recorder needs { Live } fai
     errdefer allocator.release()
     let .Some(commands) = Mtl.new_commands(device) else { fail Error { text: "Metal refused a command buffer" } }
     errdefer commands.release()
+    let .Some(scene) = Mtl.new_commands(device) else { fail Error { text: "Metal refused a command buffer" } }
+    errdefer scene.release()
     let vertex = table(device)?
     errdefer vertex.release()
     let fragment = table(device)?
-    let bell = Mtl.new_semaphore(0)
+    let (report, scene_report) = (new_report(), new_report())
     Recorder {
-        call: aion.objc.Block.on(bell.borrow(), aion.objc.Imp.of(Mtl.finished_imp()))
+        report
+        call: call(report)
+        scene_report
+        scene_call: call(scene_report)
+        scene: scene.keep()
+        has_scene: false
         options: Mtl.new_commit_options(Mtl.commit_options_class()).keep()
         commands: commands.keep()
         allocator: allocator.keep()
         vertex: vertex.keep()
         fragment: fragment.keep()
-        bell: bell.keep()
     }
 }
 
 fn table(device: aion.objc.Ref<MTLDevice>) -> aion.objc.Retained<MTL4ArgumentTable> needs { Live } fails { Error } {
-    let descriptor = Foundry.new_descriptor(Mtl.table_class())
+    let descriptor = Mtl.new_descriptor(Mtl.table_class())
     defer descriptor.release()
     let d = descriptor.borrow()
     Mtl.set_table_buffers(d, SLOTS)
@@ -61,8 +92,12 @@ fn Recorder.release(move recorder: Recorder) needs { Live } {
     let _ = recorder.fault()
     for object in [
         recorder.commands.any(), recorder.allocator.any(), recorder.options.any(), recorder.vertex.any()
-        recorder.fragment.any(), recorder.bell.any(),
+        recorder.fragment.any(), recorder.scene.any()
     ] { Mtl.release(object) }
+    for report in [recorder.report, recorder.scene_report] {
+        if move report.cell(BELL).pick<DispatchObject>() is .Some(bell) { bell.release() }
+        Mtl.release(report.any())
+    }
 }
 
 fn Recorder.begin(recorder: Recorder) needs { Live } {
@@ -70,21 +105,54 @@ fn Recorder.begin(recorder: Recorder) needs { Live } {
     Mtl.begin(recorder.commands, recorder.allocator)
 }
 
-fn Recorder.commit(recorder: Recorder, queue: aion.objc.Ref<MTL4CommandQueue>) needs { Live } {
+fn Recorder.split(mut recorder: Recorder) needs { Live } {
     Mtl.end(recorder.commands)
+    recorder.scene = std.mem.replace(mut recorder.commands, recorder.scene)
+    Mtl.begin(recorder.commands, recorder.allocator)
+}
+
+fn Recorder.commit(
+    mut recorder: Recorder,
+    queue: aion.objc.Ref<MTL4CommandQueue>,
+    shown: Option<aion.objc.Ref<CAMetalDrawable>>,
+) needs { Live } {
+    Mtl.end(recorder.commands)
+    if shown is .Some(drawable) {
+        recorder.has_scene = true
+        Mtl.on_finished(recorder.options, recorder.scene_call)
+        Mtl.commit(queue, [recorder.scene], 1, recorder.options)
+        Mtl.await_drawable(queue, drawable)
+    }
     Mtl.on_finished(recorder.options, recorder.call)
     Mtl.commit(queue, [recorder.commands], 1, recorder.options)
 }
 
-fn Recorder.is_done(recorder: Recorder) -> bool needs { Live } { Mtl.wait(recorder.bell, AT_ONCE) == 0 }
+fn Recorder.is_done(recorder: Recorder) -> bool needs { Live } { waited(recorder.report, AT_ONCE) }
 
-fn Recorder.wait(recorder: Recorder) needs { Live } { let _ = Mtl.wait(recorder.bell, FOREVER) }
+fn Recorder.wait(recorder: Recorder) needs { Live } { let _ = waited(recorder.report, FOREVER) }
 
-fn Recorder.fault(recorder: Recorder) -> Option<str> needs { Live } { refusal(recorder.bell) }
+fn waited(report: aion.objc.Ref<Report>, until: u64) -> bool needs { Live } {
+    if report.cell(BELL).peek<DispatchObject>() is .Some(bell) { Mtl.wait(bell, until) == 0 } else { true }
+}
 
-fn refusal(bell: aion.objc.Ref<DispatchObject>) -> Option<str> needs { Live } {
-    let .Some(error) = Mtl.answered(bell) else { return .None }
-    Mtl.answer(bell, .None)
-    defer Mtl.release(error.any())
-    .Some(aion.objc.pooled() { reason(.Some(error)) })
+fn Recorder.expect(recorder: Recorder, due: u64) needs { Live } { recorder.report.cell(DUE).set(due) }
+
+fn Recorder.was_late(recorder: Recorder) -> Option<bool> needs { Live } {
+    let due = recorder.report.cell(DUE).swap(0)
+    if due == 0 { .None } else { .Some(is_late(recorder.report.cell(ENDED).get(), due)) }
+}
+
+fn Recorder.fault(mut recorder: Recorder) -> Option<str> needs { Live } {
+    let last = said(recorder.report)
+    if !recorder.has_scene { return last }
+    recorder.has_scene = false
+    let _ = waited(recorder.scene_report, FOREVER)
+    let scene = said(recorder.scene_report)
+    if scene.is_some() { scene } else { last }
+}
+
+fn said(report: aion.objc.Ref<Report>) -> Option<str> needs { Live } {
+    let .Some(error) = report.cell(FAULT).pick<NSError>() else { return .None }
+    defer error.release()
+    .Some(aion.objc.pooled() { reason(.Some(error.borrow())) })
 }
