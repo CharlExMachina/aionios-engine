@@ -35,7 +35,7 @@ fn free_memory(mut x: Self) { x.stock.free_memory() }
 
 The graphics card holds its own copy of every shape and picture. Without the line the game keeps a second one that it hardly ever needs. With it that copy goes [once the first picture is on the screen](Player.md#what-a-game-provides). In a scene with 10 MB of shapes the game then takes 69 MiB instead of 77, and every picture comes as fast as before. For the game itself nothing changes: `stock.world()` works as before, and a stock takes no new forms after `Stock.new` with or without the line.
 
-A [large scene](#large-scenes) can use it as well. The world measures every form before the shapes go, and those measures are all it asks for when it decides what a picture can leave out. The thinner versions and the parts of a large form are cut from a copy that the window makes when it loads the art and drops when they are done, so they join in later as before. [Districts](#districts-that-stand-still) need the places of their models and no shapes, so they can come at any time.
+A [large scene](#large-scenes) can use it as well. The world measures every form before the shapes go, and those measures are all it asks for when it decides what a picture can leave out. The thinner versions and the parts of a large form are cut from a copy that the window makes when it loads the art and drops when they are done, so they join in later as before.
 
 The price comes when the card needs the shapes once more, for another scene, for other [edges](Game.md#smooth-edges) or after it was lost. The game's `stage` then runs again, so it must be able to run more than once. In that scene the change to another one takes 18 ms instead of 9, and from then on the game takes 5 MiB less and not 8. Leave the line out in a game that changes scenes in the middle of play. All these numbers are from Linux. On macOS the game can use the freed memory again, but the system keeps counting it, so the game looks as large as before. In a browser the line does nothing.
 
@@ -144,8 +144,9 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
-| `stand(district)` | [A district that stands still](#districts-that-stand-still). Say it in every picture, like `draw` | None |
-| `let_go(district)` | Gives [a district](#districts-that-stand-still) and its memory back. Said once | Districts stay |
+| `keep([(form, places)])` | Gives a `District` of models that never move. The chip holds their places, which pays from about ten thousand models on. Said once, for forms with `kept: true` | None |
+| `stand(district)` | The district is in the picture. `stand_without(district, [12, 340])` leaves out models, counted through the places that `keep` got. Say it in every picture, like `draw` | It is not in the picture |
+| `let_go(district)` | Gives a district and its memory back. Said once | Districts stay |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). They [cast shadows](#shadows-of-lamps) when the stock says so | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
@@ -354,9 +355,7 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. Behind them the maps of what stands have 4,096 by 4,096 cells, 10.4 and 24.4 cm wide. The third map of what moves has a quarter as many to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
-A model that appears stands at once. It is cast on top of what the maps hold and gives [shade in corners](#known-limits) in its first picture. So a game may leave out what is far away or behind the camera: the world knows the models that stay by their places, wherever they are in the list. One case waits. When another model of the same form moved within the last 60 pictures, as with bullets or a crowd that walks, the new one counts as moving too until it has stood still for 60 pictures. Until then it is cast in every picture and gives no shade in corners.
-
-Each point of the picture reads the smallest map that reaches it. What lies beyond the farthest map gets the full light of the sun, and nothing there casts a shadow. A map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.9 ms on the Radeon and the later ones 1.8 ms. With 90,000 models around the camera it takes 12.6 ms, so one picture is missed, or less when they [are kept](#districts-that-stand-still). A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
+Each point of the picture reads the smallest map that reaches it. What lies beyond the farthest map gets the full light of the sun, and nothing there casts a shadow. A map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.9 ms on the Radeon and the later ones 1.8 ms. With 90,000 models around the camera it takes 12.6 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.60 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
@@ -442,43 +441,6 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 The world does not ask the card which other models are hidden, because little would come of it. Two scenes made by artists show how much at 2560 by 1440 on [the Linux computer](Vulkan.md#measurement): a street of 2.8 million triangles and a hall of 262,000, in five views each. Of the triangles in view, 22 to 58 % in the street and 5 to 78 % in the hall belong to models that no sample of the picture shows. A picture without these models, and without any work to find them, takes the card 4 to 23 % less time in the street, 17 % in the view in the middle, and 0 to 6 % less in the hall. The forms come [nearest first](#what-it-costs), so a hidden model costs its corners and hardly any light. Finding the hidden ones takes time too. In the town, boxes drawn in their place would save 8 % of the card's time in a street and 11 % from above, and cost 2 to 3 % wherever nothing is hidden.
 
-### Districts that stand still
-
-A model that a game draws is copied and compared in every picture, also when it never moves. That is nothing for a few thousand models. A city of a hundred thousand is better kept: the world takes the places once, the chip holds on to them, and a picture only names the ones in view.
-
-```blood
-let form = house()
-form.kept = true
-```
-
-```blood
-let quarter = world.keep([(HOUSE, houses), (TREE, trees)])
-world.stand(quarter)
-```
-
-`keep` is said once and gives a `District`. `stand` is said in every picture in which the district is there. A kept model looks like a drawn one: it gets the light, the lamps, the thinner versions and its form's own `shader`, casts the same shadow and hides what stands behind it. The world draws it in the same order too, [nearest first](#what-it-costs) wherever that spares the chip some light.
-
-- `stand_without(quarter, [12, 340])` leaves models out, for a tree that was felled or a house that the game now draws itself. The numbers count through the lists that `keep` got, one list after the other, and `quarter.count` is how many there are.
-- A form with `kept` can also be drawn, posed models and drawn ones share the picture with kept ones, and a district may come at any time. A form with joints, with `live` or with a `mover` cannot be kept.
-- Make a district as large as a block of a city, a few hundred to ten thousand models that stand together. The world asks first whether a district is in view, then a block of 64 models, and only at the edge each model.
-- `keep` takes 0.15 ms for 9,000 models, and the picture in which they first stand takes 0.4 ms more. A game that opens a large world while it is played brings one district a picture.
-- A district stands from its first picture, with its shadow and its [shade in corners](#known-limits), and one that comes back does too.
-- `let_go(quarter)` gives a district back, for a game that streams a large world. The district is not in the next picture any more, and after that picture its places are out of the memory and its handle is refused. One district of 9,000 models that goes and one that comes take 0.17 ms, and the next picture takes 0.35 ms more. The graphics chip keeps the places together in a few pieces of memory. A piece of which less than half is still in use is given back, and so is one with more than four times the room of all that stands. What stands in it moves to another. So a game that brings and lets go for hours takes no more than one that did it for a minute: at most about four times what stands, at 32 bytes a model. A city that a player leaves for an empty field is out of the memory one picture after its last district is let go.
-
-It is worth it from about ten thousand models. This is the time of the processor for a picture of the harbour town below with 1,000 moving models, on the Linux computer, with what the game itself does to draw them. The picture is the same, and the graphics chip takes up to 2 % longer for it.
-
-| Standing models | Street, drawn | Street, kept | From above, drawn | From above, kept |
-| --- | --- | --- | --- | --- |
-| 9,000 | 0.06 ms | 0.05 ms | 0.06 ms | 0.05 ms |
-| 90,000 | 0.20 ms | 0.11 ms | 0.26 ms | 0.11 ms |
-| 1,000,000 | 3.6 ms | 0.38 ms | 4.6 ms | 0.31 ms |
-
-## More than one world
-
-A game can have several worlds from one stock, such as one for the town and one for a menu, or a new one for each level. `show` fills the whole picture, so the world that says it last is the one that is seen. A split screen or a map in a corner cannot come from a second world.
-
-The graphics chip holds the shadows, the districts and the [joined pictures](#joined-pictures) of one world. When another world made the picture before, `show` brings all of it again. On the Radeon that one picture takes 2 ms more for the town and 10 ms more for a city with 98,000 kept models. So change worlds for a menu or a level and not in every picture.
-
 ## On a slow chip
 
 `World.show` reads [`Frame.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
@@ -532,7 +494,6 @@ A [movie](Capture.md) can have more pictures than the game has ticks. For a mome
 The models have no names. The movie lays the two lists of a form side by side and finds what was taken out and what was put in between them: the way that moves all models the least. What is left over is paired with the nearest one, wherever it stands in the list. It does the same for figures, for calls of `move_many` and for lamps.
 
 - A model that is only in the first of the two ticks stays where it was until the second. One that is only in the second appears there.
-- [A district](#districts-that-stand-still) stands as it did in the first of the two ticks until the second. So a tree that the game takes out of it to fell it is there in every picture, first as a part of the district and then as the game draws it.
 - A model never moves farther from one tick to the next than half its own width, or than four times its last step. So a car that starts again at the other end of its road does not fly across the picture. A bullet that moves many times its own size in a tick stands still in its first tick and flies from the second on.
 - A picture that falls on a tick is the same as a still of that tick.
 
@@ -613,7 +574,7 @@ Lamps that stand close together cost more, because each point is lit by many of 
 
 On the M4 Max a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 82 MiB of the Radeon's memory as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
 
-A game without glass, figures, flocks, holes, lamp shadows or [districts](#districts-that-stand-still) does not pay for them while it plays, and [its page and its program hold none of their code](WebPlayer.md#the-words).
+A game without glass, figures, flocks, holes, lamp shadows or districts does not pay for them while it plays, and [its page and its program hold none of their code](WebPlayer.md#the-words).
 
 ## How right it is
 

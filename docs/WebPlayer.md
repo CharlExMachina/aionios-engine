@@ -12,9 +12,9 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,298 | 487 | 435 | 378 |
-| A game on `aion.world` with only a floor | 945 | 343 | 306 | 266 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 851 | 325 | 291 | 254 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,411 | 508 | 454 | 394 |
+| A game on `aion.world` with only a floor | 1,019 | 355 | 318 | 276 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 904 | 337 | 303 | 265 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports and the production or development build kind. It is built with `--release` for `wasm32-unknown-unknown`. The translated [shaders](Shaders.md) come to the finished module as [a section of their own](Wasm.md#texts-of-a-module).
 
@@ -43,7 +43,7 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 | Word | Without it the page leaves out | Code |
 | --- | --- | --- |
 | `influences` | [Figures](World.md#figures) and their clips | 16 KB |
-| `keep` and `kept` | [Districts that stand still](World.md#districts-that-stand-still) | 38 KB |
+| `keep` and `kept` | Districts: models that never move, whose places the chip holds | 38 KB |
 | `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 10 KB |
 | `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | 4 KB |
 | `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | 5 KB |
@@ -98,7 +98,7 @@ A [crowd](Player.md#drawing-models) is one draw call. The page hands the places 
 
 A picture is one command buffer, and few calls lead to it:
 
-- [ferry.blood](../pkg/web/ferry.blood) carries everything that changes in one mapped buffer: places, figures, bones, sprites and the numbers of all paints. The browser hands each picture a new one, already mapped. The first pass of the picture draws one triangle for each list, and [its shader](../pkg/shaders/ferry.blood) writes four numbers a pixel to where [the shaders read them](../pkg/web/lists.blood). The pass keeps no colour. A [shelf](Look.md#models-in-a-look) of places that stay is a buffer of its own, which its places enter once. The buffer goes when the graphics chip has finished the picture, which also tells the page that it may draw the next one. When the graphics are lost, a small buffer that stays mapped is closed a moment before the browser reports it. The page looks at it before each picture and then draws nothing until the report comes. Firefox would otherwise give the page no animation frame any more. Safari does not close that buffer in time. There the new buffer of the picture has no room in it, and the page draws nothing then either. A copy command would need no shader, but Apple's driver sets memory aside for copies and keeps it: with one copy in a picture Safari's graphics process holds about 170 MB more on an M4 Max. `writeBuffer` becomes such a copy in Safari while a picture is on its way, and Chromium 160 spends four instructions on each byte there. For the 256 KB that the town changes in a picture that is a million instructions, more than all other calls of the picture together.
+- [ferry.blood](../pkg/web/ferry.blood) carries everything that changes in one mapped buffer: places, figures, bones, sprites and the numbers of all paints. The browser hands each picture a new one, already mapped. The first pass of the picture draws one triangle for each list, and [its shader](../pkg/shaders/ferry.blood) writes four numbers a pixel to where [the shaders read them](../pkg/web/lists.blood). The pass keeps no colour. The buffer goes when the graphics chip has finished the picture, which also tells the page that it may draw the next one. When the graphics are lost, a small buffer that stays mapped is closed a moment before the browser reports it. The page looks at it before each picture and then draws nothing until the report comes. Firefox would otherwise give the page no animation frame any more. Safari does not close that buffer in time. There the new buffer of the picture has no room in it, and the page draws nothing then either. A copy command would need no shader, but Apple's driver sets memory aside for copies and keeps it: with one copy in a picture Safari's graphics process holds about 170 MB more on an M4 Max. `writeBuffer` becomes such a copy in Safari while a picture is on its way, and Chromium 160 spends four instructions on each byte there. For the 256 KB that the town changes in a picture that is a million instructions, more than all other calls of the picture together.
 - The numbers of all paints lie side by side in one list. [stroke.blood](../pkg/web/stroke.blood) puts them there, and a draw says where its own begin.
 - [props.blood](../pkg/web/props.blood) lays the indices of all meshes that arrive together into one buffer, by [the same rule as on Linux](Vulkan.md#ownership): 2 bytes each for up to 65,535 corners, and no mesh touches more lines of 128 bytes than its size needs.
 - [kit.blood](../pkg/web/kit.blood) keeps the bind groups. A picture that repeats makes none. New ones are made when a list has outgrown its buffer, a shelf is a new one or the window has another size.
