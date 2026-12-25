@@ -29,7 +29,18 @@ priv fn is_declared(c: Code, k: u64) -> bool {
 }
 
 priv fn names_wait(name: [u8]) -> bool {
-    name.eq("sleep") || name.starts_with("sleep_") || name.ends_with("_sleep") || name.ends_with("_deadline") || holds(name, "timeout")
+    if name.eq("sleep") || name.starts_with("sleep_") || name.ends_with("_sleep") || holds(name, "_sleep_") { return true }
+    name.ends_with("_deadline") || holds(name, "timeout") || among(WAIT_CALLS, name)
+}
+
+priv fn has_limit(t: Tree, open: u64) -> bool {
+    let c = t.code
+    let k = t.close(open) - 1
+    if any_mark(c, k, ",") { k -= 1 }
+    if !any_mark(c, k, ")") { return false }
+    let from = t.close(k)
+    let looks = k == from + 2 && c.kind(from + 1, .Number) && is_zero(c.spelling(from + 1))
+    !looks && c.ident(from - 1, "Some") && any_mark(c, from - 3, "(,:")
 }
 
 priv fn turns_off(t: Tree, open: u64) -> bool {
@@ -39,7 +50,9 @@ priv fn turns_off(t: Tree, open: u64) -> bool {
 }
 
 priv fn calls_wait(t: Tree, k: u64) -> bool {
-    is_called(t.code, k) && names_wait(t.code.spelling(k)) && !is_declared(t.code, k) && !turns_off(t, k + 1)
+    let name = t.code.spelling(k)
+    if !is_called(t.code, k) || is_declared(t.code, k) { return false }
+    names_wait(name) && !turns_off(t, k + 1) || among(LIMITED_WAITS, name) && has_limit(t, k + 1)
 }
 
 priv fn is_zero(number: [u8]) -> bool {
@@ -62,14 +75,16 @@ priv fn sets_limit(c: Code, k: u64) -> bool {
     c.punct(j, '(')
 }
 
-priv fn reads_clock(c: Code, k: u64) -> bool {
+priv fn reads_clock(t: Tree, k: u64) -> bool {
+    let c = t.code
     if !is_called(c, k) { return false }
     let name = c.spelling(k)
-    if name.eq("now_ns") { return !is_declared(c, k) }
-    if !is_member(c, k) { return false }
-    if name.eq("now") || name.eq("wall") { return c.ident(k - 2, "Clock") }
-    if name.eq("since") { return c.ident(k - 2, "time") }
-    among(CLOCK_READS, name) && !is_declared(c, k)
+    if among(CLOCK_ANSWERS, name) && is_member(c, k) && c.ident(k - 2, CLOCK_SERVICE) { return true }
+    (among(CLOCK_READS, name) || among(t.clocks, name)) && !is_declared(c, k)
+}
+
+priv fn reckons(c: Code, k: u64) -> bool {
+    is_member(c, k) && c.kind(k, .Ident) && (c.ident(k - 2, "time") || of_family(c.spelling(k), TIME_ARITHMETIC))
 }
 
 priv fn scope_end(t: Tree, from: u64) -> u64 {
@@ -104,6 +119,13 @@ priv fn uses_local(c: Code, locals: Vec<Local>, k: u64) -> bool {
     false
 }
 
+priv fn holds_reading(t: Tree, locals: Vec<Local>, from: u64, to: u64) -> bool {
+    for k in from..to {
+        if reads_clock(t, k) || uses_local(t.code, locals, k) { return true }
+    }
+    false
+}
+
 priv fn is_reading(t: Tree, locals: Vec<Local>, from: u64, to: u64) -> bool {
     let c = t.code
     let read = false
@@ -111,11 +133,12 @@ priv fn is_reading(t: Tree, locals: Vec<Local>, from: u64, to: u64) -> bool {
     while k < to {
         let operand = c.kind(k, .Ident) && !is_keyword(c, k) || c.kind(k, .Number)
         if any_mark(c, k, "([") {
+            if k > from && reckons(c, k - 1) && holds_reading(t, locals, k, t.close(k)) { read = true }
             k = t.after(k)
             continue
         }
         if !operand && !any_mark(c, k, ".+-*/%?") { return false }
-        if reads_clock(c, k) || uses_local(c, locals, k) { read = true }
+        if reads_clock(t, k) || uses_local(c, locals, k) { read = true }
         k += 1
     }
     read
@@ -195,6 +218,10 @@ priv fn type_arguments(t: Tree, open: u64) -> Option<u64> {
 priv fn compared(t: Tree, k: u64) -> Option<u64> {
     let c = t.code
     let mark = c.text[c.tokens[k].lo.to_u64()]
+    if mark == '=' || mark == '!' {
+        let whole = c.joined(k + 1) && c.punct(k + 1, '=') && !(c.joined(k) && any_mark(c, k - 1, "=!<>+-*/%&|^"))
+        return if whole { .Some(k + 2) } else { .None }
+    }
     let before = c.joined(k) && any_mark(c, k - 1, "-=<>")
     let after = c.joined(k + 1) && c.punct(k + 1, mark)
     if before || after { return .None }
@@ -224,12 +251,24 @@ priv fn right_operand(t: Tree, from: u64) -> u64 {
     k
 }
 
-priv fn clock_comparisons(t: Tree, mut hits: Vec<Hit>) {
+priv fn chooses(t: Tree, locals: Vec<Local>, k: u64) -> bool {
+    let c = t.code
+    if c.ident(k, "match") {
+        let open = k + 1
+        while open < c.len() && !c.punct(open, '{') { open = t.after(open) }
+        return open < c.len() && !c.punct(open + 1, '.') && is_reading(t, locals, k + 1, open)
+    }
+    if !is_member(c, k) || !is_called(c, k) || !among(["cmp", "eq"], c.spelling(k)) { return false }
+    holds_reading(t, locals, left_operand(t, k), t.close(k + 1))
+}
+
+priv fn clock_decisions(t: Tree, mut hits: Vec<Hit>) {
     let c = t.code
     let locals = clock_locals(t)
     let k: u64 = 0
     while k < c.len() {
-        if !any_mark(c, k, "<>") {
+        if !any_mark(c, k, "<>=!") {
+            if c.kind(k, .Ident) && chooses(t, locals, k) { hits.push(Hit { breach: .Compares, line: c.line(k) }) }
             k += 1
             continue
         }
@@ -238,11 +277,7 @@ priv fn clock_comparisons(t: Tree, mut hits: Vec<Hit>) {
             continue
         }
         if compared(t, k) is .Some(from) {
-            let timed = false
-            for j in left_operand(t, k)..right_operand(t, from) {
-                if reads_clock(c, j) || uses_local(c, locals, j) { timed = true }
-            }
-            if timed { hits.push(Hit { rule: .Wait, line: c.line(k) }) }
+            if holds_reading(t, locals, left_operand(t, k), right_operand(t, from)) { hits.push(Hit { breach: .Compares, line: c.line(k) }) }
         }
         k += 1
     }
