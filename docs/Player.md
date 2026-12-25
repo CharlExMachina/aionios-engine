@@ -14,11 +14,11 @@
 
 The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
 
-A stage may be linear, so it can own files and GPU objects. The player only borrows it, and the caller gets it back when play ends. A restart keeps the stage. A presenter type names one stage type.
+The player only borrows the stage, and a restart keeps it. A presenter type names one stage type.
 
 `Stage.assets` must show the same art for a scene each time. A finished game never hashes it. [The development player](#production-and-development) does so once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
-`Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and closes it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
+`Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and drops it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
 
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
 
@@ -152,7 +152,7 @@ let play = aion.player.Interactive.open(scenes, stage, .None)?
 let page = aion.player.Browser.new(move scenes, move stage, move play)
 ```
 
-`Browser` and `Studio` are linear because a stage may be. `page.close()` returns the stage, so the entry that opened it closes it. `Interactive.open` only borrows the stage, so a first scene that fails to open leaves the caller holding it. `Studio.new(move page, build)` wraps a `Browser`.
+`Studio.new(move page, build)` wraps a `Browser`.
 
 `Roster.open(scenes, at, stage, mode)` returns a run. `.Live` takes input. `.Demo` steps the entry's tape and refuses live input. A replay is another type: `Archive.film(scenes, at, stage, bytes)` returns a `Film` that can only step and draw, so nothing can record over it. `Archive.seek` replays to one tick and returns its state, events and digest as JSON.
 
