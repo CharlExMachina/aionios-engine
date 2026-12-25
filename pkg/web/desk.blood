@@ -6,6 +6,9 @@ struct Suit { into: Option<Grain>, deep: Option<Grain> = .None, samples: u32 = 1
 @derive(Copy)
 struct Run { key: u64, paper: aion.wasm.Ref, suit: Suit, first: u64, end: u64, shrinks: Option<u64> = .None }
 
+@derive(Copy)
+struct Stamps { word: aion.wasm.Ref, opens: aion.wasm.Ref, closes: aion.wasm.Ref }
+
 struct Reel { suit: Suit, strokes: Vec<Stroke>, bundle: aion.wasm.Ref }
 
 @derive(Copy)
@@ -39,7 +42,7 @@ fn Desk.new(gpu: Gpu, samples: u32, bare: bool, overlaid: bool, shown: Show) -> 
         props: Props.new(),
         lists: Lists.new(),
         ledger: Ledger.new(overlaid),
-        ferry: Ferry.new(),
+        ferry: Ferry.new(gpu),
         levels: Levels.new(),
         sheets: [],
         blank: aion.wasm.NOTHING,
@@ -53,8 +56,9 @@ fn Desk.close(mut d: Desk) needs { aion.wasm.Browser } fails { aion.wasm.Thrown 
     d.forget_reels()
     d.kit.close()
     d.easel.clear()?
+    d.ferry.close()?
     d.stock.release()?
-    d.ferry = Ferry.new()
+    d.ferry = Ferry.new(d.gpu)
 }
 
 fn Desk.forget_reels(mut d: Desk) needs { aion.wasm.Browser } {
@@ -66,7 +70,7 @@ fn Desk.brush(mut d: Desk, move recipe: Recipe, move pieces: Vec<Piece>, move sl
     let hanging = d.kit.hang(mut d.stock, mut d.works, move pieces)?
     let sheet = d.kit.sheet(mut d.stock, mut d.works, move slots)?
     let rack = d.kit.rack(mut d.stock, mut d.works, move gives)?
-    recipe.groups = [d.kit.hangings[hanging].layout, d.kit.sheets[sheet].layout, d.kit.racks[rack].layout]
+    recipe.groups = [d.kit.hangings[hanging].layout, d.kit.sheets[sheet].layout, d.kit.racks[rack].layout, 0]
     (recipe, Brush { works: [0; 3], hanging, sheet, rack })
 }
 
@@ -146,11 +150,12 @@ fn Desk.racked(mut d: Desk, at: u64, store: u64) -> aion.wasm.Ref needs { aion.w
 }
 
 @derive(Copy)
-struct Dress { texture: u64 = 0, store: u64 = 0, offsets: [u32; 8] = [0; 8], signal: Signal = .Coded }
+struct Dress { texture: u64 = 0, store: u64 = 0, offsets: [u32; 8] = [0; 8], signal: Signal = .Coded, tile: [u16; 4] = [0; 4] }
 
 fn Desk.stroke(mut d: Desk, brush: Brush, work: u64, dress: Dress, stroke: Stroke) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let next = stroke
     next.pipeline = d.works.at(work)
+    next.tile = dress.tile
     next.art = d.art(brush.hanging, dress.texture)?
     next.blocks = d.blocks(brush.sheet)?
     next.lists = d.racked(brush.rack, dress.store)?
@@ -194,24 +199,29 @@ fn Desk.begin(mut d: Desk) {
     d.ledger.begin()
 }
 
-fn Desk.board(mut d: Desk, frame: aion.scene.Frame, more: u64) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let bytes = d.ledger.rows.len() * 16 + more
-    for (_, size) in changing(frame) { bytes += size }
+fn Desk.board(mut d: Desk, frame: aion.scene.Frame, inks: u64) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let all = changing(frame)
+    let bytes = d.ledger.rows.len() * 16 + inks
+    for (_, size) in all { bytes += size }
     for feed in frame.feeds { bytes += feed.words.count * 4 }
     for reshape in frame.reshapes { bytes += reshape.vertices.count * POINT_BYTES }
     for patch in frame.patches { bytes += patch.vertices.count * POINT_BYTES }
-    d.ferry.board(mut d.stock, bytes)?
+    d.ferry.board(mut d.stock, bytes, all.len + 1 + INKED + frame.feeds.len() + frame.reshapes.len() + frame.patches.len())?
 }
 
 fn Desk.write(mut d: Desk, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    if d.lists.write(mut d.stock, mut d.ferry, frame)? {
-        d.kit.forget_lists()
-        d.forget_reels()
-    }
+    if d.lists.write(mut d.stock, mut d.ferry, frame)? { d.forget_lists() }
     if d.ledger.write(mut d.stock, mut d.ferry)? {
         d.kit.forget_rows()
+        d.ferry.forget()
         d.forget_reels()
     }
+}
+
+fn Desk.forget_lists(mut d: Desk) needs { aion.wasm.Browser } {
+    d.kit.forget_lists()
+    d.ferry.forget()
+    d.forget_reels()
 }
 
 fn Desk.rehang(mut d: Desk) needs { aion.wasm.Browser } {
@@ -229,6 +239,7 @@ fn Suit.bundler(s: Suit, gpu: Gpu) -> aion.wasm.Ref needs { aion.wasm.Browser } 
 fn Desk.perform(mut d: Desk, pass: aion.wasm.Ref, run: Run) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let strokes = d.ledger.strokes.view_of()[run.first..run.end]
     if strokes.is_empty() { return }
+    if strokes[0].is_tiled() { return play(pass, strokes, run.first, d.ledger.numbers, false)? }
     while d.reels.len() <= run.key { d.reels.push(Reel { suit: run.suit, strokes: [], bundle: aion.wasm.NOTHING }) }
     if d.reels[run.key].suit != run.suit || d.reels[run.key].strokes.view_of() != strokes {
         if !d.reels[run.key].bundle.is_none() { aion.wasm.Browser.free(d.reels[run.key].bundle) }
@@ -243,15 +254,22 @@ fn Desk.perform(mut d: Desk, pass: aion.wasm.Ref, run: Run) needs { aion.wasm.Br
     act(pass, .executeBundles, [.Of(d.reels[run.key].bundle)])?
 }
 
-fn Desk.play(mut d: Desk, move commands: Vec<aion.wasm.Ref>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Stamps.put(s: Stamps, paper: aion.wasm.Ref, writes: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let _ = aion.wasm.REFLECT.call(.set, [.Of(paper), .Of(s.word), .Of(writes)])?
+}
+
+fn Desk.play(mut d: Desk, stamps: Option<Stamps>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     d.ledger.turn(mut d.stock)?
     let encoder = d.gpu.device.call(.createCommandEncoder, [])?
-    d.ferry.unload(encoder)?
+    d.ferry.unload(d.gpu, d.works, encoder, stamps)?
     let spent: Vec<aion.wasm.Ref> = []
     for each in std.mem.take(mut d.levels.fresh) { spent.push(d.shrink(encoder, each)?) }
     for i in 0..d.runs.len() {
         let run = d.runs[i]
+        let last: Option<Stamps> = if i + 1 == d.runs.len() { stamps } else { .None }
+        if last is .Some(s) { s.put(run.paper, s.closes)? }
         let pass = encoder.call(.beginRenderPass, [.Of(run.paper)])?
+        if last is .Some(s) { s.put(run.paper, aion.wasm.NOTHING)? }
         d.perform(pass, run)?
         act(pass, .end, [])?
         let (.Some(at), .Some(grain)) = (run.shrinks, run.suit.into) else { continue }
@@ -261,7 +279,6 @@ fn Desk.play(mut d: Desk, move commands: Vec<aion.wasm.Ref>) needs { aion.wasm.B
         }
         descend(encoder, d.works.at(d.levels.softener(grain)), d.easel.plates[at].steps)?
     }
-    commands.push(encoder.call(.finish, [])?)
-    d.gpu.submit(commands)?
+    d.gpu.submit([encoder.call(.finish, [])?])?
     for sheet in spent { d.stock.drop(sheet)? }
 }

@@ -63,7 +63,7 @@ fn Dialect.type(d: Dialect, u: Unit, type: Type) -> str {
             .Metal => "float${n}x$n"
             .Wgsl => "mat${n}x$n<f32>"
         }
-        .Record(r) => "${u.records[r].name}_$r"
+        .Record(r) => "${u.records[r].name}_${u.records[r].turn}"
         .Kit(k) => u.kits[k].name.clone()
         .Texture => "texture2d<float>"
         .Relief => "depth2d<float>"
@@ -212,7 +212,7 @@ priv fn text(tree: Tree, unit: Unit, m: Marks, d: Dialect, e: u64) -> str fails 
 
 priv fn Unit.crosses(u: Unit, type: Type) -> bool { type is .Record(r) && u.records[r].varying }
 
-priv fn constant_name(tree: Tree, unit: Unit, k: u32) -> str { "${tree.consts[unit.globals[k].decl].name}_$k" }
+priv fn constant_name(tree: Tree, unit: Unit, k: u32) -> str { "${tree.consts[unit.globals[k].decl].name}_${unit.globals[k].turn}" }
 
 priv fn applied(tree: Tree, unit: Unit, m: Marks, d: Dialect, k: u32, given: Vec<u64>) -> str fails { Refusal } {
     let parts: Vec<str> = []
@@ -224,8 +224,10 @@ priv fn applied(tree: Tree, unit: Unit, m: Marks, d: Dialect, k: u32, given: Vec
         if d != .Metal { break }
         if m.type(e) is .Kit(k) && tree.nodes[e] is .Name(kit) { for f in unit.kits[k].fields { parts.push("${part(kit, f.name)}_") } }
     }
-    "${tree.fns[b.decl].symbol()}_$k(${std.text.join(parts, ", ")})"
+    "${b.name(tree)}(${std.text.join(parts, ", ")})"
 }
+
+fn Body.name(b: Body, tree: Tree) -> str { "${tree.fns[b.decl].symbol()}_${b.turn}" }
 
 fn FnDecl.symbol(f: FnDecl) -> str { f.name.replace(".", "_") }
 
@@ -257,6 +259,41 @@ priv fn binary(tree: Tree, unit: Unit, m: Marks, d: Dialect, op: Op, left: u64, 
     "($a ${op.text()} $b)"
 }
 
+priv const MOST_COPIES: u64 = 8
+
+priv fn Tree.known(t: Tree, unit: Unit, m: Marks, e: u64) -> Option<u32> {
+    match t.nodes[e] {
+        .Int(n) => .Some(n)
+        .Binary { op: .Add, left, right } => .Some(t.known(unit, m, left)? + t.known(unit, m, right)?)
+        _ => if m.sense(e) is .Const(k) { t.known(unit, unit.globals[k].marks, t.consts[unit.globals[k].decl].value) } else { .None }
+    }
+}
+
+priv fn Tree.turns(t: Tree, unit: Unit, m: Marks, e: u64) -> Option<(u32, u32)> {
+    let .For { from, to, body, .. } = t.nodes[e] else { return .None }
+    let first = t.known(unit, m, from)?
+    let end = std.num.max(t.known(unit, m, to)?, first)
+    if t.breaks(body) || (end - first).to_u64() * t.within(unit, m, body) > MOST_COPIES { .None } else { .Some((first, end)) }
+}
+
+priv fn Tree.within(t: Tree, unit: Unit, m: Marks, e: u64) -> u64 {
+    match t.nodes[e] {
+        .Block(all) => all.fold(1u64) { most, each => std.num.max(most, t.within(unit, m, each)) }
+        .If { yes, no, .. } => std.num.max(t.within(unit, m, yes), if no is .Some(other) { t.within(unit, m, other) } else { 1 })
+        .For { body, .. } => if t.turns(unit, m, e) is .Some((first, end)) { (end - first).to_u64() * t.within(unit, m, body) } else { 1 }
+        _ => 1
+    }
+}
+
+priv fn Tree.breaks(t: Tree, e: u64) -> bool {
+    match t.nodes[e] {
+        .Break => true
+        .Block(all) => all.any({ each => t.breaks(each) })
+        .If { yes, no, .. } => t.breaks(yes) || no is .Some(other) && t.breaks(other)
+        _ => false
+    }
+}
+
 fn steps(tree: Tree, unit: Unit, m: Marks, mut p: Pen, block: u64, gives: bool) fails { Refusal } {
     let .Block(steps) = tree.nodes[block] else { return step(tree, unit, m, mut p, block, gives)? }
     for i in 0..steps.len() { step(tree, unit, m, mut p, steps[i], gives && i + 1 == steps.len())? }
@@ -276,6 +313,15 @@ priv fn step(tree: Tree, unit: Unit, m: Marks, mut p: Pen, e: u64, gives: bool) 
             p.line("${text(tree, unit, m, d, place)?} $sign= ${as_type(tree, unit, m, d, value, m.type(place))?};")
         }
         .For { name, from, to, body } => {
+            if d == .Wgsl && tree.turns(unit, m, e) is .Some((first, end)) {
+                for turn in first..end {
+                    p.open("{")
+                    if name != "_" { p.line("var ${name}_ = ${turn}u;") }
+                    steps(tree, unit, m, mut p, body, false)?
+                    p.close("}")
+                }
+                return
+            }
             let count = if name == "_" { "turn" } else { "${name}_" }
             let kind = if d == .Wgsl { "var" } else { "uint" }
             p.open("for ($kind $count = ${text(tree, unit, m, d, from)?}; $count < ${text(tree, unit, m, d, to)?}; $count++) {")
@@ -331,7 +377,7 @@ fn function(tree: Tree, unit: Unit, mut p: Pen, k: u64) fails { Refusal } {
             .Metal => if l.type is .Texture | .Relief { "thread const $type& ${l.name}_" } else if l.origin != .Value && !resource(l.type) { "constant $type& ${l.name}_" } else { "$type ${l.name}_" }
         })
     }
-    let name = "${f.symbol()}_$k(${std.text.join(parts, ", ")})"
+    let name = "${b.name(tree)}(${std.text.join(parts, ", ")})"
     let result = d.type(unit, b.result)
     p.open(if d == .Wgsl { "fn $name${if b.result == .Unit { "" } else { " -> $result" }} {" } else { "static $result $name {" })
     steps(tree, unit, b.marks, mut p, f.body, true)?

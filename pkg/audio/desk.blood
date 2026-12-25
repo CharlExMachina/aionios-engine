@@ -29,6 +29,8 @@ pub linear struct Desk {
     spare: Vec<u64>
     writes: Vec<Write>
     remarks: Vec<str>
+    through: Option<(Device, aion.scene.Through)>
+    loud: aion.scene.Loudness
 }
 
 pub enum Write {
@@ -40,7 +42,7 @@ pub enum Write {
     Tell { command: Command }
 }
 
-pub fn Desk.new(step: u64) -> Desk { Desk { maps: Vec.new_linear(), clips: [], evens: [], running: [], step, epoch: 1, waves: 0, spare: [], writes: [], remarks: [] } }
+pub fn Desk.new(step: u64) -> Desk { Desk { maps: Vec.new_linear(), clips: [], evens: [], running: [], step, epoch: 1, waves: 0, spare: [], writes: [], remarks: [], through: .None, loud: aion.scene.Loudness {} } }
 
 pub fn Desk.close(move d: Desk) {
     let Desk { maps, .. } = d
@@ -85,7 +87,7 @@ fn Desk.even(mut d: Desk, rate: u32) -> u64 {
     d.evens.len() - 1
 }
 
-pub fn Desk.add(mut d: Desk, name: str, move map: std.ReadMap) {
+pub fn Desk.add(mut d: Desk, name: str, move map: std.ReadMap) needs { Formats } {
     let read = try d.read(name, map.view_of())
     match move read {
         .Ok(clip) => {
@@ -99,7 +101,7 @@ pub fn Desk.add(mut d: Desk, name: str, move map: std.ReadMap) {
     }
 }
 
-fn Desk.read(mut d: Desk, name: str, file: [u8]) -> Clip fails { Unreadable } {
+fn Desk.read(mut d: Desk, name: str, file: [u8]) -> Clip needs { Formats } fails { Unreadable } {
     let reader = Reader.open(file)?
     let shape = reader.shape()
     let at = d.even(shape.rate)
@@ -120,7 +122,7 @@ fn Desk.read(mut d: Desk, name: str, file: [u8]) -> Clip fails { Unreadable } {
     clip
 }
 
-fn straightened(file: [u8], move reader: Reader, even: Even) -> Vec<f32> fails { Unreadable } {
+fn straightened(file: [u8], move reader: Reader, even: Even) -> Vec<f32> needs { Formats } fails { Unreadable } {
     let shape = reader.shape()
     let frames = even.length(shape.frames)
     let whole = Vec.filled(frames * shape.channels.to_u64(), 0.0f32)
@@ -133,9 +135,11 @@ fn straightened(file: [u8], move reader: Reader, even: Even) -> Vec<f32> fails {
 }
 
 pub fn decoded(file: [u8]) -> (Vec<f32>, u32) fails { Unreadable } {
-    let reader = Reader.open(file)?
-    let shape = reader.shape();
-    (straightened(file, move reader, Even.new(shape.rate))?, shape.channels)
+    provide { WithFlac, WithOpus } {
+        let reader = Reader.open(file)?
+        let shape = reader.shape();
+        (straightened(file, move reader, Even.new(shape.rate))?, shape.channels)
+    }
 }
 
 fn blocks(ms: u64) -> u32 { std.num.max((std.num.min(ms, 3_600_000) * RATE / 1_000 + BLOCK - 1) / BLOCK, 1).to_u32() }
@@ -150,10 +154,10 @@ fn Desk.aimed(d: Desk, act: Act, on: aion.scene.Heard, to: f64, ms: u64, held: b
     Command { act, id, group, to, blocks: blocks(ms), on: if held { 1 } else { 0 } }
 }
 
-pub fn Desk.obey(mut d: Desk, order: aion.scene.Order, from: u64) {
+pub fn Desk.obey(mut d: Desk, order: aion.scene.Order, from: u64) needs { Formats } {
     match order {
-        .Play { voice, noise, group, volume, pitch, loops } => {
-            let play = Command { act: .Play, id: d.voice(voice), group: group.to_u32() % aion.scene.GROUPS.to_u32(), to: volume, pitch, on: if loops { 1 } else { 0 }, from }
+        .Play { voice, noise, group, volume, pitch, loops, spot } => {
+            let play = Command { placed: if spot.is_some() { 1 } else { 0 }, act: .Play, id: d.voice(voice), group: group.to_u32() % aion.scene.GROUPS.to_u32(), to: volume, pitch, on: if loops { 1 } else { 0 }, from }
             match noise {
                 .File { name } => d.play(name, play),
                 .Tones { all } => d.sing(all, play),
@@ -163,15 +167,53 @@ pub fn Desk.obey(mut d: Desk, order: aion.scene.Order, from: u64) {
         .Hold { on, held } => d.tell(d.aimed(.Hold, on, 0.0, 0, held)),
         .Stop { on, ms } => d.tell(d.aimed(.Stop, on, 0.0, ms, false)),
         .Rest { group, rests } => d.tell(d.aimed(.Rest, .Group { id: group }, 0.0, 0, rests)),
-        .Tune { heard, ceiling, release } => {
-            for (act, to) in [(Act.Heard, heard.to_f64()), (Act.Ceiling, ceiling), (Act.Release, release)] { d.tell(Command { act, to }) }
-        }
+        .Tune { heard, ceiling, release, .. } => for (act, to) in [(Act.Heard, heard.to_f64()), (Act.Ceiling, ceiling), (Act.Release, release)] { d.tell(Command { act, to }) },
+        .Move { .. } | .Aim { .. } | .Hear { .. } | .Listen { .. } => {}
     }
+}
+
+pub fn Desk.place(mut d: Desk, order: aion.scene.Order, at: u64) {
+    match order {
+        .Play { spot: .Some(spot), .. } => d.settle(spot, at),
+        .Move { voice, to } => d.tell(three(.Spot, d.voice(voice), to, at)),
+        .Aim { voice, toward } => d.tell(three(.Beam, d.voice(voice), toward, at)),
+        .Hear { ear } => d.hear(ear, at, 0),
+        .Tune { doppler, .. } => d.tell(Command { act: .Doppler, to: doppler }),
+        _ => {}
+    }
+}
+
+fn three(act: Act, id: u64, all: aion.scene.Point, from: u64) -> Command { Command { act, id, begin: all.x.to_f64(), bend: all.y.to_f64(), to: all.z.to_f64(), from } }
+
+fn Desk.settle(mut d: Desk, spot: aion.scene.Spot, since: u64) {
+    let aion.scene.Spot { at, near, fall, size, beam } = spot
+    let (on, far, steep) = match fall { .Inverse { steep } => (0u32, 0.0f32, steep), .Linear { far, steep } => (1u32, far, steep), .Exponential { steep } => (2u32, 0.0f32, steep) }
+    d.tell(Command { pitch: size.to_f64(), ..three(.Spot, 0, at, since) })
+    d.tell(Command { on, ..three(.Fall, 0, aion.scene.Point { x: near, y: far, z: steep }, 0) })
+    let .Some(beam) = beam else { return d.tell(Command { act: .Cone }) }
+    d.tell(Command { on: 1, ..three(.Cone, 0, aion.scene.Point { x: beam.inner, y: beam.outer, z: beam.outside }, 0) })
+    d.tell(three(.Beam, 0, beam.toward, 0))
+}
+
+pub fn Desk.hear(mut d: Desk, ear: aion.scene.Ear, at: u64, on: u32) {
+    let aion.scene.Ear { at: place, ahead, up, metre } = ear
+    d.tell(Command { on: on + 2, ..three(.Facing, 0, ahead, 0) })
+    d.tell(three(.Facing, 0, up, 0))
+    d.tell(Command { on, pitch: metre.to_f64(), ..three(.Ear, 0, place, at) })
 }
 
 pub fn Desk.rest(mut d: Desk, rest: aion.scene.Rest) { d.tell(Command { act: .Pause, on: match rest { .Plays => 0, .Paused => 1, .Away => 2 } }) }
 
 pub fn Desk.mute(mut d: Desk, muted: bool) { d.tell(Command { act: .Mute, on: if muted { 1 } else { 0 } }) }
+
+pub fn Desk.balance(mut d: Desk, loud: aion.scene.Loudness) {
+    let was = std.mem.replace(mut d.loud, loud)
+    if was.all != loud.all { d.tell(Command { act: .Level, group: aion.scene.GROUPS.to_u32(), to: loud.gain(.None) }) }
+    for g in 0..aion.scene.GROUPS {
+        let group = g.to_u32()
+        if was.groups[g] != loud.groups[g] { d.tell(Command { act: .Level, group, to: loud.gain(.Some(group)) }) }
+    }
+}
 
 pub fn Desk.clear(mut d: Desk) { d.tell(Command { act: .Clear }) }
 
@@ -199,7 +241,7 @@ fn Desk.sing(mut d: Desk, tones: [aion.scene.Tone], play: Command) {
     }
 }
 
-fn Desk.play(mut d: Desk, name: str, play: Command) {
+fn Desk.play(mut d: Desk, name: str, play: Command) needs { Formats } {
     let .Some(at) = d.clips.find_index({ clip => clip.name == name }) else {
         let remark = "The game's sound $name is not among its files."
         if !d.remarks.contains(remark) { d.remarks.push(remark) }
@@ -215,7 +257,7 @@ fn Desk.play(mut d: Desk, name: str, play: Command) {
     let since = play.from.saturating_sub(CROWDED)
     let started = try {
         let file = d.maps[at].view_of()
-        let flow = Flow.new(Reader.open(file)?, play.on != 0)
+        let flow = Flow.new(Reader.begin(file, d.clips[at].shape.frames)?, play.on != 0)
         flow.begin(file, d.evens[even], since)?
         flow
     }
@@ -237,7 +279,7 @@ fn Desk.silence(mut d: Desk, clip: u64, problem: Unreadable) {
     d.remarks.push("The sound ${d.clips[clip].name} breaks off, because ${problem.reason}.")
 }
 
-fn Desk.feed(mut d: Desk, i: u64, count: u64) {
+fn Desk.feed(mut d: Desk, i: u64, count: u64) needs { Formats } {
     let (clip, wave) = (d.running[i].clip, d.running[i].wave)
     let even = d.even(d.clips[clip].shape.rate)
     let file = d.maps[clip].view_of()
@@ -253,7 +295,7 @@ fn Desk.feed(mut d: Desk, i: u64, count: u64) {
 
 pub fn Desk.streams(d: Desk) -> Vec<u64> { [running.wave for running in d.running] }
 
-pub fn Desk.reached(mut d: Desk, wave: u64, place: u64) {
+pub fn Desk.reached(mut d: Desk, wave: u64, place: u64) needs { Formats } {
     let .Some(i) = d.running.find_index({ running => running.wave == wave }) else { return }
     if place != DONE { return d.follow(i, place) }
     d.writes.push(.Free { wave })
@@ -261,7 +303,7 @@ pub fn Desk.reached(mut d: Desk, wave: u64, place: u64) {
     let _ = try d.running.swap_remove(i)
 }
 
-fn Desk.follow(mut d: Desk, i: u64, place: u64) {
+fn Desk.follow(mut d: Desk, i: u64, place: u64) needs { Formats } {
     let ahead = d.running[i].flow.out
     if place > ahead {
         let clip = d.running[i].clip
