@@ -131,12 +131,15 @@ Each adapter should also run a known injected GPU workload, an uninstrumented co
 blood build --release aion.swarm.measure.debug.main -o target/swarm_measure
 yes "" | target/swarm_measure crowd 1000000 120
 yes "" | target/swarm_measure chip 1000000 120
+yes "" | target/swarm_measure chip 1000000 120 27.2
+yes "" | target/swarm_measure chip 1000000 120 27.2 3840 2160
 yes "" | target/swarm_measure single 10000 500
 target/swarm_measure count 1000000
 target/swarm_measure picture crowd 10000 flock.raw
 ```
 
 - `crowd` draws all birds with one `draw_many`, and the cores work out their places. `chip` draws them with one `move_many`, and [the graphics chip](Player.md#models-that-the-chip-moves) works out their places. `single` draws each bird with a `draw_model`. The program prints `begin` after ten pictures, waits for a line, draws the number of pictures you gave, prints one line of JSON and waits for another line. The two waits are there so that a script can read the processor time and the memory of the process at both ends.
+- A fourth value moves the view to the right by as many units. With 27.2 one bird in seven is in view. A fifth and a sixth value set the width and the height of the picture.
 - `wallMs` is the time from picture to picture with at most two on their way. `moveMs` is the time in which the drawing thread waits for the movement, `drawMs` its time in the renderer, and `chipMs` the time from the start to the end of one picture on the graphics chip. Two pictures overlap there, so `chipMs` can be longer than `wallMs`.
 - `count` proves that no model is left out. It draws the crowd in the same way, but puts each model on one sample of a pixel of its own. Then it reads the picture back and prints how many models lit their own pixel and how many other pixels are lit.
 - `picture` writes the first picture as half floats in linear light, four for each pixel.
