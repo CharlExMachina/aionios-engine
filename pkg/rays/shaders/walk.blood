@@ -1,0 +1,214 @@
+namespace aion.rays.walk
+
+pub const NOTHING: u32 = 0xffffffff
+pub const LEAF: u32 = 0x20000000
+pub const STAND: u32 = 0xe0000000
+pub const FAR: f32 = 1.0e30
+pub const COARSE: f32 = 32.0
+
+priv const PLACE: u32 = 0x1fffffff
+priv const CORNER: u32 = 0x1fffff
+priv const HIGH: u32 = 0x3ff
+priv const TINY: f32 = 1.0e-20
+
+@derive(Copy)
+pub struct Ray { pub from: simd<f32, 4>, pub toward: simd<f32, 4> }
+
+@derive(Copy)
+pub struct Met { pub far: f32, pub u: f32, pub v: f32, pub side: u32, pub stand: u32 }
+
+@derive(Copy)
+struct Fan { near: simd<f32, 4>, far: simd<f32, 4> }
+
+fn steady(v: f32) -> f32 { if v.abs() < TINY { TINY } else { v } }
+
+fn whole(v: simd<f32, 4>) -> simd<f32, 4> { shade.vec3(steady(v.lane(0)), steady(v.lane(1)), steady(v.lane(2))) }
+
+fn fan(x: simd<u32, 4>, y: simd<u32, 4>, z: simd<u32, 4>, from: simd<f32, 4>, over: simd<f32, 4>, near: f32, far: f32) -> Fan {
+    let base = shade.splat3(0.0) - from * over
+    let unit = over * COARSE
+    let x0 = (x & 0xffff).to_f32() * unit.lane(0) + base.lane(0)
+    let x1 = (x >> 16).to_f32() * unit.lane(0) + base.lane(0)
+    let y0 = (y & 0xffff).to_f32() * unit.lane(1) + base.lane(1)
+    let y1 = (y >> 16).to_f32() * unit.lane(1) + base.lane(1)
+    let z0 = (z & 0xffff).to_f32() * unit.lane(2) + base.lane(2)
+    let z1 = (z >> 16).to_f32() * unit.lane(2) + base.lane(2)
+    Fan {
+        near: x0.min(x1).max(y0.min(y1)).max(z0.min(z1).max(shade.vec4(near, near, near, near)))
+        far: x0.max(x1).min(y0.max(y1)).min(z0.max(z1).min(shade.vec4(far, far, far, far)))
+    }
+}
+
+fn fits(turn: f32, pass: u32) -> bool { if pass == 0 { turn != 0.0 } else if pass == 1 { turn > 0.0 } else { turn < 0.0 } }
+
+fn corner(a: simd<u32, 4>, b: simd<u32, 4>, k: u32) -> simd<f32, 4> {
+    if k == 0 {
+        shade.vec3((a.lane(0) & CORNER).to_f32(), (a.lane(1) & CORNER).to_f32(), (a.lane(2) & CORNER).to_f32())
+    } else if k == 1 {
+        shade.vec3((a.lane(3) & CORNER).to_f32(), (b.lane(0) & CORNER).to_f32(), (b.lane(1) & CORNER).to_f32())
+    } else if k == 2 {
+        shade.vec3((b.lane(2) & CORNER).to_f32(), (b.lane(3) & CORNER).to_f32(), split(a.lane(0), a.lane(1)))
+    } else {
+        shade.vec3(split(a.lane(2), a.lane(3)), split(b.lane(0), b.lane(1)), split(b.lane(2), b.lane(3)))
+    }
+}
+
+fn split(low: u32, high: u32) -> f32 { (low >> 21 | (high >> 21 & HIGH) << 11).to_f32() }
+
+fn meets(a: simd<u32, 4>, b: simd<u32, 4>, name: u32, from: simd<f32, 4>, toward: simd<f32, 4>, near: f32, pass: u32, met: Met) -> Met {
+    let at = corner(a, b, 0)
+    let e1 = corner(a, b, 1) - at
+    let e2 = corner(a, b, 2) - at
+    let e3 = corner(a, b, 3) - at
+    let off = from - at
+    let across = shade.cross(off, toward)
+    let one = shade.dot(e1, across)
+    let two = shade.dot(e2, across)
+    let three = shade.dot(e3, across)
+    let best = met
+    let front = shade.cross(e1, e2)
+    let turn = 0.0 - shade.dot(toward, front)
+    if fits(turn, pass) {
+        let share = 1.0 / turn
+        let u = two * share
+        let v = 0.0 - one * share
+        let far = shade.dot(off, front) * share
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && far >= near && far < best.far { best = Met { far, u, v, side: name * 2, stand: met.stand } }
+    }
+    let other = shade.cross(e2, e3)
+    let twist = 0.0 - shade.dot(toward, other)
+    if fits(twist, pass) {
+        let part = 1.0 / twist
+        let p = three * part
+        let q = 0.0 - two * part
+        let away = shade.dot(off, other) * part
+        if p >= 0.0 && q >= 0.0 && p + q <= 1.0 && away >= near && away < best.far { best = Met { far: away, u: p, v: q, side: name * 2 + 1, stand: met.stand } }
+    }
+    best
+}
+
+pub fn nearest(yard: [simd<u32, 4>], nodes: [simd<u32, 4>], blocks: [simd<u32, 4>], ray: Ray, pass: u32, any: bool) -> Met {
+    let near = ray.from.lane(3)
+    let met = Met { far: ray.toward.lane(3), u: 0.0, v: 0.0, side: NOTHING, stand: NOTHING }
+    let world = shade.xyz(ray.from)
+    let ahead = whole(ray.toward)
+    let head = shade.from_bits(yard[0])
+    let outside = (world - shade.xyz(head)) * head.lane(3)
+    let across = shade.splat3(1.0) / (ahead * head.lane(3))
+    let from = outside
+    let toward = ahead
+    let over = across
+    let stack = [0u32; 96]
+    let top = 0u32
+    let own = 1u32
+    let back = NOTHING
+    let stand = 0u32
+    let sides = pass
+    while own != NOTHING {
+        if own < LEAF {
+            let row = own * 4
+            let x = shade.uvec4(0, 0, 0, 0)
+            let y = x
+            let z = x
+            let who = x
+            if back == NOTHING {
+                x = yard[row]
+                y = yard[row + 1]
+                z = yard[row + 2]
+                who = yard[row + 3]
+            } else {
+                x = nodes[row]
+                y = nodes[row + 1]
+                z = nodes[row + 2]
+                who = nodes[row + 3]
+            }
+            let f = fan(x, y, z, from, over, near, met.far)
+            let n0 = if f.near.lane(0) <= f.far.lane(0) && who.lane(0) != NOTHING { f.near.lane(0) } else { FAR }
+            let n1 = if f.near.lane(1) <= f.far.lane(1) && who.lane(1) != NOTHING { f.near.lane(1) } else { FAR }
+            let n2 = if f.near.lane(2) <= f.far.lane(2) && who.lane(2) != NOTHING { f.near.lane(2) } else { FAR }
+            let n3 = if f.near.lane(3) <= f.far.lane(3) && who.lane(3) != NOTHING { f.near.lane(3) } else { FAR }
+            let a0 = n0.min(n1)
+            let a1 = n0.max(n1)
+            let a2 = n2.min(n3)
+            let a3 = n2.max(n3)
+            let w0 = if n1 < n0 { who.lane(1) } else { who.lane(0) }
+            let w1 = if n1 < n0 { who.lane(0) } else { who.lane(1) }
+            let w2 = if n3 < n2 { who.lane(3) } else { who.lane(2) }
+            let w3 = if n3 < n2 { who.lane(2) } else { who.lane(3) }
+            let b1 = a0.max(a2)
+            let b2 = a1.min(a3)
+            let v1 = if a2 < a0 { w0 } else { w2 }
+            let v2 = if a3 < a1 { w3 } else { w1 }
+            if a1.max(a3) < FAR {
+                stack[top] = if a3 < a1 { w1 } else { w3 }
+                top += 1
+            }
+            if b1.max(b2) < FAR {
+                stack[top] = if b2 < b1 { v1 } else { v2 }
+                top += 1
+            }
+            if b1.min(b2) < FAR {
+                stack[top] = if b2 < b1 { v2 } else { v1 }
+                top += 1
+            }
+            own = if a0.min(a2) < FAR { if a2 < a0 { w2 } else { w0 } } else { NOTHING }
+        } else if own >= STAND {
+            stand = own & PLACE
+            let row = stand * 4
+            let x = shade.from_bits(yard[row])
+            let y = shade.from_bits(yard[row + 1])
+            let z = shade.from_bits(yard[row + 2])
+            let kind = yard[row + 3]
+            from = shade.vec3(shade.dot(shade.xyz(x), world) + x.lane(3), shade.dot(shade.xyz(y), world) + y.lane(3), shade.dot(shade.xyz(z), world) + z.lane(3))
+            toward = whole(shade.vec3(shade.dot(shade.xyz(x), ahead), shade.dot(shade.xyz(y), ahead), shade.dot(shade.xyz(z), ahead)))
+            over = shade.splat3(1.0) / toward
+            back = top
+            own = kind.lane(0)
+            sides = if kind.lane(2) == 0 { pass } else { 0 }
+        } else {
+            let first = own & PLACE
+            let far = met.far
+            for k in first..first + (own >> 29) { met = meets(blocks[k * 2], blocks[k * 2 + 1], k, from, toward, near, sides, met) }
+            if met.far < far {
+                met = Met { far: met.far, u: met.u, v: met.v, side: met.side, stand }
+                if any { return met }
+            }
+            own = NOTHING
+        }
+        if own == NOTHING {
+            if top == back {
+                back = NOTHING
+                from = outside
+                over = across
+            }
+            if top > 0 {
+                top -= 1
+                own = stack[top]
+            }
+        }
+    }
+    met
+}
+
+pub fn normal(yard: [simd<u32, 4>], blocks: [simd<u32, 4>], met: Met) -> simd<f32, 4> {
+    let row = met.side >> 1
+    let a = blocks[row * 2]
+    let b = blocks[row * 2 + 1]
+    let second = met.side & 1
+    let at = corner(a, b, 0)
+    let up = shade.cross(corner(a, b, 1 + second) - at, corner(a, b, 2 + second) - at)
+    let x = shade.xyz(shade.from_bits(yard[met.stand * 4]))
+    let y = shade.xyz(shade.from_bits(yard[met.stand * 4 + 1]))
+    let z = shade.xyz(shade.from_bits(yard[met.stand * 4 + 2]))
+    shade.normalize(x * up.lane(0) + y * up.lane(1) + z * up.lane(2))
+}
+
+pub fn shares(blocks: [simd<u32, 4>], met: Met) -> simd<f32, 4> {
+    let row = met.side >> 1
+    let a = blocks[row * 2]
+    let b = blocks[row * 2 + 1]
+    let code = a.lane(1) >> 31 | a.lane(3) >> 31 << 1 | b.lane(1) >> 31 << 2 | b.lane(3) >> 31 << 3
+    let turn = if code == 0 { 0 } else if met.side & 1 == 0 { (code - 1) / 3 } else { (code - 1) % 3 }
+    let rest = 1.0 - met.u - met.v
+    if turn == 0 { shade.vec3(rest, met.u, met.v) } else if turn == 1 { shade.vec3(met.v, rest, met.u) } else { shade.vec3(met.u, met.v, rest) }
+}

@@ -7,6 +7,7 @@ A shader is an ordinary Blood file. Blood checks its types, a program can call i
 | [`shade`](../pkg/shade-vocabulary/vocabulary.blood) | The words a shader uses: vectors, matrices, textures |
 | [`aion.shaders`](../pkg/shaders/scene.blood) | The engine's shaders |
 | [`aion.world`](../pkg/world/shaders/light.blood) | The shaders of [the standard look](World.md) |
+| [`aion.rays`](../pkg/rays/shaders/walk.blood) | The walk that finds [the first surface a ray meets](Rays.md) |
 | [`aion.swarm`](../pkg/swarm/shaders/flock.blood) | A function that [moves the birds of a flock](Player.md#models-that-the-chip-moves) |
 | [`aion.shade`](../pkg/shade/shaders.blood) | The translator and the `Shaders` service |
 | [`aion.bake`](../pkg/bake/files.blood) | Reads shader folders, and the tool that prints or bakes translated text |
@@ -107,6 +108,7 @@ SwiftShader, which draws for Chromium there, runs both sides of every other `if`
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
 - One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.web` do this.
 - Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
+- `while` and `for` repeat, and there is no `break`. A local array starts as `[0u32; 96]`, filled with one literal number, and `stack[top] = own` writes to it. An array is not handed to a function.
 - The translator refuses what a target cannot run, with file, line and column.
 - On the CPU a derivative is zero and mip levels are ignored.
 

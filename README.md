@@ -64,6 +64,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.web](docs/WebPlayer.md) | The browser player for WebGPU and WebGL. |
 | [aion.wasm](docs/Wasm.md) | The one boundary between a browser build and the page |
 | [aion.shade](docs/Shaders.md) | Shaders written in Blood and translated for each GPU |
+| [aion.rays](docs/Rays.md) | The first surface a ray meets, on the processor and on any GPU, for light, mirrors and sound |
 | [aion.glyphs](docs/Glyphs.md) | Text shaping and glyph pictures |
 | [aion.settings](pkg/settings/settings.blood) | A player's saved settings |
 | [aion.tune](docs/Tune.md) | One list of the values that a maker turns by hand, for panels and editors, made from the struct that holds them |

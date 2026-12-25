@@ -1,0 +1,84 @@
+# Rays through a scene
+
+[`aion.rays`](../pkg/rays/tree.blood) finds the first surface that a ray meets. Bounced light, mirrors and sound ask the same trees, so a form is kept once for all of them. The package needs no graphics chip with rays of its own and calls none.
+
+The walk is one Blood file, [`aion.rays.walk`](../pkg/rays/shaders/walk.blood). A program calls it on the processor, and [`aion.shade`](Shaders.md) translates the same file for the chip. No other file of the package is a shader.
+
+## Trees, stands and the yard
+
+| Word | Is |
+| --- | --- |
+| `Piece` | Corners, triangles and a place. A tree is built from one or more of them |
+| `Tree` | Boxes around the triangles of its pieces, and the triangles themselves on a grid of its own |
+| `Wood` | All trees of a scene, one after the other in the same lists |
+| `Stand` | A tree and the place where it stands |
+| `Yard` | The boxes around all stands. It is the only list that changes when a model moves |
+
+```blood
+let wood = aion.rays.Wood.new()
+let town = wood.add(aion.rays.Tree.of(pieces))
+let bus = wood.add(aion.rays.Tree.of([piece]))
+let stands = [aion.rays.Stand { tree: town, place: still, open: false }, aion.rays.Stand { tree: bus, place, open: false }]
+let yard = wood.yard(stands)
+```
+
+Put every model that stands still and appears once into one tree. In Sponza that made 393 models one stand, and a chip then follows half again as many scattered rays a second as with a tree for each model, because their boxes overlap. A form that appears often, or that moves, gets a tree of its own and one stand for each place. A stand costs 64 bytes and the boxes above it.
+
+`open` says that a form is seen from both sides, as `aion.scene.Mesh.open` does. It holds for a whole stand, so open and shut forms go into different trees.
+
+When a model moves, build the yard again and leave the trees alone. 393 stands took 0.12 ms on one core of an M4 Pro.
+
+## Asking
+
+```blood
+let met = aion.rays.walk.nearest(yard, wood.nodes, wood.blocks, ray, 0, false)
+if met.side != aion.rays.walk.NOTHING {
+    let found = wood.found(stands, yard, met)
+    let up = aion.rays.walk.normal(yard, wood.blocks, met)
+    let share = aion.rays.walk.shares(wood.blocks, met)
+}
+```
+
+| Part of `Ray` | Means |
+| --- | --- |
+| `from` | Where it starts. The last lane is the least distance that counts |
+| `toward` | Where it goes. The last lane is the greatest distance that counts |
+
+Distances are in lengths of `toward`, so give it the length 1 to get metres. It may be any length but zero.
+
+The number after the ray says which faces count: 0 for all, 1 for those whose front the ray sees, 2 for those whose back it sees. The front of a triangle is the side from which its corners run against the clock. The last argument is `true` when any hit will do, such as for a shadow or to learn whether two places hear each other. The walk then ends at the first one it finds.
+
+| Part of `Met` | Means |
+| --- | --- |
+| `far` | The distance, or the greatest one when nothing was met |
+| `side` | The triangle in the lists of the wood, or `NOTHING` |
+| `stand` | Which stand of the yard. `Wood.found` gives its place in the list of stands |
+| `u`, `v` | Where on the triangle. `shares` turns them into one share for each corner of the mesh's own triangle |
+
+`Wood.found` names the stand, the piece of its tree and the triangle of that piece, counted as in `indices`. From there a caller reads whatever it keeps for a triangle, such as a colour or how much sound the material swallows.
+
+## What it costs
+
+Measured on an M4 Pro. Sponza has 262,267 triangles.
+
+| | Sponza | A street of 6,836 triangles |
+| --- | --- | --- |
+| Trees and yard | 7.6 MiB, 30.5 bytes a triangle | 0.19 MiB, 29.6 bytes a triangle |
+| Building, one core | 60 ms | 1.3 ms |
+| Rays from the eye, one core | 1.9 million a second | 3.6 million a second |
+| Scattered rays, one core | 1.4 million a second | 3.0 million a second |
+| Any hit toward the sun, one core | 2.9 million a second | 4.4 million a second |
+
+`Tree.of` reads nothing but its arguments, so several can be built at once on different threads.
+
+## How a tree is kept
+
+All lists hold rows of four `u32`, because a shader reads such a list at any place on every target.
+
+A node takes four rows. The first three hold the lower and upper bounds of its four boxes along x, y and z, 16 bits each. The fourth names the children. The highest three bits say what a child is: 0 for a node, 1 to 3 for that many blocks, 7 for a stand. `NOTHING` marks an empty place.
+
+A block takes two rows. It holds two triangles that share an edge, or one alone. Each of its four corners has 21 bits for each axis on the grid of the tree, so a tree 30 metres wide places a corner to 0.015 mm. Two neighbours store the same numbers for a shared corner, so no ray slips between them. The last four bits say how the two triangles were turned.
+
+The yard begins with one row that says how the world becomes its grid. The nodes over the stands follow, then the stands. A stand takes four rows: three that turn a place in the world into one on the grid of its tree, and one that names the first node, the stand and whether it is open.
+
+The walk keeps up to 96 children for later. The builder never makes a tree or a yard that needs more, whatever the shape of the forms.
