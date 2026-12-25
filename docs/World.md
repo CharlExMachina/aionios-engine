@@ -530,9 +530,9 @@ Glass costs by the pixels that it covers. On the Radeon a pane that fills the sc
 
 | Lamps with a shadow | 1 | 8 | 32 |
 | --- | --- | --- | --- |
-| Radeon, all stands still | 0.04 and 0.00 ms | 0.04 and 0.00 ms | 0.06 and 0.00 ms |
-| Radeon, people walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
-| Radeon, every lamp swings | 0.05 and 0.01 ms | 0.11 and 0.07 ms | 0.26 and 0.15 ms |
+| Radeon, all stands still | 0.04 and 0.00 ms | 0.05 and 0.00 ms | 0.06 and 0.00 ms |
+| Radeon, people walk past them | 0.03 and 0.00 ms | 0.07 and 0.01 ms | 0.10 and 0.02 ms |
+| Radeon, every lamp swings | 0.05 and 0.02 ms | 0.11 and 0.06 ms | 0.26 and 0.14 ms |
 | M4 Max, all stands still | 0.07 and 0.00 ms | 0.08 and 0.01 ms | 0.08 and 0.00 ms |
 | M4 Max, people walk past them | 0.08 and 0.03 ms | 0.10 and 0.04 ms | 0.11 and 0.05 ms |
 | M4 Max, every lamp swings | 0.08 and 0.03 ms | 0.10 and 0.05 ms | 0.13 and 0.13 ms |
@@ -543,7 +543,7 @@ In a browser they cost the graphics as much as in a window. With 12 lamps and pe
 
 Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.6 ms, and 3.1 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
 
-A game without glass and lamp shadows does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB.
+A game without glass, lamp shadows and [districts](#districts-that-stand-still) does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB. Districts, with all that looks after models that come and go, are 43 KB.
 
 ## How right it is
 
