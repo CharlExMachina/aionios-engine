@@ -356,7 +356,7 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 
 | Renderer | Packed pictures |
 | --- | --- |
-| Metal | Yes, every Mac with Apple silicon reads them |
+| Metal | Yes, every Mac reads them |
 | Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `unpacked` opens each strip before it is uploaded, and the report for `PackedPictures` says so |
 | WebGL | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
 
