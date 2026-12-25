@@ -12,7 +12,7 @@
 
 ## What is generated
 
-The generator starts from the names in `roots.blood` and follows every type they mention. Today that is 88 commands and 88 records. To use another command, add its name to `COMMANDS` and run `blood run pkg/vkgen` from the repository root. A record that is only reached through a `pNext` chain goes in `CHAINED`.
+The generator starts from the names in `roots.blood` and follows every type they mention. Today that is 88 commands and 91 records. To use another command, add its name to `COMMANDS` and run `blood run pkg/vkgen` from the repository root. A record that is only reached through a `pNext` chain goes in `CHAINED`.
 
 A command has to be in the loader's own exports, because the program calls it by name. One that the loader does not export cannot be used: the program does not link. The `export` field that the registry gives a command says something else and would refuse eleven of the ones in use.
 
