@@ -171,6 +171,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `fog_from` | How far you see before the air begins, in metres | 0 |
 | `fog_low`, `fog_high` | The colour of the air near the ground and high up. The sky behind it takes the high colour at the horizon | Opacity 0 |
 | `fog_rise` | The height where the air has its high colour, in metres | 20 |
+| `beams` | How much the light of [lamps](#wishes) shows in the air, 0 to 4. Thicker air shows more of it, and at `fog: 0` there is nothing to see. A house in front of a lamp cuts its light off, a thing beside it casts no shadow into the air | 0 |
 
 | The picture | Says | Without a word |
 | --- | --- | --- |
@@ -184,6 +185,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `darks`, `middles`, `brights` | A tint for each part of the picture. It changes the colour and keeps the brightness | Opacity 0 |
 | `corners` | The colour laid over the corners of the picture | A little black |
+| `grain` | Fine noise that changes with every picture, as on film, 0 to 1 | 0 |
 
 This is a painted afternoon with lilac shade and a rose horizon:
 
@@ -196,7 +198,7 @@ world.style = aion.world.Style {
 
 A word costs chip time only while it says something. The world finds out which words of the light and the air do, and draws with a paint that is made for exactly these. There is nothing to choose or to list. The first picture has its paint at once. While a game plays, the full paint shows every change in the next picture, and the exact one [takes over](Look.md#what-a-look-holds) when it is ready. Both give the same picture.
 
-A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints and the colour of `corners` have a last pass of their own, and with [TAA](#joined-pictures) a join of their own. Both are made in the same way.
+A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints, the colour of `corners` and `grain` have a last pass of their own, and with [TAA](#joined-pictures) the first two have a join of their own. They are made in the same way.
 
 [aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
@@ -209,7 +211,7 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | `rough` | 0 is a mirror, 1 is chalk | 0.7 |
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
 | `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
-| `light` | `.World` takes the light of the place. `.Flat` shows the painted colour as it is, without light or shade. `.Own(0.8)` lights it by 0.8 with a light that comes with the camera, so a face stays readable in a dark street, and by 0.2 with the light of the place | `.World` |
+| `light` | `.World` takes the light of the place. `.Flat` shows the painted colour as it is, without light or shade. `.Own(0.8)` lights it by 0.8 with a light that comes with the camera, so a face stays readable in a dark street, and by 0.2 with the light of the place. Glass always takes the light of the place | `.World` |
 
 Brick, bark and scratched steel need more than one number for the whole form. A second picture from the stock says it for each place:
 
@@ -249,7 +251,7 @@ form.glow = .Some(aion.world.Glow { picture: .Some(WINDOWS), bright: 4.0 })
 | `tint` | The colour that the light is multiplied by. The colours of the form and of the place it stands in do not change its light | White |
 | `bright` | How much light a white place gives off, as `glow` of a `Stuff` says it | 1 |
 
-These pictures lie on the form like the first one. With any of them the form has the `rough` and `metal` of its first `Stuff`, with a `surface` those of the picture, and with a `glow` the `glow` of a `Stuff` says nothing. Save `surface` and `bumps` as PNG: the losses of JPEG and WebP show as small steps in the light. The card holds a PNG here as it is, 4 bytes for each texel and a third more for its smaller copies, so one of 2,048 by 2,048 takes 21 MiB. They work with a [style](#style), with `holes`, on a figure and with [a shader of your own](#a-shader-of-your-own). A form without them pays nothing for them, and [this](#what-you-can-turn-off) is what the others pay.
+These pictures lie on the form like the first one. With any of them the form has the `rough` and `metal` of its first `Stuff`, with a `surface` those of the picture, and with a `glow` the `glow` of a `Stuff` says nothing. Save `surface` and `bumps` as PNG: the losses of JPEG and WebP show as small steps in the light. The card holds a PNG here as it is, 4 bytes for each texel and a third more for its smaller copies, so one of 2,048 by 2,048 takes 21 MiB. They work with a [style](#style), with `holes`, on a figure, with [shadows of lamps](#shadows-of-lamps), under coloured glass and with [a shader of your own](#a-shader-of-your-own). Glass itself takes none. A form without them pays nothing for them, and [this](#what-you-can-turn-off) is what the others pay.
 
 Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
 
@@ -440,7 +442,7 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-`world.style.shadows = false` turns all shadows of the sun off. It then lights everything that faces it, and `contact` still darkens the corners. They can come back in any picture.
+`world.style.shadows = false` turns all of them off. The sun then lights everything that faces it, [glass](#light-through-glass) leaves its light as it is, and `contact` still darkens the corners. The [shadows of lamps](#shadows-of-lamps) stay. They can come back in any picture.
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. Behind them the maps of what stands have 4,096 by 4,096 cells, 10.4 and 24.4 cm wide. The third map of what moves has a quarter as many to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
@@ -456,7 +458,7 @@ Beside one exact ray to the sun for each point, in 36 views of a town, a street,
 
 A round form is made of flat sides. The plane is that of the side itself, moved toward the sun by as much as the next side can rise, two cells at most. A side that turns away from the sun more than the round surface does would lie in its own shadow. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. On the other sides of a round form it starts there too, but at most four points of the picture above the side. A [thinner version](#large-scenes) of a model may lie that far below the one that cast the shadow, and without this step a far tree would show dark dots. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
-So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again. In the harbour town the Radeon takes 1.4 ms for a picture in which that happens and 0.65 ms for the others. A day of 24 minutes is such a picture every 0.4 seconds.
+So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again. In the harbour town the Radeon takes 0.75 ms more for a picture in which that happens. A day of 24 minutes is such a picture every 0.4 seconds.
 
 ## Shadows of lamps
 
@@ -496,7 +498,7 @@ Light passes [glass](#forms) as if it were not there until the game says one wor
 stock.tinted_light = true
 ```
 
-A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole.
+A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole. The pane colours the `sunlight` of a [style](#style) in the same way, and where it lets little light through, the floor keeps the tone of `shade`.
 
 A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders and their code all the same, 15 KB of a page packed with Brotli. With the word, one picture of 64 MiB holds the colours, and the panes pass through a second one of 16 MiB on their way into it. The game makes both when the first glass comes near a light, and only the parts of the picture near glass read the colours. The world draws a part of them anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. Of the sun's maps it draws only the places where glass is or was. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
 
@@ -530,7 +532,7 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 `World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
 
-- Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
+- Bright things have no glow around them, lamps do not show in the air, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.
 - A shadow has a hard edge, because a pixel reads its map once and not four times.
 - The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
@@ -579,7 +581,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
-| Graphics time on the Radeon | 0.61 ms from above and 0.42 ms in a street. In full shape it is 0.96 ms from above. With every effect below at once it is 0.80 ms |
+| Graphics time on the Radeon | 0.63 ms from above and 0.44 ms in a street. In full shape it is 0.98 ms from above. With every effect below at once it is 0.82 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 153 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 82 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
@@ -603,20 +605,23 @@ A game pays for the effects that it shows and for no others. Each row says how t
 
 | Effect | Leave it out with | M4 Max | Radeon RX 7900 XTX | What stays |
 | --- | --- | --- | --- | --- |
-| Shadows of the sun | `style.shadows = false` | | 0.16 ms, 52 MiB | The sun lights everything that faces it. `contact` still darkens corners |
+| Shadows of the sun | `style.shadows = false` | 0.43 ms on an M4 Pro | 0.16 ms, 52 MiB | The sun lights everything that faces it. `contact` still darkens corners |
 | Shadows of what moves | No model that moves | 0.06 ms | 0.04 ms, 18 MiB | The shadows of what stands. The row above holds these too |
 | Shade in corners | `style.contact = false` | 0.18 ms from above and 0.25 ms in a street | 0.12 ms, 25 MiB | The spots of `anchor` |
-| Shine and the mirrored sky | `Stuff { rough: 1.0 }` on every kind of a form | | 0.08 ms | A faint, even sheen, as on chalk |
+| Shine and the mirrored sky | `Stuff { rough: 1.0 }` on every kind of a form | 0.08 ms on an M4 Pro | 0.08 ms | A faint, even sheen, as on chalk |
 | Lamps | No `lamp` | 0.07 ms | 0.07 ms for 110 of them | The sun and the sky |
 | `glow` | `style.glow = 0.0` | 0.09 ms | 0.03 ms, 5 MiB | Bright things end at their edge |
 | `blur` | `style.blur = 0.0`, as it is without a word | 0.21 ms | 0.08 ms, 15 MiB | All is sharp |
-| Haze | `style.fog = 0.0` | | 0.01 ms | Clear air as far as the eye reaches |
-| [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
-| The light of the sky | `style.shade` and `style.sunlight` at full opacity | | 0.03 ms | Two painted tones |
+| Lamps in the air | `style.beams = 0.0`, as it is without a word | 0.56 ms on an M4 Pro for 110 lamps, with TAA 0.40 ms | 0.30 ms for 110 lamps | Lamps light things and not the air |
+| Haze | `style.fog = 0.0` | 0.04 ms on an M4 Pro | 0.01 ms | Clear air as far as the eye reaches |
+| [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | 0.17 ms on an M4 Pro, with TAA 0.12 ms, with one on every form of the town | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
+| [Bumps](#forms) | No `bumps` on a form, and no normal map in the `.glb` | 0.57 ms on an M4 Pro in a street where 105 of 132 materials have them, 0.12 ms in a hall where 10 of 25 do | | The shape, the colours, and one `rough` and `metal` or their picture |
+| The light of the sky | `style.shade` and `style.sunlight` at full opacity | 0.07 ms on an M4 Pro | 0.03 ms | Two painted tones |
+| Grain | `style.grain = 0.0`, as it is without a word | 0.08 ms on an M4 Pro, with TAA 0.02 ms | 0.02 ms, with TAA 0.01 ms | A clean picture |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 | [Shadows of lamps](#shadows-of-lamps) | No `lamp_shadows` in the stock | 0.08 ms for 32 lamps that stand still | 0.06 ms for the same 32, in a street at night | The light of the lamps, which then comes through walls |
 
-The numbers of the Radeon but those of the last row are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.78 ms, with TAA 0.36 ms instead of 0.74 ms, and the game holds 240 MiB of the card's memory instead of 322 MiB.
+The numbers of the Radeon but those of the last row are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.78 ms, with TAA 0.36 ms instead of 0.74 ms, and the game holds 240 MiB of the card's memory instead of 322 MiB. An M4 Pro, which takes about 2.2 times as long as an M4 Max, needs 0.69 ms instead of 1.84 ms, and with TAA 1.62 ms instead of 2.80 ms.
 
 A part that is left out is not in the paint at all. A game that leaves one out from its first picture draws with the full paint for a moment, so it does not start later, and the [exact one](Look.md#what-a-look-holds) takes over. The sky behind everything has no word of its own. It is drawn last and only where nothing stands in front of it.
 
@@ -638,13 +643,17 @@ The words of a [style](#style) cost this much, each alone, on the Radeon. The to
 
 0.006 ms of each row but the last is the price of the first word, and the next ones do not pay it again. The painted afternoon above takes 0.013 ms less than the plain look, and a grey one with an `edge`, a hard `soft`, thick fog and a tint 0.022 ms less. The full paint, which draws for a moment after a change, takes 0.058 ms more than the plain look. With [TAA](Game.md#taa) the last touch is worked out for nine pixels in place of one. There a tint or a colour for `corners` takes 0.047 ms, any of `warmth`, `vivid` and `contrast` 0.033 ms, and the two groups together 0.083 ms.
 
+`wrap` costs the most of these words, and a street pays more for it than a view from above. On the Radeon, at 2560 by 1440 with four samples, a picture with `wrap` alone takes 2.0 to 2.3 % more than the plain look when the town is seen from above, by day and at night, and 3.2 % more in a street at night, with 8 lamps as with 32. The painted afternoon as a whole takes 1.4 to 1.8 % less than the plain look.
+
+On an M4 Pro the plain look takes 1.84 ms there. `wrap` adds 0.03 ms, which is 1.5 %, `soft` 0.01 ms and `lift` less than that, and the painted afternoon takes 0.01 ms less than the plain look.
+
 A form with holes costs more than one without, on Apple's chips above all. Such a chip first finds out what each pixel shows and then runs one shader for it. Where a form may have a hole it has to run the shader to know, so leaves behind leaves cost their share. The world therefore draws the models of a form with holes nearest first, and most of what stands behind is left out by its depth.
 
 A chip like the Radeon does not find that out by itself: it lights every surface that is nearer than all drawn before it. For such a chip the world draws the forms without holes nearest first too. It orders the forms by how far away their models are, and within a form that can cover much of the picture it orders the models, in groups of eight neighbours. Without that the town costs the Radeon 0.69 ms from above and 0.63 ms in a street. To find the order takes the processor 1 to 3 µs in the town and up to 12 µs for 20,000 small things in view. An Apple chip has no use for it, so there the models are drawn as they lie in memory and nothing is ordered. [`Viewport.near_first`](Look.md#rules-for-the-shaders) says which of the two it is. Films, stills and captures leave it off, so a model keeps its place in the list from one tick to the next. Where two surfaces have exactly the same depth, the one drawn last is seen, so a single pixel there can show the other one.
 
 On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.26 ms and 0.32 ms, a hedge that fills half the screen in 0.33 ms and 0.48 ms, and the wood in 0.38 ms and 0.47 ms.
 
-Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the 0.70 ms of the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. On the M4 Max they add 0.15 ms, 0.59 ms and 0.04 ms to 0.73 ms. A game without glass compiles none of its shaders.
+Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. On the M4 Max they add 0.15 ms, 0.59 ms and 0.04 ms. A game without glass compiles none of its shaders.
 
 [Shadows of lamps](#shadows-of-lamps) add this to a street at night at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
 
