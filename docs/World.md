@@ -385,7 +385,7 @@ stock.tinted_light = true
 
 A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole.
 
-A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders and their code all the same, 8 KB of a compressed page and 15 KB of a Linux archive. With the word, one picture of 64 MiB holds the colours, and the panes pass through a second one of 16 MiB on their way into it. The game makes both when the first glass comes near a light, and only the parts of the picture near glass read the colours. The world draws a part of them anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. Of the sun's maps it draws only the places where glass is or was. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
+A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders and their code all the same, 18 KB of a compressed page and 22 KB of a Linux archive. With the word, one picture of 64 MiB holds the colours, and the panes pass through a second one of 16 MiB on their way into it. The game makes both when the first glass comes near a light, and only the parts of the picture near glass read the colours. The world draws a part of them anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. Of the sun's maps it draws only the places where glass is or was. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
 
 | Light | Width of a cell |
 | --- | --- |
@@ -523,13 +523,14 @@ Lamps that stand close together cost more, because each point is lit by many of 
 
 | | Radeon | M4 Max |
 | --- | --- | --- |
-| By day | 0.03 and 0.00 ms | 0.03 and 0.00 ms |
-| By day, the windows move in every picture | 0.04 and 0.01 ms | 0.08 and 0.02 ms |
-| At night, 8 lamps with shadows | 0.05 and 0.00 ms | 0.05 and 0.00 ms |
-| At night, 32 lamps with shadows | 0.05 and 0.00 ms | 0.05 and 0.01 ms |
-| The same 8 lamps swing | 0.05 and 0.02 ms | 0.08 and 0.02 ms |
+| By day | 0.02 and 0.00 ms | 0.03 and 0.00 ms |
+| By day, the windows move in every picture | 0.04 and 0.02 ms | 0.08 and 0.02 ms |
+| At night, 8 lamps with shadows | 0.04 and 0.00 ms | 0.05 and 0.00 ms |
+| At night, 32 lamps with shadows | 0.04 and 0.00 ms | 0.05 and 0.01 ms |
+| The 8 lamps swing | 0.05 and 0.01 ms | 0.08 and 0.02 ms |
+| The 32 lamps swing | 0.05 and 0.01 ms | 0.09 and 0.02 ms |
 
-On the M4 Max 32 swinging lamps take 0.09 and 0.02 ms, and a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 80 MiB as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
+On the M4 Max a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 82 MiB of the Radeon's memory as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
 
 ## How right it is
 
