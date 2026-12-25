@@ -106,7 +106,8 @@ A mesh with `holes` has its outline in the alpha of its texture. Two paints with
 | --- | --- |
 | `Whole` | As usual |
 | `Cut` | Only depths. The alpha that the fragment function returns is the share of the pixel that is covered, and so many of its samples take the depth |
-| `Within` | Only where the depth is the one that `Cut` left, and leaves that depth alone |
+| `Mask` | Only depths. Bit zero of the returned `sample_mask` keeps sample zero, bit one keeps sample one, and so on |
+| `Within` | Only where the depth is the one that `Cut` or `Mask` left, and leaves that depth alone |
 
 ```blood
 out.draw(CUT, [air], .Many { mesh: FERN, places })
@@ -115,7 +116,8 @@ out.draw(FILL, [air, lamps], .Many { mesh: FERN, places })
 
 - Draw everything solid first, then all cuts, then all fills. No pixel is then lit twice, however many leaves lie behind one another.
 - `Viewport.samples` says how many samples a pixel has. With one, `Cut` keeps every pixel, so its function throws the holes away with [`shade.discard`](Shaders.md#types-and-words). It does the same in a pass into a `Relief`.
-- The engine translates the shaders of a look with `Cut` or `Within` so that the same corners get the same depth in both paints.
+- With `Mask`, return zero for a hole even with one sample. The mask can only remove samples that the triangle covers.
+- The engine translates the shaders of a look with `Cut`, `Mask` or `Within` so that the same corners get the same depth in both paints.
 - Where the texture of such a mesh is see-through, the engine gives it the colour of the texels beside it. A leaf cut out of a black picture has no black edge.
 
 ### Glass
