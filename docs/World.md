@@ -476,8 +476,8 @@ Glass costs by the pixels that it covers. On the Radeon a pane that fills the sc
 | Radeon, people walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
 | Radeon, every lamp swings | 0.05 and 0.03 ms | 0.10 and 0.10 ms | 0.25 and 0.26 ms |
 | M4 Max, all stands still | 0.07 and 0.00 ms | 0.08 and 0.01 ms | 0.08 and 0.00 ms |
-| M4 Max, people walk past them | 0.08 and 0.03 ms | 0.10 and 0.05 ms | 0.11 and 0.06 ms |
-| M4 Max, every lamp swings | 0.08 and 0.04 ms | 0.10 and 0.12 ms | 0.13 and 0.29 ms |
+| M4 Max, people walk past them | 0.08 and 0.03 ms | 0.10 and 0.04 ms | 0.11 and 0.05 ms |
+| M4 Max, every lamp swings | 0.08 and 0.03 ms | 0.10 and 0.05 ms | 0.13 and 0.13 ms |
 
 They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves near a lamp. On the M4 Max the whole game takes 51 to 66 MB more.
 
