@@ -149,7 +149,7 @@ These features are answered today:
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone or without a graphics chip](WebPlayer.md#fewer-effects-on-a-slow-chip) |
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS. Without a graphics chip only when the player asks for it |
-| `ExactPictures` | Not offered | Reported | Not offered |
+| `ExactPictures` | Not offered | Reported with [Mesa's driver for Radeon](Vulkan.md#looks), otherwise not offered | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
 | `KeyboardLayout`, `ComposedText`, `KeyRepeat` | Not offered | Reported | Not offered |
 | `ColorDescription` | Not offered | Reported while HDR is on | Not offered |

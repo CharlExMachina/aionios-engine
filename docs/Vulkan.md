@@ -104,12 +104,14 @@ Every card that opens the window draws a look, because Vulkan 1.4 promises all t
 
 | Missing | What happens |
 | --- | --- |
-| `VK_EXT_image_compression_control` | All pictures stay compressed. The report for `ExactPictures` says so |
+| `VK_EXT_image_compression_control` on Mesa's driver for Radeon | All pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
 
-The first one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. One or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow with 2 bytes a texel that happened in about one of a hundred draws, and never in 9,600 draws without the compression. So no picture of a look with 2 or 4 bytes a texel is compressed.
+The first one is about a fault of one driver, which the renderer knows by the `driverID` that Vulkan gives. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. One or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow with 2 bytes a texel that happened in about one of a hundred draws, and never in 9,600 draws without the compression. So on this driver no picture of a look with 2 or 4 bytes a texel is compressed.
 
-A picture with 8 bytes a texel has the fault when the shapes of a scene are drawn into it with one sample, which is the case without smooth edges, with FXAA and with TAA. In a harbour town 150 of 5,000 draws of one frame had such a point, and with TAA it stays for the pictures after it. With several samples it never came up. So on Mesa's driver for Radeon the picture of a `smooth` pass is not compressed while the pass draws with one sample. The renderer knows the driver by the `driverID` that Vulkan gives, and no other driver pays for this. It can go when a newer Mesa draws one frame of a town 5,000 times alike with the compression on.
+A picture with 8 bytes a texel has the fault when the shapes of a scene are drawn into it with one sample, which is the case without smooth edges, with FXAA and with TAA. In a harbour town 150 of 5,000 draws of one frame had such a point, and with TAA it stays for the pictures after it. With several samples it never came up. So there the picture of a `smooth` pass is not compressed while the pass draws with one sample.
+
+On every other driver all pictures stay compressed, and `ExactPictures` is not in its report. The rule can go when a newer Mesa draws one frame of a town 5,000 times alike with the compression on.
 
 A look whose `smooth` pass draws straight into the `Screen` keeps the compression there. `paints_every_point` spares that pass the clear and does nothing else for it.
 
@@ -247,7 +249,7 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | `VK_KHR_swapchain_maintenance1` or its EXT form | The old swapchain is kept until an image of the new one comes back |
 | Pointer lock and relative motion | Motion inside the window |
 | Fractional scales with a viewport | The next whole scale |
-| Pictures without compression | [A few points that differ between two draws](#looks) |
+| Pictures without compression, on Mesa's driver for Radeon | [A few points that differ between two draws](#looks) |
 | Server-side decoration | The window draws its own [title bar](#title-bar) |
 | The compositor's keymap | Text follows the [system's default layout](#typed-text) |
 | A Compose table for the locale | Dead keys type nothing |
