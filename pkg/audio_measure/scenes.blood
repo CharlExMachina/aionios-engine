@@ -3,11 +3,12 @@ namespace aion.audio_measure
 @derive(Eq, Show, std.Json)
 struct Moment {
     block: u64
+    at: Option<u64>
     order: aion.scene.Order
 }
 
-fn studio(paths: [str]) -> aion.audio.Studio needs { std.sys.Fs } fails { std.sys.IoError } {
-    let studio = aion.audio.Studio.new()
+fn studio<A: aion.audio.Around + std.Storable>(paths: [str]) -> aion.audio.Studio<A> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let studio: aion.audio.Studio<A> = aion.audio.Studio.new()
     for path in paths {
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { e => {
             studio.close()
@@ -18,7 +19,7 @@ fn studio(paths: [str]) -> aion.audio.Studio needs { std.sys.Fs } fails { std.sy
     studio
 }
 
-fn written(samples: [f32]) -> std.bytes.Bytes {
+fn written(samples: [f32], sides: u64) -> std.bytes.Bytes {
     let size = (samples.len * 4).to_u32()
     let out = std.bytes.Bytes.with_capacity(samples.len * 4 + 44)
     out.push_bytes(b"RIFF")
@@ -26,10 +27,10 @@ fn written(samples: [f32]) -> std.bytes.Bytes {
     out.push_bytes(b"WAVEfmt ")
     out.push_u32_le(16)
     out.push_u16_le(3)
-    out.push_u16_le(2)
+    out.push_u16_le(sides.to_u16())
     out.push_u32_le(48_000)
-    out.push_u32_le(384_000)
-    out.push_u16_le(8)
+    out.push_u32_le((192_000 * sides).to_u32())
+    out.push_u16_le((4 * sides).to_u16())
     out.push_u16_le(32)
     out.push_bytes(b"data")
     out.push_u32_le(size)
@@ -37,23 +38,31 @@ fn written(samples: [f32]) -> std.bytes.Bytes {
     out
 }
 
+fn heard_through(moments: [Moment]) -> aion.audio.Device {
+    for moment in moments { if moment.order is .Listen { through } { return aion.audio.Device.whole(through) } }
+    aion.audio.Device {}
+}
+
 fn render(words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
     let blocks = std.num.parse_u64(words[2]) catch { _ => fail Fault.of(HELP) }
     let said = std.sys.Fs.read(words[0])?
     let moments = aion.json.decode<Vec<Moment>>(said) catch { bad => fail Fault.of(aion.json.flaw(bad, said)) }
-    let studio = studio(words[3..])?
+    let studio: aion.audio.Studio<aion.audio.around.Hall> = studio(words[3..])?
     let done = try {
-        let out: Vec<f32> = Vec.with_capacity(blocks * 256)
-        let (block, next): ([f32; 256], u64) = ([0.0; 256], 0)
+        let device = heard_through(moments)
+        let out: Vec<f32> = Vec.with_capacity(blocks * device.channels * aion.audio.BLOCK)
+        let (block, next): ([f32; 1536], u64) = ([0.0; 1536], 0)
         for at in 0..blocks {
             while next < moments.len() && moments[next].block <= at {
-                studio.obey(moments[next].order, 0)
+                if moments[next].order is .Listen { through } { studio.through(device, through) }
+                studio.obey(moments[next].order, 0, moments[next].at ?? moments[next].block * aion.audio.BLOCK)
                 next += 1
             }
-            studio.mix(mut block)
-            for sample in block { out.push(sample) }
+            block.fill(0.0)
+            studio.mix(mut block[..device.channels * aion.audio.BLOCK])
+            for i in 0..device.channels * aion.audio.BLOCK { out.push(block[i]) }
         }
-        std.sys.Fs.write(words[1], written(out).view_of().to_vec())?
+        std.sys.Fs.write(words[1], written(out, device.channels).view_of().to_vec())?
         for remark in studio.remarks() { say(remark)? }
         say("${studio.tally()}")?
     }
@@ -61,27 +70,37 @@ fn render(words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoEr
     done?
 }
 
+pub fn stood(i: u64, block: u64) -> aion.scene.Point {
+    let turn = i.to_f64() * 2.4 + block.to_f64() * (0.002 + i.to_f64() * 0.0001)
+    let (s, c) = aion.libm.sin_cos(turn)
+    let far = 2.0 + i.to_f64() * 0.25
+    aion.scene.Point { x: (far * c).to_f32(), y: ((i % 5).to_f64() - 2.0).to_f32(), z: (far * s).to_f32() }
+}
+
 fn part(times: [u64], of: f64) -> str { tenth(times[((times.len - 1).to_f64() * of).to_u64()].to_f64() / 1_000.0) }
 
-fn crowd(words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
+fn crowd<A: aion.audio.Around + std.Storable>(words: [str], placed: bool, through: aion.scene.Through) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
     let count = std.num.parse_u64(words[0]) catch { _ => fail Fault.of(HELP) }
     let heard = std.num.parse_u64(words[1]) catch { _ => fail Fault.of(HELP) }
     let pitch: f64 = if words[2] == "bent" { 0.97 } else { 1.0 }
-    let studio = studio(words[3..])?
+    let studio: aion.audio.Studio<A> = studio(words[3..])?
     let name = std.path.file_name(words[3]) ?? words[3]
     let done = try {
-        studio.obey(.Tune { heard: heard.to_u32(), ceiling: -1.0, release: 0.2 }, 0)
+        studio.obey(.Tune { heard: heard.to_u32(), ceiling: -1.0, release: 0.2, doppler: 1.0 }, 0, 0)
         for i in 0..count {
-            studio.obey(.Play { voice: (i + 1).to_u32(), noise: .File { name: name.clone() }, group: 1, volume: 1.0 / (4.0 + i.to_f64()), pitch: pitch - (i % 7).to_f64() * (1.0 - pitch), loops: true }, 0)
+            studio.obey(.Play { voice: (i + 1).to_u32(), noise: .File { name: name.clone() }, group: 1, volume: 1.0 / (4.0 + i.to_f64()), pitch: pitch - (i % 7).to_f64() * (1.0 - pitch), loops: true, spot: if placed { .Some(aion.scene.Spot { at: stood(i, 0) }) } else { .None } }, 0, 0)
         }
-        let block: [f32; 256] = [0.0; 256]
-        for _ in 0..200 { studio.mix(mut block) }
+        let device = aion.audio.Device.whole(through)
+        studio.through(device, through)
+        let room: [f32; 1536] = [0.0; 1536]
+        for _ in 0..200 { studio.mix(mut room[..device.channels * aion.audio.BLOCK]) }
         let times: Vec<u64> = Vec.filled(20_000, 0)
         let taken = std.perf.heap_allocs()
-        for time in mut times {
+        for block_at in 0..times.len() {
+            if words[2] == "moving" || words[2] == "speakers" { for i in 0..count { studio.obey(.Move { voice: (i + 1).to_u32(), to: stood(i, block_at) }, 0, block_at * aion.audio.BLOCK) } }
             let start = std.perf.now_ns()
-            studio.mix(mut block)
-            time = std.perf.now_ns() - start
+            studio.mix(mut room[..device.channels * aion.audio.BLOCK])
+            times[block_at] = std.perf.now_ns() - start
         }
         let made = std.perf.heap_allocs() - taken
         times.sort()
@@ -95,8 +114,8 @@ fn crowd(words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErr
 }
 
 @overflow(wrap)
-pub fn sameness() -> u64 {
-    let studio = aion.audio.Studio.new()
+pub fn sameness<A: aion.audio.Around + std.Storable>(through: aion.scene.Through, placed: (u32) -> Option<aion.scene.Spot>) -> u64 {
+    let studio: aion.audio.Studio<A> = aion.audio.Studio.new()
     let seed: u64 = 7
     for (name, frames) in [("short.wav", 30_000u64), ("long.wav", 400_000)] {
         let samples: Vec<f32> = Vec.with_capacity(2 * frames)
@@ -104,22 +123,24 @@ pub fn sameness() -> u64 {
             seed = seed * 6364136223846793005 + 1442695040888963407
             samples.push(((seed >> 40).to_f64() / 16777216.0 - 0.5).to_f32())
         }
-        studio.add(name, std.ReadMap.from_bytes(written(samples)))
+        studio.add(name, std.ReadMap.from_bytes(written(samples, 2)))
     }
     for i in 0u32..40 {
         let turn = i.to_f64()
         for order in [
-            aion.scene.Order.Play { voice: 2 * i + 1, noise: .File { name: if i % 2 == 0 { "short.wav" } else { "long.wav" } }, group: (i % 5).to_u8(), volume: 0.3 + turn * 0.01, pitch: 0.4 + turn * 0.05, loops: i % 3 == 0 }
-            .Play { voice: 2 * i + 2, noise: .Tones { all: [aion.scene.Tone { hz: 200.0 + 40.0 * turn, end_hz: 900.0, ms: 900, delay_ms: (20 * i).to_u64() }] }, group: 1, volume: 0.2, pitch: 1.0, loops: false }
+            aion.scene.Order.Play { voice: 2 * i + 1, noise: .File { name: if i % 2 == 0 { "short.wav" } else { "long.wav" } }, group: (i % 5).to_u8(), volume: 0.3 + turn * 0.01, pitch: 0.4 + turn * 0.05, loops: i % 3 == 0, spot: placed(i) }
+            .Play { voice: 2 * i + 2, noise: .Tones { all: [aion.scene.Tone { hz: 200.0 + 40.0 * turn, end_hz: 900.0, ms: 900, delay_ms: (20 * i).to_u64() }] }, group: 1, volume: 0.2, pitch: 1.0, loops: false, spot: .None }
             .Turn { on: .Voice { id: 2 * i + 1 }, dial: .Pitch, to: 1.7 - turn * 0.03, ms: 400 }
-        ] { studio.obey(order, 0) }
+        ] { studio.obey(order, 0, 0) }
     }
-    studio.obey(.Turn { on: .Group { id: 1 }, dial: .Volume, to: 0.1, ms: 800 }, 0)
+    studio.obey(.Turn { on: .Group { id: 1 }, dial: .Volume, to: 0.1, ms: 800 }, 0, 0)
+    let device = aion.audio.Device.whole(through)
+    studio.through(device, through)
     let hash: u64 = 14695981039346656037
-    let block: [f32; 256] = [0.0; 256]
+    let block: [f32; 1536] = [0.0; 1536]
     for _ in 0..1_000 {
-        studio.mix(mut block)
-        for sample in block { hash = (hash ^ sample.to_bits().to_u64()) * 1099511628211 }
+        studio.mix(mut block[..device.channels * aion.audio.BLOCK])
+        for i in 0..device.channels * aion.audio.BLOCK { hash = (hash ^ block[i].to_bits().to_u64()) * 1099511628211 }
     }
     studio.close()
     hash
