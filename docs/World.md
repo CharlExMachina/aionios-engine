@@ -171,7 +171,7 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the crowd again for each shadow map that it touches. With the camera in the middle of a million blocks of 12 cm, a picture takes 1.8 ms on an M4 Pro without shadows and 10.7 ms with them. With 100,000 blocks it takes 0.8 ms and 1.2 ms.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the crowd again for each shadow map that it touches. With the camera in the middle of a million blocks of 12 cm, a picture takes 0.9 ms on an M4 Max without shadows and 5.9 ms with them. With 100,000 blocks it takes 0.4 ms and 0.8 ms.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
