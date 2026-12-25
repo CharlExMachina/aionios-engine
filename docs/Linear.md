@@ -52,7 +52,7 @@ A sum of three products is `(x + y) + z`. A four-component `f64` sum is `((x + y
 
 Sines and cosines come from `aion.libm`. Which NaN an operation returns is not part of the contract.
 
-`aion.libm` also takes whole lists. `sinf_each`, `cosf_each`, `sin_cosf_each` and `atan2f_each` work on eight numbers at a time and give the same bits as `sinf`, `cosf`, `sin_cosf` and `atan2f`. Angles from the whole circle go 7 to 8 times as fast that way on a Ryzen 9 7950X, and 3 times in Chromium. When every angle of a list is below an eighth of a turn, `sinf` or `cosf` in a loop is faster.
+`aion.libm` also takes whole lists. `sinf_each`, `cosf_each`, `sin_cosf_each` and `atan2f_each` work on eight numbers at a time and give the same bits as `sinf`, `cosf`, `sin_cosf` and `atan2f`. Angles from the whole circle go 7 to 9 times as fast that way on a Ryzen 9 7950X, and 3 to 4 times in Chromium. When every angle of a list is below an eighth of a turn, `sinf` or `cosf` in a loop is faster.
 
 ## Speed
 
