@@ -119,6 +119,20 @@ A paint names the second side with a colon after the namespace: `yard.light:SNOW
 
 A build stores a text once when both sides come out the same.
 
+## Parts that a picture leaves out
+
+`shade.uses(PART)` asks whether the picture needs a part of the shader. `PART` is a constant from 0 to 31.
+
+```blood
+pub const RIM: u32 = 7
+
+if shade.uses(RIM) { give = give + past * past * past * room.dress.lit_zenith.lane(3) }
+```
+
+The answer is a constant for the compiler of the chip, so a part that is not needed leaves nothing behind, no branch and no read. Vulkan gets it as specialization constant 64 + `PART`. Metal and the browser get a number at the head of the text, which `aion.shade.using(text, uses)` sets. On the CPU the answer is always yes.
+
+[A look](Look.md#what-a-look-holds) says in `uses` which parts a paint has, and a frame says in `Frame.uses` which of them its next draws need, one bit for each. A part that is left out must be one that would change nothing: the renderer draws with the whole shader until the smaller one is ready.
+
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.

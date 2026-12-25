@@ -27,6 +27,8 @@ A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may
 
 `meanwhile` names another paint that can draw the same things until this one is ready. Such a paint is made when a frame first names it: at once for the first picture, later beside the frames. The late paints of one pass change over together. Both have the same pass, body, streams and tests, and the blocks of the other come first in this one.
 
+`uses` has a bit for each [part of the shader that a picture can leave out](Shaders.md#parts-that-a-picture-leaves-out). A frame sets `Frame.uses` before it draws. The first picture, a still and a movie have the paint for exactly these parts at once. When the parts change while a game plays, the whole paint draws the next pictures, and the exact one is made beside them and takes over. Each paint keeps the exact paints of four such sets. A fifth takes the place of the one that has gone undrawn for the longest time, and of none that was drawn in the last four pictures. Until a place is free, the whole paint draws.
+
 `Look.outline` checks all of it once when the scene opens and names the first part that is wrong, such as `Invalid paint 3 in the look`. A paint may read a picture only after a pass has drawn it.
 
 A picture takes memory from the first frame that draws into it. So an effect whose passes keep, and that never draws, costs nothing. The `depths` of a pass are kept only in a frame that draws a paint which reads them.
