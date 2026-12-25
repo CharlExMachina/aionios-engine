@@ -1,0 +1,373 @@
+namespace aion.player.metal
+
+const STAND: str = "aion.rays.stand"
+priv const MOST_AT_ONCE: u64 = 524288
+priv const THREADS: [u32; 2] = [32, 1]
+priv const GROUP: [u32; 2] = [8, 8]
+priv const FRONT: u64 = 8
+priv const SKIN: u64 = 20
+priv const MASK_ROWS: u64 = 512
+priv const MASK: [u32; 2] = [8, 256]
+
+struct Wanted { mesh: u64, shape: Mesh }
+
+linear struct Hard {
+    shape: Mesh
+    solid: aion.metal.Solid
+    fronts: Vec<aion.metal.Buffer<aion.metal.Row>>
+}
+
+@derive(Copy)
+enum Work { Harden(aion.scene.Span), Tighten(aion.scene.Span), Raise }
+
+linear struct Job {
+    work: Work
+    ticket: aion.metal.Ticket
+    crowds: Vec<aion.metal.Crowd>
+}
+
+struct Rows {
+    lots: Vec<[u32; 4]>
+    turns: Vec<[u32; 4]>
+    shelves: Vec<Option<u32>>
+    count: u32
+}
+
+linear struct Lots {
+    lots: aion.metal.Buffer<[u32; 4]>
+    turns: aion.metal.Buffer<[u32; 4]>
+}
+
+linear struct Rays {
+    stand: aion.metal.ComputePipeline
+    front: aion.metal.ComputePipeline
+    skin: aion.metal.ComputePipeline
+    mask: aion.metal.ComputePipeline
+    arts: Vec<u64>
+    masks: aion.metal.Buffer<aion.metal.Row>
+    bodies: Vec<Hard>
+    of: Vec<aion.scene.Span>
+    ready: u64
+    first: Vec<u32>
+    wanted: Vec<Wanted>
+    next: u64
+    part: u64
+    told: Vec<aion.scene.Lot>
+    resting: aion.metal.Buffer<aion.scene.Place>
+    is_told: bool
+    parts: aion.metal.Buffer<[u32; 4]>
+    standing: Lots
+    moving: Lots
+    moves: Rows
+    stands: Vec<aion.metal.Crowd>
+    strays: Vec<aion.metal.Crowd>
+    jobs: Vec<Job>
+}
+
+priv const NOTHING: aion.scene.Span = aion.scene.Span { start: 0, count: 0 }
+
+fn Rows.new() -> Rows { Rows { lots: [], turns: [], shelves: [], count: 0 } }
+
+fn Lots.new(gpu: aion.metal.Gpu) -> Lots needs { aion.metal.Live } fails { aion.metal.Error } {
+    let lots = gpu.zeroed<[u32; 4]>(FIRST)?
+    errdefer lots.release()
+    Lots { lots, turns: gpu.zeroed<[u32; 4]>(FIRST)? }
+}
+
+fn Lots.write(mut l: Lots, mut gpu: aion.metal.Gpu, rows: Rows) needs { aion.metal.Live } fails { aion.metal.Error } {
+    fit(mut l.lots, gpu, rows.lots.len())?
+    l.lots.write(mut gpu, 0, rows.lots.view_of())?
+    fit(mut l.turns, gpu, rows.turns.len())?
+    l.turns.write(mut gpu, 0, rows.turns.view_of())?
+}
+
+fn Lots.release(move lots: Lots) needs { aion.metal.Live } {
+    let Lots { lots, turns } = lots
+    lots.release()
+    turns.release()
+}
+
+fn Rays.new(mut forge: Forge, gpu: aion.metal.Gpu) -> Rays needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    let stand = forge.grind(gpu, STAND, "stand_kernel", false)?
+    errdefer stand.release()
+    let front = forge.grind(gpu, STAND, "front_kernel", false)?
+    errdefer front.release()
+    let skin = forge.grind(gpu, STAND, "skin_kernel", false)?
+    errdefer skin.release()
+    let mask = forge.grind(gpu, STAND, "mask_kernel", false)?
+    errdefer mask.release()
+    let masks = gpu.zeroed<aion.metal.Row>(MASK_ROWS)?
+    errdefer masks.release()
+    let resting = gpu.zeroed<aion.scene.Place>(FIRST)?
+    errdefer resting.release()
+    let parts = gpu.zeroed<[u32; 4]>(FIRST)?
+    errdefer parts.release()
+    let standing = Lots.new(gpu)?
+    errdefer standing.release()
+    Rays {
+        stand
+        front
+        skin
+        mask
+        arts: []
+        masks
+        bodies: Vec.new_linear()
+        of: []
+        ready: 0
+        first: [0]
+        wanted: []
+        next: 0
+        part: 0
+        told: []
+        resting
+        is_told: false
+        parts
+        standing
+        moving: Lots.new(gpu)?
+        moves: Rows.new()
+        stands: Vec.new_linear()
+        strays: Vec.new_linear()
+        jobs: Vec.new_linear()
+    }
+}
+
+fn Rays.release(move rays: Rays) needs { aion.metal.Live } {
+    let Rays { stand, front, skin, mask, masks, bodies, resting, parts, standing, moving, stands, strays, jobs, .. } = rays
+    stand.release()
+    front.release()
+    skin.release()
+    mask.release()
+    masks.release()
+    bodies.drain_with() { move body =>
+        let Hard { solid, fronts, .. } = body
+        solid.release()
+        fronts.drain_with() { move each => each.release() }
+    }
+    resting.release()
+    parts.release()
+    standing.release()
+    moving.release()
+    stands.drain_with() { move crowd => crowd.release() }
+    strays.drain_with() { move crowd => crowd.release() }
+    jobs.drain_with() { move job =>
+        let Job { crowds, .. } = job
+        crowds.drain_with() { move crowd => crowd.release() }
+    }
+}
+
+fn Rays.rows(rays: Rays, lots: Vec<aion.scene.Lot>) -> Rows needs { aion.metal.Live } {
+    let rows = Rows.new()
+    for lot in lots {
+        let own = rays.body_of(lot.mesh.to_u64())
+        if own.count == 0 || own.start + own.count > rays.ready { continue }
+        if rows.shelves.is_empty() || rows.shelves[rows.shelves.len() - 1] != lot.shelf {
+            rows.shelves.push(lot.shelf)
+            rows.turns.push([rows.count, rows.lots.len().to_u32(), 0, 0])
+        }
+        let turn = rows.turns.len() - 1
+        for k in own.start..own.start + own.count {
+            let name = rays.bodies[k].solid.name()
+            rows.lots.push([lot.places.start.to_u32(), rows.count, name[0], name[1]])
+            rows.count += lot.places.count.to_u32()
+            rows.turns[turn][2] += 1
+            rows.turns[turn][3] += lot.places.count.to_u32()
+        }
+    }
+    rows
+}
+
+fn Rays.body_of(rays: Rays, mesh: u64) -> aion.scene.Span { if mesh < rays.of.len() { rays.of[mesh] } else { NOTHING } }
+
+fn Rays.want(mut rays: Rays, meshes: Meshes, lots: Vec<aion.scene.Lot>) {
+    for lot in lots {
+        let mesh = lot.mesh.to_u64()
+        if rays.body_of(mesh).count > 0 || rays.wanted.any({ known => known.mesh == mesh }) { continue }
+        if meshes.each[mesh] is .Some(shape) && shape.live.is_none() { rays.wanted.push(Wanted { mesh, shape }) }
+    }
+}
+
+fn Rays.write(
+    mut rays: Rays,
+    mut gpu: aion.metal.Gpu,
+    meshes: Meshes,
+    textures: Hangings,
+    shelves: Vec<Shelves>,
+    frame: aion.scene.Frame,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if frame.stands {
+        rays.told = frame.standing.clone()
+        rays.is_told = true
+        fit(mut rays.resting, gpu, frame.places().len())?
+        rays.resting.write(mut gpu, 0, frame.places())?
+        rays.want(meshes, rays.told)
+    }
+    rays.want(meshes, frame.moving)
+    rays.finish(mut gpu)?
+    if rays.jobs.is_empty() { rays.begin(mut gpu, meshes, textures, shelves)? }
+    rays.moves = rays.rows(frame.moving)
+    rays.moving.write(mut gpu, rays.moves)?
+    let most = rays.moves.count.to_u64()
+    if most > 0 && (rays.strays.is_empty() || rays.strays[0].most() < most) {
+        if move (try rays.strays.pop_linear()) is .Ok(small) { small.release() }
+        rays.strays.push_linear(gpu.crowd(std.num.max(FIRST, power_above(most)))?)
+    }
+}
+
+fn Rays.finish(mut rays: Rays, mut gpu: aion.metal.Gpu) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if rays.jobs.is_empty() || gpu.progress(rays.jobs[0].ticket)? == .Running { return }
+    let job = rays.jobs.pop_linear() catch { std.NotFound => return }
+    let Job { work, crowds, .. } = job
+    if work is .Raise {
+        for i in 0..crowds.len_linear() { crowds[i].settle() }
+        std.mem.replace(mut rays.stands, crowds).drain_with() { move old => old.release() }
+        return
+    }
+    crowds.drain_with() { move crowd => crowd.release() }
+    match work {
+        .Harden(own) => {
+            for i in own.start..own.start + own.count {
+                rays.bodies[i].solid.shrink(gpu)?
+                std.mem.replace(mut rays.bodies[i].fronts, Vec.new_linear()).drain_with() { move each => each.release() }
+            }
+            let ticket = gpu.encode_beside() { mut encoder => for i in own.start..own.start + own.count { encoder.tighten(rays.bodies[i].solid)? } }?
+            rays.jobs.push_linear(Job { work: .Tighten(own), ticket, crowds: Vec.new_linear() })
+        }
+        .Tighten(own) => {
+            for i in own.start..own.start + own.count { rays.bodies[i].solid.settle() }
+            rays.ready = own.start + own.count
+        }
+        .Raise => {}
+    }
+}
+
+fn Rays.begin(mut rays: Rays, mut gpu: aion.metal.Gpu, meshes: Meshes, textures: Hangings, shelves: Vec<Shelves>) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if rays.next < rays.wanted.len() { return rays.harden(mut gpu, meshes, textures)? }
+    rays.wanted.clear()
+    rays.next = 0
+    if !rays.is_told { return }
+    rays.is_told = false
+    let rows = rays.rows(rays.told)
+    if rows.count == 0 {
+        std.mem.replace(mut rays.stands, Vec.new_linear()).drain_with() { move old => old.release() }
+        return
+    }
+    rays.standing.write(mut gpu, rows)?
+    let crowds: Vec<aion.metal.Crowd> = Vec.new_linear()
+    errdefer crowds.drain_with() { move crowd => crowd.release() }
+    crowds.push_linear(gpu.crowd(rows.count.to_u64())?)
+    let ticket = gpu.encode_beside() { mut encoder => rays.raise(mut encoder, rays.standing, rows, crowds[0], shelves, rays.resting)? }?
+    rays.jobs.push_linear(Job { work: .Raise, ticket, crowds })
+}
+
+fn Rays.raise<T>(
+    rays: Rays,
+    mut encoder: aion.metal.Encoder,
+    lots: Lots,
+    rows: Rows,
+    crowd: aion.metal.Crowd,
+    shelves: Vec<Shelves>,
+    places: aion.metal.Buffer<T>,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    encoder.compute() { mut pass =>
+        pass.pipeline(rays.stand)?
+        pass.buffer(aion.rays.stand.LOTS, lots.lots, 0)?
+        pass.buffer(aion.rays.stand.ROWS, crowd.rows(), 0)?
+        for i in 0..rows.turns.len() {
+            pass.buffer(aion.rays.stand.TURN, lots.turns, i)?
+            if rows.shelves[i] is .Some(shelf) { pass.buffer(aion.rays.stand.PLACES, shelves[0].places(shelf), 0)? } else { pass.buffer(aion.rays.stand.PLACES, places, 0)? }
+            pass.dispatch([rows.turns[i][3], 1], THREADS)?
+        }
+    }?
+    encoder.raise(crowd, rows.count.to_u64())?
+}
+
+fn Rays.harden(mut rays: Rays, mut gpu: aion.metal.Gpu, meshes: Meshes, textures: Hangings) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let (first, known, parts, sum): (u64, u64, Vec<[u32; 4]>, u64) = (rays.bodies.len_linear(), rays.arts.len(), [], 0)
+    let sizes: Vec<u32> = []
+    while rays.first.len() <= meshes.each.len() {
+        let i = rays.first.len() - 1
+        let count = if meshes.each[i] is .Some(shape) { meshes.indices[shape.indices].count() / 3 } else { 0 }
+        rays.first.push(rays.first[i] + count)
+    }
+    while rays.next < rays.wanted.len() {
+        let Wanted { mesh, shape } = rays.wanted[rays.next]
+        let count = meshes.indices[shape.indices].count().to_u64() / 3
+        let pieces = aion.scene.parts(count.to_u32(), MOST_AT_ONCE.to_u32()).to_u64()
+        let (from, to) = (count * rays.part / pieces, count * (rays.part + 1) / pieces)
+        if sum > 0 && sum + to - from > MOST_AT_ONCE { break }
+        while rays.of.len() <= mesh { rays.of.push(NOTHING) }
+        if rays.part == 0 { rays.of[mesh] = aion.scene.Span { start: rays.bodies.len_linear(), count: pieces } }
+        let wide = if shape.holes { SKIN } else { FRONT }
+        let fronts = gpu.zeroed<aion.metal.Row>(((to - from) * wide + 15) / 16)?
+        errdefer fronts.release()
+        let part = meshes.indices[shape.indices].part(from, to - from)
+        let solid = gpu.solid(meshes.stores[shape.store].points.triangles(shape.points, part, fronts, 0, wide), !shape.holes)?
+        let own: Vec<aion.metal.Buffer<aion.metal.Row>> = Vec.new_linear()
+        own.push_linear(fronts)
+        rays.bodies.push_linear(Hard { shape, solid, fronts: own })
+        parts.push([from.to_u32(), if aion.scene.is_short(shape.count) { aion.rays.stand.SHORT } else { 0 }, if shape.holes { rays.mask_of(shape.texture) } else { 0 }, rays.first[mesh] + from.to_u32()])
+        sizes.push((to - from).to_u32())
+        sum += to - from
+        rays.part += 1
+        if rays.part == pieces {
+            rays.next += 1
+            rays.part = 0
+        }
+    }
+    if rays.arts.len() > known { rays.cut(mut gpu, textures)? }
+    fit(mut rays.parts, gpu, parts.len())?
+    rays.parts.write(mut gpu, 0, parts.view_of())?
+    let own = aion.scene.Span { start: first, count: parts.len() }
+    let ticket = gpu.encode_beside() { mut encoder =>
+        encoder.compute() { mut pass =>
+            for i in 0..parts.len() {
+                let body: view Hard = rays.bodies[first + i]
+                let shape = body.shape
+                if shape.holes { pass.pipeline(rays.skin)? } else { pass.pipeline(rays.front)? }
+                pass.buffer(aion.rays.stand.PART, rays.parts, i)?
+                pass.buffer(aion.rays.stand.POINTS, meshes.stores[shape.store].points, shape.points)?
+                pass.indices(aion.rays.stand.INDICES, meshes.indices[shape.indices])?
+                pass.buffer(aion.rays.stand.SKINS, body.fronts[0], 0)?
+                pass.dispatch([sizes[i], 1], THREADS)?
+            }
+        }?
+        for i in own.start..own.start + own.count { encoder.harden(rays.bodies[i].solid)? }
+    }?
+    rays.jobs.push_linear(Job { work: .Harden(own), ticket, crowds: Vec.new_linear() })
+}
+
+fn Rays.mask_of(mut rays: Rays, art: u64) -> u32 {
+    if rays.arts.find_index({ known => known == art }) is .Some(at) { return at.to_u32() }
+    rays.arts.push(art)
+    rays.arts.len().to_u32() - 1
+}
+
+fn Rays.cut(mut rays: Rays, mut gpu: aion.metal.Gpu, textures: Hangings) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let turns = gpu.zeroed<[u32; 4]>(rays.arts.len())?
+    defer turns.release()
+    turns.write(mut gpu, 0, [[0u32, 0, k.to_u32(), 0] for k in 0..rays.arts.len()].view_of())?
+    let masks = gpu.zeroed<aion.metal.Row>(rays.arts.len() * MASK_ROWS)?
+    errdefer masks.release()
+    let _ = gpu.encode() { mut encoder => encoder.compute() { mut pass =>
+        pass.pipeline(rays.mask)?
+        for k in 0..rays.arts.len() {
+            pass.buffer(aion.rays.stand.PART, turns, k)?
+            pass.texture(aion.rays.stand.ART, textures.each[rays.arts[k]])?
+            pass.buffer(aion.rays.stand.MASKS, masks, 0)?
+            pass.dispatch(MASK, GROUP)?
+        }
+    }? }?
+    std.mem.replace(mut rays.masks, masks).release()
+}
+
+fn Shelves.places(shelves: Shelves, shelf: u32) -> view aion.metal.Buffer<aion.scene.Place> from { shelves } { shelves.each[shelf.to_u64()].places }
+
+fn Rays.move_on<T>(rays: Rays, mut encoder: aion.metal.Encoder, shelves: Vec<Shelves>, places: aion.metal.Buffer<T>) needs { aion.metal.Live } fails { aion.metal.Error } {
+    if rays.moves.count > 0 { rays.raise(mut encoder, rays.moving, rays.moves, rays.strays[0], shelves, places)? }
+}
+
+fn Rays.bind(rays: Rays, mut pass: aion.metal.ComputePass, slot: aion.metal.Slot) needs { aion.metal.Live } fails { aion.metal.Error } {
+    let stands: Option<view aion.metal.Crowd> = if rays.stands.is_empty() { .None } else { .Some(rays.stands[0]) }
+    let strays: Option<view aion.metal.Crowd> = if rays.moves.count == 0 { .None } else { .Some(rays.strays[0]) }
+    pass.world(slot, [stands, strays], rays.masks)?
+}

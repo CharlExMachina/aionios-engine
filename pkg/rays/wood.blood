@@ -1,0 +1,132 @@
+namespace aion.rays
+
+priv const NONE: simd<u32, 4> = std.simd.u32x4.from_array([0, 0, 0, 0])
+priv const NOWHERE: aion.scene.Span = aion.scene.Span { start: 0, count: 0 }
+priv const MOST_DOORS: u64 = 341
+priv const MORE_WAYS: u64 = 1024
+priv const SMALL_WAY: f32 = 0.0005
+
+@derive(Copy)
+struct Root { low: [f32; 3], cell: f32, door: u64, leaves: u32, sides: u32 }
+
+@derive(Copy)
+struct Door { who: u32, hull: Hull, inner: aion.scene.Span }
+
+@derive(Copy)
+struct Way { stand: u64, door: u64, box: Box }
+
+struct Wood {
+    nodes: Vec<[u32; 4]>
+    blocks: Vec<[u32; 4]>
+    roots: Vec<Root>
+    doors: Vec<Door>
+}
+
+@derive(Copy)
+struct Stand { tree: u32, place: aion.scene.Place }
+
+fn Wood.new() -> Wood { Wood { nodes: [], blocks: [], roots: [], doors: [] } }
+
+fn Wood.add(mut w: Wood, tree: Tree) -> u32 {
+    let (node, block) = ((w.nodes.len() / 4).to_u32(), (w.blocks.len() / 2).to_u32())
+    let door = w.doors.len()
+    w.doors.push(Door { who: 0, hull: tree.hull(), inner: NOWHERE })
+    let next = door
+    while next < w.doors.len() && w.doors.len() - door + 4 <= MOST_DOORS {
+        if w.doors[next].who < aion.rays.walk.LEAF {
+            let inner = tree.within(w.doors[next].who)
+            w.doors[next].inner = aion.scene.Span { start: w.doors.len(), count: inner.len() }
+            for (who, hull) in inner { w.doors.push(Door { who, hull, inner: NOWHERE }) }
+        }
+        next += 1
+    }
+    for i in door..w.doors.len() { w.doors[i].who += if w.doors[i].who < aion.rays.walk.LEAF { node } else { block } }
+    for i in 0..tree.nodes.len() {
+        let row = tree.nodes[i]
+        if i % 4 == 3 {
+            let who = std.simd.u32x4.to_array(row)
+            for k in 0u64..4 { if who[k] != aion.rays.walk.NOTHING { who[k] += if who[k] < aion.rays.walk.LEAF { node } else { block } } }
+            row = std.simd.u32x4.from_array(who)
+        }
+        w.nodes.push(std.simd.u32x4.to_array(row))
+    }
+    for row in tree.blocks { w.blocks.push(std.simd.u32x4.to_array(row)) }
+    let leaves = if tree.leaves.is_empty() { aion.rays.walk.NOTHING } else { tree.blocks.len().to_u32() }
+    w.blocks.append_copy(tree.leaves)
+    let sides = w.blocks.len().to_u32()
+    w.blocks.push([tree.cell.to_bits(), block * 2, 0, 0])
+    w.blocks.append_copy(tree.sides)
+    if w.blocks.len() % 2 == 1 { w.blocks.push([0; 4]) }
+    w.roots.push(Root { low: tree.low, cell: tree.cell, door, leaves, sides })
+    (w.roots.len() - 1).to_u32()
+}
+
+fn Wood.yard(w: Wood, stands: [Stand]) -> Vec<simd<u32, 4>> {
+    if stands.is_empty() { return [bits([0.0, 0.0, 0.0, 1.0]), NOBODY, NONE, NONE] }
+    let ways = [w.way(stands, i, w.roots[stands[i].tree].door) for i in 0..stands.len()]
+    let whole = Box.empty()
+    for way in ways { whole = whole.join(way.box) }
+    let (skin, end) = (whole.skin(), if stands.len() == 1 { 1 } else { stands.len() + MORE_WAYS })
+    while skin > whole.skin() * SMALL_WAY {
+        skin *= 0.25
+        for i in 0..ways.len() {
+            let inner = w.doors[ways[i].door].inner
+            if ways[i].box.skin() <= skin || inner.count == 0 || ways.len() + 3 > end { continue }
+            for k in 1..inner.count { ways.push(w.way(stands, ways[i].stand, inner.start + k)) }
+            ways[i] = w.way(stands, ways[i].stand, inner.start)
+        }
+    }
+    let wide = std.simd.f32x4.to_array(whole.high - whole.low)
+    let cell = wide[0].max(wide[1]).max(wide[2]).max(1.0e-6) / GRID
+    let corner = whole.low - EDGE * cell
+    let plan = Plan { items: [Item { box: ways[i].box.snug(corner, cell), name: i.to_u32() } for i in 0..ways.len()], nodes: [], order: [], leaf: 1 }
+    plan.grow(YARD_ROOM)
+    let low = std.simd.f32x4.to_array(corner)
+    let first = (plan.nodes.len() / 4).to_u32() + 1
+    let start = if ways.len() == 1 { aion.rays.walk.STAND | first } else { 1 }
+    let rows: Vec<simd<u32, 4>> = [bits([low[0], low[1], low[2], 1.0 / cell]), std.simd.u32x4.from_array([start, 0, 0, 0]), NONE, NONE]
+    for i in 0..plan.nodes.len() {
+        if i % 4 < 3 { rows.push(plan.nodes[i]) } else {
+            let who = std.simd.u32x4.to_array(plan.nodes[i])
+            for k in 0u64..4 { if who[k] != aion.rays.walk.NOTHING { who[k] += if who[k] < aion.rays.walk.LEAF { 1 } else { first } } }
+            rows.push(std.simd.u32x4.from_array(who))
+        }
+    }
+    for i in plan.order { w.enter(stands[ways[i].stand], ways[i], mut rows) }
+    rows
+}
+
+fn Wood.way(w: Wood, stands: [Stand], stand: u64, door: u64) -> Way {
+    let (hull, place) = (w.doors[door].hull, stands[stand].place)
+    let box = Box.empty()
+    for corner in 0u32..8 {
+        let at = [0.0f32; 3]
+        for d in 0u32..3 { at[d] = if corner >> d & 1 == 1 { hull.high[d] } else { hull.low[d] } }
+        let p = stood(place, at)
+        box = box.reach(std.simd.f32x4.from_array([p[0], p[1], p[2], 0.0]))
+    }
+    Way { stand, door, box }
+}
+
+fn Box.snug(b: Box, low: simd<f32, 4>, cell: f32) -> Box {
+    let (from, to) = (std.simd.f32x4.to_array((b.low - low) / cell), std.simd.f32x4.to_array((b.high - low) / cell))
+    Box {
+        low: std.simd.f32x4.from_array([from[0].floor(), from[1].floor(), from[2].floor(), 0.0])
+        high: std.simd.f32x4.from_array([to[0].ceil() + 1.0, to[1].ceil() + 1.0, to[2].ceil() + 1.0, 0.0])
+    }
+}
+
+fn Wood.enter(w: Wood, s: Stand, way: Way, mut rows: Vec<simd<u32, 4>>) {
+    let root = w.roots[s.tree]
+    let turn = [-s.place.turn[0], -s.place.turn[1], -s.place.turn[2], s.place.turn[3]]
+    let size = turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2] + turn[3] * turn[3]
+    let scale = 1.0 / (size * size * root.cell)
+    let (a, b, c) = (turned(turn, [1.0, 0.0, 0.0]), turned(turn, [0.0, 1.0, 0.0]), turned(turn, [0.0, 0.0, 1.0]))
+    let at = turned(turn, s.place.at)
+    for d in 0u64..3 { rows.push(bits([a[d] * scale, b[d] * scale, c[d] * scale, -at[d] * scale - root.low[d] / root.cell])) }
+    let tint = s.place.tint
+    let paint = tint[0].to_u32() | tint[1].to_u32() << 8 | tint[2].to_u32() << 16 | tint[3].to_u32() << 24
+    rows.push(std.simd.u32x4.from_array([w.doors[way.door].who, root.leaves, root.sides, paint]))
+}
+
+@inline fn bits(v: [f32; 4]) -> simd<u32, 4> { std.simd.u32x4.from_array([v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()]) }
