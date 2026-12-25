@@ -113,7 +113,7 @@ That needs every product to be rounded on its own. On the processor it always is
 
 The boxes must not lose such a ray either. The start of a ray is rounded when it is brought onto the grid of a tree, so each box is one step of the fine grid wider than its triangles before it is rounded outward to 16 bits, and a tree leaves one step of 16 bits free around itself.
 
-A closed box of twelve triangles was asked with 2,073,600 rays from its inside toward its sides. None left it on a Ryzen 9 7950X, with Vulkan on a Radeon RX 7900 XTX, or with WebGPU in Chromium and Firefox on the same card. Both browsers gave the answers of Vulkan to the last bit. Without `shade.unfused` 3,965 rays left the box in each of them.
+A closed box of twelve triangles was asked with 2,073,600 rays from its inside toward its sides. None left it on a Ryzen 9 7950X, with Vulkan on a Radeon RX 7900 XTX, or with WebGPU in Chromium and Firefox on the same card. Both browsers gave the answers of Vulkan to the last bit. None left it on an M4 Pro either: on one core, with Metal in each of its three ways to compile, or with WebGPU in Safari's engine and in Chromium. Without `shade.unfused` 3,965 rays left the box in each browser on the PC.
 
 Two things are not promised:
 
