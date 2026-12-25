@@ -1,0 +1,155 @@
+namespace aion.player.speakers
+
+const FED: u64 = 8_192
+
+linear struct Board {
+    cells: u64
+    deck: u64
+    desk: aion.audio.Desk
+    waves: Vec<u64>
+    waiting: Vec<aion.audio.Command>
+    bell: Option<(i32, i32)>
+    rest: aion.scene.Rest
+    muted: bool
+}
+
+fn made(count: u64, bytes: u64) -> u64 needs { Memory } {
+    let at = Memory.make(count, bytes)
+    assert at != 0
+    at
+}
+
+fn hung() -> Option<(i32, i32)> needs { Bell } {
+    let ends: [i32; 2] = [0; 2]
+    if Bell.hang(mut ends) == 0 { .Some((ends[0], ends[1])) } else { .None }
+}
+
+fn Board.new(files: [str], pcm: u64) -> Board needs { Bell, Counts, Memory, std.sys.Fs, std.sys.Stdio } {
+    let cells = page()
+    let size = std.mem.size_of<Deck>()
+    let deck = made(size, 1)
+    let bell = hung()
+    let _ = Memory.put_deck(deck, Deck.new(cells, pcm, if bell is .Some((_, strikes)) { strikes } else { 0 }), size)
+    let board = Board { cells, deck, desk: aion.audio.Desk.new(FED), waves: [], waiting: [], bell, rest: .Plays, muted: false }
+    for path in files {
+        let map = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+        match move map {
+            .Ok(map) => board.desk.add(std.path.file_name(path) ?? path, move map),
+            .Err(problem) => std.sys.Stdio.eprintln("$problem"),
+        }
+        board.settle()
+    }
+    board
+}
+
+fn Board.close(move b: Board) needs { Bell, Counts, Memory } {
+    let Board { cells, deck, desk, waves, bell, .. } = b
+    if bell is .Some((hears, strikes)) { for end in [hears, strikes] { let _ = Bell.put_away(end) } }
+    for wave in waves { cleared(wave, WAVE) }
+    Memory.drop(deck)
+    cleared(cells, COMMANDS)
+    desk.close()
+}
+
+fn Board.commit(mut b: Board, moment: aion.player.audio.Moment, orders: [aion.player.audio.Cued]) needs { Bell, Counts, Memory } {
+    for wave in b.desk.streams() { b.desk.reached(wave, reached(b.waves[wave])) }
+    if moment.anew { b.desk.clear() }
+    for cued in orders { b.desk.obey(cued.order, cued.from) }
+    if std.mem.replace(mut b.rest, moment.rest) != moment.rest { b.desk.rest(moment.rest) }
+    if std.mem.replace(mut b.muted, moment.muted) != moment.muted { b.desk.mute(moment.muted) }
+    b.settle()
+    if b.bell is .Some((hears, _)) { b.listen(hears, moment.rings) }
+}
+
+fn Board.listen(b: Board, hears: i32, rings: bool) needs { Bell, Counts, Memory } {
+    let linux = std.os.target() is .Linux
+    if !linux { write(b.cells, RINGS, if rings { 1 } else { 0 }) }
+    if if linux { take(b.cells, RUNG) } else { read(b.cells, RUNG) != 0 } {
+        let struck: [u8; 1] = [0]
+        let _ = Bell.hear(hears, mut struck, 1)
+        write(b.cells, if linux { RINGS } else { RUNG }, 0)
+    }
+    if linux && rings && read(b.cells, RINGS) == 0 {
+        write(b.cells, RINGS, 1)
+        post(b.cells, RINGS)
+    }
+}
+
+fn Board.leave(mut b: Board) needs { Counts, Memory } {
+    b.desk.leave()
+    b.rest = .Plays
+    b.settle()
+}
+
+fn Board.settle(mut b: Board) needs { Counts, Memory } {
+    let changes = b.desk.writes()
+    for change in move changes {
+        match move change {
+            .Keep { wave, samples } => {
+                b.hold(wave, samples.len())
+                let _ = Memory.put_samples(b.waves[wave] + HEAD, samples, 4 * samples.len())
+            }
+            .Ring { wave, samples } => b.hold(wave, samples),
+            .Put { wave, first, samples } => { let _ = Memory.put_samples(b.waves[wave] + HEAD + 4 * first, samples, 4 * samples.len()) }
+            .Mark { wave, from, to } => mark(b.waves[wave], from, to),
+            .Free { wave } => cleared(std.mem.replace(mut b.waves[wave], 0), WAVE),
+            .Tell { command } => b.waiting.push(if command.wave() is .Some(wave) { command.moved(b.waves[wave]) } else { command }),
+        }
+    }
+    b.send()
+}
+
+fn Board.hold(mut b: Board, wave: u64, samples: u64) needs { Counts, Memory } {
+    let at = wave_page(samples)
+    if wave < b.waves.len() { b.waves[wave] = at } else { b.waves.push(at) }
+}
+
+fn Board.room(b: Board, sent: u64) -> u64 needs { Counts, Memory } {
+    if !(std.os.target() is .Linux) { return std.num.min(b.waiting.len(), QUEUED - (sent - read(b.cells, TAKEN))) }
+    let room: u64 = 0
+    while room < b.waiting.len() && take(b.cells, TAKEN) { room += 1 }
+    room
+}
+
+fn Board.send(mut b: Board) needs { Counts, Memory } {
+    let sent = read(b.cells, SENT)
+    let count = b.room(sent)
+    if count == 0 { return }
+    for i in 0..count { let _ = Memory.put_command(order_at(b.cells, sent + i) + NUMBER, b.waiting[i], command_bytes()) }
+    if std.os.target() is .Linux {
+        write(order_at(b.cells, sent), 0, count)
+        post(b.cells, SENT)
+    }
+    write(b.cells, SENT, sent + count)
+    b.waiting = b.waiting[count..].to_vec()
+}
+
+fn Board.unheard(b: Board) -> u64 needs { Counts, Memory } {
+    if !(std.os.target() is .Linux) { return read(b.cells, SENT) - read(b.cells, TAKEN) }
+    let free: i32 = 0
+    let _ = Counts.look(count_at(b.cells, TAKEN), mut free)
+    QUEUED - free.to_u64()
+}
+
+fn Board.counted(b: Board, cell: u64) -> u64 needs { Counts, Memory } {
+    if std.os.target() is .Linux {
+        let count = read(b.cells, cell)
+        while take(b.cells, cell) { count += 1 }
+        write(b.cells, cell, count)
+    }
+    read(b.cells, cell)
+}
+
+fn Board.report(b: Board, delay: u64) -> aion.player.audio.Report needs { Counts, Memory } {
+    let blocks = b.counted(BLOCKS)
+    aion.player.audio.Report {
+        blocks
+        missed: b.counted(MISSED)
+        starved: b.counted(STARVED)
+        waiting: b.unheard() + b.waiting.len()
+        delay
+        turn: if blocks > 0 { TURNS[read(b.cells, TURN)] } else { .Asked }
+    }
+}
+
+fn Board.wakes(b: Board) -> Option<i32> { if b.bell is .Some((hears, _)) { .Some(hears) } else { .None } }
