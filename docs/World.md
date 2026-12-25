@@ -27,6 +27,16 @@ fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scen
 2. `stock.world()` gives each running view a world. It remembers where everything stood in the last picture.
 3. Every picture says where the camera is with `look(eye, to)`, draws its models with `draw` or `draw_many`, and ends with `show`.
 
+One more line in the stage makes the game take less memory:
+
+```blood
+fn free_memory(mut x: Self) { x.stock.free_memory() }
+```
+
+The graphics card holds its own copy of every shape and picture. Without the line the game keeps a second one that it hardly ever needs. With it that copy goes [once the first picture is on the screen](Player.md#what-a-game-provides). In a scene with 10 MB of shapes the game then takes 69 MiB instead of 77, and every picture comes as fast as before. For the game itself nothing changes: `stock.world()` works as before, and a stock takes no new forms after `Stock.new` with or without the line.
+
+The price comes when the card needs the shapes once more, for another scene, for other [edges](Game.md#smooth-edges) or after it was lost. The game's `stage` then runs again, so it must be able to run more than once. In that scene the change to another one takes 18 ms instead of 9, and from then on the game takes 5 MiB less and not 8. Leave the line out in a game that changes scenes in the middle of play. All these numbers are from Linux. On macOS the game can use the freed memory again, but the system keeps counting it, so the game looks as large as before. In a browser the line does nothing.
+
 [Marble](../pkg/world-sample/sample.blood) is a whole game made this way.
 
 ## Six first programs
@@ -444,7 +454,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
 | Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 113 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
@@ -453,10 +463,10 @@ These effects have a part in the graphics time:
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
 | `glow` | 0.09 ms | 0.03 ms |
-| `contact` | 0.14 ms | 0.10 ms |
+| `contact` | 0.11 ms | 0.10 ms |
 | `blur` | 0.21 ms | 0.16 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
-| Shadows of 32 lamps that stand still | Not measured | 0.06 ms |
+| Shadows of 32 lamps that stand still | 0.08 ms | 0.06 ms |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
@@ -478,17 +488,20 @@ A form with holes costs more than one without, on Apple's chips above all. On an
 
 Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the 0.70 ms of the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. A game without glass compiles none of its shaders.
 
-[Shadows of lamps](#shadows-of-lamps) add this to a street at night, on the Radeon at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
+[Shadows of lamps](#shadows-of-lamps) add this to a street at night at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
 
 | Lamps with a shadow | 1 | 8 | 32 |
 | --- | --- | --- | --- |
-| All stands still | 0.04 and 0.00 ms | 0.04 and 0.00 ms | 0.06 and 0.00 ms |
-| People walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
-| Every lamp swings | 0.05 and 0.03 ms | 0.10 and 0.10 ms | 0.25 and 0.26 ms |
+| Radeon, all stands still | 0.04 and 0.00 ms | 0.04 and 0.00 ms | 0.06 and 0.00 ms |
+| Radeon, people walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
+| Radeon, every lamp swings | 0.05 and 0.03 ms | 0.10 and 0.10 ms | 0.25 and 0.26 ms |
+| M4 Max, all stands still | 0.07 and 0.01 ms | 0.07 and 0.01 ms | 0.08 and 0.00 ms |
+| M4 Max, people walk past them | 0.07 and 0.04 ms | 0.10 and 0.06 ms | 0.11 and 0.08 ms |
+| M4 Max, every lamp swings | 0.09 and 0.07 ms | 0.10 and 0.17 ms | 0.13 and 0.38 ms |
 
-They take 33 MiB, and up to 43 MiB while something moves near a lamp.
+They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves near a lamp. On the M4 Max the whole game takes 52 to 66 MB more.
 
-Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
+Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.5 ms, and 3.0 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
 
 [Light through glass](#light-through-glass) adds this to the same street with ten coloured windows of 1.6 metres, on the same card, graphics and processor:
 
@@ -511,6 +524,8 @@ Models that the chip moves look like the same models placed by the game. On Meta
 Beside a path tracer, a lawn with three balls and a block has the right brightness on each of them within 2 %. The mean difference from point to point is 2 % on the lawn, 3 % on the block, 4 % on a white ball and 9 % on a gold one, which does not mirror its neighbours.
 
 The shade in corners is compared with the same path tracer. The mean brightness under a table is within 1 %, in a room within 3 % and beside a marble within 11 %. The bottom of a narrow street is 30 % too bright.
+
+This shade is worked out in a small picture of at most 480 rows, with four rays for each of its points. The points are of 32 kinds, so 128 different rays meet in the mean of 32 neighbours. The neighbours form a wheel that holds each kind once wherever it lies, so no pattern can show. Points of another surface stay out of the mean. Most points of the big picture then read that mean once. Where surfaces meet, a point looks for its own surface in the four nearest blocks of the small picture, and in its four nearest points where no block has one, as in a gap between two leaves. `START` in [light.blood](../pkg/world/shaders/light.blood) says where the 128 rays begin. It is the best of 56 tried against 1,024 rays in a room, under a lintel and in a street, and it held at other hours. The first of its numbers stays 0: then the four rays of neighbours keep to the same side of up and down, and the chip works them out 7 % faster.
 
 ## Known limits
 
