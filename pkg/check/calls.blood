@@ -1,0 +1,101 @@
+namespace aion.check
+
+priv const DECLARES: [str; 8] = ["const", "enum", "fn", "layer", "service", "struct", "trait", "type"]
+
+priv fn opens_outside(t: Tree, from: u64) -> bool {
+    let c = t.code
+    let k = from
+    while k > 0 {
+        k -= 1
+        if any_mark(c, k, ")") { k = t.close(k) }
+        else if !c.kind(k, .Ident) && !c.punct(k, '@') { return false }
+        else if is_attribute(c, k) && among(FOREIGN_ATTRIBUTES, c.spelling(k)) { return true }
+    }
+    false
+}
+
+priv fn note_words(t: Tree, path: str, mut facts: Facts) {
+    let c = t.code
+    facts.words = Vec.with_capacity(c.len())
+    for k in 0..c.len() {
+        if c.kind(k, .Ident) { facts.words.push(hash_of(c.spelling(k))) } else if c.kind(k, .Text) || c.kind(k, .Segment) {
+            let text = c.spelling(k)
+            let at: u64 = 0
+            while at < text.len() {
+                let from = at
+                at = word_end(text, at)
+                if at == from { at += 1 }
+                else if path == POLICY && among(OFFERED_TO_GAMES, text[from..at]) { facts.offered.push(Named { text: owned(text[from..at]), line: c.line(k) }) }
+                else { facts.words.push(hash_of(text[from..at])) }
+            }
+        }
+    }
+    if path.starts_with(VK_GENERATED) { return }
+    let at: u64 = 0
+    let declared: Vec<Named> = []
+    while at < c.len() {
+        if c.kind(at, .Ident) && among(DECLARES, c.spelling(at)) && c.kind(at + 1, .Ident) && !opens_outside(t, at) {
+            let name = at + 1
+            while c.punct(name + 1, '.') && c.kind(name + 2, .Ident) { name += 2 }
+            declared.push(Named { text: owned(c.spelling(name)), line: c.line(name) })
+            at = name
+        }
+        at = t.after(at)
+    }
+    let left: Map<u64, i64> = Map.new()
+    for d in declared {
+        let hash = hash_of(d.text)
+        left.insert(hash, (left.lookup(hash) ?? 0) - 1)
+    }
+    for word in facts.words {
+        if left.lookup(word) is .Some(n) { left.insert(word, n + 1) }
+    }
+    for d in declared {
+        if left.lookup(hash_of(d.text)) == .Some(0) { facts.lonely.push(d.clone()) }
+    }
+}
+
+priv fn names_among(facts: Facts, asked: Map<u64, u64>) -> Vec<u64> {
+    let own = [hash_of(d.text) for d in facts.lonely]
+    let out: Vec<u64> = []
+    for word in facts.words {
+        if asked.lookup(word) is .Some(n) && !own.contains(word) { out.push(n) }
+    }
+    out
+}
+
+priv fn conclude_calls(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) needs { std.tasks.Tasks } {
+    let asked: Map<u64, u64> = Map.new()
+    for f in facts {
+        for d in f.lonely { if !asked.contains(hash_of(d.text)) { asked.insert(hash_of(d.text), asked.len()) } }
+    }
+    let named: Vec<bool> = Vec.filled(asked.len(), false)
+    let used = std.tasks.par_map_dynamic(facts, 8) { f => names_among(f, asked) }
+    for each in used {
+        for n in each { named[n] = true }
+    }
+    let stale: Vec<Named> = []
+    for f in facts {
+        for name in f.offered { stale.push(name.clone()) }
+    }
+    for k in 0..facts.len() {
+        for d in facts[k].lonely {
+            if asked.lookup(hash_of(d.text)) is .Some(n) && named[n] { continue }
+            if among(OFFERED_TO_GAMES, d.text) { stale.retain({ name => name.text != d.text }) } else { add(mut out, .Uncalled, world.files.files[k].path, d.line) }
+        }
+    }
+    for name in stale { add(mut out, .StaleCall, POLICY, name.line) }
+}
+
+priv fn conclude_prose(world: World, mut out: Vec<Finding>) {
+    for file in world.files.files {
+        if !(file.kind is .Markdown | .Text) || pinned(world, file.path) is .Some(_) { continue }
+        let known = false
+        for (path, most) in PROSE {
+            if !spells(path, file.path) { continue }
+            known = true
+            if file.len > most { add(mut out, .LongProse, file.path, 0) }
+        }
+        if !known { add(mut out, .NewProse, file.path, 0) }
+    }
+}
