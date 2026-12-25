@@ -1,15 +1,13 @@
 # Look
 
-A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models with one texture and one light. A game with models that wants shadows, sky light and glow takes [the standard look](World.md). A game that wants everything its own gives the scene a look: `Assets.look`. A look is data. It names the game's shaders, the pictures they draw into and the order, and it says nothing about Metal, Vulkan or WebGL. Each renderer of the engine reads the same look.
+A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models with one texture and one light. A game with models that wants shadows, sky light and glow takes [the standard look](World.md). A game that wants everything its own gives the scene a look: `Assets.look`. A look is data. It names the game's shaders, the pictures they draw into and the order, and it says nothing about Metal, Vulkan or WebGPU. Each renderer of the engine reads the same look.
 
 | System | Draws a look |
 | --- | --- |
 | macOS and Linux, in the window, in stills and in movies | Yes |
-| Browser | Yes, where WebGL 2 has what a look needs. Elsewhere the page says why and shows the plain scene |
+| Browser | Yes, [with WebGPU](WebPlayer.md#what-a-browser-needs) |
 
-A browser needs half-float colour targets and pictures of 4,096 pixels a side. [The page](WebPlayer.md#a-page) asks for these before it fetches the art, so it never loads the files of a look that it cannot draw. A browser without an anisotropic filter draws the look with a softer ground and says so.
-
-A game asks `files.draws_look()` in its `stage`, before it loads its art, and shows a plain scene where the answer is no. The player can read the reason. No system pays memory for both. [A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. `System.draws` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
+[A look of the game's own](Game.md#a-look-of-the-games-own) shows how a project names its shaders and files. `System.draws` in [aion.game.build](../pkg/game-build/program.blood) says what a build translates for each system.
 
 ## What a look holds
 
@@ -17,14 +15,14 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
 | `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
-A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
+A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Blocks and pictures carry the name of the shader's parameter too, so [a mistake](#when-a-look-does-not-fit) is named by it. List the lanes in the order of the parameters, which is the attribute order of Vulkan.
 
 `meanwhile` names another paint that can draw the same things until this one is ready. Such a paint is made when a frame first names it: at once for the first picture, later beside the frames. The late paints of one pass change over together. Both have the same pass, body, streams and tests, and the blocks of the other come first in this one.
 
@@ -47,7 +45,7 @@ The harbour. Paint 4 of the look. Slot 6. `yard.shaders.flag.flag_vertex` at pkg
 
 ## Models in a look
 
-A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because WebGL numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. `From.Worn(0)` binds its second picture, `Mesh.worn[0]`, in the same way, and only a paint that names it has a place for it. A mesh with `open` shows its back faces also where the paint hides them.
+A paint with a `body` draws meshes of `Assets.meshes`, each many times. `points` is the slot where its vertex function finds the vertices of the mesh as `[Point]`, and `places` the slot of the models as `[Place]`. The function takes both by `vertex_index` and `instance_index`, the points first, because Vulkan numbers its inputs in the order of the parameters. `From.Mesh` binds the texture of the mesh that is drawn, or a white one. `From.Worn(0)` binds its second picture, `Mesh.worn[0]`, in the same way, and only a paint that names it has a place for it. A mesh with `open` shows its back faces also where the paint hides them.
 
 ```blood
 let near = out.pick(birds.len()) { mut room => nearest(birds, mut room) }
@@ -157,7 +155,7 @@ A scene with a look draws its models through its paints. It has no plain models,
 
 ## What fits everywhere
 
-A look has to stay within what every graphics card and every browser with WebGL 2 promises. A larger one opens on no system, so a look that works on one works on all.
+A look has to stay within what every graphics card and every browser with WebGPU promises. A larger one opens on no system, so a look that works on one works on all.
 
 | Part | Most |
 | --- | --- |
@@ -193,7 +191,6 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 - A look without an `Overlay` leaves `overlay` out and gives `shown` four zeros in its place.
 - The renderer draws it after all other passes, wherever it stands in the list, because it reads the finished overlay.
 - A still, a movie and a frame with sprites in front need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
-- Address pictures by `v.uv` and not by the position on the screen. A browser counts the rows of its canvas from the bottom.
 
 ## A pass that keeps its picture
 
@@ -204,6 +201,17 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
 - The time of a pass is listed only for frames that drew it.
+
+## A pass that paints every point
+
+`paints_every_point: true` says that a pass leaves no point of its picture out. A sky behind everything does that, and so does one sheet over the whole picture. What `clear` puts there is then never seen, and the card need not write it. Linux makes use of it. On macOS and in the browser the pass starts from `clear` all the same.
+
+- It has to hold in every frame that draws in the pass, with every setting of the game. A point that is left out shows whatever lay in the memory.
+- It says nothing about depth, which starts afresh in any case.
+- A frame that draws nothing in the pass still starts from `clear`. So keep the `clear` right.
+- A pass that a game sometimes [empties](#a-pass-that-keeps-its-picture) does not paint every point then, so it goes without the word.
+
+[aion.world](World.md) says it for its scene, whose sky covers what no model does, and for every pass that is one sheet. With four samples at 3840 by 2160 a Radeon RX 7900 XTX draws its harbour town in 1.46 ms, and in 1.55 ms without the word. Without samples it also makes up for [a picture that stays uncompressed](Vulkan.md#looks).
 
 ## A picture with a past
 
@@ -218,6 +226,18 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 
 [The standard look](World.md#joined-pictures) is the example.
 
+## Colours, light and numbers
+
+The `reads` of an `Art` says what its picture holds and what the shader gets. The files of a game hold sRGB bytes, and those are no measure of light: 128 is a fifth of the light of 255.
+
+| `reads` | The picture | The shader gets | Smaller copies |
+| --- | --- | --- | --- |
+| `.Colors`, the default | sRGB colours | the bytes as they are | the mean light |
+| `.Light` | sRGB colours | light, mixed as light between texels and between copies | the mean light |
+| `.Numbers` | height, roughness, metal, directions, noise | the numbers as they are | the mean of the numbers |
+
+Say `.Light` for a surface that is lit, and do not call `linear_light` on it again. The card does that work when it reads, so the shader gets shorter and fine detail keeps its brightness from every distance. Say `.Numbers` for a picture that holds no colours. Alpha is a number in all three. A picture that several paints read holds numbers only when each of them says so. A sheet of one lane holds numbers and is never `.Light`. The word means nothing for a picture that a pass has drawn.
+
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
@@ -225,7 +245,7 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - Every picture has its first row at the top.
 - A picture without a sampler in the paint is only read with `read`, never sampled.
-- `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGL and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
+- `.Loose` with a `first` other than 0 is for paints that read streams. `vertex_index` counts from `first` in WebGPU and Vulkan and from 0 in Metal, so a vertex function that computes with it needs `first` to be 0.
 - Read a picture with `sample` before a branch that depends on the pixel, not inside it. A graphics card finds the right mip level from the neighbouring pixels, and where only some of them take the branch the level is undefined: one card draws what you meant and another draws dots. `sample_level` and `read` work anywhere.
 - `Viewport.center` and `Viewport.zoom` crop the picture for a [directed camera](Capture.md). A plain scene is cropped by the player. A look has its own projection, so the game applies them there: a point of the screen from -1 to 1 becomes `(point - center) * zoom`.
 
