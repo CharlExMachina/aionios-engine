@@ -1,0 +1,203 @@
+namespace aion.ui
+
+const FULL: f64 = 2097151.0
+const MOST_BANDS: u64 = 32
+const EIGHTHS: f32 = 8.0
+const MOST_EIGHTHS: f32 = 65535.0
+
+@derive(Copy, Eq, Show)
+pub struct Letter {
+    pub advance: f32
+    pub left: f32
+    pub top: f32
+    pub width: f32
+    pub height: f32
+    pub grain: f32
+    pub share: f32
+    pub wide: u32
+    pub bands: u32
+    pub row: u32
+}
+
+pub struct Letters {
+    pub ends: Vec<[f32; 4]>
+    pub mids: Vec<[f32; 4]>
+    pub bands: Vec<[u32; 4]>
+    priv known: Map<u64, Letter>
+    priv dots: Vec<aion.glyphs.Dot>
+    priv pieces: Vec<Curve>
+    priv joiner: Joiner
+    priv sorted: Vec<Vec<Curve>>
+}
+
+pub fn Letters.new() -> Letters {
+    Letters { ends: [], mids: [], bands: [], known: [], dots: [], pieces: [], joiner: Joiner.new(), sorted: [] }
+}
+
+pub fn Letters.letter(mut l: Letters, font: aion.glyphs.Font, face: u32, code: u32) -> Letter {
+    let key = face.to_u64() << 32 | code.to_u64()
+    if l.known.get_view(key) is .Some(letter) { return letter.to_owned() }
+    let letter = l.prepare(font, code)
+    l.known.insert(key, letter)
+    letter
+}
+
+pub fn Letters.pour(l: Letters, mut ink: aion.scene.Ink) {
+    for i in ink.ends.len()..l.ends.len() {
+        ink.ends.push(l.ends[i])
+        ink.mids.push(l.mids[i])
+    }
+    for i in ink.bands.len()..l.bands.len() { ink.bands.push(l.bands[i]) }
+}
+
+fn Letters.trace(mut l: Letters, font: aion.glyphs.Font, glyph: u32) {
+    l.dots.clear()
+    l.pieces.clear()
+    font.outline(glyph) { place, dot =>
+        let (x, y) = place.at(dot.x, dot.y)
+        l.dots.push(aion.glyphs.Dot { x, y, ..dot })
+        if dot.last {
+            l.contour()
+            l.dots.clear()
+        }
+    }
+}
+
+fn Letters.contour(mut l: Letters) {
+    let count = l.dots.len()
+    let first = l.dots.find_index({ dot => dot.on })
+    let from = first ?? 0
+    let start = if first is .Some(_) { Spot.of(l.dots[from]) } else { Spot.of(l.dots[count - 1]).mix(Spot.of(l.dots[0]), 0.5) }
+    let pen = start
+    let held: Option<Spot> = .None
+    for i in (if first is .Some(_) { 1u64 } else { 0u64 })..count {
+        let dot = l.dots[(from + i) % count]
+        let spot = Spot.of(dot)
+        if held is .Some(b) {
+            let c = if dot.on { spot } else { b.mix(spot, 0.5) }
+            l.add(Curve { a: pen, b, c })
+            pen = c
+            held = if dot.on { .None } else { .Some(spot) }
+        } else if dot.on {
+            l.add(Curve.straight(pen, spot))
+            pen = spot
+        } else {
+            held = .Some(spot)
+        }
+    }
+    l.add(if held is .Some(b) { Curve { a: pen, b, c: start } } else { Curve.straight(pen, start) })
+}
+
+fn Letters.add(mut l: Letters, c: Curve) {
+    if c.a.x == c.c.x && c.a.y == c.c.y && c.b.x == c.a.x && c.b.y == c.a.y { return }
+    c.monotone() { piece => l.pieces.push(piece) }
+}
+
+fn band_of(place: f64, count: u64) -> u64 { std.num.min(std.num.max(place, 0.0).floor().to_u64(), count - 1) }
+
+fn on_grid(v: f64) -> f64 { std.num.min(std.num.max(v.round(), 0.0), FULL) }
+
+@derive(Copy)
+struct Grid {
+    left: f64
+    top: f64
+    scale: f64
+}
+
+fn Grid.on(g: Grid, s: Spot) -> Spot { Spot { x: on_grid((s.x - g.left) * g.scale), y: on_grid((s.y - g.top) * g.scale) } }
+
+fn Letters.prepare(mut l: Letters, font: aion.glyphs.Font, code: u32) -> Letter {
+    let glyph = font.glyph(code)
+    let units = font.units().to_f64()
+    let advance = (font.advance(glyph).to_f64() / units).to_f32()
+    l.trace(font, glyph)
+    let kept = l.joiner.join(l.pieces)
+    if kept.is_empty() { return Letter { advance, left: 0.0, top: 0.0, width: 0.0, height: 0.0, grain: 0.0, share: 0.0, wide: 0, bands: 0, row: 0 } }
+    let (left, top, right, low) = (kept[0].left(), kept[0].top(), kept[0].right(), kept[0].low())
+    for c in kept {
+        left = std.num.min(left, c.left())
+        right = std.num.max(right, c.right())
+        top = std.num.min(top, c.top())
+        low = std.num.max(low, c.low())
+    }
+    let size = std.num.max(right - left, low - top)
+    let grid = Grid { left, top, scale: FULL / size }
+    let count = std.num.min(kept.len() / 2 + 1, MOST_BANDS)
+    let share = count.to_f64() / (on_grid((low - top) * grid.scale))
+    while l.sorted.len() < count { l.sorted.push([]) }
+    for b in 0..count { l.sorted[b].clear() }
+    for c in kept { spread(mut l.sorted, Curve { a: grid.on(c.a), b: grid.on(c.b), c: grid.on(c.c) }, count, share) }
+    let row = l.bands.len().to_u32()
+    let wide = on_grid((right - left) * grid.scale)
+    for b in 0..count {
+        let start = l.ends.len().to_u32()
+        l.sorted[b].sort_by() { p, q => q.right().cmp(p.right()) }
+        l.lay(b, .None)
+        let middle = l.ends.len().to_u32()
+        l.sorted[b].sort_by() { p, q => p.left().cmp(q.left()) }
+        l.lay(b, .Some(wide))
+        l.bands.push([start, middle, l.ends.len().to_u32(), 0])
+    }
+    Letter {
+        advance
+        left: (left / units).to_f32()
+        top: (top / units).to_f32()
+        width: ((right - left) / units).to_f32()
+        height: ((low - top) / units).to_f32()
+        grain: (size / units / FULL).to_f32()
+        share: share.to_f32()
+        wide: wide.to_u32()
+        bands: count.to_u32()
+        row
+    }
+}
+
+fn spread(mut sorted: Vec<Vec<Curve>>, c: Curve, count: u64, share: f64) {
+    if c.is_level() { return }
+    let falls = c.sense() > 0
+    let rest = c.down()
+    let (band, last) = (band_of(rest.a.y * share, count), band_of(rest.c.y * share, count))
+    while band < last {
+        let edge = on_grid((band + 1).to_f64() / share)
+        if edge > rest.a.y && edge < rest.c.y {
+            let (one, two) = rest.cut_at(edge)
+            sorted[band].push(if falls { one } else { one.back() })
+            rest = two
+        } else if edge >= rest.c.y {
+            break
+        }
+        band += 1
+    }
+    sorted[band].push(if falls { rest } else { rest.back() })
+}
+
+fn Letters.lay(mut l: Letters, band: u64, mirror: Option<f64>) {
+    for c in l.sorted[band] {
+        let c = if mirror is .Some(sum) { c.mirrored(sum) } else { c }
+        l.ends.push([c.a.x.to_f32(), c.c.x.to_f32(), c.a.y.to_f32(), c.c.y.to_f32()])
+        l.mids.push([c.b.x.to_f32(), c.b.y.to_f32(), 0.0, 0.0])
+    }
+}
+
+pub fn Letter.is_blank(l: Letter) -> bool { l.bands == 0 }
+
+fn Letter.word(l: Letter, kind: u32, size: f32) -> u32 { kind | l.bands << 8 | std.num.min(size * EIGHTHS, MOST_EIGHTHS).to_u32() << 16 }
+
+pub fn Letter.mark(l: Letter, at: [f32; 2], size: f32, tint: u32) -> aion.scene.Mark {
+    let (x, y) = (at[0] + l.left * size, at[1] + l.top * size)
+    let (left, top) = (x.floor(), y.floor())
+    aion.scene.Mark {
+        area: [left, top, (x + l.width * size).ceil() - left, (y + l.height * size).ceil() - top]
+        at: [x, y, l.grain * size, l.share]
+        word: [l.word(aion.scene.MARK_LETTER, size), tint, l.row, l.wide]
+    }
+}
+
+pub fn Letter.turned(l: Letter, at: [f32; 2], way: [f32; 2], size: f32, tint: u32) -> aion.scene.Mark {
+    let (x, y) = (l.left * size, l.top * size)
+    aion.scene.Mark {
+        area: [way[0], way[1], l.width * size, l.height * size]
+        at: [at[0] + way[0] * x - way[1] * y, at[1] + way[1] * x + way[0] * y, l.grain * size, l.share]
+        word: [l.word(aion.scene.MARK_TURNED, size), tint, l.row, l.wide]
+    }
+}
