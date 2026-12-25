@@ -37,6 +37,7 @@ impl aion.player.Presenter<Art, World, Hit, Keys> for View {
 | `.pitched(1.2)` | Sets the pitch and the speed together, 0.125 to 8 |
 | `.loops()` | Begins again without a gap at the end. Tones do not loop |
 | `.on(aion.audio.MUSIC)` | Puts the sound into a group. Without the word it is in `EFFECTS` |
+| `.at([x, y, z])` | Lets it come from [a place](#sound-at-a-place) in the world |
 
 | Word of `Sound` | Does |
 | --- | --- |
@@ -56,6 +57,68 @@ A sound that follows the play is a loop whose volume and pitch the game sets aga
 
 A word about a voice that has ended does nothing. A number that is not finite counts as silence for a volume and as 1 for a pitch. A volume or a pitch outside of its range takes the nearest value inside.
 
+## Sound at a place
+
+One word more gives a sound a place in the world, in the same lengths as the forms:
+
+```blood
+let bell = p.sound.play(aion.audio.file("bell.flac").at(tower))
+```
+
+It then comes from that side, above or below, and gets quieter with the distance. A sound that comes nearer sounds higher, and one that leaves sounds lower. A stereo file becomes one sound, its two sides mixed.
+
+The ear is the camera of [the world](World.md), and follows it without a word from the game. A game without a world, or one that wants the ear elsewhere, such as at the head of its hero, says `hears` once or in every tick. From then on the ear is the game's until the scene ends.
+
+| Word after `.at` | Does | Without it |
+| --- | --- | --- |
+| `.near(8.0)` | Keeps the full volume up to this distance in metres. From there on twice the distance halves it | 1 m |
+| `.falls(fall)` | Chooses another law of distance, as an `aion.scene.Fall`: `Inverse`, `Linear` or `Exponential` | `Inverse` with `steep` 1 |
+| `.wide(3.0)` | Gives it a size in metres, so a waterfall does not sit in one point | A point |
+| `.aimed(beam)` | Makes it loud on one side only, as a horn is. An `aion.audio.Beam` has a direction, two angles and the volume behind | Alike all round |
+
+| Word of `Sound` | Does |
+| --- | --- |
+| `place(voice, to)` | Moves it. Said in each tick, the sound glides from one place to the next |
+| `aim(voice, toward)` | Turns its beam |
+| `hears(ear)` | Puts the ear at an `aion.audio.Ear`: a place, where it looks, what is up, and how long a metre is |
+| `through(aion.scene.Through)` | Says what the player listens with. Without it the device says so, see [below](#headphones-and-speakers) |
+
+`near` is the word to set first. A camera often stands ten metres from what it shows, and a sound with the usual 1 m is then 20 dB quieter than the same sound without a place.
+
+A step of more than 343 metres a second is a jump, and the sound is then simply there. `doppler` in [the settings](#settings) says how strongly a movement bends the pitch. 0 turns it off.
+
+### What it is built from
+
+- **Ears.** The way a head and its ears change a sound was measured by the University of York for its [SADIE II](https://www.york.ac.uk/sadie-project/database.html) set, licensed under Apache 2.0. The engine holds 441 of the 8,802 directions of its head D1, a Neumann KU 100, closer together where a head changes a sound most. [Its notice](../pkg/audio-around/README.md) has the licence, the changes and the sizes of larger sets. Between the directions the engine mixes the three nearest. Each is kept as the shortest filter with the same strength at every pitch, and the time between the two ears stands beside it and is mixed on its own. So two neighbours never cancel each other.
+- **Distance and beams.** The laws of the [Web Audio API](https://webaudio.github.io/web-audio-api/#Spatialization), `inverse`, `linear` and `exponential` and its two cones.
+- **Speed.** The pitch is f (c − l) / (c − s), as in OpenAL 1.1, with c = 343.3 m/s, l for the speed of the ear and s for that of the sound along the line between them.
+- **Speakers.** The panner of [ITU-R BS.2127-1](https://www.itu.int/rec/R-REC-BS.2127), section 6.1, for the layouts 0+2+0, 0+5+0, 0+7+0 and 4+7+0 of BS.2051.
+
+A game that never says `.at` holds none of this, neither in its page nor in its program. The packager looks whether anything calls the word. In a game that does, the ears and their code add 250 kB to a page, 212 kB of it on the way with gzip. A sound without a place costs the same there and has the same samples to the last bit.
+
+### Headphones and speakers
+
+Two ears need two different mixes. With headphones each ear gets what it would hear. Through speakers the room and the listener's own head do that, so the sound goes to the speakers that stand around its direction.
+
+| `Through` | Places are made for |
+| --- | --- |
+| `Device` | What the device says it is |
+| `Headphones` | Headphones |
+| `Stereo` | Two speakers, 30 degrees to each side |
+| `Surround51` | Three in front, two at 110 degrees |
+| `Surround71` | Three in front, two at 90 and two at 135 degrees |
+| `Surround714` | The same and four above, 30 degrees up |
+
+| | What it says | Without an answer |
+| --- | --- | --- |
+| macOS | Whether it is worn, stands in the room or is a screen's, and which speakers it has. The player asks again when another device takes over | Headphones |
+| Linux | Nothing. ALSA's `default` device takes what the sound server is given, and names neither | Headphones. With a choice of speakers the player opens as many channels, and falls back to stereo where they are refused |
+| Browser | How many channels it takes. The Web Audio API names speakers only up to 5.1, so a page goes no further | Headphones with two channels, 5.1 with six or more |
+
+`Report` in [aion.player.audio](../pkg/player-audio/speakers.blood) tells what the player uses, in `through`, and what the device said, in `worn`. When a game asks for speakers that are not there, the player prints it once and takes the nearest layout that is. A menu of a game can offer the choice, and hands it on with `through`.
+
+Sounds without a place, such as music, stay in the two speakers in front. The channel for the lowest tones stays silent, as BS.2127 has it for sounds with a place. The four speakers above 5.1 and 7.1 are missing, so there a sound from above comes from around.
+
 ## Groups
 
 `MUSIC`, `EFFECTS`, `VOICES` and `MENU` have names. `aion.audio.group(0)` to `aion.audio.group(11)` are the game's own. The volume and the pitch of a group multiply those of its sounds.
@@ -71,6 +134,7 @@ A paused game holds every group but `MENU`. `p.sound.rests(aion.audio.MUSIC, fal
 | `heard` | How many sounds are heard at once | 1 to 256 | 64 |
 | `ceiling` | The highest peak of the whole mix | −20 to −1 dBTP | −1 dBTP |
 | `release` | How long the mix takes to get loud again after a peak | 0.05 to 2 s | 0.2 s |
+| `doppler` | How strongly a movement bends the pitch, 1 as in the air | 0 to 4 | 1 |
 
 The volume of a group belongs in a struct of the game that derives `aion.tune.Tune`. The game then calls `p.sound.volume(aion.audio.MUSIC, feel.music)` when the value changes.
 

@@ -4,7 +4,9 @@ const SEATS: u64 = 256
 const PLACES: u64 = 1_024
 const PAST: u64 = 512
 const OWN: u64 = PAST + PIECE
-const ROOM: u64 = TABLE + SEATS * OWN
+const ROW: u64 = aion.audio.DELAY + aion.audio.BLOCK
+const ROWS: u64 = TABLE + SEATS * OWN
+const ROOM: u64 = ROWS + SPEAKERS * ROW
 const RINGS: u32 = 3
 const HEAD: f32 = 0.1
 const POINT: f32 = 0.05
@@ -26,6 +28,8 @@ pub struct Hall {
     head: Head
     waves: Waves
     ear: Ear
+    panner: Panner
+    panel: Panel
     next: Stand
     stands: [Stand; 1024]
     seats: [Seat; 256]
@@ -36,9 +40,22 @@ pub struct Hall {
     spare: Spectrum
     busy: bool
     fades: bool
+    stale: bool
 }
 
+@derive(Copy)
+@repr(C)
+struct Panel {
+    map: u64
+    channels: u64
+    ears: bool
+}
+
+fn Panel.at(p: Panel, speaker: u64) -> u64 { p.map >> 4 * speaker & 15 }
+
 fn seat_at(seat: u64) -> u64 { TABLE + seat * OWN }
+
+fn row_at(speaker: u64) -> u64 { ROWS + speaker * ROW }
 
 @inline(always)
 @overflow(wrap)
@@ -123,31 +140,20 @@ fn Spectrum.wait(mut x: Spectrum, late: f32, gain: f32) {
     x.im[0] = last
 }
 
-fn Hall.shares(h: Hall, mut face: u32, way: [f32; 3], blur: f32, mut out: [Share; 24]) -> u64 {
-    if blur < POINT {
-        h.head.seek(mut face, way, mut out[0..3], 1.0)
-        return 3
-    }
-    let inside = (1.0 - 1.0 / blur).max(0.0)
-    let part = 1.0 - inside
-    let (sine, cosine) = aion.libm.sin_cos(0.816496580927726 * aion.libm.asin(blur.min(1.0).to_f64()))
-    let (high, low) = (sine.to_f32(), cosine.to_f32())
-    let least = if way[0].abs() < way[1].abs() && way[0].abs() < way[2].abs() { [1.0f32, 0.0, 0.0] } else if way[1].abs() < way[2].abs() { [0.0f32, 1.0, 0.0] } else { [0.0f32, 0.0, 1.0] }
-    let one = straight(cross(way, least), least)
-    let two = cross(way, one)
-    h.head.seek(mut face, way, mut out[0..3], 0.25 * part)
-    for i in 0u64..6 {
-        let (s, c) = aion.libm.sin_cos(std.f64.TAU * i.to_f64() / 6.0)
+fn Hall.shares(h: Hall, mut face: u32, fan: Fan, mut out: [Share; 24]) -> u64 {
+    for i in 0..fan.count {
         let near = face
-        h.head.seek(mut near, plus(times(way, low), plus(times(one, c.to_f32()), two, s.to_f32()), high), mut out[3 + 3 * i..6 + 3 * i], 0.125 * part)
+        h.head.seek(mut near, fan.ways[i], mut out[3 * i..3 * i + 3], fan.part(i))
+        if i == 0 { face = near }
     }
-    out[21] = Share { corner: WAYS, part: inside }
+    if fan.count == 1 { return 3 }
+    out[21] = Share { corner: WAYS, part: fan.inside }
     22
 }
 
-fn Hall.point(mut h: Hall, room: [f32], mut face: u32, way: [f32; 3], blur: f32) {
+fn Hall.point(mut h: Hall, room: [f32], mut face: u32, fan: Fan) {
     let shares: [Share; 24] = [Share { corner: 0, part: 0.0 }; 24]
-    let count = h.shares(mut face, way, blur, mut shares)
+    let count = h.shares(mut face, fan, mut shares)
     let (late, power) = (0.0f32, 0.0f32)
     for i in 0..count {
         let Share { corner, part } = shares[i]
@@ -206,14 +212,10 @@ fn Hall.sound(mut h: Hall, mut room: [f32], i: u64, seat: u64) {
     let own = seat_at(seat)
     let Stand { way, blur, .. } = h.stands[i]
     let sits = h.seats[seat]
-    let off = plus(way, sits.way, -1.0)
-    if sits.known && along(off, off) < ALIKE && (blur - sits.blur).abs() < 1.0e-4 { return h.ring(mut room, seat) }
+    if sits.stays(way, blur) { return h.ring(mut room, seat) }
     let face = sits.face
-    h.point(room, mut face, way, blur)
-    h.seats[seat].face = face
-    h.seats[seat].way = way
-    h.seats[seat].blur = blur
-    h.seats[seat].known = true
+    h.point(room, mut face, Fan.of(way, blur))
+    h.seats[seat] = Seat { way, blur, face, known: true, ..sits }
     h.waves.forward(room[own..own + PAST], mut h.seen, mut h.spare)
     h.busy = true
     if !sits.known {
@@ -232,6 +234,64 @@ fn Hall.sound(mut h: Hall, mut room: [f32], i: u64, seat: u64) {
     h.fades = true
 }
 
+fn Seat.stays(s: Seat, way: [f32; 3], blur: f32) -> bool {
+    let off = plus(way, s.way, -1.0)
+    s.known && along(off, off) < ALIKE && (blur - s.blur).abs() < 1.0e-4
+}
+
+fn lay(mut to: [f32], fresh: [f32; 128], from: f32, end: f32) requires to.len == 128 {
+    let slope = wide((end - from) / 128.0)
+    let ramp = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    for v in 0u64..16 {
+        let k = 8 * v
+        let gain = wide(from) + (ramp + wide(k.to_f32())) * slope
+        std.simd.f32x8.store_slice(eight(to, k) + eight(fresh, k) * gain, mut to, k)
+    }
+}
+
+fn Hall.share_out(mut h: Hall, mut room: [f32], i: u64, seat: u64, fresh: [f32; 128], from: f32, to: f32) {
+    let own = seat_at(seat)
+    let Stand { way, blur, .. } = h.stands[i]
+    let sits = h.seats[seat]
+    let gains: [f32; 11] = [0.0; 11]
+    if sits.stays(way, blur) {
+        for s in 0..SPEAKERS { gains[s] = room[own + s] }
+    } else {
+        let face = sits.face
+        gains = h.panner.gains(mut face, Fan.of(way, blur))
+        h.seats[seat] = Seat { way, blur, face, known: true, ..sits }
+    }
+    for s in 0..h.panner.heads() {
+        let was = if sits.known { room[own + s] } else { gains[s] }
+        room[own + s] = gains[s]
+        if was == 0.0 && gains[s] == 0.0 { continue }
+        let at = row_at(s) + aion.audio.DELAY
+        lay(mut room[at..at + 128], fresh, was * from, gains[s] * to)
+    }
+}
+
+fn Hall.move_rows(h: Hall, mut room: [f32]) {
+    for s in 0..h.panner.heads() {
+        let at = row_at(s)
+        for i in 0..aion.audio.DELAY { room[at + i] = room[at + i + aion.audio.BLOCK] }
+        for i in aion.audio.DELAY..ROW { room[at + i] = 0.0 }
+    }
+}
+
+fn Hall.gather_rows(h: Hall, mut room: [f32], mut left: [f32; 128], mut right: [f32; 128], from: f32, to: f32) {
+    for i in 0..aion.audio.BLOCK {
+        left[i] += room[row_at(0) + aion.audio.DELAY + i]
+        right[i] += room[row_at(1) + aion.audio.DELAY + i]
+    }
+    if from == 1.0 && to == 1.0 { return }
+    for s in 2..h.panner.heads() { for i in 0..aion.audio.BLOCK { room[row_at(s) + aion.audio.DELAY + i] *= from + (to - from) * i.to_f32() / 128.0 } }
+}
+
+fn Hall.empty(mut h: Hall) {
+    for i in 0..PLACES { h.stands[i].seat = 0 }
+    for i in 0..SEATS { h.seats[i].rings = 0 }
+}
+
 fn three(c: aion.audio.Command) -> [f32; 3] { [c.begin.to_f32(), c.bend.to_f32(), c.to.to_f32()] }
 
 fn Stand.obey(mut s: Stand, c: aion.audio.Command, metre: f32) {
@@ -248,6 +308,8 @@ impl aion.audio.Around for Hall {
             head: Head.new()
             waves: Waves.new()
             ear: Ear.new()
+            panner: Panner.new(.Stereo)
+            panel: Panel { map: 16, channels: 2, ears: true }
             next: Stand.none()
             stands: [Stand.none(); 1024]
             seats: [Seat { way: [0.0; 3], blur: 0.0, face: 0, rings: 0, fed: false, known: false }; 256]
@@ -258,11 +320,14 @@ impl aion.audio.Around for Hall {
             spare: Spectrum.zero()
             busy: false
             fades: false
+            stale: false
         }]
         let waves = Waves.new()
         halls[0].head.open(waves, mut room[0..TABLE]);
         (halls, room)
     }
+    fn turns(_a: Self) -> bool { true }
+    fn sides(a: Self) -> aion.audio.Sides { aion.audio.Sides { left: a.panel.at(0), right: a.panel.at(1), count: a.panel.channels } }
     @inline(always)
     fn holds(a: Self, i: u64) -> bool { a.stands[i].placed }
     fn begin(mut a: Self, i: u64, placed: bool) { a.stands[i] = if placed { a.next } else { Stand.none() } }
@@ -283,15 +348,24 @@ impl aion.audio.Around for Hall {
                 a.next.outside = c.to.to_f32()
             }
             .Beam => a.next.obey(c, a.ear.metre),
+            .Panel => {
+                a.empty()
+                a.stale = true
+                a.panel = Panel { map: c.from, channels: c.group.to_u64(), ears: c.on == 0 }
+                a.panner = Panner.new(if c.on < 2 { .Stereo } else if c.on == 2 { .Surround51 } else if c.on == 3 { .Surround71 } else { .Surround714 })
+            }
             .Doppler => a.ear.doppler = aion.scene.within(c.to, aion.audio.DOPPLER).to_f32(),
             _ => a.ear.obey(c),
         }
     }
     fn clear(mut a: Self) {
         for i in 0..PLACES { a.stands[i].placed = false }
+        a.stale = true
     }
-    fn walk(mut a: Self) {
+    fn walk(mut a: Self, mut room: [f32]) {
         a.ear.step()
+        if std.mem.replace(mut a.stale, false) { for i in ROWS..ROOM { room[i] = 0.0 } }
+        if !a.panel.ears { a.move_rows(mut room) }
         for i in 0..SEATS { a.seats[i].fed = false }
         if a.busy {
             a.stay.clear()
@@ -309,21 +383,46 @@ impl aion.audio.Around for Hall {
             for k in 0..PAST { room[seat_at(free) + k] = 0.0 }
         }
         let seat = a.stands[i].seat.to_u64() - 1
+        a.seats[seat].fed = true
+        if !a.panel.ears {
+            a.share_out(mut room, i, seat, fresh, from, to)
+            return true
+        }
         let own = seat_at(seat)
         remember(mut room[own..own + PAST], fresh, from, to)
         a.seats[seat].rings = RINGS
-        a.seats[seat].fed = true
         a.sound(mut room, i, seat)
         true
     }
-    fn finish(mut a: Self, mut room: [f32], mut left: [f32; 128], mut right: [f32; 128]) {
+    fn peaks(a: Self, room: [f32], first: u64) -> (f32, f32) {
+        let (most, risen) = (0.0f32, 0.0f32)
+        if a.panel.ears { return (most, risen) }
+        for s in 2..a.panner.heads() {
+            let row = room[row_at(s)..row_at(s) + ROW]
+            let (plain, high) = aion.audio.peaks(row, first, aion.audio.STEP)
+            most = most.max(plain).max(aion.audio.crest(row, first))
+            risen = risen.max(high)
+        }
+        (most, risen)
+    }
+    fn pour(a: Self, room: [f32], first: u64, from: f32, to: f32, mut out: [f32]) {
+        if a.panel.ears { return }
+        let slope = (to - from) / aion.audio.STEP.to_f32()
+        for s in 2..a.panner.heads() { for i in 0..aion.audio.STEP { out[a.panel.channels * (first + i) + a.panel.at(s)] = room[row_at(s) + first + i] * (from + slope * i.to_f32()) } }
+    }
+    fn finish(mut a: Self, mut room: [f32], mut left: [f32; 128], mut right: [f32; 128], from: f32, to: f32) {
         for seat in 0..SEATS {
             if a.seats[seat].fed || a.seats[seat].rings == 0 { continue }
-            remember(mut room[seat_at(seat)..seat_at(seat) + PAST], [0.0; 128], 0.0, 0.0)
-            a.ring(mut room, seat)
-            a.seats[seat].rings -= 1
+            if a.panel.ears {
+                remember(mut room[seat_at(seat)..seat_at(seat) + PAST], [0.0; 128], 0.0, 0.0)
+                a.ring(mut room, seat)
+                a.seats[seat].rings -= 1
+            } else {
+                a.seats[seat].rings = 0
+            }
             if a.seats[seat].rings == 0 { for i in 0..PLACES { if a.stands[i].seat == seat.to_u32() + 1 { a.stands[i].seat = 0 } } }
         }
+        if !a.panel.ears { return a.gather_rows(mut room, mut left, mut right, from, to) }
         if !a.busy { return }
         let heard: [f32; 128] = [0.0; 128]
         a.waves.inverse(mut a.stay.left, mut heard, mut a.spare)
