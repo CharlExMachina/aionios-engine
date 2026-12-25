@@ -37,7 +37,7 @@ impl aion.ui.Screen<Art, Order> for View {
 | `picture(picture)` | A picture of `Assets.textures`. Say the sizes of the pictures once with `ui.know` |
 | `space()` | Nothing, and it takes the room that is left |
 | `button(words, action)` | A button that orders `action` from the game |
-| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand |
+| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand. A game without `aion.audio` has no sound, so there `Sound` shows nothing |
 | `set(words, mut value, to)` | A button that gives a value of the screen another one, for example to open a window |
 | `toggle(words, mut on)` | A switch |
 
@@ -105,7 +105,7 @@ screen(mut ui)
 ui.finish(mut frame.ink)
 ```
 
-`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. The program sets `Assets.ink` once.
+`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. A renderer draws marks when the program holds the shaders of [`aion.shaders.ink`](../pkg/shaders/ink.blood), on a Mac and in a browser those of [`aion.shaders.ink_numbered`](../pkg/shaders/ink_numbered.blood).
 
 ## What it costs
 
