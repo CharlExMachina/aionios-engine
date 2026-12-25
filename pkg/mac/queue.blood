@@ -13,9 +13,11 @@ const HALF_REFRESH: u64 = 7
 const BETWEEN: u64 = 8
 const LOOK: u64 = 9
 const EVEN: u64 = 10
+const SKIPPED: u64 = 11
 
 const LIGHT: u64 = 3
 const HEAVY: u64 = 4
+const CALM: u64 = 120
 
 const PLAIN_RUN: u64 = 60
 const REST: u64 = 120
@@ -79,6 +81,9 @@ fn is_between(last: u64, shown: u64, step: u64) -> bool {
 @overflow(wrap)
 fn is_even(last: u64, shown: u64, step: u64) -> bool { shown - last > step && shown - last < step * 3 }
 
+@overflow(wrap)
+fn has_skipped(last: u64, shown: u64, step: u64) -> bool { last != 0 && shown - last >= step * 3 }
+
 @c_fn("aion_mac_returned")
 pub fn drawable_returned(
     work: aion.objc.Block,
@@ -93,6 +98,7 @@ pub fn drawable_returned(
         let last = swap(slot.at(SHOWN), shown)
         let step = Inbox.load(slot.at(HALF_REFRESH), ORDERED)
         let even = is_even(last, shown, step)
+        if has_skipped(last, shown, step) { let _ = swap(slot.at(SKIPPED), number) }
         let was_even = swap(slot.at(EVEN), if even { 1 } else { 0 }) != 0
         number >= look && is_between(last, shown, step) || number == look && was_even && !even
     }
@@ -112,16 +118,21 @@ linear struct Queue {
     sent: u64
     synced: bool
     doubted: bool
-    since: u64
     drawn: Option<aion.metal.Ticket>
+    whole: Option<aion.metal.Ticket>
+    held: bool
+    holds: bool
+    late: u64
+    calm: u64
 }
 
 fn Queue.new() -> Queue needs { Kit } {
-    let slot = aion.objc.Class.define(c"AionAcquisition", 0, []).instance<Acquisition>(11)
+    let slot = aion.objc.Class.define(c"AionAcquisition", 0, []).instance<Acquisition>(12)
     slot.borrow().cell(DONE).set(1)
     Queue {
         queue: Acquiring.new_queue(c"aionios.metal.acquire", .None), slot
-        first: 0, sent: 0, synced: false, doubted: false, since: 0, drawn: .None
+        first: 0, sent: 0, synced: false, doubted: false, drawn: .None, whole: .None, held: false, holds: false, late: 0
+        calm: CALM
     }
 }
 
@@ -193,7 +204,18 @@ fn Queue.plan(mut queue: Queue, drawable: aion.metal.Drawable) -> bool needs { K
     queue.synced || look != 0 && look != queue.sent
 }
 
-fn Queue.begin(mut queue: Queue) needs { Kit } { queue.since = queue.slot.borrow().cell(SHOWN).get() }
+fn Queue.begin(mut queue: Queue, mut gpu: aion.metal.Gpu) needs { Kit } {
+    let holds = std.mem.replace(mut queue.holds, false)
+    let fits = holds && queue.whole is .Some(whole) && gpu.is_past(whole)
+    if queue.held && !fits { queue.late = queue.sent }
+    queue.held = holds
+    let skipped = queue.slot.borrow().cell(SKIPPED).swap(0)
+    if skipped != 0 && skipped <= queue.late {
+        queue.calm = 0
+    } else if queue.calm < CALM {
+        queue.calm = if fits { queue.calm + 1 } else { 0 }
+    }
+}
 
 fn Queue.out(queue: Queue) -> u64 needs { Kit } {
     queue.sent - std.num.max(queue.slot.borrow().cell(RETURNED).get(), queue.first)
@@ -201,11 +223,12 @@ fn Queue.out(queue: Queue) -> u64 needs { Kit } {
 
 fn Queue.forget(mut queue: Queue) { queue.first = queue.sent }
 
-fn Queue.may_start(queue: Queue, mut gpu: aion.metal.Gpu) -> bool needs { Kit } {
+fn Queue.may_start(mut queue: Queue, mut gpu: aion.metal.Gpu) -> bool needs { Kit } {
     if queue.drawn is .Some(drawn) && !gpu.is_past(drawn) { return false }
     let slot = queue.slot.borrow()
-    let most = if gpu.took() > slot.cell(HALF_REFRESH).get() * 2 { HEAVY } else { LIGHT }
+    let most = if queue.calm < CALM { HEAVY } else { LIGHT }
     if queue.out() < most { return true }
+    queue.holds = true
     slot.cell(CALLS).set(1)
     queue.out() < most
 }
