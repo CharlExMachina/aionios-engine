@@ -385,7 +385,7 @@ stock.tinted_light = true
 
 A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole.
 
-A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders and their code all the same, 8 KB of a compressed page and 15 KB of a Linux archive. With the word, one picture of 64 MiB holds the colours. The game makes it when the first glass comes near a light, and only the parts of the picture near glass read it. The world draws a part of it anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
+A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders and their code all the same, 8 KB of a compressed page and 15 KB of a Linux archive. With the word, one picture of 64 MiB holds the colours, and the panes pass through a second one of 16 MiB on their way into it. The game makes both when the first glass comes near a light, and only the parts of the picture near glass read the colours. The world draws a part of them anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
 
 | Light | Width of a cell |
 | --- | --- |
@@ -395,7 +395,7 @@ A game without the word, or without a form that is `glass`, compiles none of it 
 | Up to 400 metres | 2 metres |
 | A lamp | Four times that of [its shadow](#shadows-of-lamps) |
 
-The colours are soft over about three cells, so a fine picture on a pane blurs under a lamp that stands far from the camera. A lamp that is not among the nearest 64 keeps its own colour.
+The edges of the colours are soft over about two cells, so a fine picture on a pane blurs under a lamp that stands far from the camera. The world softens them once, when it draws the part, and a point reads one softened colour. A lamp that is not among the nearest 64 keeps its own colour.
 
 ## Large scenes
 
