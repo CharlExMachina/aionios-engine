@@ -1,0 +1,164 @@
+namespace aion.rays
+
+const TREE_ROOM: u64 = 60
+const YARD_ROOM: u64 = 36
+priv const BINS: u64 = 16
+priv const SLACK: f32 = 0.03125
+
+@derive(Copy)
+struct Item { box: Box, name: u32 }
+
+@derive(Copy)
+struct Part { start: u64, end: u64, box: Box }
+
+struct Plan { items: Vec<Item>, nodes: Vec<simd<u32, 4>>, order: Vec<u32>, leaf: u64 }
+
+fn Plan.grow(mut p: Plan, room: u64) {
+    p.nodes.append_copy([EMPTY, EMPTY, EMPTY, NOBODY])
+    let whole = Part { start: 0, end: p.items.len(), box: p.around(0, p.items.len()) }
+    if whole.end > 0 { p.fill(0, whole, room) }
+}
+
+fn Plan.around(p: Plan, start: u64, end: u64) -> Box {
+    let box = Box.empty()
+    for i in start..end { box = box.join(p.items[i].box) }
+    box
+}
+
+fn Plan.levels(p: Plan, count: u64) -> u64 {
+    let (levels, most) = (1u64, p.leaf * 4)
+    while most < count {
+        levels += 1
+        most *= 4
+    }
+    levels
+}
+
+fn Plan.fill(mut p: Plan, slot: u64, whole: Part, room: u64) {
+    let is_tight = p.levels(whole.end - whole.start) * 3 + 3 > room
+    let parts = [whole; 4]
+    let count: u64 = 1
+    while count < 4 {
+        let (pick, most, is_leaf) = (4u64, -1.0f32, true)
+        for k in 0..count {
+            let size = parts[k].end - parts[k].start
+            if size < 2 { continue }
+            let small = size <= p.leaf
+            let worth = if is_tight { size.to_f32() } else { parts[k].box.skin() }
+            if (is_leaf && !small) || (is_leaf == small && worth > most) {
+                pick = k
+                most = worth
+                is_leaf = small
+            }
+        }
+        if pick == 4 { break }
+        let (one, two) = if is_tight { p.halves(parts[pick]) } else { p.cut(parts[pick]) }
+        parts[pick] = one
+        parts[count] = two
+        count += 1
+    }
+    let first = p.nodes.len()
+    let who = [aion.rays.walk.NOTHING; 4]
+    let (x, y, z) = ([0xffffu32; 4], [0xffffu32; 4], [0xffffu32; 4])
+    for k in 0..count {
+        let part = parts[k]
+        let size = part.end - part.start
+        if size <= p.leaf {
+            who[k] = p.order.len().to_u32() | (if p.leaf == 1 { 7 } else { size.to_u32() }) << 29
+            for i in part.start..part.end { p.order.push(p.items[i].name) }
+        } else {
+            who[k] = (p.nodes.len() / 4).to_u32()
+            p.nodes.append_copy([EMPTY, EMPTY, EMPTY, NOBODY])
+        }
+        let low = std.simd.f32x4.to_array(part.box.low / EDGE - SLACK)
+        let high = std.simd.f32x4.to_array(part.box.high / EDGE + SLACK)
+        x[k] = low[0].to_u32() | high[0].ceil().to_u32() << 16
+        y[k] = low[1].to_u32() | high[1].ceil().to_u32() << 16
+        z[k] = low[2].to_u32() | high[2].ceil().to_u32() << 16
+    }
+    p.nodes[slot] = std.simd.u32x4.from_array(x)
+    p.nodes[slot + 1] = std.simd.u32x4.from_array(y)
+    p.nodes[slot + 2] = std.simd.u32x4.from_array(z)
+    p.nodes[slot + 3] = std.simd.u32x4.from_array(who)
+    let next = first
+    for k in 0..count {
+        if parts[k].end - parts[k].start <= p.leaf { continue }
+        p.fill(next, parts[k], room - 3)
+        next += 4
+    }
+}
+
+fn Plan.halves(mut p: Plan, whole: Part) -> (Part, Part) {
+    let wide = std.simd.f32x4.to_array(whole.box.high - whole.box.low)
+    let d: u64 = if wide[0] >= wide[1] && wide[0] >= wide[2] { 0 } else if wide[1] >= wide[2] { 1 } else { 2 }
+    std.slice.sort_unstable_by(mut p.items[whole.start..whole.end]) { a, b => a.middle(d).cmp(b.middle(d)).then(a.name.cmp(b.name)) }
+    let middle = (whole.start + whole.end) / 2
+    (Part { start: whole.start, end: middle, box: p.around(whole.start, middle) }, Part { start: middle, end: whole.end, box: p.around(middle, whole.end) })
+}
+
+fn Item.middle(i: Item, d: u64) -> u32 { std.simd.f32x4.to_array(i.box.low + i.box.high)[d].to_u32() }
+
+@derive(Copy)
+struct Bin { box: Box, count: u32 }
+
+fn Plan.cut(mut p: Plan, whole: Part) -> (Part, Part) {
+    let mids = Box.empty()
+    for i in whole.start..whole.end {
+        let box = p.items[i].box
+        mids = mids.reach(box.low + box.high)
+    }
+    let wide = std.simd.f32x4.to_array(mids.high - mids.low)
+    let step = [0.0f32; 4]
+    for d in 0u64..3 { if wide[d] > 0.0 { step[d] = BINS.to_f32() * 0.9999 / wide[d] } }
+    let steps = std.simd.f32x4.from_array(step)
+    let bins = [Bin { box: Box.empty(), count: 0 }; 48]
+    for i in whole.start..whole.end {
+        let box = p.items[i].box
+        let at = ((box.low + box.high - mids.low) * steps).to_u32()
+        for d in [at.lane(0).to_u64(), BINS + at.lane(1).to_u64(), BINS * 2 + at.lane(2).to_u64()] {
+            bins[d].box = bins[d].box.join(box)
+            bins[d].count += 1
+        }
+    }
+    let total = (whole.end - whole.start).to_u32()
+    let (best, axis, edge) = (3.0e38f32, 3u64, 0u64)
+    let (left, right) = (Box.empty(), Box.empty())
+    for d in 0u64..3 {
+        if wide[d] <= 0.0 { continue }
+        let rest = [Bin { box: Box.empty(), count: 0 }; 16]
+        let sum = Bin { box: Box.empty(), count: 0 }
+        for k in 1..BINS {
+            let bin = bins[d * BINS + BINS - k]
+            sum = Bin { box: sum.box.join(bin.box), count: sum.count + bin.count }
+            rest[BINS - k] = sum
+        }
+        sum = Bin { box: Box.empty(), count: 0 }
+        for k in 1..BINS {
+            let bin = bins[d * BINS + k - 1]
+            sum = Bin { box: sum.box.join(bin.box), count: sum.count + bin.count }
+            if sum.count == 0 || sum.count == total { continue }
+            let cost = sum.box.skin() * sum.count.to_f32() + rest[k].box.skin() * rest[k].count.to_f32()
+            if cost < best {
+                best = cost
+                axis = d
+                edge = k
+                left = sum.box
+                right = rest[k].box
+            }
+        }
+    }
+    if axis == 3 { return p.halves(whole) }
+    let (base, scale) = (std.simd.f32x4.to_array(mids.low)[axis], step[axis])
+    let (i, j) = (whole.start, whole.end)
+    while i < j {
+        let box = p.items[i].box
+        let middle = std.simd.f32x4.to_array(box.low + box.high)[axis]
+        if ((middle - base) * scale).to_u64() < edge {
+            i += 1
+        } else {
+            j -= 1
+            p.items.swap(i, j)
+        }
+    }
+    (Part { start: whole.start, end: i, box: left }, Part { start: i, end: whole.end, box: right })
+}
