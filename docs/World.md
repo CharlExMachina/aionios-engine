@@ -72,6 +72,12 @@ world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
 stock.lamp_shadows = true
 ```
 
+**A church window**, 1 line more in the same place. The light of the sun and of every lamp then [takes the colour of the glass](#light-through-glass) that it passes.
+
+```blood
+stock.tinted_light = true
+```
+
 **A walk in the fog**, 4 lines.
 
 ```blood
@@ -158,7 +164,7 @@ A window, a bottle or a visor is glass:
 form.glass = true
 ```
 
-The colours of its model, its corners and its picture say what light passes, so white is clear and red lets only red through. It mirrors the sky, the sun and the lamps, and more of them the flatter one looks at it. Several panes behind one another look right from every side, in whatever order the game draws them. `rough` blurs what it mirrors, and glass without any `stuff` is polished. `glow` adds light of its own. Where the alpha of its picture is 0 there is no glass. Set `open` for a pane that one sees from both sides and for a bottle whose back wall shows through its front. Glass casts no shadow, and what stands behind it is neither bent nor blurred. In a browser coloured glass is grey, because WebGL cannot tint and add in one step.
+The colours of its model, its corners and its picture say what light passes, so white is clear and red lets only red through. It mirrors the sky, the sun and the lamps, and more of them the flatter one looks at it. Several panes behind one another look right from every side, in whatever order the game draws them. `rough` blurs what it mirrors, and glass without any `stuff` is polished. `glow` adds light of its own. Where the alpha of its picture is 0 there is no glass. Set `open` for a pane that one sees from both sides and for a bottle whose back wall shows through its front. Glass casts no shadow, and with [one more word](#light-through-glass) the light that falls through it takes its colour. What stands behind it is neither bent nor blurred. In a browser coloured glass is grey, because WebGL cannot tint and add in one step.
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
@@ -345,6 +351,28 @@ Three things cast no shadow of a lamp:
 - The thing that holds the lamp, if the lamp is in it or within 0.25 metres of it. That is a post, a bracket or a shade up to 24 cm thick, and one up to 1 metre thick when a part of it glows, such as a street lamp in one piece. A figure always casts its shadow, so put its torch or its headlamp in front of the body and not inside.
 - [Glass](#forms).
 
+## Light through glass
+
+Light passes [glass](#forms) as if it were not there until the game says one word to its stock, before the first `show` and `world`:
+
+```blood
+stock.tinted_light = true
+```
+
+A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole.
+
+A game without the word, or without a form that is `glass`, compiles none of it and pays nothing. With the word, one picture of 64 MiB holds the colours. The game makes it when the first glass comes near a light, and only the parts of the picture near glass read it. The world draws a part of it anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
+
+| Light | Width of a cell |
+| --- | --- |
+| The sun, up to 24 metres from the camera | 2.9 cm |
+| Up to 64 metres | 16 cm |
+| Up to 170 metres | 42 cm |
+| Up to 400 metres | 2 metres |
+| A lamp | Four times that of [its shadow](#shadows-of-lamps) |
+
+The colours are soft over about three cells, so a fine picture on a pane blurs under a lamp that stands far from the camera. A lamp that is not among the nearest 64 keeps its own colour.
+
 ## Large scenes
 
 The library draws a far model with fewer triangles by itself, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form. The first pictures draw every triangle, and the thinner versions join in when all are ready. On an [Apple chip](Player.md#how-a-scene-loads) the smallest forms have them in the first picture already. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
@@ -478,7 +506,7 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
-- [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
+- [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. The colour of [light through glass](#light-through-glass) lies on surfaces and not in the fog. A thing that moves between two coloured panes, such as a person between two windows, takes the colours of both. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
 - A texel of a form with holes is there or not. Leaves let no light through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, a shadow map is cast again, or a moving lamp with a [shadow](#shadows-of-lamps) comes near another model, the pictures up to the next tick show the first of the two. So a film of such a lamp can move in steps of a tick.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.

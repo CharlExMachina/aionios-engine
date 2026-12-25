@@ -126,6 +126,10 @@ Both test the depth and leave it alone, and both leave the alpha of the picture 
 
 Where the graphics system cannot blend two colours at once, the renderer takes the first one and its alpha, which is the share of the light behind that is lost. The glass is then as clear or dark as it should be, but grey, and the report for `ColoredGlass` says so.
 
+### The light behind glass
+
+`Stain` is the `fill` for a picture that says what colour light has once it passed some glass. Such a paint draws into a picture of the format `Light` without depths. The first three lanes that its fragment function returns multiply what is there, so the order of the panes does not matter. Of the fourth lane the greater one stays, which keeps the place of the glass nearest to the light. Clear the picture to `[1.0, 1.0, 1.0, -1.0]`.
+
 ## Pouring a large stream
 
 A stream that the game computes, such as the walls of a city, would take memory twice: once in the game and once in the graphics. In a browser the page keeps the memory of the first copy until it closes, because the memory of a Wasm module only grows. So a stream may say `poured: bytes` and leave `data` empty. The game then writes it in pieces:
@@ -208,7 +212,7 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 
 ### Many small pictures in one
 
-A pass with `keep` into a `Relief` picture of a fixed size can hold a shadow map for each of many lights. `cover` says so, and then every draw names its part of the picture:
+A pass with `keep` into a picture of a fixed size can hold a small picture for each of many things, such as a shadow map for each of many lights in a `Relief`. It has no `smooth` edges. `cover` says so, and then every draw names its part of the picture:
 
 ```blood
 let tile = aion.scene.Tile { x: 512, y: 0, width: 256, height: 256 }
@@ -222,7 +226,7 @@ out.draw_in(tile, CASTER, [light], .Many { mesh: FERN, places })
 | `Tiles` | Clear, so a frame draws all the tiles that it reads |
 | `Kept` | As the last frame left it, so a frame draws only the tiles that changed |
 
-The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile with a paint whose `fill` is `Wipe`. It writes its own depth over whatever is there. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
+The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile. In a `Relief` a paint whose `fill` is `Wipe` does that and writes its own depth over whatever is there. In a picture of colours any paint without `blend` does. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
 
 ## A picture with a past
 

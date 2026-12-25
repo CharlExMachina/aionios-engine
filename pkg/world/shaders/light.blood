@@ -54,8 +54,9 @@ pub struct Room {
     pub moving_near: shade.Relief
     pub moving_mid: shade.Relief
     pub moving_far: shade.Relief
-    @shade.Kit(only: "SHADED") pub standing_bulbs: shade.Relief
-    @shade.Kit(only: "SHADED") pub moving_bulbs: shade.Relief
+    @shade.Kit(only: "BULBS") pub standing_bulbs: shade.Relief
+    @shade.Kit(only: "BULBS") pub moving_bulbs: shade.Relief
+    @shade.Kit(only: "STAINED") pub stains: shade.Texture
     pub sharp: shade.Sampler
     pub nearer: shade.Sampler
     pub stuff: Stuff
@@ -64,6 +65,8 @@ pub struct Room {
 }
 
 pub const SHADED: bool = false
+pub const STAINED: bool = false
+priv const BULBS: bool = SHADED || STAINED
 
 @derive(Copy, shade.Varying)
 pub struct Seen {
@@ -100,6 +103,7 @@ pub const MOVING_MID: u64 = 6
 pub const MOVING_FAR: u64 = 7
 pub const STANDING_BULBS: u64 = 12
 pub const MOVING_BULBS: u64 = 13
+pub const STAINS: u64 = 14
 pub const PICTURE: u64 = 0
 pub const HALO: u64 = 1
 pub const NOOKS: u64 = 2
@@ -120,6 +124,10 @@ pub const MOVING_FAR_CELLS: u32 = 1024
 pub const DEPTHS: f32 = 3.2
 pub const BULB_CELLS: u32 = 4096
 pub const RIM: f32 = 3.0
+pub const STAIN_WIDE: u32 = 2048
+pub const STAIN_HIGH: u32 = 4096
+pub const BULB_STAINS: u32 = 4
+pub const GLAZED: u32 = 15
 
 priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0, -1.0), shade.vec2(-1.0, 3.0)]
 
@@ -550,7 +558,7 @@ priv const BULB: f32 = 0.002
 
 fn through(p: Skin, off: simd<f32, 4>, rise: f32, code: u32, whole: f32, near: f32) -> Target {
     let part = whole / BULB_CELLS.to_f32()
-    let side = (512 >> (code >> 13)).to_f32() * part
+    let side = (512 >> (code >> 13 & 3)).to_f32() * part
     let half = side * 0.5 - RIM
     let normal = shade.xyz(p.normal)
     let aside = off.abs()
@@ -599,6 +607,86 @@ fn bulb_reaches(p: Skin, off: simd<f32, 4>, code: u32, room: Room) -> f32 {
     light
 }
 
+pub fn stain_tile(level: u32) -> simd<f32, 4> {
+    if level == 0 { return shade.vec4(0.0, 0.0, 2048.0, 0.0) }
+    if level == 1 { return shade.vec4(0.0, 2048.0, 1024.0, 0.0) }
+    if level == 2 { return shade.vec4(1024.0, 2048.0, 1024.0, 0.0) }
+    if level == 3 { return shade.vec4(1024.0, 3072.0, 512.0, 0.0) }
+    shade.vec4(0.0, 3072.0, 1024.0, 0.0)
+}
+
+fn round_share(off: f32) -> f32 {
+    let far = off.abs()
+    let left = (2.0 - far).max(0.0)
+    if far < 1.0 { 0.6666667 - far * far * (1.0 - 0.5 * far) } else { left * left * left / 6.0 }
+}
+
+fn stain(at: simd<f32, 2>, depth: f32, lit: f32, room: Room) -> simd<f32, 4> {
+    let white = shade.splat3(1.0)
+    let size = shade.vec2(STAIN_WIDE.to_f32(), STAIN_HIGH.to_f32())
+    let any = room.stains.sample_level(room.sharp, at / size, 0.0).lane(3)
+    if lit < 1.0 { for k in 0u32..4 { any = any.max(room.stains.sample_level(room.sharp, (at + AROUND[k]) / size, 0.0).lane(3)) } }
+    if any < -0.998 { return white }
+    let base = shade.vec2((at.lane(0) - 0.5).floor(), (at.lane(1) - 0.5).floor()) + 0.5
+    let all = shade.splat3(0.0)
+    let covered: f32 = 0.0
+    for k in 0u32..16 {
+        let cell = base + shade.vec2((k & 3).to_f32(), (k >> 2).to_f32()) - 1.0
+        let own = room.stains.read(shade.to_uvec2(cell))
+        if own.lane(3) > depth {
+            let share = round_share(cell.lane(0) - at.lane(0)) * round_share(cell.lane(1) - at.lane(1))
+            all = all + shade.xyz(own) * share
+            covered += share
+        }
+    }
+    if covered == 0.0 { return white }
+    shade.mix(white, all / covered, shade.mix1((covered * 16.0).min(1.0), (covered * 1.2 - 0.2).max(0.0), lit))
+}
+
+fn bulb_stain(p: Skin, off: simd<f32, 4>, code: u32, lit: f32, room: Room) -> simd<f32, 4> {
+    let aside = off.abs()
+    let face = if off.lane(2) > 0.0 { 5u32 } else { 2 }
+    if aside.lane(0) >= aside.lane(1) && aside.lane(0) >= aside.lane(2) { face = if off.lane(0) > 0.0 { 3 } else { 0 } } else {
+        if aside.lane(1) >= aside.lane(2) { face = if off.lane(1) > 0.0 { 4 } else { 1 } }
+    }
+    if (code >> (GLAZED + face) & 1) == 0 { return shade.splat3(1.0) }
+    let tile = stain_tile(BULB_STAINS)
+    let t = through(p, off, 0.0, code, tile.lane(2), room.lamps.size.lane(3))
+    stain(t.uv * tile.lane(2) + shade.xy(tile), t.depth, lit, room)
+}
+
+fn sun_stain(p: Skin, lit: f32, room: Room) -> simd<f32, 4> {
+    let glazed = room.air.sunlight.lane(3).to_u32()
+    if glazed == 0 { return shade.splat3(1.0) }
+    let x = shade.xyz(room.air.across)
+    let y = shade.xyz(room.air.along)
+    let z = shade.xyz(room.air.sun)
+    let world = shade.xyz(p.world)
+    let away = world - shade.xyz(room.air.eye)
+    let step = shade.dot(away, x).abs().max(shade.dot(away, y).abs()).max(shade.dot(away, z).abs())
+    let level = room.air.farthest
+    let k = 3u32
+    if step < room.air.near.lane(3) * REACH {
+        level = room.air.near
+        k = 0
+    } else {
+        if step < room.air.mid.lane(3) * REACH {
+            level = room.air.mid
+            k = 1
+        } else {
+            if step < room.air.far.lane(3) * REACH {
+                level = room.air.far
+                k = 2
+            }
+        }
+    }
+    if (glazed >> k & 1) == 0 { return shade.splat3(1.0) }
+    let tile = stain_tile(k)
+    let at = world + shade.xyz(p.normal) * (level.lane(3) * 3.0 / STANDING_CELLS.to_f32())
+    let off = (shade.vec3(shade.dot(at, x), shade.dot(at, y), shade.dot(at, z)) - shade.xyz(level)) / level.lane(3)
+    stain(shade.vec2(0.5 + off.lane(0) * 0.5, 0.5 - off.lane(1) * 0.5) * tile.lane(2) + shade.xy(tile), off.lane(2) / DEPTHS, lit, room)
+}
+
 fn lit_by(p: Skin, s: Surface, left: u32, first: u32, room: Room) -> simd<f32, 4> {
     let all = shade.splat3(0.0)
     let still = left
@@ -614,8 +702,16 @@ fn lit_by(p: Skin, s: Surface, left: u32, first: u32, room: Room) -> simd<f32, 4
             let fall = 1.0 - share * share
             let shine = room.lamps.each[lamp + 1]
             let light = fall * fall / (share + BULB)
-            if SHADED { light *= bulb_reaches(p, off, shine.lane(3).to_u32(), room) }
-            if !SHADED || light > 0.0 { all = all + beam(s, off / far.sqrt(), shade.xyz(shine) * light) }
+            let lit: f32 = 1.0
+            if BULBS {
+                lit = bulb_reaches(p, off, shine.lane(3).to_u32(), room)
+                light *= lit
+            }
+            if !BULBS || light > 0.0 {
+                let color = shade.xyz(shine) * light
+                if STAINED { color = color * bulb_stain(p, off, shine.lane(3).to_u32(), lit, room) }
+                all = all + beam(s, off / far.sqrt(), color)
+            }
         }
     }
     all
@@ -670,7 +766,11 @@ pub fn daylight(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
     let sun = sun_reaches(p, room)
     let open = open_sky(s, room.air)
     let direct = shade.splat3(0.0)
-    if sun > 0.0 { direct = beam(s, shade.xyz(room.air.sun), shade.xyz(room.air.sunlight) * sun) }
+    if sun > 0.0 {
+        let light = shade.xyz(room.air.sunlight) * sun
+        if STAINED { light = light * sun_stain(p, sun, room) }
+        direct = beam(s, shade.xyz(room.air.sun), light)
+    }
     shade.with_w(open + direct, bright(open))
 }
 
