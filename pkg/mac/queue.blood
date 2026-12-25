@@ -13,13 +13,16 @@ const SHOWN: u64 = 7
 const HALF_REFRESH: u64 = 8
 const BETWEEN: u64 = 9
 const LOOK: u64 = 10
+const EVEN: u64 = 11
 
 const MOST_OUT: u64 = 6
+const MOST_LINKED: u64 = 4
 const MOST_PLANNED: u64 = 3
 
 const PLAIN_RUN: u64 = 60
-const SHORTEST_REST: u64 = 200
-const LONGEST_REST: u64 = 1600
+const REST: u64 = 200
+const AFTER: u64 = 6
+const CALM: u64 = 120
 
 const UPTIME: u32 = 8
 
@@ -76,6 +79,9 @@ fn is_between(last: u64, shown: u64, step: u64) -> bool {
     rest > step / 8 && rest < step - step / 8
 }
 
+@overflow(wrap)
+fn is_even(last: u64, shown: u64, step: u64) -> bool { shown - last > step && shown - last < step * 3 }
+
 @c_fn("aion_mac_returned")
 pub fn drawable_returned(
     work: aion.objc.Block,
@@ -87,7 +93,11 @@ pub fn drawable_returned(
         let last = swap(slot.at(SHOWN), shown)
         let step = Inbox.load(slot.at(HALF_REFRESH), ORDERED)
         let (number, look) = (Inbox.load(slot.at(RETURNED), ORDERED) + 1, Inbox.load(slot.at(LOOK), ORDERED))
-        if (look == 0 || look == number) && is_between(last, shown, step) { let _ = swap(slot.at(BETWEEN), number) }
+        let even = is_even(last, shown, step)
+        let was_even = swap(slot.at(EVEN), if even { 1 } else { 0 }) != 0
+        if number >= look && is_between(last, shown, step) || number == look && was_even && !even {
+            let _ = swap(slot.at(BETWEEN), number)
+        }
     }
     count(slot.at(RETURNED))
     if swap(slot.at(CALLS), 0) != 0 { ring() }
@@ -106,13 +116,21 @@ linear struct Queue {
     queue: aion.objc.Retained<DispatchObject>
     slot: aion.objc.Retained<Acquisition>
     sent: u64
-    rest: u64
+    linked: bool
+    doubted: bool
+    fourth: bool
+    calm: u64
+    drawn: Option<aion.metal.Ticket>
+    before: Option<aion.metal.Ticket>
 }
 
 fn Queue.new() -> Queue needs { Kit } {
-    let slot = aion.objc.Class.define(c"AionAcquisition", 0, []).instance<Acquisition>(11)
+    let slot = aion.objc.Class.define(c"AionAcquisition", 0, []).instance<Acquisition>(12)
     slot.borrow().cell(DONE).set(1)
-    Queue { queue: Acquiring.new_queue(c"aionios.metal.acquire", .None), slot, sent: 0, rest: 0 }
+    Queue {
+        queue: Acquiring.new_queue(c"aionios.metal.acquire", .None), slot
+        sent: 0, linked: false, doubted: false, fourth: false, calm: 0, drawn: .None, before: .None
+    }
 }
 
 fn Queue.release(move queue: Queue) needs { Kit } {
@@ -135,19 +153,27 @@ fn Queue.take(queue: Queue) -> Acquired needs { Kit } fails { aion.metal.Error }
     Acquired { drawable, acquire_ns: .Some(slot.cell(NANOSECONDS).get()) }
 }
 
-fn Queue.adapt(mut queue: Queue, refresh: f64) needs { Kit } {
+fn Queue.adapt(mut queue: Queue, refresh: f64, linked: bool) needs { Kit } {
     let slot = queue.slot.borrow()
     let step = (refresh * 500000000.0).round().to_u64()
-    if slot.cell(HALF_REFRESH).swap(step) != step {
-        slot.cell(LOOK).set(0)
-        slot.cell(BETWEEN).set(slot.cell(RETURNED).get())
+    if slot.cell(HALF_REFRESH).swap(step) != step || linked != queue.linked {
+        queue.linked = linked
+        queue.go_plain()
     } else if slot.cell(LOOK).get() != 0 {
         queue.look_after(1)
     }
 }
 
+fn Queue.go_plain(mut queue: Queue) needs { Kit } {
+    let slot = queue.slot.borrow()
+    slot.cell(LOOK).set(0)
+    slot.cell(BETWEEN).set(slot.cell(RETURNED).get())
+    queue.fourth = false
+    queue.calm = 0
+}
+
 fn Queue.look_after(mut queue: Queue, pictures: u64) needs { Kit } {
-    queue.rest = pictures
+    queue.doubted = pictures == 0
     queue.slot.borrow().cell(LOOK).set(queue.sent + pictures)
 }
 
@@ -156,31 +182,59 @@ fn Queue.choose(mut queue: Queue) needs { Kit } {
     let (look, returned) = (slot.cell(LOOK).get(), slot.cell(RETURNED).get())
     let between = slot.cell(BETWEEN).get()
     if look == 0 {
-        if returned >= between + PLAIN_RUN { queue.look_after(SHORTEST_REST) }
-    } else if returned >= look {
-        if between != look {
-            queue.look_after(std.num.min(std.num.max(queue.rest * 2, SHORTEST_REST), LONGEST_REST))
-        } else if queue.rest > 0 {
-            queue.look_after(0)
+        if returned >= between + PLAIN_RUN { queue.look_after(REST) }
+    } else if returned >= look + AFTER {
+        if between < look {
+            queue.look_after(REST)
+        } else if queue.doubted {
+            queue.go_plain()
         } else {
-            slot.cell(LOOK).set(0)
+            queue.look_after(0)
         }
     }
 }
 
 fn Queue.follow(mut queue: Queue, drawable: aion.metal.Drawable) -> bool needs { Kit } {
     queue.sent += 1
-    queue.choose()
+    if !queue.linked { queue.choose() }
     let slot = queue.slot.borrow()
     let look = slot.cell(LOOK).get()
     Acquiring.on_presented(drawable.handle(), aion.objc.Block.on(slot, aion.objc.Imp.of(Acquiring.returned_imp())))
     look != 0 && look != queue.sent
 }
 
+fn Queue.weigh(mut queue: Queue, mut gpu: aion.metal.Gpu) needs { Kit } fails { aion.metal.Error } {
+    if queue.slot.borrow().cell(LOOK).get() == 0 { return }
+    if is_running(mut gpu, queue.before)? {
+        queue.fourth = false
+        queue.calm = 0
+    } else if is_running(mut gpu, queue.drawn)? {
+        queue.fourth = queue.fourth || queue.calm > 0
+        queue.calm = 0
+    } else {
+        queue.calm += 1
+        if queue.calm >= CALM { queue.fourth = false }
+    }
+}
+
+fn is_running(mut gpu: aion.metal.Gpu, ticket: Option<aion.metal.Ticket>) -> bool needs { Kit } fails { aion.metal.Error } {
+    let .Some(work) = ticket else { return false }
+    gpu.progress(work)? is .Running
+}
+
+fn Queue.drew(mut queue: Queue, ticket: aion.metal.Ticket) {
+    queue.before = queue.drawn
+    queue.drawn = .Some(ticket)
+}
+
+fn Queue.most(queue: Queue) -> u64 needs { Kit } {
+    if queue.linked { return MOST_LINKED }
+    if queue.slot.borrow().cell(LOOK).get() == 0 { return MOST_OUT }
+    if queue.fourth { MOST_PLANNED + 1 } else { MOST_PLANNED }
+}
+
 fn Queue.is_full(queue: Queue) -> bool needs { Kit } {
-    let slot = queue.slot.borrow()
-    let most = if slot.cell(LOOK).get() != 0 { MOST_PLANNED } else { MOST_OUT }
-    queue.sent - slot.cell(RETURNED).get() >= most
+    queue.sent - queue.slot.borrow().cell(RETURNED).get() >= queue.most()
 }
 
 fn Queue.has_room(queue: Queue) -> bool needs { Kit } {
