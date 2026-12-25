@@ -896,15 +896,17 @@ fn through(uv: simd<f32, 2>, picture: shade.Texture, nooks: shade.Texture, depth
     if c.lane(3) > 1.0 || air.blur.lane(3) > 0.0 { own = depth.read(shade.to_uvec2(at)).lane(0) }
     if c.lane(3) > 1.0 && air.nooks.lane(3) > 0.0 { all = all * (1.0 - (c.lane(3) - 1.0) * (1.0 - unlit(at, c, own, picture, nooks, depth, soft, air))) }
     if air.blur.lane(3) > 0.0 {
-        let there = at / air.blur.lane(3)
-        let share = shade.smoothstep(0.6, 2.4, spread(own, air).abs())
-        if share == 0.0 { share = haze.sample_level(soft, there / haze.size(), 0.0).lane(3) }
-        if share > 0.0 {
-            let around = spilled(there, haze, soft)
-            all = shade.mix(all, shade.xyz(around), shade.saturate1(share.max(around.lane(3))))
-        }
+        let around = spilled(at / air.blur.lane(3), haze, soft)
+        all = shade.mix(all, shade.xyz(around), blurred(own, around.lane(3), air))
     }
     all
+}
+
+priv const WHOLLY_BLURRED: f32 = 2.6
+
+pub fn blurred(depth: f32, before: f32, air: Air) -> f32 {
+    let sharp = shade.saturate1(1.0 - spread(depth, air).abs() / (WHOLLY_BLURRED * air.blur.lane(3)))
+    shade.saturate1((1.0 - sharp * sharp).max(before))
 }
 
 pub fn folded(c: simd<f32, 4>) -> simd<f32, 4> { c / (1.0 + highest(c)) }
@@ -927,19 +929,21 @@ pub fn spread(depth: f32, air: Air) -> f32 { ((air.blur.lane(0) - depth) * air.b
 pub fn focus_fragment(position: simd<f32, 4>, picture: shade.Texture, nooks: shade.Texture, depth: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
     let step = air.blur.lane(3)
     let first = shade.vec2(position.lane(0).floor(), position.lane(1).floor()) * step
-    let own = depth.read(texel(first, depth.size())).lane(0)
+    let turn = ((position.lane(0).to_u32() + position.lane(1).to_u32()) & 1).to_f32()
+    let own = depth.read(texel(first + turn * (step - 1.0), depth.size())).lane(0)
     let wide = step * (0.25 + 0.25 * shade.saturate1(spread(own, air).abs() / step - 1.0))
     let all = shade.splat3(0.0)
     let weight: f32 = 0.0
+    let share: f32 = -1.0
     for k in 0u32..4 {
         let c = picture.sample_level(soft, (first + step * 0.5 + AROUND[k] * wide) / picture.size(), 0.0)
         let calm = 1.0 / (1.0 + highest(c))
         all = all + shade.xyz(c) * calm
         weight += calm
+        share += c.lane(3) * 0.25
     }
     let open: f32 = 1.0
-    if air.nooks.lane(3) > 0.0 { open = nooks.sample_level(soft, standing(first + 0.5, air) / nooks.size(), 0.0).lane(0) }
-    let share = picture.sample_level(soft, (first + step * 0.5) / picture.size(), 0.0).lane(3) - 1.0
+    if air.nooks.lane(3) > 0.0 { open = opened(standing(first + step * 0.5, air), own, shade.vec2(0.0, 0.0), nooks, soft, air) }
     shade.with_w(all / weight * (1.0 - share * (1.0 - open)), spread(own, air) / step)
 }
 
@@ -953,22 +957,22 @@ pub fn smear_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: sh
     let most = air.blur.lane(2) / air.blur.lane(3)
     let farthest = air.blur.lane(0) * air.blur.lane(1) / air.blur.lane(3)
     let disc = farthest.min(own.lane(3).abs() * 2.0).max(nearest(at / size, smalls)).min(most)
-    if disc < 0.5 { return shade.with_w(folded(shade.xyz(own)), 0.0) }
-    let turns = (TURNS * disc * disc / (most * most)).max(FEWEST_TURNS).floor()
+    let turns = (TURNS * disc * disc / (most * most)).max(FEWEST_TURNS)
     let all = shade.xyz(own)
     let weight: f32 = 1.0
     let before: f32 = 0.0
     let phase = ((at.lane(0).to_u32() & 1) * 2 + (at.lane(1).to_u32() & 1)).to_f32()
     let way = shade.vec2((phase * 2.3999632).cos(), (phase * 2.3999632).sin())
-    for k in 0u32..turns.to_u32() {
-        let out = ((k.to_f32() + (phase + 0.5) * 0.25) / turns).sqrt() * disc
+    for k in 0u32..(-(-turns).floor()).to_u32() {
+        let part = (turns - k.to_f32()).min(1.0)
+        let out = ((k.to_f32() + (phase + 0.5) * 0.25 * part) / turns).sqrt() * disc
         let c = picture.sample_level(soft, (at + way * out) / size, 0.0)
         let wide = c.lane(3).abs()
         let reach = if c.lane(3) > own.lane(3) { wide.min(own.lane(3).abs() * 2.0) } else { wide }
         let share = shade.smoothstep(out - 1.0, out + 1.0, reach)
-        all = all + shade.mix(all / weight, shade.xyz(c), share)
-        weight += 1.0
-        if c.lane(3) < -0.5 { before += share / (wide * wide) }
+        all = all + shade.mix(all / weight, shade.xyz(c), share) * part
+        weight += part
+        before += part * share * shade.saturate1(-2.0 * c.lane(3) - 1.0) / (wide * wide).max(0.25)
         way = shade.vec2(way.lane(0) * -0.9847135 + way.lane(1) * 0.174182, way.lane(0) * -0.174182 - way.lane(1) * 0.9847135)
     }
     shade.with_w(folded(all / weight), before * 2.0 * disc * disc / turns)
