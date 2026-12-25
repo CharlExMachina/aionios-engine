@@ -30,7 +30,7 @@ A shipped page holds the code and the shaders that its game can use, and no othe
 - **What the scenes show.** [The program that compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
 - **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
 
-A shipped program for Linux or macOS leaves out the same code, and one for Linux the same shaders, which lie in [a file beside it](Shaders.md#how-a-build-gets-them).
+A shipped program for macOS or Linux leaves out the same code and the same shaders. Its shaders lie in [a file of their own](Shaders.md#how-a-build-gets-them).
 
 What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. A page made with `--dev` and a game started with `aionios run` hold everything, because such a game changes all the time, and a word that comes or goes would make it wait for the compiler.
 

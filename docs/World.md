@@ -370,7 +370,7 @@ A lamp shines through walls until the game says one word to its stock, before th
 stock.lamp_shadows = true
 ```
 
-A game that does not say it pays nothing for it: no picture is made, no pass runs, the shaders that it uses hold no line of it, and [its page and its program](WebPlayer.md#what-a-page-leaves-out) hold neither the code nor the other shaders. Only a program for macOS holds those shaders.
+A game that does not say it pays nothing for it: no picture is made, no pass runs, the shaders that it uses hold no line of it, and [its page and its program](WebPlayer.md#what-a-page-leaves-out) hold neither the code nor the other shaders.
 
 Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun.
 

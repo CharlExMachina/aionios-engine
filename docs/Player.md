@@ -218,7 +218,8 @@ One bundle for each system holds all but the sound. `aion.player.metal.Stage` an
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
+        let shaders = aion.game.native.shaders() catch { problem => return aion.fatal.stopped(problem) }
+        provide { aion.mac.Live, aion.player.speakers.Live, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
                 provide { aion.player.metal.Stage } {
                     let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())

@@ -39,6 +39,7 @@ struct Skin { slot: aion.metal.Slot, light: bool }
 
 struct Brush {
     pass: u64
+    pipeline: u64
     lanes: Vec<Lane>
     rows: Vec<Rows>
     art: Vec<Hanging>
@@ -135,16 +136,19 @@ fn Lane.of(l: aion.scene.Lane) -> Lane fails { aion.metal.Error } { Lane { slot:
 
 fn Brush.new(
     paint: aion.scene.Paint,
-    pipeline: aion.metal.RenderPipeline,
+    pipeline: u64,
+    made: Vec<aion.metal.RenderPipeline>,
     mut glasses: Glasses,
     want: Option<u64>,
     gpu: aion.metal.Gpu,
 ) -> Brush needs { aion.metal.Live } fails { aion.metal.Error } {
     let rows: Vec<Rows> = []
-    for block in paint.blocks {
-        let slot = slot(block.slot)?
-        let (vertex, fragment) = pipeline.reads(slot)
-        rows.push(Rows { slot, vertex, fragment })
+    if !paint.idle {
+        for block in paint.blocks {
+            let slot = slot(block.slot)?
+            let (vertex, fragment) = made[pipeline].reads(slot)
+            rows.push(Rows { slot, vertex, fragment })
+        }
     }
     let art: Vec<Hanging> = []
     let skin: Option<Skin> = .None
@@ -164,7 +168,7 @@ fn Brush.new(
         }),
         .None => .None,
     }
-    Brush { pass: paint.pass.to_u64(), lanes: [Lane.of(l)? for l in paint.lanes], rows, art, body, skin, cull_back: paint.cull_back, fill: paint.fill, want }
+    Brush { pass: paint.pass.to_u64(), pipeline, lanes: [Lane.of(l)? for l in paint.lanes], rows, art, body, skin, cull_back: paint.cull_back, fill: paint.fill, want }
 }
 
 fn Look.format(passes: [aion.scene.Pass], pictures: [aion.scene.Picture], pass: u64) -> aion.metal.Format {
@@ -231,11 +235,12 @@ fn Want.of(
 ) -> Option<Want> fails { aion.metal.Error } {
     let plain = paint.vertex_home().to_owned()
     let home = aion.shade.sifted(plain)
-    if home == plain { return .None }
+    if paint.idle || home == plain { return .None }
     let cut = Cut.of(paint, pass, format, samples)?
     let seen = cut.vertex.replace("_vertex", "_seen_vertex")
     cut.vertex = cut.vertex.replace("_vertex", "_picked_vertex")
-    .Some(Want { home, seen, fragments: paint.shaders.clone(), cut })
+    let fragments = if paint.fragment.is_empty() { home.clone() } else { paint.shaders.clone() }
+    .Some(Want { home, seen, fragments, cut })
 }
 
 fn Front.new(
@@ -297,8 +302,9 @@ fn pipelines(
     errdefer made.drain_with() { move pipeline => pipeline.release() }
     for i in 0..look.paints.len() {
         let paint = look.paints[i]
+        if paint.idle { continue }
         let at: [u64; 2] = [0, 0]
-        let homes = [paint.vertex_home(), paint.shaders]
+        let homes = [paint.vertex_home(), if paint.fragment.is_empty() { paint.vertex_home() } else { paint.shaders }]
         for k in 0..at.len {
             let name = homes[k].to_owned()
             at[k] = names.find_index { known => known == name } ?? names.len()
@@ -348,11 +354,12 @@ fn Look.new(
     errdefer glasses.release()
     let brushes: Vec<Brush> = []
     let wants: Vec<Want> = []
-    for i in 0..look.paints.len() {
-        let paint = look.paints[i]
+    let next: u64 = 0
+    for paint in look.paints {
         let want = Want.of(paint, passes[paint.pass.to_u64()], Look.format(passes, look.pictures, paint.pass.to_u64()), canvas.samples)?
-        brushes.push(Brush.new(paint, pipelines[i], mut glasses, if want is .Some(_) { .Some(wants.len()) } else { .None }, gpu)?)
+        brushes.push(Brush.new(paint, next, pipelines, mut glasses, if want is .Some(_) { .Some(wants.len()) } else { .None }, gpu)?)
         if move want is .Some(want) { wants.push(want) }
+        if !paint.idle { next += 1 }
     }
     let streams: Vec<aion.metal.Buffer<u32>> = Vec.new_linear()
     errdefer streams.drain_with() { move each => each.release() }
@@ -677,7 +684,7 @@ fn Look.show(
     let (paint, overlay, signal) = (look.front[at].paint, look.front[at].overlay, look.front[at].signal)
     let face = look.front[at].formats.find_index { format => format == glass.target.shape().format }
     encoder.render(aion.metal.Pass { color: glass.target.stored(.Clear([0.0, 0.0, 0.0, 1.0])), timed }) { mut to =>
-        if face is .Some(i) { to.pipeline(look.front[at].faces[i])? } else { to.pipeline(look.pipelines[paint])? }
+        if face is .Some(i) { to.pipeline(look.front[at].faces[i])? } else { to.pipeline(look.pipelines[look.brushes[paint].pipeline])? }
         if overlay is .Some(slot) { to.fragment_texture(slot, look.easel.overlay[0])? }
         to.fragment_buffer(signal, glass.signal, 0)?
         look.dip(mut to, from.textures, paint, 0)?
@@ -699,7 +706,7 @@ fn Look.paint(
         let draw = frame.draws[i]
         let at: u32 = if draw.part is .Loose { first, .. } { first } else { 0 }
         if held != .Some((draw.paint, at)) {
-            to.pipeline(look.pipelines[draw.paint.to_u64()])?
+            to.pipeline(look.pipelines[look.brushes[draw.paint.to_u64()].pipeline])?
             look.dip(mut to, from.textures, draw.paint.to_u64(), at.to_u64())?
             held = .Some((draw.paint, at))
         }
@@ -757,7 +764,7 @@ fn Look.herd(
     if count >= LARGE && look.packer.batch(draw) is .Some(batch) {
         look.packer.sieve[0].wear(mut to, batch)?
         if brush.wear(mut to, from, mesh)? is .Some(at) { look.packer.sieve[0].draw(mut to, batch, from.meshes.indices[at], count.to_u32())? }
-        to.pipeline(look.pipelines[paint])?
+        to.pipeline(look.pipelines[brush.pipeline])?
         return
     }
     if brush.wear(mut to, from, mesh)? is .Some(at) { to.draw_indexed(from.meshes.indices[at], count.to_u32())? }
