@@ -83,7 +83,7 @@ The volume of a group belongs into a struct of the game that derives `aion.tune.
 
 A sound has one or two channels and a rate from 8,000 to 192,000 Hz. The mixer runs at 48,000 Hz and brings every other rate to it. A file of 48,000 Hz played at pitch 1 is not touched at all.
 
-A file of up to 262,144 samples, which is 2.7 s in stereo and 5.5 s in mono, is read whole when the game opens. A longer one is read from the disk while it plays, and holds 512 KiB for each channel and each time it plays. In a browser the page fetches the files when the player turns the sound on.
+A file of up to 262,144 samples, which is 2.7 s in stereo and 5.5 s in mono, is read whole when the game opens. A longer one is read from the disk while it plays, and holds 512 KiB for each channel and each time it plays. The player reads 2.7 s ahead with each picture, so a picture that takes longer than that leaves a gap. In a browser the page fetches the files when the player turns the sound on.
 
 A file that cannot be read is silent. The player prints its name and the reason once and goes on.
 
@@ -105,7 +105,7 @@ The part of one core of an M4 Pro that the mix takes, over three runs with nothi
 | 1,000 | 1 | | 0.56 % |
 | 1,000 | 256 | | 6.88 to 7.03 % |
 
-The slowest of the 60,000 blocks with 1,000 sounds and 64 heard took 0.34 ms of the 2.67 ms that a block lasts. The mix takes no memory while it runs.
+One more stereo file that is read while it plays takes 0.03 to 0.17 %, its unpacking included. The slowest of the 60,000 blocks with 1,000 sounds and 64 heard took 0.34 ms of the 2.67 ms that a block lasts. The mix takes no memory while it runs.
 
 ## The mix never clips
 
@@ -128,7 +128,7 @@ The signals of EBU Tech 3341 and 3342 that can be made from their description re
 
 ## The same samples everywhere
 
-The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 14387148448659139573 on every system.
+The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 1623890311124361132 on every system.
 
 The order that a scene's tick gives begins with the next block that the device asks for, so what the player hears live also depends on when that was. A [movie](Capture.md) begins each order in the block of its tick, and gives the same track each time.
 
