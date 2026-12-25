@@ -1,0 +1,186 @@
+namespace aion.audio.traced
+
+const NEAR: f32 = 0.0005
+const GRAIN: f32 = 0.004
+const NOBODY: u32 = 0xffffffff
+const STRAIGHT: f32 = 0.99996
+const FLAT: f32 = 0.99985
+const BENT: f32 = 0.9396926
+const TURN: i64 = 62832
+const WIDE: i64 = 34907
+
+@derive(Copy, Eq, Show)
+pub struct Edge { pub a: [f32; 3], pub b: [f32; 3], pub left: [f32; 3], pub right: [f32; 3] }
+
+struct Corners { cells: Map<u64, u32>, after: Vec<u32>, spots: Vec<[f32; 3]> }
+
+@derive(Copy)
+struct Side { key: u64, order: u32, ahead: bool, normal: [f32; 3] }
+
+@derive(Copy)
+struct Leaf { turn: i64, ahead: bool, normal: [f32; 3] }
+
+@derive(Copy)
+struct Run { ends: [u32; 2], way: [f32; 3], left: [f32; 3], right: [f32; 3], free: bool }
+
+struct Net { runs: Vec<Run>, used: Vec<bool>, heads: Vec<u32>, links: Vec<u32> }
+
+fn cell(x: f32) -> i64 {
+    let whole = (x / GRAIN).to_i64()
+    if whole.to_f32() * GRAIN > x { whole - 1 } else { whole }
+}
+
+fn cell_key(x: i64, y: i64, z: i64) -> u64 { (x & 0x1fffff).to_u64() | (y & 0x1fffff).to_u64() << 21 | (z & 0x1fffff).to_u64() << 42 }
+
+fn Corners.met(c: Corners, p: [f32; 3], key: u64) -> u32 {
+    let at = c.cells.lookup(key) ?? NOBODY
+    while at != NOBODY {
+        if length(plus(c.spots[at.to_u64()], p, -1.0)) <= NEAR { return at }
+        at = c.after[at.to_u64()]
+    }
+    NOBODY
+}
+
+fn Corners.name(mut c: Corners, p: [f32; 3]) -> u32 {
+    for x in cell(p[0] - NEAR)..=cell(p[0] + NEAR) {
+        for y in cell(p[1] - NEAR)..=cell(p[1] + NEAR) {
+            for z in cell(p[2] - NEAR)..=cell(p[2] + NEAR) {
+                let found = c.met(p, cell_key(x, y, z))
+                if found != NOBODY { return found }
+            }
+        }
+    }
+    let key = cell_key(cell(p[0]), cell(p[1]), cell(p[2]))
+    let name = c.spots.len().to_u32()
+    c.after.push(c.cells.lookup(key) ?? NOBODY)
+    c.cells.insert(key, name)
+    c.spots.push(p)
+    name
+}
+
+fn sides(pieces: [aion.rays.Piece], mut corners: Corners) -> Vec<Side> {
+    let all: Vec<Side> = []
+    for piece in pieces {
+        let names: Vec<u32> = []
+        for v in piece.points { names.push(corners.name(aion.rays.stood(piece.place, v.position))) }
+        for t in 0..piece.indices.len() / 3 {
+            let who = [names[piece.indices[3 * t].to_u64()], names[piece.indices[3 * t + 1].to_u64()], names[piece.indices[3 * t + 2].to_u64()]]
+            if who[0] == who[1] || who[1] == who[2] || who[2] == who[0] { continue }
+            let first = corners.spots[who[0].to_u64()]
+            let across = cross(plus(corners.spots[who[1].to_u64()], first, -1.0), plus(corners.spots[who[2].to_u64()], first, -1.0))
+            if along(across, across) == 0.0 { continue }
+            let normal = unit(across)
+            for k in 0u64..3 {
+                let (a, b) = (who[k], who[(k + 1) % 3])
+                let key = std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64()
+                all.push(Side { key, order: all.len().to_u32(), ahead: a < b, normal })
+            }
+        }
+    }
+    all.sort_by { a, b => if a.key == b.key { a.order.cmp(b.order) } else { a.key.cmp(b.key) } }
+    all
+}
+
+fn inward(s: Side, way: [f32; 3]) -> [f32; 3] { if s.ahead { cross(s.normal, way) } else { cross(way, s.normal) } }
+
+fn opening(group: [Side], way: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    if group.len() == 1 { return .Some((group[0].normal, group[0].normal)) }
+    if group.len() == 2 && group[0].ahead != group[1].ahead && along(group[0].normal, group[1].normal) > BENT { return .None }
+    let x = inward(group[0], way)
+    let y = cross(way, x)
+    let leaves: Vec<Leaf> = []
+    for s in group {
+        let to = inward(s, way)
+        let turn = (aion.libm.atan2(along(to, y).to_f64(), along(to, x).to_f64()) * 10000.0 + 62832.5).to_i64() % TURN
+        leaves.push(Leaf { turn, ahead: s.ahead, normal: s.normal })
+    }
+    leaves.sort_by { a, b => if a.turn != b.turn || a.ahead == b.ahead { a.turn.cmp(b.turn) } else if b.ahead { std.Ordering.Less } else { std.Ordering.Greater } }
+    for i in 0..leaves.len() {
+        let last = i + 1 == leaves.len()
+        let (here, next) = (leaves[i], leaves[if last { 0 } else { i + 1 }])
+        let gap = next.turn - here.turn + if last { TURN } else { 0 }
+        if gap > WIDE && here.ahead && !next.ahead { return .Some((here.normal, next.normal)) }
+    }
+    .None
+}
+
+fn runs(sides: [Side], spots: [[f32; 3]]) -> Vec<Run> {
+    let all: Vec<Run> = []
+    let from: u64 = 0
+    while from < sides.len() {
+        let key = sides[from].key
+        let to = from + 1
+        while to < sides.len() && sides[to].key == key { to += 1 }
+        let ends = [(key >> 32).to_u32(), (key & 0xffffffff).to_u32()]
+        let way = unit(plus(spots[ends[1].to_u64()], spots[ends[0].to_u64()], -1.0))
+        if opening(sides[from..to], way) is .Some(faces) {
+            let (free, turned) = (to - from == 1, to - from == 1 && !sides[from].ahead)
+            all.push(Run {
+                ends: if turned { [ends[1], ends[0]] } else { ends }
+                way: if turned { times(way, -1.0) } else { way }
+                left: faces.0
+                right: faces.1
+                free
+            })
+        }
+        from = to
+    }
+    all
+}
+
+fn Net.of(move runs: Vec<Run>, corners: u64) -> Net {
+    let heads: Vec<u32> = Vec.filled(corners, NOBODY)
+    let links: Vec<u32> = []
+    for run in runs {
+        for end in run.ends {
+            links.push(heads[end.to_u64()])
+            heads[end.to_u64()] = links.len().to_u32() - 1
+        }
+    }
+    let used: Vec<bool> = Vec.filled(runs.len(), false)
+    Net { runs, used, heads, links }
+}
+
+fn Run.goes_on(run: Run, other: Run, same: bool) -> bool {
+    if run.free != other.free || run.free && !same { return false }
+    let (left, right, way) = if same { (other.left, other.right, other.way) } else { (other.right, other.left, times(other.way, -1.0)) }
+    along(way, run.way) > STRAIGHT && along(left, run.left) > FLAT && along(right, run.right) > FLAT
+}
+
+fn Net.onward(mut net: Net, run: Run, at: u32, end: u32) -> u32 {
+    let link = net.heads[at.to_u64()]
+    while link != NOBODY {
+        let who = (link / 2).to_u64()
+        let other = net.runs[who]
+        if !net.used[who] && run.goes_on(other, link % 2 != end) {
+            net.used[who] = true
+            return other.ends[1 - (link % 2).to_u64()]
+        }
+        link = net.links[link.to_u64()]
+    }
+    at
+}
+
+fn Net.last(mut net: Net, run: Run, end: u32) -> u32 {
+    let at = run.ends[end.to_u64()]
+    loop {
+        let next = net.onward(run, at, end)
+        if next == at { return at }
+        at = next
+    }
+}
+
+pub fn edges(pieces: [aion.rays.Piece]) -> Vec<Edge> {
+    let corners = Corners { cells: Map.new(), after: [], spots: [] }
+    let sides = sides(pieces, mut corners)
+    let net = Net.of(runs(sides, corners.spots), corners.spots.len())
+    let all: Vec<Edge> = []
+    for i in 0..net.runs.len() {
+        if net.used[i] { continue }
+        net.used[i] = true
+        let run = net.runs[i]
+        let (a, b) = (net.last(run, 0), net.last(run, 1))
+        all.push(Edge { a: corners.spots[a.to_u64()], b: corners.spots[b.to_u64()], left: run.left, right: run.right })
+    }
+    all
+}

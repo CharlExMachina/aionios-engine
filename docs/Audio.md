@@ -166,9 +166,79 @@ The part of one core of an M4 Pro that the mix takes, over three runs of 20,000 
 
 A sound that stands still keeps its filters. One that moves gets new ones and fades over to them, so it costs about three and a half times as much on headphones. The mix takes no memory for either.
 
-### What a room will need
+## Sound in a room
 
-A place does not yet know walls. What a wall takes away and what a room gives back follow with sound that is traced. Its judges are three texts that are sold, and the engine's limits stand on what is free to read of them:
+A place does not yet know walls. They follow with one word more, and it is the only one a game needs:
+
+```blood
+p.sound.play(aion.audio.file("bell.flac").at(tower).traced())
+```
+
+The walls are the forms that the game draws, where they stand in that tick. So a door that shuts takes the sound away, and a hall rings longer than a cellar.
+
+The word itself is not in the engine yet, and no player traces a sound. What stands is [aion.audio.traced](../pkg/audio-traced/scout.blood), everything between a list of forms and the samples, and a program that holds each part against a formula that is known.
+
+| Way of the sound | How it is found | What it does to the sound |
+| --- | --- | --- |
+| Straight | One ray between ear and sound | Nothing but distance and air |
+| Through a wall | The same line, wall after wall | Low tones pass, high ones stay. A heavier wall lets less through |
+| Around an edge | The shortest way over an edge where two faces meet outward, or over a free rim | High tones are lost first. The sound comes from the edge |
+| Back from walls | Rays from the ear, up to three walls. Each way is then made exact as a mirror picture of the sound | Later, from the side of the wall, without what the walls took |
+| Ringing | Rays from the ear that carry energy until nothing is left | One tail for all sounds together, with its own time for each of six octaves |
+
+Each way has a time, a direction and a level in six octaves, from 125 Hz to 4 kHz. Sixteen ways beside the straight one are played for a sound, the loudest first, for 32 sounds at once. The others play as at [a place](#sound-at-a-place). A way is asked anew ten times a second at fixed ticks and fades over to the next answer in 85 ms. The same ticks give the same answers to the last bit, on a slow and on a fast machine.
+
+Every form counts, also one that moves as a door does. Bodies with bones, grass and leaves with holes do not.
+
+### What a wall is made of
+
+A form that says nothing is `Plain`: three parts plaster and one part cloth, as a furnished room is. By Eyring's formula a room of 5 × 2.7 × 4 m then rings 0.4 to 0.8 s and a hall of 20 × 8 × 30 m 1.5 to 3.0 s. A cave of it sounds too dry and wants `Stone`.
+
+| Material | Swallows at 125, 250, 500 Hz, 1, 2 and 4 kHz | Weighs, kg/m² | As |
+| --- | --- | --- | --- |
+| `Plain` | 0.12, 0.15, 0.17, 0.23, 0.21, 0.17 | 88 | A furnished room |
+| `Plaster` | 0.14, 0.10, 0.06, 0.05, 0.04, 0.03 | 88 | A light inner wall |
+| `Wood` | 0.15, 0.11, 0.10, 0.07, 0.06, 0.07 | 24 | Boards of 40 mm |
+| `Stone` | 0.02, 0.02, 0.03, 0.04, 0.05, 0.05 | 460 | A wall of 20 cm |
+| `Glass` | 0.18, 0.06, 0.04, 0.03, 0.02, 0.02 | 17 | A pane of 6 mm |
+| `Metal` | 0.01, 0.01, 0.02, 0.02, 0.03, 0.03 | 16 | A sheet of 2 mm |
+| `Cloth` | 0.07, 0.31, 0.49, 0.75, 0.70, 0.60 | 0.95 | A heavy curtain |
+| `Earth` | 0.15, 0.35, 0.40, 0.50, 0.55, 0.80 | 780 | Half a metre of soil |
+| `Water` | 0.01, 0.01, 0.01, 0.01, 0.02, 0.02 | 1000 | A pool |
+
+What a material swallows is a row of the table of the PTB, `abstab_wf`, rounded to hundredths. The weights of plaster and glass were measured by the National Bureau of Standards (BMS 144, 1955), that of cloth stands in its row, and the others are a usual thickness times a density. How much a surface scatters is a judgement, because no table has it for all of them.
+
+The engine does not guess the material from the look. Roughness and colour are about light and say nothing about waves of a metre, and what shines like metal may be gilded plaster.
+
+### How close a room comes
+
+`aion.audio_measure traced WORD` prints each of these. No number says what it costs, because that has not been measured.
+
+| What | Against | Result |
+| --- | --- | --- |
+| Echoes of up to three walls in a box of 7.1 × 3.3 × 5.2 m, 200 places of ear and sound | The mirror pictures of Allen and Berkley, J. Acoust. Soc. Am. 65 (4), 1979, 62 for each place | With 2,048 rays 12,396 of 12,400 found and none false. The four missed ones are 22 dB under the sound at 1 m or quieter. Time within 0.0014 samples, level within 0.00002 dB |
+| The same in an L with a screen and a window, three places | A list made by trying every row of walls | With 2,048 rays all 60, none false |
+| What one wall takes away, 10, 100 and 400 kg/m², straight and at 60 degrees | The mass law | 0.0 dB off |
+| Sheets, slabs, houses, a sound inside a solid, 30 cases | The same, by hand | 0.0 dB off |
+| A real brick wall of 591 kg/m² | Report BMS 144 of the National Bureau of Standards, 1955, panel 307 | The law lets 10 to 24 dB less through than the wall did. Real walls bend and leak |
+| A click in a room of 7.1 × 3.3 × 5.2 m of `Plain`, played by the mixer on headphones | Eyring, J. Acoust. Soc. Am. 1, 1930, read from the samples between −5 and −35 dB after Schroeder, J. Acoust. Soc. Am. 37, 1965 | The ringing is 1.4 to 5.2 % longer in the six octaves. 5 % is what an ear can tell |
+| The loudness of its tail | 16 π / A, with A for what the walls take | 1 to 4 dB quieter, beside a sound that comes from the side of one ear |
+| Echoes from 32 directions, each octave | The same sound at that place | @PAN@ |
+| A way without a wall, against a sound at a place | The mix without the word | The same samples to the last bit |
+| Eight answers of a worker | The same questions answered in line | The same to the last bit |
+
+### What a room does not do yet
+
+- A wall is a sheet without stiffness. Real ones have a dip where they swing along, and gaps that leak.
+- A sound that stands inside its own form is heard through that form.
+- A wall made of two forms, one behind the other, counts twice.
+- A beam shapes the straight way alone. The echoes of a horn come back as if it sounded to all sides.
+- Echoes arrive from 12 directions around the head, mixed between the three nearest. The straight way keeps the exact one.
+- The tail is one for all sounds, that of the room where the ear is. A sound in the next room rings with it too, as much of it as gets through.
+
+### Texts that are sold
+
+Three texts behind this page are sold, and the engine stands on what is free to read of them:
 
 | Text | Edition | What was read | What was not |
 | --- | --- | --- | --- |
@@ -357,6 +427,8 @@ When play ends the player prints how many blocks were missed, if there were any.
 | `loudness FILE...` | How loud each file is |
 | `render SCORE.json OUT.wav BLOCKS FILE...` | Writes what the mixer makes of a list of orders |
 | `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches, `placed` at places, `moving` at places that change, and `speakers` the same through 7.1.4 |
+| `traced box` | How close echoes, ringing, walls and corners come to what is known. `ring`, `wall`, `corner` and `late` in its place print the others, `heard` and `panned` how an echo sounds beside a sound at its place |
+| `traced room OUT.wav` | A click in a room, as the mixer plays it |
 | `same flat` | The hash that has to be the same on every system. `silent` plays the same with the ears there and no place given, `placed` with places on headphones and `speakers` through 7.1.4 |
 
 [aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how many blocks were missed, which turn the thread got and how long a press took. It looks for the moment when the device takes the sound, so it prints two times, its last look before and its first look after. They are the same on a quiet computer and lie apart on a busy one, where the program does not always get a core to look with. Each look ends with the next beat, so the program also ends when the device stands still. It then prints how many presses never reached the device.

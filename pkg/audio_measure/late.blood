@@ -1,0 +1,258 @@
+namespace aion.audio_measure
+
+struct Tail {
+    late: aion.audio.traced.Late
+    left: Vec<f32>
+    right: Vec<f32>
+}
+
+@derive(Copy)
+struct Decay { seconds: f64, level: f64 }
+
+const TAIL_CASES: [[f32; 6]; 4] = [[0.4; 6], [2.5, 2.3, 2.0, 1.7, 1.45, 1.2], [6.0, 3.65, 2.22, 1.35, 0.82, 0.5], [2.0, 1.5, 0.6, 0.5, 0.8, 1.0]]
+const TAIL_LEVEL: f32 = 0.1
+
+fn Tail.new() -> Tail { Tail { late: aion.audio.traced.Late.new(), left: [], right: [] } }
+
+fn Tail.feed(mut t: Tail, dry: [f32; 128]) {
+    let (left, right): ([f32; 128], [f32; 128]) = ([0.0; 128], [0.0; 128])
+    t.late.mix(dry, mut left, mut right)
+    for x in left { t.left.push(x) }
+    for x in right { t.right.push(x) }
+}
+
+fn Tail.strike(seconds: [f32; 6]) -> Tail {
+    let t = Tail.new()
+    t.late.tune(seconds, [TAIL_LEVEL; 6])
+    let (left, right): ([f32; 128], [f32; 128]) = ([0.0; 128], [0.0; 128])
+    t.late.mix([0.0; 128], mut left, mut right)
+    let longest = 0.0f32
+    for s in seconds { longest = longest.max(s) }
+    let dry: [f32; 128] = [0.0; 128]
+    dry[0] = 1.0
+    for _ in 0..(longest * 412.5).to_u64() + 38 {
+        t.feed(dry)
+        dry[0] = 0.0
+    }
+    t
+}
+
+fn Tail.steep(mut x: Vec<f64>, hz: f64, high: bool) {
+    let (s, c) = aion.libm.sin_cos(std.f64.TAU * hz / 48000.0)
+    for stage in 0u64..4 {
+        let wide = s * aion.libm.cos(std.f64.PI * (2.0 * stage.to_f64() + 1.0) / 16.0)
+        let all = 1.0 + wide
+        let edge = (if high { 1.0 + c } else { 1.0 - c }) / all
+        let (b0, b1, a1, a2) = (0.5 * edge, if high { 0.0 - edge } else { edge }, 0.0 - 2.0 * c / all, (1.0 - wide) / all)
+        let (p, q) = (0.0f64, 0.0f64)
+        for a in mut x {
+            let y = b0 * a + p
+            p = b1 * a - a1 * y + q
+            q = b0 * a - a2 * y
+            a = y
+        }
+    }
+}
+
+fn Tail.octave(x: Vec<f32>, hz: f64) -> Vec<f64> {
+    let out: Vec<f64> = [a.to_f64() for a in x]
+    Tail.steep(mut out, hz / 1.4142135623730951, true)
+    Tail.steep(mut out, hz * 1.4142135623730951, false)
+    out
+}
+
+fn Tail.power(x: Vec<f64>) -> f64 {
+    let sum = 0.0f64
+    for a in x { sum += a * a }
+    sum
+}
+
+fn Tail.decibels(x: f64) -> f64 { 10.0 * aion.libm.ln(x.max(1.0e-300)) / 2.302585092994046 }
+
+fn Tail.decay(x: Vec<f32>, hz: f64) -> Decay {
+    let band = Tail.octave(x, hz)
+    let click: Vec<f32> = Vec.filled(24000, 0.0)
+    click[0] = 1.0
+    let one = Tail.power(Tail.octave(click, hz))
+    let all = Tail.power(band)
+    let rest = all
+    let (n, st, sl, stt, stl) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..band.len() {
+        if rest < all * 3.1622776601683794e-4 { break }
+        if rest <= all * 0.31622776601683794 {
+            let (t, l) = (i.to_f64() / 48000.0, Tail.decibels(rest / all))
+            n += 1.0
+            st += t
+            sl += l
+            stt += t * t
+            stl += t * l
+        }
+        rest -= band[i] * band[i]
+    }
+    let slope = (n * stl - st * sl) / (n * stt - st * st)
+    Decay { seconds: 0.0 - 60.0 / slope, level: Tail.decibels(all / one) + (sl - slope * st) / n }
+}
+
+fn Tail.alike(t: Tail, hz: f64) -> f64 {
+    let (a, b) = (Tail.octave(t.left, hz), Tail.octave(t.right, hz))
+    let sum = 0.0f64
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum / (Tail.power(a) * Tail.power(b)).sqrt()
+}
+
+fn Tail.crowded(x: Vec<f32>, middle: u64) -> f64 {
+    let (power, out, whole) = (0.0f64, 0.0f64, 0.0f64)
+    for pass in 0u64..2 {
+        for k in 0u64..961 {
+            let a = x[middle + k - 480].to_f64()
+            let w = 0.5 - 0.5 * aion.libm.cos(std.f64.TAU * (k.to_f64() + 1.0) / 962.0)
+            if pass == 0 {
+                power += w * a * a
+                whole += w
+            } else if a * a * whole > power { out += w }
+        }
+    }
+    out / whole / 0.31731050786291415
+}
+
+fn hundredth(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+fn Tail.show(t: Tail, seconds: [f32; 6]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let asked = ""
+    for s in seconds { asked.push("${hundredth(s.to_f64())} ") }
+    say("asked ${asked}s, level ${hundredth(Tail.decibels(TAIL_LEVEL.to_f64()))} dB")?
+    let (worst, off, same) = (0.0f64, 0.0f64, 0.0f64)
+    for b in 0u64..6 {
+        let hz = aion.audio.traced.BANDS[b].to_f64()
+        let (l, r, alike) = (Tail.decay(t.left, hz), Tail.decay(t.right, hz), t.alike(hz))
+        let want = seconds[b].to_f64()
+        let (dl, dr) = (100.0 * (l.seconds / want - 1.0), 100.0 * (r.seconds / want - 1.0))
+        let level = Tail.decibels(TAIL_LEVEL.to_f64())
+        worst = worst.max(dl.abs()).max(dr.abs())
+        off = off.max((l.level - level).abs()).max((r.level - level).abs())
+        same = same.max(alike.abs())
+        say("  $hz Hz: left ${hundredth(l.seconds)} s (${hundredth(dl)} %) right ${hundredth(r.seconds)} s (${hundredth(dr)} %), level ${hundredth(l.level)} and ${hundredth(r.level)} dB, left with right ${hundredth(alike)}")?
+    }
+    say("  worst ${hundredth(worst)} % (limit 5), level off by ${hundredth(off)} dB (limit 1), correlation ${hundredth(same)}")?
+}
+
+fn Tail.filled_in(t: Tail) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let first: u64 = 0
+    let line = "echo density (1 = as in noise):"
+    for k in 10u64..200 {
+        let d = Tail.crowded(t.left, k * 48)
+        if first == 0 && d >= 1.0 { first = k }
+        if k == 20 || k == 40 || k == 60 || k == 80 || k == 100 || k == 150 { line.push(" $k ms ${hundredth(d)}") }
+    }
+    say("$line, first 1 at $first ms")?
+}
+
+fn Tail.tone(from: ([f32; 6], [f32; 6]), to: ([f32; 6], [f32; 6])) -> Tail {
+    let t = Tail.new()
+    t.late.tune(from.0, from.1)
+    let at: u64 = 0
+    for block in 0u64..1500 {
+        if block == 750 { t.late.tune(to.0, to.1) }
+        let dry: [f32; 128] = [0.0; 128]
+        for i in 0u64..128 {
+            let rise = (at.to_f64() / 4800.0).min(1.0)
+            dry[i] = (0.5 * rise * aion.libm.sin(std.f64.TAU * (at % 48).to_f64() / 48.0)).to_f32()
+            at += 1
+        }
+        t.feed(dry)
+    }
+    t
+}
+
+fn Tail.leap(x: Vec<f32>, from: u64, to: u64) -> f64 {
+    let most = 0.0f32
+    for i in from..to { most = most.max((x[i] - x[i - 1]).abs()) }
+    most.to_f64()
+}
+
+fn Tail.splash(x: Vec<f32>, from: u64, to: u64) -> f64 {
+    let band = Tail.octave(x, 8000.0)
+    let most = 0.0f64
+    for i in from..to { most = most.max(band[i].abs()) }
+    most
+}
+
+fn Tail.bend(name: str, from: ([f32; 6], [f32; 6]), to: ([f32; 6], [f32; 6])) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (moved, before, after) = (Tail.tone(from, to), Tail.tone(from, from), Tail.tone(to, to))
+    let (a, b) = (95990u64, 192000u64)
+    let still = Tail.leap(before.left, a, b).max(Tail.leap(after.left, a, b))
+    let leap = Tail.leap(moved.left, a, b)
+    let tall = 0.0f32
+    for i in a..b { tall = tall.max(moved.left[i].abs()) }
+    let high = tall.to_f64()
+    say("tune while 1 kHz rings, $name: largest step ${leap.to_f32()} against ${still.to_f32()} without a change, ratio ${hundredth(leap / still)}; for its height ${(leap / high).to_f32()} (a pure tone 0.1308); octave of 8 kHz at most ${hundredth(2.0 * Tail.decibels(Tail.splash(moved.left, a, b) / high))} dB of the tone")?
+}
+
+fn Tail.roar(wild: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let late = aion.audio.traced.Late.new()
+    let loud: [f32; 6] = [1.0e9; 6]
+    late.tune(loud, loud)
+    let (most, sum, lost, seed) = (0.0f32, 0.0f64, 0u64, 88172645463325252u64)
+    for block in 0u64..22500 {
+        if wild && block % 750 == 0 {
+            let some = loud
+            for b in 0u64..6 { if (block / 750 * 37 >> b) & 1 == 1 { some[b] = 0.0001 } }
+            late.tune(some, loud)
+        }
+        let dry: [f32; 128] = [0.0; 128]
+        for i in 0u64..128 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            dry[i] = if seed >> 63 == 0 { 1.0 } else { -1.0 }
+        }
+        let (left, right): ([f32; 128], [f32; 128]) = ([0.0; 128], [0.0; 128])
+        late.mix(dry, mut left, mut right)
+        for i in 0u64..128 {
+            if !left[i].is_finite() || !right[i].is_finite() { lost += 1 }
+            most = most.max(left[i].abs()).max(right[i].abs())
+            if block >= 18750 { sum += left[i].to_f64() * left[i].to_f64() }
+        }
+    }
+    let name = if wild { "a wild change each 2 s" } else { "no change" }
+    say("60 s of full noise at the longest and loudest setting, $name: $lost samples that are no number, largest $most, ${hundredth(Tail.decibels(sum / 480000.0))} dB over the last 10 s (30 asked)")?
+}
+
+fn Tail.hush() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Tail.new()
+    t.late.tune([0.4; 6], [TAIL_LEVEL; 6])
+    let dry: [f32; 128] = [0.0; 128]
+    dry[0] = 1.0
+    let blocks: u64 = 0
+    t.feed([0.0; 128])
+    let before = t.late.rings()
+    t.feed(dry)
+    while t.late.rings() && blocks < 100000 {
+        t.feed([0.0; 128])
+        blocks += 1
+    }
+    let end = 0.0f32
+    for i in t.left.len() - 128..t.left.len() { end = end.max(t.left[i].abs()) }
+    say("0.4 s: rings before the first sound $before, at rest ${hundredth(blocks.to_f64() * 128.0 / 48000.0)} s after a click, largest sample of the last block $end")?
+    t.late.tune([0.0; 6], [TAIL_LEVEL; 6])
+    t.feed([1.0; 128])
+    let out = 0.0f32
+    for i in t.left.len() - 128..t.left.len() { out = out.max(t.left[i].abs()) }
+    say("0 s: rings ${t.late.rings()}, a full block in gives $out out")?
+}
+
+fn lingering() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for c in 0u64..4 {
+        let t = Tail.strike(TAIL_CASES[c])
+        t.show(TAIL_CASES[c])?
+        if c == 1 { t.filled_in()? }
+    }
+    let (small, hall, long) = ((TAIL_CASES[0], [0.1f32; 6]), (TAIL_CASES[1], [0.1f32; 6]), (TAIL_CASES[2], [1.0f32; 6]))
+    Tail.bend("0.4 s to the hall", small, hall)?
+    Tail.bend("the hall to 0.4 s", hall, small)?
+    Tail.bend("0.4 s to the steep case ten times as loud", small, long)?
+    Tail.bend("the hall to silence", hall, ([0.0; 6], [0.0; 6]))?
+    Tail.roar(false)?
+    Tail.roar(true)?
+    Tail.hush()?
+}
