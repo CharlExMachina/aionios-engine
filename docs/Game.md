@@ -18,33 +18,67 @@ The app needs macOS 27 or later on an Apple chip. An older Mac does not open it 
 
 A Mac builds for macOS and the browser, and a Linux computer for Linux and the browser. No system builds the desktop program of the other one, because that needs the other system's libraries. The browser build needs Clang 19 or later. Ubuntu 24.04 has 18 as `clang`, so install `clang-19` and `lld-19` there and set `BLOOD_CC=/usr/lib/llvm-19/bin/clang`.
 
-`aionios build` links with `--lto thin`. Blood keeps the parts of a program that did not change, so only the changed ones are built again, on all processor cores. `--lto full` builds the whole program as one piece on one core. For Whisker Crackers on an M4 Max, the program took 2.4 s after one changed line with `thin` and 17.0 s with `full`. The processor time per picture was the same.
+`aionios build` links with `--lto thin`. Blood keeps the parts of a program that did not change, so only the changed ones are built again, on all processor cores. `--lto full` builds the whole program as one piece on one core. For a full game on an M4 Max, the program took 2.4 s after one changed line with `thin` and 17.0 s with `full`. The processor time per picture was the same.
 
 ## What a game writes
 
-The library has three public functions:
+Start with [a copy of Marble](#play-a-sample). You can change the game in two files without touching the engine.
+
+1. In `pkg/marble/sample.blood`, find `frame` and set `p.world.hour` to `10.0`. Run `aionios run` to see the lawn in morning light. [World](World.md#forms) shows how to put another model beside the marble.
+2. In `pkg/marble/rules.blood`, change `FASTEST` from `90` to `45`. Run again and hold the right arrow. The marble can now go only half as fast. The `map` method on `Keys` turns the key into a command. The `step` method on `Rules` moves the marble each tick.
+3. Give the game a title in [`aionios.json`](#the-game-in-aioniosjson). Run `aionios build` in the game folder. Both `run` and `build` compile the program that calls your library. A `blood check` of the library alone can pass even if you left out `Bindings` or `bind.Pack`.
+
+The program that `aionios` writes calls three public functions in `sample.blood`. These are Marble's, with its own `stock`, `control` and `demo` helpers.
 
 ```blood
-namespace canopy
-
 pub fn options() -> aion.game.Options { aion.game.Options.new().wish(.HdrOutput, .Preferred) }
 
-pub fn stage(mut files: aion.scene.Files) -> Art fails { aion.scene.Error } {
-    Art { sky: files.take("sky.png")?, tiles: files.take("tiles.png")? }
+pub fn stage(mut _files: aion.scene.Files) -> Art fails { aion.scene.Error } {
+    Art {
+        stock: stock()
+        controls: [
+            control("Left", ["ArrowLeft", "KeyA"], .Left)
+            control("Right", ["ArrowRight", "KeyD"], .Right)
+            control("Pause", ["Space", "KeyP"], .Pause)
+            control("Resume", ["Enter"], .Resume)
+            control("Restart", ["KeyR"], .Restart)
+        ]
+    }
 }
 
-pub fn catalog() -> aion.player.Scenes<Art, Rules, World, Move, Hit, Keys, View, aion.player.Silent<Hit>> fails { aion.scene.Error } {
-    my_scenes()
+pub fn catalog() -> aion.player.Scenes<Art, Rules, Marble, i8, bool, Keys, View, aion.player.Silent<bool>> fails { aion.scene.Error } {
+    try {
+        let catalog: aion.core.Catalog<aion.player.Entry<Rules, Marble, i8>> = aion.core.Catalog.new("marble", "lawn")?
+        let scene = aion.core.Scene.new<Rules, Marble, i8, bool>("marble", "lawn", Rules {})?
+        catalog.add(aion.player.Entry.new(move scene, "Lawn", Marble { place: 0, speed: 0, push: 0 }, .Some(demo()?)))?
+        aion.player.Scenes.new(move catalog)
+    } catch {
+        aion.core.Invalid { message } => fail aion.scene.Error { reason: message }
+        problem => fail aion.scene.Error { reason: "$problem" }
+    }
 }
 ```
 
 - `options` holds what the game asks of the player. See [Wishes and answers](#wishes-and-answers).
-- `stage` takes the game's files and makes the art that outlives a scene. It may need `std.tasks.Tasks` to use every core. In the browser the same calls run one after another. Ask [`aion.build.has_threads()`](../pkg/build/threads.blood) before the calls that split work, and do it in one piece when the answer is no. The answer is fixed when the program is built, so a page does not carry the code of a thread pool, which is 35 KB of the download of Whisker Crackers. Take shared state with `try_with_mutex`, because `with_mutex` can wait and brings the pool back. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
+- `stage` takes the game's files and makes the art that outlives a scene. It may need `std.tasks.Tasks` to use every core. In the browser the same calls run one after another. Ask [`aion.build.has_threads()`](../pkg/build/threads.blood) before the calls that split work, and do it in one piece when the answer is no. The answer is fixed when the program is built, so a page does not carry the code of a thread pool, which is 35 KB of the download of a full game. Take shared state with `try_with_mutex`, because `with_mutex` can wait and brings the pool back. The art may be linear. Then `aion.player.Stage.close` gives it back, and the engine calls that when play ends.
 - `catalog` lists the scenes. It names `aion.player.Silent`, so a shipped game keeps no notes. A development program calls `noted()` on the same catalog, which gives it the diary that a take needs.
 
-[Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](../pkg/swarm/sample.blood) one that draws a crowd, and [the marble](../pkg/world-sample/sample.blood) one with light and shadows.
+Read the eight types of `Scenes` from left to right. Keep them in this order when you replace Marble's rules and art.
 
-The manifest of the library lists the engine packages that the game names, such as `aion.core`, `aion.game`, `aion.player`, `aion.scene` and `aion.session`, and grants nothing. [Taking the engine by Git](Packages.md) shows the source of such a dependency.
+| Type in Marble | What you supply |
+| --- | --- |
+| `Art` | The [stage](Player.md#what-a-game-provides), `aion.player.Stage<Rules, Marble, View>` |
+| `Rules` | [`aion.core.Game<Marble, i8, bool>`](Replay.md), [`aion.session.Controls<Marble, i8, bool>`](Session.md#what-the-game-supplies) and `aion.core.Fresh`. Its `fresh` method gives a new run its own copy of the rules. |
+| `Marble` | State that carries over from tick to tick |
+| `i8` | One command, here a push to the left, a push to the right or a stop |
+| `bool` | One event, here a bump |
+| `Keys` | [`aion.session.Mapper<aion.scene.Input, i8>`](Session.md#input) and [`aion.player.Bindings`](Player.md#keys-and-shortcuts) |
+| `View` | The [presenter](Player.md#what-a-game-provides), `aion.player.Presenter<Art, Marble, bool, Keys>`, and here also [`aion.ui.Screen<Art, i8>`](Ui.md) |
+| `aion.player.Silent<bool>` | The player's [diary](Player.md#production-and-development) for the event type |
+
+The state and events need `Clone` and commands need `Copy`. All three need `std.Storable` and [`bind.Pack`](Replay.md#state-contract). For `--dev` they also need `std.Json`. [Scenes and runs](Player.md#scenes-and-runs) explains the arguments to `Catalog.new`, `Scene.new` and `Entry.new`.
+
+When you use another engine package, [add it to the manifest](Packages.md#the-two-files-of-a-game-library). The library needs no grants.
 
 ## The game in aionios.json
 
@@ -234,6 +268,8 @@ A game with a program of its own can still package it for macOS. `aion.project.P
 
 ## Play a sample
 
+[Install the launcher](Tool.md#install-the-launcher), then run these commands from the engine checkout. Choose a new folder for the game.
+
 ```sh
 blood run aion.game.plant.main -- marble ~/marble
 cd ~/marble
@@ -241,7 +277,7 @@ export BLOOD_PKG_ALLOW_LOCAL=1
 aionios run
 ```
 
-[aion.game.plant](../pkg/game-plant/main.blood) copies a sample out of this repository into a game project of its own. The project takes the engine by Git from the last commit of this clone, so Blood asks for `BLOOD_PKG_ALLOW_LOCAL=1`. In it `aionios run` opens a window and `aionios build` packages the game, with `--web` for a browser.
+[aion.game.plant](../pkg/game-plant/main.blood) copies a sample out of this repository into a game project of its own. The project takes the engine by Git from the last commit of this clone, so Blood asks for `BLOOD_PKG_ALLOW_LOCAL=1`. Set that variable again in each new shell you use for this project. In the game folder `aionios run` opens a window and `aionios build` packages the game, with `--web` for a browser. [Change the light and the rules](#what-a-game-writes) to make it your own.
 
 | Sample | What it shows |
 | --- | --- |

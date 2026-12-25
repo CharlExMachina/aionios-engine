@@ -139,7 +139,9 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 
 ## Forms
 
-A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The picture holds sRGB colours, as PNG, JPEG and WebP files do, and the colours of the vertices multiply it. It is [read as light](Look.md#colours-light-and-numbers), so fine bright detail keeps its brightness from afar. The last byte of a vertex colour says which kind the vertex has, and 255 is the first. `ball`, `block` and `floor` make the simplest shapes.
+A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from the stock and up to 16 kinds of `Stuff`. The picture holds sRGB colours, as PNG, JPEG and WebP files do, and the colours of the vertices multiply it. It is [read as light](Look.md#colours-light-and-numbers), so fine bright detail keeps its brightness from afar. The last byte of a vertex colour says which kind the vertex has, and 255 is the first.
+
+Positions are `[x, y, z]` with y up. `floor(size, stuff)` makes a square centred at the origin in the xz plane, `size` units on each side. `ball(stuff)` is one unit across and `block(stuff)` one unit on each side. Both have their centre at the origin. To put either on the floor at its original size, raise its centre to y = 0.5.
 
 | `Stuff` | Says | Without a word |
 | --- | --- | --- |
@@ -158,7 +160,7 @@ form.holes = true
 
 The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. Far away the leaves of a tree grow thin and pale together and do not vanish. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, and the nearest models come first. Still [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
 
-`at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
+`draw` takes a form number and an `aion.scene.Place`. Wrap a position in `aion.world.at([x, y, z])` to make a place. `standing(position, size, heading, tint)` also turns the model about y by the heading in radians. For a model that faces along z, a heading of zero points towards positive z. [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
 A crowd that turns in every picture takes lists. `standing_each` is `standing` for many, bit for bit, and fills the places that `draw_many` gives:
 

@@ -6,7 +6,7 @@ The page draws scene-linear Rec.709, where 1 is diffuse white. On a display that
 
 ## What decides
 
-The page asks for extended output when the media query `(dynamic-range: high)` matches, the HDR setting is on and the game is not in reduced graphics. F10 changes the HDR setting. The page decides again when one of them changes and after a lost graphics device. The plain picture stays visible while the browser is asked.
+The page asks for extended output when the media query `(dynamic-range: high)` matches, the game allows `HdrOutput`, the player has HDR on and the page runs without reduced graphics. F10 changes the player’s setting. The page decides again when one of them changes and after a lost graphics device. The plain picture stays visible while the browser is asked.
 
 The question goes to a canvas of its own that nobody sees:
 
@@ -14,11 +14,11 @@ The question goes to a canvas of its own that nobody sees:
 2. `getConfiguration` says whether the browser kept the extended tone mapping. One that does not know it leaves it out without an error.
 3. The canvas has to give a texture. An error of the device arrives a moment later, through an error scope.
 
-A browser that refuses is not asked again until one of the three wishes changes, and the page keeps the reason.
+A browser that refuses is not asked again until these conditions change, and the page keeps the reason.
 
 | Condition | Reason the page shows |
 | --- | --- |
-| The HDR setting is off | Extended output is disabled. |
+| The player has HDR off or the game [asks for `HdrOutput` to be `.Off`](Game.md#wishes-and-answers) | Extended output is disabled. |
 | Graphics were restored at reduced resolution | Reduced graphics mode uses SDR. |
 | The media query does not match | The browser reports a standard dynamic range display. |
 | The canvas has no extended tone mapping | The browser keeps the page to standard dynamic range. |

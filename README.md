@@ -19,7 +19,7 @@ blood run aion.install.main
 
 `blood pkg fetch` downloads the official packages that [package.lock](package.lock) pins. `aion.install.main` builds the tools and puts the launcher `aionios` in `~/.local/bin`, which must be on PATH. This is the only manual tool step on a machine.
 
-Then make a game of one of the [samples](docs/Game.md#play-a-sample), a marble in the grass, and play it:
+Make a copy of [Marble](docs/Game.md#play-a-sample) and play it.
 
 ```sh
 blood run aion.game.plant.main -- marble ~/marble
@@ -27,6 +27,8 @@ cd ~/marble
 export BLOOD_PKG_ALLOW_LOCAL=1
 aionios run
 ```
+
+Roll the marble with the arrow keys. Then [change the light and the rules](docs/Game.md#what-a-game-writes) in your copy.
 
 In a game checkout the launcher reads the engine revision that the game's `aionios.json` pins, installs that revision with `aion-check` when it is missing and runs it. A command the launcher does not know goes to the pinned revision too, so a launcher never needs reinstalling for a module a later revision adds. Scripts reach the pinned tools through `aionios toolchain path`, as in `"$(aionios toolchain path)/aion-check"`. [The aionios tool](docs/Tool.md) covers the pin, the version, exit codes and what a script can rely on.
 
@@ -75,7 +77,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 
 | Package | Use it for |
 | --- | --- |
-| [aion.build](docs/Build.md) | Dev builds and production builds, the debug title and label, and the store of the last run |
+| [aion.build](docs/Build.md) | Dev builds and production builds, the debug title and label, and an optional store for the last run |
 | [aion.capture](docs/Capture.md) | Portable takes, edited timing, and movies in HDR10 or SDR that you can inspect by gameplay event |
 | [aion.experiments](docs/Experiments.md) | Playable variants of one question, recorded feedback and an explicit production choice |
 | [aion.profile](docs/Profiling.md) | GPU budget checks, timings per section and later analysis of saved samples |

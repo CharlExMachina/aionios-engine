@@ -58,13 +58,14 @@ The call is `execv`, through `aion.start.Program`, which is also how [the starte
 
 ## Answers and exit codes
 
-`experiments`, `capture` and `profile` answer with one line of JSON on standard output. `scenes` and `play` pass on what the player prints. All five refuse with one line of JSON on standard output. `web` and `toolchain` write plain text, and their refusals go to standard error.
+`experiments`, `capture` and `profile` answer with one line of JSON on standard output. `scenes` and `play` pass on what the player prints. All five report a refused request as one line of JSON on standard output. `run`, `build` and `toolchain` use plain text and send refusals to standard error.
 
-| Exit code | Meaning |
-| --- | --- |
-| 0 | Done |
-| 1 | The work failed, a player ended badly, or a pin could not be installed |
-| 2 | The request was refused: an unknown command, a missing module or project, a bad option |
-| 3 | The work ended and its gate did not pass |
+A command that succeeds exits with 0. For a refusal, read the code for the command you called.
 
-An argument that is not UTF-8 is refused with exit code 2 before any command reads it.
+| Command | Bad option | Missing project or pin that cannot be installed |
+| --- | --- | --- |
+| `run`, `build` | 1 | 1 |
+| `toolchain` | 2 | 1 |
+| `experiments`, `scenes`, `play`, `capture`, `profile` | 2 | 2 |
+
+A failure while doing the work, such as a player that ends badly, gives 1. A command that finishes but fails its gate gives 3. An unknown command gives 2. An argument that is not UTF-8 gives 2 before any command reads it.

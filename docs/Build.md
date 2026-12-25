@@ -1,6 +1,6 @@
 # Build kinds
 
-A dev build is the one a developer plays: it is labelled and keeps diagnostics such as the last run. A production build is what anyone else gets, and dev-only code is not in it at all, not merely switched off. The entry package decides which one a binary is, at compile time.
+Use `aionios run --dev` to play with the debug label and record takes. Use [`aionios build --fresh`](Game.md) to ship the game. The entry package decides at compile time which code goes into the program.
 
 | Package | Holds | Who depends on it |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ if aion.build.Kind.label(details) is .Some(text) { overlay.show(text) }
 
 - `Kind.title(base)` is `base` in production and `base` followed by ` (debug)` in a dev build, for the window or document title.
 - `Kind.label(details)` is `.None` in production and `Debug build · ` followed by `details` in a dev build, for the corner label. The engine supplies the details, for example the device line.
-- `Kind.dev()` says which kind runs, for a report that names it. It gates no dev-only code: that code needs `Dev`.
+- `Kind.dev()` tells shared code whether this is a dev build. The browser uses it to decide whether to show the label and ask for GPU timings. A function that only a developer may call needs `Dev`.
 
 A package with dev-only behaviour of its own that shared code has to reach declares a service for it, gives it a layer that does nothing, and writes the live layer with `needs { aion.build.Dev }`. The production entry provides the first and cannot provide the second. State that only a dev build keeps lives in the live layer.
 
@@ -37,17 +37,17 @@ Its device line is what a browser tells: the memory from `navigator.deviceMemory
 
 ## Native player
 
-A development program with [`aion.player.studio`](Player.md#native-programs) shows the label at the bottom right of the picture: the name of the build, then the machine. On Linux it reads for example `Debug build · my game · X670E Taichi · ≥ 93.37 GB RAM · CPU AMD Ryzen 9 7950X 16-Core Processor · GPU AMD Radeon RX 7900 XTX (RADV NAVI31)`. The model comes from the firmware, the memory from `/proc/meminfo` as a lower bound, because the kernel leaves out what it keeps for itself, the CPU from `/proc/cpuinfo` and the GPU from the driver. On macOS it reads for example `Debug build · my game · Mac16,5 · 36 GB RAM · CPU Apple M4 Max · GPU Apple M4 Max`. A value that the system does not tell is `unknown`.
+A development program with [`aion.player.studio`](Player.md#native-programs) shows the label at the bottom right of the picture: the name of the build, then the machine. `aionios` takes the name from `version` in [`aionios.json`](Game.md#the-game-in-aioniosjson). On Linux it reads for example `Debug build · 0.1.0 · X670E Taichi · ≥ 93.37 GB RAM · CPU AMD Ryzen 9 7950X 16-Core Processor · GPU AMD Radeon RX 7900 XTX (RADV NAVI31)`. The model comes from the firmware, the memory from `/proc/meminfo` as a lower bound, because the kernel leaves out what it keeps for itself, the CPU from `/proc/cpuinfo` and the GPU from the driver. On macOS it reads for example `Debug build · 0.1.0 · Mac16,5 · 36 GB RAM · CPU Apple M4 Max · GPU Apple M4 Max`. A value that the system does not tell is `unknown`.
 
 The label is a line of [the interface](Player.md#the-interface), so it looks the same on every system. A game [without the interface](Player.md#a-game-without-the-interface) shows no label in the picture. Takes, stills and movies do not have it. The machine comes from `aion.player.screen.Watch.gear`, which only the layers of a development build answer. The label names the build alone where `gear` answers `.None`.
 
-A window of [`aion.vulkan.Host`](Vulkan.md) draws a game's own meshes and has no such scene. It prints the label on standard error.
+A window of [`aion.vulkan.Host`](Vulkan.md) draws a game's own meshes and has no such scene. It prints the label on standard error. A program with its own window on macOS can show the label with `aion.mac.Label.show(window, details)`.
 
 ## Last run
 
-`aion.build.debug.run.Store` keeps the run a developer just played, so an agent can read it later from a fixed path. Every function of it needs `Dev`, so a production build cannot reach it.
+The program that `aionios` writes keeps no last run. In a program of your own, use `aion.build.debug.run.Store` to save the last run at a fixed path. Every function of it needs `Dev`, so a production build cannot reach it.
 
-- `Store.open(app)` on macOS uses `$HOME/Library/Application Support/<app>/Dev` and creates it. `app` must be one plain folder name, for example `Whisker Crackers`. Other platforms have no fixed folder, so there it fails with `Off.Platform`. `Store.at(dir)` uses any folder on every platform.
+- `Store.open(app)` on macOS uses `$HOME/Library/Application Support/<app>/Dev` and creates it. `app` must be one plain folder name, for example `Marble`. Other platforms have no fixed folder, so there it fails with `Off.Platform`. `Store.at(dir)` uses any folder on every platform.
 - `keep(replay)` makes `replay` the new `last-run.aion` in that folder and the old one, if any, `previous-run.aion`. Nothing older is kept. The replay is self-describing, so no metadata file sits next to it.
 - Failures are values, never traps: `Off` says why there is no store (`Platform`, `NoHome`, `App`, `Create`) and `KeepError` why a run was not kept. Each displays a reason the host prints.
 
@@ -62,13 +62,13 @@ A window of [`aion.vulkan.Host`](Vulkan.md) draws a game's own meshes and has no
 
 Every rename is in one folder, so `last-run.aion` is at every instant either the complete old run or the complete new one. A failure at steps 1 to 5 removes the new file and leaves `last-run.aion` byte for byte as it was. Only `Unsynced` comes after the new run is in place, and its reason says so. On a failure at step 5, `previous-run.aion` already holds the same bytes as `last-run.aion`. The lock is advisory: it orders keeps, not other programs that write into the folder.
 
-The game decides what the run is and when to keep it. It calls `keep` once, when the interactive loop ends for any reason, including an error, and never in proof, profile, capture or tape modes. At tick zero, or when the recording was truncated past its limit, it does not call `keep`, so the last run stays, and prints the reason. Quit delivery in [Native Metal](Metal.md) gives the loop that chance for Dock Quit, logout, SIGINT and SIGTERM. SIGKILL, a forced quit and power loss before the write still lose the run.
+Call `keep` once when the interactive loop ends, even on an error. Leave the last run in place for proof, profile, capture and tape modes. At tick zero or when the recording was cut short by its limit, print the reason and leave the last run in place too. Quit delivery in [Native Metal](Metal.md) gives the loop that chance for Dock Quit, logout, SIGINT and SIGTERM. SIGKILL, a forced quit and power loss before the write still lose the run.
 
 A page cannot write to a fixed path that an agent can read, so the browser keeps no last run. A [take](Capture.md#record-once) saved from a development page is the way to hand over a browser session.
 
 ## Wiring a game
 
-A game has one library package with everything both kinds share and one small entry package per kind. The production entry depends on the library and on `aion.build`:
+For [a game in one library](Game.md), `aionios` writes both entry packages. If you write your own program, put the shared code in a library and make one small entry package per kind. The production entry depends on the library and on `aion.build`:
 
 ```blood
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -98,11 +98,11 @@ The scan of the whole tree holds the source rule. It covers what the compiler ca
 
 - A package whose name ends in `.debug` holds dev code. Only another such package may depend on one. A game that has tests may name it under `test_deps`. The finding is on the dependency's line.
 - A layer for `Dev` may be written only in such a package or in a test file of a game. Everywhere else dev code is reached through the service, which is what makes the strings below present exactly when dev code is reachable.
-- A game has no browser target of its own. Its sources hold no `.Wasm` case and no `wasm32` or `cdylib` text, and its packages build no browser module.
+- A game has no browser target of its own. C12 checks Blood for `.Wasm` and workflow `run` values for `wasm32` and `cdylib`.
 
 The artifact rule reads built bytes. `aion.build.scan.artifact(path, .Production)` reports a C12 finding for each dev string the file holds: `aionios-build=dev`, ` (debug)` and `Debug build`, then the offscreen strings `aion-metal: offscreen run ends` and `the last offscreen frame is still live`. `artifact(path, .Dev)` reports each of the three dev strings the file lacks; the offscreen strings are only in dev builds that open a window, so the dev scan does not require them. Either scan of a Mach-O executable inside an `.app` bundle, in `<App>.app/Contents/MacOS/`, also reports the [fatal path](Fatal.md)'s marker `aionios-fatal 1` when the file lacks it, or when any architecture slice of a universal file lacks it, because a player that ships without it would die without a word. The scan looks for the bundle in the artifact's path resolved against the working folder, so a path typed from inside `Contents/MacOS/` counts too, in the same file name in the folder that path resolves to and in the path the file system resolves the file to, so neither a symbolic link to the executable or to one of its folders, another casing of the bundle's folders nor a link inside a bundle to a file elsewhere, reached through a linked folder, hides a player. A finding names the artifact as it was given. A Mach-O file outside a bundle and a script inside one need no marker. The production scan of a bundled executable also reports a bundle that holds `Contents/Resources/project-notes.json`, the playtest notes of an [experiments review package](Experiments.md#open-from-a-checkout), because project feedback must never reach players. `artifact(path, .Review)` is the scan of that private review package: it reports what the production scan reports, except that a bundle without the notes is the finding, so the review scan is the positive control that the notes still sit where the production scan looks. The dev scan ignores the notes. The finding's line is 1 to 3 for the dev strings, 5 and 6 for the offscreen strings, 7 for the fatal path's marker and 8 for the notes. The command line form is `aion-check build <artifact> <dev|production|review>`, which exits non-zero on any finding. A production packaging path runs the production scan on the executable or Wasm module and page it is about to ship and refuses to produce the artifact on a finding; a dev scan of the matching dev build is the positive control that the strings are still the ones the engine writes.
 
-The marker of the fatal path is asked of all three platforms, and a lack of it is line 7 everywhere. On Linux either scan wants it in an ELF file at `libexec/<game>/player`, found in the same three ways as a bundle. The starter in `bin` needs none, because `aion.start.run()` has no form that does not watch. In a browser the part that stays is the script, so `aion.build.scan.page(folder)` looks beside a `game.wasm` for the marker in `player.mjs` and for the Save log link in `index.html`. `aion.check.scan_built` and the web packager report what it finds.
+The marker of the fatal path is asked of all three platforms, and a lack of it is line 7 everywhere. On Linux either scan wants it in an ELF file at `libexec/<game>/player`, found in the same three ways as a bundle. The starter in `bin` needs none, because `aion.starter.run()` has no form that does not watch. In a browser the part that stays is the script, so `aion.build.scan.page(folder)` looks beside a `game.wasm` for the marker in `player.mjs` and for the Save log link in `index.html`. `aion.check.scan_built` and the web packager report what it finds.
 
 ## Verification
 

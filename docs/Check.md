@@ -9,7 +9,7 @@ aion-check <root> <engine|game|game-without-tests> [built-dir]
 aion-check build <artifact> <dev|production|review>
 ```
 
-Each finding is one line with the check, the path and the line, separated by tabs. A line of 0 means the whole file. A count for each check follows. The exit code is 0 without findings, 1 with findings and 2 when the scan could not finish, for example because a file does not lex. `built-dir` adds the comment scan of a packaged page.
+Each finding is one line with the check, the path and the line, separated by tabs. A line of 0 means the whole file. A count for each check follows. The exit code is 0 without findings, 1 with findings and 2 when the scan could not finish, for example because a file does not lex. Give the folder of a packaged site as `built-dir` to add `scan_built` below.
 
 `game-without-tests` is `game` with one more check, C14, which the engine always has. [No automated tests](#no-automated-tests) says what it refuses.
 
@@ -22,8 +22,8 @@ The files are what `git ls-files` names, tracked and new, without the ignored on
 | Function | Reports |
 | --- | --- |
 | `scan(root, repo, bans_tests)` | every finding in a repository, sorted by check, path and line. `bans_tests` turns C14 on |
-| `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
-| `scan_build(artifact, build)` | the dev strings an executable, a Wasm module or a page holds or lacks |
+| `scan_built(dir)` | comments in `.html`, `.js`, `.mjs`, `.css` and `.svg` files, a missing [fatal marker or Save log link](Build.md#check-c12) in a packaged site |
+| `scan_build(artifact, build)` | [Check C12](Build.md#check-c12) findings for the build kind, including dev and offscreen strings, the fatal marker and project notes |
 | `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the [bridge](Wasm.md) |
 | `paths(root)` | the files Git tracks or would track, or every file when `root` is no repository |
 

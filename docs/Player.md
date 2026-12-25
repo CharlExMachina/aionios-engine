@@ -4,13 +4,16 @@
 
 ## What a game provides
 
-| Piece | Trait | Job |
-| --- | --- | --- |
-| Game rules | `aion.core.Game`, `aion.session.Controls`, `aion.core.Fresh` | The simulation, what to rest, and an owned copy of the rules for a new run. |
-| Stage | `aion.player.Stage<G, S, P>` | Art that outlives a run: title, controls, appearance bytes, assets. `stage(scene, state)` makes a presenter. |
-| Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
-| Screen | `aion.ui.Screen<X, C>` | Says what stands over the picture. A game with [the interface](#the-interface) may have one, and its presenter is it. |
-| Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
+[Make a game](Game.md#what-a-game-writes) lists the types in a scene. Here `Art` is the stage, `View` the presenter, `Keys` the mapper and `Move` a command.
+
+| Trait | Required methods |
+| --- | --- |
+| `aion.player.Stage<Rules, State, View>` | `title` names the scene. `controls` lists its [keys](#keys-and-shortcuts). `assets` hands its art to `show`. `appearance` supplies the extra bytes described below. `stage(scene, state)` makes a presenter for a run. `close` gives up the stage when play ends. |
+| `aion.player.Presenter<Art, State, Event, Keys>` | `bindings` makes the input mapper. `committed` gets the tick, state and events after each step. `describe` gives each event a tick, name and optional target. `frame` draws the picture. |
+| [`aion.session.Mapper<aion.scene.Input, Move>`](Session.md#input) | `map` turns input into commands. `clear` forgets held controls. |
+| [`aion.player.Bindings`](#keys-and-shortcuts) | All three methods have defaults. Implement this trait on the mapper. |
+
+With [the interface](#the-interface), the presenter can also implement `aion.ui.Screen<Art, Move>` to draw over the picture.
 
 The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
 
@@ -18,7 +21,11 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 
 `Stage.assets` must show the same art for a scene each time. A finished game never hashes it. [The development player](#production-and-development) does so once when a scene opens, and a restart or a take uses that digest again. A take of a demo or of a command file needs no window, so its art is hashed on another core while the run plays. A restart also keeps the art that the window or the page has already loaded.
 
+`Stage.appearance` adds bytes to the digest of the art. Include anything else that changes how the scene looks, such as the contents of a [poured stream](Look.md#pouring-a-large-stream). The same art must give the same bytes. If the art changes you can still verify a [take](Capture.md). Use `--restyle` to render it with the new art.
+
 `Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and closes it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
+
+Three optional presenter methods tell the player about a run. `opened` can give an event to put before the events of the first advance. Return `true` from `cut` when a movie should hold the last picture until this tick, as for a change of camera. `outcome` gives `.Some(true)` for a win and `.Some(false)` for a loss. By default there is no opening event, no cut and no verdict.
 
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
 
@@ -144,6 +151,10 @@ A mesh is closed when each edge of a triangle meets the same edge of another one
 
 ## Scenes and runs
 
+In the game's [`catalog`](Game.md#what-a-game-writes), call `Catalog.new(target, default)` with the game ID and the ID of the scene to start in. For each scene, call `Scene.new(target, scene, game)` with the same game ID, the scene ID and its rules. Add `Entry.new(move scene, title, initial, demo)` with the title people see, the state at tick zero and `.None` for live play alone. To offer a demo too, pass `.Some(move tape)`. `Tape.new(ticks)` takes the length of the demo in ticks.
+
+The first three lines below make the catalog for a scene called `carousel`. The browser host opens the scene and makes the player for you.
+
 ```blood
 let catalog = aion.core.Catalog.new("carousel", "carousel")?
 catalog.add(aion.player.Entry.new(move scene, "Carousel", initial, .None))?
@@ -186,17 +197,6 @@ match aion.player.studio.ask(scenes, std.os.args()) {
 `verify` needs the stage because a take records the digest of the art. It opens neither a window nor the GPU.
 
 Both answer the window's `Fullscreen` event with `aion.player.screen.Windows.toggle_fullscreen`. When the window system refuses, they print the reason and play goes on. Both end play at `Quit`, so a take in progress is still sealed.
-
-A control with a role is a key that the player answers itself:
-
-| Role | Effect |
-| --- | --- |
-| `Pause`, `Resume`, `Restart`, `Next` | Pauses, goes on, starts again, opens the next scene |
-| `Help` | Halts play and opens [the window of the keys](#the-interface). `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
-| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. A line at the bottom, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
-| `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
-
-The page works its own switches for sound and bright display when a key of these two roles or a button of the interface asks for it.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
@@ -388,6 +388,35 @@ A game notices little of this:
 - Sound does not wait for the picture. A sound starts with its step and then plays at its own speed.
 - A recording holds the steps and their commands and nothing of the pace, so it plays back at full speed with the same result.
 
+## Keys and shortcuts
+
+Give `Stage.controls` one `aion.scene.Control` per action. Here Space and the up arrow both jump.
+
+```blood
+fn jump() -> aion.scene.Control {
+    aion.scene.Control { label: "Jump", code: "Space", keys: ["Space", "ArrowUp"], touch: true, role: .None }
+}
+```
+
+`label` names the action in the help window. List the physical [key codes](Input.md) in `keys`. Pick one of them for `code`, the key the button on the page sends. Set `touch` to show the button on a phone. With `role: .None` the game handles the action. In `map`, match both codes in `.Key { code, down, cancel }` and jump on `down && !cancel`. Listing the keys alone sends no command.
+
+A role applies to keys. Give the control `role: .Some(.Pause)`, for example, and the player handles the pause key.
+
+| Role | Effect |
+| --- | --- |
+| `Left`, `Right` | The game handles the keys. The page puts their touch buttons with the directions. |
+| `Pause`, `Resume` | `Pause` stops play and the same key goes on. `Resume` goes on when paused and reaches the game during play. |
+| `Restart`, `Next` | Starts again or opens the next scene |
+| `Help` | Halts play and opens [the window of the keys](#the-interface). `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
+| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. A line at the bottom, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
+| `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
+
+The page works its own switches for sound and bright display when a key of these two roles or a button of the interface asks for it.
+
+For keys alone, `impl aion.player.Bindings for Keys {}` gives the defaults. `accepts` lets keys and controllers through and leaves out [typed text](#typed-text), repeats and pointers. `hint` and `shortcut` both return `.None`. Return `.Some(words)` from `hint` for a line at the bottom of [the interface](#the-interface) when there is no notice.
+
+For a [controller](#controllers) or other input without a key role, remember the shortcut in `map` and return `.Stop`. The [session](Session.md#input) finishes that tick. The player calls `shortcut` until it gets `.None`, so return each press just once. The choices are `.Pause`, `.Resume`, `.Restart` and `.Next`. While paused, the player still maps controller input that reaches it. It drops the commands and resumes on either `.Pause` or `.Resume`. The built-in pause window takes Start itself to resume.
+
 ### Typed text
 
 `aion.scene.Input.Text` holds the characters that a key typed, by the layout of the person's keyboard. `Key` stays what it is: the place on the keyboard, for controls. A scene gets text only when its bindings accept it, so a game without a text field changes nothing:
@@ -411,9 +440,78 @@ The text comes right after the press that typed it. A held key types again witho
 
 ### Controllers
 
-The player hands a game up to four controllers as `aion.scene.Input` values, with the slots of [aion.gamepad](Input.md#gamepads). The [web page](WebPlayer.md#input) hands over the same values by the same rules, so a game binds its controls once:
+The player sends up to four controllers to `map`, the same in a window and on a [page](WebPlayer.md#input). Both `.Connected(pad)` and `.Changed(pad)` carry a whole `aion.scene.Controller`. `.Disconnected { slot }` ends that slot.
 
-- `Connected` is a controller to start afresh with. The bindings must see each of its buttons and its stick at rest before they count. `Changed` is a state to play, stamped with the time the system gave it. `Disconnected` ends the slot.
+| Field | Meaning |
+| --- | --- |
+| `slot: u32` | Controller number from 0 to 3 |
+| `x: f32`, `y: f32` | Stick from −1 to 1, positive to the right and down |
+| `buttons: u32` | One bit per held button. Add [`aion.input`](Packages.md#the-two-files-of-a-game-library) for the [`Pad` masks](Input.md#gamepads). |
+
+Start afresh on `Connected`. Wait for the stick and buttons to come to rest. On `Changed` compare the buttons with the last state. Otherwise moving the stick with a button held counts as another press.
+
+Here the first controller rolls a ball. The bottom button jumps, as do the [two keys above](#keys-and-shortcuts). Start pauses. The stick gives `Roll` a value from −100 to 100. The presenter returns `Keys {}` from `bindings`.
+
+```blood
+@derive(Copy, bind.Pack, std.Json)
+pub enum Move { Roll(i32), Jump }
+
+pub struct Keys {
+    priv ready: bool = false
+    priv held: u32 = 0
+    priv pause: bool = false
+}
+
+fn neutral(pad: aion.scene.Controller) -> bool {
+    pad.buttons == 0 && pad.x.abs() < 0.2 && pad.y.abs() < 0.2
+}
+
+impl aion.session.Mapper<aion.scene.Input, Move> for Keys {
+    fn map(mut m: Self, move change: aion.scene.Input, mut commands: aion.session.Commands<Move>) -> aion.session.Flow {
+        match move change {
+            .Key { code, down, cancel } => {
+                if down && !cancel && (code == "Space" || code == "ArrowUp") { commands.push(.Jump) }
+            }
+            .Connected(pad) if pad.slot == 0 => {
+                if m.ready { commands.push(.Roll(0)) }
+                m.ready = neutral(pad)
+                m.held = pad.buttons
+            }
+            .Changed(pad) if pad.slot == 0 => {
+                let pressed = pad.buttons & ~m.held
+                m.held = pad.buttons
+                if !m.ready {
+                    m.ready = neutral(pad)
+                    return .Continue
+                }
+                commands.push(.Roll(if pad.x.abs() < 0.2 { 0 } else { (pad.x * 100.0).to_i32() }))
+                if pressed & aion.input.Pad.SOUTH != 0 { commands.push(.Jump) }
+                if pressed & aion.input.Pad.START != 0 {
+                    m.pause = true
+                    return .Stop
+                }
+            }
+            .Disconnected { slot } if slot == 0 => commands.push(.Roll(0))
+            _ => {}
+        }
+        .Continue
+    }
+
+    fn clear(mut m: Self) {
+        m.ready = false
+        m.pause = false
+    }
+}
+
+impl aion.player.Bindings for Keys {
+    fn shortcut(mut m: Self) -> Option<aion.player.Shortcut> {
+        if std.mem.take(mut m.pause) { .Some(.Pause) } else { .None }
+    }
+}
+```
+
+For more players keep `ready` and `held` separately for each slot.
+
 - The player reads controllers only while its window has the focus and its scene is live. Linux sends the events of a controller to every program that has it open, whichever window is in front, so the player neither reads them nor wakes for them while another window has the focus.
 - When the focus returns, and after each pause, resume, scene change or lost device, the player gives each controller once as `Connected` with its present state. Presses from before are never played.
 - A turn that sleeps wakes for a controller that has the focus. On Linux the window waits for its file descriptor beside the display's, and on macOS the main run loop wakes.
@@ -422,7 +520,7 @@ A window has the focus when the system says that keys go to it: `wl_keyboard.ent
 
 The player goes on without a controller it cannot read. It prints the reason on standard error after its first look at the controllers, and once more when it ends if the reason is another one by then. A controller plugged in later is unreadable for a moment, until the system has set its permissions, so the player does not report that at once.
 
-### The interface
+## The interface
 
 A game chooses [`aion.ui`](Ui.md) with one line in its package, `Dep { name: "aion.ui" }`. `aionios build` then puts [aion.player.ui](../pkg/player-ui/spoken.blood) around the player, with the letters and the [marks](Marks.md) it needs. Without the line [the program holds none of it](#a-game-without-the-interface).
 
@@ -444,7 +542,7 @@ Each function of `Screen` has a default. A game that writes no `Screen` shows th
 
 - **A button is a command.** What it orders joins the tick of its time, in order with the keys and controllers. A take holds it and plays it again. An order given while play is paused ends the pause and joins the next tick.
 - **What only the screen shows stays out.** An open window, a switch such as `mut p.shake`, the focus and a pause leave no byte in a take. Two runs with the same commands give the same take, whatever menus the player opened.
-- **The rest reaches the game as before**, in order of time: keys, repeated keys, pointers, text and controllers. While a window is open, the game hears a release for all that it held and nothing more. The keys of [the roles](#native-programs) work there too.
+- **The rest reaches the game as before**, in order of time: keys, repeated keys, pointers, text and controllers. While a window is open, the game hears a release for all that it held and nothing more. The keys of [the roles](#keys-and-shortcuts) work there too.
 
 The player says some things itself, below the words of the game in the code and over them in the picture:
 
@@ -467,10 +565,10 @@ A still or movie shows the words of the game and none of the player's. Its inter
 
 A game that does not list `aion.ui` plays as before, and the player writes no word into the picture. [`Viewport`](Look.md#words-of-the-games-own) says what there is to say, and the game may draw it.
 
-- The keys of [the roles](#native-programs) work. `Pause` stops play and the same key goes on, `Help` stops it so that the game can show its keys, and a window or tab that loses the focus stops it too.
+- The keys of [the roles](#keys-and-shortcuts) work. `Pause` stops play and the same key goes on, `Help` stops it so that the game can show its keys, and a window or tab that loses the focus stops it too.
 - The page keeps the buttons above the picture, see [the page](WebPlayer.md#input).
 - A development build names itself on the page and in the title of its window, not in the picture.
 
-### Sound
+## Sound
 
 [Sound](Audio.md) says how a game plays files and tones, what the device does on each system and how long a press takes to be heard. The player opens the device while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.

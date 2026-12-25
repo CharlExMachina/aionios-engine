@@ -2,7 +2,7 @@
 
 [aion.input](../pkg/input/pad.blood) turns device events into ordered, stamped input for a host. It reads no window, device or clock, so the compiler keeps all three out of it. Controllers have a package of their own, [aion.gamepad](../pkg/gamepad/controllers.blood), which reads them on macOS and on Linux through the same calls. [aion.mac](Metal.md#window) supplies keyboard and mouse input as timed [window events](Present.md#window-and-input-events) with physical `Key` codes, which tell left from right modifier keys. Bind keys to `Key`, not to a platform code. Its names are the browser's `KeyboardEvent.code` strings, so one binding table serves native and web players.
 
-A game that uses [aion.session](Session.md) gets this contract from its host. Read on if you write a host.
+To bind [keys](Player.md#keys-and-shortcuts) or [a controller](Player.md#controllers) in a game, use the player. It sends the stick and the button mask to your mapper. Read on if you write a host.
 
 ## Adapter contract
 
@@ -15,7 +15,7 @@ A game that uses [aion.session](Session.md) gets this contract from its host. Re
 
 ## Gamepads
 
-`Pad` holds the primary stick, with right and down positive, and a button mask in the standard layout. A standard web mapping passes its first sixteen pressed bits directly. The mask has a bit for the four face buttons, the shoulders `L1` and `R1`, the triggers `L2` and `R2`, `SELECT`, `START`, the stick clicks `L3` and `R3`, and the direction pad. A trigger is a button here, pressed or not. There is no field for the right stick or for how far a trigger is pulled. `Pad.new` rounds each axis to ±32767 and reads a broken value as rest.
+`Pad` holds the primary stick, with right and down positive, and a button mask in the standard layout. A standard web mapping passes its first sixteen pressed bits directly. Use `aion.input.Pad.SOUTH` for the bottom face button. The other face buttons are `EAST`, `WEST` and `NORTH`. The mask also has a bit for the shoulders `L1` and `R1`, the triggers `L2` and `R2`, `SELECT`, `START`, the stick clicks `L3` and `R3`, and the direction pad (`UP`, `DOWN`, `LEFT`, `RIGHT`). A trigger is a button here, pressed or not. There is no field for the right stick or for how far a trigger is pulled. `Pad.new` rounds each axis to ±32767 and reads a broken value as rest.
 
 `PadEvent` reports one change on a stable slot:
 
@@ -39,7 +39,7 @@ A controller keeps its slot while it stays connected, in any list order. A remov
 
 `Controllers.wakes()` gives a file descriptor that has news when a controller has, for a host that sleeps in a wait of its own. It is `.None` on macOS, where the main run loop wakes by itself. `Controllers.trouble()` says why a controller that is there cannot be used, or why none can. It is `.None` when all is well, and also when no controller is connected.
 
-A program that uses [the player](Player.md#controllers) calls none of this.
+The [player](Player.md#controllers) polls for you.
 
 ### Game Controller on macOS
 
