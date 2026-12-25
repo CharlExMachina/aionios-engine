@@ -36,10 +36,10 @@ fn OpusPackets.bridge(mut d: OpusPackets, bytes: [u8], frames: OpusFrame, mut ex
 
 fn OpusPackets.frame(mut d: OpusPackets, bytes: [u8], f: OpusFrame, mut left: [f32], mut right: [f32]) -> u32 fails { Unreadable } {
     if bytes.len <= 1 {
-        d.silk = Silk {}
-        d.celt = Celt {}
-        d.previous = .None
-        d.redundant = false
+        if d.previous is .Some(coding) && coding == f.coding {
+            if !(coding is .Celt) { d.silk.pause(f, d.channels, mut left, mut right) }
+            if !(coding is .Silk) { d.celt.pause(f, d.channels, mut left, mut right) }
+        }
         return 0
     }
     let e = Entropy.new(bytes)
@@ -115,8 +115,7 @@ fn bounded(x: [f32]) -> bool {
 fn given(mut pcm: [f32], gain: f32, mut out: Vec<f32>) fails { Unreadable } {
     scale_band(mut pcm, gain)
     if !bounded(pcm) { fail unreadable("an Opus sample is outside the mixer's range") }
-    out.items.reserve(pcm.len)
-    out.items.copy_from_slice(out.len(), pcm, 0, pcm.len)
+    append(mut out, pcm)
 }
 
 fn joined(mut pcm: [f32], extra: [f32], samples: u64, before: bool) {
@@ -135,11 +134,14 @@ pub fn OpusPackets.decode(mut d: OpusPackets, bytes: [u8], mut out: Packet) -> u
     d.unpack(bytes, f, 1.0, 0, f.frame.samples * f.count, mut out)?
 }
 
+const SETTLE: u64 = 48_000
+
 struct OpusState {
     cursor: Ogg
     decoded: u64 = 0
     target: u64
     packets: OpusPackets
+    bytes: Vec<u8>
 }
 
 pub struct Opus {
@@ -147,23 +149,32 @@ pub struct Opus {
     state: Vec<OpusState>
 }
 
-pub fn Opus.open(file: [u8]) -> Opus fails { Unreadable } {
-    let stream = opus_stream(file)?
-    let packets = OpusPackets.new(stream.shape.channels.to_u64())?
-    let state = OpusState { cursor: stream.start, target: stream.skip, packets }
-    Opus { stream, state: [state] }
+pub fn Opus.open(file: [u8]) -> Opus fails { Unreadable } { Opus { stream: opus_stream(file)?, state: [] } }
+
+fn Opus.again(d: Opus) -> Opus { Opus { stream: d.stream, state: [] } }
+
+fn Opus.ready(mut d: Opus) {
+    if d.state.len() > 0 { return }
+    let packets = OpusPackets { channels: d.stream.shape.channels.to_u64() }
+    d.state.push(OpusState { cursor: d.stream.start, target: d.stream.skip, packets, bytes: Vec.with_capacity(d.stream.largest) })
 }
 
 fn OpusState.read(mut d: OpusState, stream: OpusStream, file: [u8], mut packet: Packet) -> bool fails { Unreadable } {
     let end = stream.skip + stream.shape.frames
     if d.target >= end { return false }
-    let bytes: Vec<u8> = []
+    let skipped = false
     while d.decoded < end {
-        d.cursor.packet(file, mut bytes, .Play)?
-        let f = opus_frames(bytes)?
-        let first = d.target.saturating_sub(d.decoded)
-        let _ = d.packets.unpack(bytes, f, stream.gain, first, end - d.decoded, mut packet)?
+        d.cursor.packet(file, mut d.bytes, .Play)?
+        let f = opus_frames(d.bytes)?
+        let begin = d.decoded
         d.decoded += f.count * f.frame.samples
+        if d.decoded + SETTLE <= d.target {
+            skipped = true
+            continue
+        }
+        if skipped { d.packets = OpusPackets { channels: d.packets.channels } }
+        skipped = false
+        let _ = d.packets.unpack(d.bytes, f, stream.gain, d.target.saturating_sub(begin), end - begin, mut packet)?
         if d.decoded > d.target { return true }
     }
     false
@@ -173,16 +184,18 @@ impl Decoder for Opus {
     fn shape(d: Self) -> Shape { d.stream.shape }
 
     fn next(mut d: Self, file: [u8], mut packet: Packet) -> bool fails { Unreadable } {
+        d.ready()
         d.state[0].read(d.stream, file, mut packet)?
     }
 
     fn seek(mut d: Self, _file: [u8], frame: u64) -> u64 fails { Unreadable } {
+        d.ready()
         let found = std.num.min(frame, d.stream.shape.frames)
         let target = d.stream.skip + found
         if target < d.state[0].decoded {
             d.state[0].decoded = 0
             d.state[0].cursor = d.stream.start
-            d.state[0].packets = OpusPackets.new(d.stream.shape.channels.to_u64())?
+            d.state[0].packets = OpusPackets { channels: d.stream.shape.channels.to_u64() }
         }
         d.state[0].target = target
         found

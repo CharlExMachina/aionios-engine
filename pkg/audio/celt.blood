@@ -4,6 +4,7 @@ struct Celt {
     energy: [[f32; 21]; 2] = [[0.0; 21]; 2]
     previous: [[f32; 21]; 2] = [[-28.0; 21]; 2]
     older: [[f32; 21]; 2] = [[-28.0; 21]; 2]
+    quiet: [[f32; 21]; 2] = [[0.0; 21]; 2]
     seed: u32 = 0
     filters: [Comb; 3] = [Comb {}; 3]
     sides: [Synthesis; 2] = [Synthesis {}, Synthesis {}]
@@ -83,6 +84,10 @@ fn Celt.bands(mut d: Celt, mut e: Entropy, mut a: Allocation, mut s: Spectrum) {
     d.fine(mut e, a, 1)
     d.fine(mut e, a, 2)
     if restore { d.restore(mut s, a, mut p) }
+    d.scaled(mut s, a)
+}
+
+fn Celt.scaled(d: Celt, mut s: Spectrum, a: Allocation) {
     for c in 0..a.channels {
         for i in a.start..a.end {
             let gain = aion.libm.exp2f((d.energy[c][i] + ENERGY_MEAN[i]).min(32.0))
@@ -91,10 +96,45 @@ fn Celt.bands(mut d: Celt, mut e: Entropy, mut a: Allocation, mut s: Spectrum) {
     }
 }
 
+fn celt_reach(frames: OpusFrame) -> (u64, u64) {
+    if frames.coding is .Hybrid { return (17, if frames.config < 14 { 19 } else { 21 }) }
+    (0, [13u64,17,19,21][(frames.config - 16) / 4])
+}
+
+fn Celt.pause(mut d: Celt, frames: OpusFrame, output: u64, mut left: [f32], mut right: [f32]) {
+    let (start, end) = celt_reach(frames)
+    let a = Allocation { start, end, lm: ilog(frames.samples / 120) - 1, channels: frames.channels, short: false }
+    let spec = Spectrum {}
+    let p = Pyramid { index: 0, spread: 0, intensity: 0, remaining: 0, seed: d.seed }
+    for c in 0..a.channels {
+        for i in start..end {
+            d.energy[c][i] = d.quiet[c][i].max(d.energy[c][i] - 1.5)
+            for j in EDGES[i] << a.lm..EDGES[i + 1] << a.lm { spec.x[c][j] = (p.random().to_i32() >> 20).to_f32() }
+            normalize_band(mut spec.x[c][(EDGES[i] << a.lm)..(EDGES[i + 1] << a.lm)], 1.0)
+        }
+    }
+    d.seed = p.seed
+    d.scaled(mut spec, a)
+    d.filters[2] = Comb {}
+    d.sound(mut spec, a, output, mut left[..frames.samples], mut right)
+}
+
+fn Celt.sound(mut d: Celt, mut s: Spectrum, a: Allocation, output: u64, mut left: [f32], mut right: [f32]) {
+    let n = left.len
+    if a.channels == 1 { d.energy[1] = d.energy[0] }
+    if a.channels == 2 && output == 1 {
+        for i in 0..n { s.x[0][i] = 0.5 * (s.x[0][i] + s.x[1][i]) }
+    }
+    let (wheel, blocks) = (Wheel {}, if a.short { 1u64 << a.lm } else { 1 })
+    d.sides[0].render(mut wheel, s.x[0], blocks, d.filters, mut left)
+    if output == 2 { d.sides[1].render(mut wheel, s.x[a.channels - 1], blocks, d.filters, mut right[..n]) }
+    d.filters[0] = if a.lm == 0 { d.filters[1] } else { d.filters[2] }
+    d.filters[1] = d.filters[2]
+}
+
 fn Celt.decode(mut d: Celt, mut e: Entropy, frames: OpusFrame, output: u64, mut left: [f32], mut right: [f32]) {
     let n = frames.samples
-    let start = if frames.coding is .Hybrid { 17u64 } else { 0 }
-    let end = if start == 17 { if frames.config < 14 { 19u64 } else { 21 } } else { [13u64,17,19,21][(frames.config - 16) / 4] }
+    let (start, end) = celt_reach(frames)
     let lm = ilog(n / 120) - 1
     let limit = 8 * e.size
     let silent = e.used() >= limit || (e.used() == 1 && e.flag(15))
@@ -103,17 +143,10 @@ fn Celt.decode(mut d: Celt, mut e: Entropy, frames: OpusFrame, output: u64, mut 
     let a = Allocation { start, end, lm, channels: frames.channels, short }
     let spec = Spectrum {}
     if silent { d.energy = [[-28.0; 21]; 2] } else { d.bands(mut e, mut a, mut spec) }
-    if a.channels == 1 { d.energy[1] = d.energy[0] }
-    if a.channels == 2 && output == 1 {
-        for i in 0..n { spec.x[0][i] = 0.5 * (spec.x[0][i] + spec.x[1][i]) }
-    }
-    let (wheel, blocks) = (Wheel {}, if short { 1u64 << lm } else { 1 })
-    d.sides[0].render(mut wheel, spec.x[0], blocks, d.filters, mut left[..n])
-    if output == 2 { d.sides[1].render(mut wheel, spec.x[a.channels - 1], blocks, d.filters, mut right[..n]) }
-    d.filters[0] = if lm == 0 { d.filters[1] } else { d.filters[2] }
-    d.filters[1] = d.filters[2]
+    d.sound(mut spec, a, output, mut left[..n], mut right)
     for c in 0u64..2 {
         for i in 0u64..21 {
+            d.quiet[c][i] = d.energy[c][i].min(d.quiet[c][i] + 0.001 * (1u64 << lm).to_f32())
             if i < start || i >= end {
                 d.energy[c][i] = 0.0
                 d.previous[c][i] = -28.0
