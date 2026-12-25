@@ -267,7 +267,7 @@ for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0])
 - With `shadow: true` they are cast in every picture in which their shadow can fall into the view, as far as 170 metres. [The two nearer maps](#shadows) leave out a form that is smaller than one of their cells. The map beyond 64 metres has cells of 41.5 cm and leaves out a form less than half as wide, so a small mover loses its shadow there.
 - Give the form the size at which it is drawn, and let the function only turn and move it. The world asks for the size of the form and does not know what the function makes of it. A form of 1 metre that the function shrinks to 12 cm is drawn into the third map too, and that costs time.
 - They keep their full shape far away, they hide nothing, and joints do not bend them.
-- [`Viewport.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
+- [`Frame.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
 - [A movie](#movies) blends the numbers of two ticks.
 
 ## A shader of your own
@@ -376,7 +376,7 @@ A lamp shines through walls until the game says one word to its stock, before th
 stock.lamp_shadows = true
 ```
 
-A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 1 KB of a compressed page and 3 KB of a Linux archive, because it holds what they share with the plain ones [only once](Shaders.md#how-a-build-gets-them).
+A game that does not say it pays nothing for it: no picture is made, no pass runs, the shaders that it uses hold no line of it, and [its page and its program](WebPlayer.md#what-a-page-leaves-out) hold neither the code nor the other shaders.
 
 Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun.
 
@@ -408,7 +408,7 @@ stock.tinted_light = true
 
 A red pane then lays red light on the floor, and a picture on the pane lies there as a picture. It works for the sun and for the lamps, with [shadows of lamps](#shadows-of-lamps) and without them. The colour is the one that the pane shows to an eye at the place of the light, so glass that light meets at a flat angle lets less of it through. Two panes behind one another take their share one after the other. Where the alpha of the picture is 0 the light passes whole.
 
-A game without the word, or without a form that is `glass`, compiles none of it and pays nothing while it runs. Its build carries the shaders and their code all the same, 15 KB of a page packed with Brotli. With the word, one picture of 64 MiB holds the colours, and the panes pass through a second one of 16 MiB on their way into it. The game makes both when the first glass comes near a light, and only the parts of the picture near glass read the colours. The world draws a part of them anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. Of the sun's maps it draws only the places where glass is or was. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
+A game without the word, or without a form that is `glass`, pays nothing for it, and [its page and its program](WebPlayer.md#what-a-page-leaves-out) hold none of it. With the word, one picture of 64 MiB holds the colours, and the panes pass through a second one of 16 MiB on their way into it. The game makes both when the first glass comes near a light, and only the parts of the picture near glass read the colours. The world draws a part of them anew when glass near that light comes, goes or moves, when the light does, and when the shadow map behind it changes. Of the sun's maps it draws only the places where glass is or was. So windows in walls cost only the look-up. Glass that is part of a figure or of a flock is drawn anew in every picture.
 
 | Light | Width of a cell |
 | --- | --- |
@@ -440,7 +440,7 @@ The world does not ask the card which other models are hidden, because little wo
 
 ## On a slow chip
 
-`World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
+`World.show` reads [`Frame.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
 
 - Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.
@@ -571,7 +571,7 @@ Lamps that stand close together cost more, because each point is lit by many of 
 
 On the M4 Max a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 82 MiB of the Radeon's memory as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
 
-A game without glass and lamp shadows does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB.
+A game without glass, figures, flocks, holes or lamp shadows does not pay for them while it plays, and [its page and its program hold none of their code](WebPlayer.md#the-words).
 
 ## How right it is
 

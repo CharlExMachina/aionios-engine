@@ -30,7 +30,7 @@ The entry provides one of two bundles. Each holds the libraries of the system an
 | `Production` | Shipped builds. Measurement layers do nothing |
 | `Development` | [Development builds](Build.md). Adds the probes, traces, GPU timing and readback |
 
-The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Shaders` with the translated words in shipped builds, or with the translator in development.
+The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Shaders` with [the packed words](Shaders.md#how-a-build-gets-them) in shipped builds, or with the translator in development.
 
 ## Scene window
 
@@ -79,7 +79,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 
 ## Looks
 
-[look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built.
+[look.blood](../pkg/vulkan/look.blood) draws the [look](Look.md) of a game. Its shaders are the game's Blood shaders, translated to SPIR-V when the game is built. A paint that is `idle`, because [the game never draws with it](WebPlayer.md#what-a-page-leaves-out), has none, and no pipeline either.
 
 | In the look | In Vulkan |
 | --- | --- |
