@@ -2,7 +2,9 @@ namespace aion.metal
 
 const BUILDS: u64 = 1 << 29
 priv const FAST: u64 = 16
+priv const FOLLOWS: u64 = 1
 priv const FLOAT3: u64 = 30
+pub const SKIN: u64 = 12
 priv const INDIRECT: u64 = 3
 priv const ROOM: u64 = 256
 pub const STAND_WORDS: u64 = 18
@@ -21,6 +23,18 @@ linear struct Making {
     room: u64
     told: Store
     loose: Option<aion.objc.Ref<MTLAccelerationStructure>>
+}
+
+pub linear struct Limb {
+    priv raw: aion.objc.Ref<MTLAccelerationStructure>
+    priv plan: aion.objc.Retained<Descriptor>
+    priv form: aion.objc.Retained<Descriptor>
+    priv corners: u64
+    priv build: u64
+    priv refit: u64
+    priv built: std.sync.Atomic<u64>
+    priv door: Door
+    priv owner: u64
 }
 
 pub linear struct Crowd {
@@ -50,9 +64,10 @@ pub struct Triangles {
     priv corners: Reach
     priv stride: u64
     priv part: Part
-    priv skins: Reach
-    priv skin: u64
+    priv skins: Option<Reach>
 }
+
+pub struct Shaping { priv raw: aion.objc.Ref<MTL4ComputeCommandEncoder>, priv owner: u64, priv now: u64 }
 
 pub fn Gpu.traces(gpu: Gpu) -> bool needs { Live } { Mtl.traces(gpu.device.borrow()) }
 
@@ -61,22 +76,21 @@ pub fn Indices.part(indices: Indices, first: u64, count: u64) -> Part requires (
     Part { reach: Reach { address: indices.address + first * 3 * wide, bytes: count * 3 * wide }, kind, count, vertices: indices.vertices.to_u64() }
 }
 
-pub fn Buffer.triangles<T, S>(corners: Buffer<T>, first: u64, part: Part, skins: Buffer<S>, at: u64, skin: u64) -> Triangles {
+pub fn Buffer.triangles<T>(corners: Buffer<T>, first: u64, part: Part) -> Triangles {
     let stride = std.mem.size_of<T>()
-    Triangles {
-        corners: Reach { address: corners.now.address + first * stride, bytes: part.vertices * stride }
-        stride
-        part
-        skins: Reach { address: skins.now.address + at * skin, bytes: part.count * skin }
-        skin
-    }
+    Triangles { corners: corners.reach(first, part.vertices * stride), stride, part, skins: .None }
 }
 
-pub fn Gpu.solid(gpu: Gpu, triangles: Triangles, is_whole: bool) -> Solid needs { Live } fails { Error } {
-    let plan = Mtl.new_descriptor(Mtl.solid_class())
-    errdefer plan.release()
-    let form = Mtl.new_descriptor(Mtl.triangles_class())
-    defer form.release()
+fn Buffer.reach<T>(buffer: Buffer<T>, first: u64, bytes: u64) -> Reach { Reach { address: buffer.now.address + first * std.mem.size_of<T>(), bytes } }
+
+pub fn Buffer.name<T>(buffer: Buffer<T>, first: u64 = 0) -> [u32; 2] { words(buffer.reach(first, 0).address) }
+
+pub fn Indices.name(indices: Indices) -> [u32; 2] { words(indices.address) }
+
+pub fn Triangles.wear<T>(t: Triangles, skins: Buffer<T>) -> Triangles { Triangles { skins: .Some(Reach { address: skins.now.address, bytes: skins.bytes() }), ..t } }
+
+fn Triangles.planned(triangles: Triangles, usage: u64) -> (aion.objc.Retained<Descriptor>, aion.objc.Retained<Descriptor>) needs { Live } {
+    let (plan, form) = (Mtl.new_descriptor(Mtl.solid_class()), Mtl.new_descriptor(Mtl.triangles_class()))
     let f = form.borrow()
     Mtl.set_corners(f, triangles.corners)
     Mtl.set_corner_format(f, FLOAT3)
@@ -84,15 +98,24 @@ pub fn Gpu.solid(gpu: Gpu, triangles: Triangles, is_whole: bool) -> Solid needs 
     Mtl.set_corner_indices(f, triangles.part.reach)
     Mtl.set_corner_index(f, triangles.part.kind)
     Mtl.set_triangle_count(f, triangles.part.count)
-    Mtl.set_whole(f, is_whole)
-    Mtl.set_skins(f, triangles.skins)
-    Mtl.set_skin_stride(f, triangles.skin)
-    Mtl.set_skin_size(f, triangles.skin)
+    Mtl.set_whole(f, triangles.skins.is_none())
+    if triangles.skins is .Some(skins) {
+        Mtl.set_skins(f, skins)
+        Mtl.set_skin_stride(f, SKIN)
+        Mtl.set_skin_size(f, SKIN)
+    }
     let all = Mtl.new_array(Mtl.array_class())
     defer all.release()
     Mtl.add_object(all.borrow(), f.any())
     Mtl.set_triangles(plan.borrow(), all.borrow())
-    Mtl.set_ray_usage(plan.borrow(), FAST)
+    Mtl.set_ray_usage(plan.borrow(), usage)
+    (plan, form)
+}
+
+pub fn Gpu.solid(gpu: Gpu, triangles: Triangles) -> Solid needs { Live } fails { Error } {
+    let (plan, form) = triangles.planned(FAST)
+    form.release()
+    errdefer plan.release()
     let rooms = Mtl.rooms(gpu.device.borrow(), plan.borrow())
     let raw = gpu.room(rooms.held)?
     errdefer gpu.home.tenants.leave(raw)
@@ -102,6 +125,47 @@ pub fn Gpu.solid(gpu: Gpu, triangles: Triangles, is_whole: bool) -> Solid needs 
     let making: Vec<Making> = Vec.new_linear()
     making.push_linear(Making { plan, desk, room: rooms.build + ROOM, told, loose: .None })
     Solid { raw, making, door: gpu.home.tenants.another(), owner: gpu.id }
+}
+
+pub fn Gpu.limb(gpu: Gpu, triangles: Triangles) -> Limb needs { Live } fails { Error } {
+    let (plan, form) = triangles.planned(FOLLOWS)
+    errdefer form.release()
+    errdefer plan.release()
+    let rooms = Mtl.rooms(gpu.device.borrow(), plan.borrow())
+    let raw = gpu.room(rooms.held)?
+    errdefer gpu.home.tenants.leave(raw)
+    Limb { raw, plan, form, corners: triangles.corners.bytes, build: rooms.build, refit: rooms.refit, built: std.sync.Atomic.new(0), door: gpu.home.tenants.another(), owner: gpu.id }
+}
+
+pub fn Limb.is_built(limb: Limb) -> bool { limb.built.load(.Relaxed) != 0 }
+
+pub fn Limb.rows(limb: Limb) -> u64 { ((if limb.is_built() { limb.refit } else { limb.build }) + ROOM) / ROOM * (ROOM / 16) }
+
+pub fn Encoder.shape(mut encoder: Encoder, body: (Shaping) -> () fails E) needs { Live } fails { E, Error } {
+    let owner = encoder.owner
+    let now = encoder.order.now + 1
+    encoder.building() { raw => body(Shaping { raw, owner, now })? }?
+}
+
+pub fn Shaping.bend<T>(shaping: Shaping, limb: Limb, corners: Buffer<T>, first: u64, desk: Buffer<Row>, at: u64) needs { Live } fails { Error } {
+    owned(shaping.owner, limb.owner)?
+    owned(shaping.owner, corners.owner)?
+    owned(shaping.owner, desk.owner)?
+    let _ = corners.marks.reads(shaping.now)
+    let _ = desk.marks.reads(shaping.now)
+    let room = Reach { address: desk.now.address + at * 16, bytes: limb.rows() * 16 }
+    Mtl.set_corners(limb.form.borrow(), corners.reach(first, limb.corners))
+    if limb.built.swap(1, .Relaxed) == 0 { Mtl.build(shaping.raw, limb.raw, limb.plan.borrow(), room) } else { Mtl.refit(shaping.raw, limb.raw, limb.plan.borrow(), .None, room) }
+}
+
+pub fn Limb.name(limb: Limb) -> [u32; 2] needs { Live } { named(limb.raw) }
+
+pub fn Limb.release(move limb: Limb) needs { Live } {
+    let Limb { raw, plan, form, door, .. } = limb
+    plan.release()
+    form.release()
+    door.leave(raw)
+    door.close()
 }
 
 fn Gpu.room(gpu: Gpu, bytes: u64) -> aion.objc.Ref<MTLAccelerationStructure> needs { Live } fails { Error } {
@@ -148,7 +212,7 @@ fn Making.leave(move making: Making, door: Door) needs { Live } {
     if loose is .Some(raw) { door.leave(raw) }
 }
 
-fn Encoder.building(mut encoder: Encoder, body: (aion.objc.Ref<MTL4ComputeCommandEncoder>) -> ()) needs { Live } fails { Error } {
+fn Encoder.building(mut encoder: Encoder, body: (aion.objc.Ref<MTL4ComputeCommandEncoder>) -> () fails E) needs { Live } fails { E, Error } {
     let raw = aion.objc.pooled() {
         let .Some(raw) = Mtl.compute_encoder(encoder.recorder.commands) else { fail Error { text: "Metal refused a pass that builds" } }
         let _ = Mtl.retain(raw.any())
@@ -157,7 +221,7 @@ fn Encoder.building(mut encoder: Encoder, body: (aion.objc.Ref<MTL4ComputeComman
     defer Mtl.release(raw.any())
     encoder.order.advance()
     Mtl.compute_after(raw, DISPATCH + BUILDS, BUILDS, DEVICE)
-    body(raw)
+    body(raw)?
     Mtl.compute_before(raw, BUILDS, DISPATCH + BUILDS, DEVICE)
     Mtl.end_compute(raw)
 }
@@ -170,10 +234,11 @@ pub fn Solid.release(move solid: Solid) needs { Live } {
     door.close()
 }
 
-pub fn Solid.name(solid: Solid) -> [u32; 2] needs { Live } {
-    let raw = Mtl.solid_id(solid.raw).raw
-    [(raw & 0xffffffff).to_u32(), (raw >> 32).to_u32()]
-}
+pub fn Solid.name(solid: Solid) -> [u32; 2] needs { Live } { named(solid.raw) }
+
+fn named(solid: aion.objc.Ref<MTLAccelerationStructure>) -> [u32; 2] needs { Live } { words(Mtl.solid_id(solid).raw) }
+
+fn words(raw: u64) -> [u32; 2] { [(raw & 0xffffffff).to_u32(), (raw >> 32).to_u32()] }
 
 pub fn Gpu.crowd(mut gpu: Gpu, most: u64) -> Crowd needs { Live } fails { Error } {
     let wide = STAND_WORDS * 4
