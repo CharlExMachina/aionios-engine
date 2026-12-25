@@ -55,7 +55,11 @@ The number after the ray says which faces count: 0 for all, 1 for those whose fr
 | `stand` | Which stand of the yard. `Wood.found` gives its place in the list of stands |
 | `u`, `v` | Where on the triangle. `shares` turns them into one share for each corner of the mesh's own triangle |
 
+To go on behind a surface, ask again with the same ray and a least distance just above `far`. To follow a bounce, start at the hit and lift the start a little off the surface along `normal`.
+
 `Wood.found` names the stand, the piece of its tree and the triangle of that piece, counted as in `indices`. From there a caller reads whatever it keeps for a triangle, such as a colour or how much sound the material swallows.
+
+The trees and the answers have the same bits on every processor, because they are made of sums, products, quotients and square roots alone. So a replay hears the same echoes. A graphics chip may round the last bits of a distance its own way.
 
 ## What it costs
 
@@ -79,6 +83,6 @@ A node takes four rows. The first three hold the lower and upper bounds of its f
 
 A block takes two rows. It holds two triangles that share an edge, or one alone. Each of its four corners has 21 bits for each axis on the grid of the tree, so a tree 30 metres wide places a corner to 0.015 mm. Two neighbours store the same numbers for a shared corner, so no ray slips between them. The last four bits say how the two triangles were turned.
 
-The yard begins with one row that says how the world becomes its grid. The nodes over the stands follow, then the stands. A stand takes four rows: three that turn a place in the world into one on the grid of its tree, and one that names the first node, the stand and whether it is open.
+The yard begins with four rows that say how the world becomes its grid and where the walk starts. With a single stand that is the stand itself. The nodes over the stands follow, then the stands. A stand takes four rows: three that turn a place in the world into one on the grid of its tree, and one that names the first node, the stand and whether it is open.
 
 The walk keeps up to 96 children for later. The builder never makes a tree or a yard that needs more, whatever the shape of the forms.
