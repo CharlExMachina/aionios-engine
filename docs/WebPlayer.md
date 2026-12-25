@@ -145,7 +145,7 @@ It works as the picture quality does, except that a choice that draws the same p
 
 ## Upscaling
 
-The settings window of a game whose code names `upscale` has `Upscaling` below that: Automatic, Off, Ultra 77 %, Quality 67 % and Performance 50 %. Automatic is [what the game asks for](Game.md#upscaling), at every picture quality. It works, is kept and steps down as the choice above it does, and it smooths the edges in its place. The share counts from the pixels that [the picture quality](#fewer-effects-on-a-slow-chip) allows.
+The settings window of a game whose code names `upscale` has `Upscaling` below that: Automatic, Off, Ultra 77 % and Quality 67 %. Automatic is [what the game asks for](Game.md#upscaling), at every picture quality. It works, is kept and steps down as the choice above it does, and it smooths the edges in its place. The share counts from the pixels that [the picture quality](#fewer-effects-on-a-slow-chip) allows.
 
 WebGPU's samplers cannot be told to read the finer copies of a picture. So [works.blood](../pkg/web/works.blood) gives the shaders that draw the world one function more, which reads with `textureSampleBias`. It does that only while a picture is upscaled.
 

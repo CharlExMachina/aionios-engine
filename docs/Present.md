@@ -108,11 +108,11 @@ A game writes nothing for it, and [the report](#capability-reports) names the ch
 
 ## Upscaling
 
-F5 steps through [upscaling](Game.md#upscaling) in a native window: Automatic, Off, Ultra with 77 % of the rows, Quality with 67 % and Performance with 50 %. Automatic is what the game asks for, which is Off without a word from it. The page has the same choice in [its settings](WebPlayer.md#upscaling). In a scene that cannot be drawn with fewer pixels, and in a game that says `wish(.Upscale, .Off)`, F5 is an ordinary key.
+F5 steps through [upscaling](Game.md#upscaling) in a native window: Automatic, Off, Ultra with 77 % of the rows and Quality with 67 %. Automatic is what the game asks for, which is Off without a word from it. The page has the same choice in [its settings](WebPlayer.md#upscaling). In a scene that cannot be drawn with fewer pixels, and in a game that says `wish(.Upscale, .Off)`, F5 is an ordinary key.
 
 It works as [the choice of antialiasing](#antialiasing) does: at once, with a notice, and kept for each game in the file `upscale`. `Windows.upscale` takes the choice and `Smoothing.upscaling` says what is drawn. While it is on it smooths the edges, so F7 changes nothing and the notice says so.
 
-When the graphics memory has no room for it, the player steps down to the next smaller share. If 50 % find no room either, it goes back to a whole picture and from there down the ways to smooth edges.
+When the graphics memory has no room for it, the player steps down from 77 to 67 %. If that finds no room either, it goes back to a whole picture and from there down the ways to smooth edges.
 
 ## Capability reports
 

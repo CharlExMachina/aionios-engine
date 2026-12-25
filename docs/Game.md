@@ -208,7 +208,6 @@ fn options() -> aion.game.Options { aion.game.Options.new().upscale(.Quality) }
 | `.Off` | All | All |
 | `.Ultra` | 77 % | 59 % |
 | `.Quality` | 67 % | 44 % |
-| `.Performance` | 50 % | 25 % |
 
 It smooths the edges too, so nothing else has to be chosen: while it is on, `edges` waits. Words, marks and [the interface](Ui.md) are drawn at the full size and stay sharp. The pictures on models are read as finely as at the full size.
 
