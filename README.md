@@ -61,7 +61,7 @@ A game depends on the packages it uses and on nothing else. A 2D game can use si
 | [aion.metal and aion.mac](docs/Metal.md) | The AppKit window and the Metal renderer on macOS, in HDR and SDR |
 | [aion.vulkan](docs/Vulkan.md) | The Wayland window and the Vulkan renderer on Linux |
 | [aion.start](docs/Player.md#the-starter-on-linux) | The small program that a Linux game ships in front of itself. It says which library is missing and what to install, and tells how the game ended |
-| [aion.web](docs/WebPlayer.md) | The browser player for WebGPU and WebGL. |
+| [aion.web](docs/WebPlayer.md) | The browser player. It draws with WebGPU |
 | [aion.wasm](docs/Wasm.md) | The one boundary between a browser build and the page |
 | [aion.shade](docs/Shaders.md) | Shaders written in Blood and translated for each GPU |
 | [aion.glyphs](docs/Glyphs.md) | Text shaping and glyph pictures |
