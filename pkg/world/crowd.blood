@@ -18,6 +18,13 @@ struct Handful {
     seen: u32
 }
 
+@derive(Copy)
+struct Cut {
+    version: u64
+    start: u64
+    far: f32
+}
+
 struct Crowd {
     x: Vec<f32>
     y: Vec<f32>
@@ -29,7 +36,7 @@ struct Crowd {
     slot: Vec<u32>
     herds: Herds
     picks: [Vec<Handful>; 5]
-    far: [f32; 5]
+    cuts: Vec<Cut>
     loose: Vec<u32>
     strays: Vec<aion.scene.Span>
 }
@@ -59,7 +66,7 @@ fn Crowd.new(count: u64, runs: u64) -> Crowd {
         slot: Vec.filled(room, 0)
         herds: Herds { x: Vec.filled(herds, 0.0), y: Vec.filled(herds, 0.0), z: Vec.filled(herds, 0.0), size: Vec.filled(herds, 0.0), low: Vec.filled(herds, UNKNOWN), seen: Vec.filled(herds, 0), turn: Vec.filled(herds, NEVER), moved: Vec.with_capacity(herds) }
         picks: [Vec.with_capacity(herds), Vec.with_capacity(herds), Vec.with_capacity(herds), Vec.with_capacity(herds), Vec.with_capacity(herds)]
-        far: [0.0; 5]
+        cuts: []
         loose: []
         strays: []
     }
@@ -214,7 +221,7 @@ fn Crowd.moving<T: Copy>(c: Crowd, own: [T], strays: aion.scene.Span, level: Lev
     pick
 }
 
-fn Crowd.piled(mut c: Crowd, version: u64, widest: f32, sight: Sight) -> bool {
+fn Crowd.spread(c: Crowd, version: u64, widest: f32, sight: Sight) -> (f32, f32) {
     let (from, share, deeps): (f32, f32, f32) = (dot(sight.eye, sight.ahead), 0.0, 0.0)
     for each in c.picks[version] {
         let deep = c.herds.along(each.at.to_u64() / WIDE, sight.ahead) - from
@@ -222,23 +229,44 @@ fn Crowd.piled(mut c: Crowd, version: u64, widest: f32, sight: Sight) -> bool {
         share += reach * reach
         deeps += reach * reach * deep
     }
-    c.far[version] = deeps / share.max(std.f32.MIN_POSITIVE) + widest
-    share > sight.piled && c.picks[version].len() > 1
+    (share, deeps / share.max(std.f32.MIN_POSITIVE) + widest)
 }
 
-fn Crowd.before<T: Copy>(mut c: Crowd, own: [T], run: Run, piece: aion.scene.Piece, mut sight: Sight, mut queue: Queue, mut ends: [u64; 5], mut room: [T], turning: Option<u32>, mut traced: Vec<Traced>) -> aion.scene.Pick {
+fn Crowd.cut<T: Copy>(mut c: Crowd, own: [T], version: u64, widest: f32, alone: bool, sight: Sight, mut queue: Queue, mut room: [T], mut pick: aion.scene.Pick) {
+    let (from, last) = (dot(sight.eye, sight.ahead), std.f32.NEG_INFINITY)
+    for i in 0..c.picks[version].len() {
+        let each = c.picks[version][i]
+        if alone {
+            queue.join(each.at, each.seen, c.balls(each.at.to_u64(), sight.eye).off(sight.ahead))
+        } else { queue.push(i.to_u32(), c.herds.along(each.at.to_u64() / WIDE, sight.ahead) - from) }
+    }
+    queue.line_up()
+    for i in queue.order {
+        let each = if alone { Handful { at: i, seen: 1 } } else { c.picks[version][i.to_u64()] }
+        let far = if alone { sight.far(c.ball(i.to_u64())) } else { c.herds.along(each.at.to_u64() / WIDE, sight.ahead) - from + widest }
+        if far > last {
+            c.cuts.push(Cut { version, start: pick.count, far })
+            last = far * 2.0
+        }
+        c.pick(own, each.at.to_u64(), each.seen, mut room, mut pick)
+    }
+}
+
+fn Crowd.before<T: Copy>(mut c: Crowd, own: [T], run: Run, piece: aion.scene.Piece, mut sight: Sight, mut queue: Queue, mut room: [T], turning: Option<u32>, mut traced: Vec<Traced>) -> aion.scene.Pick {
     c.sift(run, piece, mut sight)
+    c.cuts.clear()
     let pick = aion.scene.Pick {}
     for k in 0..piece.versions.to_u64() {
+        if c.picks[k].is_empty() { continue }
         if turning is .Some(turn) { c.moved_at(run, piece.meshes[k], k, turn, mut traced) }
-        if sight.near_first && c.piled(k, run.widest, sight) {
-            let from = dot(sight.eye, sight.ahead)
-            for i in 0..c.picks[k].len() { queue.push(i.to_u32(), c.herds.along(c.picks[k][i].at.to_u64() / WIDE, sight.ahead) - from) }
-            queue.line_up()
-            for i in queue.order { c.pick(own, c.picks[k][i.to_u64()].at.to_u64(), c.picks[k][i.to_u64()].seen, mut room, mut pick) }
-        } else { for each in c.picks[k] { c.pick(own, each.at.to_u64(), each.seen, mut room, mut pick) } }
+        let (share, far) = if sight.near_first { c.spread(k, run.widest, sight) } else { (0.0f32, 0.0f32) }
+        if share > sight.piled {
+            c.cut(own, k, run.widest, share > sight.large * c.picks[k].len().to_f32(), sight, mut queue, mut room, mut pick)
+        } else {
+            c.cuts.push(Cut { version: k, start: pick.count, far })
+            for each in c.picks[k] { c.pick(own, each.at.to_u64(), each.seen, mut room, mut pick) }
+        }
         c.picks[k].clear()
-        ends[k] = pick.count
     }
     pick
 }
@@ -254,11 +282,14 @@ fn Crowd.moved_at(c: Crowd, run: Run, mesh: u32, version: u64, turn: u32, mut tr
     }
 }
 
-fn Crowd.nearest_first<T: Copy>(mut c: Crowd, own: [T], run: Run, piece: aion.scene.Piece, mut sight: Sight, mut queue: Queue, mut ends: [u64; 5], mut room: [T], turning: Option<u32>, mut traced: Vec<Traced>) -> aion.scene.Pick {
+fn Crowd.nearest_first<T: Copy>(mut c: Crowd, own: [T], run: Run, piece: aion.scene.Piece, mut sight: Sight, mut queue: Queue, mut room: [T], turning: Option<u32>, mut traced: Vec<Traced>) -> aion.scene.Pick {
     c.sift(run, piece, mut sight)
+    c.cuts.clear()
     let pick = aion.scene.Pick {}
     for k in 0..piece.versions.to_u64() {
+        if c.picks[k].is_empty() { continue }
         if turning is .Some(turn) { c.moved_at(run, piece.meshes[k], k, turn, mut traced) }
+        c.cuts.push(Cut { version: k, start: pick.count, far: 0.0 })
         for each in c.picks[k] { queue.join(each.at, each.seen, c.balls(each.at.to_u64(), sight.eye).off(sight.ahead)) }
         c.picks[k].clear()
         queue.line_up()
@@ -266,7 +297,6 @@ fn Crowd.nearest_first<T: Copy>(mut c: Crowd, own: [T], run: Run, piece: aion.sc
             room[pick.count] = own[c.of[one.to_u64()].to_u64()]
             pick.count += 1
         }
-        ends[k] = pick.count
     }
     pick
 }
