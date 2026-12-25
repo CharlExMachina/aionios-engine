@@ -15,7 +15,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point), and one with `clamps` keeps [what reaches out of a shadow map](#a-shadow-map-that-clamps) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
@@ -208,6 +208,14 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - A pass that a game sometimes [empties](#a-pass-that-keeps-its-picture) does not paint every point then, so it goes without the word.
 
 [aion.world](World.md) says it for its scene, whose sky covers what no model does, and for every pass that is one sheet. With four samples at 3840 by 2160 a Radeon RX 7900 XTX draws its harbour town in 1.46 ms, and in 1.55 ms without the word. Without samples it also makes up for [a picture that stays uncompressed](Vulkan.md#looks).
+
+## A shadow map that clamps
+
+`clamps: true` on a pass into a `Relief` is for light that comes from one direction, like that of the sun. What lies nearer to the light than depth 1 is then drawn at depth 1 and still casts its shadow. Without the word the card cuts it off. A shader that limits the depth of each corner is no way around that: the two triangles of a floor 300 metres wide have all their corners outside a map of 48 metres, so the limited corners put its middle at a wrong depth.
+
+A map that a lamp casts around itself goes without the word. What lies between the lamp and the first depth of its map, such as its own glass, would otherwise cast over everything.
+
+A browser without `depth-clip-control` limits the corners all the same and says so as [`WideCasters`](World.md#shadows).
 
 ## A picture with a past
 

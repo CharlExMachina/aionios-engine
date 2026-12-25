@@ -330,7 +330,7 @@ A smaller block goes back to the heap, and one small block that lives on keeps e
 
 ### How a scene loads
 
-Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shader of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
+Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shaders of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
 
 A picture is a PNG, a JPEG or a WebP file, or plain pixels that the game painted, as `aion.scene.Texture.Plain`: rows from the top left, four bytes a pixel for red, green, blue and opacity. Do not pack such pixels into a file. The player would only unpack it again, and [the page](WebPlayer.md#a-page) would carry the packer.
 
