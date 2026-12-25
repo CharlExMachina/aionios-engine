@@ -105,7 +105,7 @@ screen(mut ui)
 ui.finish(mut frame.ink)
 ```
 
-`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. The program sets `Assets.ink` once.
+`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(input, at_us)` hands over input as it comes. A renderer draws marks when the program holds the shaders of [`aion.shaders.ink`](../pkg/shaders/ink.blood).
 
 ## What it costs
 
