@@ -107,8 +107,9 @@ A graphics chip with little to do runs slower, so a light picture takes longer i
 
 A page built with `aionios build --web --dev` times each picture with the WebGPU feature `timestamp-query`. The last line of the settings window sums up sixty frames, for example `Graphics: 2.43 ms a frame, 4.58 ms at most, from 60 of the last 60 frames.` An agent reads the newest time, in nanoseconds, from `data-gpu` on the element `#game`. The commands above do not run a page.
 
-- The time covers every command of the frame, on a plain and on [a bright display](WebOutput.md). The browser's own work to put the page together is not in it. What another program or page draws meanwhile is.
-- There are no times for single passes. One stamp goes to the chip in front of the frame, in the same order, and one right after it.
+- The time runs from the start of the frame's first pass to the end of its last one, on a plain and on [a bright display](WebOutput.md). WebGPU times passes only, so two things in front of the first pass are not in it: the copies that bring the frame's numbers to the chip, and the smaller levels of an image that has just arrived. The browser's own work to put the page together is not in it either. What another program or page draws meanwhile is.
+- It is a stretch of time and not an amount of work. A graphics chip with little to do runs slower, so a light frame takes longer. On an M4 Max a frame of the marble in Chrome took 5 to 7 ms by itself and 1.5 ms with other work between the frames. More work can therefore even lower the number, so compare two pages only under the same load.
+- There are no times for single passes.
 - A time comes one or two frames later. At most eight frames wait for theirs, and those in between go untimed and are counted. A stamp that is not later than the one before gives no time. Chromium moves its stamps in steps of about 0.07 ms.
 - Without the feature the line gives the reason, and so does the game's [answer](Game.md#wishes-and-answers) for `GpuTimestamps`. Not every browser has it.
 
