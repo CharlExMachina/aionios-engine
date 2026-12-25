@@ -159,6 +159,19 @@ The real play loop on the real device of an M4 Pro, muted, with 45 presses at 60
 
 A machine with too much to do takes longer. Ten minutes at 60 ticks a second, beside whole compiler runs that wanted more than twice the 12 cores, gave 224,970 blocks and none was missed. Of 1,655 presses 95 % reached the device within 24.7 ms. The slowest took at least 25.8 ms and at most 71.9 ms. The measuring program loses its core there too, so it can only name two bounds. The end of the tick itself came up to 23.0 ms after the press, because the player got its turn late.
 
+The same loop on a Ryzen 9 7950X with Linux 7.3 and PipeWire 1.6.12, muted, with 64 loops, 4 blocks held and an output that leads nowhere. Quiet means three minutes in which only eight such players ran, and builds means ten minutes in which eleven of them ran beside whole compiler runs from an empty store:
+
+| | 60 ticks, quiet | 60 ticks, builds | 120 ticks, quiet | 120 ticks, builds |
+| --- | --- | --- | --- | --- |
+| Blocks | 67,481 | 224,989 | 67,478 | 224,992 |
+| Blocks missed | 0 | 0 | 0 | 0 |
+| Presses | 177 | 596 | 179 | 591 |
+| From the press to the device, middle | 13.2 ms | 13.9 ms | 10.0 ms | 10.1 ms |
+| From the press to the device, 95 % | 21.1 ms | 21.3 ms | 13.9 ms | 13.8 ms |
+| From the press to the device, most | 23.4 ms | 25.5 ms | 14.7 ms | 19.9 ms |
+
+The bar is 25 ms at 60 ticks a second, and it stands for a machine that is not overloaded. Beside builds the thread that runs the game waits for a core like every other, and no code for sound cures that. At 60 ticks 1 or 2 of about 600 presses came later than 25 ms there, and up to 6 in another ten minutes with twice as much of the machine busy. What the sound can do there is miss no block, and that is what [the turn of its thread](#the-device) is for.
+
 The press counts from the moment when the engine receives it. A keyboard, wireless headphones and the air add their own time.
 
 ## The device
@@ -176,6 +189,17 @@ The thread on Linux has to get a core every 2.7 ms. It asks the system for a tur
 | `.Ordinary` | What every thread has | Always |
 
 Core Audio and the browser call the mix themselves, so there `turn` is `.Asked`. The engine does not ask [RealtimeKit](https://github.com/heftig/rtkit), a service that gives a real-time priority over D-Bus.
+
+The same ten minutes beside builds, each way with 224,835 to 224,994 blocks. `.Ordinary` stands for a thread that asks for nothing:
+
+| | Missed with 4 blocks held | With 2 |
+| --- | --- | --- |
+| `.RealTime`, 60 ticks | 0 | 0 |
+| `.RealTime`, 120 ticks | 0 | 1 |
+| `.Short`, 60 ticks | 0 | 0 |
+| `.Ordinary`, 60 ticks | 8 | 92 |
+
+In the busier ten minutes, where another program gave the thread its turn, 60 ticks missed 0 and 1 with `.RealTime`, 5 and 45 with `.Short`, and 16 and 134 with `.Ordinary`.
 
 A thread in real time must not hold a core. It mixes one block and then waits until the device has room for the next. A device that takes 1,024 blocks without a single wait keeps no time, as ALSA's `null` does. The thread ends then, the player prints the reason, and play goes on without sound.
 
