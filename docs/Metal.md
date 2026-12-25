@@ -48,7 +48,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 `Buffer.read` copies bytes back. Reading a buffer that submitted work still uses is an error, and so is touching a buffer that a kernel may still write. Call `Gpu.wait` on that work first. `Buffer.is_idle` says whether the work is over, and never waits.
 
-`Gpu.scratch` makes a `Scratch<T>`, private memory that only vertex functions use. A pass that `Encoder.write` opens writes into it, and later passes read it there. It has no `write` and no `read`, so the program never touches it. It starts as zeros, and the GPU clears it ahead of the next submission. On an M4 Max the processor needs 12 ms to clear 256 MB.
+`Gpu.scratch` makes a `Scratch<T>`, private memory that only vertex functions use. A pass that `Encoder.write` opens writes into it, and later passes read it there. It has no `write` and no `read`, so the program never touches it. It starts as zeros. A render pass clears it ahead of the next submission. On an M4 Max the processor would need 12 ms for 256 MB, and a compute pass would make the driver take 170 MB of memory.
 
 `Gpu.answers` makes a buffer of zeros that vertex functions write and the program reads, for example the numbers of a draw that the GPU decides. The program may write or read it while no work uses it. Fragment functions and kernels cannot bind one.
 
