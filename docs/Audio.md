@@ -229,7 +229,7 @@ An encoder may leave out quiet frames, which then hold one byte or none. The dec
 
 [Opus](../pkg/audio/opus.blood) keeps the past samples and filters of each voice in 12 KB, and has room for a packet of 1,276 bytes. A packet that holds more than one frame may be larger, and the room grows once for it. Nothing else takes memory while a voice plays. A jump passes the packets up to one second before its place without unpacking them, and unpacks that second so that the filters settle. In 300 jumps music came out the same to the last bit and speech within 0.0015 of full scale. A place within a second of the head or of the last packet gives the samples of play from the beginning.
 
-The range coder and the SILK filters use integers. The CELT transform uses floats, a fixed order of operations and the engine's own maths. The decoder follows [RFC 6716](https://www.rfc-editor.org/rfc/rfc6716) and [RFC 8251](https://www.rfc-editor.org/rfc/rfc8251). The tables and algorithms come from Appendix A. Its [license](#opus-license) goes with a game that ships them.
+The range coder and the SILK filters use integers. The CELT transform uses floats, a fixed order of operations and the engine's own maths. The decoder follows [RFC 6716](https://www.rfc-editor.org/rfc/rfc6716) and [RFC 8251](https://www.rfc-editor.org/rfc/rfc8251). The tables and algorithms come from Appendix A. The packager puts its [licence](../pkg/audio/OPUS-LICENSE.txt) into every game with an Opus sound, as `OPUS-LICENSE.txt`.
 
 ## Many sounds
 
@@ -387,43 +387,3 @@ beats | target/audio_device 60 64 4 device music.flac
 ```
 
 `beats` stands for any program that writes one byte for each picture, and the letter `k` for a press. `60` is the rate of the ticks, `64` how many times the file plays at once, `4` how many blocks a Linux device holds ready, and `device` what the sounds are made for. With `headphones`, `stereo`, `5.1`, `7.1` or `7.1.4` in its place the sounds move around the listener, and the program prints which of them the device took.
-
-## Opus license
-
-```text
-Copyright 1994-2011 IETF Trust, Xiph.Org, Skype Limited, Octasic,
-                    Jean-Marc Valin, Timothy B. Terriberry,
-                    CSIRO, Gregory Maxwell, Mark Borgerding,
-                    Erik de Castro Lopo. All rights reserved.
-
-This file is extracted from RFC6716. Please see that RFC for additional
-information.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions
-are met:
-
-- Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-
-- Redistributions in binary form must reproduce the above copyright
-notice, this list of conditions and the following disclaimer in the
-documentation and/or other materials provided with the distribution.
-
-- Neither the name of Internet Society, IETF or IETF Trust, nor the
-names of specific contributors, may be used to endorse or promote
-products derived from this software without specific prior written
-permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
-OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
