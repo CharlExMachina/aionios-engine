@@ -15,7 +15,7 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 pub struct Art { priv stock: aion.world.Stock }
 pub struct View { priv world: aion.world.World, priv tick: u64 }
 
-fn assets(x: Self, _scene: aion.core.Scene<Rules>, show: (aion.scene.Assets) -> ()) { x.stock.show("Lawn", [], show) }
+fn assets(x: Self, _scene: aion.core.Scene<Rules>, show: (aion.scene.Assets) -> ()) { x.stock.show([], show) }
 fn stage(x: Self, _scene: aion.core.Scene<Rules>, _state: State) -> View { View { world: x.stock.world(), tick: 0 } }
 fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scene.Frame) {
     a_ball_on_a_lawn(mut p.world, p.tick.to_f32() / 60.0)
