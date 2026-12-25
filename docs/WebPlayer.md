@@ -114,7 +114,7 @@ A browser that ends the whole tab, because the computer has no memory or the tab
 
 ## Input
 
-A key is a `KeyboardEvent.code`. The page consumes a key only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes, and ignores its repeats. Each on-screen control captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
+A key is a `KeyboardEvent.code`. The page hands each one to the player and consumes it only when the player took it. It then owns that key until it is released, even when a modifier or the focus changes. Repeats go to [the interface](Player.md#the-interface) while one of its windows is open and are ignored otherwise. A mouse, a finger or a pen on the picture is an `Input.Pointer`, which works the buttons of the interface and else reaches the game. Each button below the stage captures one pointer, so two fingers work, and a lift is told from a cancelled touch.
 
 Event times are the browser's, in microseconds of the page's clock. A missing time, or one more than a millisecond ahead, becomes the time the event was seen.
 
@@ -129,14 +129,14 @@ Typed text comes from `KeyboardEvent.key`, so it follows the layout of the perso
 - An input method, as for Chinese or Japanese, writes only into a text field. The page has none, so its keys type nothing, and a phone shows no keyboard.
 - A key with Control or Command types nothing, unless `AltGraph` is held too. Windows reports AltGr as Control and Alt together.
 
-A game with [words of its own](Look.md#words-of-the-games-own) draws its letters and buttons in the picture, and the page makes room for them:
+Nothing of the page lies over the picture while a game plays. [The interface](Player.md#the-interface) draws all words there, those of the game and the pause window. Around it the page keeps what a browser needs:
 
-- The page's score, banner and hint leave the picture. They stay in the page for a screen reader, with the text of `Frame.hud`.
-- The tools move from the picture to the page's head. Restart and Pause show there only while the keyboard has them in focus, because the game draws its own.
-- A drawn button is pressed with a mouse, a finger or a pen: down and up on the same button counts as its key.
-- The keys of the `Sound` and `Bright` roles, and the buttons drawn for them, work the page's own switches. The game sees them in `Viewport.audible` and `Viewport.hdr`. `hdr` is true when this frame goes to [extended output](WebOutput.md).
+- Sound, full screen and pause are in the page's head, because a browser gives sound and full screen only after a press on the page, and a phone has no key for a pause.
+- The controls stand below the stage as buttons with their keys, and as large ones on a phone.
+- The window behind the button at the top right has the scene, the keys and the display settings.
+- A cover lies over the stage while the game loads and when the graphics are lost.
 
-A game draws its letters in proportion to the picture. On a stage narrower than 640 or lower than 340 CSS pixels, such as a phone's, they would be too small to read or to touch. The page then keeps its own words and tools and passes `Viewport.words` as false. Turning the phone or changing the window's size changes this at once.
+Letters and buttons keep a size that can be read and touched: on a narrow stage, such as a phone's, the interface is as large as text of 13 CSS pixels asks for, and its windows then fill more of the picture. `Viewport.least` carries that size.
 
 Controllers are read once per callback, before time advances. Each of four slots reports a connection, changes and a loss. A new controller in a slot ends the old one's holds first. After the page was away, a slot must be read again before it counts. A controller without the standard layout is counted and not used, and the settings window says so, as it does when the browser gives no access.
 

@@ -1,18 +1,18 @@
 # The interface of a game: words, bars, buttons and windows
 
-`aion.ui` is the engine's own interface. A game says what its screen shows, anew for every picture, in the order it reads. The engine keeps the last screen, compares, and touches only what differs. It works with a mouse, a finger, a keyboard and any number of controllers. A game that does not use it ships none of it.
+`aion.ui` is the engine's own interface. A game says what its screen shows, anew for every picture, in the order it reads. The engine keeps the last screen, compares, and touches only what differs. It works with a mouse, a finger, a keyboard and any number of controllers. The [player](Player.md#the-interface) holds it, hands it the input and shows the pause window with it. A game with an interface of its own turns it off.
 
 ```blood
-fn screen(mut ui: aion.ui.Ui<Order>, state: State, mut p: Shown) {
+fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
     ui.at(.TopLeft) { mut ui =>
         ui.panel() { mut ui =>
             ui.row() { mut ui =>
                 ui.shape(.Star)
-                ui.text("${state.stars} / 14")
+                ui.text("${p.stars} / 14")
             }
         }
     }
-    ui.at(.BottomLeft) { mut ui => ui.bar(state.life) }
+    ui.at(.BottomLeft) { mut ui => ui.bar(p.life) }
     ui.paused("Paused") { mut ui =>
         ui.toggle("Shake the screen", mut p.shake)
         ui.button("Play again", .Again)
@@ -21,7 +21,7 @@ fn screen(mut ui: aion.ui.Ui<Order>, state: State, mut p: Shown) {
 }
 ```
 
-`Order` is an enum of the game: what a press can order. There are no ids, no handles and nothing to remove. What the function does not say is gone in the next picture.
+`Order` is the command of the game: what a press can order. There are no ids, no handles and nothing to remove. What the function does not say is gone in the next picture.
 
 ## What can stand on a screen
 
@@ -33,7 +33,7 @@ fn screen(mut ui: aion.ui.Ui<Order>, state: State, mut p: Shown) {
 | `picture(picture)` | A picture of `Assets.textures`. Say the sizes of the pictures once with `ui.know` |
 | `space()` | Nothing, and it takes the room that is left |
 | `button(words, action)` | A button that orders `action` from the game |
-| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help` or `Quit` |
+| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand |
 | `set(words, mut value, to)` | A button that gives a value of the screen another one, for example to open a window |
 | `toggle(words, mut on)` | A switch |
 
@@ -44,9 +44,10 @@ These hold others:
 | `row`, `column` | Things side by side, or below each other |
 | `panel` | A column on a ground of its own |
 | `at(place)` | Things at one of nine places of the screen |
-| `over(point)` | Things over a point of the scene, through the camera in `Host.eye` |
+| `over(point)` | Things over a point of the scene, through the camera of `ui.look(eye)` |
 | `player(slot, of)` | The part of the screen of one player, played with that player's controller |
-| `menu(title)`, `paused(title)`, `window(title, mut open)` | A window in the middle. It takes the input as long as it is there |
+| `menu(title)`, `window(title, mut open)` | A window in the middle. It takes the input as long as it is there |
+| `paused(title)`, `help(title)` | The window while play is paused, and the one for the keys. Without them the player shows its own |
 
 ## How it looks
 
@@ -81,17 +82,19 @@ The first window from the top takes the input of its player: the arrows, Tab, En
 - **A press counts once** and comes in order of time with everything else that was heard. Values such as `mut p.shake` change inside the call that shows them.
 - When a control goes away, the focus moves to its neighbour. When a window opens, the game hears a release for all that it held.
 
-`ui.take()` hands out what was heard: an `Order` of the game, a `Wish` for the player, a `Pass` for input that is not the interface's, and a `Spare` for a key no control wanted.
+The player takes what was heard with `ui.take()`: an `Order` of the game, a `Wish` for the player, a `Pass` for input that is not the interface's, and a `Spare` for a key that no control wanted while a window is open.
 
-## One picture
+## Without the player
+
+A program that does not use [aion.player](Player.md) makes a `Ui` and draws it itself:
 
 ```blood
-ui.start(aion.ui.Host { size: [width, height], time, paused, eye })
-screen(mut ui, state, mut shown)
+ui.start(aion.ui.Host { size: [width, height], time, paused })
+screen(mut ui)
 ui.finish(mut frame.ink)
 ```
 
-`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(event, at_us)` hands over input as it comes. The game sets `Assets.ink` once.
+`ui.shown(at_us)` says when the picture reached the display, and `ui.hear(event, at_us)` hands over input as it comes. The program sets `Assets.ink` once.
 
 ## What it costs
 

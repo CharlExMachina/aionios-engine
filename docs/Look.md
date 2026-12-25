@@ -149,7 +149,7 @@ out.draw(FINISH, [], .Loose { first: 0, count: 3 })
 
 A frame with `full` set stands alone: it feeds every live stream, sends all corners of every live mesh and repaints every sheet that differs from the one in the look. A window asks for one after a loss, and each still or movie begins with one. Every frame is checked against the look before the GPU sees it. A frame that only draws, feeds and fills blocks allocates nothing.
 
-A scene with a look draws its models through its paints. It has no plain models, no plain crowds and no sprites behind it. Sprites in front, such as the recording badge, are drawn over the `Screen`.
+A scene with a look draws its models through its paints. It has no plain models, no plain crowds and no sprites, and a frame that has some is refused.
 
 ## What fits everywhere
 
@@ -188,7 +188,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 - The pass is the only one of the `Screen`. All its paints have `display`, and a frame draws one of them. They have no streams, depth, smooth edges, blending or hidden back faces.
 - A look without an `Overlay` leaves `overlay` out and gives `shown` four zeros in its place.
 - The renderer draws it after all other passes, wherever it stands in the list, because it reads the finished overlay.
-- A still, a movie and a frame with sprites in front need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
+- A still and a movie need the light itself. There `signal` says so and `shown` returns the light as it is. On macOS and in the browser the engine makes the picture for it on first use.
 - Address pictures by `v.uv` and not by the position on the screen. A browser counts the rows of its canvas from the bottom.
 
 ## A pass that keeps its picture
@@ -228,16 +228,17 @@ A movie may show a moment between two ticks. The player blends the numbers in bl
 
 ## Words of the game's own
 
-The engine draws a title, a line of numbers, a hint and a banner from `Frame.hud`. A game with letters and buttons of its own draws them in the overlay and sets `Assets.own_words`. The engine then draws no words but the recording badge of a development program, and a shipped game never loads the letters for them. `Viewport` says what such a display has to show:
+[The interface](Player.md#the-interface) draws words and buttons over any look. A game with an interface of its own says `has_ui` false in its stage and draws in the overlay, or as [marks](Marks.md) in `Frame.ink`. `Viewport` says what it has to show:
 
 | Field | Says |
 | --- | --- |
-| `words` | False when a still or movie wants no words, and on a page [too small for them](WebPlayer.md#input) |
+| `words` | False when a still or movie wants no words |
+| `least` | The smallest scale at which [the interface](Ui.md#how-it-looks) can still be read and touched, in pixels for each of its units. It is 0 in a window |
 | `halt` | Why play stands still: `Paused`, `Interrupted` or `Help` |
 | `gated` | A controller has to come to rest before it counts |
 | `audible`, `hdr` | How the sound and bright display switches stand |
+| `quits` | The game can end here, as in a window |
 | `notice` | What just changed: `SoundOn`, `SoundOff`, `NoSound`, `Quality` with [the step the player chose](Present.md#picture-quality), `Edges` with [the way to smooth edges](Present.md#antialiasing), or `NoEdges` with a way that the computer refused. It lasts 2.1 seconds of play, or until play pauses or goes on. `text()` gives the words |
 
-`Presenter.button(x, y)` returns the key that a button at this place of the picture stands for. Both numbers run from 0 at the top left to 1. A press counts when the pointer goes down and up on the same button.
+[`aion.font.LETTERS`](../pkg/font/pen.blood) is a small TrueType font for [aion.glyphs](Glyphs.md), the same on every system.
 
-A game that has no font of its own takes the engine's letters: `aion.player.hud.letter(code, sink)` gives the outline of one, for [aion.glyphs.Raster](../pkg/glyphs/raster.blood) to draw at any size. They are the same on every system.

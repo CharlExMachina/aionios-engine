@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Game rules | `aion.core.Game`, `aion.session.Controls`, `aion.core.Fresh` | The simulation, what to rest, and an owned copy of the rules for a new run. |
 | Stage | `aion.player.Stage<G, S, P>` | Art that outlives a run: title, controls, appearance bytes, assets. `stage(scene, state)` makes a presenter. |
-| Presenter | `aion.player.Presenter<X, S, E, B>` | Watches committed ticks and writes each frame. |
+| Presenter | `aion.player.Presenter<X, S, C, E, B>` | Watches committed ticks, writes each frame and says what stands on the screen. |
 | Bindings | `aion.player.Bindings` with `aion.session.Mapper` | Turns input into commands and shortcuts. |
 
 The assets of a stage are a plain scene, carry [the standard look](World.md) with light and shadows, or the game's own [look](Look.md).
@@ -20,6 +20,8 @@ A stage may be linear, so it can own files and GPU objects. The player only borr
 `Stage.free_memory()` runs once, after the first picture is on the screen. A stage lets go there of what it needs only for `assets`, such as shapes and picture files. Its default keeps everything. When a window needs the art again, for another scene, for other [edges](Game.md#smooth-edges) or after a lost graphics card, it asks the stage as before. A stage that has let go does not call `show`, so the player makes a second stage the way it made the first, shows its art and closes it. The first stage stays the one that the game draws with. The [development player](#production-and-development) and the browser never call `free_memory`.
 
 `Presenter.answered(report)` says which [optional features](Game.md#wishes-and-answers) the game got. It has a default that does nothing.
+
+`Presenter.screen(stage, view, mut ui)` says the words, bars, buttons and windows over the picture, see [The interface](#the-interface). Its default says nothing.
 
 `Presenter.settle(stage)` runs once at the end of every command, step or replay step, after all its ticks are committed and before the player asks for `cut`, `outcome` or a frame. Put work there that depends on the stage and is only worth doing for the last tick. `describe` runs earlier, once for each event.
 
@@ -192,11 +194,11 @@ A control with a role is a key that the player answers itself:
 | Role | Effect |
 | --- | --- |
 | `Pause`, `Resume`, `Restart`, `Next` | Pauses, goes on, starts again, opens the next scene |
-| `Help` | Halts play so that the game can show its keys. `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
-| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. The hint, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
+| `Help` | Halts play and opens [the window of the keys](#the-interface). `Help`, `Pause` or a `Resume` key that does nothing in play closes it, and play goes on if it ran before. No other key reaches the game meanwhile |
+| `Sound` | Turns the sound off and on, and tries the speakers again if there were none. A line at the bottom, or [`Viewport.notice`](Look.md#words-of-the-games-own), says for 2.1 seconds of play how it went |
 | `Bright` | Turns the bright display off and on. A display that shows no more than standard white is a printed reason, and play goes on |
 
-The page has its own switches for sound and bright display. The keys of these two roles work them, and the hint or `Viewport.notice` says the same words as in a window.
+The page works its own switches for sound and bright display when a key of these two roles or a button of the interface asks for it.
 
 Neither package names a platform. They ask for these services, and the program provides the layers of the system it is built for:
 
@@ -419,9 +421,40 @@ A window has the focus when the system says that keys go to it: `wl_keyboard.ent
 
 The player goes on without a controller it cannot read. It prints the reason on standard error after its first look at the controllers, and once more when it ends if the reason is another one by then. A controller plugged in later is unreadable for a moment, until the system has set its permissions, so the player does not report that at once.
 
-### Heads-up display
+### The interface
 
-A game can [draw its own words and buttons](Look.md#words-of-the-games-own). Otherwise [aion.player.hud](../pkg/player-hud/page.blood) draws the labels and the touch controls. The recording badge and the [label of a development build](Build.md#native-player) come from it in every game. Every glyph lies in one 2048 × 2048 coverage image, which is drawn once when a scene opens and uploaded as one byte for each pixel. The glyph outlines are committed in [outlines.blood](../pkg/player-hud/outlines.blood), so a game carries no font file. They come from Ubuntu Light and Noto Emoji, whose files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). `Pen` in the same package writes a line at an exact size for the [title bar](Vulkan.md#title-bar) of a Linux window. To change a font or the set of characters, run `blood run pkg/player-fonts` from the root of the repository. A test compares the committed file with what that program writes.
+The player holds one [`aion.ui`](Ui.md) for each window or page. It hands over every press, draws what stands on the screen over the picture at the end of the last pass, and gives the game what the interface did not take. A game passes no input by hand. It says its screen in `Presenter.screen`:
+
+```blood
+fn screen(mut p: Self, _stage: Art, _view: aion.scene.Viewport, mut ui: aion.ui.Ui<Order>) {
+    ui.at(.TopLeft) { mut ui => ui.panel() { mut ui => ui.text("${p.stars} / 14") } }
+    ui.at(.BottomRight) { mut ui => ui.button("Swap", .Swap) }
+    ui.window("Map", mut p.map) { mut ui => ui.picture(MAP) }
+}
+```
+
+`Order` is the command type of the game, the same that its bindings push.
+
+- **A button is a command.** What it orders joins the tick of its time, in order with the keys and controllers. A take holds it and plays it again. An order given while play is paused ends the pause and joins the next tick.
+- **What only the screen shows stays out.** An open window, a switch such as `mut p.shake`, the focus and a pause leave no byte in a take. Two runs with the same commands give the same take, whatever menus the player opened.
+- **The rest reaches the game as before**, in order of time: keys, repeated keys, pointers, text and controllers. While a window is open, the game hears a release for all that it held and nothing more. The keys of [the roles](#native-programs) work there too.
+
+The player says some things itself, below the words of the game in the code and over them in the picture:
+
+| Shows | When | In its place |
+| --- | --- | --- |
+| Resume, Restart, the next scene, the keys, sound, bright display and Quit | Play is paused | `ui.paused(title)` in `screen` |
+| Each control with its keys | The key of the role `Help`, or the button in the window above | `ui.help(title)` in `screen` |
+| A line at the bottom, such as `Sound off` | A setting changed, or a controller has to come to rest | |
+| The [label of a development build](Build.md#native-player) and `REC` | In a development window | |
+
+A button that a game cannot use is left out: the next scene and bright display need a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
+
+`Stage.font()` hands over another font as a TrueType file. Without it the interface writes [`aion.font.LETTERS`](../pkg/font/pen.blood), which come from Ubuntu Light and Noto Emoji. Their files and licenses are in [pkg/player-fonts/fonts](../pkg/player-fonts/fonts/OFL.txt). To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
+
+A game with an interface of its own says `has_ui` false in its stage. The player then makes none, hands all input to the bindings and writes no word on the screen. [`Viewport`](Look.md#words-of-the-games-own) says what such a game has to show.
+
+A still or movie shows the words of the game and none of the player's. Its interface starts anew, so a window that was open in play is closed there.
 
 ### Sound
 
