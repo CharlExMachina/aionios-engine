@@ -43,7 +43,7 @@ A program that uses [the player](Player.md#controllers) calls none of this.
 
 ### Game Controller on macOS
 
-On macOS 14 and later, `poll` drains up to 64 queued states from each controller whose profile names a left stick, a direction pad and button A, and a longer backlog carries over to the next poll. A queued state without a change list reports `Resync`. An empty queue is idle. Each queued controller registers an empty input-state handler. Game Controller runs that handler on the main queue, so a host that sleeps in the main run loop wakes when a state arrives. Older systems and other extended gamepads, Apple's simulated ones included, are sampled once per poll. `SELECT`, `L3` and `R3` stay released on a controller that lacks them.
+`poll` drains up to 64 queued states from each controller whose profile names a left stick, a direction pad and button A, and a longer backlog carries over to the next poll. A queued state without a change list reports `Resync`. An empty queue is idle. Each queued controller registers an empty input-state handler. Game Controller runs that handler on the main queue, so a host that sleeps in the main run loop wakes when a state arrives. Other extended gamepads, Apple's simulated ones included, are sampled once per poll. `SELECT`, `L3` and `R3` stay released on a controller that lacks them.
 
 ### Event devices on Linux
 

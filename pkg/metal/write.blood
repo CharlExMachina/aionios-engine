@@ -2,50 +2,52 @@ namespace aion.metal
 
 pub linear struct WritePipeline {
     priv raw: aion.objc.Retained<MTLRenderPipelineState>
+    priv door: Door
     priv owner: u64
     priv stage: Stage
 }
 
 pub struct WritePass {
-    priv raw: aion.objc.Ref<MTLRenderCommandEncoder>
+    priv raw: aion.objc.Ref<MTL4RenderCommandEncoder>
+    priv table: aion.objc.Ref<MTL4ArgumentTable>
     priv owner: u64
-    priv serial: u64
+    priv order: Order
+    priv begun: bool = false
     priv bare: bool = true
     priv stage: Stage = Stage {}
     priv bound: Bound = Bound {}
-    priv runs: u64 = 0
 }
 
 const POINT: u64 = 0
-const BUFFERS: u64 = 1
 
 pub fn Gpu.write_pipeline(gpu: Gpu, library: Library, name: str, per_run: [Slot]) -> WritePipeline needs { Live } fails { Error } {
     gpu.owns(library.owner)?
-    let vertex = function(library.raw.borrow(), name)?
+    let vertex = function(library, name)
     defer vertex.release()
     let descriptor = Mtl.new_descriptor(Mtl.render_pipeline_class())
     defer descriptor.release()
     let d = descriptor.borrow()
     Mtl.set_vertex_function(d, vertex.borrow())
     Mtl.set_rasterization(d, false)
+    reflect(d)
     let what = "vertex function $name: "
     aion.objc.pooled() {
-        let reflection: Option<aion.objc.Ref<Reflection>> = .None
         let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_render_pipeline(gpu.device.borrow(), d, REFLECT, mut reflection, mut error) else {
+        let .Some(raw) = Mtl.new_render_pipeline(gpu.compiler.borrow(), d, .None, mut error) else {
             fail Error { text: "${what}rejected: ${reason(error)}" }
         }
         errdefer raw.release()
-        let .Some(seen) = reflection else { fail Error { text: "Metal returned no pipeline reflection" } }
+        let .Some(seen) = Mtl.render_reflection(raw.borrow()) else { fail Error { text: "Metal returned no pipeline reflection" } }
         let stage = Stage.reflect(Mtl.vertex_bindings(seen), [], what)?
         for slot in per_run { stage.stream(slot, .Vertex, what)? }
-        WritePipeline { raw, owner: gpu.id, stage }
+        WritePipeline { raw, door: gpu.home.others.another(), owner: gpu.id, stage }
     }
 }
 
 pub fn WritePipeline.release(move pipeline: WritePipeline) needs { Live } {
-    let WritePipeline { raw, .. } = pipeline
-    raw.release()
+    let WritePipeline { raw, door, .. } = pipeline
+    door.leave(raw.keep())
+    door.close()
 }
 
 pub fn Encoder.write(
@@ -53,19 +55,23 @@ pub fn Encoder.write(
     timed: Option<Timed>,
     body: (mut WritePass) -> () fails E,
 ) needs { Live } fails { E, Error } {
-    let raw = aion.objc.pooled() {
-        let d = Mtl.pass(Mtl.pass_class())
-        Mtl.set_target_width(d, 1)
-        Mtl.set_target_height(d, 1)
-        Mtl.set_target_samples(d, 1)
-        encoder.start(d, timed)?
-    }
+    encoder.order.advance()
+    let descriptor = Mtl.new_descriptor(Mtl.pass_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    Mtl.set_target_width(d, 1)
+    Mtl.set_target_height(d, 1)
+    Mtl.set_target_samples(d, 1)
+    let raw = aion.objc.pooled() { encoder.start(d)? }
     defer Mtl.release(raw.any())
-    defer Mtl.end_render(raw)
-    let open = WritePass { raw, owner: encoder.owner, serial: encoder.serial }
-    if timed is .Some(pair) { pair.follow(raw) }
+    defer end_writes(raw)
+    begin_writes(raw)
+    Mtl.use_render_table(raw, encoder.recorder.vertex, VERTEX)
+    let open = WritePass { raw, table: encoder.recorder.vertex, owner: encoder.owner, order: encoder.order }
+    if timed is .Some(pair) { pair.start(raw) }
     body(mut open)?
-    if timed is .Some(pair) { pair.lead(raw) }
+    if timed is .Some(pair) { pair.stop(raw) }
+    encoder.order = open.order
 }
 
 pub fn WritePass.pipeline(mut pass: WritePass, pipeline: WritePipeline) needs { Live } fails { Error } {
@@ -80,16 +86,18 @@ pub fn WritePass.buffer<T>(mut pass: WritePass, slot: Slot, buffer: Buffer<T>, f
     owned(pass.owner, buffer.owner)?
     if pass.bare { fail Error { text: "a buffer was bound before the pipeline that says whether it is written" } }
     let offset = pass.bound.buffer(slot, buffer.bytes(), first.saturating_mul(std.mem.size_of<T>()))?
-    buffer.used.set(pass.serial)
-    if pass.stage.written & (1u32 << slot.to_u32()) != 0 { buffer.computed.set(true) }
-    Mtl.vertex_buffer(pass.raw, buffer.now.raw, offset, slot)
+    if pass.stage.written & (1u32 << slot.to_u32()) != 0 {
+        if !buffer.scratch { fail Error { text: "a vertex function writes only scratch buffers, and slot ${slot.to_u32()} holds another" } }
+        let _ = buffer.marks.writes(pass.order.now)
+    } else { pass.order.vertices_wait(buffer.read_by_vertices(pass.order.now), pass.raw) }
+    Mtl.put_address(pass.table, buffer.now.address + offset, slot)
 }
 
 pub fn WritePass.run(mut pass: WritePass, times: u32) needs { Live } fails { Error } {
     if pass.bare { fail Error { text: "run before a pipeline was bound" } }
     if times == 0 { return }
     pass.stage.check(pass.bound, Counts { vertices: times.to_u64() }, "")?
-    if pass.runs > 0 { Mtl.memory_barrier(pass.raw, BUFFERS, VERTEX_STAGE, VERTEX_STAGE) }
+    if pass.begun { Mtl.draw_after(pass.raw, VERTEX, VERTEX, DEVICE) }
+    pass.begun = true
     Mtl.draw(pass.raw, POINT, 0, times.to_u64(), 1)
-    pass.runs += 1
 }
