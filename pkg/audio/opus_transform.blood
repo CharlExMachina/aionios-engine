@@ -1,0 +1,122 @@
+namespace aion.audio
+
+@derive(Copy)
+struct Phasor {
+    real: f32 = 0.0
+    imag: f32 = 0.0
+}
+
+const CIRCLE: [f32; 1921] = quarter()
+
+@budget(max_steps: 30000000)
+fn quarter() -> [f32; 1921] {
+    let values: [f32; 1921] = [0.0; 1921]
+    for i in 0u64..1921 { values[i] = aion.libm.sin(i.to_f64() * std.f64.PI / 3840.0).to_f32() }
+    values
+}
+
+fn turn_sin(phase: u64) -> f32 {
+    let x = phase % 3840
+    let y = CIRCLE[std.num.min(x, 3840 - x)]
+    if phase % 7680 >= 3840 { 0.0 - y } else { y }
+}
+
+fn Phasor.rotated(v: Phasor, phase: u64) -> Phasor {
+    let (s, c) = (turn_sin(phase), turn_sin(phase + 1920))
+    Phasor { real: v.real * c - v.imag * s, imag: v.real * s + v.imag * c }
+}
+
+fn inverse_fft(x: [Phasor], stride: u64, mut y: [Phasor]) {
+    let n = y.len
+    if n == 1 {
+        y[0] = x[0]
+        return
+    }
+    let radix = if n % 4 == 0 { 4u64 } else if n % 2 == 0 { 2 } else if n % 3 == 0 { 3 } else { 5 }
+    let m = n / radix
+    for r in 0..radix { inverse_fft(x[r * stride..], stride * radix, mut y[r * m..(r + 1) * m]) }
+    let row = [Phasor {}; 5]
+    for j in 0..m {
+        for r in 0..radix { row[r] = y[r * m + j] }
+        for k in 0..radix {
+            let index = k * m + j
+            let value = row[0]
+            for r in 1..radix {
+                let term = row[r].rotated(r * index * (7680 / n))
+                value.real += term.real
+                value.imag += term.imag
+            }
+            y[index] = value
+        }
+    }
+}
+
+@derive(Copy)
+struct Comb {
+    lag: u64 = 15
+    scale: f32 = 0.0
+    taps: u64 = 0
+}
+
+fn Comb.read(mut e: Entropy) -> Comb {
+    let octave = e.uniform(6)
+    let lag = (16u64 << octave) + e.raw(4 + octave) - 1
+    let scale = 0.09375f32 * (1 + e.raw(3)).to_f32()
+    let taps = if e.used() + 2 <= e.size * 8 { e.symbol([2,1,0], 2) } else { 0 }
+    Comb { lag, scale, taps }
+}
+
+fn Comb.at(f: Comb, history: [f32], i: u64) -> f32 {
+    let coeff: [[f32; 3]; 3] = [[0.306640625,0.2170410156,0.1296386719],[0.4638671875,0.2680664062,0.0],[0.7998046875,0.1000976562,0.0]]
+    let j = i - f.lag
+    let w = coeff[f.taps]
+    f.scale * (w[0] * history[j] + w[1] * (history[j - 1] + history[j + 1]) + w[2] * (history[j - 2] + history[j + 2]))
+}
+
+@derive(Copy)
+struct Synthesis {
+    overlap: [f32; 120] = [0.0; 120]
+    history: [f32; 1984] = [0.0; 1984]
+    emphasis: f32 = 0.0
+}
+
+fn Synthesis.transform(mut s: Synthesis, freq: [f32], stride: u64, at: u64, n: u64) {
+    let (input, output) = ([Phasor {}; 480], [Phasor {}; 480])
+    let step = 960 / n
+    for j in 0..n / 2 {
+        input[j] = Phasor { real: freq[2 * j * stride], imag: 0.0 - freq[(n - 1 - 2 * j) * stride] }.rotated(4 * j * step)
+    }
+    inverse_fft(input[..n / 2], 1, mut output[..n / 2])
+    let dct: [f32; 960] = [0.0; 960]
+    for j in 0..n / 2 {
+        let point = output[j].rotated((4 * j + 1) * step)
+        dct[2 * j] = point.real
+        dct[n - 1 - 2 * j] = point.imag
+    }
+    for j in 0u64..120 {
+        let value = if j < 60 { dct[n - 60 + j] } else { 0.0 - dct[n + 59 - j] }
+        s.history[1024 + at + j] = s.overlap[j] + OPUS_WINDOW[j] * value
+        let tail = if j < 60 { 0.0 - dct[59 - j] } else { 0.0 - dct[j - 60] }
+        s.overlap[j] = OPUS_WINDOW[119 - j] * tail
+    }
+    for j in 120..n { s.history[1024 + at + j] = 0.0 - dct[n + 59 - j] }
+}
+
+fn Synthesis.render(mut s: Synthesis, freq: [f32], blocks: u64, filters: [Comb; 3], mut out: [f32]) {
+    let n = out.len / blocks
+    for b in 0..blocks { s.transform(freq[b..], blocks, b * n, n) }
+    for j in 0..out.len {
+        let i = j + 1024
+        let pair = if j < 120 { 0u64 } else { 1 }
+        let value = filters[pair + 1].at(s.history, i)
+        if j < 240 {
+            let w = OPUS_WINDOW[j % 120]
+            value = (1.0 - w * w) * filters[pair].at(s.history, i) + w * w * value
+        }
+        s.history[i] += value
+        let pcm = s.history[i] + s.emphasis
+        s.emphasis = 0.8500061 * pcm
+        out[j] += pcm / 32768.0
+    }
+    for j in 0u64..1024 { s.history[j] = s.history[j + out.len] }
+}

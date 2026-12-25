@@ -1,0 +1,186 @@
+namespace aion.audio
+
+struct Allocation {
+    start: u64
+    end: u64
+    lm: u64
+    channels: u64
+    short: bool
+    spread: u64 = 2
+    tf: [i64; 21] = [0; 21]
+    cap: [i64; 21] = [0; 21]
+    boost: [i64; 21] = [0; 21]
+    tilt: [i64; 21] = [0; 21]
+    bits: [i64; 21] = [0; 21]
+    fine: [u64; 21] = [0; 21]
+    late: [bool; 21] = [false; 21]
+    coded: u64 = 0
+    intensity: u64 = 0
+    dual: bool = false
+    balance: i64 = 0
+    anti: bool = false
+}
+
+fn width(i: u64) -> u64 { EDGES[i + 1] - EDGES[i] }
+
+fn Allocation.resolution(mut a: Allocation, mut e: Entropy) {
+    let budget = e.size * 8
+    let log = if a.short { 2u64 } else { 4 }
+    let reserve = a.lm > 0 && e.used() + log + 1 <= budget
+    if reserve { budget -= 1 }
+    let (current, changed) = (0i64, 0u64)
+    for i in a.start..a.end {
+        if e.used() + log <= budget && e.flag(log) { current = 1 - current }
+        changed = changed | current.to_u64()
+        a.tf[i] = current
+        log = if a.short { 4 } else { 5 }
+    }
+    let row = 8 * a.lm + if a.short { 4 } else { 0 }
+    if reserve && TF_MAP[row + changed] != TF_MAP[row + 2 + changed] && e.flag(1) { row += 2 }
+    for i in a.start..a.end { a.tf[i] = TF_MAP[row + a.tf[i].to_u64()] }
+    if e.used() + 4 <= e.size * 8 { a.spread = e.symbol([25, 23, 2, 0], 5) }
+}
+
+fn Allocation.minimum(a: Allocation, i: u64) -> i64 {
+    std.num.max(8 * a.channels, 3 * (width(i) << a.lm) / 2).to_i64()
+}
+
+fn Allocation.dynamic(mut a: Allocation, mut e: Entropy) -> u64 {
+    let (limit, log, keep) = (64 * e.size.to_i64(), 6u64, a.start)
+    for i in a.start..a.end {
+        let n = (a.channels * width(i) << a.lm).to_i64()
+        a.cap[i] = (BAND_CAP[21 * (2 * a.lm + a.channels - 1) + i] + 64) * n / 4
+        let step = std.num.min(n * 8, std.num.max(48, n))
+        let cost = log
+        while e.eighths() + 8 * cost.to_i64() < limit && a.boost[i] < a.cap[i] && e.flag(cost) {
+            a.boost[i] += step
+            limit -= step
+            cost = 1
+        }
+        if a.boost[i] > 0 {
+            log = std.num.max(2, log - 1)
+            keep = i
+        }
+    }
+    let trim = if e.eighths() + 48 <= limit { e.symbol([126,124,119,109,87,41,19,9,4,2,0], 7).to_i64() } else { 5 }
+    for i in a.start..a.end {
+        let n = width(i) << a.lm
+        a.tilt[i] = (a.channels * n * (a.end - i - 1)).to_i64() * (trim - 5 - a.lm.to_i64()) >> 3
+        if n == 1 { a.tilt[i] -= 8 * a.channels.to_i64() }
+    }
+    keep
+}
+
+fn Allocation.row(a: Allocation, i: u64, row: u64) -> i64 {
+    if row == 0 { return 0 }
+    let n = (a.channels * width(i) << a.lm).to_i64()
+    let v = if row == 11 { a.cap[i] } else { n * ALLOCATION[21 * row + i] / 4 }
+    a.boost[i] + if v > 0 { std.num.max(0, v + a.tilt[i]) } else { 0 }
+}
+
+fn Allocation.distribute(mut a: Allocation, row: u64, fraction: i64) -> i64 {
+    let (sum, active) = (0i64, false)
+    let floor = 8 * a.channels.to_i64()
+    for k in a.start..a.end {
+        let i = a.end - 1 - (k - a.start)
+        let value = a.row(i, row)
+        if fraction > 0 { value += std.num.max(0, a.row(i, row + 1) - value) * fraction >> 6 }
+        active = active || value >= a.minimum(i)
+        a.bits[i] = if active { std.num.min(value, a.cap[i]) } else if value >= floor { floor } else { 0 }
+        sum += a.bits[i]
+    }
+    sum
+}
+
+fn Allocation.allocate(mut a: Allocation, mut e: Entropy) {
+    a.resolution(mut e)
+    let keep = a.dynamic(mut e)
+    let c = a.channels.to_i64()
+    let total = std.num.max(0, 64 * e.size.to_i64() - e.eighths() - 1)
+    a.anti = a.short && a.lm >= 2 && total >= 8 * (a.lm.to_i64() + 2)
+    if a.anti { total -= 8 }
+    let skip = if total >= 8 { 8i64 } else { 0 }
+    total -= skip
+    let stereo = LOG_FRACTION[a.end - a.start]
+    if c == 1 || stereo > total { stereo = 0 }
+    total -= stereo
+    let dual = stereo > 0 && total >= 8
+    if dual { total -= 8 }
+    let (row, hi) = (0u64, 11u64)
+    while hi > row + 1 {
+        let mid = (row + hi) / 2
+        if a.distribute(mid, 0) <= total { row = mid } else { hi = mid }
+    }
+    let (lo, top) = (0i64, 64i64)
+    while top > lo + 1 {
+        let mid = (top + lo) / 2
+        if a.distribute(row, mid) <= total { lo = mid } else { top = mid }
+    }
+    let left = total - a.distribute(row, lo)
+    a.coded = a.end
+    while a.coded > keep + 1 {
+        let i = a.coded - 1
+        let n = (EDGES[a.coded] - EDGES[a.start]).to_i64()
+        let more = std.num.max(0, left % n - (EDGES[i] - EDGES[a.start]).to_i64())
+        let value = a.bits[i] + left / n * width(i).to_i64() + more
+        if value >= std.num.max(a.minimum(i), 8 * (c + 1)) {
+            if e.flag(1) { break }
+            left -= 8
+            value -= 8
+        }
+        left += a.bits[i] + stereo
+        if stereo > 0 { stereo = LOG_FRACTION[i - a.start] }
+        a.bits[i] = if value >= 8 * c { 8 * c } else { 0 }
+        left -= stereo + a.bits[i]
+        a.coded -= 1
+    }
+    if a.coded == keep + 1 { left += skip }
+    if stereo > 0 { a.intensity = a.start + e.uniform(a.coded - a.start + 1) }
+    if dual {
+        if a.intensity > a.start { a.dual = e.flag(1) } else { left += 8 }
+    }
+    let size = (EDGES[a.coded] - EDGES[a.start]).to_i64()
+    let rest = left % size
+    for i in a.start..a.coded {
+        let extra = std.num.min(rest, width(i).to_i64())
+        a.bits[i] += left / size * width(i).to_i64() + extra
+        rest -= extra
+    }
+    a.precision()
+}
+
+fn Allocation.precision(mut a: Allocation) {
+    let c = a.channels.to_i64()
+    for i in a.start..a.coded {
+        let n = (width(i) << a.lm).to_i64()
+        let bits = a.bits[i] + a.balance
+        let excess = std.num.max(0, bits - if n == 1 { 8 * c } else { a.cap[i] })
+        bits -= excess
+        let fine: i64 = 0
+        a.late[i] = true
+        if n > 1 {
+            let den = c * n + if c == 2 && n > 2 && !a.dual && i < a.intensity { 1 } else { 0 }
+            let log = den * (LOG_WIDTH[i] + 8 * a.lm.to_i64())
+            let offset = log / 2 - 21 * den
+            if n == 2 { offset += 2 * den }
+            if bits + offset < 16 * den { offset += log / 4 } else if bits + offset < 24 * den { offset += log / 8 }
+            fine = std.num.clamp((bits + offset + den * 4) / (den * 8), 0, std.num.min(8, bits / (8 * c)))
+            a.late[i] = fine * den * 8 >= bits + offset
+            bits -= 8 * c * fine
+        }
+        if excess > 0 {
+            let extra = std.num.min(excess / (8 * c), 8 - fine)
+            fine += extra
+            a.late[i] = extra * c * 8 >= excess - a.balance
+            excess -= 8 * c * extra
+        }
+        a.balance = excess
+        a.bits[i] = bits
+        a.fine[i] = fine.to_u64()
+    }
+    for i in a.coded..a.end {
+        a.fine[i] = (a.bits[i] / (8 * c)).to_u64()
+        a.late[i] = a.fine[i] == 0
+        a.bits[i] = 0
+    }
+}

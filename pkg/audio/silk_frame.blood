@@ -1,0 +1,229 @@
+namespace aion.audio
+
+fn shell(mut e: Entropy, mut x: [i64], count: u64) {
+    if count == 0 { return }
+    if x.len == 1 {
+        x[0] = count.to_i64()
+        return
+    }
+    let at = SHELL_CODE_TABLE_OFFSETS[count].to_u64()
+    let left = match x.len {
+        2 => e.index(SHELL_CODE_TABLE0[at..]),
+        4 => e.index(SHELL_CODE_TABLE1[at..]),
+        8 => e.index(SHELL_CODE_TABLE2[at..]),
+        _ => e.index(SHELL_CODE_TABLE3[at..]),
+    }
+    let half = x.len / 2
+    shell(mut e, mut x[..half], left)
+    shell(mut e, mut x[half..], count - left)
+}
+
+fn excitation(mut e: Entropy, kind: u64, length: u64) -> [i64; 320] {
+    let level = e.index(RATE_LEVELS_ICDF[9 * (kind / 4)..])
+    let (sum, extra, x) = ([0u64; 20], [0u64; 20], [0i64; 320])
+    let blocks = (length + 15) / 16
+    for i in 0..blocks {
+        sum[i] = e.index(PULSES_PER_BLOCK_ICDF[18 * level..])
+        while sum[i] == 17 {
+            extra[i] += 1
+            sum[i] = e.index(PULSES_PER_BLOCK_ICDF[if extra[i] == 10 { 163u64 } else { 162 }..])
+        }
+    }
+    for i in 0..blocks { shell(mut e, mut x[16 * i..16 * i + 16], sum[i]) }
+    for i in 0..blocks * 16 {
+        for _ in 0..extra[i / 16] { x[i] = 2 * x[i] + e.index(LSB_ICDF).to_i64() }
+    }
+    for i in 0..blocks * 16 {
+        let sign = SIGN_ICDF[7 * kind + std.num.min(6, sum[i / 16])]
+        if x[i] > 0 && e.index([sign, 0]) == 0 { x[i] = 0 - x[i] }
+    }
+    x
+}
+
+fn silk_gain(index: i64) -> i64 {
+    let log = std.num.min(3967, 2090 + ((1907825 * index) >> 16))
+    let frac = log & 127
+    let base = 1i64 << (log >> 7)
+    base + (base >> 7) * (frac + ((frac * (128 - frac) * -174) >> 16))
+}
+
+@derive(Copy)
+struct SilkChannel {
+    gain: i64 = 10
+    lag: i64 = 0
+    voiced: bool = false
+    fresh: bool = true
+    lsf: [i64; 16] = [0; 16]
+    last: i64 = 65536
+    history: [i64; 320] = [0; 320]
+    predicted: [i64; 16] = [0; 16]
+}
+
+struct Speech {
+    sub: u64
+    order: u64
+    parts: u64
+    gain: [i64; 4] = [0; 4]
+    lag: [u64; 4] = [0; 4]
+    taps: [[i64; 5]; 4] = [[0; 5]; 4]
+    scale: i64 = 0
+    lpc: [[i64; 16]; 2] = [[0; 16]; 2]
+    interpolate: bool = false
+}
+
+fn Speech.pitch(mut f: Speech, mut e: Entropy, mut voice: SilkChannel, rate: u64, conditional: bool, independent: bool) {
+    let delta = if conditional && voice.voiced { e.index(PITCH_DELTA_ICDF) } else { 0 }
+    if delta > 0 { voice.lag += delta.to_i64() - 9 } else {
+        let high = e.index(PITCH_LAG_ICDF)
+        let low = match rate {
+            8 => e.index(UNIFORM4_ICDF),
+            12 => e.index(UNIFORM6_ICDF),
+            _ => e.index(UNIFORM8_ICDF),
+        }
+        voice.lag = (high * (rate / 2) + low).to_i64()
+    }
+    let contour = match (rate, f.parts) {
+        (8, 2) => e.index(PITCH_CONTOUR_10_MS_NB_ICDF),
+        (8, _) => e.index(PITCH_CONTOUR_NB_ICDF),
+        (_, 2) => e.index(PITCH_CONTOUR_10_MS_ICDF),
+        _ => e.index(PITCH_CONTOUR_ICDF),
+    }
+    let period = e.index(LTP_PER_INDEX_ICDF)
+    for k in 0..f.parts {
+        let difference = match (rate, f.parts) {
+            (8, 2) => CB_LAGS_STAGE2_10_MS[3 * k + contour],
+            (8, _) => CB_LAGS_STAGE2[11 * k + contour],
+            (_, 2) => CB_LAGS_STAGE3_10_MS[12 * k + contour],
+            _ => CB_LAGS_STAGE3[34 * k + contour],
+        }
+        let hz = rate.to_i64()
+        f.lag[k] = std.num.clamp(2 * hz + voice.lag + difference, 2 * hz, 18 * hz).to_u64()
+        let code = match period {
+            0 => e.index(LTP_GAIN_ICDF_0),
+            1 => e.index(LTP_GAIN_ICDF_1),
+            _ => e.index(LTP_GAIN_ICDF_2),
+        }
+        for j in 0u64..5 {
+            let i = 5 * code + j
+            f.taps[k][j] = match period {
+                0 => LTP_GAIN_VQ_0[i],
+                1 => LTP_GAIN_VQ_1[i],
+                _ => LTP_GAIN_VQ_2[i],
+            }
+        }
+    }
+    f.scale = LTPSCALES_TABLE_Q14[if independent { e.index(LTPSCALE_ICDF) } else { 0 }]
+}
+
+fn SilkChannel.frame(mut v: SilkChannel, mut e: Entropy, rate: u64, parts: u64, active: bool, conditional: bool, independent: bool, mut out: [i64]) {
+    let kind = if active { 2 + e.index(TYPE_OFFSET_VAD_ICDF) } else { e.index(TYPE_OFFSET_NO_VAD_ICDF) }
+    let voiced = kind >= 4
+    let order = if rate == 16 { 16u64 } else { 10 }
+    let f = Speech { sub: rate * 5, order, parts }
+    for k in 0..parts {
+        if k == 0 && !conditional {
+            let high = e.index(GAIN_ICDF[8 * (kind / 2)..])
+            v.gain = std.num.max(v.gain - 16, (8 * high + e.index(UNIFORM8_ICDF)).to_i64())
+        } else {
+            let delta = e.index(DELTA_GAIN_ICDF).to_i64() - 4
+            v.gain = std.num.clamp(v.gain + delta + std.num.max(0, delta - 8 - v.gain), 0, 63)
+        }
+        f.gain[k] = silk_gain(v.gain)
+    }
+    let lsf = [0i64; 16]
+    silk_lsf(mut e, voiced, mut lsf[..order])
+    let weight = if parts == 4 { e.index(NLSF_INTERPOLATION_FACTOR_ICDF).to_i64() } else { 4 }
+    if voiced { f.pitch(mut e, mut v, rate, conditional, independent) }
+    v.voiced = voiced
+    let seed = e.index(UNIFORM4_ICDF).to_u32()
+    let pulses = excitation(mut e, kind, parts * f.sub)
+    if out.len == 0 { return }
+    f.lpc[1] = silk_lpc(lsf[..order])
+    f.interpolate = weight < 4 && !v.fresh
+    if f.interpolate {
+        for j in 0..order { v.lsf[j] += (weight * (lsf[j] - v.lsf[j])) >> 2 }
+        f.lpc[0] = silk_lpc(v.lsf[..order])
+    } else { f.lpc[0] = f.lpc[1] }
+    v.lsf = lsf
+    v.fresh = false
+    let offset = [100i64,240,100,240,32,100][kind]
+    for i in 0..out.len {
+        seed = seed.wrapping_mul(196314165).wrapping_add(907633515)
+        let raw = pulses[i]
+        let value = (1024 * raw - 80 * std.num.clamp(raw, -1, 1) + offset) * 16
+        pulses[i] = if seed >> 31 == 0 { value } else { 0 - value }
+        seed = seed.wrapping_add(raw.to_u32())
+    }
+    v.filter(f, pulses, mut out)
+}
+
+fn adjusted_gain(value: i64, shift: i64) -> i64 {
+    if shift >= 0 { return value >> shift }
+    std.num.min(2147483647, value << (0 - shift))
+}
+
+fn gain_ratio(previous: i64, gain: i64) -> i64 {
+    if previous == gain { return 65536 }
+    let a = 31 - ilog(previous.to_u64()).to_i64()
+    let b = 31 - ilog(gain.to_u64()).to_i64()
+    let x = previous << a
+    let y = gain << b
+    let inv = 536870911 / (y >> 16)
+    let q = (x * inv) >> 16
+    let rest = x - (((y * q) >> 32) << 3)
+    adjusted_gain(q + ((rest * inv) >> 16), 13 + a - b)
+}
+
+fn inverse_gain(gain: i64) -> i64 {
+    let b = 31 - ilog(gain.to_u64()).to_i64()
+    let y = gain << b
+    let inv = 536870911 / (y >> 16)
+    let error = (536870912 - ((y * inv) >> 16)) * 8
+    adjusted_gain(inv * 65536 + ((error * inv) >> 16), 14 - b)
+}
+
+fn SilkChannel.filter(mut v: SilkChannel, f: Speech, excitation: [i64], mut out: [i64]) {
+    let (history, ltp, lpc) = ([0i64; 640], [0i64; 640], [0i64; 336])
+    for i in 0u64..320 { history[i] = v.history[i] }
+    for i in 0u64..16 { lpc[i] = v.predicted[i] }
+    for k in 0..f.parts {
+        let at = k * f.sub
+        let a = f.lpc[k / 2]
+        let gain = f.gain[k]
+        let ratio = gain_ratio(v.last, gain)
+        v.last = gain
+        for i in at..at + 16 { lpc[i] = std.num.clamp((lpc[i] * ratio) >> 16, -2147483648, 2147483647) }
+        let lag = f.lag[k]
+        if v.voiced {
+            if k == 0 || k == 2 && f.interpolate {
+                let inverse = inverse_gain(gain)
+                if k == 0 { inverse = ((inverse * f.scale) >> 16) * 4 }
+                for i in 320 + at - lag - 2..320 + at {
+                    let sum = 0i64
+                    for j in 0..f.order { sum += history[i - 1 - j] * a[j] }
+                    let residual = sat16((history[i] * 4096 - sum + 2048) >> 12)
+                    ltp[i] = (inverse * residual) >> 16
+                }
+            } else {
+                for i in 320 + at - lag - 2..320 + at { ltp[i] = std.num.clamp((ltp[i] * ratio) >> 16, -2147483648, 2147483647) }
+            }
+        }
+        for i in at..at + f.sub {
+            let residual = excitation[i]
+            if v.voiced {
+                let pred = 2i64
+                for j in 0u64..5 { pred += (ltp[322 + i - lag - j] * f.taps[k][j]) >> 9 }
+                residual += 2 * pred
+                ltp[320 + i] = std.num.clamp(2 * residual, -2147483648, 2147483647)
+            }
+            let pred = f.order.to_i64() / 2
+            for j in 0..f.order { pred += (lpc[15 + i - j] * a[j]) >> 16 }
+            lpc[16 + i] = std.num.clamp(residual + 16 * pred, -2147483648, 2147483647)
+            let sample = sat16((((lpc[i + 16] * (gain >> 6)) >> 16) + 128) >> 8)
+            history[320 + i] = sample
+            out[i] = sample
+        }
+    }
+    for i in 0u64..320 { v.history[i] = history[i + out.len] }
+    for i in 0u64..16 { v.predicted[i] = lpc[i + out.len] }
+}

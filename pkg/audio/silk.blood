@@ -1,0 +1,155 @@
+namespace aion.audio
+
+@derive(Copy)
+struct SilkRate {
+    delay: [i64; 7] = [0; 7]
+    allpass: [i64; 6] = [0; 6]
+    past: [i64; 8] = [0; 8]
+}
+
+fn SilkRate.convert(mut r: SilkRate, rate: u64, x: [i64], mut out: [f32]) {
+    let delay = if rate == 8 { 0u64 } else if rate == 12 { 4 } else { 7 }
+    let filter = [1746i64,14986,39083,6854,25769,55542]
+    let buf = [0i64; 648]
+    for i in 0u64..8 { buf[i] = r.past[i] }
+    for i in 0..x.len {
+        let sample = if i < delay { r.delay[i] } else { x[i - delay] }
+        for side in 0u64..2 {
+            let value = sample * 1024
+            for j in side * 3..side * 3 + 3 {
+                let delta = ((value - r.allpass[j]) * filter[j]) >> 16
+                let old = r.allpass[j]
+                r.allpass[j] = value + delta
+                value = old + delta
+            }
+            buf[8 + i * 2 + side] = sat16((value + 512) >> 10)
+        }
+    }
+    for i in 0..delay { r.delay[i] = x[x.len - delay + i] }
+    for i in 0u64..8 { r.past[i] = buf[2 * x.len + i] }
+    for i in 0..out.len {
+        let pos = i * rate
+        let at = pos / 24
+        let phase = pos % 24 / 2
+        let sum = 0i64
+        for j in 0u64..4 {
+            sum += buf[at + j] * SILK_FIR[4 * phase + j] + buf[at + 7 - j] * SILK_FIR[4 * (11 - phase) + j]
+        }
+        out[i] = sat16((sum + 16384) >> 15).to_f32() / 32768.0
+    }
+}
+
+struct Silk {
+    rate: u64 = 0
+    channels: u64 = 0
+    voices: [SilkChannel; 2] = [SilkChannel {}; 2]
+    converters: [SilkRate; 2] = [SilkRate {}; 2]
+    tail: [[i64; 2]; 2] = [[0; 2]; 2]
+    pred: [i64; 2] = [0; 2]
+    middle: bool = false
+}
+
+fn stereo_weights(mut e: Entropy) -> [i64; 2] {
+    let code = e.index(STEREO_PRED_JOINT_ICDF)
+    let target = [0i64; 2]
+    for c in 0u64..2 {
+        let k = 3 * (if c == 0 { code / 5 } else { code % 5 }) + e.index(UNIFORM3_ICDF)
+        let step = ((STEREO_PRED_QUANT_Q13[k + 1] - STEREO_PRED_QUANT_Q13[k]) * 6554) >> 16
+        target[c] = STEREO_PRED_QUANT_Q13[k] + step * (2 * e.index(UNIFORM5_ICDF).to_i64() + 1)
+    }
+    target[0] -= target[1]
+    target
+}
+
+fn Silk.stereo(mut s: Silk, mut x: [[i64; 322]; 2], target: [i64; 2], n: u64) {
+    let ramp = 8 * s.rate
+    let delta = [0i64; 2]
+    for c in 0u64..2 { delta[c] = ((target[c] - s.pred[c]) * (65536 / ramp.to_i64()) + 32768) >> 16 }
+    for i in 0..n {
+        if i < ramp {
+            for c in 0u64..2 { s.pred[c] += delta[c] }
+        } else { s.pred = target }
+        let smooth = x[0][i] + 2 * x[0][i + 1] + x[0][i + 2]
+        let side = x[1][i + 1] * 256 + ((smooth * s.pred[0]) >> 7) + ((x[0][i + 1] * s.pred[1]) >> 5)
+        x[1][i + 1] = sat16((side + 128) >> 8)
+    }
+    for i in 1..n + 1 {
+        let (m, y) = (x[0][i], x[1][i])
+        x[0][i] = sat16(m + y)
+        x[1][i] = sat16(m - y)
+    }
+}
+
+fn Silk.flags(s: Silk, mut e: Entropy, count: u64, parts: u64) -> [[bool; 3]; 2] {
+    let (active, redundancy) = ([[false; 3]; 2], [0u64; 2])
+    for c in 0..s.channels {
+        for i in 0..count { active[c][i] = e.flag(1) }
+        if e.flag(1) { redundancy[c] = 1 }
+    }
+    for c in 0..s.channels {
+        if redundancy[c] != 0 && count > 1 {
+            redundancy[c] += if count == 2 { e.index(LBRR_FLAGS_2_ICDF) } else { e.index(LBRR_FLAGS_3_ICDF) }
+        }
+    }
+    let copy = [SilkChannel {}; 2]
+    let empty = [0i64; 1]
+    for i in 0..count {
+        for c in 0..s.channels {
+            if redundancy[c] & (1 << i) == 0 { continue }
+            if c == 0 && s.channels == 2 {
+                let _ = stereo_weights(mut e)
+                if redundancy[1] & (1 << i) == 0 { let _ = e.index(STEREO_ONLY_CODE_MID_ICDF) }
+            }
+            let conditional = i > 0 && redundancy[c] & (1 << (i - 1)) != 0
+            copy[c].frame(mut e, s.rate, parts, true, conditional, !conditional, mut empty[..0])
+        }
+    }
+    active
+}
+
+fn Silk.decode(mut s: Silk, mut e: Entropy, frames: OpusFrames, output: u64, mut pcm: [[f32; 2880]; 2]) {
+    let rate = if frames.config < 4 { 8u64 } else if frames.config < 8 { 12 } else { 16 }
+    let count = std.num.max(1, frames.samples / 960)
+    let parts = if frames.samples == 480 { 2u64 } else { 4 }
+    let n = parts * rate * 5
+    let change = s.channels == 2 && frames.channels == 1 && s.rate == rate
+    if rate != s.rate {
+        s.rate = rate
+        s.voices = [SilkChannel {}; 2]
+        s.converters = [SilkRate {}; 2]
+    }
+    if frames.channels == 2 && s.channels != 2 {
+        s.voices[1] = SilkChannel {}
+        s.converters[1] = s.converters[0]
+        s.pred = [0; 2]
+        s.tail[1] = [0; 2]
+    }
+    s.channels = frames.channels
+    let active = s.flags(mut e, count, parts)
+    for i in 0..count {
+        let target = if s.channels == 2 { stereo_weights(mut e) } else { [0i64; 2] }
+        let middle = s.channels == 2 && !active[1][i] && e.index(STEREO_ONLY_CODE_MID_ICDF) == 1
+        if s.middle && !middle { s.voices[1] = SilkChannel {} }
+        let x = [[0i64; 322]; 2]
+        for c in 0..s.channels {
+            if c == 0 || !middle {
+                let conditional = i > 0 && (c == 0 || !s.middle)
+                s.voices[c].frame(mut e, rate, parts, active[c][i], conditional, i == 0, mut x[c][2..2 + n])
+            }
+            for j in 0u64..2 {
+                x[c][j] = s.tail[c][j]
+                s.tail[c][j] = x[c][n + j]
+            }
+        }
+        if output == 2 && s.channels == 2 { s.stereo(mut x, target, n) }
+        let span = parts * 240
+        for c in 0..output {
+            if c == 1 && s.channels == 1 && !(change && i == 0) {
+                for j in i * span..(i + 1) * span { pcm[1][j] = pcm[0][j] }
+            } else {
+                s.converters[c].convert(rate, x[c % s.channels][1..n + 1], mut pcm[c][i * span..(i + 1) * span])
+            }
+        }
+        s.middle = middle
+    }
+}

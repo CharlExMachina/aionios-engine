@@ -21,7 +21,7 @@ impl aion.player.Presenter<Art, World, Hit, Keys> for View {
 }
 ```
 
-`stage` does not see the files that end in `.wav` or `.flac`. The player opens them itself.
+`stage` does not see the files that end in `.wav`, `.flac` or `.opus`. The player opens them itself.
 
 `play` takes a cue and returns the voice, which is how the game reaches that one sound later.
 
@@ -78,6 +78,7 @@ The volume of a group belongs in a struct of the game that derives `aion.tune.Tu
 
 | Kind | Holds |
 | --- | --- |
+| Opus | [Ogg Opus](https://www.rfc-editor.org/rfc/rfc7845), one stream with one or two channels in mapping family 0. The output rate is 48,000 Hz |
 | WAV | 8, 16, 24 and 32 bit whole numbers, 32 and 64 bit floats from −1,000 to 1,000 |
 | FLAC | Every way of packing in [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639), 4 to 32 bits. Rate, channels and bits stay the same within a file |
 
@@ -88,6 +89,16 @@ A file of up to 262,144 samples, which is 2.7 s in stereo and 5.5 s in mono, is 
 A file that cannot be read is silent. The player prints its name and the reason once and goes on.
 
 `Decoder` in [reader.blood](../pkg/audio/reader.blood) is what a kind of file has to do. `shape` tells the rate, the channels, the bits and the length. `next` adds the next packet to two lists of samples, one for each side. `seek` goes to a frame or to the last packet that begins before it, and returns where it is. A kind gets the file as one slice of bytes, holds no memory of the file and fails with `Unreadable` and a reason. `Reader` lists the kinds and tells them apart by their first bytes.
+
+### Opus
+
+List `bell.opus` in the game files and play it with `p.sound.play(aion.audio.file("bell.opus"))`. The build includes the Opus decoder only when a name ends in `.opus`. It makes the same choice for `.flac`. Tools that use `Reader` directly can provide `aion.audio.WithOpus` and `aion.audio.WithFlac` together. The player does that for the game.
+
+The [reader](../pkg/audio/ogg.blood) checks every page and its checksum before play. A broken page or a gap in the page numbers makes the file silent. A frame of zero or one byte plays as silence for its full length. The next frame starts with clear filters. If a later packet fails to decode, the voice stops and the player reports the reason. It drops the samples named by pre-skip and the padding past the last granule. It applies the gain in the header.
+
+[Opus](../pkg/audio/opus.blood) keeps the past samples and filters of each voice. A backward seek starts again at the head. A forward seek reads the intervening packets. This gives the same samples as play from the beginning. A long jump costs the time to unpack the part it crosses.
+
+The range coder and the SILK filters use integers. The CELT transform uses floats, a fixed order of operations and the engine's own maths. The decoder follows [RFC 6716](https://www.rfc-editor.org/rfc/rfc6716) and [RFC 8251](https://www.rfc-editor.org/rfc/rfc8251). The tables and algorithms come from Appendix A. Its [license](#opus-license) goes with a game that ships them.
 
 ## Many sounds
 
@@ -224,6 +235,7 @@ When play ends the player prints how many blocks were missed, if there were any.
 
 | Command | Tells |
 | --- | --- |
+| `opus CHANNELS VECTOR.bit OUT.pcm` | Writes signed 16-bit samples at 48,000 Hz for `opus_compare`. Checks the final range of every packet. Use 1 or 2 channels |
 | `flac FILE...` | Whether each file gives the samples whose digest it carries |
 | `loudness FILE...` | How loud each file is |
 | `render SCORE.json OUT.wav BLOCKS FILE...` | Writes what the mixer makes of a list of orders |
@@ -238,3 +250,43 @@ beats | target/audio_device 60 64 4 music.flac
 ```
 
 `beats` stands for any program that writes one byte for each picture, and the letter `k` for a press. `60` is the rate of the ticks, `64` how many times the file plays at once, and `4` how many blocks a Linux device holds ready.
+
+## Opus license
+
+```text
+Copyright 1994-2011 IETF Trust, Xiph.Org, Skype Limited, Octasic,
+                    Jean-Marc Valin, Timothy B. Terriberry,
+                    CSIRO, Gregory Maxwell, Mark Borgerding,
+                    Erik de Castro Lopo. All rights reserved.
+
+This file is extracted from RFC6716. Please see that RFC for additional
+information.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of Internet Society, IETF or IETF Trust, nor the
+names of specific contributors, may be used to endorse or promote
+products derived from this software without specific prior written
+permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

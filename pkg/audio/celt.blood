@@ -1,0 +1,130 @@
+namespace aion.audio
+
+struct Celt {
+    energy: [[f32; 21]; 2] = [[0.0; 21]; 2]
+    previous: [[f32; 21]; 2] = [[-28.0; 21]; 2]
+    older: [[f32; 21]; 2] = [[-28.0; 21]; 2]
+    seed: u32 = 0
+    filters: [Comb; 3] = [Comb {}; 3]
+    sides: [Synthesis; 2] = [Synthesis {}; 2]
+}
+
+fn Celt.coarse(mut d: Celt, mut e: Entropy, a: Allocation) {
+    let intra = e.used() + 3 <= 8 * e.size && e.flag(3)
+    let alpha = if intra { 0.0f32 } else { [29440.0f32,26112.0,21248.0,16384.0][a.lm] / 32768.0 }
+    let beta = (if intra { 4915.0f32 } else { [30147.0f32,22282.0,12124.0,6554.0][a.lm] }) / 32768.0
+    let row = a.lm * 84 + if intra { 42 } else { 0 }
+    let prev = [0.0f32; 2]
+    for i in a.start..a.end {
+        if a.channels == 1 { d.energy[0][i] = d.energy[0][i].max(d.energy[1][i]) }
+        for c in 0..a.channels {
+            let left = (8 * e.size).saturating_sub(e.used())
+            let q = if left >= 15 {
+                e.laplace(ENERGY_MODEL[row + 2 * i] << 7, ENERGY_MODEL[row + 2 * i + 1] << 6).to_f32()
+            } else if left >= 2 {
+                [0.0f32,-1.0,1.0][e.symbol([2,1,0], 2)]
+            } else if left == 0 || e.flag(1) { -1.0 } else { 0.0 }
+            d.energy[c][i] = alpha * d.energy[c][i].max(-9.0) + prev[c] + q
+            prev[c] = prev[c] + q - beta * q
+        }
+    }
+}
+
+fn Celt.fine(mut d: Celt, mut e: Entropy, a: Allocation, pass: u64) {
+    for i in a.start..a.end {
+        let fine = a.fine[i]
+        if pass == 0 {
+            if fine == 0 { continue }
+        } else if fine >= 8 || a.late[i] != (pass == 2) || e.used() + a.channels > 8 * e.size { continue }
+        for c in 0..a.channels {
+            let delta = if pass == 0 {
+                (e.raw(fine).to_f32() + 0.5) / (1u64 << fine).to_f32() - 0.5
+            } else {
+                (e.raw(1).to_f32() - 0.5) / (2u64 << fine).to_f32()
+            }
+            d.energy[c][i] += delta
+        }
+    }
+}
+
+fn Celt.restore(d: Celt, mut s: Spectrum, a: Allocation, mut p: Pyramid) {
+    let m = 1u64 << a.lm
+    for i in a.start..a.end {
+        let n = width(i) * m
+        let depth = (1 + a.bits[i]) / n.to_i64()
+        let threshold = 0.5f32 * aion.libm.exp2f(-0.125 * depth.to_f32())
+        for c in 0..a.channels {
+            if s.masks[c][i] == (1 << m) - 1 { continue }
+            let (one, two) = (d.previous[c][i], d.older[c][i])
+            if a.channels == 1 {
+                one = one.max(d.previous[1][i])
+                two = two.max(d.older[1][i])
+            }
+            let diff = (d.energy[c][i] - one.min(two)).max(0.0)
+            let noise = aion.libm.exp2f(0.0 - diff) * if m == 8 { 2.82842712 } else { 2.0 }
+            let r = threshold.min(noise) / n.to_f32().sqrt()
+            let at = m * EDGES[i]
+            for k in 0..m {
+                if s.masks[c][i] & (1 << k) != 0 { continue }
+                for j in 0..width(i) { s.x[c][at + j * m + k] = if p.random() & 32768 != 0 { r } else { 0.0 - r } }
+            }
+            normalize_band(mut s.x[c][at..at + n], 1.0)
+        }
+    }
+}
+
+fn Celt.bands(mut d: Celt, mut e: Entropy, mut a: Allocation, mut s: Spectrum) {
+    d.coarse(mut e, a)
+    a.allocate(mut e)
+    d.fine(mut e, a, 0)
+    let p = Pyramid { index: a.start, spread: a.spread, intensity: a.intensity, remaining: 0, seed: d.seed }
+    s.decode(a, mut e, mut p)
+    let restore = a.anti && e.raw(1) != 0
+    d.fine(mut e, a, 1)
+    d.fine(mut e, a, 2)
+    if restore { d.restore(mut s, a, mut p) }
+    for c in 0..a.channels {
+        for i in a.start..a.end {
+            let gain = aion.libm.exp2f((d.energy[c][i] + ENERGY_MEAN[i]).min(32.0))
+            for j in (EDGES[i] << a.lm)..(EDGES[i + 1] << a.lm) { s.x[c][j] *= gain }
+        }
+    }
+}
+
+fn Celt.decode(mut d: Celt, mut e: Entropy, frames: OpusFrames, output: u64, mut pcm: [[f32; 2880]; 2]) {
+    let n = frames.samples
+    let start = if frames.coding is .Hybrid { 17u64 } else { 0 }
+    let end = if start == 17 { if frames.config < 14 { 19u64 } else { 21 } } else { [13u64,17,19,21][(frames.config - 16) / 4] }
+    let lm = ilog(n / 120) - 1
+    let limit = 8 * e.size
+    let silent = e.used() >= limit || (e.used() == 1 && e.flag(15))
+    d.filters[2] = if !silent && start == 0 && e.used() + 16 <= limit && e.flag(1) { Comb.read(mut e) } else { Comb {} }
+    let short = !silent && lm > 0 && e.used() + 3 <= limit && e.flag(3)
+    let a = Allocation { start, end, lm, channels: frames.channels, short }
+    let spec = Spectrum {}
+    if silent { d.energy = [[-28.0; 21]; 2] } else { d.bands(mut e, mut a, mut spec) }
+    if a.channels == 1 { d.energy[1] = d.energy[0] }
+    if a.channels == 2 && output == 1 {
+        for i in 0..n { spec.x[0][i] = 0.5 * (spec.x[0][i] + spec.x[1][i]) }
+    }
+    for c in 0..output {
+        d.sides[c].render(spec.x[c % a.channels], if short { 1 << lm } else { 1 }, d.filters, mut pcm[c][..n])
+    }
+    d.filters[0] = if lm == 0 { d.filters[1] } else { d.filters[2] }
+    d.filters[1] = d.filters[2]
+    for c in 0u64..2 {
+        for i in 0u64..21 {
+            if i < start || i >= end {
+                d.energy[c][i] = 0.0
+                d.previous[c][i] = -28.0
+                d.older[c][i] = -28.0
+            } else if short {
+                d.previous[c][i] = d.previous[c][i].min(d.energy[c][i])
+            } else {
+                d.older[c][i] = d.previous[c][i]
+                d.previous[c][i] = d.energy[c][i]
+            }
+        }
+    }
+    d.seed = e.range.to_u32()
+}

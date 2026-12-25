@@ -1,0 +1,205 @@
+namespace aion.audio
+
+const CWRS: [[u64; 177]; 16] = pulse_counts()
+
+@budget(max_steps: 2000000)
+fn pulse_counts() -> [[u64; 177]; 16] {
+    let u: [[u64; 177]; 16] = [[0; 177]; 16]
+    u[0][0] = 1
+    for i in 1u64..16 {
+        for j in 1u64..177 { u[i][j] = std.num.min(0x100000000, u[i - 1][j] + u[i][j - 1] + u[i - 1][j - 1]) }
+    }
+    u
+}
+
+fn pyramid(n: u64, k: u64) -> u64 { CWRS[std.num.min(n, k)][std.num.max(n, k)] }
+
+fn normalize_band(mut x: [f32], gain: f32) {
+    let energy = 1.0e-30f32
+    for v in x { energy += v * v }
+    let scale = gain / energy.sqrt()
+    for v in mut x { v *= scale }
+}
+
+fn rotate_pair(mut x: [f32], i: u64, step: u64, c: f32, s: f32) {
+    let (a, b) = (x[i], x[i + step])
+    x[i] = c * a - s * b
+    x[i + step] = s * a + c * b
+}
+
+fn rotate_band(mut x: [f32], step: u64, c: f32, s: f32) {
+    for i in 0..x.len - step { rotate_pair(mut x, i, step, c, s) }
+    for j in 2 * step..x.len { rotate_pair(mut x, x.len - 1 - j, step, c, s) }
+}
+
+fn pulses(mut e: Entropy, mut x: [f32], count: u64, blocks: u64, spread: u64, gain: f32) -> u64 {
+    let code = e.uniform(pyramid(x.len, count) + pyramid(x.len, count + 1))
+    let (k, mask, size) = (count, 0u64, x.len / blocks)
+    for i in 0..x.len {
+        let n = x.len - i
+        let pivot = pyramid(n, k + 1)
+        let negative = code >= pivot
+        if negative { code -= pivot }
+        let before = k
+        while pyramid(n, k) > code { k -= 1 }
+        code -= pyramid(n, k)
+        if before != k { mask = mask | (1 << (i / size)) }
+        x[i] = (before - k).to_f32() * if negative { -1.0 } else { 1.0 }
+    }
+    normalize_band(mut x, gain)
+    if spread != 0 && count * 2 < x.len {
+        let g = x.len.to_f64() / (x.len + (20 - spread * 5) * count).to_f64()
+        let angle = g * g * std.f64.PI / 4.0
+        let (c, s) = (aion.libm.cos(angle).to_f32(), aion.libm.sin(angle).to_f32())
+        let step = 1u64
+        while (step * step + step) * blocks + blocks / 4 < x.len { step += 1 }
+        for b in 0..blocks {
+            if size >= 8 { rotate_band(mut x[b * size..(b + 1) * size], step, s, c) }
+            rotate_band(mut x[b * size..(b + 1) * size], 1, c, s)
+        }
+    }
+    mask
+}
+
+fn fraction(a: i64, b: i64) -> i64 { (a * b + 16384) >> 15 }
+
+fn angle_cos(x: i64) -> i64 {
+    let y = (4096 + x * x) >> 13
+    32768 - y + fraction(y, -7651 + fraction(y, 8277 + fraction(-626, y)))
+}
+
+fn angle_log(x: i64) -> i64 {
+    let size = ilog(x.to_u64()).to_i64()
+    let y = x << (15 - size)
+    size * 2048 + fraction(y, fraction(y, -2597) + 7932)
+}
+
+@derive(Copy)
+struct Angle {
+    theta: i64
+    mid: f32
+    side: f32
+    invert: bool
+    delta: i64
+    cost: i64
+}
+
+fn angle_index(mut e: Entropy, q: u64, stereo: bool, flat: bool) -> u64 {
+    if flat { return e.uniform(q + 1) }
+    let half = q / 2
+    let total = if stereo { 3 * (half + 1) + half } else { (half + 1) * (half + 1) }
+    let value = e.point(total)
+    let low: u64 = 0
+    for i in 0..q + 1 {
+        let freq = if stereo { if i <= half { 3u64 } else { 1 } } else { 1 + std.num.min(i, q - i) }
+        if value < low + freq {
+            e.select(low, low + freq, total)
+            return i
+        }
+        low += freq
+    }
+    e.invalid = true
+    0
+}
+
+struct Pyramid {
+    index: u64
+    spread: u64
+    intensity: u64
+    remaining: i64
+    seed: u32
+}
+
+fn Pyramid.angle(mut p: Pyramid, mut e: Entropy, n: u64, bits: i64, blocks: u64, lm: i64, stereo: bool) -> Angle {
+    let cap = LOG_WIDTH[p.index] + 8 * lm
+    let pair = stereo && n == 2
+    let offset = (cap >> 1) - if pair { 16 } else { 4 }
+    let den = 2 * n.to_i64() - if pair { 2 } else { 1 }
+    let qb = std.num.min(64, std.num.min(bits - cap - 32, (bits + den * offset) / den))
+    let table = [16384u64,17866,19483,21247,23170,25267,27554,30048]
+    let before = e.eighths()
+    let (theta, invert) = (0i64, false)
+    if qb >= 4 && (!stereo || p.index < p.intensity) {
+        let q = ((table[qb.to_u64() & 7] >> (14 - qb.to_u64() / 8)) + 1) & 0x1fe
+        theta = (angle_index(mut e, q, stereo, pair || (!stereo && blocks > 1)) * 16384 / q).to_i64()
+    } else if stereo && bits > 16 && p.remaining > 16 {
+        invert = e.flag(2)
+    }
+    let cost = e.eighths() - before
+    p.remaining -= cost
+    let (mid, side, delta) = (32767i64, 0i64, -16384i64)
+    if theta == 16384 {
+        mid = 0
+        side = 32767
+        delta = 16384
+    } else if theta != 0 {
+        mid = angle_cos(theta)
+        side = angle_cos(16384 - theta)
+        delta = fraction((n.to_i64() - 1) * 128, angle_log(side) - angle_log(mid))
+        if blocks > 1 && !stereo {
+            if theta > 8192 { delta -= delta >> (4 - lm) } else { delta = std.num.min(0, delta + (n.to_i64() * 8 >> (5 - lm))) }
+        }
+    }
+    Angle { theta, mid: mid.to_f32() / 32768.0, side: side.to_f32() / 32768.0, invert, delta, cost }
+}
+
+fn pulse_cost(base: u64, q: u64) -> i64 { if q == 0 { 0 } else { 1 + PULSE_BITS[base + q] } }
+
+fn Pyramid.count(mut p: Pyramid, base: u64, bits: i64) -> u64 {
+    let (lo, hi) = (0u64, PULSE_BITS[base].to_u64())
+    while hi > lo + 1 {
+        let mid = (lo + hi) / 2
+        if pulse_cost(base, mid) >= bits { hi = mid } else { lo = mid }
+    }
+    let q = if bits - pulse_cost(base, lo) <= pulse_cost(base, hi) - bits { lo } else { hi }
+    while q > 0 && pulse_cost(base, q) > p.remaining { q -= 1 }
+    p.remaining -= pulse_cost(base, q)
+    if q < 8 { q } else { (8 + q % 8) << (q / 8 - 1) }
+}
+
+fn Pyramid.random(mut p: Pyramid) -> u32 {
+    p.seed = p.seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    p.seed
+}
+
+fn Pyramid.partition(mut p: Pyramid, mut e: Entropy, mut x: [f32], low: [f32], bits: i64, blocks: u64, lm: i64, gain: f32, fill: u64) -> u64 {
+    let base = PULSE_INDEX[(lm + 1).to_u64() * 21 + p.index].to_u64()
+    if lm >= 0 && x.len > 2 && bits > PULSE_BITS[base + PULSE_BITS[base].to_u64()] + 12 {
+        let n = x.len / 2
+        let a = p.angle(mut e, n, bits, blocks, lm - 1, false)
+        let b = (blocks + 1) / 2
+        let mask = if blocks == 1 { fill | (fill << 1) } else { fill }
+        let total = bits - a.cost
+        let left = std.num.max(0, std.num.min(total, (total - a.delta) / 2))
+        let budget = [left, total - left]
+        let start = if left >= total - left { 0u64 } else { 1 }
+        let result = 0u64
+        for j in 0u64..2 {
+            let k = start ^ j
+            let before = p.remaining
+            let at = k * n
+            let from = std.num.min(at, low.len)
+            let active = if k == 0 { a.theta != 16384 } else { a.theta != 0 }
+            let part = p.partition(mut e, mut x[at..at + n], low[from..std.num.min(at + n, low.len)], budget[k], b, lm - 1, gain * if k == 0 { a.mid } else { a.side }, if active { mask >> (k * b) } else { 0 })
+            result = result | (part << (k * (blocks / 2)))
+            if j == 0 && (if k == 0 { a.theta != 0 } else { a.theta != 16384 }) {
+                budget[1 - k] += std.num.max(0, budget[k] - (before - p.remaining) - 24)
+            }
+        }
+        return result
+    }
+    let k = p.count(base, bits)
+    if k > 0 { return pulses(mut e, mut x, k, blocks, p.spread, gain) }
+    let all = (1u64 << blocks) - 1
+    let mask = fill & all
+    if mask == 0 {
+        x.fill(0.0)
+        return 0
+    }
+    for i in 0..x.len {
+        let r = p.random()
+        x[i] = if low.len == 0 { (r.to_i32() >> 20).to_f32() } else { low[i] + if r & 32768 == 0 { -0.00390625 } else { 0.00390625 } }
+    }
+    normalize_band(mut x, gain)
+    if low.len == 0 { all } else { mask }
+}
