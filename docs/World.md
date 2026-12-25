@@ -448,7 +448,7 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | The light of the sky | `style.shade` and `style.sunlight` at full opacity | | 0.03 ms | Two painted tones |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 
-The numbers of the Radeon are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.79 ms, and the game holds 240 MiB of the card's memory instead of 330 MiB.
+The numbers of the Radeon are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.79 ms, with TAA 0.37 ms instead of 0.76 ms, and the game holds 240 MiB of the card's memory instead of 330 MiB.
 
 A part that is left out is not in the paint at all. A game that leaves one out from its first picture draws with the full paint for a moment, so it does not start later, and the [exact one](Look.md#what-a-look-holds) takes over. The sky behind everything has no word of its own. It is drawn last and only where nothing stands in front of it.
 
