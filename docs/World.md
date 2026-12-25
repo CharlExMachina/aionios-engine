@@ -35,6 +35,8 @@ fn free_memory(mut x: Self) { x.stock.free_memory() }
 
 The graphics card holds its own copy of every shape and picture. Without the line the game keeps a second one that it hardly ever needs. With it that copy goes [once the first picture is on the screen](Player.md#what-a-game-provides). In a scene with 10 MB of shapes the game then takes 69 MiB instead of 77, and every picture comes as fast as before. For the game itself nothing changes: `stock.world()` works as before, and a stock takes no new forms after `Stock.new` with or without the line.
 
+A [large scene](#large-scenes) can use it as well. The world measures every form before the shapes go, and those measures are all it asks for when it decides what a picture can leave out. The thinner versions and the parts of a large form are cut from a copy that the window makes when it loads the art and drops when they are done, so they join in later as before.
+
 The price comes when the card needs the shapes once more, for another scene, for other [edges](Game.md#smooth-edges) or after it was lost. The game's `stage` then runs again, so it must be able to run more than once. In that scene the change to another one takes 18 ms instead of 9, and from then on the game takes 5 MiB less and not 8. Leave the line out in a game that changes scenes in the middle of play. All these numbers are from Linux. On macOS the game can use the freed memory again, but the system keeps counting it, so the game looks as large as before. In a browser the line does nothing.
 
 [Marble](../pkg/world-sample/sample.blood) is a whole game made this way.
@@ -74,6 +76,12 @@ world.glow = 2.0
 world.draw(GOLD, aion.world.standing([1.5, 0.5, 0.0], 1.0, 0.0, [255, 200, 120, 255]))
 world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110, 255]))
 world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
+```
+
+**A lamp behind a wall**, 1 line more, where the game makes its stock. Every lamp then [casts shadows](#shadows-of-lamps), and the bulb itself blocks none of its light.
+
+```blood
+stock.lamp_shadows = true
 ```
 
 **A walk in the fog**, 4 lines.
@@ -130,7 +138,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
-| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
+| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). They [cast shadows](#shadows-of-lamps) when the stock says so | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
@@ -155,6 +163,14 @@ form.holes = true
 ```
 
 The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. Far away the leaves of a tree grow thin and pale together and do not vanish. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, and the nearest models come first. Still [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
+
+A window, a bottle or a visor is glass:
+
+```blood
+form.glass = true
+```
+
+The colours of its model, its corners and its picture say what light passes, so white is clear and red lets only red through. It mirrors the sky, the sun and the lamps, and more of them the flatter one looks at it. Several panes behind one another look right from every side, in whatever order the game draws them. `rough` blurs what it mirrors, and glass without any `stuff` is polished. `glow` adds light of its own. Where the alpha of its picture is 0 there is no glass. Set `open` for a pane that one sees from both sides and for a bottle whose back wall shows through its front. Glass casts no shadow, and what stands behind it is neither bent nor blurred. In a browser coloured glass is grey, because WebGL cannot tint and add in one step.
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
@@ -190,13 +206,13 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the crowd again for each shadow map that it touches. With the camera in the middle of a million blocks of 12 cm, a picture takes 0.8 ms on an M4 Max without shadows and 5.4 ms with them. With 100,000 blocks it takes 0.3 ms and 0.7 ms.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the crowd again for each shadow map in which its shadow can be seen. With the camera in the middle of a million blocks of 12 cm, a picture takes 0.8 ms on an M4 Max without shadows and 5.4 ms with them. With 100,000 blocks it takes 0.3 ms and 0.7 ms.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
 ```
 
-The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps that the ball touches. It does not check the ball: a model outside it vanishes when the ball leaves the view.
+The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps in which its shadow can be seen. It does not check the ball: a model outside it vanishes when the ball leaves the view.
 
 `around` works out a ball with the same function, on the processor:
 
@@ -232,7 +248,7 @@ let form = aion.world.ball(aion.world.Stuff {})
 form.shader = "fox.fur"
 ```
 
-A moving model whose shadow misses the picture is in no shadow map, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
+A moving model is in the shadow maps only where its shadow meets a surface of the picture, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
 
 The name is the namespace of a [shader file](Shaders.md) in a folder that the project lists under [`look.shaders`](Game.md#a-look-of-the-games-own). The file holds one function, `lit_fragment`. This one gives a surface its own colour and roughness and lets it glow at its edge:
 
@@ -248,6 +264,15 @@ pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> si
 ```
 
 `skin` finds the place, the normal, the direction to the eye and the colour of the pixel. `surface` makes a material of a normal, a colour, how rough and how metal it is. `finished` lights it, and its third value is light that the surface adds by itself. Change what lies between them. [The fur of the marble game](../pkg/world-sample/shaders/fur.blood) does so in 22 lines. `room.stuff.kinds[v.kind]` holds the `rough`, `metal` and `glow` of the form's `Stuff`.
+
+The `lit_fragment` of a form with `glass` returns an `aion.world.glass.Pane`, the light that the glass adds and the share that it lets through. It says what colour of light the glass lets through, and how much of the pixel is glass:
+
+```blood
+pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane {
+    let stripe = if (v.uv.lane(0) * 8.0).fract() > 0.5 { shade.vec4(0.9, 0.2, 0.1, 1.0) } else { shade.vec4(0.1, 0.3, 0.9, 1.0) }
+    aion.world.glass.finished(v, aion.world.glass.glance(v, stripe, room), room)
+}
+```
 
 ## Figures
 
@@ -294,7 +319,9 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+
+Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.1 ms on the Radeon and the later ones 1.9 ms. With 90,000 models around the camera it takes 9.5 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
@@ -303,6 +330,36 @@ The edge of a shadow is soft over about three cells. Every point of the picture 
 A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
+
+## Shadows of lamps
+
+A lamp shines through walls until the game says one word to its stock, before the first `show` and `world`:
+
+```blood
+stock.lamp_shadows = true
+```
+
+A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 9 KB of a compressed page and 37 KB of a Linux archive.
+
+Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun.
+
+The nearest lamps get the finest pictures. Near means the distance to the camera, measured in reaches of the lamp:
+
+| Lamps, from the nearest | Cells to a side of each direction | Width of a cell 4 metres from the lamp |
+| --- | --- | --- |
+| 3 | 512 | 1.6 cm |
+| The next 13 | 256 | 3.2 cm |
+| The next 24 | 128 | 6.6 cm |
+| The next 24 | 64 | 14 cm |
+| All others | None. They shine without a shadow | |
+
+A lamp keeps its place a little longer than it is among them, so nothing flickers at a border. A lamp that moves, by its place, casts everything around it in every picture, with cells twice as wide, until it has rested for 60 pictures. The colour of a lamp may change at any time and costs nothing. The edge of a shadow is soft over about three cells, like that of the sun.
+
+Three things cast no shadow of a lamp:
+
+- A form whose every `Stuff` has `glow`, such as a bulb or a flame.
+- The thing that holds the lamp, if the lamp is in it or within 0.25 metres of it. That is a post, a bracket or a shade up to 24 cm thick, and one up to 1 metre thick when a part of it glows, such as a street lamp in one piece. A figure always casts its shadow, so put its torch or its headlamp in front of the body and not inside.
+- [Glass](#forms).
 
 ## Large scenes
 
@@ -318,7 +375,7 @@ A [form with a skin](#figures), one [with holes](#forms) and one [whose corners 
 
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. That leaves the picture as it is, so it happens to a full form too.
 
-A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
+A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture on the screen stays the same.
 
 ## On a slow chip
 
@@ -364,6 +421,8 @@ So joined pictures are the best choice for a view that stands, and four samples 
 
 The words and marks of a game are drawn after the join and never mix with an older picture. The past starts anew after a new size, after a new scene and wherever it lies outside the last picture. So edges show plain steps for about four pictures after a cut. The world remembers what moved by the order in which the game draws it, so a model that is drawn in another order than before is joined as if it had come from the place of the other one, and the hold takes most of that away.
 
+[Glass](#forms) is part of every picture that is joined. A pixel of a pane follows what is seen through it, so nothing behind a pane leaves a trail, whether the camera, the pane or the thing moves. The rim of a pane has no motion of its own to follow. While it slides over what is behind it, it looks as with Off.
+
 ## What it costs
 
 Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display. The numbers are those of an M4 Max. The Radeon RX 7900 XTX is the one in [the Linux computer](Vulkan.md#measurement).
@@ -373,9 +432,9 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
 | Graphics time on the Radeon | 0.71 ms from above and 0.66 ms in a street. In full shape it is 1.03 ms from above. With every effect below at once it is 0.92 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 34 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
-| Memory asked for while a game plays | None, once the thinner versions have joined in |
+| Memory asked for while a game plays | None, once the thinner versions have joined in and [the camera has seen far](#shadows). Until then the shadow maps ask for 16, 10 and 8 MiB in the first pictures that look farther than 24, 64 and 170 metres |
 
 These effects have a part in the graphics time:
 
@@ -385,6 +444,7 @@ These effects have a part in the graphics time:
 | `contact` | 0.11 ms | 0.10 ms |
 | `blur` | 0.21 ms | 0.13 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
+| Shadows of 32 lamps that stand still | 0.08 ms | 0.06 ms |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
@@ -406,6 +466,23 @@ A form with holes costs more than one without, on Apple's chips above all. Such 
 
 On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.28 ms and 0.32 ms, a hedge that fills half the screen in 0.38 ms and 0.48 ms, and the wood in 0.67 ms and 0.48 ms.
 
+Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the 0.70 ms of the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. On the M4 Max they add 0.15 ms, 0.59 ms and 0.04 ms to 0.73 ms. A game without glass compiles none of its shaders.
+
+[Shadows of lamps](#shadows-of-lamps) add this to a street at night at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
+
+| Lamps with a shadow | 1 | 8 | 32 |
+| --- | --- | --- | --- |
+| Radeon, all stands still | 0.04 and 0.00 ms | 0.04 and 0.00 ms | 0.06 and 0.00 ms |
+| Radeon, people walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
+| Radeon, every lamp swings | 0.05 and 0.03 ms | 0.10 and 0.10 ms | 0.25 and 0.26 ms |
+| M4 Max, all stands still | 0.07 and 0.00 ms | 0.08 and 0.01 ms | 0.08 and 0.00 ms |
+| M4 Max, people walk past them | 0.08 and 0.03 ms | 0.10 and 0.05 ms | 0.11 and 0.06 ms |
+| M4 Max, every lamp swings | 0.08 and 0.04 ms | 0.10 and 0.12 ms | 0.13 and 0.29 ms |
+
+They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves near a lamp. On the M4 Max the whole game takes 51 to 66 MB more.
+
+Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.6 ms, and 3.1 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
+
 ## How right it is
 
 `Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
@@ -420,10 +497,11 @@ This shade is worked out in a small picture of at most 480 rows, with four rays 
 
 ## Known limits
 
-- Lamps cast no shadows, so they also light what stands behind a wall.
+- The nearest 128 lamps in view shine and the nearest 64 of them [cast shadows](#shadows-of-lamps). A square with more lamps than that is darker far away than it should be, and there light comes through walls. A lamp is a point, so its shadow is as sharp far from the wall as close to it.
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
-- Every surface is solid, and nothing shines through. A half clear texel is either there or [a hole](#forms).
-- [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
+- [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
+- A texel of a form with holes is there or not. Leaves let no light through.
+- [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, a shadow map is cast again, or a moving lamp with a [shadow](#shadows-of-lamps) comes near another model, the pictures up to the next tick show the first of the two. So a film of such a lamp can move in steps of a tick.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
