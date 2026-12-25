@@ -486,11 +486,11 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | Lamps | No `lamp` | 0.07 ms | 0.07 ms for 110 of them | The sun and the sky |
 | `glow` | `style.glow = 0.0` | 0.09 ms | 0.03 ms, 5 MiB | Bright things end at their edge |
 | `blur` | `style.blur = 0.0`, as it is without a word | 0.21 ms | 0.08 ms, 15 MiB | All is sharp |
-| Lamps in the air | `style.beams = 0.0`, as it is without a word | | 0.30 ms for 110 lamps | Lamps light things and not the air |
+| Lamps in the air | `style.beams = 0.0`, as it is without a word | 0.56 ms on an M4 Pro for 110 lamps, with TAA 0.40 ms | 0.30 ms for 110 lamps | Lamps light things and not the air |
 | Haze | `style.fog = 0.0` | 0.04 ms on an M4 Pro | 0.01 ms | Clear air as far as the eye reaches |
 | [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | 0.17 ms on an M4 Pro, with TAA 0.12 ms, with one on every form of the town | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
 | The light of the sky | `style.shade` and `style.sunlight` at full opacity | 0.07 ms on an M4 Pro | 0.03 ms | Two painted tones |
-| Grain | `style.grain = 0.0`, as it is without a word | | 0.02 ms, with TAA 0.01 ms | A clean picture |
+| Grain | `style.grain = 0.0`, as it is without a word | 0.08 ms on an M4 Pro, with TAA 0.02 ms | 0.02 ms, with TAA 0.01 ms | A clean picture |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 
 The numbers of the Radeon are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.78 ms, with TAA 0.36 ms instead of 0.74 ms, and the game holds 240 MiB of the card's memory instead of 322 MiB. An M4 Pro, which takes about 2.2 times as long as an M4 Max, needs 0.69 ms instead of 1.84 ms, and with TAA 1.62 ms instead of 2.80 ms.
