@@ -105,13 +105,12 @@ A graphics chip with little to do runs slower, so a light picture takes longer i
 
 ## In the browser
 
-A page built with `aionios build --web --dev` times each picture with `EXT_disjoint_timer_query_webgl2`. The last line of the settings window sums up sixty frames, for example `Graphics: 2.43 ms a frame, 4.58 ms at most, from 60 of the last 60 frames.` An agent reads the newest time, in nanoseconds, from `data-gpu` on the element `#game`. The commands above do not run a page.
+A page built with `aionios build --web --dev` times each picture with the WebGPU feature `timestamp-query`. The last line of the settings window sums up sixty frames, for example `Graphics: 2.43 ms a frame, 4.58 ms at most, from 60 of the last 60 frames.` An agent reads the newest time, in nanoseconds, from `data-gpu` on the element `#game`. The commands above do not run a page.
 
-- The time covers every WebGL command of the frame. [Extended output](WebOutput.md) copies the picture to a second canvas with WebGPU, and that part is not in it. The browser's own work to put the page together is not in it either.
-- There are no times for single passes. One timer runs around the whole frame.
-- A time comes one or two frames later. At most eight frames wait for theirs, and those in between go untimed and are counted. A clock that the system disturbed gives no time.
-- Without the extension the line gives the reason, and so does the game's [answer](Game.md#wishes-and-answers) for `GpuTimestamps`. Not every browser has it.
-- In software drawing the numbers mean nothing. The label in the corner names `SwiftShader` then.
+- The time covers every command of the frame, on a plain and on [a bright display](WebOutput.md). The browser's own work to put the page together is not in it. What another program or page draws meanwhile is.
+- There are no times for single passes. One stamp goes to the chip in front of the frame, in the same order, and one right after it.
+- A time comes one or two frames later. At most eight frames wait for theirs, and those in between go untimed and are counted. A stamp that is not later than the one before gives no time. Chromium moves its stamps in steps of about 0.07 ms.
+- Without the feature the line gives the reason, and so does the game's [answer](Game.md#wishes-and-answers) for `GpuTimestamps`. Not every browser has it.
 
 A production page asks for no timer and holds none of this code.
 
