@@ -66,7 +66,7 @@ world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110,
 world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
 ```
 
-**A lamp behind a wall**, 1 line more, where the game makes its stock. Every lamp then [casts shadows](#shadows-of-lamps), and the bulb itself does not stand in its own light.
+**A lamp behind a wall**, 1 line more, where the game makes its stock. Every lamp then [casts shadows](#shadows-of-lamps), and the bulb itself blocks none of its light.
 
 ```blood
 stock.lamp_shadows = true
