@@ -221,6 +221,18 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 
 [The standard look](World.md#joined-pictures) is the example.
 
+## Colours, light and numbers
+
+The `reads` of an `Art` says what its picture holds and what the shader gets. The files of a game hold sRGB bytes, and those are no measure of light: 128 is a fifth of the light of 255.
+
+| `reads` | The picture | The shader gets | Smaller copies |
+| --- | --- | --- | --- |
+| `.Colors`, the default | sRGB colours | the bytes as they are | the mean light |
+| `.Light` | sRGB colours | light, mixed as light between texels and between copies | the mean light |
+| `.Numbers` | height, roughness, metal, directions, noise | the numbers as they are | the mean of the numbers |
+
+Say `.Light` for a surface that is lit, and do not call `linear_light` on it again. The card does that work when it reads, so the shader gets shorter and fine detail keeps its brightness from every distance. Say `.Numbers` for a picture that holds no colours. Alpha is a number in all three. A picture that several paints read holds numbers only when each of them says so. A sheet of one lane holds numbers and is never `.Light`. The word means nothing for a picture that a pass has drawn.
+
 ## Rules for the shaders
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
