@@ -80,6 +80,8 @@ pub struct Renderer {
     priv state: State
     priv easel: Easel
     priv look: Vec<Look>
+    priv quill: Vec<Quill>
+    priv inked: bool
     priv programs: Vec<Program>
     priv movers: Vec<str>
     priv props: Props
@@ -118,6 +120,8 @@ pub fn Renderer.new(gl: Gl, wanted: aion.present.EdgeWish) -> Renderer {
         state: State.new(),
         easel: Easel.empty(gl, 1),
         look: [],
+        quill: [],
+        inked: false,
         programs: [],
         movers: [],
         props: Props.new(),
@@ -198,6 +202,8 @@ pub fn Renderer.close(mut r: Renderer) needs { aion.wasm.Browser } fails { aion.
     r.programs.clear()
     r.movers.clear()
     r.look.clear()
+    for quill in mut r.quill { quill.paper.drop()? }
+    r.quill.clear()
     r.props = Props.new()
     r.laid.clear()
     if r.stock.whole {
@@ -246,13 +252,14 @@ fn Renderer.settle(mut r: Renderer, plain: bool) needs { aion.wasm.Browser } fai
     let smoothing = r.wanted.settle(counts, r.slow, r.joins)
     r.easel.samples = smoothing.taken.samples()
     r.fxaa = smoothing.taken == .Fxaa
-    r.cheap = r.slow.is_some() && smoothing.taken == .Off
+    r.cheap = r.slow.is_some() && smoothing.taken == .Off && !r.inked
     r.smoothing = .Some(smoothing)
 }
 
 fn Renderer.take(mut r: Renderer, assets: aion.scene.Assets) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     if assets.mask is .Some(_) { fail aion.wasm.thrown("A page shows text as HTML and takes no text mask") }
     r.geometry = aion.scene.Geometry.new(assets) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    r.inked = assets.ink
     r.joins = assets.joins()
     r.settle(assets.look.is_none())?
     let assets = assets.drawn_with(r.taken())
@@ -274,6 +281,7 @@ fn Renderer.take(mut r: Renderer, assets: aion.scene.Assets) needs { aion.wasm.B
     r.sprites = r.stock.buffer()?
     gl.lanes(r.sprites, 0.0, SPRITE_BYTES, SPRITE)?
     for lane in SPRITE { gl.do(.vertexAttribDivisor, [.Num(lane.slot), .Num(1.0)])? }
+    if r.inked { r.quill.push(Quill.new(mut r.stock, assets.textures.len())?) }
     let .Some(look) = assets.look else { return r.shape(assets)? }
     r.look.push(Look.new(mut r.stock, look, r.easel.samples, assets.textures.len(), assets.joints(), !assets.own_words)?)
     r.stock.whole = look.passes.any({ pass => pass.reversed }) && gl.clip(ZERO_TO_ONE)?
@@ -446,7 +454,7 @@ fn Gl.refill(gl: Gl, points: aion.wasm.Ref, start: u64, vertices: [aion.scene.Ve
     gl.do(.bufferSubData, [.Num(ARRAY_BUFFER), .Num(start.to_f64() * POINT_BYTES), .Of(aion.wasm.Browser.bytes(.Vertices(vertices)))])?
 }
 
-priv const SHADERS: [(aion.shade.Target, str, str); 18] = [
+priv const SHADERS: [(aion.shade.Target, str, str); 20] = [
     (.Glsl, "aion.shaders.scene.sprite_vertex", "aion.shaders.web.sprite_fragment"),
     (.Glsl, "aion.shaders.web.rigid_vertex", "aion.shaders.web.sprite_fragment"),
     (.Glsl, "aion.shaders.web.skinned_vertex", "aion.shaders.web.sprite_fragment"),
@@ -463,6 +471,8 @@ priv const SHADERS: [(aion.shade.Target, str, str); 18] = [
     (.Glsl, "aion.shaders.present.present_vertex", "aion.shaders.web.joined_fragment"),
     (.Glsl, "aion.shaders.edges.smooth_vertex", "aion.shaders.edges.judged_fragment"),
     (.Glsl, "aion.shaders.edges.smooth_vertex", "aion.shaders.edges.smooth_fragment"),
+    (.Glsl, "aion.shaders.present.present_vertex", "aion.shaders.web.paper_fragment"),
+    (.Glsl, "aion.shaders.ink.ink_vertex", "aion.shaders.ink.ink_fragment"),
     (.GlslPicture, "aion.shaders.upload.upload_vertex", "aion.shaders.bleed.gather_fragment"),
     (.GlslPicture, "aion.shaders.upload.upload_vertex", "aion.shaders.bleed.spread_fragment"),
 ]
@@ -478,8 +488,10 @@ priv const HALVE: u64 = 12
 priv const JOINED: u64 = 13
 priv const JUDGE: u64 = 14
 priv const SMOOTH: u64 = 15
-priv const GATHER: u64 = 16
-priv const SPREAD: u64 = 17
+priv const PAPER: u64 = 16
+const INK: u64 = 17
+priv const GATHER: u64 = 18
+priv const SPREAD: u64 = 19
 
 fn mover(which: u64, light: bool, plain: bool) -> u64 {
     SHADERS.len() + which * 4 + (if light { 2 } else { 0 }) + if plain { 1 } else { 0 }
@@ -527,6 +539,8 @@ pub fn Renderer.prepare(mut r: Renderer, linear: bool) -> bool needs { aion.shad
         if (r.look.is_empty() || r.look[0].lit()) && !r.start(JUDGE)? { ready = false }
         if !r.start(SMOOTH)? { ready = false }
     }
+    if r.inked { for kind in [INK, JOINED] { if !r.start(kind)? { ready = false } } }
+    if r.inked && r.is_coded_last(linear) && !r.start(PAPER)? { ready = false }
     if r.look.is_empty() {
         for i in 0..r.movers.len() { for plain in [false, true] { if r.bears(plain) && !r.start(mover(i, light, plain))? { ready = false } } }
         return ready
@@ -556,7 +570,7 @@ fn Renderer.finish(mut r: Renderer, kind: u64, link: Link) -> Option<aion.wasm.R
     } else if kind == HALVE || kind == GATHER || kind == SPREAD {
         r.state.run(gl, link.program)?
         gl.bind_image(link.program, "above_", 0)?
-    } else if kind == JOINED {
+    } else if kind == JOINED || kind == PAPER {
         r.state.run(gl, link.program)?
         gl.bind_image(link.program, "scene_", 0)?
     } else if kind == JUDGE || kind == SMOOTH {
@@ -564,6 +578,9 @@ fn Renderer.finish(mut r: Renderer, kind: u64, link: Link) -> Option<aion.wasm.R
         r.state.run(gl, link.program)?
         gl.bind_image(link.program, "picture_", 0)?
         if kind == SMOOTH { gl.bind_image(link.program, "hud_", 1)? }
+    } else if kind == INK {
+        r.state.run(gl, link.program)?
+        Quill.settle(gl, link.program)?
     } else if kind % LINEAR == CROWD || kind % LINEAR == PLAIN {
         gl.bind_block(link.program, "camera_block", PLACEMENT, CAMERA_BYTES)?
     } else if kind % LINEAR != SPRITES {
@@ -638,7 +655,7 @@ fn Renderer.fill(mut r: Renderer, kind: u64, into: Surface, images: [aion.wasm.R
         r.state.image(gl, unit, images[unit])?
         r.state.lens(gl, unit, aion.wasm.NOTHING)?
     }
-    if kind != JOINED { r.state.range(gl, 0, r.signal(signal))? }
+    if kind != JOINED && kind != PAPER { r.state.range(gl, 0, r.signal(signal))? }
     gl.do(.drawArrays, [.Num(TRIANGLES), .Num(0.0), .Num(3.0)])?
     true
 }
@@ -659,14 +676,23 @@ fn Renderer.lights(r: Renderer, frame: aion.scene.Frame, linear: bool) -> bool {
 }
 
 pub fn Renderer.draw(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), linear: bool) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let inks = r.inks(frame)
+    if inks { r.quill[0].write(r.stock.gl, mut r.state, frame.ink, size)? }
     r.state.source = .None
     let lit = r.lights(frame, linear)
     if !r.fit(size, linear, lit)? || !r.shrink()? { return false }
-    if r.look.is_empty() { return r.model(frame, size, linear)? }
-    r.compose(frame, size, linear, lit)?
+    let canvas = Surface { frame: aion.wasm.NOTHING, size }
+    let paper = inks && !linear
+    if paper && r.quill[0].lay(size)? && !r.has_room()? { return false }
+    let last = if paper { r.quill[0].paper.surface } else { canvas }
+    if !(if r.look.is_empty() { r.model(frame, last, linear, paper)? } else { r.compose(frame, last, linear, lit, paper)? }) { return false }
+    if inks && !r.scribe(frame.ink, last)? { return false }
+    !paper || r.fill(JOINED, canvas, [r.quill[0].paper.image], 0.0)?
 }
 
-fn Renderer.model(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), linear: bool) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn last_signal(linear: bool, paper: bool) -> f64 { if linear { SHOWN_LINEAR } else if paper { CLIPPED } else { SHOWN } }
+
+fn Renderer.model(mut r: Renderer, frame: aion.scene.Frame, last: Surface, linear: bool, paper: bool) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let gl = r.stock.gl
     let light = r.draws_light(linear)
     let first = if light { LINEAR } else { SPRITES }
@@ -696,19 +722,18 @@ fn Renderer.model(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), li
         }
     }
     if !r.crowds(frame, first)? || !r.herds(frame, light)? { return false }
-    let canvas = Surface { frame: aion.wasm.NOTHING, size }
     if r.fxaa {
         if !r.judge(linear)? { return false }
-        if frame.after.is_empty() { return r.smoothen(canvas, if linear { SHOWN_LINEAR } else { SHOWN })? }
+        if frame.after.is_empty() { return r.smoothen(last, last_signal(linear, paper))? }
         if !r.smoothen(r.easel.screen, LIT)? { return false }
     }
     if !r.batches(frame, frame.after, first + SPRITES)? { return false }
     if !r.is_coded_last(linear) {
-        r.easel.resolve(mut r.state, canvas, .None)?
+        r.easel.resolve(mut r.state, last, .None)?
         return true
     }
     if r.easel.smooth != r.easel.screen { r.easel.resolve(mut r.state, r.easel.screen, .None)? }
-    r.fill(JOINED, canvas, [r.easel.light], 0.0)?
+    r.fill(if paper { PAPER } else { JOINED }, last, [r.easel.light], 0.0)?
 }
 
 fn Renderer.crowds(mut r: Renderer, frame: aion.scene.Frame, first: u64) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -741,12 +766,11 @@ fn Renderer.herds(mut r: Renderer, frame: aion.scene.Frame, light: bool) -> bool
     true
 }
 
-fn Renderer.compose(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), linear: bool, lit: bool) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Renderer.compose(mut r: Renderer, frame: aion.scene.Frame, last: Surface, linear: bool, lit: bool, paper: bool) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let gl = r.stock.gl
     if !r.look[0].finish(mut r.stock, mut r.state, lit || r.fxaa, !r.fxaa)? { return false }
     if r.programs[CAPTION] is .Linking(link) && r.finish(CAPTION, link)?.is_none() { return false }
     let end: u64 = 0
-    let canvas = Surface { frame: aion.wasm.NOTHING, size }
     for i in 0..r.look[0].passes.len() {
         let first = end
         while end < frame.draws.len() && r.look[0].brush(frame.draws[end]).pass == i { end += 1 }
@@ -769,8 +793,8 @@ fn Renderer.compose(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), 
         r.easel.finish(mut r.state, pass.into)?
     }
     let faces = r.faces(frame)
-    let shown = if linear { SHOWN_LINEAR } else { SHOWN }
-    let (into, signal) = if faces { (r.easel.judged, if linear { JUDGED_LINEAR } else { JUDGED }) } else if lit { (r.easel.screen, LIT) } else { (canvas, shown) }
+    let shown = last_signal(linear, paper)
+    let (into, signal) = if faces { (r.easel.judged, if linear { JUDGED_LINEAR } else { JUDGED }) } else if lit { (r.easel.screen, LIT) } else { (last, shown) }
     r.state.into(gl, into)?
     if !r.look[0].front.is_empty() {
         r.wipe([0.0, 0.0, 0.0, 1.0], false)?
@@ -778,12 +802,12 @@ fn Renderer.compose(mut r: Renderer, frame: aion.scene.Frame, size: (u32, u32), 
             if r.look[0].front.any({ front => front.paint == r.look[0].fits.paint(draw) }) { r.look[0].paint(gl, mut r.state, r.easel, mut r.props, frame, draw, .Some(r.signal(signal)))? }
         }
     }
-    if faces { return r.smoothen(canvas, shown)? }
+    if faces { return r.smoothen(last, shown)? }
     if !lit { return true }
     if r.fxaa && (!r.judge(linear)? || !r.smoothen(r.easel.screen, LIT)?) { return false }
     r.state.into(gl, r.easel.screen)?
     if !r.batches(frame, frame.after, CAPTION)? { return false }
-    r.fill(CANVAS, canvas, [r.easel.light, r.easel.overlay ?? r.white], if linear { LINEAR_PARAMS } else { PLAIN_PARAMS })?
+    r.fill(CANVAS, last, [r.easel.light, r.easel.overlay ?? r.white], if linear { LINEAR_PARAMS } else if paper { CLIPPED_PARAMS } else { PLAIN_PARAMS })?
 }
 
 pub fn Renderer.seal(mut r: Renderer) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {

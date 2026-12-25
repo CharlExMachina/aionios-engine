@@ -144,10 +144,11 @@ fn Composite.paint(
     view: aion.vk.ImageView,
     area: aion.vk.Rect2D,
     light: aion.color.View,
+    over: (mut Pass) -> (),
 ) -> Recording needs { Live } {
-    composite.cover(mut gpu, work, composite.set, view, area, [
+    composite.cover_under(mut gpu, work, composite.set, view, area, [
         area.offset.y.to_u32(), light.paper().to_f32().to_bits(), light.peak().to_f32().to_bits(),
-    ])
+    ]) { mut pass => over(mut pass) }
 }
 
 fn Composite.cover(
@@ -158,6 +159,17 @@ fn Composite.cover(
     view: aion.vk.ImageView,
     area: aion.vk.Rect2D,
     words: [u32],
+) -> Recording needs { Live } { composite.cover_under(mut gpu, work, art, view, area, words) { _ => {} } }
+
+fn Composite.cover_under(
+    composite: Composite,
+    mut gpu: Gpu,
+    move work: Recording,
+    art: aion.vk.DescriptorSet,
+    view: aion.vk.ImageView,
+    area: aion.vk.Rect2D,
+    words: [u32],
+    over: (mut Pass) -> (),
 ) -> Recording needs { Live } {
     let output = aion.vk.RenderingAttachmentInfo.place([aion.vk.RenderingAttachmentInfo {
         image_view: view
@@ -171,6 +183,7 @@ fn Composite.cover(
     pass.show(art)
     if words.len > 0 { pass.push(aion.vk.ShaderStageFlags.FRAGMENT, words) }
     pass.draw(3, 1, 0)
+    over(mut pass)
     pass.end()
 }
 
@@ -247,8 +260,9 @@ fn Stage.prepare(
     ready: std.sync.Channel<aion.scene.texture.Delivery>,
 ) needs { Live, Gauge, aion.shade.Shaders, std.tasks.Tasks } fails { aion.vk.Refused, Error } {
     stage.rest()?
-    let scene = stage.gpu.scene(stage.runner, assets, ready, stage.samples)?
+    let scene = stage.gpu.scene(stage.runner, assets, ready, stage.samples, stage.inked())?
     errdefer scene.release(stage.gpu)
+    scene.ink_in_light(stage.chain.swap.palette.bright())
     scene.face(stage.gpu, stage.faced())?
     if scene.overlaid() && stage.joined.len() == 0 {
         stage.joined.push_linear(stage.gpu.composite(joined())?)
@@ -273,6 +287,11 @@ fn Stage.adopt(mut stage: Stage, serial: u64) needs { Live, Gauge } fails { aion
     older.release(stage.gpu)
     if stage.smoothers.len_linear() == 1 { stage.smoothers.view_linear()[0].word(mut stage.gpu, .None) }
     stage.forget()
+}
+
+fn Stage.inked(stage: Stage) -> aion.vk.Format {
+    let palette = stage.chain.swap.palette
+    if palette.bright() || palette.format == aion.vk.Format.UNDEFINED { COLOR_FORMAT } else { palette.format }
 }
 
 fn Stage.faced(stage: Stage) -> aion.vk.Format { if stage.smoothers.len_linear() == 1 { stage.smoothers.view_linear()[0].format } else { stage.composite.format } }
@@ -336,8 +355,12 @@ fn Stage.configure(
     stage.composite.adapt(stage.gpu, format)?
     stage.finish(format)?
     stage.smoothen()?
-    let faced = stage.faced()
-    for i in 0..stage.scenes.len() { stage.scenes[i].scene.face(stage.gpu, faced)? }
+    let (faced, inked, bright) = (stage.faced(), stage.inked(), stage.chain.swap.palette.bright())
+    for i in 0..stage.scenes.len() {
+        stage.scenes[i].scene.face(stage.gpu, faced)?
+        stage.scenes[i].scene.nib(stage.gpu, inked)?
+        stage.scenes[i].scene.ink_in_light(bright)
+    }
     if stage.top > 0 {
         if stage.headers.len() == 0 { stage.headers.push_linear(stage.gpu.header()?) }
         stage.headers[0].composite.adapt(stage.gpu, format)?
@@ -395,7 +418,8 @@ fn Stage.upload(mut stage: Stage, serial: u64, frame: aion.scene.Frame, waits: b
         if stage.smoothers.len_linear() == 1 { stage.smoothers.view_linear()[0].word(mut stage.gpu, .Some(overlay)) }
         stage.forget()
     }
-    if stage.smoothers.len_linear() == 1 && stage.worded == frame.after.is_empty() {
+    if stage.scenes.view_linear()[0].scene.is_reinked() { stage.forget() }
+    if stage.smoothers.len_linear() == 1 && stage.worded != stage.scenes.view_linear()[0].scene.words(frame) {
         stage.worded = !stage.worded
         stage.forget()
     }
@@ -447,23 +471,25 @@ fn Stage.cover(
     let extent = stage.chain.swap.extent
     let view = stage.chain.swap.attachments.view_linear()[stage.chain.acquired.index.to_u64()].view.raw
     let below = below(extent, stage.top)
+    let format = stage.chain.swap.palette.format
+    let scene: view Scene = stage.scenes.view_linear()[0].scene
     work = if stage.smoothers.len_linear() == 1 && !stage.worded {
         let smoother = stage.smoothers.view_linear()[0]
         if shows {
             smoother.open(work)
-            work = stage.scenes.view_linear()[0].scene.show(mut stage.gpu, work, frame, smoother.picture.view, aion.vulkan.below(stage.target.extent, 0))
+            work = stage.scenes.view_linear()[0].scene.show(mut stage.gpu, work, frame, smoother.picture.view, aion.vulkan.below(stage.target.extent, 0), .None)
             smoother.close(work)
         } else { work = smoother.look_at(mut stage.gpu, work, stage.target) }
-        smoother.show(mut stage.gpu, work, view, below, light)
+        smoother.show(mut stage.gpu, work, view, below, light) { mut pass => scene.scribe(mut pass, frame, format, below, false) }
     } else if shows {
-        stage.scenes.view_linear()[0].scene.show(mut stage.gpu, work, frame, view, below)
+        stage.scenes.view_linear()[0].scene.show(mut stage.gpu, work, frame, view, below, .Some(stage.chain.swap.palette.format))
     } else if stage.scenes.view_linear()[0].scene.overlaid() {
-        stage.joined.view_linear()[0].paint(mut stage.gpu, work, view, below, light)
+        stage.joined.view_linear()[0].paint(mut stage.gpu, work, view, below, light) { mut pass => scene.scribe(mut pass, frame, format, below, false) }
     } else {
-        stage.composite.paint(mut stage.gpu, work, view, below, light)
+        stage.composite.paint(mut stage.gpu, work, view, below, light) { mut pass => scene.scribe(mut pass, frame, format, below, false) }
     }
     if stage.top > 0 {
-        work = stage.headers.view_linear()[0].composite.paint(mut stage.gpu, work, view, above(extent, stage.top), light)
+        work = stage.headers.view_linear()[0].composite.paint(mut stage.gpu, work, view, above(extent, stage.top), light) { _ => {} }
     }
     Gauge.stop(work, stage.queries)
     work

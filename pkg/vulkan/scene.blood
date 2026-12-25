@@ -118,6 +118,7 @@ linear struct Scene {
     pose: aion.vk.DescriptorSet
     pipelines: Pipelines
     look: Vec<Look>
+    quill: Vec<Quill>
     script: Script
     reel: Reel
 }
@@ -504,6 +505,7 @@ fn Gpu.scene(
     assets: aion.scene.Assets,
     ready: std.sync.Channel<aion.scene.texture.Delivery>,
     samples: u32,
+    nib: aion.vk.Format,
 ) -> Scene needs { Live, aion.shade.Shaders, std.tasks.Tasks } fails { aion.vk.Refused, Error } {
     let geometry = aion.scene.Geometry.new(assets) catch { problem => fail Error.asset(problem) }
     let plan = Plan.new(assets, gpu.limits)?
@@ -521,6 +523,13 @@ fn Gpu.scene(
     let recipes = pipelines.recipes(assets, samples)?
     let own = recipes.len()
     recipes.push(halver.brush.recipe(PRINT.format)?)
+    let quill: Vec<Quill> = Vec.new_linear()
+    errdefer quill.drain_with() { move each => each.release(gpu) }
+    if assets.ink {
+        quill.push_linear(gpu.quill(pipelines.art, assets.paints())?)
+        recipes.push(quill.view_linear()[0].recipe(nib)?)
+    }
+    let worn = recipes.len()
     let look: Vec<Look> = Vec.new_linear()
     errdefer look.drain_with() { move each => each.release(gpu) }
     if assets.look is .Some(worn) && plan.laid is .Some(laid) {
@@ -538,7 +547,8 @@ fn Gpu.scene(
         let made = compiling.join()?
         pipelines.wear(made[0..own])
         halver.brush.wear(gpu, made[own], PRINT.format)
-        if look.len_linear() == 1 { look[0].start(made[own + 1..made.len()]) }
+        if quill.len_linear() == 1 { quill[0].wear(made[own + 1], nib) }
+        if look.len_linear() == 1 { look[0].start(made[worn..made.len()]) }
     }
     for (i, extent) in coarse { halver.halve(mut gpu, runner, images.view_linear()[i], extent, textile(assets, i))? }
     let sampler = gpu.sampler(.Clamp, 1)?
@@ -587,6 +597,7 @@ fn Gpu.scene(
         pose
         pipelines
         look
+        quill
         script: Script { draws: [], blocks: [], after: [] }
         reel
     }
@@ -626,8 +637,9 @@ fn release_images(move images: Vec<Image>, gpu: Gpu) needs { Live } {
 }
 
 fn Scene.release(move scene: Scene, gpu: Gpu) needs { Live } {
-    let Scene { stores, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, reel, .. } = scene
+    let Scene { stores, poses, sprites, places, numbers, images, sampler, pool, pipelines, look, quill, reel, .. } = scene
     reel.release(gpu)
+    quill.drain_with() { move each => each.release(gpu) }
     look.drain_with() { move each => each.release(gpu) }
     release_stores(stores, gpu)
     poses.drain_with() { move pose => pose.release(gpu) }
@@ -694,7 +706,7 @@ fn Scene.turn(scene: Scene) -> Turn {
 
 fn Scene.faces_display(scene: Scene) -> bool { scene.look.len_linear() == 1 && scene.look.view_linear()[0].faces_display() }
 
-fn Scene.shows(scene: Scene, frame: aion.scene.Frame) -> bool { frame.after.len() == 0 && scene.faces_display() }
+fn Scene.shows(scene: Scene, frame: aion.scene.Frame) -> bool { !scene.words(frame) && scene.faces_display() }
 
 fn Scene.side(scene: Scene) -> u64 { if scene.look.len_linear() == 1 && scene.look.view_linear()[0].late { 1 } else { 0 } }
 
@@ -711,9 +723,12 @@ fn Scene.show(
     frame: aion.scene.Frame,
     view: aion.vk.ImageView,
     area: aion.vk.Rect2D,
+    last: Option<aion.vk.Format>,
 ) -> Recording needs { Live } {
     let shelf = Shelf { stores: scene.stores.view_linear(), places: scene.places.raw }
-    scene.look.view_linear()[0].show(mut gpu, work, shelf, scene.meshes, frame, view, area, scene.shows(frame))
+    scene.look.view_linear()[0].show(mut gpu, work, shelf, scene.meshes, frame, view, area, scene.shows(frame)) { mut pass =>
+        if last is .Some(format) { scene.scribe(mut pass, frame, format, area, false) }
+    }
 }
 
 fn Scene.held(scene: Scene, mesh: Drawn) -> aion.vk.Buffer { scene.stores.view_linear()[mesh.store].buffer.raw }
@@ -730,6 +745,10 @@ fn Scene.upload(
     mut target: Canvas,
     waits: bool,
 ) -> Option<aion.vk.ImageView> needs { Live, std.tasks.Tasks } fails { aion.vk.Refused, Error } {
+    if scene.quill.len_linear() == 1 {
+        scene.quill[0].write(mut gpu, frame.ink)?
+        if scene.is_reinked() { scene.reel.forget() }
+    }
     let sprites = frame.sprites.len() * SPRITE_BYTES
     if scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)? { scene.reel.forget() }
     Upload.sprites(scene.sprites.room(0, sprites), frame.sprites, size(sprites))
@@ -913,10 +932,10 @@ fn Scene.pass(
         if scene.look.view_linear()[0].front.len_linear() > 0 {
             let whole = mips(aion.vk.ImageAspectFlags.COLOR, 0, 1)
             if target.resolve.lodges() { work.take(target.resolve.raw, whole, COLOR) } else { work.barrier(target.resolve.raw, whole, FRESH, COLOR) }
-            work = scene.show(mut gpu, work, frame, target.resolve.view, below(target.extent, 0))
+            work = scene.show(mut gpu, work, frame, target.resolve.view, below(target.extent, 0), .None)
         }
         for smoother in smoothers { work = smoother.lighten(mut gpu, work, target) }
-        return scene.caption(mut gpu, work, frame, target)
+        return scene.caption(mut gpu, work, frame.after, frame, target)
     }
     let color = aion.vk.ImageAspectFlags.COLOR
     if target.samples > 1 { work.barrier(target.color.raw, mips(color, 0, 1), FRESH, COLOR) }
@@ -938,25 +957,27 @@ fn Scene.pass(
     scene.herds(mut pass, frame)
     if smoothers.len == 0 {
         scene.paint(mut pass, frame.after)
-        return pass.end()
+        return scene.caption(mut gpu, pass.end(), [], frame, target)
     }
     work = pass.end()
     for smoother in smoothers { work = smoother.lighten(mut gpu, work, target) }
-    scene.caption(mut gpu, work, frame, target)
+    scene.caption(mut gpu, work, frame.after, frame, target)
 }
 
 fn Scene.caption(
     scene: Scene,
     mut gpu: Gpu,
     move work: Recording,
+    after: Vec<aion.scene.Batch>,
     frame: aion.scene.Frame,
     target: Canvas,
 ) -> Recording needs { Live } {
-    if frame.after.len() == 0 { return work }
+    if after.is_empty() && !scene.inks_light(frame) { return work }
     let area = below(target.extent, 0)
     let pass = work.over(mut gpu, target, scene.pipelines.layout)
     pass.view(upward(area))
-    scene.paint(mut pass, frame.after)
+    scene.paint(mut pass, after)
+    scene.scribe(mut pass, frame, COLOR_FORMAT, area, true)
     pass.end()
 }
 
