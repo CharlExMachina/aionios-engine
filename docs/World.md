@@ -437,7 +437,7 @@ The words and marks of a game are drawn after the join and never mix with an old
 
 - **Fewer pixels, more places.** Each picture is drawn from another part of a pixel. After enough of them every pixel of the large picture has had a sample near its middle. A new sample counts by how near it is, so a pixel that none came close to keeps its past.
 - **Once for each small pixel.** Where a surface was and how far its past is from what is seen now are found out at the small size, in a pass of its own. The large pass reads the answer.
-- **Holding thin lines.** A thin line may lie between the samples of one picture, and then nothing around a pixel tells of it. So the past itself is asked. A pixel of it that is darker or brighter than those on both sides belongs to a line. It may then differ from what is seen now by 1.5 times that contrast, and by 3 times it while the camera stands. The place that a moving thing has just left counts for too little to be held like that, so nothing stays behind it.
+- **Holding thin lines.** A thin line may lie between the samples of one picture, and then nothing around a pixel tells of it. So the past itself is asked. A pixel of it that is darker or brighter than those on both sides belongs to a line. It may then differ from what is seen now by 1.5 times that contrast, and by 3 times it while the camera stands. What moves by itself keeps its count on a scale of its own, an eighth of the ordinary one. So the place that it has just left counts for too little to be held like that, and nothing stays behind it.
 - **A camera that stands.** While people and birds move, each pixel that rests keeps up to 8 full samples. Where the camera or the thing itself moves it keeps 3.
 - **What moves in one piece.** A boat, a bird or a flag takes its past along as the walls do. Its own motion is known for every pixel, so it needs no other rule.
 - **What moves apart.** Leaves, petals and blades of grass slide over one another, and between two pictures one covers what the other showed. The mark for it is a surface two pixels further on that moves by a fifth of a pixel more or less. There the past is held to a wider ring of pixels and counts for a quarter as much. A sample is spread along the edge that it lies on, and that takes the steps out of an edge without making it soft across.
@@ -452,13 +452,13 @@ The first number of each pair is the FLIP of the whole picture at 3840 by 2160, 
 | --- | --- | --- | --- | --- |
 | Nothing moves, after 160 pictures | 0.0084, 0.0167 | 0.0097, 0.0153 | 0.0098, 0.0160 | 0.0170, 0.0623 |
 | The same in a street | 0.0234, 0.0297 | 0.0236, 0.0282 | 0.0236, 0.0288 | 0.0252, 0.0530 |
-| The camera stands, people and birds move | 0.0147, 0.0452 | 0.0148, 0.0431 | 0.0152, 0.0449 | 0.0221, 0.0891 |
-| The camera walks | 0.0162, 0.0558 | 0.0170, 0.0612 | 0.0176, 0.0657 | 0.0239, 0.0988 |
-| The camera walks in a street | 0.0281, 0.0708 | 0.0282, 0.0722 | 0.0285, 0.0788 | 0.0303, 0.1015 |
+| The camera stands, people and birds move | 0.0147, 0.0452 | 0.0150, 0.0442 | 0.0153, 0.0457 | 0.0221, 0.0891 |
+| The camera walks | 0.0162, 0.0558 | 0.0170, 0.0613 | 0.0176, 0.0658 | 0.0239, 0.0988 |
+| The camera walks in a street | 0.0281, 0.0708 | 0.0282, 0.0721 | 0.0285, 0.0786 | 0.0303, 0.1015 |
 | The camera walks at night | 0.0174, 0.0430 | 0.0174, 0.0469 | 0.0175, 0.0516 | 0.0181, 0.0590 |
-| The camera walks among leaves | 0.0692, 0.1169 | 0.0691, 0.1179 | 0.0700, 0.1252 | 0.0736, 0.1467 |
+| The camera walks among leaves | 0.0692, 0.1169 | 0.0689, 0.1172 | 0.0698, 0.1242 | 0.0736, 0.1467 |
 
-Flicker is how much the error changes from one picture to the next, in codes of 255. While the camera stands and people move it is 0.94 at 67 % and 1.33 with TAA. While it walks it is 2.25 against 1.96, and in the stretched picture 2.89.
+Flicker is how much the error changes from one picture to the next, in codes of 255. While the camera stands and people move it is 0.96 at 67 % and 1.33 with TAA. While it walks it is 2.25 against 1.96, and in the stretched picture 2.89.
 
 What stays rougher than with TAA while the camera moves is what is thinner than a pixel of the small picture, such as the wires of a fence, and the rim of what a leaf or a blade has just uncovered.
 
