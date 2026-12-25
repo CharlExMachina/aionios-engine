@@ -19,17 +19,18 @@ pub const PANES: u64 = 7
 pub const SHARP: u64 = 0
 pub const NEARER: u64 = 1
 
-pub const BEAM_ROWS: u32 = 7
+pub const BEAM_ROWS: u32 = 8
+pub const STEPS: u32 = 8
 pub const RESTING: u32 = 4
 pub const STIRRING: u32 = 5
 pub const OPEN: u32 = 6
 priv const EMPTY: f32 = -0.9
 priv const SHIFT: f32 = 0.5
-priv const ASIDE: f32 = 0.08333333
+priv const ASIDE: f32 = 0.25
 priv const FAR: f32 = 0.001
 
 @repr(C) @derive(Copy)
-pub struct Beam { pub across: simd<f32, 4>, pub along: simd<f32, 4>, pub toward: simd<f32, 4>, pub away: simd<f32, 4>, pub from: simd<f32, 4>, pub solid: simd<f32, 4>, pub tile: simd<f32, 4> }
+pub struct Beam { pub across: simd<f32, 4>, pub along: simd<f32, 4>, pub toward: simd<f32, 4>, pub away: simd<f32, 4>, pub from: simd<f32, 4>, pub solid: simd<f32, 4>, pub tile: simd<f32, 4>, pub part: simd<f32, 4> }
 
 @derive(Copy, shade.Varying)
 pub struct Stain {
@@ -141,7 +142,38 @@ pub fn cast_fragment(
     shade.with_w(shade.mix(shade.splat3(1.0), kept, texel.lane(3)), if is_sun { depth - SHIFT } else { depth })
 }
 
-fn share(off: f32) -> f32 { if off == 0.0 { 1.0 - 2.0 * ASIDE } else { if off.abs() == 1.0 { ASIDE } else { FAR } } }
+fn share(off: f32) -> f32 { (0.75 - off.abs() * 0.5).min(0.5).max(FAR) }
+
+fn is_glass(at: simd<f32, 2>, panes: shade.Texture, beam: Beam) -> bool {
+    if at.lane(0) < beam.part.lane(0) || at.lane(1) < beam.part.lane(1) || at.lane(0) > beam.part.lane(2) || at.lane(1) > beam.part.lane(3) { return false }
+    panes.read(shade.to_uvec2(at)).lane(3) >= EMPTY
+}
+
+fn next_step(at: simd<f32, 2>, over: simd<f32, 2>, along: simd<f32, 2>, panes: shade.Texture, beam: Beam) -> simd<f32, 2> {
+    let own = is_glass(at, panes, beam)
+    let next = at + along
+    let cells: f32 = 0.5
+    for _ in 1..STEPS {
+        if is_glass(next, panes, beam) != own || is_glass(next + over, panes, beam) == own { break }
+        next = next + along
+        cells += 1.0
+    }
+    let turn: f32 = 0.0
+    let more = is_glass(next, panes, beam)
+    if is_glass(next + over, panes, beam) == more {
+        if more == own { if is_glass(next + over * 2.0, panes, beam) != own { turn = 1.0 } } else { if is_glass(next - over, panes, beam) == own { turn = -1.0 } }
+    }
+    shade.vec2(cells, turn)
+}
+
+fn line_past(at: simd<f32, 2>, over: simd<f32, 2>, panes: shade.Texture, beam: Beam) -> simd<f32, 2> {
+    let along = shade.vec2(over.lane(1), over.lane(0))
+    let one = next_step(at, over, along, panes, beam)
+    let two = next_step(at, over, along * -1.0, panes, beam)
+    let near = one.lane(0).min(two.lane(0))
+    let turn = if one.lane(0) == two.lane(0) { (one.lane(1) + two.lane(1)) * 0.5 } else { if one.lane(0) < two.lane(0) { one.lane(1) } else { two.lane(1) } }
+    over * (turn * (0.5 - near / (one.lane(0) + two.lane(0)) - (if near == 0.5 { ASIDE } else { 0.0 })))
+}
 
 pub fn soften_fragment(
     position: simd<f32, 4>,
@@ -157,20 +189,16 @@ pub fn soften_fragment(
 ) -> simd<f32, 4> {
     let at = shade.xy(position)
     let white = shade.splat3(1.0)
-    let all = shade.splat3(0.0)
-    let glass: f32 = 0.0
     let deep: f32 = 0.0
     let weight: f32 = 0.0
     let empty = 0u32
+    let middle = at + shade.vec2(beam.solid.lane(3), beam.tile.lane(3))
     for k in 0u32..25 {
         let step = shade.vec2((k % 5).to_f32(), (k / 5).to_f32()) - 2.0
-        let own = panes.read(shade.to_uvec2(at + step + shade.vec2(beam.solid.lane(3), beam.tile.lane(3))))
+        let own = panes.read(shade.to_uvec2(middle + step))
         if own.lane(3) < EMPTY { empty = empty | 1 << k } else {
-            let part = share(step.lane(0)) * share(step.lane(1))
             let far = shade.dot2(step, step)
             let near = 1.0 / (0.05 + far * far)
-            all = all + shade.xyz(own) * part
-            glass += part
             deep += own.lane(3) * near
             weight += near
         }
@@ -179,12 +207,25 @@ pub fn soften_fragment(
     deep = deep / weight
     let most = beam.solid.lane(1) * 0.5
     let front = if beam.solid.lane(0).to_u32() < RESTING { deep + SHIFT - beam.solid.lane(2).min(most) } else { deep / (1.0 + beam.solid.lane(2).min(most * deep)) }
+    let line = shade.vec2(0.0, 0.0)
+    let own = empty >> 12 & 1
+    for k in 0u32..2 {
+        let over = shade.vec2((1 - k).to_f32(), k.to_f32())
+        let next = 1 + 4 * k
+        if (empty >> (12 + next) & 1) != own { line = line + line_past(middle, over, panes, beam) } else { if (empty >> (12 - next) & 1) != own { line = line + line_past(middle, over * -1.0, panes, beam) } }
+    }
+    let all = shade.splat3(0.0)
+    let glass: f32 = 0.0
     let open: f32 = 0.0
     for k in 0u32..25 {
-        if (empty >> k & 1) != 0 {
-            let step = shade.vec2((k % 5).to_f32(), (k / 5).to_f32()) - 2.0
+        let step = shade.vec2((k % 5).to_f32(), (k / 5).to_f32()) - 2.0
+        let part = share(step.lane(0) + line.lane(0)) * share(step.lane(1) + line.lane(1))
+        if (empty >> k & 1) == 0 {
+            all = all + shade.xyz(panes.read(shade.to_uvec2(middle + step))) * part
+            glass += part
+        } else {
             if !is_hidden(at + step, front, beam, standing_near, standing_mid, standing_far, standing_farthest, standing_bulbs, moving_bulbs, nearer) {
-                open += share(step.lane(0)) * share(step.lane(1))
+                open += part
             }
         }
     }
