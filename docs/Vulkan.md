@@ -91,6 +91,7 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
 | A pass with `paints_every_point` | In a frame that draws in it, the card is told that it need not clear the picture |
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
+| A pass that [`clamps`](Look.md#a-shadow-map-that-clamps) | Its pipelines set `depthClampEnable`, which every card with Vulkan 1.4 has |
 | A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
 | The figures of a form | One indexed draw as well. An instance brings its place and the number of its first joint. All joints of a frame lie in one storage buffer in the card's memory. Only a look that bends has these two buffers |
 | The figures that play a clip | One indexed draw as well. An instance brings one number, which says the figure of the frame. The figures lie in one storage buffer, 48 bytes each, and the clips beside the meshes in the card's memory. Only a look with clips has these buffers |
@@ -112,7 +113,7 @@ The first one is about a fault of one driver, which the renderer knows by the `d
 
 The same holds for 4 bytes a texel, although 3,500 draws of a harbour town into such a picture were all alike. Mesa takes the same path for 2, 4 and 8 bytes there. It decides to compress without a look at the size of a texel, and then sets the same tiling, the same block sizes and the same kind of clear. Only the way from the shader to the picture differs: the card writes texels of up to 4 bytes in pairs, and those of 8 bytes one by one. The fault comes up both ways, with 2 bytes and with 8.
 
-A picture with 8 bytes a texel has the fault when the shapes of a scene are drawn into it with one sample, which is the case without smooth edges, with FXAA and with TAA. In a harbour town 150 of 5,000 draws of one frame had such a point, and with TAA it stays for the pictures after it. With several samples it never came up. So there the picture of a `smooth` pass is not compressed while the pass draws with one sample.
+A picture with 8 bytes a texel has the fault when the shapes of a scene are drawn into it with one sample, which is the case without smooth edges, with FXAA and with TAA. In a harbour town 150 of 5,000 draws of one frame had such a point, and with TAA it stays for the pictures after it. With several samples it never came up. Of 1,014 draws of one frame of a walk through that town 10 had such a point in the picture of the motions, from which [TAA](Game.md#taa) reads where a point was before. So there two pictures are not compressed: that of a `smooth` pass while it draws with one sample, and that of any other pass with a `depth` test.
 
 On every other driver all pictures stay compressed, and `ExactPictures` is not in its report. The rule can go when a newer Mesa draws one frame of a town 5,000 times alike with the compression on.
 
@@ -275,6 +276,8 @@ Structures for Vulkan are laid out in a `Stack` of C memory, and the addresses i
 
 Meshes and rest poses live in the card's memory. Where the processor reaches all of that memory, which the firmware calls resizable BAR, it writes them there itself. Otherwise they go through the [loader's buffers](../pkg/vulkan/loader.blood) and a copy on the card, so they never take the small window that such a processor has. The loader makes a buffer of 4 MB when the first bytes need one and a second when that is full, so the [further meshes](Player.md#how-a-scene-loads) of a running game ask for neither where the processor writes them itself. The CPU keeps no copy of them, and textures are uploaded one at a time with [all their levels](Player.md#how-a-scene-loads) and dropped after that. A text mask is uploaded as one byte per texel and sampled as white with that coverage. A model that returns to its rest pose is restored with a copy on the GPU, and the frame waits for that copy.
 
+The indices of a mesh with up to 65,535 corners take 2 bytes each, those of a larger one 4. A Radeon reads indices in lines of 128 bytes, and it reads them again for every model of a crowd. [`Mesh.index_room`](../pkg/scene/indices.blood) therefore starts a mesh on the next line when it would otherwise touch one line more than its size needs. Small meshes share a line, and the gap in front of a mesh is always smaller than the mesh's own indices. A Radeon RX 7900 XTX draws 10.07 million birds of 12 triangles 120 times a second at 1920x1080, when [the card moves them](Player.md#models-that-the-chip-moves). If the same 72 bytes of a bird lie across two lines, it is 7.3 million.
+
 The samples of a smooth pass take more of the card's memory than any other image, and nothing reads them after the pass. `Look.turn` finds the images of a look that a frame needs only before the smooth passes or only after them: the depth of a shadow, the picture of the screen before it is shown, the words over it. `Gpu.lodge` places these in the memory of the samples, each group from its start, so two images share bytes only when their times in the frame are apart. `Recording.take` lets the passes before finish before such an image begins with new contents. An image that does not fit, needs another kind of memory, or belongs to a pass that can rest (`keep`) gets memory of its own. The screen of a game with a look, at 1280x720 on a Radeon RX 7900 XTX, holds 21.6 MiB less this way.
 
 The vertices that frames change, which are the poses of models, the places of [crowds](Player.md#drawing-models) and the live streams of a look, lie in memory of the card that the processor can write. A frame writes its changes straight into place. That is safe because the frame before has left the card by then. It needs no copy command, and that matters for smooth play: Mesa's driver for AMD builds a small program for each new size and alignment of a buffer copy when a game first asks for it, which takes about a millisecond. Where the card has no such memory, or it is full, they lie in ordinary memory and the card reads them from there.
@@ -308,13 +311,13 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view, which the [thinner versions](World.md#large-scenes) of far models make 1.4 million. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 800 pictures.
 
-The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
+The driver chooses the clock of the card, here 2.3 to 2.5 GHz.
 
 | | Models move | The camera walks too | Nothing moves | In a street |
 | --- | --- | --- | --- | --- |
-| Time on the card | 0.71 ms | 0.69 ms | 0.68 ms | 0.66 ms |
+| Time on the card | 0.61 ms | 0.60 ms | 0.58 ms | 0.42 ms |
 | The look and the renderer on the processor | 0.10 ms | 0.12 ms | 0.07 ms | 0.10 ms |
-| Pictures each second | 1,320 | 1,297 | 1,403 | 1,409 |
+| Pictures each second | 1,511 | 1,479 | 1,622 | 2,089 |
 
 [What it costs](World.md#what-it-costs) has the part of each effect. The game holds 322 MiB of the card's memory. 25 MiB of it are for `contact`, 5 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
 
@@ -332,6 +335,8 @@ The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
 | 10,000 figures that play a clip | 6.45 ms | 0.26 ms |
 | 10,000 figures between two clips | 8.20 ms | 0.31 ms |
 | 10,000 figures with a new pose in every picture | 5.93 ms | 2.79 ms |
+
+The rows were measured with the forms in the order of memory. With [near things first](World.md#what-it-costs), as in a window, 1,000 figures that play a clip take 4 % less, because they are drawn before the floor, and 10,000 take 1 % less.
 
 A figure that moves is drawn into up to three shadow maps, so the 1,000 make 18 million triangles in each picture. The points are bent again in each map. A clip costs almost nothing beside the triangles themselves: the same models without joints are 0.02 ms faster. A form with a skin has no thinner versions, so a far figure still costs all its triangles.
 

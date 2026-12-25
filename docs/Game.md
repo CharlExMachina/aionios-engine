@@ -145,6 +145,7 @@ These features are answered today:
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
 | `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
+| [`WideCasters`](World.md#shadows) | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone](WebPlayer.md#fewer-effects-on-a-slow-chip) |
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS, with [one or four samples](WebPlayer.md#antialiasing) |
 | `ExactPictures` | Not offered | Reported with [Mesa's driver for Radeon](Vulkan.md#looks), otherwise not offered | Not offered |
@@ -206,9 +207,9 @@ Automatic stays at four samples, because they are closer to the true picture whi
 | The program that [compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) | [look.blood](../pkg/game-build/look.blood) |
 | The manifest with every grant | [engine.blood](../pkg/game-build/engine.blood) |
 
-A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator. On Linux they lie beside the program, and a shipped game has [only those that it can draw with](WebPlayer.md#what-a-page-leaves-out).
+A native program starts with [the guard](Fatal.md), so a game that stops with an error tells the player why and leaves a log. Then it gives the layers of its system and calls [aion.game.native](../pkg/game-native/run.blood) for a shipped game or [aion.game.studio](../pkg/game-studio/run.blood) for a development one. It names the engine packages at the revision in the project's `package.lock`, which must be the revision that `aionios.json` pins. The [shaders](Shaders.md) are translated for the one system, so no program holds a translator. They lie in [a file of their own](Shaders.md#how-a-build-gets-them), so the compiler does not wait for them, and a shipped game has [only those that it can draw with](WebPlayer.md#what-a-page-leaves-out).
 
-The program that compares the scenes with the shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program. For a shipped page and a shipped Linux game it also tells [which shaders they hold](WebPlayer.md#what-a-page-leaves-out).
+The program that compares the scenes with the shaders is compiled and run beside the compiler of the game. The game is packed after both. No package holds this program. For a shipped game it also tells [which shaders to pack](WebPlayer.md#what-a-page-leaves-out).
 
 The workspace also holds a copy of each engine package that has [a table of words](WebPlayer.md#the-words), and of each library that depends on one, as `aionios-aion-world` for `aion.world`. The engine takes them from the project's `package.lock`, as the game does. The copied manifest names the same revisions, and the game's own manifest names the folder.
 
@@ -216,7 +217,7 @@ The workspace is in `$XDG_CACHE_HOME/aionios/games` or `~/.cache/aionios/games`,
 
 The cache folder of a project also names the project's folder. The first build of a project removes [the cache of every project](../pkg/game-build/cache.blood) whose folder is gone, so deleted checkouts do not fill the disk. It leaves a cache that another build is using and one that names no project. A project on a disk that is not attached counts as gone, and its next build compiles everything again.
 
-A [ledger](../pkg/game-build/ledger.blood) remembers the path, size, identity and change times of every file and folder that the last build read. When all of them stand, the next command skips the copy, the locks, the shaders and the compiler, and starts the program at once. A file that changed in the same clock tick as the build is never trusted, so the command after it reads everything again. A finished build stands in the same way, as long as its art and every file of the package are as the build left them. A step whose own input is the same is skipped too. A change in one source runs the compiler but neither `blood pkg lock` nor the shader translator writes anything new.
+A [ledger](../pkg/game-build/ledger.blood) remembers the path, size, identity and change times of every file and folder that the last build read, and of the folder in Blood's package cache that holds the engine's shaders. So a build after that cache was cleared fetches the packages again. When all of them stand, the next command skips the copy, the locks, the shaders and the compiler, and starts the program at once. A file that changed in the same clock tick as the build is never trusted, so the command after it reads everything again. A finished build stands in the same way, as long as its art and every file of the package are as the build left them. A step whose own input is the same is skipped too. A change in one source runs the compiler but neither `blood pkg lock` nor the shader translator writes anything new.
 
 The packages are read from the folders and not from Git. A new source file counts as soon as it is saved, as it does for `blood check`. Folders that start with a dot stay out, and so does `artifacts`.
 
@@ -226,13 +227,13 @@ A desktop game reads its files beside itself, and an app from its resources. `ai
 
 Every package is made beside its place, checked and then put there in one step. A build that fails leaves the last good one. A folder or an app that belongs to something else is refused and left alone.
 
-- **macOS.** `artifacts/<title>.app`, signed for this computer. The checks want one executable, only libraries of the system and [no development strings](Build.md#check-c12).
+- **macOS.** `artifacts/<title>.app`, signed for this computer. Its shaders lie in `Contents/Resources/<title>.shaders`, and the signature covers them. The checks want one executable, only libraries of the system and [no development strings](Build.md#check-c12).
 - **Linux.** `artifacts/<appId>-linux-<machine>` and the same as `.tar.xz`, with the menu entry, the icon, the starter, the game and its shaders. The checks want exactly two programs, the crash log in the game, only the libraries that the engine uses, no newer glibc than 2.38 and no development strings. The same files give an archive with the same bytes on every machine. The two programs stand first in it, because they share code, and `xz` presses it in blocks of 7 MiB on all cores.
 - **Browser.** A site in the cache, whose path is printed. [Browser player](WebPlayer.md) says what it holds and how to serve it.
 
 `--out DIR` writes elsewhere. A shipped game that depends on `aion.experiments` is refused.
 
-A game with a program of its own can still package it for macOS. `aion.project.Project.at` opens the project and `Game.read` in [aion.game.pack](../pkg/game-pack/app.blood) reads its `modules.game`. `bundled` takes the finished executable, more files, texts and the notes of a review build as `Cargo`, and makes the same app with the same checks. `separate` refuses one that depends on `aion.experiments`, and `reach` lists every package that one depends on. This package brings nothing of a player or a browser into the game's lock.
+A game with a program of its own can still package it for macOS. `aion.project.Project.at` opens the project and `Game.read` in [aion.game.pack](../pkg/game-pack/app.blood) reads its `modules.game`. `bundled` takes the finished executable, more files, texts, the notes of a review build and what the build itself made, such as [the shaders](Shaders.md#how-a-build-gets-them), as `Cargo`, and makes the same app with the same checks. `separate` refuses one that depends on `aion.experiments`, and `reach` lists every package that one depends on. This package brings nothing of a player or a browser into the game's lock.
 
 ## Play a sample
 

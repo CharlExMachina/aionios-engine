@@ -105,7 +105,7 @@ pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place 
 out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 ```
 
-[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
+[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `along(x, y, z)` is the same turn for a mover that already has all three axes, each of length 1 and at right angles to the others, with `z` the cross product of `x` and `y`. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
 
 A function that takes other parameters is refused with its file and line when the game is built. A scene that names a function which no shader file has is refused with that name by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count of numbers than the function takes is refused with the name and both counts when it is drawn.
 
@@ -218,7 +218,8 @@ One bundle for each system holds all but the sound. `aion.player.metal.Stage` an
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
+        let shaders = aion.game.native.shaders(my.game.STAMP) catch { problem => return aion.fatal.stopped(problem) }
+        provide { aion.mac.Live, aion.player.speakers.Live, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
                 provide { aion.player.metal.Stage } {
                     let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
@@ -236,7 +237,7 @@ The same program for Linux:
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
-        let shaders = aion.game.native.shaders() catch { problem => return aion.fatal.stopped(problem) }
+        let shaders = aion.game.native.shaders(my.game.STAMP) catch { problem => return aion.fatal.stopped(problem) }
         provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, aion.shade.Shaders.Packed(shaders) } {
             provide { aion.vulkan.player.Stage, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
                 let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
@@ -333,7 +334,9 @@ A smaller block goes back to the heap, and one small block that lives on keeps e
 
 ### How a scene loads
 
-Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shader of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
+Loading the graphics driver takes longer than anything else at the start and needs no window. `aion.game.native.run` therefore calls `Renderer.start` on a pool thread while the main thread runs the game's `stage`. On Linux [the layer](../pkg/vulkan/layers.blood) then creates the Vulkan instance and asks for the graphics cards, and `Windows.open` goes on from there. On macOS [the layer](../pkg/player-metal/screen.blood) compiles [the shaders of the marks](Marks.md#at-the-start), in a program that has one. A failure in this first part is reported when the window opens, which tries it again. A layer that has nothing to start leaves the function out.
+
+On macOS a new game compiles its shaders on the player's computer, once. [The player](../pkg/player-metal/forge.blood) asks for the shaders of a scene all at once, and Metal [translates them side by side](Metal.md#shaders-and-pipelines). A picture waits only for those that it draws with. So the first picture shows everything that belongs in it, and the shaders for later views get ready behind it.
 
 A picture is a PNG, a JPEG or a WebP file, or plain pixels that the game painted, as `aion.scene.Texture.Plain`: rows from the top left, four bytes a pixel for red, green, blue and opacity. Do not pack such pixels into a file. The player would only unpack it again, and [the page](WebPlayer.md#a-page) would carry the packer.
 
@@ -374,7 +377,7 @@ A mesh that says `thins`, as every form of [aion.world](World.md) does, gets up 
 
 The first picture waits for none of this. Opening the scene copies the corners and triangles of such meshes into two lists. It leaves out those that are full, `open` and not large, because nothing can be found for them, and when no other is left, no work follows. Once the picture is on the screen, one core cuts the large meshes, makes the versions in memory that it uses again for each and hands them over in [loads](../pkg/thin/load.blood) of about 1 MB. It works in small portions and looks after each one whether the game still wants them, so a game that ends or changes its scene waits a few milliseconds at most. The [window](../pkg/player-screen/thinner.blood) takes at most one load in a turn, as further meshes behind the game's own. After the last load `Frame.pieces` says which meshes stand for a form, how far each strays from it and how large a change the eye would see, and that frame is a full one. A new scene and a new GPU start the work again. When the renderer has no room for a load, the game goes on with every triangle and prints `Thinner shapes unavailable` with the reason. Offscreen stages and movies skip the step and draw every triangle. A browser makes the versions [beside the page](WebPlayer.md#a-page), for games that use `aion.world`.
 
-On an Apple chip the smallest forms are thin in the first picture already. Such a chip keeps the memory that its heaviest pass asked for until the game ends, and the first pictures would be the heaviest of the whole game. So the player makes the versions of the smallest forms beside the start of the window and of the graphics chip, in the order of their triangles, up to 32,768 triangles together, and the first picture waits for them. The order matters because small forms are the ones a scene repeats: 23 of the 24 forms of [the town](World.md#what-it-costs) have 22,464 triangles together, and their 10,020 copies are nearly all that it draws. In a window of 2560 by 1440 on an M4 Pro the town then holds 670 MB instead of 752, and the wait is not seen, because opening the window takes longer than the work. A Radeon holds the same memory with and without it, and its first picture would come 68 ms later. `Windows.keeps_peak` in [screen.blood](../pkg/player-screen/screen.blood) says which kind of chip a system has.
+On an Apple chip the smallest forms are thin in the first picture already. Such a chip keeps the memory that its heaviest pass asked for until the game ends, and the first pictures would be the heaviest of the whole game. So the player makes the versions of the smallest forms beside the start of the window and of the graphics chip, in the order of their triangles, up to 32,768 triangles together, and the first picture waits for them. The order matters because small forms are the ones a scene repeats: 23 of the 24 forms of [the town](World.md#what-it-costs) have 22,464 triangles together, and their 10,020 copies are nearly all that it draws. In a window of 2560 by 1440 on an M4 Pro the town then holds 670 MB instead of 752, and the wait is not seen, because opening the window takes longer than the work. A Radeon holds the same memory with and without it, and its first picture would come 68 ms later. `Windows.keeps_peak` in [screen.blood](../pkg/player-screen/screen.blood) says which kind of chip a system has, and `Windows.near_first` beside it whether that chip saves work when [near things are drawn first](World.md#what-it-costs).
 
 ### What a window does each turn
 

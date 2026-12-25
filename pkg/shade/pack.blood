@@ -1,45 +1,67 @@
 namespace aion.shade
 
 pub const PACKED: str = ".shaders"
-priv const COUNTS: u64 = 3
+priv const COUNTS: u64 = 2
+priv const SEAL: u64 = 32
 
 pub struct Pack {
     priv bytes: Vec<u8>
     priv plan: u64
-    priv words: u64
+    priv parts: u64
     priv names: Map<str, (u64, u64)>
 }
 
-pub fn Tree.pack(t: Tree, wants: Vec<Want>) -> Vec<u8> fails { Error } {
-    let (shelf, book): (Shelf<Vec<u32>>, Book) = (empty(), Book.new())
+priv fn filed(target: Target, name: str) -> str { "${if target is .Metal { "metal" } else { "wgsl" }}:$name" }
+
+priv fn bytes_of(words: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for word in words { out.push_u32_le(word) }
+    out
+}
+
+priv fn seal(stamp: str, bytes: [u8]) -> [u8; 32] {
+    let whole = std.hash.Blake3.new()
+    whole.update(stamp)
+    whole.update(bytes)
+    whole.finish()
+}
+
+pub fn Tree.pack(t: Tree, wants: Vec<Want>, stamp: str) -> Vec<u8> fails { Error } {
+    let (shelf, book): (Shelf<Vec<u8>>, Book) = (empty(), Book.new())
     for want in wants {
-        let .Words(name) = want else { continue }
-        let (whole, next) = t.spirv_by(name, book)?
-        book = next
-        shelf.keep(name, functions(whole))
+        match want {
+            .Text(target, name) => shelf.keep(filed(target, name), [std.bytes.of_str(part) for part in blocks(t.text(target, name)?)])
+            .Words(name) => {
+                let (whole, next) = t.spirv_by(name, book)?
+                book = next
+                shelf.keep(name, [bytes_of(part) for part in functions(whole)])
+            }
+        }
     }
     let out: Vec<u8> = []
     let end: u32 = 0
-    for number in [0u32, shelf.parts.len().to_u32(), shelf.plan.len().to_u32(), end] { out.push_u32_le(number) }
+    for number in [shelf.parts.len().to_u32(), shelf.plan.len().to_u32(), end] { out.push_u32_le(number) }
     for part in shelf.parts {
         end += part.len().to_u32()
         out.push_u32_le(end)
     }
     for part in shelf.plan { out.push_u32_le(part.to_u32()) }
-    for part in shelf.parts { for word in part { out.push_u32_le(word) } }
+    for part in shelf.parts { out.append_copy(part) }
     for kept in shelf.entries { for name in kept.names { out.append_copy(std.bytes.of_str("$name ${kept.first} ${kept.end}\n")) } }
-    let bytes = out.len().to_u32()
-    std.bytes.store_u32_le(mut out.items, 0, bytes)
+    out.append_move(seal(stamp, out).to_vec())
     out
 }
 
-pub fn Pack.of(move bytes: Vec<u8>) -> Pack fails { std.Malformed, std.Overflow } {
-    let pack = Pack { bytes, plan: 0, words: 0, names: Map.new() }
-    if pack.bytes.len() < 4 || pack.number(0) != pack.bytes.len() { fail std.Malformed { at: 0 } }
-    pack.plan = COUNTS + pack.number(1) + 1
-    pack.words = pack.plan + pack.number(2)
-    let names = pack.words + pack.number(pack.plan - 1)
-    for line in std.text.from_utf8(pack.bytes[names * 4..].to_vec())?.lines() {
+pub fn Pack.of(move bytes: Vec<u8>, stamp: str) -> Pack fails { std.Malformed, std.Overflow } {
+    if bytes.len() < SEAL { fail std.Malformed { at: 0 } }
+    let end = bytes.len() - SEAL
+    if bytes[end..] != seal(stamp, bytes[..end]) { fail std.Malformed { at: end } }
+    bytes.truncate(end)
+    let pack = Pack { bytes, plan: 0, parts: 0, names: Map.new() }
+    pack.plan = COUNTS + pack.number(0) + 1
+    pack.parts = (pack.plan + pack.number(1)) * 4
+    let names = pack.parts + pack.number(pack.plan - 1)
+    for line in std.text.from_utf8(pack.bytes[names..].to_vec())?.lines() {
         let words = line.split(" ")
         pack.names.insert(words[0].clone(), (std.text.parse_u64(words[1])?, std.text.parse_u64(words[2])?))
     }
@@ -48,12 +70,22 @@ pub fn Pack.of(move bytes: Vec<u8>) -> Pack fails { std.Malformed, std.Overflow 
 
 priv fn Pack.number(p: Pack, at: u64) -> u64 { std.bytes.load_u32_le(p.bytes, at * 4).to_u64() }
 
-fn Pack.unfold(p: Pack, name: str) -> Option<Vec<u32>> {
+priv fn Pack.unfold(p: Pack, name: str) -> Option<Vec<u8>> {
     let (first, end) = p.names.get(name) ?? return .None
-    let out: Vec<u32> = []
+    let out: Vec<u8> = []
     for at in p.plan + first..p.plan + end {
         let part = COUNTS + p.number(at)
-        for word in p.words + p.number(part)..p.words + p.number(part + 1) { out.push(std.bytes.load_u32_le(p.bytes, word * 4)) }
+        out.append_move(p.bytes[p.parts + p.number(part)..p.parts + p.number(part + 1)].to_vec())
     }
     .Some(out)
+}
+
+fn Pack.text(p: Pack, target: Target, name: str) -> Option<str> {
+    let bytes = p.unfold(filed(target, name)) ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+fn Pack.words(p: Pack, name: str) -> Option<Vec<u32>> {
+    let bytes = p.unfold(name) ?? return .None
+    .Some([std.bytes.load_u32_le(bytes, at * 4) for at in 0..bytes.len() / 4])
 }
