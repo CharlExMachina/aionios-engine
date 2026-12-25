@@ -1,0 +1,130 @@
+namespace aion.audio_device
+
+const HELP: str = "usage: aion.audio_device HZ SOUNDS AHEAD FILE...
+HZ is the rate of the ticks, and SOUNDS is how many files play in loops. Linux holds AHEAD blocks ready, and a Mac asks for each block itself.
+The program reads beats from its input. The letter k presses a key, and every other byte is a new picture."
+const LIMITER_US: u64 = 1_500
+
+layer Lone: aion.player.screen.Renderer { fn name() -> str { "none" } }
+
+layer Bare: aion.player.screen.Pads {
+    fn open() {}
+    fn wakes() -> Option<i32> { .None }
+    fn poll(mut _events: Vec<aion.input.PadEvent>) {}
+    fn trouble() -> Option<str> { .None }
+    fn close() {}
+}
+
+fn sings(order: aion.scene.Order) -> bool { order is .Play { noise: .Tones { .. }, .. } }
+
+fn spread(what: str, move times: Vec<u64>) needs { std.sys.Stdio } {
+    if times.is_empty() { return }
+    times.sort()
+    let told = ["${(times[(times.len() - 1) * part / 100] + 50) / 100 * 100 / 1_000}.${(times[(times.len() - 1) * part / 100] + 50) / 100 % 10}" for part in [50u64, 95, 100]]
+    std.sys.Stdio.eprintln("$what: middle ${told[0]} ms, 95 % ${told[1]} ms, most ${told[2]} ms, ${times.len()} presses")
+}
+
+fn beats(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let heard: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut heard, .Some(0))? > 0
+}
+
+fn taken(mut looked: u64) -> bool needs { aion.player.audio.Speakers, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let watched = try {
+        std.sys.Poll.register(mut poller, 0, TYPED, .of(.Readable))?
+        while aion.player.audio.Speakers.report().waiting > 0 && !beats(mut poller)? { looked = std.sys.Clock.now() }
+    }
+    std.sys.Poll.close(mut poller)?
+    watched?
+    aion.player.audio.Speakers.report().waiting == 0
+}
+
+layer Timed: aion.player.audio.Speakers needs { Log, aion.player.audio.Speakers, std.sys.Clock, std.sys.Poll, std.sys.Stdio } {
+    let pressed: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let looked: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    let ticked: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let least: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let most: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    fn plays() -> bool { true }
+    fn open() fails { aion.player.audio.Refused } {
+        aion.player.audio.Speakers.open()?
+        aion.player.audio.Speakers.commit(aion.player.audio.Moment { rest: .Plays, muted: true }, [])?
+    }
+    fn leave() { aion.player.audio.Speakers.leave() }
+    fn commit(moment: aion.player.audio.Moment, orders: [aion.player.audio.Cued]) fails { aion.player.audio.Refused } {
+        aion.player.audio.Speakers.commit(aion.player.audio.Moment { muted: true, ..moment }, orders)?
+        if orders.any({ cued => sings(cued.order) }) {
+            let committed = std.sys.Clock.now()
+            looked.with() { mut last => last = committed }
+            for at in Log.presses() {
+                ticked.with() { mut times => times.push((committed - at) / 1_000) }
+                pressed.with() { mut times => times.push(at) }
+            }
+        }
+        if pressed.with({ mut times => times.is_empty() }) { return }
+        let last = looked.with() { mut last => last }
+        let done = taken(mut last) catch { problem => fail aion.player.audio.Refused { reason: "$problem" } }
+        looked.with() { mut kept => kept = last }
+        if !done { return }
+        let handed = std.sys.Clock.now()
+        for at in pressed.with({ mut times => std.mem.take(mut times) }) {
+            least.with() { mut times => times.push((last - at) / 1_000 + LIMITER_US) }
+            most.with() { mut times => times.push((handed - at) / 1_000 + LIMITER_US) }
+        }
+    }
+    fn heard() -> u64 { aion.player.audio.Speakers.heard() }
+    fn wakes() -> Option<i32> { aion.player.audio.Speakers.wakes() }
+    fn report() -> aion.player.audio.Report { aion.player.audio.Speakers.report() }
+    fn remarks() -> Vec<str> { aion.player.audio.Speakers.remarks() }
+    fn close() {
+        let aion.player.audio.Report { blocks, missed, starved, delay, turn, .. } = aion.player.audio.Speakers.report()
+        aion.player.audio.Speakers.close()
+        spread("from the press to the end of its tick", ticked.with() { mut times => std.mem.take(mut times) })
+        spread("from the press to the device, no earlier than", least.with() { mut times => std.mem.take(mut times) })
+        let whole = most.with() { mut times => std.mem.take(mut times) }
+        spread("from the press to the device, no later than", whole.clone())
+        spread("the same with the delay that the device reports", [time + delay * 1_000 / 48 for time in whole])
+        let lost = pressed.with({ mut times => std.mem.take(mut times).len() }) + Log.presses().len()
+        if lost > 0 { std.sys.Stdio.eprintln("presses that never reached the device: $lost") }
+        std.sys.Stdio.eprintln("$blocks blocks, $missed missed, $starved starved")
+        std.sys.Stdio.eprintln(turn.text())
+    }
+}
+
+fn play(hz: aion.core.Hertz, sounds: u64, names: [str]) -> Option<str> needs { aion.player.native.Player } {
+    let stage = Loops.of(sounds, names)
+    let ended: Result<(), aion.scene.Error> = try {
+        let scenes = catalog(hz)?
+        aion.player.native.run(scenes, mut stage, { => .Ok(Loops.of(sounds, names)) }, aion.present.Wishes.new(), [])?
+        aion.player.Roster.close(scenes, move stage)?
+    }
+    if ended is .Err(problem) { .Some(problem.reason) } else { .None }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Kept } {
+        let words = std.os.args()
+        let (hz, sounds) = (std.num.parse_u32(words.get(0) ?? "") ?? 0, std.num.parse_u64(words.get(1) ?? "") ?? 0)
+        let ahead = std.num.parse_u64(words.get(2) ?? "") ?? 0
+        if hz == 0 || ahead == 0 || words.len() < 4 {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        let files = words[3..].to_vec()
+        let fault = if std.os.target() is .MacOs {
+            provide { aion.player.speakers.Live, aion.scene.NoShelves, Beats, Made, Lone, Bare } {
+                provide { aion.player.speakers.Loud(files.clone()) } { provide { Timed } { play(aion.core.Hertz(hz), sounds, files) } }
+            }
+        } else {
+            provide { aion.player.speakers.Wired, aion.scene.NoShelves, Beats, Made, Lone, Bare } {
+                provide { aion.player.speakers.Piped(files.clone(), ahead) } { provide { Timed } { play(aion.core.Hertz(hz), sounds, files) } }
+            }
+        }
+        if fault is .Some(reason) {
+            std.sys.Stdio.eprintln(reason)
+            return 1
+        }
+    }
+    0
+}

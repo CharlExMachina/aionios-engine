@@ -1,0 +1,430 @@
+namespace aion.world
+
+const STAINED: str = ":STAINED"
+priv const BEHIND: f32 = 0.5
+priv const FRAME: f32 = 4.0
+priv const BLOCKS: u32 = 32
+priv const EVERYWHERE: [u32; 32] = [0xffffffff; 32]
+
+priv const SHARES: u64 = 4
+priv const COLUMN: u32 = aion.world.light.STAIN_WIDE / 2
+priv const HIGH: u32 = aion.world.light.BAND + 2 * aion.world.light.MARGIN
+
+@derive(Copy)
+struct Patch { share: u64, level: u64, from: aion.scene.Tile, x: u32, y: u32 }
+
+struct Stains {
+    first: u32
+    count: u32
+    due: Vec<(aion.scene.Tile, u32)>
+    by: [u32; 3]
+    flocks: Vec<u32>
+    sun: [u32; 4]
+    traces: [[u32; 32]; 4]
+    patches: Vec<Patch>
+    lamps: Vec<Glazed>
+    falls: bool
+}
+
+@derive(Copy)
+struct Glazed { mark: u32 = 0, faces: u32 = 0 }
+
+@derive(Copy)
+enum Aim {
+    Sun(Level, Rays)
+    Lamp(Shadow)
+    Side(Face)
+}
+
+fn Aim.eye(a: Aim) -> [f32; 3] {
+    match a {
+        .Sun(_, _) => [0.0; 3]
+        .Lamp(shadow) => shadow.at
+        .Side(face) => face.at
+    }
+}
+
+@inline fn Aim.sees(a: Aim, balls: Balls) -> u32 {
+    match a {
+        .Sun(level, light) => balls.near(level, light)
+        .Lamp(shadow) => shadow.near(balls)
+        .Side(face) => face.sees(balls)
+    }
+}
+
+fn Stains.new() -> Stains { Stains { first: 0, count: 0, due: [], by: [0; 3], flocks: [], sun: [0; 4], traces: [EVERYWHERE; 4], patches: [], lamps: [], falls: false } }
+
+fn beam() -> aion.scene.Block { rows("beam", aion.world.stains.BEAM, aion.world.stains.BEAM_ROWS) }
+
+fn solids(move own: aion.scene.Art) -> Vec<aion.scene.Art> {
+    [
+        own
+        shadow("standing_near", aion.world.stains.STANDING_NEAR, STANDING)
+        shadow("standing_mid", aion.world.stains.STANDING_MID, STANDING + 1)
+        shadow("standing_far", aion.world.stains.STANDING_FAR, STANDING + 2)
+        shadow("standing_farthest", aion.world.stains.STANDING_FARTHEST, STANDING + 3)
+        shadow("standing_bulbs", aion.world.stains.STANDING_BULBS, RESTING)
+        shadow("moving_bulbs", aion.world.stains.MOVING_BULBS, STIRRING)
+    ]
+}
+
+fn stainer() -> aion.scene.Paint {
+    aion.scene.Paint {
+        body: .Some(aion.scene.Body { points: aion.world.light.POINTS, places: .Some(aion.world.light.PLACES) })
+        blocks: [beam()]
+        art: solids(art())
+        pass: STAINS
+        shaders: "aion.world.stains"
+        vertex: "cast_vertex"
+        fragment: "cast_fragment"
+        cull_back: true
+        fill: .Stain
+    }
+}
+
+fn stain_all(forms: Vec<Form>, mut all: Vec<aion.scene.Paint>) -> Stains {
+    let stains = Stains.new()
+    stains.lamps = Vec.filled(PLACES, Glazed {})
+    stains.first = all.len().to_u32()
+    for k in 0..MANNERS.len {
+        stains.by[k] = all.len().to_u32()
+        if forms.any({ form => form.glass && form.takes(MANNERS[k]) }) { all.push(MANNERS[k].wear(stainer())) }
+    }
+    for form in forms {
+        stains.flocks.push(all.len().to_u32())
+        if form.glass && form.mover is .Some(mover) { all.push(mover.wear(stainer())) }
+    }
+    all.push(aion.scene.Paint { shaders: "aion.world.stains", vertex: "aion.world.light.sheet_vertex", ..over(STAINS, "soften_fragment", [beam()], solids(read("panes", aion.world.stains.PANES, PANES))) })
+    stains.count = all.len().to_u32() - stains.first
+    for _ in 1..SHARES { for k in 0..stains.count { all.push(all[(stains.first + k).to_u64()].clone()) } }
+    stains
+}
+
+fn Stains.unfold(s: Stains, mut passes: Vec<aion.scene.Pass>, mut paints: Vec<aion.scene.Paint>) {
+    let softened = passes[STAINS.to_u64()]
+    let whole: Vec<aion.scene.Pass> = []
+    for i in 0..passes.len() {
+        if i != STAINS.to_u64() {
+            whole.push(passes[i])
+            continue
+        }
+        for _ in 0..SHARES {
+            whole.push(aion.scene.Pass { into: .Picture(PANES), cover: .Tiles, ..softened })
+            whole.push(softened)
+        }
+    }
+    let more = (whole.len() - passes.len()).to_u32()
+    passes = whole
+    for i in 0..paints.len() {
+        if paints[i].pass > STAINS { paints[i].pass += more }
+        if paints[i].pass != STAINS { continue }
+        let at = i.to_u32() - s.first
+        paints[i].pass += at / s.count * 2 + if at % s.count == s.count - 1 { 1 } else { 0 }
+    }
+}
+
+fn Stains.forget(mut s: Stains) {
+    s.sun = [0; 4]
+    s.traces = [EVERYWHERE; 4]
+    for one in mut s.lamps { one = Glazed {} }
+}
+
+fn World.soften(mut w: World, share: u64, mut out: aion.scene.Frame) {
+    let paint = w.stains.first + w.stains.count * (share.to_u32() + 1) - 1
+    for (tile, sheet) in w.stains.due { out.draw_in(tile, paint, [sheet], SHEET) }
+    w.stains.due.clear()
+}
+
+fn inner(tile: aion.scene.Tile) -> aion.scene.Tile {
+    let edge = aion.world.light.MARGIN
+    aion.scene.Tile { x: tile.x + edge, y: tile.y + edge, width: tile.width - edge * 2, height: tile.height - edge * 2 }
+}
+
+fn World.trace(w: World, level: Level, light: Rays, side: u32) -> [u32; 32] {
+    let (rows, aim): ([u32; 32], Aim) = ([0; 32], .Sun(level, light))
+    for run in w.runs {
+        if w.coats[run.form.to_u64()].sides == 0 { continue }
+        let at = run.start
+        while at < run.start + run.count {
+            let balls = w.crowd.balls(at, [0.0; 3])
+            level.trace(light, balls, within(aim.sees(balls), run.start + run.count - at), side, mut rows)
+            at += WIDE
+        }
+    }
+    for form in 0..w.casts.len() {
+        let cast: view Cast = w.casts[form]
+        if w.coats[w.acting(form).to_u64()].sides == 0 { continue }
+        let at: u64 = 0
+        while at < cast.actors.len() {
+            let balls = cast.balls(at, [0.0; 3])
+            level.trace(light, balls, within(aim.sees(balls), cast.actors.len() - at), side, mut rows)
+            at += WIDE
+        }
+    }
+    for flock in w.flocks {
+        if w.wings[flock.form.to_u64()] is .Some(wing) && wing.coat.sides > 0 {
+            let balls = alone(flock.ball, [0.0; 3])
+            level.trace(light, balls, aim.sees(balls) & 1, side, mut rows)
+        }
+    }
+    rows
+}
+
+fn Level.trace(level: Level, light: Rays, b: Balls, seen: u32, side: u32, mut rows: [u32; 32]) {
+    if seen == 0 { return }
+    let half = BLOCKS.to_f32() * 0.5
+    let (scale, most) = (all(half / level.half), all(BLOCKS.to_f32() - 1.0))
+    let reach = b.size * scale + all(((aion.world.light.MARGIN + 1) * BLOCKS).to_f32() / side.to_f32())
+    let x = (b.off(light.across) - all(level.middle[0])) * scale + all(half)
+    let y = (all(level.middle[1]) - b.off(light.along)) * scale + all(half)
+    let (left, right) = ((x - reach).max(all(0.0)).min(most), (x + reach).max(all(0.0)).min(most))
+    let (top, foot) = ((y - reach).max(all(0.0)).min(most), (y + reach).max(all(0.0)).min(most))
+    let more = seen
+    while more != 0 {
+        let k = more.trailing_zeros().to_u64()
+        let (first, last) = (left.lane(k).to_u32(), right.lane(k).to_u32())
+        let marks = 0xffffffffu32 >> (BLOCKS - 1 - last + first) << first
+        for row in top.lane(k).to_u64()..foot.lane(k).to_u64() + 1 { rows[row] |= marks }
+        more &= more - 1
+    }
+}
+
+fn Stains.spread(mut s: Stains, rows: [u32; 32], tile: aion.scene.Tile, part: aion.scene.Tile, beam: u32) {
+    let block = tile.width / BLOCKS
+    let (r, end) = ((part.y - tile.y) / block, (part.y + part.height - tile.y + block - 1) / block)
+    while r < end {
+        let (left, last) = (rows[r.to_u64()], r + 1)
+        while last < end && rows[last.to_u64()] == left { last += 1 }
+        let (top, foot) = (std.num.max(tile.y + r * block, part.y), std.num.min(tile.y + last * block, part.y + part.height))
+        while left != 0 {
+            let from = left.trailing_zeros()
+            let count = (~(left >> from)).trailing_zeros()
+            let (x, right) = (std.num.max(tile.x + from * block, part.x), std.num.min(tile.x + (from + count) * block, part.x + part.width))
+            s.due.push((aion.scene.Tile { x, y: top, width: right - x, height: foot - top }, beam))
+            left &= ~(0xffffffffu32 >> (BLOCKS - count) << from)
+        }
+        r = last
+    }
+}
+
+fn framed(rows: [u32; 32], tile: aion.scene.Tile) -> aion.scene.Tile {
+    let (block, all, first, last) = (tile.width / BLOCKS, 0u32, BLOCKS, 0u32)
+    for r in 0..rows.len {
+        if rows[r] == 0 { continue }
+        all |= rows[r]
+        first = std.num.min(first, r.to_u32())
+        last = r.to_u32()
+    }
+    let (whole, left, right) = (inner(tile), all.trailing_zeros(), BLOCKS - all.leading_zeros())
+    let (x, y) = (std.num.max(tile.x + left * block, whole.x), std.num.max(tile.y + first * block, whole.y))
+    aion.scene.Tile {
+        x, y
+        width: std.num.min(tile.x + right * block, whole.x + whole.width) - x
+        height: std.num.min(tile.y + (last + 1) * block, whole.y + whole.height) - y
+    }
+}
+
+fn Stains.pack(mut s: Stains, level: u64, part: aion.scene.Tile, mut filled: [u32; 4]) {
+    let more = 2 * aion.world.light.MARGIN
+    if part.width + more <= COLUMN {
+        for column in 1..filled.len {
+            if filled[column] + part.height + more > HIGH { continue }
+            s.patches.push(Patch { share: column / 2, level, from: part, x: (column % 2).to_u32() * COLUMN, y: filled[column] })
+            filled[column] += part.height + more
+            return
+        }
+    }
+    let (share, y, left) = (2u64, part.y, part.height)
+    while left > 0 {
+        let height = std.num.min(left, aion.world.light.BAND)
+        s.patches.push(Patch { share, level, from: aion.scene.Tile { y, height, ..part }, x: 0, y: 0 })
+        share += 1
+        y += height
+        left -= height
+    }
+}
+
+fn World.glazing(w: World, aim: Aim) -> u32 {
+    let (pick, any, eye) = (aion.scene.Pick {}, false, aim.eye())
+    for r in 0..w.runs.len() {
+        let run = w.runs[r]
+        if w.coats[run.form.to_u64()].sides == 0 { continue }
+        let at = run.start
+        while at < run.start + run.count {
+            let seen = within(aim.sees(w.crowd.balls(at, eye)), run.start + run.count - at)
+            if seen != 0 {
+                any = true
+                pick.stamp(r.to_u32())
+                pick.stamp(w.crowd.herds.who[at / WIDE] ^ seen)
+            }
+            while seen != 0 {
+                pick.stamp(w.crowd.since[at + seen.trailing_zeros().to_u64()])
+                seen &= seen - 1
+            }
+            at += WIDE
+        }
+    }
+    for form in 0..w.casts.len() {
+        let cast: view Cast = w.casts[form]
+        if w.coats[w.acting(form).to_u64()].sides == 0 { continue }
+        let at: u64 = 0
+        while at < cast.actors.len() {
+            if within(aim.sees(cast.balls(at, eye)), cast.actors.len() - at) != 0 {
+                any = true
+                pick.stamp(w.turn)
+            }
+            at += WIDE
+        }
+    }
+    for flock in w.flocks {
+        if w.wings[flock.form.to_u64()] is .Some(wing) && wing.coat.sides > 0 && aim.sees(alone(flock.ball, eye)) != 0 {
+            any = true
+            pick.stamp(w.turn)
+        }
+    }
+    if any { pick.mark | 1 } else { 0 }
+}
+
+fn World.stain(mut w: World, share: u64, into: aion.scene.Tile, sheet: u32, numbers: u32, aim: Aim, mut out: aion.scene.Frame) -> bool {
+    let (from, eye, any) = (w.stains.count * share.to_u32(), aim.eye(), false)
+    for run in w.runs {
+        if w.coats[run.form.to_u64()].sides == 0 { continue }
+        if w.bends(run.form) {
+            let troupe = run.form.to_u64() - w.troupes.len()
+            let figures = out.pick_figures(run.count) { mut room => w.crowd.shone(w.troupes[troupe].figures[0..run.count], run, aim, mut room) }
+            if figures.count == 0 { continue }
+            out.draw_in(into, from + w.stains.by[1], [sheet], .Bent { mesh: troupe.to_u32(), figures })
+            any = true
+            continue
+        }
+        let places = out.pick(run.count) { mut room => w.crowd.shone(w.now[run.form.to_u64()][0..run.count], run, aim, mut room) }
+        if places.count == 0 { continue }
+        out.draw_in(into, from + w.stains.by[0], [sheet], .Many { mesh: w.pieces.each[run.piece].meshes[0], places })
+        any = true
+    }
+    for form in 0..w.casts.len() {
+        let cast: view Cast = w.casts[form]
+        if cast.actors.is_empty() || w.coats[w.acting(form).to_u64()].sides == 0 { continue }
+        let chosen = out.choose(cast.actors.len()) { mut room => cast.shone(aim, mut room) }
+        if chosen.count == 0 { continue }
+        out.draw_in(into, from + w.stains.by[2], [sheet], .Played { mesh: form.to_u32(), chosen })
+        any = true
+    }
+    for flock in w.flocks {
+        let .Some(wing) = w.wings[flock.form.to_u64()] else { continue }
+        if wing.coat.sides == 0 || aim.sees(alone(flock.ball, eye)) == 0 { continue }
+        let (paint, part) = (from + w.stains.flocks[flock.form.to_u64()], aion.scene.Part.Moved { mesh: flock.form, count: flock.count })
+        if wing.row(numbers, flock) is .Some(own) { out.draw_in(into, paint, [sheet, own], part) } else { out.draw_in(into, paint, [sheet], part) }
+        any = true
+    }
+    any
+}
+
+fn Crowd.shone<T: Copy>(c: Crowd, own: [T], run: Run, aim: Aim, mut room: [T]) -> aion.scene.Pick {
+    let (pick, at, end) = (aion.scene.Pick {}, run.start, run.start + run.count)
+    while at < end {
+        c.pick(own, at, within(aim.sees(c.balls(at, aim.eye())), end - at), mut room, mut pick)
+        at += WIDE
+    }
+    pick
+}
+
+fn World.stain_sun(mut w: World, light: Rays, last: u64, numbers: u32, mut out: aion.scene.Frame) -> f32 {
+    if w.stains.count == 0 { return 0.0 }
+    let (glazed, filled, due): (u32, [u32; 4], [[u32; 32]; 4]) = (0, [0; 4], [[0; 32]; 4])
+    for i in 0..last + 1 {
+        let k = last - i
+        let mark = w.glazing(.Sun(w.levels[k], light))
+        if mark != 0 {
+            glazed |= 1 << k.to_u32()
+            mark = stamped(mark, w.levels[k].drawn)
+        }
+        let changed = mark != 0 && w.stains.sun[k] != mark
+        w.stains.sun[k] = mark
+        if !changed { continue }
+        let tile = stain_tile(k.to_u32())
+        let now = w.trace(w.levels[k], light, tile.width)
+        for r in 0..now.len { due[k][r] = now[r] | w.stains.traces[k][r] }
+        w.stains.traces[k] = now
+        w.stains.pack(k, framed(due[k], tile), mut filled)
+    }
+    for share in 0..SHARES {
+        for i in 0..w.stains.patches.len() {
+            let patch = w.stains.patches[i]
+            if patch.share == share { w.stain_level(patch, due[patch.level], light, numbers, mut out) }
+        }
+        w.soften(share, mut out)
+    }
+    w.stains.patches.clear()
+    if glazed != 0 { w.stains.falls = true }
+    out.picks.push(glazed)
+    glazed.to_f32()
+}
+
+fn World.stain_level(mut w: World, patch: Patch, due: [u32; 32], light: Rays, numbers: u32, mut out: aion.scene.Frame) {
+    let (level, tile, edge) = (w.levels[patch.level], stain_tile(patch.level.to_u32()), aion.world.light.MARGIN)
+    let into = aion.scene.Tile { x: patch.x, y: patch.y, width: patch.from.width + 2 * edge, height: patch.from.height + 2 * edge }
+    let (left, top) = ((patch.from.x - edge - tile.x).to_f32(), (patch.from.y - edge - tile.y).to_f32())
+    let (side, wide, high) = (tile.width.to_f32(), into.width.to_f32(), into.height.to_f32())
+    let sheet = level.sheet(light)
+    for x in mut sheet[0] { x *= side / wide }
+    for y in mut sheet[1] { y *= side / high }
+    sheet[0][3] += (side - 2.0 * left) / wide - 1.0
+    sheet[1][3] += 1.0 - (side - 2.0 * top) / high
+    let beam = out.block([
+        sheet[0], sheet[1], sheet[2], [0.0, 0.0, 0.0, 1.0], row(light.toward, 0.0),
+        [patch.level.to_f32(), BEHIND * w.metre / (aion.world.light.DEPTHS * level.half), FRAME / (aion.world.light.DEPTHS * side), patch.x.to_f32() - left - tile.x.to_f32()],
+        [tile.x.to_f32(), tile.y.to_f32(), side, patch.y.to_f32() - top - tile.y.to_f32()],
+    ])
+    if w.stain(patch.share, into, beam, numbers, .Sun(level, light), mut out) { w.stains.spread(due, tile, patch.from, beam) }
+}
+
+fn World.stain_lamp(mut w: World, place: u64, casts: u32, numbers: u32, mut out: aion.scene.Frame) -> u32 {
+    let shadow = w.shadows.each[place]
+    let (mark, solid) = (w.glazing(.Lamp(shadow)), if casts & RESTS != 0 { aion.world.stains.RESTING } else if casts & STIRS != 0 { aion.world.stains.STIRRING } else { aion.world.stains.OPEN })
+    if mark != 0 { for x in [shadow.at[0].to_bits(), shadow.at[1].to_bits(), shadow.at[2].to_bits(), shadow.reach.to_bits(), solid, shadow.drawn] { mark = stamped(mark, x) } }
+    if w.stains.lamps[place].mark == mark { return w.stains.lamps[place].faces }
+    w.stains.lamps[place] = Glazed { mark }
+    if mark == 0 { return 0 }
+    let (shelf, own) = (stain_tile(aion.world.light.BULB_STAINS), tile(place))
+    let part = aion.world.light.BULB_CELLS / shelf.width
+    let whole = aion.scene.Tile { x: shelf.x + own.x / part, y: shelf.y + own.y / part, width: own.width / part, height: own.height / part }
+    let (side, near, faces) = (whole.width / 2, CLOSE * w.metre, 0u32)
+    let spot = [shelf.x.to_f32(), shelf.y.to_f32(), shelf.width.to_f32(), -shelf.y.to_f32()]
+    for k in 0..WAYS {
+        let face = Face.new(k, shadow, side)
+        let into = aion.scene.Tile { x: whole.x + (k / 3).to_u32() * side, y: whole.y + (k % 3).to_u32() * side, width: side, height: side }
+        let sheet = face.sheet(near)
+        let beam = out.block([sheet[0], sheet[1], [0.0, 0.0, 0.0, 1.0], sheet[2], row(shadow.at, 1.0), [solid.to_f32(), BEHIND / CLOSE, FRAME / side.to_f32(), 0.0], spot])
+        if !w.stain(0, aion.scene.Tile { y: into.y - shelf.y, ..into }, beam, numbers, .Side(face), mut out) { continue }
+        faces |= 1 << k.to_u32()
+        w.stains.due.push((inner(into), beam))
+    }
+    w.stains.lamps[place].faces = faces
+    faces
+}
+
+fn stain_tile(k: u32) -> aion.scene.Tile {
+    let tile = aion.world.light.stain_tile(k)
+    aion.scene.Tile { x: tile.lane(0).to_u32(), y: tile.lane(1).to_u32(), width: tile.lane(2).to_u32(), height: tile.lane(2).to_u32() }
+}
+
+fn stamped(mark: u32, seen: u32) -> u32 {
+    let pick = aion.scene.Pick { mark }
+    pick.stamp(seen)
+    pick.mark | 1
+}
+
+fn Cast.shone(c: Cast, aim: Aim, mut room: [u32]) -> u64 {
+    let (count, at) = (0u64, 0u64)
+    while at < c.actors.len() {
+        let near = within(aim.sees(c.balls(at, aim.eye())), c.actors.len() - at)
+        while near != 0 {
+            room[count] = c.actors[at + near.trailing_zeros().to_u64()]
+            count += 1
+            near &= near - 1
+        }
+        at += WIDE
+    }
+    count
+}

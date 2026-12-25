@@ -87,10 +87,11 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | A picture | An image, made for the first frame that draws into it and again when the size of the screen changes its own. Until then one texel stands in for it. The depth that its pass draws with has the same size. It can [share memory](#ownership) with the samples of a smooth pass |
 | The `depths` of a pass | The card takes them from the first of the samples when the pass ends. With one sample the pass draws them straight into their picture. The depth image of the samples is made for the first frame, and made again when a later frame is the first one whose passes read the depths. From then on shaders may read it. Mesa's driver for Radeon packs any other depth image in a form that only the depth test reads and would unpack all of it before it takes the depths. At 2560 by 1440 on a Radeon RX 7900 XTX that took 0.10 ms, and now it takes 0.03 ms. An image that shaders may read makes the depth test 0.01 ms slower, so a look that reads no depths does not get one |
 | A picture with `smaller` copies | It has as many as the look asks for, or as its size allows. Each one is blitted from the one before it, right after the pass, so a texel is the mean of the four above it. These commands are recorded when the picture is made and replayed in every frame |
-| A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour, and its pipeline has a fragment shader only for forms with [holes](Look.md#holes). A sampler that `compares` gives the share of four texels that a depth passes |
+| A `Relief` | A depth image of 16 bits, the same as on macOS. Its pass has no colour, and its pipeline has a fragment shader only for forms with [holes](Look.md#holes). A sampler that `compares` gives the share of four texels that a depth passes, and one that is `exact` gives the depths as they lie there |
 | A pass with `keep` | Left out of the command buffer in a frame that draws nothing in it |
 | A pass with `paints_every_point` | In a frame that draws in it, the card is told that it need not clear the picture |
 | A `reversed` pass | Its depth starts at 0, and the test is `GREATER_OR_EQUAL` |
+| A pass that [`clamps`](Look.md#a-shadow-map-that-clamps) | Its pipelines set `depthClampEnable`, which every card with Vulkan 1.4 has |
 | A crowd of models | One indexed draw with an instance for each place. The places of a frame lie in one buffer in the [card's memory](#ownership) |
 | The figures of a form | One indexed draw as well. An instance brings its place and the number of its first joint. All joints of a frame lie in one storage buffer in the card's memory. Only a look that bends has these two buffers |
 | The figures that play a clip | One indexed draw as well. An instance brings one number, which says the figure of the frame. The figures lie in one storage buffer, 48 bytes each, and the clips beside the meshes in the card's memory. Only a look with clips has these buffers |
@@ -100,18 +101,19 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.4 promises all that it takes. Two things are extra:
+Every card that opens the window draws a look, because Vulkan 1.4 promises all that it takes. Three things are extra:
 
 | Missing | What happens |
 | --- | --- |
 | `VK_EXT_image_compression_control` on Mesa's driver for Radeon | All pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
+| `dualSrcBlend` | Coloured [glass](World.md#forms) is grey. The report for `ColoredGlass` says so |
 
 The first one is about a fault of one driver, which the renderer knows by the `driverID` that Vulkan gives. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. One or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow with 2 bytes a texel that happened in about one of a hundred draws, and never in 9,600 draws without the compression. So on this driver no picture of a look with 2 bytes a texel is compressed.
 
 The same holds for 4 bytes a texel, although 3,500 draws of a harbour town into such a picture were all alike. Mesa takes the same path for 2, 4 and 8 bytes there. It decides to compress without a look at the size of a texel, and then sets the same tiling, the same block sizes and the same kind of clear. Only the way from the shader to the picture differs: the card writes texels of up to 4 bytes in pairs, and those of 8 bytes one by one. The fault comes up both ways, with 2 bytes and with 8.
 
-A picture with 8 bytes a texel has the fault when the shapes of a scene are drawn into it with one sample, which is the case without smooth edges, with FXAA and with TAA. In a harbour town 150 of 5,000 draws of one frame had such a point, and with TAA it stays for the pictures after it. With several samples it never came up. So there the picture of a `smooth` pass is not compressed while the pass draws with one sample.
+A picture with 8 bytes a texel has the fault when the shapes of a scene are drawn into it with one sample, which is the case without smooth edges, with FXAA and with TAA. In a harbour town 150 of 5,000 draws of one frame had such a point, and with TAA it stays for the pictures after it. With several samples it never came up. Of 1,014 draws of one frame of a walk through that town 10 had such a point in the picture of the motions, from which [TAA](Game.md#taa) reads where a point was before. So there two pictures are not compressed: that of a `smooth` pass while it draws with one sample, and that of any other pass with a `depth` test.
 
 On every other driver all pictures stay compressed, and `ExactPictures` is not in its report. The rule can go when a newer Mesa draws one frame of a town 5,000 times alike with the compression on.
 
@@ -307,13 +309,13 @@ When no image is free, the renderer commits the surface once more to get a callb
 
 The [standard look](World.md) with a harbour town, at 2560 by 1440 on the same card and driver. The town has 10,021 models, of which 1,000 move, and 4.92 million triangles are in view, which the [thinner versions](World.md#large-scenes) of far models make 1.4 million. Nothing waits for a display, and one picture is on its way at a time. Each number is the median of five rounds of 800 pictures.
 
-The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
+The driver chooses the clock of the card, here 2.3 to 2.5 GHz.
 
 | | Models move | The camera walks too | Nothing moves | In a street |
 | --- | --- | --- | --- | --- |
-| Time on the card | 0.71 ms | 0.69 ms | 0.68 ms | 0.66 ms |
+| Time on the card | 0.61 ms | 0.60 ms | 0.58 ms | 0.42 ms |
 | The look and the renderer on the processor | 0.10 ms | 0.12 ms | 0.07 ms | 0.10 ms |
-| Pictures each second | 1,320 | 1,297 | 1,403 | 1,409 |
+| Pictures each second | 1,511 | 1,479 | 1,622 | 2,089 |
 
 [What it costs](World.md#what-it-costs) has the part of each effect. The game holds 322 MiB of the card's memory. 25 MiB of it are for `contact`, 5 MiB for `glow` and 18 MiB for what moves, and `blur` adds 15 MiB. In full shape the card has drawn the first picture 24 ms after the scene starts to open, and after 57 ms when the driver has no compiled pipelines of an earlier run. The effects make no difference there, because the pipelines of all of them are made when the scene opens.
 
@@ -331,6 +333,8 @@ The driver chooses the clock of the card, here 2.3 to 2.4 GHz.
 | 10,000 figures that play a clip | 6.45 ms | 0.26 ms |
 | 10,000 figures between two clips | 8.20 ms | 0.31 ms |
 | 10,000 figures with a new pose in every picture | 5.93 ms | 2.79 ms |
+
+The rows were measured with the forms in the order of memory. With [near things first](World.md#what-it-costs), as in a window, 1,000 figures that play a clip take 4 % less, because they are drawn before the floor, and 10,000 take 1 % less.
 
 A figure that moves is drawn into up to three shadow maps, so the 1,000 make 18 million triangles in each picture. The points are bent again in each map. A clip costs almost nothing beside the triangles themselves: the same models without joints are 0.02 ms faster. A form with a skin has no thinner versions, so a far figure still costs all its triangles.
 
