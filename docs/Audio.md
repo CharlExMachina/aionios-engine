@@ -125,7 +125,7 @@ Each row was measured on what the mixer writes, against a text or a program that
 
 | What | Against | Result |
 | --- | --- | --- |
-| The 441 directions that the engine holds | The set as it was published | Level within 0.081 dB from 100 Hz to 16 kHz. What is not the sound stays 70.7 dB below it |
+| The 441 directions that the engine holds | The set as it was published | Level within 0.082 dB at every 47 Hz from 100 Hz to 16 kHz, and within 0.011 dB in thirds of an octave. Read finer, gaps that lie 75 dB under the loudest pitch differ by up to 4.5 dB. Above 18 kHz the engine is quieter, by 1 to 9 dB in the third of an octave at 20 kHz. What is not the sound stays 70.7 dB below it |
 | 8,361 directions between them, time between the ears, as the peak of their cross-correlation up to 1,500 Hz | The same | 1.2 µs in the middle, 6.2 µs at 95 % and 13.0 µs at most, 48 degrees to the right and 18 down |
 | The same, for the pitches in a third of an octave alone | The same | At 250 Hz 20 µs in the middle, 55 at 95 % and 88 at most, at 500 Hz 10, 27 and 44, at 1 kHz 6, 19 and 34 |
 | The same, level between the ears | The same | 0.15 dB, 0.59 dB and 1.53 dB at most, 26 degrees to the right and 75 down |
@@ -135,7 +135,7 @@ Each row was measured on what the mixer writes, against a text or a program that
 | Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear, and there 0.9 with 90 |
 | Speakers, 1,764 directions in each of the four layouts | The [reference program](https://github.com/ebu/ebu_adm_renderer) of the EBU for BS.2127 | The same gains to six digits, and all speakers at the same sample |
 
-A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole number of samples. What lies beside the tone is then only 5 dB under it with 144 ticks a second and 12 dB with 165. Up to 100 m/s it is at least 44 dB under it, and with 60 or 120 ticks at least 53 dB at every speed.
+A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole number of samples. What lies beside the tone is then only 4 dB under it with 90 ticks a second, 5 dB with 144 and 12 dB with 165. Up to 100 m/s it is at least 42 dB under it, and with 60 or 120 ticks at least 53 dB at every speed.
 
 The largest errors sit in the ear that is turned away. The worst one is at a pitch that this ear hears 18 dB quieter than its loudest.
 

@@ -10,7 +10,7 @@ The database is Copyright 2018, University of York, and licensed `SPDX-License-I
 
 1. 441 of the 8,802 directions stay. They were added one after another, each time where the mix of the three nearest was furthest from the measurement. They lie closer where a head changes a sound most, and the widest gap is 12 degrees.
 2. Each response became the shortest one with the same strength at every pitch, a minimum phase. Its delay was measured against the original and stands beside it, as one number for both ears.
-3. The set was made 3.74 dB louder. On average over all directions, 200 Hz to 16 kHz, a sound with a place is as loud as one without.
+3. The set was made 3.74 dB louder. On average over the 8,802 directions, 200 Hz to 16 kHz, a sound with a place is as loud as one without. They lie closer together in some places than in others, and with equal weight for every part of the sphere it is 0.4 dB louder.
 4. The samples were rounded to steps as coarse as they may be for a line from 100 Hz to 16 kHz to stay within 0.08 dB of the measurement, and packed with a Rice code.
 
 | Directions | As many as an even net of | Size | Time between the ears, off by | Level between the ears, off by | Level of one ear in a third of an octave, off by |
