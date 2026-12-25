@@ -542,13 +542,14 @@ Lamps that stand close together cost more, because each point is lit by many of 
 
 | | Radeon | M4 Max |
 | --- | --- | --- |
-| By day | 0.03 and 0.00 ms | 0.03 and 0.00 ms |
-| By day, the windows move in every picture | 0.04 and 0.01 ms | 0.08 and 0.02 ms |
-| At night, 8 lamps with shadows | 0.05 and 0.00 ms | 0.05 and 0.00 ms |
-| At night, 32 lamps with shadows | 0.05 and 0.00 ms | 0.05 and 0.01 ms |
-| The same 8 lamps swing | 0.05 and 0.02 ms | 0.08 and 0.02 ms |
+| By day | 0.02 and 0.00 ms | 0.03 and 0.00 ms |
+| By day, the windows move in every picture | 0.04 and 0.02 ms | 0.08 and 0.02 ms |
+| At night, 8 lamps with shadows | 0.04 and 0.00 ms | 0.05 and 0.00 ms |
+| At night, 32 lamps with shadows | 0.04 and 0.00 ms | 0.05 and 0.01 ms |
+| The 8 lamps swing | 0.05 and 0.01 ms | 0.08 and 0.02 ms |
+| The 32 lamps swing | 0.05 and 0.01 ms | 0.09 and 0.02 ms |
 
-On the M4 Max 32 swinging lamps take 0.09 and 0.02 ms, and a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 80 MiB as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
+On the M4 Max a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 82 MiB of the Radeon's memory as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
 
 A game without glass and lamp shadows does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB.
 
