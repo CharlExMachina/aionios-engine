@@ -50,7 +50,7 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 | `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 13 KB, and 17 KB with `lamp` |
 | `holes` | Holes | 1 KB |
 | `blur` | The blur of what is out of focus | 1 KB |
-| `upscale` | [Upscaling](#upscaling), its shaders and its choice in the settings | 17 KB |
+| `upscale` | [Upscaling](#upscaling), its shaders and its choice in the settings | 21 KB |
 
 [The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows, light through glass and upscaling.
 
