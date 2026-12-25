@@ -87,6 +87,8 @@ let c = base * (0.4 + 0.6 * n.lane(1).max(0.0))
 
 What a vertex function returns costs more than it seems. A Mac GPU keeps these values of every corner in memory until it draws the pixels. For a million models of 24 corners, two `soft` fields of three numbers instead of eight numbers with 32 bits took 1.2 GB instead of 2.7 GB on an M4 Max, and the picture came a quarter faster. Return only what the pixels read.
 
+Each pixel pays for them too, also for `flat` ones. On an M4 Max 1,667 boxes took 54 µs, and a shader that only read their 18 flat numbers took 48. `aion.shaders.ink_metal` therefore hands over the colours and the number of a mark, and a pixel reads what it needs of the mark from the list.
+
 `soft` leaves the texts for WebGPU and Vulkan as they are. Vulkan has 16 bits between the stages only where a device offers `storageInputOutput16`, and WebGPU has them only with the feature `shader-f16`. There only fewer fields help.
 
 ## A simple way for a slow chip
@@ -104,7 +106,7 @@ It is a constant of the pipeline, so the browser's compiler keeps one of the two
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
 - `break` ends the innermost loop on every target. There is no `continue`.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
-- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` does this.
+- One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.ink_metal` do this.
 - The translator refuses what a target cannot run, with file, line and column.
 - On the CPU a derivative is zero and mip levels are ignored.
 
@@ -120,7 +122,7 @@ It is a constant of the pipeline, so the browser's compiler keeps one of the two
 
 Code that draws asks the `aion.shade.Shaders` service for `text(target, name)` or `words(name)`.
 
-- Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`, and its manifest grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Fs, .Env, .Stdio] }`.
+- Development programs provide `aion.shade.Shaders.Source(aion.bake.read(folders)?)`, which translates the files in the checkout. A game reads `[aion.bake.fetched("aion.shaders")?, "pkg/shaders"]`. `fetched` asks Blood where the package lies. The manifest of the game grants the reader what Blood asks for with `Dep { name: "aion.bake", caps: [.Env, .Fs, .Process, .Stdio] }`.
 - A release provides the layer `Baked` from a file the tool writes, such as `whisker.release.Baked`. Packaging writes that untracked file before it builds, so the shipped program holds the translated text and no translator. The words of a SPIR-V shader are a constant table there, which a program carries as data: 146 KB for the 37 shaders of Whisker Crackers. A list inside the function would be code that stores one word after the other, 2.5 MB of it. Its package needs only `aion.shade`, with no capabilities.
 
 ```sh
