@@ -35,7 +35,16 @@ pub linear struct ComputePipeline {
 pub enum Wrap { Repeat, Clamp }
 
 @derive(Copy, Eq, Show)
-pub enum Blend { Normal, Premultiplied }
+pub enum Blend { Normal, Premultiplied, Glass, Stain }
+
+fn Blend.factors(b: Blend) -> [u64; 4] {
+    match b {
+        .Normal => [SOURCE_ALPHA, ONE_MINUS_SOURCE_ALPHA, ONE, ONE_MINUS_SOURCE_ALPHA]
+        .Premultiplied => [ONE, ONE_MINUS_SOURCE_ALPHA, ONE, ONE_MINUS_SOURCE_ALPHA]
+        .Glass => [ONE, SECOND_COLOR, ZERO, ONE]
+        .Stain => [ZERO, SOURCE_COLOR, ONE, ONE]
+    }
+}
 
 @derive(Copy, Eq, Show)
 pub enum DepthTest { Ignore, Less, LessEqual, GreaterEqual, Replace, Equal }
@@ -65,19 +74,37 @@ pub struct CastRecipe {
     pub streams: [Stream]
 }
 
+pub struct Written { priv owner: u64 }
+
+pub struct Plan {
+    priv target: Target
+    priv vertex: str
+    priv fragment: str
+    priv blend: Option<Blend>
+    priv depth: Option<DepthTest>
+    priv cull_back: bool
+    priv covers: bool
+    priv streams: Vec<Stream>
+}
+
 const RELAXED: u64 = 1
-const LANGUAGE: u64 = (4 << 16) + 1
+const LANGUAGE: u64 = 4 << 16
 const BLENDING: i64 = 1
 const COVERING: i64 = 1
 const REFLECT: u64 = 3
+const ZERO: u64 = 0
 const ONE: u64 = 1
+const SOURCE_COLOR: u64 = 2
 const SOURCE_ALPHA: u64 = 4
 const ONE_MINUS_SOURCE_ALPHA: u64 = 5
+const SECOND_COLOR: u64 = 15
+const GREATEST: u64 = 4
 const LESS: u64 = 1
 const EQUAL: u64 = 2
 const LESS_EQUAL: u64 = 3
 const GREATER_EQUAL: u64 = 6
 const ALWAYS: u64 = 7
+const NEAREST_FILTER: u64 = 0
 const LINEAR_FILTER: u64 = 1
 const LINEAR_MIPS: u64 = 2
 const CLAMP_TO_EDGE: u64 = 0
@@ -91,9 +118,17 @@ const NO_CHANNEL: u64 = 0
 
 pub fn Gpu.library(gpu: Gpu, source: str, still: bool = false) -> Library needs { Making } fails { Error } { gpu.maker.library(source, still)? }
 
-pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { Making } fails { Error } { gpu.maker.render_pipeline(recipe)? }
+pub fn Gpu.library_later(gpu: Gpu, source: str, still: bool = false) -> Later<Written> needs { Live } {
+    let descriptor = sheet(source, still)
+    defer descriptor.release()
+    Later.of(Written { owner: gpu.maker.owner }) { call => Mtl.ask_library(gpu.maker.compiler.borrow(), descriptor.borrow(), call) }
+}
 
-pub fn Gpu.cast_pipeline(gpu: Gpu, recipe: CastRecipe) -> RenderPipeline needs { Making } fails { Error } { gpu.maker.cast_pipeline(recipe)? }
+pub fn Later.library(move later: Later<Written>) -> Library needs { Live } fails { Error } {
+    let (made, written) = later.end("MSL rejected")?
+    defer made.release()
+    Library { raw: Mtl.library_at(made.borrow(), MADE).retain(), owner: written.owner }
+}
 
 pub fn Library.again(library: Library) -> Library needs { Making } { Library { raw: library.raw.borrow().retain(), owner: library.owner } }
 
@@ -103,20 +138,22 @@ pub fn Library.release(move library: Library) needs { Making } {
 }
 
 pub fn Gpu.sampler(gpu: Gpu, wrap: Wrap, anisotropy: u32) -> Sampler needs { Live } fails { Error } {
-    gpu.glass(wrap, anisotropy, .None)?
+    gpu.glass(wrap, LINEAR_FILTER, anisotropy, .None)?
 }
 
-pub fn Gpu.comparer(gpu: Gpu, wrap: Wrap) -> Sampler needs { Live } fails { Error } { gpu.glass(wrap, 1, .Some(GREATER_EQUAL))? }
+pub fn Gpu.comparer(gpu: Gpu, wrap: Wrap) -> Sampler needs { Live } fails { Error } { gpu.glass(wrap, LINEAR_FILTER, 1, .Some(GREATER_EQUAL))? }
 
-fn Gpu.glass(gpu: Gpu, wrap: Wrap, anisotropy: u32, compare: Option<u64>) -> Sampler needs { Live } fails { Error } {
+pub fn Gpu.picker(gpu: Gpu, wrap: Wrap) -> Sampler needs { Live } fails { Error } { gpu.glass(wrap, NEAREST_FILTER, 1, .None)? }
+
+fn Gpu.glass(gpu: Gpu, wrap: Wrap, filter: u64, anisotropy: u32, compare: Option<u64>) -> Sampler needs { Live } fails { Error } {
     let descriptor = Foundry.new_descriptor(Mtl.sampler_class())
     defer descriptor.release()
     let d = descriptor.borrow()
     let mode = match wrap { .Repeat => REPEAT, .Clamp => CLAMP_TO_EDGE }
     Mtl.set_wrap_s(d, mode)
     Mtl.set_wrap_t(d, mode)
-    Mtl.set_min_filter(d, LINEAR_FILTER)
-    Mtl.set_mag_filter(d, LINEAR_FILTER)
+    Mtl.set_min_filter(d, filter)
+    Mtl.set_mag_filter(d, filter)
     Mtl.set_mip_filter(d, LINEAR_MIPS)
     Mtl.set_lod_limit(d, LOD_LIMIT)
     Mtl.set_anisotropy(d, std.num.min(std.num.max(anisotropy, 1), 16).to_u64())
@@ -132,6 +169,30 @@ pub fn Sampler.release(move sampler: Sampler) needs { Live } {
     let Sampler { raw, door, .. } = sampler
     door.take(raw)
     door.close()
+}
+
+pub fn Gpu.render_pipeline(gpu: Gpu, recipe: Recipe) -> RenderPipeline needs { Making } fails { Error } { gpu.maker.render_pipeline(recipe)? }
+
+pub fn Gpu.render_pipeline_later(gpu: Gpu, recipe: Recipe) -> Later<Plan> needs { Live } fails { Error } {
+    gpu.compile_later(recipe.corners(), recipe.library, gpu.maker.plan(recipe)?)?
+}
+
+pub fn Gpu.cast_pipeline_later(gpu: Gpu, recipe: CastRecipe) -> Later<Plan> needs { Live } fails { Error } {
+    gpu.compile_later(recipe.corners(), recipe.library, recipe.plan()?)?
+}
+
+fn Gpu.compile_later(gpu: Gpu, vertices: Library, fragments: Library, move plan: Plan) -> Later<Plan> needs { Live } fails { Error } {
+    gpu.owns(vertices.owner)?
+    gpu.owns(fragments.owner)?
+    let descriptor = plan.descriptor(vertices, fragments)
+    defer descriptor.release()
+    Later.of(plan) { call => Mtl.ask_render_pipeline(gpu.maker.compiler.borrow(), descriptor.borrow(), .None, call) }
+}
+
+pub fn Later.pipeline(move later: Later<Plan>, gpu: Gpu) -> RenderPipeline needs { Live } fails { Error } {
+    let (made, plan) = later.end("pipeline rejected")?
+    defer made.release()
+    gpu.maker.dress(Mtl.pipeline_at(made.borrow(), MADE).retain(), plan)?
 }
 
 pub fn RenderPipeline.reads(pipeline: RenderPipeline, slot: Slot) -> (bool, bool) {
@@ -198,6 +259,7 @@ fn Stage.reflect(
         if kind == BUFFER_BINDING {
             if slot >= SLOTS { fail refused(function, "buffer ", binding, "") }
             stage.buffers = stage.buffers | (1u32 << slot.to_u32())
+            if Foundry.binding_access(binding) != READ_ONLY { stage.written = stage.written | (1u32 << slot.to_u32()) }
             stage.needs_of[slot] = Need {
                 size: Foundry.binding_size(binding).to_u32()
                 align: std.num.max(Foundry.binding_alignment(binding), 4).to_u16()
