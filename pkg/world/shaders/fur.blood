@@ -20,7 +20,6 @@ priv const TILT: f32 = 0.035
 priv const INDEX: f32 = 1.55
 priv const CORE_DEPTH: f32 = 4.4
 priv const GAUSS: f32 = 0.28867513
-priv const LONGEST: f32 = 1.25
 priv const BULK: f32 = 0.122892
 priv const SUN_CELLS: f32 = 1024.0
 priv const LAMP_CELLS: f32 = 512.0
@@ -154,11 +153,68 @@ pub fn woven(v: aion.world.light.Seen, bare: aion.world.matter.Matter, room: aio
     }
 }
 
-pub fn faced(p: aion.world.light.Skin, toward: simd<f32, 4>) -> aion.world.light.Skin {
-    let clear = p.matter.velvet.lane(2) * LONGEST * (1.0 + MARK - p.matter.strands.lane(3))
+fn sampled(map: shade.Texture, exact: shade.Sampler, at: simd<f32, 2>, cells: f32) -> simd<f32, 4> {
+    map.gather(exact, shade.vec2(at.lane(0).floor(), at.lane(1).floor()) / cells)
+}
+
+fn mean_depth(d: simd<f32, 4>) -> f32 {
+    let clear = d.max(shade.vec4(0.0, 0.0, 0.0, 0.0))
+    (clear.lane(0) + clear.lane(1) + clear.lane(2) + clear.lane(3)) * 0.25
+}
+
+pub fn from_sun(world: simd<f32, 4>, room: aion.world.light.Room) -> f32 {
+    let at = shade.vec3(shade.dot(shade.xyz(world), shade.xyz(room.air.across)), shade.dot(shade.xyz(world), shade.xyz(room.air.along)), shade.dot(shade.xyz(world), shade.xyz(room.air.sun)))
+    let step = aion.world.light.highest((at - shade.vec3(room.air.across.lane(3), room.air.along.lane(3), room.air.sun.lane(3))).abs())
+    let close = step * room.air.near.lane(3) < aion.world.light.REACH
+    let middle = step * room.air.mid.lane(3) < aion.world.light.REACH
+    let far = step * room.air.far.lane(3) < aion.world.light.REACH
+    let level = if close { room.air.near } else if middle { room.air.mid } else if far { room.air.far } else { room.air.farthest }
+    let scale = level.lane(3)
+    let off = (at - shade.xyz(level)) * scale
+    if off.lane(0).abs().max(off.lane(1).abs()) >= 1.0 { return 0.0 }
+    let uv = shade.vec2(off.lane(0), -off.lane(1)) * 0.5 + 0.5
+    let size = if close || middle { aion.world.light.STANDING_CELLS } else { aion.world.light.STANDING_FAR_CELLS }
+    let cells = size.to_f32()
+    let pos = uv * cells + 0.5
+    let depths = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if close {
+        depths = sampled(room.standing_near, room.exact, pos, cells)
+        if room.air.corner.lane(3) > 0.0 { depths = depths.max(sampled(room.moving_near, room.exact, pos, cells)) }
+    } else if middle {
+        depths = sampled(room.standing_mid, room.exact, pos, cells)
+        if room.air.right.lane(3) > 0.0 { depths = depths.max(sampled(room.moving_mid, room.exact, pos, cells)) }
+    } else if far {
+        depths = sampled(room.standing_far, room.exact, pos, cells)
+        if room.air.down.lane(3) > 0.0 {
+            let coarse = aion.world.light.MOVING_FAR_CELLS
+            let low = coarse.to_f32()
+            depths = depths.max(sampled(room.moving_far, room.exact, uv * low + 0.5, low))
+        }
+    } else { depths = sampled(room.standing_farthest, room.exact, pos, cells) }
+    let here = 0.5 + off.lane(2) / aion.world.light.DEPTHS + 1.0 / (cells * aion.world.light.DEPTHS)
+    mean_depth(depths - here) * (aion.world.light.DEPTHS / scale)
+}
+
+pub fn from_lamp(p: aion.world.light.Skin, off: simd<f32, 4>, code: u32, room: aion.world.light.Room) -> f32 {
+    let away = shade.dot(off, off).sqrt()
+    let seen = faced(p, off / away)
+    let near = room.lamps.size.lane(3)
+    let size = aion.world.light.BULB_CELLS
+    let cells = size.to_f32()
+    let depths = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    if (code & 1) != 0 { depths = sampled(room.standing_bulbs, room.exact, aion.world.light.through(seen, off, 0.0, code, cells, near).at, cells) }
+    if (code & 2) != 0 { depths = depths.max(sampled(room.moving_bulbs, room.exact, aion.world.light.through(seen, off, 0.0, code, cells * 0.5, near).at, cells * 0.5)) }
+    let distance = aion.world.light.highest(off.abs())
+    let here = near / distance
+    let one = shade.vec4(1.0, 1.0, 1.0, 1.0)
+    let floor = one * here
+    mean_depth(one - floor / depths.max(floor)) * away
+}
+
+fn faced(p: aion.world.light.Skin, toward: simd<f32, 4>) -> aion.world.light.Skin {
     aion.world.light.Skin {
         position: p.position
-        world: p.world + shade.with_w(toward * clear, 0.0)
+        world: p.world
         normal: shade.with_w(toward, 0.0)
         view: p.view
         color: p.color
@@ -240,7 +296,7 @@ pub fn surface(p: aion.world.light.Skin, color: simd<f32, 4>) -> aion.world.ligh
         layers: aion.world.matter.Layers {
             strands: m.strands
             varnish: none
-            velvet: none
+            velvet: m.velvet
             through: none
             soaked: bare.soaked
             coat: reflection
@@ -276,10 +332,55 @@ pub fn given(s: aion.world.light.Surface, toward: simd<f32, 4>) -> simd<f32, 4> 
     let shoulder = shade.mix1(6.6037574 * (1.0 + around), 1.0, l.power)
     let past = shoulder * band(from, TILT - to, wide * 0.5) * 0.7311462 * (-3.65 * (1.0 + around)).exp()
     let second = band(from, 4.0 * TILT - to, wide * 2.0) * 1.6324538 * (17.0 * (around - 1.0)).exp()
-    let up = shade.dot(shade.xyz(s.normal), toward)
-    let reach = (-l.under * 0.7 / up.abs().max(0.05)).exp()
     let direct = shade.splat3(shine * l.coat) + shade.xyz(s.once) * past + shade.xyz(s.shine) * second
-    (direct * TURN + shade.xyz(s.more) * 0.25) * reach
+    direct * TURN + shade.xyz(s.more) * 0.25
+}
+
+fn return_share(s: aion.world.light.Surface) -> simd<f32, 4> {
+    let half = shade.xyz(s.more) * 0.5
+    let lost = shade.splat3(1.0) - shade.xyz(s.once) - half
+    let back = shade.splat3(s.layers.coat) + shade.xyz(s.shine) + half
+    let square = (lost * lost - back * back).max(shade.splat3(0.0))
+    let rate = shade.vec3(square.lane(0).sqrt(), square.lane(1).sqrt(), square.lane(2).sqrt())
+    back / (lost + rate).max(shade.splat3(0.000001))
+}
+
+fn total(s: aion.world.light.Surface) -> simd<f32, 4> {
+    shade.splat3(s.layers.coat) + shade.xyz(s.once) + shade.xyz(s.shine) + shade.xyz(s.more)
+}
+
+pub fn transport(s: aion.world.light.Surface, beam: simd<f32, 4>, distance: f32, cosine: f32, transverse: f32) -> simd<f32, 4> {
+    let coat = s.layers.velvet
+    if distance > coat.lane(2) * 1.25 { return shade.splat3(0.0) }
+    let past = shade.xyz(s.once)
+    let forward = past + shade.xyz(s.more) * 0.5
+    let reflectance = return_share(s)
+    let full = shade.splat3(1.0)
+    let albedo = total(s)
+    let fill = 1.0 - (-s.layers.under).exp()
+    let returned = (forward * forward * reflectance).min((full - albedo).max(shade.splat3(0.0)))
+    let local = returned * (cosine.max(0.0) * fill)
+    if distance <= 0.0 { return beam + local }
+    let count = 0.5 + distance * coat.lane(1) * transverse
+    let cone = dyed(past, count) / (1.0 + count).sqrt()
+    let back = albedo - forward
+    let rate = (full - forward - reflectance * back).max(shade.splat3(0.0))
+    let drop = rate * -count
+    let pass = shade.vec3(drop.lane(0).exp(), drop.lane(1).exp(), drop.lane(2).exp())
+    let square = reflectance * reflectance
+    let flux = pass * (full - square) / (full - square * pass * pass).max(shade.splat3(0.000001))
+    let broad = albedo + past * (4.0 / TURN * transverse - 1.0)
+    beam * cone + (flux - cone).max(shade.splat3(0.0)) * broad * 0.25 + local * flux
+}
+
+pub fn through(s: aion.world.light.Surface, toward: simd<f32, 4>, distance: f32) -> simd<f32, 4> {
+    let along = shade.dot(shade.xyz(s.layers.strands), toward)
+    transport(s, given(s, toward), distance, shade.dot(shade.xyz(s.view), toward), (1.0 - along * along).max(0.0).sqrt())
+}
+
+fn sky_through(s: aion.world.light.Surface, light: simd<f32, 4>) -> simd<f32, 4> {
+    let bed = return_share(s) / total(s).max(shade.splat3(0.000001))
+    light * shade.mix(bed, shade.splat3(1.0), (-s.layers.under).exp())
 }
 
 pub fn reflected(s: aion.world.light.Surface) -> simd<f32, 4> {
@@ -288,5 +389,5 @@ pub fn reflected(s: aion.world.light.Surface) -> simd<f32, 4> {
 
 pub fn sky(s: aion.world.light.Surface, reflection: simd<f32, 4>, transmission: simd<f32, 4>, broad: simd<f32, 4>) -> simd<f32, 4> {
     let light = (shade.splat3(s.layers.coat) + shade.xyz(s.shine)) * reflection + shade.xyz(s.once) * transmission + shade.xyz(s.more) * broad
-    light * (-s.layers.under * 0.7).exp()
+    sky_through(s, light)
 }
