@@ -97,7 +97,19 @@ fn Cut.rest(cut: Cut, last: [u8], colors: bool, light: Light) -> Strips needs { 
     strips
 }
 
-fn read(index: u64, texture: aion.scene.Texture, wear: Wear, light: Light, cut: Option<Cut>, part: u64) -> Piece needs { std.tasks.Tasks } fails { aion.scene.Error } {
+fn stored(kept: aion.scene.Stored, part: u64) -> Strips needs { aion.scene.Shelves } fails { aion.scene.Error } {
+    let strips = Strips { texels: aion.scene.Shelves.open(kept.place, kept.parts[part])?, places: [] }
+    let ((from, to), start) = (kept.pane.part(part), 0u64)
+    for level in from..to {
+        let end = start + kept.pane.bytes(level)
+        strips.places.push(Place { level, row: 0, start, end })
+        start = end
+    }
+    strips
+}
+
+fn read(index: u64, texture: aion.scene.Texture, wear: Wear, light: Light, cut: Option<Cut>, part: u64) -> Piece needs { std.tasks.Tasks, aion.scene.Shelves } fails { aion.scene.Error } {
+    if texture is .Stored(kept) { return Piece { strips: stored(kept, part)?, last: [] } }
     if cut is .Some(c) {
         let texels = aion.scene.room(c.size.0.to_u64() * c.rows.to_u64() * 4)
         c.open(index, texture, part, mut texels)?
@@ -113,6 +125,7 @@ fn read(index: u64, texture: aion.scene.Texture, wear: Wear, light: Light, cut: 
 }
 
 fn packs(texture: aion.scene.Texture, wear: Wear, size: (u32, u32)) -> bool {
+    if texture is .Stored(kept) { return kept.pane.packed }
     size.0.to_u64() * size.1.to_u64() >= WORTH && (wear.worn || is_photo(texture))
 }
 
@@ -148,7 +161,16 @@ fn Window.takes(mut w: Window, mut begun: Vec<std.tasks.Task<Piece, aion.scene.E
     first
 }
 
-fn parts(cut: Option<Cut>) -> u64 { match cut { .Some(c) => c.parts.len(), .None => 1 } }
+fn parts(texture: aion.scene.Texture, cut: Option<Cut>) -> u64 {
+    if texture is .Stored(kept) { return kept.parts.len }
+    match cut { .Some(c) => c.parts.len(), .None => 1 }
+}
+
+fn load(texture: aion.scene.Texture, part: u64, size: (u32, u32)) -> u64 { if texture is .Stored(kept) { kept.parts[part].size } else { bytes(size, 4) } }
+
+fn begun(texture: aion.scene.Texture, wear: Wear, size: (u32, u32)) -> Picture {
+    if texture is .Stored(kept) { Picture { size, levels: kept.pane.levels(), packed: kept.pane.packed, colors: wear.colors } } else { Picture.of(size, packs(texture, wear, size), wear.colors) }
+}
 
 fn say(ready: std.sync.Channel<Delivery>, move news: News) fails { std.sync.ChannelClosed } {
     if ready.send(Delivery { news }) is .Err(_) { fail std.sync.ChannelClosed {} }
@@ -160,7 +182,7 @@ fn filled(texels: [u8], bytes: u64) -> Vec<u8> {
     own
 }
 
-pub fn deliver(assets: aion.scene.Assets, ready: std.sync.Channel<Delivery>) needs { std.tasks.Tasks } {
+pub fn deliver(assets: aion.scene.Assets, ready: std.sync.Channel<Delivery>) needs { std.tasks.Tasks, aion.scene.Shelves } {
     defer ready.close()
     try {
         let light = Light.new()
@@ -185,13 +207,13 @@ pub fn deliver(assets: aion.scene.Assets, ready: std.sync.Channel<Delivery>) nee
     } catch { std.sync.ChannelClosed => return }
 }
 
-fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: Light, ready: std.sync.Channel<Delivery>) needs { std.tasks.Tasks } fails { std.sync.ChannelClosed } {
+fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: Light, ready: std.sync.Channel<Delivery>) needs { std.tasks.Tasks, aion.scene.Shelves } fails { std.sync.ChannelClosed } {
     let cuts: Vec<Option<Cut>> = [if wear[index].holes { .None } else { Cut.of(textures[index]) } for index in 0..textures.len()]
-    let (files, pieces): (Vec<u64>, Vec<(u64, u64)>) = ([], [])
+    let (files, pieces): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
     for index in 0..textures.len() {
-        if cuts[index].is_none() { files.push(index) } else { for part in 0..parts(cuts[index]) { pieces.push((index, part)) } }
+        for part in 0..parts(textures[index], cuts[index]) { if cuts[index].is_none() { files.push((index, part)) } else { pieces.push((index, part)) } }
     }
-    let file_weights = [if (try measure(index, textures[index])) is .Ok(size) { bytes(size, 4) } else { 0 } for index in files]
+    let file_weights = [if (try measure(index, textures[index])) is .Ok(size) { load(textures[index], part, size) } else { 0 } for (index, part) in files]
     let piece_weights: Vec<u64> = []
     for (index, _) in pieces {
         if cuts[index] is .Some(cut) { piece_weights.push(weight((cut.size.0, cut.rows), packs(textures[index], wear[index], cut.size))) }
@@ -203,12 +225,12 @@ fn files(textures: Vec<aion.scene.Texture>, wear: Vec<Wear>, light: Light, ready
         defer cutting.drain_with() { move task => task.cancel() }
         for index in 0..textures.len() {
             let measured = try measure(index, textures[index])
-            if measured is .Ok(size) { say(ready, .Begun(Picture.of(size, packs(textures[index], wear[index], size), wear[index].colors)))? }
+            if measured is .Ok(size) { say(ready, .Begun(begun(textures[index], wear[index], size)))? }
             let last: Vec<u8> = []
-            for _ in 0..parts(cuts[index]) {
+            for _ in 0..parts(textures[index], cuts[index]) {
                 while ahead.may_begin(file_weights, READ) {
-                    let file = files[ahead.begun]
-                    reading.push_linear(fork { read(file, textures[file], wear[file], light, .None, 0)? })
+                    let (file, part) = files[ahead.begun]
+                    reading.push_linear(fork { read(file, textures[file], wear[file], light, .None, part)? })
                     ahead.begun += 1
                 }
                 while along.may_begin(piece_weights, HELD) {
