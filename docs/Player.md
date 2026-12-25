@@ -339,6 +339,8 @@ A WebP picture has no such marks, so it comes in strips of its own. A `.Webp` te
 
 The smaller levels of a texture hold the average of the texels they cover, rounded to a whole byte. They are the same bytes on macOS and Linux, so a surface that is far away or slanted has the same colour on both. When every side halves evenly down to one texel, the graphics card computes them with `aion.shaders.upload.halve_fragment`, on macOS in [`Gpu.upload_halved`](Metal.md#textures) and on Linux in [`Halver.halve`](../pkg/vulkan/shrink.blood). For other sizes the pool computes them next to the decoding. Give a texture sides that are powers of two when you can. It loads faster and takes a quarter less memory while it loads.
 
+In the texture of a mesh with [`holes`](Look.md#holes) the pool first gives each see-through texel [the colour of its nearest neighbours that show](../pkg/scene-texture/bleed.blood), so that no colour from a hole reaches the smaller levels. Such a file is decoded whole and not in strips.
+
 #### Packed pictures
 
 From 512 by 512 texels on, two kinds of picture stay packed in BC7 blocks: every picture that a [mesh](../pkg/scene/scene.blood) names as its texture, and every JPEG and lossy WebP file, which already lost detail when it was made. A packed picture takes one byte a texel in place of four, also while the graphics card samples it. The levels are the averages described above, computed before they are packed. Each core packs the strip that it decoded, together with the next three levels of that strip. A picture that is decoded whole is packed level by level.
@@ -354,7 +356,7 @@ The coat of Whisker Crackers, 4,096 by 4,096 texels, needs mode 1 for 1.6% of th
 
 | Renderer | Packed pictures |
 | --- | --- |
-| Metal | Yes, every Mac with Apple silicon reads them |
+| Metal | Yes, every Mac reads them |
 | Vulkan | Yes, on a graphics card with `textureCompressionBC`. Without one `unpacked` opens each strip before it is uploaded, and the report for `PackedPictures` says so |
 | WebGPU | No. The browser decodes the pictures itself, and a page has one thread to pack them on |
 

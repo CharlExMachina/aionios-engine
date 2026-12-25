@@ -49,7 +49,7 @@ fn Layouts.join(mut l: Layouts, mut stock: Stock, groups: [u64; 3]) -> aion.wasm
 }
 
 @derive(Copy, Eq)
-enum Rule { Less, LessEqual, GreaterEqual, Always }
+enum Rule { Less, LessEqual, GreaterEqual, Equal, Always }
 
 @derive(Copy, Eq)
 struct Deep { grain: Grain, rule: Rule }
@@ -63,6 +63,8 @@ struct Recipe {
     deep: Option<Deep> = .None
     samples: u32 = 1
     cull: bool = false
+    fill: aion.scene.Fill = .Whole
+    still: bool = false
     groups: [u64; 3] = [0; 3]
     many: Vec<str> = []
 }
@@ -70,7 +72,7 @@ struct Recipe {
 @derive(Copy)
 enum Work { Absent, Coming, Made(aion.wasm.Ref) }
 
-struct Module { path: str, many: Vec<str>, made: aion.wasm.Ref, bare: bool }
+struct Module { path: str, many: Vec<str>, still: bool, made: aion.wasm.Ref, bare: bool }
 
 struct Works {
     layouts: Layouts
@@ -89,13 +91,14 @@ fn Works.plan(mut w: Works, move recipe: Recipe) -> u64 {
     w.works.len() - 1
 }
 
-fn Works.module(mut w: Works, mut stock: Stock, path: str, many: [str]) -> aion.wasm.Arg needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let at = w.modules.find_index({ known => known.path == path && known.many == many }) ?? {
+fn Works.module(mut w: Works, mut stock: Stock, path: str, many: [str], still: bool) -> aion.wasm.Arg needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let at = w.modules.find_index({ known => known.path == path && known.many == many && known.still == still }) ?? {
         let code = aion.shade.Shaders.text(.Wgsl, path) catch { e => fail aion.wasm.thrown(e.text()) }
         let bare = w.bare && code.contains(aion.shade.SWITCH)
         for name in many { code = aion.shade.many(code, name) }
+        if still { code = aion.shade.still_wgsl(code) }
         let made = stock.hold(stock.gpu.device.call(.createShaderModule, [made_of([(.code, text(code))])?])?)
-        w.modules.push(Module { path: path.clone(), many: many.to_vec(), made, bare })
+        w.modules.push(Module { path: path.clone(), many: many.to_vec(), still, made, bare })
         w.modules.len() - 1
     }
     let module = w.modules[at]
@@ -110,7 +113,7 @@ fn mixed(blend: Blend) -> aion.wasm.Arg needs { aion.wasm.Browser } fails { aion
     made_of([(.color, color), (.alpha, made_of([(.srcFactor, .Word(.one)), (.dstFactor, rest)])?)])?
 }
 
-fn Rule.word(t: Rule) -> str { match t { .Less => "less", .LessEqual => "less-equal", .GreaterEqual => "greater-equal", .Always => "always" } }
+fn Rule.word(t: Rule) -> str { match t { .Less => "less", .LessEqual => "less-equal", .GreaterEqual => "greater-equal", .Equal => "equal", .Always => "always" } }
 
 fn Works.start(mut w: Works, mut stock: Stock, at: u64, era: u32) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
     if !(w.works[at] is .Absent) { return }
@@ -120,18 +123,23 @@ fn Works.start(mut w: Works, mut stock: Stock, at: u64, era: u32) needs { aion.s
     let layout = w.layouts.join(mut stock, recipe.groups)?
     let options = aion.wasm.record([
         (.layout, .Of(layout)),
-        (.vertex, w.module(mut stock, recipe.vertex, [])?),
+        (.vertex, w.module(mut stock, recipe.vertex, [], recipe.still)?),
         (.primitive, made_of([(.cullMode, if recipe.cull { .Word(.back) } else { .Word(.none) })])?),
-        (.multisample, made_of([(.count, .Num(recipe.samples.to_f64()))])?),
+        (.multisample, made_of([(.count, .Num(recipe.samples.to_f64())), (.alphaToCoverageEnabled, flag(recipe.fill == .Cut && recipe.samples > 1))])?),
     ])?
     if recipe.deep is .Some(deep) {
-        options.set(.depthStencil, made_of([(.format, gpu.word(deep.grain)), (.depthWriteEnabled, flag(deep.rule != .Always)), (.depthCompare, text(deep.rule.word()))])?)?
+        options.set(.depthStencil, made_of([(.format, gpu.word(deep.grain)), (.depthWriteEnabled, flag(!(deep.rule is .Always | .Equal))), (.depthCompare, text(deep.rule.word()))])?)?
     }
-    if recipe.into is .Some(grain) {
-        let target = aion.wasm.record([(.format, gpu.word(grain))])?
-        if recipe.blend != .Off { target.set(.blend, mixed(recipe.blend)?)? }
-        let .Of(stage) = w.module(mut stock, recipe.fragment, recipe.many)? else { return }
-        stage.set(.targets, listed_of([.Of(target)])?)?
+    if recipe.fragment != "" {
+        let targets: Vec<aion.wasm.Arg> = []
+        if recipe.into is .Some(grain) {
+            let target = aion.wasm.record([(.format, gpu.word(grain))])?
+            if recipe.blend != .Off { target.set(.blend, mixed(recipe.blend)?)? }
+            if recipe.fill == .Cut { target.set(.writeMask, .Num(0.0))? }
+            targets.push(.Of(target))
+        }
+        let .Of(stage) = w.module(mut stock, recipe.fragment, recipe.many, false)? else { return }
+        stage.set(.targets, listed_of(targets)?)?
         options.set(.fragment, .Of(stage))?
     }
     settle(gpu.device.call(.createRenderPipelineAsync, [.Of(options)])?, .Pipeline, .Refused, era << WORK_BITS | at.to_u32())?
