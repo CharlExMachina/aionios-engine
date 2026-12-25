@@ -48,11 +48,11 @@ Parts of one large picture need a gap between them, because a smaller copy mixes
 | Up to 64 pixels, level, on a whole row of pixels, at a size that has held for a picture | From memory: the processor works out the letter once, with 16 bits for each pixel, and the shader reads them |
 | Larger, turned, moving, between two rows, or at a size that is new in this picture | From the curves: the shader works out each pixel in each picture |
 
-Both give the same letter, to 1 of 255. A kept letter belongs to one size and is never stretched, so nothing blurs while a page zooms. Each size of a zoom is new, so its letters come from the curves, and the first picture that keeps the size has them from memory.
+Both give the same letter, to 2 of 255. A kept letter belongs to one size and is never stretched, so nothing blurs while a page zooms. Each size of a zoom is new, so its letters come from the curves, and the first picture that keeps the size has them from memory.
 
 A level letter of up to 64 pixels on a whole row starts at the nearest eighth of a pixel, from memory or from the curves, so nothing jumps when a zoom stops. It stands at most a sixteenth of a pixel beside its exact place. All others stand exactly where they are asked to. [`aion.ui`](Ui.md) puts a text that stands still on whole rows and one that moves at its exact place.
 
-At most 64 letters are worked out in one picture, the others come from the curves until their turn. On a Ryzen 9 7950X that takes 0.15 ms at a size of 12 pixels, 0.22 at 24 and 0.6 at 64. The kept letters take 2 MB at most. When they are full they start again from nothing.
+At most 64 letters are worked out in one picture, the others come from the curves until their turn. On a Ryzen 9 7950X that takes 0.15 ms at a size of 12 pixels, 0.22 at 24 and 0.6 at 64. At most a million pixels are kept, in 2 MB. After that they start again from nothing.
 
 `Frame.ink` holds the outlines and the kept letters in lists that grow at their end, so a renderer sends each letter once. Of the marks it sends those that changed. A frame whose marks stand still sends nothing.
 
