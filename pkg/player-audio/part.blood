@@ -1,0 +1,112 @@
+namespace aion.player.audio
+
+@derive(Copy, Eq, Show)
+struct Slide {
+    value: f64
+    to: f64
+    left: u64
+}
+
+struct Part {
+    voice: u32
+    noise: aion.scene.Noise
+    group: u64
+    loops: bool
+    volume: Slide
+    pitch: Slide
+    held: bool = false
+    ends: bool = false
+    place: f64 = 0.0
+}
+
+@derive(Copy)
+struct Band {
+    volume: Slide = Slide { value: 1.0, to: 1.0, left: 0 }
+    pitch: Slide = Slide { value: 1.0, to: 1.0, left: 0 }
+    held: bool = false
+    rests: Option<bool> = .None
+}
+
+fn Slide.of(value: f64) -> Slide { Slide { value, to: value, left: 0 } }
+
+fn Slide.turn(mut s: Slide, to: f64, ms: u64) {
+    s.to = to
+    s.left = ms * RATE / 1_000
+    if s.left == 0 { s.value = to }
+}
+
+fn Slide.pass(mut s: Slide, time: u64) -> f64 {
+    let (from, slid) = (s.value, std.num.min(time, s.left))
+    s.value = if slid == s.left { s.to } else { from + (s.to - from) * slid.to_f64() / s.left.to_f64() }
+    s.left -= slid;
+    ((from + s.value) / 2.0 * slid.to_f64() + s.value * (time - slid).to_f64()) / time.to_f64()
+}
+
+fn Slide.ms(s: Slide) -> u64 { (s.left * 1_000 + RATE - 1) / RATE }
+
+fn Slide.tell(s: Slide, on: aion.scene.Heard, dial: aion.scene.Dial, mut out: Vec<Cued>) {
+    if s.left > 0 { out.push(Cued { order: .Turn { on, dial, to: s.to, ms: s.ms() } }) }
+}
+
+fn turned(mut volume: Slide, mut pitch: Slide, dial: aion.scene.Dial, to: f64, ms: u64) {
+    match dial {
+        .Volume => volume.turn(aion.scene.within(to, aion.scene.VOLUMES), ms),
+        .Pitch => pitch.turn(aion.scene.within(to, aion.scene.PITCHES), ms),
+    }
+}
+
+fn Band.turn(mut b: Band, dial: aion.scene.Dial, to: f64, ms: u64) { turned(mut b.volume, mut b.pitch, dial, to, ms) }
+
+fn Band.pass(mut b: Band, time: u64) -> f64 {
+    let _ = b.volume.pass(time)
+    let pace = b.pitch.pass(time)
+    if b.held { 0.0 } else { pace }
+}
+
+fn Band.tell(b: Band, group: u8, mut out: Vec<Cued>) {
+    let on: aion.scene.Heard = .Group { id: group }
+    for (slide, dial) in [(b.volume, aion.scene.Dial.Volume), (b.pitch, .Pitch)] {
+        if slide.value != 1.0 { out.push(Cued { order: .Turn { on, dial, to: slide.value, ms: 0 } }) }
+        slide.tell(on, dial, mut out)
+    }
+    if b.held { out.push(Cued { order: .Hold { on, held: true } }) }
+    if b.rests is .Some(rests) { out.push(Cued { order: .Rest { group, rests } }) }
+}
+
+fn Part.answers(p: Part, on: aion.scene.Heard) -> bool {
+    match on {
+        .Voice { id } => p.voice == id,
+        .Group { id } => p.group == id.to_u64() % aion.scene.GROUPS,
+    }
+}
+
+fn Part.turn(mut p: Part, dial: aion.scene.Dial, to: f64, ms: u64) { if !p.ends || dial is .Pitch { turned(mut p.volume, mut p.pitch, dial, to, ms) } }
+
+fn Part.stop(mut p: Part, ms: u64) {
+    if p.ends && p.volume.left <= ms * RATE / 1_000 { return }
+    p.volume.turn(0.0, ms)
+    p.ends = true
+}
+
+fn Part.pass(mut p: Part, time: u64, pace: f64) {
+    let _ = p.volume.pass(time)
+    let pitch = p.pitch.pass(time)
+    if p.held || pace == 0.0 { return }
+    p.place += aion.scene.within(pitch * pace, aion.scene.PITCHES) * time.to_f64()
+}
+
+fn Part.is_over(p: Part) -> bool {
+    if p.ends && p.volume.left == 0 { return true }
+    let .Tones { all } = p.noise else { return false }
+    all.all({ tone => p.place >= ((tone.delay_ms.saturating_add(tone.ms)).to_f64() * RATE.to_f64() / 1_000.0) })
+}
+
+fn Part.tell(p: Part, mut out: Vec<Cued>) {
+    let Part { voice, group, loops, .. } = p
+    let on: aion.scene.Heard = .Voice { id: voice }
+    let from = if p.place <= LATE.to_f64() { 0 } else { p.place.to_u64() }
+    out.push(Cued { order: .Play { voice, noise: p.noise.clone(), group: group.to_u8(), volume: p.volume.value, pitch: p.pitch.value, loops }, from })
+    p.pitch.tell(on, .Pitch, mut out)
+    if p.ends { out.push(Cued { order: .Stop { on, ms: p.volume.ms() } }) } else { p.volume.tell(on, .Volume, mut out) }
+    if p.held { out.push(Cued { order: .Hold { on, held: true } }) }
+}

@@ -1,0 +1,278 @@
+namespace aion.audio
+
+const WHOLE_SAMPLES: u64 = 262_144
+const TONES: u64 = 256
+
+struct Clip {
+    name: str
+    shape: Shape
+    wave: Option<u64>
+    frames: u64
+    told: bool
+}
+
+struct Running {
+    flow: Flow
+    clip: u64
+    wave: u64
+    since: u64
+}
+
+pub linear struct Desk {
+    maps: Vec<std.ReadMap>
+    clips: Vec<Clip>
+    evens: Vec<Even>
+    running: Vec<Running>
+    step: u64
+    epoch: u64
+    waves: u64
+    spare: Vec<u64>
+    writes: Vec<Write>
+    remarks: Vec<str>
+}
+
+pub enum Write {
+    Keep { wave: u64, samples: Vec<f32> }
+    Ring { wave: u64, samples: u64 }
+    Put { wave: u64, first: u64, samples: Vec<f32> }
+    Mark { wave: u64, from: u64, to: u64 }
+    Free { wave: u64 }
+    Tell { command: Command }
+}
+
+pub fn Desk.new(step: u64) -> Desk { Desk { maps: Vec.new_linear(), clips: [], evens: [], running: [], step, epoch: 1, waves: 0, spare: [], writes: [], remarks: [] } }
+
+pub fn Desk.close(move d: Desk) {
+    let Desk { maps, .. } = d
+    maps.drain_with() { move map => { let _ = try std.ReadMap.close(move map) } }
+}
+
+pub fn Desk.writes(mut d: Desk) -> Vec<Write> { std.mem.take(mut d.writes) }
+
+fn Desk.tell(mut d: Desk, command: Command) { d.writes.push(.Tell { command }) }
+
+fn Desk.wave(mut d: Desk) -> u64 {
+    d.spare.pop() catch { std.NotFound => {
+        d.waves += 1
+        d.waves - 1
+    } }
+}
+
+fn Desk.keep(mut d: Desk, move samples: Vec<f32>) -> u64 {
+    let wave = d.wave()
+    d.writes.push(.Keep { wave, samples })
+    wave
+}
+
+fn Desk.ring(mut d: Desk, channels: u64) -> u64 {
+    let wave = d.wave()
+    d.writes.push(.Ring { wave, samples: channels * ROOM })
+    wave
+}
+
+fn put(mut writes: Vec<Write>, wave: u64, side: u64, frame: u64, samples: [f32]) {
+    let first = frame % ROOM
+    let count = std.num.min(samples.len, ROOM - first)
+    writes.push(.Put { wave, first: side * ROOM + first, samples: samples[..count].to_vec() })
+    if count < samples.len { writes.push(.Put { wave, first: side * ROOM, samples: samples[count..].to_vec() }) }
+}
+
+pub fn Desk.remarks(mut d: Desk) -> Vec<str> { std.mem.take(mut d.remarks) }
+
+fn Desk.even(mut d: Desk, rate: u32) -> u64 {
+    if d.evens.find_index({ even => even.rate == rate }) is .Some(at) { return at }
+    d.evens.push(Even.new(rate))
+    d.evens.len() - 1
+}
+
+pub fn Desk.add(mut d: Desk, name: str, move map: std.ReadMap) {
+    let read = try d.read(name, map.view_of())
+    match move read {
+        .Ok(clip) => {
+            d.clips.push(clip)
+            d.maps.push_linear(move map)
+        }
+        .Err(problem) => {
+            d.remarks.push("The sound $name is silent, because ${problem.reason}.")
+            let _ = try std.ReadMap.close(move map)
+        }
+    }
+}
+
+fn Desk.read(mut d: Desk, name: str, file: [u8]) -> Clip fails { Unreadable } {
+    let reader = Reader.open(file)?
+    let shape = reader.shape()
+    let at = d.even(shape.rate)
+    let frames = d.evens[at].length(shape.frames)
+    if frames >= LAP { fail unreadable("it lasts longer than six hours") }
+    let channels = shape.channels.to_u64()
+    let clip = Clip { name: name.clone(), shape, wave: .None, frames, told: false }
+    if frames * channels > WHOLE_SAMPLES { return clip }
+    let whole = straightened(file, move reader, d.evens[at])?
+    let chunks = frames / CHUNK + 2
+    whole.append_copy(Vec.filled(chunks, 0.0f32))
+    for i in 0..frames * channels {
+        let chunk = frames * channels + i % frames / CHUNK
+        whole[chunk] = whole[chunk].max(whole[i].abs())
+    }
+    whole[frames * channels + chunks - 1] = whole[frames * channels]
+    clip.wave = .Some(d.keep(move whole))
+    clip
+}
+
+fn straightened(file: [u8], move reader: Reader, even: Even) -> Vec<f32> fails { Unreadable } {
+    let shape = reader.shape()
+    let frames = even.length(shape.frames)
+    let whole = Vec.filled(frames * shape.channels.to_u64(), 0.0f32)
+    let flow = Flow.new(move reader, false)
+    flow.begin(file, even, 0)?
+    flow.fill(file, even, frames) { side, first, samples =>
+        for i in 0..samples.len { whole[side * frames + first + i] = samples[i] }
+    }?
+    whole
+}
+
+pub fn decoded(file: [u8]) -> (Vec<f32>, u32) fails { Unreadable } {
+    let reader = Reader.open(file)?
+    let shape = reader.shape();
+    (straightened(file, move reader, Even.new(shape.rate))?, shape.channels)
+}
+
+fn blocks(ms: u64) -> u32 { std.num.max((std.num.min(ms, 3_600_000) * RATE / 1_000 + BLOCK - 1) / BLOCK, 1).to_u32() }
+
+fn Desk.voice(d: Desk, voice: u32) -> u64 { d.epoch << 32 | voice.to_u64() }
+
+fn Desk.aimed(d: Desk, act: Act, on: aion.scene.Heard, to: f64, ms: u64, held: bool) -> Command {
+    let (id, group) = match on {
+        .Voice { id } => (d.voice(id), 0u32),
+        .Group { id } => (0u64, id.to_u32() % aion.scene.GROUPS.to_u32()),
+    }
+    Command { act, id, group, to, blocks: blocks(ms), on: if held { 1 } else { 0 } }
+}
+
+pub fn Desk.obey(mut d: Desk, order: aion.scene.Order, from: u64) {
+    match order {
+        .Play { voice, noise, group, volume, pitch, loops } => {
+            let play = Command { act: .Play, id: d.voice(voice), group: group.to_u32() % aion.scene.GROUPS.to_u32(), to: volume, pitch, on: if loops { 1 } else { 0 }, from }
+            match noise {
+                .File { name } => d.play(name, play),
+                .Tones { all } => d.sing(all, play),
+            }
+        }
+        .Turn { on, dial, to, ms } => d.tell(d.aimed(if dial is .Volume { .Volume } else { .Pitch }, on, to, ms, false)),
+        .Hold { on, held } => d.tell(d.aimed(.Hold, on, 0.0, 0, held)),
+        .Stop { on, ms } => d.tell(d.aimed(.Stop, on, 0.0, ms, false)),
+        .Rest { group, rests } => d.tell(d.aimed(.Rest, .Group { id: group }, 0.0, 0, rests)),
+        .Tune { heard, ceiling, release } => {
+            for (act, to) in [(Act.Heard, heard.to_f64()), (Act.Ceiling, ceiling), (Act.Release, release)] { d.tell(Command { act, to }) }
+        }
+    }
+}
+
+pub fn Desk.rest(mut d: Desk, rest: aion.scene.Rest) { d.tell(Command { act: .Pause, on: match rest { .Plays => 0, .Paused => 1, .Away => 2 } }) }
+
+pub fn Desk.mute(mut d: Desk, muted: bool) { d.tell(Command { act: .Mute, on: if muted { 1 } else { 0 } }) }
+
+pub fn Desk.clear(mut d: Desk) { d.tell(Command { act: .Clear }) }
+
+pub fn Desk.leave(mut d: Desk) {
+    d.epoch += 1
+    d.tell(Command { act: .Leave })
+}
+
+fn Desk.sing(mut d: Desk, tones: [aion.scene.Tone], play: Command) {
+    for tone in tones[..std.num.min(tones.len, TONES)] {
+        let length = std.num.min(tone.ms, 60_000) * RATE / 1_000
+        if length == 0 || ![tone.hz, tone.end_hz, tone.gain].all({ value => value.is_finite() }) { continue }
+        let (hz, end) = (tone.hz.clamp(0.0, 24_000.0), tone.end_hz.clamp(0.0, 24_000.0))
+        let delay = std.num.min(tone.delay_ms, 60_000) * RATE / 1_000
+        d.tell(Command {
+            kind: .Tone
+            frames: delay + length
+            delay
+            begin: hz / RATE.to_f64()
+            bend: (end - hz) / RATE.to_f64() / (2.0 * length.to_f64())
+            to: play.to * tone.gain
+            on: 0
+            ..play
+        })
+    }
+}
+
+fn Desk.play(mut d: Desk, name: str, play: Command) {
+    let .Some(at) = d.clips.find_index({ clip => clip.name == name }) else {
+        let remark = "The game's sound $name is not among its files."
+        if !d.remarks.contains(remark) { d.remarks.push(remark) }
+        return
+    }
+    let channels = d.clips[at].shape.channels
+    let even = d.even(d.clips[at].shape.rate)
+    if d.clips[at].wave is .Some(wave) && (play.on == 0 || d.evens[even].taps == 0) {
+        d.tell(Command { wave, frames: d.clips[at].frames, channels, ..play })
+        return
+    }
+    if play.on == 0 && play.from >= d.clips[at].frames { return }
+    let since = play.from.saturating_sub(CROWDED)
+    let started = try {
+        let file = d.maps[at].view_of()
+        let flow = Flow.new(Reader.open(file)?, play.on != 0)
+        flow.begin(file, d.evens[even], since)?
+        flow
+    }
+    match move started {
+        .Ok(flow) => {
+            let wave = d.ring(channels.to_u64())
+            let frames = flow.length(d.evens[even])
+            d.running.push(Running { flow, clip: at, wave, since })
+            d.feed(d.running.len() - 1, d.step)
+            d.tell(Command { kind: .Stream, wave, frames, channels, ..play })
+        }
+        .Err(problem) => d.silence(at, problem),
+    }
+}
+
+fn Desk.silence(mut d: Desk, clip: u64, problem: Unreadable) {
+    if d.clips[clip].told { return }
+    d.clips[clip].told = true
+    d.remarks.push("The sound ${d.clips[clip].name} breaks off, because ${problem.reason}.")
+}
+
+fn Desk.feed(mut d: Desk, i: u64, count: u64) {
+    let (clip, wave) = (d.running[i].clip, d.running[i].wave)
+    let even = d.even(d.clips[clip].shape.rate)
+    let file = d.maps[clip].view_of()
+    let writes = std.mem.take(mut d.writes)
+    let fed = try d.running[i].flow.fill(file, d.evens[even], count) { side, first, samples => put(mut writes, wave, side, first, samples) }
+    d.writes = writes
+    if fed is .Err(problem) {
+        d.silence(clip, problem)
+        d.running[i].flow.ended = true
+    }
+    d.writes.push(.Mark { wave, from: d.running[i].since, to: d.running[i].flow.out })
+}
+
+pub fn Desk.streams(d: Desk) -> Vec<u64> { [running.wave for running in d.running] }
+
+pub fn Desk.reached(mut d: Desk, wave: u64, place: u64) {
+    let .Some(i) = d.running.find_index({ running => running.wave == wave }) else { return }
+    if place != DONE { return d.follow(i, place) }
+    d.writes.push(.Free { wave })
+    d.spare.push(wave)
+    let _ = try d.running.swap_remove(i)
+}
+
+fn Desk.follow(mut d: Desk, i: u64, place: u64) {
+    let ahead = d.running[i].flow.out
+    if place > ahead {
+        let clip = d.running[i].clip
+        let even = d.even(d.clips[clip].shape.rate)
+        let since = place.saturating_sub(CROWDED)
+        let begun = try d.running[i].flow.begin(d.maps[clip].view_of(), d.evens[even], since)
+        if begun is .Err(problem) { return d.silence(clip, problem) }
+        d.running[i].since = since
+        d.writes.push(.Mark { wave: d.running[i].wave, from: since, to: since })
+    }
+    let room = std.num.max(place, CROWDED) + ROOM - 2 * CROWDED - d.running[i].flow.out
+    let count = std.num.min(room, d.step)
+    if count >= BLOCK { d.feed(i, count) }
+}
