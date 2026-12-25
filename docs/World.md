@@ -494,7 +494,7 @@ These effects have a part in the graphics time:
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
 | `glow` | 0.09 ms | 0.03 ms |
-| `contact` | 0.11 ms | 0.12 ms |
+| `contact` | 0.18 ms from above and 0.25 ms in a street | 0.12 ms |
 | `blur` | 0.21 ms | 0.13 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | Shadows of 32 lamps that stand still | 0.08 ms | 0.06 ms |
