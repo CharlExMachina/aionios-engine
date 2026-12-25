@@ -456,7 +456,7 @@ The player says some things itself, below the words of the game in the code and 
 | A line at the bottom, such as `Sound off` | A setting changed, or a controller has to come to rest | |
 | The [label of a development build](Build.md#native-player) and `REC` | In a development window | |
 
-A button that a game cannot use is left out: the next scene needs a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
+A button that a game cannot use is left out: the next scene needs a control with that role, and Quit stands only in a window. The player names its buttons itself. The label of a control stands in the window of the keys, so a key that jumps and also resumes is called Jump there and changes no button. `ui.style` in `screen` changes the look of the player's words with that of the game's.
 
 `Screen.font` hands over other letters, [packed](Glyphs.md#pack-the-letters-of-a-game) from a TrueType file. They have to hold ← ↑ → ↓, which name keys in the list of controls. Its default is [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Their [license](../pkg/player-fonts/fonts/UFL.txt) lies beside the font. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
 
