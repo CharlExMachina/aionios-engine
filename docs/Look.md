@@ -22,7 +22,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
 | `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
-| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
+| `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Slots alone would do for Metal and Vulkan, but WebGL binds by name, so blocks and pictures carry the name of the shader's parameter too. List the lanes in the order of the parameters, which is the attribute order of Vulkan and WebGL.
 
@@ -89,9 +89,29 @@ out.draw(CROWD, [air], .Played { mesh: DANCER, chosen })
 
 An actor is written once, however many draws show it. A movie blends actors by their position in the list, so `choose` needs no mark.
 
-A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
+A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. One that names a fragment function does so to throw pixels away, and a chip from Apple then takes longer for that draw. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 
 macOS, Linux and the browser draw them. In a browser, [the range of depths](WebPlayer.md#depth) decides how near two surfaces may lie to each other far away.
+
+### Holes
+
+A mesh with `holes` has its outline in the alpha of its texture. Two paints with the same vertex function draw it:
+
+| `fill` | Draws |
+| --- | --- |
+| `Whole` | As usual |
+| `Cut` | Only depths. The alpha that the fragment function returns is the share of the pixel that is covered, and so many of its samples take the depth |
+| `Within` | Only where the depth is the one that `Cut` left, and leaves that depth alone |
+
+```blood
+out.draw(CUT, [air], .Many { mesh: FERN, places })
+out.draw(FILL, [air, lamps], .Many { mesh: FERN, places })
+```
+
+- Draw everything solid first, then all cuts, then all fills. No pixel is then lit twice, however many leaves lie behind one another.
+- `Viewport.samples` says how many samples a pixel has. With one, `Cut` keeps every pixel, so its function throws the holes away with [`shade.discard`](Shaders.md#types-and-words). It does the same in a pass into a `Relief`.
+- The engine translates the shaders of a look with `Cut` or `Within` so that the same corners get the same depth in both paints.
+- Where the texture of such a mesh is see-through, the engine gives it the colour of the texels beside it. A leaf cut out of a black picture has no black edge.
 
 ## Pouring a large stream
 
