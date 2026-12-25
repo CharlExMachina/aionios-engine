@@ -170,6 +170,8 @@ form.holes = true
 
 The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. Far away the leaves of a tree grow thin and pale together and do not vanish. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, and the nearest models come first. Still [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
 
+Leave a millimetre between cards that lie on each other, such as leaves on a floor or ivy on a wall. In exactly the same plane they flicker into each other, and the clear part of one can paint its colour on the other.
+
 A window, a bottle or a visor is glass:
 
 ```blood
@@ -266,7 +268,7 @@ for (x, z) in patches { world.move_many(BLADE, 500, [t, x, z], [x, 0.0, z, 4.0])
 - Give the form the size at which it is drawn, and let the function only turn and move it. The world asks for the size of the form and does not know what the function makes of it. A form of 1 metre that the function shrinks to 12 cm is drawn into the third map too, and that costs time.
 - They keep their full shape far away, they hide nothing, and joints do not bend them.
 - [`Frame.tier`](Look.md#rules-for-the-shaders) says how fast the computer is. The marble game asks for half of its grass in `Light` and a sixth in `Bare`.
-- A movie blends the numbers of two ticks. It shows a tick as it is when a call comes into view, leaves it or changes its place in the order from near to far before the next one.
+- [A movie](#movies) blends the numbers of two ticks.
 
 ## A shader of your own
 
@@ -350,7 +352,7 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. Behind them the maps of what stands have 4,096 by 4,096 cells, 10.4 and 24.4 cm wide. The third map of what moves has a quarter as many to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
-Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.9 ms on the Radeon and the later ones 1.8 ms. With 90,000 models around the camera it takes 12.6 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
+Each point of the picture reads the smallest map that reaches it. What lies beyond the farthest map gets the full light of the sun, and nothing there casts a shadow. A map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.9 ms on the Radeon and the later ones 1.8 ms. With 90,000 models around the camera it takes 12.6 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.60 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
@@ -360,9 +362,11 @@ The edge of a shadow is soft over about two cells. Every point of the picture re
 
 Beside one exact ray to the sun for each point, in 36 views of a town, a street, a room, a wood and houses with eaves, from 3 to 200 metres away and under a low, a middle and a steep sun, 1.0 % of the points on flat surfaces are lit where they should be dark, and 0.6 % are dark where they should be lit. The edge of a shadow lies 6 cm beside the true one at 8 and at 30 metres, 13 cm at 80 and 17 cm at 200. Leaves lie closer to each other than a cell is wide, so in a hedge seen from near 9 % of the points are lit and 6 % are dark that should not be.
 
+A wall meets the floor within one cell of the map, and that cell holds the depth of the floor, which lies nearer to the sun than the foot of the wall. Yet nothing below a point can shade it while the sun is up, and nothing beyond a point of the floor can either. So each point has a second surface through it, a level one for a wall and an upright one that faces the sun for a floor. The two reads on the near side of the fold count first. Only where they are all lit do the two beyond it leave out what the map holds behind the second surface. The feet of walls, boxes, posts and trunks therefore get full light, and no light gets in under a closed door. The shadows of lamps have the same rule.
+
 A round form is made of flat sides. The plane is that of the side itself, moved toward the sun by as much as the next side can rise, two cells at most. A side that turns away from the sun more than the round surface does would lie in its own shadow. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. On the other sides of a round form it starts there too, but at most four points of the picture above the side. A [thinner version](#large-scenes) of a model may lie that far below the one that cast the shadow, and without this step a far tree would show dark dots. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
-So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again. In the harbour town the Radeon takes 1.4 ms for a picture in which that happens and 0.65 ms for the others. A day of 24 minutes is such a picture every 0.4 seconds.
+So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again. In the harbour town the Radeon takes 0.75 ms more for a picture in which that happens. A day of 24 minutes is such a picture every 0.4 seconds.
 
 ## Shadows of lamps
 
@@ -432,6 +436,8 @@ A land of many triangles can be one form: it is cut into parts, and the camera d
 
 A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture on the screen stays the same.
 
+The world does not ask the card which other models are hidden, because little would come of it. Two scenes made by artists show how much at 2560 by 1440 on [the Linux computer](Vulkan.md#measurement): a street of 2.8 million triangles and a hall of 262,000, in five views each. Of the triangles in view, 22 to 58 % in the street and 5 to 78 % in the hall belong to models that no sample of the picture shows. A picture without these models, and without any work to find them, takes the card 4 to 23 % less time in the street, 17 % in the view in the middle, and 0 to 6 % less in the hall. The forms come [nearest first](#what-it-costs), so a hidden model costs its corners and hardly any light. Finding the hidden ones takes time too. In the town, boxes drawn in their place would save 8 % of the card's time in a street and 11 % from above, and cost 2 to 3 % wherever nothing is hidden.
+
 ## On a slow chip
 
 `World.show` reads [`Frame.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
@@ -478,6 +484,16 @@ The words and marks of a game are drawn after the join and never mix with an old
 
 [Glass](#forms) is part of every picture that is joined. A pixel of a pane follows what is seen through it, so nothing behind a pane leaves a trail, whether the camera, the pane or the thing moves. The rim of a pane has no motion of its own to follow. While it slides over what is behind it, it looks as with Off.
 
+## Movies
+
+A [movie](Capture.md) can have more pictures than the game has ticks. For a moment between two ticks the world takes what the game said at both, blends it and draws that moment like any other picture. So it finds for the moment itself what is in view, how fine each model is, what casts a shadow and which lamps light which part of the picture. The game says nothing for it. The program that makes movies brings the code along, so a shipped game neither runs nor holds any of it.
+
+The models have no names. The movie lays the two lists of a form side by side and finds what was taken out and what was put in between them: the way that moves all models the least. What is left over is paired with the nearest one, wherever it stands in the list. It does the same for figures, for calls of `move_many` and for lamps.
+
+- A model that is only in the first of the two ticks stays where it was until the second. One that is only in the second appears there.
+- A model never moves farther from one tick to the next than half its own width, or than four times its last step. So a car that starts again at the other end of its road does not fly across the picture. A bullet that moves many times its own size in a tick stands still in its first tick and flies from the second on.
+- A picture that falls on a tick is the same as a still of that tick.
+
 ## What it costs
 
 Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display. The numbers are those of an M4 Max. The Radeon RX 7900 XTX is the one in [the Linux computer](Vulkan.md#measurement).
@@ -485,7 +501,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
-| Graphics time on the Radeon | 0.61 ms from above and 0.42 ms in a street. In full shape it is 0.96 ms from above. With every effect below at once it is 0.80 ms |
+| Graphics time on the Radeon | 0.63 ms from above and 0.44 ms in a street. In full shape it is 0.98 ms from above. With every effect below at once it is 0.82 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 153 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 82 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
@@ -496,11 +512,11 @@ These effects have a part in the graphics time:
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
 | `glow` | 0.09 ms | 0.03 ms |
-| `contact` | 0.18 ms from above and 0.25 ms in a street | 0.12 ms |
-| `blur` | 0.21 ms | 0.13 ms |
-| 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
+| `contact` | 0.18 ms from above and 0.25 ms in a street | 0.11 ms from above and 0.12 ms in a street |
+| `blur` | 0.21 ms | 0.12 ms |
+| 100 lamps | 0.07 ms | 0.13 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
 | Shadows of 32 lamps that stand still | 0.08 ms | 0.06 ms |
-| 1,000 models that move | 0.06 ms | 0.05 ms |
+| 1,000 models that move | 0.06 ms | 0.04 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
 The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without any, on the Radeon while the camera walks. The two times are those from above and in a street, and the memory is the card's:
@@ -519,11 +535,11 @@ What is off costs no time and no memory.
 
 A form with holes costs more than one without, on Apple's chips above all. Such a chip first finds out what each pixel shows and then runs one shader for it. Where a form may have a hole it has to run the shader to know, so leaves behind leaves cost their share. The world therefore draws the models of a form with holes nearest first, and most of what stands behind is left out by its depth.
 
-A chip like the Radeon does not find that out by itself: it lights every surface that is nearer than all drawn before it. For such a chip the world draws the forms without holes nearest first too. It orders the forms by how far away their models are, and within a form that can cover much of the picture it orders the models, in groups of eight neighbours. Without that the town costs the Radeon 0.69 ms from above and 0.63 ms in a street. To find the order takes the processor 1 to 3 µs in the town and up to 12 µs for 20,000 small things in view. An Apple chip has no use for it, so there the models are drawn as they lie in memory and nothing is ordered. [`Viewport.near_first`](Look.md#rules-for-the-shaders) says which of the two it is. Films, stills and captures leave it off, so a model keeps its place in the list from one tick to the next. Where two surfaces have exactly the same depth, the one drawn last is seen, so a single pixel there can show the other one.
+A chip like the Radeon does not find that out by itself: it lights every surface that is nearer than all drawn before it. For such a chip the world draws the forms without holes nearest first too. It orders the forms by how far away their models are, and within a form that can cover much of the picture it orders the models, in groups of eight neighbours. Without that the town costs the Radeon 0.69 ms from above and 0.63 ms in a street. To find the order takes the processor 1 to 3 µs in the town and up to 12 µs for 20,000 small things in view. An Apple chip has no use for it, so there the models are drawn as they lie in memory and nothing is ordered. [`Viewport.near_first`](Look.md#rules-for-the-shaders) says which of the two it is. Films, stills and captures leave it off, so every system draws them in the same order. Where two surfaces have exactly the same depth, the one drawn last is seen, so a single pixel there can show the other one.
 
 On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.26 ms and 0.32 ms, a hedge that fills half the screen in 0.33 ms and 0.48 ms, and the wood in 0.38 ms and 0.47 ms.
 
-Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the 0.70 ms of the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. On the M4 Max they add 0.15 ms, 0.59 ms and 0.04 ms to 0.73 ms. A game without glass compiles none of its shaders.
+Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. On the M4 Max they add 0.15 ms, 0.59 ms and 0.04 ms. A game without glass compiles none of its shaders.
 
 [Shadows of lamps](#shadows-of-lamps) add this to a street at night at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
 
@@ -583,5 +599,4 @@ A point of the big picture then reads the mean of its four nearest points, and b
 - One triangle that is far longer than the sun's nearest shadow map reaches, as in a floor or a roof of 300 metres made of two, is missing in that map. The sun shines through it, and [coloured glass](#light-through-glass) behind it tints the light in front of it. Build such a thing from parts of at most 60 metres.
 - [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. The colour of [light through glass](#light-through-glass) lies on surfaces and not in the fog. A thing that moves between two coloured panes, such as a person between two windows, takes the colours of both. Where the light passes the edge of one and then the edge of the other, it shows a line of mixed colour about one cell wide. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
 - A texel of a form with holes is there or not. Leaves let no light through.
-- [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, a shadow map is cast again, or a moving lamp with a [shadow](#shadows-of-lamps) comes near another model, the pictures up to the next tick show the first of the two. So a film of such a lamp can move in steps of a tick.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
