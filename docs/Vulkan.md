@@ -99,12 +99,13 @@ A picture of 10,000 models that all move and show one mesh takes 0.13 ms of proc
 | Streams and nets | One buffer in the [card's memory](#ownership) with everything that keeps still, and one with the live streams that the processor writes straight into |
 | The `Overlay` | An sRGB image that the last shader lays over the picture, in standard colours and in [HDR](#high-dynamic-range) |
 
-Every card that opens the window draws a look, because Vulkan 1.4 promises all that it takes. Two things are extra:
+Every card that opens the window draws a look, because Vulkan 1.4 promises all that it takes. Three things are extra:
 
 | Missing | What happens |
 | --- | --- |
 | `VK_EXT_image_compression_control` | Small pictures stay compressed. The report for `ExactPictures` says so |
 | `textureCompressionBC`, or a graphics card | [Packed pictures](Player.md#packed-pictures) are opened before they are uploaded. They look the same and take four times the memory. The report for `PackedPictures` says so |
+| `dualSrcBlend` | Coloured [glass](World.md#forms) is grey. The report for `ColoredGlass` says so |
 
 The first one is about a fault of some cards. A Radeon RX 7900 XTX with Mesa 26.3.1 compresses the pictures that a pass draws into. In a picture with 2 or 4 bytes a texel, one or two texels then sometimes keep the surface that lies behind the nearest one, so two draws of the same frame differ in a few points. In a map of the sun's shadow that happened in about one of a hundred draws, and never in 9,600 draws without the compression. Pictures of 8 bytes a texel do not have the fault, so they stay compressed.
 

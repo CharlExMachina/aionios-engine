@@ -33,7 +33,7 @@ pub fn glow_fragment(v: Lit, art: shade.Texture, linear: shade.Sampler, glow: Gl
 
 ## Entry points
 
-A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads. A `_fragment` function returns the colour of the pixel. One for a pass that keeps only depths, such as a shadow map, returns nothing.
+A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads. A `_fragment` function returns the colour of the pixel. One for a pass that keeps only depths, such as a shadow map, returns nothing. One for [glass](Look.md#glass) returns a struct of two `simd<f32, 4>`: the light to add, and what the colour behind is multiplied by. The alpha of the first is one minus the brightness of the second. WebGL takes the first alone.
 
 | Parameter | Meaning |
 | --- | --- |
@@ -98,6 +98,40 @@ fn fifth(x: f32) -> f32 { if shade.is_bare() { x * x * (x * x) * x } else { x.po
 ```
 
 It is a constant of the pipeline, so the browser's compiler keeps one of the two ways and drops the other. macOS, Linux and the CPU always take the exact one.
+
+## Two sides of one shader
+
+A constant that is `false` gives a file a second side, in which it is `true`. Each side is translated by itself and holds nothing of the other, so a pixel never asks which one it has.
+
+```blood
+pub const SNOWY: bool = false
+
+@derive(shade.Kit)
+pub struct Room { pub lamp: Lamp, @shade.Kit(only: "SNOWY") pub snow: Snow }
+
+pub fn lit(room: Room) -> simd<f32, 4> {
+    if SNOWY { return room.snow.color }
+    room.lamp.glow
+}
+```
+
+A paint names the second side with a colon after the namespace: `yard.light:SNOWY`. It holds the vertex and fragment functions that ask the constant, also through the functions they call. A field of a kit with `only` is there on that side alone, so only its paints hand it over. Shaders in other files that call such functions have both sides too, without a word of their own. The world draws a [style](World.md#style) this way, and the fur of a game follows it.
+
+A build stores a text once when both sides come out the same.
+
+## Parts that a picture leaves out
+
+`shade.uses(PART)` asks whether the picture needs a part of the shader. `PART` is a constant from 0 to 31.
+
+```blood
+pub const RIM: u32 = 7
+
+if shade.uses(RIM) { give = give + past * past * past * room.dress.lit_zenith.lane(3) }
+```
+
+The answer is a constant for the compiler of the chip, so a part that is not needed leaves nothing behind, no branch and no read. Vulkan gets it as specialization constant 64 + `PART`. Metal and the browser get a number at the head of the text, which `aion.shade.using(text, uses)` sets. On the CPU the answer is always yes.
+
+[A look](Look.md#what-a-look-holds) says in `uses` which parts a paint has, and a frame says in `Frame.uses` which of them its next draws need, one bit for each. A part that is left out must be one that would change nothing: the renderer draws with the whole shader until the smaller one is ready.
 
 ## Rules
 
