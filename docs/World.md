@@ -418,7 +418,7 @@ A game without the word, or without a form that is `glass`, compiles none of it 
 | Up to 400 metres | 2 metres |
 | A lamp | Four times that of [its shadow](#shadows-of-lamps) |
 
-The edges of the colours are soft over about two cells, so a fine picture on a pane blurs under a lamp that stands far from the camera. The world softens them once, when it draws the part, and a point reads one softened colour. A lamp that is not among the nearest 64 keeps its own colour.
+The edges of the colours are soft over about two cells and straight at every angle, also where they cross the cells. A fine picture on a pane blurs under a lamp that stands far from the camera. The world softens them once, when it draws the part, and a point reads one softened colour. A lamp that is not among the nearest 64 keeps its own colour.
 
 ## Large scenes
 
