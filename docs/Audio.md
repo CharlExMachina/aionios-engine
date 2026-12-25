@@ -73,7 +73,7 @@ The ear is the camera of [the world](World.md), and follows it without a word fr
 | --- | --- | --- |
 | `.near(8.0)` | Keeps the full volume up to this distance in metres. From there on twice the distance halves it | 1 m |
 | `.falls(fall)` | Chooses another law of distance, as an `aion.scene.Fall`: `Inverse`, `Linear` or `Exponential` | `Inverse` with `steep` 1 |
-| `.wide(3.0)` | Gives it a size in metres, so a waterfall does not sit in one point | A point |
+| `.wide(3.0)` | Gives it a size in metres, so a waterfall does not sit in one point | A point, which [closer than 2 m](#how-close-it-comes) is 10 cm wide |
 | `.aimed(beam)` | Makes it loud on one side only, as a horn is. An `aion.audio.Beam` has a direction, two angles and the volume behind | Alike all round |
 
 | Word of `Sound` | Does |
@@ -130,7 +130,7 @@ Each row was measured on what the mixer writes, against a text or a program that
 | The same, for the pitches in a third of an octave alone | The same | At 250 Hz 20 µs in the middle, 55 at 95 % and 88 at most, at 500 Hz 10, 27 and 44, at 1 kHz 6, 19 and 34 |
 | The same, level between the ears | The same | 0.15 dB, 0.59 dB and 1.53 dB at most, 26 degrees to the right and 75 down |
 | The same, level of one ear in a third of an octave | The same | At 1 kHz 0.1 dB in the middle and 0.8 at 95 %, at 5 kHz 0.2 and 1.0, at 16 kHz 0.4 and 2.1. At most 7.0 dB, at 16 kHz in the right ear with the sound 102 degrees to the left and 25 up |
-| Distance and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
+| Distance from 2.5 m on and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
 | The same, 636 cases | The panner of Chrome 159 | 0.0002 dB at most |
 | Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear, and there 0.9 with 90 |
 | Speakers, 1,764 directions in each of the four layouts | The [reference program](https://github.com/ebu/ebu_adm_renderer) of the EBU for BS.2127 | The same gains to six digits, and all speakers at the same sample |
@@ -149,7 +149,9 @@ The engine holds 441 directions because twice as many would take twice the room 
 
 With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears as a whole is off by less than that. A single low tone can be off by more, because each ear is a minimum phase: around 500 Hz 15 of 100 directions are off by more than 20 µs, around 1 kHz 5 of 100. More directions do not cure that, for the 441 that the engine holds are off as much. All this holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
 
-A point that moves straight through the head jumps from one side to the other. The loudest step in 5 cm is 1.0 dB there, 0.4 dB with a size of 1 m and 0.3 dB with 3 m.
+A point closer than 2 m counts as 10 cm wide, so that it does not leap about near the head. From there on its level leaves the formula, in 95 of 100 directions by at most 0.5 dB down to 1 m, 0.6 dB at 0.5 m, 1.1 dB at 0.2 m and 3.7 dB at 0.1 m. The step at 2 m itself is 0.2 dB in the middle and 1.1 dB at most. The ears were measured from 1.2 m, and nothing closer is known of them. A real sound right beside an ear is much louder in that ear than one from afar. Here the two ears come closer to each other instead, by 0.9 dB in the middle of all directions at 0.2 m and 6 dB at 0.1 m.
+
+A point that moves straight through the head jumps from one side to the other. On eight lines through its middle or 3 cm beside it the loudest step in 5 cm is 2.4 dB, 0.9 dB with a size of 1 m and less than 0.1 dB with 3 m.
 
 ### What a place costs
 
