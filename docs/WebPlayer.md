@@ -63,6 +63,8 @@ A shader reads vertices, places, joints and clips as [lists at any place](Shader
 
 A `reversed` pass counts depth from 0 far away to 1 near, because a float has its finest steps near 0. WebGPU has depths from 0 to 1 like Metal and Vulkan, so two surfaces far away keep their order in every browser.
 
+A pass that [`clamps`](Look.md#a-shadow-map-that-clamps) sets `unclippedDepth`, which needs the browser's `depth-clip-control`. The page asks for it when it asks for the graphics. Without it the page limits the depth of each corner in the vertex shader, and the game hears that as `WideCasters`.
+
 [Extended output](WebOutput.md) starts when the display and the browser offer it. The browser decides when a frame is shown. F8 and the VSync button keep the player's [request](Present.md#vsync) per site and `appId`, and it is off by default.
 
 In a development build, a player that records offers a button that saves a [take](Capture.md#record-once) across scene changes. [record.blood](../pkg/web/record.blood) holds all of it. A development page also [times its pictures](Profiling.md#in-the-browser) on the graphics chip. Both hang on `turn_in_development` in [develop.blood](../pkg/web/develop.blood), which needs [`aion.build.Dev`](Build.md#the-dev-token). The generated package calls that function in a development build and `turn` in a production build, so a game does not choose. A service could not carry the recorder, because a service function cannot take the page's own player type. The page keeps no state for the recorder: the button is found by its `id`, and the callback that frees a downloaded take carries its handle.
