@@ -61,7 +61,7 @@ In a development build, a player that records offers a button that saves a [take
 
 ## What a browser needs
 
-A page draws with WebGPU on a graphics chip. There is no second way. A page that gets no adapter shows one sentence in place of the game:
+A page draws with WebGPU on a graphics chip. There is no second way. A page that gets no adapter shows one sentence in place of the game, and nothing else, because a reload or a log would not help:
 
 | The browser | The page says |
 | --- | --- |
