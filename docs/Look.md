@@ -15,7 +15,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point) |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point), and one with `clamps` keeps [what reaches out of a shadow map](#a-shadow-map-that-clamps) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
@@ -209,6 +209,14 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 
 [aion.world](World.md) says it for its scene, whose sky covers what no model does, and for every pass that is one sheet. With four samples at 3840 by 2160 a Radeon RX 7900 XTX draws its harbour town in 1.46 ms, and in 1.55 ms without the word. Without samples it also makes up for [a picture that stays uncompressed](Vulkan.md#looks).
 
+## A shadow map that clamps
+
+`clamps: true` on a pass into a `Relief` is for light that comes from one direction, like that of the sun. What lies nearer to the light than depth 1 is then drawn at depth 1 and still casts its shadow. Without the word the card cuts it off. A shader that limits the depth of each corner is no way around that: the two triangles of a floor 300 metres wide have all their corners outside a map of 48 metres, so the limited corners put its middle at a wrong depth.
+
+A map that a lamp casts around itself goes without the word. What lies between the lamp and the first depth of its map, such as its own glass, would otherwise cast over everything.
+
+A browser without `depth-clip-control` limits the corners all the same and says so as [`WideCasters`](World.md#shadows).
+
 ## A picture with a past
 
 [TAA](Game.md#taa) joins the picture of a frame with the ones before it. A look offers it with `joined`, a `Route` of `pictures`, `passes` and `paints` that takes the place of the look's own while the player joins pictures. The rest of the look stays: its sheets, streams, nets and clips.
@@ -237,6 +245,7 @@ Say `.Light` for a surface that is lit, and do not call `linear_light` on it aga
 
 - The `Screen` is linear light where 1.0 is reference white, as in a plain scene. `Viewport.hdr` says whether the display can show more.
 - `Viewport.tier` says how many effects the graphics can take: `Full`, `Light` or `Bare`. It is `Full` in a window and [can be less in a page](WebPlayer.md#fewer-effects-on-a-slow-chip), unless [the player chooses](Present.md#picture-quality). The first frame with a new `tier` has `Viewport.full` set.
+- `Viewport.near_first` says that the chip saves work when near things are drawn first. It is `true` in a window on Linux and in a page on any chip that does not call itself one from Apple, and `false` on macOS and in films, stills and captures. [The standard look](World.md#what-it-costs) follows it. A look of your own can follow it too.
 - The `Overlay` holds premultiplied sRGB bytes of the screen's size. It is laid over the finished picture and stays at reference white on a bright display.
 - Every picture has its first row at the top.
 - A picture without a sampler in the paint is only read with `read`, never sampled.

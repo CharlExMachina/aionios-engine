@@ -128,7 +128,7 @@ The signals of EBU Tech 3341 and 3342 that can be made from their description re
 
 ## The same samples everywhere
 
-The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 1623890311124361132 on every system.
+The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 8989795430168968841 on every system.
 
 The order that a scene's tick gives begins with the next block that the device asks for, so what the player hears live also depends on when that was. A [movie](Capture.md) begins each order in the block of its tick, and gives the same track each time.
 
