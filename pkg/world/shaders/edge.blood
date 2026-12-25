@@ -1,0 +1,102 @@
+namespace aion.world.edge
+
+pub const MOST: f32 = 4.0
+pub const EVEN: f32 = 2.0
+const RAMP: f32 = 1.6
+const RAMP_ONCE: f32 = 0.8
+
+@derive(Copy)
+struct Foot { across: simd<f32, 2>, down: simd<f32, 2> }
+
+fn foot(p: aion.world.light.Skin, air: aion.world.light.Air) -> Foot {
+    let face = shade.xyz(p.face)
+    let view = shade.xyz(p.view) / shade.dot(face, shade.xyz(p.view)).max(0.01)
+    let x = shade.xyz(air.across) / p.position.lane(3)
+    let y = shade.xyz(air.along) / p.position.lane(3)
+    let across = shade.xyz(air.right) - view * shade.dot(face, shade.xyz(air.right))
+    let down = shade.xyz(air.down) - view * shade.dot(face, shade.xyz(air.down))
+    Foot {
+        across: shade.vec2(shade.dot(across, x), -shade.dot(across, y))
+        down: shade.vec2(shade.dot(down, x), -shade.dot(down, y))
+    }
+}
+
+fn cut(light: f32, slope: simd<f32, 2>, steep: f32, f: Foot) -> f32 {
+    let change = shade.dot2(slope, f.across).abs() + shade.dot2(slope, f.down).abs()
+    shade.saturate1((light - 0.5) * (steep.min(1.0 / change.max(0.0001))).max(1.0) + 0.5)
+}
+
+fn lit(n: aion.world.light.Net, side: simd<f32, 2>, depths: simd<f32, 4>) -> simd<f32, 4> {
+    (n.own + (n.middle + shade.dot2(n.tilt, side)).max(0.0) - depths * aion.world.light.QUARTER_STEPS).clamp(0.0, 1.0)
+}
+
+fn seen(still: shade.Texture, moving: shade.Texture, stirred: bool, exact: shade.Sampler, corner: simd<f32, 2>) -> simd<f32, 4> {
+    let depths = still.gather(exact, corner)
+    if stirred { depths = depths.max(moving.gather(exact, corner)) }
+    depths
+}
+
+fn reads(reach: f32) -> u32 {
+    if reach > 3.0 { return 4 }
+    if reach > EVEN { 3 } else { 2 }
+}
+
+fn edged(still: shade.Texture, moving: shade.Texture, stirred: bool, s: aion.world.light.Spot, level: simd<f32, 4>, count: u32, wide: f32, f: Foot, exact: shade.Sampler) -> f32 {
+    let cells = count.to_f32()
+    let share = cells * 0.5 / level.lane(3)
+    let steep = s.lean * s.lean
+    let slant = 1.0 / (1.0 + steep.lane(0) + steep.lane(1))
+    let reach = (shade.vec2((1.0 - steep.lane(0) * slant).sqrt(), (1.0 - steep.lane(1) * slant).sqrt()) * (wide * share)).clamp(EVEN, MOST)
+    let raised = aion.world.light.Spot { at: s.at, lean: s.lean, rise: s.rise * (reach.lane(0).max(reach.lane(1)) / EVEN), radius: s.radius, step: s.step }
+    let n = aion.world.light.net(aion.world.light.target(raised, level, cells), cells)
+    let thin = 1.0 / (wide * share).max(0.0001)
+    if shade.is_bare() {
+        let part = lit(n, shade.vec2(0.0, 0.0), seen(still, moving, stirred, exact, n.base / cells))
+        let slope = shade.vec2(
+            shade.mix1(part.lane(2) - part.lane(3), part.lane(1) - part.lane(0), n.off.lane(1))
+            shade.mix1(part.lane(0) - part.lane(3), part.lane(1) - part.lane(2), n.off.lane(0))
+        )
+        let light = shade.mix1(shade.mix1(part.lane(3), part.lane(2), n.off.lane(0)), shade.mix1(part.lane(0), part.lane(1), n.off.lane(0)), n.off.lane(1))
+        return cut(light, slope * share, RAMP_ONCE * thin, f)
+    }
+    let columns = reads(reach.lane(0))
+    let rows = reads(reach.lane(1))
+    let light = 0.0
+    let whole = 0.0
+    let slope = shade.vec2(0.0, 0.0)
+    for k in 0u32..columns * rows {
+        let side = shade.vec2((k % columns).to_f32(), (k / columns).to_f32()) * 2.0 + 1.0 - shade.vec2(columns.to_f32(), rows.to_f32())
+        let part = lit(n, side, seen(still, moving, stirred, exact, (n.base + side) / cells))
+        let off = side - n.off
+        let first = (reach - off.abs()).clamp(0.0, MOST)
+        let last = (reach - (off + 1.0).abs()).clamp(0.0, MOST)
+        let left = part.lane(3) * first.lane(1) + part.lane(0) * last.lane(1)
+        let right = part.lane(2) * first.lane(1) + part.lane(1) * last.lane(1)
+        light += left * first.lane(0) + right * last.lane(0)
+        slope = slope + side * shade.vec2(left + right, (part.lane(3) + part.lane(0)) * first.lane(0) + (part.lane(2) + part.lane(1)) * last.lane(0))
+        whole += (first.lane(0) + last.lane(0)) * (first.lane(1) + last.lane(1))
+    }
+    if columns * rows > 4 { return light / whole }
+    cut(light / whole, slope * (share / whole), RAMP * thin, f)
+}
+
+pub fn sun_reaches(p: aion.world.light.Skin, s: aion.world.light.Spot, room: aion.world.light.Room) -> f32 {
+    let wide = room.dress.own_key.lane(3)
+    let f = foot(p, room.air)
+    let sun = 0.0
+    if s.step < room.air.near.lane(3) * aion.world.light.REACH && room.dress.darks.lane(3) == 0.0 {
+        sun = edged(room.standing_near, room.moving_near, room.air.corner.lane(3) > 0.0, s, room.air.near, aion.world.light.STANDING_CELLS, wide, f, room.exact)
+    } else {
+        if s.step < room.air.mid.lane(3) * aion.world.light.REACH {
+            sun = edged(room.standing_mid, room.moving_mid, room.air.right.lane(3) > 0.0, s, room.air.mid, aion.world.light.STANDING_CELLS, wide, f, room.exact)
+        } else {
+            if s.step < room.air.far.lane(3) * aion.world.light.REACH {
+                sun = edged(room.standing_far, room.moving_far, false, s, room.air.far, aion.world.light.STANDING_FAR_CELLS, wide, f, room.exact)
+                if room.air.down.lane(3) > 0.0 { if sun > 0.0 { sun = sun.min(edged(room.moving_far, room.moving_far, false, s, room.air.far, aion.world.light.MOVING_FAR_CELLS, wide, f, room.exact)) } }
+            } else {
+                sun = edged(room.standing_farthest, room.moving_far, false, s, room.air.farthest, aion.world.light.STANDING_FAR_CELLS, wide, f, room.exact)
+            }
+        }
+    }
+    sun
+}
