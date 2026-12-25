@@ -15,6 +15,7 @@ pub linear struct GpuTimer {
     priv owner: u64
     priv period_ns: f64
     priv counters: Vec<u8>
+    priv ended: u64
     priv time: aion.present.FrameTime
 }
 
@@ -35,6 +36,7 @@ pub struct Timed {
 struct Ring {
     slots: Vec<Timing>
     pairs: u64
+    begun: u64 = 0
     current: Option<u64> = .None
 }
 
@@ -72,6 +74,7 @@ pub fn Gpu.timer(gpu: Gpu, passes: u32) -> GpuTimer needs { Live } fails { Off }
         owner: gpu.id
         period_ns: NANOSECONDS / Mtl.stamps_a_second(gpu.device.borrow()).to_f64()
         counters: Vec.filled(pairs * 2 * SAMPLE_BYTES, 0)
+        ended: 0
         time: aion.present.FrameTime.new()
     }
 }
@@ -121,7 +124,9 @@ pub fn GpuTimer.collect(
 ) needs { Live } fails { Error } {
     gpu.owns(timer.owner)?
     gpu.settle()
-    for i in 0..timer.ring.slots.len() {
+    let count = timer.ring.slots.len()
+    for k in 0..count {
+        let i = (timer.ring.begun + k) % count
         let verdict = timer.ring.verdict(i) { serial => gpu.settled(serial) }
         if verdict == Verdict.Wait { continue }
         if verdict == Verdict.Read && timer.read(i) {
@@ -142,8 +147,20 @@ fn GpuTimer.read(mut timer: GpuTimer, i: u64) -> bool needs { Live } {
         let .Some(data) = Mtl.read_stamps(heap, Range { start: 0, count }) else { return false }
         if Mtl.data_length(data) != bytes { return false }
         let _ = Mtl.get_bytes(mut timer.counters, Mtl.data_bytes(data), bytes)
+        timer.ended = after(mut timer.counters, count, timer.ended)
         true
     }
+}
+
+fn after(mut counters: Vec<u8>, count: u64, ended: u64) -> u64 {
+    let last = ended
+    for i in 0..count {
+        let stamp = std.bytes.load_u64_le(counters, i * SAMPLE_BYTES)
+        if stamp == 0 || stamp == std.u64.MAX { continue }
+        std.bytes.store_u64_le_slice(mut counters, i * SAMPLE_BYTES, std.num.max(stamp, ended))
+        last = std.num.max(last, stamp)
+    }
+    last
 }
 
 fn Gpu.heap(gpu: Gpu, count: u64) -> aion.objc.Retained<MTL4CounterHeap> needs { Live } fails { Off } {
@@ -169,15 +186,14 @@ fn Ring.new(slots: u64, pairs: u64) -> Ring {
 fn Ring.begin(mut ring: Ring, frame: u64) -> bool {
     if ring.current is .Some(i) { ring.slots[i].held = false }
     ring.current = .None
-    for i in 0..ring.slots.len() {
-        if ring.slots[i].held || ring.slots[i].writers.len() > 0 { continue }
-        ring.slots[i].clear()
-        ring.slots[i].held = true
-        ring.slots[i].frame = frame
-        ring.current = .Some(i)
-        return true
-    }
-    false
+    let i = ring.begun % ring.slots.len()
+    if ring.slots[i].held || ring.slots[i].writers.len() > 0 { return false }
+    ring.slots[i].clear()
+    ring.slots[i].held = true
+    ring.slots[i].frame = frame
+    ring.begun += 1
+    ring.current = .Some(i)
+    true
 }
 
 fn Ring.next(mut ring: Ring, label: str, writer: u64) -> Option<(u64, u64)> {
