@@ -1,7 +1,7 @@
 namespace aion.audio
 
 struct Entropy {
-    data: [u8; 1275] = [0; 1275]
+    data: [u8; 1291] = [0; 1291]
     size: u64
     front: u64 = 0
     back: u64 = 0
@@ -12,52 +12,44 @@ struct Entropy {
 
 fn Entropy.new(bytes: [u8]) -> Entropy {
     let e = Entropy { size: bytes.len }
-    for i in 0..bytes.len { e.data[i] = bytes[i] }
-    e.value = 127 - (e.data[0].to_u64() >> 1)
+    let _ = std.slice.copy_from(mut e.data[8..], bytes)
+    e.value = 127 - (e.data[8].to_u64() >> 1)
     e.normalize()
     e
 }
 
+@overflow(wrap)
 fn Entropy.normalize(mut e: Entropy) {
-    while e.range <= 0x800000 {
-        let pair = if e.front < e.size { e.data[e.front].to_u64() << 8 } else { 0 }
-        e.front += 1
-        if e.front < e.size { pair += e.data[e.front].to_u64() }
-        e.value = ((e.value << 8) + (255 - ((pair >> 1) & 255))) & 0x7fffffff
-        e.range = e.range << 8
-    }
+    let steps = (31 - ilog(e.range - 1)) / 8
+    let ahead = (std.bytes.load_u64_be(e.data, 8 + std.num.min(e.front, e.size)) & 0x1ffffffffffffff) ^ 0x1ffffffffffffff
+    e.value = ((e.value << (8 * steps)) + (ahead >> (57 - 8 * steps))) & 0x7fffffff
+    e.range = e.range << (8 * steps)
+    e.front += steps
 }
 
 fn ilog(x: u64) -> u64 { 64 - std.u64.leading_zeros(x) }
 
 fn Entropy.used(e: Entropy) -> u64 { 9 + e.front * 8 + e.back - ilog(e.range) }
 
+const ILOG_STEPS: [u64; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535]
+
+@overflow(wrap)
 fn Entropy.eighths(e: Entropy) -> i64 {
     let log = ilog(e.range)
     let r = e.range >> (log - 16)
-    for _ in 0..3 {
-        r = r * r >> 15
-        let top = r >> 16
-        log = log * 2 + top
-        r = r >> top
-    }
-    ((9 + e.front * 8 + e.back) * 8 - log).to_i64()
+    let step = (r >> 12) - 8
+    let part = if r > ILOG_STEPS[step] { step + 1 } else { step };
+    ((9 + e.front * 8 + e.back) * 8 - log * 8 - part).to_i64()
 }
 
+@overflow(wrap)
 fn Entropy.raw(mut e: Entropy, count: u64) -> u64 {
-    let (word, filled) = (0u64, 0u64)
-    while filled < count {
-        let n = std.num.min(count - filled, 8 - e.back % 8)
-        if e.back / 8 < e.size {
-            let byte = e.data[e.size - 1 - e.back / 8].to_u64()
-            word = word | ((byte >> (e.back % 8)) & ((1 << n) - 1)) << filled
-        }
-        filled += n
-        e.back += n
-    }
-    word
+    let word = std.bytes.load_u64_be(e.data, e.size.saturating_sub(e.back / 8)) >> (e.back % 8)
+    e.back += count
+    word & ((1 << count) - 1)
 }
 
+@overflow(wrap)
 fn Entropy.flag(mut e: Entropy, log: u64) -> bool {
     let small = e.range >> log
     let yes = e.value < small
@@ -69,6 +61,7 @@ fn Entropy.flag(mut e: Entropy, log: u64) -> bool {
     yes
 }
 
+@overflow(wrap)
 fn Entropy.symbol(mut e: Entropy, table: [u8], precision: u64) -> u64 {
     let unit = e.range >> precision
     let high = e.range
@@ -88,23 +81,27 @@ fn Entropy.symbol(mut e: Entropy, table: [u8], precision: u64) -> u64 {
 
 fn Entropy.index(mut e: Entropy, table: [u8]) -> u64 { e.symbol(table, 8) }
 
-fn Entropy.point(e: Entropy, total: u64) -> u64 {
-    (total - 1).saturating_sub(e.value / (e.range / total))
-}
+fn Entropy.point(e: Entropy, total: u64) -> u64 { (total - 1).saturating_sub(e.value / (e.range / total)) }
 
-fn Entropy.select(mut e: Entropy, low: u64, high: u64, total: u64) {
-    let unit = e.range / total
+@inline(always)
+@overflow(wrap)
+fn Entropy.narrow(mut e: Entropy, unit: u64, low: u64, high: u64, total: u64) {
     let down = unit * (total - high)
     e.value -= down
     e.range = if low == 0 { e.range - down } else { unit * (high - low) }
     e.normalize()
 }
 
+fn Entropy.select(mut e: Entropy, low: u64, high: u64, total: u64) { e.narrow(e.range / total, low, high, total) }
+
+@overflow(wrap)
 fn Entropy.uniform(mut e: Entropy, count: u64) -> u64 {
     let extra = ilog(count - 1).saturating_sub(8)
     let total = ((count - 1) >> extra) + 1
-    let high = e.point(total)
-    e.select(high, high + 1, total)
+    let unit = e.range / total
+    let high = (total - 1).saturating_sub(e.value / unit)
+    e.narrow(unit, high, high + 1, total)
+    if extra == 0 { return high }
     let result = (high << extra) | e.raw(extra)
     if result < count { return result }
     e.invalid = true

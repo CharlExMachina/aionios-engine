@@ -1,18 +1,21 @@
 namespace aion.audio
 
-const CWRS: [[u64; 177]; 16] = pulse_counts()
+const COUNTS: u64 = 177
+const CWRS: [u32; 2832] = pulse_counts()
 
 @budget(max_steps: 2000000)
-fn pulse_counts() -> [[u64; 177]; 16] {
-    let u: [[u64; 177]; 16] = [[0; 177]; 16]
-    u[0][0] = 1
-    for i in 1u64..16 {
-        for j in 1u64..177 { u[i][j] = std.num.min(0x100000000, u[i - 1][j] + u[i][j - 1] + u[i - 1][j - 1]) }
-    }
-    u
+fn pulse_counts() -> [u32; 2832] {
+    let u: [u64; 2832] = [0; 2832]
+    u[0] = 1
+    for i in COUNTS..2832 { if i % COUNTS != 0 { u[i] = std.num.min(std.u32.MAX.to_u64(), u[i - COUNTS] + u[i - 1] + u[i - COUNTS - 1]) } }
+    let counts: [u32; 2832] = [0; 2832]
+    for i in 0u64..2832 { counts[i] = u[i].to_u32() }
+    counts
 }
 
-fn pyramid(n: u64, k: u64) -> u64 { CWRS[std.num.min(n, k)][std.num.max(n, k)] }
+@inline(always)
+@overflow(wrap)
+fn pyramid(n: u64, k: u64) -> u64 { CWRS[std.num.min(n, k) * COUNTS + std.num.max(n, k)].to_u64() }
 
 fn scale_band(mut x: [f32], gain: f32) {
     let count = x.len / 8
@@ -30,32 +33,115 @@ fn normalize_band(mut x: [f32], gain: f32) {
     scale_band(mut x, scale)
 }
 
+@overflow(wrap)
+fn rotate_near(mut x: [f32], c: f32, s: f32) {
+    if x.len < 2 { return }
+    let last = x.len - 1
+    let carry = x[0]
+    for i in 0..last {
+        let next = x[i + 1]
+        x[i] = c * carry - s * next
+        carry = s * carry + c * next
+    }
+    x[last] = carry
+    carry = x[last - 1]
+    for j in 2..x.len {
+        let i = last - j
+        let value = x[i]
+        x[i + 1] = s * value + c * carry
+        carry = c * value - s * carry
+    }
+    x[0] = carry
+}
+
+@inline(always)
+@overflow(wrap)
 fn rotate_pair(mut x: [f32], i: u64, step: u64, c: f32, s: f32) {
     let (a, b) = (x[i], x[i + step])
     x[i] = c * a - s * b
     x[i + step] = s * a + c * b
 }
 
-fn rotate_band(mut x: [f32], step: u64, c: f32, s: f32) {
+@overflow(wrap)
+fn rotate_far(mut x: [f32], step: u64, c: f32, s: f32) {
     for i in 0..x.len - step { rotate_pair(mut x, i, step, c, s) }
     for j in 2 * step..x.len { rotate_pair(mut x, x.len - 1 - j, step, c, s) }
 }
 
-fn pulses(mut e: Entropy, mut x: [f32], count: u64, blocks: u64, spread: u64, gain: f32) -> u64 {
-    let code = e.uniform(pyramid(x.len, count) + pyramid(x.len, count + 1))
-    let (k, mask, size) = (count, 0u64, x.len / blocks)
-    for i in 0..x.len {
-        let n = x.len - i
-        let pivot = pyramid(n, k + 1)
-        let negative = code >= pivot
-        if negative { code -= pivot }
-        let before = k
-        while pyramid(n, k) > code { k -= 1 }
-        code -= pyramid(n, k)
-        if before != k { mask = mask | (1 << (i / size)) }
-        x[i] = (before - k).to_f32() * if negative { -1.0 } else { 1.0 }
+@inline(always)
+@overflow(wrap)
+fn placed(n: u64, k: u64, rest: u64) -> (u64, u64) {
+    let left = k
+    if n == 2 {
+        left = (rest + 1) / 2
+        return (left, if left == 0 { 0 } else { 2 * left - 1 })
     }
-    normalize_band(mut x, gain)
+    if n > k {
+        while CWRS[left * COUNTS + n].to_u64() > rest { left -= 1 }
+        return (left, CWRS[left * COUNTS + n].to_u64())
+    }
+    let row = CWRS[n * COUNTS..(n + 1) * COUNTS]
+    if row[n].to_u64() > rest {
+        left = n - 1
+        while pyramid(n, left) > rest { left -= 1 }
+        return (left, pyramid(n, left))
+    }
+    while row[left].to_u64() > rest { left -= 1 }
+    (left, row[left].to_u64())
+}
+
+@overflow(wrap)
+fn Pyramid.place(mut p: Pyramid, mut x: [f32], code: u64, count: u64, gain: f32) -> u64 {
+    x.fill(0.0)
+    let (rest, n, k) = (code, x.len, count)
+    let (energy, filled) = (0i64, 0u64)
+    while k > 0 {
+        if n > k {
+            let (low, high) = (CWRS[k * COUNTS..(k + 1) * COUNTS], CWRS[(k + 1) * COUNTS..(k + 2) * COUNTS])
+            while n > k && low[n].to_u64() <= rest && rest < high[n].to_u64() {
+                rest -= low[n].to_u64()
+                n -= 1
+            }
+        }
+        let pivot = pyramid(n, k + 1)
+        let negative = rest >= pivot
+        if negative { rest -= pivot }
+        let (left, below) = if n == 1 { (0u64, 0u64) } else { placed(n, k, rest) }
+        rest -= below
+        if left < k {
+            let pulses = k.to_i64() - left.to_i64()
+            energy += pulses * pulses
+            p.places[filled] = (x.len - n).to_u8()
+            p.heights[filled] = if negative { 0.0 - pulses.to_f32() } else { pulses.to_f32() }
+            filled += 1
+            k = left
+        }
+        n -= 1
+    }
+    let scale = gain / energy.to_f32().sqrt()
+    for i in 0..filled { x[p.places[i].to_u64()] = p.heights[i] * scale }
+    filled
+}
+
+@overflow(wrap)
+fn Pyramid.blocks(p: Pyramid, filled: u64, size: u64) -> u64 {
+    let (mask, part, edge) = (0u64, 1u64, size)
+    for i in 0..filled {
+        while p.places[i].to_u64() >= edge {
+            edge += size
+            part = part << 1
+        }
+        mask = mask | part
+    }
+    mask
+}
+
+fn Pyramid.pulses(mut p: Pyramid, mut e: Entropy, mut x: [f32], count: u64, blocks: u64, gain: f32) -> u64 {
+    let spread = p.spread
+    let code = e.uniform(pyramid(x.len, count) + pyramid(x.len, count + 1))
+    let size = x.len / blocks
+    let filled = p.place(mut x, code, count, gain)
+    let mask = if blocks == 1 { 1u64 } else { p.blocks(filled, size) }
     if spread != 0 && count * 2 < x.len {
         let g = x.len.to_f64() / (x.len + (20 - spread * 5) * count).to_f64()
         let angle = g * g * std.f64.PI / 4.0
@@ -63,20 +149,23 @@ fn pulses(mut e: Entropy, mut x: [f32], count: u64, blocks: u64, spread: u64, ga
         let step = 1u64
         while (step * step + step) * blocks + blocks / 4 < x.len { step += 1 }
         for b in 0..blocks {
-            if size >= 8 { rotate_band(mut x[b * size..(b + 1) * size], step, s, c) }
-            rotate_band(mut x[b * size..(b + 1) * size], 1, c, s)
+            if size >= 8 { rotate_far(mut x[b * size..(b + 1) * size], step, s, c) }
+            rotate_near(mut x[b * size..(b + 1) * size], c, s)
         }
     }
     mask
 }
 
+@overflow(wrap)
 fn fraction(a: i64, b: i64) -> i64 { (a * b + 16384) >> 15 }
 
+@overflow(wrap)
 fn angle_cos(x: i64) -> i64 {
     let y = (4096 + x * x) >> 13
     32768 - y + fraction(y, -7651 + fraction(y, 8277 + fraction(-626, y)))
 }
 
+@overflow(wrap)
 fn angle_log(x: i64) -> i64 {
     let size = ilog(x.to_u64()).to_i64()
     let y = x << (15 - size)
@@ -93,44 +182,53 @@ struct Angle {
     cost: i64
 }
 
+fn slope(value: u64) -> u64 { (((8 * value + 1).to_f64().sqrt() - 1.0) / 2.0).to_u64() }
+
 priv fn angle_index(mut e: Entropy, q: u64, stereo: bool, flat: bool) -> u64 {
     if flat { return e.uniform(q + 1) }
     let half = q / 2
-    let total = if stereo { 3 * (half + 1) + half } else { (half + 1) * (half + 1) }
-    let value = e.point(total)
-    let low: u64 = 0
-    for i in 0..q + 1 {
-        let freq = if stereo { if i <= half { 3u64 } else { 1 } } else { 1 + std.num.min(i, q - i) }
-        if value < low + freq {
-            e.select(low, low + freq, total)
-            return i
+    if stereo {
+        let (value, near) = (e.point(4 * half + 3), 3 * (half + 1))
+        if value < near {
+            e.select(value / 3 * 3, value / 3 * 3 + 3, 4 * half + 3)
+            return value / 3
         }
-        low += freq
+        e.select(value, value + 1, 4 * half + 3)
+        return value - 2 * (half + 1)
     }
-    e.invalid = true
-    0
+    let total = (half + 1) * (half + 1)
+    let value = e.point(total)
+    let rises = value < half * (half + 1) / 2
+    let steps = slope(if rises { value } else { total - 1 - value })
+    let low = steps * (steps + 1) / 2
+    let from = if rises { low } else { total - low - steps - 1 }
+    e.select(from, from + steps + 1, total)
+    if rises { steps } else { q - steps }
 }
 
-@derive(Copy)
 struct Pyramid {
     index: u64
     spread: u64
     intensity: u64
     remaining: i64
     seed: u32
+    places: [u8; 176] = [0; 176]
+    heights: [f32; 176] = [0.0; 176]
 }
 
+const FINE_ANGLES: [u64; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+
+@overflow(wrap)
 fn Pyramid.angle(mut p: Pyramid, mut e: Entropy, n: u64, bits: i64, blocks: u64, lm: i64, stereo: bool) -> Angle {
-    let cap = LOG_WIDTH[p.index] + 8 * lm
+    let cap = LOG_WIDTH[p.index].to_i64() + 8 * lm
     let pair = stereo && n == 2
     let offset = (cap >> 1) - if pair { 16 } else { 4 }
     let den = 2 * n.to_i64() - if pair { 2 } else { 1 }
     let qb = std.num.min(64, std.num.min(bits - cap - 32, (bits + den * offset) / den))
-    let table = [16384u64,17866,19483,21247,23170,25267,27554,30048]
     let before = e.eighths()
     let (theta, invert) = (0i64, false)
     if qb >= 4 && (!stereo || p.index < p.intensity) {
-        let q = ((table[qb.to_u64() & 7] >> (14 - qb.to_u64() / 8)) + 1) & 0x1fe
+        let q = ((FINE_ANGLES[qb.to_u64() & 7] >> (14 - qb.to_u64() / 8)) + 1) & 0x1fe
         theta = (angle_index(mut e, q, stereo, pair || (!stereo && blocks > 1)) * 16384 / q).to_i64()
     } else if stereo && bits > 16 && p.remaining > 16 {
         invert = e.flag(2)
@@ -153,13 +251,17 @@ fn Pyramid.angle(mut p: Pyramid, mut e: Entropy, n: u64, bits: i64, blocks: u64,
     Angle { theta, mid: mid.to_f32() / 32768.0, side: side.to_f32() / 32768.0, invert, delta, cost }
 }
 
-fn pulse_cost(base: u64, q: u64) -> i64 { if q == 0 { 0 } else { 1 + PULSE_BITS[base + q] } }
+@overflow(wrap)
+fn pulse_cost(base: u64, q: u64) -> i64 { if q == 0 { 0 } else { 1 + PULSE_BITS[base + q].to_i64() } }
 
+@overflow(wrap)
 fn Pyramid.count(mut p: Pyramid, base: u64, bits: i64) -> u64 {
     let (lo, hi) = (0u64, PULSE_BITS[base].to_u64())
-    while hi > lo + 1 {
-        let mid = (lo + hi) / 2
-        if pulse_cost(base, mid) >= bits { hi = mid } else { lo = mid }
+    for _ in 0..6 {
+        let mid = (lo + hi + 1) / 2
+        let enough = PULSE_BITS[base + mid].to_i64() >= bits - 1
+        hi = if enough { mid } else { hi }
+        lo = if enough { lo } else { mid }
     }
     let q = if bits - pulse_cost(base, lo) <= pulse_cost(base, hi) - bits { lo } else { hi }
     while q > 0 && pulse_cost(base, q) > p.remaining { q -= 1 }
@@ -172,9 +274,10 @@ fn Pyramid.random(mut p: Pyramid) -> u32 {
     p.seed
 }
 
+@overflow(wrap)
 fn Pyramid.partition(mut p: Pyramid, mut e: Entropy, mut x: [f32], low: [f32], bits: i64, blocks: u64, lm: i64, gain: f32, fill: u64) -> u64 {
     let base = PULSE_INDEX[(lm + 1).to_u64() * 21 + p.index].to_u64()
-    if lm >= 0 && x.len > 2 && bits > PULSE_BITS[base + PULSE_BITS[base].to_u64()] + 12 {
+    if lm >= 0 && x.len > 2 && bits > PULSE_BITS[base + PULSE_BITS[base].to_u64()].to_i64() + 12 {
         let n = x.len / 2
         let a = p.angle(mut e, n, bits, blocks, lm - 1, false)
         let b = (blocks + 1) / 2
@@ -183,23 +286,24 @@ fn Pyramid.partition(mut p: Pyramid, mut e: Entropy, mut x: [f32], low: [f32], b
         let left = std.num.max(0, std.num.min(total, (total - a.delta) / 2))
         let budget = [left, total - left]
         let start = if left >= total - left { 0u64 } else { 1 }
+        let gains = [gain * a.mid, gain * a.side]
+        let masks = [if a.theta != 16384 { mask } else { 0 }, if a.theta != 0 { mask >> b } else { 0 }]
         let result = 0u64
         for j in 0u64..2 {
             let k = start ^ j
             let before = p.remaining
             let at = k * n
             let from = std.num.min(at, low.len)
-            let active = if k == 0 { a.theta != 16384 } else { a.theta != 0 }
-            let part = p.partition(mut e, mut x[at..at + n], low[from..std.num.min(at + n, low.len)], budget[k], b, lm - 1, gain * if k == 0 { a.mid } else { a.side }, if active { mask >> (k * b) } else { 0 })
+            let part = p.partition(mut e, mut x[at..at + n], low[from..std.num.min(at + n, low.len)], budget[k], b, lm - 1, gains[k], masks[k])
             result = result | (part << (k * (blocks / 2)))
-            if j == 0 && (if k == 0 { a.theta != 0 } else { a.theta != 16384 }) {
+            if j == 0 && a.theta != (k * 16384).to_i64() {
                 budget[1 - k] += std.num.max(0, budget[k] - (before - p.remaining) - 24)
             }
         }
         return result
     }
     let k = p.count(base, bits)
-    if k > 0 { return pulses(mut e, mut x, k, blocks, p.spread, gain) }
+    if k > 0 { return p.pulses(mut e, mut x, k, blocks, gain) }
     let all = (1u64 << blocks) - 1
     let mask = fill & all
     if mask == 0 {
