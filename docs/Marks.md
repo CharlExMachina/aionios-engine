@@ -32,6 +32,12 @@ The last pass writes the picture and the marks together. A window that shows no 
 
 The strokes of a small letter are thinner than a pixel. Mixed in light alone, dark ones look pale and light ones look fat. So the shader bends the covered part `c` of a pixel to `c + w * c * (1 - c)`. The weight `w` follows the brightness of the letter: 1 for a dark one, 0 for a middle grey, -0.85 for a light one. Lines then carry as much ink as in a browser. The weight is whole up to a size of 16 pixels and fades out until 40. Larger letters keep the exact area. A pixel that is covered fully or not at all never changes.
 
+## Small pictures
+
+A picture may be drawn at any size. Smaller than it is, one read for each pixel would skip most of it, and a moving icon would sparkle. So the shader works out how many points of the picture lie under a pixel. Up to two in a row it reads 4 places, beyond that 16, spread over the pixel, from the smaller copy where at most four points in a row are left. It turns each into light before it adds them up. A picture at its own size or larger costs one read.
+
+Parts of one large picture need a gap between them, because a smaller copy mixes neighbours. A gap of 8 points is clean down to an eighth of the size.
+
 ## How a letter is drawn
 
 `Letters` prepares an outline the first time a text needs it. Overlapping parts become one outline, each curve is cut where it turns, and the pieces are sorted into bands. The shader reads the bands a pixel touches and adds up the exact area to the left of each piece. A line in any direction works the same way.
