@@ -143,7 +143,16 @@ A `Form` is a shape with its material: `vertices`, `indices`, a `picture` from t
 | `metal` | 1 for metal. Its colour then colours what it mirrors | 0 |
 | `glow` | How much light it gives off, in its own colour. It lights nothing else, so put a `lamp` at the same place | 0 |
 
-Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a leaf, to show and cast with both sides.
+Triangles are seen from the front, where their corners run counter-clockwise, and cast shadows with the same side. Set `open` on a form without an inside, such as a sail or a petal, to show and cast with both sides.
+
+A leaf, a wire fence or hair can be a flat form with its outline in the picture:
+
+```blood
+form.picture = .Some(FERN)
+form.holes = true
+```
+
+The form and its shadow then end where the alpha of the picture falls below one half, with an edge as smooth as that of a triangle. Alpha means holes and nothing else, so nothing gets half transparent, and a form without `holes` ignores it. Both sides show and cast. Far away the leaves of a tree grow thin and pale together and do not vanish. Such a form keeps all its triangles far away and hides nothing behind it. It is drawn twice, first its outline and then its colour, so [it costs more](#what-it-costs) than a form without holes. Leave `holes` out where nobody looks through.
 
 `at` puts a model somewhere, `standing` also gives it a size, a heading and a tint, and [`aion.scene.Place.new`](Player.md#drawing-models) takes any turn.
 
@@ -291,11 +300,19 @@ So a town that stands still costs nothing in its shadows, and a game pays for wh
 
 ## Large scenes
 
-The library draws a far model with fewer triangles, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form. The smallest forms have them in the first picture. The others are drawn in full until their versions join in, a moment later. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
+The library draws a far model with fewer triangles by itself, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form. The first pictures draw every triangle, and the thinner versions join in when all are ready. On an [Apple chip](Player.md#how-a-scene-loads) the smallest forms have them in the first picture already. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
 
-A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. A form of fewer than 32 triangles, a [form with a skin](#figures) and one [whose corners change](#corners-that-change) stay as they are.
+How many triangles a model has is the game's own choice. One word turns the thinner versions off for a form, and it keeps every triangle at any distance, in the picture and in every shadow map:
 
-A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
+```blood
+form.full = true
+```
+
+A [form with a skin](#figures), one [whose corners change](#corners-that-change) and one with [holes](#forms) always keep all of theirs, and so does a form of fewer than 32 triangles.
+
+A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. That leaves the picture as it is, so it happens to a full form too.
+
+A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
 
 ## On a slow chip
 
@@ -316,7 +333,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | Graphics time on the Radeon | 0.72 ms from above and 0.70 ms in a street. In full shape it is 1.04 ms from above. With every effect below at once it is 0.97 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 113 MiB (computed from their sizes). `contact` is 30 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
-| Later first picture | 3 to 5 ms, measured with `glow` alone. The small forms of the town are thin in it, and the thinner versions of its land join in 0.45 s later |
+| Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
 | Memory asked for while a game plays | None, once the thinner versions have joined in |
 
 These effects have a part in the graphics time:
@@ -331,6 +348,8 @@ These effects have a part in the graphics time:
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
 What is off costs no time and no memory.
+
+A form with holes costs more than one without, on Apple's chips above all. On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.95 ms with whole cards and in 1.24 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.24 ms and in 2.50 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.29 ms and 0.32 ms, a hedge that fills half the screen in 0.38 ms and 0.47 ms, and the wood in 0.70 ms and 0.69 ms.
 
 ## How right it is
 
@@ -348,6 +367,6 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
-- Every surface is solid. A picture with clear parts shows them in their own colour, so leaves and glass need their shape as triangles, and nothing shines through.
+- Every surface is solid, and nothing shines through. A half clear texel is either there or [a hole](#forms).
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
