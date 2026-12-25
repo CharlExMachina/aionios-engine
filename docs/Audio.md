@@ -112,10 +112,12 @@ Two ears need two different mixes. With headphones each ear gets what it would h
 | | What it says | Without an answer |
 | --- | --- | --- |
 | macOS | Whether it is worn, stands in the room or is a screen's, and which speakers it has. The player asks again when another device takes over | Headphones |
-| Linux | Nothing. ALSA's `default` device takes what the sound server is given, and names neither | Headphones. With a choice of speakers the player opens as many channels, and falls back to stereo where they are refused |
+| Linux | Nothing. ALSA's `default` device takes what the sound server is given, and names neither | Headphones. With a choice of speakers the player takes the widest layout up to it for which the device names each channel, and stereo when it names none |
 | Browser | How many channels it takes. The Web Audio API names speakers only up to 5.1, so a page goes no further | Headphones with two channels, 5.1 with six or more |
 
 `Report` in [aion.player.audio](../pkg/player-audio/speakers.blood) tells what the player uses, in `through`, and what the device said, in `worn`. When a game asks for speakers that are not there, the player prints it once and takes the nearest layout that is. A menu of a game can offer the choice, and hands it on with `through`.
+
+PipeWire 1.6.12 names the channels of 5.1 and 7.1, but none of 7.1.4. So on Linux a game that asks for 7.1.4 plays through 7.1. The sound server mixes the channels down to the speakers of the output, also when another output takes over during play. The player does not learn which speakers that output has.
 
 Sounds without a place, such as music, stay in the two speakers in front. The channel for the lowest tones stays silent, as BS.2127 has it for sounds with a place. The four speakers above 5.1 and 7.1 are missing, so there a sound from above comes from around.
 
@@ -133,6 +135,7 @@ Each row was measured on what the mixer writes, against a text or a program that
 | The same, 636 cases | The panner of Chrome 159 | 0.0002 dB at most |
 | Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear, and there 0.9 with 90 |
 | Speakers, 1,764 directions in each of the four layouts | The [reference program](https://github.com/ebu/ebu_adm_renderer) of the EBU for BS.2127 | The same gains to six digits, and all speakers at the same sample |
+| Speakers on Linux, a noise that goes around the listener in 24 s, in stereo, 5.1 and 7.1 | The same rule, worked out beside it for the speakers in the table above | The share of each channel within 0.009, read from an output of PipeWire that leads nowhere |
 
 A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole number of samples. What lies beside the tone is then only 5 dB under it with 144 ticks a second and 12 dB with 165. Up to 100 m/s it is at least 44 dB under it, and with 60 or 120 ticks at least 53 dB at every speed.
 
@@ -307,7 +310,7 @@ The press counts from the moment when the engine receives it. A keyboard, wirele
 ## The device
 
 - **macOS.** The mix runs inside the call in which Core Audio asks for samples. A thread of the engine's own beside that call was no better and one more thing to go wrong. The call asks for no memory and takes no lock. The player asks for blocks of 128 frames, which is 2.7 ms.
-- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. The player and the thread count for each other with the semaphores of the C library: one counts the orders that are ready, one the places that are free. The thread never waits for the player, only for the device. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
+- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. The player and the thread count for each other with the semaphores of the C library: one counts the orders that are ready, one the places that are free. With more than two channels the player asks the device which speaker each channel belongs to and mixes in that order, because PipeWire has its own order and takes no other. The thread never waits for the player, only for the device. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
 - **Browser.** The mix runs in an [AudioWorklet](https://webaudio.github.io/web-audio-api/#AudioWorklet), on the browser's thread for sound. The page starts a second copy of the game's own module there and sends it the orders. So a slow picture does not disturb the sound. A page needs `https` or `localhost` for it. Without an AudioWorklet the page's button is off and says so, and the game plays on.
 
 The thread on Linux has to get a core every 2.7 ms. It asks the system for a turn before others in this order, and `turn` in `aion.player.audio.Report` says which one it got. The player prints it when blocks were missed.
