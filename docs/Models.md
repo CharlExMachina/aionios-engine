@@ -1,0 +1,61 @@
+# Models from a file
+
+A game opens a model that an artist exported from Blender or another 3D program, and it stands in the [world](World.md) like any other form. The file is a glTF 2.0 file in one piece, a `.glb`. Put it into `files` of `aionios.json` and write one line in `stage`:
+
+```blood
+pub fn stage(mut files: aion.scene.Files) -> Art fails { aion.scene.Error } {
+    let stock = aion.world.Stock.new([], [])
+    let street = stock.open(mut files, "street.glb")?
+    Art { stock, street }
+}
+```
+
+`street` is an `aion.world.Model`, a small value that the view copies beside its world. Every picture then draws it where the game wants it, as often as it wants:
+
+```blood
+world.draw_model(street, aion.world.at([0.0, 0.0, 0.0]))
+```
+
+A stock may hold forms of its own and several models. The forms of the game keep their numbers.
+
+| System | Opens models |
+| --- | --- |
+| macOS, Linux | Yes |
+| Browser | No. `aionios build --web` refuses a game with a `.glb` in its `files` and says so |
+
+## A slider for a material
+
+`stuff` finds a material by the name it has in the file and changes it while the game runs. The change shows in the next picture and costs nothing beyond it.
+
+```blood
+world.stuff(street, "Bricks") { mut finish =>
+    finish.rough = 0.4
+    finish.tint = [255, 220, 200, 255]
+}?
+```
+
+A `Finish` has `rough`, `metal`, `glow` and `tint`. It starts with what the file says. A name that the file does not have is refused with the names that it has.
+
+## What a file may hold
+
+- Many materials on one mesh, and parts without a material, which get the plain one of glTF.
+- Colour pictures as PNG, JPEG or WebP, with a colour for the whole material and colours for each corner.
+- See-through parts as holes: `MASK` with its cutoff. `BLEND` is drawn as holes too, with the cutoff at one half.
+- Both sides of a surface, where the material asks for them.
+- Nodes in nodes, turned, moved, scaled and mirrored. A mesh that stands in several places is held once and drawn in each of them, when that saves more than 64 KiB.
+- Points in floats or packed whole numbers, sparse columns, and pictures that are moved, turned or scaled on their surface.
+
+What a file asks for and the engine does not draw is one line in the report that the program prints at its start, with the names of the materials or nodes. It never stops the game. A file that is broken is refused by `aionios run` and `aionios build`, with the name of the file and what is wrong with it.
+
+## The pack
+
+The program that ships does not hold the `.glb`. `aionios` turns it into a [pack](../pkg/pack/table.blood) with everything ready for the graphics chip, so that a start only reads, unpacks and hands over:
+
+- Pictures of 512 by 512 texels or more, with sides that are multiples of 4, are BC7 with all their smaller sizes. Others keep their texels.
+- Each material is one shape. A shape of more than 16,384 triangles is cut into parts by place, so that the parts out of view are not drawn. No triangle is left out and none is changed.
+- The levels of all pictures up to 512 texels lie together at the front with the shapes, and the larger ones behind them, each in a block of its own.
+- Everything lies in pieces of 256 KiB, each pressed with zstd where that makes it smaller. Every core opens some of them.
+
+The packs lie in the build cache of the game, one for each file. A file that did not change costs nothing at the next build. In a file that did change only the changed pictures are made again. The same file gives the same bytes. A game that lists no `.glb` holds nothing that reads a pack.
+
+A program of a game's own provides `aion.scene.Shelves`: `aion.scene.NoShelves`, or `aion.pack.disk.Disk` when it opens models.
