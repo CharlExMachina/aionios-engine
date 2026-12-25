@@ -34,6 +34,11 @@ struct End {
     light: Option<aion.color.View> = .None
 }
 
+linear struct Ends {
+    commands: Commands
+    each: Vec<End>
+}
+
 linear struct Stage {
     gpu: Gpu
     chain: Chain
@@ -49,7 +54,7 @@ linear struct Stage {
     headers: Vec<Header>
     top: u32
     runner: Runner
-    ends: Vec<End>
+    ends: Vec<Ends>
     drawing: bool
     scenes: Vec<Prepared>
     queries: aion.vk.QueryPool
@@ -215,7 +220,7 @@ fn Gpu.stage(move gpu: Gpu, move display: Display, edges: aion.present.EdgeWish)
         headers: Vec.new_linear()
         top: 0
         runner
-        ends: []
+        ends: Vec.new_linear()
         drawing: false
         scenes: Vec.new_linear()
         queries: Gauge.queries(gpu)?
@@ -227,7 +232,7 @@ fn Gpu.stage(move gpu: Gpu, move display: Display, edges: aion.present.EdgeWish)
 }
 
 fn Stage.release(move stage: Stage) needs { Live } {
-    let Stage { gpu, chain, target, composite, joined, smoothers, headers, runner, scenes, queries, .. } = stage
+    let Stage { gpu, chain, target, composite, joined, smoothers, headers, runner, ends, scenes, queries, .. } = stage
     let _ = gpu.idle()
     gpu.device.destroy_query_pool(queries)
     scenes.drain_with() { move old => old.release(gpu) }
@@ -237,6 +242,7 @@ fn Stage.release(move stage: Stage) needs { Live } {
     smoothers.drain_with() { move each => each.release(gpu) }
     target.release(gpu)
     chain.release(gpu)
+    ends.drain_with() { move each => each.release(gpu) }
     runner.release(gpu)
     gpu.close()
 }
@@ -348,7 +354,6 @@ fn Stage.configure(
 ) -> Configuration needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
     let plan = stage.chain.configure(mut stage.gpu, size, request, setup, hope)?
     stage.forget()
-    while stage.ends.len() < stage.chain.swap.pending.len() * 2 { stage.ends.push(End { raw: stage.runner.commands.buffer(stage.gpu)? }) }
     let format = stage.chain.swap.palette.format
     stage.top = std.num.min(top, stage.chain.swap.extent.height - 1)
     stage.extent = below(stage.chain.swap.extent, stage.top).extent
@@ -378,7 +383,21 @@ fn Stage.configure(
     }
 }
 
-fn Stage.forget(mut stage: Stage) { for end in mut stage.ends { end.light = .None } }
+fn Stage.forget(mut stage: Stage) {
+    for side in 0..stage.ends.len_linear() { for end in mut stage.ends[side].each { end.light = .None } }
+}
+
+fn Ends.release(move ends: Ends, gpu: Gpu) needs { Live } {
+    let Ends { commands, .. } = ends
+    commands.release(gpu)
+}
+
+fn Stage.take_sides(mut stage: Stage) needs { Live } fails { aion.vk.Refused } {
+    let sides = stage.scenes.view_linear()[0].scene.sides()
+    if stage.ends.len_linear() == sides { return }
+    std.mem.replace(mut stage.ends, Vec.new_linear()).drain_with() { move each => each.release(stage.gpu) }
+    for _ in 0..sides { stage.ends.push_linear(Ends { commands: stage.gpu.commands()?, each: [] }) }
+}
 
 fn Stage.finish(mut stage: Stage, format: aion.vk.Format) needs { Live, aion.shade.Shaders } fails { aion.vk.Refused, Error } {
     if stage.joined.len() == 0 || format == aion.vk.Format.UNDEFINED { return }
@@ -491,14 +510,19 @@ fn Stage.end(
     frame: aion.scene.Frame,
     light: aion.color.View,
 ) -> Recorded needs { Live, Gauge } fails { aion.vk.Refused } {
-    let i = stage.chain.acquired.index.to_u64() * 2 + stage.scenes.view_linear()[0].scene.side()
-    let end = stage.ends[i]
+    stage.take_sides()?
+    let (side, i) = (stage.scenes.view_linear()[0].scene.side(), stage.chain.acquired.index.to_u64())
+    while stage.ends.view_linear()[side].each.len() <= i {
+        let raw = stage.ends.view_linear()[side].commands.buffer(stage.gpu)?
+        stage.ends[side].each.push(End { raw })
+    }
+    let end = stage.ends.view_linear()[side].each[i]
     if end.light == .Some(light) { return Recorded { raw: end.raw } }
     let work = stage.gpu.keep(end.raw)?
     work = stage.cover(work, frame, light)
     work.barrier(stage.picture(), mips(aion.vk.ImageAspectFlags.COLOR, 0, 1), COLOR, PRESENT)
     let recorded = work.finish()?
-    stage.ends[i].light = .Some(light)
+    stage.ends[side].each[i].light = .Some(light)
     recorded
 }
 
