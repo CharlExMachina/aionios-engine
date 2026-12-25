@@ -109,7 +109,7 @@ let chosen = out.choose(trees.len()) { mut room => in_view(mut room) }
 out.draw(FOREST, [air], .Kept { mesh: TREE, shelf: 0, chosen })
 ```
 
-Every frame names every shelf, at most `SHELVES` of them, with the room it has and the places that are on it. `load` puts places on a shelf once, behind those that are there. What is on a shelf stays as it is until a frame with `full` set brings all of it again. The room of a shelf is fixed, so a game that needs more adds the next shelf. [`world.keep`](World.md#districts-that-stand-still) does all of this for a game on `aion.world`.
+Every frame names every shelf, at most `SHELVES` of them, with the room it has and the places that are on it. `load` puts places on a shelf once, behind those that are there. What is on a shelf stays as it is until a frame with `full` set brings all of it again. The room of a shelf is fixed while places are on it, so a game that needs more adds the next shelf. A shelf that a frame names without room gives its memory back, and a later frame may name it with a new room and load it again. [`world.keep`](World.md#districts-that-stand-still) does all of this for a game on `aion.world`.
 
 A pass into a `Relief` is `reversed`, has a `depth` test and is not `smooth`. Its paints leave `fragment` empty, because they draw only depths. One that names a fragment function does so to throw pixels away, and a chip from Apple then takes longer for that draw. A paint reads a relief with a sampler that `compares`, which its shader takes as a [`shade.Relief`](Shaders.md). [The standard look](World.md) is made of these words.
 

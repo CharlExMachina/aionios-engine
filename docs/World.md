@@ -139,6 +139,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
 | `stand(district)` | [A district that stands still](#districts-that-stand-still). Say it in every picture, like `draw` | None |
+| `let_go(district)` | Gives [a district](#districts-that-stand-still) and its memory back. Said once | Districts stay |
 | `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). They [cast shadows](#shadows-of-lamps) when the stock says so | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
@@ -398,8 +399,8 @@ world.stand(quarter)
 - A form with `kept` can also be drawn, posed models and drawn ones share the picture with kept ones, and a district may come at any time. A form with joints, with `live` or with a `mover` cannot be kept.
 - Make a district as large as a block of a city, a few hundred to ten thousand models that stand together. The world asks first whether a district is in view, then a block of 64 models, and only at the edge each model.
 - `keep` takes 0.15 ms for 9,000 models, and the picture in which they first stand takes 0.4 ms more. A game that opens a large world while it is played brings one district a picture.
-- A district stands from its first picture. Drawn models that appear count as moving for 60 pictures: until then they are cast in every picture and give no [shade in corners](#known-limits).
-- The places of a district stay for as long as the world does.
+- A district stands from its first picture, with its shadow and its [shade in corners](#known-limits), and one that comes back does too.
+- `let_go(quarter)` gives a district back, for a game that streams a large world. The district is not in the next picture any more, and after that picture its places are out of the memory and its handle is refused. One district of 9,000 models that goes and one that comes take 0.17 ms, and the next picture takes 0.35 ms more. The graphics chip keeps the places together in a few pieces of memory. A piece of which less than half is still in use is given back, and what stands in it moves to another. So a game that brings and lets go for hours takes no more than one that did it for a minute: at most about four times what stands, at 32 bytes a model.
 
 It is worth it from about ten thousand models. This is the time of the processor for a picture of the harbour town below with 1,000 moving models, on the Linux computer, with what the game itself does to draw them. The picture is the same, and the graphics chip takes up to 2 % longer for it.
 
