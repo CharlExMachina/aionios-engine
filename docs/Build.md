@@ -88,7 +88,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 The two entries give two binaries with two names, so building or running one never rewrites the other, and a production packaging path builds the production entry by name. A library never depends on `aion.build.debug`.
 
-On Linux, building a game needs the development files of the libraries it links: [Vulkan and Wayland](Vulkan.md) for a window and [ALSA](Player.md#sound) for sound. The starter needs none of them.
+On Linux, building a game needs the development files of the libraries it links: [Vulkan and Wayland](Vulkan.md) for a window and [ALSA](Audio.md#the-device) for sound. The starter needs none of them.
 
 A game that takes the engine from its repository grants each package what it needs, as [Taking the engine by Git](Packages.md) describes.
 
