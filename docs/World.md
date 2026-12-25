@@ -343,6 +343,7 @@ world.stand(quarter)
 - A form with `kept` can also be drawn, posed models and drawn ones share the picture with kept ones, and a district may come at any time. A form with joints, with `live` or with a `mover` cannot be kept.
 - Make a district as large as a block of a city, a few hundred to ten thousand models that stand together. The world asks first whether a district is in view, then a block of 64 models, and only at the edge each model.
 - `keep` takes 0.15 ms for 9,000 models, and the picture in which they first stand takes 0.4 ms more. A game that opens a large world while it is played brings one district a picture.
+- A district stands from its first picture. Drawn models that appear count as moving for 60 pictures: until then they are cast in every picture and give no [shade in corners](#known-limits).
 - The places of a district stay for as long as the world does.
 
 It is worth it from about ten thousand models. This is the time of the processor for a picture of the harbour town below with 1,000 moving models, on the Linux computer, with what the game itself does to draw them. The picture is the same, and the graphics chip takes up to 2 % longer for it.
