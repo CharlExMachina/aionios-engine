@@ -2,58 +2,68 @@ namespace aion.scene.texture
 
 const CLEAR: simd<f32, 4> = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
 
-struct Pool { size: (u32, u32), sums: Vec<simd<f32, 4>> }
+struct Pool { wide: u64, high: u64, sums: Vec<simd<f32, 4>> }
 
-fn bleed(mut texels: Vec<u8>, size: (u32, u32)) requires texels.len() >= size.0.to_u64() * size.1.to_u64() * 4 {
-    let pools: Vec<Pool> = [Pool.new(halved(size))]
-    let clear = false
-    for i in 0..size.0.to_u64() * size.1.to_u64() {
-        let alpha = texels[i * 4 + 3]
-        if alpha == 0 { clear = true } else { pools[0].take(i, size, color(texels, i), alpha.to_f32()) }
+fn bleed(mut texels: Vec<u8>, size: (u32, u32), colors: bool, light: Light) requires texels.len() >= size.0.to_u64() * size.1.to_u64() * 4 {
+    let (wide, high, clear) = (size.0.to_u64(), size.1.to_u64(), false)
+    let first = Pool.below(wide, high)
+    for y in 0..high {
+        for x in 0..wide {
+            let i = (y * wide + x) * 4
+            let (red, green, blue, alpha) = (texels[i], texels[i + 1], texels[i + 2], texels[i + 3])
+            if alpha == 0 {
+                clear = true
+                continue
+            }
+            let hue = if colors { light.lanes(red, green, blue) } else { std.simd.f32x4.from_array([red.to_f32(), green.to_f32(), blue.to_f32(), 1.0]) }
+            first.take(x, y, hue * std.simd.f32x4.splat(alpha.to_f32()))
+        }
     }
     if !clear { return }
-    while pools[pools.len() - 1].size != (1, 1) { pools.push(pools[pools.len() - 1].above()) }
+    let pools: Vec<Pool> = [first]
+    while pools[pools.len() - 1].sums.len() > 1 { pools.push(pools[pools.len() - 1].above()) }
     if weight_of(pools[pools.len() - 1].sums[0]) == 0.0 { return }
-    for i in 0..size.0.to_u64() * size.1.to_u64() {
-        if texels[i * 4 + 3] != 0 { continue }
-        let near = drawn_from(pools, i, size)
-        for lane in 0u64..3 { texels[i * 4 + lane] = near[lane] }
+    for y in 0..high {
+        for x in 0..wide {
+            let i = (y * wide + x) * 4
+            if texels[i + 3] == 0 { std.bytes.store_u32_le_slice(mut texels, i, drawn_from(pools, x, y, colors, light)) }
+        }
     }
 }
 
 fn weight_of(sum: simd<f32, 4>) -> f32 { sum.to_array()[3] }
 
-fn Pool.new(size: (u32, u32)) -> Pool { Pool { size, sums: Vec.filled(size.0.to_u64() * size.1.to_u64(), CLEAR) } }
-
-@inline fn Pool.home(p: Pool, i: u64, size: (u32, u32)) -> u64 {
-    let wide = size.0.to_u64()
-    let (x, y) = (std.num.min(i % wide / 2, p.size.0.to_u64() - 1), std.num.min(i / wide / 2, p.size.1.to_u64() - 1))
-    y * p.size.0.to_u64() + x
+fn Pool.below(wide: u64, high: u64) -> Pool {
+    let (half, rows) = (std.num.max(wide / 2, 1), std.num.max(high / 2, 1))
+    Pool { wide: half, high: rows, sums: Vec.filled(half * rows, CLEAR) }
 }
 
-@inline fn Pool.take(mut p: Pool, i: u64, size: (u32, u32), color: simd<f32, 4>, weight: f32) {
-    let lanes = (color * std.simd.f32x4.splat(weight)).to_array()
-    p.sums[p.home(i, size)] = p.sums[p.home(i, size)] + std.simd.f32x4.from_array([lanes[0], lanes[1], lanes[2], weight])
+@inline fn Pool.spot(p: Pool, x: u64, y: u64) -> (u64, u64) { (std.num.min(x / 2, p.wide - 1), std.num.min(y / 2, p.high - 1)) }
+
+@inline fn Pool.take(mut p: Pool, x: u64, y: u64, sum: simd<f32, 4>) {
+    let (column, row) = p.spot(x, y)
+    p.sums[row * p.wide + column] += sum
 }
 
 fn Pool.above(p: Pool) -> Pool {
-    let above = Pool.new(halved(p.size))
-    for i in 0..p.sums.len() {
-        let home = above.home(i, p.size)
-        above.sums[home] = above.sums[home] + p.sums[i]
-    }
+    let above = Pool.below(p.wide, p.high)
+    for y in 0..p.high { for x in 0..p.wide { above.take(x, y, p.sums[y * p.wide + x]) } }
     above
 }
 
-fn drawn_from(pools: Vec<Pool>, i: u64, size: (u32, u32)) -> [u8; 4] {
-    let (at, side) = (i, size)
+fn drawn_from(pools: Vec<Pool>, x: u64, y: u64, colors: bool, light: Light) -> u32 {
+    let at = (x, y)
     for pool in pools {
-        at = pool.home(at, side)
-        side = pool.size
-        let sum = pool.sums[at]
+        at = pool.spot(at.0, at.1)
+        let sum = pool.sums[at.1 * pool.wide + at.0]
         if weight_of(sum) == 0.0 { continue }
-        let lanes = (sum / std.simd.f32x4.splat(weight_of(sum))).to_array()
-        return [lanes[0].round().to_u8(), lanes[1].round().to_u8(), lanes[2].round().to_u8(), 0]
+        let hue = sum / std.simd.f32x4.splat(weight_of(sum))
+        if colors {
+            let four = (hue * std.simd.f32x4.splat(4.0)).to_u32().to_array()
+            return light.code(four[0]) | light.code(four[1]) << 8 | light.code(four[2]) << 16
+        }
+        let near = hue.to_array()
+        return near[0].round().to_u32() | near[1].round().to_u32() << 8 | near[2].round().to_u32() << 16
     }
-    [0; 4]
+    0
 }
