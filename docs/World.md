@@ -337,7 +337,7 @@ A lamp shines through walls until the game says one word to its stock, before th
 stock.lamp_shadows = true
 ```
 
-A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 9 KB of a compressed page and 37 KB of a Linux archive.
+A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 1 KB of a compressed page and 3 KB of a Linux archive, because it holds what they share with the plain ones [only once](Shaders.md#how-a-build-gets-them).
 
 Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun.
 
