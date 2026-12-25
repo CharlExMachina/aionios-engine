@@ -40,9 +40,10 @@ The page shows the engine's text as HTML, so it refuses assets that carry a text
 
 A picture is one command buffer, and few calls lead to it:
 
-- [lists.blood](../pkg/web/lists.blood) writes what changes in one piece for each kind of list: places, figures, bones, sprites. The numbers of all paints lie in one buffer. [stroke.blood](../pkg/web/stroke.blood) puts them side by side there, and a draw says where its own begin.
+- [ferry.blood](../pkg/web/ferry.blood) carries everything that changes in one mapped buffer: places, figures, bones, sprites and the numbers of all paints. The first commands of the picture copy each list to where [the shaders read it](../pkg/web/lists.blood). The buffer comes back when the graphics chip has finished the picture, which also tells the page that it may draw the next one. `writeBuffer` would do the same with less code, but Chromium 160 spends four instructions on each byte there. For the 256 KB that the town changes in a picture that is a million instructions, more than all other calls of the picture together.
+- The numbers of all paints lie side by side in one list. [stroke.blood](../pkg/web/stroke.blood) puts them there, and a draw says where its own begin.
 - [kit.blood](../pkg/web/kit.blood) keeps the bind groups. A picture that repeats makes none. New ones are made when a list has outgrown its buffer or the window has another size.
-- [desk.blood](../pkg/web/desk.blood) compares the draws of a pass with those of the picture before. When they are the same, it records them as a render bundle, and from then on the pass is one call. The numbers may change all the same, because the bundle only knows where they lie.
+- [desk.blood](../pkg/web/desk.blood) compares the draws of a pass with those of the picture before. When they stay the same for three pictures, it records them as a render bundle, and from then on the pass is one call. The numbers may change all the same, because the bundle only knows where they lie.
 
 A picture that is drawn smaller than it is takes its color from smaller copies of itself. [levels.blood](../pkg/web/levels.blood) draws them with the shader that the Mac uses, once before the first frame that needs them, so a far surface has the same color on both.
 
