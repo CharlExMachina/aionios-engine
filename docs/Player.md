@@ -105,7 +105,7 @@ pub fn fall_place(flake: u32, time: f32, wind: f32) -> aion.shaders.scene.Place 
 out.move_many(FLAKE, 200_000, FALL, [p.tick.to_f32() / 120.0, p.wind])
 ```
 
-[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
+[aion.shaders.place](../pkg/shaders/place.blood) helps with the usual parts. `chance(k)` is a number from 0 up to 1 that belongs to `k`. `facing(ahead, up)` turns the x axis of the mesh along `ahead` and its y axis toward `up`. The two may not lie on one line. `along(x, y, z)` is the same turn for a mover that already has all three axes, each of length 1 and at right angles to the others, with `z` the cross product of `x` and `y`. `stand(at, turn, size, tint)` puts a place together, with a tint from 0 to 1.
 
 A function that takes other parameters is refused with its file and line when the game is built. A scene that names a function which no shader file has is refused with that name by [`aionios build`](Look.md#when-a-look-does-not-fit) and when it opens. A frame that gives another count of numbers than the function takes is refused with the name and both counts when it is drawn.
 
