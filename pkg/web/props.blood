@@ -2,6 +2,7 @@ namespace aion.web
 
 const POINT_BYTES: u64 = 36
 const PULL_BYTES: u64 = 20
+priv const SHORT_POINTS: u64 = 65535
 
 @derive(Copy)
 struct Store { points: aion.wasm.Ref, pulls: aion.wasm.Ref, indices: aion.wasm.Ref }
@@ -15,8 +16,14 @@ struct Part {
     skinned: bool
     base: u32
     first: u32
+    short: bool
     count: u32
     corners: u64
+}
+
+fn indexed(mesh: aion.scene.Mesh) -> (bool, u64) {
+    let short = mesh.vertices.len() <= SHORT_POINTS
+    (short, if short { (mesh.indices.len() + 1) / 2 * 4 } else { mesh.indices.len() * 4 })
 }
 
 struct Props {
@@ -29,25 +36,31 @@ struct Props {
 fn Props.new() -> Props { Props { textures: [], views: [], stores: [], parts: [] } }
 
 fn Props.add(mut p: Props, mut stock: Stock, meshes: [aion.scene.Mesh], bends: bool) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let (corners, pulled, words) = (0u64, 0u64, 0u64)
+    let (corners, pulled, bytes) = (0u64, 0u64, 0u64)
     for mesh in meshes {
         corners += mesh.vertices.len()
-        words += mesh.indices.len()
-        if mesh.skin is .Some(_) { pulled += mesh.vertices.len() }
+        bytes += indexed(mesh).1
+        if mesh.skin.is_some() { pulled += mesh.vertices.len() }
     }
-    if corners == 0 { corners = 1 }
     let store = Store {
-        points: stock.room(corners * POINT_BYTES, LISTS + COPIED)?
-        pulls: stock.room(if bends { pulled * PULL_BYTES } else { 0 }, LISTS + COPIED)?
-        indices: stock.room(words * 4, INDICES)?
+        points: stock.room(std.num.max(corners, 1) * POINT_BYTES, LISTS + COPIED)?
+        pulls: stock.room(std.num.max(if bends { pulled } else { 0 }, 1) * PULL_BYTES, LISTS + COPIED)?
+        indices: stock.room(bytes, INDICES)?
     }
-    let (bent, stiff, first) = (0u64, pulled, 0u64)
+    let (bent, stiff, laid) = (0u64, pulled, 0u64)
     for mesh in meshes {
         let skinned = mesh.skin.is_some()
         let base = if skinned { bent } else { stiff }
         if skinned { bent += mesh.vertices.len() } else { stiff += mesh.vertices.len() }
         if !mesh.vertices.is_empty() { stock.gpu.write(store.points, base * POINT_BYTES, .Vertices(mesh.vertices))? }
-        if !mesh.indices.is_empty() { stock.gpu.write(store.indices, first * 4, .Words(mesh.indices))? }
+        let (short, bytes) = indexed(mesh)
+        if short {
+            let words = [i.to_u16() for i in mesh.indices]
+            if words.len() % 2 == 1 { words.push(0) }
+            if !words.is_empty() { stock.gpu.write(store.indices, laid, .Shorts(words))? }
+        } else {
+            stock.gpu.write(store.indices, laid, .Words(mesh.indices))?
+        }
         if mesh.skin is .Some(skin) && bends { stock.gpu.write(store.pulls, base * PULL_BYTES, .Influences(skin.influences))? }
         p.parts.push(Part {
             store: p.stores.len()
@@ -56,14 +69,17 @@ fn Props.add(mut p: Props, mut stock: Stock, meshes: [aion.scene.Mesh], bends: b
             open: mesh.open
             skinned
             base: base.to_u32()
-            first: first.to_u32()
+            first: (laid / if short { 2 } else { 4 }).to_u32()
+            short
             count: mesh.indices.len().to_u32()
             corners: mesh.vertices.len()
         })
-        first += mesh.indices.len()
+        laid += bytes
     }
     p.stores.push(store)
 }
+
+fn Props.has_open(p: Props) -> bool { p.parts.any({ part => part.open }) }
 
 fn Props.reshape(p: Props, gpu: Gpu, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     for reshape in frame.reshapes {
@@ -72,4 +88,21 @@ fn Props.reshape(p: Props, gpu: Gpu, frame: aion.scene.Frame) needs { aion.wasm.
     }
 }
 
-fn Props.has_open(p: Props) -> bool { p.parts.any({ part => part.open }) }
+fn Props.twin(mut p: Props, mut stock: Stock, mesh: u64) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let part = p.parts[mesh]
+    let points = stock.room(part.corners * POINT_BYTES, LISTS)?
+    let pulls = stock.room(part.corners * PULL_BYTES, LISTS)?
+    p.stores.push(Store { points, pulls, indices: p.stores[part.store].indices })
+    p.stores.len() - 1
+}
+
+fn Props.restore(p: Props, gpu: Gpu, mesh: u64, copy: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let part = p.parts[mesh]
+    let (from, into) = (p.stores[part.store], p.stores[copy])
+    let encoder = gpu.device.call(.createCommandEncoder, [])?
+    act(encoder, .copyBufferToBuffer, [.Of(from.points), .Num((part.base.to_u64() * POINT_BYTES).to_f64()), .Of(into.points), .Num(0.0), .Num((part.corners * POINT_BYTES).to_f64())])?
+    if part.skinned {
+        act(encoder, .copyBufferToBuffer, [.Of(from.pulls), .Num((part.base.to_u64() * PULL_BYTES).to_f64()), .Of(into.pulls), .Num(0.0), .Num((part.corners * PULL_BYTES).to_f64())])?
+    }
+    gpu.submit(encoder)?
+}
