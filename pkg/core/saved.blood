@@ -1,0 +1,108 @@
+namespace aion.core
+
+@deriver(aion.core.saved_plan)
+pub trait Saved {
+    fn layout() -> str;
+    fn append(initial: Self, count: u64, mut out: buf<u8>);
+}
+
+pub fn append_field<T: bind.Pack>(field: T, mut out: buf<u8>) { field.pack(mut out) }
+
+fn scalar_name(kind: std.meta.Scalar) -> str {
+    match kind {
+        .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64",
+        .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+        .F32 => "f32", .F64 => "f64", .F16 => "f16", .Bool => "bool",
+    }
+}
+
+fn saved_fields(s: std.meta.Schema, fields: [std.meta.Field], mut seen: Set<str>, mut text: str) fails { std.meta.Refused } {
+    text.push("{")
+    for f in fields {
+        text.push("${f.name}:")
+        saved_type(s, f.ty, mut seen, mut text)?
+        text.push(",")
+    }
+    text.push("}")
+}
+
+fn saved_type(s: std.meta.Schema, ty: std.meta.Ty, mut seen: Set<str>, mut text: str) fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit => text.push("()")
+        .Bool => text.push("bool")
+        .Str => text.push("str")
+        .Scalar(kind) => text.push(scalar_name(kind))
+        .Param(index) => text.push("#$index")
+        .Array { len, elem } => {
+            text.push("[$len:")
+            saved_type(s, elem, mut seen, mut text)?
+            text.push("]")
+        }
+        .Buf(elem) => {
+            text.push("buf<")
+            saved_type(s, elem, mut seen, mut text)?
+            text.push(">")
+        }
+        .Tuple(items) => {
+            text.push("(")
+            for item in items {
+                saved_type(s, item, mut seen, mut text)?
+                text.push(",")
+            }
+            text.push(")")
+        }
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            text.push("${info.path}<")
+            for arg in args {
+                saved_type(s, arg, mut seen, mut text)?
+                text.push(",")
+            }
+            text.push(">")
+            if !seen.insert(info.path.clone()) { return }
+            match info.shape {
+                .Struct { fields, .. } => saved_fields(s, fields, mut seen, mut text)?
+                .Enum { variants, .. } => {
+                    text.push("[")
+                    for v in variants {
+                        text.push(v.name)
+                        saved_fields(s, v.fields, mut seen, mut text)?
+                    }
+                    text.push("]")
+                }
+                .Refined(value) => saved_type(s, value.base, mut seen, mut text)?
+                _ => fail std.meta.Refused { field: info.path, reason: "Saved needs a visible state layout" }
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "Saved needs named fields made of plain values" }
+    }
+}
+
+@budget(max_steps: 8000000)
+pub fn saved_plan(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "derive Saved on the game state struct" }
+    }
+    let b = std.meta.builder(s)
+    let layout = ""
+    let tail: Vec<std.meta.Expr> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..fields.len() {
+        let field = fields[i]
+        layout.push("${field.name}:")
+        saved_type(s, field.ty, mut seen, mut layout) catch { std.meta.Refused { reason, .. } => return .Refuse { field: field.name.clone(), reason } }
+        layout.push("\n")
+        let initial = std.meta.param(mut b, 0)
+        let count = std.meta.param(mut b, 1)
+        let out = std.meta.param(mut b, 2)
+        let item = std.meta.field_expr(mut b, initial, field.name)
+        let at = std.meta.u64_lit(mut b, i)
+        tail.push(quote { if $count <= $at { aion.core.append_field($item, mut $out) } })
+    }
+    let signature = std.meta.str_lit(mut b, layout)
+    let append = std.meta.block_stmts(mut b, tail)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "layout", overflow: .Default, body: signature },
+        std.meta.ImplFn { name: "append", overflow: .Default, body: append },
+    ])
+}

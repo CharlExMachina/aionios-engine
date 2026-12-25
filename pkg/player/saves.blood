@@ -1,0 +1,162 @@
+namespace aion.player
+
+pub trait Progress<S> {
+    fn enabled() -> bool;
+    fn snapshot(identity: aion.core.Identity, tick: u64, state: S) -> Vec<u8>;
+    fn restore(identity: aion.core.Identity, envelope: aion.core.Envelope, first: [u8]) -> S from {} fails { aion.scene.Error };
+}
+
+pub struct Transient<S> {}
+pub struct Persistent<S> {}
+
+impl<S> Progress<S> for Transient<S> {
+    fn enabled() -> bool { false }
+    fn snapshot(_identity: aion.core.Identity, _tick: u64, _state: S) -> Vec<u8> { [] }
+    fn restore(_identity: aion.core.Identity, _envelope: aion.core.Envelope, _first: [u8]) -> S fails { aion.scene.Error } { fail refuse("this game does not save progress") }
+}
+
+impl<S: bind.Pack + aion.core.Saved> Progress<S> for Persistent<S> {
+    fn enabled() -> bool { true }
+    fn snapshot(identity: aion.core.Identity, tick: u64, state: S) -> Vec<u8> { aion.core.snapshot(identity, tick, state) }
+    fn restore(identity: aion.core.Identity, envelope: aion.core.Envelope, first: [u8]) -> S fails { aion.scene.Error } {
+        aion.core.restore(identity, envelope, first) catch {
+            aion.core.Error.BadFile(reason) => fail refuse(reason)
+            aion.core.Error.Codec(_) => fail refuse("the saved state is malformed")
+            problem => fail core(problem)
+        }
+    }
+}
+
+pub const SAVE_LIMIT: u64 = aion.core.MAX_SAVE
+
+pub fn seal(snapshot: [u8]) -> Vec<u8> fails { aion.scene.Error } {
+    aion.core.seal_save(snapshot) catch { problem => fail core(problem) }
+}
+
+enum Action {
+    Save(str)
+    Load { name: str, previous: bool }
+}
+
+@derive(Default)
+pub struct Saves {
+    pub slots: Vec<aion.scene.Slot>
+    pub problem: Option<str>
+    priv recovered: Option<str>
+    priv pending: Option<Action>
+    priv active: Option<Action>
+    priv listed: bool
+    priv ready: bool
+    priv opened: bool
+    priv blocked: bool
+    priv due: bool
+    priv last: u64
+}
+
+pub fn Saves.save(mut s: Saves, name: str) { s.pending = .Some(.Save(name.clone())) }
+
+pub fn Saves.load(mut s: Saves, name: str) { s.pending = .Some(.Load { name: name.clone(), previous: false }) }
+
+pub fn Saves.previous(mut s: Saves, name: str) { s.pending = .Some(.Load { name: name.clone(), previous: true }) }
+
+pub fn Saves.resume(mut s: Saves, name: str) {
+    if !s.opened {
+        s.opened = true
+        if s.slots.any({ slot => slot.name == name }) { s.load(name) }
+    } else if !s.blocked && s.due { s.save(name) }
+}
+
+fn Saves.take<D: Progress<S>, S>(mut s: Saves, identity: aion.core.Identity, tick: u64, state: S) -> Option<aion.scene.Storage> {
+    let .Some(action) = s.pending.take() else { return .None }
+    let name = match action { .Save(slot) | .Load { name: slot, .. } => slot.clone() }
+    if name.is_empty() || name.len() > 96 {
+        s.problem = .Some("Choose a save name of 1 to 96 UTF-8 bytes.")
+        return .None
+    }
+    s.problem = .None
+    s.active = .Some(action.clone())
+    match action {
+        .Load { previous, .. } => .Some(.Load { name, previous })
+        .Save(_) => {
+            s.last = tick
+            let recovered = s.recovered is .Some(slot) && slot == name
+            .Some(.Save { name, recovered, snapshot: Progress.snapshot<D>(identity, tick, state) })
+        }
+    }
+}
+
+pub fn Interactive.request<R: Running>(mut i: Interactive<R>, leaving: bool) -> Option<aion.scene.Storage> {
+    if !Running.saves<R>() { return .None }
+    if !i.saves.listed {
+        i.saves.listed = true
+        return .Some(.List)
+    }
+    if !i.saves.ready || i.saves.active.is_some() && !(leaving && i.saves.active is .Some(.Save(_))) { return .None }
+    if i.saves.pending is .Some(.Load { .. }) && (i.hidden || !(i.status.phase is .Live)) { return .None }
+    let tick = Running.tick(i.run)
+    let interval = Running.identity(i.run).hz.to_u64() * 10
+    i.saves.due = tick != i.saves.last && (leaving || i.hidden || i.status.paused || tick / interval != i.saves.last / interval)
+    Running.request(mut i.run, mut i.saves)
+}
+
+fn Saves.failed(mut s: Saves, active: Option<Action>, reason: str) {
+    let message = match active {
+        .Some(.Load { name, previous }) => {
+            s.blocked = true
+            let offer = !previous && s.slots.any({ slot => slot.name == name && slot.previous })
+            if offer && s.opened { s.previous(name) }
+            let next = if !offer { "" } else if s.opened { " Trying the previous save." } else { " The previous save is available." }
+            "Cannot load $name. $reason.$next"
+        }
+        .Some(.Save(name)) => "Cannot save $name. $reason"
+        .None => {
+            s.ready = true
+            s.blocked = true
+            "Cannot list saves. $reason"
+        }
+    }
+    s.problem = .Some(message)
+}
+
+pub fn Interactive.receive<X, R: Running, T: Roster<X, R>>(
+    mut i: Interactive<R>, scenes: T, stage: X, move reply: aion.scene.SaveReply,
+) -> Option<(u64, R)> from {} {
+    let active = i.saves.active.take()
+    match move reply {
+        .Listed(slots) => {
+            i.saves.slots = slots
+            i.saves.ready = true
+        }
+        .Written(slot) => {
+            if i.saves.recovered is .Some(name) && name == slot.name { i.saves.recovered = .None }
+            i.saves.slots.retain() { other => other.name != slot.name }
+            i.saves.slots.push(slot)
+        }
+        .Read(bytes) => {
+            if i.hidden || !(i.status.phase is .Live) {
+                i.saves.pending = active
+                return .None
+            }
+            i.keep()
+            let next: Result<(u64, R), aion.scene.Error> = try {
+                let envelope = aion.core.Envelope.open(bytes) catch {
+                    aion.core.Error.BadFile(reason) => fail refuse(reason)
+                    _ => fail refuse("the save header is malformed")
+                }
+                let at = Roster.find(scenes, .Some(envelope.identity().scene.text()))?
+                (at, Roster.open(scenes, at, stage, .Load { envelope, kept: i.kept })?)
+            }
+            match move next {
+                .Ok(run) => {
+                    if active is .Some(.Load { name, previous: true }) { i.saves.recovered = .Some(name.clone()) }
+                    i.saves.blocked = false
+                    i.saves.last = 0
+                    return .Some(move run)
+                }
+                .Err(problem) => { i.saves.failed(active, problem.reason) }
+            }
+        }
+        .Failed(reason) => { i.saves.failed(active, reason) }
+    }
+    .None
+}

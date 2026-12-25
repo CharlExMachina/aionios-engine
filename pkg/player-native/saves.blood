@@ -1,0 +1,122 @@
+namespace aion.player.native
+
+const EXTENSION: str = ".aion"
+const PREVIOUS: str = ".previous"
+
+fn filename(name: str) -> str {
+    let out = ""
+    std.enc.push_hex(mut out, name, name.len())
+    out
+}
+
+fn slot_name(file: str) -> Option<str> {
+    let stem = std.text.strip_suffix(file, EXTENSION) catch { std.NotFound { .. } => return .None }
+    if stem.is_empty() || stem.len() > 192 || stem.len() % 2 != 0 { return .None }
+    let bytes: Vec<u8> = []
+    for i in 0..stem.len() / 2 {
+        bytes.push(std.enc.hex_nibble(stem.byte(2 * i))? * 16 + std.enc.hex_nibble(stem.byte(2 * i + 1))?)
+    }
+    let name = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    if filename(name) == stem { .Some(name) } else { .None }
+}
+
+fn listed_slot(folder: str, name: str) -> aion.scene.Slot needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, filename(name))
+    let stamp = std.sys.Fs.stat("$path$EXTENSION")?
+    aion.scene.Slot { name: name.clone(), unix_ms: stamp.modified.ns / 1_000_000, previous: std.sys.Fs.exists("$path$PREVIOUS")? }
+}
+
+fn list_slots(folder: str) -> Vec<aion.scene.Slot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slots: Vec<aion.scene.Slot> = []
+    for file in std.sys.Fs.list(folder)? {
+        if file.kind is .File && slot_name(file.name) is .Some(name) { slots.push(listed_slot(folder, name)?) }
+    }
+    slots
+}
+
+fn publish(folder: str, name: str, recovered: bool, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, filename(name))
+    let last = "$path$EXTENSION"
+    let directory = std.sys.Fs.open(folder, .Read)?
+    defer std.sys.Fs.close_quiet(move directory)
+    std.sys.Fs.lock(directory, .Exclusive)?
+    if !recovered && std.sys.Fs.exists(last)? {
+        let older = "$path.older"
+        if std.sys.Fs.exists(older)? { std.sys.Fs.remove(older)? }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(last), std.path.OsPath.from_str(older))?
+        std.sys.Fs.rename(older, "$path$PREVIOUS")?
+        std.sys.Fs.sync(directory, .Stable)?
+    }
+    std.sys.Fs.write_durable(last, bytes, .Stable)?
+}
+
+fn store(folder: str, move job: aion.scene.Storage) -> aion.scene.SaveReply needs { std.sys.Fs } fails { std.sys.IoError, aion.scene.Error } {
+    match move job {
+        .List => {
+            std.sys.Fs.make_dir_all(folder)?
+            .Listed(list_slots(folder)?)
+        }
+        .Save { name, recovered, snapshot } => {
+            publish(folder, name, recovered, aion.player.seal(snapshot)?)?
+            .Written(listed_slot(folder, name)?)
+        }
+        .Load { name, previous } => {
+            let path = std.path.join(folder, filename(name))
+            let file = "$path${if previous { PREVIOUS } else { EXTENSION }}"
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, aion.player.SAVE_LIMIT) catch {
+                std.sys.IoError { kind: .Invalid, .. } => fail refuse("expected a regular save file of at most 32 MiB")
+                other => fail other
+            }
+            .Read(bytes.into_vec())
+        }
+    }
+}
+
+fn work(root: Option<str>, jobs: std.sync.Channel<aion.scene.Storage>, results: std.sync.Channel<aion.scene.SaveReply>) needs { std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed => return }
+        let reply = if root is .Some(folder) {
+            store(std.path.join(folder, "Saves"), move job) catch {
+                aion.scene.Error { reason } => aion.scene.SaveReply.Failed(reason)
+                std.sys.IoError { kind, .. } => aion.scene.SaveReply.Failed(kind.message())
+            }
+        } else { aion.scene.SaveReply.Failed("There is no data folder for this game.") }
+        if reply is .Failed(reason) { std.sys.Stdio.eprintln(reason) }
+        let _ = results.send(move reply)
+    }
+}
+
+@derive(Copy)
+pub struct Store {
+    priv jobs: view std.sync.Channel<aion.scene.Storage>
+    priv results: view std.sync.Channel<aion.scene.SaveReply>
+}
+
+@inline
+pub fn saving(app: str, play: (Store) -> Result<(), aion.scene.Error>) -> Result<(), aion.scene.Error> needs { aion.player.screen.Windows, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let root = aion.player.screen.Windows.data(app)
+    let jobs = std.sync.Channel.new<aion.scene.Storage>(0)
+    let results = std.sync.Channel.new<aion.scene.SaveReply>(0)
+    defer jobs.release()
+    defer results.release()
+    scope {
+        let storage = fork { work(root, jobs, results) }
+        defer storage.join_ok()
+        defer jobs.close()
+        play(Store { jobs, results })
+    }
+}
+
+pub fn progress<X, R: aion.player.Running, T: aion.player.Roster<X, R>>(
+    storage: Option<Store>, mut play: aion.player.Interactive<R>, scenes: T, stage: X, leaving: bool,
+) -> Option<(u64, R)> from {} needs { std.sys.Stdio } {
+    if !aion.player.Running.saves<R>() { return .None }
+    let .Some(store) = storage else { return .None }
+    if move store.results.try_recv() is .Ok(reply) {
+        let next: Option<(u64, R)> = play.receive(scenes, stage, move reply)
+        if play.saves.problem is .Some(problem) { std.sys.Stdio.eprintln(problem) }
+        if next.is_some() { return move next }
+    }
+    if move play.request(leaving) is .Some(job) { let _ = store.jobs.send(move job) }
+    .None
+}
