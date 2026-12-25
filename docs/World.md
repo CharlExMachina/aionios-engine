@@ -27,6 +27,18 @@ fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scen
 2. `stock.world()` gives each running view a world. It remembers where everything stood in the last picture.
 3. Every picture says where the camera is with `look(eye, to)`, draws its models with `draw` or `draw_many`, and ends with `show`.
 
+One more line in the stage makes the game take less memory:
+
+```blood
+fn free_memory(mut x: Self) { x.stock.free_memory() }
+```
+
+The graphics card holds its own copy of every shape and picture. Without the line the game keeps a second one that it hardly ever needs. With it that copy goes [once the first picture is on the screen](Player.md#what-a-game-provides). In a scene with 10 MB of shapes the game then takes 69 MiB instead of 77, and every picture comes as fast as before. For the game itself nothing changes: `stock.world()` works as before, and a stock takes no new forms after `Stock.new` with or without the line.
+
+A [large scene](#large-scenes) can use it as well. The world measures every form before the shapes go, and those measures are all it asks for when it decides what a picture can leave out. The thinner versions and the parts of a large form are cut from a copy that the window makes when it loads the art and drops when they are done, so they join in later as before.
+
+The price comes when the card needs the shapes once more, for another scene, for other [edges](Game.md#smooth-edges) or after it was lost. The game's `stage` then runs again, so it must be able to run more than once. In that scene the change to another one takes 18 ms instead of 9, and from then on the game takes 5 MiB less and not 8. Leave the line out in a game that changes scenes in the middle of play. All these numbers are from Linux. On macOS the game can use the freed memory again, but the system keeps counting it, so the game looks as large as before. In a browser the line does nothing.
+
 [Marble](../pkg/world-sample/sample.blood) is a whole game made this way.
 
 ## Six first programs
