@@ -107,10 +107,11 @@ SwiftShader, which draws for Chromium there, runs both sides of every other `if`
 ## Rules
 
 - A shader file holds structs, constants and functions. Functions may live in another shader namespace and are called by their full name.
+- `break` ends the innermost loop on every target. There is no `continue`.
 - No recursion, no shadowed local and no double underscore in a name. A local named `shade` hides the vocabulary.
 - One Metal library holds every entry point of a namespace, so an entry point for one target gets its own namespace. `aion.shaders.vulkan` and `aion.shaders.web` do this.
 - Sample in the entry point and pass the colour on. A Metal library that hands a texture to a helper took 0.1 s longer to compile.
-- `while` and `for` repeat, and there is no `break`. A local array starts as `[0u32; 96]`, filled with one literal number, and `stack[top] = own` writes to it. An array is not handed to a function.
+- `for` counts and `while` repeats as long as its condition holds. A local array starts as `[0u32; 96]`, filled with one literal number, and `stack[top] = own` writes to it. An array is not handed to a function.
 - The translator refuses what a target cannot run, with file, line and column.
 - On the CPU a derivative is zero and mip levels are ignored.
 
