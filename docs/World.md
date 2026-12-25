@@ -455,7 +455,7 @@ world.stand(quarter)
 - Make a district as large as a block of a city, a few hundred to ten thousand models that stand together. The world asks first whether a district is in view, then a block of 64 models, and only at the edge each model.
 - `keep` takes 0.15 ms for 9,000 models, and the picture in which they first stand takes 0.4 ms more. A game that opens a large world while it is played brings one district a picture.
 - A district stands from its first picture, with its shadow and its [shade in corners](#known-limits), and one that comes back does too.
-- `let_go(quarter)` gives a district back, for a game that streams a large world. The district is not in the next picture any more, and after that picture its places are out of the memory and its handle is refused. One district of 9,000 models that goes and one that comes take 0.17 ms, and the next picture takes 0.35 ms more. The graphics chip keeps the places together in a few pieces of memory. A piece of which less than half is still in use is given back, and what stands in it moves to another. So a game that brings and lets go for hours takes no more than one that did it for a minute: at most about four times what stands, at 32 bytes a model.
+- `let_go(quarter)` gives a district back, for a game that streams a large world. The district is not in the next picture any more, and after that picture its places are out of the memory and its handle is refused. One district of 9,000 models that goes and one that comes take 0.17 ms, and the next picture takes 0.35 ms more. The graphics chip keeps the places together in a few pieces of memory. A piece of which less than half is still in use is given back, and so is one with more than four times the room of all that stands. What stands in it moves to another. So a game that brings and lets go for hours takes no more than one that did it for a minute: at most about four times what stands, at 32 bytes a model. A city that a player leaves for an empty field is out of the memory one picture after its last district is let go.
 
 It is worth it from about ten thousand models. This is the time of the processor for a picture of the harbour town below with 1,000 moving models, on the Linux computer, with what the game itself does to draw them. The picture is the same, and the graphics chip takes up to 2 % longer for it.
 
@@ -464,6 +464,12 @@ It is worth it from about ten thousand models. This is the time of the processor
 | 9,000 | 0.06 ms | 0.05 ms | 0.06 ms | 0.05 ms |
 | 90,000 | 0.20 ms | 0.11 ms | 0.26 ms | 0.11 ms |
 | 1,000,000 | 3.6 ms | 0.38 ms | 4.6 ms | 0.31 ms |
+
+## More than one world
+
+A game can have several worlds from one stock, such as one for the town and one for a menu, or a new one for each level. `show` fills the whole picture, so the world that says it last is the one that is seen. A split screen or a map in a corner cannot come from a second world.
+
+The graphics chip holds the shadows, the districts and the [joined pictures](#joined-pictures) of one world. When another world made the picture before, `show` brings all of it again. On the Radeon that one picture takes 2 ms more for the town and 10 ms more for a city with 98,000 kept models. So change worlds for a menu or a level and not in every picture.
 
 ## On a slow chip
 
