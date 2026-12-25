@@ -81,7 +81,7 @@ The manifest of the library lists the engine packages that the game names, such 
 | `package` | The library with the three functions. |
 | `devPackage` | Optional. A library with the same three functions for development, for example with more scenes. |
 | `icon` | A square PNG, best at 1024 × 1024. The engine makes every size that a system wants, each a picture of at most 256 colours, and writes the macOS icon file itself. That file holds 32 to 1024 pixels: macOS shows noise for a PNG in its own entries for 16 and 32 points, and shrinks the next picture well where they are absent. |
-| `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. |
+| `files` | The files that `stage` takes, each a path in the project. `stage` asks for one by its last name. Files that end in `.wav` or `.flac` are the game's [sounds](Audio.md#play-a-sound), and the player opens them. |
 | `look` | Optional. What only a system that draws [looks](Look.md) needs. `shaders` lists folders of the project with the game's own shaders, and `files` lists files that `stage` takes there. |
 
 A game that registers `modules.game` and no `modules.player` needs nothing else for `aionios scenes`, `aionios play` and [`aionios capture`](Capture.md). They use the development program that `aionios run --dev` builds.
@@ -239,6 +239,6 @@ aionios run
 
 | Sample | What it shows |
 | --- | --- |
-| `sample` | [aion.game.sample](../pkg/game-sample/sample.blood), a small game with pictures and a plain scene |
+| `sample` | [aion.game.sample](../pkg/game-sample/sample.blood), a small game with pictures, a plain scene and a bell from a file |
 | `swarm` | [aion.swarm](../pkg/swarm/sample.blood), a flock of up to 2,000,000 birds [that the graphics chip moves](Player.md#models-that-the-chip-moves) |
-| `marble` | [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md) |
+| `marble` | [aion.world.sample](../pkg/world-sample/sample.blood), a marble in the grass with [the standard look](World.md), which rolls louder and higher the faster it goes |

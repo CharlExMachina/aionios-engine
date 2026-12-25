@@ -1,0 +1,193 @@
+# Sound
+
+[aion.audio](../pkg/audio/sound.blood) plays, stops, fades and groups the sounds of a game, with one line each. A sound is a file or a run of tones. The same mixer runs on macOS, on Linux and in the browser, and it is written in Blood alone. The whole mix never gets louder than a ceiling that the game sets.
+
+A game that does not list the package holds none of it. Its program links no sound library, and its page has no button for sound.
+
+## Play a sound
+
+Put the file into the `files` of [aionios.json](Game.md#the-game-in-aioniosjson), beside the pictures. List `aion.audio` in the manifest of the game. Then keep an `aion.audio.Sound` in the presenter and hand on what it was told:
+
+```blood
+pub struct View {
+    priv sound: aion.audio.Sound
+}
+
+impl aion.player.Presenter<Art, World, Hit, Keys> for View {
+    fn committed(mut p: Self, tick: u64, state: World, events: [Hit]) {
+        for _ in events { p.sound.play(aion.audio.file("bell.flac")) }
+    }
+    fn sounds(mut p: Self) -> Vec<aion.scene.Order> { p.sound.orders() }
+}
+```
+
+`stage` does not see the files that end in `.wav` or `.flac`. The player opens them itself.
+
+`play` takes a cue and returns the voice, which is how the game reaches that one sound later.
+
+| Cue | Plays |
+| --- | --- |
+| `aion.audio.file("bell.flac")` | A file, by its last name |
+| `aion.audio.tone(440.0, 660.0, 120)` | A tone that slides from 440 to 660 Hz in 120 ms and dies away |
+| `aion.audio.tones([...])` | Several tones, each an `aion.scene.Tone` with its own start and strength |
+
+| Word after a cue | Does |
+| --- | --- |
+| `.loud(0.4)` | Sets the volume, 0 to 8. 1 is the level of the file |
+| `.pitched(1.2)` | Sets the pitch and the speed together, 0.125 to 8 |
+| `.loops()` | Begins again without a gap at the end. Tones do not loop |
+| `.on(aion.audio.MUSIC)` | Puts the sound into a group. Without the word it is in `EFFECTS` |
+
+| Word of `Sound` | Does |
+| --- | --- |
+| `stop(what)` | Ends it within 11 ms, so that it does not click |
+| `fade_out(what, seconds)` | Ends it slowly |
+| `fade(what, volume, seconds)`, `volume(what, volume)` | Changes the volume, slowly or at once |
+| `bend(what, pitch, seconds)`, `pitch(what, pitch)` | Changes the pitch, slowly or at once |
+| `pause(what)`, `go_on(what)` | Holds it and lets it go on where it was |
+
+`what` is a voice or a group. So music gives way to a voice in one line, and comes back in another:
+
+```blood
+p.sound.fade(aion.audio.MUSIC, 0.2, 0.5)
+```
+
+A sound that follows the play is a loop whose volume and pitch the game sets again in every tick, as the rolling [marble](../pkg/world-sample/sample.blood) does. Each change is spread over one block of 2.7 ms, so it does not crackle.
+
+A word about a voice that has ended does nothing. A number that is not finite counts as silence for a volume and as 1 for a pitch. A volume or a pitch outside of its range takes the nearest value inside.
+
+## Groups
+
+`MUSIC`, `EFFECTS`, `VOICES` and `MENU` have names. `aion.audio.group(0)` to `aion.audio.group(11)` are the game's own. The volume and the pitch of a group multiply those of its sounds.
+
+A paused game holds every group but `MENU`. `p.sound.rests(aion.audio.MUSIC, false)` lets music play on during a pause. A hidden window or page holds all of them. When a scene ends or starts again its sounds stop, and the groups go back to their start.
+
+## Settings
+
+`aion.audio.Settings` holds the values that a maker turns by hand. It derives [aion.tune](Tune.md), so an editor or a slider lists them with their ranges and changes them while the game runs. `p.sound.tune(settings)` hands them on, and costs nothing while they stay the same.
+
+| Setting | Means | Range | Start |
+| --- | --- | --- | --- |
+| `heard` | How many sounds are heard at once | 1 to 256 | 64 |
+| `ceiling` | The highest peak of the whole mix | −20 to −1 dBTP | −1 dBTP |
+| `release` | How long the mix takes to get loud again after a peak | 0.05 to 2 s | 0.2 s |
+
+The volume of a group belongs into a struct of the game that derives `aion.tune.Tune`. The game then calls `p.sound.volume(aion.audio.MUSIC, feel.music)` when the value changes.
+
+## Files
+
+| Kind | Holds |
+| --- | --- |
+| WAV | 8, 16, 24 and 32 bit whole numbers, 32 and 64 bit floats |
+| FLAC | Everything in [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639), 4 to 32 bits |
+
+A sound has one or two channels and a rate from 8,000 to 192,000 Hz. The mixer runs at 48,000 Hz and brings every other rate to it. A file of 48,000 Hz played at pitch 1 is not touched at all.
+
+A file of up to 262,144 samples, which is 2.7 s in stereo and 5.5 s in mono, is read whole when the game opens. A longer one is read from the disk while it plays, and holds 512 KiB for each channel and each time it plays. In a browser the page fetches the files when the player turns the sound on.
+
+A file that cannot be read is silent. The player prints its name and the reason once and goes on.
+
+`Decoder` in [reader.blood](../pkg/audio/reader.blood) is what a kind of file has to do. `shape` tells the rate, the channels, the bits and the length. `next` adds the next packet to two lists of samples, one for each side. `seek` goes to a frame or to the last packet that begins before it, and returns where it is. A kind gets the file as one slice of bytes, holds no memory of the file and fails with `Unreadable` and a reason. `Reader` lists the kinds and tells them apart by their first bytes.
+
+## Many sounds
+
+A game may play 1,000 sounds at once. At most `heard` of them are mixed, the loudest first. Loud means the volume of the sound and its group times the loudest sample in the piece of the file that plays, so a quiet part of a loud file gives its place away. A sound that is heard keeps its place until another one is 1.5 dB louder, so two alike do not take turns.
+
+A sound that is not heard keeps its time. When its turn comes it goes on where it would be by then, and fades in over one block of 2.7 ms. There is room for 1,024 sounds. One more takes the place of the quietest.
+
+The part of one core of an M4 Pro that the mix takes, over three runs with nothing else running:
+
+| Playing | Heard | At pitch 1 | At other pitches |
+| --- | --- | --- | --- |
+| 1 | 1 | 0.06 % | 0.08 % |
+| 64 | 64 | 0.19 % | 1.66 to 1.72 % |
+| 1,000 | 64 | 0.64 to 0.66 % | 2.12 to 2.22 % |
+| 1,000 | 1 | | 0.56 % |
+| 1,000 | 256 | | 6.88 to 7.03 % |
+
+The slowest of the 60,000 blocks with 1,000 sounds and 64 heard took 0.34 ms of the 2.67 ms that a block lasts. The mix takes no memory while it runs.
+
+## The mix never clips
+
+A limiter stands at the end of the mix. It looks 1.5 ms ahead and turns the whole mix down before a peak arrives. Peaks count as the device will draw them between the samples, which is what dBTP means, by the four filters in annex 2 of [ITU-R BS.1770-5](https://www.itu.int/rec/R-REC-BS.1770). While nothing reaches the ceiling the samples pass unchanged to the last bit.
+
+It cannot let a peak through, whatever the game plays. This is why.
+
+1. The mix is cut into parts of S = 32 samples. For each part the limiter knows P, the highest value that any of the four filters gives in it, and X, the highest sample that those filters read.
+2. The gain is a straight line inside each part and bends only between two parts. A part asks for a gain of at most `c / (P + 0.081 X)`, where c is the ceiling. The gain at each bend is at most what each part asks that a filter can read around it.
+3. A filter reads 12 samples. With a gain that changes along the way, its result is at most the gain in the middle times P, and an error. The error is at most the slope of the gain times X times the sum of each weight of the filter times its distance from the middle. That sum is 2.58 at most, and the slope is at most the gain divided by S, so the error is at most 2.58 / 32 = 0.081 times the gain times X.
+4. Both together are the gain times `P + 0.081 X`, which is at most c.
+
+The price is that it turns down up to 0.65 dB sooner than it has to. Between the points that the four filters see a peak can still be a little higher. Six signals from 12 to 42 dB over full scale came out with peaks from −1.68 to −1.19 dBTP when drawn 32 times finer, with the ceiling at −1. FFmpeg draws them with another filter and reads −0.6 dBTP for noise that is full up to 24 kHz, and −1.3 or less for the others.
+
+## Loudness
+
+`aion.audio_measure loudness FILE...` tells how loud files are, by BS.1770-5 and [EBU R 128](https://tech.ebu.ch/publications/r128): the whole, the range, the loudest moment, the loudest three seconds and the true peak. A game has no loudness of its own that a rule asks for. The numbers help to bring files to one level before they go into a game.
+
+The signals of EBU Tech 3341 and 3342 that can be made from their description read within 0.05 LU of what they should, and the ranges to 0.1 LU. The `ebur128` filter of FFmpeg gives the same numbers to 0.1. The programmes that the EBU offers as recordings are not among them, except for one.
+
+## The same samples everywhere
+
+The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 14387148448659139573 on every system.
+
+The order that a scene's tick gives begins with the next block that the device asks for, so what the player hears live also depends on when that was. A [movie](Capture.md) begins each order in the block of its tick, and gives the same track each time.
+
+## From the press to the sound
+
+The time has four parts, and the first one belongs to the game:
+
+| Part | At most, with 60 ticks a second | At most, with 120 |
+| --- | --- | --- |
+| The press waits for the end of its tick | 16.7 ms | 8.3 ms |
+| The device wakes the player with its next block | 2.7 ms | 2.7 ms |
+| The device takes the sound with the block after that | 2.7 ms | 2.7 ms |
+| The limiter looks ahead | 1.5 ms | 1.5 ms |
+| Together | 23.6 ms | 15.2 ms |
+
+A game with more ticks a second gets the first part down.
+
+The second part stands in place of the wait for the next picture, which is up to 16.7 ms on a display of 60 Hz. The device wakes the player at each block only while a press waits for its tick, so play without a press costs nothing more.
+
+The real play loop on the real device of an M4 Pro, muted, with 45 presses at 60 pictures a second:
+
+| | 60 ticks a second | 120 ticks a second |
+| --- | --- | --- |
+| From the press to the end of its tick, most | 17.5 ms | 9.8 ms |
+| From the press to the device, middle | 13.8 ms | 8.8 ms |
+| From the press to the device, most | 21.5 ms | 14.1 ms |
+| With the delay that the device reports, most | 26.5 ms | 19.0 ms |
+
+The press counts from the moment when the engine receives it. A keyboard, wireless headphones and the air add their own time.
+
+## The device
+
+- **macOS.** The mix runs inside the call in which Core Audio asks for samples. A thread of the engine's own beside that call was no better and one more thing to go wrong. The call asks for no memory and takes no lock. The player asks for blocks of 128 frames, which is 2.7 ms.
+- **Linux.** A thread mixes one block after another and hands it to ALSA's `default` device, which lets it wait until there is room. The device holds 4 blocks, 10.7 ms. When it runs dry it is prepared again at once, and the player counts it. Building a player with sound needs ALSA's development files, `libasound2-dev` on Debian.
+- **Browser.** The mix runs in an [AudioWorklet](https://webaudio.github.io/web-audio-api/#AudioWorklet), on the browser's thread for sound. The page starts a second copy of the game's own module there and sends it the orders. So a slow picture does not disturb the sound. A page needs `https` or `localhost` for it. Without an AudioWorklet the page's button is off and says so, and the game plays on.
+
+An ordinary Linux user may not ask for a thread that runs before all others. The limits `RLIMIT_RTPRIO` and `RLIMIT_NICE` are 0 unless the administrator raises them, and the kernel then refuses a real-time priority and a higher one. Since Linux 6.12 [every thread may ask](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) for a shorter slice of time, down to 0.1 ms, which brings its turn sooner. Many desktops also run [RealtimeKit](https://github.com/heftig/rtkit), a service that gives a real-time priority over D-Bus. The engine asks for neither. The blocks that the device holds ready are what covers a late turn.
+
+Without a working device the player prints the reason and goes on without sound. A device can start later than the scene, and behind a locked screen it may not start at all. Then a sound that is up to 0.1 s late plays from its beginning, and one that is later joins in where it would be by then. So music is in step with the scene, and no heap of late sounds comes at once.
+
+When play ends the player prints how many blocks were missed, if there were any. A block is missed when the device had to play without it.
+
+## Measure it yourself
+
+[aion.audio_measure](../pkg/audio_measure/main.blood) needs no device:
+
+| Command | Tells |
+| --- | --- |
+| `flac FILE...` | Whether each file gives the samples whose digest it carries |
+| `loudness FILE...` | How loud each file is |
+| `render SCORE.json OUT.wav BLOCKS FILE...` | Writes what the mixer makes of a list of orders |
+| `crowd SOUNDS HEARD straight FILE...` | What so many sounds cost. `bent` in place of `straight` plays them at other pitches |
+| `same` | The hash that has to be the same on every system |
+
+[aion.audio_device](../pkg/audio_device/main.blood) plays files in loops through the real play loop and the real device, always muted. It reads presses and pictures from its input, so another program sets the beat. It prints how long a press took and how many blocks were missed.
+
+```sh
+blood build --release aion.audio_device.main -o target/audio_device
+beats | target/audio_device 60 64 4 music.flac
+```
+
+`beats` stands for any program that writes one byte for each picture, and the letter `k` for a press. `60` is the rate of the ticks, `64` how many times the file plays at once, and `4` how many blocks a Linux device holds ready.

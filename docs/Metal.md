@@ -211,7 +211,7 @@ A development tool can ask its user for a file or a few words. `aion.mac.Dialogs
 
 `Picked.Nothing` means that the user cancelled, and `Picked.Elsewhere` that the choice is not a file on this Mac. Each call runs AppKit's modal loop and returns with the answer, so the game must pause first. The window reports the change of focus at its next `poll`.
 
-`Clips.load(files)` takes whole sound files, such as WAV, and gives nothing when AppKit cannot read one of them. `clips.play(i)` starts that clip from its beginning, also while it still plays, and is false when no output device takes it. Different clips sound together. `clips.silence()` stops them all, and `clips.release()` does the same before it frees them. A program provides `SoundKit` beside the window's bundle. [aion.player.speakers](Player.md#sound) is the other way to play sound: it mixes tones by tick, for a game whose sound must equal its replay sample by sample.
+`Clips.load(files)` takes whole sound files, such as WAV, and gives nothing when AppKit cannot read one of them. `clips.play(i)` starts that clip from its beginning, also while it still plays, and is false when no output device takes it. Different clips sound together. `clips.silence()` stops them all, and `clips.release()` does the same before it frees them. A program provides `SoundKit` beside the window's bundle. It is for a program with a window of its own. A game on the engine's player plays its files and tones with [aion.audio](Audio.md), on every system.
 
 ## Modifier keys
 
