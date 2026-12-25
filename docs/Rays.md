@@ -81,8 +81,25 @@ All lists hold rows of four `u32`, because a shader reads such a list at any pla
 
 A node takes four rows. The first three hold the lower and upper bounds of its four boxes along x, y and z, 16 bits each. The fourth names the children. The highest three bits say what a child is: 0 for a node, 1 to 3 for that many blocks, 7 for a stand. `NOTHING` marks an empty place.
 
-A block takes two rows. It holds two triangles that share an edge, or one alone. Each of its four corners has 21 bits for each axis on the grid of the tree, so a tree 30 metres wide places a corner to 0.015 mm. Two neighbours store the same numbers for a shared corner, so no ray slips between them. The last four bits say how the two triangles were turned.
+A block takes two rows. It holds two triangles that share an edge, or one alone. Each of its four corners has 21 bits for each axis on the grid of the tree, so a tree 30 metres wide places a corner to 0.015 mm. The last four bits say how the two triangles were turned.
 
 The yard begins with four rows that say how the world becomes its grid and where the walk starts. With a single stand that is the stand itself. The nodes over the stands follow, then the stands. A stand takes four rows: three that turn a place in the world into one on the grid of its tree, and one that names the first node, the stand and whether it is open.
 
 The walk keeps up to 96 children for later. The builder never makes a tree or a yard that needs more, whatever the shape of the forms.
+
+## No ray slips between two triangles
+
+Rays that leave a closed room carry light and sound through its walls, so the walk promises that none does.
+
+It lays the four corners of a block on a plane across the ray and asks for each side on which hand the ray passes. Two neighbours store the same numbers for a shared corner. Seen from the other triangle a side runs the other way, which turns the sign of the answer and changes nothing else, so a ray that is outside one of them is inside the other. A ray that meets the side itself hits both.
+
+That needs every product to be rounded on its own. On the processor it always is, and on a chip [`shade.unfused`](Shaders.md) says so. The distance to the surface may be rounded in any way, because it does not decide what is hit.
+
+The boxes must not lose such a ray either. The start of a ray is rounded when it is brought onto the grid of a tree, so each box is one step of the fine grid wider than its triangles before it is rounded outward to 16 bits, and a tree leaves one step of 16 bits free around itself.
+
+A closed box of twelve triangles was asked with 2,073,600 rays from its inside toward its sides. None left it on a Ryzen 9 7950X, with Vulkan on a Radeon RX 7900 XTX, or with WebGPU in Chromium and Firefox on the same card. Both browsers gave the answers of Vulkan to the last bit. Without `shade.unfused` 3,965 rays left the box in each of them.
+
+Two things are not promised:
+
+- Two stands have a grid each. Walls that must be shut together belong into one tree.
+- A small model far from the middle of the world has a fine grid, and the 32 bits of a ray's start are coarser than that. Its outline is then off by as much, which was up to 0.07 mm for models 500 metres from the middle. Its surfaces stay shut.
