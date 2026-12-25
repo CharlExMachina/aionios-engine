@@ -78,7 +78,7 @@ The volume of a group belongs in a struct of the game that derives `aion.tune.Tu
 
 | Kind | Holds |
 | --- | --- |
-| WAV | 8, 16, 24 and 32 bit whole numbers, 32 and 64 bit floats |
+| WAV | 8, 16, 24 and 32 bit whole numbers, 32 and 64 bit floats from −1,000 to 1,000 |
 | FLAC | Every way of packing in [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639), 4 to 32 bits. Rate, channels and bits stay the same within a file |
 
 A sound has one or two channels and a rate from 8,000 to 192,000 Hz. The mixer runs at 48,000 Hz and brings every other rate to it. A file of 48,000 Hz played at pitch 1 is not touched at all.
@@ -111,7 +111,7 @@ One more stereo file that is read while it plays takes 0.03 to 0.17 %, its unpac
 
 A limiter stands at the end of the mix. It looks 1.5 ms ahead and turns the whole mix down before a peak arrives. Peaks count as the device will draw them between the samples, which is what dBTP means, by the four filters in annex 2 of [ITU-R BS.1770-5](https://www.itu.int/rec/R-REC-BS.1770). While nothing reaches the ceiling the samples pass unchanged to the last bit.
 
-It cannot let a peak through, whatever the game plays. This is why.
+It cannot let a peak through, whatever the game plays. A number that is none would pass every comparison, so a file that holds one is refused when it is read, and so is one with a sample beyond 1,000 times full scale. That much at the highest volume in all 1,024 places is still far from the largest number the mixer can hold. For numbers this is why.
 
 1. The mix is cut into parts of S = 32 samples. For each part the limiter knows P, the highest value that any of the four filters gives in it, and X, the highest sample that those filters read.
 2. The gain is a straight line inside each part and bends only between two parts. A part asks for a gain of at most `c / (P + 0.081 X)`, where c is the ceiling. The gain at each bend is at most what each part asks that a filter can read around it.
@@ -169,7 +169,15 @@ The press counts from the moment when the engine receives it. A keyboard, wirele
 
 An ordinary Linux user may not ask for a thread that runs before all others. The limits `RLIMIT_RTPRIO` and `RLIMIT_NICE` are 0 unless the administrator raises them, and the kernel then refuses a real-time priority and a higher one. Since Linux 6.12 [every thread may ask](https://github.com/torvalds/linux/blob/v6.12/kernel/sched/syscalls.c) for a shorter slice of time, down to 0.1 ms, which brings its turn sooner. Many desktops also run [RealtimeKit](https://github.com/heftig/rtkit), a service that gives a real-time priority over D-Bus. The engine asks for neither. The blocks that the device holds ready are what covers a late turn.
 
-Without a working device the player prints the reason and goes on without sound. A device can start later than the scene, and behind a locked screen it may not start at all. Then a sound that is up to 0.1 s late plays from its beginning, and one that is later joins in where it would be by then. So music is in step with the scene, and no heap of late sounds comes at once.
+## Nobody listens yet
+
+Without a working device the player prints the reason and goes on without sound. A device can also start later than the scene, stop on the way, or be open and never ask for a block, as behind a locked screen. A page has no sound until its player turns it on. One rule in [pending.blood](../pkg/player-audio/pending.blood) serves all of them.
+
+The player keeps a picture of what should sound: for each sound its place in the file, its volume, its pitch and its fades, and the last three for each group. An order changes the picture and is then forgotten, so an hour without a listener takes no more memory and no more time than a minute. When the device makes its first block it gets the whole picture. Music goes on where it would be by then, a fade is as far as it would be, and a short sound that is over does not come. The picture holds 1,024 sounds, and of those that do not loop the last eight of each file.
+
+A device that makes no block for half a second of game time counts as gone. When it comes back the mixer first forgets what it played and then gets the whole picture. In a shorter gap the orders wait. A sound that is up to 0.1 s late then plays from its beginning, and one that is later joins in where it would be.
+
+An hour at 120 ticks a second without a listener, in which a rolling marble sets the volume and the pitch of its loop in every tick, left no order waiting and no file open. On an M4 Pro a tick's orders took 90 ns on average and 26 µs at most, and the process stayed at 8 MB. Music was one block of 2.7 ms from its place when the device started. A loop whose pitch never stops changing was 0.85 s from its place after 50 minutes.
 
 When play ends the player prints how many blocks were missed, if there were any. A block is missed when the device had to play without it.
 

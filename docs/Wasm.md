@@ -39,7 +39,7 @@ The script starts the worker while it still loads the module, because a worker n
 
 A game with [sound](Audio.md) gets [a few more lines](../pkg/wasm/hearing.blood) at the end of the script, and the helper gets `hear(names, topic, remarked, broken)` from them, which starts the sound. It opens an `AudioContext`, fetches the files and starts a second instance of the same module in an AudioWorklet. That instance has a memory of its own and the same imports and exports, so nothing is added to the lists on this page. It gets `aion_open` once and then only `aion_event` with `topic`: first detail 0 with the files, and then detail 1 for each block of 128 frames, with the messages since the last block, a view of each side of the block and a list for remarks.
 
-The answer is the port to which the page sends its messages. `remarked` gets the remarks, and `broken` the reason when the worklet stops. A worklet has no `TextEncoder` and no `TextDecoder`, so the script brings two short ones along.
+The answer is the node of the worklet. The page sends its messages to its `port` and reads from its `context` how far the sound has played. `remarked` gets the remarks, and `broken` the reason when the worklet stops. A worklet has no `TextEncoder` and no `TextDecoder`, so the script brings two short ones along.
 
 ## Exports
 
