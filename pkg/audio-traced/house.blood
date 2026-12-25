@@ -2,9 +2,10 @@ namespace aion.audio.traced
 
 const LINE: u64 = 16_384
 const ROW: u64 = LINE + aion.audio.BLOCK
-const LANES: u64 = 32
+const LANES: u64 = 40
 pub const TAPS: u64 = 16
 const UNOWNED: u8 = std.u8.MAX
+const DRY: u8 = 254
 const FADES: f32 = 38.0
 
 @derive(Copy)
@@ -30,8 +31,13 @@ struct Blend {
 @derive(Copy)
 @repr(C)
 struct Lane {
-    player: u64
+    voice: u64
+    heir: u64
+    lead: u64
+    round: u64
+    slot: u64
     idle: u64
+    fed: bool
     begun: bool
     ready: bool
     fade: f32
@@ -40,6 +46,15 @@ struct Lane {
     wait: Blend
     first: [f32; 8]
     second: [f32; 8]
+    sum: [f32; 128]
+}
+
+@derive(Copy)
+@repr(C)
+struct Tail {
+    late: u32
+    wait: u32
+    blocks: u32
 }
 
 @repr(C)
@@ -48,7 +63,9 @@ pub struct House {
     late: Late
     sphere: Sphere
     owners: [u8; 1024]
-    lanes: [Lane; 32]
+    tails: [Tail; 1024]
+    lanes: [Lane; 40]
+    round: u64
     split: [f32; 8]
     bands: [[f32; 128]; 6]
     feed: [f32; 128]
@@ -63,7 +80,7 @@ fn Blend.none() -> Blend { Blend { straight: [0.0, 0.0, 0.0, 0.0, 0.0, 1.0], tap
 
 fn Blend.rest(b: Blend, whole: f32, near: f32) -> f32 { 1.0 / (1.0 + (b.echoes + b.tail * near * near) * whole * whole).sqrt() }
 
-fn Lane.none() -> Lane { Lane { player: 0, idle: 0, begun: false, ready: false, fade: 0.0, now: Blend.none(), next: Blend.none(), wait: Blend.none(), first: [0.0; 8], second: [0.0; 8] } }
+fn Lane.none() -> Lane { Lane { voice: 0, heir: 0, lead: 0, round: 0, slot: 0, idle: 0, fed: false, begun: false, ready: false, fade: 0.0, now: Blend.none(), next: Blend.none(), wait: Blend.none(), first: [0.0; 8], second: [0.0; 8], sum: [0.0; 128] } }
 
 fn steps(gains: [f32; 6]) -> [f32; 6] {
     let out = gains
@@ -120,42 +137,55 @@ fn pour(bands: [[f32; 128]; 6], mix: [f32; 6], from: f32, to: f32, mut out: [f32
     }
 }
 
-fn House.lane(mut h: House, i: u64) -> u64 {
-    if h.owners[i] != UNOWNED { return h.owners[i].to_u64() }
-    let (most, at) = (0u64, 0u64)
+fn House.lane(mut h: House, i: u64, c: aion.audio.Command) -> u64 {
+    if h.owners[i] < DRY { return h.owners[i].to_u64() }
+    let at = LANES
+    for l in 0..LANES { if h.lanes[l].voice == c.id { at = l } }
+    if at == LANES {
+        at = h.vacant(c.id)
+        if at == LANES { return LANES }
+        h.leave(at)
+        h.lanes[at] = Lane { voice: c.id, begun: h.owners[i] == DRY, now: Blend { metres: c.pitch.to_f32(), ..Blend.none() }, ..Lane.none() }
+    }
+    h.owners[i] = at.to_u8()
+    at
+}
+
+fn House.vacant(mut h: House, heir: u64) -> u64 {
+    let (most, at, old, waits) = (0u64, LANES, LANES, false)
     for l in 0..LANES {
         if h.lanes[l].idle > most {
             most = h.lanes[l].idle
             at = l
         }
+        waits = waits || h.lanes[l].heir == heir
+        if h.lanes[l].heir == 0 && h.lanes[l].round + 1 < h.round && (old == LANES || h.lanes[l].round < h.lanes[old].round) { old = l }
     }
-    if most == 0 { return LANES }
-    h.leave(at)
-    h.lanes[at] = Lane { player: i, ..Lane.none() }
-    h.owners[i] = at.to_u8()
+    if at == LANES && !waits && old < LANES {
+        h.lanes[old].heir = heir
+        h.lanes[old].wait = Blend { metres: h.lanes[old].now.metres, ..Blend.none() }
+        h.lanes[old].ready = true
+    }
     at
 }
 
-fn House.release(mut h: House, i: u64) {
-    if h.owners[i] == UNOWNED { return }
-    h.lanes[h.owners[i].to_u64()].idle = std.u64.MAX
-    h.owners[i] = UNOWNED
-}
-
 fn House.leave(mut h: House, l: u64) {
-    let player = h.lanes[l].player
-    if h.owners[player].to_u64() == l { h.owners[player] = UNOWNED }
+    for i in 0..h.owners.len { if h.owners[i].to_u64() == l { h.owners[i] = DRY } }
+    h.lanes[l] = Lane { idle: 1, ..Lane.none() }
 }
 
 fn House.follow(mut h: House, i: u64, c: aion.audio.Command) {
-    let l = h.lane(i)
-    if l == LANES { return }
+    let l = h.lane(i, c)
     let (slot, count) = ((c.on & 255).to_u64(), (c.on >> 8 & 255).to_u64())
+    if l == LANES || slot != 0 && slot != h.lanes[l].slot { return }
+    h.lanes[l].slot = slot + 1
     let keeps = aion.audio.unpacked(c.from)
     let gains = roots(keeps)
     let metres = c.pitch.to_f32()
     if slot == 0 {
         h.lanes[l].ready = false
+        h.lanes[l].heir = 0
+        h.lanes[l].round = h.round
         h.lanes[l].wait.straight = steps(gains)
         h.lanes[l].wait.count = 0
         h.lanes[l].wait.metres = metres
@@ -200,6 +230,29 @@ fn House.scatter(mut h: House, mut room: [f32], turn: Blend, from: f32, to: f32)
     }
 }
 
+fn House.sound(mut h: House, mut room: [f32], l: u64) {
+    let (i, heard) = (h.lanes[l].lead, h.lanes[l].sum)
+    h.lanes[l].idle = 0
+    h.part(l, heard)
+    let (was, is) = h.lanes[l].go()
+    let (now, next) = (h.lanes[l].now, h.lanes[l].next)
+    let whole = 1.0 / h.hall.loud(i, now.metres.to_f64()).to_f32().max(1.0e-6)
+    let near = h.hall.near(i)
+    let (old, new) = (now.rest(whole, near), next.rest(whole, near))
+    let straight: [f32; 128] = [0.0; 128]
+    pour(h.bands, now.straight, old * (1.0 - was), old * (1.0 - is), mut straight)
+    h.scatter(mut room, now, whole * old * (1.0 - was), whole * old * (1.0 - is))
+    if is > 0.0 {
+        pour(h.bands, next.straight, new * was, new * is, mut straight)
+        h.scatter(mut room, next, whole * new * was, whole * new * is)
+        if is == 1.0 { h.lanes[l].now = next }
+    }
+    let feeds = (now.feeds * old * (1.0 - is) + next.feeds * new * is) * whole * near
+    for k in 0..aion.audio.BLOCK { h.feed[k] += heard[k] * feeds }
+    let _ = aion.audio.Around.play(mut h.hall, mut room, i, straight, 1.0, 1.0)
+    if h.lanes[l].heir != 0 && h.lanes[l].fade == 0.0 && !h.lanes[l].ready { h.leave(l) }
+}
+
 fn House.ring_out(mut h: House, mut room: [f32], bus: u64) {
     if h.until[bus] <= h.at { return }
     let row = aion.audio.around.ROOM + bus * ROW
@@ -230,7 +283,9 @@ impl aion.audio.Around for House {
                 late: Late.new()
                 sphere: Sphere.new()
                 owners: [UNOWNED; 1024]
-                lanes: [Lane { idle: 1, ..Lane.none() }; 32]
+                tails: [Tail { late: 0, wait: 0, blocks: 0 }; 1024]
+                lanes: [Lane { idle: 1, ..Lane.none() }; 40]
+                round: 0
                 split: split()
                 bands: [[0.0; 128]; 6]
                 feed: [0.0; 128]
@@ -247,30 +302,38 @@ impl aion.audio.Around for House {
     fn sides(a: Self) -> aion.audio.Sides { aion.audio.Around.sides(a.hall) }
     @inline(always)
     fn holds(a: Self, i: u64) -> bool { aion.audio.Around.holds(a.hall, i) }
-    fn begin(mut a: Self, i: u64, placed: bool) {
-        a.release(i)
-        aion.audio.Around.begin(mut a.hall, i, placed)
+    fn begin(mut a: Self, i: u64, c: aion.audio.Command) {
+        a.owners[i] = UNOWNED
+        a.tails[i] = Tail { late: c.late, wait: 0, blocks: 0 }
+        aion.audio.Around.begin(mut a.hall, i, c)
     }
-    fn steer(mut a: Self, i: u64, c: aion.audio.Command) {
-        match c.act {
-            .Dry => a.release(i),
-            .Way => a.follow(i, c),
-            _ => aion.audio.Around.steer(mut a.hall, i, c),
-        }
+    fn stop(mut a: Self, i: u64, c: aion.audio.Command) -> bool {
+        let Tail { late, wait, blocks } = a.tails[i]
+        let rest = (late.saturating_sub(c.late) + 64) / aion.audio.BLOCK.to_u32()
+        if rest == 0 { return true }
+        if wait == 0 || rest + c.blocks < wait + blocks { a.tails[i] = Tail { late, wait: rest, blocks: c.blocks } }
+        false
     }
+    fn due(mut a: Self, i: u64) -> u32 {
+        if a.tails[i].wait == 0 { return 0 }
+        a.tails[i].wait -= 1
+        if a.tails[i].wait == 0 { a.tails[i].blocks } else { 0 }
+    }
+    fn steer(mut a: Self, i: u64, c: aion.audio.Command) { if c.act is .Way { a.follow(i, c) } else { aion.audio.Around.steer(mut a.hall, i, c) } }
     fn obey(mut a: Self, c: aion.audio.Command) {
         if !(c.act is .Linger) { return aion.audio.Around.obey(mut a.hall, c) }
-        if c.on == 0 { a.seconds = aion.audio.unpacked(c.from) } else {
+        if c.on == 0 {
+            a.seconds = aion.audio.unpacked(c.from)
+            a.round += 1
+        } else {
             let level = aion.audio.unpacked(c.from)
             a.level = middle(level)
             a.late.tune(a.seconds, level)
         }
     }
     fn clear(mut a: Self) {
-        for l in 0..LANES {
-            a.leave(l)
-            a.lanes[l] = Lane { idle: 1, ..Lane.none() }
-        }
+        for l in 0..LANES { a.lanes[l] = Lane { idle: 1, ..Lane.none() } }
+        a.owners = [UNOWNED; 1024]
         a.late.tune([0.0; 6], [0.0; 6])
         a.level = 0.0
         a.stale = true
@@ -289,28 +352,22 @@ impl aion.audio.Around for House {
     @inline(always)
     fn pace(a: Self, i: u64) -> f64 { aion.audio.Around.pace(a.hall, i) }
     fn play(mut a: Self, mut room: [f32], i: u64, fresh: [f32; 128], from: f32, to: f32) -> bool {
-        if a.owners[i] == UNOWNED { return aion.audio.Around.play(mut a.hall, mut room, i, fresh, from, to) }
-        let l = a.owners[i].to_u64()
-        a.lanes[l].idle = 0
-        a.part(l, fresh)
-        let (was, is) = a.lanes[l].go()
-        let (now, next) = (a.lanes[l].now, a.lanes[l].next)
-        let whole = 1.0 / a.hall.loud(i, now.metres.to_f64()).to_f32().max(1.0e-6)
-        let near = a.hall.near(i)
-        let (old, new) = (now.rest(whole, near), next.rest(whole, near))
-        let straight: [f32; 128] = [0.0; 128]
-        pour(a.bands, now.straight, old * (1.0 - was), old * (1.0 - is), mut straight)
-        a.scatter(mut room, now, from * whole * old * (1.0 - was), to * whole * old * (1.0 - is))
-        if is > 0.0 {
-            pour(a.bands, next.straight, new * was, new * is, mut straight)
-            a.scatter(mut room, next, from * whole * new * was, to * whole * new * is)
-            if is == 1.0 { a.lanes[l].now = next }
+        if a.owners[i] >= DRY {
+            a.owners[i] = DRY
+            return aion.audio.Around.play(mut a.hall, mut room, i, fresh, from, to)
         }
-        let feeds = (now.feeds * old * (1.0 - is) + next.feeds * new * is) * whole * near
-        for k in 0..aion.audio.BLOCK { a.feed[k] += fresh[k] * feeds * (from + (to - from) * k.to_f32() / 128.0) }
-        aion.audio.Around.play(mut a.hall, mut room, i, straight, from, to)
+        let l = a.owners[i].to_u64()
+        if !a.lanes[l].fed {
+            if !a.hall.sit(mut room, i) { return false }
+            a.lanes[l].fed = true
+            a.lanes[l].lead = i
+            a.lanes[l].sum = [0.0; 128]
+        }
+        aion.audio.add(mut a.lanes[l].sum, fresh, from, to)
+        true
     }
     fn finish(mut a: Self, mut room: [f32], mut left: [f32; 128], mut right: [f32; 128], from: f32, to: f32) {
+        for l in 0..LANES { if std.mem.replace(mut a.lanes[l].fed, false) { a.sound(mut room, l) } }
         for bus in 0..aion.audio.around.EXTRA { a.ring_out(mut room, bus) }
         a.at += aion.audio.BLOCK
         a.late.mix(a.feed, mut left, mut right)
