@@ -66,7 +66,7 @@ A motion has a moment at every key of the file, so a pose that an artist set is 
 
 - Many materials on one mesh, and parts without a material, which get the plain one of glTF.
 - Colour pictures as PNG, JPEG or WebP, with a colour for the whole material and colours for each corner.
-- See-through parts as holes: `MASK` with its cutoff. `BLEND` is drawn as holes too: far away it is as thin as its alpha says, and close by it ends where it is half there.
+- See-through parts as holes: `MASK` with its cutoff. `BLEND` is drawn as holes too: far away it is as thin as its alpha says, and close by it ends where it is half there. The alpha of the colours of single corners is not drawn.
 - Both sides of a surface, where the material asks for them.
 - Nodes in nodes, turned, moved, scaled and mirrored. A mesh that stands in several places is held once and drawn in each of them, when that saves more than 64 KiB.
 - Points in floats or packed whole numbers, sparse columns, and pictures that are moved, turned or scaled on their surface.
