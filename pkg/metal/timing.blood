@@ -3,10 +3,13 @@ namespace aion.metal
 pub const MAX_PASSES: u32 = 2048
 const RING: u64 = 16
 const SAMPLE_BYTES: u64 = 8
-const VERTEX_STAGE: u64 = 1
+const STAMPS: i64 = 1
+const PRECISE: i64 = 1
+const NANOSECONDS: f64 = 1000000000.0
 
 pub linear struct GpuTimer {
-    priv samples: Vec<aion.objc.Retained<MTLCounterSampleBuffer>>
+    priv heaps: Vec<aion.objc.Retained<MTL4CounterHeap>>
+    priv door: Door
     priv opened: aion.objc.Retained<MTLFence>
     priv ring: Ring
     priv owner: u64
@@ -17,7 +20,6 @@ pub linear struct GpuTimer {
 
 @derive(Eq, Show)
 pub enum Off {
-    Unsupported
     Passes(u32)
     Allocation(str)
     Fence
@@ -25,7 +27,7 @@ pub enum Off {
 
 @derive(Copy)
 pub struct Timed {
-    priv samples: aion.objc.Ref<MTLCounterSampleBuffer>
+    priv heap: aion.objc.Ref<MTL4CounterHeap>
     priv opened: aion.objc.Ref<MTLFence>
     priv pair: u64
 }
@@ -49,38 +51,36 @@ enum Verdict { Wait, Drop, Read }
 
 pub fn Off.message(off: Off) -> str {
     match off {
-        .Unsupported => "the device samples no timestamps at stage boundaries"
         .Passes(n) => "${n} timed passes is outside 1 to ${MAX_PASSES}"
-        .Allocation(reason) => "Metal refused a counter sample buffer: ${reason}"
+        .Allocation(reason) => "Metal refused a counter heap: ${reason}"
         .Fence => "Metal refused a fence to order the timed passes"
     }
 }
 
 pub fn Gpu.timer(gpu: Gpu, passes: u32) -> GpuTimer needs { Live } fails { Off } {
     if passes == 0 || passes > MAX_PASSES { fail .Passes(passes) }
-    if !gpu.timestamps { fail .Unsupported }
     let pairs = passes.to_u64()
-    let samples: Vec<aion.objc.Retained<MTLCounterSampleBuffer>> = Vec.new_linear()
-    errdefer samples.drain_with() { move buffer => buffer.release() }
-    let name = string("Pass timestamps")
-    defer name.release()
-    for _ in 0..RING { samples.push_linear(gpu.sample_buffer(name.borrow(), pairs * 2)?) }
+    let heaps: Vec<aion.objc.Retained<MTL4CounterHeap>> = Vec.new_linear()
+    errdefer heaps.drain_with() { move heap => heap.release() }
+    for _ in 0..RING { heaps.push_linear(gpu.heap(pairs * 2)?) }
     let .Some(opened) = Mtl.new_fence(gpu.device.borrow()) else { fail .Fence }
     GpuTimer {
-        samples
+        heaps
+        door: gpu.home.others.another()
         opened
         ring: Ring.new(RING, pairs)
         owner: gpu.id
-        period_ns: period_ns(gpu.info.name)
+        period_ns: NANOSECONDS / Mtl.stamps_a_second(gpu.device.borrow()).to_f64()
         counters: Vec.filled(pairs * 2 * SAMPLE_BYTES, 0)
         time: aion.present.FrameTime.new()
     }
 }
 
 pub fn GpuTimer.release(move timer: GpuTimer) needs { Live } {
-    let GpuTimer { samples, opened, .. } = timer
-    opened.release()
-    samples.drain_with() { move buffer => buffer.release() }
+    let GpuTimer { heaps, opened, door, .. } = timer
+    door.leave(opened.keep())
+    heaps.drain_with() { move heap => door.leave(heap.keep()) }
+    door.close()
 }
 
 pub fn GpuTimer.begin(mut timer: GpuTimer, frame: u64) -> bool { timer.ring.begin(frame) }
@@ -88,15 +88,17 @@ pub fn GpuTimer.begin(mut timer: GpuTimer, frame: u64) -> bool { timer.ring.begi
 pub fn GpuTimer.pass(mut timer: GpuTimer, encoder: Encoder, label: str) -> Option<Timed> fails { Error } {
     if encoder.owner != timer.owner { fail foreign() }
     let .Some((slot, pair)) = timer.ring.next(label, encoder.serial) else { return .None }
-    .Some(Timed { samples: timer.samples.view_linear()[slot].borrow(), opened: timer.opened.borrow(), pair })
+    .Some(Timed { heap: timer.heaps.view_linear()[slot].borrow(), opened: timer.opened.borrow(), pair })
 }
 
-fn Timed.follow(timed: Timed, encoder: aion.objc.Ref<MTLRenderCommandEncoder>) needs { Live } {
-    if !leads(timed.pair) { Mtl.wait_fence(encoder, timed.opened, VERTEX_STAGE) }
+fn Timed.start(timed: Timed, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    if !leads(timed.pair) { Mtl.wait_fence(encoder, timed.opened, VERTEX) }
+    Mtl.stamp(encoder, PRECISE, VERTEX, timed.heap, timed.pair * 2)
 }
 
-fn Timed.lead(timed: Timed, encoder: aion.objc.Ref<MTLRenderCommandEncoder>) needs { Live } {
-    if leads(timed.pair) { Mtl.update_fence(encoder, timed.opened, VERTEX_STAGE) }
+fn Timed.stop(timed: Timed, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
+    Mtl.stamp(encoder, PRECISE, FRAGMENT, timed.heap, timed.pair * 2 + 1)
+    if leads(timed.pair) { Mtl.update_fence(encoder, timed.opened, VERTEX) }
 }
 
 fn leads(pair: u64) -> bool { pair == 0 }
@@ -135,51 +137,27 @@ pub fn GpuTimer.collect(
 fn GpuTimer.read(mut timer: GpuTimer, i: u64) -> bool needs { Live } {
     let count = timer.ring.slots[i].labels.len() * 2
     let bytes = count * SAMPLE_BYTES
-    let buffer = timer.samples.view_linear()[i].borrow()
+    let heap = timer.heaps.view_linear()[i].borrow()
     aion.objc.pooled() {
-        let .Some(data) = Mtl.resolve_counters(buffer, Range { start: 0, count }) else { return false }
+        let .Some(data) = Mtl.read_stamps(heap, Range { start: 0, count }) else { return false }
         if Mtl.data_length(data) != bytes { return false }
         let _ = Mtl.get_bytes(mut timer.counters, Mtl.data_bytes(data), bytes)
         true
     }
 }
 
-fn Gpu.sample_buffer(
-    gpu: Gpu,
-    label: aion.objc.Ref<NSString>,
-    count: u64,
-) -> aion.objc.Retained<MTLCounterSampleBuffer> needs { Live } fails { Off } {
-    let descriptor = Mtl.new_descriptor(Mtl.counters_class())
+fn Gpu.heap(gpu: Gpu, count: u64) -> aion.objc.Retained<MTL4CounterHeap> needs { Live } fails { Off } {
+    let descriptor = Mtl.new_descriptor(Mtl.heap_class())
     defer descriptor.release()
     let d = descriptor.borrow()
+    Mtl.set_heap_type(d, STAMPS)
+    Mtl.set_heap_count(d, count)
     aion.objc.pooled() {
-        let .Some(set) = timestamp_set(gpu.device.borrow()) else { fail Off.Unsupported }
-        Mtl.set_counter_set(d, set)
-        Mtl.set_storage(d, SHARED)
-        Mtl.set_label(d, label)
-        Mtl.set_samples(d, count)
         let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_sample_buffer(gpu.device.borrow(), d, mut error) else {
-            fail Off.Allocation(reason(error))
-        }
+        let .Some(raw) = Mtl.new_heap(gpu.device.borrow(), d, mut error) else { fail Off.Allocation(reason(error)) }
         raw
     }
 }
-
-fn has_timestamps(device: aion.objc.Ref<MTLDevice>) -> bool needs { Live } {
-    aion.objc.pooled() { timestamp_set(device) is .Some(_) }
-}
-
-fn timestamp_set(device: aion.objc.Ref<MTLDevice>) -> Option<aion.objc.Ref<MTLCounterSet>> needs { Live } {
-    let .Some(sets) = Mtl.counter_sets(device) else { return .None }
-    for i in 0..Mtl.count(sets) {
-        let set = Mtl.set_at(sets, i)
-        if text(Mtl.set_name(set)) == "timestamp" { return .Some(set) }
-    }
-    .None
-}
-
-fn period_ns(name: str) -> f64 { if name.starts_with("Intel") { 83.333 } else { 1.0 } }
 
 fn Ring.new(slots: u64, pairs: u64) -> Ring {
     Ring {
