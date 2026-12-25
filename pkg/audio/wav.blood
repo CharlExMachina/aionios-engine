@@ -1,0 +1,100 @@
+namespace aion.audio
+
+const WAV_FRAMES: u64 = 4_096
+
+@derive(Copy, Eq)
+enum Sample {
+    U8
+    I16
+    I24
+    I32
+    F32
+    F64
+}
+
+@derive(Copy)
+pub struct Wav {
+    shape: Shape
+    sample: Sample
+    data: u64
+    next: u64
+}
+
+fn Sample.of(kind: u16, bits: u16) -> Sample fails { Unreadable } {
+    match (kind, bits) {
+        (1, 8) => .U8,
+        (1, 16) => .I16,
+        (1, 24) => .I24,
+        (1, 32) => .I32,
+        (3, 32) => .F32,
+        (3, 64) => .F64,
+        _ => fail unreadable("its samples are of kind $kind with $bits bits"),
+    }
+}
+
+fn Sample.bytes(s: Sample) -> u64 {
+    match s {
+        .U8 => 1,
+        .I16 => 2,
+        .I24 => 3,
+        .I32 | .F32 => 4,
+        .F64 => 8,
+    }
+}
+
+fn Sample.read(s: Sample, file: [u8], at: u64) -> f32 {
+    match s {
+        .U8 => (file[at].to_f32() - 128.0) / 128.0,
+        .I16 => std.bytes.load_u16_le(file, at).to_i16().to_f32() / 32_768.0,
+        .I24 => (std.bytes.load_u24_le(file, at) << 8).to_i32().to_f32() / 2_147_483_648.0,
+        .I32 => std.bytes.load_u32_le(file, at).to_i32().to_f32() / 2_147_483_648.0,
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(file, at)),
+        .F64 => std.f64.from_bits(std.bytes.load_u64_le(file, at)).to_f32(),
+    }
+}
+
+pub fn Wav.open(file: [u8]) -> Wav fails { Unreadable } {
+    if file.len < 12 || !std.bytes.starts_with(file[8..], b"WAVE") { fail unreadable("its RIFF file holds no WAVE") }
+    let form: Option<(Sample, u32, u32)> = .None
+    let at: u64 = 12
+    while at + 8 <= file.len {
+        let size = std.bytes.load_u32_le(file, at + 4).to_u64()
+        let body = at + 8
+        if std.bytes.starts_with(file[at..], b"fmt ") {
+            if size < 16 || body + size > file.len { fail unreadable("its format part is cut short") }
+            let kind = std.bytes.load_u16_le(file, body)
+            if kind == 0xfffe && size >= 26 { kind = std.bytes.load_u16_le(file, body + 24) }
+            let sample = Sample.of(kind, std.bytes.load_u16_le(file, body + 14))?
+            let channels = std.bytes.load_u16_le(file, body + 2).to_u32()
+            if channels == 0 { fail unreadable("it has no channel") }
+            form = .Some((sample, channels, std.bytes.load_u32_le(file, body + 4)))
+        }
+        if std.bytes.starts_with(file[at..], b"data") {
+            let .Some((sample, channels, rate)) = form else { fail unreadable("its samples come before their format") }
+            let held = std.num.min(size, file.len - body)
+            let frames = held / (sample.bytes() * channels.to_u64())
+            return Wav { shape: Shape { rate, channels, bits: (sample.bytes() * 8).to_u32(), frames }, sample, data: body, next: 0 }
+        }
+        at = body + size + size % 2
+    }
+    fail unreadable("it has no samples")
+}
+
+impl Decoder for Wav {
+    fn shape(d: Self) -> Shape { d.shape }
+    fn next(mut d: Self, file: [u8], mut packet: Packet) -> bool fails { Unreadable } {
+        let count = std.num.min(d.shape.frames - d.next, WAV_FRAMES)
+        let width = d.sample.bytes()
+        let stride = width * d.shape.channels.to_u64()
+        for i in d.next..d.next + count {
+            packet.left.push(d.sample.read(file, d.data + i * stride))
+            if d.shape.channels == 2 { packet.right.push(d.sample.read(file, d.data + i * stride + width)) }
+        }
+        d.next += count
+        count > 0
+    }
+    fn seek(mut d: Self, _file: [u8], frame: u64) -> u64 fails { Unreadable } {
+        d.next = std.num.min(frame, d.shape.frames)
+        d.next
+    }
+}

@@ -2,19 +2,27 @@ namespace aion.web
 
 priv const SILENT: str = "Sound is unavailable. You can keep playing without audio."
 
-@derive(Copy)
 pub struct Sound {
-    priv context: Option<aion.wasm.Ref>
-    priv gain: Option<aion.wasm.Ref>
+    priv names: Vec<str>
+    priv listens: bool
+    priv port: Option<aion.wasm.Ref>
+    priv asked: bool
     priv enabled: bool
+    priv leaves: bool
+    priv told: Option<aion.player.audio.Moment>
+    priv pending: aion.player.audio.Pending
 }
 
-pub fn Sound.open(dom: Dom) -> Sound needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    if aion.wasm.GLOBAL.get(.AudioContext)?.is_none() {
+pub fn Sound.open(dom: Dom, move names: Vec<str>) -> Sound needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+    let listens = Ears.listens()
+    if !listens {
+        dom.hide(.Sound, true)?
+    } else if aion.wasm.GLOBAL.get(.AudioWorkletNode)?.is_none() {
         report(dom, false, SILENT)?
         dom.at(.Sound).set(.disabled, flag(true))?
+        listens = false
     }
-    Sound { context: .None, gain: .None, enabled: false }
+    Sound { names, listens, port: .None, asked: false, enabled: false, leaves: false, told: .None, pending: aion.player.audio.Pending.new() }
 }
 
 fn report(dom: Dom, on: bool, issue: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -28,82 +36,58 @@ fn report(dom: Dom, on: bool, issue: str) needs { aion.wasm.Browser } fails { ai
 @inline
 pub fn Sound.is_on(s: Sound) -> bool { s.enabled }
 
-pub fn Sound.clear(mut s: Sound) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let .Some(gain) = s.gain.take() else { return }
-    let _ = gain.call(.disconnect, [])?
-    aion.wasm.Browser.free(gain)
-}
-
-pub fn Sound.mute(mut s: Sound, dom: Dom) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    s.clear()?
+pub fn Sound.mute(mut s: Sound, dom: Dom, problem: aion.wasm.Thrown) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if s.port.take() is .Some(port) { aion.wasm.Browser.free(port) }
+    s.asked = false
     s.enabled = false
-    report(dom, false, SILENT)?
+    report(dom, false, "$SILENT ${problem.reason()}")?
 }
 
-pub fn Sound.sounding(mut s: Sound, dom: Dom) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+pub fn Sound.sounding(mut s: Sound, dom: Dom, port: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    s.port = .Some(keep(port))
+    s.told = .None
     s.enabled = true
     report(dom, true, "")?
 }
 
 pub fn Sound.toggle(mut s: Sound, dom: Dom) -> Option<aion.scene.Notice> needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    if s.enabled {
-        s.clear()?
-        s.enabled = false
-        report(dom, false, "")?
-        return .Some(.SoundOff)
+    if s.port.is_some() {
+        s.enabled = !s.enabled
+        report(dom, s.enabled, "")?
+        return .Some(if s.enabled { .SoundOn } else { .SoundOff })
     }
-    s.wake() catch { aion.wasm.Thrown { .. } => {
-        s.mute(dom)?
+    if !s.listens || s.asked { return .None }
+    s.asked = true
+    s.wake() catch { problem => {
+        s.mute(dom, problem)?
         return .Some(.NoSound)
     } }
     .None
 }
 
-fn Sound.wake(mut s: Sound) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let context = match s.context {
-        .Some(c) => c,
-        .None => keep(aion.wasm.create(.AudioContext, [])?),
-    }
-    s.context = .Some(context)
-    settle(context.call(.resume, [])?, .Sounding, .Mute, 0)?
+fn Sound.wake(s: Sound) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let names: Vec<aion.wasm.Arg> = [text(name) for name in s.names]
+    let coming = aion.wasm.ASIDE.call(.hear, [.Of(aion.wasm.list(names)?), .Num(Topic.Hear.tag().to_f64()), .Of(listen(.Remarked, 0)), .Of(listen(.Mute, 0))])?
+    settle(coming, .Sounding, .Mute, 0)?
 }
 
-pub fn Sound.play(mut s: Sound, dom: Dom, events: [aion.scene.Event]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    if !s.enabled || events.is_empty() { return }
-    s.sing(events) catch { aion.wasm.Thrown { .. } => s.mute(dom)? }
+pub fn Sound.add(mut s: Sound, at: u64, move orders: Vec<aion.scene.Order>) { s.pending.add(at, move orders) }
+
+pub fn Sound.leave(mut s: Sound) {
+    s.pending.clear()
+    s.leaves = true
 }
 
-fn Sound.sing(mut s: Sound, events: [aion.scene.Event]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let .Some(context) = s.context else { return }
-    let gain = match s.gain {
-        .Some(g) => g,
-        .None => {
-            let made = keep(context.call(.createGain, [])?)
-            s.gain = .Some(made)
-            let _ = made.call(.connect, [.Of(context.get(.destination)?)])?
-            made
-        }
-    }
-    for event in events {
-        for tone in event.tones { tone_on(context, gain, tone)? }
-    }
+pub fn Sound.tell(mut s: Sound, now: u64, rest: aion.scene.Rest) needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+    let .Some(port) = s.port else { return }
+    let moment = aion.player.audio.Moment { now, rest, muted: !s.enabled }
+    if s.told == .Some(moment) && !s.leaves && s.pending.orders.is_empty() { return }
+    s.told = .Some(moment)
+    let orders = std.mem.take(mut s.pending.orders)
+    let _ = port.call(.postMessage, [text(Ears.told(Ask { moment, leaves: std.mem.replace(mut s.leaves, false), orders }))])?
 }
 
-fn tone_on(context: aion.wasm.Ref, gain: aion.wasm.Ref, tone: aion.scene.Tone) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let voice = context.call(.createOscillator, [])?
-    let volume = context.call(.createGain, [])?
-    let start = context.number(.currentTime)? + tone.delay_ms.to_f64() * 0.001
-    let length = tone.ms.to_f64()
-    let end = start + length * 0.001
-    let pitch = voice.get(.frequency)?
-    let _ = pitch.call(.setValueAtTime, [.Num(tone.hz), .Num(start)])?
-    let _ = pitch.call(.linearRampToValueAtTime, [.Num(tone.end_hz), .Num(end)])?
-    let level = volume.get(.gain)?
-    let _ = level.call(.setValueAtTime, [.Num(0.0), .Num(start)])?
-    let _ = level.call(.linearRampToValueAtTime, [.Num(tone.gain), .Num(start + (length * 0.0001).min(0.005))])?
-    let _ = level.call(.linearRampToValueAtTime, [.Num(0.0), .Num(end)])?
-    let _ = voice.call(.connect, [.Of(volume)])?
-    let _ = volume.call(.connect, [.Of(gain)])?
-    let _ = voice.call(.start, [.Num(start)])?
-    let _ = voice.call(.stop, [.Num(end)])?
+fn Page.listen<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+    let rest: aion.scene.Rest = if !p.visible { .Away } else if p.state.paused { .Paused } else { .Plays }
+    p.sound.tell(aion.player.audio.time(p.state.tick, p.directory.hz), rest)?
 }

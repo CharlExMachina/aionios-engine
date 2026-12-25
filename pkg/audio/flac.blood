@@ -1,0 +1,404 @@
+namespace aion.audio
+
+const NEAR: u64 = 65_536
+const FACT: u64 = 57
+const RATES: [u32; 12] = [0, 88_200, 176_400, 192_000, 8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000]
+const DEPTHS: [u32; 8] = [0, 8, 12, 0, 16, 20, 24, 32]
+const FIXED: [[i64; 4]; 5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+const CRC8: [u8; 256] = crc8_table()
+const CRC16: [u16; 256] = crc16_table()
+
+@budget(max_steps: 200000)
+fn crc8_table() -> [u8; 256] {
+    let table: [u8; 256] = [0; 256]
+    for i in 0u64..256 {
+        let rest = i.to_u32() << 8
+        for _ in 0..8 { rest = if rest & 0x8000 != 0 { (rest << 1) ^ 0x700 } else { rest << 1 } }
+        table[i] = (rest >> 8).to_u8()
+    }
+    table
+}
+
+@budget(max_steps: 200000)
+fn crc16_table() -> [u16; 256] {
+    let table: [u16; 256] = [0; 256]
+    for i in 0u64..256 {
+        let rest = i.to_u32() << 16
+        for _ in 0..8 { rest = if rest & 0x80_0000 != 0 { (rest << 1) ^ 0x80_0500 } else { rest << 1 } }
+        table[i] = (rest >> 8).to_u16()
+    }
+    table
+}
+
+fn crc8(bytes: [u8]) -> u8 {
+    let rest: u8 = 0
+    for b in bytes { rest = CRC8[(rest ^ b).to_u64()] }
+    rest
+}
+
+fn crc16(bytes: [u8]) -> u16 {
+    let rest: u16 = 0
+    for b in bytes { rest = ((rest & 0xff) << 8) ^ CRC16[((rest >> 8) ^ b.to_u16()).to_u64()] }
+    rest
+}
+
+@derive(Copy)
+struct Head {
+    first: u64
+    count: u64
+    channels: u64
+    mode: u64
+    end: u64
+    placed: bool
+}
+
+pub struct Flac {
+    shape: Shape
+    digest: [u8; 16]
+    largest: u64
+    uneven: bool
+    start: u64
+    at: u64
+    next: u64
+    planes: Vec<Vec<i64>>
+}
+
+fn cut() -> Unreadable { unreadable("its end is missing") }
+
+@inline(never)
+fn tail(file: [u8], byte: u64) -> u64 {
+    let word: u64 = 0
+    for i in byte..byte + 8 { word = word << 8 | if i < file.len { file[i].to_u64() } else { 0 } }
+    word
+}
+
+@inline(always)
+@overflow(wrap)
+fn word(file: [u8], bit: u64) -> u64 {
+    let byte = bit >> 3
+    let whole = if byte + 8 <= file.len { std.bytes.load_u64_be(file, byte) } else { tail(file, byte) }
+    whole << (bit & 7)
+}
+
+@inline(always)
+@overflow(wrap)
+fn bits(file: [u8], mut bit: u64, count: u64) -> u64 {
+    let taken = word(file, bit) >> 1 >> (63 - count)
+    bit += count
+    taken
+}
+
+@inline(always)
+@overflow(wrap)
+fn signed(file: [u8], mut bit: u64, count: u64) -> i64 {
+    if count == 0 { return 0 }
+    let taken = word(file, bit).to_i64() >> (64 - count).to_i64()
+    bit += count
+    taken
+}
+
+@inline(never)
+@overflow(wrap)
+fn ones(file: [u8], mut bit: u64) -> u64 fails { Unreadable } {
+    let zeros: u64 = 0
+    loop {
+        let run = std.u64.leading_zeros(word(file, bit) | 1 << (63 - FACT))
+        zeros += run
+        bit += run
+        if run < FACT { break }
+        if bit > file.len * 8 { fail cut() }
+    }
+    bit += 1
+    zeros
+}
+
+fn number(file: [u8], mut at: u64) -> u64 fails { Unreadable } {
+    if at >= file.len { fail cut() }
+    let lead = file[at].to_u64()
+    at += 1
+    if lead < 0x80 { return lead }
+    let more = std.u64.leading_zeros(((lead ^ 0xff) << 56) | 1)
+    if more < 2 || more > 7 { fail unreadable("a block of it has no number") }
+    let value = lead & ((0x7f) >> more)
+    for _ in 1..more {
+        if at >= file.len { fail cut() }
+        if file[at] & 0xc0 != 0x80 { fail unreadable("a block of it has no number") }
+        value = value << 6 | (file[at] & 0x3f).to_u64()
+        at += 1
+    }
+    value
+}
+
+pub fn Flac.open(file: [u8]) -> Flac fails { Unreadable } {
+    let at: u64 = 4
+    let known: Option<Flac> = .None
+    loop {
+        if at + 4 > file.len { fail cut() }
+        let (mark, size) = (file[at], std.bytes.load_u24_be(file, at + 1).to_u64())
+        at += 4
+        if at + size > file.len { fail cut() }
+        if known.is_none() {
+            if mark & 0x7f != 0 || size != 34 { fail unreadable("it does not begin with its own description") }
+            let packed = std.bytes.load_u64_be(file, at + 10)
+            let digest: [u8; 16] = [0; 16]
+            for i in 0..16 { digest[i] = file[at + 18 + i] }
+            known = .Some(Flac {
+                shape: Shape {
+                    rate: (packed >> 44).to_u32()
+                    channels: ((packed >> 41 & 7) + 1).to_u32()
+                    bits: ((packed >> 36 & 31) + 1).to_u32()
+                    frames: packed & 0xf_ffff_ffff
+                }
+                digest
+                largest: std.bytes.load_u16_be(file, at + 2).to_u64()
+                uneven: std.bytes.load_u16_be(file, at) != std.bytes.load_u16_be(file, at + 2)
+                start: 0
+                at: 0
+                next: 0
+                planes: []
+            })
+        } else if mark & 0x7f == 0 || mark & 0x7f == 127 {
+            fail unreadable("its description is broken")
+        }
+        at += size
+        if mark & 0x80 != 0 { break }
+    }
+    let .Some(flac) = move known else { fail cut() }
+    if flac.shape.bits < 4 { fail unreadable("its samples have ${flac.shape.bits} bits") }
+    for _ in 0..flac.shape.channels { flac.planes.push([]) }
+    flac.start = at
+    flac.at = at
+    if flac.shape.frames == 0 { flac.shape.frames = flac.counted(file)? }
+    flac
+}
+
+priv fn Flac.counted(mut f: Flac, file: [u8]) -> u64 fails { Unreadable } {
+    let frames: u64 = 0
+    while f.block(file)? is .Some((first, count)) { frames = first + count }
+    f.at = f.start
+    f.next = 0
+    frames
+}
+
+pub fn Flac.digest(f: Flac) -> [u8; 16] { f.digest }
+
+pub fn Flac.plane(f: Flac, channel: u64) -> [i64] { f.planes[channel] }
+
+priv fn Flac.head(f: Flac, file: [u8], from: u64) -> Head fails { Unreadable } {
+    if from + 6 > file.len { fail cut() }
+    let marks = std.bytes.load_u32_be(file, from).to_u64()
+    if marks >> 17 != 0x7ffc || marks & 1 != 0 { fail unreadable("a block of it does not begin where the last one ends") }
+    let (varies, size, speed, mode, depth) = (marks >> 16 & 1 == 1, marks >> 12 & 15, marks >> 8 & 15, marks >> 4 & 15, marks >> 1 & 7)
+    let at = from + 4
+    let told = number(file, mut at)?
+    if at + 5 > file.len { fail cut() }
+    let count = match size {
+        0 => fail unreadable("a block of it has no length"),
+        1 => 192,
+        2 | 3 | 4 | 5 => 576 << (size - 2),
+        6 => {
+            at += 1
+            file[at - 1].to_u64() + 1
+        }
+        7 => {
+            at += 2
+            std.bytes.load_u16_be(file, at - 2).to_u64() + 1
+        }
+        _ => 256 << (size - 8),
+    }
+    let rate = match speed {
+        0 => f.shape.rate,
+        12 => {
+            at += 1
+            file[at - 1].to_u32() * 1_000
+        }
+        13 => {
+            at += 2
+            std.bytes.load_u16_be(file, at - 2).to_u32()
+        }
+        14 => {
+            at += 2
+            std.bytes.load_u16_be(file, at - 2).to_u32() * 10
+        }
+        15 => fail unreadable("a block of it has no rate"),
+        _ => RATES[speed],
+    }
+    if mode > 10 || depth == 3 { fail unreadable("a block of it is of an unknown kind") }
+    if at >= file.len { fail cut() }
+    if crc8(file[from..at]) != file[at] { fail unreadable("the head of a block is damaged") }
+    let channels = if mode < 8 { mode + 1 } else { 2 }
+    let bits = if depth == 0 { f.shape.bits } else { DEPTHS[depth] }
+    if rate != f.shape.rate || channels != f.shape.channels.to_u64() || bits != f.shape.bits {
+        fail unreadable("its rate, channels or bits change on the way")
+    }
+    if !varies && told >= 1 << 31 { fail unreadable("a block of it has no number") }
+    let first = if varies { told } else if f.uneven { f.next } else { told * f.largest }
+    Head { first, count, channels, mode, end: at + 1, placed: varies || !f.uneven }
+}
+
+@overflow(wrap)
+priv fn rest(file: [u8], mut bit: u64, order: u64, mut out: [i64]) fails { Unreadable } {
+    let wide: u64 = match bits(file, mut bit, 2) {
+        0 => 4,
+        1 => 5,
+        _ => fail unreadable("a block of it is packed in an unknown way"),
+    }
+    let parts = 1u64 << bits(file, mut bit, 4)
+    let each = out.len / parts
+    if each * parts != out.len || each < order { fail unreadable("the parts of a block do not add up") }
+    let from = order
+    for part in 1..parts + 1 {
+        let to = part * each
+        let k = bits(file, mut bit, wide)
+        if k + 1 == 1 << wide {
+            let plain = bits(file, mut bit, 5)
+            for i in from..to { out[i] = signed(file, mut bit, plain) }
+        } else {
+            let most = 0xffff_ffffu64 >> k
+            for i in from..to {
+                let now = word(file, bit)
+                let run = std.u64.leading_zeros(now | 1)
+                let folded: u64 = 0
+                if run + 1 + k <= FACT {
+                    folded = run << k | (now << (run + 1)) >> 1 >> (63 - k)
+                    bit += run + 1 + k
+                    if run > most { fail unreadable("a sample of it is too large") }
+                } else {
+                    run = ones(file, mut bit)?
+                    if run > most { fail unreadable("a sample of it is too large") }
+                    folded = run << k | bits(file, mut bit, k)
+                }
+                out[i] = ((folded >> 1) ^ (0 - (folded & 1))).to_i64()
+            }
+        }
+        from = to
+        if bit > file.len * 8 { fail cut() }
+    }
+}
+
+@overflow(wrap)
+priv fn foretell(mut out: [i64], factors: [i64], shift: u64) {
+    let order = factors.len
+    for i in order..out.len {
+        let sum: i64 = 0
+        let past = out[i - order..i]
+        for j in 0..order { sum += factors[j] * past[order - 1 - j] }
+        out[i] += sum >> shift.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn channel(file: [u8], mut bit: u64, depth: u64, mut out: [i64]) fails { Unreadable } {
+    let head = bits(file, mut bit, 8)
+    if head & 0x80 != 0 { fail unreadable("a channel of it does not begin where it should") }
+    let idle = if head & 1 == 0 { 0 } else { ones(file, mut bit)? + 1 }
+    if idle >= depth { fail unreadable("a channel of it has no bits left") }
+    let (kind, held) = (head >> 1, depth - idle)
+    if kind == 0 {
+        out.fill(signed(file, mut bit, held))
+    } else if kind == 1 {
+        for i in 0..out.len { out[i] = signed(file, mut bit, held) }
+    } else if kind >= 8 && kind <= 12 || kind >= 32 {
+        let order = if kind < 32 { kind - 8 } else { kind - 31 }
+        if order > out.len { fail unreadable("a block of it is shorter than its past") }
+        for i in 0..order { out[i] = signed(file, mut bit, held) }
+        if kind < 32 {
+            rest(file, mut bit, order, mut out)?
+            foretell(mut out, FIXED[order][..order], 0)
+        } else {
+            let fine = bits(file, mut bit, 4) + 1
+            let shift = signed(file, mut bit, 5)
+            if fine == 16 || shift < 0 { fail unreadable("a channel of it is foretold in an unknown way") }
+            let factors: [i64; 32] = [0; 32]
+            for i in 0..order { factors[i] = signed(file, mut bit, fine) }
+            rest(file, mut bit, order, mut out)?
+            foretell(mut out, factors[..order], shift.to_u64())
+        }
+    } else {
+        fail unreadable("a channel of it is of an unknown kind")
+    }
+    if bit > file.len * 8 { fail cut() }
+    if idle > 0 { for x in mut out { x = x << idle.to_i64() } }
+}
+
+@overflow(wrap)
+priv fn Flac.join(mut f: Flac, mode: u64, count: u64) {
+    if mode < 8 { return }
+    let right = std.mem.take(mut f.planes[1])
+    for i in 0..count {
+        let (a, b) = (f.planes[0][i], right[i])
+        match mode {
+            8 => right[i] = a - b,
+            9 => f.planes[0][i] = a + b,
+            _ => {
+                let middle = a << 1 | b & 1
+                f.planes[0][i] = (middle + b) >> 1
+                right[i] = (middle - b) >> 1
+            }
+        }
+    }
+    f.planes[1] = right
+}
+
+pub fn Flac.block(mut f: Flac, file: [u8]) -> Option<(u64, u64)> fails { Unreadable } {
+    if f.shape.frames == 0 && f.at == file.len || f.shape.frames > 0 && f.next == f.shape.frames { return .None }
+    let head = f.head(file, f.at)?
+    if head.first != f.next { fail unreadable("a block of it is missing") }
+    if f.shape.frames > 0 && head.first + head.count > f.shape.frames { fail unreadable("it holds more samples than it says") }
+    let bit = head.end * 8
+    for c in 0..head.channels {
+        let side = (head.mode == 8 || head.mode == 10) && c == 1 || head.mode == 9 && c == 0
+        while f.planes[c].len() < head.count { f.planes[c].push(0) }
+        channel(file, mut bit, f.shape.bits.to_u64() + if side { 1 } else { 0 }, mut f.planes[c].slice_mut(0, head.count))?
+    }
+    let end = (bit + 7) / 8
+    if end + 2 > file.len { fail cut() }
+    if crc16(file[f.at..end]) != std.bytes.load_u16_be(file, end) { fail unreadable("a block of it is damaged") }
+    f.join(head.mode, head.count)
+    f.at = end + 2
+    f.next = head.first + head.count
+    .Some((head.first, head.count))
+}
+
+priv fn Flac.found(mut f: Flac, file: [u8], from: u64, to: u64, frame: u64) -> Option<(u64, u64)> {
+    for at in from..to {
+        if file[at] != 0xff { continue }
+        let head = f.head(file, at) catch { Unreadable { .. } => continue }
+        if !head.placed || head.first > frame { return .None }
+        f.at = at
+        f.next = head.first
+        if (try f.block(file)) is .Ok(_) { return .Some((at, head.first)) }
+    }
+    .None
+}
+
+impl Decoder for Flac {
+    fn shape(d: Self) -> Shape { d.shape }
+    fn next(mut d: Self, file: [u8], mut packet: Packet) -> bool fails { Unreadable } {
+        let .Some((_, count)) = d.block(file)? else { return false }
+        let whole = 1.0 / (1u64 << (d.shape.bits.to_u64() - 1)).to_f32()
+        for i in 0..count { packet.left.push(d.planes[0][i].to_f32() * whole) }
+        if d.shape.channels == 2 { for i in 0..count { packet.right.push(d.planes[1][i].to_f32() * whole) } }
+        true
+    }
+    fn seek(mut d: Self, file: [u8], frame: u64) -> u64 fails { Unreadable } {
+        let (low, high, first) = (d.start, file.len, 0u64)
+        while high - low > NEAR {
+            let middle = low + (high - low) / 2
+            if d.found(file, middle, high, frame) is .Some((at, begins)) {
+                low = at
+                first = begins
+            } else {
+                high = middle
+            }
+        }
+        d.at = low
+        d.next = first
+        while d.next < d.shape.frames {
+            let head = d.head(file, d.at)?
+            if head.first + head.count > frame { break }
+            let _ = d.block(file)?
+        }
+        d.next
+    }
+}
