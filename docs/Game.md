@@ -169,8 +169,8 @@ fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
 | --- | --- | --- |
 | `.Off` | 1 | Steps on every edge, and the least work |
 | `.Fxaa` | 1 | One pass over the finished picture finds the steps and blends along them. It also smooths what samples cannot, such as the pattern of a texture, and makes fine patterns a little softer. A line thinner than a pixel stays broken |
-| `.Taa` | 1 | Every picture is drawn from a place a fraction of a pixel away and joined with the ones before it. A picture that stands still comes closer to the true one than with 8 samples. What moves is a little softer than with four |
 | `.Msaa2` | 2 | One step between the two sides of an edge |
+| `.Taa` | 1 | Every picture is drawn from a place a fraction of a pixel away and joined with the ones before it. A picture that stands still comes closer to the true one than with 8 samples. What moves is a little softer than with four |
 | `.Msaa4` | 4 | Three steps between them. This is what a game without a word gets |
 | `.Msaa8` | 8 | Seven steps, on graphics chips that have them |
 
