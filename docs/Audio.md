@@ -131,8 +131,10 @@ Each row was measured on what the mixer writes, against a text or a program that
 | The same, level of one ear in a third of an octave | The same | At 1 kHz 0.1 dB in the middle and 0.8 at 95 %, at 5 kHz 0.2 and 1.0, at 16 kHz 0.4 and 2.1. At most 7.0 dB, at 16 kHz in the right ear with the sound 102 degrees to the left and 25 up |
 | Distance and beams, 637 cases | The formula of the W3C | 0.0001 dB at most |
 | The same, 636 cases | The panner of Chrome 159 | 0.0002 dB at most |
-| Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear |
+| Speed, up to 300 m/s | The formula of OpenAL | 0.01 cents at most with 60 or 120 ticks a second. With 144, where a tick is no whole number of samples, 0.04 cents up to 100 m/s and 0.5 at 300 m/s towards the ear, and there 0.9 with 90 |
 | Speakers, 1,764 directions in each of the four layouts | The [reference program](https://github.com/ebu/ebu_adm_renderer) of the EBU for BS.2127 | The same gains to six digits, and all speakers at the same sample |
+
+A pure tone that comes towards the ear at 300 m/s wavers when a tick is no whole number of samples. What lies beside the tone is then only 5 dB under it with 144 ticks a second and 12 dB with 165. Up to 100 m/s it is at least 44 dB under it, and with 60 or 120 ticks at least 53 dB at every speed.
 
 The largest errors sit in the ear that is turned away. The worst one is at a pitch that this ear hears 18 dB quieter than its loudest.
 
@@ -147,6 +149,22 @@ The engine holds 441 directions because twice as many would take twice the room 
 With practice a listener tells a step of [10 to 20 µs](https://open.lib.umn.edu/sensationandperception/chapter/interaural-time-difference-draft/), so for 95 of 100 directions the time between the ears is off by less than that. This holds for the head that was measured. Every other head has its own differences, and with a foreign one people [take front for back more often](https://ntrs.nasa.gov/citations/19930067961) than in a real room.
 
 A point that moves straight through the head jumps from one side to the other. The loudest step in 5 cm is 1.0 dB there, 0.4 dB with a size of 1 m and 0.3 dB with 3 m.
+
+### What a place costs
+
+The part of one core of an M4 Pro that the mix takes, over three runs of 20,000 blocks with no other work running. A block lasts 2.67 ms. Moving means a new place in every block, 375 times a second, which is more than a game asks for.
+
+| Sounds | Playing | Heard | Part of one core | Slowest block |
+| --- | --- | --- | --- | --- |
+| Without a place | 64 | 64 | 0.20 to 0.21 % | 0.07 ms |
+| One, on headphones | 1 | 1 | 0.10 to 0.11 % | 0.02 ms |
+| On headphones, standing | 64 | 64 | 1.05 to 1.06 % | 0.59 ms |
+| On headphones, all moving | 64 | 64 | 3.78 to 3.79 % | 0.37 ms |
+| Through 7.1.4, all moving | 64 | 64 | 2.21 to 2.24 % | 0.15 ms |
+| On headphones, all moving | 256 | 242 | 12.69 to 12.76 % | 1.73 ms |
+| Through 7.1.4, all moving | 256 | 242 | 6.05 to 6.08 % | 0.44 ms |
+
+A sound that stands still keeps its filters. One that moves gets new ones and fades over to them, so it costs about three and a half times as much on headphones. The mix takes no memory for either.
 
 ### What a room will need
 
@@ -205,7 +223,7 @@ The part of one core of an M4 Pro that the mix takes, over three runs with nothi
 | Playing | Heard | At pitch 1 | At other pitches |
 | --- | --- | --- | --- |
 | 1 | 1 | 0.06 % | 0.08 % |
-| 64 | 64 | 0.19 % | 1.66 to 1.72 % |
+| 64 | 64 | 0.21 to 0.22 % | 1.66 to 1.72 % |
 | 1,000 | 64 | 0.64 to 0.66 % | 2.12 to 2.22 % |
 | 1,000 | 1 | | 0.56 % |
 | 1,000 | 256 | | 6.88 to 7.03 % |
