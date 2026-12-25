@@ -7,47 +7,96 @@ pub bundle Wired = { Alsa, Bell, Counts, Memory, Threads }
 linear struct Speakers {
     output: Output
     board: Board
+    device: aion.audio.Device
+    current: u64
 }
 
 linear struct Line {
     pcm: u64
     thread: u64
     board: Board
+    ahead: u64
+    device: aion.audio.Device
+    wish: aion.scene.Through
 }
 
-fn Speakers.open(files: [str]) -> Speakers needs { aion.audio.Formats, Live, std.sys.Fs, std.sys.Stdio } fails { aion.player.audio.Refused } {
-    let board = Board.new(files, 0)
+fn Speakers.open(files: [str]) -> Speakers needs { aion.audio.Formats, Live, Seats, std.sys.Fs, std.sys.Stdio } fails { aion.player.audio.Refused } {
+    let board = Board.new(files)
     errdefer board.close()
-    let output = Output.open(board.deck)?
-    Speakers { output, board }
+    let output = Output.open()?
+    errdefer output.close()
+    let device = if Seats.turns() { output.device() } else { aion.audio.Device {} }
+    if Seats.turns() { board.look(device, .Device) }
+    output.begin(board.deck, device.channels)?
+    let current = if Seats.turns() { output.frames(CURRENT) } else { 0 }
+    Speakers { output, board, device, current }
+}
+
+fn Speakers.follow(mut s: Speakers, wish: aion.scene.Through) needs { Live, Seats } fails { aion.player.audio.Refused } {
+    if !Seats.turns() { return }
+    let current = s.output.frames(CURRENT)
+    if std.mem.replace(mut s.current, current) == current { return s.board.look(s.device, wish) }
+    let sides = s.device.channels
+    s.device = s.output.device()
+    if s.device.channels == sides { return s.board.look(s.device, wish) }
+    s.output.halt()
+    s.board.look(s.device, wish)
+    s.output.begin(s.board.deck, s.device.channels)?
 }
 
 fn Speakers.close(move s: Speakers) needs { Live } {
-    let Speakers { output, board } = s
+    let Speakers { output, board, .. } = s
     output.close()
     board.close()
 }
 
-fn Line.open(files: [str], ahead: u64) -> Line needs { aion.audio.Formats, Wired, std.sys.Fs, std.sys.Stdio } fails { aion.player.audio.Refused } {
-    let pcm = opened(c"default", ahead) catch { problem => fail aion.player.audio.Refused { reason: "open 48 kHz stereo output: ${problem.reason}" } }
+fn led(board: Board, pcm: u64) -> u64 needs { Seats, Wired } fails { aion.player.audio.Refused } {
     errdefer { let _ = Alsa.close(pcm) }
-    let board = Board.new(files, pcm)
-    errdefer board.close()
+    write(board.cells, PCM, pcm)
     let thread: u64 = 0
-    granted(-Threads.begin(mut thread, 0, Threads.mix_proc().raw(), board.deck), "pthread_create")?
-    Line { pcm, thread, board }
+    granted(-Threads.begin(mut thread, 0, Seats.work(), board.deck), "pthread_create")?
+    thread
+}
+
+fn Line.open(files: [str], ahead: u64) -> Line needs { aion.audio.Formats, Seats, Wired, std.sys.Fs, std.sys.Stdio } fails { aion.player.audio.Refused } {
+    let board = Board.new(files)
+    errdefer board.close()
+    let (pcm, device) = opened(ahead, 2)?
+    if Seats.turns() { board.look(device, .Device) }
+    let thread = led(board, pcm)?
+    Line { pcm, thread, board, ahead, device, wish: .Device }
+}
+
+fn Line.halt(mut l: Line) needs { Wired } {
+    if l.pcm == 0 { return }
+    post(l.board.cells, STOPPED)
+    let _ = Alsa.drop(l.pcm)
+    let _ = Threads.join(l.thread, 0)
+    for cell in [STOPPED, FAULT] { let _ = take(l.board.cells, cell) }
+    let _ = Alsa.close(l.pcm)
+    l.pcm = 0
+}
+
+fn Line.follow(mut l: Line, wish: aion.scene.Through) needs { Seats, Wired } fails { aion.player.audio.Refused } {
+    if !Seats.turns() || std.mem.replace(mut l.wish, wish) == wish { return }
+    let whole = aion.audio.Device.whole(wish)
+    if whole.channels == l.device.channels { return l.board.look(l.device, wish) }
+    l.halt()
+    let (pcm, device) = opened(l.ahead, whole.channels)?
+    l.device = device
+    l.board.look(device, wish)
+    l.thread = led(l.board, pcm)?
+    l.pcm = pcm
 }
 
 fn Line.close(move l: Line) needs { Wired } {
-    let Line { pcm, thread, board } = l
-    post(board.cells, STOPPED)
-    let _ = Alsa.drop(pcm)
-    let _ = Threads.join(thread, 0)
-    let _ = Alsa.close(pcm)
+    l.halt()
+    let Line { board, .. } = l
     board.close()
 }
 
 fn Line.delay(l: Line) -> u64 needs { Wired } {
+    if l.pcm == 0 { return 0 }
     let frames: i64 = 0
     let _ = Alsa.delay(l.pcm, mut frames)
     std.num.max(frames, 0).to_u64()
