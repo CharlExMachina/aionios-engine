@@ -456,7 +456,7 @@ let quarter = world.keep([(HOUSE, houses), (TREE, trees)])
 world.stand(quarter)
 ```
 
-`keep` is said once and gives a `District`. `stand` is said in every picture in which the district is there. A kept model looks like a drawn one: it gets the light, the lamps, the thinner versions and its form's own `shader`, casts the same shadow and hides what stands behind it. Kept trees and fences [with holes](#forms) are drawn nearest first too.
+`keep` is said once and gives a `District`. `stand` is said in every picture in which the district is there. A kept model looks like a drawn one: it gets the light, the lamps, the thinner versions and its form's own `shader`, casts the same shadow and hides what stands behind it. The world draws it in the same order too, [nearest first](#what-it-costs) wherever that spares the chip some light.
 
 - `stand_without(quarter, [12, 340])` leaves models out, for a tree that was felled or a house that the game now draws itself. The numbers count through the lists that `keep` got, one list after the other, and `quarter.count` is how many there are.
 - A form with `kept` can also be drawn, posed models and drawn ones share the picture with kept ones, and a district may come at any time. A form with joints, with `live` or with a `mover` cannot be kept.
@@ -532,6 +532,7 @@ A [movie](Capture.md) can have more pictures than the game has ticks. For a mome
 The models have no names. The movie lays the two lists of a form side by side and finds what was taken out and what was put in between them: the way that moves all models the least. What is left over is paired with the nearest one, wherever it stands in the list. It does the same for figures, for calls of `move_many` and for lamps.
 
 - A model that is only in the first of the two ticks stays where it was until the second. One that is only in the second appears there.
+- [A district](#districts-that-stand-still) stands as it did in the first of the two ticks until the second. So a tree that the game takes out of it to fell it is there in every picture, first as a part of the district and then as the game draws it.
 - A model never moves farther from one tick to the next than half its own width, or than four times its last step. So a car that starts again at the other end of its road does not fly across the picture. A bullet that moves many times its own size in a tick stands still in its first tick and flies from the second on.
 - A picture that falls on a tick is the same as a still of that tick.
 
