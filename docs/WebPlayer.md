@@ -14,7 +14,7 @@ Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, 
 | --- | --- | --- | --- | --- |
 | [Marble](../pkg/world-sample/sample.blood) | 1,141 | 420 | 376 | 327 |
 | A game on `aion.world` with only a floor | 923 | 334 | 298 | 259 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 813 | 303 | 271 | 238 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 699 | 260 | 234 | 206 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports and the production or development build kind. It is built with `--release` for `wasm32-unknown-unknown`. The translated [shaders](Shaders.md) come to the finished module as [a section of their own](Wasm.md#texts-of-a-module).
 
@@ -38,18 +38,18 @@ A game that lists no `aion.world` and names no `look.shaders` in its `aionios.js
 
 #### The words
 
-A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form { glass: true }`, in a text or in a comment. A word that means something else costs a few KB and never a picture.
+A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form { glass: true }`, in a text or in a comment. A word that means something else costs a few KB and never a picture. The last column is the code alone, packed with gzip. The shaders behind a word come on top.
 
-| Word | Without it the page leaves out | Packed |
+| Word | Without it the page leaves out | Code |
 | --- | --- | --- |
-| `influences` | [Figures](World.md#figures) and their clips | 16 KB |
+| `influences` | [Figures](World.md#figures) and their clips | 15 KB |
 | `lamp`, and `lamp_shadows` with it | [The shadows of lamps](World.md#shadows-of-lamps) | 10 KB |
 | `lamp` and `shader` | The sorting of lamps. A [shader of a game's own](World.md#a-shader-of-your-own) reads the lamps even where none shines | 4 KB |
 | `mover` | [Models that the chip moves](World.md#models-that-the-chip-moves) | 5 KB |
-| `glass` | Glass | 4 KB |
-| `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 14 KB, and 20 KB with `lamp` |
-| `holes` | Holes | 2 KB |
-| `lamp`, `blur` | Their shaders | Up to 1 KB |
+| `glass` | Glass | 3 KB |
+| `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 12 KB, and 17 KB with `lamp` |
+| `holes` | Holes | 1 KB |
+| `blur` | The blur of what is out of focus | 1 KB |
 
 [The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows and light through glass.
 
