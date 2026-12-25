@@ -341,10 +341,10 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 A player who takes [TAA](Game.md#taa) gets one sample a pixel. Each picture is drawn from a place up to half a pixel beside the last one, and [past.blood](../pkg/world/shaders/past.blood) joins it with the ones before. This is the method that Brian Karis of Epic Games [showed in 2014](https://advances.realtimerendering.com/s2014/), with what later work added:
 
-- **Finishing first.** Each pixel gets the shade in corners, the glow, the lens and the tone curve once, in a picture of its own. The join reads that picture, so it never works out the end of a neighbour a second time. The fourth number of a pixel is its depth. It is negative where something moves or where the glow of a lamp changes fast from pixel to pixel, so that the join takes a closer look only there.
+- **Finishing first.** Each pixel gets the shade in corners, the glow, the lens and the tone curve once, in a picture of its own. The join reads that picture, so it never works out the end of a neighbour a second time. The fourth number of a pixel is its depth. It is negative where something moves or where the glow of a lamp changes fast from pixel to pixel, so that the join takes a closer look only there. The sky has the depth 0, which has no sign, so a marked pixel of the sky holds the least depth instead.
 - **Finding the past.** The depth of a pixel and the camera of the last picture say where its surface was. A pixel takes the way of the nearest among itself and its four neighbours, so an edge moves with the thing it belongs to. Models that move are drawn once more into a picture of where each point was: models that the game places, posed figures, figures that play a clip and models that the chip moves with the numbers of the last picture. [Holes](#forms) are cut out there too, so what shows through a leaf keeps its own way. The join opens that picture only for marked pixels.
 - **Reading it.** A sharp cubic filter in five reads, [as Jorge Jimenez does](https://advances.realtimerendering.com/s2016/), keeps a picture that is read again and again from getting soft.
-- **Holding it.** Something may have covered the place a picture ago. So the past may leave the mean of the five pixels by at most 1.6 times their spread, [as Marco Salvi proposes](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf), in a space that keeps brightness apart from colour. The further it had to be pulled, the fewer pictures it counts for. Beside a lamp the four neighbours first get the glow of the pixel in the middle. Otherwise the rim of the lamp would lose its past in every picture and flicker.
+- **Holding it.** Something may have covered the place a picture ago. So the past may leave the mean of the five pixels by at most 1.6 times their spread, [as Marco Salvi proposes](https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf), in a space that keeps brightness apart from colour. The further it had to be pulled, the fewer pictures it counts for. While the camera moves, the four neighbours beside a lamp first get the glow of the pixel in the middle. Otherwise the rim of the lamp would lose its past in every picture and flicker. A lamp that is carried past a camera that stands still does not get this, so its rim can still flicker.
 - **Mixing.** Each pixel counts its pictures, up to 8 while something moves and 64 while nothing in the picture changes. The newest gets its share. A picture that has 64 stands still to the last bit.
 - **Thinning leaves.** Far away the share of a pixel that a form with holes covers decides in how many pixels it is drawn. The pattern of these pixels changes with each picture, so the join makes an even tone of it.
 
@@ -407,7 +407,7 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 | Four samples | 0.10 and 0.07 ms, 82 MiB | 0.17 and 0.12 ms, 147 MiB | 0.50 and 0.33 ms, 320 MiB |
 | Eight samples | 0.22 and 0.13 ms, 180 MiB | 0.50 and 0.38 ms, 323 MiB | 1.20 and 1.13 ms, 704 MiB |
 
-Until a model moves, TAA holds less: 48, 86 and 191 MiB. On an M4 Pro at full clock it adds 0.5 ms at 2560 by 1440, from above and in a street.
+Until a model moves, TAA holds less: 48, 86 and 191 MiB.
 
 What is off costs no time and no memory.
 
