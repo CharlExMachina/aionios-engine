@@ -143,7 +143,8 @@ These features are answered today:
 | `HdrOutput` | Yes | Yes, with a [desktop and a driver](Vulkan.md#high-dynamic-range) that offer it | Yes |
 | `Vsync` | Reported | Reported | Reported |
 | `PresentTiming`, `PresentFences` | Not offered | Reported | Not offered |
-| `FractionalScale`, `TitleBar` | Not offered | Reported | Not offered |
+| `FractionalScale` | Reported | Reported | Not offered |
+| `TitleBar` | Not offered | Reported | Not offered |
 | `AnisotropicFiltering` | Reported | Reported | Reported |
 | [`WideCasters`](World.md#shadows) | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone](WebPlayer.md#fewer-effects-on-a-slow-chip) |

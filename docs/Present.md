@@ -124,7 +124,7 @@ IDs name the capability, never a platform API, so a game asks for `hdr_output` a
 | `descriptor_heap` | `descriptor_heap`, fallback `descriptor_indexing` |
 | `upscale` | `metalfx_spatial`, `metalfx_temporal`, a Vulkan upscaler |
 | `frame_generation` | generated intermediate frames |
-| `fractional_scale` | fractional output scale |
+| `fractional_scale` | the display's real pixels where the desktop's scale is no whole number: `wp_fractional_scale_v1`, `native_display_mode` on macOS, fallback `desktop` there |
 | `tearing` | immediate presentation |
 | `vrr` | variable refresh rate |
 | `vsync` | synchronized delivery |
