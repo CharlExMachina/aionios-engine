@@ -180,7 +180,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
 | `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
 | `bright` | How bright the whole picture is, 0.05 to 4 | 1 |
-| `adapt` | How far the picture grows brighter where little light falls, as an [eye gets used to the dark](#an-eye-that-gets-used-to-the-dark). 0.7 is as on a photograph | 0, every place has the brightness that the hour gives it |
+| `adapt` | How far the picture grows brighter where little light falls, as an [eye does in the dark](#an-eye-in-the-dark). 0.7 is as on a photograph | 0, every place has the brightness that the hour gives it |
 | `warmth` | 1 makes the picture warmer, -1 colder | 0 |
 | `vivid` | The strength of the colours. 0 is black and white | 1 |
 | `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
@@ -203,7 +203,7 @@ A game that sets none of these words, no `anchor` and no `Stuff` with a `light` 
 
 [aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
-### An eye that gets used to the dark
+### An eye in the dark
 
 The hour of the day sets one brightness for the whole world, the right one for open ground in the sun. A narrow street, an arcade or a room is far darker than that. With `style.adapt` the world measures each picture on the graphics chip and makes a dark one brighter:
 
@@ -637,7 +637,7 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | 0.17 ms on an M4 Pro, with TAA 0.12 ms, with one on every form of the town | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
 | [Bumps](#forms) | No `bumps` on a form, and no normal map in the `.glb` | 0.57 ms on an M4 Pro in a street where 105 of 132 materials have them, 0.12 ms in a hall where 10 of 25 do | | The shape, the colours, and one `rough` and `metal` or their picture |
 | The light of the sky | `style.shade` and `style.sunlight` at full opacity | 0.07 ms on an M4 Pro | 0.03 ms | Two painted tones |
-| The eye that gets used to the dark | `style.adapt = 0.0`, as it is without a word | 0.04 ms on an M4 Pro, with TAA 0.09 ms, 0.1 MiB | | The brightness that the hour gives |
+| [The eye in the dark](#an-eye-in-the-dark) | `style.adapt = 0.0`, as it is without a word | 0.04 ms on an M4 Pro, with TAA 0.09 ms, 0.1 MiB | | The brightness that the hour gives |
 | Grain | `style.grain = 0.0`, as it is without a word | 0.08 ms on an M4 Pro, with TAA 0.02 ms | 0.02 ms, with TAA 0.01 ms | A clean picture |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 | [Shadows of lamps](#shadows-of-lamps) | No `lamp_shadows` in the stock | 0.08 ms for 32 lamps that stand still | 0.06 ms for the same 32, in a street at night | The light of the lamps, which then comes through walls |
