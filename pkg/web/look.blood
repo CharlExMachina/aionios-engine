@@ -6,11 +6,19 @@ const STEP: u64 = 16
 struct Piece { from: aion.scene.From, lens: aion.wasm.Ref }
 
 @derive(Eq)
-struct Recipe { vertex: str, fragment: str, blocks: Vec<(str, u32)>, names: Vec<str>, still: bool }
+struct Recipe { vertex: str, fragment: str, blocks: Vec<(str, u32)>, names: Vec<str>, uses: u32, still: bool }
+
+@derive(Copy, Eq)
+enum Need {
+    Now
+    Later
+    Asked
+}
 
 struct Brush {
     pass: u64
     recipe: u64
+    told: u64
     array: aion.wasm.Ref
     art: Vec<Piece>
     rules: Rules
@@ -38,7 +46,12 @@ struct Look {
     pictures: Vec<aion.scene.Picture>
     recipes: Vec<Recipe>
     programs: Vec<Program>
+    needs: Vec<Need>
     brushes: Vec<Brush>
+    fits: aion.scene.Fits
+    exact: Vec<u64>
+    asked: Vec<aion.scene.Fit>
+    is_drawn: bool
     streams: Vec<Stream>
     nets: Vec<f64>
     sheets: Vec<Sheet>
@@ -159,6 +172,7 @@ fn Recipe.of(paint: aion.scene.Paint) -> Recipe {
         fragment: if paint.fragment.is_empty() { DEPTHS_ONLY.clone() } else { "${paint.shaders}.${paint.fragment}" }
         blocks
         names
+        uses: aion.scene.EVERYTHING
         still: paint.is_still()
     }
 }
@@ -180,6 +194,7 @@ fn Brush.new(mut stock: Stock, mut lenses: Lenses, mut recipes: Vec<Recipe>, pai
     Brush {
         pass: paint.pass.to_u64()
         recipe: listed_once(mut recipes, Recipe.of(paint))
+        told: paint.blocks.len()
         array: aion.wasm.NOTHING
         art
         rules: Rules { depth: paint.depth, cull: paint.cull_back, blend: if paint.blend { .Premultiplied } else { .Off }, fill: paint.fill }
@@ -203,6 +218,14 @@ fn Look.new(mut stock: Stock, look: aion.scene.Look, samples: u32, textures: u64
     for i in 0..look.paints.len() {
         if look.paints[i].display is .Some(display) { front.push(Front { paint: i, pass: look.paints[i].pass.to_u64(), overlaid: display.overlay.is_some(), program: .Absent }) }
     }
+    let fits = aion.scene.Fits.new(look)
+    let exact: Vec<u64> = []
+    for seat in brushes.len()..fits.seats() {
+        exact.push(recipes.len())
+        recipes.push(recipes[brushes[fits.owner(seat)].recipe].clone())
+    }
+    let needs: Vec<Need> = [Need.Later for _ in recipes]
+    for i in 0..brushes.len() { if look.paints[i].meanwhile.is_none() { needs[brushes[i].recipe] = .Now } }
     let bends = [way for paint in look.paints if paint.body is .Some(aion.scene.Body { bends: .Some(way), .. })]
     Look {
         puppets: if bends.any({ way => way is .Posed { .. } }) { [Puppets.new(mut stock)?] } else { [] }
@@ -215,6 +238,11 @@ fn Look.new(mut stock: Stock, look: aion.scene.Look, samples: u32, textures: u64
         pictures: look.pictures.clone()
         programs: [Program.Absent for _ in recipes]
         recipes
+        needs
+        fits
+        exact
+        asked: []
+        is_drawn: false
         brushes
         streams
         nets
@@ -232,8 +260,12 @@ fn Look.pour(l: Look, mut stock: Stock, stream: u32, at: u64, rows: [[f32; 4]]) 
     stock.count(rows.len() * 16)?
 }
 
+fn Look.brush(l: Look, draw: aion.scene.Draw) -> view Brush from { l } { l.brushes[l.fits.paint(draw)] }
+
+fn Look.recipe(l: Look, seat: u64) -> u64 { if seat < l.brushes.len() { l.brushes[seat].recipe } else { l.exact[seat - l.brushes.len()] } }
+
 fn Look.is_read(l: Look, frame: aion.scene.Frame, picture: u32) -> bool {
-    frame.draws.any({ draw => l.brushes[draw.paint.to_u64()].art.any({ piece => piece.from == .Picture(picture) }) })
+    frame.draws.any({ draw => l.brush(draw).art.any({ piece => piece.from == .Picture(picture) }) })
 }
 
 fn Look.lit(l: Look) -> bool { l.worded || l.front.is_empty() }
@@ -243,20 +275,58 @@ fn Look.forget(l: Look) needs { aion.wasm.Browser } {
     for front in l.front { if front.program is .Linking(link) { link.forget() } }
 }
 
+fn Look.holds(l: Look, recipe: u64) -> bool { !l.is_drawn || l.needs[recipe] == .Now }
+
 fn Look.is_linked(l: Look, gl: Gl) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    for program in l.programs { if program is .Linking(link) && !gl.is_linked(link)? { return false } }
-    for front in l.front { if front.program is .Linking(link) && !gl.is_linked(link)? { return false } }
+    for i in 0..l.programs.len() { if l.programs[i] is .Linking(link) && l.holds(i) && !gl.is_linked(link)? { return false } }
+    for front in l.front { if front.program is .Linking(link) && l.holds(l.brushes[front.paint].recipe) && !gl.is_linked(link)? { return false } }
     true
+}
+
+fn Look.order(mut l: Look, mut stock: Stock, fits: [aion.scene.Fit], need: Need) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for fit in fits {
+        let at = l.recipe(fit.seat)
+        if fit.seat >= l.brushes.len() {
+            if l.programs[at] is .Linked(program) { stock.drop(.deleteProgram, program)? }
+            l.programs[at] = .Absent
+            l.recipes[at].uses = fit.uses
+            l.needs[at] = need
+        } else if l.needs[at] == .Later { l.needs[at] = need }
+    }
+}
+
+fn Look.ask(mut l: Look, mut stock: Stock, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if !l.is_drawn {
+        let fits = l.fits.now(frame, false)
+        l.order(mut stock, fits, .Now)?
+        l.fits.arrive(fits)
+    } else if !l.is_making() {
+        l.asked = l.fits.later(frame)
+        l.order(mut stock, l.asked.clone(), .Asked)?
+    }
+    l.fits.drawn(frame)
+}
+
+fn Look.is_making(l: Look) -> bool { !l.asked.is_empty() }
+
+fn Look.wear(mut l: Look) {
+    for fit in l.asked {
+        if l.programs[l.recipe(fit.seat)] is .Linking(_) || l.front.any({ front => front.paint == fit.paint && front.program is .Linking(_) }) { return }
+    }
+    for fit in l.asked { l.needs[l.recipe(fit.seat)] = .Now }
+    l.fits.arrive(l.asked)
+    l.asked.clear()
 }
 
 fn Look.link(mut l: Look, mut stock: Stock, lit: bool, faces: bool) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
     for i in 0..l.recipes.len() {
-        if !(l.programs[i] is .Absent) || !lit && l.front.any({ front => l.brushes[front.paint].recipe == i }) { continue }
-        l.programs[i] = .Linking(stock.program(.GlslPicture, l.recipes[i].vertex, .GlslPicture, l.recipes[i].fragment, l.recipes[i].still)?)
+        if l.needs[i] == .Later || !(l.programs[i] is .Absent) || !lit && l.front.any({ front => l.brushes[front.paint].recipe == i }) { continue }
+        l.programs[i] = .Linking(stock.program(.GlslPicture, l.recipes[i].vertex, .GlslPicture, l.recipes[i].fragment, l.recipes[i].still, l.recipes[i].uses)?)
     }
     for front in mut l.front {
-        if !faces || !(front.program is .Absent) { continue }
-        let recipe = l.recipes[l.brushes[front.paint].recipe]
+        let at = l.brushes[front.paint].recipe
+        if !faces || l.needs[at] == .Later || !(front.program is .Absent) { continue }
+        let recipe = l.recipes[at]
         front.program = .Linking(stock.program(.Glsl, recipe.vertex, .GlslPicture, recipe.fragment, false)?)
     }
 }
@@ -278,14 +348,19 @@ fn Recipe.settle(b: Recipe, gl: Gl, mut state: State, link: Link) -> bool needs 
 fn Look.finish(mut l: Look, gl: Gl, mut state: State) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     for i in 0..l.recipes.len() {
         let .Linking(link) = l.programs[i] else { continue }
+        if !l.holds(i) && !gl.is_linked(link)? { continue }
         if !l.recipes[i].settle(gl, mut state, link)? { return false }
         l.programs[i] = .Linked(link.program)
     }
-    for front in mut l.front {
-        let .Linking(link) = front.program else { continue }
-        if !l.recipes[l.brushes[front.paint].recipe].settle(gl, mut state, link)? { return false }
-        front.program = .Linked(link.program)
+    for k in 0..l.front.len() {
+        let .Linking(link) = l.front[k].program else { continue }
+        let at = l.brushes[l.front[k].paint].recipe
+        if !l.holds(at) && !gl.is_linked(link)? { continue }
+        if !l.recipes[at].settle(gl, mut state, link)? { return false }
+        l.front[k].program = .Linked(link.program)
     }
+    if l.is_making() { l.wear() }
+    l.is_drawn = true
     true
 }
 
@@ -309,6 +384,7 @@ fn Look.place(mut l: Look, frame: aion.scene.Frame) {
 fn Look.write(mut l: Look, mut stock: Stock, mut state: State, frame: aion.scene.Frame) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let gl = stock.gl
     l.outline.check(frame) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
+    l.ask(mut stock, frame)?
     for feed in frame.feeds {
         let stream = l.streams[feed.stream.to_u64()]
         gl.do(.bindBuffer, [.Num(ARRAY_BUFFER), .Of(stream.buffer)])?
@@ -336,7 +412,8 @@ fn Look.paint(
     draw: aion.scene.Draw,
     signal: Option<Range>,
 ) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    let brush = l.brushes[draw.paint.to_u64()]
+    let (seat, paint) = (l.fits.seat(draw), l.fits.paint(draw))
+    let brush = l.brushes[paint]
     let part = match draw.part {
         .Many { mesh, places: aion.scene.Span { count, .. } } | .Moved { mesh, count } | .Bent { mesh, figures: aion.scene.Span { count, .. } } | .Played { mesh, chosen: aion.scene.Span { count, .. } } => {
             let part = props.parts[mesh.to_u64()]
@@ -345,9 +422,9 @@ fn Look.paint(
         }
         .Loose { .. } | .Net { .. } => NO_PART
     }
-    let front = l.front.find({ each => each.paint == draw.paint.to_u64() })
+    let front = l.front.find({ each => each.paint == paint })
     let faces = signal is .Some(range) && (range.at == SHOWN || range.at == SHOWN_LINEAR)
-    let .Linked(program) = (if faces && front is .Some(front) { front.program } else { l.programs[brush.recipe] }) else { return }
+    let .Linked(program) = (if faces && front is .Some(front) { front.program } else { l.programs[l.recipe(seat)] }) else { return }
     state.run(gl, program)?
     state.rules(gl, Rules { cull: brush.rules.cull && !part.open, ..brush.rules })?
     for unit in 0..brush.art.len() {
@@ -365,9 +442,9 @@ fn Look.paint(
             state.image(gl, brush.art.len(), easel.overlay ?? aion.wasm.NOTHING)?
             state.lens(gl, brush.art.len(), aion.wasm.NOTHING)?
         }
-        state.range(gl, draw.blocks.count, range)?
+        state.range(gl, brush.told, range)?
     }
-    for k in 0..draw.blocks.count {
+    for k in 0..brush.told {
         let (_, rows) = l.recipes[brush.recipe].blocks[k]
         let place = l.places[frame.blocks[draw.blocks.start + k].to_u64()]
         state.range(gl, k, Range { buffer: l.uniforms, at: place.at.to_f64() * 16.0, bytes: rows.to_f64() * 16.0 })?

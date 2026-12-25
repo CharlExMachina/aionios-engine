@@ -1,0 +1,133 @@
+namespace aion.metal
+
+pub linear struct Maker {
+    priv device: aion.objc.Retained<MTLDevice>
+    priv owner: u64
+}
+
+pub fn Maker.again(maker: Maker) -> Maker needs { Making } { Maker { device: maker.device.borrow().retain(), owner: maker.owner } }
+
+pub fn Maker.release(move maker: Maker) needs { Making } {
+    let Maker { device, .. } = maker
+    device.release()
+}
+
+fn Maker.owns(maker: Maker, owner: u64) fails { Error } { if owner != maker.owner { fail foreign() } }
+
+fn Maker.takes(maker: Maker, samples: u32) needs { Making } fails { Error } {
+    if !Foundry.draws_samples(maker.device.borrow(), samples.to_u64()) { fail Error { text: "this graphics chip does not draw $samples samples a pixel" } }
+}
+
+pub fn Maker.library(maker: Maker, source: str, still: bool = false) -> Library needs { Making } fails { Error } {
+    let options = Foundry.new_descriptor(Foundry.compile_options_class())
+    defer options.release()
+    Foundry.set_math_mode(options.borrow(), RELAXED)
+    if still { Foundry.set_invariance(options.borrow(), true) }
+    let msl = string(source)
+    defer msl.release()
+    aion.objc.pooled() {
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Foundry.new_library(maker.device.borrow(), msl.borrow(), options.borrow(), mut error) else {
+            fail Error { text: "MSL rejected: ${reason(error)}" }
+        }
+        Library { raw, owner: maker.owner }
+    }
+}
+
+pub fn Maker.render_pipeline(maker: Maker, recipe: Recipe) -> RenderPipeline needs { Making } fails { Error } {
+    maker.takes(recipe.samples)?
+    if !recipe.format.is_target() { fail not_a_target(recipe.format) }
+    let target = Target {
+        format: .Some(recipe.format)
+        width: 0
+        height: 0
+        samples: recipe.samples
+        depth: if recipe.depth is .Some(_) { .Some(.Depth32Float) } else { .None }
+    }
+    let vertices = if recipe.vertices is .Some(other) { other } else { recipe.library }
+    maker.plan(vertices, recipe.library, target, recipe.vertex, recipe.fragment, recipe.blend, recipe.depth, recipe.cull_back, recipe.covers, recipe.streams)?
+}
+
+pub fn Maker.cast_pipeline(maker: Maker, recipe: CastRecipe) -> RenderPipeline needs { Making } fails { Error } {
+    if !recipe.format.is_depth() { fail Error { text: "${recipe.format.name()} is a color format, not a relief" } }
+    let target = Target { format: .None, width: 0, height: 0, samples: 1, depth: .Some(recipe.format) }
+    let vertices = if recipe.vertices is .Some(other) { other } else { recipe.library }
+    maker.plan(vertices, recipe.library, target, recipe.vertex, recipe.fragment, .None, .Some(recipe.depth), recipe.cull_back, false, recipe.streams)?
+}
+
+fn Maker.plan(
+    maker: Maker,
+    vertices: Library,
+    fragments: Library,
+    target: Target,
+    vertex: str,
+    fragment: str,
+    blend: Option<Blend>,
+    depth: Option<DepthTest>,
+    cull_back: bool,
+    covers: bool,
+    streams: [Stream],
+) -> RenderPipeline needs { Making } fails { Error } {
+    maker.owns(vertices.owner)?
+    maker.owns(fragments.owner)?
+    let descriptor = Foundry.new_descriptor(Foundry.render_pipeline_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    let first = function(vertices.raw.borrow(), vertex)?
+    defer first.release()
+    Foundry.set_vertex_function(d, first.borrow())
+    if fragment != "" {
+        let last = function(fragments.raw.borrow(), fragment)?
+        defer last.release()
+        Foundry.set_fragment_function(d, last.borrow())
+    }
+    Foundry.set_raster_samples(d, target.samples.to_u64())
+    if covers { Foundry.set_coverage(d, true) }
+    let depth_state = maker.depth_state(depth)?
+    errdefer depth_state.release()
+    aion.objc.pooled() {
+        if target.format is .Some(format) {
+            let color = Foundry.attachment_at(Foundry.colors(d), 0)
+            Foundry.set_color_format(color, format.native())
+            if covers { Foundry.set_write_mask(color, NO_CHANNEL) }
+            if blend is .Some(kind) {
+                Foundry.set_blending(color, true)
+                Foundry.set_source_rgb(color, match kind { .Normal => SOURCE_ALPHA, .Premultiplied => ONE })
+                Foundry.set_dest_rgb(color, ONE_MINUS_SOURCE_ALPHA)
+                Foundry.set_source_alpha(color, ONE)
+                Foundry.set_dest_alpha(color, ONE_MINUS_SOURCE_ALPHA)
+            }
+        }
+        if target.depth is .Some(format) { Foundry.set_depth_format(d, format.native()) }
+        let reflection: Option<aion.objc.Ref<Reflection>> = .None
+        let error: Option<aion.objc.Ref<NSError>> = .None
+        let .Some(raw) = Foundry.new_render_pipeline(maker.device.borrow(), d, REFLECT, mut reflection, mut error) else {
+            fail Error { text: "pipeline $vertex/$fragment rejected: ${reason(error)}" }
+        }
+        errdefer raw.release()
+        let .Some(seen) = reflection else { fail Error { text: "Metal returned no pipeline reflection" } }
+        RenderPipeline {
+            raw
+            depth_state
+            owner: maker.owner
+            target
+            cull_back
+            vertex: Stage.reflect(Foundry.vertex_bindings(seen), streams, "vertex function $vertex: ")?
+            fragment: if fragment == "" { Stage {} } else { Stage.reflect(Foundry.fragment_bindings(seen), [], "fragment function $fragment: ")? }
+        }
+    }
+}
+
+fn Maker.depth_state(maker: Maker, rule: Option<DepthTest>) -> aion.objc.Retained<MTLDepthStencilState> needs { Making } fails { Error } {
+    let descriptor = Foundry.new_descriptor(Foundry.depth_class())
+    defer descriptor.release()
+    let d = descriptor.borrow()
+    if rule is .Some(depth) {
+        Foundry.set_compare(d, match depth { .Ignore | .Replace => ALWAYS, .Less => LESS, .LessEqual => LESS_EQUAL, .GreaterEqual => GREATER_EQUAL, .Equal => EQUAL })
+        Foundry.set_depth_write(d, depth != DepthTest.Ignore && depth != DepthTest.Equal)
+    }
+    let .Some(state) = Foundry.new_depth_state(maker.device.borrow(), d) else {
+        fail Error { text: "Metal refused a depth state" }
+    }
+    state
+}
