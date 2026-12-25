@@ -375,6 +375,23 @@ These effects have a part in the graphics time:
 
 What is off costs no time and no memory.
 
+The words of a [style](#style) cost this much, each alone, on the Radeon. The town is seen from above with 110 lamps, and the plain look takes 0.80 ms there. A word at its neutral value costs nothing.
+
+| Word | Graphics time |
+| --- | --- |
+| `shade` at full opacity | 0.013 ms less. Two painted tones take the place of the light of the sky |
+| `shade` and `sunlight`, both at full opacity | 0.032 ms less |
+| `sunlight` | 0.015 ms |
+| `edge` | 0.016 ms |
+| `soft` | 0.008 ms, and 0.017 ms with `steps` |
+| `wrap` | 0.022 ms. More of each round thing asks for its shadow |
+| `rim` | 0.012 ms |
+| `lift` | 0.008 ms |
+| `fog_from`, `fog_low`, `fog_high` | 0.006 ms |
+| `darks`, `middles`, `brights`, `corners` | 0.005 ms together |
+
+0.006 ms of each of the first eight rows is the price of the first word, and the next ones do not pay it again. The painted afternoon above takes 0.014 ms less than the plain look, and a grey one with an `edge`, a hard `soft`, thick fog and a tint 0.025 ms less. The full paint, which draws for a moment after a change, takes 0.065 ms more than the plain look.
+
 ## How right it is
 
 `Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
