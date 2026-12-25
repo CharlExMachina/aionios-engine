@@ -8,13 +8,13 @@ Run `aionios build --web` in the project. It prints the folder of a static site.
 
 Serve the folder over HTTP or HTTPS, with `player.mjs` served as JavaScript. Every address in the page is relative, and the page contacts nothing but its own folder. Its icon is part of the page, so no browser looks for one at the root of the server. The page needs none of the headers that isolate it from other origins, such as `Cross-Origin-Opener-Policy`. Chromium starts a new process for a page with that header, which costs 10 ms before the first picture.
 
-Let the host send `game.wasm` packed with Brotli, which takes a quarter off what gzip leaves. The packager writes the file plain. Run `brotli -q 11 game.wasm` once and set the host to send the `game.wasm.br` beside it, with `Content-Encoding: br` and still as `application/wasm`. In Caddy that is `file_server { precompressed br gzip }`, and in nginx with its Brotli module `brotli_static on;`. A host that packs each time at a middle level, as many do without being asked, gives away half of the gain:
+Web hosts pack `game.wasm` as they send it. One that takes a file packed ahead, with `precompressed br gzip` in Caddy or `brotli_static on;` in nginx, sends the output of `brotli -q 11 game.wasm`, which is smaller still:
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,266 | 411 | 347 | 300 |
-| A game on `aion.world` with only a floor | 1,223 | 407 | 350 | 303 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 731 | 255 | 227 | 198 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,393 | 469 | 396 | 345 |
+| A game on `aion.world` with only a floor | 1,162 | 391 | 337 | 291 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 802 | 301 | 269 | 236 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
 
