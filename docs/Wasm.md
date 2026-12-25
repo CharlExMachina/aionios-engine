@@ -10,7 +10,7 @@ A browser cannot start a Wasm module, and Wasm cannot reach the page, without a 
 | --- | --- |
 | `aion_names(at, count)` | Hands over the list of property and method names, once, so a call sends a number instead of text. |
 | `aion_text(at, count)` | A string made from UTF-8 bytes. |
-| `aion_bytes(at, count, stride)` | A view of module memory. It copies nothing. It is good until the memory grows, so a list of views gets its room before the first one is made. |
+| `aion_bytes(at, count, stride)` | A view of module memory. It copies nothing. It is good until the memory grows, so a list of views gets its room before the first one is made. It also ends with the memory it shows. Blood gives a local's memory back after its last use, so a function takes the bytes that it lends as a parameter. |
 | `aion_call(on, name, at, count)` | Calls `on[name](...args)`. Every argument is one 16-byte record: a number, a value or a name. |
 | `aion_number(id)` | A value as a number. |
 | `aion_read(id, at, room)` | Copies a string or a buffer into the module and returns its whole length. |
