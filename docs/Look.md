@@ -209,6 +209,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 A pass with `keep` costs nothing in a frame that draws nothing in it. The game knows best when its picture is still right, so it draws the pass when one of its inputs changed and leaves it out otherwise.
 
 - Draw all of the pass, not only the part that changed. It starts from `clear`.
+- Until something draws in it, the picture is one pixel of `clear`.
 - To empty the picture, draw nothing in it: `.Loose { first: 0, count: 0 }`.
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
@@ -228,7 +229,7 @@ out.draw_in(tile, CASTER, [light], .Many { mesh: FERN, places })
 | --- | --- |
 | `Whole` | Clear. The draws have no tile. This is what a pass does without a word |
 | `Tiles` | Clear, so a frame draws all the tiles that it reads |
-| `Kept` | As the last frame left it, so a frame draws only the tiles that changed |
+| `Kept` | As the last frame left it, and `clear` where nothing was drawn yet. A frame draws only the tiles that changed |
 
 The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile. In a `Relief` a paint whose `fill` is `Wipe` does that and writes its own depth over whatever is there. In a picture of colours any paint without `blend` does. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
 
