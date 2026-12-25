@@ -1,0 +1,145 @@
+namespace aion.player.audio
+
+const LATE: u64 = RATE / 10
+const GONE: u64 = RATE / 2
+const ALIKE: u64 = 8
+const PARTS: u64 = 1_024
+
+@derive(Eq, Show, bind.Pack)
+pub struct Cued {
+    pub order: aion.scene.Order
+    pub from: u64 = 0
+}
+
+pub struct Score {
+    pub anew: bool = false
+    pub orders: Vec<Cued> = []
+}
+
+struct Fresh {
+    at: u64
+    order: aion.scene.Order
+}
+
+pub struct Pending {
+    priv parts: Vec<Part>
+    priv bands: [Band; 16]
+    priv tune: Option<aion.scene.Order>
+    priv fresh: Vec<Fresh>
+    priv now: u64
+    priv heard: u64
+    priv since: u64
+    priv listens: bool
+}
+
+pub fn time(tick: u64, hz: u32) -> u64 { tick * RATE / hz.to_u64() }
+
+fn Fresh.cued(f: Fresh, now: u64) -> Cued {
+    let late = now.saturating_sub(f.at)
+    if late <= LATE { return Cued { order: f.order.clone() } }
+    match f.order {
+        .Play { pitch, .. } => Cued { order: f.order.clone(), from: (late.to_f64() * aion.scene.within(pitch, aion.scene.PITCHES)).to_u64() },
+        .Turn { on, dial, to, ms } => Cued { order: .Turn { on, dial, to, ms: ms.saturating_sub(late * 1_000 / RATE) } },
+        .Stop { on, ms } => Cued { order: .Stop { on, ms: ms.saturating_sub(late * 1_000 / RATE) } },
+        _ => Cued { order: f.order.clone() },
+    }
+}
+
+pub fn Pending.new() -> Pending {
+    Pending { parts: [], bands: [Band {}; 16], tune: .None, fresh: [], now: 0, heard: 0, since: 0, listens: false }
+}
+
+pub fn Pending.leave(mut p: Pending) {
+    p.parts.clear()
+    p.bands = [Band {}; 16]
+    p.fresh.clear()
+    p.now = 0
+    p.since = 0
+}
+
+pub fn Pending.lose(mut p: Pending) {
+    p.fresh.clear()
+    p.heard = 0
+    p.listens = false
+}
+
+pub fn Pending.add(mut p: Pending, at: u64, move orders: Vec<aion.scene.Order>) {
+    p.pass(at)
+    for order in move orders {
+        p.note(order)
+        if p.listens { p.fresh.push(Fresh { at, order }) }
+    }
+}
+
+pub fn Pending.hand(mut p: Pending, heard: u64) -> Score {
+    if heard != p.heard {
+        p.heard = heard
+        p.since = p.now
+        if !std.mem.replace(mut p.listens, true) { return Score { orders: p.whole() } }
+    }
+    let quiet = p.now - p.since
+    if p.listens && quiet > GONE {
+        p.lose()
+        p.heard = heard
+        return Score { anew: true }
+    }
+    if quiet > LATE { return Score {} }
+    Score { orders: [fresh.cued(p.now) for fresh in std.mem.take(mut p.fresh)] }
+}
+
+fn Pending.pass(mut p: Pending, at: u64) {
+    let time = at.saturating_sub(p.now)
+    p.now = at
+    p.since = std.num.min(p.since, at)
+    if time == 0 { return }
+    let paces: [f64; 16] = [0.0; 16]
+    for g in 0..aion.scene.GROUPS { paces[g] = p.bands[g].pass(time) }
+    for part in mut p.parts { part.pass(time, paces[part.group]) }
+    p.parts.retain() { part => !part.is_over() }
+}
+
+fn Pending.note(mut p: Pending, order: aion.scene.Order) {
+    match order {
+        .Play { voice, noise, group, volume, pitch, loops } => {
+            p.make_room(noise)
+            p.parts.push(Part {
+                voice
+                noise: noise.clone()
+                group: group.to_u64() % aion.scene.GROUPS
+                loops
+                volume: Slide.of(aion.scene.within(volume, aion.scene.VOLUMES))
+                pitch: Slide.of(aion.scene.within(pitch, aion.scene.PITCHES))
+            })
+        }
+        .Turn { on: .Voice { id }, dial, to, ms } => for part in mut p.parts { if part.voice == id { part.turn(dial, to, ms) } },
+        .Turn { on: .Group { id }, dial, to, ms } => p.bands[id.to_u64() % aion.scene.GROUPS].turn(dial, to, ms),
+        .Hold { on: .Voice { id }, held } => for part in mut p.parts { if part.voice == id { part.held = held } },
+        .Hold { on: .Group { id }, held } => p.bands[id.to_u64() % aion.scene.GROUPS].held = held,
+        .Stop { on, ms } => {
+            for part in mut p.parts { if part.answers(on) { part.stop(ms) } }
+            p.parts.retain() { part => !part.is_over() }
+        }
+        .Rest { group, rests } => p.bands[group.to_u64() % aion.scene.GROUPS].rests = .Some(rests),
+        .Tune { .. } => p.tune = .Some(order.clone()),
+    }
+}
+
+fn Pending.make_room(mut p: Pending, noise: aion.scene.Noise) {
+    let (alike, oldest): (u64, Option<u64>) = (0, .None)
+    for i in 0..p.parts.len() {
+        if p.parts[i].loops || p.parts[i].noise != noise { continue }
+        alike += 1
+        if oldest.is_none() { oldest = .Some(i) }
+    }
+    if alike >= ALIKE && oldest is .Some(i) { let _ = try p.parts.remove(i) }
+    if p.parts.len() < PARTS { return }
+    let _ = try p.parts.remove(p.parts.find_index({ part => !part.loops }) ?? 0)
+}
+
+fn Pending.whole(p: Pending) -> Vec<Cued> {
+    let out: Vec<Cued> = []
+    if p.tune is .Some(order) { out.push(Cued { order: order.clone() }) }
+    for g in 0..aion.scene.GROUPS { p.bands[g].tell(g.to_u8(), mut out) }
+    for part in p.parts { part.tell(mut out) }
+    out
+}
