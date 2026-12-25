@@ -135,7 +135,7 @@ Each number is a slider with its range and unit, each `bool` a switch, each enum
 
 ## Input
 
-The first window from the top takes the input of its player: the arrows, Tab, Enter, Space and Escape, or the stick, the cross and the buttons of a controller. The focus goes to the next control in the direction pressed. Without a window only the pointer reaches controls, and keys and controllers belong to the game.
+The first window from the top takes the input of its player: the arrows, Tab, Enter, Space and Escape, or the stick, the cross and the buttons of a controller. The focus goes to the next control in the direction pressed. On a slider and a choice Left and Right change the value, and on a toggle Left is off and Right is on. Without a window only the pointer reaches controls, and keys and controllers belong to the game.
 
 - **A control is known by its action.** Its words, its place and its order may change in every picture, the focus and a press stay with it. Two controls with one action in one window are a mistake, and `ui.twins()` names them.
 - **A press meets the screen the player saw.** It is matched by its time with the last picture shown, not with one that is still being made.

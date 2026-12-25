@@ -14,7 +14,7 @@
 - **On** asks for synchronized delivery. Metal takes the drawable from a display link. Wayland paces Mailbox by the compositor's frame callback, and FIFO the same way where Mailbox is missing. A missed refresh never adds an extra render.
 - **Browser managed** preserves the requested setting and reports the browser's control of presentation.
 
-[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings.adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
+[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings.adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. The files `quality`, `edges`, `loudness` and `keys` beside it hold the other choices of [the settings window](Ui.md#settings). Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
 
 ## Timing
 
