@@ -1,8 +1,8 @@
 # Interactive sessions
 
-`aion.session` is the one host between a player's devices and the sealed commands a tick consumes. It works for any `aion.core.Game`. The game supplies its facts. The engine supplies the tick clock, the input path and its overflow rule, scripted playback, paused-edit previews, the replay digest chain, the recording, pauses, focus loss and device-loss recovery.
+`aion.session` is the one host between a player's devices and the sealed commands a tick consumes. It works for any `aion.core.Game`. The game supplies its facts. The engine supplies the tick clock, the input path and its overflow rule, scripted playback, paused-edit previews, pauses, focus loss and device-loss recovery. It keeps no recording, because a finished game reads none. [A host that wants one](#recording) takes it from the hooks.
 
-The package holds no capability, so it can read no clock, thread or platform state. Every time is a host-supplied microsecond value, and host time only decides which tick a command joins. The simulation sees sealed commands only. No call traps on input, timing or recovery order: every refusal is a `Refused` or `aion.core.Error` value.
+The package holds no capability, so it can read no clock, thread or platform state. Every time is a host-supplied microsecond value, and host time only decides which tick a command joins. The simulation sees sealed commands only. No call traps on input, timing or recovery order: every refusal is a `Refused` value.
 
 ## What the game supplies
 
@@ -14,7 +14,7 @@ Implement `Controls<S, C, E>` for the game type, with the state, command and eve
 | `rest(game, state, live, mut commands)` | Append the commands that end every control held after `live`: a held button, steering, a charge. `state` is what the player sees: the committed state with every pending command previewed when the game previews, the committed state otherwise. `live` are the live commands pending since the last rest; a game without a preview reads them to know what `state` does not show yet. Append nothing when nothing is held. |
 | `preview(game, mut state, command, mut events)` | Optional. Applies one pending command to a disposable copy without advancing time, so a paused edit shows at once. The default shows nothing. |
 
-`rest` is the only game fact the overflow rule, pauses, focus loss and device loss need. State, command and event own their data and derive `bind.Pack`, as [replay](Replay.md) requires. A session also needs a `Hooks<S, E>` type, which may do nothing.
+`rest` is the only game fact the overflow rule, pauses, focus loss and device loss need. State, command and event own their data. They derive `bind.Pack` when a tick is [recorded](#recording), as [replay](Replay.md) requires. A session also needs a `Hooks<S, C, E>` type, which may do nothing.
 
 ## Input
 
@@ -38,7 +38,7 @@ A push stamped after `now_us` is clamped to it; a stamp behind its source's prev
 
 ## Hooks
 
-`Hooks<S, E>` belong to the session (`Session.new(scene, initial, now_us, config, input, hooks)`, read through `hooks()`, changed inside `with_hooks() { mut hooks => ... }`). `committed(mut hooks, tick, state, events, last)` observes each committed tick, once, in order, on every call that commits. `last` is true for the final tick of the call, so presentation can deform only the final pose while still stepping every tick.
+`Hooks<S, C, E>` belong to the session (`Session.new(scene, initial, now_us, config, input, hooks)`, read through `hooks()`, changed inside `with_hooks() { mut hooks => ... }`). `committed(mut hooks, tick, commands, state, events, last)` observes each committed tick, once, in order, on every call that commits. `commands` are all that the tick took, rest and script commands included. `last` is true for the final tick of the call, so presentation can deform only the final pose while still stepping every tick.
 
 ## Lifecycle
 
@@ -78,7 +78,6 @@ A game whose pictures take longer than `max_step_us` plays slowly and does not s
 | `lost(epoch, at_us)` | Device or context loss. See below. |
 | `shown()`, `shown_events()` | What to draw, and its events: the frozen committed tick with no events from a loss until the next accepted command or commit, the committed tick and its events when nothing is pending, otherwise the preview and the events of the latest previewed command. |
 | `events()` | Events of every tick the latest successful `advance`, `step`, `set_rate`, `pause`, `interrupt` or `lost` committed, tagged with their tick; empty when that call committed nothing. Refused calls, and `pause`, `lost` and `set_rate` outside Running, leave them. A call that faults keeps the events of the ticks it committed before the fault, or, when it committed none, the previous call's events. |
-| `digest()`, `tape()`, `truncated()`, `recording()` | The live digest chain, the committed commands as an `aion.core.Tape`, whether `record_limit` was passed, and a view of the sealed `aion.core.Recording` with checkpoints. |
 | `counters()` | Samples, clamps, late samples, overflows, discarded samples, rest batches, stalls, queue and pending peaks. Never digested. |
 
 ## The overflow rule
@@ -104,17 +103,28 @@ A pause commits the ticks completed by its stamp, ends the timed epoch at the st
 
 ## Device loss
 
-`lost(epoch, at_us)` refuses a stale epoch as `OldEpoch` and an exhausted gate as `Suspended`, changing nothing. Otherwise a running session first commits the ticks completed by `at_us`. Then the gate seals the tick, and when the loss interrupts live play the timed epoch ends and the rest is appended when owed. `Loss` reports the ticket, the rest commands appended (the last `rested` entries of `pending()`) and the sealing `Progress`. The host redraws `shown()`, calls `frame_ready(epoch, tick)` and then `resume(epoch, now_us)`. Repeated losses within 30 s move to the reduced path, then to inspect only, where the digest and recording stay readable.
+`lost(epoch, at_us)` refuses a stale epoch as `OldEpoch` and an exhausted gate as `Suspended`, changing nothing. Otherwise a running session first commits the ticks completed by `at_us`. Then the gate seals the tick, and when the loss interrupts live play the timed epoch ends and the rest is appended when owed. `Loss` reports the ticket, the rest commands appended (the last `rested` entries of `pending()`) and the sealing `Progress`. The host redraws `shown()`, calls `frame_ready(epoch, tick)` and then `resume(epoch, now_us)`. Repeated losses within 30 s move to the reduced path, then to inspect only, where the state and the hooks stay readable.
 
 ## Faults
 
-A commit steps a copy of the committed state and observes it in the digest chain before publishing anything. When the game's step fails with `aion.core.Halt`, nothing of that tick is published: tick, state, digest, tape and recording stay at the last good tick, `events()` keeps what the table above says, the tick's script commands are dropped, its live commands stay in `pending()`, the hooks do not observe it, and the session is Faulted. Every mutating call then returns `Refused.Fault` with the reason, including `with_hooks` and `with_mapper`, and `start_clock`, `unpause`, `resume`, `frame_ready` and `exhausted` return false. Ticks committed earlier in the same call stay committed and were observed. The copy costs one state clone per tick.
+A commit steps a copy of the committed state before publishing anything. When the game's step fails with `aion.core.Halt`, nothing of that tick is published: tick and state stay at the last good tick, and so does a recording in the hooks, `events()` keeps what the table above says, the tick's script commands are dropped, its live commands stay in `pending()`, the hooks do not observe it, and the session is Faulted. Every mutating call then returns `Refused.Fault` with the reason, including `with_hooks` and `with_mapper`, and `start_clock`, `unpause`, `resume`, `frame_ready` and `exhausted` return false. Ticks committed earlier in the same call stay committed and were observed. The copy costs one state clone per tick.
 
 ## Recording
 
-A recording stores the commands each tick committed, rest and script commands included, and no host decision. Replaying it never consults the overflow rule, the clock or the mapper; a `Played` session over its tape steps the same digests. Committed commands sit in one flat list and the pending buffer is reused, so one large tick does not make later ticks expensive, and a session whose lists have grown touches the heap only when its recording grows. Past `record_limit` commands the session keeps playing and `recording()` returns `Truncated`; `tape()` keeps the prefix that fit and is never presented with a later live digest. A `record_limit` of 0 keeps no recording at all, not even the digest of a tick without commands.
+A session packs nothing and hashes nothing, so a finished game pays for no recording, in a window and in the page alike. A host that wants one keeps an `aion.core.Recorder<S, C>` in its hooks. [The development player](Player.md#production-and-development) does, in [run.blood](../pkg/player/run.blood) and [kept.blood](../pkg/player/kept.blood).
 
-`begin_recording()` starts a new history at the committed state, absolute tick and digest. Use it after a full buffer. A new history preserves the chain and leaves sealed recordings independent. Saving runs no gameplay steps. Call `recording.verify(scene)` with a scene of the same identity to check the sealed recording, including every event.
+| Call | Use |
+| --- | --- |
+| `Recorder.new(identity, initial, limit, save_every)` | Open it at tick 0, with the identity of the scene and the state that the session starts from. It keeps up to `limit` commands and a checkpoint every `save_every` ticks. |
+| `observe(commands, state, events)` | Take one committed tick, called once in each `committed`. Commands are `std.Copy` here. |
+| `digest()` | The live digest chain. |
+| `lost_at()` | The tick that went past `limit`, if one did. |
+| `recording()` | A view of the sealed `aion.core.Recording` with its checkpoints. |
+| `afresh()` | Another recorder whose history starts at the last observed state, absolute tick and digest. |
+
+A recording stores the commands each tick committed, rest and script commands included, and no host decision. Replaying it never consults the overflow rule, the clock or the mapper; a `Played` session over its tape steps the same digests. Committed commands sit in one flat list and the pending buffer is reused, so one large tick does not make later ticks expensive, and a session whose lists have grown touches the heap only when a recording in its hooks grows. Past `limit` commands the digest chain goes on and `recording()` returns `Truncated`. A `limit` of 0 keeps no recording at all, not even the digest of a tick without commands.
+
+Use `afresh()` after a full buffer. A new history preserves the chain and leaves sealed recordings independent. Saving runs no gameplay steps. Call `recording.verify(scene)` with a scene of the same identity to check the sealed recording, including every event.
 
 ## Determinism
 
