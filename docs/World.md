@@ -333,7 +333,7 @@ These effects have a part in the graphics time:
 
 What is off costs no time and no memory.
 
-A form with holes costs more than one without, on Apple's chips above all. On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.95 ms with whole cards and in 1.24 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.24 ms and in 2.50 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood 0.12 ms more with whole cards and 0.75 ms more with holes.
+A form with holes costs more than one without, on Apple's chips above all. On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.95 ms with whole cards and in 1.24 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.24 ms and in 2.50 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.29 ms and 0.32 ms, a hedge that fills half the screen in 0.38 ms and 0.47 ms, and the wood in 0.70 ms and 0.69 ms.
 
 ## How right it is
 
