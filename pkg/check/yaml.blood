@@ -8,7 +8,7 @@ pub struct Yaml {
 }
 
 @derive(Copy, Eq)
-priv enum Awaits { Nothing, Script, Shell }
+priv enum Awaits { Nothing, Script, Shell, Action, Using }
 
 priv struct Row {
     at: u64
@@ -99,18 +99,12 @@ priv fn block_header(text: [u8], from: u64, last: u64, line: u32) -> Option<Head
         lo = skip_space(text, lo + 1, word)
     }
     let hi = space_before(text, lo, word)
-    loop {
-        let k = hi
-        while k > lo && !is(text[k - 1], SPACE) { k -= 1 }
-        if k == hi || !is_property(text[k]) { break }
-        hi = space_before(text, lo, k)
-    }
     if lo == hi { return .Some(Header { key: Span { lo, hi: lo, line }, indent }) }
     if text[hi - 1] != ':' { return .None }
     .Some(Header { key: unquoted(text, lo, space_before(text, lo, hi - 1), line), indent: lo - from })
 }
 
-priv fn is_property(c: u8) -> bool { c == '&' || c == '!' }
+priv fn is_indirect(c: u8) -> bool { c == '&' || c == '!' || c == '*' }
 
 priv fn names_key(raw: [u8], name: str) -> bool {
     raw.eq(name) || raw.find_byte_opt('\\') is .Some(_) && unescaped(raw).eq(name)
@@ -150,8 +144,44 @@ priv fn Yaml.meet(mut y: Yaml, text: [u8], from: u64, line: u32) {
     let code = if quoted { unescape_scalar(text, from) } else { std.bytes.Bytes.new() }
     if !quoted { code.push_bytes(text[from..if y.flow > 0 { flow_end(text, from) } else { line_end(text, from) }]) }
     if awaits is .Script { return y.run(code.view_of(), line) }
-    let name = spelled(code.view_of(), 0)
-    if !among(SHELLS, base_name(name.view_of())) { y.faults.push(Fault { flaw: .Language, line }) }
+    let first = spelled(code.view_of(), 0)
+    let word = first.view_of()
+    let flaw: Option<Flaw> = match awaits {
+        .Shell => if among(SHELLS, base_name(word)) { .None } else { .Some(.Language) },
+        .Action => if is_known_action(word) { .None } else { .Some(.Action) },
+        .Using => if word.eq(COMPOSITE) { .None } else { .Some(.Using) },
+        .Nothing | .Script => .None,
+    }
+    if flaw is .Some(f) { y.faults.push(Fault { flaw: f, line }) }
+}
+
+priv fn is_known_action(word: [u8]) -> bool {
+    word.starts_with(OWN_ACTIONS) || among(ACTIONS, word[..std.bytes.find_byte(word, 0, word.len(), '@')])
+}
+
+priv fn awaited(name: [u8]) -> Awaits {
+    if names_key(name, "run") { return .Script }
+    if names_key(name, "shell") { return .Shell }
+    if names_key(name, "uses") { return .Action }
+    if names_key(name, "using") { .Using } else { .Nothing }
+}
+
+priv fn column(text: [u8], from: u64) -> u64 {
+    let k = from
+    while k > 0 && text[k - 1] != '\n' { k -= 1 }
+    from - k
+}
+
+priv fn ends_by_itself(y: Yaml, text: [u8], job: u64) -> bool {
+    let wide = column(text, y.keys[job].lo)
+    let from = job
+    while from > 0 && column(text, y.keys[from - 1].lo) >= wide { from -= 1 }
+    for k in from..y.keys.len() {
+        let key = y.keys[k]
+        if k > job && column(text, key.lo) < wide { return false }
+        if column(text, key.lo) == wide && names_key(text[key.lo..key.hi], JOB_LIMIT) { return true }
+    }
+    false
 }
 
 priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Option<u64>) -> Row {
@@ -169,7 +199,8 @@ priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Optio
             row.at = line_end(text, i)
             break
         }
-        if fresh && is_property(c) {
+        if fresh && is_indirect(c) {
+            y.faults.push(Fault { flaw: .Indirect, line: row.line })
             while row.at < text.len() && !is(text[row.at], SPACE) { row.at += 1 }
             row.last = row.at
             continue
@@ -189,14 +220,14 @@ priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Optio
             if row.scalar is .Some(scalar) {
                 let key = unquoted(text, scalar.lo, space_before(text, scalar.lo, i), scalar.line)
                 let name = text[key.lo..key.hi]
-                let script = names_key(name, "run")
-                row.run = if y.flow == 0 && script { .Some(scalar.lo - start) } else { .None }
-                y.awaits = if script { .Script } else if names_key(name, "shell") { .Shell } else { .Nothing }
+                y.awaits = awaited(name)
+                row.run = if y.flow == 0 && y.awaits is .Script { .Some(scalar.lo - start) } else { .None }
                 y.keys.push(key)
                 row.scalar = .None
             }
             fresh = true
         } else if gap && fresh && (c == '-' || c == '?') {
+            if c == '?' { y.faults.push(Fault { flaw: .Indirect, line: row.line }) }
             fresh = true
         } else if fresh && (c == '[' || c == '{') {
             y.flow += 1

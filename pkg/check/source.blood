@@ -73,23 +73,44 @@ priv fn is_library_name(symbol: [u8], names: [str]) -> bool {
     n > 1 && (symbol[n - 1] == 'f' || symbol[n - 1] == 'l') && among(names, symbol[..n - 1])
 }
 
-priv fn judge_symbol(symbol: [u8], line: u32, repo: Repo, mut facts: Facts) {
-    if is_library_name(symbol, TRANSCENDENTALS) { facts.hit(.Math, line) }
-    if repo is .Engine && among(WAIT_SYMBOLS, symbol) { facts.hit(.Wait, line) }
-    for prefix in BANNED_SYMBOLS {
-        if symbol.starts_with(prefix) { facts.hit(.Dependency, line) }
+priv fn owns_memory(world: World, s: Source, symbol: [u8], called: bool) -> bool {
+    for (place, name) in MEMORY_OWNERS {
+        if symbol.eq(name) && in_engine(world, s.path, [place.clone()]) { return true }
     }
-    if MAPPING_SYMBOLS.any({ prefix => symbol.starts_with(prefix) }) { facts.hit(.Foreign, line) }
+    !called && symbol.eq("free") && in_engine(world, s.path, FREE_AS_ADDRESS)
+}
+
+priv fn covers(symbol: [u8], prefix: str) -> bool {
+    let n = symbol.len()
+    symbol.starts_with(prefix) || n > 0 && symbol[n - 1] == '*' && prefix.starts_with(owned(symbol[..n - 1]))
+}
+
+priv fn judge_symbol(world: World, s: Source, symbol: [u8], line: u32, called: bool, mut facts: Facts) {
+    if is_library_name(symbol, TRANSCENDENTALS) { facts.hit(.PlatformMaths, line) }
+    if world.repo is .Engine && among(WAIT_SYMBOLS, symbol) { facts.hit(.Waits, line) }
+    let lower = std.text.ascii_lower_str(owned(symbol))
+    if BANNED_SYMBOLS.any({ prefix => covers(lower, prefix) }) { facts.hit(.Wrapper, line) }
+    if MAPPING_SYMBOLS.any({ prefix => covers(symbol, prefix) }) { facts.hit(.Mapping, line) }
+    if MEMORY_SYMBOLS.any({ name => symbol.eq(name) }) && !owns_memory(world, s, symbol, called) { facts.hit(.Memory, line) }
+}
+
+priv fn hands_address(c: Code, from: u64) -> bool {
+    let k = from
+    while k < c.len() && !c.punct(k, ';') {
+        if c.ident(k, "CFn") { return true }
+        k += 1
+    }
+    false
 }
 
 priv fn is_plain(symbol: [u8]) -> bool { symbol.find_byte_opt('\\') is .None && symbol.find_byte_opt('\n') is .None }
 
-priv fn foreign_symbols(world: World, t: Tree, open: u64, mut facts: Facts) {
+priv fn foreign_symbols(world: World, s: Source, t: Tree, open: u64, mut facts: Facts) {
     for k in open..t.close(open) {
         let named = t.code.punct(k, '=') || t.code.punct(k, '(') && t.code.ident(k - 1, "c_symbol") && is_attribute(t.code, k - 1)
         if named && t.code.kind(k + 1, .Text) {
-            if !is_plain(t.code.literal(k + 1)) { facts.hit(.Foreign, t.code.line(k + 1)) }
-            judge_symbol(t.code.literal(k + 1), t.code.line(k + 1), world.repo, mut facts)
+            if !is_plain(t.code.literal(k + 1)) { facts.hit(.Unspelled, t.code.line(k + 1)) }
+            judge_symbol(world, s, t.code.literal(k + 1), t.code.line(k + 1), !hands_address(t.code, k + 2), mut facts)
         }
     }
 }
@@ -177,13 +198,15 @@ priv fn judge_word(world: World, s: Source, t: Tree, k: u64, mut facts: Facts) {
     let c = t.code
     let name = c.spelling(k)
     let line = c.line(k)
-    if is_unsafe(c, k) || !s.boundary && is_foreign(c, k) || !s.vulkan && calls_vulkan(world, c, k) { facts.hit(.Foreign, line) }
-    if name.eq("extern") && c.ident(k + 1, "service") && t.opened(k + 2) is .Some(open) { foreign_symbols(world, t, open, mut facts) }
+    if is_unsafe(c, k) { facts.hit(.Unsafe, line) }
+    if !s.boundary && is_foreign(c, k) { facts.hit(.ForeignHere, line) }
+    if !s.vulkan && calls_vulkan(world, c, k) { facts.hit(.RawVulkan, line) }
+    if name.eq("extern") && c.ident(k + 1, "service") && t.opened(k + 2) is .Some(open) { foreign_symbols(world, s, t, open, mut facts) }
     if world.bans_tests && opens_test(c, k) { facts.hit(.Test, line) }
-    if s.gameplay && (among(FLOAT_WORDS, name) || name.eq("Clock") && ends_path(c, k)) && !s.in_test(k) { facts.hit(.Math, line) }
-    if s.game && name.eq("Wasm") && is_member(c, k) { facts.hit(.Dev, line) }
-    if !s.dev && !s.tests && name.eq("layer") && names_dev_layer(t, k) { facts.hit(.Dev, line) }
-    if !s.game && (calls_wait(t, k) || sets_limit(c, k) || s.path == BROWSER_NAMES && among(WAIT_SYMBOLS, name)) { facts.hit(.Wait, line) }
+    if s.gameplay && (among(FLOAT_WORDS, name) || name.eq("Clock") && ends_path(c, k)) && !s.in_test(k) { facts.hit(.Gameplay, line) }
+    if s.game && name.eq("Wasm") && is_member(c, k) { facts.hit(.BrowserTarget, line) }
+    if !s.dev && !s.tests && name.eq("layer") && names_dev_layer(t, k) { facts.hit(.DevLayer, line) }
+    if !s.game && (calls_wait(t, k) || sets_limit(c, k) || s.path == BROWSER_NAMES && among(WAIT_SYMBOLS, name)) { facts.hit(.Waits, line) }
     if c.punct(k + 1, '.') && !is_member(c, k) && !(k > 0 && c.ident(k - 1, "namespace")) {
         for giver in s.givers { note_use(world, giver, c, k, mut facts) }
     }
@@ -196,9 +219,9 @@ priv fn is_remark(c: Code, k: u64) -> bool {
 
 priv fn judge_text(s: Source, c: Code, k: u64, mut facts: Facts) {
     let body = c.literal(k)
-    if is_remark(c, k) { facts.hit(.Comment, c.line(k)) }
-    if runs_checker(c, k) { facts.hit(.Dependency, c.line(k)) }
-    if !s.game && holds(body, TIMED_DATE[0]) && holds(body, TIMED_DATE[1]) { facts.hit(.Wait, c.line(k)) }
+    if is_remark(c, k) { facts.hit(.Remark, c.line(k)) }
+    if runs_checker(c, k) { facts.hit(.BareChecker, c.line(k)) }
+    if !s.game && holds(body, TIMED_DATE[0]) && holds(body, TIMED_DATE[1]) { facts.hit(.Waits, c.line(k)) }
 }
 
 priv fn is_float(number: [u8]) -> bool {
@@ -223,7 +246,7 @@ priv fn judge_vocabulary(s: Source, c: Code, k: u64, mut facts: Facts) {
         for at in found { facts.borrowed.push(Named { text: owned(word), line: at }) }
         return
     }
-    for at in found { facts.hit(.Gravestone, at) }
+    for at in found { facts.hit(.Grave, at) }
 }
 
 priv fn examine_source(world: World, path: str, text: [u8], mut facts: Facts) fails { Unlexed } {
@@ -231,7 +254,7 @@ priv fn examine_source(world: World, path: str, text: [u8], mut facts: Facts) fa
     for line in lexed.comments { facts.hit(.Comment, line) }
     let code = Code { text, tokens: lexed.tokens }
     let partners = pairs(code)
-    let t = Tree { code, pairs: partners }
+    let t = Tree { code, pairs: partners, clocks: world.clocks }
     let name = base_name(path)
     if name.eq(LOCK_FILE) { return examine_lock(world, t, mut facts) }
     let owner = longest(world.packages, path)
@@ -249,9 +272,11 @@ priv fn examine_source(world: World, path: str, text: [u8], mut facts: Facts) fa
     s.regions = test_regions(t)
     if world.bans_tests && path.ends_with(TEST_FILE) { facts.hit(.Test, 0) }
     if name.eq("package.blood") || name.eq("workspace.blood") { examine_manifest(world, s, t, mut facts) }
+    let timed = false
     for k in 0..code.len() {
         match code.tokens[k].kind {
             .Ident => {
+                timed = timed || !s.game && reads_clock(t, k)
                 judge_word(world, s, t, k, mut facts)
                 judge_vocabulary(s, code, k, mut facts)
             },
@@ -261,10 +286,12 @@ priv fn examine_source(world: World, path: str, text: [u8], mut facts: Facts) fa
             },
             .Segment => judge_vocabulary(s, code, k, mut facts),
             .Number => {
-                if s.gameplay && is_float(code.spelling(k)) && !is_compared(code, k) && !s.in_test(k) { facts.hit(.Math, code.line(k)) }
+                if s.gameplay && is_float(code.spelling(k)) && !is_compared(code, k) && !s.in_test(k) { facts.hit(.Gameplay, code.line(k)) }
             },
             .Char | .Punct => (),
         }
     }
-    if !s.game { clock_comparisons(t, mut facts.hits) }
+    if s.game { return }
+    if timed { clock_decisions(t, mut facts.hits) }
+    note_words(t, path, mut facts)
 }
