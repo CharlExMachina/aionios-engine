@@ -172,6 +172,18 @@ The part of one core of an M4 Pro that the mix takes, over three runs of 20,000 
 
 A sound that stands still keeps its filters. One that moves gets new ones and fades over to them, so it costs about three and a half times as much on headphones. The mix takes no memory for either.
 
+The same on a Ryzen 9 7950X with Linux 7.3, alone on the machine, over five runs, with the roll of the world sample as the sound:
+
+| Sounds | Playing | Heard | Part of one core | 999 of 1,000 blocks within |
+| --- | --- | --- | --- | --- |
+| Without a place | 64 | 64 | 0.16 to 0.17 % | 0.01 ms |
+| One, on headphones | 1 | 1 | 0.08 % | 0.01 ms |
+| On headphones, standing | 64 | 64 | 0.92 to 0.93 % | 0.05 ms |
+| On headphones, all moving | 64 | 64 | 3.38 to 3.42 % | 0.15 ms |
+| Through 7.1.4, all moving | 64 | 64 | 2.19 to 2.20 % | 0.10 ms |
+| On headphones, all moving | 256 | 190 | 10.07 to 10.13 % | 0.44 ms |
+| Through 7.1.4, all moving | 256 | 190 | 5.89 to 6.57 % | 0.39 ms |
+
 ### What a room will need
 
 A place does not yet know walls. What a wall takes away and what a room gives back follow with sound that is traced. Its judges are three texts that are sold, and the engine's limits stand on what is free to read of them:
@@ -307,6 +319,8 @@ The same loop on a Ryzen 9 7950X with Linux 7.3 and PipeWire 1.6.12, muted, with
 | From the press to the device, most | 23.4 ms | 25.5 ms | 14.7 ms | 19.9 ms |
 
 The bar is 25 ms at 60 ticks a second, and it stands for a machine that is not overloaded. Beside builds the thread that runs the game waits for a core like every other, and no code for sound cures that. At 60 ticks 1 or 2 of about 600 presses came later than 25 ms there, and up to 6 in another ten minutes with twice as much of the machine busy. What the sound can do there is miss no block, and that is what [the turn of its thread](#the-device) is for.
+
+Places change none of this. Eight players on that machine, each with 64 loops that go around the listener, on headphones, in stereo, 5.1 and 7.1, played 299,922 blocks in 100 quiet seconds and missed none. Beside twelve whole compiler runs at once, which wanted more than five times the 32 threads, players whose loops had a place missed 15 of 741,811 blocks and players whose loops had none missed 16 of 741,987. Beside four compiler runs, with three quarters of the machine busy, neither missed one. When the player changes to other speakers the sound is silent for 3 to 88 ms.
 
 The press counts from the moment when the engine receives it. A keyboard, wireless headphones and the air add their own time.
 
