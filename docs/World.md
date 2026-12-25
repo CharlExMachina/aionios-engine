@@ -309,16 +309,24 @@ A player who takes [TAA](Game.md#taa) gets one sample a pixel. Each picture is d
 
 Two things differ from the talk of 2014. The join comes last, after the shade in corners, the glow, the lens and the tone curve, so a bright point weighs what the eye sees, and no effect spreads a pixel that flickers. And where the nine pixels are nearly alike, most of the colour comes from the new picture, read at the middle of the pixel. That keeps fine patterns sharp while the camera walks, and there is no edge to smooth.
 
-The numbers below say how far a picture of the harbour town at 2560 by 1440 is from the true one, which has 256 samples a pixel. They are [FLIP](https://research.nvidia.com/publication/flip), a measure of what an eye notices when it switches between two pictures: 0 is no difference. The second number of a pair counts only the pixels at edges.
+The numbers below say how far a picture of the harbour town at 2560 by 1440 is from the true one, which has 256 samples a pixel. They are [FLIP](https://research.nvidia.com/publication/flip), a measure of what an eye notices when it switches between two pictures: 0 is no difference. The second number of a pair counts only the pixels at edges. A row with a walk is the mean of 30 moments of it.
 
 | | FXAA | Four samples | TAA |
 | --- | --- | --- | --- |
 | Nothing moves, after 64 pictures | 0.0207, 0.1115 | 0.0111, 0.0383 | 0.0051, 0.0067 |
 | The same in a street | 0.0124, 0.1114 | 0.0095, 0.0465 | 0.0047, 0.0090 |
 | The camera stands, people and birds move | 0.0206, 0.1118 | 0.0111, 0.0383 | 0.0122, 0.0472 |
-| The camera walks | 0.0205, 0.1125 | 0.0111, 0.0390 | 0.0145, 0.0554 |
-| The camera walks in a street | 0.0117, 0.1143 | 0.0089, 0.0508 | 0.0107, 0.0620 |
-| The camera walks at night | 0.0109, 0.0607 | 0.0065, 0.0212 | 0.0084, 0.0298 |
+| The camera walks | 0.0176, 0.0888 | 0.0096, 0.0366 | 0.0123, 0.0511 |
+| The camera walks in a street | 0.0069, 0.0767 | 0.0049, 0.0354 | 0.0066, 0.0605 |
+| The camera walks at night | 0.0079, 0.0433 | 0.0052, 0.0223 | 0.0068, 0.0327 |
+
+[ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) judges half a second of a walk as a film, where flicker counts too. 10 means that nobody sees a difference to the true one:
+
+| | Off | FXAA | Four samples | TAA |
+| --- | --- | --- | --- | --- |
+| The camera walks | 9.45 | 9.44 | 9.71 | 9.61 |
+| The camera walks in a street | 9.72 | 9.73 | 9.87 | 9.77 |
+| The camera walks at night | 9.67 | 9.64 | 9.74 | 9.74 |
 
 So joined pictures are the best choice for a view that stands, and four samples for one that moves. An upright edge that slides by 0.37 of a pixel in each picture keeps half of its contrast up to 0.37 cycles a pixel, and up to 0.63 with four samples.
 
