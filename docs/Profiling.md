@@ -131,12 +131,15 @@ Each adapter should also run a known injected GPU workload, an uninstrumented co
 blood build --release aion.swarm.measure.debug.main -o target/swarm_measure
 yes "" | target/swarm_measure crowd 1000000 120
 yes "" | target/swarm_measure chip 1000000 120
+yes "" | target/swarm_measure chip 1000000 120 27.2
+yes "" | target/swarm_measure chip 1000000 120 27.2 3840 2160
 yes "" | target/swarm_measure single 10000 500
 target/swarm_measure count 1000000
 target/swarm_measure picture crowd 10000 flock.raw
 ```
 
 - `crowd` draws all birds with one `draw_many`, and the cores work out their places. `chip` draws them with one `move_many`, and [the graphics chip](Player.md#models-that-the-chip-moves) works out their places. `single` draws each bird with a `draw_model`. The program prints `begin` after ten pictures, waits for a line, draws the number of pictures you gave, prints one line of JSON and waits for another line. The two waits are there so that a script can read the processor time and the memory of the process at both ends.
+- A fourth value moves the view to the right by as many units. With 27.2 one bird in seven is in view. A fifth and a sixth value set the width and the height of the picture.
 - `wallMs` is the time from picture to picture with at most two on their way. `moveMs` is the time in which the drawing thread waits for the movement, `drawMs` its time in the renderer, and `chipMs` the time from the start to the end of one picture on the graphics chip. Two pictures overlap there, so `chipMs` can be longer than `wallMs`.
 - `count` proves that no model is left out. It draws the crowd in the same way, but puts each model on one sample of a pixel of its own. Then it reads the picture back and prints how many models lit their own pixel and how many other pixels are lit.
 - `picture` writes the first picture as half floats in linear light, four for each pixel.
@@ -153,9 +156,9 @@ Create a [GpuTimer](../pkg/metal/timing.blood) only when profiling. For each dra
 2. Supply `pass` timestamps to every render pass in submission order, then call `resolve` and submit the frame's encoders.
 3. Poll `collect` once per frame. Join results to frames by ID. At the end call `drain`. A failed command buffer, incomplete coverage or invalid counter cannot yield a successful frame budget.
 
-`Gpu.timer` fails with why timing is off (`Off`: no stage-boundary timestamps, a pass count outside 1 to `MAX_PASSES`, or a counter sample buffer Metal refused). Record the reason and keep drawing untimed.
+`Gpu.timer` fails with why timing is off (`Off`: a pass count outside 1 to `MAX_PASSES`, or a counter heap or a fence that Metal refused). Record the reason and keep drawing untimed.
 
-The total spans the first GPU start and last GPU end. `FrameTime.work_ns()` leaves out the time in which no pass ran, such as the wait for an image of the window. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, encode the same passes one at a time and call `Gpu.wait` on each ticket. Keep this second run out of the frame budget. Each in-flight slot owns its own counter sample buffer. Counters are read only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
+The total spans the first GPU start and last GPU end. `FrameTime.work_ns()` leaves out the time in which no pass ran, such as the wait for an image of the window. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, encode the same passes one at a time and call `Gpu.wait` on each ticket. Keep this second run out of the frame budget. Each in-flight slot owns its own counter heap. Counters are read only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
 
 `FrameTime`, `PassTime` and `SpanError` are defined in [aion.present](Present.md#timing). If a query returns a frame without a usable interval, store the name of `FrameTime.span_error` with its submission ID. A `nonEnclosingStart` or `nonEnclosingEnd` means the first or last stamp fell inside the measured work. Individual durations may remain useful. Keep the total null. A pass omitted from the query reports `incomplete`, and invalid counters, periods and unrepresentable durations have separate codes. Track absent submissions (no returned ID) and unavailable timers independently. Missing samples count against coverage.
 
