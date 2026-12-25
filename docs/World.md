@@ -144,7 +144,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
-| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). They [cast shadows](#shadows-of-lamps) when the stock says so | No lamp |
+| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). They [cast shadows](#shadows-of-lamps) when the stock says so, and [have a size](#the-size-of-a-lamp) with one more word | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
@@ -396,6 +396,20 @@ Three things cast no shadow of a lamp:
 - The thing that holds the lamp, if the lamp is in it or within 0.25 metres of it. That is a post, a bracket or a shade up to 24 cm thick, and one up to 1 metre thick when a part of it glows, such as a street lamp in one piece. A figure always casts its shadow, so put its torch or its headlamp in front of the body and not inside.
 - [Glass](#forms).
 
+### The size of a lamp
+
+A lamp is a point until the game gives it a size. The stock says once that lamps may have one, and then they cast shadows too, without `lamp_shadows`. `size` is the radius of the bulb in metres:
+
+```blood
+stock.lamp_sizes = true
+
+world.lamp([-1.5, 2.4, 0.0], [255, 190, 110, 255], 6.0, size: 0.1)
+```
+
+Three things change. A shadow is sharp where a thing touches the ground and softer the farther the thing stands from what it shades, as wide as a bulb of this size makes it. And on smooth things the lamp mirrors as a disc of its size instead of a dot. A wall right beside the lamp gets brighter, as it does beside a real bulb. Farther away the light stays the same. A street lamp has a `size` of about 0.15, a paper lantern 0.25 and a naked bulb 0.04. Make the ball with `glow` that one sees as large as the `size` says, which is a scale of twice that.
+
+For a soft shadow the world keeps up to four coarse copies of the lamp's depth pictures. A cell of a copy holds two depths and how much of the cell the nearer one fills. A point looks once at the coarsest copy, and most points learn there or in the next look that nothing stands between them and the lamp. The others read 16 cells of the copy whose cells fit the softness, once or twice. So a wide shadow costs no more than a narrow one, and it has neither grain nor steps. Close to the thing that casts it, the shadow comes from the fine picture as before. A copy is made again only when something moves near the lamp. A lamp without `size` in the same game looks and costs as with `lamp_shadows` alone.
+
 ## Light through glass
 
 Light passes [glass](#forms) as if it were not there until the game says one word to its stock, before the first `show` and `world`:
@@ -589,7 +603,8 @@ A point of the big picture then reads the mean of its four nearest points, and b
 
 ## Known limits
 
-- The nearest 128 lamps in view shine and the nearest 64 of them [cast shadows](#shadows-of-lamps). A square with more lamps than that is darker far away than it should be, and there light comes through walls. A lamp is a point, so its shadow is as sharp far from the wall as close to it.
+- The nearest 128 lamps in view shine and the nearest 64 of them [cast shadows](#shadows-of-lamps). A square with more lamps than that is darker far away than it should be, and there light comes through walls. Without a [size](#the-size-of-a-lamp) a lamp is a point, so its shadow is as sharp far from the wall as close to it.
+- The shadow of a lamp with a size grows softer up to about 14 degrees seen from the lamp. A thing that stands closer to a large lamp than that throws a shadow that is too sharp. Where the soft shadows of two things at different heights cross, the softness is that of their middle.
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - While the sun turns, the edges of shadows tremble by up to 0.3 of a pixel at 1,080 rows for each tenth of a degree.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.

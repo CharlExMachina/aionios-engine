@@ -44,6 +44,9 @@ pub struct Lamps {
     pub each: [simd<f32, 4>; 256]
 }
 
+@repr(C) @derive(Copy)
+pub struct Shapes { pub each: [simd<f32, 4>; 128] }
+
 @derive(shade.Kit)
 pub struct Room {
     pub art: shade.Texture
@@ -56,17 +59,23 @@ pub struct Room {
     pub moving_far: shade.Texture
     @shade.Kit(only: "BULBS") pub standing_bulbs: shade.Texture
     @shade.Kit(only: "BULBS") pub moving_bulbs: shade.Texture
-    @shade.Kit(only: "STAINED") pub stains: shade.Texture
+    @shade.Kit(only: "TINTS") pub stains: shade.Texture
+    @shade.Kit(only: "SIZES") pub copies: shade.Texture
     pub sharp: shade.Sampler
     pub exact: shade.Sampler
     pub stuff: Stuff
     pub air: Air
     pub lamps: Lamps
+    @shade.Kit(only: "SIZES") pub shapes: Shapes
 }
 
 pub const SHADED: bool = false
 pub const STAINED: bool = false
-priv const BULBS: bool = SHADED || STAINED
+pub const SIZED: bool = false
+pub const BOTH: bool = false
+priv const TINTS: bool = STAINED || BOTH
+priv const SIZES: bool = SIZED || BOTH
+priv const BULBS: bool = SHADED || STAINED || SIZED || BOTH
 
 @derive(Copy, shade.Varying)
 pub struct Seen {
@@ -93,6 +102,7 @@ pub const BONES: u64 = 8
 pub const ACTORS: u64 = 9
 pub const CLIPS: u64 = 10
 pub const NUMBERS: u64 = 11
+pub const SHAPES: u64 = 12
 pub const ART: u64 = 0
 pub const STANDING_NEAR: u64 = 1
 pub const STANDING_MID: u64 = 2
@@ -104,6 +114,7 @@ pub const MOVING_FAR: u64 = 7
 pub const STANDING_BULBS: u64 = 12
 pub const MOVING_BULBS: u64 = 13
 pub const STAINS: u64 = 14
+pub const COPIES: u64 = 15
 pub const PICTURE: u64 = 0
 pub const HALO: u64 = 1
 pub const NOOKS: u64 = 2
@@ -454,6 +465,24 @@ pub fn beam(s: Surface, toward: simd<f32, 4>, light: simd<f32, 4>) -> simd<f32, 
     (shade.xyz(s.base) + fresnel * again * glint) * light * facing
 }
 
+fn halfway(aside: f32, view: simd<f32, 4>, toward: simd<f32, 4>) -> f32 { aside * 0.5 / shade.dot(view, shade.normalize(toward + view)).max(0.05).sqrt() }
+
+fn broad_beam(s: Surface, toward: simd<f32, 4>, light: simd<f32, 4>, wide: f32) -> simd<f32, 4> {
+    let normal = shade.xyz(s.normal)
+    let view = shade.xyz(s.view)
+    let a = s.spread.sqrt()
+    let size = wide.min(0.9)
+    let first = halfway(size, view, toward)
+    let part = size * first / (first + a)
+    let mirrored = normal * (2.0 * shade.dot(normal, view)) - view
+    let along = shade.dot(mirrored, toward)
+    let aside = if along > 0.0 { mirrored * along - toward } else { mirrored - toward * along }
+    let nearest = shade.normalize(toward + aside * (part / shade.dot(aside, aside).sqrt().max(0.0001)).min(1.0))
+    let blur = halfway(part, view, nearest)
+    let share = s.spread / (s.spread + a * blur * 1.5707964 + blur * blur)
+    beam(s, nearest, light * share) + shade.xyz(s.base) * light * (shade.saturate1(shade.dot(normal, toward)) - share * shade.saturate1(shade.dot(normal, nearest)))
+}
+
 pub fn open_sky(s: Surface, air: Air) -> simd<f32, 4> {
     let soft = s.spread.sqrt().sqrt()
     let normal = shade.xyz(s.normal)
@@ -617,32 +646,36 @@ pub const NEAREST_SLICE: f32 = 0.0625
 priv const FIRST_SLICE: u32 = 1968
 priv const BULB: f32 = 0.002
 
+@derive(Copy)
+pub struct Facing { pub ray: simd<f32, 4>, pub normal: simd<f32, 4> }
+
+pub fn faced(ray: simd<f32, 4>, normal: simd<f32, 4>) -> Facing {
+    let wide = ray.abs()
+    if wide.lane(0) >= wide.lane(1) && wide.lane(0) >= wide.lane(2) {
+        return Facing { ray: shade.vec4(ray.lane(2), ray.lane(1), ray.lane(0), 0.0), normal: shade.vec4(normal.lane(2), normal.lane(1), 0.0, 0.0) }
+    }
+    if wide.lane(1) >= wide.lane(2) { return Facing { ray: shade.vec4(ray.lane(0), ray.lane(2), ray.lane(1), 1.0), normal: shade.vec4(normal.lane(0), normal.lane(2), 0.0, 0.0) } }
+    Facing { ray: shade.vec4(ray.lane(1), ray.lane(0), ray.lane(2), 2.0), normal: shade.vec4(normal.lane(1), normal.lane(0), 0.0, 0.0) }
+}
+
+fn cells_of(code: u32, whole: f32) -> f32 { (512 >> (code >> 13 & 3)).to_f32() * (whole / BULB_CELLS.to_f32()) }
+
+fn lifted(p: Skin, off: simd<f32, 4>, rise: f32, side: f32) -> simd<f32, 4> {
+    let cell = highest(off.abs()) / (side * 0.5 - RIM)
+    shade.xyz(p.normal) * (cell * 0.5 + p.sunk.min(cell) + rise.min(cell * 3.0)) - off
+}
+
 fn through(p: Skin, off: simd<f32, 4>, rise: f32, code: u32, whole: f32, near: f32) -> Target {
     let part = whole / BULB_CELLS.to_f32()
-    let side = (512 >> (code >> 13 & 3)).to_f32() * part
+    let side = cells_of(code, whole)
     let half = side * 0.5 - RIM
     let normal = shade.xyz(p.normal)
-    let aside = off.abs()
-    let cell = highest(aside) / half
-    let ray = normal * (cell * 0.5 + p.sunk.min(cell) + rise.min(cell * 3.0)) - off
-    let wide = ray.abs()
-    let turned = ray
-    let level = normal
-    let face: f32 = 0.0
-    if wide.lane(0) >= wide.lane(1) && wide.lane(0) >= wide.lane(2) {
-        turned = shade.vec3(ray.lane(2), ray.lane(1), ray.lane(0))
-        level = shade.vec3(normal.lane(2), normal.lane(1), 0.0)
-    } else {
-        if wide.lane(1) >= wide.lane(2) {
-            turned = shade.vec3(ray.lane(0), ray.lane(2), ray.lane(1))
-            level = shade.vec3(normal.lane(0), normal.lane(2), 0.0)
-            face = 1.0
-        } else {
-            turned = shade.vec3(ray.lane(1), ray.lane(0), ray.lane(2))
-            level = shade.vec3(normal.lane(1), normal.lane(0), 0.0)
-            face = 2.0
-        }
-    }
+    let cell = highest(off.abs()) / half
+    let ray = lifted(p, off, rise, side)
+    let way = faced(ray, normal)
+    let turned = shade.xyz(way.ray)
+    let level = way.normal
+    let face = way.ray.lane(3)
     let deep = turned.lane(2).abs()
     let back = turned.lane(2) < 0.0
     let sign: f32 = if back { -1.0 } else { 1.0 }
@@ -668,6 +701,26 @@ fn bulb_reaches(p: Skin, off: simd<f32, 4>, code: u32, room: Room) -> f32 {
     light
 }
 
+fn lamp_reaches(p: Skin, off: simd<f32, 4>, code: u32, lamp: u32, room: Room) -> f32 {
+    if SIZES {
+        let size = room.shapes.each[lamp].lane(0)
+        if size > 0.0 && (code & 3) != 0 {
+            let soft = aion.world.copies.softly(p, off, code, size, room)
+            if soft.lane(1) >= 1.0 { return soft.lane(0) }
+            return shade.mix1(bulb_reaches(p, off, code, room), soft.lane(0), soft.lane(1))
+        }
+    }
+    bulb_reaches(p, off, code, room)
+}
+
+fn lamp_beam(s: Surface, toward: simd<f32, 4>, light: simd<f32, 4>, far: f32, lamp: u32, room: Room) -> simd<f32, 4> {
+    if SIZES {
+        let size = room.shapes.each[lamp].lane(0)
+        if size > 0.0 { return broad_beam(s, toward, light, size / far.sqrt()) }
+    }
+    beam(s, toward, light)
+}
+
 pub fn stain_tile(level: u32) -> simd<f32, 4> {
     if level == 0 { return shade.vec4(0.0, 0.0, 2048.0, 0.0) }
     if level == 1 { return shade.vec4(0.0, 2048.0, 1024.0, 0.0) }
@@ -682,13 +735,10 @@ fn stain(at: simd<f32, 2>, depth: f32, room: Room) -> simd<f32, 4> {
 }
 
 fn bulb_stain(p: Skin, off: simd<f32, 4>, code: u32, room: Room) -> simd<f32, 4> {
-    let aside = off.abs()
-    let face = if off.lane(2) > 0.0 { 5u32 } else { 2 }
-    if aside.lane(0) >= aside.lane(1) && aside.lane(0) >= aside.lane(2) { face = if off.lane(0) > 0.0 { 3 } else { 0 } } else {
-        if aside.lane(1) >= aside.lane(2) { face = if off.lane(1) > 0.0 { 4 } else { 1 } }
-    }
-    if (code >> (GLAZED + face) & 1) == 0 { return shade.splat3(1.0) }
     let tile = stain_tile(BULB_STAINS)
+    let way = faced(lifted(p, off, 0.0, cells_of(code, tile.lane(2))), shade.xyz(p.normal)).ray
+    let face = way.lane(3).to_u32() + if way.lane(2) < 0.0 { 3u32 } else { 0 }
+    if (code >> (GLAZED + face) & 1) == 0 { return shade.splat3(1.0) }
     let t = through(p, off, 0.0, code, tile.lane(2), room.lamps.size.lane(3))
     stain(t.uv * tile.lane(2) + shade.xy(tile), t.depth, room)
 }
@@ -746,16 +796,21 @@ fn lit_by(p: Skin, s: Surface, left: u32, first: u32, room: Room) -> simd<f32, 4
         if share < 1.0 && shade.dot(off, shade.xyz(s.normal)) > 0.0 {
             let fall = 1.0 - share * share
             let shine = room.lamps.each[lamp + 1]
-            let light = fall * fall / (share + BULB)
+            let under = share + BULB
+            if SIZES {
+                let size = room.shapes.each[lamp / 2].lane(0)
+                if size > 0.0 { under = share.max(size * size * bulb.lane(3)) }
+            }
+            let light = fall * fall / under
             let lit: f32 = 1.0
             if BULBS {
-                lit = bulb_reaches(p, off, shine.lane(3).to_u32(), room)
+                lit = lamp_reaches(p, off, shine.lane(3).to_u32(), lamp / 2, room)
                 light *= lit
             }
             if !BULBS || light > 0.0 {
                 let color = shade.xyz(shine) * light
-                if STAINED { color = color * bulb_stain(p, off, shine.lane(3).to_u32(), room) }
-                all = all + beam(s, off / far.sqrt(), color)
+                if TINTS { color = color * bulb_stain(p, off, shine.lane(3).to_u32(), room) }
+                all = all + lamp_beam(s, off / far.sqrt(), color, far, lamp / 2, room)
             }
         }
     }
@@ -815,7 +870,7 @@ pub fn daylight(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
     let direct = shade.splat3(0.0)
     if sun > 0.0 {
         let light = shade.xyz(room.air.sunlight) * sun
-        if STAINED { light = light * sun_stain(p, room) }
+        if TINTS { light = light * sun_stain(p, room) }
         direct = beam(s, shade.xyz(room.air.sun), light)
     }
     shade.with_w(open + direct, bright(open))
