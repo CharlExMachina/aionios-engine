@@ -157,6 +157,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `fog_from` | How far you see before the air begins, in metres | 0 |
 | `fog_low`, `fog_high` | The colour of the air near the ground and high up. The sky behind it takes the high colour at the horizon | Opacity 0 |
 | `fog_rise` | The height where the air has its high colour, in metres | 20 |
+| `beams` | How much the light of [lamps](#wishes) shows in the air, 0 to 4. Thicker air shows more of it, and at `fog: 0` there is nothing to see. A house in front of a lamp cuts its light off, a thing beside it casts no shadow into the air | 0 |
 
 | The picture | Says | Without a word |
 | --- | --- | --- |
@@ -170,6 +171,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
 | `darks`, `middles`, `brights` | A tint for each part of the picture. It changes the colour and keeps the brightness | Opacity 0 |
 | `corners` | The colour laid over the corners of the picture | A little black |
+| `grain` | Fine noise that changes with every picture, as on film, 0 to 1 | 0 |
 
 This is a painted afternoon with lilac shade and a rose horizon:
 
@@ -182,7 +184,7 @@ world.style = aion.world.Style {
 
 A word costs chip time only while it says something. The world finds out which words of the light and the air do, and draws with a paint that is made for exactly these. There is nothing to choose or to list. The first picture has its paint at once. While a game plays, the full paint shows every change in the next picture, and the exact one [takes over](Look.md#what-a-look-holds) when it is ready. Both give the same picture.
 
-A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints and the colour of `corners` have a last pass of their own, and with [TAA](#joined-pictures) a join of their own. Both are made in the same way.
+A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints, the colour of `corners` and `grain` have a last pass of their own, and with [TAA](#joined-pictures) the first two have a join of their own. They are made in the same way.
 
 [aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
@@ -396,7 +398,7 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 `World.show` reads [`Viewport.tier`](Look.md#rules-for-the-shaders), so a game writes nothing for it. `Full` draws every effect that the game asks for. `Light`, for a phone or a tablet and for a player who chooses Medium, leaves out `blur` and lights with the 32 nearest lamps in view at most. `Bare`, for a computer without a graphics chip and for a player who chooses Low, differs in four things. In a window on macOS or Linux only the first two of them happen:
 
-- Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
+- Bright things have no glow around them, lamps do not show in the air, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.
 - A shadow has a hard edge, because a pixel reads its map once and not five to nine times.
 - The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
@@ -474,9 +476,11 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | Lamps | No `lamp` | 0.07 ms | 0.07 ms for 110 of them | The sun and the sky |
 | `glow` | `style.glow = 0.0` | 0.09 ms | 0.03 ms, 5 MiB | Bright things end at their edge |
 | `blur` | `style.blur = 0.0`, as it is without a word | 0.21 ms | 0.08 ms, 15 MiB | All is sharp |
+| Lamps in the air | `style.beams = 0.0`, as it is without a word | | 0.30 ms for 110 lamps | Lamps light things and not the air |
 | Haze | `style.fog = 0.0` | | 0.01 ms | Clear air as far as the eye reaches |
 | [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
 | The light of the sky | `style.shade` and `style.sunlight` at full opacity | | 0.03 ms | Two painted tones |
+| Grain | `style.grain = 0.0`, as it is without a word | | 0.02 ms, with TAA 0.01 ms | A clean picture |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 
 The numbers of the Radeon are what the town from above, with everything on, saves when one row is left out. With the first seven rows and the haze left out it takes 0.36 ms instead of 0.78 ms, with TAA 0.36 ms instead of 0.74 ms, and the game holds 240 MiB of the card's memory instead of 322 MiB.
