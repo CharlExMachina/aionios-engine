@@ -113,7 +113,7 @@ fn edge(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
 }
 ```
 
-It holds for the steps written in that function and not for those of the functions it calls. A word such as `shade.dot` is one step. On the processor it does nothing, because Blood never joins two steps. WebGPU has no word for it, so there the translator hands each product through `min` with 1e37, which no compiler can join with the sum behind it. A product above that number comes out as 1e37.
+It holds for the steps written in that function and not for those of the functions it calls. A word such as `shade.dot` is one step. On the processor it does nothing, because Blood never joins two steps. Metal reads it as a pragma, and Vulkan finds `NoContraction` on each sum, difference and product. WebGPU has no word for it, so there the translator hands each product through `min` with 1e37, which no compiler can join with the sum behind it. A product above that number comes out as 1e37.
 
 ## A chip that follows rays
 
