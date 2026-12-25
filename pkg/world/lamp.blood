@@ -10,6 +10,8 @@ priv const SHINE: f32 = 0.075
 priv const NIGHT: f32 = 14.0
 priv const FAINTEST: f32 = 1.0 / (255.0 * NIGHT)
 const STRONGEST: f32 = 1000000.0
+priv const FADING: u64 = 8
+priv const ROOMY: f32 = 16.0
 const LAMP_ROWS: u32 = 769
 const FIRST_LAMP: u64 = 1 + MARKS
 
@@ -17,6 +19,7 @@ struct Lamps {
     each: Vec<aion.scene.Lamp>
     told: Vec<[f32; 4]>
     found: Vec<Found>
+    order: Vec<u64>
     lit: Vec<u64>
     marks: Vec<[u32; 4]>
     rows: Vec<[f32; 4]>
@@ -29,9 +32,11 @@ struct Found {
     across: (u64, u64)
     down: (u64, u64)
     deep: (u64, u64)
+    from: [f32; 3]
+    share: f32
 }
 
-fn Lamps.new() -> Lamps { Lamps { each: [], told: [], found: [], lit: [], marks: [], rows: [], points: false } }
+fn Lamps.new() -> Lamps { Lamps { each: [], told: [], found: [], order: [], lit: [], marks: [], rows: [], points: false } }
 
 pub fn World.lamp(mut w: World, at: [f32; 3], color: [u8; 4], reach: f32) { w.lamps.each.push(aion.scene.Lamp { at, light: spectrum(color), reach, point: false }) }
 
@@ -76,21 +81,38 @@ fn Lamps.find(mut l: Lamps, eye: [f32; 3], gaze: Gaze, metre: f32) {
         let (x, y, z, far) = (dot(off, gaze.right), dot(off, gaze.up), dot(off, ahead), dot(off, off).sqrt())
         let .Some(across) = strips(x, z, reach, gaze.wide, gaze.aside[0]) else { continue }
         let .Some(down) = strips(-y, z, reach, gaze.high, -gaze.aside[1]) else { continue }
-        l.found.push(Found { lamp: i, across, down, deep: (slice(far - reach, metre), slice(far + reach, metre)) })
+        l.found.push(Found { lamp: i, across, down, deep: (slice(far - reach, metre), slice(far + reach, metre)), from: [x, y, z], share: 1.0 })
     }
 }
 
-fn Lamps.nearest(l: Lamps, most: u64) -> (u64, u64) {
-    if l.found.len() <= most { return (SLICES, 0) }
-    let counts: [u64; 256] = [0; 256]
-    for one in l.found { counts[one.deep.0] += 1 }
-    let (last, spare) = (0u64, most)
-    while counts[last] <= spare {
-        spare -= counts[last]
-        last += 1
+fn Gaze.beside(g: Gaze, from: [f32; 3]) -> f32 {
+    let off = -from[2]
+    for (side, wide) in [(from[0], g.wide * (1.0 + g.aside[0])), (-from[0], g.wide * (1.0 - g.aside[0])), (from[1], g.high * (1.0 + g.aside[1])), (-from[1], g.high * (1.0 - g.aside[1]))] {
+        off = off.max((side - from[2] * wide) / (1.0 + wide * wide).sqrt())
     }
-    (last, spare)
+    off.max(0.0)
 }
+
+fn Gaze.gains(g: Gaze, lamp: aion.scene.Lamp, from: [f32; 3], metre: f32) -> f32 {
+    let (off, reach, near) = (g.beside(from), lamp.reach * lamp.reach, metre * metre)
+    let share = off * off / reach
+    let left = (1.0 - share * share).max(0.0)
+    aion.world.light.bright(shade.vec3(lamp.light[0], lamp.light[1], lamp.light[2])) * reach * left * left / ((off * off + near) * (dot(from, from) + ROOMY * near))
+}
+
+fn Lamps.choose(mut l: Lamps, gaze: Gaze, metre: f32, most: u64) {
+    if l.found.len() <= most { return }
+    l.order.clear()
+    for i in 0..l.found.len() { l.order.push((std.u32.MAX - gaze.gains(l.each[l.found[i].lamp], l.found[i].from, metre).to_bits()).to_u64() << 32 | i) }
+    l.order.sort()
+    let (none, whole) = (l.gain(most), l.gain(most - 1 - most / FADING))
+    for rank in 0..l.order.len() {
+        let share = if rank >= most { 0.0 } else if whole > none { ((l.gain(rank) - none) / (whole - none)).min(1.0) } else { 1.0 }
+        l.found[l.order[rank] & std.u32.MAX.to_u64()].share = share
+    }
+}
+
+fn Lamps.gain(l: Lamps, rank: u64) -> f32 { std.f32.from_bits(std.u32.MAX - (l.order[rank] >> 32).to_u32()) }
 
 fn slice(distance: f32, metre: f32) -> u64 { aion.world.light.slice((distance / metre).max(0.0)).to_u64() }
 
@@ -113,19 +135,18 @@ fn Lamps.sort(mut l: Lamps, eye: [f32; 3], gaze: Gaze, metre: f32, view: aion.sc
         l.rows = Vec.filled(LAMP_ROWS.to_u64(), [0.0; 4])
     }
     for i in 0..MARKS { l.marks[i] = [0; 4] }
-    let (last, spare) = l.nearest(most)
+    l.choose(gaze, metre, most)
     let lit: u64 = 0
     for i in 0..l.found.len() {
         let found = l.found[i]
-        if found.deep.0 > last || found.deep.0 == last && spare == 0 { continue }
-        if found.deep.0 == last { spare -= 1 }
+        if found.share == 0.0 { continue }
         let (word, bit) = (lit / 32, 1u32 << (lit % 32).to_u32())
         l.toggle(0, STRIPS, found.across, word, bit)
         l.toggle(STRIPS, STRIPS, found.down, word, bit)
         l.toggle(STRIPS * 2, SLICES, found.deep, word, bit)
         let aion.scene.Lamp { at, light, reach, point } = l.each[found.lamp]
         l.rows[FIRST_LAMP + lit * 2] = row(at, 1.0 / (reach * reach))
-        l.rows[FIRST_LAMP + lit * 2 + 1] = row([light[0] * SHINE, light[1] * SHINE, light[2] * SHINE], if point { aion.world.light.POINT.to_f32() } else { 0.0 })
+        l.rows[FIRST_LAMP + lit * 2 + 1] = row([light[0] * SHINE * found.share, light[1] * SHINE * found.share, light[2] * SHINE * found.share], if point { aion.world.light.POINT.to_f32() } else { 0.0 })
         l.lit.push(found.lamp)
         l.points = l.points || point
         lit += 1
