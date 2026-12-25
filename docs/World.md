@@ -188,7 +188,7 @@ Colours are `[u8; 4]`, as in a picture. The last number is the opacity: how much
 | `contact` | Shade where little sky gets in: under a table, in a corner, between houses. `false` turns it off, and then its passes do not run | `true` |
 | `blur` | How much the lens blurs what is nearer or farther than the point that `look` looks at. At 1 the far distance blurs like in a portrait | 0, all is sharp |
 | `bright` | How bright the whole picture is, 0.05 to 4 | 1 |
-| `adapt` | How far the picture grows brighter where little light falls, as an [eye does in the dark](#an-eye-in-the-dark). 0.7 is as on a photograph | 0, every place has the brightness that the hour gives it |
+| `adapt` | How far the picture grows brighter where little light falls, as an [eye does in the dark](#an-eye-in-the-dark). At 0 every place has the brightness that the hour gives it | 0.7, as on a photograph |
 | `warmth` | 1 makes the picture warmer, -1 colder | 0 |
 | `vivid` | The strength of the colours. 0 is black and white | 1 |
 | `contrast` | Above 1, dark gets darker and bright gets brighter | 1 |
@@ -207,28 +207,26 @@ world.style = aion.world.Style {
 
 A word costs chip time only while it says something. The world finds out which words of the light and the air do, and draws with a paint that is made for exactly these. There is nothing to choose or to list. The first picture has its paint at once. While a game plays, the full paint shows every change in the next picture, and the exact one [takes over](Look.md#what-a-look-holds) when it is ready. Both give the same picture.
 
-A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints, the colour of `corners`, `grain` and `adapt` have a last pass of their own, and with [TAA](#joined-pictures) all but `grain` have a join of their own. They are made in the same way.
+A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints, the colour of `corners` and `grain` have a last pass of their own, and with [TAA](#joined-pictures) all but `grain` have a join of their own. They are made in the same way. So are the paints of `adapt`, which a game that sets it to 0 from the start never makes.
 
 [aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
 
 ### An eye in the dark
 
-The hour of the day sets one brightness for the whole world, the right one for open ground in the sun. A narrow street, an arcade or a room is far darker than that. With `style.adapt` the world measures each picture on the graphics chip and makes a dark one brighter:
+The hour of the day sets one brightness for the whole world, the right one for open ground in the sun. A narrow street, an arcade or a room is far darker than that. So the world measures each picture on the graphics chip and makes a dark one brighter. `style.adapt` is the share of the way to an even grey. At 0.7, as it is without a word, a dark room is easy to read and still darker than the square in front of it. A game with painted colours that have to stay as they were painted turns it off:
 
 ```blood
-world.style.adapt = 0.7
+world.style.adapt = 0.0
 ```
-
-The number is the share of the way to an even grey. At 0.7 a dark room is brighter than before and still darker than the square in front of it.
 
 - It only lifts, by at most five stops, 32 times the light. Open ground in the sun and a street lit by lamps at night stay as they are.
 - The middle of the picture counts more than its edge. The darkest and the brightest tenth count for nothing, so a lamp or a patch of sun changes nothing.
 - What is brighter than white keeps its marks: the more of it a lifted picture has, the earlier the curve begins to bend.
 - It follows the ticks of the game: about half a second toward the light and two seconds toward the dark. The first picture has its brightness at once, and so has the one after a cut. A cut is a camera that goes farther than 4 metres in a tick or turns by more than 60 degrees between two pictures. The same ticks give the same pictures, also in a film.
 
-At 0 none of it runs or takes memory, and the picture is the same to the last bit. A game with painted colours that have to stay as they were painted leaves it at 0.
+At 0 none of it runs or takes memory, and the picture is the same to the last bit as without an eye.
 
-[eye.blood](../pkg/world/shaders/eye.blood) measures the light of 32 by 18 places every eight ticks and notes how much of the picture is darker than each of 20 steps. The last 16 notes stay in a small picture. Each picture weighs them by their age, so no picture reads an older version of itself and nothing comes back to the processor.
+[eye.blood](../pkg/world/shaders/eye.blood) measures the light of 32 by 18 places every eight ticks and notes how much of the picture is darker than each of 20 steps. The last 16 notes stay in a small picture. Each picture weighs them by their age, so no picture reads an older version of itself and nothing comes back to the processor. With [TAA](#joined-pictures) the pictures are joined in a curve that can be turned back without a loss that shows, and the last step gives the light its colours and its bend.
 
 ## Forms
 
@@ -645,7 +643,7 @@ A game pays for the effects that it shows and for no others. Each row says how t
 | [A second picture](#forms) | No `surface` on a form. With `deep: 0.0` its relief is gone and the rest stays | 0.17 ms on an M4 Pro, with TAA 0.12 ms, with one on every form of the town | 0.18 ms with one on every form of the town, 0.16 ms of it for the relief | One `rough` and one `metal` for each kind |
 | [Bumps](#forms) | No `bumps` on a form, and no normal map in the `.glb` | 0.57 ms on an M4 Pro in a street where 105 of 132 materials have them, 0.12 ms in a hall where 10 of 25 do | | The shape, the colours, and one `rough` and `metal` or their picture |
 | The light of the sky | `style.shade` and `style.sunlight` at full opacity | 0.07 ms on an M4 Pro | 0.03 ms | Two painted tones |
-| [The eye in the dark](#an-eye-in-the-dark) | `style.adapt = 0.0`, as it is without a word | 0.04 ms on an M4 Pro, with TAA 0.09 ms, 0.1 MiB | | The brightness that the hour gives |
+| [The eye in the dark](#an-eye-in-the-dark) | `style.adapt = 0.0` | 0.04 ms on an M4 Pro, 0.1 MiB | | The brightness that the hour gives |
 | Grain | `style.grain = 0.0`, as it is without a word | 0.08 ms on an M4 Pro, with TAA 0.02 ms | 0.02 ms, with TAA 0.01 ms | A clean picture |
 | `warmth`, `vivid`, `contrast` | Their neutral values | Nothing that can be measured | Nothing that can be measured | The colours as they are |
 | [Shadows of lamps](#shadows-of-lamps) | No `lamp_shadows` in the stock | 0.08 ms for 32 lamps that stand still | 0.06 ms for the same 32, in a street at night | The light of the lamps, which then comes through walls |
