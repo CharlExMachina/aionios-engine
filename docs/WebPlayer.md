@@ -12,9 +12,9 @@ Let the host send `game.wasm` packed with Brotli, which takes a quarter off what
 
 | Kilobytes to fetch | Plain | gzip | Brotli, level 5 | Brotli, level 11 |
 | --- | --- | --- | --- | --- |
-| [Marble](../pkg/world-sample/sample.blood) | 1,267 | 410 | 347 | 301 |
-| A game on `aion.world` with only a floor | 1,165 | 392 | 338 | 293 |
-| [Sample](../pkg/game-sample/sample.blood), a plain scene | 660 | 237 | 212 | 186 |
+| [Marble](../pkg/world-sample/sample.blood) | 1,266 | 411 | 347 | 300 |
+| A game on `aion.world` with only a floor | 1,223 | 407 | 350 | 303 |
+| [Sample](../pkg/game-sample/sample.blood), a plain scene | 731 | 255 | 227 | 198 |
 
 [aion.game.build](Game.md#what-the-engine-writes) adds one package to the game for the browser. It holds the two exports, the production or development build kind and the translated [shaders](Shaders.md). It is built with `--release` for `wasm32-unknown-unknown`.
 
