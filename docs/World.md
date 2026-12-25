@@ -479,6 +479,41 @@ The words and marks of a game are drawn after the join and never mix with an old
 
 [Glass](#forms) is part of every picture that is joined. A pixel of a pane follows what is seen through it, so nothing behind a pane leaves a trail, whether the camera, the pane or the thing moves. The rim of a pane has no motion of its own to follow. While it slides over what is behind it, it looks as with Off.
 
+## A picture with fewer pixels
+
+[Upscaling](Game.md#upscaling) is the same join with a past that is larger than the picture. The world, its shade, its glow and its blur are drawn at 77 or 67 % of the rows and columns, and [grow.blood](../pkg/world/shaders/grow.blood) joins them to a picture of the full size. The published work on [FSR](https://gpuopen.com/fidelityfx-superresolution-2/) by AMD and on [temporal upscaling](https://advances.realtimerendering.com/s2022/) by Epic Games names what such a join has to solve. This is what the world does about each:
+
+- **Fewer pixels, more places.** Each picture is drawn from another part of a pixel. After enough of them every pixel of the large picture has had a sample near its middle. A new sample counts by how near it is, so a pixel that none came close to keeps its past.
+- **Once for each small pixel.** Where a surface was and how far its past is from what is seen now are found out at the small size, in a pass of its own. The large pass reads the answer.
+- **Holding thin lines.** A thin line may lie between the samples of one picture, and then nothing around a pixel tells of it. So the past itself is asked. A pixel of it that is darker or brighter than those on both sides belongs to a line. It may then differ from what is seen now by 1.5 times that contrast, and by 3 times it while the camera stands. What moves by itself keeps its count on a scale of its own, an eighth of the ordinary one. So the place that it has just left counts for too little to be held like that, and nothing stays behind it.
+- **A camera that stands.** While people and birds move, each pixel that rests keeps up to 8 full samples. Where the camera or the thing itself moves it keeps 3.
+- **What moves in one piece.** A boat, a bird or a flag takes its past along as the walls do. Its own motion is known for every pixel, so it needs no other rule.
+- **What moves apart.** Leaves, petals and blades of grass slide over one another, and between two pictures one covers what the other showed. The mark for it is a surface two pixels further on that moves by a fifth of a pixel more or less. There the past is held to a wider ring of pixels and counts for a quarter as much. A sample is spread along the edge that it lies on, and that takes the steps out of an edge without making it soft across.
+- **Where something appears.** With no past, a pixel starts from the small picture, read smoothly. That counts for a quarter of a sample, so the next pictures soon outweigh it.
+- **Even places.** Where the pixels around are alike, or grow brighter or darker evenly to one side, most of the colour comes from the new picture. That leaves no trail on a wall or in the sky.
+- **Pictures on models.** Their smaller copies are picked as if the picture had the full size: 0.38 or 0.58 steps finer. Shadow maps are read as always.
+- **A sharper last step.** The pass that shows the picture lifts each pixel away from its four neighbours by half their difference. It never leaves their range by more than a tenth, so no edge gets a bright rim. Where nothing in the picture moves it fades out, because the past alone is sharp enough. Words and the interface come after it.
+
+The first number of each pair is the FLIP of the whole picture at 3840 by 2160, the second that of its edges. The true picture has 256 samples a pixel, and 128 rays each for the shade in corners. The last column is TAA at 67 % of the rows, stretched by the screen:
+
+| | TAA | 77 % | 67 % | Stretched |
+| --- | --- | --- | --- | --- |
+| Nothing moves, after 160 pictures | 0.0084, 0.0167 | 0.0097, 0.0153 | 0.0098, 0.0160 | 0.0170, 0.0623 |
+| The same in a street | 0.0234, 0.0297 | 0.0236, 0.0282 | 0.0236, 0.0288 | 0.0252, 0.0530 |
+| The camera stands, people and birds move | 0.0147, 0.0452 | 0.0150, 0.0442 | 0.0153, 0.0457 | 0.0221, 0.0891 |
+| The camera walks | 0.0162, 0.0558 | 0.0170, 0.0613 | 0.0176, 0.0658 | 0.0239, 0.0988 |
+| The camera walks in a street | 0.0281, 0.0708 | 0.0282, 0.0721 | 0.0285, 0.0786 | 0.0303, 0.1015 |
+| The camera walks at night | 0.0174, 0.0430 | 0.0174, 0.0469 | 0.0175, 0.0516 | 0.0181, 0.0590 |
+| The camera walks among leaves | 0.0692, 0.1169 | 0.0689, 0.1172 | 0.0698, 0.1242 | 0.0736, 0.1467 |
+
+Flicker is how much the error changes from one picture to the next, in codes of 255. While the camera stands and people move it is 0.96 at 67 % and 1.33 with TAA. While it walks it is 2.25 against 1.96, and in the stretched picture 2.89.
+
+What stays rougher than with TAA while the camera moves is what is thinner than a pixel of the small picture, such as the wires of a fence, and the rim of what a leaf or a blade has just uncovered.
+
+On a lawn where nothing moves, 67 % is further from the true picture: 0.0297 and 0.0417, against 0.0240 and 0.0336 with TAA. Most of that is the grid of the blur, which lies in the same place of the screen with TAA and in the true picture. Beside a true picture drawn with 256 such grids it is 0.0306 and 0.0416 against 0.0329 and 0.0418.
+
+There is no share below 67 %. At 2160 rows a moving picture at 50 % beats one at 67 % that the screen stretches in the open town and under a lintel. In a street, at night, on a lawn and among leaves it flickers more, and in a room and at night its edges are further from the true ones.
+
 ## What it costs
 
 Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 move. In full shape its view from above has 4.9 million triangles, and the world draws 1.4 million of them. Nothing waits for the display. The numbers are those of an M4 Max. The Radeon RX 7900 XTX is the one in [the Linux computer](Vulkan.md#measurement).
@@ -515,6 +550,17 @@ The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without a
 | Eight samples | 0.17 and 0.08 ms, 180 MiB | 0.48 and 0.32 ms, 323 MiB | 1.16 and 1.06 ms, 704 MiB |
 
 Until a model moves, TAA holds less: 48, 86 and 191 MiB. On an M4 Pro at full clock TAA adds 0.54 ms to a picture of 2560 by 1440, from above and in a street.
+
+[Upscaling](#a-picture-with-fewer-pixels) makes the whole picture shorter. These are the times of whole pictures on the Radeon while the camera walks, from above and in a street:
+
+| | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
+| --- | --- | --- | --- |
+| Off | 0.32 and 0.30 ms | 0.48 and 0.46 ms | 0.93 and 0.91 ms |
+| TAA | 0.41 and 0.39 ms, 57 MiB | 0.65 and 0.64 ms, 102 MiB | 1.40 and 1.37 ms, 225 MiB |
+| 77 % | 0.36 and 0.34 ms, 57 MiB | 0.50 and 0.50 ms, 104 MiB | 1.06 and 1.03 ms, 228 MiB |
+| 67 % | 0.34 and 0.32 ms, 45 MiB | 0.45 and 0.44 ms, 81 MiB | 0.88 and 0.86 ms, 178 MiB |
+
+The memory is what comes to that of Off. The higher the screen, the more there is to win: at 2160 rows a picture at 67 % is done 37 % sooner than TAA at the full size, at 1080 rows 16 %. On a chip as fast as this one, drawing at 67 % for 1080 rows takes as long as Off, because the join has its own price. At 2160 rows that is 0.24 ms more than TAA takes on the same small picture, and 0.41 ms more than the small picture alone. Where leaves fill the screen it is 0.29 ms more than TAA.
 
 What is off costs no time and no memory.
 

@@ -75,7 +75,7 @@ struct Glass {
 }
 
 linear struct Glasses {
-    kinds: Vec<(aion.scene.Wrap, u32, bool, bool)>
+    kinds: Vec<(aion.scene.Sampler, f32)>
     each: Vec<aion.metal.Sampler>
 }
 
@@ -88,6 +88,7 @@ pub linear struct Look {
     packer: Packer
     front: Vec<Front>
     glasses: Glasses
+    upscale: aion.present.Upscale
     shrinkers: Vec<aion.metal.Shrinker>
     streams: Vec<aion.metal.Buffer<u32>>
     nets: Vec<aion.metal.Indices>
@@ -103,11 +104,11 @@ fn Glasses.release(move g: Glasses) needs { aion.metal.Live } {
     each.drain_with() { move glass => glass.release() }
 }
 
-fn Glasses.find(mut g: Glasses, gpu: aion.metal.Gpu, wanted: aion.scene.Sampler) -> u64 needs { aion.metal.Live } fails { aion.metal.Error } {
-    let kind = (wanted.wrap, wanted.sharpness, wanted.compares, wanted.exact)
+fn Glasses.find(mut g: Glasses, gpu: aion.metal.Gpu, wanted: aion.scene.Sampler, bias: f32) -> u64 needs { aion.metal.Live } fails { aion.metal.Error } {
+    let kind = (aion.scene.Sampler { slot: 0, ..wanted }, bias)
     if g.kinds.find_index({ k => k == kind }) is .Some(i) { return i }
     let wrap: aion.metal.Wrap = match wanted.wrap { .Clamp => .Clamp, .Repeat => .Repeat }
-    if wanted.compares { g.each.push_linear(gpu.comparer(wrap)?) } else if wanted.exact { g.each.push_linear(gpu.picker(wrap)?) } else { g.each.push_linear(gpu.sampler(wrap, wanted.sharpness)?) }
+    if wanted.compares { g.each.push_linear(gpu.comparer(wrap)?) } else if wanted.exact { g.each.push_linear(gpu.picker(wrap)?) } else { g.each.push_linear(gpu.sampler(wrap, wanted.sharpness, bias)?) }
     g.kinds.push(kind)
     g.kinds.len() - 1
 }
@@ -129,6 +130,7 @@ fn native(format: aion.scene.Format) -> aion.metal.Format {
 fn Lane.of(l: aion.scene.Lane) -> Lane fails { aion.metal.Error } { Lane { slot: slot(l.slot)?, stream: l.stream.to_u64() } }
 
 fn Brush.new(
+    look: aion.scene.Look,
     paint: aion.scene.Paint,
     plate: u64,
     mut glasses: Glasses,
@@ -140,7 +142,7 @@ fn Brush.new(
     for piece in paint.art {
         if piece.from is .Mesh { skin = .Some(Skin { slot: slot(piece.slot)?, light: piece.reads == .Light }) }
         let lens: Option<Lens> = match piece.sampler {
-            .Some(wanted) => .Some(Lens { slot: lens(wanted.slot)?, glass: glasses.find(gpu, wanted)? }),
+            .Some(wanted) => .Some(Lens { slot: lens(wanted.slot)?, glass: glasses.find(gpu, wanted, look.bias(paint))? }),
             .None => .None,
         }
         art.push(Hanging { slot: slot(piece.slot)?, from: piece.from, lens, light: piece.reads == .Light })
@@ -296,7 +298,7 @@ fn Look.new(
         if !paint.idle && paint.display is .Some(display) { front.push_linear(Front.new(mut gpu, i, display, mold)?) }
         let want = Want.of(paint, pass, format, canvas.samples)?
         let plate = if paint.idle { forge.count() } else { forge.order(gpu, mold)? }
-        brushes.push(Brush.new(paint, plate, mut glasses, if want is .Some(_) { .Some(wants.len()) } else { .None }, gpu)?)
+        brushes.push(Brush.new(look, paint, plate, mut glasses, if want is .Some(_) { .Some(wants.len()) } else { .None }, gpu)?)
         if move want is .Some(want) { wants.push(want) }
     }
     let streams: Vec<aion.metal.Buffer<u32>> = Vec.new_linear()
@@ -305,7 +307,7 @@ fn Look.new(
     let nets: Vec<aion.metal.Indices> = Vec.new_linear()
     errdefer release_indices(nets)
     for net in look.nets { nets.push_linear(gpu.indices(net, reach(net))?) }
-    let easel = Easel.new(mut gpu, look.pictures, passes, canvas.size)?
+    let easel = Easel.new(mut gpu, look.pictures, passes, canvas.size, look.upscale)?
     errdefer easel.release()
     let puppets: Vec<Puppets> = Vec.new_linear()
     errdefer puppets.drain_with() { move each => each.release() }
@@ -330,6 +332,7 @@ fn Look.new(
         packer: Packer.new(wants, forge.repeats, still)
         front
         glasses
+        upscale: look.upscale
         shrinkers
         streams
         nets
@@ -362,6 +365,7 @@ fn Easel.new(
     pictures: [aion.scene.Picture],
     passes: [aion.scene.Pass],
     size: (u32, u32),
+    upscale: aion.present.Upscale,
 ) -> Easel needs { aion.metal.Live } fails { aion.metal.Error } {
     let made: Vec<aion.metal.Texture> = Vec.new_linear()
     errdefer release_all(made)
@@ -378,7 +382,7 @@ fn Easel.new(
     errdefer depths.drain_with() { move depth => depth.release() }
     for pass in passes {
         if !pass.depth || pass.smooth || is_cast(pass, pictures) { continue }
-        let (width, height) = if pass.into is .Picture(i) { pictures[i.to_u64()].size.on(size) } else { size }
+        let (width, height) = if pass.into is .Picture(i) { pictures[i.to_u64()].size.on(size, upscale) } else { size }
         depths.push_linear(gpu.depth(width, height, 1)?)
     }
     let overlay: Vec<aion.metal.Texture> = Vec.new_linear()
@@ -422,10 +426,10 @@ fn Look.behind(look: Look, at: u64) -> u64 {
 fn Look.hang(mut look: Look, mut gpu: aion.metal.Gpu, at: u64) needs { aion.metal.Live } fails { aion.metal.Error } {
     if look.easel.ready[at] { return }
     let picture = look.pictures[at]
-    let fresh = blank(mut gpu, picture.format, picture.size.on(look.easel.size), picture.smaller)?
+    let fresh = blank(mut gpu, picture.format, picture.size.on(look.easel.size, look.upscale), picture.smaller)?
     std.mem.replace(mut look.easel.pictures[at], fresh).release()
     if picture.past {
-        let (before, behind) = (blank(mut gpu, picture.format, picture.size.on(look.easel.size), 0)?, look.behind(at))
+        let (before, behind) = (blank(mut gpu, picture.format, picture.size.on(look.easel.size, look.upscale), 0)?, look.behind(at))
         std.mem.replace(mut look.easel.before[behind], before).release()
     }
     let steps = look.easel.pictures[at].steps()?
@@ -466,7 +470,7 @@ fn Easel.release(move easel: Easel) needs { aion.metal.Live } {
 
 fn Look.fit(mut look: Look, mut gpu: aion.metal.Gpu, size: (u32, u32)) needs { aion.metal.Live } fails { aion.metal.Error } {
     if look.easel.size == size { return }
-    let fresh = Easel.new(mut gpu, look.pictures, look.passes, size)?
+    let fresh = Easel.new(mut gpu, look.pictures, look.passes, size, look.upscale)?
     for i in 0..look.pictures.len() {
         if !(look.pictures[i].size is .Fixed { .. }) || !look.easel.ready[i] { continue }
         std.mem.swap(mut fresh.pictures[i], mut look.easel.pictures[i])

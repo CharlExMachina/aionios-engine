@@ -24,7 +24,7 @@ Both keep Metal's reflection of what each function uses: every buffer slot with 
 
 `Gpu.cast_pipeline_later` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. A `fragment` function in it can throw pixels away. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one. `Gpu.picker` is a sampler that mixes nothing: it gives the nearest texel as it is.
 
-`Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
+`Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit. A `bias` below 0 makes it read finer copies of a picture, which [upscaling](Game.md#upscaling) uses.
 
 ### Pictures that repeat
 

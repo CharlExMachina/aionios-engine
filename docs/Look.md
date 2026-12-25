@@ -14,11 +14,12 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | Field | Says |
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
-| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
+| `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's (`Screen`, or `Full` for one that stays whole while [a player upscales](#a-picture-with-a-past)), fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point), and one with `clamps` keeps [what reaches out of a shadow map](#a-shadow-map-that-clamps) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
+| `grown` | The same for [a player who upscales](#a-picture-with-a-past) |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes) and [draws glass](#glass). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display). `idle` is for a package that brings a look, as aion.world does: no frame draws the paint in this build, so [a page leaves its shaders out](WebPlayer.md#what-a-page-leaves-out) |
 
 A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may come from another file, and then it is written with its namespace, such as `aion.world.light.lit_vertex`. A paint names each slot by the constant of the shader file. Blocks and pictures carry the name of the shader's parameter too, so [a mistake](#when-a-look-does-not-fit) is named by it. List the lanes in the order of the parameters, which is the attribute order of Vulkan.
@@ -263,6 +264,8 @@ A browser without `depth-clip-control` limits the corners all the same and says 
 - Stills, movies and [every other picture that is not drawn for a player](Capture.md) take the look's own passes.
 
 [The standard look](World.md#joined-pictures) is the example.
+
+[Upscaling](Game.md#upscaling) needs a route of its own, `grown`. While a player upscales, a picture of the size `Screen` has the share of the rows and columns that was chosen, one of the size `Full` has those of the screen, and the pass into `.Screen` draws at the full size. `Viewport.upscale` names the step and `Viewport.drawn` gives the smaller size. The paints of a pass that draws into a picture of the size `Screen` read the smaller copies of a picture as if it had the full size, so nothing on a model gets soft.
 
 ## Colours, light and numbers
 

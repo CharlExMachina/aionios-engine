@@ -148,6 +148,7 @@ These features are answered today:
 | [`WideCasters`](World.md#shadows) | Reported | Reported | Reported |
 | `FullEffects` | Reported. Not when [the player chose less](Present.md#picture-quality) | As on macOS | As on macOS, and [not on a phone](WebPlayer.md#fewer-effects-on-a-slow-chip) |
 | [`SmoothEdges`](#smooth-edges) | Yes, and [the player can choose](Present.md#antialiasing) | As on macOS | As on macOS, with [one or four samples](WebPlayer.md#antialiasing) |
+| [`Upscale`](#upscaling) | Yes, in a game [whose code names it](WebPlayer.md#what-a-page-leaves-out), and [the player can choose](Present.md#upscaling) | As on macOS | As on macOS |
 | `ExactPictures` | Not offered | Reported with [Mesa's driver for Radeon](Vulkan.md#looks), otherwise not offered | Not offered |
 | `PackedPictures` | Reported | Reported | Not offered |
 | `ColoredGlass` | Reported | Reported | Reported |
@@ -187,13 +188,35 @@ The shader reads whole pixels and blends them itself, so it does the same with e
 
 One choice stays with the driver. The picture that FXAA reads holds whole steps of 255, and [Vulkan](https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-fpfixedconv) lets a driver write a value between two steps as either of them. A brightness right on the border can go up on one computer and down on another, and a pixel beside it then looks a little different. An M4 Max and Mesa's software driver differ in 19 of the 3.7 million pixels of a town for this reason. Mesa's driver for AMD cards cuts a value to a half float first, because the card packs a colour into half floats before it writes 8 bits, and it lowers a value between 0.5 and 1 by up to 0.12 of a step.
 
-On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is two to three times as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
+On an M4 Max at 2560 × 1440, FXAA takes about 0.10 ms of a frame, and 0.11 on a bright display. Four samples cost the same there and look better: at the edges their picture is about twice as close to the true one, which is drawn with 256 samples. So four samples are what a game gets there without a word. FXAA needs no room for samples, only one more picture of 4 bytes a pixel, or 8 on a bright display.
 
 ### TAA
 
 [The standard look](World.md) can join its last pictures, and so can [a look of the game's own](Look.md#a-picture-with-a-past) that says how. Plain scenes cannot. Where a player or a game asks for `.Taa` and the scene has no such way, four samples are drawn, and the report says "This scene cannot join its last pictures."
 
 Automatic stays at four samples, because they are closer to the true picture while the camera moves. [How the pictures are joined](World.md#joined-pictures) has the measurements. [What it costs](World.md#what-it-costs) has the price of every way. Stills and movies never join pictures, so they look the same wherever they start.
+
+### Upscaling
+
+Most of the work of a picture grows with its pixels. With upscaling the world is drawn with fewer of them, each picture from a place a fraction of a pixel away, and joined with the ones before it to a picture of the full size. It is off unless a game or a player asks for it:
+
+```blood
+fn options() -> aion.game.Options { aion.game.Options.new().upscale(.Quality) }
+```
+
+| `upscale` | Rows and columns drawn | Pixels drawn |
+| --- | --- | --- |
+| `.Off` | All | All |
+| `.Ultra` | 77 % | 59 % |
+| `.Quality` | 67 % | 44 % |
+
+It smooths the edges too, so nothing else has to be chosen: while it is on, `edges` waits. Words, marks and [the interface](Ui.md) are drawn at the full size and stay sharp. The pictures on models are read as finely as at the full size.
+
+A view that stands comes about as close to the true picture with `.Quality` as with [TAA](#taa) at the full size. While the camera moves, edges are a little rougher, most of all those of leaves, grass and thin bars. [How it works](World.md#a-picture-with-fewer-pixels) has the measurements and the price.
+
+[The standard look](World.md) can do it, and so can [a look of the game's own](Look.md#a-picture-with-a-past). Plain scenes cannot, and the report for `Upscale` then says "This scene cannot be drawn with fewer pixels." What the game asks for is what `Automatic` means in [the player's own choice](Present.md#upscaling). A game that says `wish(.Upscale, .Off)` or `wish(.SmoothEdges, .Off)` is always drawn whole and gives the player no choice. Stills and movies are always drawn whole.
+
+[A finished game](WebPlayer.md#what-a-page-leaves-out) offers it only when its code names `upscale`. To leave the picture whole and give the player the choice, write `.upscale(.Off)`. `aionios run` and `--dev` always offer it.
 
 ## What the engine writes
 

@@ -27,12 +27,12 @@ The package's `open` makes the stage and the player, and `aion.web.open` takes t
 A shipped page holds the code and the shaders that its game can use, and no others. A game says nothing for it. The build finds out from three things:
 
 - **What the game's code writes.** The build reads every source of the game before the compiler starts and looks for the words of [uses.blood](../pkg/world/uses.blood), such as `glass`, `lamp` or `blur`. When a word stands nowhere, its line in that file becomes `false`. The compiler then leaves out the code behind it, and no paint asks for its shaders.
-- **What the scenes show.** [The program that compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
+- **What the scenes show.** [The program that compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the looks for [joined and upscaled pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
 - **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
 
 A shipped program for macOS or Linux leaves out the same code and the same shaders. Its shaders lie in [a file of their own](Shaders.md#how-a-build-gets-them).
 
-What the player, the screen or the browser can choose stays in every page: each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. A page made with `--dev` and a game started with `aionios run` hold everything, because such a game changes all the time, and a word that comes or goes would make it wait for the compiler.
+What the player, the screen or the browser can choose stays in every page, except [upscaling](#upscaling): each way to [smooth edges](#antialiasing), each step of the picture quality, a plain display and a bright one. A page made with `--dev` and a game started with `aionios run` hold everything, because such a game changes all the time, and a word that comes or goes would make it wait for the compiler.
 
 A game that lists no `aion.world` and names no `look.shaders` in its `aionios.json` has no look, and its page holds no code for looks either. The build knows this before the compiler starts, so it provides `aion.web.Looks.Bare` to the page in the place of `aion.web.Looks.Worn`. If a scene of such a game shows a look all the same, the page says what to list.
 
@@ -50,8 +50,9 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 | `glass` and `tinted_light` | [Light through glass](World.md#light-through-glass) | 13 KB, and 17 KB with `lamp` |
 | `holes` | Holes | 1 KB |
 | `blur` | The blur of what is out of focus | 1 KB |
+| `upscale` | [Upscaling](#upscaling), its shaders and its choice in the settings | 17 KB |
 
-[The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows and light through glass.
+[The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows, light through glass and upscaling.
 
 The sources are those of the game's own packages, those of every library that is not the engine's, and those of an engine package that itself uses `aion.world`. So the word is in reach whether a game lights a lamp in a struct, a closure, a trait, a service or a library from elsewhere. Blood reaches a field or a function only by its name and has no macros.
 
@@ -154,6 +155,14 @@ A choice works at once: the page loads the scene again, and the game plays on fr
 The settings window has `Antialiasing` below the picture quality: Automatic, Off, FXAA, [TAA](Game.md#taa) in a scene that can join its last pictures, and MSAA 4x. WebGPU offers one and four samples and nothing between or above, so a game that asks for two or for eight gets four. Automatic is [what the game asks for](Game.md#smooth-edges), and Off at the picture quality Low. The line below names what is drawn and says why. A choice of the player counts at every picture quality.
 
 It works as the picture quality does, except that a choice that draws the same picture loads nothing. The browser keeps it once a picture with it was drawn. F7 stays with the browser, because Firefox moves through text with it. When the graphics have no memory for the picture, the page takes [the next lighter way](Present.md#antialiasing), and the line below the choice says so. The choice is hidden in a game with `wish(.SmoothEdges, .Off)`.
+
+## Upscaling
+
+The settings window of a game whose code names `upscale` has `Upscaling` below that: Automatic, Off, Ultra 77 % and Quality 67 %. Automatic is [what the game asks for](Game.md#upscaling), at every picture quality. It works, is kept and steps down as the choice above it does, and it smooths the edges in its place. The share counts from the pixels that [the picture quality](#fewer-effects-on-a-slow-chip) allows.
+
+WebGPU's samplers cannot be told to read the finer copies of a picture. So [works.blood](../pkg/web/works.blood) gives the shaders that draw the world one function more, which reads with `textureSampleBias`. It does that only while a picture is upscaled.
+
+The page of a game without the word holds none of this. The build provides `aion.web.Steps.Unnamed` to it in the place of `aion.web.Steps.Named`, and the script makes the choice in the settings itself, so the page's markup is the same for both.
 
 ## The picture quality Low
 
