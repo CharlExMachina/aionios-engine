@@ -46,8 +46,7 @@ A straight edge is exact, also where a box is thinner than a pixel. A round corn
 | --- | --- |
 | Metal | At the end of the pass that writes the window, through a view of it that takes light |
 | Vulkan | At the end of the pass that writes the window. Where the display takes PQ codes, at the end of the light picture before it |
-| WebGL 2, normal canvas | Into a picture that takes light, which is then copied to the canvas. A WebGL canvas mixes sRGB codes |
-| WebGL 2, extended canvas | Straight onto the canvas, which holds light |
+| WebGPU | At the end of the pass that writes the canvas. A game that wants marks draws every picture on a normal canvas through a view that takes light. A bright canvas holds light itself. Where a browser wants a bright canvas in sRGB codes, at the end of the light picture before it |
 
 Smoothing by FXAA comes before the marks, so it never touches a letter.
 
