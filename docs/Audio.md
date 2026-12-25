@@ -172,6 +172,18 @@ The part of one core of an M4 Pro that the mix takes, over three runs of 20,000 
 
 A sound that stands still keeps its filters. One that moves gets new ones and fades over to them, so it costs about three and a half times as much on headphones. The mix takes no memory for either.
 
+The same on a Ryzen 9 7950X with Linux 7.3, alone on the machine, over five runs, with the roll of the world sample as the sound:
+
+| Sounds | Playing | Heard | Part of one core | 999 of 1,000 blocks within |
+| --- | --- | --- | --- | --- |
+| Without a place | 64 | 64 | 0.16 to 0.17 % | 0.01 ms |
+| One, on headphones | 1 | 1 | 0.08 % | 0.01 ms |
+| On headphones, standing | 64 | 64 | 0.92 to 0.93 % | 0.05 ms |
+| On headphones, all moving | 64 | 64 | 3.38 to 3.42 % | 0.15 ms |
+| Through 7.1.4, all moving | 64 | 64 | 2.19 to 2.20 % | 0.10 ms |
+| On headphones, all moving | 256 | 190 | 10.07 to 10.13 % | 0.44 ms |
+| Through 7.1.4, all moving | 256 | 190 | 5.89 to 6.57 % | 0.39 ms |
+
 ## Sound in a room
 
 A place does not yet know walls. They follow with one word more, and it is the only one a game needs:
@@ -218,7 +230,7 @@ The engine does not guess the material from the look. Roughness and colour are a
 
 ### How close a room comes
 
-`aion.audio_measure traced WORD` prints each of these. No number says what it costs, because that has not been measured.
+`aion.audio_measure traced WORD` prints each of these.
 
 | What | Against | Result |
 | --- | --- | --- |
@@ -244,6 +256,29 @@ The engine does not guess the material from the look. Roughness and colour are a
 | Echoes from 45 directions, each octave | The same sound at that place | Within 0.1 dB on the mean of each octave. One direction alone up to 1.9 dB off from 125 Hz to 1 kHz, 3.4 dB at 2 kHz and 5.3 dB at 4 kHz |
 | A way without a wall, against a sound at a place | The mix without the word | The same samples to the last bit |
 | Eight answers of a worker | The same questions answered in line | The same to the last bit |
+
+### What a room costs
+
+An answer is worked out ten times a second by a thread of its own, so the game does not wait for it. One answer on an M4 Pro, alone in its turn, the middle of 15 in each of two runs:
+
+| Sounds | A room of 6 forms | A town of 2,401 forms |
+| --- | --- | --- |
+| None, only how the place rings | 4.0 to 4.2 ms | 2.3 ms |
+| 1 | 4.0 to 4.2 ms | 2.7 ms |
+| 8 | 5.0 ms | 6.9 ms |
+| 32 | 7.8 to 8.0 ms | 24.4 to 24.9 ms |
+
+The slowest single answer took 10.4 ms in the room and 26.1 ms in the town. So 32 sounds in the town keep about a quarter of one core busy. The trees of the town were built in 2.5 ms, once.
+
+In the mixer each traced sound here has 17 ways and all share one tail. The part of one core, and the time in which 999 of 1,000 blocks of 2.67 ms were done:
+
+| Sounds | At a place | Traced | Blocks at a place | Blocks traced |
+| --- | --- | --- | --- | --- |
+| 1 | 0.13 % | 1.0 % | 0.02 ms | 0.08 ms |
+| 8 | 0.24 % | 2.1 to 2.2 % | 0.02 ms | 0.16 ms |
+| 32 | 0.63 to 0.64 % | 6.0 % | 0.05 ms | 0.40 ms |
+
+One block of 48,000 took 2.5 ms. The mixer holds 4.6 MB with rooms and 3.6 MB with places alone. `aion.audio_measure traced price` prints all of this.
 
 ### What a room does not do yet
 
@@ -393,6 +428,8 @@ The same loop on a Ryzen 9 7950X with Linux 7.3 and PipeWire 1.6.12, muted, with
 
 The bar is 25 ms at 60 ticks a second, and it stands for a machine that is not overloaded. Beside builds the thread that runs the game waits for a core like every other, and no code for sound cures that. At 60 ticks 1 or 2 of about 600 presses came later than 25 ms there, and up to 6 in another ten minutes with twice as much of the machine busy. What the sound can do there is miss no block, and that is what [the turn of its thread](#the-device) is for.
 
+Places change none of this. Eight players on that machine, each with 64 loops that go around the listener, on headphones, in stereo, 5.1 and 7.1, played 299,922 blocks in 100 quiet seconds and missed none. Beside twelve whole compiler runs at once, which wanted more than five times the 32 threads, players whose loops had a place missed 15 of 741,811 blocks and players whose loops had none missed 16 of 741,987. Beside four compiler runs, with three quarters of the machine busy, neither missed one. When the player changes to other speakers the sound is silent for 3 to 88 ms.
+
 The press counts from the moment when the engine receives it. A keyboard, wireless headphones and the air add their own time.
 
 ## The device
@@ -433,6 +470,10 @@ Without a working device the player prints the reason and goes on without sound.
 The player keeps a picture of what should sound: for each sound its place in the file, its volume, its pitch and its fades, and the last three for each group. An order changes the picture and is then forgotten, so an hour without a listener takes no more memory and no more time than a minute. When the device makes its first block it gets the whole picture. Music goes on where it would be by then, a fade is as far as it would be, and a short sound that is over does not come. The picture holds 1,024 sounds, and of those that do not loop the last eight of each file.
 
 A device that makes no block for half a second of game time counts as gone. When it comes back the mixer first forgets what it played and then gets the whole picture. In a shorter gap the orders wait. A sound that is up to 0.1 s late then plays from its beginning, and one that is later joins in where it would be.
+
+On Linux the sound server can die while a game plays. ALSA gives no notice of its return, but the write that fails is notice of its death. The player prints one line, closes the device and opens it again at once, on a thread of its own, so the game never waits. systemd holds PipeWire's socket while PipeWire is down, so the request stays there until a server takes it. A new server has no output in its first moments, and WirePlumber then turns a stream away. So the player sets `node.linger` for each stream after its first through the variable `PIPEWIRE_ALSA`, unless the user has set that variable. The stream stays, and `snd_pcm_hw_params` returns when it has an output. No clock runs, and while all is well the player only compares one number for each picture. A change between stereo, 5.1 and 7.1 during play takes the same thread. It too waits for an output when there is none, and in 2 of 12 changes the sound was away for one picture more.
+
+With PipeWire 1.6.12, WirePlumber 0.5.19 and a server that starts at once the sound was back 0.05 s after the old one was killed. When the output came a second after the server, the sound was there 0.03 s after the output. A circle through 7.1 went on at the angle where it would have been. The game's own thread spent less than 1 ms on it. While no server returns the game plays on in silence, and it still ends at once. Without a held socket, as when the server was started by hand, the device does not open, and the player prints that and goes on without sound. It does the same when the new server dies before it took five blocks.
 
 An hour at 120 ticks a second without a listener, in which a rolling marble sets the volume and the pitch of its loop in every tick, left no order waiting and no file open. On an M4 Pro a tick's orders took 90 ns on average and 26 µs at most, and the process stayed at 8 MB. Music was one block of 2.7 ms from its place when the device started. A loop whose pitch never stops changing was 0.85 s from its place after 50 minutes.
 

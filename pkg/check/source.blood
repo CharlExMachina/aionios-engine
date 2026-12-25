@@ -23,7 +23,10 @@ priv fn hash_of(raw: [u8]) -> u64 { std.hash.xxh64(raw, 0) }
 priv fn in_engine(world: World, path: str, places: [str]) -> bool {
     if !(world.repo is .Engine) { return false }
     for place in places {
-        if path == place || place.ends_with("/") && path.starts_with(place) { return true }
+        if path == place { return true }
+        if place.ends_with("/") && path.starts_with(place) {
+            return if longest(world.packages, path) is .Some(owner) { world.packages[owner].dir == place } else { true }
+        }
     }
     false
 }
@@ -44,7 +47,7 @@ priv fn Source.in_test(s: Source, k: u64) -> bool {
     false
 }
 
-priv fn opens_test(c: Code, k: u64) -> bool { c.ident(k, TEST_WORD) && c.kind(k + 1, .Text) }
+priv fn opens_test(c: Code, k: u64) -> bool { c.ident(k, TEST_WORD) && (c.kind(k + 1, .Text) || c.kind(k + 1, .Segment)) }
 
 priv fn test_regions(t: Tree) -> Vec<Region> {
     let out: Vec<Region> = []
@@ -78,9 +81,13 @@ priv fn judge_symbol(symbol: [u8], line: u32, repo: Repo, mut facts: Facts) {
     if MAPPING_SYMBOLS.any({ prefix => symbol.starts_with(prefix) }) { facts.hit(.Foreign, line) }
 }
 
+priv fn is_plain(symbol: [u8]) -> bool { symbol.find_byte_opt('\\') is .None && symbol.find_byte_opt('\n') is .None }
+
 priv fn foreign_symbols(world: World, t: Tree, open: u64, mut facts: Facts) {
     for k in open..t.close(open) {
-        if t.code.punct(k, '=') && t.code.kind(k + 1, .Text) {
+        let named = t.code.punct(k, '=') || t.code.punct(k, '(') && t.code.ident(k - 1, "c_symbol") && is_attribute(t.code, k - 1)
+        if named && t.code.kind(k + 1, .Text) {
+            if !is_plain(t.code.literal(k + 1)) { facts.hit(.Foreign, t.code.line(k + 1)) }
             judge_symbol(t.code.literal(k + 1), t.code.line(k + 1), world.repo, mut facts)
         }
     }
@@ -121,13 +128,18 @@ priv fn note_use(world: World, owner: u64, c: Code, k: u64, mut facts: Facts) {
     facts.uses.push(d)
 }
 
-priv fn names_dev_layer(c: Code, from: u64) -> bool {
+priv fn names_dev_layer(t: Tree, from: u64) -> bool {
+    let c = t.code
     let k = from + 1
     while c.kind(k, .Ident) || c.punct(k, '.') { k += 1 }
+    if c.punct(k, '(') { k = t.after(k) }
     if !c.punct(k, ':') { return false }
     k += 1
-    while c.kind(k, .Ident) && c.punct(k + 1, '.') { k += 2 }
-    c.ident(k, DEV_SERVICE)
+    while c.kind(k, .Ident) && !c.ident(k, "needs") || any_mark(c, k, ".,") {
+        if c.ident(k, DEV_SERVICE) && !c.punct(k + 1, '.') { return true }
+        k += 1
+    }
+    false
 }
 
 priv fn runs_checker(c: Code, k: u64) -> bool {
@@ -162,15 +174,21 @@ priv fn judge_word(world: World, s: Source, t: Tree, k: u64, mut facts: Facts) {
     if world.bans_tests && opens_test(c, k) { facts.hit(.Test, line) }
     if s.gameplay && (among(FLOAT_WORDS, name) || name.eq("Clock") && ends_path(c, k)) && !s.in_test(k) { facts.hit(.Math, line) }
     if s.game && name.eq("Wasm") && is_member(c, k) { facts.hit(.Dev, line) }
-    if !s.dev && !s.tests && name.eq("layer") && names_dev_layer(c, k) { facts.hit(.Dev, line) }
-    if !s.game && (calls_wait(t, k) || sets_limit(c, k)) { facts.hit(.Wait, line) }
+    if !s.dev && !s.tests && name.eq("layer") && names_dev_layer(t, k) { facts.hit(.Dev, line) }
+    if !s.game && (calls_wait(t, k) || sets_limit(c, k) || s.path == BROWSER_NAMES && among(WAIT_SYMBOLS, name)) { facts.hit(.Wait, line) }
     if s.owner is .Some(owner) && c.punct(k + 1, '.') && !is_member(c, k) && !(k > 0 && c.ident(k - 1, "namespace")) {
         note_use(world, owner, c, k, mut facts)
     }
 }
 
+priv fn is_remark(c: Code, k: u64) -> bool {
+    if k < 3 || !c.punct(k - 1, '=') || !c.kind(k - 2, .Ident) || !c.ident(k - 3, "let") { return false }
+    c.spelling(k - 2).starts_with("_") && (k + 1 >= c.len() || any_mark(c, k + 1, ";}") || c.line(k + 1) > c.line(k) && !continues(c, k + 1))
+}
+
 priv fn judge_text(s: Source, c: Code, k: u64, mut facts: Facts) {
     let body = c.literal(k)
+    if is_remark(c, k) { facts.hit(.Comment, c.line(k)) }
     if runs_checker(c, k) { facts.hit(.Dependency, c.line(k)) }
     if !s.game && holds(body, TIMED_DATE[0]) && holds(body, TIMED_DATE[1]) { facts.hit(.Wait, c.line(k)) }
 }
@@ -213,7 +231,7 @@ priv fn examine_source(world: World, path: str, text: [u8], mut facts: Facts) fa
         path: path.clone()
         boundary: in_engine(world, path, BOUNDARY)
         vulkan: in_engine(world, path, VK_CALLERS)
-        tests: is_test_path(path)
+        tests: !world.bans_tests && is_test_path(path)
         game: world.repo is .Game
         gameplay: in_gameplay(world, path)
         dev: owner is .Some(o) && is_dev_package(world.packages[o].name)
