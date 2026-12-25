@@ -22,7 +22,7 @@ A kernel could write the same buffers, but the first kernel of a program adds ab
 
 Both keep Metal's reflection of what each function uses: every buffer slot with its element size and alignment, and every texture and sampler slot. A function that uses anything else, such as a multisampled, array or writable texture, is refused. A slot that compares depths takes only a relief.
 
-`Gpu.cast_pipeline` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. A `fragment` function in it can throw pixels away. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one.
+`Gpu.cast_pipeline` builds a pipeline without colour from a `CastRecipe`. It draws only depths, for a shadow map. A `fragment` function in it can throw pixels away. `GreaterEqual` counts a greater depth as nearer, and `Replace` writes whatever was there before. `Gpu.comparer` is a sampler that compares: it gives 1 where the depth it is asked about is at least the stored one. `Gpu.picker` is a sampler that mixes nothing: it gives the nearest texel as it is.
 
 `Gpu.sampler` makes a linear, mipmapped sampler that repeats or clamps, with an anisotropy limit.
 

@@ -348,17 +348,19 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. Behind them the maps of what stands have 4,096 by 4,096 cells, 10.4 and 24.4 cm wide. The third map of what moves has a quarter as many to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
-Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.1 ms on the Radeon and the later ones 1.9 ms. With 90,000 models around the camera it takes 9.5 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
+Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.9 ms on the Radeon and the later ones 1.8 ms. With 90,000 models around the camera it takes 12.6 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
 
 On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
 
-The edge of a shadow is soft over about three cells. Every point of the picture reads its map five times, at the corners and in the middle of that width, and four times more only where the five disagree. A straight edge and a straight shadow of at least one and a half cells look exactly as if all nine were read everywhere. A thinner one can lose up to 23 % of its darkness in single points.
+The edge of a shadow is soft over about two cells. Every point of the picture reads its map four times and gets four depths each time. Each of these 16 depths is compared with the plane of the surface at the middle of its own cell. So a wall that the sun grazes does not shade itself, and the look-up needs no step away from the surface: the shadow of eaves, of a lintel or of a window sill begins right under them. Within 64 metres the depths of what stands and of what moves come in pairs, and the nearer of the two counts.
 
-A round form is made of flat sides, and where the sun grazes it these sides would shade one another. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
+Beside one exact ray to the sun for each point, in 36 views of a town, a street, a room, a wood and houses with eaves, from 3 to 200 metres away and under a low, a middle and a steep sun, 1.0 % of the points on flat surfaces are lit where they should be dark, and 0.6 % are dark where they should be lit. The edge of a shadow lies 6 cm beside the true one at 8 and at 30 metres, 13 cm at 80 and 17 cm at 200. Leaves lie closer to each other than a cell is wide, so in a hedge seen from near 9 % of the points are lit and 6 % are dark that should not be.
 
-So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
+A round form is made of flat sides. The plane is that of the side itself, moved toward the sun by as much as the next side can rise, two cells at most. A side that turns away from the sun more than the round surface does would lie in its own shadow. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
+
+So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again. In the harbour town the Radeon takes 1.4 ms for a picture in which that happens and 0.65 ms for the others. A day of 24 minutes is such a picture every 0.4 seconds.
 
 ## Shadows of lamps
 
@@ -382,7 +384,7 @@ The nearest lamps get the finest pictures. Near means the distance to the camera
 | The next 24 | 64 | 14 cm |
 | All others | None. They shine without a shadow | |
 
-A lamp keeps its place a little longer than it is among them, so nothing flickers at a border. A lamp that moves, by its place, casts everything around it in every picture, with cells twice as wide, until it has rested for 60 pictures. The colour of a lamp may change at any time and costs nothing. The edge of a shadow is soft over about three cells, like that of the sun.
+A lamp keeps its place a little longer than it is among them, so nothing flickers at a border. A lamp that moves, by its place, casts everything around it in every picture, with cells twice as wide, until it has rested for 60 pictures. The colour of a lamp may change at any time and costs nothing. The edge of a shadow is soft over about two cells, like that of the sun.
 
 Three things cast no shadow of a lamp:
 
@@ -434,7 +436,7 @@ A model that stands wholly behind a house is not drawn. Together with the thinne
 
 - Bright things have no glow around them, corners get all the light of the sky, and nothing is blurred. The passes of these effects do not run, and nothing is cast from above.
 - The 8 nearest lamps in view shine, and no others.
-- A shadow has a hard edge, because a pixel reads its map once and not five to nine times.
+- A shadow has a hard edge, because a pixel reads its map once and not four times.
 - The light, the sky and the fog come from [short formulas](Shaders.md#a-simple-way-for-a-slow-chip). The fog and the sky stay within 0.2 % of the exact ones. Rough metal and surfaces seen from the side can look a little lighter or darker.
 
 ## Joined pictures
@@ -483,9 +485,9 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
 | Graphics time on the Radeon | 0.69 ms from above and 0.64 ms in a street. In full shape it is 1.01 ms from above. With every effect below at once it is 0.90 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 34 MiB less |
+| Pictures and shadow maps | 153 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 82 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
-| Memory asked for while a game plays | None, once the thinner versions have joined in and [the camera has seen far](#shadows). Until then the shadow maps ask for 16, 10 and 8 MiB in the first pictures that look farther than 24, 64 and 170 metres |
+| Memory asked for while a game plays | None, once the thinner versions have joined in and [the camera has seen far](#shadows). Until then the shadow maps ask for 16, 34 and 32 MiB in the first pictures that look farther than 24, 64 and 170 metres |
 
 These effects have a part in the graphics time:
 
@@ -566,6 +568,7 @@ This shade is worked out in a small picture of at most 480 rows, with four rays 
 
 - The nearest 128 lamps in view shine and the nearest 64 of them [cast shadows](#shadows-of-lamps). A square with more lamps than that is darker far away than it should be, and there light comes through walls. A lamp is a point, so its shadow is as sharp far from the wall as close to it.
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
+- While the sun turns, the edges of shadows tremble by up to 0.3 of a pixel at 1,080 rows for each tenth of a degree.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
 - One triangle that is far longer than the sun's nearest shadow map reaches, as in a floor or a roof of 300 metres made of two, is missing in that map. The sun shines through it, and [coloured glass](#light-through-glass) behind it tints the light in front of it. Build such a thing from parts of at most 60 metres.
