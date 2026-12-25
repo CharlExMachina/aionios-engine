@@ -58,7 +58,9 @@ A file often keeps the motions of separate parts apart, such as a door and a fan
 world.play_model(house, place, [(open, t - since), (turn, t)])
 ```
 
-`world.blend_model(fox, place, (walk, t), (run, t), share)` goes from one motion to another as [`blend`](World.md#clips) does. A model that plays costs the processor and the graphics chip what a [clip](World.md#clips) costs, and takes as much memory: 48 bytes for each joint and moment, at 30 moments a second. All motions of a file may take 128 MiB, and the build says so when they take more.
+`world.blend_model(fox, place, (walk, t), (run, t), share)` goes from one motion to another as [`blend`](World.md#clips) does. A model that plays costs the processor and the graphics chip what a [clip](World.md#clips) costs, and takes as much memory: 48 bytes for each joint and moment. All motions of a file may take 128 MiB, and the build says so when they take more.
+
+A motion has a moment at every key of the file, so a pose that an artist set is drawn as it was set. A key that jumps has two, one before it and one after. Between two keys the chip goes in a straight line. Where a fast turn or a curve would leave that line by more than 0.2 % of the length of what moves, the build adds moments. Where keys come more than 24 times a second, it leaves out those that the straight line meets as closely.
 
 ## What a file may hold
 

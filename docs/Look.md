@@ -88,7 +88,7 @@ A movie finds each figure of a tick in the next one by its joints, so the ticks 
 `Bends.Played` is for figures whose motion the card knows already. The look carries it in `clips`. A `Clip` is the number of its joints and its bones, joint by joint, with all moments of a joint side by side. The paint names three slots:
 
 - `clips` holds all clips as `[simd<f32, 4>]`. First comes one row for each clip, which says where its bones begin, how many steps lie between its first and its last moment, and how many rows a joint takes. The bones follow, three rows for each.
-- `actors` holds the figures of the frame as `[simd<u32, 4>]`, three rows for each `Actor`: its place, two clips, how far it is in each from 0 to 1, and the share of the second.
+- `actors` holds the figures of the frame as `[simd<u32, 4>]`, three rows for each `Actor`: its place, two clips, how far it is through the moments of each from 0 to 1, and the share of the second.
 - `places` holds the numbers of the actors that this draw shows, as `[u32]`. The function takes `points`, `places` and `influences` in this order.
 
 ```blood
