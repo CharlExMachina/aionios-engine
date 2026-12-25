@@ -1,0 +1,148 @@
+namespace aion.audio_measure
+
+const PART: u64 = 480
+const FLOOR: f64 = -70.0
+const TENS: f64 = 0.4342944819032518
+const PHASES: u64 = 16
+const REACH: u64 = 32
+
+@derive(Copy)
+struct Loudness {
+    whole: f64
+    range: f64
+    moment: f64
+    short: f64
+    peak: f64
+}
+
+@derive(Copy)
+struct Weighing {
+    a: [f64; 4]
+}
+
+fn Weighing.pass(mut w: Weighing, x: f64) -> f64 {
+    let shelf = 1.53512485958697 * x + w.a[0]
+    w.a[0] = -2.69169618940638 * x + 1.69065929318241 * shelf + w.a[1]
+    w.a[1] = 1.19839281085285 * x - 0.73248077421585 * shelf
+    let high = shelf + w.a[2]
+    w.a[2] = -2.0 * shelf + 1.99004745483398 * high + w.a[3]
+    w.a[3] = shelf - 0.99007225036621 * high
+    high
+}
+
+fn level(power: f64) -> f64 { if power > 0.0 { 10.0 * TENS * aion.libm.ln(power) - 0.691 } else { -200.0 } }
+
+fn powers(samples: [f32], channels: u64) -> Vec<f64> {
+    let frames = samples.len / channels
+    let parts = Vec.filled(frames / PART, 0.0f64)
+    for c in 0..channels {
+        let weighing = Weighing { a: [0.0; 4] }
+        for i in 0..frames / PART * PART {
+            let y = weighing.pass(samples[c * frames + i].to_f64())
+            parts[i / PART] += y * y / PART.to_f64()
+        }
+    }
+    parts
+}
+
+fn sliding(parts: [f64], width: u64, hop: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let start: u64 = 0
+    while start + width <= parts.len {
+        let sum: f64 = 0.0
+        for part in parts[start..start + width] { sum += part }
+        out.push(sum / width.to_f64())
+        start += hop
+    }
+    out
+}
+
+fn gated(powers: [f64], below: f64) -> Vec<f64> {
+    let open: Vec<f64> = [p for p in powers if level(p) >= FLOOR]
+    if open.is_empty() { return open }
+    let gate = level(mean(open)) - below
+    [p for p in open if level(p) >= gate]
+}
+
+fn mean(powers: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for p in powers { sum += p }
+    sum / powers.len.to_f64()
+}
+
+fn greatest(powers: [f64]) -> f64 {
+    let most: f64 = 0.0
+    for p in powers { most = most.max(p) }
+    most
+}
+
+fn range(powers: [f64]) -> f64 {
+    let kept = gated(powers, 20.0)
+    if kept.is_empty() { return 0.0 }
+    kept.sort()
+    let last = (kept.len() - 1).to_f64()
+    level(kept[(last * 0.95).round().to_u64()]) - level(kept[(last * 0.1).round().to_u64()])
+}
+
+fn loudness(samples: [f32], channels: u64) -> Loudness {
+    let parts = powers(samples, channels)
+    let kept = gated(sliding(parts, 40, 10), 10.0)
+    Loudness {
+        whole: if kept.is_empty() { FLOOR } else { level(mean(kept)) }
+        range: range(sliding(parts, 300, 10))
+        moment: level(greatest(sliding(parts, 40, 1)))
+        short: level(greatest(sliding(parts, 300, 1)))
+        peak: 20.0 * TENS * aion.libm.ln(true_peak(samples, channels).max(1.0e-10))
+    }
+}
+
+fn between() -> Vec<f32> {
+    let rows: Vec<f32> = []
+    for phase in 0..PHASES {
+        let row: Vec<f64> = []
+        let sum: f64 = 0.0
+        for k in 0..REACH {
+            let x = k.to_f64() - 15.0 - phase.to_f64() / PHASES.to_f64()
+            let turn = std.f64.PI * x
+            let bell = aion.libm.cos(turn / REACH.to_f64())
+            let value = if x == 0.0 { 1.0 } else { aion.libm.sin(turn) / turn * bell * bell }
+            sum += value
+            row.push(value)
+        }
+        for value in row { rows.push((value / sum).to_f32()) }
+    }
+    rows
+}
+
+fn true_peak(samples: [f32], channels: u64) -> f64 {
+    let frames = samples.len / channels
+    let rows = between()
+    let most: f32 = 0.0
+    for c in 0..channels {
+        let side: Vec<f32> = Vec.filled(REACH, 0.0)
+        for x in samples[c * frames..(c + 1) * frames] { side.push(x) }
+        side.append_copy(Vec.filled(REACH, 0.0f32))
+        for i in 0..frames + REACH {
+            for phase in 0..PHASES {
+                let sum = std.simd.f32x8.splat(0.0)
+                for v in 0u64..4 { sum = sum + std.simd.f32x8.load_slice(side, i + 8 * v) * std.simd.f32x8.load_slice(rows, phase * REACH + 8 * v) }
+                let all = std.simd.f32x8.to_array(sum)
+                let value: f32 = 0.0
+                for x in all { value += x }
+                most = most.max(value.abs())
+            }
+        }
+    }
+    most.to_f64()
+}
+
+fn loud(paths: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, aion.audio.Unreadable } {
+    for path in paths {
+        let (samples, channels) = aion.audio.decoded(std.sys.Fs.read(path)?)?
+        let l = loudness(samples, channels.to_u64())
+        let name = std.path.file_name(path) ?? path
+        say("$name: whole ${tenth(l.whole)} LUFS, range ${tenth(l.range)} LU, moment ${tenth(l.moment)} LUFS, short ${tenth(l.short)} LUFS, peak ${tenth(l.peak)} dBTP")?
+    }
+}
+
+fn tenth(x: f64) -> str { "${(x * 100.0).round() / 100.0}" }
