@@ -210,7 +210,7 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - A frame that draws nothing in the pass still starts from `clear`. So keep the `clear` right.
 - A pass that a game sometimes [empties](#a-pass-that-keeps-its-picture) does not paint every point then, so it goes without the word.
 
-[aion.world](World.md) says it for its scene, whose sky covers what no model does, and for every pass that is one sheet. With four samples at 3840 by 2160 a Radeon RX 7900 XTX draws its harbour town in 1.46 ms, and in 1.55 ms without the word. Without samples the word also pays for [pictures that the driver may not compress](Vulkan.md#looks).
+[aion.world](World.md) says it for its scene, whose sky covers what no model does, and for every pass that is one sheet. With four samples at 3840 by 2160 a Radeon RX 7900 XTX draws its harbour town in 1.46 ms, and in 1.55 ms without the word. Without samples it also makes up for [a picture that stays uncompressed](Vulkan.md#looks).
 
 ## A picture with a past
 
