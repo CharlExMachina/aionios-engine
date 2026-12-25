@@ -17,7 +17,7 @@ A game asks `files.draws_look()` in its `stage`, before it loads its art, and sh
 | --- | --- |
 | `sheets` | Pixels that the game makes itself: `Color` with four bytes a texel or `Cover` with one. Pictures from files stay in `Assets.textures` |
 | `pictures` | What passes draw into. `Light` is a half float for each of four channels, `Height` one half float, `Color` four bytes. `Relief` keeps depths, for a shadow map, and `Depth` the finer depths of a pass. The size is the screen's, fixed, or the screen divided by the whole number that leaves at most `Rows(n)` rows. One with `smaller: 5` gets five smaller copies after its pass, each half as large as the one before, and `sample_level` reads them |
-| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size |
+| `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. `cover` lets such a pass draw [many small pictures](#many-small-pictures-in-one) into one. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
@@ -59,7 +59,7 @@ let numbers = out.block([[t, wind, 0.0, 0.0]])
 out.draw(SNOW, [numbers], .Moved { mesh: FLAKE, count: 100_000 })
 ```
 
-A movie blends the numbers while both ticks draw the same ones in the same order.
+A movie blends the numbers while both ticks draw the same ones in the same order. Rows that hold bits and not amounts, such as the marks that say which lamps reach a part of the picture, must not be blended. Push their `Span` of `out.rows` to `out.bits`, and a picture between two ticks gets every bit that is set in one of them.
 
 A paint whose body also has `bends` draws the meshes with a skin, each instance bent by its own joints. `influences` is the slot of the skin of the mesh as `[Influence]`, by `vertex_index`, and `bones` the slot of all joints of the frame as `[simd<f32, 4>]`, three rows for each. The `places` are then `[Figure]`: a place, and the number of its first joint. The function takes `points`, `places` and `influences` in this order.
 
@@ -205,6 +205,24 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
 - The time of a pass is listed only for frames that drew it.
+
+### Many small pictures in one
+
+A pass with `keep` into a `Relief` picture of a fixed size can hold a shadow map for each of many lights. `cover` says so, and then every draw names its part of the picture:
+
+```blood
+let tile = aion.scene.Tile { x: 512, y: 0, width: 256, height: 256 }
+out.draw_in(tile, WIPE, [], .Loose { first: 0, count: 3 })
+out.draw_in(tile, CASTER, [light], .Many { mesh: FERN, places })
+```
+
+| `cover` | The picture before the first draw |
+| --- | --- |
+| `Whole` | Clear. The draws have no tile. This is what a pass does without a word |
+| `Tiles` | Clear, so a frame draws all the tiles that it reads |
+| `Kept` | As the last frame left it, so a frame draws only the tiles that changed |
+
+The clip space of a draw is its tile, and nothing is drawn outside of it. In a pass that is `Kept`, first empty the tile with a paint whose `fill` is `Wipe`. It writes its own depth over whatever is there. A `Kept` picture has lost all its tiles when `Viewport.full` is set.
 
 ## A picture with a past
 

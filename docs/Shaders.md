@@ -117,7 +117,7 @@ pub fn lit(room: Room) -> simd<f32, 4> {
 }
 ```
 
-A paint names the second side with a colon after the namespace: `yard.light:SNOWY`. It holds the fragment functions that ask the constant, also through the functions they call. A field of a kit with `only` is there on that side alone, so only its paints hand it over. Shaders in other files that call such functions have both sides too, without a word of their own. The world draws a [style](World.md#style) this way, and the fur of a game follows it.
+A paint names the second side with a colon after the namespace: `yard.light:SNOWY`. It holds the vertex and fragment functions that ask the constant, also through the functions they call. A field of a kit with `only` is there on that side alone, so only its paints hand it over. Shaders in other files that call such functions have both sides too, without a word of their own. The world draws a [style](World.md#style) this way, and the fur of a game follows it.
 
 A build stores a text once when both sides come out the same.
 

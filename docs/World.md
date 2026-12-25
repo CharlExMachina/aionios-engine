@@ -66,6 +66,12 @@ world.draw(BULB, aion.world.standing([-1.5, 0.5, 0.0], 0.4, 0.0, [255, 190, 110,
 world.lamp([-1.5, 0.5, 0.0], [255, 190, 110, 255], 6.0)
 ```
 
+**A lamp behind a wall**, 1 line more, where the game makes its stock. Every lamp then [casts shadows](#shadows-of-lamps), and the bulb itself does not stand in its own light.
+
+```blood
+stock.lamp_shadows = true
+```
+
 **A walk in the fog**, 4 lines.
 
 ```blood
@@ -120,7 +126,7 @@ Each is a field of the world, but for the calls at the end. Set a field once or 
 | `lens` | The height of the view in degrees | 50 |
 | `metre` | How many units of the game make a metre. Shadows, fog and the nearest distance follow it | 1 |
 | `move_many(form, count, numbers, ball)` | [Models that the graphics chip moves](#models-that-the-chip-moves), such as grass and snow. Say it in every picture, like `draw` | None |
-| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip) | No lamp |
+| `lamp(at, color, reach)` | A lamp: its place, its colour and how far its light goes. Say it in every picture, like `draw`. The nearest 128 in view shine, and [fewer on a slow chip](#on-a-slow-chip). They [cast shadows](#shadows-of-lamps) when the stock says so | No lamp |
 | `pose(form, place, joints)` | How a form with a skin is bent. Say it for each figure in every picture, in the place of `draw` | A form with a skin that is only drawn stands as it was made |
 | `play(form, place, clip, seconds)` | Which of its [clips](#clips) a figure plays, and how many seconds of it are over. Say it for each figure in every picture, in the place of `draw` | The same |
 | `blend(form, place, (clip, seconds), (clip, seconds), share)` | A figure between two clips. 0 is the first alone, 1 the second alone | The same |
@@ -309,6 +315,36 @@ A round form is made of flat sides, and where the sun grazes it these sides woul
 
 So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again.
 
+## Shadows of lamps
+
+A lamp shines through walls until the game says one word to its stock, before the first `show` and `world`:
+
+```blood
+stock.lamp_shadows = true
+```
+
+A game that does not say it pays nothing while it runs: no picture is made, no pass runs, and the shaders that it uses hold no line of it. Its build carries the other shaders all the same, 9 KB of a compressed page and 37 KB of a Linux archive.
+
+Every lamp looks in six directions, up, down and to four sides, and has a small depth picture for each. All of them lie in two pictures that the lamps share. What stands still is cast once into the first one and stays there. What moves near a lamp is cast in every picture into the second one, whose cells are twice as wide. So lamps and things that stand still cost only the look-up. Something that comes to rest joins the first picture after 60 pictures, as with the sun.
+
+The nearest lamps get the finest pictures. Near means the distance to the camera, measured in reaches of the lamp:
+
+| Lamps, from the nearest | Cells to a side of each direction | Width of a cell 4 metres from the lamp |
+| --- | --- | --- |
+| 3 | 512 | 1.6 cm |
+| The next 13 | 256 | 3.2 cm |
+| The next 24 | 128 | 6.6 cm |
+| The next 24 | 64 | 14 cm |
+| All others | None. They shine without a shadow | |
+
+A lamp keeps its place a little longer than it is among them, so nothing flickers at a border. A lamp that moves, by its place, casts everything around it in every picture, with cells twice as wide, until it has rested for 60 pictures. The colour of a lamp may change at any time and costs nothing. The edge of a shadow is soft over about three cells, like that of the sun.
+
+Three things cast no shadow of a lamp:
+
+- A form whose every `Stuff` has `glow`, such as a bulb or a flame.
+- The thing that holds the lamp, if the lamp is in it or within 0.25 metres of it. That is a post, a bracket or a shade up to 24 cm thick, and one up to 1 metre thick when a part of it glows, such as a street lamp in one piece. A figure always casts its shadow, so put its torch or its headlamp in front of the body and not inside.
+- [Glass](#forms).
+
 ## Large scenes
 
 The library draws a far model with fewer triangles by itself, and the game says nothing for it. [`aion.thin`](Player.md#how-a-scene-loads) makes up to four thinner versions of each form. The first pictures draw every triangle, and the thinner versions join in when all are ready. On an [Apple chip](Player.md#how-a-scene-loads) the smallest forms have them in the first picture already. In every picture each model takes the thinnest one whose largest change covers less than 4 by 4 points of the screen. A long thin change, such as a gap under a roof board, counts by its area, and a part that glows counts four times, so far street lamps stay lit. A model changes to a finer version at once and to a thinner one only 10 % later, so nothing flickers at a border. A shadow map takes the thinnest version that moves no corner by more than half of one of its cells. The look-up forgives three quarters of a cell on ground that faces the sun, and a model whose thin version stood higher than that would shade its own surface.
@@ -392,6 +428,7 @@ These effects have a part in the graphics time:
 | `contact` | 0.14 ms | 0.10 ms |
 | `blur` | 0.21 ms | 0.16 ms |
 | 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
+| Shadows of 32 lamps that stand still | Not measured | 0.06 ms |
 | 1,000 models that move | 0.06 ms | 0.05 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
@@ -413,6 +450,18 @@ A form with holes costs more than one without, on Apple's chips above all. On an
 
 Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the 0.70 ms of the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. A game without glass compiles none of its shaders.
 
+[Shadows of lamps](#shadows-of-lamps) add this to a street at night, on the Radeon at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
+
+| Lamps with a shadow | 1 | 8 | 32 |
+| --- | --- | --- | --- |
+| All stands still | 0.04 and 0.00 ms | 0.04 and 0.00 ms | 0.06 and 0.00 ms |
+| People walk past them | 0.03 and 0.03 ms | 0.06 and 0.03 ms | 0.09 and 0.05 ms |
+| Every lamp swings | 0.05 and 0.03 ms | 0.10 and 0.10 ms | 0.25 and 0.26 ms |
+
+They take 33 MiB, and up to 43 MiB while something moves near a lamp.
+
+Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
+
 ## How right it is
 
 `Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
@@ -425,11 +474,11 @@ The shade in corners is compared with the same path tracer. The mean brightness 
 
 ## Known limits
 
-- Lamps cast no shadows, so they also light what stands behind a wall.
+- The nearest 128 lamps in view shine and the nearest 64 of them [cast shadows](#shadows-of-lamps). A square with more lamps than that is darker far away than it should be, and there light comes through walls. A lamp is a point, so its shadow is as sharp far from the wall as close to it.
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
-- [Glass](#forms) casts no shadow and does not bend the light. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length.
+- [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
 - A texel of a form with holes is there or not. Leaves let no light through.
-- [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.
+- [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, a shadow map is cast again, or a moving lamp with a [shadow](#shadows-of-lamps) comes near another model, the pictures up to the next tick show the first of the two. So a film of such a lamp can move in steps of a tick.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
