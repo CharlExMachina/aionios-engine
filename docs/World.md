@@ -197,7 +197,7 @@ A word costs chip time only while it says something. The world finds out which w
 
 A game that sets none of these words, no `anchor` and no `Stuff` with a `light` of its own makes none of these paints. A game that sets its first one while it plays sees it as soon as the full paint is ready, a moment later. The tints and the colour of `corners` have a last pass of their own, and with [TAA](#joined-pictures) a join of their own. Both are made in the same way.
 
-[aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names.
+[aion.tune](Tune.md) lists every word with its range and one sentence, so a panel, an editor and a text file turn them without knowing their names. [`aionios capture record --drive`](Capture.md#record-once) turns them in a running game and draws the result.
 
 ## Forms
 

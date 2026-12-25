@@ -51,7 +51,7 @@ A word counts wherever it stands on its own: `world.lamp(…)`, `r#lamp`, `Form 
 | `holes` | Holes | 1 KB |
 | `blur` and `tune` | The blur of what is out of focus | 1 KB |
 
-`style`, `anchor` and `light` work the same way. A page without these three words leaves out the paints of a [style](World.md#style).
+`style`, `anchor` and `light` work the same way. A page without these three words leaves out the paints of a [style](World.md#style). `lent` is no word of a game. Only the program that [records takes and makes movies](Capture.md) borrows the values of a world, so no shipped game holds the code for it.
 
 [The marble](Game.md#play-a-sample) uses all of these but figures, lamp shadows and light through glass.
 

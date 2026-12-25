@@ -68,6 +68,16 @@ Advance accepts a count or an absolute local `to` tick. A `commands` array appli
 
 Camera centers use normalized screen coordinates, with [0, 0] at the center and positive Y up. Zoom ranges from 1 to 32. The crop must stay inside the image. Cropping changes model projection and sprite positions together. HUD layout uses the final viewport. Speed is a positive rational rate. Edits apply from the current tick until another edit or a scene cut.
 
+`style` turns the words of a world's [style](World.md#style) without a new build:
+
+```json
+{"op":"style"}
+{"op":"style","words":"fog = 8\nsunlight = #ffd8a0"}
+{"op":"still"}
+```
+
+Without `words` the reply lists every word: what it is `now`, the game's `own` value, its range and what it changes. `words` is a text as [aion.tune](Tune.md#as-text) writes it. Each request says all words that differ from the game. A word that it leaves out goes back to the game's own value, so `"words":""` shows the game as it is. A name or a value that does not fit gets an error reply that names it, and the picture stays. The take keeps the words, and its movies show them. The game's code stays as it is: put the words that you like into `world.style`.
+
 A seal saves the committed history without advancing the game. Verification replays the commands and checks digests of state and events. Seek restores a checkpoint and advances to the requested tick. If history fills up, play continues. Begin a fresh take to anchor it at the current state.
 
 ## Make a movie
