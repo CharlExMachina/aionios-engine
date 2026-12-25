@@ -34,28 +34,12 @@ aionios run
 | [sample](pkg/game-sample/sample.blood) | Two plain scenes with sprites and models |
 | [swarm](pkg/swarm/sample.blood) | A flock that the graphics chip moves |
 
-Each folder in `pkg` is one package. A game takes them all with one line, [aionios](pkg/aionios), and a build holds only those that the game names. Begin with [aion.player](pkg/player), [aion.world](pkg/world), [aion.ui](pkg/ui) and [aion.audio](pkg/audio).
+Each folder in `pkg` is one package. A game takes them all with one line in its `package.blood`, [aionios](pkg/aionios), and a build holds only those it names. Begin with [aion.player](pkg/player), [aion.world](pkg/world), [aion.ui](pkg/ui) and [aion.audio](pkg/audio).
 
-The engine's revision stands in that one line of the game's `package.blood`. This moves a game to another one, from the folder of the game:
-
-```sh
-blood pkg add https://github.com/CharlExMachina/aionios-engine.git --rev REVISION --path pkg/aionios --name aionios
-```
+To move a game to another revision of the engine, write it in that line and run `blood pkg lock`.
 
 Two short pages hold what no name and no error can tell you: [worlds](docs/World.md) and [shaders](docs/Shaders.md).
 
 ## Work on the engine
 
-[AGENTS.md](AGENTS.md) has the rules. Three commands check them:
-
-```sh
-blood check
-blood lint
-blood run aion.check_tool.main -- . engine
-```
-
-A game takes the engine by Git, and Blood is stricter with a fetched package than with this workspace. So commit, plant a sample and play it:
-
-```sh
-blood run aion.game.plant.main -- marble ~/marble-try
-```
+[AGENTS.md](AGENTS.md) has the rules and the commands that check them.
