@@ -158,7 +158,7 @@ A game writes only the type of its rules, as in `Scenes<Rules>`. `silent` and `n
 
 `Studio.new(move page, build)` wraps a `Browser`.
 
-`Roster.open(cast, at, stage, mode)` returns a run. `.Live` takes input. `.Demo` steps the entry's tape and refuses live input. A replay is another type: `Archive.film(cast, at, stage, bytes)` returns a `Film` that can only step and draw, so nothing can record over it. `Archive.seek` replays to one tick and returns its state, events and digest as JSON.
+`Roster.open(cast, at, stage, mode)` returns a run. `.Live` takes input. `.Demo` steps the scene's demo and refuses live input. Only a cast from `noted` plays demos, so a shipped game holds no code for it. A replay is another type: `Archive.film(cast, at, stage, bytes)` returns a `Film` that can only step and draw, so nothing can record over it. `Archive.seek` replays to one tick and returns its state, events and digest as JSON.
 
 `Interactive` holds what a window or page needs around a run: focus, epochs across scene changes, the full redraw after a loss, and the opening event. When play asks for another scene, `Interactive.update` returns `Turn.Switch { at, now }` and the host opens that scene and calls `Interactive.switch`. Only the host knows what a scene change costs, so the GPU work is its decision.
 
