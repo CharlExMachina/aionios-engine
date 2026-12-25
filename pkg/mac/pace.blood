@@ -35,7 +35,7 @@ fn Player.apply(mut player: Player, mut window: Window) needs { Playing } {
     let requested = player.status().requested
     let plan = aion.present.Plan.resolve(requested, .Metal)
     window.layer.set_sync(requested.enabled())
-    player.queue.adapt(if display(window) is .Some(screen) { AppKit.shortest_refresh(screen) } else { 0.0 }, requested.enabled())
+    player.queue.adapt(window.points(), requested.enabled())
     let _ = player.driver.apply(plan, refresh_ns(window))
     window.notice(subtitle(requested, plan.reason, player.warning()))
 }
@@ -46,12 +46,14 @@ fn Player.update(mut player: Player, mut window: Window) -> bool needs { Playing
     let revision = listener.cell(REVISION).get()
     if revision != player.revision {
         player.revision = revision
+        player.awaited = .None
         player.queue.forget()
         player.driver.invalidate()
     }
     let showing = is_showing(window)
     player.driver.set_visible(showing)
     if !showing {
+        player.awaited = .None
         player.driver.invalidate()
         return false
     }
@@ -65,7 +67,7 @@ fn Player.update(mut player: Player, mut window: Window) -> bool needs { Playing
 }
 
 fn Player.prepare(mut player: Player, mut window: Window, mut gpu: aion.metal.Gpu) needs { Playing } {
-    player.open = player.update(mut window) && player.queue.may_start(mut gpu)
+    player.open = player.update(mut window) && player.awaited is .None && player.queue.may_start(mut gpu)
 }
 
 fn Player.is_current(player: Player, window: Window) -> bool needs { Kit } {
@@ -76,12 +78,16 @@ pub fn Player.ready(player: Player, window: Window) -> bool needs { Kit } {
     player.driver.ready() && (window.screen is .None || player.open && player.is_current(window))
 }
 
+pub fn Player.is_acquiring(player: Player) -> bool needs { Kit } { !player.queue.idle() }
+
+fn Player.has_image(player: Player) -> bool needs { Kit } { player.awaited is .Some(_) && player.queue.idle() }
+
 pub fn Player.wait(mut player: Player, mut window: Window, mut gpu: aion.metal.Gpu) needs { Playing } {
     aion.objc.pooled() {
         if window.screen is .None || !window.is_open() || window.quits.pending() { return }
         let queued = next_event(window, false).is_some()
         player.prepare(mut window, mut gpu)
-        if queued || player.ready(window) || player.heard_wake() { return }
+        if queued || player.ready(window) || player.has_image() || player.heard_wake() { return }
         wait_for_input(window)
         let _ = player.heard_wake()
         player.prepare(mut window, mut gpu)
@@ -113,23 +119,25 @@ pub fn Player.begin(
     player.driver.begin()
 }
 
+pub fn Player.await_image(mut player: Player, id: aion.present.FrameId, drawn: aion.metal.Ticket) needs { Kit } {
+    player.queue.drawn = .Some(drawn)
+    player.awaited = .Some(id)
+    FrameWatch.submitted(id.get())
+}
+
+pub fn Player.give_up_image(mut player: Player) { player.awaited = .None }
+
 pub fn Player.image(
     mut player: Player,
     mut window: Window,
     mut gpu: aion.metal.Gpu,
-    drawn: aion.metal.Ticket,
-) -> Option<Canvas> needs { Playing } fails { aion.metal.Error } {
-    if window.screen is .None { return Backstage.frame(mut window, mut gpu)? }
-    player.queue.drawn = .Some(drawn)
-    while player.is_current(window) && is_showing(window) {
-        if player.queue.idle() {
-            let .Some(raw) = player.queue.take() else { fail window.layer.refusal() }
-            return .Some(.Screen(window.layer.adopt(raw)?))
-        }
-        window.wait_for_signal()
-    }
-    player.driver.invalidate()
-    .None
+) -> Option<(Canvas, aion.present.FrameId)> needs { Playing } fails { aion.metal.Error } {
+    let .Some(id) = player.awaited else { return .None }
+    if window.screen is .Some(_) && !(player.is_current(window) && player.queue.idle()) { return .None }
+    player.awaited = .None
+    if window.screen is .None { return Backstage.frame(mut window, mut gpu)?.map({ move canvas => (canvas, id) }) }
+    let .Some(raw) = player.queue.take() else { fail window.layer.refusal() }
+    .Some((.Screen(window.layer.adopt(raw)?), id))
 }
 
 pub fn Player.present(
@@ -146,7 +154,6 @@ pub fn Player.present(
             let planned = player.queue.plan(drawable)
             player.queue.whole = .Some(gpu.present(encoder, drawable, planned)?)
             player.queue.ask(window.layer)
-            FrameWatch.submitted(id.get())
         }
         .Offscreen(texture) => {
             let drawn = {

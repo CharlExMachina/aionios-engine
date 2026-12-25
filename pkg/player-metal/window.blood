@@ -10,6 +10,7 @@ pub linear struct SceneWindow {
     priv full: bool
     priv offers_hdr: bool
     priv hdr: bool
+    priv stale: bool
     priv negotiated: u64
     priv joins: bool
     priv timed: Vec<aion.metal.Timed>
@@ -40,12 +41,16 @@ fn sized(mut gpu: aion.metal.Gpu, size: (u32, u32), samples: u32) -> Canvas need
     }
 }
 
+fn agreed(window: aion.mac.Window, hdr: bool) -> aion.mac.Output needs { aion.mac.Kit } {
+    aion.mac.Output.negotiate(window.screen_edr(), aion.present.Preferences { hdr, ..aion.present.Preferences.default() })
+}
+
 fn configure(
     mut window: aion.mac.Window,
     mut gpu: aion.metal.Gpu,
     hdr: bool,
 ) -> (aion.mac.Output, (u32, u32)) needs { aion.mac.Kit } fails { aion.metal.Error } {
-    let output = aion.mac.Output.negotiate(window.screen_edr(), aion.present.Preferences { hdr, ..aion.present.Preferences.default() })
+    let output = agreed(window, hdr)
     let size = window.pixels()
     window.configure(mut gpu, output.surface(size.0, size.1) catch { problem => fail aion.metal.Error { text: problem.message() } })
     (output, size)
@@ -122,6 +127,7 @@ pub fn SceneWindow.open(
             full: false
             offers_hdr
             hdr
+            stale: false
             negotiated: 1
             joins: false
             timed: []
@@ -140,6 +146,7 @@ pub fn SceneWindow.close(move live: SceneWindow) needs { Playing } {
 }
 
 fn SceneWindow.clear(mut live: SceneWindow) needs { aion.metal.Live } {
+    live.player.give_up_image()
     std.mem.replace(mut live.scene, Vec.new_linear()).drain_with() { move resources => resources.release() }
 }
 
@@ -257,10 +264,16 @@ pub fn SceneWindow.wait(
         let across = live.window.points()
         let flips = false
         live.window.poll() { move timed => if !takes(timed.event, mut flips) { emit(placed(timed.event, across)) } }
-        let flipped = flips && live.offers_hdr
-        if flipped { live.hdr = !live.hdr }
-        if live.window.display_changed() || flipped { live.reconfigure()? }
+        if flips && live.offers_hdr { live.flip() }
+        if live.window.display_changed() { live.stale = true }
+        if live.stale && !live.player.is_acquiring() { live.reconfigure()? }
     } catch { problem => fail told(problem) }
+}
+
+fn SceneWindow.flip(mut live: SceneWindow) needs { aion.mac.Kit } {
+    live.hdr = !live.hdr
+    live.output.answer = agreed(live.window, live.hdr).report()
+    live.stale = true
 }
 
 fn placed(move event: aion.present.WindowEvent, across: (f64, f64)) -> aion.present.WindowEvent {
@@ -271,6 +284,7 @@ fn placed(move event: aion.present.WindowEvent, across: (f64, f64)) -> aion.pres
 }
 
 fn SceneWindow.reconfigure(mut live: SceneWindow) needs { Playing } fails { aion.metal.Error } {
+    live.stale = false
     let (output, size) = configure(mut live.window, mut live.gpu, live.hdr)?
     live.output.answer = output.report()
     live.negotiated += 1
@@ -285,10 +299,7 @@ fn SceneWindow.reconfigure(mut live: SceneWindow) needs { Playing } fails { aion
 }
 
 pub fn SceneWindow.toggle_bright(mut live: SceneWindow) needs { Playing } fails { aion.scene.Error } {
-    if !live.hdr || live.output.answer.hdr() {
-        live.hdr = !live.hdr
-        live.reconfigure() catch { problem => fail told(problem) }
-    }
+    if !live.hdr || live.output.answer.hdr() { live.flip() }
     if live.hdr && !live.output.answer.hdr() { fail aion.scene.Error { reason: STANDARD.clone() } }
 }
 
@@ -346,14 +357,23 @@ pub fn SceneWindow.present(
         live.scene[0].heat(live.gpu, frame)?
         for i in 0..live.output.smoother.len_linear() { live.output.smoother[i].heat(live.gpu)? }
         let .Some(id) = live.player.begin(mut live.window, mut live.gpu) else { return false }
-        let drawn = live.draw(id, frame)?
-        let .Some(canvas) = live.player.image(mut live.window, mut live.gpu, drawn)? else { return false }
+        live.player.await_image(id, live.draw(id, frame)?)
+    } catch { problem => {
+        live.full = problem.full
+        fail told(problem)
+    } }
+    live.finish(frame)?
+    true
+}
+
+pub fn SceneWindow.finish(mut live: SceneWindow, frame: aion.scene.Frame) needs { Playing } fails { aion.scene.Error } {
+    try {
+        let .Some((canvas, id)) = live.player.image(mut live.window, mut live.gpu)? else { return }
         let encoder = {
             errdefer live.window.put_back(canvas)
             live.show(canvas.target(), frame)?
         }
         live.player.present(mut live.window, mut live.gpu, encoder, canvas, id)?
-        true
     } catch { problem => {
         live.full = problem.full
         fail told(problem)
@@ -396,6 +416,7 @@ fn SceneWindow.draw(
             }
         }
     }
+    if cut.is_some() { Gauge.until(encoder, false) }
     let scene = live.gpu.submit(encoder)?
     cut ?? scene
 }
@@ -415,7 +436,7 @@ fn SceneWindow.show(
     let target: view aion.metal.Texture = if inked.is_empty() { image } else { inked[0] }
     let encoder = live.gpu.encoder()?
     errdefer live.gpu.discard(encoder)
-    Gauge.until(encoder)
+    Gauge.until(encoder, true)
     let glass = Glass { target, signal: last.signal(), last: true }
     match live.last(frame) {
         .Smooth => live.output.smoother[0].show(mut encoder, live.scene[0], frame, live.timed, glass)?
