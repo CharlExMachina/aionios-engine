@@ -172,7 +172,7 @@ The diary is a type parameter of `Scenes`, and `Diary.records` says whether a ru
 
 ## Native programs
 
-[aion.player.native](../pkg/player-native/play.blood) opens a window, plays a scene and sounds its events. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
+[aion.player.native](../pkg/player-native/play.blood) opens a window and plays a scene with its sounds. Its `run(scenes, stage, wishes, words)` takes `play` and `--scene`, and is all a shipped game needs. It returns when the player closes the window and fails with an `aion.scene.Error` when play cannot go on. The program hands that error to [`aion.fatal.stopped`](Fatal.md), so its reason reaches the player and the log. [aion.player.studio](../pkg/player-studio/develop.blood) adds what a developer uses: it also answers `scenes`, `record`, `render`, `verify`, `review`, `sessions`, `start` and `stop`, which are the actions that [`aionios capture`](Capture.md) sends, and `profile`, which [`aionios profile`](Profiling.md#games-on-the-engines-player) starts. It reads the environment for `profile`, so its manifest entry has `.Env` among the `caps`. Its functions return the exit code and answer a failure too with one line of JSON on standard output, because a tool reads it. A program calls one of the two. [aionios writes that program](Game.md) for a game that is a plain library, so what follows is for a program of your own.
 
 A stage reads the game's art, so a development program opens it only for an action that plays or replays a scene. `ask(scenes, words)` answers `scenes`, `sessions`, `start` and `stop` and refuses wrong words. For any other action it returns a `Job`, and `develop(scenes, stage, build, wishes, job)` is the only function that takes one:
 
@@ -207,16 +207,17 @@ Neither package names a platform. They ask for these services, and the program p
 | `aion.player.screen.Watch`, development | `aion.player.metal.Watched` | `aion.vulkan.layers.Watched` |
 | `aion.player.screen.Easels`, development | `aion.player.metal.Drawn` | `aion.vulkan.layers.Drawn` |
 | `aion.player.audio.Speakers` | `aion.player.speakers.Loud` | `aion.player.speakers.Piped` |
+| `aion.player.audio.Track`, development | `aion.player.speakers.Taped` | `aion.player.speakers.Taped` |
 | `aion.player.screen.Pads` | `aion.player.pads.Held` | `aion.player.pads.Held` |
 
-One bundle for each system holds them all. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures, the sound and the controllers. A bundle opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
+One bundle for each system holds all but the sound. `aion.player.metal.Stage` and `aion.vulkan.player.Stage` are the window, the pictures and the controllers. The layers for sound stand beside them, because they take the paths of the game's sound files. A game without sound provides `aion.player.audio.Quiet` for both of them. A bundle or a layer opens nothing until the player asks, and it closes what is open when its block ends, on every way out of it. A production program for macOS:
 
 ```blood
 pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
         provide { aion.mac.Live, aion.player.speakers.Live, my.game.release.Baked } {
-            provide { aion.gamepad.Apple } {
+            provide { aion.gamepad.Apple, aion.player.speakers.Loud(aion.game.native.sounds(["bell.flac"])) } {
                 provide { aion.player.metal.Stage } {
                     let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                     if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
@@ -234,7 +235,7 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
     provide { std.sys.Host, std.tasks.PoolTasks, aion.build.Kind.Production, aion.fatal.Live } {
         aion.fatal.guard(my.game.ENGINE)
         provide { aion.vulkan.Production, aion.gamepad.Linux, aion.player.speakers.Wired, my.game.release.Baked } {
-            provide { aion.vulkan.player.Stage } {
+            provide { aion.vulkan.player.Stage, aion.player.speakers.Piped(aion.game.native.sounds(["bell.flac"]), aion.player.speakers.AHEAD) } {
                 let ended: Result<(), aion.scene.Error> = try aion.player.native.run(scenes, stage, wishes, std.os.args())
                 if ended is .Err(problem) { aion.fatal.stopped(problem) } else { 0 }
             }
@@ -245,9 +246,9 @@ pub fn main() -> u8 fails { aion.objc.OffMainThread } {
 
 The outer blocks name the parts of the system that the bundle calls. On macOS these are AppKit and Metal in `aion.mac.Live`, Core Audio in `aion.player.speakers.Live` and Game Controller in `aion.gamepad.Apple`. On Linux they are Vulkan and Wayland in `aion.vulkan.Production`, the device files of the controllers in `aion.gamepad.Linux` and ALSA in `aion.player.speakers.Wired`. A layer that opens and closes something can only use the system's functions from a block around it, so the bundle stands inside them. `aion.gamepad.Apple` stands inside the block of `aion.mac.Live`, whose Objective-C runtime it takes.
 
-A development program provides `aion.build.debug.Debug` and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`. `aion.player.metal.Studio` also brings `aion.player.metal.Gauge.Development`, which times the passes of a frame, and `Stage` the layer `Gauge.Production`, which times nothing. A program that provides `aion.player.metal.Shown` on its own provides one of the two beside it.
+A development program provides `aion.build.debug.Debug`, `aion.player.speakers.Taped` with the same paths, which mixes the sound of a movie, and the bundle `Studio` of its system, which is `Stage` with the layers for `Watch` and `Easels`. Around `aion.player.metal.Studio` stand `aion.mac.Debug`, `aion.player.speakers.Live` and `aion.gamepad.Apple`, and around `aion.vulkan.player.Studio` stand `aion.vulkan.Development`, `aion.gamepad.Linux` and `aion.player.speakers.Wired`. `aion.player.metal.Studio` also brings `aion.player.metal.Gauge.Development`, which times the passes of a frame, and `Stage` the layer `Gauge.Production`, which times nothing. A program that provides `aion.player.metal.Shown` on its own provides one of the two beside it.
 
-A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` uses as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a Linux game without sound provides `aion.vulkan.layers.Vulkan`, `aion.vulkan.layers.Shown` and its own `Speakers` instead of the bundle, and then never asks for ALSA.
+A production program declares `.Scheduler` because `std.tasks.PoolTasks` runs the pool's threads. The two systems have separate programs. Blood links only the libraries of the system it builds for, so one `main` with the layers of both would do for a release. But `blood build --dev`, which `blood run` uses as well, keeps functions that nothing calls, and Apple's linker stops at the Linux names in them. A program links the libraries of every package it reaches, so a game without sound does not list `aion.player.speakers`, and then never asks for ALSA.
 
 [Taking the engine by Git](Packages.md) lists what the manifest of a game grants to these packages.
 
@@ -384,7 +385,7 @@ A game notices little of this:
 
 - Every step is as long as ever and none is skipped. Whatever a game counts in steps, such as a race clock, runs as slowly as the picture.
 - A press and a release within one slow picture reach the same step, in their order. A game that looks only at the keys that are down after a step misses such a tap, so it should act on the press.
-- Sound stays with the picture. In a window it is made from the steps, so it falls silent between two slow pictures and goes on with the next one. In a browser each tone starts with its step and then plays at its own speed.
+- Sound does not wait for the picture. A sound starts with its step and then plays at its own speed.
 - A recording holds the steps and their commands and nothing of the pace, so it plays back at full speed with the same result.
 
 ### Typed text
@@ -454,7 +455,7 @@ The player says some things itself, below the words of the game in the code and 
 | A line at the bottom, such as `Sound off` | A setting changed, or a controller has to come to rest | |
 | The [label of a development build](Build.md#native-player) and `REC` | In a development window | |
 
-A button that a game cannot use is left out: the next scene and bright display need a control with that role, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
+A button that a game cannot use is left out: the next scene and bright display need a control with that role, sound needs a game that lists `aion.audio`, and Quit stands only in a window. The labels are those of the controls. `ui.style` in `screen` changes the look of the player's words with that of the game's.
 
 `Screen.font` hands over other letters, [packed](Glyphs.md#pack-the-letters-of-a-game) from a TrueType file. They have to hold ← ↑ → ↓, which name keys in the list of controls. Its default is [`aion.font.LETTERS`](../pkg/font/pen.blood), which are Ubuntu Light and four arrows. Their [license](../pkg/player-fonts/fonts/UFL.txt) lies beside the font. To change them, run `blood run pkg/player-fonts` from the root of the repository. `aion.font.Pen` writes a line of them at an exact size into a picture, as for the [title bar](Vulkan.md#title-bar) of a Linux window.
 
@@ -472,10 +473,4 @@ A game that does not list `aion.ui` plays as before, and the player writes no wo
 
 ### Sound
 
-[aion.player.audio](../pkg/player-audio/mixer.blood) turns the tones of a scene's events into 48 kHz samples. The same ticks give the same samples on every system, and a movie's sound track comes from the same mixer.
-
-- On macOS, Core Audio asks for samples from its own thread. The callback copies blocks from a queue that was allocated when the output opened. It allocates nothing and takes no lock.
-- A device can start later than the scene, and with a locked screen it may not start at all. Until its first request nothing enters the queue, so no old sound delays the rest of the game. A sound that is due meanwhile waits for up to one second. When the device starts, the waiting sounds play whole, in their order, and later ones are on time. After one second without a request the player prints once that the speakers have not started and drops what is older.
-- On Linux, the player hands each block to ALSA's `default` device as soon as the scene has made it, and never waits for the device. What the device has no room for stays in a queue of 24 blocks (256 ms) and goes first the next time. So a device that takes nothing never holds up a frame, and a full queue is reported once. The device starts to play once it holds 1,024 frames (21 ms), because a block that comes late would otherwise leave a gap in the sound. After an underrun or a suspend the player prepares the device once, and the device then collects those frames again. Building a Linux player needs ALSA's development files (`libasound2-dev` on Debian).
-- The device opens while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.
-- Without a working device the player prints the reason and goes on without sound.
+[Sound](Audio.md) says how a game plays files and tones, what the device does on each system and how long a press takes to be heard. The player opens the device while the window opens and the art loads, because Core Audio takes about 90 ms for it. So the first picture does not wait for the sound.
