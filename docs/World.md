@@ -422,7 +422,7 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-`world.style.shadows = false` turns all of them off. The sun then lights everything that faces it, [glass](#light-through-glass) no longer colours its light, and `contact` still darkens the corners. The [shadows of lamps](#shadows-of-lamps) stay. They can come back in any picture.
+`world.style.shadows = false` turns all of them off. The sun then lights everything that faces it, [glass](#light-through-glass) leaves its light as it is, and `contact` still darkens the corners. The [shadows of lamps](#shadows-of-lamps) stay. They can come back in any picture.
 
 Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. Behind them the maps of what stands have 4,096 by 4,096 cells, 10.4 and 24.4 cm wide. The third map of what moves has a quarter as many to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
