@@ -4,7 +4,11 @@ pub struct Yaml {
     faults: Vec<Fault> = []
     keys: Vec<Span> = []
     flow: u64 = 0
+    awaits: Awaits = .Nothing
 }
+
+@derive(Copy, Eq)
+priv enum Awaits { Nothing, Script, Shell }
 
 priv struct Row {
     at: u64
@@ -94,10 +98,22 @@ priv fn block_header(text: [u8], from: u64, last: u64, line: u32) -> Option<Head
         indent = lo - from
         lo = skip_space(text, lo + 1, word)
     }
-    if lo == word { return .Some(Header { key: Span { lo, hi: lo, line }, indent }) }
     let hi = space_before(text, lo, word)
+    loop {
+        let k = hi
+        while k > lo && !is(text[k - 1], SPACE) { k -= 1 }
+        if k == hi || !is_property(text[k]) { break }
+        hi = space_before(text, lo, k)
+    }
+    if lo == hi { return .Some(Header { key: Span { lo, hi: lo, line }, indent }) }
     if text[hi - 1] != ':' { return .None }
     .Some(Header { key: unquoted(text, lo, space_before(text, lo, hi - 1), line), indent: lo - from })
+}
+
+priv fn is_property(c: u8) -> bool { c == '&' || c == '!' }
+
+priv fn names_key(raw: [u8], name: str) -> bool {
+    raw.eq(name) || raw.find_byte_opt('\\') is .Some(_) && unescaped(raw).eq(name)
 }
 
 priv fn unescape_scalar(text: [u8], from: u64) -> std.bytes.Bytes {
@@ -109,7 +125,7 @@ priv fn unescape_scalar(text: [u8], from: u64) -> std.bytes.Bytes {
     while k < close {
         if quote == '"' && text[k] == '\\' {
             let e = at(text, k + 1)
-            out.push_byte(if e == '"' || e == '\\' || e == '/' || e == '\n' { e } else { ' ' })
+            out.push_byte(if e == '"' || e == '\\' || e == '/' || e == '\n' { e } else if e == 'n' { ';' } else { ' ' })
             k += 2
         } else {
             out.push_byte(text[k])
@@ -120,6 +136,23 @@ priv fn unescape_scalar(text: [u8], from: u64) -> std.bytes.Bytes {
 }
 
 priv fn Yaml.run(mut y: Yaml, code: [u8], line: u32) { y.faults.append_move(shell(code, line)) }
+
+priv fn flow_end(text: [u8], from: u64) -> u64 {
+    let k = from
+    while k < text.len() && text[k] != ',' && text[k] != ']' && text[k] != '}' && text[k] != '\n' { k += 1 }
+    k
+}
+
+priv fn Yaml.meet(mut y: Yaml, text: [u8], from: u64, line: u32) {
+    let awaits = std.mem.replace(mut y.awaits, .Nothing)
+    if awaits is .Nothing || awaits is .Script && y.flow == 0 { return }
+    let quoted = is_quote(text[from])
+    let code = if quoted { unescape_scalar(text, from) } else { std.bytes.Bytes.new() }
+    if !quoted { code.push_bytes(text[from..if y.flow > 0 { flow_end(text, from) } else { line_end(text, from) }]) }
+    if awaits is .Script { return y.run(code.view_of(), line) }
+    let name = spelled(code.view_of(), 0)
+    if !among(SHELLS, base_name(name.view_of())) { y.faults.push(Fault { flaw: .Language, line }) }
+}
 
 priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Option<u64>) -> Row {
     let row = Row { at: start, line: first, last: start, run: carried }
@@ -136,7 +169,13 @@ priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Optio
             row.at = line_end(text, i)
             break
         }
+        if fresh && is_property(c) {
+            while row.at < text.len() && !is(text[row.at], SPACE) { row.at += 1 }
+            row.last = row.at
+            continue
+        }
         if fresh && is_quote(c) {
+            y.meet(text, i, row.line)
             row.scalar = .Some(Span { lo: i, hi: i, line: row.line })
             row.at = scalar_end(text, i)
             row.line += newlines(text, i, row.at)
@@ -145,11 +184,14 @@ priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Optio
             continue
         }
         let next = at(text, i + 1)
-        let gap = i + 1 >= text.len() || is(next, SPACE) || y.flow > 0 && (next == ',' || next == ']' || next == '}')
+        let gap = i + 1 >= text.len() || is(next, SPACE) || y.flow > 0 && (next == ',' || next == ']' || next == '}' || is_quote(text[i - 1]))
         if gap && c == ':' {
             if row.scalar is .Some(scalar) {
                 let key = unquoted(text, scalar.lo, space_before(text, scalar.lo, i), scalar.line)
-                row.run = if y.flow == 0 && text[key.lo..key.hi].eq("run") { .Some(scalar.lo - start) } else { .None }
+                let name = text[key.lo..key.hi]
+                let script = names_key(name, "run")
+                row.run = if y.flow == 0 && script { .Some(scalar.lo - start) } else { .None }
+                y.awaits = if script { .Script } else if names_key(name, "shell") { .Shell } else { .Nothing }
                 y.keys.push(key)
                 row.scalar = .None
             }
@@ -158,13 +200,17 @@ priv fn Yaml.row(mut y: Yaml, text: [u8], start: u64, first: u32, carried: Optio
             fresh = true
         } else if fresh && (c == '[' || c == '{') {
             y.flow += 1
+            y.awaits = .Nothing
         } else if y.flow > 0 && c == ',' {
             fresh = true
         } else if y.flow > 0 && (c == ']' || c == '}') {
             y.flow -= 1
             fresh = false
         } else {
-            if fresh { row.scalar = .Some(Span { lo: i, hi: i, line: row.line }) }
+            if fresh {
+                y.meet(text, i, row.line)
+                row.scalar = .Some(Span { lo: i, hi: i, line: row.line })
+            }
             fresh = false
         }
         row.at += 1
@@ -193,7 +239,7 @@ priv fn yaml(text: [u8]) -> Yaml {
         let header: Option<Header> = if y.flow == 0 { block_header(text, i, row.last, line) } else { .None }
         if header is .Some(h) {
             let block = deeper(text, next, h.indent)
-            if block.rows > 0 && text[h.key.lo..h.key.hi].eq("run") { y.run(text[next..block.end], line + 1) }
+            if block.rows > 0 && names_key(text[h.key.lo..h.key.hi], "run") { y.run(text[next..block.end], line + 1) }
             line += block.rows
             next = block.next
         } else if row.run is .Some(col) && y.flow == 0 {
