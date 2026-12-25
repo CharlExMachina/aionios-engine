@@ -1,0 +1,166 @@
+namespace aion.world.share
+
+pub const LIGHT: u64 = 0
+pub const WALLS: u64 = 1
+pub const AIR: u64 = 4
+pub const DEPTH: u64 = 5
+pub const NET: u64 = 6
+pub const WRAP: u64 = 0
+pub const PARTS: f32 = 2.0
+
+priv const ALIKE: f32 = 0.003
+priv const LEFT: f32 = 0.0001
+priv const FINE: f32 = 0.3
+priv const WILD: f32 = 8.0
+priv const BROKEN: f32 = 100.0
+priv const LOWEST: f32 = -1.5
+
+@derive(Copy)
+pub struct Spot { pub far: f32, pub from: simd<f32, 4>, pub normal: simd<f32, 4>, pub aside: simd<f32, 2>, pub ahead: simd<f32, 4>, pub right: simd<f32, 4>, pub down: simd<f32, 4> }
+
+pub fn spot_at(at: simd<f32, 2>, own: f32, slope: simd<f32, 2>, air: aion.world.light.Air) -> Spot {
+    let toward = aion.world.light.ray(shade.vec4(at.lane(0) + 0.5, at.lane(1) + 0.5, 0.0, 0.0), air)
+    let right = shade.xyz(air.right) / shade.dot(shade.xyz(air.right), shade.xyz(air.right))
+    let down = shade.xyz(air.down) / shade.dot(shade.xyz(air.down), shade.xyz(air.down))
+    let aside = shade.vec2(shade.dot(toward, right), shade.dot(toward, down))
+    let ahead = toward - shade.xyz(air.right) * aside.lane(0) - shade.xyz(air.down) * aside.lane(1)
+    let x = slope.lane(0)
+    let y = slope.lane(1)
+    let normal = -shade.normalize(right * x + down * y + ahead * (own - x * aside.lane(0) - y * aside.lane(1)))
+    let far = air.clip.w.lane(2) / own
+    Spot { far, from: shade.with_w(toward * far, 1.0), normal: shade.with_w(normal, 0.0), aside, ahead: shade.with_w(ahead, 0.0), right: shade.with_w(right, 0.0), down: shade.with_w(down, 0.0) }
+}
+
+pub fn share_fragment(
+    position: simd<f32, 4>,
+    depth: shade.Texture,
+    light: shade.Volume,
+    walls: shade.Cells,
+    wrap: shade.Sampler,
+    air: aion.world.light.Air,
+    net: aion.world.net.Net,
+) -> simd<f32, 4> {
+    let at = shade.vec2(position.lane(0).floor(), position.lane(1).floor()) * PARTS
+    let own = depth.read(aion.world.light.texel(at, depth.size())).lane(0)
+    if own <= 0.0 { return shade.vec4(1.0, 1.0, 1.0, 0.0 - BROKEN) }
+    let lay = lay(at, own, depth, air)
+    let spot = spot_at(at, own, shade.xy(lay), air)
+    let normal = shade.xyz(spot.normal)
+    let open = aion.world.light.sky(air, normal, 1.0)
+    let near = aion.world.net.fallen(net, shade.xyz(air.eye) + shade.xyz(spot.from), normal, light, walls, wrap)
+    shade.with_w(shade.xyz(near) / open.max(shade.splat3(aion.world.net.LEAST)) + (1.0 - near.lane(3)), normal.lane(1) - BROKEN * (1.0 - lay.lane(2)))
+}
+
+fn fine(own: f32, air: aion.world.light.Air) -> f32 { FINE * own * shade.dot(shade.xyz(air.right), shade.xyz(air.right)).sqrt() }
+
+fn apart(at: simd<f32, 2>, step: f32, depth: shade.Texture) -> simd<f32, 4> {
+    let size = depth.size()
+    let left = if at.lane(0) < step { 0.0 } else { depth.read(aion.world.light.texel(at - shade.vec2(step, 0.0), size)).lane(0) }
+    let right = if at.lane(0) + step >= size.lane(0) { 0.0 } else { depth.read(aion.world.light.texel(at + shade.vec2(step, 0.0), size)).lane(0) }
+    let high = if at.lane(1) < step { 0.0 } else { depth.read(aion.world.light.texel(at - shade.vec2(0.0, step), size)).lane(0) }
+    let low = if at.lane(1) + step >= size.lane(1) { 0.0 } else { depth.read(aion.world.light.texel(at + shade.vec2(0.0, step), size)).lane(0) }
+    shade.vec4(left, right, high, low)
+}
+
+fn leaned(own: f32, low: f32, high: f32, bent_low: f32, bent_high: f32, most: f32) -> f32 {
+    if bent_low.min(bent_high) > most { 0.0 } else if bent_low < bent_high { own - low } else { high - own }
+}
+
+pub fn lay(at: simd<f32, 2>, own: f32, depth: shade.Texture, air: aion.world.light.Air) -> simd<f32, 4> {
+    let one = apart(at, 1.0, depth)
+    let two = apart(at, 2.0, depth)
+    let bent = (one * 2.0 - two - own).abs()
+    let wide = fine(own, air)
+    let x = leaned(own, one.lane(0), one.lane(1), bent.lane(0), bent.lane(1), wide * WILD)
+    let y = leaned(own, one.lane(2), one.lane(3), bent.lane(2), bent.lane(3), wide * WILD)
+    let near = (one.lane(0) + one.lane(1) - own * 2.0).abs().max((one.lane(2) + one.lane(3) - own * 2.0).abs())
+    let far = (two.lane(0) + two.lane(1) - own * 2.0).abs().max((two.lane(2) + two.lane(3) - own * 2.0).abs())
+    shade.vec4(x, y, if near < wide && far < wide * 2.0 { 1.0 } else { 0.0 }, 0.0)
+}
+
+fn held(at: simd<f32, 2>, own: f32, slope: simd<f32, 2>, wide: f32, shares: shade.Texture, depth: shade.Texture) -> simd<f32, 4> {
+    let here = at - 0.5
+    let first = shade.vec2((here.lane(0) / PARTS).floor(), (here.lane(1) / PARTS).floor())
+    let part = here / PARTS - first
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let whole: f32 = 0.0
+    for k in 0u32..4 {
+        let to = shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())
+        let there = (first + to) * PARTS
+        let off = (own + shade.dot2(slope, there - here) - depth.read(aion.world.light.texel(there, depth.size())).lane(0)) / wide
+        let share = (1.0 - (to - part).abs()).max(shade.vec2(0.02, 0.02))
+        let weight = share.lane(0) * share.lane(1) / (1.0 + off * off) + LEFT * LEFT
+        let near = shares.read(aion.world.light.texel(first + to, shares.size()))
+        all = all + shade.with_w(shade.xyz(near), high(near)) * weight
+        whole += weight
+    }
+    all / whole
+}
+
+pub fn arriving(at: simd<f32, 2>, own: f32, shares: shade.Texture, depth: shade.Texture) -> simd<f32, 4> {
+    if own <= 0.0 { shade.vec4(1.0, 1.0, 1.0, 0.0) } else { held(at, own, shade.vec2(0.0, 0.0), ALIKE * own, shares, depth) }
+}
+
+pub fn finely(at: simd<f32, 2>, own: f32, shares: shade.Texture, depth: shade.Texture, air: aion.world.light.Air) -> simd<f32, 4> {
+    if own <= 0.0 { shade.vec4(1.0, 1.0, 1.0, 0.0) } else { held(at, own, shade.xy(lay(at, own, depth, air)), fine(own, air), shares, depth) }
+}
+
+pub fn smooth(at: simd<f32, 2>, shares: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> { shares.sample_level(soft, ((at - 0.5) / PARTS + 0.5) / shares.size(), 0.0) }
+
+pub fn is_plain(near: simd<f32, 4>) -> bool { near.lane(3) > LOWEST }
+
+fn high(near: simd<f32, 4>) -> f32 { if is_plain(near) { near.lane(3) } else { near.lane(3) + BROKEN } }
+
+pub fn hue(high: f32, air: aion.world.light.Air) -> simd<f32, 4> {
+    let open = aion.world.light.sky(air, shade.vec3(air.sun.lane(0), high, air.sun.lane(2)), 1.0)
+    let sun = shade.xyz(air.sunlight)
+    let part = aion.world.light.bright(open) / aion.world.light.bright(sun).max(aion.world.net.LEAST)
+    shade.with_w(sun * part / open.max(shade.splat3(aion.world.net.LEAST)), part)
+}
+
+pub fn shared(share: f32, hue: simd<f32, 4>) -> simd<f32, 4> {
+    let other = 1.0 - share
+    let sunny = (share / (other * hue.lane(3)).max(aion.world.net.LEAST)).min(1.0)
+    shade.splat3(share) / (share + shade.mix(shade.splat3(1.0), shade.xyz(hue), sunny) * other).max(shade.splat3(aion.world.net.LEAST))
+}
+
+pub fn dimmed(share: f32, light: simd<f32, 4>, air: aion.world.light.Air) -> simd<f32, 4> {
+    let part = shade.splat3(share)
+    if air.across.lane(3) > 0.0 && share < 1.0 { part = shared(share, hue(light.lane(3), air)) }
+    1.0 - (1.0 - shade.xyz(light)) * part
+}
+
+pub fn touched(open: f32, air: aion.world.light.Air) -> f32 { shade.mix1(1.0, open, air.nooks.lane(3)) }
+
+pub fn lightened(
+    at: simd<f32, 2>,
+    c: simd<f32, 4>,
+    own: f32,
+    picture: shade.Texture,
+    shares: shade.Texture,
+    nooks: shade.Texture,
+    depth: shade.Texture,
+    soft: shade.Sampler,
+    air: aion.world.light.Air,
+) -> simd<f32, 4> {
+    let light = shade.vec4(1.0, 1.0, 1.0, 1.0)
+    let nook = shade.vec4(1.0, own, 1.0, 0.0)
+    let here = aion.world.light.standing(at, air)
+    if air.across.lane(3) > 0.0 { light = smooth(at, shares, soft) }
+    if air.nooks.lane(3) > 0.0 { nook = nooks.sample_level(soft, here / nooks.size(), 0.0) }
+    let whole = is_plain(light)
+    let calm = aion.world.light.calm(nook, own)
+    if whole && calm { return shade.with_w(shade.xyz(light) * touched(nook.lane(0), air), light.lane(3)) }
+    let sides = aion.world.light.beside(at, depth)
+    let near = light
+    let open = nook.lane(0)
+    if !whole { near = finely(at, own, shares, depth, air) }
+    if !calm { open = aion.world.light.opened(here, own, aion.world.light.leaning(own, sides), nooks, soft, air) }
+    open = touched(open, air)
+    let far = sides.lane(0).min(sides.lane(1)).min(sides.lane(2).min(sides.lane(3)))
+    if far > own * 0.98 { return shade.with_w(shade.xyz(near) * open, near.lane(3)) }
+    let back = shade.splat3(1.0)
+    if air.across.lane(3) > 0.0 { back = shade.xyz(arriving(at, far, shares, depth)) }
+    if air.nooks.lane(3) > 0.0 { back = back * touched(aion.world.light.opened(here, far, shade.vec2(0.0, 0.0), nooks, soft, air), air) }
+    shade.with_w(shade.mix(back, shade.xyz(near) * open, aion.world.light.in_front(at, c, far, sides, picture)), near.lane(3))
+}

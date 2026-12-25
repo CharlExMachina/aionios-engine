@@ -8,6 +8,7 @@ const NET_WALLS: u32 = 4
 const FRESH_LIGHTS: u32 = 5
 const FRESH_WALLS: u32 = 6
 const SEEN_LOOKS: u32 = 7
+const SHARES: u32 = 8
 priv const ADDED: u32 = 8
 const NODES: u32 = 0
 const BLOCKS: u32 = 1
@@ -30,7 +31,7 @@ struct Around {
     net: Option<Bounce>
 }
 
-struct Extra { dye: u32, net: u32, gloss: Vec<u32> }
+struct Extra { dye: u32, net: u32, share: u32, stand_in: u32, gloss: Vec<u32> }
 
 fn Town.streams(t: Town) -> Vec<aion.scene.Stream> from { t } {
     [
@@ -68,12 +69,13 @@ fn Around.new(map: Map, tiles: Vec<u32>, look: aion.scene.Look, rays: Rays) -> A
 
 fn Extra.of(route: aion.scene.Route, rays: Rays) -> Extra {
     let dye = route.paints.len().to_u32()
-    let (next, gloss): (u32, Vec<u32>) = (dye + 1 + if rays.bounce { NET_PAINTS } else { 0 }, [])
+    let share = dye + 1 + NET_PAINTS
+    let (next, gloss): (u32, Vec<u32>) = (if rays.bounce { share + 2 } else { dye + 1 }, [])
     for paint in route.paints {
         gloss.push(next)
         if shines(paint) { next += 1 }
     }
-    Extra { dye, net: dye + 1, gloss }
+    Extra { dye, net: dye + 1, share, stand_in: share + 1, gloss }
 }
 
 fn is_lit(paint: aion.scene.Paint) -> bool { paint.pass == SCENE && paint.body.is_some() && paint.fill != .Cut }
@@ -93,6 +95,7 @@ fn surrounded(route: aion.scene.Route, tiles: u32, rays: Rays) -> aion.scene.Rou
     pictures.push(aion.scene.Picture { format: .Light, size: .Fixed { width: wide, height: high } })
     pictures.push(aion.scene.Picture { format: .Whole, size: .Deep { width: wide, height: high, depth: 1 } })
     pictures.push(aion.scene.Picture { format: .Whole, size: .Deep { width: aion.world.stages.LOOK_WIDE * aion.world.stages.LOOKS_ACROSS, height: aion.world.stages.LOOK_HIGH * aion.world.stages.LOOKS_DOWN, depth: 1 } })
+    pictures.push(aion.scene.Picture { format: .Light, size: .Half })
     let passes = route.passes[..SCENE.to_u64()].to_vec()
     passes.push(aion.scene.Pass { into: .Picture(first + DYES), clear: [1.0; 4], keep: true })
     for kept in [LIGHTS, NEAR_LIGHTS, NET_WALLS] { passes.push(aion.scene.Pass { into: .Picture(first + kept), clear: [0.0; 4], keep: true, over: true }) }
@@ -100,8 +103,11 @@ fn surrounded(route: aion.scene.Route, tiles: u32, rays: Rays) -> aion.scene.Rou
     passes.push(aion.scene.Pass { into: .Picture(first + FRESH_LIGHTS), clear: [0.0; 4], keep: true, aside: true })
     passes.push(aion.scene.Pass { into: .Picture(first + SEEN_LOOKS), clear: [0.0; 4], keep: true, over: true, aside: true })
     passes.push(aion.scene.Pass { into: .Picture(first + REFLECTIONS), clear: [0.0; 4], depth: true, reversed: true, keep: true })
-    for pass in route.passes[SCENE.to_u64()..] { passes.push(pass) }
-    let paints = [facing(paint, first) for paint in route.paints]
+    let shaded = nooks_at(route)
+    for pass in route.passes[SCENE.to_u64()..shaded.to_u64()] { passes.push(pass) }
+    passes.push(aion.scene.Pass { into: .Picture(first + SHARES), clear: [1.0; 4], keep: true, paints_every_point: true })
+    for pass in route.passes[shaded.to_u64()..] { passes.push(pass) }
+    let paints = [facing(paint, first, shaded) for paint in route.paints]
     if rays.bounce {
         paints[NOOK.to_u64()].shaders = "aion.world.close"
         paints[NOOK.to_u64()].vertex = "aion.world.light.sheet_vertex"
@@ -116,7 +122,11 @@ fn surrounded(route: aion.scene.Route, tiles: u32, rays: Rays) -> aion.scene.Rou
         blocks: [rows("tile", aion.world.dyes.TILE, 1)]
         art: [art()]
     })
-    if rays.bounce { for paint in netted(first, SCENE + LIGHTS - 1, first + DYES) { paints.push(paint.clone()) } }
+    if rays.bounce {
+        for paint in netted(first, SCENE + LIGHTS - 1, first + DYES) { paints.push(paint.clone()) }
+        paints.push(sharing(first, shaded + ADDED))
+        paints.push(facing(route.paints[NOOK.to_u64()], first, shaded))
+    }
     if rays.mirrors { for paint in route.paints { if shines(paint) { paints.push(polished(paint, first, SCENE + ADDED - 1)) } } }
     aion.scene.Route { pictures, passes, paints }
 }
@@ -129,15 +139,34 @@ fn wrapping(name: str, slot: u64, picture: u32, sampler: u64) -> aion.scene.Art 
 
 fn net(slot: u64) -> aion.scene.Block { rows("net", slot, NET_ROWS) }
 
-fn facing(paint: aion.scene.Paint, first: u32) -> aion.scene.Paint {
-    let (art, blocks) = (paint.art.clone(), paint.blocks.clone())
-    if is_lit(paint) {
-        art.push(smooth("mirrors", aion.world.light.MIRRORS, first + REFLECTIONS, aion.world.light.SMOOTH))
-        art.push(wrapping("light", aion.world.light.LIGHT, first + LIGHTS, aion.world.light.WRAP))
-        art.push(read("walls", aion.world.light.WALLS, first + NET_WALLS))
-        blocks.push(net(aion.world.light.NET))
+fn sharing(first: u32, pass: u32) -> aion.scene.Paint {
+    aion.scene.Paint {
+        pass
+        shaders: "aion.world.share"
+        vertex: "aion.world.light.sheet_vertex"
+        fragment: "share_fragment"
+        blocks: [rows("air", aion.world.share.AIR, AIR_ROWS), net(aion.world.share.NET)]
+        art: [
+            read("depth", aion.world.share.DEPTH, DEPTHS)
+            wrapping("light", aion.world.share.LIGHT, first + LIGHTS, aion.world.share.WRAP)
+            read("walls", aion.world.share.WALLS, first + NET_WALLS)
+        ]
     }
-    aion.scene.Paint { pass: if paint.pass < SCENE { paint.pass } else { paint.pass + ADDED }, art, blocks, ..paint.clone() }
+}
+
+fn nooks_at(route: aion.scene.Route) -> u32 {
+    let at = SCENE
+    while route.passes[at.to_u64()].into != .Picture(NOOKS) { at += 1 }
+    at
+}
+
+fn is_shaded(paint: aion.scene.Paint) -> bool { paint.art.any({ art => art.name == "nooks" }) }
+
+fn facing(paint: aion.scene.Paint, first: u32, shaded: u32) -> aion.scene.Paint {
+    let art = paint.art.clone()
+    if is_lit(paint) { art.push(smooth("mirrors", aion.world.light.MIRRORS, first + REFLECTIONS, aion.world.light.SMOOTH)) }
+    if is_shaded(paint) { art.push(soft("shares", aion.world.light.SHARES, first + SHARES)) }
+    aion.scene.Paint { pass: if paint.pass < SCENE { paint.pass } else if paint.pass < shaded { paint.pass + ADDED } else { paint.pass + ADDED + 1 }, art, ..paint.clone() }
 }
 
 fn list(name: str, slot: u64, stream: u32) -> aion.scene.List { aion.scene.List { name: name.clone(), slot, stream } }
@@ -169,6 +198,19 @@ fn World.look_around(mut w: World, view: aion.scene.Viewport, rays: Rays, day: D
     }
     w.around = .Some(around)
     .Some(out.block(net))
+}
+
+fn World.dawn(w: World, view: aion.scene.Viewport, rays: Rays) -> f32 {
+    if !rays.bounce || view.full && !view.kept { return 0.0 }
+    if w.around is .Some(around) && around.net is .Some(bounce) { bounce.risen(w.eye, w.metre) } else { 0.0 }
+}
+
+fn World.stand_in(w: World, rays: Rays, joins: bool) -> u32 { if rays.bounce && w.around is .Some(around) { around.extra(joins).stand_in } else { NOOK } }
+
+fn World.share_out(w: World, air: u32, net: Option<u32>, joins: bool, mut out: aion.scene.Frame) {
+    let .Some(around) = w.around else { return }
+    let .Some(net) = net else { return }
+    out.draw(around.extra(joins).share, [air, net], SHEET)
 }
 
 fn Around.paint_tiles(a: Around, joins: bool, mut out: aion.scene.Frame) {

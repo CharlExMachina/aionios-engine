@@ -338,6 +338,8 @@ Light then comes from what stands around a place and not from the open sky alone
 
 The world keeps a net of points around the camera, five times over. The finest has a point every metre for 16 metres to each side, and each further one twice as far apart, up to 256 metres. Each point knows how much light arrives from the six sides. A few [rays](Rays.md) in every picture find out what a point sees, and their answers are joined with the earlier ones. Points on two sides of a wall do not mix: the net knows for each pair where the wall between them stands.
 
+The net is read once for each point of a picture of half the width and height. That picture is brought back to full size along the edges of depth and slope, so a railing or a leaf takes the light of its own place and not that of the wall behind it. Everything else a surface shows, its art, its shadow and its own edge, stays as sharp as without the word.
+
 - After the start and after a cut the light comes in from the camera outwards. Until a part of the net is ready, the next coarser one stands for it, and at last the open sky with the shade of `contact`.
 - A form that comes to rest, or leaves, wakes the points near it. A lamp that is lit, moved or put out wakes those in its reach. The sun and the sky wake all of them when they change.
 - What moves takes the light of the net and gives none until it has stood still for a moment. So it is with [figures](#figures), forms [with holes](#forms), those [whose corners change](#corners-that-change) and those [that the chip moves](#models-that-the-chip-moves).
