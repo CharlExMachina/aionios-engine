@@ -23,7 +23,7 @@ fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scen
 }
 ```
 
-1. `Stock.new(forms, pictures)` holds the shapes of the game and its picture files. The game's [`stage`](Game.md) makes it once.
+1. `Stock.new(forms, pictures)` holds the shapes of the game and its [pictures](#pictures). The game's [`stage`](Game.md) makes it once.
 2. `stock.world()` gives each running view a world. It remembers where everything stood in the last picture.
 3. Every picture says where the camera is with `look(eye, to)`, draws its models with `draw` or `draw_many`, and ends with `show`.
 
@@ -169,6 +169,19 @@ aion.world.standing_each(spots, sizes, headings, tints, mut places)
 Here `dx` and `dz` say where each one walks, and the form looks along its z axis. 5,000 places take 12 µs, and 49 µs with `standing` in a loop. In Chromium they take 24 µs and 64 µs. Both are one core of a Ryzen 9 7950X.
 
 Draw each model of a form at the same position among the models of that form in every picture. The world then knows which ones moved. In another order the picture is the same, but every shadow is cast again. The forms themselves may come in any order and take turns: the world joins all models of a form into one list, so ten thousand models that alternate between 20 forms cost what they cost form by form.
+
+### Pictures
+
+The second list of `Stock.new` holds the pictures, and a form names one by its number there:
+
+```blood
+aion.world.Stock.new(forms, [
+    .File(files.take("bark.webp")?),
+    .Painted { width: 64, height: 64, texels: lattice() },
+])
+```
+
+`File` is a PNG, a JPEG or a WebP file. `Painted` is a picture that the game paints itself, with four bytes a pixel, for red, green, blue and opacity, in rows from the top left. The fence of [Marble](../pkg/world-sample/sample.blood) is painted so. Never pack such a picture into a PNG first. Without the packing and unpacking, a game that paints one picture of 1,024 by 1,024 and one of 600 by 300 pixels starts 19 ms sooner on a Ryzen 9 7950X, 25 ms instead of 44. Its page carries no packer either, which would be a sixth of the download.
 
 ## Corners that change
 
