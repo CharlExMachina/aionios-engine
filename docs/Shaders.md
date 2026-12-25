@@ -33,7 +33,7 @@ pub fn glow_fragment(v: Lit, art: shade.Texture, linear: shade.Sampler, glow: Gl
 
 ## Entry points
 
-A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads.
+A `pub fn` whose name ends in `_vertex`, `_fragment` or `_kernel` is an entry point. Its parameters say what it reads. A `_fragment` function returns the colour of the pixel. One for a pass that keeps only depths, such as a shadow map, returns nothing.
 
 | Parameter | Meaning |
 | --- | --- |
