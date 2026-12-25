@@ -206,7 +206,7 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the crowd again for each shadow map in which its shadow can be seen. With the camera in the middle of a million blocks of 12 cm, a picture takes 0.8 ms on an M4 Max without shadows and 5.4 ms with them. With 100,000 blocks it takes 0.3 ms and 0.7 ms. Every lamp [with shadows](#shadows-of-lamps) that reaches the crowd adds up to six maps: 100,000 blocks around eight lamps take 4.3 ms, and a million take 27 ms and 250 MB more memory, because the list of each map holds 4 bytes a model.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the crowd again for each shadow map in which its shadow can be seen. With the camera in the middle of a million blocks of 12 cm, a picture takes 0.8 ms on an M4 Max without shadows and 5.4 ms with them. With 100,000 blocks it takes 0.3 ms and 0.7 ms. Every lamp [with shadows](#shadows-of-lamps) that reaches the crowd adds up to six maps: 100,000 blocks around eight lamps take 4.3 ms, and a million take 27 ms and 250 MB more memory, because the list of each map holds 4 bytes a model. All lamps together get at most 256 MB for their lists, the nearest first, and a lamp beyond that draws the whole crowd: its shadows look the same and only take longer.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
