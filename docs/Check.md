@@ -13,9 +13,11 @@ Each finding is one line with the check, the path and the line, separated by tab
 
 `game-without-tests` is `game` with one more check, C14, which the engine always has. [No automated tests](#no-automated-tests) says what it refuses.
 
-The second form reads one built file and reports what [Check C12](Build.md#check-c12) finds in it.
+The second form reads one built file and reports what Check C12 finds in it.
 
 The files are what `git ls-files` names, tracked and new, without the ignored ones. A folder that is no repository is walked instead.
+
+A submodule or another repository inside the folder is a C1 finding, because Git names it without its files. So are a link to anything but a listed file or folder, a data file that starts with `#!`, and a data or text file whose name hides another type, such as `run.py.bin`.
 
 ## Call it
 
@@ -24,14 +26,34 @@ The files are what `git ls-files` names, tracked and new, without the ignored on
 | `scan(root, repo, bans_tests)` | every finding in a repository, sorted by check, path and line. `bans_tests` turns C14 on |
 | `scan_built(dir)` | comments in the `.html`, `.js`, `.mjs`, `.css` and `.svg` files a packaging step wrote |
 | `scan_build(artifact, build)` | the dev strings an executable, a Wasm module or a page holds or lacks |
-| `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the [bridge](Wasm.md) |
+| `scan_wasm(module)` | a browser module whose exports are not the fixed ones, or that imports anything but the bridge |
 | `paths(root)` | the files Git tracks or would track, or every file when `root` is no repository |
 
 ## How it reads files
 
-Blood sources, `package.blood`, `workspace.blood` and `package.lock` go through one lexer. It knows plain, raw, byte and block strings and lexes the code inside `${}`, so a rule about names never fires on text and a comment inside a hole is still a comment. JSON, YAML, shell, Markdown, markup, scripts and styles each have a small reader of their own. In a Dockerfile, a line that starts with `#` is a comment, parser directives included. In a workflow the shell reader sees exactly what the runner would run, whichever way the `run` value is quoted or folded.
+Blood sources, `package.blood`, `workspace.blood` and `package.lock` go through one lexer. It knows plain, raw, byte and block strings and lexes the code inside `${}`, so a rule about names never fires on text and a comment inside a hole is still a comment. JSON, YAML, shell, Markdown, markup, scripts and styles each have a small reader of their own. In a Dockerfile, a line that starts with `#` is a comment, parser directives included. 
+In a workflow or an action the shell reader gets every `run` value: a block, a quoted or plain scalar, or a member of `{ }`, with or without an anchor or a tag. It takes quotes and backslashes out of a word as the shell does and looks past `sudo`, `env` and the like for the command. It also reads the script that `bash -c`, a here-document or a here-string hands to a shell. It knows `sh`, `bash`, `dash` and `zsh`, so a step whose `shell` names any other program is a C1 finding.
 
 A file is mapped, not copied, and files are examined in parallel. Only the lengths decide which files are hashed for duplicates.
+
+## Comments in other clothes
+
+C2 also reports these:
+
+- a shebang that names no path, such as `#! This file draws`
+- a string bound to a name that starts with `_`, such as `let _ = "adds one"`
+- a JSON key that starts with `//`, and `comment` in any case with `_`, `$` or a number around it
+- a Markdown reference that leads nowhere, such as `[//]: # (note)`
+
+## What no check sees
+
+A check reads names and shapes. These pass, so they are review items:
+
+- a clock reading that a function of the engine returns, and one compared with `==`, `!=` or `match`
+- the key form `? run` in YAML, an alias such as `run: *name`, and a script in the input of an action
+- a shell comment or a wait in a `RUN` line of a Dockerfile
+- a step that hides its own failure, for example with `|| true`
+- the content of a data file
 
 ## The pinned Blood skill
 
@@ -52,9 +74,11 @@ The last group can take away or replace the memory behind a value that Blood hol
 
 A call such as `p.read()` does not show the type of `p`. It needs no rule: the compiler accepts it only in a function that names `std.Unsafe`.
 
-Foreign functions are not unsafe code, and the packages in `BOUNDARY` in [policy.blood](../pkg/check/policy.blood) may declare them. Everywhere else C3 refuses them as well.
+Foreign functions are not unsafe code, and the packages in `BOUNDARY` in [policy.blood](../pkg/check/policy.blood) may declare them. Everywhere else C3 refuses them as well, also in a package that lies in a folder below one of them. A foreign symbol is written as one plain string without escapes, so that C3, C9, C11 and C13 can read it.
 
 Blood asks for an `ffi` field in every package that provides a layer from one of those packages. C3 lets any package write the empty `ffi: Ffi {}`, which names no function and no library.
+
+A package whose name starts with `aion.` may set `allow_ffi: true`. C3 refuses such a name for a package from any other Git repository than the engine's.
 
 ### Raw Vulkan
 
