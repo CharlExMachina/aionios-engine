@@ -35,6 +35,12 @@ The script starts the worker while it still loads the module, because a worker n
 
 `run('twin', module, topic, given)` starts the game's own module a second time in the worker. `ASIDE.module` is the compiled module, so the browser compiles nothing again. This twin has a memory of its own and gets one event with that topic. Its value is a record: `given` holds the bytes of the blob that the page sent, and `made` is an empty list. The module puts a blob into `made` for each result, and the page gets them as a list of buffers, which move from one side to the other without a copy. The two share no memory, so a site needs no special headers. The page's own thread never runs a twin: where the browser refuses a worker, the promise fails with the reason. It also fails when the twin has no memory left or stops with [a trap](#traps).
 
+## A second copy for the sound
+
+`hear(names, topic, remarked, broken)` of the helper starts the [sound](Audio.md) of a game. It opens an `AudioContext`, fetches the files and starts a second instance of the same module in an AudioWorklet. That instance has a memory of its own and the same imports and exports, so nothing is added to the lists on this page. It gets `aion_open` once and then only `aion_event` with `topic`: first detail 0 with the files, and then detail 1 for each block of 128 frames, with the messages since the last block, a view of each side of the block and a list for remarks.
+
+The answer is the port to which the page sends its messages. `remarked` gets the remarks, and `broken` the reason when the worklet stops. A worklet has no `TextEncoder` and no `TextDecoder`, so the script brings two short ones along.
+
 ## Exports
 
 | Export | Meaning |

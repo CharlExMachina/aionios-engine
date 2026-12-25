@@ -72,14 +72,14 @@ A paused game holds every group but `MENU`. `p.sound.rests(aion.audio.MUSIC, fal
 | `ceiling` | The highest peak of the whole mix | −20 to −1 dBTP | −1 dBTP |
 | `release` | How long the mix takes to get loud again after a peak | 0.05 to 2 s | 0.2 s |
 
-The volume of a group belongs into a struct of the game that derives `aion.tune.Tune`. The game then calls `p.sound.volume(aion.audio.MUSIC, feel.music)` when the value changes.
+The volume of a group belongs in a struct of the game that derives `aion.tune.Tune`. The game then calls `p.sound.volume(aion.audio.MUSIC, feel.music)` when the value changes.
 
 ## Files
 
 | Kind | Holds |
 | --- | --- |
 | WAV | 8, 16, 24 and 32 bit whole numbers, 32 and 64 bit floats |
-| FLAC | Everything in [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639), 4 to 32 bits |
+| FLAC | Every way of packing in [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639), 4 to 32 bits. Rate, channels and bits stay the same within a file |
 
 A sound has one or two channels and a rate from 8,000 to 192,000 Hz. The mixer runs at 48,000 Hz and brings every other rate to it. A file of 48,000 Hz played at pitch 1 is not touched at all.
 
