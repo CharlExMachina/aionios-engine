@@ -336,7 +336,7 @@ aion.world.Stock.new(forms, pictures, mirrors: true)
 
 Polished metal then mirrors the houses around it, wet stone the lamp post beside it, and a wall in a narrow street no longer gives back a sky that it cannot see. Without the word, every surface mirrors the open sky and the colour of the ground, and nothing of the rest is made or drawn.
 
-Each point of a picture of half the size follows one [ray](Rays.md) to what stands in its mirror. The colour there is the form's own picture, its tints and its glow, in the light of the sun, with its shadow, and of the sky. A rough surface reads a smaller copy of that picture and so sees its neighbours blurred, the more the further away they are.
+Each point of a picture of half the size follows one [ray](Rays.md) to what stands in its mirror. The colour there is the form's own picture, its tints and its glow, in the light of the sun, with its shadow, and of the sky. With `contact` on, the map of roofs says how much of the sky reaches that place: it is read straight up and at three distances in six directions. A rough surface reads a smaller copy of that picture and so sees its neighbours blurred, the more the further away they are.
 
 - It needs a player that [hands lists to a look](Look.md#lists-that-a-shader-searches), which is the one on macOS. Elsewhere the picture is the one without the word.
 - What moves is not in a mirror until it has stood still for a moment, and [figures](#figures) and forms [with holes](#forms), [whose corners change](#corners-that-change) or [that the chip moves](#models-that-the-chip-moves) never are. All of them show mirrors.
