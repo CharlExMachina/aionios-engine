@@ -523,13 +523,13 @@ Lamps that stand close together cost more, because each point is lit by many of 
 
 | | Radeon | M4 Max |
 | --- | --- | --- |
-| By day | 0.03 and 0.00 ms | 0.05 and 0.01 ms |
-| By day, the camera walks | 0.04 and 0.01 ms | 0.11 and 0.02 ms |
-| At night, 8 lamps with shadows | 0.05 and 0.00 ms | 0.13 and 0.01 ms |
-| At night, 32 lamps with shadows | 0.05 and 0.00 ms | 0.16 and 0.01 ms |
-| The same 8 lamps swing | 0.05 and 0.02 ms | 0.15 and 0.02 ms |
+| By day | 0.03 and 0.00 ms | 0.03 and 0.00 ms |
+| By day, the windows move in every picture | 0.04 and 0.01 ms | 0.08 and 0.02 ms |
+| At night, 8 lamps with shadows | 0.05 and 0.00 ms | 0.05 and 0.00 ms |
+| At night, 32 lamps with shadows | 0.05 and 0.00 ms | 0.05 and 0.01 ms |
+| The same 8 lamps swing | 0.05 and 0.02 ms | 0.08 and 0.02 ms |
 
-It takes 64 MiB as soon as glass is near a light, and on the M4 Max the whole game takes 66 to 74 MB more. A street without glass takes the same time and memory with the word as without it.
+On the M4 Max 32 swinging lamps take 0.09 and 0.02 ms, and a camera that walks past windows that stand still costs no more than one that stands. The two pictures take 80 MiB as soon as glass is near a light, and on the M4 Max the whole game takes 85 to 92 MB more. A street without glass takes the same time and memory with the word as without it.
 
 ## How right it is
 
@@ -550,7 +550,7 @@ This shade is worked out in a small picture of at most 480 rows, with four rays 
 - The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
 - One triangle that is far longer than the sun's nearest shadow map reaches, as in a floor or a roof of 300 metres made of two, is missing in that map. The sun shines through it, and [coloured glass](#light-through-glass) behind it tints the light in front of it. Build such a thing from parts of at most 60 metres.
-- [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. The colour of [light through glass](#light-through-glass) lies on surfaces and not in the fog. A thing that moves between two coloured panes, such as a person between two windows, takes the colours of both. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
+- [Glass](#forms) casts no shadow, neither of the sun nor of a lamp, and does not bend the light. The colour of [light through glass](#light-through-glass) lies on surfaces and not in the fog. A thing that moves between two coloured panes, such as a person between two windows, takes the colours of both. Where the light passes the edge of one and then the edge of the other, it shows a line of mixed colour about one cell wide. Two panes that cross each other are drawn one after the other as a whole, so one of them lies in front along its whole length. Glass that moves is drawn after all glass that stands still, so a bottle carried behind a window looks as if it were in front of it.
 - A texel of a form with holes is there or not. Leaves let no light through.
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, a shadow map is cast again, or a moving lamp with a [shadow](#shadows-of-lamps) comes near another model, the pictures up to the next tick show the first of the two. So a film of such a lamp can move in steps of a tick.
 - Metal mirrors the sky and the colour of the ground, not its neighbours.
