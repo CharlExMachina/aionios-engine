@@ -2,7 +2,7 @@
 
 [aion.audio](../pkg/audio/sound.blood) plays, stops, fades and groups the sounds of a game, with one line each. A sound is a file or a run of tones. The same mixer runs on macOS, on Linux and in the browser, and it is written in Blood alone. The whole mix never gets louder than a ceiling that the game sets.
 
-A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 231 kB in the browser when it lists the package, 99 kB of it on the way with gzip, and its Mac program grows by 165 kB.
+A game that does not list the package holds none of it. Its program links no sound library, its page has no button for sound, and [the window of the pause](Player.md#the-interface) shows no switch for it. The marble that [aion.game.plant](../pkg/game-plant/main.blood) makes grows by 149 kB in the browser when it lists the package, 62 kB of it on the way with gzip, and its Mac program grows by 132 kB.
 
 ## Play a sound
 
@@ -139,7 +139,7 @@ The signals of EBU Tech 3341 and 3342 that can be made from their description re
 
 ## The same samples everywhere
 
-The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 1623890311124361132 on every system.
+The mix calls no function of the system and fuses no operation, so the same orders give the same samples to the last bit. `aion.audio_measure same` plays 80 sounds and prints a hash of 256,000 samples. It prints 8989795430168968841 on every system.
 
 The order that a scene's tick gives begins with the next block that the device asks for, so what the player hears live also depends on when that was. A [movie](Capture.md) begins each order in the block of its tick, and gives the same track each time.
 

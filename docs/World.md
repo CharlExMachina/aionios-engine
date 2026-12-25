@@ -15,7 +15,7 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 pub struct Art { priv stock: aion.world.Stock }
 pub struct View { priv world: aion.world.World, priv tick: u64 }
 
-fn assets(x: Self, _scene: aion.core.Scene<Rules>, show: (aion.scene.Assets) -> ()) { x.stock.show("Lawn", [], show) }
+fn assets(x: Self, _scene: aion.core.Scene<Rules>, show: (aion.scene.Assets) -> ()) { x.stock.show(show) }
 fn stage(x: Self, _scene: aion.core.Scene<Rules>, _state: State) -> View { View { world: x.stock.world(), tick: 0 } }
 fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scene.Frame) {
     a_ball_on_a_lawn(mut p.world, p.tick.to_f32() / 60.0)
@@ -34,6 +34,8 @@ fn free_memory(mut x: Self) { x.stock.free_memory() }
 ```
 
 The graphics card holds its own copy of every shape and picture. Without the line the game keeps a second one that it hardly ever needs. With it that copy goes [once the first picture is on the screen](Player.md#what-a-game-provides). In a scene with 10 MB of shapes the game then takes 69 MiB instead of 77, and every picture comes as fast as before. For the game itself nothing changes: `stock.world()` works as before, and a stock takes no new forms after `Stock.new` with or without the line.
+
+A [large scene](#large-scenes) can use it as well. The world measures every form before the shapes go, and those measures are all it asks for when it decides what a picture can leave out. The thinner versions and the parts of a large form are cut from a copy that the window makes when it loads the art and drops when they are done, so they join in later as before.
 
 The price comes when the card needs the shapes once more, for another scene, for other [edges](Game.md#smooth-edges) or after it was lost. The game's `stage` then runs again, so it must be able to run more than once. In that scene the change to another one takes 18 ms instead of 9, and from then on the game takes 5 MiB less and not 8. Leave the line out in a game that changes scenes in the middle of play. All these numbers are from Linux. On macOS the game can use the freed memory again, but the system keeps counting it, so the game looks as large as before. In a browser the line does nothing.
 
@@ -213,13 +215,13 @@ Grass, snow, leaves and sparks follow a rule. Write the rule as [one function](P
 form.mover = .Some(aion.world.Mover { place: "fox.snow.fall_place", numbers: 2 })
 ```
 
-A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map that it touches: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
+A `mover` casts no shadow unless it says `shadow: true`, because the chip then draws the whole crowd again for each shadow map in which its shadow can be seen: a million blocks of 12 cm take 3.6 ms a picture on an M4 Max without shadows and 7.3 ms with them, and 100,000 take 1.0 ms and 1.3 ms.
 
 ```blood
 world.move_many(FLAKE, 100_000, [t, wind], [eye[0], eye[1], eye[2], 30.0])
 ```
 
-The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps that the ball touches. It does not check the ball: a model outside it vanishes when the ball leaves the view.
+The numbers go to the function. The last value is a ball, its middle and its radius, that holds all models of the call. The world draws a call only when its ball is in view and not wholly behind [a house](#large-scenes), and casts it only into the maps in which its shadow can be seen. It does not check the ball: a model outside it vanishes when the ball leaves the view.
 
 `around` works out a ball with the same function, on the processor:
 
@@ -253,7 +255,7 @@ let form = aion.world.ball(aion.world.Stuff {})
 form.shader = "fox.fur"
 ```
 
-A moving model whose shadow misses the picture is in no shadow map, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
+A moving model is in the shadow maps only where its shadow meets a surface of the picture, so ask `spot`, `target` and `sunlit` only for the surface that is drawn.
 
 The name is the namespace of a [shader file](Shaders.md) in a folder that the project lists under [`look.shaders`](Game.md#a-look-of-the-games-own). The file holds one function, `lit_fragment`. This one gives a surface its own colour and roughness and lets it glow at its edge:
 
@@ -315,9 +317,13 @@ The world finds a ball around all moments of a clip when the stock is made, and 
 
 ## Shadows
 
-Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast into three maps of its own in every picture. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
+Four shadow maps reach 24, 64, 170 and 400 metres from the camera. What stands still is cast into them once. A map is cast again when the camera has moved 6, 16, 43 or 100 metres, when the sun has moved, or when something that stood in it moves away. What moves is cast in every picture into three maps of its own that reach 24, 64 and 170 metres. The first two have the same 2,048 by 2,048 cells as the first two maps above, 2.9 and 7.8 cm wide, so within 64 metres a figure keeps its shadow when it stops. The third has half as many cells to a side, 41.5 cm wide, so farther away an arm or a leg that moves casts a shadow that is too thin and too pale. A model that has stood still for 60 pictures joins the others when its map is next cast.
 
-On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.69 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+Each point of the picture reads the smallest map that reaches it. So a map is cast only when a point of the picture can read it, and it takes no memory before that: a room, or a street that ends within 24 metres, has the first map alone. When the camera sees farther for the first time, the next map comes in with that same picture. At worst a view opens from a wall onto the whole town and all of them come in at once. At 2560 by 1440 and 144 pictures a second that one picture takes 3.1 ms on the Radeon and the later ones 1.9 ms. With 90,000 models around the camera it takes 9.5 ms, so one picture is missed. A flat surface that turns away from the sun, such as the painted backdrop of a stage in the evening, reads no map. What moves is cast only into the maps in which a point of the picture can read its shadow. The shadow ends at the lowest ground that is in view. A single flat sheet wider than 48 metres that follows the camera, such as a painted sky, is not cast at all while everything else in view stands on its sunny side.
+
+On [the Linux computer](Vulkan.md#measurement) the card takes 1.28 ms for 1,000 figures with a new pose in every picture, 6.1 ms for 10,000, and 0.60 ms for the harbour town while its camera walks. A second map with half as many cells to a side would save 6 MiB and no time.
+
+A roof, a wall or a floor casts its shadow however large it is and however few triangles it has. The card holds what reaches out of the depth of a map at the edge of that depth. The report calls this `WideCasters`. In a browser without `depth-clip-control` a form that reaches out of that depth can cast no shadow. There, make a wide floor of smaller triangles.
 
 The edge of a shadow is soft over about three cells. Every point of the picture reads its map five times, at the corners and in the middle of that width, and four times more only where the five disagree. A straight edge and a straight shadow of at least one and a half cells look exactly as if all nine were read everywhere. A thinner one can lose up to 23 % of its darkness in single points.
 
@@ -339,7 +345,7 @@ A [form with a skin](#figures), one [with holes](#forms) and one [whose corners 
 
 A land of many triangles can be one form: it is cut into parts, and the camera draws only those it sees. That leaves the picture as it is, so it happens to a full form too.
 
-A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture stays the same to the last bit.
+A model that stands wholly behind a house is not drawn. Together with the thinner versions the library finds a large solid box inside each closed form, such as the body of a house. No triangle of any version reaches into it, so a gap in a form, however narrow, is never taken for a wall. In every picture the eight such boxes that look largest hide whatever lies wholly behind one of them, so the picture stays the same to the last bit. A figure hides behind a wall only while its whole pose does, and it is never a wall itself. A full form hides what is behind it like any other. A form with an opening has no such box, and neither has a form that the camera stands in. The shadows of what stands still come from every model. Of what moves, only the models whose shadow can fall into the picture are cast, and here too the picture on the screen stays the same.
 
 ## On a slow chip
 
@@ -362,26 +368,26 @@ A player who takes [TAA](Game.md#taa) gets one sample a pixel. Each picture is d
 
 Two things differ from the talk of 2014. The join comes last, after the shade in corners, the glow, the lens and the tone curve, so a bright point weighs what the eye sees, and no effect spreads a pixel that flickers. And where the nine pixels are nearly alike, most of the colour comes from the new picture, read at the middle of the pixel. That keeps fine patterns sharp while the camera walks, and there is no edge to smooth.
 
-The numbers below say how far a picture of the harbour town at 2560 by 1440 is from the true one, which has 256 samples a pixel. They are [FLIP](https://research.nvidia.com/publication/flip), a measure of what an eye notices when it switches between two pictures: 0 is no difference. The second number of a pair counts only the pixels at edges. A row with a walk is the mean of 30 moments of it.
+The numbers below say how far a picture of the harbour town at 2560 by 1440 is from the true one, which has 256 samples a pixel. They are [FLIP](https://research.nvidia.com/publication/flip), a measure of what an eye notices when it switches between two pictures: 0 is no difference. The second number of a pair counts only the pixels at edges. A row with a walk is the mean of 30 pictures in a row.
 
 | | FXAA | Four samples | TAA |
 | --- | --- | --- | --- |
-| Nothing moves, after 64 pictures | 0.0207, 0.1115 | 0.0111, 0.0383 | 0.0051, 0.0067 |
-| The same in a street | 0.0124, 0.1114 | 0.0095, 0.0465 | 0.0047, 0.0090 |
-| The camera stands, people and birds move | 0.0206, 0.1118 | 0.0111, 0.0383 | 0.0122, 0.0472 |
-| The camera walks | 0.0176, 0.0888 | 0.0096, 0.0366 | 0.0123, 0.0511 |
-| The camera walks in a street | 0.0069, 0.0767 | 0.0049, 0.0354 | 0.0066, 0.0605 |
-| The camera walks at night | 0.0079, 0.0433 | 0.0052, 0.0223 | 0.0068, 0.0327 |
+| Nothing moves, after 64 pictures | 0.0207, 0.1159 | 0.0110, 0.0532 | 0.0051, 0.0161 |
+| The same in a street | 0.0122, 0.1128 | 0.0091, 0.0614 | 0.0046, 0.0195 |
+| The camera stands, people and birds move | 0.0206, 0.1161 | 0.0110, 0.0532 | 0.0122, 0.0618 |
+| The camera walks | 0.0206, 0.1172 | 0.0112, 0.0544 | 0.0154, 0.0745 |
+| The camera walks in a street | 0.0112, 0.1155 | 0.0083, 0.0640 | 0.0113, 0.0794 |
+| The camera walks at night | 0.0111, 0.0803 | 0.0065, 0.0338 | 0.0091, 0.0515 |
 
-[ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) judges half a second of a walk as a film, where flicker counts too. 10 means that nobody sees a difference to the true one:
+[ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) judges the same half second of a walk as a film, where flicker counts too. 10 means that nobody sees a difference to the true one:
 
 | | Off | FXAA | Four samples | TAA |
 | --- | --- | --- | --- | --- |
-| The camera walks | 9.45 | 9.44 | 9.71 | 9.61 |
-| The camera walks in a street | 9.72 | 9.73 | 9.87 | 9.77 |
-| The camera walks at night | 9.67 | 9.64 | 9.74 | 9.74 |
+| The camera walks | 9.48 | 9.48 | 9.80 | 9.65 |
+| The camera walks in a street | 9.73 | 9.74 | 9.92 | 9.79 |
+| The camera walks at night | 9.70 | 9.66 | 9.80 | 9.77 |
 
-So joined pictures are the best choice for a view that stands, and four samples for one that moves. An upright edge that slides by 0.37 of a pixel in each picture keeps half of its contrast up to 0.37 cycles a pixel, and up to 0.63 with four samples.
+So joined pictures are the best choice while nothing moves, and four samples while the camera walks. An upright edge that slides by 0.37 of a pixel in each picture keeps half of its contrast up to 0.37 cycles a pixel, and up to 0.63 with four samples.
 
 The words and marks of a game are drawn after the join and never mix with an older picture. The past starts anew after a new size, after a new scene and wherever it lies outside the last picture. So edges show plain steps for about four pictures after a cut. The world remembers what moved by the order in which the game draws it, so a model that is drawn in another order than before is joined as if it had come from the place of the other one, and the hold takes most of that away.
 
@@ -392,32 +398,32 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
-| Graphics time on the Radeon | 0.69 ms from above and 0.64 ms in a street. In full shape it is 1.01 ms from above. With every effect below at once it is 0.90 ms |
+| Graphics time on the Radeon | 0.61 ms from above and 0.42 ms in a street. In full shape it is 0.96 ms from above. With every effect below at once it is 0.80 ms |
 | Processor time | 0.14 to 0.17 ms |
-| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB |
+| Pictures and shadow maps | 105 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 34 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
-| Memory asked for while a game plays | None, once the thinner versions have joined in |
+| Memory asked for while a game plays | None, once the thinner versions have joined in and [the camera has seen far](#shadows). Until then the shadow maps ask for 16, 10 and 8 MiB in the first pictures that look farther than 24, 64 and 170 metres |
 
 These effects have a part in the graphics time:
 
 | | M4 Max | Radeon RX 7900 XTX |
 | --- | --- | --- |
 | `glow` | 0.09 ms | 0.03 ms |
-| `contact` | 0.11 ms | 0.10 ms |
-| `blur` | 0.21 ms | 0.13 ms |
-| 100 lamps | 0.07 ms | 0.12 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
-| 1,000 models that move | 0.06 ms | 0.05 ms |
+| `contact` | 0.11 ms | 0.09 ms |
+| `blur` | 0.21 ms | 0.12 ms |
+| 100 lamps | 0.07 ms | 0.13 ms. They stand 9 m apart in ten rows of ten, and each reaches 12 m |
+| 1,000 models that move | 0.06 ms | 0.04 ms |
 | `warmth`, `vivid`, `contrast`, `fog` | Nothing that can be measured | Nothing that can be measured |
 
 The ways [to smooth edges](Game.md#smooth-edges) add this to a picture without any, on the Radeon while the camera walks. The two times are those from above and in a street, and the memory is the card's:
 
 | | 1920 by 1080 | 2560 by 1440 | 3840 by 2160 |
 | --- | --- | --- | --- |
-| FXAA | 0.03 and 0.03 ms, 16 MiB | 0.06 and 0.05 ms, 29 MiB | 0.17 and 0.11 ms, 64 MiB |
-| Two samples | 0.06 and 0.05 ms, 37 MiB | 0.10 and 0.08 ms, 62 MiB | 0.29 and 0.17 ms, 132 MiB |
-| TAA | 0.10 and 0.10 ms, 57 MiB | 0.18 and 0.18 ms, 102 MiB | 0.49 and 0.47 ms, 225 MiB |
-| Four samples | 0.10 and 0.07 ms, 82 MiB | 0.17 and 0.12 ms, 147 MiB | 0.50 and 0.33 ms, 320 MiB |
-| Eight samples | 0.22 and 0.13 ms, 180 MiB | 0.50 and 0.38 ms, 323 MiB | 1.20 and 1.13 ms, 704 MiB |
+| FXAA | 0.02 and 0.03 ms, 16 MiB | 0.05 and 0.04 ms, 29 MiB | 0.13 and 0.11 ms, 64 MiB |
+| Two samples | 0.04 and 0.04 ms, 37 MiB | 0.08 and 0.06 ms, 62 MiB | 0.26 and 0.18 ms, 132 MiB |
+| TAA | 0.09 and 0.08 ms, 57 MiB | 0.17 and 0.17 ms, 102 MiB | 0.49 and 0.49 ms, 225 MiB |
+| Four samples | 0.07 and 0.05 ms, 82 MiB | 0.15 and 0.09 ms, 147 MiB | 0.49 and 0.33 ms, 320 MiB |
+| Eight samples | 0.17 and 0.08 ms, 180 MiB | 0.48 and 0.32 ms, 323 MiB | 1.16 and 1.06 ms, 704 MiB |
 
 Until a model moves, TAA holds less: 32, 58 and 128 MiB.
 
@@ -425,7 +431,9 @@ What is off costs no time and no memory.
 
 A form with holes costs more than one without, on Apple's chips above all. Such a chip first finds out what each pixel shows and then runs one shader for it. Where a form may have a hole it has to run the shader to know, so leaves behind leaves cost their share. The world therefore draws the models of a form with holes nearest first, and most of what stands behind is left out by its depth.
 
-On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.28 ms and 0.32 ms, a hedge that fills half the screen in 0.38 ms and 0.48 ms, and the wood in 0.67 ms and 0.48 ms.
+A chip like the Radeon does not find that out by itself: it lights every surface that is nearer than all drawn before it. For such a chip the world draws the forms without holes nearest first too. It orders the forms by how far away their models are, and within a form that can cover much of the picture it orders the models, in groups of eight neighbours. Without that the town costs the Radeon 0.69 ms from above and 0.63 ms in a street. To find the order takes the processor 1 to 3 µs in the town and up to 12 µs for 20,000 small things in view. An Apple chip has no use for it, so there the models are drawn as they lie in memory and nothing is ordered. [`Viewport.near_first`](Look.md#rules-for-the-shaders) says which of the two it is. Films, stills and captures leave it off, so a model keeps its place in the list from one tick to the next. Where two surfaces have exactly the same depth, the one drawn last is seen, so a single pixel there can show the other one.
+
+On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.26 ms and 0.32 ms, a hedge that fills half the screen in 0.33 ms and 0.48 ms, and the wood in 0.38 ms and 0.47 ms.
 
 ## How right it is
 
