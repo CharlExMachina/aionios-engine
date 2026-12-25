@@ -490,6 +490,18 @@ They take 33 MiB, and up to 43 MiB while something moves near a lamp.
 
 Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
 
+[Light through glass](#light-through-glass) adds this to the same street with ten coloured windows of 1.6 metres, on the same card, graphics and processor:
+
+| | Adds |
+| --- | --- |
+| By day | 0.03 and 0.00 ms |
+| By day, the camera walks | 0.04 and 0.01 ms |
+| At night, 8 lamps with shadows | 0.05 and 0.00 ms |
+| At night, 32 lamps with shadows | 0.05 and 0.00 ms |
+| The same 8 lamps swing | 0.05 and 0.02 ms |
+
+It takes 64 MiB as soon as glass is near a light. A street without glass takes the same time and memory with the word as without it.
+
 ## How right it is
 
 `Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
