@@ -436,7 +436,7 @@ Beside one exact ray to the sun for each point, in 36 views of a town, a street,
 
 A round form is made of flat sides. The plane is that of the side itself, moved toward the sun by as much as the next side can rise, two cells at most. A side that turns away from the sun more than the round surface does would lie in its own shadow. So there the look-up starts on the round surface that the sides stand for, up to 0.6 metres above the middle of a side and not at all above its corners. On the other sides of a round form it starts there too, but at most four points of the picture above the side. A [thinner version](#large-scenes) of a model may lie that far below the one that cast the shadow, and without this step a far tree would show dark dots. The shadow of a neighbour therefore crosses a rock of few triangles in one line, and a body shows no gaps in the shadow that its own arm casts on it.
 
-So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again. In the harbour town the Radeon takes 1.4 ms for a picture in which that happens and 0.65 ms for the others. A day of 24 minutes is such a picture every 0.4 seconds.
+So a town that stands still costs nothing in its shadows, and a game pays for what moves. Moving the sun in every picture, by `hour` or by `sun`, is the dearest thing a game can do here: once it has turned by a tenth of a degree, all four maps are cast again. In the harbour town the Radeon takes 0.75 ms more for a picture in which that happens. A day of 24 minutes is such a picture every 0.4 seconds.
 
 ## Shadows of lamps
 
@@ -559,7 +559,7 @@ Measured at 2560 by 1440 with a harbour town of 10,021 models, of which 1,000 mo
 | | |
 | --- | --- |
 | Graphics time at full clock | 0.79 ms from above and 0.76 ms in a street. In full shape it is 1.06 ms from above. With every effect below at once it is 1.01 ms |
-| Graphics time on the Radeon | 0.61 ms from above and 0.42 ms in a street. In full shape it is 0.96 ms from above. With every effect below at once it is 0.80 ms |
+| Graphics time on the Radeon | 0.63 ms from above and 0.44 ms in a street. In full shape it is 0.98 ms from above. With every effect below at once it is 0.82 ms |
 | Processor time | 0.14 to 0.17 ms |
 | Pictures and shadow maps | 153 MiB (computed from their sizes). `contact` is 22 MiB of it, `glow` 4 MiB and what moves 18 MiB. `blur` adds 14 MiB. A view that ends within 24 metres takes 82 MiB less |
 | Later first picture | 3 to 5 ms, measured with `glow` alone. The thinner versions of the town join in 0.45 s after it |
@@ -627,7 +627,7 @@ A chip like the Radeon does not find that out by itself: it lights every surface
 
 On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max, a garden of 36 trees and 44 fence panels draws in 0.89 ms with whole cards and in 1.17 ms with holes. A wood of 1,000 trees with 48,000 leaf cards draws in 1.16 ms and in 1.71 ms, and one of 20,000 trees in 2.62 ms and in 5.3 ms. The shadow maps take part in that only in pictures in which the sun turns: 0.12 ms more for the garden either way, and for the wood of 1,000 trees 0.12 ms more with whole cards and 0.75 ms more with holes. A Radeon RX 7900 XTX draws the garden in 0.26 ms and 0.32 ms, a hedge that fills half the screen in 0.33 ms and 0.48 ms, and the wood in 0.38 ms and 0.47 ms.
 
-Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the 0.70 ms of the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. On the M4 Max they add 0.15 ms, 0.59 ms and 0.04 ms to 0.73 ms. A game without glass compiles none of its shaders.
+Glass costs by the pixels that it covers. On the Radeon a pane that fills the screen adds 0.09 ms to the town, four of them behind one another 0.35 ms and ten small windows 0.01 ms. On the M4 Max they add 0.15 ms, 0.59 ms and 0.04 ms. A game without glass compiles none of its shaders.
 
 [Shadows of lamps](#shadows-of-lamps) add this to a street at night at 2560 by 1440. The first time is that of the graphics, the second that of the processor:
 
