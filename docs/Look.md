@@ -50,6 +50,14 @@ out.draw(BIRDS, [air], .Many { mesh: BIRD, places: near })
 
 `pick(most, choose)` lends room for `most` places. `choose` fills the first ones and returns a `Pick` with the `count` it took. `Pick.stamp(number)` marks which ones these are. A movie blends the places of two ticks only when the marks are equal, so a list that may hold other models in the next frame needs them. Several draws may use the same places.
 
+The marks do not tell the order. A list that is sorted anew in each frame, for example from near to far, gives its models names:
+
+```blood
+out.name(near, names)
+```
+
+`names` holds a number for each place, and a model keeps its number from tick to tick. A movie then finds the place of a model in the next tick by its name. Without names it takes the place at the same position of the list.
+
 A `body` without `places` is for models that [the chip moves](Player.md#models-that-the-chip-moves). The vertex function works out the place of each one from `instance_index` and the numbers of a block:
 
 ```blood
@@ -201,6 +209,18 @@ A pass with `keep` costs nothing in a frame that draws nothing in it. The game k
 - Stills, movies and [every other picture that is not drawn for a player](Capture.md) take the look's own passes.
 
 [The standard look](World.md#joined-pictures) is the example.
+
+## Colours, light and numbers
+
+The `reads` of an `Art` says what its picture holds and what the shader gets. The files of a game hold sRGB bytes, and those are no measure of light: 128 is a fifth of the light of 255.
+
+| `reads` | The picture | The shader gets | Smaller copies |
+| --- | --- | --- | --- |
+| `.Colors`, the default | sRGB colours | the bytes as they are | the mean light |
+| `.Light` | sRGB colours | light, mixed as light between texels and between copies | the mean light |
+| `.Numbers` | height, roughness, metal, directions, noise | the numbers as they are | the mean of the numbers |
+
+Say `.Light` for a surface that is lit, and do not call `linear_light` on it again. The card does that work when it reads, so the shader gets shorter and fine detail keeps its brightness from every distance. Say `.Numbers` for a picture that holds no colours. Alpha is a number in all three. A picture that several paints read holds numbers only when each of them says so. A sheet of one lane holds numbers and is never `.Light`. The word means nothing for a picture that a pass has drawn.
 
 ## Rules for the shaders
 
