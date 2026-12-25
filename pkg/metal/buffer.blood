@@ -17,6 +17,7 @@ pub linear struct Buffer<T> {
     priv door: Door
     priv owner: u64
     priv count: u64
+    priv filled: u64
     priv answers: bool
 }
 
@@ -27,6 +28,7 @@ pub linear struct Indices {
     priv owner: u64
     priv count: u32
     priv vertices: u32
+    priv short: bool
 }
 
 pub linear struct IndexWriter {
@@ -34,6 +36,7 @@ pub linear struct IndexWriter {
     priv door: Door
     priv count: u64
     priv vertices: u32
+    priv short: bool
     priv written: u64
 }
 
@@ -61,7 +64,9 @@ pub fn Gpu.buffer_of<T, E: Element + std.Copy>(gpu: Gpu, values: [E]) -> Buffer<
     }
     let store = Store.allocate(gpu, bytes, SHARED)?
     put(Element.lanes(values), store.base, bytes)
-    Buffer.over(gpu, store, bytes / std.mem.size_of<T>(), false)
+    let buffer = Buffer.over<T>(gpu, store, bytes / std.mem.size_of<T>(), false)
+    buffer.filled = bytes
+    buffer
 }
 
 pub fn Gpu.indices(gpu: Gpu, indices: [u32], vertices: u32) -> Indices needs { Live } fails { Error } {
@@ -76,14 +81,16 @@ pub fn Gpu.write_indices(
 ) -> Indices needs { Live } fails { E, Error } {
     if count > 4294967295 { fail Error { text: "more than u32::MAX indices" } }
     if count == 0 { fail Error { text: "an index buffer holds at least one index" } }
-    let writer = IndexWriter { store: Store.allocate(gpu, sized(gpu, count, 4)?, SHARED)?, door: gpu.home.tenants.another(), count, vertices, written: 0 }
+    let short = aion.scene.is_short(vertices.to_u64())
+    let words = if short { (count + 1) / 2 } else { count }
+    let writer = IndexWriter { store: Store.allocate(gpu, sized(gpu, words, 4)?, SHARED)?, door: gpu.home.tenants.another(), count, vertices, short, written: 0 }
     errdefer writer.abandon()
     body(mut writer)?
     if writer.written != count {
         fail Error { text: "an index buffer of ${count} indices got ${writer.written}" }
     }
     let IndexWriter { store, door, .. } = writer
-    Indices { raw: store.raw, address: store.address, door, owner: gpu.id, count: count.to_u32(), vertices }
+    Indices { raw: store.raw, address: store.address, door, owner: gpu.id, count: count.to_u32(), vertices, short }
 }
 
 fn IndexWriter.abandon(move writer: IndexWriter) needs { Live } {
@@ -103,7 +110,12 @@ pub fn IndexWriter.push(mut writer: IndexWriter, indices: [u32]) needs { Live } 
             }
         }
     }
-    put(.U32(indices), writer.store.base + writer.written * 4, indices.len() * 4)
+    if writer.short {
+        let shorts = [i.to_u16() for i in indices]
+        put(.U16(shorts), writer.store.base + writer.written * 2, indices.len() * 2)
+    } else {
+        put(.U32(indices), writer.store.base + writer.written * 4, indices.len() * 4)
+    }
     writer.written += indices.len()
 }
 
@@ -117,6 +129,8 @@ pub fn Indices.count(indices: Indices) -> u32 { indices.count }
 
 pub fn Buffer.count<T>(buffer: Buffer<T>) -> u64 { buffer.count }
 
+pub fn Buffer.filled<T>(buffer: Buffer<T>) -> u64 { buffer.filled / std.mem.size_of<T>() }
+
 pub fn Buffer.bytes<T>(buffer: Buffer<T>) -> u64 { buffer.count * std.mem.size_of<T>() }
 
 pub fn Buffer.write<T, E: Element + std.Copy>(
@@ -128,6 +142,24 @@ pub fn Buffer.write<T, E: Element + std.Copy>(
     let bytes = values.len() * std.mem.size_of<E>()
     let start = buffer.claim(mut gpu, first, bytes)?
     put(Element.lanes(values), buffer.now.base + start, bytes)
+}
+
+pub fn Buffer.extend<T, E: Element + std.Copy>(
+    mut buffer: Buffer<T>,
+    mut gpu: Gpu,
+    first: u64,
+    values: [E],
+) needs { Live } fails { Error } {
+    gpu.owns(buffer.owner)?
+    let (start, bytes) = (first.saturating_mul(std.mem.size_of<T>()), values.len() * std.mem.size_of<E>())
+    let end = written(start, bytes, buffer.bytes())?
+    if start < buffer.filled { fail Error { text: "${bytes} bytes at ${start} do not lie behind the ${buffer.filled} that are written" } }
+    if buffer.marks.wrote.load(.Relaxed) != 0 && !gpu.is_done(serial_of(buffer.marks.used.load(.Relaxed))) {
+        fail Error { text: "the GPU may still write this buffer: wait for its work first" }
+    }
+    put(Element.lanes(values), buffer.now.base + start, bytes)
+    for store in mut buffer.spare { store = store.outdated(start, end) }
+    buffer.filled = end
 }
 
 fn Buffer.claim<T>(
@@ -147,6 +179,7 @@ fn Buffer.claim<T>(
         buffer.rename(mut gpu, start, end)?
     }
     for store in mut buffer.spare { store = store.outdated(start, end) }
+    buffer.filled = std.num.max(buffer.filled, end)
     buffer.marks.wrote.store(0, .Relaxed)
     start
 }
@@ -211,6 +244,7 @@ fn Buffer.over<T>(gpu: Gpu, store: Store, count: u64, answers: bool) -> Buffer<T
         door: gpu.home.tenants.another()
         owner: gpu.id
         count
+        filled: 0
         answers
     }
 }

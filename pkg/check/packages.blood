@@ -1,11 +1,11 @@
 namespace aion.check
 
-priv fn is_banned_package(repo: Repo, name: str) -> bool {
-    if among(BANNED_PACKAGES, name) { return true }
-    for family in BANNED_FAMILIES {
-        if name.starts_with(family) { return true }
-    }
-    repo is .Game && among(GAME_BANNED_PACKAGES, name)
+priv fn of_family(name: [u8], families: [str]) -> bool { families.any({ family => name.starts_with(family) }) }
+
+priv fn judge_package(repo: Repo, name: str, line: u32, mut facts: Facts) {
+    let lower = std.text.ascii_lower_str(name)
+    if among(BANNED_PACKAGES, lower) || of_family(lower, BANNED_FAMILIES) { facts.hit(.Wrapper, line) }
+    if repo is .Game && among(GAME_BANNED_PACKAGES, lower) { facts.hit(.BrowserPackage, line) }
 }
 
 priv fn enclosing(t: Tree, from: u64) -> Option<u64> {
@@ -38,9 +38,27 @@ priv fn listed(t: Tree, k: u64) -> bool {
     j > 2 && t.code.punct(j - 1, '[') && t.code.ident(j - 3, "symbols")
 }
 
+priv fn library_stem(name: [u8]) -> [u8] from { name } {
+    let file = base_name(name)
+    let stem = if file.starts_with("lib") { file[3..] } else { file }
+    stem[..std.bytes.find_byte(stem, 0, stem.len(), '.')]
+}
+
 priv fn judge_library(name: [u8], line: u32, mut facts: Facts) {
-    if name.eq(MATHS_LIBRARY) { facts.hit(.Math, line) }
-    if among(BANNED_LIBRARIES, name) || name.starts_with("xcb-") { facts.hit(.Dependency, line) }
+    let lower = std.text.ascii_lower_str(owned(library_stem(name)))
+    if lower == MATHS_LIBRARY { facts.hit(.PlatformMaths, line) }
+    if among(BANNED_LIBRARIES, lower) || of_family(lower, BANNED_LIBRARY_FAMILIES) { facts.hit(.Wrapper, line) }
+}
+
+priv fn judge_flag(flag: [u8], line: u32, mut facts: Facts) {
+    let from: u64 = 0
+    while from <= flag.len() {
+        let to = std.bytes.find_byte2(flag, from, flag.len(), ',', ' ')
+        let word = flag[from..to]
+        let named = if word.starts_with("-l:") { word[3..] } else if word.starts_with("-l") { word[2..] } else { word }
+        if named.len() > 0 && named[0] != '-' { judge_library(named, line, mut facts) }
+        from = to + 1
+    }
 }
 
 priv fn judge_link(t: Tree, k: u64, mut facts: Facts) {
@@ -50,45 +68,46 @@ priv fn judge_link(t: Tree, k: u64, mut facts: Facts) {
     if !flags && !c.ident(k, "libs") && !c.ident(k, "frameworks") { return }
     for j in k + 3..t.close(k + 2) {
         if !c.kind(j, .Text) { continue }
-        let name = c.literal(j)
-        if !flags { judge_library(name, c.line(j), mut facts) } else if name.starts_with("-l") { judge_library(name[2..], c.line(j), mut facts) }
+        if flags { judge_flag(c.literal(j), c.line(j), mut facts) } else { judge_library(c.literal(j), c.line(j), mut facts) }
     }
 }
 
 priv fn judge_dependency(world: World, s: Source, dep: Dependency, mut facts: Facts) {
-    if is_banned_package(world.repo, dep.name) { facts.hit(.Dependency, dep.line) }
-    if is_dev_package(dep.name) && !dep.for_tests && !s.dev { facts.hit(.Dev, dep.line) }
+    judge_package(world.repo, dep.name, dep.line, mut facts)
+    if is_dev_package(dep.name) && !dep.for_tests && !s.dev { facts.hit(.DevDependency, dep.line) }
     let engine = holds(dep.url, ENGINE_REPO)
+    if dep.origin is .Git && !engine && dep.name.starts_with("aion.") { facts.hit(.BorrowedName, dep.line) }
     if world.repo is .Engine {
-        if engine { facts.hit(.Dependency, dep.line) }
+        if engine { facts.hit(.OwnEngine, dep.line) }
         return
     }
-    if dep.origin is .Path && dep.name.starts_with("aion.") { facts.hit(.Dependency, dep.line) }
+    if dep.origin is .Path && dep.name.starts_with("aion.") { facts.hit(.LocalEngine, dep.line) }
     if !engine { return }
-    if dep.moving is .Some(line) { facts.hit(.Dependency, line) }
+    if dep.moving is .Some(line) { facts.hit(.MovingPin, line) }
     else if is_full_revision(dep.rev) { facts.pins.push(Named { text: dep.rev.clone(), line: dep.rev_line }) }
-    else { facts.hit(.Dependency, dep.rev_line) }
+    else { facts.hit(.MovingPin, dep.rev_line) }
 }
 
 priv fn examine_manifest(world: World, s: Source, t: Tree, mut facts: Facts) {
     let c = t.code
     for k in 0..c.len() {
         if c.kind(k, .Text) && listed(t, k) {
-            judge_symbol(c.literal(k), c.line(k), world.repo, mut facts)
-            if c.literal(k).eq(UNSAFE_SYMBOL) { facts.hit(.Foreign, c.line(k)) }
+            judge_symbol(world, s, c.literal(k), c.line(k), false, mut facts)
+            if c.literal(k).eq(UNSAFE_SYMBOL) { facts.hit(.Unsafe, c.line(k)) }
+            if !is_plain(c.literal(k)) { facts.hit(.Unspelled, c.line(k)) }
         }
         if !c.kind(k, .Ident) || !c.punct(k + 1, ':') { continue }
         judge_link(t, k, mut facts)
         let name = c.spelling(k)
         if world.bans_tests && name.eq(TEST_FIELD) { facts.hit(.Test, c.line(k)) }
         let harmless = name.eq("allow_callbacks") && trusts_engine(t, k) || name.eq("ffi") && c.punct(k + 3, '{') && c.punct(k + 4, '}')
-        if !s.boundary && among(FOREIGN_FIELDS, name) && !harmless { facts.hit(.Foreign, c.line(k)) }
-        if name.eq("toolchain") && s.path == "workspace.blood" && !c.literal(k + 2).eq(SKILL_VERSION) { facts.hit(.Dependency, c.line(k)) }
-        if name.eq("allow_ffi") && c.ident(k + 2, "true") && !trusts_engine(t, k) { facts.hit(.Foreign, c.line(k)) }
+        if !s.boundary && among(FOREIGN_FIELDS, name) && !harmless { facts.hit(.ForeignHere, c.line(k)) }
+        if name.eq("toolchain") && s.path == "workspace.blood" && !c.literal(k + 2).eq(SKILL_VERSION) { facts.hit(.SkillBehind, c.line(k)) }
+        if name.eq("allow_ffi") && !c.ident(k + 2, "false") && !trusts_engine(t, k) { facts.hit(.ForeignTrust, c.line(k)) }
     }
     let .Some(owner) = s.owner else { return }
     if world.packages[owner].path != s.path { return }
-    if is_banned_package(world.repo, world.packages[owner].name) { facts.hit(.Dependency, world.packages[owner].line) }
+    judge_package(world.repo, world.packages[owner].name, world.packages[owner].line, mut facts)
     for dep in world.packages[owner].deps { judge_dependency(world, s, dep, mut facts) }
 }
 
@@ -98,13 +117,13 @@ priv fn examine_lock(world: World, t: Tree, mut facts: Facts) {
         if !c.ident(k, "LockedDep") || !c.punct(k + 1, '{') { continue }
         let open = k + 1
         let line = c.line(k)
-        let name = literal_of(t, open, "name")
-        if is_banned_package(world.repo, name) { facts.hit(.Dependency, line) }
+        judge_package(world.repo, literal_of(t, open, "name"), line, mut facts)
         if !holds(literal_of(t, open, "url"), ENGINE_REPO) { continue }
         let commit = literal_of(t, open, "commit")
         let rev = literal_of(t, open, "rev")
         let pinned = is_full_revision(commit) && (rev.len() == 0 || rev == commit) && t.text(open, "ref") is .None
-        if world.repo is .Engine || !pinned { facts.hit(.Dependency, line) }
+        if world.repo is .Engine { facts.hit(.OwnEngine, line) }
+        else if !pinned { facts.hit(.MovingPin, line) }
         else { facts.pins.push(Named { text: commit, line: if t.text(open, "commit") is .Some(at) { c.line(at) } else { line } }) }
     }
 }

@@ -6,29 +6,28 @@ fn Page.ready<P: ?Discard>(p: Page<P>) -> bool {
 
 fn Page.has_finished<P: ?Discard>(p: Page<P>) -> bool { p.ready() && p.renderer.is_idle() }
 
-fn Page.drawn<P: ?Discard + aion.scene.Player>(mut p: Page<P>, beat: u64) needs { aion.shade.Shaders, aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+fn Page.drawn<P: ?Discard + aion.scene.Player>(mut p: Page<P>, beat: u64) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     p.advance(beat)?
     p.ticket = .None
     if p.course != .Open || p.driver.needs_redraw() || p.awaiting.is_some() || p.is_live() { p.schedule()? }
 }
 
-fn Page.advance<P: ?Discard + aion.scene.Player>(mut p: Page<P>, beat: u64) needs { aion.shade.Shaders, aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+fn Page.advance<P: ?Discard + aion.scene.Player>(mut p: Page<P>, beat: u64) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     if p.driver.status().pending { p.configure()? }
     p.consult()?
+    if p.course != .Opening && p.is_live() { p.poll(beat)? }
     if p.course != .Open && !p.full {
         if !p.has_finished() { return }
         if p.primed {
             if p.course is .Reopening { p.reopen(beat)? }
             p.course = .Open
             attribute(p.dom.at(.Game), "aria-busy", "false")?
+            for sample in move std.mem.take(mut p.missed) { let _ = p.input(beat, aion.scene.Sample { time_us: beat, ..sample })? }
         } else {
             p.driver.request_redraw()
         }
     }
-    if p.course is .Open && p.is_live() {
-        p.poll(beat)?
-        p.update(p.send(.Advance { now: beat })?)?
-    }
+    if p.course is .Open && p.is_live() { p.update(p.send(.Advance { now: beat })?)? }
     if p.awaiting is .Some((epoch, tick)) {
         if !p.has_finished() { return }
         p.awaiting = .None
@@ -39,13 +38,14 @@ fn Page.advance<P: ?Discard + aion.scene.Player>(mut p: Page<P>, beat: u64) need
     p.present()?
 }
 
-fn Page.reopen<P: ?Discard + aion.scene.Player>(mut p: Page<P>, now: u64) needs { aion.shade.Shaders, aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+fn Page.reopen<P: ?Discard + aion.scene.Player>(mut p: Page<P>, now: u64) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     if !p.is_live() { return }
-    p.update(p.send(.Suspend { now, time_us: now })?)?
-    p.update(p.send(.Focus { now })?)?
+    p.pads.reset()
+    p.follow(p.send(.Suspend { now, time_us: now })?)?
+    p.follow(p.send(.Focus { now })?)?
 }
 
-fn Page.poll<P: ?Discard + aion.scene.Player>(mut p: Page<P>, now: u64) needs { aion.shade.Shaders, aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+fn Page.poll<P: ?Discard + aion.scene.Player>(mut p: Page<P>, now: u64) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     let states = p.pads.look()
     for slot in 0..SLOTS {
         p.pads.poll(states, slot, now, mut p.samples)?
@@ -61,13 +61,17 @@ fn Page.poll<P: ?Discard + aion.scene.Player>(mut p: Page<P>, now: u64) needs { 
     }
 }
 
-fn Page.input<P: ?Discard + aion.scene.Player>(mut p: Page<P>, now: u64, move event: aion.scene.Sample) -> bool needs { aion.shade.Shaders, aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
-    if p.course != .Open || !p.visible || p.lost || !p.is_live() { return false }
+fn Page.input<P: ?Discard + aion.scene.Player>(mut p: Page<P>, now: u64, move event: aion.scene.Sample) -> bool needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+    if p.course is .Opening || !p.visible || p.lost || !p.is_live() { return false }
+    if p.course is .Reopening {
+        p.missed.push(event)
+        return true
+    }
     p.update(p.send(.Input { now, event })?)?
     p.state.accepted
 }
 
-fn Page.present<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.present<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing } fails { aion.wasm.Thrown } {
     p.driver.request_redraw()
     p.driver.grant(p.driver.ticket())
     if p.driver.begin().is_none() { return }
@@ -81,18 +85,36 @@ fn Page.present<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.sh
     if p.state.phase is .WaitingForFrame { p.awaiting = .Some((p.frame.epoch, p.frame.tick)) }
 }
 
-fn Page.pose<P: ?Discard + aion.scene.Player>(mut p: Page<P>, show: Show) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    aion.scene.Player.frame(mut p.player, aion.scene.Viewport { full: p.full, hdr: show.is_high(), audible: p.sound.is_on(), tier: p.quality.tier(), joins: p.renderer.taken() == .Taa, near_first: p.near_first, samples: p.renderer.samples, ..p.view }, mut p.frame)
-    if p.frame.epoch != p.state.epoch || p.frame.tick != p.state.tick { fail aion.wasm.thrown("Stale scene frame") }
+fn Page.pose<P: ?Discard + aion.scene.Player>(mut p: Page<P>, show: Show) -> Option<Way> needs { Drawing } fails { aion.wasm.Thrown } {
+    p.frame.grade(p.quality.tier())
+    aion.scene.Player.frame(mut p.player, aion.scene.Viewport { full: p.full, hdr: show.is_high(), audible: p.sound.is_on(), joins: p.renderer.taken() == .Taa, near_first: p.near_first, samples: p.renderer.samples, settings: p.settings(show), width: p.view.width, height: p.view.height, least: p.view.least }, mut p.frame)
+    let way = p.renderer.way(show, p.renderer.captions(p.frame, show))
+    if p.renderer.gather(p.frame, way)? { .Some(way) } else {
+        p.full = true
+        .None
+    }
 }
 
-fn Page.paint<P: ?Discard + aion.scene.Player>(mut p: Page<P>) -> bool needs { aion.shade.Shaders, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.settings<P: ?Discard>(p: Page<P>, show: Show) -> aion.scene.Settings {
+    let edges: Option<aion.scene.EdgeChoice> = if p.renderer.smoothing is .Some(s) && !s.offered.is_empty() { .Some(aion.scene.EdgeChoice.of(s.chosen, s.offered)) } else { .None }
+    aion.scene.Settings {
+        quality: if p.quality.offered { .Some(p.quality.chosen) } else { .None }
+        edges
+        vsync: .Some(p.driver.status().requested.enabled())
+        bright: if p.offers_bright { .Some(show.is_high()) } else { .None }
+        full: p.screen
+        loud: p.sound.loudness()
+    }
+}
+
+fn Page.paint<P: ?Discard + aion.scene.Player>(mut p: Page<P>) -> bool needs { Drawing } fails { aion.wasm.Thrown } {
     let light = p.output.show(mut p.renderer)?
-    if !p.renderer.prepare(light, false)? { return false }
-    p.pose(light)?
-    if p.renderer.captions(p.frame, light) && !p.renderer.prepare(light, true)? {
-        p.full = true
-        return false
+    if !p.renderer.is_afloat()? { return false }
+    let .Some(way) = p.pose(light)? else { return false }
+    if p.frame.epoch != p.state.epoch || p.frame.tick != p.state.tick { fail aion.wasm.thrown("Stale scene frame") }
+    if !p.quality.offered && (p.frame.is_graded() || p.renderer.takes_simple_way()) {
+        p.quality.offered = true
+        p.show_quality()?
     }
     let size = (p.view.width, p.view.height)
     let canvas = p.dom.at(.World)
@@ -102,6 +124,7 @@ fn Page.paint<P: ?Discard + aion.scene.Player>(mut p: Page<P>) -> bool needs { a
     if !p.renderer.draw(p.frame, size, light, p.output.face(p.dom, light, sized)?)? { return false }
     if p.output.wants_redraw() { p.driver.request_redraw() }
     p.dom.at(.Game).get(.dataset)?.set(.tick, .Num(p.frame.tick.to_f64()))?
+    let _ = p.renderer.make(way)?
     p.ticked = true
     p.save_edges()?
     true
