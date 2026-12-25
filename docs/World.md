@@ -489,7 +489,11 @@ Glass costs by the pixels that it covers. On the Radeon a pane that fills the sc
 
 They take 33 MiB of the Radeon's memory, and up to 43 MiB while something moves near a lamp. On the M4 Max the whole game takes 51 to 66 MB more.
 
+In a browser they cost the graphics as much as in a window. With 12 lamps and people who walk past them a picture takes 0.53 ms more in Chromium and 0.43 ms more in a window, which is 55 % and 54 % of the picture without them. There the Radeon ran at a low clock, because 60 pictures a second leave it idle most of the time. The processor takes 0.08 ms more in the page.
+
 Lamps that stand close together cost more, because each point is lit by many of them. In the same street with 1,000 lamps, 3 metres apart and with a reach of 11 metres, the picture takes 1.4 ms on the Radeon without shadows, 2.9 ms with them and 3.2 ms while every lamp swings. On the M4 Max it takes 1.3 ms, 2.3 ms and 2.6 ms, and 3.1 ms while people walk past the lamps. Of these 1,000 the nearest 128 shine and the nearest 64 cast a shadow.
+
+A game without glass and lamp shadows does not pay for them while it plays, but its page holds their code and shaders all the same. Compressed, lamp shadows are 9 KB of it and glass is 6 KB.
 
 ## How right it is
 
