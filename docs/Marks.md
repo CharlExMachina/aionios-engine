@@ -24,7 +24,7 @@ A game that wants marks sets `Assets.ink` and has `aion.ui` among its packages. 
 
 ## Colours
 
-A colour is sRGB, as in any drawing program. Marks mix with the picture in light, so half white over black shows half the light of white. For this the picture under the marks is held to the range from black to white. On a bright display with `Ink.bright` it keeps its whole range.
+A colour is sRGB, as in any drawing program. Marks mix with the picture in light, so half white over black shows half the light of white. For this the picture under the marks is held to the range from black to white. A window on a bright display keeps the whole range, so a highlight shines through a see-through box. A still keeps it when `Ink.bright` is set.
 
 The last pass writes the picture and the marks together. A window that shows no bright range and draws marks lets the graphics chip turn light into sRGB, which can move a colour by 1 of 255.
 
