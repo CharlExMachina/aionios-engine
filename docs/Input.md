@@ -31,9 +31,9 @@ let events: Vec<aion.input.PadEvent> = []
 pads.poll(mut events)
 ```
 
-The program provides `aion.gamepad.Live` on macOS, or `aion.gamepad.Apple` inside a block that already provides `aion.mac.Live`, and `aion.gamepad.Linux` on Linux. Nothing else differs.
+In the host program, give `aion.gamepad` its [manifest grants](Packages.md#what-a-game-writes). The program provides `aion.gamepad.Live` on macOS, or `aion.gamepad.Apple` inside a block that already provides `aion.mac.Live`, and `aion.gamepad.Linux` on Linux. Nothing else differs.
 
-`Controllers.poll` reports changes in order within each slot, not across slots. Use a non-zero `age_us` to interleave slots. A poll drains a bounded number of queued states per slot. Poll on the main thread before the simulation steps, and while it is paused, to drain stale edges.
+`Controllers.poll` reports changes in order within each slot, not across slots. Use a non-zero `age_us` to interleave slots. On macOS a poll drains up to 64 queued states per slot. On Linux it reads until the queue is empty. Poll on the main thread before the simulation steps, and while it is paused, to drain stale edges.
 
 A controller keeps its slot while it stays connected, in any list order. A removed controller frees its slot, and a new one takes the lowest free slot. `Controllers` is a linear value, so a program that forgets `release` does not compile.
 
@@ -43,7 +43,7 @@ The [player](Player.md#controllers) polls for you.
 
 ### Game Controller on macOS
 
-`poll` drains up to 64 queued states from each controller whose profile names a left stick, a direction pad and button A, and a longer backlog carries over to the next poll. A queued state without a change list reports `Resync`. An empty queue is idle. Each queued controller registers an empty input-state handler. Game Controller runs that handler on the main queue, so a host that sleeps in the main run loop wakes when a state arrives. Other extended gamepads, Apple's simulated ones included, are sampled once per poll. `SELECT`, `L3` and `R3` stay released on a controller that lacks them.
+A controller whose profile names a left stick, a direction pad and button A gets a queue. A backlog carries over to the next poll. A queued state without a change list reports `Resync`. An empty queue is idle. Each queued controller registers an empty input-state handler. Game Controller runs that handler on the main queue, so a host that sleeps in the main run loop wakes when a state arrives. Other extended gamepads, Apple's simulated ones included, are sampled once per poll. `SELECT`, `L3` and `R3` stay released on a controller that lacks them.
 
 ### Event devices on Linux
 

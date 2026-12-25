@@ -18,12 +18,12 @@ A `Font` answers `glyph(code)`, `advance(glyph)`, `kern(left, right)` and `units
 
 ```blood
 let letters = aion.glyphs.pack(std.sys.Fs.read("title.ttf")?, codes)?
-std.sys.Fs.write("pkg/game/title.letters", letters)?
+std.sys.Fs.write("pkg/game/title.bin", letters)?
 ```
 
-The packed letters are small, because they leave out all that a TrueType file repeats. The 208 characters of `aion.font.LETTERS` take 10.3 KB of a packed page instead of 12.6. Their points are the points of the file. Only a new corner, where two parts of a letter cross, goes to the nearest whole unit of the font, which is a 1,000th or a 2,048th of the size of the letters. A character that is not among them shows as `?`.
+The packed letters are small, because they leave out all that a TrueType file repeats. The 202 characters of `aion.font.LETTERS` take 10.3 KB of a packed page instead of 12.6. Their points are the points of the file. Only a new corner, where two parts of a letter cross, goes to the nearest whole unit of the font, which is a 1,000th or a 2,048th of the size of the letters. A character that is not among them shows as `?`.
 
-`Sheet.open(letters)` reads them at the start and answers `sign(code)`, `advance(sign)`, `kern(left, right)` and `outline(sign)`. [player-fonts](../pkg/player-fonts/main.blood) packs several files into one with `Packer`.
+`Sheet.open(letters)` reads them at the start and answers `sign(code)`, `advance(sign)`, `kern(left, right)` and `outline(sign)`. [player-fonts](../pkg/player-fonts/main.blood) takes the letters from one TrueType file, draws four arrows and packs both with `Packer`.
 
 ## What it reads
 

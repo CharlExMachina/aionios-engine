@@ -22,7 +22,7 @@ Keep lighting in a floating-point target until the final transform. Offscreen pi
 
 `View` transforms resolved, linear Rec.709 values. For artwork calibrated to SDR, the transform treats 1 as paper white and preserves linear values through that point. Above it, a shared RGB gain compresses highlights toward the selected peak. PQ converts primaries to Rec.2020 and limits components to the target range. scRGB retains negative values for downstream gamut handling. SDR preserves the original sRGB appearance and clips excess highlights. This calibration is a starting point for painted materials. Other content may need a different rendering transform before the display conversion.
 
-The [web player](WebOutput.md) probes a WebGPU RGBA16F canvas in [extended mode](https://developer.chrome.com/blog/new-in-webgpu-129#hdr_support_with_canvas_tone_mapping_mode) with a 3× highlight and two midtones before it shows a frame there. It prefers a [linear sRGB canvas](https://developer.chrome.com/blog/new-in-webgpu-155-156) and applies the transfer function itself on one that takes only extended sRGB. A physical brightness reading requires an instrument.
+The [web player](WebOutput.md#what-decides) configures a WebGPU RGBA16F canvas and reads back whether the browser kept [extended mode](https://developer.chrome.com/blog/new-in-webgpu-129#hdr_support_with_canvas_tone_mapping_mode). The probe draws nothing. It prefers a [linear sRGB canvas](https://developer.chrome.com/blog/new-in-webgpu-155-156) and applies the transfer function itself on one that takes only extended sRGB. A physical brightness reading requires an instrument.
 
 [Movie capture](Capture.md#hdr-output-and-measurement) measures the decoded 10-bit signal across the full take. Use its per-frame index and brightest frame to choose which original linear captures to diagnose.
 
@@ -37,8 +37,8 @@ The display host must handle encoding exactly once. A GPU that can render floati
 - The Rec.709, P3 and Rec.2020 matrices share a D65 white. `gamut_2020` names the smallest of the three triangles that contains a Rec.2020 colour and allows for matrix round-off at the primaries. Brightness limits are a separate check.
 - `Signal.Srgb` is encoded sRGB, meant for a plain UNORM attachment so nothing encodes twice. `Signal.Pq2020` is full-range PQ with Rec.2020 primaries. `Signal.ScRgb` is linear Rec.709 with 1.0 at 80 cd/m².
 - `View.SDR` keeps SDR code values unchanged up to 1. Its levels are relative, because the nits of an SDR display are unknown. `View.hdr` returns `.None` for an sRGB signal, a paper white below 1, a peak above 10,000 cd/m², non-finite levels and any peak that is not above paper white after narrowing to `f32`, so a GPU shoulder never divides by zero.
-- `video` converts to BT.2100 non-constant-luminance Y′CbCr, ten-bit limited range, D65. Chroma is averaged over each 2×2 cell in nonlinear code space before quantization, for centered 4:2:0. Decoding keeps the overshoot that legal-range PQ can produce at chroma edges. The mastering target is a creative choice, independent of the display's brightness.
-- `difference` computes D65 CIELAB and CIEDE2000 with unit weights for matched SDR images. Both inputs are encoded sRGB in `[0,1]` with the same white; no D50 or chromatic adaptation is applied. Hue angles are in degrees, including the discontinuity at 180°. HDR signals are compared in their original luminance domain instead.
+- `aion.color.video.pq_codes` converts one pixel to BT.2100 non-constant-luminance Y′CbCr, ten-bit limited range, D65. For centred 4:2:0, `aion.capture.pixels` averages chroma over each 2×2 cell in nonlinear code space before rounding. Decoding keeps the overshoot that legal-range PQ can produce at chroma edges. The mastering target is a creative choice, independent of the display's brightness.
+- `aion.color.lab_from_srgb` converts encoded sRGB in `[0,1]` to D65 CIELAB. Give `aion.color.delta_e_2000` two such values with the same white for CIEDE2000 with unit weights. Neither function adapts to D50. Hue angles are in degrees, including the discontinuity at 180°. HDR signals are compared in their original luminance domain instead.
 
 ## Capture contract
 
@@ -97,7 +97,7 @@ Use matched **indirect-only** images for GI. The analyzer assumes scene-linear R
 | `temporal.png` | RMS change against an optional previous candidate, for a locked scene or externally reprojected history |
 | `result.json` | Pass status, numerical failures, coordinates, maximum errors, mean bias, absolute RGB RMSE, normalized error, percentiles and mask coverage |
 
-The normalized RGB error is the square root of total squared component differences divided by total squared reference components. It is undefined if the whole reference is black. `--max-nrmse` fails closed in that case. `--max-bias` limits absolute mean signed Y error. Requesting `--max-leak` without a populated mask or `--max-flicker` without a previous capture cannot pass. The temporal check measures noise plus any scene change. It does not infer motion or solve ghosting automatically.
+`gi` fails on any invalid or negative candidate pixel even when you set no limits. The normalized RGB error is the square root of total squared component differences divided by total squared reference components. It is undefined if the whole reference is black. `--max-nrmse` fails closed in that case. `--max-bias` limits absolute mean signed Y error. Requesting `--max-leak` without a populated mask or `--max-flicker` without a previous capture cannot pass. The temporal check measures noise plus any scene change. It does not infer motion or solve ghosting automatically.
 
 ## What a pixel metric can certify
 

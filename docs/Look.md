@@ -18,6 +18,7 @@ A plain scene of [aion.scene](../pkg/scene/scene.blood) has sprites, and models 
 | `passes` | In order. Each draws into a picture, the `Screen` or the `Overlay`, starts from `clear`, and may be `smooth` ([several samples a pixel](Game.md#smooth-edges)) and have a `depth` test. With `reversed`, depth starts at 0 and a greater depth is nearer. A pass with `keep` does not run in a frame that draws nothing in it, and its picture stays as it was. A `smooth` pass can keep the `depths` of its pixels, the first of their samples, in a `Depth` picture of the screen's size. One with `paints_every_point` [spares the card the `clear`](#a-pass-that-paints-every-point), and one with `clamps` keeps [what reaches out of a shadow map](#a-shadow-map-that-clamps) |
 | `streams` | Vertex data with the cells of one vertex. A `live` stream changes while the game plays. A `poured` one carries no data, only the number of its bytes |
 | `nets` | Triangle indices |
+| `clips` | Motions for [figures](#models-in-a-look). Give an empty list when none play. |
 | `tiers` | `true` when the game reads [`Viewport.tier`](#rules-for-the-shaders), so that [the player can choose it](Present.md#picture-quality). `false` unless the look says so |
 | `joined` | Other pictures, passes and paints, for [a player who joins pictures](#a-picture-with-a-past) |
 | `paints` | One way to draw: its pass, the shader file with a vertex and a fragment function, the streams, blocks of numbers and pictures these read, and whether it tests depth, blends and hides back faces. A paint with a `body` draws the models of the scene. `fill` [cuts holes](#holes). `display` lets the paint of the `Screen` [write the display](#the-pass-that-writes-the-display) |
@@ -28,7 +29,44 @@ A paint names a [shader](Shaders.md) by its namespace. Its `vertex` function may
 
 A picture takes memory from the first frame that draws into it. So an effect whose passes keep, and that never draws, costs nothing. The `depths` of a pass are kept only in a frame that draws a paint which reads them.
 
+### One pass and one paint
+
+This look draws the first texture of `Assets.textures` across the screen. It uses two shaders from [`aion.world`](World.md), so list that package in the game. Give `Assets.look` the value `.Some(backdrop())`.
+
+```blood
+fn backdrop() -> aion.scene.Look {
+    aion.scene.Look {
+        sheets: [], pictures: [], streams: [], nets: [], clips: []
+        passes: [aion.scene.Pass { into: .Screen, clear: [0.0, 0.0, 0.0, 1.0] }]
+        paints: [aion.scene.Paint {
+            pass: 0
+            shaders: "aion.world.light"
+            vertex: "sheet_vertex"
+            fragment: "half_fragment"
+            art: [aion.scene.Art {
+                name: "picture"
+                slot: aion.world.light.PICTURE
+                from: .Texture(0)
+                reads: .Light
+                sampler: .Some(aion.scene.Sampler { slot: aion.world.light.SOFT })
+            }]
+        }]
+    }
+}
+```
+
+After `out.begin`, call `out.draw(0, [], .Loose { first: 0, count: 3 })`. The vertex function makes the three corners of a triangle that covers the screen. The fragment function blends four samples of the texture.
+
+| What the shader reads | What to put in the paint |
+| --- | --- |
+| Vertices | A `Lane` in `lanes` with the shader `slot` and the `stream` number in `streams` |
+| Numbers | A `Block` in `blocks` with the parameter `name`, `slot` and number of `rows` of four numbers |
+| A picture | An `Art` in `art` with the parameter `name`, `slot` and source `from`. Set [`reads`](#colours-light-and-numbers) for light or numbers. Add a `sampler` to sample it. |
+| A sampler | A `Sampler` with its own `slot`. `wrap` defaults to `.Clamp` and can be `.Repeat`. `sharpness` starts at 1. Set `compares` for a shadow map. |
+
 ### When a look does not fit
+
+If the player reports an invalid pass, count from zero. At least one pass must draw into `Screen`. An `Overlay` pass takes neither `smooth` nor `depth`. A `smooth` pass draws into `Screen` or a screen-sized `Light` picture without smaller copies or a past. A `Depth` picture can only receive the `depths` of a pass. Read it without a sampler.
 
 A paint has to hand over what its shader functions read. The types of Blood do not hold the two together, and a mistake can draw well on one system and end the start of the game on the others. So `aionios build` compares every paint of every scene with its shaders for macOS, Linux and the browser, whichever of them it builds on. When something differs, the last package stays as it was and the build says where:
 
@@ -160,6 +198,8 @@ A look has to stay within what every graphics card and every browser with WebGPU
 | Different block slots in all paints | 8 |
 | One block | 1,024 rows of four numbers, which are 16 KiB |
 | Cells of all streams in one paint | 16 |
+| Highest shader slot | 15 for a sampler, 30 for other inputs |
+| All clips together | 8,388,608 rows of four numbers, or 128 MiB |
 
 The first block of a shader, up to 8 rows, is the cheapest to change between draws. Put what differs from object to object there.
 
@@ -193,7 +233,7 @@ aion.shaders.present.shown(light, overlay.read(shade.to_uvec2(v.uv * overlay.siz
 A pass with `keep` costs nothing in a frame that draws nothing in it. The game knows best when its picture is still right, so it draws the pass when one of its inputs changed and leaves it out otherwise.
 
 - Draw all of the pass, not only the part that changed. It starts from `clear`.
-- To empty the picture, draw nothing in it: `.Loose { first: 0, count: 0 }`.
+- To clear the picture, send an empty draw of the kind the paint takes. Use `.Loose { first: 0, count: 0 }` for a paint without a `body`. For a paint that draws `.Many`, give it an empty span of places.
 - Draw it when `Viewport.full` is set.
 - The `Overlay` and a picture that takes its size from the screen are empty after a new size, so draw them when `Viewport.width` or `Viewport.height` changed too.
 - The time of a pass is listed only for frames that drew it.

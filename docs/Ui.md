@@ -34,10 +34,10 @@ impl aion.ui.Screen<Art, Order> for View {
 | `text(words)` | A text. It breaks into lines where its room is limited |
 | `bar(share)` | A bar that is filled from 0 to 1 |
 | `shape(shape)` | A `Star`, `Heart`, `Arrow` or `Tick`, sharp at any size |
-| `picture(picture)` | A picture of `Assets.textures`. Say the sizes of the pictures once with `ui.know` |
+| `picture(picture)` | Pass an `aion.ui.Picture`. Its `at` is the index in `Assets.textures`, counting from 0. The optional `edge` keeps the corners of a `nine` picture from stretching. Give the sizes once with `ui.know` |
 | `space()` | Nothing, and it takes the room that is left |
-| `button(words, action)` | A button that orders `action` from the game |
-| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand. A game without `aion.audio` has no sound, so there `Sound` shows nothing |
+| `button(words, action)` | A button that orders `action` from the game. The command type needs `Copy` and `Eq` |
+| `ask(words, wish)` | A button that asks the player for `Resume`, `Pause`, `Restart`, `Next`, `Help`, `Quit`, `Sound` or `Bright`. The last two are switches that show how things stand. `Sound` stays hidden without sound and `Quit` stays hidden where the player cannot quit, as in a browser |
 | `set(words, mut value, to)` | A button that gives a value of the screen another one, for example to open a window |
 | `toggle(words, mut on)` | A switch |
 
@@ -47,7 +47,7 @@ These hold others:
 | --- | --- |
 | `row`, `column` | Things side by side, or below each other |
 | `panel` | A column on a ground of its own |
-| `at(place)` | Things at one of nine places of the screen |
+| `at(place)` | `TopLeft`, `Top`, `TopRight`, `Left`, `Middle`, `Right`, `BottomLeft`, `Bottom` or `BottomRight` |
 | `over(point)` | Things over a point of the scene, through the camera of `ui.look(eye)` |
 | `player(slot, of)` | The part of the screen of one player, played with that player's controller |
 | `menu(title)`, `window(title, mut open)` | A window in the middle. It takes the input as long as it is there |
@@ -55,7 +55,7 @@ These hold others:
 
 ## How it looks
 
-Every call has a second form that ends in `_as` and takes a `Look` first. A `Look` says only what differs:
+To change how one item looks, add `_as` to the call and pass a `Look` first. Leave the title out of `window_as(look, mut open)`. There is no `_as` form of `space`, `at`, `over`, `player`, `menu` or `help`. Set only the fields you want to change.
 
 ```blood
 const LIFE: aion.ui.Look = aion.ui.Look { fill: [230, 70, 80, 255], width: .Units(80.0), height: .Units(8.0) }
@@ -75,7 +75,7 @@ ui.bar_as(LIFE, cat.life)
 
 `ui.style` holds the looks of everything that says nothing else. Change it once and the whole interface follows.
 
-Sizes are units, not pixels. A window is at least 1110 units wide and 620 high, whatever its pixels, so one layout fits a small window and a 4K display. The stage of a phone is about 470 wide and as high as its shape gives, because letters and buttons have to be [read and touched](WebPlayer.md#input) there. Two groups in the top corners need to fit into that. `Host.text` makes everything larger for a player who wants that. Letters, corners and shapes come from their outlines and stay exact at any size, see [Marks](Marks.md). `ui.since(start, seconds)` runs from 0 to 1 for something that moves in.
+Sizes are units, not pixels. At the usual text size a desktop window is at least 1110 units wide and 620 high. A browser keeps a unit at least 0.8 CSS pixels wide when the stage is at least 352 CSS pixels high. A stage 800 CSS pixels wide can then fit at most 1000 units across. The stage of a phone is about 470 wide and as high as its shape gives, because letters and buttons have to be [read and touched](WebPlayer.md#input) there. Two groups in the top corners need to fit into that. `Host.text` makes everything larger for a player who wants that. Letters, corners and shapes come from their outlines and stay exact at any size, see [Marks](Marks.md). `ui.since(start, seconds)` runs from 0 to 1 for something that moves in.
 
 ## Input
 

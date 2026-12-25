@@ -54,7 +54,7 @@ A `Buffer<T>` is shared memory that holds elements of `T`. `Gpu.zeroed` fills it
 
 The passes that clear and fill textures wait in one encoder and go to the GPU ahead of the next submission. No more than 16 MiB of staged pixels wait: past that, they are sent at once. A texture is therefore safe to draw from as soon as it exists, and a program that opens many textures submits them together. `Gpu.flush` sends the waiting passes without a submission. The window player calls it when its window is open, because the driver prepares itself during the first pass, and that then happens while the pictures are still being decoded.
 
-`Gpu.transient` makes a multisampled color target and `Gpu.depth` a depth target. `Gpu.sample_counts` lists the sample counts that the chip draws, and another count is refused with a reason. An M4 Max has 1, 2 and 4. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 1 and never stored. Neither can be read, so no code can ask for contents that were never kept.
+`Gpu.transient` makes a multisampled color target and `Gpu.depth` a depth target. `Gpu.sample_counts` lists the sample counts that the chip draws, and another count is refused with a reason. An M4 Max has 1, 2 and 4. Both live in tile memory only and take none of the process's footprint. A `Transient` can only be cleared and resolved. A `Depth` is cleared to 0 in a reversed pass and to 1 otherwise. It is never stored. Neither can be read, so no code can ask for contents that were never kept.
 
 `Gpu.relief` makes a depth picture that stays in memory and can be read, with 16 bits or 32 a texel. It starts at depth 0, which is farthest when a greater depth is nearer.
 
@@ -108,7 +108,7 @@ Apple documents `LSEnvironment` but not this variable. A macOS version that does
 
 ## Layer
 
-`Layer.new` makes a `CAMetalLayer` for the window package to attach. `Layer.configure` sets its device, size, format, color space and EDR flag from a `Surface`. `Layer.next_drawable` blocks for the next `Drawable` and says why when the layer gives none. A player that acquires drawables on its own thread calls `acquire` there and hands the result to `Layer.adopt`, which drops a drawable whose size or format is out of date. `Gpu.present` takes the drawable, so it is presented once.
+`Layer.new` makes a `CAMetalLayer` for the window package to attach. `Layer.configure` sets its device, size, format, color space and EDR flag from a `Surface`. `Layer.next_drawable` blocks for the next `Drawable` and says why when the layer gives none. The window package `aion.mac` asks for the drawable on its own queue and hands the result to `Layer.adopt`, which drops a drawable whose size or format is out of date. `Gpu.present` takes the drawable, so it is presented once.
 
 `Offscreen` gives the same frames without a layer: one texture of the configured `Surface`, one live frame at a time, and each new frame waits for the work of the last one.
 
@@ -152,9 +152,9 @@ A program that measures a window or takes a picture of it cannot leave it to the
 
 `Window.poll` drains pending AppKit events without blocking and gives each to its closure as an `aion.present.Timed` window event:
 
-- Key events carry the physical `Key` from the [key codes](#key-codes), the virtual key code as `native`, OS auto-repeat on down edges and the characters produced without modifiers. Key events are consumed: forwarding them would make AppKit beep for unhandled keys. Command-Q and Command-W are reported as `Quit`. Control-Command-F is reported as one `Fullscreen` for each press, however long it is held. The release of F still arrives as a key event.
+- Key events carry the physical `Key` from the [key codes](#key-codes), the virtual key code as `native`, OS auto-repeat on down edges and the characters typed with Shift and Option taken into account. With Command or Control the text is empty. Key events are consumed: forwarding them would make AppKit beep for unhandled keys. Command-Q and Command-W are reported as `Quit`. Control-Command-F is reported as one `Fullscreen` for each press, however long it is held. The release of F still arrives as a key event.
 - Every `flagsChanged` event is translated by `Modifiers`, so left and right Shift, Control, Option and Command each report their own press and release.
-- The left mouse button reports `Pointer` with `Down`, `Drag` and `Up` in view points from the top left.
+- The mouse reports [`Pointer`](Present.md#window-and-input-events) in view points from the top left. `Down` and `Up` refer to the left button. `Move` also arrives when no button is down. `Gone` means the pointer left the view.
 - `Focus` reports each change of the window being active, key and visible. On focus loss the held modifiers are forgotten without releases: the host cancels its active actions, and keys still held on return are reported by their next `flagsChanged`.
 - `Quit` also follows the window closing.
 - `Quit` also follows every request to end the process that AppKit or the system makes: Quit from the Dock or the app menu, logout, restart and shutdown, `osascript` and Activity Monitor's Quit, and SIGINT or SIGTERM. `poll` reports the requests recorded since its last pass as one `Quit`, so requests that arrive close together can give a single `Quit`, and a second `quit` Apple event answers the first one early. The process keeps running, so the game can save before it closes the window and returns from `main`.
@@ -252,4 +252,4 @@ blood run --release aion.metal_measure.main -- timing
 blood run --release aion.metal_measure.main -- cost
 ```
 
-[aion.metal_measure](../pkg/metal_measure/main.blood) needs a Mac and opens no window. `timing` shows that the timer sees a known fragment load, which needs a device that samples at stage boundaries. `cost` reports the CPU time and the heap allocations of a frame that draws a mesh, sprites, a compute kernel and every present signal.
+[aion.metal_measure](../pkg/metal_measure/main.blood) needs a Mac and opens no window. `timing` shows that the timer sees a known fragment load, which needs a device that samples at stage boundaries. `cost` measures one draw and 1,000 draws of a triangle. It also times 64 writes of 4 KiB and a submit.

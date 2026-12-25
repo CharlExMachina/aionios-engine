@@ -46,7 +46,7 @@ Two spellings need care:
 
 ## Order of operations
 
-A sum of three products is `(x + y) + z`. A four-component `f64` sum is `((x + y) + z) + w`. A four-component `f32` sum is `(x + y) + (z + w)`, the order of the aarch64 pairwise add. No operation is fused. This order holds on every target.
+A sum of three products is `(x + y) + z`. A four-component `f64` sum is `((x + y) + z) + w`. For `f32`, `Mat4.mul`, `mul_vec4` and `transform_point3` also use `((x + y) + z) + w`. The quaternion dot product in `aion.linear` uses `(x + y) + (z + w)`. No operation is fused. This order holds on every target.
 
 `min` and `max` are `a < b ? a : b` and `a > b ? a : b` per component, so a NaN in the first operand gives the second operand. `normalize` multiplies by the reciprocal of the length and does not check for zero. `quat.slerp` takes the short way and falls back to a normalized lerp when the two rotations are closer than one `f32` epsilon.
 

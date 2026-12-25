@@ -8,7 +8,7 @@
 | [`Host`](../pkg/vulkan/host.blood) | A window for a game that draws one triangle mesh with many instances. Its GPU work runs on a worker |
 | [`Offscreen`](../pkg/vulkan/offscreen.blood) | Development builds only. It draws a scene frame without a window and returns linear light |
 
-Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libxkbcommon.so.0`, `libvulkan.so.1`, and a Vulkan 1.4 device with a graphics queue that can present to the window and an sRGB surface format. When the device, the format or something else that the session offers is missing, `open` fails with an `Error` whose `format` names it.
+Running needs a Wayland session with xdg-shell, `libwayland-client.so.0` 1.20 or later, `libxkbcommon.so.0`, `libvulkan.so.1`, and a Vulkan 1.4 device with a graphics queue that can present to the window and an sRGB surface format. If `open` fails, read `Error.format()`. The message “the requested global was not found in the registry” can mean that the session lacks `wl_compositor` or `xdg_wm_base`.
 
 | Vulkan 1.4 comes with | On |
 | --- | --- |
@@ -35,7 +35,7 @@ The [shaders](Shaders.md) are the engine's Blood shaders. Provide `aion.shade.Sh
 ## Scene window
 
 ```blood
-let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720), aion.present.Preferences.default())?
+let live = aion.vulkan.SceneWindow.open("my-game", "My game", (1280, 720), aion.present.Wishes.new(), { => try aion.vulkan.Start.windowed() })?
 defer live.close()
 let ready = std.sync.Channel.new(1)
 defer ready.release()
@@ -50,6 +50,8 @@ while running {
     if live.ready() { let _ = live.present(resources, frame)? }
 }
 ```
+
+The fourth argument to `open` is the game’s wishes. The fifth opens the graphics device once the window is ready.
 
 `wait` sleeps until the compositor, the display schedule or one of the file descriptors in the list has news, then passes on the input. It does not read them, so the caller reads each one that it lists, [a controller's](Input.md#gamepads) for example, or the next `wait` returns at once. `present` returns false when no image was available.
 
@@ -172,14 +174,14 @@ The compositor carries out the move and the resize. The game sees none of these 
 
 ## Keys of the window
 
-The window answers these keys itself. The game sees neither the press nor the release, and holding a key does nothing more.
+`SceneWindow` answers these keys itself. The game sees neither the press nor the release, and holding a key does nothing more.
 
 | Key | Effect |
 | --- | --- |
 | F11, or Alt and Return | Fills the display, and returns to the window |
 | Control and Q | Quits, as the close button does |
 | F8 | Changes [VSync](#display-schedule) |
-| F10 | Turns [HDR](#high-dynamic-range) off and on again |
+| F10 | Turns [HDR](#high-dynamic-range) off and on again. In a mesh window `Host` passes F10 to the game. |
 
 The player answers F6, which steps through [the picture quality](Present.md#picture-quality), and F7, which steps through [the ways to smooth edges](Present.md#antialiasing). At a start and after a resize the samples and their depth are made with the next picture. A refusal there [steps down](Present.md#antialiasing), and so does a refused submit: Mesa's Radeon driver reports full memory there as `ERROR_OUT_OF_HOST_MEMORY`. On a computer with ordinary memory to spare a full card alone refuses nothing there: with 30 MiB of a Radeon RX 7900 XTX free, a start with 8 samples and the step to them both worked, because the kernel moved the memory of other programs off the card.
 
@@ -259,13 +261,13 @@ The renderer asks for an image without waiting. If none is free, it asks the com
 | Version 10 of `wl_seat` | A held key [types once](#typed-text) |
 | A display, a compositor and a driver with HDR | [Standard colours](#high-dynamic-range) |
 
-Both windows list these in `status` with the reason for each one that is missing. Pointer lock is listed by the mesh host alone, because the scene player has no pointer. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
+For a mesh window, call `host.status()`. For a scene, start with `let seen: u64 = 0` and keep it between calls to `live.answers(mut seen)`. You get `.Some(report)` for each new set of answers and `.None` when there is nothing new. Both windows report why a feature is missing. Both send pointer events. Only `Host` offers pointer lock. A development build prints the list at every change of the display when `AION_VULKAN_TRACE` is set.
 
 ## Ownership
 
 Every Vulkan object that must be destroyed is a `linear` value, so a path that forgets one, or destroys it twice, does not compile. A command buffer is a `Recording` from its begin call until `finish` turns it into a `Recorded`, which `submit` takes. A draw command needs the first and a submission the second.
 
-The commands of a picture are recorded once and submitted for as long as they still say the right thing. A scene with a look keeps them in a [`Reel`](../pkg/vulkan/recording.blood) with a `Script`: the draws, blocks and batches of the frame they came from. Numbers, vertices and matrices lie in buffers that every frame writes, so a frame with the same draws needs no new command. `Scene.record` records again when the draws differ, when a buffer or an image that the commands name was made anew, and for a frame that repaints a sheet. The commands that bring the picture to the window are a second, short recording for each image of the swapchain, which `Stage.forget` drops when the window, the scene, the title bar or the light of the display changes. In Whisker Crackers at 60 pictures a second, three pictures out of five reuse all commands. With VSync off nearly all do, and a picture takes 58 µs of processor time where recording each one takes 95, measured on a Ryzen 9 7950X with a Radeon RX 7900 XTX.
+The commands of a picture are recorded once and submitted for as long as they still say the right thing. A scene with a look keeps them in a [`Reel`](../pkg/vulkan/recording.blood) with a `Script`: the draws and blocks of the frame they came from. Numbers, vertices and matrices lie in buffers that every frame writes, so a frame with the same draws needs no new command. `Scene.record` records again when the draws differ, when a buffer or an image that the commands name was made anew, and for a frame that repaints a sheet. The commands that bring the picture to the window are a second, short recording for each image of the swapchain, which `Stage.forget` drops when the window, the scene, the title bar or the light of the display changes. In a full game at 60 pictures a second, three pictures out of five reuse all commands. With VSync off nearly all do, and a picture takes 58 µs of processor time where recording each one takes 95, measured on a Ryzen 9 7950X with a Radeon RX 7900 XTX.
 
 Inside a render pass the `Recording` is held by a [`Pass`](../pkg/vulkan/pass.blood), and `end` gives it back. The `Pass` remembers the pipeline, pictures, vertex buffers, indices and blocks that are bound, and records a new one only when it differs from the last. It starts with nothing bound, and `use` takes only pipelines with the layout that the pass began with. So a binding is never taken over from another pass or another command buffer. Models that share a mesh or texture cost the least when they follow each other in the frame.
 

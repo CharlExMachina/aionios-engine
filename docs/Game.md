@@ -18,7 +18,7 @@ The app needs macOS 27 or later on an Apple chip. An older Mac does not open it 
 
 A Mac builds for macOS and the browser, and a Linux computer for Linux and the browser. No system builds the desktop program of the other one, because that needs the other system's libraries. The browser build needs Clang 19 or later. Ubuntu 24.04 has 18 as `clang`, so install `clang-19` and `lld-19` there and set `BLOOD_CC=/usr/lib/llvm-19/bin/clang`.
 
-`aionios build` links with `--lto thin`. Blood keeps the parts of a program that did not change, so only the changed ones are built again, on all processor cores. `--lto full` builds the whole program as one piece on one core. For a full game on an M4 Max, the program took 2.4 s after one changed line with `thin` and 17.0 s with `full`. The processor time per picture was the same.
+For a desktop package, `aionios build` passes `--lto thin` to `blood build`. Neither `aionios run` nor `aionios build --web` passes that option. Blood keeps the parts of a program that did not change, so only the changed ones are built again, on all processor cores. The Blood option `--lto full` builds the whole program as one piece on one core. `aionios build` has no option to change this choice. For a full game on an M4 Max, the program took 2.4 s after one changed line with `thin` and 17.0 s with `full`. The processor time per picture was the same.
 
 ## What a game writes
 
@@ -76,7 +76,11 @@ Read the eight types of `Scenes` from left to right. Keep them in this order whe
 | `View` | The [presenter](Player.md#what-a-game-provides), `aion.player.Presenter<Art, Marble, bool, Keys>`, and here also [`aion.ui.Screen<Art, i8>`](Ui.md) |
 | `aion.player.Silent<bool>` | The player's [diary](Player.md#production-and-development) for the event type |
 
-The state and events need `Clone` and commands need `Copy`. All three need `std.Storable` and [`bind.Pack`](Replay.md#state-contract). For `--dev` they also need `std.Json`. [Scenes and runs](Player.md#scenes-and-runs) explains the arguments to `Catalog.new`, `Scene.new` and `Entry.new`.
+The state and events need `Clone` and commands need `Copy`. All three need `std.Storable` and [`bind.Pack`](Replay.md#state-contract). For `--dev` they also need `std.Json`. For [buttons](Ui.md#what-can-stand-on-a-screen) the command also needs `Eq`.
+
+If a build reports “no impl” in `aionios-game-dev/player.blood`, look up the type in the table above. The generated program is where the compiler first needs the trait. Fix the type in your library. For example, add `impl aion.player.Bindings for Keys {}` for the default bindings or add `bind.Pack` to the command’s `@derive`.
+
+[Scenes and runs](Player.md#scenes-and-runs) explains the arguments to `Catalog.new`, `Scene.new` and `Entry.new`.
 
 When you use another engine package, [add it to the manifest](Packages.md#the-two-files-of-a-game-library). The library needs no grants.
 

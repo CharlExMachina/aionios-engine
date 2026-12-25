@@ -27,7 +27,7 @@ Uncommitted edits in the clone take no part. The build starts from a fresh check
 
 ## The pinned revision
 
-A game's `aionios.json` names one engine commit under `toolchain.revision`, written in full. In that game every module and every command the launcher does not know runs in the `aionios` of that commit, so a launcher serves games on any revision, later ones included.
+A game's `aionios.json` names one engine commit under `toolchain.revision`, written in full. If you see “expected full toolchain git revision”, put the full output of `git rev-parse HEAD` from the engine checkout you chose in that field. In that game every module and every command the launcher does not know runs in the `aionios` of that commit, so a launcher serves games on any revision, later ones included.
 
 When the commit is not on the machine, the launcher installs it first. It fetches that one commit, builds both tools with Blood and moves them into `~/.local/share/aionios/toolchains/REVISION/bin` in one step. The sources and the compiler's records of that build are removed with it. A lock file makes a second request wait and then use the same result. A failed or interrupted install leaves no toolchain, and the next request starts over. The first use of a revision needs the network and takes a minute or two. Later uses take a few milliseconds and no network.
 

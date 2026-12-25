@@ -40,7 +40,7 @@ The build stops when a number starts outside of its range and when a range does 
 | `[u8; 4]` | `Colour`: red, green, blue and alpha as in a picture |
 | An enum of bare names that derives `Tune` | `Choice`: the position of the name in the row's `names` |
 | A struct that derives `Tune` | One row for each of its fields, named with a dot: `air.mist`. The field itself says nothing |
-| An `Option` of such a struct | A `Switch`, and the rows of the struct while it is on. Each of its values starts at the default, or without one at the end of its range nearest to 0 |
+| An `Option` of such a struct | A `Switch`, and the rows of the struct while it is on. Each value starts at its default. Without one it starts at 0 if the range includes 0, otherwise at the end nearest to 0 |
 
 ## The list
 

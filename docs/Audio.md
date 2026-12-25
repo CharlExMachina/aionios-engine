@@ -83,7 +83,9 @@ The volume of a group belongs in a struct of the game that derives `aion.tune.Tu
 
 A sound has one or two channels and a rate from 8,000 to 192,000 Hz. The mixer runs at 48,000 Hz and brings every other rate to it. A file of 48,000 Hz played at pitch 1 is not touched at all.
 
-A file of up to 262,144 samples, which is 2.7 s in stereo and 5.5 s in mono, is read whole when the game opens. A longer one is read from the disk while it plays, and holds 512 KiB for each channel and each time it plays. The player reads 2.7 s ahead with each picture, so a picture that takes longer than that leaves a gap. In a browser the page fetches the files when the player turns the sound on.
+The mixer keeps a file of up to 262,144 samples whole. At 48,000 Hz that is 2.7 s in stereo or 5.5 s in mono. A longer file streams as it plays. So does a loop whose file has a rate other than 48,000 Hz, even when the file is short.
+
+Each play of a stream takes 512 KiB per channel. The native player starts with up to 8,192 frames of sound, about 0.17 s at normal pitch. Each picture adds at most that much, up to 2.7 s ahead. A slow picture can leave a gap much sooner just after the sound starts. In a browser the page fetches the files when the player turns the sound on.
 
 A file that cannot be read is silent. The player prints its name and the reason once and goes on.
 
@@ -91,7 +93,7 @@ A file that cannot be read is silent. The player prints its name and the reason 
 
 ## Many sounds
 
-A game may play 1,000 sounds at once. At most `heard` of them are mixed, the loudest first. Loud means the volume of the sound and its group times the loudest sample in the piece of the file that plays, so a quiet part of a loud file gives its place away. A sound that is heard keeps its place until another one is 1.5 dB louder, so two alike do not take turns.
+A game may play 1,000 sounds at once. At most `heard` of them are mixed, the loudest first. For a file held whole, the mixer multiplies the sound and group volumes by the loudest sample in the part that plays. A quiet part can give its place away. For a stream the mixer uses 1.0 in place of that sample, even in a quiet part. A sound that is heard keeps its place until another one is 1.5 dB louder, so two alike do not take turns.
 
 A sound that is not heard keeps its time. When its turn comes it goes on where it would be by then, and fades in over one block of 2.7 ms. There is room for 1,024 sounds. One more takes the place of the quietest.
 
@@ -118,7 +120,7 @@ It cannot let a peak through, whatever the game plays. A number that is none wou
 3. A filter reads 12 samples. With a gain that changes along the way, its result is at most the gain in the middle times P, and an error. The error is at most the slope of the gain times X times the sum of each weight of the filter times its distance from the middle. That sum is 2.58 at most, and the slope is at most the gain divided by S, so the error is at most 2.58 / 32 = 0.081 times the gain times X.
 4. Both together are the gain times `P + 0.081 X`, which is at most c.
 
-The price is that it turns down up to 0.65 dB sooner than it has to. Between the points that the four filters see a peak can still be a little higher. Six signals from 12 to 42 dB over full scale came out with peaks from −1.68 to −1.19 dBTP when drawn 32 times finer, with the ceiling at −1. FFmpeg draws them with another filter and reads −0.6 dBTP for noise that is full up to 24 kHz, and −1.3 or less for the others.
+The price is that it turns down up to 0.68 dB sooner than it has to. Between the points that the four filters see a peak can still be a little higher. Six signals from 12 to 42 dB over full scale came out with peaks from −1.68 to −1.19 dBTP when drawn 32 times finer, with the ceiling at −1. FFmpeg draws them with another filter and reads −0.6 dBTP for noise that is full up to 24 kHz, and −1.3 or less for the others.
 
 ## Loudness
 

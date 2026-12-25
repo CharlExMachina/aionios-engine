@@ -153,7 +153,7 @@ Create a [GpuTimer](../pkg/metal/timing.blood) only when profiling. For each dra
 2. Supply `pass` timestamps to every render pass in submission order, then call `resolve` and submit the frame's encoders.
 3. Poll `collect` once per frame. Join results to frames by ID. At the end call `drain`. A failed command buffer, incomplete coverage or invalid counter cannot yield a successful frame budget.
 
-`Gpu.timer` fails with why timing is off (`Off`: no stage-boundary timestamps, a pass count outside 1 to `MAX_PASSES`, or a counter sample buffer Metal refused). Record the reason and keep drawing untimed.
+`Gpu.timer` fails with why timing is off (`Off`: no stage-boundary timestamps, a pass count outside 1 to `MAX_PASSES`, a counter sample buffer Metal refused, or `Fence` when Metal refused a fence to order the passes). Record the reason and keep drawing untimed.
 
 The total spans the first GPU start and last GPU end. `FrameTime.work_ns()` leaves out the time in which no pass ran, such as the wait for an image of the window. Never sum individual timings. Tile-based hardware may start several passes together. To measure each in isolation, encode the same passes one at a time and call `Gpu.wait` on each ticket. Keep this second run out of the frame budget. Each in-flight slot owns its own counter sample buffer. Counters are read only after GPU completion because resolving in the drawing command buffer can read stale fragment counters.
 
@@ -166,4 +166,4 @@ blood run --release aion.metal_measure.main -- timing
 blood run --release aion.metal_measure.main -- timing --isolate
 ```
 
-The first pass has a variable shader workload. The second stays fixed. Both commands validate every interval and increasing workload. The isolated run additionally checks that a heavier first pass does not inflate the second one. Report the device and driver with results.
+The first pass has a variable shader workload. The second stays fixed. For each of four workloads, both commands require at least 38 samples of each pass and of the total span. They check that the first pass gets slower as its load grows. The isolated run additionally checks that a heavier first pass does not inflate the second one. Report the device and driver with results.

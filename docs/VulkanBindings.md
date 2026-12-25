@@ -4,7 +4,7 @@
 
 | Path | Holds |
 | --- | --- |
-| `pkg/vkgen/registry/vk.xml` | The registry, byte for byte. Its [README](../pkg/vkgen/registry/README.md) has the licence and the steps to update it |
+| `pkg/vkgen/registry/vk.xml` | The registry, byte for byte. See its [licence](../pkg/vkgen/registry/README.md#license) and the [update steps](#layout-facts) |
 | `pkg/vkgen/roots.blood` | The commands, extensions and chained records the renderer asks for |
 | `pkg/vk/generated/` | The generator's output |
 | `pkg/vk/status.blood` | The error of a refused command |
@@ -38,5 +38,7 @@ A command that returns a `VkResult` fails with `Refused { command, status }` whe
 A record with pointers needs its targets at a fixed address. `T.place(items, mut stack)` copies items onto a `Stack` and returns a `T.Ref`, which only fits a field that points to `T`. The renderer clears the stack before each group of calls and reuses its 16 KB, so recording a frame allocates nothing.
 
 ## Layout facts
+
+To update the registry, replace `vk.xml` and update its version and the digest pinned by `aion-check` with the owner’s approval. Run `blood run pkg/vkgen` at the repository root and review the changes in `pkg/vk/generated/`.
 
 Blood lays out a `@repr(C)` record, and the C compiler lays out the same record in the Khronos headers. After a registry update or a new root, compare the two: print the size, alignment and member offsets of each record from a C program that includes `vulkan/vulkan_core.h` and `vulkan/vulkan_wayland.h` of the matching tag and uses `sizeof`, `_Alignof` and `offsetof`, and hold them against what Blood's `size_of`, `align_of` and `offset_of` give.

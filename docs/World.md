@@ -11,12 +11,15 @@ A game that does not list `aion.world` holds none of its code and none of its sh
 
 ## Three steps
 
+Declare `Art` and `View` in your library. Put `controls`, `assets` and `stage` in the [`Stage` implementation](Player.md#what-a-game-provides) for `Art` and `frame` in the `Presenter` implementation for `View`. Here `Rules` and `State` are the game's rules and state. Give `Art` the game's [controls](Player.md#what-a-game-provides) or `[]` for none.
+
 ```blood
-pub struct Art { priv stock: aion.world.Stock }
+pub struct Art { priv stock: aion.world.Stock, priv controls: Vec<aion.scene.Control> }
 pub struct View { priv world: aion.world.World, priv tick: u64 }
 
+fn controls(x: Self, _scene: aion.core.Scene<Rules>) -> [aion.scene.Control] { x.controls.view_of() }
 fn assets(x: Self, _scene: aion.core.Scene<Rules>, show: (aion.scene.Assets) -> ()) { x.stock.show(show) }
-fn stage(x: Self, _scene: aion.core.Scene<Rules>, _state: State) -> View { View { world: x.stock.world(), tick: 0 } }
+fn stage(x: Self, _scene: aion.core.Scene<Rules>, _state: State) -> View fails { aion.scene.Error } { View { world: x.stock.world(), tick: 0 } }
 fn frame(mut p: Self, _stage: Art, view: aion.scene.Viewport, mut out: aion.scene.Frame) {
     a_ball_on_a_lawn(mut p.world, p.tick.to_f32() / 60.0)
     p.world.show(view, p.tick, mut out)
@@ -43,7 +46,7 @@ The price comes when the card needs the shapes once more, for another scene, for
 
 ## Six first programs
 
-All six share this shelf of forms:
+Each form has a `u32` number, its position in the first list of `Stock.new`, counting from zero. In these examples `LAWN` is 0, `TOY` is 1, `GOLD` is 2, `BULB` is 3 and `REED` is 4. Supply `reed()` yourself to make a [form with joints](#figures).
 
 ```blood
 aion.world.Stock.new([
@@ -55,7 +58,7 @@ aion.world.Stock.new([
 ], [])
 ```
 
-**A ball on a lawn**, 3 lines. Nothing here speaks of light.
+**A ball on a lawn**. Put these three lines in `a_ball_on_a_lawn(mut world: aion.world.World, t: f32)`. The moving examples use `t` in seconds. At 60 ticks a second, set `p.tick = tick` in `committed` and divide by 60 in `frame` as above.
 
 ```blood
 world.look([3.0, 2.0, 6.0], [0.0, 0.5, 0.0])
@@ -91,14 +94,6 @@ world.draw(TOY, aion.world.at([0.0, 0.5, -t]))
 
 ```blood
 world.pose(REED, aion.world.at([1.5, 0.0, 0.0]), [moved(0.0), moved(wind)])
-```
-
-**A crowd that walks**, 3 lines. The people are one form with a [clip](#clips), each a little further in its walk than the one before.
-
-```blood
-for i in 0..1000 {
-    world.play(PERSON, aion.world.at([(i % 40).to_f32() - 20.0, 0.0, (i / 40).to_f32() - 12.0]), WALK, t + i.to_f32() * 0.37)
-}
 ```
 
 **Ten thousand balls that jump**, 7 lines.
@@ -439,7 +434,7 @@ On an M4 Pro, whose graphics take about 2.2 times as long as those of the M4 Max
 
 ## How right it is
 
-`Surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
+`surface`, `beam` and `sky` in [light.blood](../pkg/world/shaders/light.blood) are ordinary Blood functions, so they also run on the processor. A white ball under an even sky gives back all light it gets, within 3 %, and white metal within 6 %. The light of the sky on a matt side is within 0.03 of the sum over the whole sky. The same frame gives the same bytes twice on one computer.
 
 Models that the chip moves look like the same models placed by the game. On Metal no pixel differs by more than 0.004 in light, in daylight, with a lamp, with a lens and with a form's own shader. [light.blood](../pkg/world/shaders/light.blood) writes the last step of both out in full, because Metal rounds in another way when two functions share it.
 
@@ -453,7 +448,7 @@ This shade is worked out in a small picture of at most 480 rows, with four rays 
 
 - Lamps cast no shadows, so they also light what stands behind a wall.
 - Where the sun grazes a large round crown, its shadow map can leave very faint stripes on the lit side.
-- The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It ends 119 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
+- The shade in corners sees what the camera sees, and roofs from above. A wall without a roof that stands outside the picture gives none. It fades from about 104 metres and ends 148.75 metres from the camera. Only what stands still counts as a roof, so the shade at the feet of a figure changes a little when it stops, by at most 0.03 of the light that a display shows.
 - Light does not take on the colour of the walls that it comes from.
 - Every surface is solid, and nothing shines through. A half clear texel is either there or [a hole](#forms).
 - [Movies](Capture.md) blend the places and the joints between two ticks only while both ticks show the same models. When one enters or leaves the picture, or a shadow map is cast again, the pictures up to the next tick show the first of the two.

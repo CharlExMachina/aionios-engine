@@ -153,7 +153,7 @@ Every entry participates in discovery, live play, recording, seeking and export.
 | [aion.movie](../pkg/movie/command/command.blood) | The commands of `aionios capture`: record a scene, encode, tag, measure, verify and review | Files, processes, the clock and the thread pool |
 | [aion.tap](../pkg/tap/tap.blood) | Conversion of a linear Metal picture to the same bytes on the GPU | The [Metal package](Metal.md) |
 
-The host program calls `aion.movie.run(args, engine)` for `aionios capture` and `aion.movie.player(action, args, engine)` for the actions that go straight to the player. Both print their answer and return the exit code. It is 0 for success, 1 for an answer with `ok` false and 2 for a refused request.
+The host program calls `aion.movie.run(args, engine)` for `aionios capture` and `aion.movie.player(action, args, engine)` for the actions that go straight to the player. Both print their answer and return 0 for success. Read the exit code when `ok` is false. A refusal by the command gives 2. A failed job or a refusal by the player, such as an unknown scene, gives 1.
 
 FFmpeg, FFprobe, MediaInfo and the player are child processes in a scope. An interrupt, a hangup or a termination signal cancels the scope, which ends every child and its process group. A child has finished when its standard output ends, so a tool must keep that output open until it exits.
 

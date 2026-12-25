@@ -14,7 +14,7 @@
 - **On** asks for synchronized delivery. Metal takes the drawable from a display link. Wayland paces Mailbox by the compositor's frame callback, and FIFO the same way where Mailbox is missing. A missed refresh never adds an extra render.
 - **Browser managed** preserves the requested setting and reports the browser's control of presentation.
 
-[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings.adopt_vsync` can import a prior user choice once. An unreadable record is left alone and the session reports a warning. Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
+[aion.settings](../pkg/settings/settings.blood) keeps the choice. It is its own package, so only the window packages get file and environment access. Native players read `Aionios/<app_id>/vsync` below `~/Library/Application Support` on macOS and below `$XDG_CONFIG_HOME` or `~/.config` on Linux. The file holds `on` or `off` and is created only on an explicit choice. `Settings.adopt_vsync` can import a prior user choice once. An unreadable record is left alone. macOS reports a warning. Linux gives no warning. Browsers store the choice per origin and application ID. Captures, offscreen proofs and deterministic replay bypass these preferences.
 
 ## Timing
 
@@ -82,7 +82,7 @@ Scenes are linear Rec.709 light, and a colour outside Rec.709 has a channel belo
 
 F10 turns HDR off and on again while a game runs, in a native window and in the browser. The game sees neither the press nor the release. The choice lasts until the game ends. In a game that wishes for no HDR the key does nothing.
 
-`OutputReport` is the record of the choice on macOS: output name (a screen name, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs. On Linux `hdr_output` in the [capability report](#capability-reports) holds the choice and its reason.
+`OutputReport` is the record of the choice on macOS: output name (empty for a screen, or `offscreen` for an [offscreen Metal window](Metal.md#offscreen)), `signal`, reference and target luminances when the platform reports them (macOS EDR reports only ratios), the headroom used, the cd/m² paper white is encoded at, the peak relative to paper white and every reason in the order it was found. An SDR report has paper 1 and relative peak 1. `OutputReport.sdr` starts one with no reasons. The report serialises to JSON for proof and profile runs. On Linux `hdr_output` in the [capability report](#capability-reports) holds the choice and its reason.
 
 ## Picture quality
 
@@ -135,7 +135,10 @@ IDs name the capability, never a platform API, so a game asks for `hdr_output` a
 | `keyboard_layout` | `wl_keyboard.keymap`, fallback `system` |
 | `composed_text` | `xkb_compose` |
 | `key_repeat` | `wl_keyboard.key` |
-| `anisotropic_filtering` | `sampler_anisotropy` on Vulkan, `max_anisotropy` on Metal, fallback `trilinear` |
+| `anisotropic_filtering` | `sampler_anisotropy` on Vulkan, `max_anisotropy` on Metal, `maxAnisotropy` or `bilinear` in the browser |
+| `full_effects` | [Picture quality](#picture-quality) selects `full`, `light` or `bare` |
+| `smooth_edges` | [Antialiasing](#antialiasing) selects `off`, `fxaa`, `msaa2`, `taa`, `msaa4` or `msaa8` |
+| `wide_casters` | `depth_clamp` on Vulkan, `depth_clip_mode` on Metal, `depth-clip-control` or `corners` in the browser |
 | `exact_pictures` | `image_compression_control`, fallback `compressed` |
 | `packed_pictures` | `bc7` on Metal, `texture_compression_bc` on Vulkan, fallback `texels` |
 
@@ -154,8 +157,8 @@ A backend records a path that provides the feature with `Capability.select` and 
 
 `WindowEvent` carries key, pointer, focus, full screen and quit events. Each backend translates its native events at the edge: AppKit virtual key codes on macOS, evdev key codes on Wayland, `KeyboardEvent.code` in the browser. New variants may be added, so give a match a last arm for the rest.
 
-- `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. A repeat carries `text` like the first press. `text` holds the characters the key produced, without modifiers where the platform allows, and may be empty. With Control or Command it is empty. On Wayland it follows the keyboard's layout, [dead keys included](Vulkan.md#typed-text).
-- `Pointer` is the primary pointer in logical points from the top left of the content area, with a `PointerPhase`: `Down` (primary button pressed), `Drag` (moved while held) or `Up` (released).
+- `Key` has the physical key, the backend's `native` code, `down`, `repeat` and `text`. The native code is for diagnostics only and never for bindings, because its meaning differs per platform. `repeat` is OS auto-repeat and is only ever true on a down edge. A repeat carries `text` like the first press. `text` holds the characters the key produced, which may be empty. On macOS Shift and Option count, so Shift and A give `A` on a US keyboard. With Control or Command the text is empty. On Wayland it follows the keyboard's layout, [dead keys included](Vulkan.md#typed-text).
+- `Pointer` starts at the top left. AppKit gives logical points. The Mac player converts them to shares of the picture from 0 to 1, the same units Wayland gives. `PointerPhase` is `Down` on a press, `Up` on release, `Move` on motion with or without a button held and `Gone` when the pointer leaves.
 - `Focus(false)` tells the host to cancel active actions before it accepts new input.
 - `Fullscreen` is the user asking to enter or leave full screen with the shortcut of the platform. It is a request: the window changes only when the host asks for it.
 - `Quit` is the user or the system asking to close the window or end the application. The process keeps running until the host returns, so it can save first.
@@ -186,7 +189,7 @@ A backend renders a scene (relative linear Rec.709 light) and optionally an RGBA
 
 [`Reference`](../pkg/present/reference.blood) is the transform a present pass must apply: an `Encoding` and the `aion.color` view that defines the highlight shoulder. It is built with `Reference.of` (or `Reference.SDR`), which derives the encoding from the view (sRGB to `sdr-srgb`, scRGB to `extended-linear-srgb`, PQ BT.2020 to `pq-bt2020`), so the two cannot disagree. `Reference.encode` gives exactly what the pass writes for one pixel before the image format's quantisation. `Overlay` says how the overlay is composited: `None` (overlay texels ignored), `Straight` alpha or `Premultiplied` alpha, passed to present shaders as 0, 1 and 2. A premultiplied texel with alpha 0 keeps its stored codes.
 
-[`PixelFormat.decode`](../pkg/present/pixels.blood) turns a row-pitched readback into RGBA floats. It reads RGBA16F, RGBA8, BGRA8 (returned as RGBA) and packed 10-bit RGB (R in bits 0–9, G 10–19, B 20–29, A 30–31, Vulkan `A2B10G10R10_UNORM_PACK32`). UNORM codes become `code / max`, 8-bit sRGB formats included, and floats are returned exactly. Bytes after `width` texels in a row and after `height` rows are ignored. A buffer smaller than `pitch × height`, a row wider than `pitch` or byte counts that do not fit in 64 bits fail with `BadLayout`.
+[`PixelFormat.decode`](../pkg/present/pixels.blood) turns a row-pitched readback into RGBA floats. It reads RGBA16F, RGBA8, BGRA8 (returned as RGBA) and packed 10-bit RGB (R in bits 0–9, G 10–19, B 20–29, A 30–31, Vulkan `A2B10G10R10_UNORM_PACK32`). UNORM codes become `code / max`, 8-bit sRGB formats included, and floats are returned exactly. Bytes after `width` texels in a row and after `height` rows are ignored. `BadLayout` means a row is wider than `pitch` or the buffer holds fewer than `pitch × height` bytes.
 
 The checks run on every core, so they live in their own package, [aion.present.verify](../pkg/present-verify/package.blood), which is the only part that needs the scheduler.
 
