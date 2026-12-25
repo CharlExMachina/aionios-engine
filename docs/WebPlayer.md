@@ -28,7 +28,7 @@ A shipped page holds the code and the shaders that its game can use, and no othe
 
 - **What the game's code writes.** The build reads every source of the game before the compiler starts and looks for the words of [uses.blood](../pkg/world/uses.blood), such as `glass`, `lamp` or `blur`. When a word stands nowhere, its line in that file becomes `false`. The compiler then leaves out the code behind it, and no paint asks for its shaders.
 - **What the scenes show.** [The program that compares the scenes with the shaders](Look.md#when-a-look-does-not-fit) makes the stage of the game and sees every scene as the page will: its look, the look for [joined pictures](Look.md#a-picture-with-a-past), its meshes and its movers. It lists the shaders that these need. No picture is drawn for this, so the list is the same on every computer.
-- **What the game's package lists.** The shaders of letters and shapes are in the page when the game [lists `aion.ui`](Ui.md).
+- **What the game names.** The shaders of letters and shapes are in the page when the game [names `aion.ui`](Ui.md).
 
 A shipped program for macOS or Linux leaves out the same code and the same shaders. Its shaders lie in [a file of their own](Shaders.md#how-a-build-gets-them).
 

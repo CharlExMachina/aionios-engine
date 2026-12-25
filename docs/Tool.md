@@ -32,7 +32,7 @@ A game's `package.lock` holds the engine commit that the game takes, because Blo
 One command in the folder of the game's package moves the pin. Blood writes the new commit into `package.blood` and `package.lock`:
 
 ```sh
-blood pkg add https://github.com/CharlExMachina/aionios-engine.git --rev REVISION --path pkg/game --name aion.game
+blood pkg add https://github.com/CharlExMachina/aionios-engine.git --rev REVISION --path pkg/aionios --name aionios
 ```
 
 A lock that takes two `aion.*` packages from two commits is refused with the names of both.

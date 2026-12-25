@@ -27,7 +27,7 @@ The library has three public functions:
 ```blood
 namespace canopy
 
-pub fn options() -> aion.game.Options { aion.game.Options.new().wish(.HdrOutput, .Preferred) }
+pub fn options() -> aionios.Options { aionios.Options.new().wish(.HdrOutput, .Preferred) }
 
 pub fn stage(mut files: aion.scene.Files) -> Art fails { aion.scene.Error } {
     Art { sky: files.take("sky.png")?, tiles: files.take("tiles.png")? }
@@ -48,7 +48,7 @@ pub fn catalog() -> aion.player.Scenes<Rules> fails { aion.scene.Error } {
 
 [Player](Player.md) describes the types behind these three. [The sample](../pkg/game-sample/sample.blood) is a whole game with two scenes, [the swarm](../pkg/swarm/sample.blood) one that draws a crowd, and [the marble](../pkg/world-sample/sample.blood) one with light and shadows.
 
-The manifest of the library lists one engine package, `aion.game`, and grants nothing:
+The manifest of the library lists one engine package, `aionios`, and grants nothing:
 
 ```blood
 Package {
@@ -56,15 +56,15 @@ Package {
     src: "."
     deps: [
         Dep {
-            name: "aion.game"
-            source: .Git { url: "https://github.com/CharlExMachina/aionios-engine.git", rev: "REVISION", path: "pkg/game" }
+            name: "aionios"
+            source: .Git { url: "https://github.com/CharlExMachina/aionios-engine.git", rev: "REVISION", path: "pkg/aionios" }
         }
     ]
     caps: []
 }
 ```
 
-It brings everything a game names: `aion.audio`, `aion.core`, `aion.player`, `aion.scene`, `aion.session`, `aion.ui`, `aion.world` and [the rest of its list](../pkg/game/package.blood). The other packages of the project name them too and list no engine package. This line is the only place that holds the engine's revision, and [one command](Tool.md#the-pinned-revision) moves it.
+It holds `aionios.Options` and brings everything else that a game names: `aion.audio`, `aion.core`, `aion.player`, `aion.scene`, `aion.session`, `aion.ui`, `aion.world` and [the rest of its list](../pkg/aionios/package.blood). The other packages of the project name them too and list no engine package. This line is the only place that holds the engine's revision, and [one command](Tool.md#the-pinned-revision) moves it.
 
 The program holds only what the game uses. `aionios build` looks for `aion.world.`, `aion.audio.` and `aion.ui.` in the sources of the game's packages, and leaves the standard look, the sound or the interface out when none of them names it.
 
@@ -184,7 +184,7 @@ The three for the keyboard are known when the window first has the keyboard, whi
 Without a word from the game, every pixel is drawn with four samples, and the edges of models look smooth. This is multisampling, or MSAA. A game takes another way with one line:
 
 ```blood
-fn options() -> aion.game.Options { aion.game.Options.new().edges(.Msaa8) }
+fn options() -> aionios.Options { aionios.Options.new().edges(.Msaa8) }
 ```
 
 | `edges` | Samples a pixel | What it gives |

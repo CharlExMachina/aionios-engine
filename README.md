@@ -32,7 +32,7 @@ In a game checkout the launcher reads the engine revision in the game's `package
 
 ## Compose the game
 
-A game takes the engine as one package, `aion.game`, and its program holds only what the game names. A 2D game can use simulation and replay without any graphics. Bounds, actions, the tick order, asset bindings and the choice of a physics solver belong to the game. [Make a game](docs/Game.md) shows how one library becomes a game for macOS, Linux and the browser, and [Taking the engine by Git](docs/Packages.md) what a manifest holds.
+A game takes the engine as one package, `aionios`, and its program holds only what the game names. A 2D game can use simulation and replay without any graphics. Bounds, actions, the tick order, asset bindings and the choice of a physics solver belong to the game. [Make a game](docs/Game.md) shows how one library becomes a game for macOS, Linux and the browser, and [Taking the engine by Git](docs/Packages.md) what a manifest holds.
 
 ### Simulation
 
@@ -54,7 +54,7 @@ A game takes the engine as one package, `aion.game`, and its program holds only 
 | [aion.scene](docs/Look.md) | What one frame shows: a plain scene, or a look with the game's own shaders, shadow and glow |
 | [aion.world](docs/World.md) | The standard look of a game with models: sun, soft shadows, sky light, materials, fog and glow without setup |
 | [aion.player](docs/Player.md) | Playing one scene catalog in a native window or a browser. A game binds its assets, input, poses, HUD and sound once |
-| [aion.game](docs/Game.md) | What a game says about itself and which optional features it wishes for. `aionios run` and `aionios build` write its program for macOS, Linux and the browser |
+| [aionios](docs/Game.md) | What a game says about itself and which optional features it wishes for. `aionios run` and `aionios build` write its program for macOS, Linux and the browser |
 | [aion.audio](docs/Audio.md) | Sound: files and tones, groups, fades and a mix that never clips, with one line for each sound |
 | [aion.input](docs/Input.md) | Timestamp queues, axis calibration and button ownership |
 | [aion.gamepad](docs/Input.md) | Controllers on macOS and Linux |
