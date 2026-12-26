@@ -35,6 +35,10 @@ pub struct Air {
     pub grade: simd<f32, 4>
     pub close: simd<f32, 4>
     priv axes: [simd<f32, 4>; 15]
+    pub aureole: simd<f32, 4>
+    pub ambient: simd<f32, 4>
+    pub scatter: simd<f32, 4>
+    priv arch: [simd<f32, 4>; 7]
 }
 
 @repr(C) @derive(Copy)
@@ -323,8 +327,36 @@ fn rim(near: f32, soft: f32) -> f32 {
 
 pub fn sky(air: Air, d: simd<f32, 4>, blur: f32) -> simd<f32, 4> { sky_over(shade.xyz(air.ground), air, d, blur) }
 
+fn is_night(air: Air) -> bool {
+    shade.uses(aion.world.Feature.Vault.bit()) && (!shade.uses(aion.world.Feature.Daylit.bit()) || air.scatter.lane(2) == 0.0)
+}
+
 fn sky_over(ground: simd<f32, 4>, air: Air, d: simd<f32, 4>, blur: f32) -> simd<f32, 4> {
-    vault(shade.soft(shade.xyz(air.zenith)), shade.soft(shade.xyz(air.horizon)), shade.soft(ground), shade.xyz(air.sunlight), d, blur, air)
+    let floor = shade.soft(ground)
+    if is_night(air) {
+        return vault(shade.soft(shade.xyz(air.zenith)), shade.soft(shade.xyz(air.horizon)), floor, shade.xyz(air.aureole), d, blur, air)
+    }
+    let y = shade.soft1(d.lane(1))
+    let up = y.max(0.0)
+    let rise = shade.splat3(up)
+    let side = shade.soft1(shade.dot(d, shade.xyz(air.sun))) * shade.soft1(air.scatter.lane(2))
+    let face = shade.saturate1(side)
+    let peak = face * face / (1.0 + shade.soft1(air.aureole.lane(3)) * (1.0 - face))
+    let light = (shade.soft(shade.xyz(air.arch[0])) * up + shade.soft(shade.xyz(air.arch[1]))) * up + shade.soft(shade.xyz(air.arch[2]))
+    let thick = (shade.soft(shade.xyz(air.arch[3])) + rise) * (shade.soft(shade.xyz(air.arch[4])) * (1.0 + shade.soft1(air.scatter.lane(0)) * side) + rise)
+    let around = shade.splat3(1.0) + (shade.soft(shade.xyz(air.arch[5])) + shade.soft(shade.xyz(air.arch[6])) * side) * side
+    let clear = light / thick * (around + shade.soft(shade.xyz(air.aureole)) * peak)
+    shade.mix(floor, shade.mix(clear, dull(air, up), shade.soft1(blur * blur)), above(y, blur))
+}
+
+fn dull(air: Air, up: f32) -> simd<f32, 4> {
+    shade.soft(shade.xyz(air.ambient)) * shade.mix1(shade.soft1(air.ambient.lane(3)), 1.0, up)
+}
+
+pub fn dull_sky(air: Air, d: simd<f32, 4>) -> simd<f32, 4> {
+    if is_night(air) { return sky(air, d, 1.0) }
+    let y = shade.soft1(d.lane(1))
+    shade.mix(shade.soft(shade.xyz(air.ground)), dull(air, y.max(0.0)), above(y, 1.0))
 }
 
 pub fn above(y: f32, blur: f32) -> f32 {
@@ -527,18 +559,25 @@ fn risen(facing: f32, low: f32) -> f32 {
 pub fn open_sky(s: Surface, air: Air) -> simd<f32, 4> {
     let soft = s.spread.sqrt().sqrt()
     let normal = shade.xyz(s.normal)
-    let around = sky(air, normal, 1.0)
+    let around = dull_sky(air, normal)
     let ahead = sky(air, shade.reflect(-shade.xyz(s.view), normal), soft)
     shade.soft(shade.xyz(s.once)) * ahead + (shade.soft(shade.xyz(s.more)) + shade.soft(shade.xyz(s.base))) * around
+}
+
+pub fn haze(air: Air, view: simd<f32, 4>) -> simd<f32, 4> {
+    if is_night(air) {
+        let near = shade.dot(-view, shade.xyz(air.sun)).max(0.0)
+        let toward = if shade.is_bare() { sixth(near) } else { near.pow(6.0) }
+        return shade.xyz(air.horizon) * air.aureole.lane(3) + shade.xyz(air.aureole) * (0.05 * toward)
+    }
+    shade.xyz(sky(air, shade.vec3(-view.lane(0), 0.08, -view.lane(2)), 0.0))
 }
 
 pub fn misted(c: simd<f32, 4>, world: simd<f32, 4>, view: simd<f32, 4>, distance: f32, air: Air) -> simd<f32, 4> {
     if !shade.uses(aion.world.Feature.Fog.bit()) { return shade.with_w(c, 0.0) }
     let thick = faded(world.lane(1).max(0.0) * air.fog.lane(1))
     let share = 1.0 - faded(distance * air.fog.lane(0) * thick)
-    let near = shade.dot(-view, shade.xyz(air.sun)).max(0.0)
-    let toward = if shade.is_bare() { sixth(near) } else { near.pow(6.0) }
-    shade.with_w(shade.mix(c, shade.xyz(air.horizon) * 0.9 + shade.xyz(air.sunlight) * (0.05 * toward), share), share)
+    shade.with_w(shade.mix(c, haze(air, view), share), share)
 }
 
 const LIFT: f32 = 0.6
@@ -1306,16 +1345,23 @@ pub fn sky_fragment(position: simd<f32, 4>, air: Air) -> simd<f32, 4> {
 }
 
 pub fn spark_fragment(v: Spread, picture: shade.Texture, nooks: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
-    let step = shade.vec2(shade.fwidth(v.uv.lane(0)), shade.fwidth(v.uv.lane(1))) / 3.0
+    let size = picture.size()
+    let side = (shade.fwidth(v.uv.lane(1)) * size.lane(1) + 0.99).floor()
+    let first = cell(v) * side
     let shut: f32 = 0.0
     if air.nooks.lane(3) > 0.0 { shut = 1.0 - nooks.sample_level(soft, v.uv, 0.0).lane(0) }
     let all = shade.splat3(0.0)
-    for k in 0u32..9 {
-        let own = picture.sample_level(soft, v.uv + step * (shade.vec2((k % 3).to_f32(), (k / 3).to_f32()) - 1.0), 0.0)
-        all = all + shade.xyz(own) * (1.0 - (own.lane(3) - 1.0) * shut)
+    let reads = (side * 0.5 + 0.5).floor().to_u32()
+    for k in 0..reads * reads {
+        let at = shade.vec2((k % reads).to_f32(), (k / reads).to_f32()) * 2.0
+        let held = (side - at).min(shade.vec2(2.0, 2.0))
+        let own = picture.sample_level(soft, (first + at + held * 0.5) / size, 0.0)
+        all = all + shade.xyz(own) * ((1.0 - (own.lane(3) - 1.0) * shut) * held.lane(0) * held.lane(1))
     }
-    shade.with_w(all / 9.0, 0.0)
+    shade.with_w(all / (side * side), 0.0)
 }
+
+fn cell(v: Spread) -> simd<f32, 2> { shade.vec2(v.position.lane(0).floor(), v.position.lane(1).floor()) }
 
 pub fn ember_fragment(v: Spread, picture: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
     let step = shade.vec2(0.5, 0.5) / picture.size()
@@ -1335,7 +1381,8 @@ fn halved(size: simd<f32, 2>) -> simd<f32, 2> { shade.vec2((size.lane(0) * 0.5).
 
 pub fn half_fragment(v: Spread, picture: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
     let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    for k in 0u32..4 { all = heaped(all, picture.sample_level(soft, v.uv + AROUND[k] * 0.75 / picture.size(), 0.0)) }
+    let middle = cell(v) * 2.0 + 1.0
+    for k in 0u32..4 { all = heaped(all, picture.sample_level(soft, (middle + AROUND[k] * 0.75) / picture.size(), 0.0)) }
     shade.with_w(shade.xyz(all) * 0.25, all.lane(3))
 }
 
@@ -1352,17 +1399,17 @@ pub fn small_fragment(position: simd<f32, 4>, picture: shade.Texture, soft: shad
     }
     if at.lane(0) >= size.lane(0) || at.lane(1) >= size.lane(1) { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
     let source = picture.size()
-    let middle = (at + 0.5) / size
+    let middle = (at + 0.5) * (side * 2).to_f32()
     let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
     if side < 4 {
         let aside: f32 = if side == 1 { 0.75 } else { 1.0 }
-        for k in 0u32..4 { all = heaped(all, picture.sample_level(soft, middle + AROUND[k] * aside / source, 0.0)) }
+        for k in 0u32..4 { all = heaped(all, picture.sample_level(soft, (middle + AROUND[k] * aside) / source, 0.0)) }
         return shade.with_w(shade.xyz(all) * 0.25, all.lane(3))
     }
     let blocks = side / 4
     for block in 0..blocks * blocks {
         let first = shade.vec2((block % blocks).to_f32(), (block / blocks).to_f32()) * 8.0 + 1.0 - side.to_f32()
-        for k in 0u32..16 { all = heaped(all, picture.sample_level(soft, middle + (first + shade.vec2((k & 3).to_f32(), (k >> 2).to_f32()) * 2.0) / source, 0.0)) }
+        for k in 0u32..16 { all = heaped(all, picture.sample_level(soft, (middle + first + shade.vec2((k & 3).to_f32(), (k >> 2).to_f32()) * 2.0) / source, 0.0)) }
     }
     shade.with_w(shade.xyz(all) / (side * side).to_f32(), all.lane(3))
 }
@@ -1374,26 +1421,29 @@ fn nearest(uv: simd<f32, 2>, smalls: shade.Texture) -> f32 {
     let third = halved(second)
     let size = halved(third)
     let left = second.lane(0) + third.lane(0)
-    let at = uv * size - 0.5
+    let at = uv * smalls.size() * 0.125 - 1.0
     let base = shade.vec2(at.lane(0).floor(), at.lane(1).floor())
     let near: f32 = 0.0
-    for k in 0u32..4 {
-        let cell = (base + shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())).max(shade.vec2(0.0, 0.0)).min(size - 1.0)
+    for k in 0u32..9 {
+        let cell = (base + shade.vec2((k % 3).to_f32(), (k / 3).to_f32())).max(shade.vec2(0.0, 0.0)).min(size - 1.0)
         near = near.min(smalls.read(shade.to_uvec2(cell + shade.vec2(left, 0.0))).lane(3))
     }
     -near
 }
 
 pub fn halo_fragment(v: Spread, picture: shade.Texture, half: shade.Texture, smalls: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
-    let all = round(picture, soft, v.uv, 0.0, picture.size()) * FIRST
+    let at = shade.xy(v.position)
+    let all = round(picture, soft, at, 0.0, picture.size()) * FIRST
     let weight = FIRST * (1.0 - FIRST)
     let size = half.size()
-    all = all + round(half, soft, v.uv, 0.0, size) * weight
+    at = at * 0.5
+    all = all + round(half, soft, at, 0.0, size) * weight
     let left: f32 = 0.0
     for level in 1..HALVINGS + 1 {
         size = halved(size)
+        at = at * 0.5
         weight *= if level == HALVINGS { (1.0 - FIRST) / FIRST } else { 1.0 - FIRST }
-        all = all + round(smalls, soft, v.uv, left, size) * weight
+        all = all + round(smalls, soft, at, left, size) * weight
         left += size.lane(0)
     }
     shade.with_w(all, 1.0)
@@ -1405,8 +1455,8 @@ fn lower(f: f32) -> f32 { (5.0 + f * (-3.0 + f * (2.0 * f - 3.0))) / 6.0 }
 
 fn cube(f: f32) -> f32 { f * f * f / 6.0 }
 
-fn round(picture: shade.Texture, soft: shade.Sampler, uv: simd<f32, 2>, left: f32, size: simd<f32, 2>) -> simd<f32, 4> {
-    let at = uv * size - 0.5
+fn round(picture: shade.Texture, soft: shade.Sampler, place: simd<f32, 2>, left: f32, size: simd<f32, 2>) -> simd<f32, 4> {
+    let at = place - 0.5
     let base = shade.vec2(at.lane(0).floor(), at.lane(1).floor())
     let f = at - base
     let near = shade.vec2(lower(f.lane(0)), lower(f.lane(1)))
@@ -1434,11 +1484,23 @@ pub fn toned(c: simd<f32, 4>, peak: f32) -> simd<f32, 4> {
     if high <= KNEE { return c }
     let room = peak - KNEE
     let now = peak - room * room / (high + room - KNEE)
-    let fade = 1.0 - 1.0 / (0.15 * (high - now) / peak + 1.0)
-    shade.mix(c * (now / high), shade.splat3(now), fade)
+    paled(c / high, 0.15 * (high - now) / peak) * now
 }
 
-priv const KNEE: f32 = 0.76
+pub fn paled(hue: simd<f32, 4>, over: f32) -> simd<f32, 4> {
+    let rest = shade.splat3(1.0) - hue
+    let turned = shade.vec3(
+        shade.dot(rest, shade.vec3(-0.3, 0.32, 0.41))
+        shade.dot(rest, shade.vec3(0.24, -0.16, 0.23))
+        shade.dot(rest, shade.vec3(-0.11, -0.06, -0.07))
+    )
+    let kept = 1.0 / (over + 1.0)
+    hue + rest * ((turned.max(shade.splat3(-1.0)).min(shade.splat3(1.0)) * kept + shade.splat3(1.0)) * (1.0 - kept))
+}
+
+const KNEE: f32 = 0.76
+
+pub fn unmeasured_fragment() -> simd<f32, 4> { shade.vec4(1.0, KNEE, 0.0, 0.0) }
 
 pub fn untoned(c: simd<f32, 4>, peak: f32) -> f32 { shade.saturate1((peak - highest(c)) / (peak - KNEE)) }
 
@@ -1460,21 +1522,35 @@ pub fn deep_fragment(
     nooks: shade.Texture,
     depth: shade.Texture,
     haze: shade.Texture,
+    streaks: shade.Texture,
+    courses: shade.Texture,
     soft: shade.Sampler,
     air: Air,
     signal: aion.shaders.present.Signal,
 ) -> simd<f32, 4> {
-    framed(lensed(v.uv, picture, nooks, depth, haze, soft, air), v.uv, halo, soft, air, signal)
+    framed(lensed(v.uv, picture, nooks, depth, haze, streaks, courses, soft, air), v.uv, halo, soft, air, signal)
 }
 
-fn lensed(uv: simd<f32, 2>, picture: shade.Texture, nooks: shade.Texture, depth: shade.Texture, haze: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
+fn lensed(
+    uv: simd<f32, 2>,
+    picture: shade.Texture,
+    nooks: shade.Texture,
+    depth: shade.Texture,
+    haze: shade.Texture,
+    streaks: shade.Texture,
+    courses: shade.Texture,
+    soft: shade.Sampler,
+    air: Air,
+) -> simd<f32, 4> {
     let at = uv * picture.size()
     let c = picture.read(shade.to_uvec2(at))
     let own: f32 = 0.0
-    if c.lane(3) > 1.0 || air.blur.lane(3) > 0.0 { own = depth.read(shade.to_uvec2(at)).lane(0) }
+    if c.lane(3) > 1.0 || air.blur.lane(3) > 0.0 || air.scatter.lane(3) > 0.0 { own = depth.read(shade.to_uvec2(at)).lane(0) }
     let open: f32 = 1.0
     if shades(c, air) { open = unlit(at, c, own, picture, nooks, depth, soft, air) }
-    unsharp(cornered(c, open, air), at, own, haze, soft, air)
+    let all = unsharp(cornered(c, open, air), at, own, haze, soft, air)
+    if air.scatter.lane(3) > 0.0 { return aion.world.shutter.passed(all, at, own, streaks, courses, soft, air) }
+    shade.xyz(all)
 }
 
 pub fn shades(c: simd<f32, 4>, air: Air) -> bool { c.lane(3) > 1.0 && air.nooks.lane(3) > 0.0 }
@@ -1485,19 +1561,20 @@ pub fn cornered(c: simd<f32, 4>, open: f32, air: Air) -> simd<f32, 4> {
 }
 
 pub fn unsharp(c: simd<f32, 4>, at: simd<f32, 2>, own: f32, haze: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
-    if air.blur.lane(3) <= 0.0 { return c }
+    if air.blur.lane(3) <= 0.0 { return shade.with_w(c, 0.0) }
     let around = spilled(at / air.blur.lane(3), haze, soft)
-    shade.mix(c, shade.xyz(around), blurred(own, around.lane(3), air))
+    shade.with_w(shade.mix(c, shade.xyz(around), blurred(spread(own, air) / air.blur.lane(3), around.lane(3))), around.lane(3))
 }
 
-priv const WHOLLY_BLURRED: f32 = 2.6
-
-fn blurred(depth: f32, before: f32, air: Air) -> f32 {
-    let sharp = shade.saturate1(1.0 - spread(depth, air).abs() / (WHOLLY_BLURRED * air.blur.lane(3)))
-    shade.saturate1((1.0 - sharp * sharp).max(before))
+pub fn dulled(depths: simd<f32, 4>, before: f32, air: Air) -> simd<f32, 4> {
+    let wide = ((air.blur.lane(0) - depths) * air.blur.lane(1)).clamp(-air.blur.lane(2), air.blur.lane(2)).abs() / air.blur.lane(3)
+    1.0 - (1.0 - (wide / 1.6 - 0.15).clamp(0.0, 1.0)) * (1.0 - shade.saturate1(before))
 }
 
-pub fn folded(c: simd<f32, 4>) -> simd<f32, 4> { c / (1.0 + highest(c)) }
+pub fn blurred(wide: f32, before: f32) -> f32 {
+    let own = shade.soft1(shade.saturate1(wide.abs() / 1.6 - 0.15))
+    1.0 - (1.0 - own) * (1.0 - shade.saturate1(before))
+}
 
 fn spilled(at: simd<f32, 2>, haze: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
     let base = shade.vec2((at.lane(0) - 0.5).floor(), (at.lane(1) - 0.5).floor())
@@ -1508,8 +1585,7 @@ fn spilled(at: simd<f32, 2>, haze: shade.Texture, soft: shade.Sampler) -> simd<f
     let far = 1.0 - near
     let top = haze.sample_level(soft, low, 0.0) * near.lane(0) + haze.sample_level(soft, shade.vec2(high.lane(0), low.lane(1)), 0.0) * far.lane(0)
     let under = haze.sample_level(soft, shade.vec2(low.lane(0), high.lane(1)), 0.0) * near.lane(0) + haze.sample_level(soft, high, 0.0) * far.lane(0)
-    let all = top * near.lane(1) + under * far.lane(1)
-    shade.with_w(shade.xyz(all) / (1.0 - highest(all).min(0.999)), all.lane(3))
+    top * near.lane(1) + under * far.lane(1)
 }
 
 fn spread(depth: f32, air: Air) -> f32 { ((air.blur.lane(0) - depth) * air.blur.lane(1)).clamp(-air.blur.lane(2), air.blur.lane(2)) }
@@ -1518,52 +1594,85 @@ pub fn focus_fragment(position: simd<f32, 4>, picture: shade.Texture, nooks: sha
     let step = air.blur.lane(3)
     let first = shade.vec2(position.lane(0).floor(), position.lane(1).floor()) * step
     let turn = ((position.lane(0).to_u32() + position.lane(1).to_u32()) & 1).to_f32()
-    let own = depth.read(texel(first + turn * (step - 1.0), depth.size())).lane(0)
-    let wide = step * (0.25 + 0.25 * shade.saturate1(spread(own, air).abs() / step - 1.0))
-    let all = shade.splat3(0.0)
+    let near = depth.read(texel(first + turn * (step - 1.0), depth.size())).lane(0)
+    let own = spread(near, air) / step
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
     let weight: f32 = 0.0
-    let share: f32 = -1.0
-    for k in 0u32..4 {
-        let c = picture.sample_level(soft, (first + step * 0.5 + AROUND[k] * wide) / picture.size(), 0.0)
-        let calm = 1.0 / (1.0 + highest(c))
-        all = all + shade.xyz(c) * calm
-        weight += calm
-        share += c.lane(3) * 0.25
+    let side = step.to_u32()
+    for k in 0u32..side * side {
+        let at = texel(first + shade.vec2((k % side).to_f32(), (k / side).to_f32()), picture.size())
+        let alike = shade.saturate1(1.0 - (spread(depth.read(at).lane(0), air) / step - own).abs()) + 0.001
+        all = all + picture.read(at) * alike
+        weight += alike
     }
-    let open: f32 = 1.0
-    if air.nooks.lane(3) > 0.0 { open = open_at(nearby(standing(first + step * 0.5, air), nooks), shade.vec2(0.0, 0.0), own, shade.vec2(0.0, 0.0), air) }
-    shade.with_w(all / weight * (1.0 - share * (1.0 - open)), spread(own, air) / step)
+    all = all / weight
+    shade.with_w(shade.xyz(all) * (1.0 - (all.lane(3) - 1.0) * (1.0 - open_over(first + step * 0.5, nooks, soft, air))), own)
 }
 
-priv const TURNS: f32 = 24.0
-priv const FEWEST_TURNS: f32 = 8.0
+pub fn open_over(middle: simd<f32, 2>, nooks: shade.Texture, soft: shade.Sampler, air: Air) -> f32 {
+    if air.nooks.lane(3) <= 0.0 { return 1.0 }
+    let here = standing(middle, air)
+    nooks.sample_level(soft, shade.vec2(here.lane(0).floor(), here.lane(1).floor()) / nooks.size(), 0.0).lane(0)
+}
 
-pub fn smear_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
+priv const FEWEST_TURNS: f32 = 8.0
+priv const MOST_TURNS: f32 = 20.0
+priv const FILLS: u32 = 8
+
+struct Disc {
+    wide: f32
+    turns: f32
+    gap: f32
+    less: f32
+}
+
+fn disc_at(at: simd<f32, 2>, own: f32, size: simd<f32, 2>, smalls: shade.Texture) -> Disc {
+    let wide = own.abs().max(nearest(at / size, smalls)).max(2.0)
+    let turns = -(-(wide * wide * 0.8 + 4.0)).floor()
+    turns = turns.clamp(FEWEST_TURNS, MOST_TURNS)
+    let gap = 0.9 * wide / turns.sqrt()
+    Disc { wide: wide - 0.55 * gap, turns, gap, less: 0.55 * gap }
+}
+
+fn hazy(own: f32) -> f32 { shade.saturate1(own.abs() * 1.25 - 0.4) }
+
+fn thinned(own: f32, less: f32) -> f32 {
+    let wide = (own.abs() - less).max(0.7)
+    1.0 / (wide * wide)
+}
+
+pub fn smear_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: shade.Texture) -> simd<f32, 4> {
     let at = shade.xy(position)
     let size = picture.size()
     let own = picture.read(shade.to_uvec2(at))
-    let most = air.blur.lane(2) / air.blur.lane(3)
-    let farthest = air.blur.lane(0) * air.blur.lane(1) / air.blur.lane(3)
-    let disc = farthest.min(own.lane(3).abs() * 2.0).max(nearest(at / size, smalls)).min(most)
-    let turns = (TURNS * disc * disc / (most * most)).max(FEWEST_TURNS)
-    let all = shade.xyz(own)
-    let weight: f32 = 1.0
-    let before: f32 = 0.0
+    let disc = disc_at(at, own.lane(3), size, smalls)
+    let back = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let front = back
+    if own.lane(3) < -0.5 { front = shade.with_w(shade.xyz(own), 1.0) * thinned(own.lane(3), disc.less) } else { back = shade.with_w(shade.xyz(own), 1.0) * (hazy(own.lane(3)) * thinned(own.lane(3), disc.less) + 0.00001) }
     let phase = ((at.lane(0).to_u32() & 1) * 2 + (at.lane(1).to_u32() & 1)).to_f32()
-    let way = shade.vec2((phase * 2.3999632).cos(), (phase * 2.3999632).sin())
-    for k in 0u32..(-(-turns).floor()).to_u32() {
-        let part = (turns - k.to_f32()).min(1.0)
-        let out = ((k.to_f32() + (phase + 0.5) * 0.25 * part) / turns).sqrt() * disc
-        let c = picture.sample_level(soft, (at + way * out) / size, 0.0)
-        let wide = c.lane(3).abs()
-        let reach = if c.lane(3) > own.lane(3) { wide.min(own.lane(3).abs() * 2.0) } else { wide }
-        let share = shade.smoothstep(out - 1.0, out + 1.0, reach)
-        all = all + shade.mix(all / weight, shade.xyz(c), share) * part
-        weight += part
-        before += part * share * shade.saturate1(-2.0 * c.lane(3) - 1.0) / (wide * wide).max(0.25)
-        way = shade.vec2(way.lane(0) * -0.9847135 + way.lane(1) * 0.174182, way.lane(0) * -0.174182 - way.lane(1) * 0.9847135)
+    let way = shade.vec2((phase * 0.5999908).cos(), (phase * 0.5999908).sin())
+    for k in 1u32..disc.turns.to_u32() {
+        let out = ((k.to_f32() + (phase - 1.5) * 0.25) / disc.turns).sqrt() * disc.wide
+        let c = picture.read(texel(at + way * out, size))
+        let share = shade.saturate1(c.lane(3).abs() - disc.less - out + 0.5) * thinned(c.lane(3), disc.less)
+        if c.lane(3) < -0.5 { front = front + shade.with_w(shade.xyz(c), 1.0) * share } else { back = back + shade.with_w(shade.xyz(c), 1.0) * (share * hazy(c.lane(3)) + 0.00001) }
+        way = shade.vec2(way.lane(0) * -0.7373688 - way.lane(1) * 0.6754903, way.lane(0) * 0.6754903 - way.lane(1) * 0.7373688)
     }
-    shade.with_w(folded(all / weight), before * 2.0 * disc * disc / turns)
+    let covered = shade.saturate1(front.lane(3) * disc.wide * disc.wide / disc.turns)
+    let open = hazy(own.lane(3)).max(0.02) * (1.0 - covered)
+    shade.with_w((shade.xyz(back) * (open / back.lane(3).max(0.000001)) + shade.xyz(front) * (covered / front.lane(3).max(0.000001))) / (open + covered), covered)
+}
+
+pub fn fill_fragment(position: simd<f32, 4>, picture: shade.Texture, smalls: shade.Texture, haze: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let at = shade.xy(position)
+    let size = haze.size()
+    let disc = disc_at(at, picture.read(shade.to_uvec2(at)).lane(3), size, smalls)
+    let all = haze.read(shade.to_uvec2(at))
+    for k in 0u32..FILLS {
+        let turn = k.to_f32() * 0.7853982
+        all = all + haze.sample_level(soft, (at + shade.vec2(turn.cos(), turn.sin()) * disc.gap) / size, 0.0)
+    }
+    all / (FILLS + 1).to_f32()
 }
 
 pub fn ringed(uv: simd<f32, 2>, halo: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
