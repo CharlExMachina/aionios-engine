@@ -1,7 +1,7 @@
 namespace aion.scene
 
 @derive(Copy, Eq, Show)
-pub enum Format { Light, Height, Color, Relief, Depth }
+pub enum Format { Light, Height, Color, Numbers, Relief, Depth }
 
 @derive(Copy, Eq, Show)
 pub enum Size {
@@ -132,6 +132,7 @@ pub struct Display {
 pub enum Bends {
     Posed { influences: u64, bones: u64 }
     Played { influences: u64, actors: u64, clips: u64 }
+    Kept { shelf: u64 }
 }
 
 @derive(Copy, Eq, Show)
@@ -159,6 +160,7 @@ pub struct Paint {
     pub depth: bool = false
     pub blend: bool = false
     pub cull_back: bool = false
+    pub closed: bool = false
     pub fill: Fill = .Whole
     pub display: Option<Display> = .None
     pub meanwhile: Option<u32> = .None
@@ -351,6 +353,8 @@ pub fn Assets.joins(a: Assets) -> bool { a.look is .Some(look) && look.joined is
 
 pub fn Paint.is_still(p: Paint) -> bool { p.fill == Fill.Cut || p.fill == Fill.Within }
 
+pub fn Paint.mixes(p: Paint) -> bool { p.blend || p.fill.is_glass() || p.fill == Fill.Stain }
+
 pub fn Look.sampled(look: Look, samples: u32) -> Vec<Pass> { [Pass { smooth: pass.smooth && samples > 1, ..pass } for pass in look.passes] }
 
 pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline fails { Error } {
@@ -431,7 +435,7 @@ pub fn Look.heads(l: Look) -> Vec<[f32; 4]> {
 }
 
 fn Picture.is_drawable(p: Picture) -> bool {
-    if p.past && (p.smaller > 0 || p.format is .Relief | .Depth) { return false }
+    if p.smaller > 0 && (p.past || p.format is .Numbers) || p.past && p.format is .Relief | .Depth { return false }
     match p.size {
         .Screen => true,
         .Rows(most) => most > 0,
@@ -457,6 +461,7 @@ fn Look.draws_into(l: Look, pass: Pass) -> bool {
         .Picture(i) => match l.pictures.get_cloned(i.to_u64()) {
             .Some(Picture { format: .Relief, smaller, .. }) => pass.depth && pass.reversed && !pass.smooth && smaller == 0,
             .Some(Picture { format: .Depth, .. }) => false,
+            .Some(Picture { format: .Numbers, past, .. }) => !pass.smooth && !(past && pass.keep) && pass.clear == [0.0; 4],
             .Some(picture) => !(picture.past && pass.keep) && (!pass.smooth || picture == (Picture { format: .Light, size: .Screen })),
             .None => false,
         },
@@ -477,12 +482,17 @@ fn Brush.frames(b: Brush, tile: Option<Tile>) -> bool {
 
 fn Look.is_cast(l: Look, pass: Pass) -> bool { pass.into is .Picture(i) && l.pictures.get_cloned(i.to_u64()) is .Some(Picture { format: .Relief, .. }) }
 
+pub fn Look.holds_numbers(l: Look, into: Into) -> bool { into is .Picture(i) && l.pictures.get_cloned(i.to_u64()) is .Some(Picture { format: .Numbers, .. }) }
+
+pub fn Art.holds_numbers(a: Art, look: Look) -> bool { a.from is .Picture(i) | .Past(i) && look.holds_numbers(.Picture(i)) }
+
 fn Look.is_light(l: Look, pass: Pass) -> bool { pass.into is .Picture(i) && l.pictures[i.to_u64()].format is .Light }
 
 fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
     let .Some(pass) = l.passes.get_cloned(paint.pass.to_u64()) else { return false }
     if paint.uses != 0 && (paint.display.is_some() || paint.fragment.is_empty()) { return false }
     if paint.depth && !pass.depth || paint.display is .Some(display) && !l.can_show(paint, display) { return false }
+    if l.holds_numbers(pass.into) && paint.mixes() { return false }
     if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
     if paint.fill == .Stain { if paint.depth || paint.blend || pass.smooth || !l.is_light(pass) { return false } } else if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass) != (paint.fill == .Wipe)) { return false }
     if paint.body is .Some(_) && !paint.lanes.is_empty() || paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
@@ -525,7 +535,7 @@ fn Look.is_ready(l: Look, picture: u32, pass: u32) -> bool {
 
 fn Look.suits(l: Look, picture: u32, sampler: Option<Sampler>) -> bool {
     match sampler {
-        .Some(s) => match l.pictures[picture.to_u64()].format { .Depth => false, .Relief => s.compares != s.exact, _ => !s.compares },
+        .Some(s) => match l.pictures[picture.to_u64()].format { .Depth | .Numbers => false, .Relief => s.compares != s.exact, _ => !s.compares },
         .None => true,
     }
 }
@@ -551,6 +561,12 @@ pub fn Outline.check(o: Outline, f: Frame) fails { Error } {
         let end = feed.first.to_u64() * run.words + feed.words.count
         if !run.live || feed.words.count % run.words != 0 || end > run.vertices * run.words { fail stray("feed", i) }
     }
+    for i in 0..f.shelves.len() { if i >= SHELVES || f.shelves[i].count > f.shelves[i].room || !fits(f.shelves[i].room) { fail stray("shelf", i) } }
+    for i in 0..f.loads.len() {
+        let load = f.loads[i]
+        let .Some(shelf) = f.shelves.get_cloned(load.shelf.to_u64()) else { fail stray("load", i) }
+        if load.start + load.places.count > shelf.count || load.places.start + load.places.count > f.loaded.len() { fail stray("load", i) }
+    }
     for i in 0..f.repaints.len() { if !o.fits_sheet(f.repaints[i]) { fail stray("sheet", i) } }
 }
 
@@ -567,6 +583,7 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
         .Some(Body { bends: .None, .. }) => part is .Many { .. }
         .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
         .Some(Body { bends: .Some(.Played { .. }), .. }) => part is .Played { .. }
+        .Some(Body { bends: .Some(.Kept { .. }), .. }) => part is .Kept { .. }
     }
     if !fits { return false }
     match part {
@@ -582,12 +599,28 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
             joints > 0 && chosen.start + chosen.count <= f.chosen().len()
                 && chosen.of(f.chosen()).all({ i => i.to_u64() < f.actors.len() && o.plays(joints, f.actors[i.to_u64()]) })
         }
+        .Kept { mesh, shelf, chosen } => match f.shelves.get_cloned(shelf.to_u64()) {
+            .Some(shelf) => o.joints.get_cloned(mesh.to_u64()) == .Some(0) && chosen.start + chosen.count <= f.chosen().len()
+                && are_below(chosen.of(f.chosen()), shelf.count),
+            .None => false,
+        }
         .Loose { first, count } => first.to_u64() + count.to_u64() <= brush.vertices,
         .Net { net, first, count } => match o.nets.get_cloned(net.to_u64()) {
             .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,
             .None => false,
         },
     }
+}
+
+fn are_below(numbers: [u32], count: u64) -> bool {
+    let (most, at) = (std.simd.u32x8.splat(0), 0u64)
+    while at + 8 <= numbers.len() {
+        most = std.simd.u32x8.max(most, std.simd.u32x8.load_slice(numbers, at))
+        at += 8
+    }
+    let highest = most.reduce_max()
+    for number in numbers[at..] { highest = std.num.max(highest, number) }
+    numbers.is_empty() || highest.to_u64() < count
 }
 
 @inline fn Outline.plays(o: Outline, joints: u32, actor: Actor) -> bool {

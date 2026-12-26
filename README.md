@@ -6,7 +6,7 @@ A game engine written in [Blood](https://github.com/anomalyco/blood). A game is 
 
 You need Git and Blood 0.0.23, the version that [workspace.blood](workspace.blood) names.
 
-- **Linux** needs a Vulkan 1.4 driver and a Wayland desktop. On Debian and Ubuntu: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers`
+- **Linux** needs a Vulkan 1.4 driver and a Wayland desktop. On Debian and Ubuntu: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers xz-utils`
 - **macOS** needs version 27, an Apple chip and Xcode 26.4 or later, or its command line tools.
 
 ```sh
@@ -19,37 +19,31 @@ blood run aion.install.main
 This puts `aionios` into `~/.local/bin`. Now make a game and play it:
 
 ```sh
-aionios new marble ~/marble
-cd ~/marble
+aionios new my-game
+cd my-game
 aionios run
 ```
+
+This is a ground, a block and a key, in [one file](pkg/world-empty/game.blood).
 
 `aionios` without words lists everything else: websites, takes, movies, measurements and experiments.
 
 ## Learn from the samples
 
-| Sample | Shows |
+A word after the name begins with more, as in `aionios new my-game marble`.
+
+| Word | Shows |
 | --- | --- |
-| [marble](pkg/world-sample/sample.blood) | A world with sun, lamps, glass, grass, sound and a shader of its own |
+| [marble](pkg/world-sample/sample.blood) | A world with sun, lamps, glass, grass, sound, a best that stays and a shader of its own |
 | [sample](pkg/game-sample/sample.blood) | Two plain scenes with sprites and models |
 | [swarm](pkg/swarm/sample.blood) | A flock that the graphics chip moves |
 
-Each folder in `pkg` is one package. A game names the ones it uses. Begin with [aion.player](pkg/player), [aion.world](pkg/world), [aion.ui](pkg/ui) and [aion.audio](pkg/audio).
+A game can name every package in `pkg`, and a build holds only those it names. Begin with [aion.player](pkg/player), [aion.world](pkg/world), [aion.ui](pkg/ui) and [aion.audio](pkg/audio).
+
+To move a game to another revision of the engine, write it in the game's `package.blood` and run `blood pkg lock`.
 
 Two short pages hold what no name and no error can tell you: [worlds](docs/World.md) and [shaders](docs/Shaders.md).
 
 ## Work on the engine
 
-[AGENTS.md](AGENTS.md) has the rules. Three commands check them:
-
-```sh
-blood check
-blood lint
-blood run aion.check_tool.main -- . engine
-```
-
-A game takes the engine by Git, and Blood is stricter with a fetched package than with this workspace. So commit, plant a sample and play it:
-
-```sh
-blood run aion.game.plant.main -- marble ~/marble-try
-```
+[AGENTS.md](AGENTS.md) has the rules and the commands that check them.
