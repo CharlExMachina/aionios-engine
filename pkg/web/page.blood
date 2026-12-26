@@ -4,7 +4,7 @@ priv const INDEX_BITS: u32 = 12
 priv const UNUSED: u32 = 0
 priv const LEGIBLE: f64 = 0.8
 priv const WINDOW: f64 = 440.0
-priv const UNREAD: str = "The saved VSync setting could not be read. Changes apply to this session."
+priv const UNREAD: str = "The browser could not open local storage for game settings."
 priv const UNSAVED: str = "VSync changed for this session. The browser could not save it."
 const QUALITY: str = "quality"
 const EDGES: str = "edges"
@@ -12,9 +12,11 @@ const LOUDNESS: str = "loudness"
 const BRIGHT: str = "bright"
 const OFF: str = "off"
 const KEYS: str = "keys"
+const KEPT: str = "kept"
 priv const QUALITY_UNSAVED: str = "Picture quality changed for this session. The browser could not save it."
 priv const BRIGHT_UNSAVED: str = "The bright display changed for this session. The browser could not save it."
 const LOUDNESS_UNSAVED: str = "Loudness changed for this session. The browser could not save it."
+priv const KEPT_UNSAVED: str = "The kept values stay for this session only. The browser could not save them."
 priv const KEYS_UNSAVED: str = "The keys changed for this session. The browser could not save them."
 
 @derive(Copy, Eq)
@@ -88,7 +90,7 @@ struct Outside {
     gpu: Gpu
     output: Output
     storage: Option<aion.wasm.Ref>
-    vsync: aion.present.VSync
+    warning: str
     pads: Pads
     sound: Sound
     step: aion.wasm.Ref
@@ -96,15 +98,15 @@ struct Outside {
     limit: f64
 }
 
-fn Outside.open(app: str, gpu: Gpu, move door: Door, move sounds: Vec<str>) -> Outside needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+fn Outside.open(gpu: Gpu, move door: Door, move sounds: Vec<str>) -> Outside needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
     let dom = Dom.open()?
-    let (storage, vsync) = saved_vsync(app)
+    let storage: Option<aion.wasm.Ref> = try aion.wasm.GLOBAL.get(.localStorage)
     Outside {
         door,
         gpu,
         output: Output.open(dom, gpu)?,
-        storage,
-        vsync,
+        storage: if storage is .Some(store) { .Some(keep(store)) } else { .None },
+        warning: if storage.is_none() { UNREAD } else { "" },
         pads: Pads.open()?,
         sound: Sound.open(dom, move sounds)?,
         step: keep(listen(.Drawn, 0)),
@@ -114,8 +116,9 @@ fn Outside.open(app: str, gpu: Gpu, move door: Door, move sounds: Vec<str>) -> O
     }
 }
 
-fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, quality: Quality, wishes: aion.present.Wishes, edges: Option<aion.present.Edges> = .None) -> Page<P> {
-    let Outside { dom, door, gpu, output, storage, vsync, pads, sound, step, range, limit } = outside
+fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, quality: Quality, wishes: aion.present.Wishes, edges: Option<aion.present.Edges> = .None) -> Page<P> needs { aion.wasm.Browser } {
+    let vsync = outside.vsync(app)
+    let Outside { dom, door, gpu, output, storage, warning, pads, sound, step, range, limit } = outside
     let directory = aion.scene.Player.catalog(player)
     Page {
         player,
@@ -125,7 +128,7 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
         gpu,
         fault: aion.wasm.NOTHING,
         driver: aion.present.Driver.new(vsync),
-        warning: if storage.is_none() { UNREAD } else { "" },
+        warning,
         storage,
         controls: Controls.new(),
         pads,
@@ -187,12 +190,7 @@ fn Page.new<P: ?Discard + aion.scene.Player>(move player: P, app: str, move outs
     }
 }
 
-fn Page.into_player<P: ?Discard>(move p: Page<P>) -> P {
-    let Page { player, .. } = p
-    player
-}
-
-fn Page.choose_scene<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.choose_scene<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let search = aion.wasm.GLOBAL.get(.location)?.get(.search)?
     let wanted = aion.wasm.create(.URLSearchParams, [.Of(search)])?.call(.get, [text("scene")])?
     if wanted.is_none() { return }
@@ -206,40 +204,47 @@ fn Page.choose_scene<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { ai
     p.directory = aion.scene.Player.catalog(p.player)
 }
 
-fn setting_key(app: str) -> str { "aionios.$app.vsync" }
-
-fn saved_vsync(app: str) -> (Option<aion.wasm.Ref>, aion.present.VSync) needs { aion.wasm.Browser } {
+fn Outside.saved(mut o: Outside, app: str, name: str) -> Option<str> needs { aion.wasm.Browser } {
+    let .Some(storage) = o.storage else { return .None }
+    let key = "aionios.$app.$name"
     try {
-        let storage = aion.wasm.GLOBAL.get(.localStorage)?
-        let saved = storage.call(.getItem, [text(setting_key(app))])?
-        let vsync = match if saved.is_none() { "off" } else { saved.text() } {
-            "off" => aion.present.VSync.Off
-            "on" => aion.present.VSync.On
-            _ => return (.None, .Off)
+        let saved = storage.call(.getItem, [text(key)])?
+        if saved.is_none() { return .None }
+        if saved.number(.length)? <= aion.present.SETTING_BYTES.to_f64() {
+            let word = saved.text()
+            if word.len() <= aion.present.SETTING_BYTES { return .Some(word) }
         }
-        (.Some(keep(storage)), vsync)
-    } catch { aion.wasm.Thrown { .. } => (.None, .Off) }
+        o.warning = "$key exceeds ${aion.present.SETTING_BYTES} bytes"
+        .None
+    } catch { aion.wasm.Thrown { .. } => {
+        o.warning = "The browser could not read $key"
+        .None
+    } }
 }
 
-fn Outside.saved(o: Outside, app: str, name: str) -> str needs { aion.wasm.Browser } {
-    let .Some(storage) = o.storage else { return "" }
-    let saved = storage.call(.getItem, [text("aionios.$app.$name")]) catch { aion.wasm.Thrown { .. } => return "" }
-    if saved.is_none() { "" } else { saved.text() }
+fn Outside.vsync(mut o: Outside, app: str) -> aion.present.VSync needs { aion.wasm.Browser } {
+    let .Some(word) = o.saved(app, "vsync") else { return .Off }
+    let .Some(value) = aion.present.VSync.from_word(word) else {
+        o.warning = "aionios.$app.vsync must contain on or off"
+        return .Off
+    }
+    value
 }
 
-fn Page.recall<P: ?Discard>(mut p: Page<P>, loud: str, keys: str) {
+fn Page.recall<P>(mut p: Page<P>, loud: str, keys: str) {
     p.sound.loud = aion.scene.Loudness.from_text(loud)
     p.keymap = aion.scene.Keymap.from_text(keys)
 }
 
-fn Page.keep<P: ?Discard>(mut p: Page<P>, name: str, word: str, unsaved: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.keep<P>(mut p: Page<P>, name: str, word: str, unsaved: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let .Some(storage) = p.storage else { return }
+    if word.len() > aion.present.SETTING_BYTES { return p.warn("aionios.${p.app}.$name is too long to save")? }
     try {
         let _ = storage.call(.setItem, [text("aionios.${p.app}.$name"), text(word)])?
     } catch { aion.wasm.Thrown { .. } => p.warn(unsaved)? }
 }
 
-pub fn Page.prepare<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears, aion.build.Kind } fails { aion.wasm.Thrown } {
+pub fn Page.prepare<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears, aion.build.Kind } fails { aion.wasm.Thrown } {
     p.choose_scene()?
     p.list_scenes()?
     p.attach_label()?
@@ -248,18 +253,18 @@ pub fn Page.prepare<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Dra
     p.compile()?
 }
 
-fn Page.compile<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing } fails { aion.wasm.Thrown } {
+fn Page.compile<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing } fails { aion.wasm.Thrown } {
     if p.waiting > 0 && p.view.width > 0 && p.renderer.desk.works.due.is_empty() { let _ = p.pose(p.renderer.plain())? }
 }
 
-pub fn Page.stop<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+pub fn Page.stop<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.cancel()?
     p.clear()?
 }
 
-fn Page.load<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.load<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     p.unload()?
-    let (strips, thins) = hand_over(p.player, mut p.renderer, mut p.early, p.load, p.quality)?
+    let (strips, thins, notes) = hand_over(p.player, mut p.renderer, mut p.early, p.load, p.quality)?
     for unused in std.mem.take(mut p.early) { expect(unused.bitmap, UNUSED)? }
     let tiled = p.output.gpu.keeps_peak()?
     let early = thins && tiled
@@ -267,16 +272,18 @@ fn Page.load<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, E
     p.waiting = strips.len() + (if early { 1 } else { 0 })
     if thins { p.thinning = if early { .First } else { .Due } }
     p.strips = strips
+    if !notes.is_empty() { p.remark(notes)? }
     p.show_edges()?
     if p.course is .Open && !p.lost { p.course = .Reopening }
     if p.waiting == 0 { p.arrived()? }
 }
 
-fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Early>, load: u32, quality: Quality) -> (Vec<(u64, Strip)>, bool) needs { Drawing } fails { aion.wasm.Thrown } {
-    let (strips, thins): (Vec<(u64, Strip)>, bool) = ([], false)
+fn hand_over<P: aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Early>, load: u32, quality: Quality) -> (Vec<(u64, Strip)>, bool, Vec<str>) needs { Drawing } fails { aion.wasm.Thrown } {
+    let (strips, thins, notes): (Vec<(u64, Strip)>, bool, Vec<str>) = ([], false, [])
     let poured: Vec<(u32, u64)> = []
     let failure: Option<aion.wasm.Thrown> = .None
     aion.scene.Player.assets(player) { assets =>
+        notes = assets.notes.clone()
         thins = assets.meshes.any({ mesh => mesh.thins })
         r.suit(quality.slow())
         if assets.look is .Some(look) {
@@ -295,7 +302,7 @@ fn hand_over<P: ?Discard + aion.scene.Player>(player: P, mut r: Renderer, mut ea
         if at != bytes { fail aion.wasm.thrown("The game poured $at of $bytes bytes into stream $stream") }
     }
     r.seal()?
-    (strips, thins)
+    (strips, thins, notes)
 }
 
 fn send_assets(mut r: Renderer, mut early: Vec<Early>, assets: aion.scene.Assets, load: u32, mut strips: Vec<(u64, Strip)>) needs { Drawing } fails { aion.wasm.Thrown } {
@@ -315,7 +322,7 @@ fn send_assets(mut r: Renderer, mut early: Vec<Early>, assets: aion.scene.Assets
 }
 
 @overflow(wrap)
-fn Page.unload<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.unload<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.load += 1
     p.waiting = 0
     p.settle_forms()
@@ -328,11 +335,11 @@ fn expect(bitmap: aion.wasm.Ref, detail: u32) needs { aion.wasm.Browser } fails 
     aion.wasm.Browser.free(bitmap)
 }
 
-fn Page.awaits<P: ?Discard>(p: Page<P>, detail: u32) -> bool {
+fn Page.awaits<P>(p: Page<P>, detail: u32) -> bool {
     detail >> INDEX_BITS == p.load << INDEX_BITS >> INDEX_BITS && p.waiting > 0
 }
 
-fn Page.image<P: ?Discard + aion.scene.Player>(mut p: Page<P>, bitmap: aion.wasm.Ref, detail: u32, shrunk: bool) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.image<P: aion.scene.Player>(mut p: Page<P>, bitmap: aion.wasm.Ref, detail: u32, shrunk: bool) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     if !p.awaits(detail) {
         let _ = bitmap.call(.close, [])?
         return
@@ -351,12 +358,12 @@ fn Page.image<P: ?Discard + aion.scene.Player>(mut p: Page<P>, bitmap: aion.wasm
     let _ = bitmap.call(.close, [])?
 }
 
-fn Page.arrive<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.arrive<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     p.waiting -= 1
     if p.waiting == 0 { p.arrived()? }
 }
 
-fn Page.arrived<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.arrived<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     if !(p.thinning is .Due) { let _ = aion.wasm.ASIDE.call(.close, [])? }
     if !p.bound { p.bind()? }
     if !p.begun { return p.begin()? }
@@ -370,14 +377,14 @@ fn Page.arrived<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing
     p.redraw()?
 }
 
-fn Page.bind<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.bind<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.bound = true
     p.dom.words(.Title, p.directory.title)?
     attribute(p.dom.at(.Stage), "aria-label", p.directory.title)?
     p.controls.bind(p.dom, p.keymap.shown(aion.scene.Player.controls(p.player)))?
 }
 
-fn Page.begin<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.begin<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     p.attend()?
     p.configure()?
     p.dom.at(.Vsync).set(.disabled, flag(false))?
@@ -394,26 +401,26 @@ fn Page.begin<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, 
     p.dom.at(.Info).set(.disabled, flag(false))?
 }
 
-fn Page.send<P: ?Discard + aion.scene.Player>(mut p: Page<P>, move command: aion.scene.Command) -> aion.scene.Status needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.send<P: aion.scene.Player>(mut p: Page<P>, move command: aion.scene.Command) -> aion.scene.Status needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     aion.scene.Player.update(mut p.player, move command) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) }
 }
 
-fn Page.is_live<P: ?Discard>(p: Page<P>) -> bool { p.state.phase is .Live }
+fn Page.is_live<P>(p: Page<P>) -> bool { p.state.phase is .Live }
 
-fn Page.has_ended<P: ?Discard>(p: Page<P>) -> bool { p.state.phase is .InspectOnly }
+fn Page.has_ended<P>(p: Page<P>) -> bool { p.state.phase is .InspectOnly }
 
-fn Page.clear<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.clear<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.controls.clear()?
     p.pads.reset()
     p.missed.clear()
 }
 
-fn Page.update<P: ?Discard + aion.scene.Player>(mut p: Page<P>, move next: aion.scene.Status) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.update<P: aion.scene.Player>(mut p: Page<P>, move next: aion.scene.Status) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     if next.epoch != p.state.epoch || next.paused != p.state.paused { p.clear()? }
     p.follow(move next)?
 }
 
-fn Page.follow<P: ?Discard + aion.scene.Player>(mut p: Page<P>, move next: aion.scene.Status) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.follow<P: aion.scene.Player>(mut p: Page<P>, move next: aion.scene.Status) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     let moved = next.epoch != p.state.epoch
     if moved { p.full = true }
     if next.changed { p.driver.request_redraw() }
@@ -425,18 +432,19 @@ fn Page.follow<P: ?Discard + aion.scene.Player>(mut p: Page<P>, move next: aion.
     }
     for wish in p.state.wishes.clone() { p.grant(wish)? }
     if p.state.keys.take() is .Some(keys) { p.take_keys(keys)? }
+    if aion.scene.Player.unsaved(mut p.player) is .Some(kept) { p.keep(KEPT, kept, KEPT_UNSAVED)? }
     if p.state.copied.take() is .Some(words) { p.copy_out(words)? }
     p.report()?
 }
 
-fn Page.take_keys<P: ?Discard + aion.scene.Player>(mut p: Page<P>, keys: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.take_keys<P: aion.scene.Player>(mut p: Page<P>, keys: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.keymap = aion.scene.Keymap.from_text(keys)
     p.clear()?
     p.bind()?
     p.keep(KEYS, keys, KEYS_UNSAVED)?
 }
 
-fn Page.catalog<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.catalog<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     let next = aion.scene.Player.catalog(p.player)
     p.dom.at(.Scene).set(.value, text(next.active))?
     let same = next.bank == p.directory.bank
@@ -447,7 +455,7 @@ fn Page.catalog<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing
     p.look(.None)?
 }
 
-fn Page.report<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.report<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let paused = p.state.paused
     if p.paused != .Some(paused) {
         p.paused = .Some(paused)
@@ -464,7 +472,7 @@ fn Page.report<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { 
     p.put_cover(next)?
 }
 
-fn Page.put_cover<P: ?Discard>(mut p: Page<P>, cover: Cover) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.put_cover<P>(mut p: Page<P>, cover: Cover) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     if p.cover == cover { return }
     p.cover = cover
     p.dom.words(.Message, match cover {
@@ -480,23 +488,23 @@ fn Page.put_cover<P: ?Discard>(mut p: Page<P>, cover: Cover) needs { aion.wasm.B
     p.dom.hide(.Resume, !(cover is .Reduced | .Ready))?
 }
 
-fn Page.schedule<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.schedule<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     if p.ticket.is_some() || !p.visible || p.lost || p.has_ended() { return }
     p.ticket = .Some(aion.wasm.Browser.number(aion.wasm.GLOBAL.call(.requestAnimationFrame, [.Of(p.step)])?))
 }
 
-fn Page.cancel<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.cancel<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.awaiting = .None
     if p.ticket.take() is .Some(id) { let _ = aion.wasm.GLOBAL.call(.cancelAnimationFrame, [.Num(id)])? }
 }
 
-fn Page.redraw<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.redraw<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.awaiting = .None
     p.driver.request_redraw()
     p.schedule()?
 }
 
-fn Page.look<P: ?Discard + aion.scene.Player>(mut p: Page<P>, at: Option<u64>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.look<P: aion.scene.Player>(mut p: Page<P>, at: Option<u64>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     if !p.begun { return }
     let show = p.waiting == 0 && p.focused && p.intersecting && p.view.width > 0 && p.view.height > 0
         && !p.dom.document.flag(.hidden)? && !p.dom.at(.Details).flag(.open)?
@@ -514,7 +522,7 @@ fn Page.look<P: ?Discard + aion.scene.Player>(mut p: Page<P>, at: Option<u64>) n
     if p.course != .Opening || !p.is_live() { p.update(p.send(.Suspend { now, time_us: at ?? now })?)? }
 }
 
-fn Page.resize<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.resize<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     let stage = p.dom.at(.Stage)
     let (width, height) = (stage.number(.clientWidth)?, stage.number(.clientHeight)?)
     p.view = fitted(width, height, aion.wasm.GLOBAL.number(.devicePixelRatio)?, p.quality.pixels(p.reduced), p.limit)
@@ -536,7 +544,7 @@ pub fn fitted(width: f64, height: f64, density: f64, pixels: f64, limit: f64) ->
     }
 }
 
-fn Page.select_output<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.select_output<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     if !p.renderer.is_open() || p.waiting > 0 { return }
     let (high, is_wanted) = (p.range.flag(.matches)?, p.wishes.want(.HdrOutput) != .Off)
     p.offers_bright = high && is_wanted && !p.reduced
@@ -546,7 +554,7 @@ fn Page.select_output<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } f
     if p.output.wants_redraw() && p.begun { p.redraw()? }
 }
 
-fn Page.configure<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.configure<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.driver.apply(aion.present.Plan.resolve(p.driver.status().requested, .Browser), .None)
     let game = p.dom.at(.Game).get(.dataset)?
     game.set(.vsync, text(p.vsync_word()))?
@@ -557,7 +565,7 @@ fn Page.configure<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails
     p.show_setting()?
 }
 
-fn Page.consult<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.consult<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let made = p.driver.applied() + p.output.answers() + p.quality.changes + p.renderer.choices
     if made == p.heard { return }
     let .Some(shown) = p.output.answer() else { return }
@@ -585,9 +593,9 @@ fn delivery(active: aion.present.Applied) -> str {
     "$first${path[1..]} ${active.delivery.name()}"
 }
 
-fn Page.vsync_word<P: ?Discard>(p: Page<P>) -> str { if p.driver.status().requested.enabled() { "on" } else { "off" } }
+fn Page.vsync_word<P>(p: Page<P>) -> str { if p.driver.status().requested.enabled() { "on" } else { "off" } }
 
-fn Page.show_setting<P: ?Discard>(p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.show_setting<P>(p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let .Some(active) = p.driver.status().active else { return }
     let on = p.driver.status().requested.enabled()
     let label = if on { "On" } else { "Off" }
@@ -606,28 +614,28 @@ fn Page.show_setting<P: ?Discard>(p: Page<P>) needs { aion.wasm.Browser } fails 
     p.warn(p.warning)?
 }
 
-fn Page.warn<P: ?Discard>(p: Page<P>, warning: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.warn<P>(p: Page<P>, warning: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.dom.words(.Warning, warning)?
     p.dom.hide(.Warning, warning == "")?
 }
 
-fn Page.remark<P: ?Discard>(mut p: Page<P>, move notes: Vec<str>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
-    p.notes.append_move(notes)
+fn Page.remark<P>(mut p: Page<P>, move notes: Vec<str>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for note in move notes { if !p.notes.contains(note) { p.notes.push(note) } }
     p.dom.words(.Remark, std.text.join(p.notes, ". "))?
     p.dom.hide(.Remark, p.notes.is_empty())?
 }
 
-fn Page.toggle_hdr<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.toggle_hdr<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let setting = p.dom.at(.Hdr)
     setting.set(.checked, flag(!setting.flag(.checked)?))?
     p.select_output()?
 }
 
-fn Page.toggle<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.toggle<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.driver.set_vsync(p.driver.status().requested.toggled())
     if p.storage is .Some(storage) {
         p.warning = try {
-            let _ = storage.call(.setItem, [text(setting_key(p.app)), text(p.vsync_word())])?
+            let _ = storage.call(.setItem, [text("aionios.${p.app}.vsync"), text(p.vsync_word())])?
             ""
         } catch { aion.wasm.Thrown { .. } => UNSAVED }
     }
@@ -635,17 +643,17 @@ fn Page.toggle<P: ?Discard>(mut p: Page<P>) needs { aion.wasm.Browser } fails { 
     p.redraw()?
 }
 
-fn Page.show_quality<P: ?Discard>(p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.show_quality<P>(p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.dom.at(.Quality).set(.value, text(p.quality.word()))?
     p.dom.words(.Effects, p.quality.line())?
     for id in [aion.web.page.Id.Grades, .Effects] { p.dom.hide(id, !p.quality.offered)? }
 }
 
-fn Page.grade<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.grade<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     p.set_quality(aion.scene.Tier.from_name(p.dom.at(.Quality).get(.value)?.text()))?
 }
 
-fn Page.set_quality<P: ?Discard + aion.scene.Player>(mut p: Page<P>, chosen: Option<aion.scene.Tier>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.set_quality<P: aion.scene.Player>(mut p: Page<P>, chosen: Option<aion.scene.Tier>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     let before = p.quality.tier()
     p.quality.chosen = chosen
     p.quality.changes += 1
@@ -654,7 +662,7 @@ fn Page.set_quality<P: ?Discard + aion.scene.Player>(mut p: Page<P>, chosen: Opt
     if p.quality.tier() != before && !p.lost { p.renew()? }
 }
 
-fn Page.renew<P: ?Discard + aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
+fn Page.renew<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     p.full = true
     p.load()?
     p.compile()?
