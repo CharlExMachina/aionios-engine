@@ -27,6 +27,10 @@ pub const GUIDE_3: u64 = 12
 pub const GUIDE_4: u64 = 13
 pub const GUIDE_5: u64 = 14
 pub const GUIDE_6: u64 = 15
+pub const ASKED: u64 = 4
+pub const PICKED: u64 = 4
+pub const TRACED: u64 = 1
+pub const GROUP: [u32; 2] = [16, 16]
 pub const STUFFS: u64 = 6
 pub const ROWS: u32 = 17
 pub const MAPPED: f32 = 1.0
@@ -41,14 +45,14 @@ priv const SPARSE: f32 = 2.0
 priv const FLAT: f32 = 0.002
 priv const UNEVEN: f32 = 32.0
 priv const GATHERED: f32 = 64.0
-priv const RAYS: u32 = 3
 priv const SATIN: f32 = 0.3
 priv const SHARP: f32 = 1.0
-priv const ROUGHER: f32 = 0.15
+pub const ROUGHER: f32 = 0.15
 priv const EVENLY: f32 = 4.0
 priv const ROUND: f32 = 0.02
 priv const MOST_OVER: f32 = 4.0
-pub const PACK: u32 = 16
+priv const TILE: u32 = 16
+priv const OWN: f32 = 2.0
 priv const EVEN: f32 = 0.3
 priv const BRIGHTEST: f32 = 64.0
 priv const AROUND: [simd<f32, 4>; 12] = [
@@ -316,15 +320,6 @@ fn chosen(quad: simd<u32, 4>, gloss: shade.Texture) -> simd<u32, 4> {
 
 fn within(block: simd<u32, 4>, k: u32) -> simd<u32, 4> { shade.uvec2(block.lane(0) * 2 + (k & 1), block.lane(1) * 2 + (k >> 1)) }
 
-fn packed(thread: simd<u32, 4>, size: simd<f32, 2>) -> simd<u32, 4> {
-    let from = shade.uvec2(thread.lane(0) & 65520, thread.lane(1) & 65520)
-    if (from.lane(0) + PACK).to_f32() * 2.0 > size.lane(0) || (from.lane(1) + PACK).to_f32() * 2.0 > size.lane(1) { return shade.uvec2(thread.lane(0), thread.lane(1)) }
-    let n = (thread.lane(1) & 15) * PACK + (thread.lane(0) & 15)
-    let k = if n < 64 { 0 } else { 1 + (n - 64) % 3 }
-    let block = if n < 64 { n } else { (n - 64) / 3 }
-    shade.uvec2(from.lane(0) + (block & 7) * 2 + (k & 1), from.lane(1) + (block >> 3) * 2 + (k >> 1))
-}
-
 fn asked_for(quad: simd<u32, 4>, guides: shade.Texture) -> simd<u32, 4> {
     if guides.read(quad).lane(2) > 0.0 { return quad }
     let block = shade.uvec2(quad.lane(0) >> 1, quad.lane(1) >> 1)
@@ -342,23 +337,26 @@ fn is_curved(own: simd<f32, 4>) -> bool { own.lane(2) < 0.0 && own.lane(2) > -SA
 
 fn is_rough(own: simd<f32, 4>) -> bool { own.lane(3) > 0.0 && softness(own) >= ROUGHER }
 
-fn leader(block: simd<u32, 4>, gloss: shade.Texture) -> u32 {
-    let led: u32 = 4
+fn askers(block: simd<u32, 4>, gloss: shade.Texture) -> u32 {
+    let rough: u32 = 0
+    let smooth: u32 = 0
+    let is_even = true
+    let is_textured = true
     let first = shade.splat3(0.0)
     for k in 0u32..4 {
         let own = gloss.read(chosen(within(block, k), gloss))
         if is_rough(own) {
             let normal = aion.world.light.unfolded_way(shade.xy(own))
-            if led == 4 {
-                led = k
-                first = normal
-            }
+            if rough == 0 { first = normal }
+            rough |= 1 << k
             let off = normal - first
             let a = softness(own) * softness(own)
-            if is_curved(own) || shade.dot(off, off) > (if is_bumpy(own) { EVENLY } else { ROUND }) * a * a { return 4 }
-        }
+            is_textured = is_textured && is_bumpy(own)
+            if is_curved(own) || shade.dot(off, off) > (if is_bumpy(own) { EVENLY } else { ROUND }) * a * a { is_even = false }
+        } else if own.lane(3) > 0.0 { smooth |= 1 << k }
     }
-    led
+    if is_even { rough &= 0 - rough } else if is_textured && rough == 15 { rough = 9 }
+    smooth | rough
 }
 
 fn middle_of(pixel: simd<u32, 4>) -> simd<f32, 2> { shade.vec2(pixel.lane(0).to_f32() + 0.5, pixel.lane(1).to_f32() + 0.5) }
@@ -372,9 +370,83 @@ fn bent(pixel: simd<u32, 4>, normal: simd<f32, 4>, gloss: shade.Texture) -> f32 
     shade.dot(aside, aside).max(shade.dot(along, along)).sqrt().min(0.2)
 }
 
+fn ones(masks: simd<u32, 4>) -> simd<u32, 4> {
+    let pairs = masks - ((masks >> 1) & 1431655765)
+    let fours = (pairs & 858993459) + ((pairs >> 2) & 858993459)
+    (((fours + (fours >> 4)) & 252645135) * 16843009) >> 24
+}
+
+fn mark_of(pixel: simd<u32, 4>) -> simd<u32, 4> {
+    let bit: u32 = 1 << (pixel.lane(0) & 7) + (pixel.lane(1) & 3) * 8
+    let lane = (pixel.lane(0) >> 3 & 1) + (pixel.lane(1) >> 2 & 1) * 2
+    shade.uvec4(if lane == 0 { bit } else { 0 }, if lane == 1 { bit } else { 0 }, if lane == 2 { bit } else { 0 }, if lane == 3 { bit } else { 0 })
+}
+
+fn is_marked(pixel: simd<u32, 4>, asked: shade.Numbers) -> bool {
+    let both = asked.read(shade.uvec2(pixel.lane(0) >> 4, pixel.lane(1) >> 3)) & mark_of(pixel)
+    (both.lane(0) | both.lane(1) | both.lane(2) | both.lane(3)) != 0
+}
+
+fn placed(part: simd<u32, 4>, lane: u32, mask: u32, n: u32) -> simd<u32, 4> {
+    let left = mask
+    for _ in 0..n { left &= left - 1 }
+    let bit = left.trailing_zeros()
+    shade.uvec4(part.lane(0) * 16 + (lane & 1) * 8 + (bit & 7), part.lane(1) * 8 + (lane >> 1) * 4 + (bit >> 3), 0, 1)
+}
+
+fn seat(thread: simd<u32, 4>, size: simd<f32, 2>) -> simd<u32, 4> {
+    let tile = shade.uvec2(thread.lane(0) / TILE, thread.lane(1) / TILE)
+    let wide = ((size.lane(0) + 1.0) * 0.5).to_u32() - tile.lane(0) * TILE
+    let high = ((size.lane(1) + 1.0) * 0.5).to_u32() - tile.lane(1) * TILE
+    let row = if wide < TILE { wide } else { TILE }
+    shade.uvec4(tile.lane(0), tile.lane(1), thread.lane(1) % TILE * row + thread.lane(0) % TILE, row * if high < TILE { high } else { TILE })
+}
+
+fn asking(tile: simd<u32, 4>, nth: u32, asked: shade.Numbers) -> simd<u32, 4> {
+    let n = nth
+    for i in 0u32..8 {
+        let part = shade.uvec2(tile.lane(0) * 2 + (i & 1), tile.lane(1) * 4 + (i >> 1))
+        let masks = asked.read(part)
+        let counts = ones(masks)
+        if n < counts.lane(0) { return placed(part, 0, masks.lane(0), n) }
+        n -= counts.lane(0)
+        if n < counts.lane(1) { return placed(part, 1, masks.lane(1), n) }
+        n -= counts.lane(1)
+        if n < counts.lane(2) { return placed(part, 2, masks.lane(2), n) }
+        n -= counts.lane(2)
+        if n < counts.lane(3) { return placed(part, 3, masks.lane(3), n) }
+        n -= counts.lane(3)
+    }
+    shade.uvec4(0, 0, 0, 0)
+}
+
+pub fn pick_kernel(gloss: shade.Texture, mut picked: shade.NumberCanvas, thread: simd<u32, 4>) {
+    let masks = shade.uvec4(0, 0, 0, 0)
+    for i in 0u32..8 {
+        let block = shade.uvec2(thread.lane(0) * 4 + (i & 3), thread.lane(1) * 2 + (i >> 2))
+        let asks = if (block.lane(0) * 4).to_f32() < gloss.size().lane(0) && (block.lane(1) * 4).to_f32() < gloss.size().lane(1) { askers(block, gloss) } else { 0 }
+        for k in 0u32..4 {
+            if (asks >> k & 1) != 0 {
+                let pixel = chosen(within(block, k), gloss)
+                let own = gloss.read(pixel)
+                masks = masks | mark_of(pixel)
+                if is_curved(own) {
+                    let from: u32 = if softness(own) < ROUGHER { 2 } else { 3 }
+                    for j in from..4 {
+                        let other = within(within(block, k), j)
+                        if (gloss.read(other).lane(3) / own.lane(3) - 1.0).abs() < 0.05 { masks = masks | mark_of(other) }
+                    }
+                }
+            }
+        }
+    }
+    picked.write(shade.uvec2(thread.lane(0), thread.lane(1)), masks)
+}
+
 pub fn scout_kernel(
     world: aion.rays.ask.World,
     gloss: shade.Texture,
+    asked: shade.Numbers,
     grounds: Grounds,
     soft: shade.Sampler,
     nearer: shade.Sampler,
@@ -382,56 +454,38 @@ pub fn scout_kernel(
     air: aion.world.light.Air,
     dress: aion.world.dress.Dress,
     lit: aion.world.grove.Grove,
-    mut half_light: shade.Canvas,
-    mut half_guide: shade.Canvas,
+    mut mirror: shade.Canvas,
     thread: simd<u32, 4>,
 ) {
-    let quad = packed(thread, gloss.size())
-    let pixel = chosen(quad, gloss)
-    let own = gloss.read(pixel)
-    let asks = own.lane(3) > 0.0
-    let writes = true
-    let is_first = ((quad.lane(0) | quad.lane(1)) & 1) == 0
-    if (is_first && !asks) || (!is_first && is_rough(own)) {
-        let block = shade.uvec2(quad.lane(0) >> 1, quad.lane(1) >> 1)
-        let led = leader(block, gloss)
-        if is_first && led < 4 {
-            half_light.write(quad, shade.vec4(0.0, 0.0, 0.0, 0.0))
-            half_guide.write(quad, shade.vec4(0.0, 0.0, 0.0, 0.0))
-            quad = within(block, led)
-            pixel = chosen(quad, gloss)
-            own = gloss.read(pixel)
-            asks = true
-        }
-        if !is_first && led < 4 {
-            let is_led = led == (quad.lane(0) & 1) + (quad.lane(1) & 1) * 2
-            asks = is_led && gloss.read(chosen(within(block, 0), gloss)).lane(3) > 0.0
-            writes = asks || !is_led
-        }
+    let seat = seat(thread, gloss.size())
+    let n = seat.lane(2)
+    let found = asking(seat, n, asked)
+    while found.lane(3) > 0 {
+        let pixel = shade.uvec2(found.lane(0), found.lane(1))
+        let one = mirrored(gloss.read(pixel), middle_of(pixel), world, grounds, soft, nearer, stuffs, air, dress, lit)
+        mirror.write(pixel, shade.with_w(shade.xyz(tamed(one)), one.lane(3)))
+        n += seat.lane(3)
+        found = asking(seat, n, asked)
     }
+}
+
+pub fn meet_kernel(gloss: shade.Texture, traced: shade.Texture, asked: shade.Numbers, mut half_light: shade.Canvas, mut half_guide: shade.Canvas, thread: simd<u32, 4>) {
+    let quad = shade.uvec2(thread.lane(0), thread.lane(1))
     let light = shade.vec4(0.0, 0.0, 0.0, 0.0)
     let guide = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    if asks {
-        let here = pixel
-        let there = own
-        let k: u32 = if is_curved(own) { RAYS } else { 1 }
-        while k > 0 {
-            k -= 1
-            let one = mirrored(there, middle_of(here), world, grounds, soft, nearer, stuffs, air, dress, lit)
-            if light.lane(3) == 0.0 { guide = shade.vec4(own.lane(0), own.lane(1), one.lane(3), own.lane(3)) }
-            light = light + tamed(one)
-            if k > 0 {
-                here = within(quad, k + 1)
-                there = gloss.read(here)
-                if (there.lane(3) / own.lane(3) - 1.0).abs() >= 0.05 { k = 0 }
+    for k in 0u32..4 {
+        let pixel = within(quad, k)
+        if is_marked(pixel, asked) {
+            let one = traced.read(pixel)
+            if light.lane(3) == 0.0 {
+                let own = gloss.read(pixel)
+                guide = shade.vec4(own.lane(0), own.lane(1), one.lane(3), own.lane(3))
             }
+            light = light + shade.with_w(shade.xyz(one), 1.0)
         }
-        light = light / light.lane(3)
     }
-    if writes {
-        half_light.write(quad, light)
-        half_guide.write(quad, guide)
-    }
+    half_light.write(quad, light / light.lane(3).max(1.0))
+    half_guide.write(quad, guide)
 }
 
 pub fn shrink_kernel(light: shade.Texture, guide: shade.Texture, soft: shade.Sampler, mut half_light: shade.Canvas, mut half_guide: shade.Canvas, thread: simd<u32, 4>) {
@@ -646,50 +700,49 @@ fn joined(pixel: simd<u32, 4>, own: simd<f32, 4>, gloss: shade.Texture, halves: 
     Joined { light: wide / wide.lane(3).max(0.000001), least }
 }
 
-pub fn join_kernel(gloss: shade.Texture, halves: Halves, soft: shade.Sampler, mut mirror: shade.Canvas, thread: simd<u32, 4>) {
+fn needs_own(pixel: simd<u32, 4>, own: simd<f32, 4>, least: f32, gloss: shade.Texture, halves: Halves, small: f32) -> bool {
+    if own.lane(3) <= 0.0 || softness(own) >= ROUGHER { return false }
+    if is_curved(own) && halves.blurred.read(shade.uvec2(pixel.lane(0) >> 1, pixel.lane(1) >> 1)).lane(3) >= GATHERED { return false }
+    least > 1.0 || reach(least, 2.0 * softness(own) * softness(own), small, bent(pixel, aion.world.light.unfolded_way(shade.xy(own)), gloss)) < SPARSE
+}
+
+fn blended(sharp: simd<f32, 4>, all: Joined, pixel: simd<u32, 4>, own: simd<f32, 4>, gloss: shade.Texture, small: f32) -> simd<f32, 4> {
+    let bend = bent(pixel, aion.world.light.unfolded_way(shade.xy(own)), gloss)
+    let much = if all.least <= 1.0 { shade.smoothstep(SHARP, SPARSE, reach(sharp.lane(3), 2.0 * softness(own) * softness(own), small, bend)) } else { 0.0 }
+    shade.with_w(shade.mix(shade.xyz(sharp), shade.xyz(all.light), much), 1.0)
+}
+
+pub fn join_kernel(gloss: shade.Texture, halves: Halves, soft: shade.Sampler, air: aion.world.light.Air, mut mirror: shade.Canvas, thread: simd<u32, 4>) {
+    let half = shade.uvec2(thread.lane(0), thread.lane(1))
+    let small = air.ground.lane(3)
     for k in 0u32..4 {
-        let pixel = within(shade.uvec2(thread.lane(0), thread.lane(1)), k)
+        let pixel = within(half, k)
         let light = evened(pixel, halves, soft)
-        light = if is_plain(light) { light / light.lane(3).max(0.000001) } else { joined(pixel, gloss.read(pixel), gloss, halves).light }
+        if is_plain(light) { light = light / light.lane(3).max(0.000001) } else {
+            let own = gloss.read(pixel)
+            let all = joined(pixel, own, gloss, halves)
+            light = all.light
+            if needs_own(pixel, own, all.least, gloss, halves, small) {
+                light = if k == 0 { blended(shade.with_w(shade.xyz(halves.first_light.read(half)), halves.first_guide.read(half).lane(2)), all, pixel, own, gloss, small) } else { shade.with_w(shade.xyz(light), OWN) }
+            }
+        }
         mirror.write(pixel, light)
     }
 }
 
-fn sharpened(
-    pixel: simd<u32, 4>,
-    world: aion.rays.ask.World,
-    gloss: shade.Texture,
-    halves: Halves,
-    grounds: Grounds,
-    soft: shade.Sampler,
-    nearer: shade.Sampler,
-    stuffs: [simd<f32, 4>],
-    air: aion.world.light.Air,
-    dress: aion.world.dress.Dress,
-    lit: aion.world.grove.Grove,
-) -> simd<f32, 4> {
-    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    let own = gloss.read(pixel)
-    if own.lane(3) <= 0.0 || softness(own) >= ROUGHER || is_plain(evened(pixel, halves, soft)) { return none }
-    let cone = 2.0 * softness(own) * softness(own)
-    let small = air.ground.lane(3)
-    let half = shade.uvec2(pixel.lane(0) >> 1, pixel.lane(1) >> 1)
-    if is_curved(own) && halves.blurred.read(half).lane(3) >= GATHERED { return none }
-    let all = joined(pixel, own, gloss, halves)
-    let bend = bent(pixel, aion.world.light.unfolded_way(shade.xy(own)), gloss)
-    if all.least <= 1.0 && reach(all.least, cone, small, bend) >= SPARSE { return none }
-    let sharp = if ((pixel.lane(0) | pixel.lane(1)) & 1) == 0 {
-        shade.with_w(shade.xyz(halves.first_light.read(half)), halves.first_guide.read(half).lane(2))
-    } else {
-        mirrored(own, middle_of(pixel), world, grounds, soft, nearer, stuffs, air, dress, lit)
+pub fn list_kernel(traced: shade.Texture, mut picked: shade.NumberCanvas, thread: simd<u32, 4>) {
+    let masks = shade.uvec4(0, 0, 0, 0)
+    for i in 0u32..128 {
+        let pixel = shade.uvec2(thread.lane(0) * 16 + (i & 15), thread.lane(1) * 8 + (i >> 4))
+        if traced.read(pixel).lane(3) >= OWN { masks = masks | mark_of(pixel) }
     }
-    let much = if all.least <= 1.0 { shade.smoothstep(SHARP, SPARSE, reach(sharp.lane(3), cone, small, bend)) } else { 0.0 }
-    shade.with_w(shade.mix(shade.xyz(sharp), shade.xyz(all.light), much), 1.0)
+    picked.write(shade.uvec2(thread.lane(0), thread.lane(1)), masks)
 }
 
 pub fn sharp_kernel(
     world: aion.rays.ask.World,
     gloss: shade.Texture,
+    asked: shade.Numbers,
     halves: Halves,
     grounds: Grounds,
     soft: shade.Sampler,
@@ -701,9 +754,15 @@ pub fn sharp_kernel(
     mut mirror: shade.Canvas,
     thread: simd<u32, 4>,
 ) {
-    for k in 0u32..4 {
-        let pixel = within(shade.uvec2(thread.lane(0), thread.lane(1)), k)
-        let light = sharpened(pixel, world, gloss, halves, grounds, soft, nearer, stuffs, air, dress, lit)
-        if light.lane(3) > 0.0 { mirror.write(pixel, light) }
+    let seat = seat(thread, gloss.size())
+    let n = seat.lane(2)
+    let found = asking(seat, n, asked)
+    while found.lane(3) > 0 {
+        let pixel = shade.uvec2(found.lane(0), found.lane(1))
+        let own = gloss.read(pixel)
+        let sharp = mirrored(own, middle_of(pixel), world, grounds, soft, nearer, stuffs, air, dress, lit)
+        mirror.write(pixel, blended(sharp, joined(pixel, own, gloss, halves), pixel, own, gloss, air.ground.lane(3)))
+        n += seat.lane(3)
+        found = asking(seat, n, asked)
     }
 }
