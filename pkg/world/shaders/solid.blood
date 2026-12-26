@@ -1,8 +1,9 @@
 namespace aion.world.solid
 
 priv const STEPS: u32 = 6
-priv const MOST: f32 = 16.0
+priv const TAPS: u32 = 8
 priv const SPREADS: f32 = 0.025
+priv const WIDE: f32 = 0.7
 
 fn spot(q: simd<f32, 4>) -> simd<f32, 2> { shade.xy(q) / q.lane(3).max(0.0001) * shade.vec2(0.5, -0.5) + 0.5 }
 
@@ -82,7 +83,8 @@ fn course(p: aion.world.light.Skin, c: Curve, bend: f32, thickness: f32) -> Cour
     let t = d / bend + m * (facing / bend - (1.0 - (1.0 - facing * facing) / (bend * bend)).sqrt())
     let inner = (-shade.dot(t, n)).max(0.001)
     let aside = t + n * inner
-    let around = c.turned(aside)
+    let bent = c.turned(aside)
+    let around = bent * (2.0 * shade.dot(aside, aside).sqrt() / (thickness * shade.dot(bent, bent).sqrt()).max(0.000001)).min(1.0)
     let way = chord(thickness, shade.dot(around, aside) / shade.dot(aside, aside).max(0.000001), inner)
     let lean = around * way.lean
     lean = lean * (0.98 / shade.dot(lean, lean).sqrt().max(0.98))
@@ -92,19 +94,31 @@ fn course(p: aion.world.light.Skin, c: Curve, bend: f32, thickness: f32) -> Cour
     Course { into: shade.with_w(t, 0.0), out: shade.with_w(out, 0.0), long: way.long }
 }
 
+fn spread_out(at: simd<f32, 2>, front: f32, wide: f32, room: aion.world.light.Room) -> simd<f32, 4> {
+    let size = room.backdrop.size()
+    let level = (wide * 0.5 / 0.45).max(1.0).log2()
+    let all = shade.with_w(shade.xyz(room.backdrop.sample_level(room.soft, at, 0.0)) * 0.001, 0.001)
+    for i in 0u32..TAPS {
+        let turn = i.to_f32() * 2.399963
+        let far = wide * (-1.386294 * (1.0 - (i.to_f32() + 0.5) / TAPS.to_f32()).log2()).sqrt()
+        let tap = room.backdrop.sample_level(room.soft, at + shade.vec2(turn.cos(), turn.sin()) * far / size, level)
+        if tap.lane(3) <= front { all = all + shade.with_w(shade.xyz(tap), 1.0) }
+    }
+    shade.xyz(all) / all.lane(3)
+}
+
 fn seen(p: aion.world.light.Skin, way: Course, bend: f32, rough: f32, room: aion.world.light.Room) -> simd<f32, 4> {
     let out = shade.xyz(way.out)
     let q = room.air.clip.apply(shade.with_w(shade.xyz(p.world) + shade.xyz(way.into) * way.long, 1.0))
-    let land = landed(q, room.air.clip.apply(shade.with_w(out, 0.0)), p.position.lane(2), room)
-    let level: f32 = 0.0
+    let front = p.position.lane(2)
+    let land = landed(q, room.air.clip.apply(shade.with_w(out, 0.0)), front, room)
+    if land.share < 1.0 { return aion.world.light.mirrored_sky(room.air, out, shade.xyz(p.normal), rough) * room.air.eye.lane(3) }
     if rough > 0.0 {
         let clip = room.air.clip
         let tall = shade.vec3(clip.x.lane(1), clip.y.lane(1), clip.z.lane(1))
-        let wide = (bend - 1.0) * 1.414 * rough * rough * shade.dot(tall, tall).sqrt() * 0.5 * room.backdrop.size().lane(1) * land.far
-        level = (wide / 0.45).max(1.0).log2()
+        return spread_out(land.uv, front, (bend - 1.0) * WIDE * rough * rough * shade.dot(tall, tall).sqrt() * 0.5 * room.backdrop.size().lane(1) * land.far, room)
     }
-    if land.share < 1.0 { return aion.world.light.mirrored_sky(room.air, out, shade.xyz(p.normal), rough) * room.air.eye.lane(3) }
-    shade.xyz(room.backdrop.sample_level(room.soft, land.uv, level))
+    shade.xyz(room.backdrop.sample_level(room.soft, land.uv, 0.0))
 }
 
 @derive(Copy)
@@ -129,35 +143,15 @@ fn body(v: aion.world.light.Seen, metal: f32, room: aion.world.light.Room) -> Bo
     Body { bend: ways.lane(0), wide: ways.lane(1), share, thickness, dyes: shade.with_w(shade.xyz(thick), 0.0) }
 }
 
-fn lens(v: aion.world.light.Seen, p: aion.world.light.Skin, s: aion.world.light.Surface, own: Body, light: simd<f32, 4>, nearest: bool, room: aion.world.light.Room) -> aion.world.glass.Pane {
-    let c = curve(p)
-    let way = course(p, c, own.bend, own.thickness)
-    let path = shade.xyz(own.dyes) * -way.long
+fn left_over(p: aion.world.light.Skin, s: aion.world.light.Surface, own: Body, long: f32, room: aion.world.light.Room) -> simd<f32, 4> {
+    let path = shade.xyz(own.dyes) * -long
     let inside = shade.xyz(p.color) * shade.vec3(path.lane(0).exp(), path.lane(1).exp(), path.lane(2).exp())
     let mist = aion.world.light.hazed(p, shade.splat3(0.0), room)
-    let kept = shade.xyz(aion.world.glass.kept(inside, aion.world.light.bright(shade.xyz(s.once) + shade.xyz(s.more)))) * (own.share * s.layers.under * (1.0 - mist.lane(3)))
-    let all = light
-    let still = shade.splat3(1.0)
-    if nearest {
-        let rough = p.made.lane(1)
-        let through = seen(p, way, own.bend, rough, room)
-        if own.wide > 0.0 {
-            let wide = (own.bend - 1.0) * SPREADS * own.wide
-            let less = (own.bend - wide).max(1.0)
-            let more = own.bend + wide
-            let red = seen(p, course(p, c, less, own.thickness), less, rough, room)
-            let blue = seen(p, course(p, c, more, own.thickness), more, rough, room)
-            through = shade.vec3(red.lane(0), through.lane(1), blue.lane(2))
-        }
-        let here = shade.xyz(room.backdrop.read(shade.to_uvec2(shade.xy(v.position))))
-        still = (through / here.max(shade.splat3(0.0001))).min(shade.splat3(MOST))
-        all = all + (through - here * still) * kept
-    }
-    if room.backdrop.read(shade.to_uvec2(shade.xy(v.position))).lane(3) > v.position.lane(2) {
-        return aion.world.glass.Pane { light: shade.vec4(0.0, 0.0, 0.0, 0.0), kept: shade.vec4(1.0, 1.0, 1.0, 1.0) }
-    }
-    aion.world.glass.Pane { light: shade.with_w(all, 1.0), kept: shade.with_w(still * kept, 0.0) }
+    inside * ((1.0 - aion.world.light.bright(shade.xyz(s.once) + shade.xyz(s.more))) * own.share * s.layers.under * (1.0 - mist.lane(3)))
 }
+
+@derive(Copy)
+struct Ready { pub p: aion.world.light.Skin, pub s: aion.world.light.Surface, pub own: Body, pub light: simd<f32, 4> }
 
 fn cleared(s: aion.world.light.Surface, share: f32) -> aion.world.light.Surface {
     aion.world.light.Surface {
@@ -177,28 +171,56 @@ fn cleared(s: aion.world.light.Surface, share: f32) -> aion.world.light.Surface 
     }
 }
 
-fn by_sun(v: aion.world.light.Seen, nearest: bool, room: aion.world.light.Room) -> aion.world.glass.Pane {
+fn by_sun(v: aion.world.light.Seen, room: aion.world.light.Room) -> Ready {
     let p = aion.world.light.skin(v, room)
     let own = body(v, p.made.lane(2), room)
     let s = cleared(aion.world.light.of_stuff(p, room.stuff.kinds[v.kind]), own.share)
     let light = shade.splat3(0.0)
     if !shade.is_tint() { light = aion.world.light.by_day(p, s, aion.world.light.own_light(v, p, room), room).light() }
-    lens(v, p, s, own, light, nearest, room)
+    Ready { p, s, own, light }
 }
 
-fn by_lamps(v: aion.world.light.Seen, nearest: bool, room: aion.world.light.Room) -> aion.world.glass.Pane {
+fn by_lamps(v: aion.world.light.Seen, room: aion.world.light.Room) -> Ready {
     let p = aion.world.light.skin(v, room)
     let own = body(v, p.made.lane(2), room)
     let s = cleared(aion.world.light.of_stuff(p, room.stuff.kinds[v.kind]), own.share)
     let light = shade.splat3(0.0)
     if !shade.is_tint() { light = aion.world.light.finished(p, s, aion.world.light.own_light(v, p, room), room).light() }
-    lens(v, p, s, own, light, nearest, room)
+    Ready { p, s, own, light }
 }
 
-pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { by_sun(v, true, room) }
+fn nothing() -> aion.world.glass.Pane { aion.world.glass.Pane { light: shade.vec4(0.0, 0.0, 0.0, 0.0), kept: shade.vec4(1.0, 1.0, 1.0, 1.0) } }
 
-pub fn lamplit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { by_lamps(v, true, room) }
+fn hidden(v: aion.world.light.Seen, a: Ready, room: aion.world.light.Room) -> aion.world.glass.Pane {
+    let way = course(a.p, curve(a.p), a.own.bend, a.own.thickness)
+    let left = left_over(a.p, a.s, a.own, way.long, room)
+    if room.backdrop.read(shade.to_uvec2(shade.xy(v.position))).lane(0) > v.position.lane(2) { return nothing() }
+    aion.world.glass.Pane { light: shade.with_w(a.light, 0.0), kept: shade.with_w(left, 1.0) }
+}
 
-pub fn hidden_lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { by_sun(v, false, room) }
+fn lens(v: aion.world.light.Seen, a: Ready, room: aion.world.light.Room) -> aion.world.glass.Pane {
+    let c = curve(a.p)
+    let bend = a.own.bend
+    let way = course(a.p, c, bend, a.own.thickness)
+    let left = left_over(a.p, a.s, a.own, way.long, room)
+    if room.backdrop.read(shade.to_uvec2(shade.xy(v.position))).lane(3) > v.position.lane(2) { return nothing() }
+    let rough = a.p.made.lane(1)
+    let through = seen(a.p, way, bend, rough, room)
+    if a.own.wide > 0.0 {
+        let wide = (bend - 1.0) * SPREADS * a.own.wide
+        let less = (bend - wide).max(1.0)
+        let more = bend + wide
+        let red = seen(a.p, course(a.p, c, less, a.own.thickness), less, rough, room)
+        let blue = seen(a.p, course(a.p, c, more, a.own.thickness), more, rough, room)
+        through = shade.vec3(red.lane(0), through.lane(1), blue.lane(2))
+    }
+    aion.world.glass.Pane { light: shade.with_w(a.light + through * left, 1.0), kept: shade.vec4(0.0, 0.0, 0.0, 0.0) }
+}
 
-pub fn hidden_lamplit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { by_lamps(v, false, room) }
+pub fn lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { lens(v, by_sun(v, room), room) }
+
+pub fn lamplit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { lens(v, by_lamps(v, room), room) }
+
+pub fn hidden_lit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { hidden(v, by_sun(v, room), room) }
+
+pub fn hidden_lamplit_fragment(v: aion.world.light.Seen, room: aion.world.light.Room) -> aion.world.glass.Pane { hidden(v, by_lamps(v, room), room) }
