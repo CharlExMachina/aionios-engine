@@ -5,7 +5,10 @@ priv const NUMBERS: str = "numbers"
 priv const POSED: u64 = 0
 priv const PLAYED: u64 = 1
 priv const MOST_FRESH: u64 = 40000
+priv const MOST_HELD: u64 = 500000
 priv const KEPT_UNSEEN: u64 = 600
+priv const KEPT_WHEN_FULL: u64 = 30
+priv const ANOTHER_CLIP: f32 = 2.0
 
 linear struct Crew {
     mesh: u64
@@ -22,6 +25,7 @@ linear struct Posture {
     phase: f32
     points: aion.metal.Buffer<aion.shaders.scene.Point>
     limb: aion.metal.Limb
+    triangles: u64
     seen: u64
 }
 
@@ -46,6 +50,8 @@ linear struct Troop {
     postures: Vec<Posture>
     picture: u64
     fresh: u64
+    held: u64
+    full: bool
     bends: Vec<Bend>
     drills: Vec<Drill>
     undressed: Vec<u64>
@@ -118,7 +124,7 @@ fn Troop.new(mut forge: Forge, gpu: aion.metal.Gpu, look: aion.scene.Look) -> Tr
     errdefer parts.release()
     let bent = gpu.zeroed<aion.shaders.scene.Point>(FIRST)?
     errdefer bent.release()
-    Troop { ways, of, flights, numbers, crews: Vec.new_linear(), postures: Vec.new_linear(), picture: 0, fresh: 0, bends: [], drills: [], undressed: [], owned: [], rows: [], places: [], seats, limbs, cues: [], cued, turns, parts, bent, desk: gpu.zeroed<aion.metal.Row>(FIRST)?, corners: 0, rooms: 0 }
+    Troop { ways, of, flights, numbers, crews: Vec.new_linear(), postures: Vec.new_linear(), picture: 0, fresh: 0, held: 0, full: false, bends: [], drills: [], undressed: [], owned: [], rows: [], places: [], seats, limbs, cues: [], cued, turns, parts, bent, desk: gpu.zeroed<aion.metal.Row>(FIRST)?, corners: 0, rooms: 0 }
 }
 
 fn Crew.release(move crew: Crew) needs { aion.metal.Live } {
@@ -211,24 +217,24 @@ fn Troop.bent(mut t: Troop, gpu: aion.metal.Gpu, meshes: Meshes, crew: u64, pose
     own.name()
 }
 
-fn Troop.posture(t: Troop, mesh: u64, clip: u32, phase: f32) -> (Option<u64>, bool) {
-    let (nearest, own): (Option<u64>, bool) = (.None, false)
+fn Troop.posture(t: Troop, mesh: u64, clip: u32, phase: f32) -> Option<(u64, f32)> {
+    let nearest: Option<(u64, f32)> = .None
     for i in 0..t.postures.len_linear() {
         let each: view Posture = t.postures[i]
         if each.mesh != mesh { continue }
-        if each.clip == clip && each.phase == phase { return (.Some(i), true) }
-        if nearest.is_none() || each.clip == clip && !own {
-            nearest = .Some(i)
-            own = each.clip == clip
-        }
+        let off = if each.clip == clip { (each.phase - phase).abs() } else { ANOTHER_CLIP }
+        if nearest is .Some((_, least)) && off >= least { continue }
+        nearest = .Some((i, off))
     }
-    (nearest, false)
+    nearest
 }
 
 fn Troop.pause(mut t: Troop, gpu: aion.metal.Gpu, meshes: Meshes, crew: u64, clip: u32, phase: f32) -> [u32; 2] needs { aion.metal.Live } fails { aion.metal.Error } {
-    let (known, exact) = t.posture(t.crews[crew].mesh, clip, phase)
     let count = t.crews[crew].triangles(meshes)
-    let at = if known is .Some(near) && (exact || t.fresh > 0 && t.fresh + count > MOST_FRESH) { near } else {
+    let (near, off) = t.posture(t.crews[crew].mesh, clip, phase) ?? (0, std.f32.MAX)
+    let full = off > 0.0 && off < ANOTHER_CLIP && t.held + count > MOST_HELD
+    t.full = t.full || full
+    let at = if off == 0.0 || full || off <= ANOTHER_CLIP && t.fresh > 0 && t.fresh + count > MOST_FRESH { near } else {
         let shape = t.crews[crew].shape
         let points = gpu.zeroed<aion.shaders.scene.Point>(shape.count)?
         errdefer points.release()
@@ -241,7 +247,8 @@ fn Troop.pause(mut t: Troop, gpu: aion.metal.Gpu, meshes: Meshes, crew: u64, cli
         for row in [[0u32; 4], [0; 4], [clip, phase.to_bits(), 0, 0]] { t.cues.push(row) }
         t.rooms += limb.rows()
         t.fresh += count
-        t.postures.push_linear(Posture { mesh: t.crews[crew].mesh, clip, phase, points, limb, seen: 0 })
+        t.held += count
+        t.postures.push_linear(Posture { mesh: t.crews[crew].mesh, clip, phase, points, limb, triangles: count, seen: 0 })
         at
     }
     t.postures[at].seen = t.picture
@@ -251,12 +258,14 @@ fn Troop.pause(mut t: Troop, gpu: aion.metal.Gpu, meshes: Meshes, crew: u64, cli
 }
 
 fn Troop.forget(mut t: Troop) needs { aion.metal.Live } {
-    let at: u64 = 0
+    let (at, kept) = (0u64, if t.full { KEPT_WHEN_FULL } else { KEPT_UNSEEN })
+    t.full = false
     while at < t.postures.len_linear() {
-        if t.postures[at].seen + KEPT_UNSEEN >= t.picture {
+        if t.postures[at].seen + kept >= t.picture {
             at += 1
             continue
         }
+        t.held -= t.postures[at].triangles
         let last = t.postures.pop_linear() catch { std.NotFound => break }
         if at == t.postures.len_linear() { last.release() } else { std.mem.replace(mut t.postures[at], last).release() }
     }
@@ -343,7 +352,7 @@ fn Rays.muster(mut rays: Rays, mut gpu: aion.metal.Gpu, forge: Forge, meshes: Me
             .Placed(places) => if shape.live is .Some(_) {
                 let crew = rays.troop.crew(gpu, meshes, lot, shape)?
                 let name = rays.troop.reshaped(gpu, meshes, crew, frame.reshapes.any({ each => each.mesh.to_u64() == mesh }))?
-                rows.add(.Placed, places.start, places.count, Stood { body, clear: lot.clear, name })
+                rows.add(.Placed, places.start, places.count, Stood { body, of: lot.of, name })
             } else { rays.stand_up(lot, .Placed, places.start, places.count, mut rows) }
             .Kept { shelf, places } => rays.stand_up(lot, .Kept(shelf), places.start, places.count, mut rows)
             .Moved { paint, numbers, count } => if rays.troop.flights[paint.to_u64()] is .Some(flight) {
@@ -353,14 +362,14 @@ fn Rays.muster(mut rays: Rays, mut gpu: aion.metal.Gpu, forge: Forge, meshes: Me
             .Paused { clip, phase, places } => {
                 let crew = rays.troop.crew(gpu, meshes, lot, shape)?
                 let name = rays.troop.pause(gpu, meshes, crew, clip, phase)?
-                rows.add(.Placed, places.start, places.count, Stood { body, clear: lot.clear, name })
+                rows.add(.Placed, places.start, places.count, Stood { body, of: lot.of, name })
             }
             .Posed(figures) => {
                 let crew = rays.troop.crew(gpu, meshes, lot, shape)?
                 for i in 0..figures.count {
                     let figure = frame.figures()[figures.start + i]
                     let name = rays.troop.bent(gpu, meshes, crew, figure.bones, figure.place)?
-                    rows.add(.Seated, first + i, 1, Stood { body: body + i, clear: lot.clear, name })
+                    rows.add(.Seated, first + i, 1, Stood { body: body + i, of: lot.of, name })
                 }
                 rays.troop.drills.push(Drill { crew, way: POSED, first, count: figures.count, held: .None })
             }
@@ -369,7 +378,7 @@ fn Rays.muster(mut rays: Rays, mut gpu: aion.metal.Gpu, forge: Forge, meshes: Me
                 for i in 0..chosen.count {
                     let actor = frame.chosen()[chosen.start + i]
                     let name = rays.troop.bent(gpu, meshes, crew, actor, frame.actors[actor.to_u64()].place)?
-                    rows.add(.Seated, first + i, 1, Stood { body: body + i, clear: lot.clear, name })
+                    rows.add(.Seated, first + i, 1, Stood { body: body + i, of: lot.of, name })
                 }
                 rays.troop.drills.push(Drill { crew, way: PLAYED, first, count: chosen.count, held: .None })
             }
