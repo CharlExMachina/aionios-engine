@@ -1,0 +1,130 @@
+namespace aion.pack.make
+
+struct Panorama {
+    width: u64
+    height: u64
+    exposure: f64
+    pixels: Vec<[u8; 4]>
+}
+
+priv struct Axis { horizontal: bool, reverse: bool, count: u64 }
+
+priv struct Scan { rows: Axis, columns: Axis, exposure: f64 }
+
+priv fn broken(at: u64, why: str) -> aion.scene.Error { aion.scene.Error { reason: "Radiance byte $at: $why" } }
+
+priv fn line(bytes: [u8], mut at: u64) -> str fails { aion.scene.Error } {
+    let start = at
+    while at < bytes.len() && bytes[at] != '\n' {
+        if at >= 65536 { fail broken(at, "header exceeds 64 KiB") }
+        at += 1
+    }
+    if at == bytes.len() { fail broken(at, "missing end of header line") }
+    at += 1
+    let text = std.text.from_utf8_slice(bytes[start..at - 1]) catch { _ => fail broken(start, "invalid header text") }
+    text.trim()
+}
+
+priv fn axis(name: str, length: str, at: u64) -> Axis fails { aion.scene.Error } {
+    let count = std.num.parse_u64(length) catch { _ => fail broken(at, "invalid resolution") }
+    if count == 0 || count > 16384 { fail broken(at, "each axis must have 1 to 16384 pixels") }
+    if name != "+X" && name != "-X" && name != "+Y" && name != "-Y" { fail broken(at, "expected +X, -X, +Y or -Y") }
+    Axis { horizontal: name.ends_with("X"), reverse: name == "-X" || name == "+Y", count }
+}
+
+priv fn header(bytes: [u8], mut at: u64) -> Scan fails { aion.scene.Error } {
+    let magic = line(bytes, mut at)?
+    if magic != "#?RADIANCE" && magic != "#?RGBE" { fail broken(0, "expected #?RADIANCE or #?RGBE") }
+    let (format, exposure) = (false, 1.0f64)
+    loop {
+        let start = at
+        let text = line(bytes, mut at)?
+        if text.is_empty() { break }
+        if text.starts_with("FORMAT=") {
+            if format || text != "FORMAT=32-bit_rle_rgbe" { fail broken(start, "expected one FORMAT=32-bit_rle_rgbe") }
+            format = true
+        } else if text.starts_with("EXPOSURE=") {
+            let scale = std.num.parse_f64(text[9..].trim()) catch { _ => fail broken(start, "invalid EXPOSURE") }
+            exposure *= scale
+            if !(exposure > 0.0 && exposure.is_finite()) { fail broken(start, "EXPOSURE must stay positive and finite") }
+        }
+    }
+    let start = at
+    if !format { fail broken(start, "missing FORMAT=32-bit_rle_rgbe") }
+    let fields = std.text.split_whitespace(line(bytes, mut at)?)
+    if fields.len() != 4 { fail broken(start, "expected two signed axes and their sizes") }
+    let rows = axis(fields[0], fields[1], start)?
+    let columns = axis(fields[2], fields[3], start)?
+    if rows.horizontal == columns.horizontal { fail broken(start, "the resolution needs both X and Y") }
+    if rows.count * columns.count > 1 << 27 { fail broken(start, "panorama exceeds 128 megapixels") }
+    Scan { rows, columns, exposure }
+}
+
+priv fn old_row(bytes: [u8], mut at: u64, mut row: Vec<[u8; 4]>) fails { aion.scene.Error } {
+    let (i, scale) = (0u64, 1u64)
+    while i < row.len() {
+        if bytes.len() - at < 4 { fail broken(at, "incomplete RGBE pixel") }
+        if bytes[at] == 1 && bytes[at + 1] == 1 && bytes[at + 2] == 1 {
+            if i == 0 { fail broken(at, "repeat before first pixel") }
+            if scale > row.len() { fail broken(at, "too many repeat digits") }
+            let count = bytes[at + 3].to_u64() * scale
+            if count > row.len() - i { fail broken(at, "repeat runs past scanline") }
+            let pixel = row[i - 1]
+            for j in i..i + count { row[j] = pixel }
+            i += count
+            scale *= 256
+        } else {
+            row[i] = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
+            i += 1
+            scale = 1
+        }
+        at += 4
+    }
+}
+
+priv fn scanline(bytes: [u8], mut at: u64, mut row: Vec<[u8; 4]>) fails { aion.scene.Error } {
+    if bytes.len() - at < 4 { fail broken(at, "missing scanline") }
+    if row.len() < 8 || bytes[at] != 2 || bytes[at + 1] != 2 || bytes[at + 2] >= 128 {
+        return old_row(bytes, mut at, mut row)?
+    }
+    if std.bytes.load_u16_be(bytes, at + 2).to_u64() != row.len() { fail broken(at, "wrong scanline length") }
+    at += 4
+    for channel in 0u64..4 {
+        let i = 0u64
+        while i < row.len() {
+            if at == bytes.len() { fail broken(at, "missing channel run") }
+            let code = bytes[at].to_u64()
+            let count = if code > 128 { code - 128 } else { code }
+            if count == 0 || count > row.len() - i { fail broken(at, "empty run or run past scanline") }
+            at += 1
+            let used = if code > 128 { 1 } else { count }
+            if used > bytes.len() - at { fail broken(at, "incomplete channel run") }
+            for j in 0..count { row[i + j][channel] = bytes[at + (if code > 128 { 0 } else { j })] }
+            i += count
+            at += used
+        }
+    }
+}
+
+priv fn Axis.index(a: Axis, i: u64) -> u64 { if a.reverse { a.count - 1 - i } else { i } }
+
+fn radiance(bytes: [u8]) -> Panorama fails { aion.scene.Error } {
+    let at = 0u64
+    let Scan { rows, columns, exposure } = header(bytes, mut at)?
+    let start = at
+    let row = Vec.filled<[u8; 4]>(columns.count, [0; 4])
+    for _ in 0..rows.count { scanline(bytes, mut at, mut row)? }
+    if at != bytes.len() { fail broken(at, "extra bytes after last scanline") }
+    let (width, height) = if rows.horizontal { (rows.count, columns.count) } else { (columns.count, rows.count) }
+    let pixels = Vec.filled<[u8; 4]>(width * height, [0; 4])
+    at = start
+    for i in 0..rows.count {
+        scanline(bytes, mut at, mut row)?
+        let major = rows.index(i)
+        for j in 0..columns.count {
+            let minor = columns.index(j)
+            pixels[if rows.horizontal { minor * width + major } else { major * width + minor }] = row[j]
+        }
+    }
+    Panorama { width, height, exposure, pixels }
+}
