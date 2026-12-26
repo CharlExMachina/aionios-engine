@@ -24,20 +24,25 @@ struct Edit {
     far: Far = .Letter
     is_back: bool = false
     holds: bool = false
+    replaces: u32 = 0
 }
 
 fn is_joined(code: str) -> bool { code is "ArrowLeft" | "ArrowRight" | "Backspace" | "Delete" | "ShiftLeft" | "ShiftRight" }
 
+@inline(never)
 fn Core.typing(k: Core, at_us: u64) -> Option<Target> {
+    if !k.can_write { return .None }
     let target: Option<Target> = if k.room_at(1, at_us) is .Some(room) { k.focused(room, at_us) } else { k.loose }
     if target is .Some(t) && t.kind is .Field | .Page && !t.is_off { target } else { .None }
 }
 
+@inline(never)
 fn Core.writer(k: Core) -> Option<Target> {
     let target: Option<Target> = if k.now.top(1) is .Some(room) { k.focus_of(room) } else { k.loose }
     if target is .Some(t) && t.kind is .Field | .Page && !t.is_off { target } else { .None }
 }
 
+@inline(never)
 fn Core.hold_pen(mut k: Core) {
     let writer = k.writer()
     let key: Option<Key> = if writer is .Some(t) { .Some(t.key) } else { .None }
@@ -45,6 +50,8 @@ fn Core.hold_pen(mut k: Core) {
         if writer is .Some(t) && k.board.caret is .Some(caret) && caret.node != t.node { k.board.caret = .Some(Caret { node: t.node, ..caret }) }
         return
     }
+    k.unmark()
+    k.board.insertion = .None
     k.writes = key
     k.wants = true
     k.board.caret = if writer is .Some(t) {
@@ -53,7 +60,9 @@ fn Core.hold_pen(mut k: Core) {
     } else { .None }
 }
 
+@inline(never)
 fn Core.do_edit(mut k: Core, target: Target, move edit: Edit) {
+    k.unmark()
     k.edits.push(edit)
     k.give(.Edit, target, 0.0)
 }
@@ -63,8 +72,45 @@ fn Core.point_at(mut k: Core, target: Target, at: [f32; 2], holds: bool) {
     k.do_edit(target, Edit { act: .Point(index), holds })
 }
 
+@inline(never)
+fn Core.unmark(mut k: Core) {
+    if !k.marked.is_empty() {
+        k.marked = ""
+        k.board.marking = .None
+        k.board.needs_font = false
+        k.wants = true
+    }
+}
+
+fn Core.compose(mut k: Core, target: Target, part: aion.present.Composition) {
+    k.unmark()
+    if part.marked {
+        k.marked = part.words.clone()
+        k.wants = true
+        return
+    }
+    if !part.words.is_empty() { k.do_edit(target, Edit { act: .Write(part.words.clone()), replaces: part.replaces }) }
+}
+
+fn Core.show_text(mut k: Core, asked: Asked, words: str, text: str, act: Act) {
+    let sign = Core.sign(asked, act, 0)
+    if !k.marked.is_empty() && k.writes == .Some(k.key(act)) && k.board.caret is .Some(caret) {
+        let (low, far) = (held_in(text, std.num.min(caret.at, caret.from)), held_in(text, std.num.max(caret.at, caret.from)))
+        let clean = fitting(k.marked, asked.kind is .Page)
+        let room = TEXT_BYTES.saturating_sub(text.len() - (far - low))
+        let marked = clean[..fitting_bytes(clean, room)]
+        k.board.needs_font = false
+        for code: u32 in marked.chars() {
+            if k.board.letters.founts[0].sheet.find(code).is_none() { k.board.needs_font = true; break }
+        }
+        k.board.marking = .Some(Caret { at: (low + marked.len()).to_u32(), from: low.to_u32(), ..caret })
+        k.meet_two(sign, asked, words, "${text[..low]}$marked${text[far..]}", act)
+    } else { k.meet_two(sign, asked, words, text, act) }
+}
+
 fn Core.type_words(mut k: Core, target: Target, words: str) { if !k.is_led { k.do_edit(target, Edit { act: .Write(words.clone()) }) } }
 
+@inline(never)
 fn Core.type_key(mut k: Core, target: Target, code: str, repeat: bool, at_us: u64) -> bool {
     let is_page = target.kind is .Page
     let far: Far = if k.is_led || k.is_worded { .Word } else { .Letter }
@@ -166,14 +212,26 @@ fn Core.gone_to(mut k: Core, text: str, node: u64, at: u64, e: Edit) -> u64 {
 
 fn held_in(text: str, at: u32) -> u64 { std.text.floor_char_boundary(text, std.num.min(at.to_u64(), text.len())) }
 
-fn Core.edit(mut k: Core, due: Due, mut text: str) {
+fn Core.write(mut k: Core, act: Act, mut text: str) {
+    k.can_write = true
+    let id = mixed(k.window ^ act.code().1, (k.row >> 32).to_u32(), k.row.to_u32())
+    if k.restored.find_index({ pair => pair.0 == id }) is .Some(i) {
+        text = k.restored[i].1.clone()
+        k.restored.retain { pair => pair.0 != id }
+    }
+    if k.take_due(act) is .Some(due) && due.task is .Edit { k.edit(due, mut text, id) }
+}
+
+fn Core.edit(mut k: Core, due: Due, mut text: str, id: u64) {
     let edits = std.mem.take(mut k.edits)
     let .Some(target) = due.target else { return }
     let node = target.node.to_u64()
     let .Some(caret) = k.board.caret_of(node) else { return }
     let (at, from) = (held_in(text, caret.at), held_in(text, caret.from))
+    let changed = false
     for e in edits {
         let (low, far) = (std.num.min(at, from), std.num.max(at, from))
+        if low == far { low = held_in(text, low.to_u32().saturating_sub(e.replaces)) }
         let words: Option<str> = match e.act {
             .Write(words) => .Some(fitting(words, target.kind is .Page)),
             .Paste => .Some(fitting(k.clip, target.kind is .Page)),
@@ -204,15 +262,33 @@ fn Core.edit(mut k: Core, due: Due, mut text: str) {
             }
         }
         if words is .Some(put) && (low < far || !put.is_empty()) {
-            text = "${text[..low]}$put${text[far..]}"
-            at = low + put.len()
+            let room = TEXT_BYTES.saturating_sub(text.len() - (far - low))
+            let count = fitting_bytes(put, room)
+            if count == 0 && !put.is_empty() { continue }
+            text = "${text[..low]}${put[..count]}${text[far..]}"
+            changed = true
+            at = low + count
             from = at
         }
     }
+    if changed { k.written = .Some((id, text.clone())) }
     k.board.caret = .Some(Caret { at: at.to_u32(), from: from.to_u32(), ..caret })
     k.board.moved.put(node)
     k.board.is_moved = true
     k.is_followed = true
+}
+
+const TEXT_BYTES: u64 = 65_536
+
+fn fitting_bytes(words: str, room: u64) -> u64 {
+    if words.len() <= room { return words.len() }
+    let at = 0u64
+    while at < room {
+        let next = std.text.next_grapheme(words, at)
+        if next > room { break }
+        at = next
+    }
+    at
 }
 
 fn fitting(words: str, is_page: bool) -> str {

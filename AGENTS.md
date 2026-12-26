@@ -15,7 +15,7 @@ The last one checks the engine's rules. Each finding says what to do instead, an
 No program sees these:
 
 - Fix a problem at its cause. Nothing hides a bug that sits elsewhere, handles a state that cannot occur or waits for a later use.
-- An optional feature has a probe, a fallback and a reported reason. Without it the game still starts and runs.
+- What a machine may lack is a `Feature` in `aion.present`. Without it the game still starts and runs.
 - A game asks for a capability, and the engine chooses the path on each platform.
 - What you replace goes in the same change, with every trace.
 - C code resizes or frees only a block that the same package took with the same C calls.
