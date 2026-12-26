@@ -1,0 +1,178 @@
+namespace aion.pack.make
+
+priv struct Photometry {
+    vertical: Vec<f64>
+    horizontal: Vec<f64>
+    intensity: Vec<f64>
+    peak: f32
+    radius: f32
+}
+
+priv struct Numbers { text: str, at: u64 }
+
+priv fn invalid_ies(reason: str) -> aion.scene.Error { aion.scene.Error { reason: "IES $reason" } }
+
+priv fn separator(c: u8) -> bool { c == ' ' || c == ',' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn Numbers.skip(mut n: Numbers) {
+    while n.at < n.text.len() && separator(n.text.byte(n.at)) { n.at += 1 }
+}
+
+priv fn Numbers.number(mut n: Numbers, field: str) -> f64 fails { aion.scene.Error } {
+    n.skip()
+    let start = n.at
+    while n.at < n.text.len() && !separator(n.text.byte(n.at)) { n.at += 1 }
+    if n.at == start { fail invalid_ies("missing $field") }
+    let value = std.num.parse_f64(n.text[start..n.at]) catch { _ => fail invalid_ies("invalid $field") }
+    if !value.is_finite() { fail invalid_ies("non-finite $field") }
+    value
+}
+
+priv fn Numbers.count(mut n: Numbers, field: str) -> u64 fails { aion.scene.Error } {
+    let x = n.number(field)?
+    if x < 1.0 || x > 65536.0 || x != x.floor() { fail invalid_ies("invalid $field") }
+    x.to_u64()
+}
+
+priv fn Numbers.angles(mut n: Numbers, count: u64, field: str) -> Vec<f64> fails { aion.scene.Error } {
+    let angles: Vec<f64> = []
+    for i in 0..count {
+        let a = n.number(field)?
+        if i > 0 && a <= angles[i - 1] { fail invalid_ies("$field must increase") }
+        angles.push(a)
+    }
+    angles
+}
+
+priv fn measurements(bytes: [u8]) -> Numbers fails { aion.scene.Error } {
+    let text = std.text.from_utf8_lossy(bytes).replace("\r", "\n")
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let line = text[start..end].trim()
+        if start == 0 && line != "IESNA:LM-63-2002" && line != "IESNA:LM-63-1995" && line != "IESNA91" {
+            fail invalid_ies("expected LM-63-2002, LM-63-1995 or IESNA91")
+        }
+        if line.starts_with("TILT=") {
+            if line != "TILT=NONE" { fail invalid_ies("tilt corrections are unsupported. Export with TILT=NONE") }
+            return Numbers { text, at: end }
+        }
+        start = end + 1
+    }
+    fail invalid_ies("missing TILT line")
+}
+
+priv fn opening(n: Numbers, width: f64, length: f64, height: f64) -> f64 {
+    let (w, l, h) = (width.abs(), length.abs(), height.abs())
+    if width >= 0.0 && length >= 0.0 { return (w * w + l * l + h * h).sqrt() }
+    if n.text.starts_with("IESNA91") && length > 0.0 { return w.max(l).max(h) }
+    if height >= 0.0 { return (w.max(l) * w.max(l) + h * h).sqrt() }
+    if n.text.starts_with("IESNA:LM-63-2002") {
+        if width > 0.0 { return (w * w + l.max(h) * l.max(h)).sqrt() }
+        if length > 0.0 { return (l * l + w.max(h) * w.max(h)).sqrt() }
+    }
+    w.max(l).max(h)
+}
+
+priv fn Photometry.read(mut n: Numbers) -> Photometry fails { aion.scene.Error } {
+    let _ = n.count("lamp count")?
+    let lumens = n.number("lumens per lamp")?
+    if lumens != -1.0 && lumens <= 0.0 { fail invalid_ies("lumens must be positive or -1 for absolute photometry") }
+    let multiplier = n.number("candela multiplier")?
+    let v = n.count("vertical angle count")?
+    let h = n.count("horizontal angle count")?
+    if n.number("photometric type")? != 1.0 { fail invalid_ies("only Type C photometry is supported") }
+    let units = n.number("units")?
+    if units != 1.0 && units != 2.0 { fail invalid_ies("expected feet or metres") }
+    let width = n.number("width")?
+    let length = n.number("length")?
+    let height = n.number("height")?
+    let metres = if units == 1.0 { 0.3048f64 } else { 1.0f64 }
+    let radius = (opening(n, width, length, height) * metres * 0.5).to_f32()
+    if !radius.is_finite() { fail invalid_ies("opening size out of range") }
+    let ballast = n.number("ballast factor")?
+    let factor = n.number("lamp factor")?
+    if multiplier <= 0.0 || ballast <= 0.0 || factor <= 0.0 { fail invalid_ies("candela multiplier and ballast factors must be positive") }
+    if n.number("input watts")? < 0.0 { fail invalid_ies("negative input watts") }
+    let vertical = n.angles(v, "vertical angles")?
+    let horizontal = n.angles(h, "horizontal angles")?
+    let (lo, hi) = (vertical[0], vertical[v - 1])
+    if v < 2 || !(lo == 0.0 || lo == 90.0) || !(hi == 90.0 || hi == 180.0) { fail invalid_ies("expected vertical angles from 0 or 90 to 90 or 180 degrees") }
+    let (first, last) = (horizontal[0], horizontal[h - 1])
+    if !(first == 0.0 && (last == 0.0 || last == 90.0 || last == 180.0 || last == 360.0) || first == 90.0 && last == 270.0) {
+        fail invalid_ies("unsupported horizontal angle range")
+    }
+    let intensity: Vec<f64> = []
+    let peak = 0.0f64
+    for _ in 0..v * h {
+        let value = n.number("candela reading")?
+        if value < 0.0 { fail invalid_ies("negative candela reading") }
+        peak = peak.max(value)
+        intensity.push(value)
+    }
+    n.skip()
+    if n.at != n.text.len() { fail invalid_ies("extra data after the candela readings") }
+    if peak == 0.0 { fail invalid_ies("all candela readings are zero") }
+    let cd = (peak * multiplier * ballast * factor).to_f32()
+    if !cd.is_finite() || cd <= 0.0 { fail invalid_ies("peak candela out of range") }
+    for value in mut intensity { value /= peak }
+    Photometry { vertical, horizontal, intensity, peak: cd, radius }
+}
+
+priv fn bracket(angles: [f64], at: f64) -> (u64, f64) {
+    let (low, high) = (0u64, angles.len - 1)
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if angles[middle] <= at { low = middle } else { high = middle }
+    }
+    (low, (at - angles[low]) / (angles[high] - angles[low]))
+}
+
+priv fn Photometry.value(p: Photometry, angle: f64, turn: f64) -> u8 {
+    let v = p.vertical.len()
+    if angle < p.vertical[0] || angle > p.vertical[v - 1] { return 0 }
+    let (i, t) = bracket(p.vertical, angle)
+    let (j, u) = if p.horizontal.len() == 1 { (0u64, 0.0f64) } else {
+        let end = p.horizontal[p.horizontal.len() - 1]
+        let a = if end == 90.0 && turn > 90.0 { 180.0 - turn } else { turn }
+        bracket(p.horizontal, a)
+    }
+    let at = j * v + i
+    let value = p.intensity[at] * (1.0 - t) + p.intensity[at + 1] * t
+    if u > 0.0 { value += u * (p.intensity[at + v] * (1.0 - t) + p.intensity[at + v + 1] * t - value) }
+    (value.clamp(0.0, 1.0).sqrt() * 255.0 + 0.5).to_u8()
+}
+
+pub fn ies(bytes: [u8]) -> Vec<u8> fails { aion.scene.Error } {
+    let numbers = measurements(bytes)?
+    let p = Photometry.read(mut numbers)?
+    let around = p.horizontal.len() > 1
+    let upper = false
+    for i in 0..p.intensity.len() { if p.vertical[i % p.vertical.len()] > 90.0 && p.intensity[i] > 0.0 { upper = true } }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(p.peak.to_bits())
+    let mirror = around && p.horizontal[p.horizontal.len() - 1] != 360.0
+    let start = p.horizontal[0]
+    let flags: u32 = (if upper { 1 } else { 0 }) | (if mirror { 2 } else { 0 }) | (if start == 90.0 { 4 } else { 0 })
+    out.push_u32_le(flags)
+    out.push_u32_le(p.radius.to_bits())
+    let bands = if around { 12u64 } else { 8u64 }
+    let steps = if around { 3u64 } else { 15u64 }
+    for row in 0..if around { 8u64 } else { 1u64 } {
+        for band in 0..bands {
+            for lane in 0u64..16 {
+                let plane = row * 3 + lane / 4
+                let azimuth = if mirror { start + plane.to_f64() * 7.5 } else { (plane % 24).to_f64() * 15.0 }
+                let x = (band * steps + lane % (steps + 1)).to_f64() / (bands * steps).to_f64()
+                let chord = x * x * (if upper { 2.0 } else { 1.0 })
+                let y = if chord <= 1.0 { chord } else { 2.0 - chord }
+                let angle = if around { x * (if upper { 180.0 } else { 90.0 }) } else {
+                    let polar = aion.libm.acos(1.0 - y * y) * 180.0 / std.f64.PI
+                    if chord <= 1.0 { polar } else { 180.0 - polar }
+                }
+                out.push_byte(p.value(angle, azimuth))
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
