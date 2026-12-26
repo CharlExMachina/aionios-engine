@@ -1,6 +1,11 @@
 namespace aion.shade
 
-struct Book { ids: Map<Vec<u32>, u32> }
+struct Book { ids: Map<Vec<u32>, u32>, seen: Vec<u32>, turn: u32, kept: Map<Vec<u32>, u32>, routines: Vec<Written> }
+
+@derive(Copy)
+priv struct Fact { id: u32, first: u64, outer: u32 }
+
+struct Written { id: u32, words: Vec<u32>, facts: Vec<Fact>, globals: Vec<u32>, decorations: Vec<u32>, interface: Vec<u32>, bound: u32, is_fine: bool, place: Option<u64> }
 
 priv enum Held {
     Value(u32)
@@ -13,14 +18,15 @@ priv enum Held {
 
 priv struct Module {
     book: Book
+    stamp: u32
     scope: u32
     turn: u32
     bound: u32
     names: Vec<u32>
     decorations: Vec<u32>
     globals: Vec<u32>
-    functions: Vec<u32>
-    known: Set<u32>
+    routines: Vec<u32>
+    facts: Vec<Fact>
     interface: Vec<u32>
     held: Vec<Held>
     bodies: Vec<u32>
@@ -65,10 +71,13 @@ const VARIABLE: u32 = 59
 const DECORATE: u32 = 71
 const DECORATE_MEMBER: u32 = 72
 
-pub fn Tree.spirv(t: Tree, path: str) -> Vec<u32> fails { Error } { t.cuts([.Words(path.clone())])?.cut(0).spirv_by(path, Book.new())?.0 }
-
-fn Cut.spirv_by(cut: Cut, path: str, move book: Book) -> (Vec<u32>, Book) fails { Error } {
-    try { vulkan(cut.tree, parted(path).1, book)? } catch { Refusal { at, message } => fail locate(cut.tree.files, Refusal { at, message }) }
+pub fn Tree.spirv(t: Tree, path: str) -> Vec<u32> fails { Error } {
+    try {
+        let cast = t.cast([.Words(path.clone())])?
+        let plan = cast.lays(t, 0)?
+        let bytes = cast.shelf.read(plan)
+        Vec.from_fn(bytes.len() / 4, { k => std.bytes.load_u32_le(bytes, k * 4) })
+    } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
 }
 
 fn write(mut to: Vec<u32>, op: u32, words: [u32]) {
@@ -90,12 +99,23 @@ priv fn letters(text: str) -> Vec<u32> {
     out
 }
 
-fn Book.new() -> Book { Book { ids: Map.new() } }
+fn Book.new() -> Book { Book { ids: Map.new(), seen: Vec.filled(FIRST.to_u64(), 0), turn: 0, kept: Map.new(), routines: [] } }
+
+priv fn Module.learns(mut m: Module, id: u32) -> bool {
+    let outer = m.book.seen[id]
+    if outer == m.stamp { return false }
+    m.facts.push(Fact { id, first: m.globals.len(), outer })
+    m.book.seen[id] = m.stamp
+    true
+}
 
 priv fn Module.number(mut m: Module, key: Vec<u32>) -> u32 {
     let next = m.book.ids.len().to_u32() + FIRST
     let id = m.book.ids.get(key) ?? next
-    if id == next { m.book.ids.insert(key.clone(), id) }
+    if id == next {
+        m.book.ids.insert(key.clone(), id)
+        m.book.seen.push(0)
+    }
     m.bound = std.num.max(m.bound, id + 1)
     id
 }
@@ -109,7 +129,7 @@ priv fn Module.once(mut m: Module, op: u32, typed: bool, words: Vec<u32>, tag: u
     let key: Vec<u32> = [op, tag]
     key.append_copy(words)
     let id = m.number(key)
-    if !m.known.insert(id) { return (id, false) }
+    if !m.learns(id) { return (id, false) }
     let full: Vec<u32> = []
     if typed { full.push(words[0]) }
     full.push(id)
@@ -418,7 +438,7 @@ priv fn Module.chain(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
         let steps: Vec<u32> = if k.type(e) is .Slice { .. } | .Array { .. } { [m.whole(0)] } else { [] }
         return .Some(Chain { base: pointer, class, steps, type: k.type(e) })
     }
-    match tree.nodes[e] {
+    match k.node(tree, e) {
         .Name(name) => {
             if k.sense(e) is .Const(c) && k.type(e) is .Array { .. } { return .Some(Chain { base: m.table(tree, u, c)?, class: PRIVATE, steps: [], type: k.type(e) }) }
             if k.sense(e) is .Plain && f.spot(name) is .Some(s) && f.spots[s].stored { return .Some(Chain { base: f.spots[s].id, class: FUNCTION, steps: [], type: k.type(e) }) }
@@ -441,7 +461,7 @@ priv fn Module.chain(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
 }
 
 fn Unit.place(u: Unit, owner: Type, name: str) -> u32 {
-    let .Record(r) = owner else { return column(name) ?? 0 }
+    let .Record(r) | .Kit(r) = owner else { return column(name) ?? 0 }
     let at = 0u32
     for f in u.records[r].fields {
         if f.name == name { return at }
@@ -458,9 +478,9 @@ priv fn Routine.spot(f: Routine, name: str) -> Option<u64> {
 }
 
 priv fn Module.table(mut m: Module, tree: Tree, u: Unit, c: u32) -> u32 fails { Refusal } {
-    let g = u.globals[c]
-    let value = m.literal(tree, u, g.marks, tree.consts[g.decl].value)?
-    let type = m.type(u, g.type)
+    let piece = u.piece(c)
+    let value = m.literal(tree, u, piece.marks, u.value_of(tree, c))?
+    let type = m.type(u, piece.result)
     let pointer = m.kind(POINTER, [PRIVATE, type])
     let (id, new) = m.once(VARIABLE, true, [pointer, PRIVATE, value], 0)
     if new { m.interface.push(id) }
@@ -469,10 +489,10 @@ priv fn Module.table(mut m: Module, tree: Tree, u: Unit, c: u32) -> u32 fails { 
 
 priv fn Module.literal(mut m: Module, tree: Tree, u: Unit, k: Marks, e: u64) -> u32 fails { Refusal } {
     let parts: Vec<u32> = []
-    match tree.nodes[e] {
+    match k.node(tree, e) {
         .Float(digits) => return m.real(number(digits, 1.0, tree.places[e])?)
         .Int(n) => return m.whole(n)
-        .Minus(inner) => if tree.nodes[inner] is .Float(digits) { return m.real(number(digits, -1.0, tree.places[e])?) }
+        .Minus(inner) => if k.node(tree, inner) is .Float(digits) { return m.real(number(digits, -1.0, tree.places[e])?) }
         .List(items) => for i in items { parts.push(m.literal(tree, u, k, i)?) }
         .Fill { value, length } => {
             let one = m.literal(tree, u, k, value)?
@@ -537,18 +557,18 @@ priv fn Module.value(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
         return m.gives(mut f, 61, type, [from])
     }
     let type = m.type(u, k.type(e))
-    match tree.nodes[e] {
+    match k.node(tree, e) {
         .Float(digits) => m.real(number(digits, 1.0, at)?)
         .Int(n) => m.whole(n)
         .Truth(yes) => m.fixed(if yes { 41 } else { 42 }, [type])
         .Name(name) => {
-            if k.sense(e) is .Const(c) { return m.value(tree, u, u.globals[c].marks, mut f, tree.consts[u.globals[c].decl].value)? }
+            if k.sense(e) is .Const(c) { return m.value(tree, u, u.piece(c).marks, mut f, u.value_of(tree, c))? }
             if k.sense(e) is .Input(i) && m.held[i] is .Value(id) { return id }
             let .Some(s) = f.spot(name) else { return refuse<u32>(at, "`$name` is not a value on this target")? }
             f.spots[s].id
         }
         .Field { base, name } => {
-            if k.sense(e) is .Const(c) { return m.value(tree, u, u.globals[c].marks, mut f, tree.consts[u.globals[c].decl].value)? }
+            if k.sense(e) is .Const(c) { return m.value(tree, u, u.piece(c).marks, mut f, u.value_of(tree, c))? }
             let owner = m.value(tree, u, k, mut f, base)?
             m.gives(mut f, 81, type, [owner, u.place(k.type(base), name)])
         }
@@ -566,7 +586,7 @@ priv fn Module.value(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
                 let at = m.value(tree, u, k, mut f, index)?
                 return m.record(u, mut f, list, r, at)
             }
-            let .Int(n) = tree.nodes[index] else { return refuse<u32>(at, "declare this array as a constant to index it")? }
+            let .Int(n) = k.node(tree, index) else { return refuse<u32>(at, "declare this array as a constant to index it")? }
             let owner = m.value(tree, u, k, mut f, base)?
             m.gives(mut f, 81, type, [owner, n])
         }
@@ -605,14 +625,14 @@ priv fn Module.value(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
             match k.sense(e) {
                 .Swizzle => {
                     let owner = m.value(tree, u, k, mut f, given[0])?
-                    let taken = tree.taken(name, args)
+                    let taken = tree.taken(name.clone(), args)
                     let lanes = [column(taken[i..i + 1]) ?? 0 for i in 0..taken.len()]
                     if lanes.len() == 1 { m.gives(mut f, 81, type, [owner, lanes[0]]) } else { m.gives(mut f, 79, type, joined([owner, owner], lanes)) }
                 }
                 .Body(b) => {
                     let parts: Vec<u32> = [m.bodies[b]]
                     for i in 0..given.len() {
-                        if u.bodies[b].params[i].is_told() { parts.push(m.value(tree, u, k, mut f, given[i])?) }
+                        if u.families[b].params[i].is_told() { parts.push(m.value(tree, u, k, mut f, given[i])?) }
                     }
                     m.gives(mut f, 57, type, parts)
                 }
@@ -799,7 +819,7 @@ priv fn Routine.leave(mut f: Routine, to: u32) {
 }
 
 priv fn Module.steps(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine, block: u64, gives: bool) fails { Refusal } {
-    let .Block(steps) = tree.nodes[block] else { return m.step(tree, u, k, mut f, block, gives)? }
+    let .Block(steps) = k.node(tree, block) else { return m.step(tree, u, k, mut f, block, gives)? }
     let outer = f.spots.len()
     for i in 0..steps.len() {
         if f.open { m.step(tree, u, k, mut f, steps[i], gives && i + 1 == steps.len())? }
@@ -822,10 +842,10 @@ priv fn Module.hold(mut m: Module, u: Unit, mut f: Routine, name: str, type: Typ
 }
 
 priv fn Module.step(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine, e: u64, gives: bool) fails { Refusal } {
-    match tree.nodes[e] {
+    match k.node(tree, e) {
         .Let { name, value } => {
             let id = m.value(tree, u, k, mut f, value)?
-            m.hold(u, mut f, name, k.type(value), id)
+            m.hold(u, mut f, name.clone(), k.type(value), id)
         }
         .Assign { op, place, value } => {
             let .Some(c) = m.chain(tree, u, k, mut f, place)? else { return refuse<()>(tree.places[e], "this cannot be assigned on this target")? }
@@ -841,7 +861,7 @@ priv fn Module.step(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine
             let outer = f.spots.len()
             let first = m.value(tree, u, k, mut f, from)?
             f.stored.push(name.clone())
-            m.hold(u, mut f, name, U1, first)
+            m.hold(u, mut f, name.clone(), U1, first)
             let at = f.spots[outer].id
             let (head, ask, inside, next, after) = (m.fresh(), m.fresh(), m.fresh(), m.fresh(), m.fresh())
             let whole = m.lane(.U32)
@@ -927,26 +947,16 @@ priv fn Module.step(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine
     }
 }
 
-priv fn assigned(tree: Tree, d: FnDecl) -> Vec<str> {
-    let out: Vec<str> = []
-    for e in d.first..d.end {
-        let .Assign { place, .. } = tree.nodes[e] else { continue }
-        let whole = if tree.nodes[place] is .Index { base, .. } { base } else { place }
-        if tree.nodes[whole] is .Name(name) { out.push(name.clone()) }
-    }
-    out
-}
-
-priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, b: Body) -> u32 fails { Refusal } {
-    let d = tree.fns[b.decl]
-    let outer = (m.scope, m.turn)
-    m.enter("${d.path}_${b.turn}")
-    let id = m.scope
-    let f = Routine { spots: [], stored: assigned(tree, d), variables: [], code: [], end: 0, open: true }
-    let result = m.type(u, b.result)
+priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, piece: Piece) -> Written fails { Refusal } {
+    let k = piece.family
+    let d = tree.fns[u.decl(k)]
+    m.enter("${d.path}_${u.shown.turns[k]}")
+    let (id, words): (u32, Vec<u32>) = (m.scope, [])
+    let f = Routine { spots: [], stored: u.stored(k), variables: [], code: [], end: 0, open: true }
+    let result = m.type(u, piece.result)
     let kinds: Vec<u32> = [result]
     let head: Vec<u32> = []
-    for p in b.params {
+    for p in u.families[k].params {
         if !p.is_told() { continue }
         let type = m.type(u, p.type)
         let id = m.fresh()
@@ -955,17 +965,74 @@ priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, b: Body) -> u32 fails
         f.spots.push(Spot { name: p.name.clone(), id, stored: false })
     }
     let kind = m.kind(33, kinds)
-    m.steps(tree, u, b.marks, mut f, d.body, true)?
+    m.steps(tree, u, piece.marks, mut f, d.body, true)?
     if f.open { f.op(253, []) }
-    write(mut m.functions, FUNCTIONS, [result, id, 0, kind])
-    m.functions.append_copy(head)
-    write(mut m.functions, 248, [m.fresh()])
-    m.functions.append_copy(f.variables)
-    m.functions.append_copy(f.code)
-    write(mut m.functions, 56, [])
-    m.scope = outer.0
-    m.turn = outer.1
-    id
+    write(mut words, FUNCTIONS, [result, id, 0, kind])
+    words.append_copy(head)
+    write(mut words, 248, [m.fresh()])
+    words.append_copy(f.variables)
+    words.append_copy(f.code)
+    write(mut words, 56, [])
+    Written { id, words, facts: [], globals: [], decorations: [], interface: [], bound: m.bound, is_fine: m.is_fine, place: .None }
+}
+
+priv fn Held.key(held: Held, mut key: Vec<u32>) {
+    match held {
+        .Value(id) => key.append_copy([0, id])
+        .Texture(id) => key.append_copy([1, id])
+        .Canvas(id) => key.append_copy([2, id])
+        .Block { pointer, class } => key.append_copy([3, pointer, class])
+        .List(id) => key.append_copy([4, id])
+        .Rows(ids) => {
+            key.append_copy([5, ids.len().to_u32()])
+            key.append_copy(ids)
+        }
+    }
+}
+
+priv fn Module.kept(mut m: Module, tree: Tree, u: Unit, k: u32) fails { Refusal } {
+    let piece = u.piece(k)
+    let key: Vec<u32> = [u.shown.guises[k]]
+    for port in piece.ports { m.held[port].key(mut key) }
+    let at = m.book.kept.get(key) ?? m.book.routines.len().to_u32()
+    if at.to_u64() == m.book.routines.len() {
+        let written = m.apart(tree, u, piece)?
+        m.book.kept.insert(key, at)
+        m.book.routines.push(written)
+    }
+    m.bodies[k] = m.book.routines[at].id
+    m.routines.push(at)
+    m.recalls(at)
+}
+
+priv fn Module.apart(mut m: Module, tree: Tree, u: Unit, piece: Piece) -> Written fails { Refusal } {
+    let inner = Module.new(std.mem.replace(mut m.book, Book.new()), u)
+    inner.held = m.held.clone()
+    inner.bodies = m.bodies.clone()
+    let written = inner.routine(tree, u, piece)?
+    for fact in inner.facts { inner.book.seen[fact.id] = fact.outer }
+    m.book = move inner.book
+    Written { facts: inner.facts, globals: inner.globals, decorations: inner.decorations, interface: inner.interface, ..written }
+}
+
+priv fn Module.recalls(mut m: Module, at: u32) {
+    let (first, count) = (m.facts.len(), m.book.routines[at].facts.len())
+    for i in 0..count {
+        let fact = m.book.routines[at].facts[i]
+        if !m.learns(fact.id) { continue }
+        let end = if i + 1 < count { m.book.routines[at].facts[i + 1].first } else { m.book.routines[at].globals.len() }
+        m.globals.append_move(m.book.routines[at].globals[fact.first..end].to_vec())
+    }
+    let written = m.book.routines[at]
+    let from: u64 = 0
+    while from < written.decorations.len() {
+        let end = from + (written.decorations[from] >> 16).to_u64()
+        if m.facts[first..].any({ fact => fact.id == written.decorations[from + 1] }) { m.decorations.append_move(written.decorations[from..end].to_vec()) }
+        from = end
+    }
+    for id in written.interface { if m.facts[first..].any({ fact => fact.id == id }) { m.interface.push(id) } }
+    m.bound = std.num.max(m.bound, written.bound)
+    m.is_fine = m.is_fine || written.is_fine
 }
 
 priv fn Module.enter(mut m: Module, name: str) {
@@ -973,26 +1040,48 @@ priv fn Module.enter(mut m: Module, name: str) {
     m.turn = 0
 }
 
-priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails { Refusal } {
-    let u = check(tree, [tree.entry(path)?], .Entry)?
+fn Unit.binds(u: Unit, input: Input, slot: u32, runs: bool) fails { Refusal } {
+    let (m, location, pushed) = (Module.new(Book.new(), u), 0u32, runs)
+    let _ = m.bind(u, input, slot, runs, mut location, mut pushed)?
+}
+
+fn Unit.speaks_vulkan(u: Unit, tree: Tree, piece: Piece, runs: bool) fails { Refusal } {
+    let (m, location, pushed) = (Module.new(Book.new(), u), 0u32, runs)
+    for sense in piece.marks.senses {
+        let .Input(i) = sense else { continue }
+        let port = u.ports[i]
+        let listed = piece.uses.contains(.List(i))
+        if port.role is .Slot(slot) {
+            let input = Input { name: port.name.clone(), called: port.name.clone(), type: port.type, role: port.role, idle: false, listed, at: NOWHERE, port: i, when: ALWAYS }
+            m.held[i] = m.bind(u, input, slot, runs, mut location, mut pushed) catch { Refusal { .. } => return }
+        }
+        if port.role == .Fixed && port.type is .Record(r) { m.held[i] = .Value(m.constants(u, r)) }
+    }
+    let _ = m.routine(tree, u, piece)?
+}
+
+priv fn Module.new(move book: Book, u: Unit) -> Module {
+    let stamp = book.turn + 1
+    book.turn = stamp
+    Module { book, stamp, scope: 0, turn: 0, bound: FIRST, names: [], decorations: [], globals: [], routines: [], facts: [], interface: [], held: [Held.Value(0) for _ in u.ports], bodies: Vec.filled(u.families.len(), 0), math: 1, is_fine: false }
+}
+
+fn Tree.vulkan(tree: Tree, u: Unit, mut book: Book, mut shelf: Shelf) -> Vec<u64> fails { Refusal } {
     let entry = u.entries[0]
     let runs = entry.stage == .Kernel
-    let m = Module { book, scope: 0, turn: 0, bound: FIRST, names: [], decorations: [], globals: [], functions: [], known: Set.new(), interface: [], held: [], bodies: [], math: 1, is_fine: false }
-    m.enter(path)
+    let m = Module.new(std.mem.replace(mut book, Book.new()), u)
+    m.enter(tree.fns[entry.decl].path)
     let f = Routine { spots: [], stored: [], variables: [], code: [], end: 0, open: true }
     let args: Vec<u32> = []
     let location = 0u32
     let pushed = runs
     let asked: Option<Asked> = if runs { .Some(m.asked(u, mut f)) } else { .None }
     for input in entry.inputs {
-        if input.idle {
-            m.held.push(.Value(0))
-            continue
-        }
+        if input.idle { continue }
         let type = m.type(u, input.type)
         match input.role {
-            .Slot(slot) => m.held.push(m.bind(u, input, slot, runs, mut location, mut pushed)?)
-            .Fixed => if input.type is .Record(r) { m.held.push(.Value(m.constants(u, r))) }
+            .Slot(slot) => m.held[input.port] = m.bind(u, input, slot, runs, mut location, mut pushed)?
+            .Fixed => if input.type is .Record(r) { m.held[input.port] = .Value(m.constants(u, r)) }
             .Stage => if input.type is .Record(r) {
                 let parts: Vec<u32> = []
                 let from = m.varyings(u, r, INPUT)
@@ -1001,11 +1090,9 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
                     parts.push(m.gives(mut f, 61, one, [from[i]]))
                 }
                 args.push(m.gives(mut f, 80, type, parts))
-                m.held.push(.Value(0))
             }
             .Built(.Thread) | .Built(.Grid) => {
                 if asked is .Some(Asked { thread, grid }) { args.push(if input.role == .Built(.Thread) { thread } else { grid }) }
-                m.held.push(.Value(0))
             }
             .Built(b) => {
                 let number = match b {
@@ -1016,12 +1103,11 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
                 let from = m.builtin(INPUT, type, number)
                 if type == m.lane(.U32) && entry.stage == .Fragment { m.decorate(from, .Flat, 0) }
                 args.push(m.gives(mut f, 61, type, [from]))
-                m.held.push(.Value(0))
             }
         }
     }
-    for b in u.bodies { m.bodies.push(m.routine(tree, u, b)?) }
-    let result = u.bodies[entry.body].result
+    for k in u.shown.bodies { m.kept(tree, u, k)? }
+    let result = u.piece(entry.body).result
     let gives = m.type(u, result)
     let after = if asked is .Some(range) { m.enters(mut f, range) } else { 0 }
     let out = m.gives(mut f, 57, gives, joined([m.bodies[entry.body]], args))
@@ -1049,8 +1135,15 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
         if entry.stage == .Fragment { m.decorate(to, .Location, 0) }
         f.op(62, [to, out])
     }
-    let words = m.finished(entry.stage, f)
-    (words, m.book)
+    let (head, main) = m.finished(entry.stage, f)
+    book = move m.book
+    let plan = [shelf.place(bytes_of(head)), shelf.place(bytes_of(main))]
+    for at in m.routines {
+        let place = book.routines[at].place ?? shelf.place(bytes_of(book.routines[at].words))
+        book.routines[at].place = .Some(place)
+        plan.push(place)
+    }
+    plan
 }
 
 priv fn Module.asked(mut m: Module, u: Unit, mut f: Routine) -> Asked {
@@ -1088,7 +1181,7 @@ priv fn Module.group(mut m: Module) -> Vec<u32> {
     sides
 }
 
-priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> Vec<u32> {
+priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> (Vec<u32>, Vec<u32>) {
     let group = if stage == .Kernel { m.group() } else { [] }
     let nothing = m.kind(19, [])
     let kind = m.kind(33, [nothing])
@@ -1111,11 +1204,11 @@ priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> Vec<u32> {
     out.append_copy(m.names)
     out.append_copy(m.decorations)
     out.append_copy(m.globals)
-    write(mut out, FUNCTIONS, [nothing, main, 0, kind])
-    write(mut out, 248, [label])
-    out.append_copy(f.code)
-    write(mut out, 253, [])
-    write(mut out, 56, [])
-    out.append_copy(m.functions)
-    out
+    let own: Vec<u32> = []
+    write(mut own, FUNCTIONS, [nothing, main, 0, kind])
+    write(mut own, 248, [label])
+    own.append_copy(f.code)
+    write(mut own, 253, [])
+    write(mut own, 56, [])
+    (out, own)
 }
