@@ -1,7 +1,5 @@
 namespace aion.vulkan
 
-const FILLERS: u64 = 2
-const STAMPS: u32 = 2
 const FILLED: Use = Use { layout: aion.vk.ImageLayout.UNDEFINED, stages: COMPUTING, access: REWRITTEN }
 const EVERYTHING: Use = Use {
     layout: aion.vk.ImageLayout.UNDEFINED
@@ -17,9 +15,7 @@ linear struct Filler {
     pipeline: Pipeline
     tally: Mapped
     commands: Commands
-    each: Vec<Recorded>
-    stamps: aion.vk.QueryPool
-    sent: u64
+    work: Recorded
 }
 
 pub linear struct Race {
@@ -49,38 +45,23 @@ fn Gpu.filler(mut gpu: Gpu) -> Filler needs { Live, aion.shade.Shaders, aion.bui
     errdefer pipeline.release(gpu)
     let commands = gpu.commands()?
     errdefer commands.release(gpu)
-    let stamps = gpu.device.create_query_pool(aion.vk.QueryPoolCreateInfo { query_type: aion.vk.QueryType.TIMESTAMP, query_count: FILLERS.to_u32() * STAMPS })?
-    errdefer gpu.device.destroy_query_pool(stamps)
-    let each: Vec<Recorded> = []
-    for i in 0..FILLERS {
-        let first = i.to_u32() * STAMPS
-        let work = gpu.keep(commands.buffer(gpu)?)?
-        work.hold(EVERYTHING, FILLED)
-        work.raw.reset_query_pool(stamps, first, STAMPS)
-        work.raw.write_timestamp(aion.vk.PipelineStageFlags.TOP_OF_PIPE, stamps, first)
-        work.raw.bind_pipeline(COMPUTE, pipeline.raw)
-        work.raw.bind_descriptor_sets(COMPUTE, layout.raw, 1, [set], [])
-        work.raw.push_constants(layout.raw, aion.vk.ShaderStageFlags.COMPUTE, 0, [1, 1])
-        work.raw.dispatch(1, 1, 1)
-        work.raw.write_timestamp(aion.vk.PipelineStageFlags.BOTTOM_OF_PIPE, stamps, first + 1)
-        work.hold(FILLED, EVERYTHING)
-        each.push(work.finish()?)
-    }
-    Filler { walls, tables, layout, pool, pipeline, tally, commands, each, stamps, sent: 0 }
+    let work = gpu.keep(commands.buffer(gpu)?)?
+    work.hold(EVERYTHING, FILLED)
+    work.raw.bind_pipeline(COMPUTE, pipeline.raw)
+    work.raw.bind_descriptor_sets(COMPUTE, layout.raw, 1, [set], [])
+    work.raw.push_constants(layout.raw, aion.vk.ShaderStageFlags.COMPUTE, 0, [1, 1])
+    work.raw.dispatch(1, 1, 1)
+    work.hold(FILLED, EVERYTHING)
+    Filler { walls, tables, layout, pool, pipeline, tally, commands, work: work.finish()? }
 }
 
-fn Filler.submit(mut filler: Filler, mut gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+fn Filler.submit(filler: Filler, mut gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
     gpu.stack.clear()
-    gpu.queue.submit([aion.vk.SubmitInfo {
-        command_buffer_count: 1
-        command_buffers: aion.vk.CommandBuffer.place([filler.each[filler.sent % FILLERS].raw], mut gpu.stack)
-    }], aion.vk.Fence {})?
-    filler.sent += 1
+    gpu.queue.submit([aion.vk.SubmitInfo { command_buffer_count: 1, command_buffers: aion.vk.CommandBuffer.place([filler.work.raw], mut gpu.stack) }], aion.vk.Fence {})?
 }
 
 fn Filler.release(move filler: Filler, gpu: Gpu) needs { Live } {
-    let Filler { walls, tables, layout, pool, pipeline, tally, commands, stamps, .. } = filler
-    gpu.device.destroy_query_pool(stamps)
+    let Filler { walls, tables, layout, pool, pipeline, tally, commands, .. } = filler
     commands.release(gpu)
     pipeline.release(gpu)
     tally.release(gpu)
@@ -147,6 +128,8 @@ fn Gpu.race(
 
 pub fn Race.draw(mut race: Race, frame: aion.scene.Frame) needs { Live, Gauge, std.tasks.Tasks } fails { Error } {
     try {
+        race.stage.rest()?
+        race.filler.submit(mut race.stage.gpu)?
         race.stage.upload(1, frame, false)?
         let work = [race.stage.paint(frame, aion.color.View.SDR)?, race.stage.end(frame, aion.color.View.SDR)?]
         race.drawn += 1
@@ -159,13 +142,10 @@ pub fn Race.draw(mut race: Race, frame: aion.scene.Frame) needs { Live, Gauge, s
     }
 }
 
-pub fn Race.wait(mut race: Race, left: u64, mut chip: Vec<u64>) needs { Live, Gauge } fails { Error } {
+pub fn Race.wait(mut race: Race, mut gpu: Vec<u64>) needs { Live, Gauge } fails { Error } {
     if !race.stage.drawing { return }
-    try {
-        if left > 0 { race.filler.submit(mut race.stage.gpu)? }
-        race.stage.rest()?
-    } catch { aion.vk.Refused { command, status } => fail Error.refused(command, status) }
-    chip.push(if race.stage.time is .Some(time) { time.worked_ns ?? 0 } else { 0 })
+    try { race.stage.rest()? } catch { aion.vk.Refused { command, status } => fail Error.refused(command, status) }
+    gpu.push(if race.stage.time is .Some(time) { time.worked_ns ?? 0 } else { 0 })
 }
 
 pub fn Race.extend(mut race: Race, meshes: [aion.scene.Mesh]) needs { Live } fails { Error } {
