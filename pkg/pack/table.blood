@@ -2,13 +2,14 @@ namespace aion.pack
 
 pub const HEAD: u64 = 20
 const MARK: [u8; 8] = [97, 105, 111, 110, 112, 97, 99, 107]
-const EDITION: u32 = 7
+const EDITION: u32 = 9
 pub const LARGEST: u32 = 16384
 pub const POINT: u64 = std.mem.size_of<aion.scene.Vertex>()
 pub const BONE: u64 = std.mem.size_of<aion.scene.Bone>()
 pub const BOND: u64 = std.mem.size_of<aion.scene.Influence>()
 const MOST_JOINTS: u32 = 256
 const LONGEST: u64 = 1 << 28
+const FARTHEST: u64 = 1 << 40
 
 @derive(bind.Pack)
 pub struct Picture {
@@ -36,8 +37,15 @@ pub struct Material {
     pub open: bool
     pub holes: bool
     pub glass: bool
-    pub unlit: bool
+    pub matter: Matter
+    pub flags: u8
 }
+
+const WRAPS: [aion.scene.Wrap; 9] = [.Repeat, .ClampRepeat, .MirrorRepeat, .RepeatClamp, .Clamp, .MirrorClamp, .RepeatMirror, .ClampMirror, .Mirror]
+
+pub fn Material.unlit(m: Material) -> bool { m.flags & 1 != 0 }
+
+pub fn Material.wrap(m: Material) -> aion.scene.Wrap { WRAPS[m.flags.to_u64() >> 1] }
 
 @derive(Copy, bind.Pack)
 pub struct Four { pub x: f32, pub y: f32, pub z: f32, pub w: f32 }
@@ -109,62 +117,107 @@ pub struct Table {
     pub said: Vec<str>
 }
 
+pub fn Material.pictures(m: Material) -> Vec<Option<u32>> {
+    let all = [m.picture, m.surface, m.bumps, m.shine].to_vec()
+    all.append_move(m.matter.dyes().to_vec())
+    all
+}
+
 pub fn Picture.pane(p: Picture) -> aion.scene.Pane { aion.scene.Pane { size: (p.width, p.height), packed: p.packed } }
 
-fn damaged(what: str) -> aion.scene.Error { aion.scene.Error { reason: "Rebuild the pack because $what" } }
+pub fn damaged(what: str) -> aion.scene.Error { aion.scene.Error { reason: "Rebuild the pack because $what" } }
 
-pub fn Table.head(t: Table) -> Vec<u8> {
+fn sum(body: [u8]) -> u32 { (std.hash.xxh64(body, 0) & std.u32.MAX.to_u64()).to_u32() }
+
+pub fn head<T: bind.Pack>(table: T) -> Vec<u8> {
     let body: Vec<u8> = []
-    t.pack(mut body.items)
+    table.pack(mut body.items)
     let out: Vec<u8> = Vec.with_capacity(HEAD + body.len())
     out.push_bytes(MARK)
     out.push_u32_le(EDITION)
-    out.push_u64_le(body.len())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(sum(body))
     out.append_move(body)
     out
 }
 
-pub fn head_bytes(start: [u8], count: u64) -> u64 fails { aion.scene.Error } {
+pub fn head_bytes(start: [u8]) -> u64 fails { aion.scene.Error } {
     if start.len < HEAD || start[..8] != MARK { fail damaged("it does not begin as a pack") }
     if std.bytes.load_u32_le(start, 8) != EDITION { fail damaged("another version of the engine made it") }
-    let long = std.bytes.load_u64_le(start, 12)
-    if long > LONGEST || long + HEAD > count { fail damaged("its table ends early") }
+    let long = std.bytes.load_u32_le(start, 12).to_u64()
+    if long > LONGEST { fail damaged("its table ends early") }
     HEAD + long
 }
 
-priv fn Table.unpacked(bytes: [u8]) -> Table fails { std.Malformed, bind.TooLarge } {
+priv fn unpacked<T: bind.Pack>(bytes: [u8]) -> T fails { std.Malformed, bind.TooLarge } {
     let reader = bind.reader(bytes)?
-    let table: Table = bind.Pack.unpack(bytes, mut reader)?
+    let table: T = bind.Pack.unpack(bytes, mut reader)?
     bind.finished(bytes, reader)?
     table
 }
 
-pub fn read(head: [u8], count: u64) -> Table fails { aion.scene.Error } {
-    if head_bytes(head, count)? != head.len { fail damaged("its table ends early") }
-    let table = Table.unpacked(head[HEAD..]) catch { _ => fail damaged("its table cannot be read") }
-    let rest = count - head.len
-    for picture in table.pictures { if !picture.fits(rest) { fail damaged("a picture runs past its end") } }
+fn table<T: bind.Pack>(head: [u8]) -> T fails { aion.scene.Error } {
+    if std.bytes.load_u32_le(head, 16) != sum(head[HEAD..]) { fail damaged("its table was changed") }
+    unpacked(head[HEAD..]) catch { _ => fail damaged("its table cannot be read") }
+}
+
+pub fn read(head: [u8]) -> Table fails { aion.scene.Error } {
+    if head_bytes(head)? != head.len { fail damaged("its table ends early") }
+    let table: Table = table(head)?
+    for picture in table.pictures { if !picture.fits(FARTHEST) { fail damaged("a picture runs past its end") } }
     let pictures = table.pictures.len()
     for m in table.materials {
-        for wish in [m.picture, m.surface, m.bumps, m.shine] { if wish is .Some(i) && i.to_u64() >= pictures { fail damaged("${m.name} has no picture $i") } }
+        if m.flags >= 18 { fail damaged("a material has an unknown wrap mode") }
+        for wish in m.pictures() { if wish is .Some(i) && i.to_u64() >= pictures { fail damaged("${m.name} has no picture $i") } }
     }
     for body in table.bodies {
-        if body.material.to_u64() >= table.materials.len() || !body.cuts.all({ cut => cut.fits(rest) }) { fail damaged("a shape runs past its end") }
+        if body.material.to_u64() >= table.materials.len() || !body.cuts.all({ cut => cut.fits(FARTHEST) }) { fail damaged("a shape runs past its end") }
     }
     if !table.stands.all({ stand => stand.body.to_u64() < table.bodies.len() }) { fail damaged("a shape is missing") }
     for figure in table.figures {
-        if figure.material.to_u64() >= table.materials.len() || figure.troupe.to_u64() >= table.troupes.len() || !figure.fits(rest) { fail damaged("a figure runs past its end") }
+        if figure.material.to_u64() >= table.materials.len() || figure.troupe.to_u64() >= table.troupes.len() || !figure.fits(FARTHEST) { fail damaged("a figure runs past its end") }
     }
-    if !table.motions.all({ motion => motion.is_timed() }) || !table.troupes.all({ troupe => troupe.fits(table.motions, rest) }) { fail damaged("a motion runs past its end") }
+    if !table.motions.all({ motion => motion.is_timed() }) || !table.troupes.all({ troupe => troupe.fits(table.motions, FARTHEST) }) { fail damaged("a motion runs past its end") }
     table
 }
 
-pub fn open(bytes: [u8]) -> (u64, Table) fails { aion.scene.Error } {
-    let start = head_bytes(bytes, bytes.len)?
-    (start, read(bytes[..start], bytes.len)?)
+fn past(end: u64, stores: [aion.scene.Store]) -> u64 {
+    let most = end
+    for store in stores { most = std.num.max(most, store.at + store.held()) }
+    most
 }
 
-pub fn shipped(name: str) -> str { if (try std.text.strip_suffix(name, ".glb")) is .Ok(own) { "$own.pack" } else { name.clone() } }
+pub fn Table.opening(t: Table) -> u64 {
+    let end: u64 = 0
+    for figure in t.figures { end = past(end, [figure.points.clone(), figure.corners.clone(), figure.bonds.clone()]) }
+    for troupe in t.troupes {
+        if troupe.rest is .Some(rest) { end = past(end, [rest.clone()]) }
+        end = past(end, troupe.motions)
+    }
+    end
+}
+
+pub fn Table.whole(t: Table) -> u64 {
+    let end = t.opening()
+    for picture in t.pictures { end = past(end, picture.parts) }
+    for body in t.bodies { for cut in body.cuts { end = past(end, [cut.points.clone(), cut.corners.clone()]) } }
+    end
+}
+
+pub fn open(bytes: [u8]) -> (u64, Table) fails { aion.scene.Error } {
+    let start = head_bytes(bytes)?
+    if start > bytes.len { fail damaged("its table ends early") }
+    let table = read(bytes[..start])?
+    if table.opening() > bytes.len - start { fail damaged("it ends early") }
+    (start, table)
+}
+
+const MODELS: [str; 2] = [".glb", ".gltf"]
+
+pub fn shipped(name: str) -> str {
+    for ending in MODELS { if (try std.text.strip_suffix(name, ending)) is .Ok(own) { return "$own.pack" } }
+    name.clone()
+}
 
 fn Picture.fits(p: Picture, count: u64) -> bool {
     let pane = p.pane()
@@ -177,11 +230,11 @@ fn Picture.fits(p: Picture, count: u64) -> bool {
 }
 
 fn Cut.fits(c: Cut, count: u64) -> bool {
-    c.points.fits(count) && c.corners.fits(count) && c.points.size % POINT == 0 && c.corners.size % 12 == 0
+    c.points.fits(count) && c.corners.fits(count) && c.points.size % POINT == 0
 }
 
 fn Figure.fits(f: Figure, count: u64) -> bool {
-    f.points.fits(count) && f.corners.fits(count) && f.bonds.fits(count) && f.points.size % POINT == 0 && f.corners.size % 12 == 0 && f.bonds.size == f.points.size / POINT * BOND
+    f.points.fits(count) && f.corners.fits(count) && f.bonds.fits(count) && f.points.size % POINT == 0 && f.bonds.size >= f.bond_bytes()
 }
 
 pub fn Motion.seconds(m: Motion) -> f32 { m.times[m.times.len() - 1] }
