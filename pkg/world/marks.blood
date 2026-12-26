@@ -1,0 +1,438 @@
+namespace aion.world
+
+priv const PER_CELL: u64 = 32
+priv const FIRST_PRINT: u64 = 1 + STRIPS * STRIPS * PER_CELL / 4
+priv const PRINT_ROWS: u64 = aion.world.marks.PRINT.to_u64()
+priv const BUFFER_BYTES: u64 = 134217728
+
+pub struct MarkSheet {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub normal_xy_roughness: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Mark {
+    pub receiver: u8
+    pub at: [f32; 3]
+    pub normal: [f32; 3]
+    pub across: [f32; 3]
+    pub width: f32
+    pub height: f32
+    pub depth: f32 = 0.01
+    pub sheet: u32 = 0
+    pub tile: Option<aion.scene.Tile> = .None
+    pub tick: u64
+    pub life: u64 = std.u64.MAX
+    pub fade: u64 = 0
+}
+
+@derive(Copy)
+struct Page { first: u32, width: u32, height: u32 }
+
+fn Page.smaller(p: Page) -> Page { Page { first: p.first + p.width * p.height, width: std.num.max(p.width / 2, 1), height: std.num.max(p.height / 2, 1) } }
+
+fn Page.texels(p: Page) -> u64 {
+    let (all, next) = (0u64, p)
+    while next.width * next.height > 1 {
+        all += next.width.to_u64() * next.height.to_u64()
+        next = next.smaller()
+    }
+    all + 1
+}
+
+fn Page.shrink(p: Page, mut bytes: Vec<u8>) {
+    let next = p.smaller()
+    for y in 0..next.height {
+        for x in 0..next.width {
+            let (sums, cover, plain): ([f32; 7], f32, [f32; 7]) = ([0.0; 7], 0.0, [0.0; 7])
+            for corner in 0u32..4 {
+                let (left, down) = (std.num.min(x * 2 + corner % 2, p.width - 1), std.num.min(y * 2 + corner / 2, p.height - 1))
+                let from = (p.first + down * p.width + left).to_u64() * 8
+                let alpha = bytes[from + 3].to_f32()
+                cover += alpha
+                for k in 0u64..7 {
+                    let value = bytes[from + k].to_f32()
+                    if k < 3 { value *= value }
+                    sums[k] += value * alpha
+                    plain[k] += value * 0.25
+                }
+            }
+            for k in 0u64..7 {
+                let mean = if cover > 0.0 { sums[k] / cover } else { plain[k] }
+                bytes.push((if k == 3 { cover * 0.25 } else if k < 3 { mean.sqrt() } else { mean }).round().to_u8())
+            }
+            bytes.push(0)
+        }
+    }
+}
+
+struct Album {
+    limit: u64
+    pages: Vec<Page>
+    bytes: Vec<u8>
+}
+
+@derive(Copy, Eq)
+struct Print {
+    across: (u64, u64)
+    down: (u64, u64)
+}
+
+@derive(Copy, Eq)
+struct Stand { place: aion.scene.Place, ball: Option<[f32; 4]> = .None }
+
+struct Imprints {
+    stream: u32
+    limit: u64
+    pages: Vec<Page>
+    each: Vec<Mark>
+    oldest: u64
+    count: u64
+    expires: u64
+    poses: Vec<Option<Stand>>
+    on: Vec<(u64, u64, u8)>
+    previous: Vec<Option<Stand>>
+    camera: Option<(Gaze, [f32; 3])>
+    visible: Vec<Option<Print>>
+    fresh: Vec<bool>
+    rebuild: bool
+    change: u64
+    last: u64
+    cells: Vec<u32>
+    counts: Vec<u8>
+}
+
+pub fn Stock.marks(mut s: Stock, limit: u32, move sheets: Vec<MarkSheet>) fails { aion.scene.Error } {
+    if limit == 0 || sheets.is_empty() { fail aion.scene.Error { reason: "Give marks a positive limit and at least one sheet" } }
+    let start = (FIRST_PRINT + limit.to_u64() * PRINT_ROWS) * 16
+    let size = start
+    for sheet in sheets {
+        let pixels = sheet.width.to_u64() * sheet.height.to_u64()
+        if pixels == 0 || pixels > BUFFER_BYTES / 8 || sheet.rgba.len() != pixels * 4 || sheet.normal_xy_roughness.len() != pixels * 3 {
+            fail aion.scene.Error { reason: "Each mark pixel takes four colour bytes and three more for normal X, normal Y and roughness" }
+        }
+        size += Page { first: 0, width: sheet.width, height: sheet.height }.texels() * 8
+    }
+    if size > BUFFER_BYTES { fail aion.scene.Error { reason: "The mark sheets and limit need $size bytes. Reduce them to fit 128 MiB" } }
+    let bytes: Vec<u8> = Vec.filled(start, 0)
+    bytes.reserve(size - start + 8)
+    let pages: Vec<Page> = []
+    for sheet in sheets {
+        let page = Page { first: (bytes.len() / 8).to_u32(), width: sheet.width, height: sheet.height }
+        pages.push(page)
+        for i in 0..sheet.rgba.len() / 4 {
+            for c in sheet.rgba[i * 4..i * 4 + 4] { bytes.push(c) }
+            for c in sheet.normal_xy_roughness[i * 3..i * 3 + 3] { bytes.push(c) }
+            bytes.push(0)
+        }
+        while page.width * page.height > 1 {
+            page.shrink(mut bytes)
+            page = page.smaller()
+        }
+    }
+    while bytes.len() % 16 != 0 { bytes.push(0) }
+    s.album = [Album { limit: limit.to_u64(), pages, bytes }]
+}
+
+fn Album.hang(a: Album, mut look: aion.scene.Look) {
+    let lane = aion.scene.Lane { slot: BufferSlot.Imprints.slot(), stream: look.streams.len().to_u32(), table: true }
+    look.streams.push(aion.scene.Stream { cells: [.F32x4], data: .U8(a.bytes.view_of()), live: true })
+    printed(lane, mut look.paints)
+    if look.joined is .Some(route) {
+        let joined = route.clone()
+        printed(lane, mut joined.paints)
+        look.joined = .Some(joined)
+    }
+}
+
+fn printed(lane: aion.scene.Lane, mut paints: Vec<aion.scene.Paint>) {
+    for paint in mut paints {
+        let lit = paint.pass == SCENE && (paint.fragment == "lit_fragment" || paint.fragment == "lamplit_fragment")
+        if !lit && !(paint.pass == GLOSS && paint.fragment == "gloss_fragment") { continue }
+        let bends = match paint.vertex_name() { "bent_lit_vertex" | "played_lit_vertex" | "shaped_lit_vertex" => true, _ => false }
+        if !bends && paint.vertex_name() != "lit_vertex" || !paint.vertex_home().starts_with("aion.world.light") || !paint.shaders.starts_with("aion.world.light") { continue }
+        paint.vertex = paint.vertex.replace("aion.world.light", "aion.world.marks")
+        paint.shaders = paint.shaders.replace("aion.world.light", "aion.world.marks")
+        if bends { paint.fragment = "bent_${paint.fragment}" }
+        paint.lanes.push(lane)
+    }
+}
+
+fn Album.imprints(a: Album, stream: u32) -> Imprints {
+    Imprints {
+        stream
+        limit: a.limit
+        pages: a.pages.clone()
+        each: []
+        oldest: 0
+        count: 0
+        expires: std.u64.MAX
+        poses: Vec.filled(256, .None)
+        on: []
+        visible: []
+        previous: Vec.filled(256, .None)
+        camera: .None
+        fresh: []
+        rebuild: true
+        change: std.u64.MAX
+        last: 0
+        cells: Vec.filled(STRIPS * STRIPS * PER_CELL, 0)
+        counts: Vec.filled(STRIPS * STRIPS, 0)
+    }
+}
+
+fn Mark.seen(m: Mark, move page: Page, size: f32, bends: bool, gaze: Gaze, eye: [f32; 3], ball: [f32; 4], normal: [f32; 3]) -> (Page, aion.scene.Tile) {
+    let (rect, off) = (m.rect(page), sum([ball[0], ball[1], ball[2]], eye, -1.0))
+    let far = dot(off, off).sqrt()
+    let tilt = if bends || far <= ball[3] { 1.0 } else { (dot(off, normal).abs() / far).max(0.01) }
+    let texels = (rect.width.to_f32() / m.width).max(rect.height.to_f32() / m.height) / size * gaze.pixel * (far - ball[3]).max(0.0) / tilt.sqrt()
+    while texels > 1.42 && rect.width > 1 && rect.height > 1 {
+        texels *= 0.5
+        page = page.smaller()
+        rect = aion.scene.Tile { x: rect.x / 2, y: rect.y / 2, width: rect.width / 2, height: rect.height / 2 }
+    }
+    (page, rect)
+}
+
+fn Mark.rect(m: Mark, page: Page) -> aion.scene.Tile { m.tile ?? aion.scene.Tile { x: 0, y: 0, width: page.width, height: page.height } }
+
+fn World.accepts(w: World, m: Mark) -> bool {
+    if w.imprints.is_empty() || m.receiver == 0 || m.life == 0 || m.fade > m.life { return false }
+    let .Some(page) = w.imprints[0].pages.get_cloned(m.sheet.to_u64()) else { return false }
+    let rect = m.rect(page)
+    let side = cross(m.normal, m.across)
+    rect.width > 0 && rect.height > 0 && rect.x < page.width && rect.y < page.height && rect.width <= page.width - rect.x && rect.height <= page.height - rect.y
+        && m.width > 0.0 && m.height > 0.0 && m.depth > 0.0 && dot(side, side) > 0.0
+}
+
+pub fn World.mark(mut w: World, mark: Mark) requires w.accepts(mark) {
+    w.imprints[0].stamp(mark)
+}
+
+fn Imprints.stamp(mut ink: Imprints, mark: Mark) {
+    if ink.count == ink.limit && mark.tick >= ink.expires {
+        ink.expires = std.u64.MAX
+        let kept: u64 = 0
+        for i in 0..ink.count {
+            let old = ink.each[(ink.oldest + i) % ink.limit]
+            if mark.tick >= old.tick && mark.tick - old.tick >= old.life { continue }
+            ink.each[(ink.oldest + kept) % ink.limit] = old
+            ink.expires = std.num.min(ink.expires, old.tick.saturating_add(old.life))
+            kept += 1
+        }
+        ink.count = kept
+        ink.rebuild = true
+    }
+    ink.expires = std.num.min(ink.expires, mark.tick.saturating_add(mark.life))
+    let slot = (ink.oldest + ink.count) % ink.limit
+    if slot == ink.each.len() {
+        ink.each.push(mark)
+        ink.visible.push(.None)
+        ink.fresh.push(true)
+    } else {
+        ink.each[slot] = mark
+        ink.fresh[slot] = true
+    }
+    ink.change = 0
+    if ink.count == ink.limit { ink.oldest = (ink.oldest + 1) % ink.limit } else { ink.count += 1 }
+}
+
+fn World.takes_marks(w: World, coat: u32) -> bool { w.coats[coat.to_u64()].sides == 0 && !w.coats[coat.to_u64()].own }
+
+fn World.bear(mut w: World, receiver: u8, place: aion.scene.Place) {
+    if w.imprints[0].poses[receiver.to_u64()].is_some() { return w.refuse("Receiver $receiver was drawn twice in one picture. Marks lie on one thing, so give each its own number from 1 to 255") }
+    w.imprints[0].poses[receiver.to_u64()] = .Some(Stand { place })
+}
+
+fn World.bear_on(mut w: World, form: u32, coat: u32, receiver: u8, place: aion.scene.Place) {
+    if !w.takes_marks(coat) { return w.refuse("Form $form is glass or has a shader of its own, and marks lie on neither. Draw it without a receiver") }
+    w.bear(receiver, place)
+}
+
+fn Imprints.wrap(mut ink: Imprints, id: u8, ball: [f32; 4]) {
+    let .Some(stand) = ink.poses[id.to_u64()] else { return }
+    ink.poses[id.to_u64()] = .Some(Stand { ball: .Some(if stand.ball is .Some(other) { enclosing(other, ball) } else { ball }), ..stand })
+}
+
+fn enclosing(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let off = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let apart = dot(off, off).sqrt()
+    if apart + b[3] <= a[3] { return a }
+    if apart + a[3] <= b[3] { return b }
+    let size = (apart + a[3] + b[3]) * 0.5
+    let share = (size - a[3]) / apart
+    [a[0] + off[0] * share, a[1] + off[1] * share, a[2] + off[2] * share, size]
+}
+
+fn World.worn_by(mut w: World, coat: u32, ball: [f32; 4], place: aion.scene.Place, receiver: u8) -> aion.scene.Place {
+    if w.imprints.is_empty() || !w.takes_marks(coat) { return place }
+    if receiver != 0 { w.imprints[0].wrap(receiver, ball) }
+    aion.scene.Place { tint: [place.tint[0], place.tint[1], place.tint[2], receiver], ..place }
+}
+
+fn World.may_shine(w: World, coat: Coat) -> bool { w.mirrors && !w.imprints.is_empty() && coat.sleek.is_some() }
+
+fn World.prints(mut w: World, view: aion.scene.Viewport, gaze: Gaze, tick: u64, full: bool, mut out: aion.scene.Frame) {
+    if w.imprints.is_empty() { return }
+    for i in 0..w.used.len() {
+        if w.bends(i.to_u32()) || !w.takes_marks(i.to_u32()) { continue }
+        for j in 0..w.used[i] { w.now[i][j].tint[3] = 0 }
+    }
+    for (form, at, id) in w.imprints[0].on { w.now[form][at].tint[3] = id }
+    w.imprints[0].send(view, gaze, w.eye, tick, full, mut out)
+}
+
+fn changed_rows(print: Option<Print>, mut rows: [bool; 128]) {
+    if print is .Some(rect) { for y in rect.down.0..rect.down.1 + 1 { rows[y] = true } }
+}
+
+fn Imprints.send(mut ink: Imprints, view: aion.scene.Viewport, gaze: Gaze, eye: [f32; 3], tick: u64, full: bool, mut out: aion.scene.Frame) {
+    let redraw = full || ink.rebuild || ink.camera != .Some((gaze, eye)) || tick < ink.last
+    let moved = [false; 256]
+    let update = redraw || tick >= ink.change
+    for i in 1..256 {
+        moved[i] = ink.poses[i] != ink.previous[i]
+        if moved[i] { update = true }
+    }
+    if update {
+        ink.camera = .Some((gaze, eye))
+        ink.rebuild = false
+        ink.change = std.u64.MAX
+        let rows = [redraw; 128]
+        if redraw {
+            out.words.push((STRIPS.to_f32() / view.width.to_f32()).to_bits())
+            out.words.push((STRIPS.to_f32() / view.height.to_f32()).to_bits())
+            out.words.push(0)
+            out.words.push(0)
+            out.feed(ink.stream, 0)
+        }
+        let start = ink.each.len()
+        let end = 0u64
+        for i in 0..ink.each.len() {
+            let m = ink.each[i]
+            let id = m.receiver.to_u64()
+            let live = tick >= m.tick && tick - m.tick < m.life
+            let fade = m.tick.saturating_add(m.life - m.fade)
+            if tick < m.tick { ink.change = std.num.min(ink.change, m.tick) }
+            if live { ink.change = std.num.min(ink.change, if tick < fade { fade } else { tick.saturating_add(1) }) }
+            if !redraw && !ink.fresh[i] && !moved[id] && !(m.tick > ink.last && tick >= m.tick) && !(tick >= fade && ink.last < m.tick.saturating_add(m.life)) { continue }
+            let before = ink.visible[i]
+            let after: Option<Print> = .None
+            if live && ink.poses[id] is .Some(stand) {
+                if start != ink.each.len() && i != end {
+                    out.feed(ink.stream, (FIRST_PRINT + start * PRINT_ROWS).to_u32())
+                    start = ink.each.len()
+                }
+                let left = m.life - (tick - m.tick)
+                let alpha = if left < m.fade { left.to_f32() / m.fade.to_f32() } else { 1.0 }
+                after = m.project(stand, ink.pages[m.sheet.to_u64()], gaze, eye, alpha, mut out.words)
+                if after.is_some() {
+                    if start == ink.each.len() { start = i }
+                    end = i + 1
+                }
+            }
+            if !redraw && (before != after || ink.fresh[i]) {
+                changed_rows(before, mut rows)
+                changed_rows(after, mut rows)
+            }
+            ink.visible[i] = after
+            ink.fresh[i] = false
+        }
+        if start != ink.each.len() { out.feed(ink.stream, (FIRST_PRINT + start * PRINT_ROWS).to_u32()) }
+        if rows.any({ dirty => dirty }) { ink.index(rows, mut out) }
+    }
+    ink.last = tick
+    for i in 1..256 {
+        ink.previous[i] = ink.poses[i]
+        ink.poses[i] = .None
+    }
+    ink.on.clear()
+}
+
+fn Imprints.index(mut ink: Imprints, rows: [bool; 128], mut out: aion.scene.Frame) {
+    let high = [0u64; 128]
+    let space = 0u64
+    for y in 0..STRIPS {
+        if !rows[y] { continue }
+        space += STRIPS * PER_CELL
+        for cell in y * STRIPS..(y + 1) * STRIPS { ink.counts[cell] = 0 }
+    }
+    for k in 0..ink.count {
+        if space == 0 { break }
+        let i = (ink.oldest + ink.count - 1 - k) % ink.limit
+        let .Some(print) = ink.visible[i] else { continue }
+        for y in print.down.0..print.down.1 + 1 {
+            if !rows[y] { continue }
+            for x in print.across.0..print.across.1 + 1 {
+                let cell = y * STRIPS + x
+                let n = ink.counts[cell].to_u64()
+                if n == PER_CELL { continue }
+                ink.cells[(n / 4 * STRIPS * STRIPS + cell) * 4 + n % 4] = (FIRST_PRINT + i * PRINT_ROWS).to_u32()
+                ink.counts[cell] += 1
+                high[y] = std.num.max(high[y], n + 1)
+                space -= 1
+            }
+        }
+    }
+    for y in 0..STRIPS {
+        if !rows[y] { continue }
+        for cell in y * STRIPS..(y + 1) * STRIPS {
+            let n = ink.counts[cell].to_u64()
+            if n < PER_CELL { ink.cells[(n / 4 * STRIPS * STRIPS + cell) * 4 + n % 4] = 0 }
+        }
+    }
+    for layer in 0..PER_CELL / 4 {
+        let y = 0u64
+        while y < STRIPS {
+            if !rows[y] || high[y] < layer * 4 {
+                y += 1
+                continue
+            }
+            let first = (layer * STRIPS + y) * STRIPS
+            while y < STRIPS && rows[y] && high[y] >= layer * 4 { y += 1 }
+            let words = ink.cells[first * 4..(layer * STRIPS + y) * STRIPS * 4]
+            out.words.reserve(words.len())
+            for word in words { out.words.push(word) }
+            out.feed(ink.stream, (first + 1).to_u32())
+        }
+    }
+}
+
+priv fn raw(row: [f32; 4]) -> [u32; 4] { [row[0].to_bits(), row[1].to_bits(), row[2].to_bits(), row[3].to_bits()] }
+
+fn Gaze.print(g: Gaze, eye: [f32; 3], ball: [f32; 4]) -> Option<Print> {
+    let off = sum([ball[0], ball[1], ball[2]], eye, -1.0)
+    let z = dot(off, cross(g.up, g.right))
+    let radius = ball[3] + g.pixel * z.abs()
+    if z + radius <= 0.0 { return .None }
+    let .Some(across) = strips(dot(off, g.right), z, radius, g.wide, g.aside[0]) else { return .None }
+    let .Some(down) = strips(-dot(off, g.up), z, radius, g.high, -g.aside[1]) else { return .None }
+    .Some(Print { across, down })
+}
+
+fn Mark.project(m: Mark, stand: Stand, page: Page, gaze: Gaze, eye: [f32; 3], alpha: f32, mut words: Vec<u32>) -> Option<Print> {
+    let stance = stand.place.stand()
+    let center = sum(stand.place.at, stance.put(m.at), 1.0)
+    let volume = stance.sizes[0] * stance.sizes[1] * stance.sizes[2]
+    if volume == 0.0 { return .None }
+    let own = row(center, stance.size() * (0.25 * (m.width * m.width + m.height * m.height) + m.depth * m.depth).sqrt())
+    let ball = if stand.ball is .Some(whole) { enclosing(whole, own) } else { own }
+    let .Some(print) = gaze.print(eye, ball) else { return .None }
+    let n = unit(m.normal)
+    let down_axis = unit(cross(m.across, n))
+    let normal = stance.facing(n)
+    let u = stance.facing(cross(n, down_axis))
+    let v = stance.facing(down_axis)
+    let (page, r) = m.seen(page, stance.size(), stand.ball.is_some(), gaze, eye, ball, unit(normal))
+    let rows = [[0u32; 4]; 6]
+    rows[aion.world.marks.MIDDLE.to_u64()] = [center[0].to_bits(), center[1].to_bits(), center[2].to_bits(), m.receiver.to_u32()]
+    rows[aion.world.marks.NORMAL.to_u64()] = raw(row(unit(normal), m.depth * volume / dot(normal, normal).sqrt()))
+    rows[aion.world.marks.ACROSS.to_u64()] = raw(row(unit(u), dot(u, u).sqrt() / (volume * m.width)))
+    rows[aion.world.marks.DOWN.to_u64()] = raw(row(unit(v), dot(v, v).sqrt() / (volume * m.height)))
+    rows[aion.world.marks.PIECE.to_u64()] = [page.first + r.y * page.width + r.x, page.width, r.width, r.height]
+    rows[aion.world.marks.FADE.to_u64()][0] = alpha.to_bits()
+    for line in rows { for word in line { words.push(word) } }
+    .Some(print)
+}
