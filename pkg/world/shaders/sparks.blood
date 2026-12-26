@@ -1,0 +1,132 @@
+namespace aion.world.sparks
+
+@repr(C) @derive(Copy)
+pub struct Camera { pub right: simd<f32, 4>, pub up: simd<f32, 4>, pub ahead: simd<f32, 4>, pub size: simd<f32, 4> }
+
+@repr(C) @derive(Copy)
+pub struct Shower {
+    pub start: simd<f32, 4>
+    pub aim: simd<f32, 4>
+    pub side: simd<f32, 4>
+    pub up: simd<f32, 4>
+    pub heat: simd<f32, 4>
+    pub seed: simd<f32, 4>
+}
+
+@derive(Copy, shade.Varying)
+pub struct Streak {
+    pub position: simd<f32, 4>
+    @shade.Varying(soft: true) pub fire: [f32; 3]
+    pub uv: simd<f32, 2>
+    pub span: simd<f32, 2>
+}
+
+fn noise(i: u32) -> f32 { aion.shaders.place.chance(i) }
+
+@overflow(wrap)
+pub fn spark_vertex(vertex_index: u32, air: aion.world.light.Air, shower: Shower, camera: Camera) -> Streak {
+    let id = vertex_index / 6
+    let corner = vertex_index % 6
+    let head = corner == 1 || corner == 2 || corner == 4
+    let edge: f32 = if corner == 2 || corner >= 4 { 1.0 } else { -1.0 }
+    let along: f32 = if head { 1.0 } else { -1.0 }
+    let seed = shower.seed.lane(0).to_u32() | shower.seed.lane(1).to_u32() << 16
+    let family = seed + (id & 0xfffffffc) * 8
+    let k = if noise(family + 7) < shower.heat.lane(3) { family } else { seed + id * 8 }
+    let x = noise(k + 1) * 2.0 - 1.0
+    let y = noise(k + 2) * 2.0 - 1.0
+    let v = (shade.xyz(shower.aim) + shade.xyz(shower.side) * x + shade.xyz(shower.up) * y) * (0.35 + 0.65 * noise(k))
+    let age = shower.start.lane(3)
+    let life = shower.aim.lane(3)
+    let split = (age - life * (0.15 + 0.35 * noise(k + 3))).max(0.0)
+    let kick = if k != seed + id * 8 { (shade.xyz(shower.up) * (noise(seed + id * 8 + 4) - 0.5) + shade.xyz(shower.side) * (noise(seed + id * 8 + 5) - 0.5)) * 0.8 } else { shade.splat3(0.0) }
+    let open = (age - shower.heat.lane(1)).max(0.0)
+    let start = shade.xyz(shower.start)
+    let down = shade.vec3(0.0, shower.up.lane(3) * 0.5, 0.0)
+    let at = start + (v / (1.0 + age * shower.side.lane(3)) - down * age) * age + kick * split
+    let was = start + (v / (1.0 + open * shower.side.lane(3)) - down * open) * open + kick * (split - (age - open)).max(0.0)
+    let point = air.clip.apply(shade.with_w(at, 1.0))
+    let here = air.clip.apply(shade.with_w(was, 1.0))
+    let before = shade.vec4(aion.world.light.along(camera.right, was), aion.world.light.along(camera.up, was), here.lane(2), aion.world.light.along(camera.ahead, was))
+    let tail = here + (before - here) * (((age - open) * shower.seed.lane(3)).min(1.0) * camera.size.lane(0))
+    let scale = shade.vec2(camera.size.lane(2), camera.size.lane(3)) * 0.5
+    let z = point.lane(3).max(0.0001)
+    let end = shade.xy(point) / z
+    let begin = shade.xy(tail) / tail.lane(3).max(0.0001)
+    let travel = (end - begin) * scale
+    let length = shade.dot2(travel, travel).sqrt()
+    let axis = if length > 0.0001 { travel / length } else { shade.vec2(1.0, 0.0) }
+    let size = shower.heat.lane(0) / (air.ground.lane(3) * z)
+    let depth = point.lane(2) / z
+    let disc = ((air.blur.lane(0) - depth) * air.blur.lane(1)).abs().min(air.blur.lane(2))
+    let wide = (size * size + disc * disc + 1.44).sqrt()
+    let pad = (shade.vec2(0.0 - axis.lane(1), axis.lane(0)) * edge + axis * along) * wide
+    let corner_at = (if head { end } else { begin }) + pad / scale
+    let hot = (1.0 - (age + open) * 0.5 / life) * (0.65 + noise(k + 6) * 0.35)
+    let energy = shower.heat.lane(2) * size * hot * hot * air.eye.lane(3) / (wide * wide)
+    let color = shade.vec3(1.0, 0.08 + hot * hot * 0.62, 0.013 + hot * hot * hot * hot * 0.32)
+    let path = length / wide
+    Streak {
+        position: shade.vec4(corner_at.lane(0), corner_at.lane(1), if head { depth } else { tail.lane(2) / tail.lane(3).max(0.0001) }, 1.0)
+        fire: shade.pack3(color * energy)
+        uv: shade.vec2(edge, if head { path + 1.0 } else { -1.0 })
+        span: shade.vec2(path, camera.size.lane(1))
+    }
+}
+
+fn coverage(x: f32, y: f32, path: f32) -> f32 {
+    let square = (1.0 - y * y).max(0.0)
+    let chord = square.sqrt()
+    let lo = (x - path).max(0.0 - chord)
+    let hi = x.min(chord)
+    let centre = 0.5 * (hi + lo)
+    let radius = 0.5 * (hi - lo).max(0.0)
+    let r = radius * radius
+    let d = centre * centre
+    let h = square - d
+    let average = h * h + r * ((4.0 * d - 2.0 * h) / 3.0 + 0.2 * r)
+    0.95492966 * average * (if path < 0.0001 { if x.abs() < chord { 1.0 } else { 0.0 } } else { 2.0 * radius / path })
+}
+
+pub fn spark_fragment(v: Streak, depth: shade.Texture, window: shade.Texture) -> simd<f32, 4> {
+    let at = shade.to_uvec2(shade.xy(v.position))
+    let z = v.position.lane(2)
+    if z <= depth.read(at).lane(0) { return shade.vec4(0.0, 0.0, 0.0, 0.0) }
+    let amount = coverage(v.uv.lane(1), v.uv.lane(0), v.span.lane(0))
+    let c = shade.unpack3(v.fire) * amount
+    if v.span.lane(1) > 0.0 {
+        let pane = window.read(at)
+        if z < pane.lane(3) { c = c * shade.xyz(pane) }
+    }
+    shade.with_w(c, 0.0)
+}
+
+fn light(uv: simd<f32, 2>, streaks: shade.Texture, flare: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air) -> simd<f32, 4> {
+    let c = shade.xyz(streaks.read(shade.to_uvec2(uv * streaks.size())))
+    aion.world.light.haloed(c, aion.world.light.ringed(uv, flare, soft, air), air)
+}
+
+fn shown(c: simd<f32, 4>, uv: simd<f32, 2>, size: simd<f32, 2>, suit: aion.world.past.Suit, hung: aion.world.table.Hung, signal: aion.shaders.present.Signal) -> simd<f32, 4> {
+    let tone = if aion.world.past.STYLED { aion.world.dress.grained(aion.world.table.looked(shade.xyz(c), suit.dress, hung), uv, size, suit.dress) } else { shade.xyz(c) }
+    aion.shaders.present.shown(shade.with_w(tone, 1.0), shade.vec4(0.0, 0.0, 0.0, 0.0), signal)
+}
+
+pub fn joined_fragment(v: aion.world.light.Spread, picture: shade.Texture, fire: shade.Texture, flare: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air, suit: aion.world.past.Suit, hung: aion.world.table.Hung, signal: aion.shaders.present.Signal) -> simd<f32, 4> {
+    let base = shade.xyz(picture.read(shade.to_uvec2(v.uv * picture.size())))
+    let peak = air.finish.lane(0)
+    let add = aion.world.light.toned(light(v.uv, fire, flare, soft, air) * aion.world.past.sight(suit).lane(0), peak)
+    shown(base + add * (shade.splat3(1.0) - base / peak), v.uv, picture.size(), suit, hung, signal)
+}
+
+pub fn plain_fragment(v: aion.world.light.Spread, picture: shade.Texture, halo: shade.Texture, nooks: shade.Texture, depth: shade.Texture, haze: shade.Texture, streaks: shade.Texture, courses: shade.Texture, fire: shade.Texture, flare: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air, suit: aion.world.past.Suit, hung: aion.world.table.Hung, signal: aion.shaders.present.Signal) -> simd<f32, 4> {
+    let base = aion.world.light.lensed(v.uv, picture, nooks, depth, haze, streaks, courses, soft, air)
+    let c = aion.world.light.haloed(base, aion.world.light.ringed(v.uv, halo, soft, air), air) + light(v.uv, fire, flare, soft, air)
+    let tone = aion.world.past.ended(c, aion.world.light.rimmed(v.uv, air), aion.world.past.sight(suit), air, suit)
+    shown(tone, v.uv, picture.size(), suit, hung, signal)
+}
+
+pub fn glow_kernel(thread: simd<u32, 4>, grid: simd<u32, 4>, picture: shade.Texture, soft: shade.Sampler, mut reduced: shade.Canvas) {
+    let uv = (shade.vec2(thread.lane(0).to_f32(), thread.lane(1).to_f32()) + 0.5) / shade.vec2(grid.lane(0).to_f32(), grid.lane(1).to_f32())
+    let v = aion.world.light.Spread { position: shade.vec4(0.0, 0.0, 0.0, 1.0), uv }
+    reduced.write(thread, aion.world.light.ember_fragment(v, picture, soft))
+}
