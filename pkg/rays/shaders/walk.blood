@@ -11,11 +11,20 @@ priv const CORNER: u32 = 0x1fffff
 priv const HIGH: u32 = 0x3ff
 priv const TINY: f32 = 1.0e-20
 
-@derive(Copy)
-pub struct Ray { pub from: simd<f32, 4>, pub toward: simd<f32, 4> }
+pub const SIDES: u32 = 0x3fffffff
+pub const GLASS: u32 = 0x80000000
+pub const GLOWS: u32 = 0x40000000
+
+fn kinds_of(mark: u32) -> u32 {
+    if mark == GLASS { return aion.rays.ask.CLEAR }
+    if mark == GLOWS { aion.rays.ask.SOLID } else { aion.rays.ask.SOLID | aion.rays.ask.SHADING }
+}
 
 @derive(Copy)
-pub struct Met { pub far: f32, pub u: f32, pub v: f32, pub side: u32, pub stand: u32 }
+pub struct Ray { pub kinds: u32, pub from: simd<f32, 4>, pub toward: simd<f32, 4> }
+
+@derive(Copy)
+pub struct Met { pub at: simd<f32, 2>, pub far: f32, pub side: u32, pub stand: u32 }
 
 @derive(Copy)
 struct Fan { near: simd<f32, 4>, far: simd<f32, 4> }
@@ -69,14 +78,27 @@ fn facing(toward: simd<f32, 4>) -> Plane {
     }
 }
 
-fn within(low: f32, high: f32, pass: u32) -> bool { pass != 1 && low >= 0.0 || pass != 2 && high <= 0.0 }
+fn uv(word: u32) -> simd<f32, 2> { shade.vec2((word & 4095).to_f32(), (word >> 12 & 4095).to_f32()) }
+
+fn covers(blocks: [simd<u32, 4>], leaves: u32, side: u32, u: f32, v: f32) -> bool {
+    if leaves == NOTHING { return true }
+    let four = blocks[leaves + side]
+    let at = uv(four.lane(0)) * (1.0 - u - v) + uv(four.lane(1)) * u + uv(four.lane(2)) * v
+    let size = (1 << (four.lane(1) >> 24)).to_f32() / 16.0
+    let x = (at.lane(0) * size).to_u32() & 255
+    let y = (at.lane(1) * size).to_u32() & 255
+    let mask = blocks[four.lane(3) + y * 2 + (x >> 7)]
+    let k = x >> 5 & 3
+    let word = if k < 2 { if k == 0 { mask.lane(0) } else { mask.lane(1) } } else if k == 2 { mask.lane(2) } else { mask.lane(3) }
+    (word >> (x & 31) & 1) == 1
+}
 
 fn reach(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, toward: simd<f32, 4>) -> f32 {
     let front = shade.cross(b - a, c - a)
     shade.dot(a, front) / shade.dot(toward, front)
 }
 
-fn meets(a: simd<u32, 4>, b: simd<u32, 4>, name: u32, from: simd<f32, 4>, toward: simd<f32, 4>, plane: Plane, near: f32, pass: u32, met: Met) -> Met {
+fn meets(a: simd<u32, 4>, b: simd<u32, 4>, name: u32, from: simd<f32, 4>, toward: simd<f32, 4>, plane: Plane, near: f32, blocks: [simd<u32, 4>], leaves: u32, met: Met) -> Met {
     let x = (shade.uvec4(a.lane(0), a.lane(3), b.lane(2), rest(a.lane(2), a.lane(3))) & CORNER).to_f32() - from.lane(0)
     let y = (shade.uvec4(a.lane(1), b.lane(0), b.lane(3), rest(b.lane(0), b.lane(1))) & CORNER).to_f32() - from.lane(1)
     let z = (shade.uvec4(a.lane(2), b.lane(1), rest(a.lane(0), a.lane(1)), rest(b.lane(2), b.lane(3))) & CORNER).to_f32() - from.lane(2)
@@ -90,22 +112,26 @@ fn meets(a: simd<u32, 4>, b: simd<u32, 4>, name: u32, from: simd<f32, 4>, toward
     let high = edges.max(after).max(inner)
     let best = met
     let turn = edges.lane(0) + edges.lane(1) + middle
-    if turn != 0.0 && within(low.lane(0), high.lane(0), pass) {
+    if turn != 0.0 && (low.lane(0) >= 0.0 || high.lane(0) <= 0.0) {
         let far = reach(shade.vec3(x.lane(0), y.lane(0), z.lane(0)), shade.vec3(x.lane(1), y.lane(1), z.lane(1)), shade.vec3(x.lane(2), y.lane(2), z.lane(2)), toward)
-        if far >= near && far < best.far { best = Met { far, u: middle / turn, v: edges.lane(0) / turn, side: name * 2, stand: met.stand } }
+        if far >= near && far < best.far {
+            if covers(blocks, leaves, name * 2, middle / turn, edges.lane(0) / turn) { best = Met { at: shade.vec2(middle / turn, edges.lane(0) / turn), far, side: name * 2, stand: met.stand } }
+        }
     }
     let other = 0.0 - middle
     let twist = edges.lane(2) + edges.lane(3) + other
-    if twist != 0.0 && within(low.lane(2), high.lane(2), pass) {
+    if twist != 0.0 && (low.lane(2) >= 0.0 || high.lane(2) <= 0.0) {
         let far = reach(shade.vec3(x.lane(0), y.lane(0), z.lane(0)), shade.vec3(x.lane(2), y.lane(2), z.lane(2)), shade.vec3(x.lane(3), y.lane(3), z.lane(3)), toward)
-        if far >= near && far < best.far { best = Met { far, u: edges.lane(3) / twist, v: other / twist, side: name * 2 + 1, stand: met.stand } }
+        if far >= near && far < best.far {
+            if covers(blocks, leaves, name * 2 + 1, edges.lane(3) / twist, other / twist) { best = Met { at: shade.vec2(edges.lane(3) / twist, other / twist), far, side: name * 2 + 1, stand: met.stand } }
+        }
     }
     best
 }
 
-pub fn nearest(yard: [simd<u32, 4>], nodes: [simd<u32, 4>], blocks: [simd<u32, 4>], ray: Ray, pass: u32, any: bool) -> Met {
+pub fn nearest(yard: [simd<u32, 4>], nodes: [simd<u32, 4>], blocks: [simd<u32, 4>], ray: Ray, any: bool) -> Met {
     let near = ray.from.lane(3)
-    let met = Met { far: ray.toward.lane(3), u: 0.0, v: 0.0, side: NOTHING, stand: NOTHING }
+    let met = Met { at: shade.vec2(0.0, 0.0), far: ray.toward.lane(3), side: NOTHING, stand: NOTHING }
     let world = shade.xyz(ray.from)
     let ahead = whole(ray.toward)
     let head = shade.from_bits(yard[0])
@@ -120,7 +146,7 @@ pub fn nearest(yard: [simd<u32, 4>], nodes: [simd<u32, 4>], blocks: [simd<u32, 4
     let own = yard[1].lane(0)
     let back = NOTHING
     let stand = 0u32
-    let sides = pass
+    let leaves = NOTHING
     while own != NOTHING {
         if own < LEAF {
             let row = own * 4
@@ -189,14 +215,15 @@ pub fn nearest(yard: [simd<u32, 4>], nodes: [simd<u32, 4>], blocks: [simd<u32, 4
             plane = facing(toward)
             over = shade.splat3(1.0) / toward
             back = top
-            own = kind.lane(0)
-            sides = if kind.lane(2) & 1 == 0 { pass } else { 0 }
+            let mask = kinds_of(kind.lane(2) & (GLASS | GLOWS))
+            own = if (mask & ray.kinds) != 0 { kind.lane(0) } else { NOTHING }
+            leaves = kind.lane(1)
         } else {
             let first = own & PLACE
             let far = met.far
-            for k in first..first + (own >> 29) { met = meets(blocks[k * 2], blocks[k * 2 + 1], k, from, toward, plane, near, sides, met) }
+            for k in first..first + (own >> 29) { met = meets(blocks[k * 2], blocks[k * 2 + 1], k, from, toward, plane, near, blocks, leaves, met) }
             if met.far < far {
-                met = Met { far: met.far, u: met.u, v: met.v, side: met.side, stand }
+                met = Met { at: met.at, far: met.far, side: met.side, stand }
                 if any { return met }
             }
             own = NOTHING
@@ -216,15 +243,27 @@ pub fn nearest(yard: [simd<u32, 4>], nodes: [simd<u32, 4>], blocks: [simd<u32, 4
     met
 }
 
-pub fn normal(yard: [simd<u32, 4>], blocks: [simd<u32, 4>], met: Met) -> simd<f32, 4> {
+pub fn area(blocks: [simd<u32, 4>], met: Met) -> simd<f32, 4> {
     let row = met.side >> 1
     let a = blocks[row * 2]
     let b = blocks[row * 2 + 1]
     let second = met.side & 1
     let at = corner(a, b, 0)
-    let up = shade.normalize(shade.cross(corner(a, b, 1 + second) - at, corner(a, b, 2 + second) - at))
+    shade.cross(corner(a, b, 1 + second) - at, corner(a, b, 2 + second) - at)
+}
+
+pub fn normal(yard: [simd<u32, 4>], blocks: [simd<u32, 4>], met: Met) -> simd<f32, 4> {
+    let up = shade.normalize(area(blocks, met))
     let x = shade.xyz(shade.from_bits(yard[met.stand * 4]))
     let y = shade.xyz(shade.from_bits(yard[met.stand * 4 + 1]))
     let z = shade.xyz(shade.from_bits(yard[met.stand * 4 + 2]))
     shade.normalize(x * up.lane(0) + y * up.lane(1) + z * up.lane(2))
+}
+
+pub fn told(blocks: [simd<u32, 4>], yard: [simd<u32, 4>], met: Met) -> u32 {
+    let head = (yard[met.stand * 4 + 3].lane(2) & SIDES)
+    let at = met.side - blocks[head].lane(1)
+    let row = blocks[head + 1 + (at >> 2)]
+    let k = at & 3
+    if k < 2 { if k == 0 { row.lane(0) } else { row.lane(1) } } else if k == 2 { row.lane(2) } else { row.lane(3) }
 }
