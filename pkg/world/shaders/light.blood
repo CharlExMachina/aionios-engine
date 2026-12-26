@@ -39,6 +39,11 @@ pub struct Air {
     pub scatter: simd<f32, 4>
     priv arch: [simd<f32, 4>; 7]
     priv ambient: [simd<f32, 4>; 8]
+    pub gi: simd<f32, 4>
+    pub then_right: simd<f32, 4>
+    pub then_down: simd<f32, 4>
+    pub then_ahead: simd<f32, 4>
+    pub then_span: simd<f32, 4>
     priv evening: [simd<f32, 4>; 7]
 }
 
@@ -64,6 +69,7 @@ pub struct Room {
     priv moving_past_closest: shade.Texture
     priv moving_past_near: shade.Texture
     priv closest: shade.Texture
+    @shade.Kit(only: "GI") pub irradiance: [u32]
     @shade.Kit(only: "BULBS") pub standing_bulbs: shade.Texture
     @shade.Kit(only: "BULBS") pub moving_bulbs: shade.Texture
     @shade.Kit(only: "STAINED") pub stains: shade.Texture
@@ -108,6 +114,7 @@ pub const THIN_FILM: bool = false
 pub const RIPPLED: bool = false
 pub const COLLAPSED: bool = false
 pub const MIRRORED: bool = false
+pub const GI: bool = false
 pub const EMBOSSED: bool = BUMPED || MATTER
 pub const RADIANT: bool = GLOWING || MATTER
 pub const PICTURED: bool = MAPPED || EMBOSSED || RADIANT
@@ -120,6 +127,7 @@ pub const GROUP_VARNISH: [bool; 2] = [RIPPLED, !MATTER || !UV]
 pub const GROUP_COLOR: [bool; 2] = [COLLAPSED, !UV]
 pub const GROUP_LAMP: [bool; 2] = [SHADED, STAINED || SIZED]
 pub const GROUP_MIRROR: [bool; 2] = [MIRRORED, !STYLED]
+pub const GROUP_GI: [bool; 1] = [GI]
 const EXTRA: bool = PHOTOGRAPHED || SIZED
 pub const REFLECTING: bool = MIRRORED && !(STAINED && EMBOSSED && RADIANT && EXTRA)
 const BULBS: bool = SHADED || STAINED || SIZED
@@ -761,7 +769,10 @@ fn risen(facing: f32, low: f32) -> f32 {
 }
 
 @derive(Copy)
-pub struct Open { pub first: simd<f32, 4>, pub top: simd<f32, 4>, pub above: simd<f32, 4>, pub below: simd<f32, 4> }
+pub struct Open { pub first: simd<f32, 4>, pub top: simd<f32, 4>, pub above: simd<f32, 4>, pub below: simd<f32, 4>, pub thrown: simd<f32, 4> }
+
+@derive(Copy)
+pub struct Thrown { pub light: simd<f32, 4>, pub clear: f32 }
 
 fn mirrored_photo(s: Surface, ray: simd<f32, 4>, blur: f32, around: simd<f32, 4>, air: Air, photo: shade.Texture, sharp: shade.Sampler) -> simd<f32, 4> {
     let width = s.spread.sqrt()
@@ -779,24 +790,42 @@ fn photo_open(s: Surface, air: Air, photo: shade.Texture, sharp: shade.Sampler) 
         top: shade.vec4(0.0, 0.0, 0.0, 0.0)
         above: shade.with_w(around, 1.0)
         below: shade.vec4(0.0, 0.0, 0.0, 0.0)
+        thrown: shade.vec4(0.0, 0.0, 0.0, 0.0)
     }
 }
 
-fn from_photo(s: Surface, sky: Open) -> simd<f32, 4> {
-    if MATTER { return aion.world.matter.from_photo(s, sky) }
-    shade.soft(shade.xyz(s.once)) * shade.soft(shade.xyz(sky.first)) + (shade.soft(shade.xyz(s.more)) + shade.soft(shade.xyz(s.base))) * shade.soft(shade.xyz(sky.above))
+pub fn thrown_on(p: Skin, room: Room) -> Thrown {
+    if !GI || !shade.uses(aion.world.Feature.Gi.bit()) { return Thrown { light: shade.vec4(0.0, 0.0, 0.0, 0.0), clear: 0.0 } }
+    let own = aion.world.probes.thrown_at(shade.xyz(p.world), shade.xyz(p.face), p.distance, room.irradiance, room.air)
+    Thrown { light: shade.with_w(shade.xyz(own.light), own.light.lane(3) * room.air.gi.lane(0)), clear: own.clear }
 }
 
-pub fn open_sky(s: Surface, room: Room) -> simd<f32, 4> {
+pub fn thrown_dull(around: simd<f32, 4>, own: simd<f32, 4>) -> simd<f32, 4> {
+    if !GI || !shade.uses(aion.world.Feature.Gi.bit()) { return around }
+    shade.mix(around, shade.xyz(own) * (around + DIMMEST), own.lane(3))
+}
+
+pub fn thrown_ahead(ahead: simd<f32, 4>, around: simd<f32, 4>, own: Thrown) -> simd<f32, 4> {
+    if !GI || !shade.uses(aion.world.Feature.Gi.bit()) { return ahead }
+    let walls = (shade.xyz(own.light) - own.clear).max(shade.splat3(0.0)) * (around + DIMMEST)
+    shade.mix(ahead, ahead * (own.clear * own.clear.sqrt()) + walls, own.light.lane(3))
+}
+
+fn lit_open(s: Surface, ahead: simd<f32, 4>, around: simd<f32, 4>, own: Thrown) -> simd<f32, 4> {
+    let all = shade.soft(shade.xyz(s.once)) * thrown_ahead(ahead, around, own) + (shade.soft(shade.xyz(s.more)) + shade.soft(shade.xyz(s.base))) * thrown_dull(around, own.light)
+    shade.with_w(all, bright(all) * (1.0 - own.light.lane(3)))
+}
+
+pub fn open_sky(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
+    let own = thrown_on(p, room)
     if PHOTOGRAPHED {
-        if room.air.aureole.lane(3) < 0.0 { return from_photo(s, photo_open(s, room.air, room.coarser, room.sharp)) }
+        if room.air.aureole.lane(3) < 0.0 {
+            let seen = photo_open(s, room.air, room.coarser, room.sharp)
+            return lit_open(s, shade.soft(shade.xyz(seen.first)), shade.soft(shade.xyz(seen.above)), own)
+        }
     }
-    if MATTER { return aion.world.matter.open_sky(s, room.air) }
-    let soft = s.spread.sqrt().sqrt()
     let normal = shade.xyz(s.normal)
-    let around = dull_sky(room.air, normal)
-    let ahead = mirrored_sky(room.air, shade.reflect(-shade.xyz(s.view), normal), normal, soft)
-    shade.soft(shade.xyz(s.once)) * ahead + (shade.soft(shade.xyz(s.more)) + shade.soft(shade.xyz(s.base))) * around
+    lit_open(s, mirrored_sky(room.air, shade.reflect(-shade.xyz(s.view), normal), normal, s.spread.sqrt().sqrt()), dull_sky(room.air, normal), own)
 }
 
 pub fn haze(air: Air, view: simd<f32, 4>) -> simd<f32, 4> {
@@ -1221,7 +1250,8 @@ pub fn slice(distance: f32) -> u32 {
 
 pub const NEAREST_SLICE: f32 = 0.0625
 priv const FIRST_SLICE: u32 = 1968
-const BULB: f32 = 0.03
+pub const BULB: f32 = 0.03
+pub const DIMMEST: f32 = 0.001
 priv const FLAT: f32 = 64.0
 priv const EVEN: f32 = 0.999
 priv const SMALL: f32 = 0.01
@@ -1617,19 +1647,19 @@ pub fn of_stuff(p: Skin, kind: simd<f32, 4>) -> Surface {
 pub fn daylight(p: Skin, s: Surface, room: Room) -> simd<f32, 4> {
     if STYLED { return aion.world.dress.daylight(p, s, room) }
     let sun = sun_reaches(p, room)
-    let open = open_sky(s, room)
+    let open = open_sky(p, s, room)
     let direct = shade.splat3(0.0)
     if sun > 0.0 {
         let light = shade.xyz(room.air.sunlight) * sun
         if STAINED { light = light * sun_stain(p, room) }
         direct = beam(s, shade.xyz(room.air.sun), light)
     }
-    shade.with_w(open + direct, bright(open))
+    shade.with_w(shade.xyz(open) + direct, open.lane(3))
 }
 
 pub fn highest(c: simd<f32, 4>) -> f32 { c.lane(0).max(c.lane(1)).max(c.lane(2)) }
 
-fn bright(c: simd<f32, 4>) -> f32 { shade.dot(c, shade.vec3(0.2126, 0.7152, 0.0722)) }
+pub fn bright(c: simd<f32, 4>) -> f32 { shade.dot(c, shade.vec3(0.2126, 0.7152, 0.0722)) }
 
 pub fn word(near: simd<u32, 4>, k: u32) -> u32 { if k == 0 { near.lane(0) } else if k == 1 { near.lane(1) } else if k == 2 { near.lane(2) } else { near.lane(3) } }
 
@@ -2316,6 +2346,13 @@ fn sloping(at: simd<f32, 2>, depth: shade.Texture) -> simd<f32, 2> {
     if smooth(own, near) { level(near) } else { leaning(own, near, around(place, 2.0, depth)) }
 }
 
+pub fn is_plain(at: simd<f32, 2>, depth: shade.Texture) -> bool {
+    let place = within(at, depth)
+    let own = depth.read(shade.to_uvec2(place)).lane(0).max(0.0000001)
+    let bend = (around(place, 2.0, depth) - beside(place, depth) * 2.0 + own).abs()
+    bend.lane(0).min(bend.lane(1)).max(bend.lane(2).min(bend.lane(3))) < 0.002 * own
+}
+
 fn smooth(own: f32, near: simd<f32, 4>) -> bool {
     let bend = (near.lane(0) + near.lane(1) - own * 2.0).abs().max((near.lane(2) + near.lane(3) - own * 2.0).abs())
     bend < 0.0005 * own
@@ -2348,6 +2385,37 @@ pub const START: simd<f32, 4> = shade.vec4(0.291, 0.059, 0.724, 0.406)
 pub const STRIDE: simd<f32, 4> = shade.vec4(0.0078125, 0.7734375, 0.4296875, 0.8203125)
 pub const KNOWN: f32 = 0.7
 
+@derive(Copy)
+pub struct Nook {
+    pub slope: simd<f32, 2>
+    pub aside: simd<f32, 2>
+    pub ahead: simd<f32, 4>
+    pub right: simd<f32, 4>
+    pub down: simd<f32, 4>
+    pub normal: simd<f32, 4>
+    pub toward: simd<f32, 4>
+}
+
+pub fn nook_at(at: simd<f32, 2>, own: f32, depth: shade.Texture, air: Air) -> Nook {
+    let slope = sloping(at, depth)
+    let x = slope.lane(0)
+    let y = slope.lane(1)
+    let toward = ray(shade.vec4(at.lane(0) + 0.5, at.lane(1) + 0.5, 0.0, 0.0), air)
+    let right = shade.xyz(air.right) / shade.dot(shade.xyz(air.right), shade.xyz(air.right))
+    let down = shade.xyz(air.down) / shade.dot(shade.xyz(air.down), shade.xyz(air.down))
+    let aside = shade.vec2(shade.dot(toward, right), shade.dot(toward, down))
+    let ahead = toward - shade.xyz(air.right) * aside.lane(0) - shade.xyz(air.down) * aside.lane(1)
+    Nook {
+        slope
+        aside
+        ahead: shade.with_w(ahead, 0.0)
+        right: shade.with_w(right, 0.0)
+        down: shade.with_w(down, 0.0)
+        normal: shade.with_w(-shade.normalize(right * x + down * y + ahead * (own - x * aside.lane(0) - y * aside.lane(1))), 0.0)
+        toward: shade.with_w(toward, 0.0)
+    }
+}
+
 pub fn nook_fragment(
     position: simd<f32, 4>,
     depth: shade.Texture,
@@ -2366,19 +2434,16 @@ pub fn nook_fragment(
     let near = air.clip.w.lane(2)
     let edge = KNOWN * air.above.lane(3)
     if own * edge <= near { return shade.vec4(1.0, own, 0.0, 0.0) }
-    let slope = sloping(at, depth)
-    let x = slope.lane(0)
-    let y = slope.lane(1)
-    let toward = ray(shade.vec4(at.lane(0) + 0.5, at.lane(1) + 0.5, 0.0, 0.0), air)
-    let right = shade.xyz(air.right) / shade.dot(shade.xyz(air.right), shade.xyz(air.right))
-    let down = shade.xyz(air.down) / shade.dot(shade.xyz(air.down), shade.xyz(air.down))
-    let aside = shade.vec2(shade.dot(toward, right), shade.dot(toward, down))
-    let ahead = toward - shade.xyz(air.right) * aside.lane(0) - shade.xyz(air.down) * aside.lane(1)
-    let normal = -shade.normalize(right * x + down * y + ahead * (own - x * aside.lane(0) - y * aside.lane(1)))
+    let spot = nook_at(at, own, depth, air)
+    let right = shade.xyz(spot.right)
+    let down = shade.xyz(spot.down)
+    let aside = spot.aside
+    let ahead = shade.xyz(spot.ahead)
+    let normal = shade.xyz(spot.normal)
     let far = near / own
     let metre = air.nooks.lane(2)
     let lift = normal * (0.01 * metre + 0.002 * far)
-    let from = toward * far + lift
+    let from = shade.xyz(spot.toward) * far + lift
     let world = shade.xyz(air.eye) + from
     let beside = world + shade.vec3(normal.lane(0), 0.0, normal.lane(2)) * (2.0 * air.above.lane(3) / ABOVE_CELLS.to_f32())
     let phase = phase(half.lane(0).to_u32(), half.lane(1).to_u32())
@@ -2410,7 +2475,7 @@ pub fn nook_fragment(
             low_down = low_down + from_below(world, d, other, above, standing_near, standing_mid, standing_far, nearer, air) * (1.0 - 0.5 * hit)
         }
     }
-    shade.vec4(shade.mix1(openness(high_up, low_down, if high_up.lane(1) > 1.0 { 1.0 } else { 0.0 }, RAYS.to_f32()), 1.0, shade.smoothstep(0.7 * edge, edge, far)), own, x / own, y / own)
+    shade.vec4(shade.mix1(openness(high_up, low_down, if high_up.lane(1) > 1.0 { 1.0 } else { 0.0 }, RAYS.to_f32()), 1.0, shade.smoothstep(0.7 * edge, edge, far)), own, spot.slope.lane(0) / own, spot.slope.lane(1) / own)
 }
 
 fn under_roof(world: simd<f32, 4>, d: simd<f32, 4>, other: f32, tops: shade.Texture, air: Air) -> f32 {
