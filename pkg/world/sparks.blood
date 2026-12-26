@@ -1,15 +1,6 @@
 namespace aion.world
 
 @derive(Copy)
-pub struct Hit {
-    pub at: [f32; 3]
-    pub direction: [f32; 3]
-    pub age: u32
-    pub hz: u32
-    pub seed: u32
-}
-
-@derive(Copy)
 pub struct Sparks {
     pub count: u32 = 96
     pub speed: f32 = 19.0
@@ -23,44 +14,37 @@ pub struct Sparks {
     pub split: f32 = 0.12
 }
 
-@derive(Copy, Eq, Show)
-pub enum SparkResult { Sent, Spent, NoKernels }
+struct Bursts { each: Vec<Burst> = [] }
 
-pub fn World.sparks(mut w: World, hit: Hit, sparks: Sparks = Sparks {}) -> SparkResult
-    requires hit.hz > 0 && dot(hit.direction, hit.direction) > 0.0 && sparks.count <= std.u32.MAX / 6 && sparks.life > 0.0 && sparks.shutter > 0.0 && sparks.drag >= 0.0 && sparks.width > 0.0
-{
-    if !aion.world.uses.SHOWERS { return .NoKernels }
-    let age = hit.age.to_f32() / hit.hz.to_f32()
-    if age >= sparks.life || sparks.count == 0 { return .Spent }
-    let aim = unit(hit.direction)
-    let side = unit(cross(aim, if aim[1].abs() < 0.95 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }))
-    let up = cross(side, aim)
-    let speed = sparks.speed * w.metre
-    w.numbers.push(row(hit.at, age))
-    w.numbers.push(row(sum([0.0; 3], aim, speed), sparks.life))
-    w.numbers.push(row(sum([0.0; 3], side, speed * sparks.spread), sparks.drag))
-    w.numbers.push(row(sum([0.0; 3], up, speed * sparks.spread), sparks.gravity * w.metre))
-    w.numbers.push([sparks.width * w.metre, sparks.shutter, sparks.light, sparks.split])
-    w.numbers.push([(hit.seed & 65535).to_f32(), (hit.seed >> 16).to_f32(), std.f32.from_bits(sparks.count), hit.hz.to_f32()])
-    .Sent
+struct Burst {
+    at: [f32; 3]
+    direction: [f32; 3]
+    tick: u64
+    sparks: Sparks
 }
 
-fn World.pack_sparks(mut w: World, mut out: aion.scene.Frame) -> u64 {
-    let (read_at, kept) = (0u64, 0u64)
-    for flock in mut w.flocks {
-        let row = flock.row.to_u64()
-        let .Flock(wing) = w.movements[flock.form.to_u64()] else { continue }
-        for i in read_at..row { out.rows.push(w.numbers[i]) }
-        flock.row = kept.to_u32()
-        read_at = row + aion.scene.parts(wing.numbers, 4).to_u64()
-        for i in row..read_at {
-            w.numbers[kept] = w.numbers[i]
-            kept += 1
-        }
-    }
-    for i in read_at..w.numbers.len() { out.rows.push(w.numbers[i]) }
-    w.numbers.truncate(kept)
-    (out.rows.len() - 1) / 6
+pub fn World.sparks(mut w: World, at: [f32; 3], direction: [f32; 3], hit_tick: u64, sparks: Sparks = Sparks {})
+    requires dot(direction, direction) > 0.0 && sparks.count <= std.u32.MAX / 6 && sparks.life > 0.0 && sparks.shutter > 0.0 && sparks.drag >= 0.0 && sparks.width > 0.0
+{
+    if !aion.world.uses.SPARKS || sparks.count == 0 { return }
+    w.playing.sparks[0].each.push(Burst { at, direction, tick: hit_tick, sparks })
+}
+
+fn Burst.shower(b: Burst, metre: f32, tick: u64, hz: u32, mut out: aion.scene.Frame) -> u32 {
+    let sparks = b.sparks
+    let aim = unit(b.direction)
+    let side = unit(cross(aim, if aim[1].abs() < 0.95 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }))
+    let up = cross(side, aim)
+    let speed = sparks.speed * metre
+    let seed = folded(std.simd.u32x4.from_array([b.at[0].to_bits(), b.at[1].to_bits(), b.at[2].to_bits(), b.tick.to_u32()])) ^ (b.tick >> 32).to_u32()
+    out.block([
+        row(b.at, (tick - b.tick).to_f32() / hz.to_f32())
+        row(sum([0.0; 3], aim, speed), sparks.life)
+        row(sum([0.0; 3], side, speed * sparks.spread), sparks.drag)
+        row(sum([0.0; 3], up, speed * sparks.spread), sparks.gravity * metre)
+        [sparks.width * metre, sparks.shutter, sparks.light, sparks.split]
+        [(seed & 65535).to_f32(), (seed >> 16).to_f32(), 0.0, hz.to_f32()]
+    ])
 }
 
 @inline(never)
@@ -128,37 +112,25 @@ fn light_sparks(mut pictures: Vec<aion.scene.Picture>, mut passes: Vec<aion.scen
     }
 }
 
-fn World.streaks(w: World, bursts: u64, begin: u64, end: u64, camera: (u32, u32), glow: bool, joins: bool, mut out: aion.scene.Frame) {
+fn World.streaks(w: World, hz: u32, begin: u64, end: u64, camera: (u32, u32), glow: bool, joins: bool, mut out: aion.scene.Frame) {
     let first = w.tracing.join + (if joins { 2u32 } else { 0u32 })
     for i in begin..end {
         let pane = out.draws[i]
         if pane.part is .Many { .. } { out.draw(first, [out.blocks[pane.blocks.start], camera.0], pane.part) }
     }
-    for i in 0..bursts {
-        let at = 1 + i * 6
-        let count = out.rows[at + 5][2].to_bits()
-        out.draw(first + 1, [camera.0, at.to_u32(), camera.1], .Loose { first: 0, count: count * 6 })
+    for burst in w.playing.sparks[0].each {
+        let at = burst.shower(w.metre, out.tick, hz, mut out)
+        out.draw(first + 1, [camera.0, at, camera.1], .Loose { first: 0, count: burst.sparks.count * 6 })
     }
     if glow {
-        let glow_kernel = if aion.world.uses.MORPHS { w.playing.morphs[0].faces.len().to_u32() } else { 0u32 }
-        out.run(glow_kernel, [], .Over(if joins { JOINED + 3 } else { PANES + 3 }))
+        let glow_kernel = SHAPE + if aion.world.uses.MORPHS { w.playing.morphs[0].faces.len().to_u32() } else { 0u32 }
+        out.run(glow_kernel, [], .Over(if joins { JOINED + 3 } else { MIRROR + 3 }))
         for i in 2u32..5 { out.draw(first + i, [], SHEET) }
     }
     let finish = first + (if w.style.adapt > 0.0 { 6u32 } else { 5u32 })
     if aion.world.uses.GRADED && w.suit is .Some(suit) && (w.style.is_grainy() || w.is_graded() || (!joins || w.style.adapt > 0.0) && w.style.is_framed()) {
         out.draw(finish + 2, [camera.0, suit], SHEET)
     } else { out.draw(finish, [camera.0], SHEET) }
-}
-
-@inline(always)
-fn World.begin(mut w: World, mut out: aion.scene.Frame, full: bool, tick: u64, camera: [f32; 4]) {
-    let before = out.tick
-    out.begin(full, tick, 0, camera)
-    if aion.world.uses.SHOWERS {
-        out.rows.push([0.0; 4])
-        let bursts = w.pack_sparks(mut out)
-        out.rows[0] = [bursts.to_f32(), if tick > before { 1.0 / (tick - before).to_f32() } else { 0.0 }, 0.0, 0.0]
-    }
 }
 
 fn World.remember_camera(mut w: World, gaze: Gaze) {
@@ -168,22 +140,23 @@ fn World.remember_camera(mut w: World, gaze: Gaze) {
     w.past.ahead = axis(forward, w.eye)
 }
 
-fn World.finish_sparks(w: World, view: aion.scene.Viewport, clean: u32, full: bool, shown: Effects, mut out: aion.scene.Frame) {
-    let header = out.rows[0]
+fn World.finish_sparks(w: World, view: aion.scene.Viewport, clean: u32, before: u64, full: bool, shown: Effects, mut out: aion.scene.Frame) {
     let (begin, end) = w.windows(out)
     let saved = w.past.row.to_u64()
     let tracked = view.joins || shown.tracks()
     let (right, up, ahead) = if tracked { (out.rows[saved], out.rows[saved + 1], out.rows[saved + 2]) } else { (w.past.right, w.past.up, w.past.ahead) }
     let known = if tracked { out.rows[saved + 8][0] > 0.0 } else { w.past.ahead != [0.0; 4] }
-    let previous = out.block([right, up, ahead, [if known && !full { header[1] } else { 0.0 }, if end > begin { 1.0 } else { 0.0 }, view.width.to_f32(), view.height.to_f32()]])
+    let previous = out.block([right, up, ahead, [if known && !full && out.tick > before { 1.0 / (out.tick - before).to_f32() } else { 0.0 }, if end > begin { 1.0 } else { 0.0 }, view.width.to_f32(), view.height.to_f32()]])
     let last = out.draws.len() - 1
     out.blocks.truncate(out.draws[last].blocks.start)
     out.draws.truncate(last)
-    w.streaks(header[0].to_u64(), begin, end, (clean, previous), shown.glow > 0.0, view.joins, mut out)
+    w.streaks(view.hz, begin, end, (clean, previous), shown.glow > 0.0, view.joins, mut out)
 }
 
-fn World.show_sparks(mut w: World, view: aion.scene.Viewport, gaze: Gaze, air: u32, full: bool, shown: Effects, mut out: aion.scene.Frame) {
-    if out.rows[0][0] > 0.0 {
+fn World.show_sparks(mut w: World, view: aion.scene.Viewport, gaze: Gaze, air: u32, before: u64, full: bool, shown: Effects, mut out: aion.scene.Frame) {
+    let tick = out.tick
+    w.playing.sparks[0].each.retain { b => b.tick <= tick && (tick - b.tick).to_f32() / view.hz.to_f32() < b.sparks.life }
+    if !w.playing.sparks[0].each.is_empty() {
         let clean = air
         if view.joins {
             clean = out.rows.len().to_u32()
@@ -196,16 +169,19 @@ fn World.show_sparks(mut w: World, view: aion.scene.Viewport, gaze: Gaze, air: u
                 out.rows.push(line)
             }
         }
-        w.finish_sparks(view, clean, full, shown, mut out)
+        w.finish_sparks(view, clean, before, full, shown, mut out)
+        w.playing.sparks[0].each.clear()
     }
     if !view.joins && !shown.tracks() { w.remember_camera(gaze) }
 }
 
 @inline(never)
-fn spark_routes(mut whole: aion.scene.Look, move joined: aion.scene.Route) -> aion.scene.Route {
-    light_sparks(mut joined.pictures, mut joined.passes, mut joined.paints, mut joined.kernels, true)
+fn spark_routes(mut whole: aion.scene.Look) {
+    if std.mem.take(mut whole.joined) is .Some(joined) {
+        light_sparks(mut joined.pictures, mut joined.passes, mut joined.paints, mut joined.kernels, true)
+        whole.joined = .Some(joined)
+    }
     light_sparks(mut whole.pictures, mut whole.passes, mut whole.paints, mut whole.kernels, false)
-    joined
 }
 
 fn World.windows(w: World, out: aion.scene.Frame) -> (u64, u64) {
