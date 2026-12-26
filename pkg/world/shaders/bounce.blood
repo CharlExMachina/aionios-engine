@@ -22,7 +22,6 @@ pub const NEAR: u64 = 22
 pub const BURN: u64 = 24
 pub const WISHED: u64 = 25
 pub const BULBS: u64 = 3
-pub const SPAN: u64 = 5
 pub const DEPTH: u64 = 8
 
 pub const LIGHTS_ASK: u32 = 128
@@ -33,13 +32,17 @@ pub const MOST_BULBS: u32 = 128
 pub const BURN_WORDS: u32 = 16
 pub const SHAPES_FROM: u32 = LIGHTS_ASK + SENDERS_ASK
 pub const BUCKETS: u32 = SHAPES_FROM + SHAPES_ASK
+priv const QUEUED: u32 = BUCKETS + LIGHTS_ASK
+pub const QUEUE_WORDS: u32 = QUEUED * 2
 pub const LINKED: u32 = 64
 pub const GRAINS: u32 = 16
 pub const SENDER_RAYS: u32 = LIGHTS_ASK * LINKED
 pub const THROWN: u32 = SENDER_RAYS + SENDERS_ASK * GRAINS
 pub const SPLITS: u32 = THROWN + SHAPES_ASK * SHAPED
 pub const WALLS: u32 = SPLITS + SENDERS_ASK * GRAINS
-pub const BEAMS: u32 = WALLS + LIGHTS_ASK * WALLED
+priv const ALL_WALLS: u32 = LIGHTS_ASK * WALLED
+pub const TRACED: u32 = WALLS + ALL_WALLS
+pub const BEAMS: u32 = TRACED + ALL_WALLS
 pub const ALL_RAYS: u32 = BEAMS + BULBS_ASK * GRAINS
 pub const SENDER_LINKS: u32 = aion.world.places.SLOTS * LINKED
 pub const MEMBERS: u32 = SENDER_LINKS + aion.world.places.SLOTS * GRAINS
@@ -117,9 +120,6 @@ priv const BESIDE: u32 = 5
 priv const LIFTED: f32 = 0.3
 priv const UPWARD: simd<f32, 4> = shade.vec4(0.0, 1.0, 0.0, 0.0)
 priv const SIDEWAYS: simd<f32, 4> = shade.vec4(0.70710678, 0.0, 0.70710678, 0.0)
-
-@repr(C) @derive(Copy)
-pub struct Span { pub first: simd<u32, 4> }
 
 @repr(C) @derive(Copy)
 pub struct Bulbs { pub count: simd<u32, 4>, pub each: [simd<u32, 4>; 384] }
@@ -205,6 +205,7 @@ pub fn pick_kernel(thread: simd<u32, 4>, turn: aion.world.places.Turn, names: [u
                 if state < aion.world.places.DONE { rank = (if (age & 15) > 0 { 0 } else { 2 }) + 1 - state }
             } else if state == wanted { rank = aion.world.places.level_of(rows[slot].lane(3)) + (if bucket >= SHAPES_FROM && (open[slot * aion.world.places.OPEN_WORDS + 3] & aion.world.places.TRIES) != 0 { AGAIN } else { 0 }) }
             if rank < WAITS && turn.now.lane(0) - asked[slot] < TRIES_AGAIN { rank += TRIED }
+            if bucket < LIGHTS_ASK && turn.now.lane(0) - asked[slot] < 2 { rank = WAITS }
             if rank < least {
                 least = rank
                 best = slot + 1
@@ -214,9 +215,25 @@ pub fn pick_kernel(thread: simd<u32, 4>, turn: aion.world.places.Turn, names: [u
             }
         }
     }
+    if bucket < LIGHTS_ASK {
+        queue[BUCKETS + bucket] = queue[bucket]
+        queue[QUEUED + BUCKETS + bucket] = queue[QUEUED + bucket]
+    }
     queue[bucket] = best
-    if best != 0 { asked[(best & CHOSEN) - 1] = turn.now.lane(0) }
+    if best != 0 {
+        let slot = (best & CHOSEN) - 1
+        asked[slot] = turn.now.lane(0)
+        queue[QUEUED + bucket] = names[slot]
+    }
 }
+
+fn taken_at(at: u32, queue: [u32], names: [u32]) -> u32 {
+    let taken = queue[at]
+    if taken == 0 { return 0 }
+    if names[(taken & CHOSEN) - 1] == queue[QUEUED + at] { taken } else { 0 }
+}
+
+fn wall_at(bucket: u32, half: u32) -> u32 { WALLS + half * ALL_WALLS + bucket * WALLED }
 
 @derive(Copy)
 struct Asked { bucket: u32, j: u32 }
@@ -330,7 +347,7 @@ fn spot_at(row: simd<u32, 4>, j: u32, air: aion.world.light.Air) -> simd<f32, 4>
 pub fn aim_kernel(
     thread: simd<u32, 4>,
     air: aion.world.light.Air,
-    span: Span,
+    turn: aion.world.places.Turn,
     names: [u32],
     rows: [simd<u32, 4>],
     ages: [u32],
@@ -340,9 +357,9 @@ pub fn aim_kernel(
     hits: [simd<u32, 4>],
     mut rays: [simd<u32, 4>],
 ) {
-    let i = span.first.lane(0) + aion.world.places.slot_of(thread)
+    let i = aion.world.places.slot_of(thread)
     let own = asked(i)
-    let taken = queue[own.bucket]
+    let taken = taken_at(if i < SENDER_RAYS { BUCKETS + own.bucket } else { own.bucket }, queue, names)
     let out = shade.uvec4(0, 0, 0, 0)
     if taken != 0 && (i < SPLITS || (taken & SUN_ONLY) == 0) {
         let slot = (taken & CHOSEN) - 1
@@ -351,7 +368,7 @@ pub fn aim_kernel(
             let free = open[slot * aion.world.places.OPEN_WORDS + 1] >> 16
             if i < SENDER_RAYS && (taken & SUN_ONLY) == 0 {
                 free = 1u32 << own_grain(shade.from_bits(row), row.lane(3) & 0xffff, air)
-                for j in 0u32..GRAINS { if hits[WALLS + own.bucket * WALLED + FENCES + j].lane(0) == 1 { free = free | 1 << j } }
+                for j in 0u32..GRAINS { if hits[wall_at(own.bucket, turn.sun.lane(3) ^ 1) + FENCES + j].lane(0) == 1 { free = free | 1 << j } }
             }
             let last = open[slot * aion.world.places.OPEN_WORDS + 3]
             out = place_ray(i, own.j, row, names[slot], free & last, last, air)
@@ -393,53 +410,7 @@ fn place_ray(i: u32, j: u32, row: simd<u32, 4>, name: u32, free: u32, tried: u32
     ray_row(if is_loose { started(at, d, air) } else { started(scatter(at, normal, j, free, kind, air), normal, air) }, d, 0, kind)
 }
 
-pub fn ask_kernel(
-    thread: simd<u32, 4>,
-    air: aion.world.light.Air,
-    world: aion.rays.ask.World,
-    matters: [u32],
-    rays: [simd<u32, 4>],
-    mut hits: [simd<u32, 4>],
-) {
-    let i = aion.world.places.slot_of(thread)
-    let ray = rays[i]
-    let out = shade.uvec4(0, 0, 0, 0)
-    if ray.lane(3) != 0 {
-        let d = way(ray.lane(3))
-        let wide = (1 << (ray.lane(3) >> 24 & 7)).to_f32() * SMALLEST * aion.world.places.metre(air)
-        let most = if (ray.lane(3) & SHAPING) == 0 { FAR } else if (ray.lane(3) & FROM_SENDER) != 0 { wide * 0.5 } else if (ray.lane(3) & TWICE) != 0 { wide * 2.0 } else if (ray.lane(3) & TO_TOP) != 0 { wide * (1.0 - ((shade.from_bits(ray).lane(1) + aion.world.places.SHIFT * aion.world.places.metre(air)) / wide).fract()) } else { wide }
-        let met = aion.rays.ask.ask(world, shade.with_w(shade.xyz(shade.from_bits(ray)), 0.0), shade.with_w(d, most), aion.rays.ask.SOLID)
-        let far = met.away
-        if far < most {
-            let front = shade.xyz(met.side)
-            let is_behind = shade.dot(front, d) > 0.0
-            if is_behind { front = -front }
-            let matter = matters[met.model * KINDS + if met.kind < KINDS { met.kind } else { 0 }]
-            out = shade.uvec4(shade.to_bits(shade.splat3(far)).lane(0), aion.world.places.told(front) | dyed_at(world, met, matter) << 16, MET | (if (matter & IS_CARD) == 0 { 0 } else { CARD }) | (if is_behind && (matter & IS_OPEN) == 0 { BEHIND } else { 0 }) | (matter / ROUGHLY & 15) << ROUGH_AT, 0)
-        }
-    }
-    hits[i] = out
-}
-
 fn is_free(world: aion.rays.ask.World, from: simd<f32, 4>, d: simd<f32, 4>, most: f32) -> bool { aion.rays.ask.is_open(world, shade.with_w(from, 0.0), shade.with_w(d, most), aion.rays.ask.SOLID) }
-
-pub fn bar_kernel(
-    thread: simd<u32, 4>,
-    air: aion.world.light.Air,
-    span: Span,
-    world: aion.rays.ask.World,
-    rays: [simd<u32, 4>],
-    mut hits: [simd<u32, 4>],
-) {
-    let i = span.first.lane(0) + aion.world.places.slot_of(thread)
-    let ray = rays[i]
-    let out = 0u32
-    if ray.lane(3) != 0 {
-        let most = ((ray.lane(3) >> 24 & 127).to_f32() / SHORT_STEPS).exp2() * SHORT * aion.world.places.metre(air)
-        if is_free(world, shade.xyz(shade.from_bits(ray)), way(ray.lane(3)), most) { out = 1 }
-    }
-    hits[i] = shade.uvec4(out, 0, 0, 0)
-}
 
 fn landed(ray: simd<u32, 4>, hit: simd<u32, 4>) -> simd<f32, 4> { shade.xyz(shade.from_bits(ray)) + way(ray.lane(3)) * shade.from_bits(hit).lane(0) }
 
@@ -464,45 +435,72 @@ fn narrowest(ray: simd<u32, 4>, far: f32) -> u32 {
     level
 }
 
-pub fn shine_kernel(
+fn met_by(world: aion.rays.ask.World, ray: simd<u32, 4>, matters: [u32], air: aion.world.light.Air) -> simd<u32, 4> {
+    let d = way(ray.lane(3))
+    let wide = (1 << (ray.lane(3) >> 24 & 7)).to_f32() * SMALLEST * aion.world.places.metre(air)
+    let most = if (ray.lane(3) & SHAPING) == 0 { FAR } else if (ray.lane(3) & FROM_SENDER) != 0 { wide * 0.5 } else if (ray.lane(3) & TWICE) != 0 { wide * 2.0 } else if (ray.lane(3) & TO_TOP) != 0 { wide * (1.0 - ((shade.from_bits(ray).lane(1) + aion.world.places.SHIFT * aion.world.places.metre(air)) / wide).fract()) } else { wide }
+    let met = aion.rays.ask.ask(world, shade.with_w(shade.xyz(shade.from_bits(ray)), 0.0), shade.with_w(d, most), aion.rays.ask.SOLID)
+    if met.away >= most { return shade.uvec4(0, 0, 0, 0) }
+    let front = shade.xyz(met.side)
+    let is_behind = shade.dot(front, d) > 0.0
+    if is_behind { front = -front }
+    let matter = matters[met.model * KINDS + if met.kind < KINDS { met.kind } else { 0 }]
+    shade.uvec4(shade.to_bits(shade.splat3(met.away)).lane(0), aion.world.places.told(front) | dyed_at(world, met, matter) << 16, MET | (if (matter & IS_CARD) == 0 { 0 } else { CARD }) | (if is_behind && (matter & IS_OPEN) == 0 { BEHIND } else { 0 }) | (matter / ROUGHLY & 15) << ROUGH_AT, 0)
+}
+
+fn shone_on(world: aion.rays.ask.World, ray: simd<u32, 4>, hit: simd<u32, 4>, air: aion.world.light.Air) -> u32 {
+    let front = aion.world.places.front(hit.lane(1))
+    let sun = shade.xyz(air.sun)
+    let from = started(landed(ray, hit), front, air)
+    let told = 0u32
+    if shade.dot(front, sun) > 0.0 {
+        if is_free(world, from, sun, FAR) { told = 1 }
+    }
+    let far = shade.from_bits(hit).lane(0) / aion.world.places.metre(air)
+    let at = above(ray, hit, air)
+    let side = aion.world.places.side(front)
+    let least = narrowest(ray, far)
+    let most = widest(ray, far)
+    let sender = ASTRAY
+    let k = 0u32
+    while (k <= aion.world.places.BIGGEST + MAINS && sender == ASTRAY) {
+        let level = if most > least + k { most - k } else { least }
+        let main = if least + k > most { least + k - most } else { 0 }
+        if main < MAINS {
+            let kind = aion.world.places.sender_kind(at, side, level, air)
+            let own = main_of(main << 3)
+            let over = aion.world.places.floored(aion.world.places.grid(at, kind, air)) + aion.world.places.swung_back(shade.vec3(((own & 3).to_f32() + 0.5) * 0.25, ((own >> 2).to_f32() + 0.5) * 0.25, top_of(kind)), side >> 1)
+            let off = aion.world.places.stands(over, kind, air) - from
+            let long = aion.world.places.long(off)
+            if is_free(world, from, off / long, long) { sender = level << 1 | main << 5 }
+        }
+        k += 1
+    }
+    told | sender
+}
+
+pub fn ask_kernel(
     thread: simd<u32, 4>,
     air: aion.world.light.Air,
+    turn: aion.world.places.Turn,
     world: aion.rays.ask.World,
+    matters: [u32],
     rays: [simd<u32, 4>],
     mut hits: [simd<u32, 4>],
 ) {
     let i = aion.world.places.slot_of(thread)
-    let hit = hits[i]
-    if is_thrown(rays[i], hit) {
-        let front = aion.world.places.front(hit.lane(1))
-        let sun = shade.xyz(air.sun)
-        let from = started(landed(rays[i], hit), front, air)
-        let told = 0u32
-        if shade.dot(front, sun) > 0.0 {
-            if is_free(world, from, sun, FAR) { told = 1 }
+    let ray = rays[i]
+    let hit = shade.uvec4(0, 0, 0, 0)
+    if ray.lane(3) != 0 {
+        if i < SPLITS {
+            hit = met_by(world, ray, matters, air)
+            if is_thrown(ray, hit) { hit = shade.uvec4(hit.lane(0), hit.lane(1), hit.lane(2), shone_on(world, ray, hit, air)) }
+        } else {
+            let most = ((ray.lane(3) >> 24 & 127).to_f32() / SHORT_STEPS).exp2() * SHORT * aion.world.places.metre(air)
+            if is_free(world, shade.xyz(shade.from_bits(ray)), way(ray.lane(3)), most) { hit = shade.uvec4(1, 0, 0, 0) }
         }
-        let far = shade.from_bits(hit).lane(0) / aion.world.places.metre(air)
-        let at = above(rays[i], hit, air)
-        let side = aion.world.places.side(front)
-        let least = narrowest(rays[i], far)
-        let most = widest(rays[i], far)
-        let sender = ASTRAY
-        let k = 0u32
-        while (k <= aion.world.places.BIGGEST + MAINS && sender == ASTRAY) {
-            let level = if most > least + k { most - k } else { least }
-            let main = if least + k > most { least + k - most } else { 0 }
-            if main < MAINS {
-                let kind = aion.world.places.sender_kind(at, side, level, air)
-                let own = main_of(main << 3)
-                let over = aion.world.places.floored(aion.world.places.grid(at, kind, air)) + aion.world.places.swung_back(shade.vec3(((own & 3).to_f32() + 0.5) * 0.25, ((own >> 2).to_f32() + 0.5) * 0.25, top_of(kind)), side >> 1)
-                let off = aion.world.places.stands(over, kind, air) - from
-                let long = aion.world.places.long(off)
-                if is_free(world, from, off / long, long) { sender = level << 1 | main << 5 }
-            }
-            k += 1
-        }
-        hits[i] = shade.uvec4(hit.lane(0), hit.lane(1), hit.lane(2), told | sender)
     }
+    hits[if i < WALLS { i } else { i + turn.sun.lane(3) * ALL_WALLS }] = hit
 }
 
 fn is_thrown(ray: simd<u32, 4>, hit: simd<u32, 4>) -> bool { ray.lane(3) != 0 && (ray.lane(3) & SHAPING) == 0 && (hit.lane(2) & MET) != 0 }
@@ -643,8 +641,9 @@ pub fn shape_kernel(
     mut open: [u32],
 ) {
     let bucket = thread.lane(1) * 32 + thread.lane(0)
-    if queue[SHAPES_FROM + bucket] != 0 {
-        let slot = queue[SHAPES_FROM + bucket] - 1
+    let picked = taken_at(SHAPES_FROM + bucket, queue, names)
+    if picked != 0 {
+        let slot = picked - 1
         let first = THROWN + bucket * SHAPED
         let row = rows[slot]
         let kind = row.lane(3) & 0xffff
@@ -704,6 +703,7 @@ pub fn shape_kernel(
 pub fn file_kernel(
     thread: simd<u32, 4>,
     air: aion.world.light.Air,
+    turn: aion.world.places.Turn,
     names: [u32],
     queue: [u32],
     rows: [simd<u32, 4>],
@@ -714,8 +714,10 @@ pub fn file_kernel(
     mut links: [u32],
 ) {
     let bucket = thread.lane(1) * 16 + thread.lane(0)
-    if queue[bucket] != 0 {
-        let slot = (queue[bucket] & CHOSEN) - 1
+    let taken = taken_at(BUCKETS + bucket, queue, names)
+    if taken != 0 {
+        let slot = (taken & CHOSEN) - 1
+        let walls = wall_at(bucket, turn.sun.lane(3))
         let first = bucket * LINKED
         let state = aion.world.places.DONE
         let fresh = [0u32; 64]
@@ -733,16 +735,16 @@ pub fn file_kernel(
         let into = slot * aion.world.places.OPEN_WORDS
         let own = 1u32 << own_grain(shade.from_bits(row), kind, air)
         let grains = own
-        for j in 0u32..GRAINS { if hits[WALLS + bucket * WALLED + FENCES + j].lane(0) == 1 { grains = grains | 1 << j } }
-        if (kind & 7) == aion.world.places.LOOSE { grains = 0xffff } else if behind > ENCLOSED && (queue[bucket] & SUN_ONLY) == 0 {
+        for j in 0u32..GRAINS { if hits[walls + FENCES + j].lane(0) == 1 { grains = grains | 1 << j } }
+        if (kind & 7) == aion.world.places.LOOSE { grains = 0xffff } else if behind > ENCLOSED && (taken & SUN_ONLY) == 0 {
             open[into + 3] = open[into + 3] >> 16 << 16 | own << 16
             state = aion.world.places.WANTS_SHAPE
         }
         if state == aion.world.places.DONE {
             for j in 0u32..LINKED { links[slot * LINKED + j] = fresh[j] }
-            if (queue[bucket] & SUN_ONLY) == 0 {
+            if (taken & SUN_ONLY) == 0 {
                 let fence = 0u32
-                for j in 0u32..FENCES { if hits[WALLS + bucket * WALLED + j].lane(0) == 1 { fence = fence | 1 << j } }
+                for j in 0u32..FENCES { if hits[walls + j].lane(0) == 1 { fence = fence | 1 << j } }
                 let sky = skied(sum / LINKED.to_f32())
                 open[into] = sky.lane(0)
                 open[into + 1] = sky.lane(1) | grains << 16
@@ -777,14 +779,16 @@ pub fn tie_kernel(
     mut links: [u32],
 ) {
     let bucket = thread.lane(1) * 32 + thread.lane(0)
-    let taken = queue[LIGHTS_ASK + bucket]
+    let taken = taken_at(LIGHTS_ASK + bucket, queue, names)
     if taken != 0 {
         let slot = (taken & CHOSEN) - 1
         let who = slot - aion.world.places.SLOTS
         let first = SENDER_RAYS + bucket * GRAINS
         let row = rows[slot]
         let kind = row.lane(1) >> 16
-        if aion.world.places.state(ages[slot]) == aion.world.places.WANTS_SHAPE {
+        let is_shapeless = aion.world.places.state(ages[slot]) == aion.world.places.WANTS_SHAPE
+        let is_shaped = (rays[first].lane(3) & SHAPING) != 0
+        if is_shapeless && is_shaped {
             let low = 0u32
             let high = 0u32
             for j in 0u32..GRAINS {
@@ -811,7 +815,7 @@ pub fn tie_kernel(
             }
             rows[slot] = shade.uvec4(row.lane(0), row.lane(1), low, high)
             ages[slot] = aion.world.places.turned_to(ages[slot], aion.world.places.WANTS_LIGHT)
-        } else {
+        } else if !is_shapeless && !is_shaped {
             let state = aion.world.places.DONE
             let fresh = [0u32; 16]
             for j in 0u32..GRAINS {
@@ -1103,7 +1107,7 @@ pub fn near_kernel(thread: simd<u32, 4>, air: aion.world.light.Air, turn: aion.w
     let part = thread.lane(0)
     let slot = i * NEAR_EVERY + turn.now.lane(0) % NEAR_EVERY
     if i >= NEAR_EACH {
-        let taken = queue[if i < NEAR_EACH + LIGHTS_ASK { i - NEAR_EACH } else { i - NEAR_EACH - LIGHTS_ASK + SHAPES_FROM }]
+        let taken = queue[if i < NEAR_EACH + LIGHTS_ASK { i - NEAR_EACH + BUCKETS } else { i - NEAR_EACH - LIGHTS_ASK + SHAPES_FROM }]
         slot = if taken == 0 || (taken & SUN_ONLY) != 0 { 0 } else { taken - 1 }
     }
     if names[slot] > aion.world.places.GONE && aion.world.places.state(ages[slot]) != aion.world.places.WANTS_SHAPE {
