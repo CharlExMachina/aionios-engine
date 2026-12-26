@@ -22,15 +22,23 @@ const progress = async (app, topic, action, name, snapshot, sealed) => {
   }
   const db = database
   const writing = action === 'save' || action === 'recover'
-  if (writing) {
-    const file = sealed ? snapshot : new Blob(await aside.run('twin', aside.module, topic, snapshot))
+  const pieces = slot => IDBKeyRange.bound([slot, 0], [slot, Infinity])
+  let file
+  if (writing && sealed) {
     const write = db.transaction('current', 'readwrite', {durability: 'strict'})
-    write.objectStore('current').put([name, Date.now(), action === 'recover', file], [name])
+    const staged = write.objectStore('current')
+    staged.delete(pieces(name))
+    staged.put([name, Date.now(), action === 'recover'], [name])
+    const size = 32768
+    for (let at = 0; at < snapshot.length; at += size) staged.put(snapshot.slice(at, at + size), [name, at])
     write.commit()
     await new Promise((resolve, reject) => {
       write.oncomplete = resolve
       write.onabort = () => reject(write.error ?? Error('Save cancelled.'))
     })
+  } else if (writing) {
+    const [bytes] = await aside.run('twin', aside.module, topic, snapshot)
+    file = new Blob([bytes])
   }
   const result = await new Promise((resolve, reject) => {
     const transaction = db.transaction(['slots', 'current', 'previous'], 'readwrite', {durability: 'strict'})
@@ -38,23 +46,34 @@ const progress = async (app, topic, action, name, snapshot, sealed) => {
     let reply
     transaction.oncomplete = () => resolve(reply)
     transaction.onabort = () => reject(transaction.error ?? Error('Save cancelled.'))
-    const read = () => {
-      const request = action === 'list' ? slots.getAll() : writing ? slots.get(name) : transaction.objectStore(action).get(name)
-      request.onsuccess = () => { reply = request.result }
-    }
-    const pending = current.openCursor(IDBKeyRange.lowerBound([]))
-    pending.onsuccess = () => {
-      const cursor = pending.result
-      if (!cursor) return read()
-      const [slot, stamp, recovered, file] = cursor.value
+    const save = (slot, stamp, recovered, blob, done) => {
       const earlier = current.get(slot)
       earlier.onsuccess = () => {
         const previous = earlier.result instanceof Blob
         if (previous && !recovered) transaction.objectStore('previous').put(earlier.result, slot)
-        current.put(file, slot)
-        slots.put([slot, stamp, previous], slot)
-        cursor.delete()
-        cursor.continue()
+        current.put(blob, slot)
+        const row = [slot, stamp, previous]
+        slots.put(row, slot)
+        done(row)
+      }
+    }
+    const pending = current.openCursor(IDBKeyRange.lowerBound([]))
+    pending.onsuccess = () => {
+      const cursor = pending.result
+      if (cursor) {
+        const [slot, stamp, recovered] = cursor.value
+        const range = pieces(slot)
+        const parts = current.getAll(range)
+        parts.onsuccess = () => save(slot, stamp, recovered, new Blob(parts.result), () => {
+          current.delete(range)
+          cursor.delete()
+          cursor.continue()
+        })
+      } else if (file) {
+        save(name, Date.now(), action === 'recover', file, row => { reply = row })
+      } else {
+        const read = action === 'list' ? slots.getAll() : writing ? slots.get(name) : transaction.objectStore(action).get(name)
+        read.onsuccess = () => { reply = read.result }
       }
     }
   })
