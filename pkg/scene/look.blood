@@ -59,6 +59,7 @@ pub struct Stream {
     pub cells: Vec<Cell>
     pub data: Data
     pub live: bool = false
+    pub grows: bool = false
     pub poured: u64 = 0
 }
 
@@ -150,7 +151,7 @@ pub struct Body {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Fill { Whole, Cut, Within, Far, Near, Wipe, Stain }
+pub enum Fill { Whole, Cut, Mask, Within, Far, Near, Wipe, Stain }
 
 pub fn Fill.is_glass(f: Fill) -> bool { f == Fill.Far || f == Fill.Near }
 
@@ -172,8 +173,11 @@ pub struct Paint {
     pub display: Option<Display> = .None
     pub meanwhile: Option<u32> = .None
     pub uses: u32 = 0
+    pub always: u32 = 0
     pub idle: bool = false
 }
+
+pub fn Paint.general(p: Paint) -> u32 { EVERYTHING | p.always }
 
 pub fn Paint.vertex_home(p: Paint) -> view str from { p } {
     let dot = try { p.vertex.rfind(".")? } catch { std.NotFound => return p.shaders }
@@ -234,6 +238,7 @@ struct Run {
     vertices: u64
     words: u64
     live: bool
+    grows: bool
 }
 
 pub const LONGEST_SIDE: u32 = 4096
@@ -366,7 +371,7 @@ pub fn Look.sides(look: Look, paint: Paint) -> u64 { if look.turns(paint.art) { 
 
 pub fn Assets.joins(a: Assets) -> bool { a.look is .Some(look) && look.joined is .Some(_) }
 
-pub fn Paint.is_still(p: Paint) -> bool { p.fill == Fill.Cut || p.fill == Fill.Within }
+pub fn Paint.is_still(p: Paint) -> bool { p.fill == Fill.Cut || p.fill == Fill.Mask || p.fill == Fill.Within }
 
 pub fn Paint.mixes(p: Paint) -> bool { p.blend || p.fill.is_glass() || p.fill == Fill.Stain }
 
@@ -380,16 +385,17 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline needs { Ke
         if bytes == 0 || !can_hold(sheet.width, sheet.height) || sheet.bytes().len() != bytes { fail wrong("sheet", i) }
         sheets.push(bytes)
     }
-    for i in 0..l.pictures.len() { if !l.pictures[i].is_drawable() { fail wrong("picture", i) } }
+    for i in 0..l.pictures.len() { if !l.pictures[i].is_drawable(Kernels.are_kept() && l.climbs(i.to_u32())) { fail wrong("picture", i) } }
     for i in 0..l.passes.len() { if !l.draws_into(l.passes[i]) { fail wrong("pass", i) } }
     if !l.passes.any({ pass => pass.into == .Screen }) { fail Error { reason: "A look draws into the screen in at least one pass" } }
     let runs: Vec<Run> = []
     for i in 0..l.streams.len() {
         let stream = l.streams[i]
         let (words, bytes) = (stream.words(), stream.bytes())
-        if stream.poured > 0 && (stream.live || bytes > stream.poured || bytes % 16 != 0) { fail wrong("stream", i) }
+        if stream.grows && (!Kernels.are_kept() || !l.kernels.any({ kernel => kernel.takes(i.to_u32()) })) { fail wrong("growing stream", i) }
+        if stream.poured > 0 && (stream.grows || stream.live || bytes > stream.poured || bytes % 16 != 0) { fail wrong("stream", i) }
         if words == 0 || bytes == 0 || bytes % (words * 4) != 0 || !fits(bytes / 4) { fail wrong("stream", i) }
-        runs.push(Run { vertices: bytes / (words * 4), words, live: stream.live })
+        runs.push(Run { vertices: bytes / (words * 4), words, live: stream.live, grows: stream.grows })
     }
     let nets: Vec<Net> = []
     for i in 0..l.nets.len() {
@@ -403,6 +409,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline needs { Ke
     let (blocks, art): (Vec<u64>, Vec<u64>) = ([], [])
     for i in 0..l.paints.len() {
         let paint = l.paints[i]
+        if Kernels.are_kept() && paint.art.any({ art => art.step().is_some() }) { fail Error { reason: "Paint $i of the look reads one level of a picture, and only a kernel does. Read the whole picture, and name the level in `sample_level`" } }
         if !l.can_paint(paint, textures) || !l.can_wait(paint) { fail wrong("paint", i) }
         let vertices = std.u32.MAX.to_u64()
         for lane in paint.lanes { vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices) }
@@ -450,8 +457,8 @@ pub fn Look.heads(l: Look) -> Vec<[f32; 4]> {
     heads
 }
 
-fn Picture.is_drawable(p: Picture) -> bool {
-    if p.smaller > 0 && (p.past || p.format is .Numbers) || p.past && p.format is .Relief | .Depth { return false }
+fn Picture.is_drawable(p: Picture, climbed: bool) -> bool {
+    if p.smaller > 0 && (p.past || p.format is .Numbers && !climbed) || p.past && p.format is .Relief | .Depth { return false }
     match p.size {
         .Screen => true,
         .Rows(most) => most > 0,
@@ -504,16 +511,21 @@ pub fn Art.holds_numbers(a: Art, look: Look) -> bool { a.from is .Picture(i) | .
 
 fn Look.is_light(l: Look, pass: Pass) -> bool { pass.into is .Picture(i) && l.pictures[i.to_u64()].format is .Light }
 
-fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
+fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool needs { Kernels } {
     let .Some(pass) = l.passes.get_cloned(paint.pass.to_u64()) else { return false }
     if paint.uses != 0 && (paint.display.is_some() || paint.fragment.is_empty()) { return false }
     if paint.depth && !pass.depth || paint.display is .Some(display) && !l.can_show(paint, display) { return false }
     if l.holds_numbers(pass.into) && paint.mixes() { return false }
     if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
     if paint.fill == .Stain { if paint.depth || paint.blend || pass.smooth || !l.is_light(pass) { return false } } else if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass) != (paint.fill == .Wipe)) { return false }
-    if paint.body is .Some(_) && !paint.lanes.is_empty() || paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
+    if paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
-    if paint.lanes.any({ lane => lane.stream.to_u64() >= l.streams.len() }) { return false }
+    for lane in paint.lanes {
+        let .Some(stream) = l.streams.get_view(lane.stream.to_u64()) else { return false }
+        if paint.body.is_some() {
+            if stream.words() != 4 || !l.kernels.any({ kernel => kernel.takes(lane.stream) }) { return false }
+        } else if stream.grows { return false }
+    }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
     if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || l.cells(paint) > MOST_CELLS { return false }
     let done = Done { passes: paint.pass.to_u64(), kernels: l.kernels.count({ k => k.before <= paint.pass }) }
@@ -525,7 +537,7 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool {
     } }
 }
 
-fn Look.can_see(l: Look, art: Art, done: Done, textures: u64) -> bool {
+fn Look.can_see(l: Look, art: Art, done: Done, textures: u64) -> bool needs { Kernels } {
     match art.from {
         .Texture(i) => i.to_u64() < textures,
         .Sheet(i) => i.to_u64() < l.sheets.len() && (art.reads != .Light || l.sheets[i.to_u64()].lanes() == 4),
@@ -553,12 +565,12 @@ fn Look.can_show(l: Look, paint: Paint, display: Display) -> bool {
         && l.passes.any({ p => p.into == .Overlay }) == display.overlay.is_some()
 }
 
-fn Look.is_ready(l: Look, picture: u32, done: Done) -> bool {
+fn Look.is_ready(l: Look, picture: u32, done: Done) -> bool needs { Kernels } {
     l.is_filled(picture, done) || l.passes[0..done.passes].any({ p => p.depths == .Some(picture) })
 }
 
-fn Look.is_filled(l: Look, picture: u32, done: Done) -> bool {
-    l.passes[0..done.passes].any({ p => p.into == .Picture(picture) }) || l.kernels[0..done.kernels].any({ k => k.canvases.any({ canvas => canvas.picture == picture }) })
+fn Look.is_filled(l: Look, picture: u32, done: Done) -> bool needs { Kernels } {
+    l.passes[0..done.passes].any({ p => p.into == .Picture(picture) }) || Kernels.are_kept() && l.kernels[0..done.kernels].any({ k => k.paints(picture) })
 }
 
 fn Look.suits(l: Look, picture: u32, sampler: Option<Sampler>) -> bool {
@@ -571,7 +583,8 @@ fn Look.suits(l: Look, picture: u32, sampler: Option<Sampler>) -> bool {
 pub fn Outline.extend(mut o: Outline, meshes: [Mesh]) { for mesh in meshes { o.joints.push(mesh.joints()) } }
 
 pub fn Outline.check(o: Outline, f: Frame) needs { Kernels } fails { Error } {
-    if !f.models.is_empty() || !f.crowds.is_empty() || !f.herds.is_empty() || !f.before.is_empty() || !f.after.is_empty() { fail Error { reason: "A scene with a look draws no models and no sprites. Its words belong to aion.ui" } }
+    if !f.models.is_empty() || !f.crowds.is_empty() || !f.herds.is_empty() { fail Error { reason: "A scene with a look draws models with its own paints" } }
+    if !f.before.is_empty() { fail Error { reason: "Use draw_after for sprites over a scene with a look" } }
     let pass: u32 = 0
     for i in 0..f.draws.len() {
         let draw = f.draws[i]
@@ -580,11 +593,15 @@ pub fn Outline.check(o: Outline, f: Frame) needs { Kernels } fails { Error } {
         pass = brush.pass
     }
     o.launches(f)?
+    for (stream, words) in f.rooms {
+        let .Some(run) = o.runs.get_cloned(stream.to_u64()) else { fail stray("stream", stream.to_u64()) }
+        if !run.grows || words == 0 || !fits(words) || words % run.words != 0 { fail stray("stream", stream.to_u64()) }
+    }
     for i in 0..f.feeds.len() {
         let feed = f.feeds[i]
         let .Some(run) = o.runs.get_cloned(feed.stream.to_u64()) else { fail stray("feed", i) }
         let end = feed.first.to_u64() * run.words + feed.words.count
-        if !run.live || feed.words.count % run.words != 0 || end > run.vertices * run.words { fail stray("feed", i) }
+        if !run.live || feed.words.count % run.words != 0 || end > run.vertices * run.words && !(run.grows && f.rooms.any({ room => room.0 == feed.stream && end <= room.1 })) { fail stray("feed", i) }
     }
     for i in 0..f.shelves.len() { if i >= SHELVES || f.shelves[i].count > f.shelves[i].room || !fits(f.shelves[i].room) { fail stray("shelf", i) } }
     for i in 0..f.loads.len() {
