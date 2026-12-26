@@ -215,6 +215,7 @@ fn Cut.of(
         samples: if pass.smooth { samples } else { 1 }
         cull_back: paint.cull_back
         covers: paint.fill == .Cut && pass.smooth
+        mask: paint.fill == .Mask
         streams
     }
 }
@@ -294,7 +295,7 @@ fn Look.new(
         let (pass, format) = (passes[paint.pass.to_u64()], Look.format(passes, look.pictures, paint.pass.to_u64()))
         let home = paint.vertex_home().to_owned()
         let fragments = if paint.fragment.is_empty() { home.clone() } else { paint.shaders.clone() }
-        let mold = Mold { home, fragments, still, cut: Cut.of(paint, pass, format, canvas.samples)? }
+        let mold = Mold { home, fragments, uses: paint.general(), still, cut: Cut.of(paint, pass, format, canvas.samples)? }
         if !paint.idle && paint.display is .Some(display) { front.push_linear(Front.new(mut gpu, i, display)?) }
         let want = Want.of(paint, pass, format, canvas.samples)?
         if !paint.idle && paint.meanwhile.is_none() { plates[i] = forge.order(gpu, mold.clone())? }
@@ -395,7 +396,7 @@ fn Easel.new(
     errdefer depths.drain_with() { move depth => depth.release() }
     for pass in passes {
         if !pass.depth || pass.smooth || is_cast(pass, pictures) { continue }
-        let (width, height) = if pass.into is .Picture(i) { pictures[i.to_u64()].size.on(size, upscale) } else { size }
+        let (width, height) = if pass.into is .Picture(i) { pictures[i.to_u64()].on(size, upscale) } else { size }
         depths.push_linear(gpu.depth(width, height, 1)?)
     }
     let overlay: Vec<aion.metal.Texture> = Vec.new_linear()
@@ -431,7 +432,7 @@ fn Look.unroll(mut look: Look, mut gpu: aion.metal.Gpu, frame: aion.scene.Frame)
 }
 
 fn Look.is_wiped(look: Look, at: u64, draw: aion.scene.Draw) -> bool {
-    let (width, height) = look.pictures[at].size.on(look.easel.size)
+    let (width, height) = look.pictures[at].on(look.easel.size, look.upscale)
     look.brushes[draw.paint.to_u64()].fill == .Wipe && draw.tile == .Some(aion.scene.Tile { x: 0, y: 0, width, height })
 }
 
@@ -444,10 +445,10 @@ fn Look.behind(look: Look, at: u64) -> u64 {
 fn Look.hang(mut look: Look, mut gpu: aion.metal.Gpu, at: u64) needs { aion.metal.Live } fails { aion.metal.Error } {
     if look.easel.ready[at] { return }
     let picture = look.pictures[at]
-    let fresh = blank(mut gpu, picture.format, picture.size.on(look.easel.size, look.upscale), picture.smaller)?
+    let fresh = blank(mut gpu, picture.format, picture.on(look.easel.size, look.upscale), picture.smaller)?
     std.mem.replace(mut look.easel.pictures[at], fresh).release()
     if picture.past {
-        let (before, behind) = (blank(mut gpu, picture.format, picture.size.on(look.easel.size, look.upscale), 0)?, look.behind(at))
+        let (before, behind) = (blank(mut gpu, picture.format, picture.on(look.easel.size, look.upscale), 0)?, look.behind(at))
         std.mem.replace(mut look.easel.before[behind], before).release()
     }
     let steps = look.easel.pictures[at].steps()?
@@ -526,7 +527,8 @@ fn Look.ask(mut look: Look, mut forge: Forge, gpu: aion.metal.Gpu, frame: aion.s
     let later = look.waits && look.is_drawn
     look.asked = if later { look.fits.later(frame) } else { look.fits.now(frame, !look.waits) }
     for fit in look.asked.clone() {
-        let mold = Mold { uses: if fit.seat == fit.paint { aion.scene.EVERYTHING } else { fit.uses }, ..look.molds[fit.paint].clone() }
+        let general = look.molds[fit.paint].clone()
+        let mold = if fit.seat == fit.paint { general } else { Mold { uses: fit.uses, ..general } }
         look.plates[fit.seat] = if look.is_lone(fit.seat) { forge.recast(gpu, look.plates[fit.seat], mold)? } else { forge.order(gpu, mold)? }
         if look.facing(fit.seat) is .Some(front) { look.lay(mut forge, gpu, front)? }
     }
@@ -644,26 +646,28 @@ fn Look.target(look: Look, canvas: Canvas, into: aion.scene.Into) -> view aion.m
 linear struct Wardrobe {
     textures: Hangings
     meshes: Meshes
-    places: aion.metal.Buffer<aion.shaders.scene.Place>
+    places: aion.metal.Buffer<aion.shaders.scene.Stored>
     quill: Vec<Quill>
     forge: Forge
 }
 
 fn Look.draw(
     look: Look,
+    mut gpu: aion.metal.Gpu,
     mut encoder: aion.metal.Encoder,
     canvas: Canvas,
     from: Wardrobe,
     frame: aion.scene.Frame,
     timed: [aion.metal.Timed],
-    glass: Option<Glass>,
-) needs { aion.metal.Live } fails { aion.metal.Error } {
+) -> Option<aion.metal.Ticket> needs { aion.metal.Live } fails { aion.metal.Error } {
+    let (cut, sent): (u64, Option<aion.metal.Ticket>) = (look.cut(), .None)
     let (first, depths, runs) = (0u64, 0u64, look.packer.passes())
     look.packer.run(mut encoder, entry(timed, 0)) { mut pass, i => look.number(mut pass, from.forge, frame, frame.draws[i])? }?
     for i in 0..look.passes.len() {
         let pass = look.passes[i]
         let end = look.past(frame, i, first)
-        if !look.front.is_empty() && look.brushes[look.front[0].paint].pass == i {
+        if i == cut { sent = .Some(gpu.cut(mut encoder)?) }
+        if look.is_front(i) {
             first = end
             continue
         }
@@ -692,8 +696,14 @@ fn Look.draw(
         }
         first = end
     }
-    if look.front.is_empty() { return }
-    look.show(mut encoder, from, frame, entry(timed, runs), glass ?? Glass { target: canvas.light(), signal: look.front[0].light, last: false })?
+    sent
+}
+
+fn Look.is_front(look: Look, pass: u64) -> bool { !look.front.is_empty() && look.brushes[look.front[0].paint].pass == pass }
+
+fn Look.cut(look: Look) -> u64 {
+    let .Some(lit) = look.passes.find_index({ pass => pass.smooth }) else { return look.passes.len() }
+    if lit + 1 < look.passes.len() && !look.is_front(lit + 1) { lit + 1 } else { lit }
 }
 
 fn Look.shown(look: Look, frame: aion.scene.Frame) -> u64 {

@@ -35,8 +35,6 @@ pub linear struct Gpu {
     priv upload: str
     priv painters: Vec<Painter>
     priv issued: u64
-    priv sent: u64
-    priv late: bool
     priv live: Vec<Work>
     priv failures: Vec<Failure>
     priv filling: Vec<Encoder>
@@ -91,8 +89,6 @@ fn Gpu.on(
         upload
         painters: Vec.new_linear()
         issued: 0
-        sent: 0
-        late: false
         live: []
         failures: []
         filling: Vec.new_linear()
@@ -143,11 +139,11 @@ fn sysctl_name(name: std.ffi.CStr, unread: str) -> aion.present.Probe<str> needs
 }
 
 pub fn Gpu.sample_counts(gpu: Gpu) -> Vec<u32> needs { Live } {
-    [count for count in SAMPLE_COUNTS if Mtl.draws_samples(gpu.device.borrow(), count.to_u64())]
+    [count for count in SAMPLE_COUNTS if Mtl.draws_samples(gpu.device.borrow(), count.to_u64()).yes()]
 }
 
 fn Gpu.takes(gpu: Gpu, samples: u32) needs { Live } fails { Error } {
-    if !Mtl.draws_samples(gpu.device.borrow(), samples.to_u64()) { fail Error { text: "this graphics chip does not draw $samples samples a pixel" } }
+    if !Mtl.draws_samples(gpu.device.borrow(), samples.to_u64()).yes() { fail Error { text: "this graphics chip does not draw $samples samples a pixel" } }
 }
 
 pub fn Gpu.info(gpu: Gpu) -> view Info { gpu.info }
@@ -181,6 +177,12 @@ fn Gpu.commit(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
     gpu.send(encoder)
 }
 
+pub fn Gpu.cut(mut gpu: Gpu, mut encoder: Encoder) -> Ticket needs { Live } fails { Error } {
+    gpu.owns(encoder.owner)?
+    let first = std.mem.replace(mut encoder, gpu.encoder()?)
+    gpu.commit(first)
+}
+
 pub fn Gpu.flush(mut gpu: Gpu) needs { Live } {
     gpu.staged = 0
     if move gpu.filling.try_remove(0) is .Some(encoder) { let _ = gpu.send(encoder) }
@@ -198,10 +200,9 @@ fn Gpu.fill(
 }
 
 fn Gpu.send(mut gpu: Gpu, move encoder: Encoder) -> Ticket needs { Live } {
-    let Encoder { recorder, serial, shown, .. } = encoder
+    let Encoder { recorder, serial, .. } = encoder
     gpu.home.settle(serial)
-    recorder.commit(gpu.queue, shown)
-    gpu.sent = serial
+    recorder.commit(gpu.queue)
     if gpu.place_of(serial) is .Some(at) { gpu.live[at].recorder = .Some(recorder) }
     Ticket { owner: gpu.id, serial }
 }
@@ -229,15 +230,18 @@ pub fn Gpu.progress(mut gpu: Gpu, ticket: Ticket) -> Progress needs { Live } fai
     gpu.settled(ticket.serial)
 }
 
+pub fn Gpu.is_past(mut gpu: Gpu, ticket: Ticket) -> bool needs { Live } {
+    if gpu.is_done(ticket.serial) { return true }
+    for work in gpu.live { if work.serial <= ticket.serial && work.recorder is .Some(recorder) { recorder.call_main() } }
+    gpu.is_done(ticket.serial)
+}
+
+pub fn Gpu.is_over(mut gpu: Gpu, ticket: Ticket) -> bool needs { Live } { gpu.is_done(ticket.serial) }
+
 fn Gpu.settled(gpu: Gpu, serial: u64) -> Progress {
     for work in gpu.live { if work.serial == serial { return .Running } }
     for failure in gpu.failures { if failure.covers(serial) { return .Failed } }
     .Done
-}
-
-pub fn Gpu.is_late(mut gpu: Gpu) -> bool needs { Live } {
-    gpu.settle()
-    gpu.late
 }
 
 pub fn Gpu.wait(mut gpu: Gpu, ticket: Ticket) needs { Live } fails { Error } {
@@ -302,7 +306,6 @@ fn Gpu.place_of(gpu: Gpu, serial: u64) -> Option<u64> { gpu.live.find_index({ wo
 fn Gpu.retire(mut gpu: Gpu, at: u64) needs { Live } {
     if gpu.live.try_remove(at) is .Some(work) && work.recorder is .Some(kept) {
         let recorder = kept
-        if recorder.was_late() is .Some(late) { gpu.late = late }
         if recorder.fault() is .Some(reason) { gpu.record_failure(work.serial, reason, false) }
         gpu.idle.push(recorder)
     }
