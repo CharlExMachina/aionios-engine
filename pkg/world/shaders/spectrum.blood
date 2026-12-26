@@ -1,0 +1,120 @@
+namespace aion.world.spectrum
+
+@derive(Copy, shade.Slot)
+pub enum Lists { SourceRows, Destination, Control }
+
+@derive(Copy, shade.Slot)
+pub enum Images { Prior, Squares, Slopes, Spread }
+
+@repr(C) @derive(Copy)
+pub struct Control { pub phase: simd<f32, 4> }
+
+priv const TURN: f32 = 6.283185307
+priv const HALF_DIAGONAL: f32 = 0.707106781
+
+fn quarter(v: simd<f32, 4>) -> simd<f32, 4> {
+    shade.vec4(-v.lane(1), v.lane(0), -v.lane(3), v.lane(2))
+}
+
+fn spin(v: simd<f32, 4>, angle: f32) -> simd<f32, 4> {
+    v * angle.cos() + quarter(v) * angle.sin()
+}
+
+pub fn phases_kernel(source_rows: [simd<f32, 4>], mut destination: [simd<f32, 4>], control: Control, thread: simd<u32, 4>) {
+    let x = thread.lane(0)
+    let z = thread.lane(1)
+    let span = source_rows[z]
+    let low = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let positive = low
+    let negative = low
+    for i in 0u32..span.lane(1).to_u32() {
+        let at = span.lane(0).to_u32() + 2 * i
+        let m = source_rows[at]
+        let k = source_rows[at + 1]
+        let angle = m.lane(1) + m.lane(2) * control.phase.lane(0) + m.lane(3) * x.to_f32()
+        let c = m.lane(0) * angle.cos()
+        let s = m.lane(0) * angle.sin()
+        let value = shade.vec4(c * k.lane(0), s * k.lane(0), -s * k.lane(1), c * k.lane(1))
+        if k.lane(2) == 0.0 { low = low + value }
+        else if k.lane(2) == 1.0 { positive = positive + value }
+        else { negative = negative + value }
+    }
+    let sum = positive + negative
+    let difference = quarter(positive - negative)
+    let up = (sum + difference) * HALF_DIAGONAL
+    let down = (difference - sum) * HALF_DIAGONAL
+    let at = x + 4096 * z
+    destination[at] = low + sum
+    destination[at + 512] = low + up
+    destination[at + 1024] = low + difference
+    destination[at + 1536] = low + down
+    destination[at + 2048] = low - sum
+    destination[at + 2560] = low - up
+    destination[at + 3072] = low - difference
+    destination[at + 3584] = low - down
+}
+
+pub fn rows_kernel(source_rows: [simd<f32, 4>], mut destination: [simd<f32, 4>], control: Control, thread: simd<u32, 4>) {
+    let x = thread.lane(0)
+    let y = thread.lane(1)
+    let j = y % control.phase.lane(0).to_u32()
+    let start = x + y * 512
+    let theta = TURN * j.to_f32() / (8.0 * control.phase.lane(0).to_u32().to_f32())
+    let a = source_rows[start]
+    let b = spin(source_rows[start + 32768], theta)
+    let c = spin(source_rows[start + 65536], theta * 2.0)
+    let d = spin(source_rows[start + 98304], theta * 3.0)
+    let e = spin(source_rows[start + 131072], theta * 4.0)
+    let f = spin(source_rows[start + 163840], theta * 5.0)
+    let g = spin(source_rows[start + 196608], theta * 6.0)
+    let h = spin(source_rows[start + 229376], theta * 7.0)
+    let even0 = (a + e) + (c + g)
+    let even1 = (a - e) + quarter(c - g)
+    let even2 = (a + e) - (c + g)
+    let even3 = (a - e) - quarter(c - g)
+    let p = (b - f) + quarter(d - h)
+    let q = (b - f) - quarter(d - h)
+    let odd0 = (b + f) + (d + h)
+    let odd1 = (p + quarter(p)) * HALF_DIAGONAL
+    let odd2 = quarter((b + f) - (d + h))
+    let odd3 = (quarter(q) - q) * HALF_DIAGONAL
+    let at = x + ((y - j) * 8 + j) * 512
+    let step = 512 * control.phase.lane(0).to_u32()
+    destination[at] = even0 + odd0
+    destination[at + step] = even1 + odd1
+    destination[at + 2 * step] = even2 + odd2
+    destination[at + 3 * step] = even3 + odd3
+    destination[at + 4 * step] = even0 - odd0
+    destination[at + 5 * step] = even1 - odd1
+    destination[at + 6 * step] = even2 - odd2
+    destination[at + 7 * step] = even3 - odd3
+}
+
+
+pub fn slopes_kernel(thread: simd<u32, 4>, source_rows: [simd<f32, 4>], mut slopes: shade.Canvas, mut spread: shade.Canvas) {
+    let v = source_rows[thread.lane(0) + 512 * thread.lane(1)]
+    let along = v.lane(1) * 0.434965534 + v.lane(2) * 0.900447102
+    let across = v.lane(1) * 0.900447102 - v.lane(2) * 0.434965534
+    let at = shade.uvec2(thread.lane(0), thread.lane(1))
+    slopes.write(at, v)
+    spread.write(at, shade.vec4(along * along, along * across, across * across, 0.0))
+}
+
+pub fn lower_kernel(
+    thread: simd<u32, 4>,
+    prior: shade.Texture,
+    squares: shade.Texture,
+    mut slopes: shade.Canvas,
+    mut spread: shade.Canvas,
+) {
+    let at = shade.uvec2(thread.lane(0), thread.lane(1))
+    let mean = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let square = mean
+    for k in 0u32..4 {
+        let p = shade.uvec2(thread.lane(0) * 2 + k % 2, thread.lane(1) * 2 + k / 2)
+        mean += prior.read(p)
+        square += squares.read(p)
+    }
+    slopes.write(at, mean * 0.25)
+    spread.write(at, square * 0.25)
+}
