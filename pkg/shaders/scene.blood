@@ -25,13 +25,22 @@ pub struct Model {
 }
 
 @repr(C) @derive(Copy)
-pub struct Place { pub at: [f32; 3], pub tint: [u8; 4], pub turn: [f32; 4] }
+pub struct Place { pub at: [f32; 3], pub tint: [u8; 4], pub stance: simd<u32, 4> }
 
 @repr(C) @derive(Copy)
 pub struct Camera { pub view: simd<f32, 4> }
 
+@repr(C) @derive(Copy)
+pub struct SpriteScale { pub pixels: simd<f32, 4> }
+
 @derive(Copy, shade.Varying)
-pub struct Painted { pub position: simd<f32, 4>, pub uv: simd<f32, 2>, pub color: simd<f32, 4> }
+pub struct Painted {
+    pub position: simd<f32, 4>
+    pub uv: simd<f32, 2>
+    @shade.Varying(flat: true) pub color: simd<f32, 4>
+    @shade.Varying(flat: true) pub bounds: simd<f32, 4>
+    @shade.Varying(flat: true) pub level: f32
+}
 
 @derive(Copy, shade.Varying)
 pub struct Lit { pub position: simd<f32, 4>, pub uv: simd<f32, 2>, @shade.Varying(soft: true) pub color: [f32; 3], @shade.Varying(soft: true) pub direction: [f32; 3] }
@@ -40,6 +49,7 @@ pub struct Lit { pub position: simd<f32, 4>, pub uv: simd<f32, 2>, @shade.Varyin
 pub struct Plain { pub position: simd<f32, 4>, @shade.Varying(soft: true) pub color: [f32; 3], @shade.Varying(soft: true) pub direction: [f32; 3] }
 
 pub const SPRITES: u64 = 0
+pub const SCALE: u64 = 1
 pub const POINTS: u64 = 0
 pub const PLACEMENT: u64 = 1
 pub const WEIGHTS: u64 = 2
@@ -59,23 +69,38 @@ fn linear_light(color: simd<f32, 4>) -> simd<f32, 4> {
 
 fn halved(light: simd<f32, 4>) -> simd<f32, 4> { shade.from_bits((shade.to_bits(light) + 0x1000) & 0xffffe000) }
 
-fn cornered(k: u32, s: Sprite) -> Painted {
+fn cornered(k: u32, s: Sprite, scale: SpriteScale) -> Painted {
     let corner = shade.vec2((k & 1).to_f32(), (k >> 1).to_f32())
     let offset = corner - 0.5
     let place = shade.xy(s.box) + shade.zw(s.box) * corner + shade.xy(s.turn) * offset.lane(0) + shade.zw(s.turn) * offset.lane(1)
+    let size = shade.zw(scale.pixels)
+    let first = shade.xy(s.source)
+    let span = shade.zw(s.source)
+    let last = first + span
+    let cell = span.abs() * size
+    let drawn = shade.zw(s.box).abs() * shade.xy(scale.pixels) * 0.5
+    let ratio = cell / drawn.max(shade.vec2(1.0, 1.0))
+    let most = cell.lane(0).min(cell.lane(1)).max(1.0).log2().floor()
+    let level = ratio.lane(0).max(ratio.lane(1)).max(1.0).log2().min(most)
+    let half = (shade.vec2(0.5, 0.5) * (-(-level).floor()).exp2() / size).min(span.abs() * 0.5)
+    let low = first.min(last) + half
+    let high = first.max(last) - half
     Painted {
         position: shade.vec4(place.lane(0), place.lane(1), 0.0, 1.0)
-        uv: shade.xy(s.source) + shade.zw(s.source) * corner
+        uv: first + span * corner
         color: s.tint
+        bounds: shade.vec4(low.lane(0), low.lane(1), high.lane(0), high.lane(1))
+        level
     }
 }
 
-pub fn sprite_vertex(vertex_index: u32, instance_index: u32, sprites: [Sprite]) -> Painted {
-    cornered(vertex_index, sprites[instance_index])
+pub fn sprite_vertex(vertex_index: u32, instance_index: u32, sprites: [Sprite], scale: SpriteScale) -> Painted {
+    cornered(vertex_index, sprites[instance_index], scale)
 }
 
 pub fn sprite_fragment(v: Painted, art: shade.Texture, bilinear: shade.Sampler) -> simd<f32, 4> {
-    let c = art.sample(bilinear, v.uv) * v.color
+    let uv = v.uv.max(shade.xy(v.bounds)).min(shade.zw(v.bounds))
+    let c = art.sample_level(bilinear, uv, v.level) * v.color
     shade.with_w(halved(linear_light(shade.xyz(c))), c.lane(3))
 }
 
@@ -136,20 +161,14 @@ fn column(bone: [simd<f32, 4>], first: simd<u32, 4>, i: u32, share: simd<f32, 4>
         + bone[first.lane(2) + i] * share.lane(2) + bone[first.lane(3) + i] * share.lane(3)
 }
 
-fn turned(turn: simd<f32, 4>, v: simd<f32, 4>) -> simd<f32, 4> {
-    let axis = shade.xyz(turn)
-    let w = turn.lane(3)
-    v * (w * w - shade.dot(axis, axis)) + axis * (2.0 * shade.dot(axis, v)) + shade.cross(axis, v) * (2.0 * w)
-}
-
 fn standing(p: Point, place: Place, view: simd<f32, 4>) -> Plain {
-    let turn = shade.unpack4(place.turn)
-    let world = shade.unpack3(place.at) + turned(turn, shade.unpack3(p.position))
+    let stance = aion.shaders.place.stance(place.stance)
+    let world = shade.unpack3(place.at) + stance.put(shade.unpack3(p.position))
     let flat = 2.0 * (shade.xy(world) - shade.xy(view)) / shade.zw(view)
     Plain {
         position: shade.vec4(flat.lane(0), flat.lane(1), 0.5 - 0.05 * world.lane(2), 1.0)
         color: shade.pack3(shade.soft(shade.xyz(shade.unpack_bytes(p.tint).to_f32() * shade.unpack_bytes(place.tint).to_f32()) / 65025.0))
-        direction: shade.pack3(shade.soft(shade.normalize(turned(turn, shade.unpack3(p.normal)))))
+        direction: shade.pack3(shade.soft(shade.normalize(stance.facing(shade.unpack3(p.normal)))))
     }
 }
 
@@ -159,9 +178,9 @@ fn pictured(p: Point, place: Place, view: simd<f32, 4>) -> Lit {
 }
 
 fn held(ball: simd<f32, 4>, place: Place) -> simd<f32, 4> {
-    let turn = shade.unpack4(place.turn)
-    let size = shade.dot(shade.xyz(turn), shade.xyz(turn)) + turn.lane(3) * turn.lane(3)
-    shade.with_w(shade.unpack3(place.at) + turned(turn, shade.xyz(ball)), size * ball.lane(3) * 1.001)
+    let stance = aion.shaders.place.stance(place.stance)
+    let sizes = shade.xyz(stance.size_back)
+    shade.with_w(shade.unpack3(place.at) + stance.put(shade.xyz(ball)), sizes.lane(0).max(sizes.lane(1)).max(sizes.lane(2)) * ball.lane(3) * 1.001)
 }
 
 fn shown(ball: simd<f32, 4>, place: Place, view: simd<f32, 4>) -> u32 {
