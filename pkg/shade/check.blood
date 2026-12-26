@@ -4,16 +4,24 @@ namespace aion.shade
 pub enum Stage { Vertex, Fragment, Kernel }
 
 @derive(Copy, Eq)
-pub enum Built { VertexIndex, InstanceIndex, Position, Thread, Grid }
+pub enum Built { VertexIndex, InstanceIndex, Position, Thread, Grid, Group }
 
 @derive(Copy, Eq)
-pub enum Role { Built(Built), Slot(u32), Stage, Fixed }
+pub enum Role { Built(Built), Slot(u32), Cells(u32), Stage, Fixed }
 
 @derive(Copy, Eq)
 pub enum Origin { Value, Running, Bound, Input(u32) }
 
 @derive(Copy, Eq)
 pub enum Sense { Plain, Running, Input(u32), Const(u32), Word(u32), Body(u32), Swizzle }
+
+@derive(Copy, Eq)
+pub enum Bound { Any, Less, Greater }
+
+@derive(Copy, Eq)
+pub enum Out { Color(u32), Mask, Depth(Bound) }
+
+const LEAVES: str = "A fragment function gives a `simd<f32, 4>`, a `simd<u32, 4>`, nothing, or a struct with up to two `simd<f32, 4>`, a `sample_mask: u32` and one `depth: f32`, which `depth_less` or `depth_greater` holds to one side of the triangle's own depth"
 
 pub struct Local { pub name: str, pub type: Type, pub origin: Origin }
 
@@ -152,9 +160,9 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
         }
         let role = c.role(t, p, spelled)?
         if !supplies(stage, role) { refuse<()>(p.at, "`${p.name}` does not exist in this stage")? }
-        let type = if role == .Built(.Thread) || role == .Built(.Grid) { U2 } else { sealed(spelled, p.writable) }
+        let type = if role is .Built(.Thread | .Grid | .Group) { U2 } else { sealed(spelled, p.writable) }
         let origin: Origin = match role {
-            .Slot(_) | .Fixed => if c.made == .Entry { .Input(inputs.len().to_u32()) } else { .Bound }
+            .Slot(_) | .Cells(_) | .Fixed => if c.made == .Entry { .Input(inputs.len().to_u32()) } else { .Bound }
             .Built(.VertexIndex) | .Built(.InstanceIndex) => .Running
             _ => .Value
         }
@@ -170,10 +178,10 @@ priv fn Checker.entry(mut c: Checker, t: Tree, decl: u64) fails { Refusal } {
     let result = c.unit.bodies[body].result
     let fits = match stage {
         .Vertex => result == F4 || result is .Record(r) && c.unit.records[r].varying || result == .Unit && inputs.any({ input => input.type is .Slice { writable: true, .. } })
-        .Fragment => result == .Unit || result == U4 || c.unit.colors(result) > 0 || result is .Record(r) && c.unit.is_mask(r)
+        .Fragment => result == .Unit || result == U4 || c.unit.colors(result) > 0 || result is .Record(r) && !c.unit.outs(r).is_empty()
         .Kernel => result == .Unit
     }
-    if !fits { refuse<()>(f.at, "`${f.name}` gives ${result.show(c.unit)}, which its stage cannot return")? }
+    if !fits { refuse<()>(f.at, "`${f.name}` gives ${result.show(c.unit)}, which its stage cannot return${if stage == .Fragment { ". $LEAVES" } else { "" }}")? }
     t.closes(c.unit, f, result)?
     c.unit.entries.push(Entry { name: f.name.clone(), stage, inputs, body })
 }
@@ -182,27 +190,41 @@ fn part(kit: str, field: str) -> str { "${kit}_$field" }
 
 fn Unit.colors(u: Unit, result: Type) -> u64 {
     if result.when(false) == F4 { return 1 }
-    let .Record(r) = result else { return 0 }
-    let fields = u.records[r].fields.len()
-    if !u.records[r].varying && fields <= 2 && u.records[r].fields.all({ field => field.type == F4 }) { fields } else { 0 }
+    if result is .Record(r) { u.outs(r).count({ out => out is .Color(_) }) } else { 0 }
+}
+
+fn Unit.outs(u: Unit, r: u32) -> Vec<Out> {
+    let record = u.records[r]
+    let outs: Vec<Out> = []
+    let colors = 0u32
+    if record.varying { return outs }
+    for f in record.fields {
+        if f.type == F4 {
+            outs.push(.Color(colors))
+            colors += 1
+        } else if f.type == U1 && f.name == "sample_mask" { outs.push(.Mask) } else if f.type == F1 && bound_of(f.name) is .Some(bound) { outs.push(.Depth(bound)) } else { return [] }
+    }
+    if colors > 2 || outs.count({ out => out is .Depth(_) }) > 1 { [] } else { outs }
+}
+
+priv fn bound_of(name: str) -> Option<Bound> {
+    match name {
+        "depth" => .Some(.Any)
+        "depth_less" => .Some(.Less)
+        "depth_greater" => .Some(.Greater)
+        _ => .None
+    }
 }
 
 fn Unit.leaves(u: Unit, r: u32) -> bool { u.entries.any({ entry => entry.stage == .Fragment && u.bodies[entry.body].result == .Record(r) }) }
 
-fn Unit.painted(u: Unit, r: u32) -> u64 { if u.leaves(r) { u.colors(.Record(r)) } else { 0 } }
-
-fn Unit.masks(u: Unit, r: u32) -> bool { u.leaves(r) && u.is_mask(r) }
-
-fn Unit.is_mask(u: Unit, r: u32) -> bool {
-    let record = u.records[r]
-    !record.varying && record.fields.len() == 1 && record.fields[0].name == "sample_mask" && record.fields[0].type == U1
-}
+fn Unit.left(u: Unit, r: u32) -> Vec<Out> { if u.leaves(r) { u.outs(r) } else { [] } }
 
 priv fn supplies(stage: Stage, role: Role) -> bool {
     match role {
         .Built(.VertexIndex) | .Built(.InstanceIndex) => stage == .Vertex
         .Built(.Position) | .Stage => stage == .Fragment
-        .Built(.Thread) | .Built(.Grid) => stage == .Kernel
+        .Built(.Thread) | .Built(.Grid) | .Built(.Group) | .Cells(_) => stage == .Kernel
         .Slot(_) | .Fixed => true
     }
 }
@@ -218,6 +240,7 @@ priv fn Checker.role(mut c: Checker, t: Tree, p: ParamDecl, type: Type) -> Role 
         "position" => .Some((.Position, F4))
         "thread" => .Some((.Thread, U4))
         "grid" => .Some((.Grid, U4))
+        "group" => .Some((.Group, U4))
         _ => .None
     }
     if built is .Some((role, wanted)) {
@@ -226,6 +249,7 @@ priv fn Checker.role(mut c: Checker, t: Tree, p: ParamDecl, type: Type) -> Role 
     }
     if type is .Record(r) && c.unit.records[r].varying { return .Stage }
     if type is .Record(r) && c.unit.records[r].fixed { return .Fixed }
+    if type == .GroupMemory { return .Cells(t.cells(c.space, p.name, p.at)?) }
     .Slot(t.slot(c.space, p.name, p.at)?)
 }
 
@@ -276,6 +300,7 @@ priv fn Checker.spelled(mut c: Checker, t: Tree, space: str, id: u64, at: At) ->
             "shade.Canvas" => .Canvas
             "shade.NumberCanvas" => .NumberCanvas
             "shade.Flag" => .Flag
+            "shade.GroupMemory" => .GroupMemory
             "shade.Shared" => .Shared
             "shade.World" => .World
             _ => {
@@ -367,7 +392,7 @@ priv fn Checker.instance(mut c: Checker, t: Tree, decl: u64, move args: Vec<Loca
     let tail = c.value(t, f.body)?
     c.active.truncate(c.active.len() - 1)
     let early = c.result ?? tail
-    let gives = if tail == .Unit { early } else { tail.beside(early) ?? refuse<Type>(f.at, "`${f.name}` returns ${early.show(c.unit)} and ends with ${tail.show(c.unit)}")? }
+    let gives = if f.gives is .None { Type.Unit } else if tail == .Unit { early } else { tail.beside(early) ?? refuse<Type>(f.at, "`${f.name}` returns ${early.show(c.unit)} and ends with ${tail.show(c.unit)}")? }
     let (done, _, _) = c.enter(marks, locals, space)
     c.result = result
     c.turns = turns

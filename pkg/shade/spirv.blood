@@ -24,6 +24,7 @@ priv struct Module {
     interface: Vec<u32>
     held: Vec<Held>
     bodies: Vec<u32>
+    modes: Vec<u32>
     math: u32
     is_fine: bool
 }
@@ -47,6 +48,7 @@ priv const OUTPUT: u32 = 3
 priv const PRIVATE: u32 = 6
 priv const FUNCTION: u32 = 7
 const PUSH: u32 = 9
+priv const WORKGROUP: u32 = 4
 const STORAGE: u32 = 12
 priv const PUSH_LIMIT: u32 = 128
 priv const ROW: u32 = 16
@@ -359,16 +361,40 @@ priv fn Module.varyings(mut m: Module, u: Unit, r: u32, class: u32) -> Vec<u32> 
     out
 }
 
-priv fn Module.colors(mut m: Module, count: u32) -> Vec<u32> {
-    let four = m.vector(.F32, 4)
-    let out: Vec<u32> = []
-    for i in 0u32..count {
-        let id = m.variable(OUTPUT, four, i)
-        m.decorate(id, .Location, 0)
-        if count > 1 { m.decorate(id, .Index, i) }
-        out.push(id)
+priv fn Module.leave(mut m: Module, mut f: Routine, outs: Vec<Out>, given: u32) {
+    let tinted = outs.contains(.Color(1))
+    for i in 0u32..outs.len().to_u32() {
+        match outs[i.to_u64()] {
+            .Color(k) => {
+                let four = m.vector(.F32, 4)
+                let to = m.variable(OUTPUT, four, k)
+                m.decorate(to, .Location, 0)
+                if tinted { m.decorate(to, .Index, k) }
+                let color = m.gives(mut f, 81, four, [given, i])
+                f.op(62, [to, color])
+            }
+            .Mask => {
+                let (whole, size) = (m.lane(.U32), m.whole(1))
+                let mask = m.kind(28, [whole, size])
+                let to = m.builtin(OUTPUT, mask, 20)
+                let bits = m.gives(mut f, 81, whole, [given, i])
+                let value = m.gives(mut f, 80, mask, [bits])
+                f.op(62, [to, value])
+            }
+            .Depth(bound) => {
+                let one = m.lane(.F32)
+                let to = m.builtin(OUTPUT, one, 22)
+                let depth = m.gives(mut f, 81, one, [given, i])
+                f.op(62, [to, depth])
+                m.modes.push(12)
+                match bound {
+                    .Any => {}
+                    .Greater => m.modes.push(14)
+                    .Less => m.modes.push(15)
+                }
+            }
+        }
     }
-    out
 }
 
 priv fn Module.constants(mut m: Module, u: Unit, r: u32) -> u32 {
@@ -582,6 +608,7 @@ priv fn Module.value(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
         .Binary { op, left, right } => m.binary(tree, u, k, mut f, op, left, right, type)?
         .If { cond, yes, no } => {
             let other = no ?? refuse<u64>(at, "an `if` used as a value needs an `else`")?
+            u.rests(tree, k, [yes, other])?
             let c = m.value(tree, u, k, mut f, cond)?
             let a = m.value(tree, u, k, mut f, yes)?
             let b = m.value(tree, u, k, mut f, other)?
@@ -641,7 +668,7 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
             ids.push(m.gives(mut f, 61, image, [held]))
             continue
         }
-        if k.type(given[i]) is .Shared {
+        if k.type(given[i]) is .Shared | .GroupMemory {
             ids.push(if k.sense(given[i]) is .Input(n) && m.held[n] is .Block { pointer, .. } { pointer } else { 0u32 })
             continue
         }
@@ -660,7 +687,23 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
         .None => refuse<()>(at, "`${w.name}` has no counterpart on this target")?
         .Own => {}
     }
+    let grouped = given.len() > 0 && k.type(given[0]) == .GroupMemory
     match w.name {
+        "read" if grouped => {
+            let (cell, scope) = m.cell(mut f, true, ids)
+            let zero = m.whole(0)
+            m.gives(mut f, 227, type, [cell, scope, zero])
+        }
+        "write" if grouped => {
+            let (cell, scope) = m.cell(mut f, true, ids)
+            f.op(228, [cell, scope, m.whole(0), ids[2]])
+            0
+        }
+        "shade.wait_for_group" => {
+            let group = m.whole(2)
+            f.op(224, [group, group, m.whole(264)])
+            0
+        }
         "shade.splat3" => m.wide(mut f, ids[0], .F32, 3)
         "shade.saturate" | "shade.saturate1" => {
             let low = m.real(0.0)
@@ -683,19 +726,8 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
             f.op(99, ids)
             0
         }
-        "raise" => {
-            let whole = m.lane(.U32)
-            let (zero, device, pointer) = (m.whole(0), m.whole(1), m.kind(POINTER, [STORAGE, whole]))
-            let cell = m.gives(mut f, 65, pointer, [ids[0], zero, ids[1]])
-            m.gives(mut f, 239, whole, [cell, device, zero, ids[2]])
-            0
-        }
-        "take" => {
-            let whole = m.lane(.U32)
-            let (zero, device, pointer) = (m.whole(0), m.whole(1), m.kind(POINTER, [STORAGE, whole]))
-            let cell = m.gives(mut f, 65, pointer, [ids[0], zero, ids[1]])
-            m.gives(mut f, 234, whole, [cell, device, zero, ids[2]])
-        }
+        "raise" => m.tally(mut f, 239, grouped, ids)
+        "take" => m.tally(mut f, 234, grouped, ids)
         "sample" => m.gives(mut f, 87, type, [ids[0], ids[2]])
         "lit" => {
             let zero = m.real(0.0)
@@ -749,7 +781,31 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
     }
 }
 
+priv fn Module.cell(mut m: Module, mut f: Routine, grouped: bool, ids: Vec<u32>) -> (u32, u32) {
+    let whole = m.lane(.U32)
+    let (zero, scope) = (m.whole(0), m.whole(if grouped { 2 } else { 1 }))
+    let pointer = m.kind(POINTER, [if grouped { WORKGROUP } else { STORAGE }, whole])
+    (m.gives(mut f, 65, pointer, if grouped { [ids[0], ids[1]] } else { [ids[0], zero, ids[1]] }), scope)
+}
+
+priv fn Module.tally(mut m: Module, mut f: Routine, op: u32, grouped: bool, ids: Vec<u32>) -> u32 {
+    let (cell, scope) = m.cell(mut f, grouped, ids)
+    let (whole, zero) = (m.lane(.U32), m.whole(0))
+    m.gives(mut f, op, whole, [cell, scope, zero, ids[2]])
+}
+
+priv fn Module.room(mut m: Module, cells: u32) -> Held {
+    let (whole, size) = (m.lane(.U32), m.whole(cells))
+    let array = m.kind(28, [whole, size])
+    let (empty, pointer) = (m.fixed(46, [array]), m.kind(POINTER, [WORKGROUP, array]))
+    let id = m.number([VARIABLE, WORKGROUP, pointer, m.held.len().to_u32()])
+    write(mut m.globals, VARIABLE, [pointer, id, WORKGROUP, empty])
+    m.interface.push(id)
+    .Block { pointer: id, class: WORKGROUP }
+}
+
 priv fn Module.binary(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine, op: Op, left: u64, right: u64, type: u32) -> u32 fails { Refusal } {
+    if op is .And | .Or { u.rests(tree, k, [right])? }
     let a = m.value(tree, u, k, mut f, left)?
     let b = m.value(tree, u, k, mut f, right)?
     let (lane, one): (Lane, u32) = if k.type(left) is .Lanes { lane, width } { (lane, width) } else { (.F32, 1) }
@@ -961,7 +1017,7 @@ priv fn Module.routine(mut m: Module, tree: Tree, u: Unit, b: Body) -> u32 fails
         f.spots.push(Spot { name: p.name.clone(), id, stored: false })
     }
     let kind = m.kind(33, kinds)
-    m.steps(tree, u, b.marks, mut f, d.body, true)?
+    m.steps(tree, u, b.marks, mut f, d.body, b.result != .Unit)?
     if f.open { f.op(253, []) }
     write(mut m.functions, FUNCTIONS, [result, id, 0, kind])
     m.functions.append_copy(head)
@@ -983,7 +1039,7 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
     let u = check(tree, [tree.entry(path)?], .Entry)?
     let entry = u.entries[0]
     let runs = entry.stage == .Kernel
-    let m = Module { book, scope: 0, turn: 0, bound: FIRST, names: [], decorations: [], globals: [], functions: [], known: Set.new(), interface: [], held: [], bodies: [], math: 1, is_fine: false }
+    let m = Module { book, scope: 0, turn: 0, bound: FIRST, names: [], decorations: [], globals: [], functions: [], known: Set.new(), interface: [], held: [], bodies: [], modes: [], math: 1, is_fine: false }
     m.enter(path)
     let f = Routine { spots: [], stored: [], variables: [], code: [], end: 0, open: true }
     let args: Vec<u32> = []
@@ -998,6 +1054,7 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
         let type = m.type(u, input.type)
         match input.role {
             .Slot(slot) => m.held.push(m.bind(u, input, slot, runs, mut location, mut pushed)?)
+            .Cells(cells) => m.held.push(m.room(cells))
             .Fixed => if input.type is .Record(r) { m.held.push(.Value(m.constants(u, r))) }
             .Stage => if input.type is .Record(r) {
                 let parts: Vec<u32> = []
@@ -1011,6 +1068,13 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
             }
             .Built(.Thread) | .Built(.Grid) => {
                 if asked is .Some(Asked { thread, grid }) { args.push(if input.role == .Built(.Thread) { thread } else { grid }) }
+                m.held.push(.Value(0))
+            }
+            .Built(.Group) => {
+                let (pair, triple) = (m.vector(.U32, 2), m.vector(.U32, 3))
+                let id = m.builtin(INPUT, triple, 26)
+                let whole = m.gives(mut f, 61, triple, [id])
+                args.push(m.gives(mut f, 79, pair, [whole, whole, 0, 1]))
                 m.held.push(.Value(0))
             }
             .Built(b) => {
@@ -1029,22 +1093,15 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
     for b in u.bodies { m.bodies.push(m.routine(tree, u, b)?) }
     let result = u.bodies[entry.body].result
     let gives = m.type(u, result)
-    let after = if asked is .Some(range) { m.enters(mut f, range) } else { 0 }
+    let guarded = runs && !u.waits()
+    let after = if asked is .Some(range) && guarded { m.enters(mut f, range) } else { 0 }
     let out = m.gives(mut f, 57, gives, joined([m.bodies[entry.body]], args))
-    if runs {
+    if guarded {
         f.leave(after)
         f.label(after)
     }
-    if result is .Record(r) && entry.stage == .Fragment && u.is_mask(r) {
-        let lane = m.lane(.U32)
-        let size = m.whole(1)
-        let mask = m.kind(28, [lane, size])
-        let to = m.builtin(OUTPUT, mask, 20)
-        let bits = m.gives(mut f, 81, lane, [out, 0])
-        let value = m.gives(mut f, 80, mask, [bits])
-        f.op(62, [to, value])
-    } else if result is .Record(r) {
-        let to = if entry.stage == .Vertex { m.varyings(u, r, OUTPUT) } else { m.colors(u.records[r].fields.len().to_u32()) }
+    if result is .Record(r) && entry.stage == .Fragment { m.leave(mut f, u.outs(r), out) } else if result is .Record(r) {
+        let to = m.varyings(u, r, OUTPUT)
         for i in 0..to.len() {
             let one = m.type(u, u.records[r].fields[i].type)
             let v = m.gives(mut f, 81, one, [out, i.to_u32()])
@@ -1112,7 +1169,8 @@ priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> Vec<u32> {
         .Kernel => 5u32
     }
     write(mut out, 15, joined(joined([model, main], letters("main")), m.interface))
-    if stage == .Fragment { write(mut out, 16, [main, 7]) }
+    if stage == .Fragment { m.modes.push(7) }
+    for mode in m.modes { write(mut out, 16, [main, mode]) }
     if stage == .Kernel { write(mut out, 331, joined([main, 38], group)) }
     out.append_copy(m.names)
     out.append_copy(m.decorations)

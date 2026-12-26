@@ -94,12 +94,13 @@ priv fn Unit.calls(u: Unit, body: u32) -> bool { u.bodies.any({ b => b.marks.sen
 priv fn Unit.metal_record(u: Unit, mut p: Pen, r: u32) {
     let record = u.records[r]
     let name = p.dialect.type(u, .Record(r))
-    let (colors, masks) = (u.painted(r), u.masks(r))
+    let outs = u.left(r)
+    let tinted = outs.contains(.Color(1))
     p.open("struct $name {")
     for i in 0..record.fields.len() {
         let f = record.fields[i]
         if !record.varying {
-            p.line("${p.dialect.field(u, f)}${if masks { " [[sample_mask]]" } else { match colors { 0 => "", 1 => " [[color(0)]]", _ => " [[color(0), index($i)]]" } }};")
+            p.line("${p.dialect.field(u, f)}${if i < outs.len() { outs[i].metal(tinted) } else { "" }};")
             continue
         }
         let type: Type = if f.type is .Packed { lane, width } { .Lanes { lane, width } } else { f.type }
@@ -108,6 +109,16 @@ priv fn Unit.metal_record(u: Unit, mut p: Pen, r: u32) {
     }
     p.close("};")
     if !record.varying { p.line("static_assert(sizeof($name) == ${u.layout(.Record(r), .C).size}, \"${record.name}\");") }
+}
+
+priv fn Out.metal(out: Out, tinted: bool) -> str {
+    match out {
+        .Color(k) => if tinted { " [[color(0), index($k)]]" } else { " [[color(0)]]" }
+        .Mask => " [[sample_mask]]"
+        .Depth(.Any) => " [[depth(any)]]"
+        .Depth(.Less) => " [[depth(less)]]"
+        .Depth(.Greater) => " [[depth(greater)]]"
+    }
 }
 
 priv fn Pen.apart(mut p: Pen, text: str) {
@@ -120,8 +131,12 @@ priv fn metal_entry(tree: Tree, unit: Unit, mut p: Pen, i: u64) fails { Refusal 
     let e = unit.entries[i]
     e.bindings(.Metal)?
     let b = unit.bodies[e.body]
-    let (parts, worlds): (Vec<str>, Vec<str>) = ([], [])
+    let (parts, worlds, rooms): (Vec<str>, Vec<str>, Vec<(str, u32)>) = ([], [], [])
     for input in e.inputs {
+        if input.role is .Cells(cells) {
+            rooms.push(("${input.called}_", cells))
+            continue
+        }
         let bound = if input.role is .Slot(_) { bound_type(unit, input.type) } else { p.dialect.type(unit, input.type) }
         let place = match input.role {
             .Built(.VertexIndex) => "vertex_id"
@@ -129,8 +144,9 @@ priv fn metal_entry(tree: Tree, unit: Unit, mut p: Pen, i: u64) fails { Refusal 
             .Built(.Position) => "position"
             .Built(.Thread) => "thread_position_in_grid"
             .Built(.Grid) => "threads_per_grid"
+            .Built(.Group) => "threadgroup_position_in_grid"
             .Stage => "stage_in"
-            .Fixed => refuse<str>(input.at, FIXED)?
+            .Fixed | .Cells(_) => refuse<str>(input.at, FIXED)?
             .Slot(n) => if input.type.is_picture() || input.type.is_canvas() { "texture($n)" } else if input.type == .Sampler { "sampler($n)" } else { "buffer($n)" }
         }
         if input.type is .World && input.role is .Slot(n) {
@@ -142,6 +158,10 @@ priv fn metal_entry(tree: Tree, unit: Unit, mut p: Pen, i: u64) fails { Refusal 
             continue
         }
         parts.push("$bound ${input.called}_ [[$place]]")
+    }
+    if !rooms.is_empty() {
+        parts.push("uint seat [[thread_index_in_threadgroup]]")
+        parts.push("uint2 seats [[threads_per_threadgroup]]")
     }
     let kind = match e.stage {
         .Vertex => "vertex"
@@ -157,8 +177,13 @@ priv fn metal_entry(tree: Tree, unit: Unit, mut p: Pen, i: u64) fails { Refusal 
     } else {
         p.open("$head) {")
         for world in worlds { p.line(world) }
+        for (name, cells) in rooms {
+            p.line("threadgroup atomic_uint $name[$cells];")
+            p.line("for (uint i = seat; i < ${cells}u; i += seats.x * seats.y) atomic_store_explicit(&$name[i], 0u, memory_order_relaxed);")
+        }
+        if !rooms.is_empty() { p.line("threadgroup_barrier(mem_flags::mem_threadgroup);") }
     }
     p.gives = b.result
-    steps(tree, unit, b.marks, mut p, tree.fns[b.decl].body, true)?
+    steps(tree, unit, b.marks, mut p, tree.fns[b.decl].body, b.result != .Unit)?
     p.close("}")
 }
