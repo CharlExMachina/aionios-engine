@@ -1,0 +1,186 @@
+namespace aion.player
+
+struct Binding<C> {
+    row: u64
+    button: aion.scene.Button
+    down: C
+    up: Option<C>
+    keys: Vec<bool>
+    pads: u32 = 0
+    blocked: u32 = 0
+    active: bool = false
+}
+
+pub struct Actions<C> {
+    priv rows: Vec<aion.scene.Control>
+    priv actions: Vec<Binding<C>>
+    priv sticks: [[aion.input.Axis; 2]; 4]
+}
+
+pub fn Actions.new<C>(stick: aion.input.Axis = aion.input.Axis.DIRECTION) -> Actions<C> {
+    Actions { rows: [], actions: [], sticks: [[stick; 2]; 4] }
+}
+
+pub fn Actions.view_of<C>(a: Actions<C>) -> [aion.scene.Control] { a.rows.view_of() }
+
+@inline
+pub fn Actions.buttons<C: std.Copy>(a: Actions<C>, show: (aion.scene.Control, C) -> ()) {
+    for action in a.actions {
+        if action.up.is_none() { show(a.rows[action.row], action.down) }
+    }
+}
+
+fn direction(button: aion.scene.Button) -> Option<aion.scene.Role> {
+    match button {
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        _ => .None
+    }
+}
+
+fn Actions.add<C>(mut a: Actions<C>, move control: aion.scene.Control) fails { aion.scene.Error } {
+    for row in a.rows {
+        for code in control.keys() {
+            if row.key(code).is_some() { fail refuse("$code already means ${row.label}. Choose another key for ${control.label}") }
+        }
+        if control.button.is_some() && control.button == row.button { fail refuse("The button for ${control.label} already means ${row.label}. Choose another button") }
+    }
+    a.rows.push(move control)
+}
+
+fn Actions.bind<C: std.Copy + std.Storable>(mut a: Actions<C>, label: str, button: aion.scene.Button, keys: [aion.present.Key], down: C, up: Option<C>, translations: [(str, str)]) fails { aion.scene.Error } {
+    if button == .Start { fail refuse("The menu uses Start. Choose another button for $label") }
+    let row = a.rows.len()
+    let control = aion.scene.Control.new(label, keys, if up.is_some() { direction(button) } else { .None }, .Some(button))?
+    control.translations = translations.to_vec()
+    a.add(move control)?
+    a.actions.push(Binding { row, button, down, up, keys: Vec.filled(keys.len(), false) })
+}
+
+fn title(name: str) -> str { "${std.text.ascii_upper_str(name[0..1].clone())}${name[1..]}" }
+
+pub fn Actions.hold<C: std.Copy + std.Storable>(mut a: Actions<C>, button: aion.scene.Button, keys: [aion.present.Key], down: C, up: C) fails { aion.scene.Error } {
+    a.bind(title(button.name()), button, keys, down, .Some(up), [])?
+}
+
+pub fn Actions.press<C: std.Copy + std.Storable>(mut a: Actions<C>, label: str, button: aion.scene.Button, keys: [aion.present.Key], command: C, translations: [(str, str)] = []) fails { aion.scene.Error } {
+    a.bind(label, button, keys, command, .None, translations)?
+}
+
+pub fn Actions.menu<C>(mut a: Actions<C>, role: aion.scene.Role, keys: [aion.present.Key]) fails { aion.scene.Error } {
+    if role is .Left | .Right | .Up | .Down { fail refuse("Use hold or press for ${role.name()} so it sends a game command") }
+    a.add(aion.scene.Control.new(title(role.name()), keys, .Some(role), .None)?)?
+}
+
+fn Binding.held<C>(a: Binding<C>) -> bool { a.pads != 0 || a.keys.contains(true) }
+
+fn Actions.stick<C>(mut a: Actions<C>, change: aion.scene.Input) -> (i8, i8) {
+    match change {
+        .Connected(pad) | .Changed(pad) => {
+            let slot = pad.slot.to_u64()
+            let axes = aion.input.Pad.new(pad.x, pad.y, 0)
+            (a.sticks[slot][0].sample(axes.x), a.sticks[slot][1].sample(axes.y))
+        }
+        .Disconnected { slot } => {
+            for axis in mut a.sticks[slot.to_u64()] { axis.reset() }
+            (0, 0)
+        }
+        _ => (0, 0)
+    }
+}
+
+fn Binding.pad<C>(mut a: Binding<C>, pad: aion.scene.Controller, stick: (i8, i8), connected: bool) {
+    let mask = 1u32 << pad.slot
+    let leans = match a.button {
+        .Left => stick.0 < 0
+        .Right => stick.0 > 0
+        .Up => stick.1 < 0
+        .Down => stick.1 > 0
+        _ => false
+    }
+    if !pad.held(a.button) && !leans {
+        a.pads &= ~mask
+        a.blocked &= ~mask
+    } else if connected && a.pads & mask == 0 {
+        a.blocked |= mask
+    } else if a.blocked & mask == 0 {
+        a.pads |= mask
+    }
+}
+
+fn opposite(a: aion.scene.Button, b: aion.scene.Button) -> bool {
+    match a {
+        .Left => b == .Right
+        .Right => b == .Left
+        .Up => b == .Down
+        .Down => b == .Up
+        _ => false
+    }
+}
+
+impl<C> Bindings for Actions<C> {
+    fn accepts(a: Self, input: aion.scene.Input) -> bool {
+        match input {
+            .Key { code, .. } => held(a.rows.view_of(), code).is_some()
+            .Connected(_) | .Changed(_) | .Disconnected { .. } => true
+            _ => false
+        }
+    }
+}
+
+impl<C: std.Copy + std.Storable> aion.session.Mapper<aion.scene.Input, C> for Actions<C> {
+    fn map(mut a: Self, move change: aion.scene.Input, mut commands: aion.session.Commands<C>) -> aion.session.Flow {
+        let stick = a.stick(change)
+        for i in 0..a.actions.len() {
+            let was = a.actions[i].held()
+            match change {
+                .Key { code, down, cancel } => {
+                    let row = a.actions[i].row
+                    let .Some(k) = a.rows[row].key(code) else { continue }
+                    a.actions[i].keys[k] = down && !cancel
+                }
+                .Connected(pad) | .Changed(pad) => a.actions[i].pad(pad, stick, change is .Connected(_))
+                .Disconnected { slot } => {
+                    a.actions[i].pads &= ~(1u32 << slot)
+                    a.actions[i].blocked &= ~(1u32 << slot)
+                }
+                _ => continue
+            }
+            if was || !a.actions[i].held() { continue }
+            if a.actions[i].up.is_some() {
+                let button = a.actions[i].button
+                for other in mut a.actions {
+                    if opposite(button, other.button) { other.active = false }
+                }
+                a.actions[i].active = true
+            }
+            commands.push_copy(a.actions[i].down)
+        }
+        for i in 0..a.actions.len() {
+            if !a.actions[i].active || a.actions[i].held() { continue }
+            a.actions[i].active = false
+            let .Some(rest) = a.actions[i].up else { continue }
+            let button = a.actions[i].button
+            let next = rest.clone()
+            for other in mut a.actions {
+                if opposite(button, other.button) && other.up.is_some() && other.held() {
+                    other.active = true
+                    next = other.down.clone()
+                }
+            }
+            commands.push_copy(next)
+        }
+        .Continue
+    }
+    fn clear(mut a: Self) {
+        for stick in mut a.sticks { for axis in mut stick { axis.reset() } }
+        for action in mut a.actions {
+            action.active = false
+            action.pads = 0
+            action.blocked = 0
+            for k in 0..action.keys.len() { action.keys[k] = false }
+        }
+    }
+}
