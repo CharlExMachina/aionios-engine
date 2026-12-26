@@ -16,3 +16,4 @@ These are its limits:
 - Glass casts no shadow and does not bend the light. Two panes that cross lie one in front of the other, and glass that moves lies in front of glass that stands.
 - A form with `holes` is there or not at each point, and lets no light through.
 - The shade in corners knows what the camera sees, and roofs. A wall outside the picture gives none.
+- Clouds repeat every 14.4 kilometres. They lay no shadow on the land and the fog, and their light has the colour the sun has on the ground.
