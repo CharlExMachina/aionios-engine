@@ -18,6 +18,7 @@ pub struct Picture {
     pub size: Size
     pub smaller: u32 = 0
     pub past: bool = false
+    pub doubles: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -298,6 +299,11 @@ pub fn Size.on(s: Size, screen: (u32, u32)) -> (u32, u32) {
     }
 }
 
+pub fn Picture.on(p: Picture, screen: (u32, u32), doubled: bool) -> (u32, u32) {
+    let (width, height) = p.size.on(screen)
+    if p.doubles && doubled { (width * 2, height * 2) } else { (width, height) }
+}
+
 fn shrunk(screen: (u32, u32), by: u32) -> (u32, u32) { (parts(screen.0, by), parts(screen.1, by)) }
 
 pub fn parts(length: u32, each: u32) -> u32 { (length + each - 1) / each }
@@ -439,7 +445,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline needs { Ke
         if Kernels.are_kept() && paint.art.any({ art => art.step().is_some() }) { fail Error { reason: "Paint $i of the look reads one level of a picture, and only a kernel does. Read the whole picture, and name the level in `sample_level`" } }
         if !l.can_paint(paint, textures) || !l.can_wait(paint) { fail wrong("paint", i) }
         let vertices = std.u32.MAX.to_u64()
-        if paint.told.is_none() {
+        if !Kernels.are_kept() || paint.told.is_none() {
             for lane in paint.lanes {
                 if lane.table { continue }
                 vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices)
@@ -492,6 +498,7 @@ pub fn Look.heads(l: Look) -> Vec<[f32; 4]> {
 
 fn Picture.is_drawable(p: Picture, climbed: bool) -> bool {
     if p.smaller > 0 && (p.past || p.format is .Numbers && !climbed) || p.past && p.format is .Relief | .Depth { return false }
+    if p.doubles && (p.smaller > 0 || p.past || !(p.size is .Fixed { .. })) { return false }
     match p.size {
         .Screen => true,
         .Rows(most) | .Halved(most) => most > 0,
@@ -526,7 +533,7 @@ fn Look.draws_into(l: Look, pass: Pass) -> bool {
 }
 
 fn Look.tiled(l: Look, pass: Pass) -> Option<(u32, u32)> {
-    if pass.cover != .Whole && pass.into is .Picture(i) && l.pictures[i.to_u64()].size is .Fixed { width, height } { .Some((width, height)) } else { .None }
+    if pass.cover != .Whole && pass.into is .Picture(i) && l.pictures[i.to_u64()].size is .Fixed { .. } { .Some(l.pictures[i.to_u64()].on((1, 1), true)) } else { .None }
 }
 
 fn Brush.frames(b: Brush, tile: Option<Tile>) -> bool {
@@ -553,21 +560,22 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool needs { Kernels 
     if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
     if paint.fill == .Stain { if paint.depth || paint.blend || pass.smooth || !l.is_light(pass) { return false } } else if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass) != (paint.fill == .Wipe)) { return false }
     if paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
-    if paint.told is .Some(told) && (paint.body.is_some() || !Kernels.are_kept() || !l.tells(told)) { return false }
+    if paint.told is .Some(list) && (paint.body.is_some() || !Kernels.are_kept() || !l.tells(list)) { return false }
+    let told = Kernels.are_kept() && paint.told.is_some()
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
     for lane in paint.lanes {
         let .Some(stream) = l.streams.get_view(lane.stream.to_u64()) else { return false }
         if lane.table {
             if stream.grows || stream.live || stream.poured != 0 || stream.bytes() > TABLE_ROWS * 16 || stream.words() != 4 || !(stream.data is .F32x4(_)) || l.kernels.any({ k => k.takes(lane.stream) }) { return false }
         } else if paint.body.is_some() {
-            if stream.words() != 4 || !l.kernels.any({ kernel => kernel.takes(lane.stream) }) { return false }
-        } else if stream.grows && paint.told.is_none() { return false }
+            if stream.words() != 4 { return false }
+        } else if stream.grows && !told { return false }
     }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
-    if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || paint.told.is_none() && l.cells(paint) > MOST_CELLS || paint.told.is_some() && paint.lanes.len() > MOST_LISTS { return false }
+    if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || if told { paint.lanes.len() > MOST_LISTS } else { l.cells(paint) > MOST_CELLS } { return false }
     let done = Done { passes: paint.pass.to_u64(), kernels: if Kernels.are_kept() { l.kernels.count({ k => k.before <= paint.pass }) } else { 0 } }
     paint.art.all { art => match art.from {
-        .Mesh => paint.body is .Some(_) || paint.told is .Some(_),
+        .Mesh => paint.body is .Some(_) || told,
         .Worn(i) => paint.body is .Some(_) && i.to_u64() < WORN,
         .Picture(i) => pass.into != .Picture(i) && l.can_see(art, done, textures),
         .Texture(_) | .Sheet(_) | .Past(_) => l.can_see(art, done, textures),
@@ -678,9 +686,9 @@ fn Outline.fits_sheet(o: Outline, r: Repaint) -> bool {
 
 fn stray(what: str, index: u64) -> Error { Error { reason: "Invalid $what $index in the frame" } }
 
-fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
+fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool needs { Kernels } {
     let fits = match brush.body {
-        .None => if brush.told.is_some() { part is .Told { .. } } else { part is .Loose { .. } | .Net { .. } }
+        .None => if Kernels.are_kept() && brush.told.is_some() { part is .Told { .. } } else { part is .Loose { .. } | .Net { .. } }
         .Some(Body { places: .None, .. }) => part is .Moved { .. }
         .Some(Body { bends: .None, .. }) => part is .Many { .. }
         .Some(Body { bends: .Some(.Posed { .. }), .. }) => part is .Bent { .. }
@@ -703,7 +711,7 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
             .Some(n) => n.reach <= brush.vertices && first.to_u64() + count.to_u64() <= n.count,
             .None => false,
         },
-        .Told { net, call, mesh, .. } => net.to_u64() < o.nets.len() && mesh.to_u64() < o.joints.len() && brush.told is .Some(told) && (call.to_u64() + 1) * TOLD <= std.num.max(o.runs[told.to_u64()].vertices, f.room_of(told)),
+        .Told { net, call, mesh, .. } => Kernels.are_kept() && net.to_u64() < o.nets.len() && mesh.to_u64() < o.joints.len() && brush.told is .Some(told) && (call.to_u64() + 1) * TOLD <= std.num.max(o.runs[told.to_u64()].vertices, f.room_of(told)),
     }
 }
 
