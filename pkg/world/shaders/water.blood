@@ -26,6 +26,7 @@ pub struct Basin {
     pub half: simd<f32, 4>
     pub right: simd<f32, 4>
     pub time: simd<f32, 4>
+    pub sand: simd<f32, 4>
 }
 
 @derive(Copy, shade.Varying)
@@ -145,6 +146,7 @@ pub struct Daylight {
     pub air: aion.world.light.Air
     pub exact: shade.Sampler
     pub sharp: shade.Sampler
+    pub soft: shade.Sampler
     pub art: shade.Texture
     pub standing_near: shade.Texture
     pub standing_mid: shade.Texture
@@ -186,6 +188,30 @@ fn fade(c: simd<f32, 4>, path: f32) -> simd<f32, 4> {
     shade.vec3((-c.lane(0) * path).exp(), (-c.lane(1) * path).exp(), (-c.lane(2) * path).exp())
 }
 
+fn table(column: shade.Texture, soft: shade.Sampler, at: simd<f32, 2>, t: f32, u: f32) -> simd<f32, 4> {
+    let cell = shade.vec2(1.0, 1.0) / column.size()
+    let a = shade.xyz(column.sample_level(soft, at * cell, 0.0))
+    let b = shade.xyz(column.sample_level(soft, (at + shade.vec2(0.0, 16.0)) * cell, 0.0))
+    let c = shade.xyz(column.sample_level(soft, (at + shade.vec2(0.0, 128.0)) * cell, 0.0))
+    let d = shade.xyz(column.sample_level(soft, (at + shade.vec2(0.0, 144.0)) * cell, 0.0))
+    let response = shade.mix(shade.mix(a, b, t), shade.mix(c, d, t), u)
+    response * response
+}
+
+fn column_light(column: shade.Texture, soft: shade.Sampler, through: simd<f32, 4>, sun: simd<f32, 4>, deep: f32, slice: f32, light: simd<f32, 4>, diffuse: simd<f32, 4>) -> simd<f32, 4> {
+    let s = shade.xz(sun)
+    let d = shade.xz(through)
+    let bearing = 1.5 * (1.0 + shade.dot2(s, d) / (shade.dot2(s, s) * shade.dot2(d, d)).max(0.00000001).sqrt())
+    let base = bearing.floor().min(2.0)
+    let depth = (1.8 * (1.0 + 4.0 * deep).log2()).min(15.0)
+    let x = 7.0 * shade.saturate1((-through.lane(1) - 0.4) / 0.6)
+    let elevation = slice.floor()
+    let at = shade.vec2(x + 0.5, elevation * 128.0 + base * 16.0 + depth + 0.5)
+    let beam = table(column, soft, at, bearing - base, slice - elevation)
+    let sky = table(column, soft, at + shade.vec2(0.0, 64.0), bearing - base, slice - elevation)
+    beam * light + sky * diffuse
+}
+
 pub fn waves_fragment(
     v: Crest,
     room: Daylight,
@@ -193,6 +219,8 @@ pub fn waves_fragment(
     variance: shade.Texture,
     ripples: shade.Texture,
     creases: shade.Texture,
+    bottom: shade.Texture,
+    column: shade.Texture,
 ) -> simd<f32, 4> {
     let p = shade.xz(v.place) / batch.time.lane(0)
     let uv = p / batch.half.lane(2) + 0.0009765625
@@ -222,16 +250,24 @@ pub fn waves_fragment(
     let share = reaches(v, view, n, distance, room)
     let light = shade.xyz(room.air.sunlight) * share
     let glitter = glint(view, sun, n, face, m, rough)
-    let deep = (batch.middle.lane(3) + v.place.lane(1) / batch.time.lane(0) - batch.middle.lane(1)).max(0.0)
+    let metre = batch.time.lane(0)
+    let measured = batch.middle.lane(3)
+    let deep = if measured > 0.0 { measured + v.place.lane(1) / metre - batch.middle.lane(1) } else { 80.0 }
+    let above = room.air.above
+    if (v.place.lane(0) - above.lane(0)).abs() < above.lane(3) && (v.place.lane(2) + above.lane(1)).abs() < above.lane(3) {
+        let bed = aion.world.light.lid(shade.xyz(v.place), bottom, room.air)
+        if bed < v.place.lane(1) { deep = deep.min((v.place.lane(1) - bed) / metre) }
+    }
+    deep = deep.max(0.0)
     let through = refract(view, n, face)
     let slope = (-through.lane(1)).max(0.32)
     let beam = refract(sun, shade.vec3(0.0, 1.0, 0.0), sun.lane(1))
     let extinction = if sea { shade.vec3(0.403, 0.1255, 0.09122) } else { shade.vec3(0.532, 0.2865, 0.40922) }
     let amount = fade(extinction, deep / slope)
-    let bottom = shade.xyz(room.air.ground) * amount * fade(extinction, deep / -beam.lane(1))
+    let floor = shade.xyz(batch.sand) * amount * fade(extinction, deep / -beam.lane(1))
     let direct = light * (sun.lane(1) * (1.0 - fresnel(sun.lane(1))) * ETA * ETA)
     let diffuse = aion.world.light.dull_sky(room.air, shade.vec3(0.0, 1.0, 0.0))
-    let body = bottom * direct + diffuse * (shade.splat3(1.0) - amount) * (if sea { 0.05 } else { 0.12 })
+    let body = floor * direct + column_light(column, room.soft, through, sun, deep, batch.sand.lane(3), light, diffuse)
     let color = open * back + body * (1.0 - back) + light * (PI * glitter)
     let mist = aion.world.light.misted(color, shade.xyz(v.place), view, distance, room.air)
     shade.with_w(shade.xyz(mist) * room.air.eye.lane(3), 1.0)

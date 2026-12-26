@@ -1,0 +1,132 @@
+namespace aion.pack.make
+
+priv const PATHS: u32 = 16384
+priv const REFRACTION: f32 = 0.75018755
+priv const SUN_ANGLES: [f32; 31] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0]
+
+struct PathSeed { state: u32 }
+
+struct Column {
+    absorption: simd<f32, 4>
+    scattering: f32
+    beam: simd<f32, 4>
+    flux: f32
+    depth: f32
+}
+
+@overflow(wrap)
+fn PathSeed.next(mut r: PathSeed) -> f32 {
+    r.state = r.state * 747796405 + 2891336453
+    let word = ((r.state >> ((r.state >> 28) + 4)) ^ r.state) * 277803737
+    ((((word >> 22) ^ word) >> 9).to_f32() + 0.5) / 8388608.0
+}
+
+priv fn triple(x: f32, y: f32, z: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([x, y, z, 0.0]) }
+
+priv fn squared(x: f32) -> f32 { x * x }
+
+priv fn bounce(c: f32, ratio: f32) -> f32 {
+    let t = (1.0 - squared(ratio) * (1.0 - c * c)).max(0.0).sqrt()
+    0.5 * (squared((ratio * c - t) / (ratio * c + t)) + squared((c - ratio * t) / (c + ratio * t)))
+}
+
+priv fn attenuation(k: simd<f32, 4>, distance: f32) -> simd<f32, 4> {
+    let q = k * (-1.442695 * distance)
+    triple(aion.libm.exp2f(q.lane(0)), aion.libm.exp2f(q.lane(1)), aion.libm.exp2f(q.lane(2)))
+}
+
+fn PathSeed.scatter(mut r: PathSeed, d: simd<f32, 4>) -> simd<f32, 4> {
+    let cosine = (1.64 - squared(0.36 / (0.2 + 1.6 * r.next()))) / 1.6
+    let (s, c) = aion.libm.sin_cosf(6.2831853 * r.next())
+    let x = if d.lane(1).abs() < 0.9 { triple(-d.lane(2), 0.0, d.lane(0)) } else { triple(0.0, d.lane(2), -d.lane(1)) }
+    let y = triple(d.lane(1) * x.lane(2) - d.lane(2) * x.lane(1), d.lane(2) * x.lane(0) - d.lane(0) * x.lane(2), d.lane(0) * x.lane(1) - d.lane(1) * x.lane(0))
+    d * cosine + (x * c + y * s) * ((1.0 - cosine * cosine).max(0.0) / std.simd.f32x4.reduce_add(x * x)).sqrt()
+}
+
+fn Column.of(sea: bool, angle: f32, depth: f32) -> Column {
+    let (up, across) = aion.libm.sin_cosf(angle * 0.0174532925)
+    let z = REFRACTION * across
+    let y = (1.0 - z * z).sqrt()
+    Column {
+        absorption: if sea { triple(0.343, 0.0655, 0.03122) } else { triple(0.352, 0.1065, 0.22922) }
+        scattering: if sea { 0.06 } else { 0.18 }
+        beam: triple(0.0, y, z)
+        flux: (1.0 - bounce(up, REFRACTION)) * up / y * squared(REFRACTION)
+        depth
+    }
+}
+
+fn Column.follow(w: Column, direction: simd<f32, 4>, mut seed: PathSeed, mut sun: simd<f32, 4>, mut sky: simd<f32, 4>) {
+    let d = direction
+    let z: f32 = 0.0
+    let weight = triple(1.0, 1.0, 1.0)
+    let extinction = w.absorption + std.simd.f32x4.splat(w.scattering)
+    for i in 0..64 {
+        let up = d.lane(1)
+        let edge = if up > 0.0 { -z / up } else { (-w.depth - z) / up }
+        let distance = -aion.libm.ln(seed.next().to_f64()).to_f32() / w.scattering
+        let travel = distance.min(edge)
+        z += travel * up
+        weight *= attenuation(w.absorption, travel)
+        if distance < edge {
+            let p = 1.64 - 1.6 * std.simd.f32x4.reduce_add(d * w.beam)
+            sun += weight * attenuation(extinction, -z / w.beam.lane(1)) * (w.flux * 0.09 / (p * p.sqrt()))
+            d = seed.scatter(d)
+        } else if up < 0.0 {
+            weight *= triple(0.285, 0.23, 0.1375)
+            if i > 0 { sun += weight * attenuation(extinction, w.depth / w.beam.lane(1)) * (w.flux * w.beam.lane(1)) }
+            let u = seed.next()
+            let (s, c) = aion.libm.sin_cosf(6.2831853 * seed.next())
+            d = triple(u.sqrt() * s, (1.0 - u).sqrt(), u.sqrt() * c)
+        } else if seed.next() > bounce(up, 1.333) {
+            sky += weight
+            return
+        } else {
+            d = triple(d.lane(0), -up, d.lane(2))
+        }
+        if i >= 3 {
+            let keep = std.simd.f32x4.reduce_max(weight).clamp(0.05, 0.85)
+            if seed.next() > keep { return }
+            weight = weight / keep
+        }
+    }
+}
+
+priv fn store_light(value: simd<f32, 4>, mut bytes: Vec<u8>) {
+    for v in std.simd.f32x4.to_array(value) { bytes.push((255.0 * (v / PATHS.to_f32()).clamp(0.0, 1.0).sqrt()).round().to_u8()) }
+}
+
+priv fn sunlight(sea: bool, slice: u64) -> Vec<u8> {
+    let sun = [triple(0.0, 0.0, 0.0); 512]
+    let sky = sun
+    for y in 0..64 {
+        let water = Column.of(sea, SUN_ANGLES[slice], 0.25 * (aion.libm.exp2f((y % 16).to_f32() / 1.8) - 1.0))
+        let c = 2.0f32 * (y / 16).to_f32() / 3.0 - 1.0
+        for x in 0..8 {
+            let up = 0.4f32 + 0.6 * x.to_f32() / 7.0
+            let span = (1.0 - up * up).max(0.0).sqrt()
+            let d = triple(span * (1.0 - c * c).max(0.0).sqrt(), -up, span * c)
+            let at = y * 8 + x
+            let seed = PathSeed { state: 1583 + at.to_u32() }
+            for _ in 0u32..PATHS { water.follow(d, mut seed, mut sun[at], mut sky[at]) }
+        }
+    }
+    let bytes: Vec<u8> = []
+    for values in [sun, sky] {
+        let plate = values.clone()
+        for i in 0..16 {
+            let k = i * 8 + 7
+            let mean = (plate[k] + plate[k + 128] + plate[k + 256] + plate[k + 384]) * 0.25
+            for j in 0..4 { plate[k + 128 * j] = mean }
+        }
+        for v in plate { store_light(v, mut bytes) }
+    }
+    bytes
+}
+
+pub fn water_light(sea: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let elevations = std.tasks.par_map_dynamic([i for i in 0..SUN_ANGLES.len], 1) { i => sunlight(sea, i) }
+    let bytes: Vec<u8> = []
+    for slice in move elevations { bytes.append_move(slice) }
+    bytes
+}
