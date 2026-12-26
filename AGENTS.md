@@ -10,7 +10,7 @@ blood lint
 blood run aion.check_tool.main -- . engine
 ```
 
-The last one checks the engine's rules. Each finding says what to do instead, and `-- --help` lists the rules. Where the Blood guide advises a comment or a test, the rules win.
+The last one checks the engine's rules. Each finding says what to do instead, and `-- --help` lists the rules. Where the Blood guide says otherwise, this file and the rules win.
 
 No program sees these:
 
@@ -20,4 +20,7 @@ No program sees these:
 - What you replace goes in the same change, with every trace.
 - C code resizes or frees only a block that the same package took with the same C calls.
 - A clock measures and reports. It decides nothing, also where its reading arrives as an argument.
+- A test earns its place. It guards something that worked and that nobody may lose, most often because it broke once. When it turns red, everything else stops.
+- A test plays the real thing from start to end, and you saw it fail on the break it guards. One long test beats many short ones.
+- A feature brings no test by habit. A character that learns to jump does not bring ten tests of jumping. A test that nobody would miss goes.
 - A list in `pkg/check` that allows something grows only when the owner says so.
