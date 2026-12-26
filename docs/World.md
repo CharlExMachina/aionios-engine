@@ -3,7 +3,7 @@
 [aion.world](../pkg/world/world.blood) lights, shades and thins what a game draws. Nothing warns you about these.
 
 - Draw the models of a form in the same order in every picture. In another order every shadow is cast again and TAA smears.
-- Build a floor or a roof from parts of at most 60 metres. The sun shines through one triangle that is much longer. `ground` has no end, so put nothing under it.
+- `ground` has no end, so put nothing under it.
 - Leave a millimetre between flat things that lie on each other.
 - A picture is ready soonest when its sides are powers of two.
 
