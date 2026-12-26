@@ -33,6 +33,8 @@ pub struct Air {
     pub nooks: simd<f32, 4>
     pub blur: simd<f32, 4>
     pub grade: simd<f32, 4>
+    pub close: simd<f32, 4>
+    priv axes: [simd<f32, 4>; 15]
 }
 
 @repr(C) @derive(Copy)
@@ -50,13 +52,13 @@ pub struct Shapes { pub each: [simd<f32, 4>; 128] }
 @derive(shade.Kit)
 pub struct Room {
     pub art: shade.Texture
-    pub standing_near: shade.Texture
-    pub standing_mid: shade.Texture
-    pub standing_far: shade.Texture
-    pub standing_farthest: shade.Texture
-    pub moving_near: shade.Texture
-    pub moving_mid: shade.Texture
-    pub moving_far: shade.Texture
+    priv standing_near: shade.Texture
+    priv standing_mid: shade.Texture
+    priv standing_far: shade.Texture
+    priv standing_farthest: shade.Texture
+    priv moving_past_closest: shade.Texture
+    priv moving_past_near: shade.Texture
+    priv closest: shade.Texture
     @shade.Kit(only: "BULBS") pub standing_bulbs: shade.Texture
     @shade.Kit(only: "BULBS") pub moving_bulbs: shade.Texture
     @shade.Kit(only: "PANED") pub stains: shade.Texture
@@ -132,7 +134,9 @@ pub const STANDING_CELLS: u32 = 2048
 pub const STANDING_FAR_CELLS: u32 = 4096
 pub const ABOVE_CELLS: u32 = 1024
 pub const MOVING_FAR_CELLS: u32 = 1024
+pub const BEYOND_WIDE: u32 = STANDING_CELLS + MOVING_FAR_CELLS
 pub const DEPTHS: f32 = 3.2
+pub const CLOSEST_DEPTHS: f32 = 12.8
 pub const BULB_CELLS: u32 = 4096
 pub const RIM: f32 = 3.0
 pub const STAIN_WIDE: u32 = 2048
@@ -543,6 +547,8 @@ pub const CLEAR: f32 = 0.2
 const CREASE: f32 = 4.0
 const MOST: f32 = 2.0
 const QUARTER_STEPS: f32 = 262144.0
+const BLEND: f32 = 0.25
+const BLENDED: f32 = 0.5
 
 @derive(Copy)
 pub struct Spot {
@@ -586,10 +592,20 @@ pub fn spot(p: Skin, air: Air) -> Spot {
 @derive(Copy)
 pub struct Target { pub at: simd<f32, 2>, pub depth: f32, pub tilt: simd<f32, 2>, pub fold: f32, pub turn: f32, pub step: f32, pub way: u32 }
 
-pub fn target(s: Spot, level: simd<f32, 4>, cells: f32) -> Target {
+pub fn target(s: Spot, air: Air, map: u32, level: simd<f32, 4>, cells: f32) -> Target { target_in(s, air, map, level, cells, DEPTHS) }
+
+fn seen_by(at: simd<f32, 4>, air: Air, map: u32) -> simd<f32, 4> {
+    if !shade.uses(aion.world.Feature.Turning.bit()) { return at }
+    let first = map * 3
+    let across = air.axes[first]
+    if across.lane(3) == 0.0 { return at }
+    shade.vec3(shade.dot(at, shade.xyz(across)), shade.dot(at, shade.xyz(air.axes[first + 1])), shade.dot(at, shade.xyz(air.axes[first + 2])))
+}
+
+fn target_in(s: Spot, air: Air, map: u32, level: simd<f32, 4>, cells: f32, depths: f32) -> Target {
     let fine = level.lane(3) * (cells * 0.5)
-    let steps = 2.0 * QUARTER_STEPS / (DEPTHS * cells)
-    let at = shade.unpack3(s.at)
+    let steps = 2.0 * QUARTER_STEPS / (depths * cells)
+    let at = seen_by(shade.unpack3(s.at), air, map)
     let most = (s.radius * 0.8 * fine).sqrt().min(STEEP)
     let lean = s.lean.clamp(-most, most) * steps
     Target {
@@ -604,26 +620,27 @@ pub fn target(s: Spot, level: simd<f32, 4>, cells: f32) -> Target {
 }
 
 @derive(Copy)
-struct Net { base: simd<f32, 2>, off: simd<f32, 2>, tilt: simd<f32, 2>, own: simd<f32, 4>, middle: f32, least: simd<f32, 4> }
+struct Net { off: simd<f32, 2>, tilt: simd<f32, 2>, level: f32, steps: f32 }
 
 fn net(t: Target) -> Net {
-    let base = shade.vec2(t.at.lane(0).floor(), t.at.lane(1).floor())
-    let off = t.at - base
-    let x = t.tilt.lane(0) * 0.5
-    let y = t.tilt.lane(1) * 0.5
+    let blend = 1.0 / ((t.tilt.lane(0).abs() + t.tilt.lane(1).abs()) * BLEND).max(1.0)
     Net {
-        base
-        off
-        tilt: t.tilt
-        own: shade.vec4(t.depth - x + y, t.depth + x + y, t.depth + x - y, t.depth - x - y)
-        middle: shade.dot2(t.tilt, shade.vec2(0.5, 0.5) - off)
-        least: shade.vec4(t.depth, t.depth, t.depth, t.depth)
+        off: shade.vec2(t.at.lane(0) - t.at.lane(0).floor(), t.at.lane(1) - t.at.lane(1).floor())
+        tilt: t.tilt * blend
+        level: t.depth * blend + BLENDED
+        steps: QUARTER_STEPS * blend
     }
 }
 
-fn own(n: Net, x: f32, y: f32) -> simd<f32, 4> { (n.own + (n.middle + n.tilt.lane(0) * x + n.tilt.lane(1) * y).max(0.0)).max(n.least) }
+fn plane(slope: f32, left: f32, right: f32, high: f32) -> simd<f32, 4> {
+    let up = slope * high
+    let down = up + slope
+    shade.vec4(left + down, right + down, right + up, left + up)
+}
 
-fn lit(surface: simd<f32, 4>, depths: simd<f32, 4>) -> simd<f32, 4> { (surface - depths * QUARTER_STEPS).clamp(0.0, 1.0) }
+fn lit(n: Net, left: f32, right: f32, high: f32, depths: simd<f32, 4>) -> simd<f32, 4> {
+    (plane(n.tilt.lane(1), left, right, high).max(shade.vec4(n.level, n.level, n.level, n.level)) - depths * n.steps).clamp(0.0, 1.0)
+}
 
 fn passed(n: Net, y: f32, left: simd<f32, 4>, right: simd<f32, 4>) -> f32 {
     let x = n.off.lane(0)
@@ -649,7 +666,8 @@ fn climbs(t: Target, near: simd<f32, 4>, far: simd<f32, 4>, lit: simd<f32, 4>) -
 fn passed_once(n: Net, t: Target, depths: simd<f32, 4>) -> f32 {
     let x = n.off.lane(0)
     let y = n.off.lane(1)
-    let each = lit(own(n, 0.0, 0.0), depths)
+    let left = n.level - n.tilt.lane(0) * x
+    let each = lit(n, left, left + n.tilt.lane(0), -y, depths)
     let share = shade.mix1(shade.mix1(each.lane(3), each.lane(2), x), shade.mix1(each.lane(0), each.lane(1), x), y)
     if share <= 0.001 || share >= 0.999 { return share }
     let v = turns(t, past(t, depths, -y, 1.0 - y), each, x, 1.0 - x)
@@ -657,14 +675,18 @@ fn passed_once(n: Net, t: Target, depths: simd<f32, 4>) -> f32 {
 }
 
 fn passed_twice(n: Net, t: Target, u: Gathered) -> f32 {
-    let a = lit(own(n, -1.0, -1.0), u.a)
-    let b = lit(own(n, 1.0, -1.0), u.b)
-    let c = lit(own(n, -1.0, 1.0), u.c)
-    let d = lit(own(n, 1.0, 1.0), u.d)
-    let share = (passed(n, -1.0, a, b) + passed(n, 1.0, c, d)) / 16.0
-    if share <= 0.001 || share >= 0.999 { return share }
     let x = n.off.lane(0)
     let y = n.off.lane(1)
+    let first = n.level - n.tilt.lane(0) * (1.0 + x)
+    let second = n.level - n.tilt.lane(0) * x
+    let third = n.level + n.tilt.lane(0) * (1.0 - x)
+    let fourth = n.level + n.tilt.lane(0) * (2.0 - x)
+    let a = lit(n, first, second, -1.0 - y, u.a)
+    let b = lit(n, third, fourth, -1.0 - y, u.b)
+    let c = lit(n, first, second, 1.0 - y, u.c)
+    let d = lit(n, third, fourth, 1.0 - y, u.d)
+    let share = (passed(n, -1.0, a, b) + passed(n, 1.0, c, d)) / 16.0
+    if share <= 0.001 || share >= 0.999 { return share }
     let e = past(t, u.a, -1.0 - y, -y)
     let f = past(t, u.b, -1.0 - y, -y)
     let g = past(t, u.c, 1.0 - y, 2.0 - y)
@@ -682,34 +704,45 @@ fn passed_twice(n: Net, t: Target, u: Gathered) -> f32 {
     share.max(wall * wide * high)
 }
 
-pub fn sunlit(map: shade.Texture, exact: shade.Sampler, t: Target, cells: f32) -> f32 { lit_share(t, gathered(map, exact, t, cells)) }
-
 @derive(Copy)
 struct Gathered { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4> }
 
-fn gathered(map: shade.Texture, exact: shade.Sampler, t: Target, cells: f32) -> Gathered {
-    let base = shade.vec2(t.at.lane(0).floor(), t.at.lane(1).floor())
+fn gathered(map: shade.Texture, exact: shade.Sampler, t: Target, cells: f32) -> Gathered { gathered_in(map, exact, t, shade.vec2(0.0, 0.0), shade.vec2(cells, cells)) }
+
+fn gathered_in(map: shade.Texture, exact: shade.Sampler, t: Target, corner: simd<f32, 2>, size: simd<f32, 2>) -> Gathered {
+    let base = corner + shade.vec2(t.at.lane(0).floor(), t.at.lane(1).floor())
     if shade.is_bare() {
-        let only = map.gather(exact, base / cells)
+        let only = map.gather(exact, base / size)
         return Gathered { a: only, b: only, c: only, d: only }
     }
-    let near = (base - 1.0) / cells
-    let far = (base + shade.vec2(-1.0, 1.0)) / cells
-    let on = shade.vec2(2.0 / cells, 0.0)
+    let near = (base - 1.0) / size
+    let far = (base + shade.vec2(-1.0, 1.0)) / size
+    let on = shade.vec2(2.0 / size.lane(0), 0.0)
     Gathered { a: map.gather(exact, near), b: map.gather(exact, near + on), c: map.gather(exact, far), d: map.gather(exact, far + on) }
 }
 
 fn Gathered.nearer(u: Gathered, v: Gathered) -> Gathered { Gathered { a: u.a.max(v.a), b: u.b.max(v.b), c: u.c.max(v.c), d: u.d.max(v.d) } }
 
-fn thin(n: Net, x: f32, y: f32, depths: simd<f32, 4>, thick: f32) -> simd<f32, 4> { ((n.own + (n.middle + n.tilt.lane(0) * x + n.tilt.lane(1) * y) - depths * QUARTER_STEPS) * thick + 2.0).clamp(0.0, 1.0) }
+fn thin(t: Target, left: f32, right: f32, high: f32, depths: simd<f32, 4>, thick: f32) -> simd<f32, 4> {
+    ((plane(t.tilt.lane(1), left, right, high) - depths * QUARTER_STEPS) * thick + 2.0).clamp(0.0, 1.0)
+}
 
 fn thin_share(t: Target, u: Gathered, thick: f32) -> f32 {
     let n = net(t)
+    let x = n.off.lane(0)
+    let y = n.off.lane(1)
+    let slope = t.tilt.lane(0)
+    let second = t.depth - slope * x
     if shade.is_bare() {
-        let each = thin(n, 0.0, 0.0, u.a, thick)
-        return shade.mix1(shade.mix1(each.lane(3), each.lane(2), n.off.lane(0)), shade.mix1(each.lane(0), each.lane(1), n.off.lane(0)), n.off.lane(1))
+        let each = thin(t, second, second + slope, -y, u.a, thick)
+        return shade.mix1(shade.mix1(each.lane(3), each.lane(2), x), shade.mix1(each.lane(0), each.lane(1), x), y)
     }
-    (passed(n, -1.0, thin(n, -1.0, -1.0, u.a, thick), thin(n, 1.0, -1.0, u.b, thick)) + passed(n, 1.0, thin(n, -1.0, 1.0, u.c, thick), thin(n, 1.0, 1.0, u.d, thick))) / 16.0
+    let first = second - slope
+    let third = second + slope
+    let fourth = third + slope
+    let above = passed(n, -1.0, thin(t, first, second, -1.0 - y, u.a, thick), thin(t, third, fourth, -1.0 - y, u.b, thick))
+    let below = passed(n, 1.0, thin(t, first, second, 1.0 - y, u.c, thick), thin(t, third, fourth, 1.0 - y, u.d, thick))
+    (above + below) / 16.0
 }
 
 fn lit_share(t: Target, u: Gathered) -> f32 {
@@ -739,47 +772,59 @@ fn sun_passes(s: Spot, most: f32, room: Room) -> f32 {
     let fine = STANDING_CELLS.to_f32()
     let distant = STANDING_FAR_CELLS.to_f32()
     let coarse = MOVING_FAR_CELLS.to_f32()
+    let beyond = shade.vec2(BEYOND_WIDE.to_f32(), fine)
     let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
     let maps = Gathered { a: none, b: none, c: none, d: none }
     let t = Target { at: shade.xy(none), depth: 0.0, tilt: shade.xy(none), fold: 0.0, turn: 0.0, step: 0.0, way: 0 }
     let stirs = false
     let level = room.air.farthest
-    if s.step * room.air.near.lane(3) < REACH {
-        level = room.air.near
-        t = target(s, room.air.near, fine)
-        maps = gathered(room.standing_near, room.exact, t, fine)
-        if room.air.corner.lane(3) > 0.0 { maps = maps.nearer(gathered(room.moving_near, room.exact, t, fine)) }
+    let depths = DEPTHS
+    if s.step * room.air.close.lane(3) < REACH {
+        level = room.air.close
+        depths = CLOSEST_DEPTHS
+        t = target_in(s, room.air, 4, room.air.close, fine, CLOSEST_DEPTHS)
+        maps = gathered(room.closest, room.exact, t, fine)
     } else {
-        if s.step * room.air.mid.lane(3) < REACH {
-            level = room.air.mid
-            t = target(s, room.air.mid, fine)
-            maps = gathered(room.standing_mid, room.exact, t, fine)
-            if room.air.right.lane(3) > 0.0 { maps = maps.nearer(gathered(room.moving_mid, room.exact, t, fine)) }
+        if s.step * room.air.near.lane(3) < REACH {
+            level = room.air.near
+            t = target(s, room.air, 0, room.air.near, fine)
+            maps = gathered(room.standing_near, room.exact, t, fine)
+            if room.air.corner.lane(3) > 0.0 { maps = maps.nearer(gathered(room.moving_past_closest, room.exact, t, fine)) }
         } else {
-            if s.step * room.air.far.lane(3) < REACH {
-                level = room.air.far
-                t = target(s, room.air.far, distant)
-                maps = gathered(room.standing_far, room.exact, t, distant)
-                stirs = room.air.down.lane(3) > 0.0
+            if s.step * room.air.mid.lane(3) < REACH {
+                level = room.air.mid
+                t = target(s, room.air, 1, room.air.mid, fine)
+                maps = gathered(room.standing_mid, room.exact, t, fine)
+                if room.air.right.lane(3) > 0.0 { maps = maps.nearer(gathered_in(room.moving_past_near, room.exact, t, shade.xy(none), beyond)) }
             } else {
-                let last = target(s, room.air.farthest, distant)
-                let off = (last.at - (distant * 0.5 + 0.5)).abs()
-                if off.lane(0).max(off.lane(1)) > distant * 0.5 - 2.0 { return 1.0 }
-                let least = 1.0 + (last.tilt.lane(0).abs() + last.tilt.lane(1).abs()) * 0.5
-                t = Target { at: last.at, depth: last.depth.max(least), tilt: last.tilt, fold: last.fold, turn: last.turn, step: last.step, way: 0 }
-                maps = gathered(room.standing_farthest, room.exact, t, distant)
+                if s.step * room.air.far.lane(3) < REACH {
+                    level = room.air.far
+                    t = target(s, room.air, 2, room.air.far, distant)
+                    maps = gathered(room.standing_far, room.exact, t, distant)
+                    stirs = room.air.down.lane(3) > 0.0
+                } else {
+                    let last = target(s, room.air, 3, room.air.farthest, distant)
+                    let off = (last.at - (distant * 0.5 + 0.5)).abs()
+                    if off.lane(0).max(off.lane(1)) > distant * 0.5 - 2.0 { return 1.0 }
+                    let least = 1.0 + (last.tilt.lane(0).abs() + last.tilt.lane(1).abs()) * 0.5
+                    t = Target { at: last.at, depth: last.depth.max(least), tilt: last.tilt, fold: last.fold, turn: last.turn, step: last.step, way: 0 }
+                    maps = gathered(room.standing_farthest, room.exact, t, distant)
+                }
             }
         }
     }
     if most > 0.0 {
-        let thick = (2.0 * DEPTHS / QUARTER_STEPS) / (level.lane(3) * most)
+        let thick = (2.0 * depths / QUARTER_STEPS) / (level.lane(3) * most)
         let sun = thin_share(t, maps, thick)
         if !stirs || sun <= 0.0 { return sun }
-        let last = target(s, room.air.far, coarse)
-        return sun.min(thin_share(last, gathered(room.moving_far, room.exact, last, coarse), thick))
+        let strays = target(s, room.air, 2, room.air.far, coarse)
+        return sun.min(thin_share(strays, gathered_in(room.moving_past_near, room.exact, strays, shade.vec2(fine, 0.0), beyond), thick))
     }
     let sun = lit_share(t, maps)
-    if stirs && sun > 0.0 { return sun.min(sunlit(room.moving_far, room.exact, target(s, room.air.far, coarse), coarse)) }
+    if stirs && sun > 0.0 {
+        let strays = target(s, room.air, 2, room.air.far, coarse)
+        return sun.min(lit_share(strays, gathered_in(room.moving_past_near, room.exact, strays, shade.vec2(fine, 0.0), beyond)))
+    }
     sun
 }
 
@@ -916,20 +961,24 @@ fn sun_stain(p: Skin, room: Room) -> simd<f32, 4> {
     let step = away.lane(0).max(away.lane(1)).max(away.lane(2))
     let level = room.air.farthest
     let tile = stain_tile(3)
+    let map: u32 = 3
     let own = glazed & 8
     if step * room.air.near.lane(3) < REACH {
         level = room.air.near
         tile = stain_tile(0)
+        map = 0
         own = glazed & 1
     } else {
         if step * room.air.mid.lane(3) < REACH {
             level = room.air.mid
             tile = stain_tile(1)
+            map = 1
             own = glazed & 2
         } else {
             if step * room.air.far.lane(3) < REACH {
                 level = room.air.far
                 tile = stain_tile(2)
+                map = 2
                 own = glazed & 4
             }
         }
@@ -937,7 +986,7 @@ fn sun_stain(p: Skin, room: Room) -> simd<f32, 4> {
     if own == 0 { return shade.splat3(1.0) }
     let normal = shade.xyz(p.normal)
     let push = shade.vec2(shade.dot(normal, x), shade.dot(normal, y)) * (3.0 / STANDING_CELLS.to_f32())
-    let off = (at - shade.xyz(level)) * level.lane(3)
+    let off = (seen_by(at, room.air, map) - shade.xyz(level)) * level.lane(3)
     let half = tile.lane(2) * 0.5
     let spot = shade.vec2(off.lane(0) + push.lane(0), -off.lane(1) - push.lane(1)) * half
     if spot.lane(0).abs().max(spot.lane(1).abs()) > half - MARGIN.to_f32() - 0.5 { return shade.splat3(1.0) }
@@ -1072,7 +1121,7 @@ pub struct Skin {
 }
 
 pub fn skin(v: Seen, room: Room) -> Skin {
-    let to_eye = -ray(v.position, room.air) / v.position.lane(3)
+    let to_eye = -ray(v.position, room.air) / v.position.lane(3).abs()
     let world = shade.xyz(room.air.eye) - to_eye
     let distance = shade.dot(to_eye, to_eye).sqrt()
     let view = to_eye / distance
@@ -1900,10 +1949,12 @@ fn shaded(at: simd<f32, 4>, standing_near: shade.Relief, standing_mid: shade.Rel
     let last = air.finish.lane(3)
     let level = if last > 1.0 { air.far } else if last > 0.0 { air.mid } else { air.near }
     let flat = 0.5 * level.lane(3)
-    let off = shade.vec2(shade.dot(at, shade.xyz(air.across)), shade.dot(at, shade.xyz(air.along))) - shade.xy(level)
+    let shared = shade.vec3(shade.dot(at, shade.xyz(air.across)), shade.dot(at, shade.xyz(air.along)), shade.dot(at, shade.xyz(air.sun)))
+    let own = seen_by(shared, air, if last > 1.0 { 2 } else if last > 0.0 { 1 } else { 0 })
+    let off = shade.xy(own) - shade.xy(level)
     if off.lane(0).abs().max(off.lane(1).abs()) * level.lane(3) > 1.0 { return 0.0 }
     let uv = shade.vec2(0.5 + off.lane(0) * flat, 0.5 - off.lane(1) * flat)
-    let deep = 0.5 + (shade.dot(at, shade.xyz(air.sun)) - level.lane(2)) * level.lane(3) / DEPTHS
+    let deep = 0.5 + (own.lane(2) - level.lane(2)) * level.lane(3) / DEPTHS
     if last > 1.0 { return 1.0 - standing_far.lit(nearer, uv, deep) }
     if last > 0.0 { return 1.0 - standing_mid.lit(nearer, uv, deep) }
     1.0 - standing_near.lit(nearer, uv, deep)
