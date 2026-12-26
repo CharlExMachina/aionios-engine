@@ -1,0 +1,457 @@
+namespace aion.audio.traced
+
+const DELAYS: [u64; 16] = [607, 673, 733, 809, 887, 977, 1069, 1181, 1297, 1423, 1567, 1721, 1889, 2081, 2281, 2503]
+const TOTAL: u64 = 21698
+const INTO: [f32; 16] = [1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0]
+const LEFTWARD: [f32; 16] = [-1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, -1.0]
+const RIGHTWARD: [f32; 16] = [-1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0]
+const BRIEFEST: f64 = 0.1
+const LONGEST: f64 = 20.0
+const FAINTEST: f64 = 1.0e-9
+const LOUDEST: f64 = 1000.0
+const SIXTY: f64 = 13.815510557964274
+const PROBES: u64 = 12
+const SOON: f64 = 0.18899410
+const SPAN: f64 = 0.28867513
+const GLIDE: u32 = 38
+const CALM: u32 = 21
+const QUIET: f32 = 1.0e-8
+const HUM: f32 = 1.0e-18
+
+@derive(Copy)
+@repr(C)
+struct Cut {
+    one: f32
+    two: f32
+    three: f32
+}
+
+@derive(Copy)
+@repr(C)
+struct Dent {
+    two: f32
+    three: f32
+}
+
+@repr(C)
+struct Bank {
+    now: [f32; 192]
+    to: [f32; 192]
+    past: [f32; 184]
+}
+
+struct Shape {
+    whole: f64
+    low: [f64; 5]
+    high: [f64; 5]
+    dent: [f64; 4]
+}
+
+@repr(C)
+struct Fit {
+    part: [f64; 12]
+    below: [[f64; 5]; 72]
+    bell: [[f64; 4]; 72]
+    lag: [f64; 6]
+}
+
+@repr(C)
+pub struct Late {
+    lines: [f32; 21698]
+    at: [u64; 16]
+    cuts: [Cut; 5]
+    dents: [Dent; 4]
+    fit: Fit
+    loops: [Bank; 2]
+    tone: Bank
+    frames: [[f32; 1024]; 2]
+    fresh: [f32; 1024]
+    rows: [f32; 2048]
+    seconds: [f32; 6]
+    level: [f32; 6]
+    wet: f32
+    glides: u32
+    calm: u32
+    open: bool
+    still: bool
+}
+
+fn Cut.edge(j: u64) -> f64 { BANDS[j].to_f64() * 1.4142135623730951 }
+
+fn Cut.warp(hz: f64) -> f64 { aion.libm.tan(std.f64.PI * hz / aion.audio.RATE.to_f64()) }
+
+fn Cut.of(j: u64) -> Cut {
+    let k = Cut.warp(Cut.edge(j))
+    let all = 1.0 + k + k * k
+    Cut { one: ((k - 1.0) / (k + 1.0)).to_f32(), two: (2.0 * (k * k - 1.0) / all).to_f32(), three: ((1.0 - k + k * k) / all).to_f32() }
+}
+
+fn Cut.below(j: u64, hz: f64) -> f64 {
+    let w = Cut.warp(hz) / Cut.warp(Cut.edge(j))
+    let six = w * w * w * w * w * w
+    1.0 / (1.0 + six)
+}
+
+fn Cut.lag(j: u64, hz: f64) -> f64 {
+    let k = Cut.warp(Cut.edge(j))
+    let pole = (1.0 - k) / (1.0 + k)
+    let turn = aion.libm.cos(std.f64.TAU * hz / aion.audio.RATE.to_f64());
+    (1.0 - pole * pole) / (1.0 + pole * pole - 2.0 * pole * turn)
+}
+
+fn Dent.of(i: u64) -> Dent {
+    let k = Cut.warp(BANDS[i + 1].to_f64())
+    let wide = k / 1.4142135623730951
+    let all = 1.0 + wide + k * k
+    Dent { two: (2.0 * (k * k - 1.0) / all).to_f32(), three: ((1.0 - wide + k * k) / all).to_f32() }
+}
+
+fn Dent.bell(i: u64, hz: f64) -> f64 {
+    let w = Cut.warp(hz) / Cut.warp(BANDS[i + 1].to_f64())
+    let off = w - 1.0 / w
+    1.0 / (1.0 + 2.0 * off * off)
+}
+
+fn Shape.of(power: [f64; 6]) -> Shape {
+    let top: u64 = 0
+    for b in 1u64..6 { if power[b] > power[top] { top = b } }
+    let smooth = power
+    for b in 1..top + 1 { smooth[b] = smooth[b].max(smooth[b - 1]) }
+    for i in 0..5 - top { smooth[4 - i] = smooth[4 - i].max(smooth[5 - i]) }
+    let s = Shape { whole: aion.libm.exp(power[top]), low: [1.0; 5], high: [1.0; 5], dent: [1.0; 4] }
+    for j in 0u64..5 {
+        let step = smooth[j + 1] - smooth[j]
+        if step > 0.0 { s.low[j] = aion.libm.exp(0.0 - step) } else { s.high[j] = aion.libm.exp(step) }
+    }
+    for i in 0u64..4 { s.dent[i] = aion.libm.exp(power[i + 1] - smooth[i + 1]) }
+    s
+}
+
+fn Shape.at(s: Shape, below: [f64; 5], bell: [f64; 4]) -> f64 {
+    let out = s.whole
+    for j in 0u64..5 { out *= s.high[j] + (s.low[j] - s.high[j]) * below[j] }
+    for i in 0u64..4 { out *= 1.0 + (s.dent[i] - 1.0) * bell[i] }
+    out
+}
+
+fn Fit.new() -> Fit {
+    let f = Fit { part: [0.0; 12], below: [[0.0; 5]; 72], bell: [[0.0; 4]; 72], lag: [0.0; 6] }
+    let sum = 0.0f64
+    for k in 0..PROBES {
+        let x = aion.libm.pow(2.0, 1.5 * (k.to_f64() + 0.5) / PROBES.to_f64() - 0.75)
+        f.part[k] = x / (1.0 + aion.libm.pow(x * x / 2.0, 8.0)) / (1.0 + aion.libm.pow(0.5 / (x * x), 8.0))
+        sum += f.part[k]
+        for b in 0u64..6 {
+            let hz = BANDS[b].to_f64() * x
+            for j in 0u64..5 { f.below[PROBES * b + k][j] = Cut.below(j, hz) }
+            for i in 0u64..4 { f.bell[PROBES * b + k][i] = Dent.bell(i, hz) }
+        }
+    }
+    for k in 0..PROBES { f.part[k] = f.part[k] / sum }
+    for b in 0u64..6 { for j in 0u64..5 { f.lag[b] += Cut.lag(j, BANDS[b].to_f64()) } }
+    f
+}
+
+fn Fit.loss(f: Fit, rate: [f64; 6], delay: f64) -> [f64; 6] {
+    let out: [f64; 6] = [0.0; 6]
+    for b in 0u64..6 { out[b] = 0.0 - rate[b] * (delay + f.lag[b]) / aion.audio.RATE.to_f64() }
+    out
+}
+
+fn Fit.solve(f: Fit, seconds: [f64; 6], level: [f64; 6], delay: f64) -> ([f64; 6], [f64; 6]) {
+    let first: ([f64; 6], [f64; 6]) = ([0.0; 6], [0.0; 6])
+    for b in 0u64..6 {
+        first.0[b] = SIXTY / seconds[b]
+        first.1[b] = aion.libm.ln(level[b] * first.0[b])
+    }
+    let (rate, gain) = first
+    for _ in 0u64..6 {
+        let (round, tone) = (Shape.of(f.loss(rate, delay)), Shape.of(gain))
+        for b in 0u64..6 {
+            let (from, span) = (SOON * seconds[b], SPAN * seconds[b])
+            let turns = aion.audio.RATE.to_f64() / (delay + f.lag[b])
+            let (soon, later) = (0.0f64, 0.0f64)
+            for k in 0..PROBES {
+                let (below, bell) = (f.below[PROBES * b + k], f.bell[PROBES * b + k])
+                let fall = 0.0 - aion.libm.ln(round.at(below, bell)) * turns
+                let left = f.part[k] * tone.at(below, bell) * aion.libm.exp(0.0 - fall * from) / fall
+                soon += left
+                later += left * aion.libm.exp(0.0 - fall * span)
+            }
+            let slope = aion.libm.ln(soon / later.max(1.0e-300)) / span
+            let start = aion.libm.ln(soon) + slope * from
+            rate[b] = (rate[b] * first.0[b] / slope).max(0.3 * first.0[b]).min(3.0 * first.0[b])
+            gain[b] = (gain[b] + aion.libm.ln(level[b]) - start).max(first.1[b] - 2.0).min(first.1[b] + 2.0)
+        }
+    }
+    (rate, gain)
+}
+
+fn Bank.new() -> Bank { Bank { now: [0.0; 192], to: [0.0; 192], past: [0.0; 184] } }
+
+fn Bank.aim(mut b: Bank, lane: u64, power: [f64; 6]) {
+    let s = Shape.of(power)
+    b.to[lane] = s.whole.sqrt().to_f32()
+    for j in 0u64..5 {
+        let (low, high) = (s.low[j].sqrt(), s.high[j].sqrt())
+        let odd = (0.5 * (low - high).abs()).sqrt().to_f32()
+        let row = 8 + 24 * j + lane
+        b.to[row] = (0.5 * (low + high)).sqrt().to_f32()
+        b.to[row + 8] = odd
+        b.to[row + 16] = if low < high { 0.0 - odd } else { odd }
+    }
+    for i in 0u64..4 {
+        let dent = s.dent[i].sqrt()
+        b.to[128 + 16 * i + lane] = (0.5 * (1.0 + dent)).to_f32()
+        b.to[136 + 16 * i + lane] = (0.5 * (1.0 - dent)).max(0.0).sqrt().to_f32()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn Bank.next(b: Bank, row: u64, part: simd<f32, 8>) -> simd<f32, 8> {
+    let now = aion.audio.eight(b.now, row)
+    now + (aion.audio.eight(b.to, row) - now) * part
+}
+
+@overflow(wrap)
+fn Bank.shelve(mut b: Bank, cuts: [Cut; 5], part: simd<f32, 8>, mut x: [f32; 1024]) {
+    let each = aion.audio.wide(0.0078125)
+    for j in 0u64..5 {
+        let (one, two, three) = (aion.audio.wide(cuts[j].one), aion.audio.wide(cuts[j].two), aion.audio.wide(cuts[j].three))
+        let row = 8 + 24 * j
+        let (even, odd, out) = (aion.audio.eight(b.now, row), aion.audio.eight(b.now, row + 8), aion.audio.eight(b.now, row + 16))
+        let (even_to, odd_to, out_to) = (b.next(row, part), b.next(row + 8, part), b.next(row + 16, part))
+        let (even_by, odd_by, out_by) = ((even_to - even) * each, (odd_to - odd) * each, (out_to - out) * each)
+        let (s, p, q) = (aion.audio.eight(b.past, 24 * j), aion.audio.eight(b.past, 24 * j + 8), aion.audio.eight(b.past, 24 * j + 16))
+        for n in 0u64..128 {
+            let comes = aion.audio.eight(x, 8 * n)
+            let (a, c) = (comes * even, comes * odd)
+            let y = a * one + s
+            let z = c * three + p
+            s = a - y * one
+            p = (c - z) * two + q
+            q = c - z * three
+            std.simd.f32x8.store_slice(y * even + z * out, mut x, 8 * n)
+            even = even + even_by
+            odd = odd + odd_by
+            out = out + out_by
+        }
+        std.simd.f32x8.store_slice(s, mut b.past, 24 * j)
+        std.simd.f32x8.store_slice(p, mut b.past, 24 * j + 8)
+        std.simd.f32x8.store_slice(q, mut b.past, 24 * j + 16)
+        std.simd.f32x8.store_slice(even_to, mut b.now, row)
+        std.simd.f32x8.store_slice(odd_to, mut b.now, row + 8)
+        std.simd.f32x8.store_slice(out_to, mut b.now, row + 16)
+    }
+}
+
+@overflow(wrap)
+fn Bank.dip(mut b: Bank, dents: [Dent; 4], part: simd<f32, 8>, mut x: [f32; 1024]) {
+    let each = aion.audio.wide(0.0078125)
+    for i in 0u64..4 {
+        let (two, three) = (aion.audio.wide(dents[i].two), aion.audio.wide(dents[i].three))
+        let (row, was) = (128 + 16 * i, 120 + 16 * i)
+        let (past, odd) = (aion.audio.eight(b.now, row), aion.audio.eight(b.now, row + 8))
+        let (past_to, odd_to) = (b.next(row, part), b.next(row + 8, part))
+        let (past_by, odd_by) = ((past_to - past) * each, (odd_to - odd) * each)
+        let (p, q) = (aion.audio.eight(b.past, was), aion.audio.eight(b.past, was + 8))
+        for n in 0u64..128 {
+            let comes = aion.audio.eight(x, 8 * n)
+            let c = comes * odd
+            let z = c * three + p
+            p = (c - z) * two + q
+            q = c - z * three
+            std.simd.f32x8.store_slice(comes * past + z * odd, mut x, 8 * n)
+            past = past + past_by
+            odd = odd + odd_by
+        }
+        std.simd.f32x8.store_slice(p, mut b.past, was)
+        std.simd.f32x8.store_slice(q, mut b.past, was + 8)
+        std.simd.f32x8.store_slice(past_to, mut b.now, row)
+        std.simd.f32x8.store_slice(odd_to, mut b.now, row + 8)
+    }
+}
+
+@overflow(wrap)
+fn Bank.pass(mut b: Bank, cuts: [Cut; 5], dents: [Dent; 4], share: f32, mut x: [f32; 1024]) {
+    let part = aion.audio.wide(share)
+    b.shelve(cuts, part, mut x)
+    b.dip(dents, part, mut x)
+    let (whole, to) = (aion.audio.eight(b.now, 0), b.next(0, part))
+    let by = (to - whole) * aion.audio.wide(0.0078125)
+    for n in 0u64..128 {
+        std.simd.f32x8.store_slice(aion.audio.eight(x, 8 * n) * whole, mut x, 8 * n)
+        whole = whole + by
+    }
+    std.simd.f32x8.store_slice(to, mut b.now, 0)
+}
+
+@overflow(wrap)
+fn Late.loudest(x: [f32]) -> f32 {
+    let most = aion.audio.wide(0.0)
+    for v in 0..x.len() / 8 {
+        let some = aion.audio.eight(x, 8 * v)
+        most = std.simd.f32x8.max(most, std.simd.f32x8.max(some, aion.audio.wide(0.0) - some))
+    }
+    let out = 0.0f32
+    for a in std.simd.f32x8.to_array(most) { out = out.max(a) }
+    out
+}
+
+pub fn Late.new() -> Late {
+    let cuts: [Cut; 5] = [Cut.of(0), Cut.of(1), Cut.of(2), Cut.of(3), Cut.of(4)]
+    Late {
+        lines: [0.0; 21698]
+        at: [0; 16]
+        cuts
+        dents: [Dent.of(0), Dent.of(1), Dent.of(2), Dent.of(3)]
+        fit: Fit.new()
+        loops: [Bank.new(), Bank.new()]
+        tone: Bank.new()
+        frames: [[0.0; 1024]; 2]
+        fresh: [0.0; 1024]
+        rows: [0.0; 2048]
+        seconds: [0.0; 6]
+        level: [0.0; 6]
+        wet: 0.0
+        glides: 0
+        calm: 0
+        open: false
+        still: true
+    }
+}
+
+pub fn Late.rings(l: Late) -> bool { !l.still }
+
+pub fn Late.tune(mut l: Late, seconds: [f32; 6], level: [f32; 6]) {
+    if l.seconds == seconds && l.level == level { return }
+    l.seconds = seconds
+    l.level = level
+    let (lasts, power): ([f64; 6], [f64; 6]) = ([BRIEFEST; 6], [FAINTEST; 6])
+    let heard = false
+    for b in 0u64..6 {
+        let (s, p) = (seconds[b].to_f64(), level[b].to_f64())
+        if s > BRIEFEST { lasts[b] = s.min(LONGEST) }
+        if s > 0.0 && p > FAINTEST {
+            power[b] = p.min(LOUDEST)
+            heard = true
+        }
+    }
+    let begins = !l.open
+    l.open = heard
+    l.glides = if l.still && !heard { 0 } else { GLIDE }
+    if !heard { return }
+    let (rate, gain) = l.fit.solve(lasts, power, TOTAL.to_f64() / 16.0)
+    for i in 0u64..16 { l.loops[i / 8].aim(i % 8, l.fit.loss(rate, DELAYS[i].to_f64())) }
+    for b in 0u64..6 { gain[b] += aion.libm.ln((TOTAL.to_f64() + 16.0 * l.fit.lag[b]) / (256.0 * aion.audio.RATE.to_f64())) }
+    for k in 0u64..8 { l.tone.aim(k, gain) }
+    if l.still {
+        l.settle()
+        if begins {
+            for k in 0u64..8 { l.tone.now[k] = 0.0 }
+            l.glides = GLIDE
+        }
+    }
+}
+
+fn Late.settle(mut l: Late) {
+    for k in 0u64..2 { l.loops[k].now = l.loops[k].to }
+    l.tone.now = l.tone.to
+    l.wet = if l.open { 1.0 } else { 0.0 }
+    l.glides = 0
+}
+
+fn Late.rest(mut l: Late) {
+    l.lines.fill(0.0)
+    l.loops[0].past.fill(0.0)
+    l.loops[1].past.fill(0.0)
+    l.tone.past.fill(0.0)
+    l.settle()
+    l.calm = 0
+    l.still = true
+}
+
+@overflow(wrap)
+fn Late.colour(mut l: Late, dry: [f32; 128], share: f32) {
+    for n in 0u64..128 { std.simd.f32x8.store_slice(aion.audio.wide(dry[n] + HUM), mut l.fresh, 8 * n) }
+    l.tone.pass(l.cuts, l.dents, share, mut l.fresh)
+}
+
+@overflow(wrap)
+fn Late.come(mut l: Late, share: f32) {
+    let base: u64 = 0
+    for i in 0u64..16 {
+        let (bank, lane) = (i / 8, i % 8)
+        let near = std.num.min(DELAYS[i] - l.at[i], 128)
+        for n in 0..near { l.frames[bank][8 * n + lane] = l.lines[base + l.at[i] + n] }
+        for n in near..128 { l.frames[bank][8 * n + lane] = l.lines[base + n - near] }
+        base += DELAYS[i]
+    }
+    for k in 0u64..2 { l.loops[k].pass(l.cuts, l.dents, share, mut l.frames[k]) }
+    for i in 0u64..16 { for n in 0u64..128 { l.rows[128 * i + n] = l.frames[i / 8][8 * n + i % 8] } }
+}
+
+@overflow(wrap)
+fn Late.hear(l: Late, side: [f32; 16], wet: f32, mut to: [f32; 128]) {
+    let ramp = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let slope = aion.audio.wide((wet - l.wet) / 128.0)
+    for v in 0u64..16 {
+        let sum = aion.audio.wide(0.0)
+        for i in 0u64..16 { sum = sum + aion.audio.eight(l.rows, 128 * i + 8 * v) * aion.audio.wide(side[i]) }
+        let gain = aion.audio.wide(l.wet) + (ramp + aion.audio.wide((8 * v).to_f32())) * slope
+        std.simd.f32x8.store_slice(aion.audio.eight(to, 8 * v) + sum * gain, mut to, 8 * v)
+    }
+}
+
+@overflow(wrap)
+fn Late.mingle(mut l: Late) {
+    for turn in 0u64..4 {
+        let apart = 1u64 << turn
+        for i in 0u64..16 {
+            if i & apart != 0 { continue }
+            for v in 0u64..16 {
+                let (here, there) = (128 * i + 8 * v, 128 * (i + apart) + 8 * v)
+                let (a, b) = (aion.audio.eight(l.rows, here), aion.audio.eight(l.rows, there))
+                std.simd.f32x8.store_slice(a + b, mut l.rows, here)
+                std.simd.f32x8.store_slice(a - b, mut l.rows, there)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn Late.go(mut l: Late) {
+    let base: u64 = 0
+    for i in 0u64..16 {
+        let near = std.num.min(DELAYS[i] - l.at[i], 128)
+        for n in 0u64..128 {
+            let x = 0.25 * l.rows[128 * i + n] + INTO[i] * l.fresh[8 * n]
+            l.lines[if n < near { base + l.at[i] + n } else { base + n - near }] = x
+        }
+        l.at[i] = (l.at[i] + 128) % DELAYS[i]
+        base += DELAYS[i]
+    }
+}
+
+pub fn Late.mix(mut l: Late, dry: [f32; 128], mut left: [f32; 128], mut right: [f32; 128]) {
+    if l.still && !l.open { return }
+    let quiet = Late.loudest(dry) < QUIET
+    if l.still && quiet {
+        if l.glides != 0 { l.settle() }
+        return
+    }
+    l.still = false
+    let share = if l.glides == 0 { 0.0f32 } else { 1.0 / l.glides.to_f32() }
+    let wet = l.wet + (if l.open { 1.0f32 } else { 0.0 } - l.wet) * share
+    l.colour(dry, share)
+    l.come(share)
+    l.hear(LEFTWARD, wet, mut left)
+    l.hear(RIGHTWARD, wet, mut right)
+    l.wet = wet
+    l.calm = if quiet && Late.loudest(l.rows) < QUIET { l.calm + 1 } else { 0 }
+    if l.glides != 0 { l.glides -= 1 }
+    if l.calm > CALM || (!l.open && l.glides == 0) { return l.rest() }
+    l.mingle()
+    l.go()
+}
