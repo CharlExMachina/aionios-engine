@@ -11,7 +11,7 @@ struct Woven { size: (u32, u32), packed: bool }
 
 const SEEN: Use = Use { stages: SAMPLED.stages.with(aion.vk.PipelineStageFlags.COMPUTE_SHADER), ..SAMPLED }
 
-linear struct Printer { runner: Runner, plate: Image }
+linear struct Printer { runner: Runner, plate: Image, tray: Mapped }
 
 linear struct Rays {
     forest: aion.rays.Forest
@@ -47,10 +47,11 @@ fn Look.bind_rays(look: Look, mut gpu: Gpu, i: u64, buffer: aion.vk.Buffer) need
 }
 
 fn Printer.release(move printer: Printer, gpu: Gpu) needs { Live } {
-    let Printer { runner, plate } = printer
+    let Printer { runner, plate, tray } = printer
     closing(try gpu.wait(runner.done))
     runner.release(gpu)
     plate.release(gpu)
+    tray.release(gpu)
 }
 
 fn Rays.release(move rays: Rays, gpu: Gpu) needs { Live } {
@@ -90,18 +91,30 @@ fn Rays.root(mut rays: Rays, mut gpu: Gpu, runner: Runner, look: Look) -> bool n
 fn Rays.fill(mut rays: Rays, mut gpu: Gpu, images: [Image]) needs { Live } fails { aion.vk.Refused, Error } {
     while rays.forest.is_planted() && !rays.forest.is_open() {
         if !rays.whole && rays.printer.len_linear() > 0 && !gpu.is_done(rays.printer.view_linear()[0].runner.done)? { return }
-        if (try rays.crates.pop()) is .Ok(crate) {
-            let bytes = crate.rows.len() * 16
-            let _ = Upload.bands(rays.buffers.view_linear()[crate.list].room(crate.at * 16, bytes), crate.rows, size(bytes))
-        } else if rays.prints.len() > 0 { rays.print(mut gpu, images)? } else { rays.forest.open(rays.whole) }
+        if (try rays.crates.pop()) is .Ok(crate) { rays.carry(mut gpu, crate)? } else if rays.prints.len() > 0 { rays.print(mut gpu, images)? } else { rays.forest.open(rays.whole) }
         if !rays.whole { return }
     }
     let printer = rays.printer.pop_linear() catch { std.NotFound => return }
     printer.release(gpu)
 }
 
-fn Rays.print(mut rays: Rays, mut gpu: Gpu, images: [Image]) needs { Live } fails { aion.vk.Refused, Error } {
+fn Rays.rest(mut rays: Rays, gpu: Gpu) needs { Live } fails { aion.vk.Refused, Error } {
     if rays.printer.len_linear() == 0 { rays.printer.push_linear(gpu.printer(rays.prints)?) } else { gpu.wait(rays.printer.view_linear()[0].runner.done)? }
+}
+
+fn Rays.carry(mut rays: Rays, mut gpu: Gpu, crate: aion.rays.Crate) needs { Live } fails { aion.vk.Refused, Error } {
+    rays.rest(gpu)?
+    let printer = rays.printer.view_linear()[0]
+    let bytes = crate.rows.len() * 16
+    let _ = Upload.bands(printer.tray.room(0, bytes), crate.rows, size(bytes))
+    let work = gpu.record(printer.runner.raw)?
+    work.raw.copy_buffer(printer.tray.raw, rays.buffers.view_linear()[crate.list].raw, [aion.vk.BufferCopy { dst_offset: crate.at * 16, size: bytes }])
+    work.settle(aion.vk.PipelineStageFlags.COMPUTE_SHADER, aion.vk.AccessFlags.SHADER_READ)
+    gpu.submit([work.finish()?], [], printer.runner.done)?
+}
+
+fn Rays.print(mut rays: Rays, mut gpu: Gpu, images: [Image]) needs { Live } fails { aion.vk.Refused, Error } {
+    rays.rest(gpu)?
     let printer = rays.printer.view_linear()[0]
     let work = gpu.record(printer.runner.raw)?
     let first = rays.prints.len() - std.num.min(rays.prints.len(), PRINTS)
@@ -135,7 +148,9 @@ fn Gpu.printer(gpu: Gpu, prints: [aion.rays.Print]) -> Printer needs { Live } fa
     for print in prints { side = aion.vk.Extent2D { width: std.num.max(side.width, print.size.0), height: std.num.max(side.height, print.size.1) } }
     let runner = gpu.runner()?
     errdefer runner.release(gpu)
-    Printer { plate: gpu.image(side, Make { format: PRINT.format, usage: aion.vk.ImageUsageFlags.TRANSFER_DST.with(aion.vk.ImageUsageFlags.TRANSFER_SRC).with(aion.vk.ImageUsageFlags.SAMPLED) })?, runner }
+    let plate = gpu.image(side, Make { format: PRINT.format, usage: aion.vk.ImageUsageFlags.TRANSFER_DST.with(aion.vk.ImageUsageFlags.TRANSFER_SRC).with(aion.vk.ImageUsageFlags.SAMPLED) })?
+    errdefer plate.release(gpu)
+    Printer { tray: gpu.stream(aion.rays.CRATE * 16, aion.vk.BufferUsageFlags.TRANSFER_SRC)?, plate, runner }
 }
 
 fn Rays.write(mut rays: Rays, mut gpu: Gpu, runner: Runner, images: [Image], look: Look, frame: aion.scene.Frame) -> bool needs { Live } fails { aion.vk.Refused, Error } {
@@ -143,17 +158,21 @@ fn Rays.write(mut rays: Rays, mut gpu: Gpu, runner: Runner, images: [Image], loo
     let waits = changed && !rays.whole
     if !waits { rays.fill(mut gpu, images)? }
     rays.forest.arrange(frame)
-    if waits { return true }
+    if waits {
+        rays.put(aion.rays.SIGN, false)
+        return true
+    }
     let wider = [false; 3]
     for list in 0..aion.rays.LISTS {
         wider[list] = rays.widen(mut gpu, runner, look, list)?
         changed = changed || wider[list]
     }
-    for piece in 0..aion.rays.PIECES {
-        let whole = piece < aion.rays.LISTS && wider[piece]
-        let ((list, at), rows) = (rays.forest.berth(piece, whole), rays.forest.rows(piece, whole))
-        if rows.len > 0 { let _ = Upload.bands(rays.buffers.view_linear()[list].room(at * 16, rows.len * 16), rows, size(rows.len * 16)) }
-    }
+    for piece in 0..aion.rays.PIECES { rays.put(piece, piece < aion.rays.LISTS && wider[piece]) }
     rays.forest.sent()
     changed
+}
+
+fn Rays.put(rays: Rays, piece: u64, whole: bool) needs { Upload } {
+    let ((list, at), rows) = (rays.forest.berth(piece, whole), rays.forest.rows(piece, whole))
+    if rows.len > 0 { let _ = Upload.bands(rays.buffers.view_linear()[list].room(at * 16, rows.len * 16), rows, size(rows.len * 16)) }
 }
