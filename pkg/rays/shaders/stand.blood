@@ -5,6 +5,7 @@ pub const PART: u64 = 0
 pub const LOTS: u64 = 1
 pub const PLACES: u64 = 2
 pub const ROWS: u64 = 3
+pub const TINTS: u64 = 4
 pub const POINTS: u64 = 1
 pub const INDICES: u64 = 2
 pub const SKINS: u64 = 3
@@ -12,11 +13,8 @@ pub const ART: u64 = 0
 pub const MASKS: u64 = 1
 pub const SHORT: u32 = 1
 priv const WIDE: u32 = 18
-priv const SEEN: u32 = 255
 priv const POINT_WORDS: u32 = 9
 priv const UV: u32 = 6
-priv const TINY: f32 = 1.0e-30
-priv const WHOLE: f32 = 32767.0
 priv const STEPS: f32 = 4096.0
 priv const WIDEST: f32 = 7.0
 priv const MASK_HALVES: f32 = 512.0
@@ -26,7 +24,7 @@ priv const MASK_WORDS: u32 = 2048
 pub struct Turn { pub row: u32, pub lot: u32, pub lots: u32, pub count: u32 }
 
 @repr(C) @derive(Copy)
-pub struct Part { pub first: u32, pub short: u32, pub mask: u32, pub side: u32 }
+pub struct Part { pub first: u32, pub short: u32, pub mask: u32, pub count: u32 }
 
 fn put(mut rows: [u32], at: u32, v: simd<f32, 4>) {
     let bits = shade.to_bits(v)
@@ -35,18 +33,7 @@ fn put(mut rows: [u32], at: u32, v: simd<f32, 4>) {
     rows[at + 2] = bits.lane(2)
 }
 
-pub fn stand_kernel(turn: Turn, lots: [simd<u32, 4>], places: [simd<f32, 4>], mut rows: [u32], thread: simd<u32, 4>) {
-    let row = turn.row + thread.lane(0)
-    let low = turn.lot
-    let high = low + turn.lots
-    while high - low > 1 {
-        let middle = (low + high) / 2
-        if lots[middle].lane(1) <= row { low = middle } else { high = middle }
-    }
-    let lot = lots[low]
-    let place = (lot.lane(0) + row - lot.lane(1)) * 2
-    let at = places[place]
-    let q = places[place + 1]
+fn stood(mut rows: [u32], row: u32, at: simd<f32, 4>, q: simd<f32, 4>, body: simd<u32, 4>) {
     let x = q.lane(0)
     let y = q.lane(1)
     let z = q.lane(2)
@@ -56,43 +43,41 @@ pub fn stand_kernel(turn: Turn, lots: [simd<u32, 4>], places: [simd<f32, 4>], mu
     put(mut rows, own, shade.vec3(keeps + 2.0 * x * x, 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)))
     put(mut rows, own + 3, shade.vec3(2.0 * (x * y - w * z), keeps + 2.0 * y * y, 2.0 * (y * z + w * x)))
     put(mut rows, own + 6, shade.vec3(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), keeps + 2.0 * z * z))
-    put(mut rows, own + 9, shade.xyz(at))
+    put(mut rows, own + 9, at)
     rows[own + 12] = 0
-    rows[own + 13] = SEEN
+    rows[own + 13] = body.lane(1)
     rows[own + 14] = 0
-    rows[own + 15] = shade.to_bits(at).lane(3)
-    rows[own + 16] = lot.lane(2)
-    rows[own + 17] = lot.lane(3)
+    rows[own + 15] = body.lane(0)
+    rows[own + 16] = body.lane(2)
+    rows[own + 17] = body.lane(3)
+}
+
+pub fn stand_kernel(turn: Turn, lots: [simd<u32, 4>], places: [simd<f32, 4>], mut rows: [u32], mut tints: [u32], thread: simd<u32, 4>) {
+    let row = turn.row + thread.lane(0)
+    let low = turn.lot
+    let high = low + turn.lots
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if lots[middle * 2].lane(1) <= row { low = middle } else { high = middle }
+    }
+    let lot = lots[low * 2]
+    let place = (lot.lane(0) + row - lot.lane(1)) * 2
+    let at = places[place]
+    stood(mut rows, row, at, places[place + 1], lots[low * 2 + 1])
+    tints[row] = shade.to_bits(at).lane(3)
+}
+
+pub fn flown(mut rows: [u32], mut tints: [u32], turn: Turn, lots: [simd<u32, 4>], model: u32, place: aion.shaders.scene.Place) {
+    let row = turn.row + model
+    stood(mut rows, row, shade.unpack3(place.at), shade.unpack4(place.turn), lots[turn.lot * 2 + 1])
+    let tint = shade.unpack_bytes(place.tint)
+    tints[row] = tint.lane(0) | tint.lane(1) << 8 | tint.lane(2) << 16 | tint.lane(3) << 24
 }
 
 fn point(part: Part, triangle: u32, indices: [u32], corner: u32) -> u32 {
     let i = (part.first + triangle) * 3 + corner
     let own = if part.short == SHORT { indices[i >> 1] >> (i & 1) * 16 & 0xffff } else { indices[i] }
     own * POINT_WORDS
-}
-
-fn position(points: [u32], at: u32) -> simd<f32, 4> { shade.xyz(shade.from_bits(shade.uvec4(points[at], points[at + 1], points[at + 2], 0))) }
-
-fn sixteen(v: f32) -> u32 { (v * WHOLE + 65536.5).floor().to_u32() & 0xffff }
-
-fn towards(size: f32, side: f32) -> f32 { if side < 0.0 { 0.0 - size } else { size } }
-
-fn folded(n: simd<f32, 4>) -> u32 {
-    let sum = (n.lane(0).abs() + n.lane(1).abs() + n.lane(2).abs()).max(TINY)
-    let x = n.lane(0) / sum
-    let y = n.lane(1) / sum
-    if n.lane(2) < 0.0 { sixteen(towards(1.0 - y.abs(), x)) | sixteen(towards(1.0 - x.abs(), y)) << 16 } else { sixteen(x) | sixteen(y) << 16 }
-}
-
-fn front(part: Part, triangle: u32, points: [u32], indices: [u32]) -> u32 {
-    let a = position(points, point(part, triangle, indices, 0))
-    folded(shade.cross(position(points, point(part, triangle, indices, 1)) - a, position(points, point(part, triangle, indices, 2)) - a))
-}
-
-pub fn front_kernel(part: Part, points: [u32], indices: [u32], mut skins: [u32], thread: simd<u32, 4>) {
-    let own = thread.lane(0)
-    skins[own * 2] = front(part, own, points, indices)
-    skins[own * 2 + 1] = part.side + own
 }
 
 fn step(v: f32) -> u32 { v.min(STEPS - 1.0).to_u32() }
@@ -111,12 +96,10 @@ pub fn skin_kernel(part: Part, points: [u32], indices: [u32], mut skins: [u32], 
     let scale = STEPS / (1 << wide).to_f32()
     let x = (u - shade.splat3(left)) * scale
     let y = (v - shade.splat3(top)) * scale
-    let row = own * 5
-    skins[row] = front(part, own, points, indices)
-    skins[row + 1] = part.side + own
-    skins[row + 2] = step(x.lane(0)) | step(y.lane(0)) << 12 | part.mask << 24
-    skins[row + 3] = step(x.lane(1)) | step(y.lane(1)) << 12 | wide << 24
-    skins[row + 4] = step(x.lane(2)) | step(y.lane(2)) << 12 | (part.mask >> 8) << 24
+    let row = own * 3
+    skins[row] = step(x.lane(0)) | step(y.lane(0)) << 12 | part.mask << 24
+    skins[row + 1] = step(x.lane(1)) | step(y.lane(1)) << 12 | wide << 24
+    skins[row + 2] = step(x.lane(2)) | step(y.lane(2)) << 12 | (part.mask >> 8) << 24
 }
 
 pub fn mask_kernel(part: Part, art: shade.Texture, mut masks: [u32], thread: simd<u32, 4>) {
