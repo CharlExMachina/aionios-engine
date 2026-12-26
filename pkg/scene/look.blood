@@ -7,6 +7,7 @@ pub enum Format { Light, Height, Color, Numbers, Relief, Depth }
 pub enum Size {
     Screen
     Rows(u32)
+    Shrunk(u32)
     Halved(u32)
     Fixed { width: u32, height: u32 }
 }
@@ -79,6 +80,7 @@ pub struct Sheet {
 
 @derive(Copy, Eq, Show)
 pub struct Lane {
+    pub table: bool = false
     pub slot: u64
     pub stream: u32
 }
@@ -108,7 +110,24 @@ pub enum From {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Wrap { Clamp, Repeat }
+pub enum Wrap { Clamp, Repeat, Mirror, RepeatClamp, RepeatMirror, ClampRepeat, ClampMirror, MirrorRepeat, MirrorClamp }
+
+@derive(Copy, Eq)
+pub enum Address { Repeat, Clamp, Mirror }
+
+pub fn Wrap.axes(w: Wrap) -> [Address; 2] {
+    match w {
+        .Repeat => [.Repeat; 2]
+        .Clamp => [.Clamp; 2]
+        .Mirror => [.Mirror; 2]
+        .RepeatClamp => [.Repeat, .Clamp]
+        .RepeatMirror => [.Repeat, .Mirror]
+        .ClampRepeat => [.Clamp, .Repeat]
+        .ClampMirror => [.Clamp, .Mirror]
+        .MirrorRepeat => [.Mirror, .Repeat]
+        .MirrorClamp => [.Mirror, .Clamp]
+    }
+}
 
 @derive(Copy, Eq, Show)
 pub struct Sampler {
@@ -175,6 +194,7 @@ pub struct Paint {
     pub meanwhile: Option<u32> = .None
     pub uses: u32 = 0
     pub always: u32 = 0
+    pub tailored: u32 = 4
     pub idle: bool = false
 }
 
@@ -243,10 +263,12 @@ struct Run {
 }
 
 pub const LONGEST_SIDE: u32 = 4096
+pub const TABLE_ROWS: u64 = 4096
 const MOST_ROWS: u32 = 1024
 const MOST_BLOCKS: u64 = 8
-const MOST_ART: u64 = 16
-const WORN: u64 = 3
+pub const MOST_ART: u64 = 16
+const MOST_SEEN: u64 = 17
+const WORN: u64 = 4
 const MOST_CELLS: u64 = 16
 const MOST_CLIPPED: u64 = 1 << 23
 
@@ -268,6 +290,7 @@ pub fn Size.on(s: Size, screen: (u32, u32)) -> (u32, u32) {
         .Screen => screen,
         .Rows(most) => shrunk(screen, parts(screen.1, most)),
         .Halved(most) => shrunk(screen, parts(screen.1, most) * 2),
+        .Shrunk(times) => shrunk(screen, times),
         .Fixed { width, height } => (width, height),
     }
 }
@@ -413,7 +436,10 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline needs { Ke
         if Kernels.are_kept() && paint.art.any({ art => art.step().is_some() }) { fail Error { reason: "Paint $i of the look reads one level of a picture, and only a kernel does. Read the whole picture, and name the level in `sample_level`" } }
         if !l.can_paint(paint, textures) || !l.can_wait(paint) { fail wrong("paint", i) }
         let vertices = std.u32.MAX.to_u64()
-        for lane in paint.lanes { vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices) }
+        for lane in paint.lanes {
+            if lane.table { continue }
+            vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices)
+        }
         brushes.push(Brush {
             vertices
             pass: paint.pass
@@ -433,7 +459,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline needs { Ke
     }
     let drills = l.drills(textures, mut rows)?
     hold("blocks", blocks, MOST_BLOCKS)?
-    hold("pictures", art, MOST_ART)?
+    hold("pictures", art, MOST_SEEN)?
     for i in 0..l.clips.len() { if !l.clips[i].is_whole() { fail wrong("clip", i) } }
     if l.clipped() > MOST_CLIPPED { fail Error { reason: "The clips of a look hold ${l.clipped()} rows, and $MOST_CLIPPED is the most" } }
     Outline { brushes, drills, turning: l.turning(), pictures: l.pictures.len(), rows, nets, runs, sheets, joints: joints.to_vec(), clips: [clip.joints for clip in l.clips] }
@@ -463,6 +489,7 @@ fn Picture.is_drawable(p: Picture, climbed: bool) -> bool {
     match p.size {
         .Screen => true,
         .Rows(most) | .Halved(most) => most > 0,
+        .Shrunk(times) => times > 0,
         .Fixed { width, height } => width > 0 && height > 0 && can_hold(width, height),
     }
 }
@@ -471,7 +498,7 @@ fn can_hold(width: u32, height: u32) -> bool { width <= LONGEST_SIDE && height <
 
 fn Look.cells(l: Look, paint: Paint) -> u64 {
     let cells: u64 = 0
-    for lane in paint.lanes { cells += l.streams[lane.stream.to_u64()].cells.len() }
+    for lane in paint.lanes { if !lane.table { cells += l.streams[lane.stream.to_u64()].cells.len() } }
     cells
 }
 
@@ -523,13 +550,15 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool needs { Kernels 
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
     for lane in paint.lanes {
         let .Some(stream) = l.streams.get_view(lane.stream.to_u64()) else { return false }
-        if paint.body.is_some() {
+        if lane.table {
+            if stream.grows || stream.live || stream.poured != 0 || stream.bytes() > TABLE_ROWS * 16 || stream.words() != 4 || !(stream.data is .F32x4(_)) || l.kernels.any({ k => k.takes(lane.stream) }) { return false }
+        } else if paint.body.is_some() {
             if stream.words() != 4 || !l.kernels.any({ kernel => kernel.takes(lane.stream) }) { return false }
         } else if stream.grows { return false }
     }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
     if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || l.cells(paint) > MOST_CELLS { return false }
-    let done = Done { passes: paint.pass.to_u64(), kernels: l.kernels.count({ k => k.before <= paint.pass }) }
+    let done = Done { passes: paint.pass.to_u64(), kernels: if Kernels.are_kept() { l.kernels.count({ k => k.before <= paint.pass }) } else { 0 } }
     paint.art.all { art => match art.from {
         .Mesh => paint.body is .Some(_),
         .Worn(i) => paint.body is .Some(_) && i.to_u64() < WORN,
@@ -554,7 +583,8 @@ fn Look.can_wait(l: Look, paint: Paint) -> bool {
     let other = l.paints[i.to_u64()]
     if other.meanwhile.is_some() || other.blocks.len() > paint.blocks.len() { return false }
     for k in 0..other.blocks.len() { if other.blocks[k].slot != paint.blocks[k].slot || other.blocks[k].rows != paint.blocks[k].rows { return false } }
-    other.pass == paint.pass && other.body == paint.body && other.lanes == paint.lanes && other.depth == paint.depth && other.blend == paint.blend
+    if other.lanes != paint.lanes && other.lanes != [lane for lane in paint.lanes if !lane.table] { return false }
+    other.pass == paint.pass && other.body == paint.body && other.depth == paint.depth && other.blend == paint.blend
         && other.cull_back == paint.cull_back && other.fill == paint.fill && other.display.is_some() == paint.display.is_some()
 }
 
@@ -610,6 +640,24 @@ pub fn Outline.check(o: Outline, f: Frame) needs { Kernels } fails { Error } {
         let .Some(shelf) = f.shelves.get_cloned(load.shelf.to_u64()) else { fail stray("load", i) }
         if load.start + load.places.count > shelf.count || load.places.start + load.places.count > f.loaded.len() { fail stray("load", i) }
     }
+    if Kernels.traces() {
+        for lots in [f.standing.view_of(), f.moving.view_of()] {
+            for i in 0..lots.len {
+                let lot = lots[i]
+                let mesh = lot.mesh
+                let .Some(joints) = o.joints.get_cloned(mesh.to_u64()) else { fail stray("lot", i) }
+                let fits = match lot.stands {
+                    .Placed(places) => places.fits(f.places().len())
+                    .Kept { shelf, places } => shelf.to_u64() < f.shelves.len() && places.fits(f.shelves[shelf].count)
+                    .Posed(figures) => bends(joints.to_u64(), figures, f)
+                    .Played(chosen) => o.casts(joints, chosen, f)
+                    .Paused { clip, places, .. } => o.clips.get_cloned(clip.to_u64()) == .Some(joints) && places.fits(f.places().len())
+                    .Moved { paint, numbers, .. } => paint.to_u64() < o.brushes.len() && (numbers is .None || numbers is .Some(row) && row.to_u64() < f.rows.len())
+                }
+                if !fits { fail stray("lot", i) }
+            }
+        }
+    }
     for i in 0..f.repaints.len() { if !o.fits_sheet(f.repaints[i]) { fail stray("sheet", i) } }
 }
 
@@ -632,16 +680,8 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
     match part {
         .Many { mesh, places } => mesh.to_u64() < o.joints.len() && places.start + places.count <= f.places().len(),
         .Moved { mesh, .. } => mesh.to_u64() < o.joints.len(),
-        .Bent { mesh, figures } => {
-            let joints = (o.joints.get_cloned(mesh.to_u64()) ?? 0).to_u64()
-            joints > 0 && figures.start + figures.count <= f.figures().len()
-                && figures.of(f.figures()).all({ figure => figure.bones.to_u64() + joints <= f.bones.len() })
-        }
-        .Played { mesh, chosen } => {
-            let joints = o.joints.get_cloned(mesh.to_u64()) ?? 0
-            joints > 0 && chosen.start + chosen.count <= f.chosen().len()
-                && chosen.of(f.chosen()).all({ i => i.to_u64() < f.actors.len() && o.plays(joints, f.actors[i.to_u64()]) })
-        }
+        .Bent { mesh, figures } => bends((o.joints.get_cloned(mesh.to_u64()) ?? 0).to_u64(), figures, f)
+        .Played { mesh, chosen } => o.casts(o.joints.get_cloned(mesh.to_u64()) ?? 0, chosen, f)
         .Kept { mesh, shelf, chosen } => match f.shelves.get_cloned(shelf.to_u64()) {
             .Some(shelf) => o.joints.get_cloned(mesh.to_u64()) == .Some(0) && chosen.start + chosen.count <= f.chosen().len()
                 && are_below(chosen.of(f.chosen()), shelf.count),
@@ -653,6 +693,16 @@ fn Outline.holds(o: Outline, brush: Brush, part: Part, f: Frame) -> bool {
             .None => false,
         },
     }
+}
+
+fn Span.fits(s: Span, count: u64) -> bool { s.start <= count && s.count <= count - s.start }
+
+fn bends(joints: u64, figures: Span, f: Frame) -> bool {
+    joints > 0 && figures.fits(f.figures().len()) && figures.of(f.figures()).all({ figure => figure.bones.to_u64() + joints <= f.bones.len() })
+}
+
+fn Outline.casts(o: Outline, joints: u32, chosen: Span, f: Frame) -> bool {
+    joints > 0 && chosen.fits(f.chosen().len()) && chosen.of(f.chosen()).all({ i => i.to_u64() < f.actors.len() && o.plays(joints, f.actors[i.to_u64()]) })
 }
 
 fn are_below(numbers: [u32], count: u64) -> bool {

@@ -33,18 +33,23 @@ pub fn Tree.cuts(t: Tree, wants: Vec<Want>) -> Cuts fails { Error } {
 
 fn Tree.one_way(whole: Tree, way: str) -> Tree fails { Refusal } {
     let t = whole.clone()
-    if way != "" {
+    for choice in way.split("+") {
+        if choice == "" { continue }
         let found = false
         for k in t.consts {
-            if k.name != way || !(t.nodes[k.value] is .Truth(_)) { continue }
+            if k.name != choice || !(t.nodes[k.value] is .Truth(_)) { continue }
             t.nodes[k.value] = .Truth(true)
             found = true
         }
-        if !found { refuse<()>(NOWHERE, "no shader constant `$way` is true or false")? }
+        if !found { refuse<()>(NOWHERE, "no shader constant `$choice` is true or false")? }
     }
+    for k in 0..t.consts.len() { if t.settled(t.consts[k].space, t.consts[k].value) is .Some(holds) { t.nodes[t.consts[k].value] = .Truth(holds) } }
     for r in 0..t.records.len() { t.records[r].fields = t.worn(t.records[r])? }
     for f in t.fns {
         for e in f.first..f.end {
+            if t.nodes[e] is .Make { name, fields } && t.find_record(f.space, name) is .Some(r) && t.records[r].fields.len() < whole.records[r].fields.len() {
+                t.nodes[e] = .Make { name: name.clone(), fields: [given.clone() for given in fields if !whole.records[r].has(given.name) || t.records[r].has(given.name)] }
+            }
             if t.nodes[e] is .If { cond, yes, no } && t.settled(f.space, cond) is .Some(holds) {
                 let left: Option<u64> = if holds { .Some(yes) } else { no }
                 let kept = if left is .Some(arm) { t.steps(arm) } else { [] }
@@ -70,7 +75,19 @@ pub fn Tree.sides(t: Tree, space: str, own: bool = false) -> Vec<str> fails { Er
 pub fn Tree.names(t: Tree, space: str, own: bool = false) -> Vec<str> fails { Error } {
     try {
         let names: Vec<str> = []
-        for (side, entries) in t.sided(space, own)? { for entry in entries { names.push("$side.${t.fns[entry].name}") } }
+        for (side, entries) in t.sided(space, own)? {
+            let kernels = entries.any({ entry => stage_of(t.fns[entry].name) == .Some(.Kernel) })
+            if !kernels {
+                for entry in entries { names.push("$side.${t.fns[entry].name}") }
+                continue
+            }
+            let tree = t.one_way(parted(side).0)?
+            for entry in entries {
+                let name = t.fns[entry].name
+                if stage_of(name) == .Some(.Kernel) && check(tree, [entry], .Entry)?.asks_chip() { continue }
+                names.push("$side.$name")
+            }
+        }
         names
     } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
 }
@@ -92,11 +109,13 @@ priv fn Tree.wanted(t: Tree, spaces: [str], tongue: Tongue, own: bool) -> Vec<Wa
                 let sifted = sifted(space)
                 wants.append_move([.Text(.Metal, side.clone()) for side in t.sides(space, own)?])
                 if sifted != space { wants.append_move([.Text(.Metal, side.clone()) for side in t.sides(sifted, own)?]) }
+                if asked(space) != space && t.has(RAYS) { wants.push(.Text(.Metal, asked(space))) }
             }
             .Wgsl => wants.append_move([.Text(.Wgsl, name.clone()) for name in t.names(space, own)?])
             .Spirv => wants.append_move([.Words(name.clone()) for name in t.names(space, own)?])
         }
     }
+    if tongue is .Metal && t.has(RAYS) { wants.append_move([.Text(.Metal, space.clone()) for space in RAY_SPACES]) }
     wants
 }
 
@@ -104,12 +123,27 @@ pub fn Tree.spaces(t: Tree, folders: [str]) -> Vec<str> {
     let spaces: Vec<str> = []
     for f in t.fns {
         let folder = std.path.parent(t.files[f.at.file.to_u64()].path) ?? ""
-        if spaces.contains(f.space) || is_sifted(f.space) || t.entries(f.space).is_empty() { continue }
+        if spaces.contains(f.space) || is_sifted(f.space) || is_asked(f.space) || t.entries(f.space).is_empty() { continue }
         if folders.any({ each => folder == each }) { spaces.push(f.space.clone()) }
     }
     spaces.sort()
     spaces
 }
+
+pub fn Tree.traces(t: Tree, spaces: [str]) -> bool fails { Error } {
+    if !t.consts.any({ k => k.name == "ON_CHIP" }) { return false }
+    try {
+        let tree = t.one_way("ON_CHIP")?
+        for space in spaces {
+            for entry in tree.entries(space) {
+                if stage_of(tree.fns[entry].name) == .Some(.Kernel) && check(tree, [entry], .Entry)?.asks_chip() { return true }
+            }
+        }
+        false
+    } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+}
+
+fn Unit.asks_chip(u: Unit) -> bool { u.entries.any({ entry => entry.inputs.any({ input => input.type is .World }) }) }
 
 fn Tree.sided(t: Tree, space: str, own: bool = false) -> Vec<(str, Vec<u64>)> fails { Refusal } {
     let sided: Vec<(str, Vec<u64>)> = [(space.clone(), t.entries(space))]
@@ -119,6 +153,19 @@ fn Tree.sided(t: Tree, space: str, own: bool = false) -> Vec<(str, Vec<u64>)> fa
     for way in ways {
         let entries = t.followers(space, way, turned, own)
         if !entries.is_empty() { sided.push(("$space$WAY$way", entries)) }
+    }
+    let count = sided.len()
+    for key in ways {
+        if !t.records.any({ r => r.kit && r.fields.any({ f => f.only == key }) }) { continue }
+        let entries = t.entries(space)
+        let both = [entries[i] for i in 0..entries.len() if turned[i].contains(key)]
+        if both.is_empty() { continue }
+        for i in 1..count {
+            let (name, taken) = sided[i]
+            if name == "$space$WAY$key" { continue }
+            let shared = [e for e in taken if both.contains(e)]
+            if !shared.is_empty() { sided.push(("$name+$key", shared)) }
+        }
     }
     sided
 }
@@ -131,12 +178,12 @@ fn parted(path: str) -> (str, str) {
 
 priv fn Tree.ways(t: Tree) -> Vec<str> {
     let ways: Vec<str> = []
-    for k in t.consts { if t.nodes[k.value] is .Truth(false) && !ways.contains(k.name) { ways.push(k.name.clone()) } }
+    for k in t.consts { if t.nodes[k.value] is .Truth(false) && !t.omitted.contains(k.name) && !ways.contains(k.name) { ways.push(k.name.clone()) } }
     ways
 }
 
 priv fn Tree.followers(t: Tree, space: str, way: str, turned: Vec<Vec<str>>, own: bool) -> Vec<u64> {
-    let home = t.consts.any({ k => k.space == space && k.name == way })
+    let home = t.consts.any({ k => k.space == space && k.name == way }) || t.records.any({ r => r.kit && r.fields.any({ field => field.only == way }) })
     let entries = t.entries(space)
     [entries[i] for i in 0..entries.len() if turned[i].contains(way) || !own && !home && stage_of(t.fns[entries[i]].name) == .Some(.Fragment)]
 }
@@ -146,9 +193,10 @@ priv fn Tree.turned(t: Tree, space: str, own: bool) -> Vec<Vec<str>> fails { Ref
     for entry in t.entries(space) {
         let unit = check(t, [entry], .Entry)?
         let names = [t.consts[g.decl.to_u64()].name.clone() for g in unit.globals]
-        if own {
-            for kit in unit.kits {
-                for f in t.records[kit.decl].fields { if t.find_const(kit.space, f.only) is .Some(k) { t.feed(k, mut names) } }
+        for kit in unit.kits {
+            for f in t.records[kit.decl].fields {
+                if !own && (kit.space == space || !(t.spelled[f.spelled] is .Fixed { .. })) { continue }
+                if t.find_const(kit.space, f.only) is .Some(k) { t.feed(k, mut names) }
             }
         }
         turned.push(names)
@@ -175,6 +223,8 @@ priv fn Tree.worn(t: Tree, r: RecordDecl) -> Vec<FieldDecl> fails { Refusal } {
     }
     kept
 }
+
+priv fn RecordDecl.has(r: RecordDecl, name: str) -> bool { r.fields.any({ field => field.name == name }) }
 
 priv fn Tree.steps(t: Tree, e: u64) -> Vec<u64> { if t.nodes[e] is .Block(steps) { steps.clone() } else { [e] } }
 
