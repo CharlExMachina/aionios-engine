@@ -1,240 +1,44 @@
 namespace aion.metal
 
-pub const MAX_PASSES: u32 = 2048
-const RING: u64 = 16
-const SAMPLE_BYTES: u64 = 8
-const STAMPS: i64 = 1
-const PRECISE: i64 = 1
-const NANOSECONDS: f64 = 1000000000.0
-
-pub linear struct GpuTimer {
-    priv heaps: Vec<aion.objc.Retained<MTL4CounterHeap>>
-    priv door: Door
-    priv opened: aion.objc.Retained<MTLFence>
-    priv ring: Ring
-    priv owner: u64
-    priv period_ns: f64
-    priv counters: Vec<u8>
-    priv ended: u64
-    priv time: aion.present.FrameTime
-}
-
-@derive(Eq, Show)
-pub enum Off {
-    Passes(u32)
-    Allocation(str)
-    Fence
-}
+@derive(Copy)
+struct Part { picture: u64, last: bool }
 
 @derive(Copy)
-pub struct Timed {
-    priv heap: aion.objc.Ref<MTL4CounterHeap>
-    priv opened: aion.objc.Ref<MTLFence>
-    priv pair: u64
-}
+struct Shift { part: Part, begun: u64, ended: u64 }
 
-struct Ring {
-    slots: Vec<Timing>
-    pairs: u64
-    begun: u64 = 0
-    current: Option<u64> = .None
-}
+struct Clock { shifts: Vec<Shift>, ended: u64 }
 
-struct Timing {
-    frame: u64 = 0
-    held: bool = false
-    complete: bool = true
-    labels: Vec<str>
-    writers: Vec<u64>
-}
+fn Clock.new() -> Clock { Clock { shifts: [], ended: 0 } }
 
-@derive(Copy, Eq, Show)
-enum Verdict { Wait, Drop, Read }
+pub fn Encoder.time(mut encoder: Encoder, picture: u64, last: bool) { encoder.part = .Some(Part { picture, last }) }
 
-pub fn Off.message(off: Off) -> str {
-    match off {
-        .Passes(n) => "${n} timed passes is outside 1 to ${MAX_PASSES}"
-        .Allocation(reason) => "Metal refused a counter heap: ${reason}"
-        .Fence => "Metal refused a fence to order the timed passes"
-    }
-}
+fn before(part: Option<Part>) -> Option<Part> { if part is .Some(whole) { .Some(Part { last: false, ..whole }) } else { .None } }
 
-pub fn Gpu.timer(gpu: Gpu, passes: u32) -> GpuTimer needs { Live } fails { Off } {
-    if passes == 0 || passes > MAX_PASSES { fail .Passes(passes) }
-    let pairs = passes.to_u64()
-    let heaps: Vec<aion.objc.Retained<MTL4CounterHeap>> = Vec.new_linear()
-    errdefer heaps.drain_with() { move heap => heap.release() }
-    for _ in 0..RING { heaps.push_linear(gpu.heap(pairs * 2)?) }
-    let .Some(opened) = Mtl.new_fence(gpu.device.borrow()) else { fail .Fence }
-    GpuTimer {
-        heaps
-        door: gpu.home.others.another()
-        opened
-        ring: Ring.new(RING, pairs)
-        owner: gpu.id
-        period_ns: NANOSECONDS / Mtl.stamps_a_second(gpu.device.borrow()).to_f64()
-        counters: Vec.filled(pairs * 2 * SAMPLE_BYTES, 0)
-        ended: 0
-        time: aion.present.FrameTime.new()
-    }
-}
-
-pub fn GpuTimer.release(move timer: GpuTimer) needs { Live } {
-    let GpuTimer { heaps, opened, door, .. } = timer
-    door.leave(opened.keep())
-    heaps.drain_with() { move heap => door.leave(heap.keep()) }
-    door.close()
-}
-
-pub fn GpuTimer.begin(mut timer: GpuTimer, frame: u64) -> bool { timer.ring.begin(frame) }
-
-pub fn GpuTimer.pass(mut timer: GpuTimer, encoder: Encoder, label: str) -> Option<Timed> fails { Error } {
-    if encoder.owner != timer.owner { fail foreign() }
-    let .Some((slot, pair)) = timer.ring.next(label, encoder.serial) else { return .None }
-    .Some(Timed { heap: timer.heaps.view_linear()[slot].borrow(), opened: timer.opened.borrow(), pair })
-}
-
-fn Timed.start(timed: Timed, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
-    if !leads(timed.pair) { Mtl.wait_fence(encoder, timed.opened, VERTEX) }
-    Mtl.stamp(encoder, PRECISE, VERTEX, timed.heap, timed.pair * 2)
-}
-
-fn Timed.stop(timed: Timed, encoder: aion.objc.Ref<MTL4RenderCommandEncoder>) needs { Live } {
-    Mtl.stamp(encoder, PRECISE, FRAGMENT, timed.heap, timed.pair * 2 + 1)
-    if leads(timed.pair) { Mtl.update_fence(encoder, timed.opened, VERTEX) }
-}
-
-fn leads(pair: u64) -> bool { pair == 0 }
-
-pub fn GpuTimer.until(mut timer: GpuTimer, encoder: Encoder) { timer.ring.write(encoder.serial) }
-
-pub fn GpuTimer.resolve(mut timer: GpuTimer) { timer.ring.resolve() }
-
-pub fn GpuTimer.drain(
-    mut timer: GpuTimer,
-    mut gpu: Gpu,
-    receive: (aion.present.FrameTime) -> (),
-) needs { Live } fails { Error } {
-    try { gpu.finish()? } catch { Error { text } => fail Error { text: "waiting for timed GPU work: ${text}" } }
-    timer.collect(mut gpu, receive)?
-}
-
-pub fn GpuTimer.collect(
-    mut timer: GpuTimer,
-    mut gpu: Gpu,
-    receive: (aion.present.FrameTime) -> (),
-) needs { Live } fails { Error } {
-    gpu.owns(timer.owner)?
+pub fn Gpu.times(mut gpu: Gpu, receive: (aion.present.FrameTime) -> ()) needs { Live } {
     gpu.settle()
-    let count = timer.ring.slots.len()
-    for k in 0..count {
-        let i = (timer.ring.begun + k) % count
-        let verdict = timer.ring.verdict(i) { serial => gpu.settled(serial) }
-        if verdict == Verdict.Wait { continue }
-        if verdict == Verdict.Read && timer.read(i) {
-            let timing = timer.ring.slots[i]
-            let counters = timer.counters[0..timing.labels.len() * 2 * SAMPLE_BYTES]
-            timer.time.decode(timing.frame, timing.labels, counters, timer.period_ns, timing.complete)
-            receive(timer.time)
-        }
-        timer.ring.slots[i].clear()
+    while gpu.over() is .Some(picture) { receive(gpu.clock.take(picture)) }
+}
+
+fn Gpu.over(gpu: Gpu) -> Option<u64> {
+    for shift in gpu.clock.shifts {
+        let picture = shift.part.picture
+        if shift.part.last && !gpu.live.any({ work => work.part is .Some(part) && part.picture == picture }) { return .Some(picture) }
     }
+    .None
 }
 
-fn GpuTimer.read(mut timer: GpuTimer, i: u64) -> bool needs { Live } {
-    let count = timer.ring.slots[i].labels.len() * 2
-    let bytes = count * SAMPLE_BYTES
-    let heap = timer.heaps.view_linear()[i].borrow()
-    aion.objc.pooled() {
-        let .Some(data) = Mtl.read_stamps(heap, Range { start: 0, count }) else { return false }
-        if Mtl.data_length(data) != bytes { return false }
-        let _ = Mtl.get_bytes(mut timer.counters, Mtl.data_bytes(data), bytes)
-        timer.ended = after(mut timer.counters, count, timer.ended)
-        true
-    }
-}
-
-fn after(mut counters: Vec<u8>, count: u64, ended: u64) -> u64 {
-    let last = ended
-    for i in 0..count {
-        let stamp = std.bytes.load_u64_le(counters, i * SAMPLE_BYTES)
-        if stamp == 0 || stamp == std.u64.MAX { continue }
-        std.bytes.store_u64_le_slice(mut counters, i * SAMPLE_BYTES, std.num.max(stamp, ended))
-        last = std.num.max(last, stamp)
-    }
-    last
-}
-
-fn Gpu.heap(gpu: Gpu, count: u64) -> aion.objc.Retained<MTL4CounterHeap> needs { Live } fails { Off } {
-    let descriptor = Mtl.new_descriptor(Mtl.heap_class())
-    defer descriptor.release()
-    let d = descriptor.borrow()
-    Mtl.set_heap_type(d, STAMPS)
-    Mtl.set_heap_count(d, count)
-    aion.objc.pooled() {
-        let error: Option<aion.objc.Ref<NSError>> = .None
-        let .Some(raw) = Mtl.new_heap(gpu.device.borrow(), d, mut error) else { fail Off.Allocation(reason(error)) }
-        raw
-    }
-}
-
-fn Ring.new(slots: u64, pairs: u64) -> Ring {
-    Ring {
-        slots: [Timing { labels: Vec.with_capacity(pairs), writers: Vec.with_capacity(3) } for _ in 0..slots]
-        pairs
-    }
-}
-
-fn Ring.begin(mut ring: Ring, frame: u64) -> bool {
-    if ring.current is .Some(i) { ring.slots[i].held = false }
-    ring.current = .None
-    let i = ring.begun % ring.slots.len()
-    if ring.slots[i].held || ring.slots[i].writers.len() > 0 { return false }
-    ring.slots[i].clear()
-    ring.slots[i].held = true
-    ring.slots[i].frame = frame
-    ring.begun += 1
-    ring.current = .Some(i)
-    true
-}
-
-fn Ring.next(mut ring: Ring, label: str, writer: u64) -> Option<(u64, u64)> {
-    let .Some(i) = ring.current else { return .None }
-    let pair = ring.slots[i].labels.len()
-    if pair == ring.pairs {
-        ring.slots[i].complete = false
-        return .None
-    }
-    ring.slots[i].labels.push(label.clone())
-    ring.write(writer)
-    .Some((i, pair))
-}
-
-fn Ring.write(mut ring: Ring, writer: u64) {
-    if ring.current is .Some(i) && !ring.slots[i].writers.contains(writer) { ring.slots[i].writers.push(writer) }
-}
-
-fn Ring.resolve(mut ring: Ring) {
-    if ring.current is .Some(i) && ring.slots[i].labels.len() == 0 { ring.slots[i].held = false }
-    ring.current = .None
-}
-
-fn Ring.verdict(ring: Ring, i: u64, progress: (u64) -> Progress) -> Verdict {
-    if ring.current == .Some(i) || ring.slots[i].writers.len() == 0 { return .Wait }
-    let read = ring.slots[i].held
-    for writer in ring.slots[i].writers {
-        match progress(writer) {
-            .Running => return .Wait
-            .Failed => read = false
-            .Done => {}
+fn Clock.take(mut clock: Clock, picture: u64) -> aion.present.FrameTime {
+    let shifts = [shift for shift in clock.shifts if shift.part.picture == picture]
+    clock.shifts.retain() { shift => shift.part.picture > picture }
+    shifts.sort_by_key() { shift => shift.begun }
+    let (worked, intact) = (0u64, true)
+    for shift in shifts {
+        intact = intact && shift.begun > 0 && shift.ended >= shift.begun
+        let from = std.num.max(shift.begun, clock.ended)
+        if shift.ended > from {
+            worked += shift.ended - from
+            clock.ended = shift.ended
         }
     }
-    if read { .Read } else { .Drop }
-}
-
-fn Timing.clear(mut timing: Timing) {
-    timing.held = false
-    timing.complete = true
-    timing.labels.clear()
-    timing.writers.clear()
+    aion.present.FrameTime.whole(picture, worked.to_f64(), intact)
 }
