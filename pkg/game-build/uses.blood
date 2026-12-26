@@ -4,6 +4,7 @@ const USES: str = "uses.blood"
 const ROW: str = "const "
 const HELD: str = ": bool = true"
 const LEFT_OUT: str = ": bool = false"
+const TYPE: str = "_TYPE"
 const DERIVER: str = "DerivePlan"
 const BLOOD: str = "https://github.com/anomalyco/blood.git"
 
@@ -40,14 +41,23 @@ priv fn Shop.sources(s: Shop, shelves: Shelves, ground: Ground, table: str) -> V
     out
 }
 
-priv fn worn(pack: str) -> Vec<str> needs { std.sys.Fs } fails { aion.project.Refused, std.sys.IoError } {
+priv fn worn(file: aion.game.pack.File) -> Vec<str> needs { std.sys.Fs } fails { aion.project.Refused, std.sys.IoError } {
+    if !file.packed && !file.to.ends_with(".pack") { return [] }
+    let pack = file.from
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(pack))?
     defer aion.scene.give_back(move map)
-    let (_, table) = aion.pack.open(map.view_of()) catch { aion.scene.Error { reason } => fail aion.game.pack.refuse("$pack: $reason") }
+    let (_, table) = aion.pack.open(map.view_of()) catch {
+        aion.scene.Error { reason } => {
+            if !file.packed { return [] }
+            fail aion.game.pack.refuse("$pack: $reason")
+        }
+    }
     let words: Vec<str> = []
+    if table.figures.any({ figure => figure.has_keys() }) { words.push("morphs") }
     if !table.figures.is_empty() { words.push("influences") }
+    if table.materials.any({ m => m.wrap() != .Repeat }) { words.push("tiling") }
     if table.materials.any({ m => m.holes }) { words.push("holes") }
-    if table.materials.any({ m => m.unlit }) { words.push("light") }
+    if table.materials.any({ m => m.unlit() }) { words.push("light") }
     if table.materials.any({ m => m.glass }) { words.push("glass") }
     if table.materials.any({ m => m.surface.is_some() }) { words.push("surface") }
     if table.materials.any({ m => m.bumps.is_some() }) { words.push("bumps") }
@@ -55,12 +65,39 @@ priv fn worn(pack: str) -> Vec<str> needs { std.sys.Fs } fails { aion.project.Re
     words
 }
 
+priv fn Shop.supplied(s: Shop, found: Set<str>) -> bool needs { aion.game.pack.Tools } fails { aion.project.Refused } {
+    if !found.contains("open") { return false }
+    for name in ["give", "add"] {
+        if found.contains(name) && !aion.game.pack.Tools.run_quietly(COMPILER, ["show", "aion.scene.Files.$name", "--callers", "--kind", "calls", "--json"], s.root)?.contains(NOBODY) { return true }
+    }
+    false
+}
+
+priv fn storage(text: str) -> str {
+    let out = text.clone()
+    let flags = std.text.ascii_lower_str(text)
+    for line in text.lines() {
+        if !line.starts_with("    ") { continue }
+        let field = std.text.split_once(line[4..], ": [") catch { std.NotFound => continue }
+        let part = std.text.split_once(field.after, "; ") catch { std.NotFound => continue }
+        if !flags.contains("$ROW${field.before}: bool = ") { continue }
+        let count = if flags.contains("$ROW${field.before}$LEFT_OUT") { "0] = []" } else { "1] = [${part.before} {}]" }
+        out = out.replace(line, "    ${field.before}: [${part.before}; $count")
+    }
+    out
+}
+
 fn Bench.table(mut b: Bench, name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     count(mut b.whole, name, bytes)
     b.kept.insert(name.clone())
     let path = "${b.folder}/$name"
     let standing = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
-    if standing.replace(LEFT_OUT, HELD) != std.text.from_utf8_lossy(bytes) { std.sys.Fs.write(path, bytes)? }
+    if storage(standing.replace(LEFT_OUT, HELD)) != std.text.from_utf8_lossy(bytes) { std.sys.Fs.write(path, bytes)? }
+}
+
+priv fn word_of(row: str) -> str {
+    let word = std.text.ascii_lower_str(row)
+    if row.ends_with(TYPE) { "${row[..1]}${word[1..row.len() - TYPE.len()]}" } else { word }
 }
 
 fn Shop.leave_out(s: Shop, ground: Ground, build: aion.build.scan.Build) -> str needs { aion.game.pack.Tools, std.sys.Fs } fails {
@@ -73,17 +110,24 @@ fn Shop.leave_out(s: Shop, ground: Ground, build: aion.build.scan.Build) -> str 
         let text = std.text.from_utf8_lossy(std.sys.Fs.read("${shelves.package(table)?}/$USES")?)
         let rows = [line[ROW.len()..line.len() - HELD.len()].clone() for line in text.lines() if line.starts_with(ROW) && line.ends_with(HELD)]
         if build is .Production {
-            let words = [std.text.ascii_lower_str(row) for row in rows]
+            let words = [word_of(row) for row in rows]
             words.push(DERIVER.clone())
+            words.append_move(["open", "give", "add"])
             let found: Set<str> = Set.new()
-            for file in s.files { if file.packed { for word in worn(file.from)? { found.insert(word.clone()) } } }
+            let packed: Set<str> = Set.new()
+            for file in s.files { for word in worn(file)? { packed.insert(word.clone()) } }
             for source in s.sources(shelves, ground, table)? { seek(std.text.from_utf8_lossy(std.sys.Fs.read(source)?), words, mut found) }
+            let supplied = table == SUITE && !packed.contains("morphs") && s.supplied(found)?
             for i in 0..rows.len() {
-                if found.contains(words[i]) || found.contains(DERIVER) { continue }
+                if packed.contains(words[i]) { continue }
+                if words[i] == "morphs" {
+                    if supplied { continue }
+                } else if found.contains(words[i]) || found.contains(DERIVER) || supplied && words[i] == "influences" { continue }
                 text = text.replace("$ROW${rows[i]}$HELD", "$ROW${rows[i]}$LEFT_OUT")
                 out.push("no ${words[i]} ")
             }
         }
+        text = storage(text)
         let place = "${s.source()}/${copied(table)}/$USES"
         if !same(place, text)? { std.sys.Fs.write(place, std.bytes.of_str(text))? }
     }
@@ -95,7 +139,7 @@ fn Shop.hold_all(s: Shop) needs { std.sys.Fs } fails { std.sys.IoError } {
         let place = "${s.source()}/${entry.name}/$USES"
         if !entry.name.starts_with(COPY) || !std.sys.Fs.exists(place)? { continue }
         let text = std.text.from_utf8_lossy(std.sys.Fs.read(place)?)
-        if text.contains(LEFT_OUT) { std.sys.Fs.write(place, std.bytes.of_str(text.replace(LEFT_OUT, HELD)))? }
+        if text.contains(LEFT_OUT) { std.sys.Fs.write(place, std.bytes.of_str(storage(text.replace(LEFT_OUT, HELD))))? }
     }
 }
 
