@@ -1,0 +1,117 @@
+namespace aion.world.marks
+
+@derive(Copy, shade.Varying)
+pub struct Hit {
+    pub position: simd<f32, 4>
+    pub normal: [f32; 3]
+    @shade.Varying(soft: true) pub color: [f32; 3]
+    pub uv: simd<f32, 2>
+    pub kind: u32
+    pub receiver: u32
+}
+
+pub fn lit_vertex(vertex_index: u32, instance_index: u32, points: [aion.world.light.Point], places: [aion.shaders.scene.Place], air: aion.world.light.Air) -> Hit {
+    let place = places[instance_index]
+    let v = aion.world.light.placed(points[vertex_index], place, air)
+    Hit { position: v.position, normal: v.normal, color: v.color, uv: v.uv, kind: v.kind, receiver: shade.unpack_bytes(place.tint).lane(3) }
+}
+
+fn seen(v: Hit) -> aion.world.light.Seen {
+    aion.world.light.Seen { position: v.position, normal: v.normal, color: v.color, uv: v.uv, kind: v.kind }
+}
+
+@derive(Copy)
+struct Paint { color: simd<f32, 4>, finish: simd<f32, 4> }
+
+fn unpack(value: u32) -> simd<f32, 4> { shade.with_w(aion.world.actor.bytes(value), (value >> 24).to_f32()) / 255.0 }
+
+fn texel(imprints: [simd<u32, 4>], i: u32) -> Paint {
+    let pair = imprints[i >> 1]
+    if (i & 1) == 0 { return Paint { color: unpack(pair.lane(0)), finish: unpack(pair.lane(1)) } }
+    Paint { color: unpack(pair.lane(2)), finish: unpack(pair.lane(3)) }
+}
+
+fn between(a: Paint, b: Paint, t: f32) -> Paint { Paint { color: a.color + (b.color - a.color) * t, finish: a.finish + (b.finish - a.finish) * t } }
+
+fn sample_at(imprints: [simd<u32, 4>], rect: simd<u32, 4>, uv: simd<f32, 2>) -> Paint {
+    let extent = shade.vec2(rect.lane(2).to_f32(), rect.lane(3).to_f32())
+    let pos = (uv * extent - 0.5).max(shade.vec2(0.0, 0.0)).min(extent - 1.0)
+    let x = pos.lane(0).to_u32()
+    let y = pos.lane(1).to_u32()
+    let left = rect.lane(0) + y * rect.lane(1) + x
+    let right = if x + 1 < rect.lane(2) { left + 1 } else { left }
+    let below = if y + 1 < rect.lane(3) { rect.lane(1) } else { 0 }
+    let share = pos.lane(0) - x.to_f32()
+    let top = between(texel(imprints, left), texel(imprints, right), share)
+    let bottom = between(texel(imprints, left + below), texel(imprints, right + below), share)
+    between(top, bottom, pos.lane(1) - y.to_f32())
+}
+
+fn coated(imprints: [simd<u32, 4>], at: u32, owner: u32, p: aion.world.light.Skin, base: Paint) -> Paint {
+    let center = imprints[at]
+    if center.lane(3) != owner { return base }
+    let off = shade.xyz(p.world) - shade.xyz(shade.from_bits(center))
+    let normal = shade.from_bits(imprints[at + 1])
+    if shade.dot(shade.xyz(p.face), shade.xyz(normal)) < 0.7 || shade.dot(off, shade.xyz(normal)).abs() > normal.lane(3) { return base }
+    let u = shade.from_bits(imprints[at + 2])
+    let v = shade.from_bits(imprints[at + 3])
+    let x = shade.dot(shade.xyz(u), off) * u.lane(3)
+    let y = shade.dot(shade.xyz(v), off) * v.lane(3)
+    if x.abs().max(y.abs()) > 0.5 { return base }
+    let ink = sample_at(imprints, imprints[at + 4], shade.vec2(x + 0.5, y + 0.5))
+    let fade = shade.from_bits(imprints[at + 5]).lane(0)
+    let alpha = ink.color.lane(3) * fade
+    let slope = (shade.xy(ink.finish) * 255.0 - 128.0) / 127.0
+    let bump = shade.xyz(u) * slope.lane(0) + shade.xyz(v) * slope.lane(1)
+    let rough = ink.finish.lane(2)
+    let n = shade.normalize(shade.xyz(base.finish) + bump * alpha)
+    Paint {
+        color: shade.with_w(shade.mix(shade.xyz(base.color), aion.shaders.present.to_linear(shade.xyz(ink.color)), alpha), 1.0)
+        finish: shade.with_w(n, shade.mix1(base.finish.lane(3), rough * rough, alpha))
+    }
+}
+
+fn laid(v: Hit, room: aion.world.light.Room, imprints: [simd<u32, 4>]) -> aion.world.light.Skin {
+    let p = aion.world.light.skin(seen(v), room)
+    let kind = room.stuff.kinds[v.kind]
+    let rough = if aion.world.light.PICTURED { p.made.lane(1) } else { kind.lane(0) }
+    let metal = if aion.world.light.PICTURED { p.made.lane(2) } else { kind.lane(1) }
+    let base = Paint { color: p.color, finish: shade.with_w(shade.xyz(p.leaning), rough * rough) }
+    if v.receiver != 0 {
+        let size = shade.from_bits(imprints[0])
+        let cell = shade.xy(v.position) * shade.xy(size)
+        let span = imprints[1 + cell.lane(1).to_u32() * 128 + cell.lane(0).to_u32()]
+        for i in span.lane(0)..span.lane(1) {
+            let at = if span.lane(2) == 0 { imprints[i].lane(0) } else { 16385 + i * 6 }
+            base = coated(imprints, at, v.receiver, p, base)
+        }
+    }
+    aion.world.light.Skin {
+        position: p.position
+        world: p.world
+        normal: p.normal
+        view: p.view
+        color: base.color
+        distance: p.distance
+        face: p.face
+        radius: p.radius
+        sunk: p.sunk
+        bend: p.bend
+        ramp: p.ramp
+        own: p.own
+        leaning: shade.with_w(shade.xyz(base.finish), p.bend)
+        made: shade.vec4(p.made.lane(0), base.finish.lane(3).sqrt(), metal, p.made.lane(3))
+    }
+}
+
+fn surface(p: aion.world.light.Skin) -> aion.world.light.Surface { aion.world.light.surface(p.leaning, p.view, p.color, p.made.lane(1), p.made.lane(2), p.bend) }
+
+pub fn lit_fragment(v: Hit, room: aion.world.light.Room, imprints: [simd<u32, 4>]) -> aion.world.light.Shown {
+    let p = laid(v, room, imprints)
+    aion.world.light.sun_on(p, surface(p), aion.world.light.own_light(seen(v), p, room), room)
+}
+
+pub fn lamplit_fragment(v: Hit, room: aion.world.light.Room, imprints: [simd<u32, 4>]) -> aion.world.light.Shown {
+    let p = laid(v, room, imprints)
+    aion.world.light.finished(p, surface(p), aion.world.light.own_light(seen(v), p, room), room)
+}
