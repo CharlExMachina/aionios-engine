@@ -12,8 +12,6 @@ pub const SHELF: u64 = 13
 pub const LONG: f32 = 16.0
 pub const CODES: f32 = 65536.0
 pub const MARK: f32 = 2.0
-priv const THINNEST: f32 = 0.9
-priv const FADE: f32 = 0.2
 priv const TAPER: f32 = 0.9
 priv const TURN: f32 = 3.14159265
 priv const TILT: f32 = 0.035
@@ -21,8 +19,6 @@ priv const INDEX: f32 = 1.55
 priv const CORE_DEPTH: f32 = 4.4
 priv const GAUSS: f32 = 0.28867513
 priv const BULK: f32 = 0.122892
-priv const SUN_CELLS: f32 = 1024.0
-priv const LAMP_CELLS: f32 = 512.0
 
 pub fn is_strand(p: aion.world.light.Point) -> bool {
     let given = shade.unpack3(p.normal)
@@ -56,17 +52,16 @@ fn hair(p: aion.world.light.Point, turn: simd<f32, 4>) -> Hair {
     }
 }
 
-fn off(h: Hair, cell: f32) -> f32 {
-    let keep = shade.saturate1(h.wide * 0.55 / (cell * THINNEST))
-    let share = shade.saturate1((keep * (1.0 + FADE) - h.rank) / (keep * FADE).max(0.000001))
-    h.side * h.wide / keep.max(0.000001) * share * (1.0 - TAPER * h.along)
-}
+fn tapered(h: Hair) -> f32 { h.wide * (1.0 - TAPER * h.along) }
 
 pub fn ribbon(seen: aion.world.light.Seen, rest: aion.world.light.Point, way: aion.world.light.Point, world: simd<f32, 4>, turn: simd<f32, 4>, tint: simd<f32, 4>, air: aion.world.light.Air) -> aion.world.light.Seen {
     let hair = hair(rest, turn)
     let strand = shade.unpack3(seen.normal)
     let across = shade.cross(strand, shade.xyz(air.eye) - world)
-    let off = across * (off(hair, air.ground.lane(3) * seen.position.lane(3).max(0.0001)) / shade.dot(across, across).sqrt().max(0.000001))
+    let cell = air.ground.lane(3) * seen.position.lane(3).max(0.0001)
+    let wide = tapered(hair)
+    let span = wide.max(cell)
+    let off = across * (hair.side * span / shade.dot(across, across).sqrt().max(0.000001))
     aion.world.light.Seen {
         position: seen.position + air.clip.apply(shade.with_w(off, 0.0))
         normal: shade.pack3(shade.normalize(aion.world.light.turned(turn, shade.unpack3(way.normal))))
@@ -74,7 +69,16 @@ pub fn ribbon(seen: aion.world.light.Seen, rest: aion.world.light.Point, way: ai
         uv: seen.uv
         kind: seen.kind
         grooves: shade.with_w(strand, MARK + hair.along)
+        cover: shade.vec2(wide / span, hair.rank)
     }
+}
+
+pub fn coverage(v: aion.world.light.Seen, air: aion.world.light.Air) -> f32 {
+    if !is_hair(v) { return 1.0 }
+    let samples = air.fog.lane(2)
+    let grain = v.cover.lane(1)
+    let taken = (shade.saturate1(v.cover.lane(0)) * samples + grain).floor()
+    taken / samples
 }
 
 fn cast(p: aion.world.light.Point, rest: aion.world.light.Point, middle: simd<f32, 4>, turn: simd<f32, 4>, sheet: aion.world.light.Sheet) -> simd<f32, 4> {
@@ -88,8 +92,8 @@ fn cast(p: aion.world.light.Point, rest: aion.world.light.Point, middle: simd<f3
     let ahead: f32 = if aion.world.light.SHADED { shade.dot(shade.xyz(sheet.toward), strand) / away } else { 0.0 }
     let x = up - at.lane(1) * ahead
     let y = at.lane(0) * ahead - right
-    let cells = if aion.world.light.SHADED { LAMP_CELLS } else { SUN_CELLS }
-    let whole = off(hair(rest, turn), 2.0 * away / (cells * size)) * size / (x * x + y * y).sqrt().max(0.000001)
+    let h = hair(rest, turn)
+    let whole = h.side * tapered(h) * size / (x * x + y * y).sqrt().max(0.000001)
     at + shade.vec4(x * whole, y * whole, 0.0, 0.0)
 }
 
@@ -157,12 +161,17 @@ fn sampled(map: shade.Texture, exact: shade.Sampler, at: simd<f32, 2>, cells: f3
     map.gather(exact, shade.vec2(at.lane(0).floor(), at.lane(1).floor()) / cells)
 }
 
-fn mean_depth(d: simd<f32, 4>) -> f32 {
+pub fn gap(d: simd<f32, 4>, at: simd<f32, 2>, density: f32) -> f32 {
     let clear = d.max(shade.vec4(0.0, 0.0, 0.0, 0.0))
-    (clear.lane(0) + clear.lane(1) + clear.lane(2) + clear.lane(3)) * 0.25
+    let loss = clear / (clear * density + 1.0)
+    let x = at.lane(0).fract()
+    let top = shade.mix1(loss.lane(3), loss.lane(2), x)
+    let bottom = shade.mix1(loss.lane(0), loss.lane(1), x)
+    let depth = shade.mix1(top, bottom, at.lane(1).fract())
+    depth / (1.0 - depth * density).max(0.000001)
 }
 
-pub fn from_sun(world: simd<f32, 4>, room: aion.world.light.Room) -> f32 {
+pub fn from_sun(world: simd<f32, 4>, density: f32, room: aion.world.light.Room) -> f32 {
     let at = shade.vec3(shade.dot(shade.xyz(world), shade.xyz(room.air.across)), shade.dot(shade.xyz(world), shade.xyz(room.air.along)), shade.dot(shade.xyz(world), shade.xyz(room.air.sun)))
     let step = aion.world.light.highest((at - shade.vec3(room.air.across.lane(3), room.air.along.lane(3), room.air.sun.lane(3))).abs())
     let close = step * room.air.near.lane(3) < aion.world.light.REACH
@@ -188,11 +197,16 @@ pub fn from_sun(world: simd<f32, 4>, room: aion.world.light.Room) -> f32 {
         if room.air.down.lane(3) > 0.0 {
             let coarse = aion.world.light.MOVING_FAR_CELLS
             let low = coarse.to_f32()
-            depths = depths.max(sampled(room.moving_far, room.exact, uv * low + 0.5, low))
+            let shifted = uv * low + 0.5
+            let moving = sampled(room.moving_far, room.exact, shifted, low)
+            let here = 0.5 + off.lane(2) / aion.world.light.DEPTHS
+            let unit = aion.world.light.DEPTHS / scale
+            let fixed = gap((depths - here - 1.0 / (cells * aion.world.light.DEPTHS)) * unit, pos, density)
+            return fixed.max(gap((moving - here - 1.0 / (low * aion.world.light.DEPTHS)) * unit, shifted, density))
         }
     } else { depths = sampled(room.standing_farthest, room.exact, pos, cells) }
     let here = 0.5 + off.lane(2) / aion.world.light.DEPTHS + 1.0 / (cells * aion.world.light.DEPTHS)
-    mean_depth(depths - here) * (aion.world.light.DEPTHS / scale)
+    gap((depths - here) * (aion.world.light.DEPTHS / scale), pos, density)
 }
 
 pub fn from_lamp(p: aion.world.light.Skin, off: simd<f32, 4>, code: u32, room: aion.world.light.Room) -> f32 {
@@ -201,14 +215,23 @@ pub fn from_lamp(p: aion.world.light.Skin, off: simd<f32, 4>, code: u32, room: a
     let near = room.lamps.size.lane(3)
     let size = aion.world.light.BULB_CELLS
     let cells = size.to_f32()
-    let depths = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    if (code & 1) != 0 { depths = sampled(room.standing_bulbs, room.exact, aion.world.light.through(seen, off, 0.0, code, cells, near).at, cells) }
-    if (code & 2) != 0 { depths = depths.max(sampled(room.moving_bulbs, room.exact, aion.world.light.through(seen, off, 0.0, code, cells * 0.5, near).at, cells * 0.5)) }
-    let distance = aion.world.light.highest(off.abs())
-    let here = near / distance
+    let here = near / aion.world.light.highest(off.abs())
     let one = shade.vec4(1.0, 1.0, 1.0, 1.0)
     let floor = one * here
-    mean_depth(one - floor / depths.max(floor)) * away
+    let density = p.matter.velvet.lane(1)
+    let distance: f32 = 0.0
+    if (code & 1) != 0 {
+        let pos = aion.world.light.through(seen, off, 0.0, code, cells, near).at
+        let depths = sampled(room.standing_bulbs, room.exact, pos, cells)
+        distance = gap((one - floor / depths.max(floor)) * away, pos, density)
+    }
+    if (code & 2) != 0 {
+        let low = cells * 0.5
+        let pos = aion.world.light.through(seen, off, 0.0, code, low, near).at
+        let depths = sampled(room.moving_bulbs, room.exact, pos, low)
+        distance = distance.max(gap((one - floor / depths.max(floor)) * away, pos, density))
+    }
+    distance
 }
 
 fn faced(p: aion.world.light.Skin, toward: simd<f32, 4>) -> aion.world.light.Skin {
@@ -351,7 +374,6 @@ fn total(s: aion.world.light.Surface) -> simd<f32, 4> {
 
 pub fn transport(s: aion.world.light.Surface, beam: simd<f32, 4>, distance: f32, cosine: f32, transverse: f32) -> simd<f32, 4> {
     let coat = s.layers.velvet
-    if distance > coat.lane(2) * 1.25 { return shade.splat3(0.0) }
     let past = shade.xyz(s.once)
     let forward = past + shade.xyz(s.more) * 0.5
     let reflectance = return_share(s)
@@ -361,8 +383,9 @@ pub fn transport(s: aion.world.light.Surface, beam: simd<f32, 4>, distance: f32,
     let returned = (forward * forward * reflectance).min((full - albedo).max(shade.splat3(0.0)))
     let local = returned * (cosine.max(0.0) * fill)
     if distance <= 0.0 { return beam + local }
-    let count = 0.5 + distance * coat.lane(1) * transverse
-    let cone = dyed(past, count) / (1.0 + count).sqrt()
+    let depth = distance * coat.lane(1)
+    let count = depth * transverse + 0.5 * shade.smoothstep(0.0, 0.5, depth)
+    let cone = dyed(past.max(shade.splat3(0.000001)), count) / (1.0 + count).sqrt()
     let back = albedo - forward
     let rate = (full - forward - reflectance * back).max(shade.splat3(0.0))
     let drop = rate * -count
@@ -370,7 +393,10 @@ pub fn transport(s: aion.world.light.Surface, beam: simd<f32, 4>, distance: f32,
     let square = reflectance * reflectance
     let flux = pass * (full - square) / (full - square * pass * pass).max(shade.splat3(0.000001))
     let broad = albedo + past * (4.0 / TURN * transverse - 1.0)
-    beam * cone + (flux - cone).max(shade.splat3(0.0)) * broad * 0.25 + local * flux
+    let spread = (flux - cone).max(shade.splat3(0.0)) * broad * 0.25
+    let beyond = distance / (2.5 * coat.lane(2)).max(0.000001)
+    let square_distance = beyond * beyond
+    (beam * cone + spread + local * flux) / (1.0 + square_distance * square_distance)
 }
 
 pub fn through(s: aion.world.light.Surface, toward: simd<f32, 4>, distance: f32) -> simd<f32, 4> {
