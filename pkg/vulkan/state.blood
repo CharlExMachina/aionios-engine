@@ -5,17 +5,11 @@ const MONOTONIC: u32 = 1
 const HAS_POINTER: u32 = 1
 const HAS_KEYBOARD: u32 = 2
 
-struct Feedback {
-    time: aion.present.Timing
-    sample_ns: Option<u64>
-}
-
 struct Events {
-    input: Vec<HostEvent>
+    input: Vec<aion.present.WindowEvent>
     callbacks: Vec<Callback>
-    feedback: Vec<Feedback>
+    feedback: Vec<aion.present.Timing>
     changed: bool
-    restyled: bool
 }
 
 @derive(Copy)
@@ -36,7 +30,6 @@ struct Seat {
 enum Request {
     Pong { serial: u32 }
     Acknowledge { serial: u32 }
-    HideCursor { pointer: Proxy, serial: u32 }
     ShapeCursor { device: Proxy, serial: u32, shape: u32 }
     Move { serial: u32 }
     Resize { serial: u32, edge: u32 }
@@ -71,15 +64,10 @@ struct State {
     gripped: Vec<u32>
     closing: bool = false
     keyboard: Option<Proxy> = .None
-    relative: Option<Proxy> = .None
-    relatives: Option<Proxy> = .None
-    constraints: Option<Proxy> = .None
-    locked: Option<Proxy> = .None
-    captured: bool = false
     enter_serial: u32 = 0
     last_pointer: Option<(f64, f64)> = .None
     shown: bool = false
-    pressing: bool = false
+    pressing: u32 = 0
     held: Vec<u32>
     taken: Vec<u32>
 }
@@ -91,7 +79,6 @@ fn State.new(size: (u32, u32), framed: bool) -> State {
             callbacks: Vec.with_capacity(ROOM)
             feedback: Vec.with_capacity(ROOM)
             changed: false
-            restyled: false
         }
         requests: Vec.with_capacity(ROOM)
         size
@@ -110,27 +97,17 @@ fn Events.clear(mut events: Events) {
     events.callbacks.clear()
     events.feedback.clear()
     events.changed = false
-    events.restyled = false
 }
 
 fn State.visible(state: State) -> bool {
     !state.shape.suspended && (!state.mapped || state.outputs.view_of().any({ o => o.entered })) && state.size.0 > 0 && state.size.1 > 0
 }
 
-fn State.can_lock_pointer(state: State) -> bool { state.constraints.is_some() && state.relative.is_some() }
-
 fn State.retire(mut state: State, proxy: Option<Proxy>, opcode: u32, since: u32) {
     if proxy is .Some(p) { state.requests.push(.Retire { proxy: p, opcode, since }) }
 }
 
-fn State.unlock(mut state: State) {
-    state.retire(state.locked.take(), 0, 1)
-    if state.captured { state.capture(false) }
-}
-
 fn State.release_pointer(mut state: State) {
-    state.unlock()
-    state.retire(state.relative.take(), 0, 1)
     state.retire(state.shaper.take(), 0, 1)
     state.retire(state.pointer.take(), POINTER_RELEASE, 3)
     state.leave()
@@ -149,7 +126,7 @@ fn State.focus(mut state: State, focused: bool) {
         state.held.clear()
         state.taken.clear()
     }
-    state.events.input.push(.Window(.Focus(focused)))
+    state.events.input.push(.Focus(focused))
 }
 
 fn State.handle(mut state: State, event: Event) {
@@ -169,7 +146,7 @@ fn State.handle(mut state: State, event: Event) {
         .Rescaled(scale) => state.rescale(scale),
         .Called(callback) => state.events.callbacks.push(callback),
         .Clock(clock) => state.clock = .Some(clock),
-        .Presented { frame, shown } => state.events.feedback.push(Feedback.of(state.clock, frame, shown)),
+        .Presented { frame, shown } => state.events.feedback.push(timed(state.clock, frame, shown)),
         .Pinged { serial } => state.requests.push(.Pong { serial }),
         .Configured { serial } => {
             state.requests.push(.Acknowledge { serial })
@@ -178,13 +155,11 @@ fn State.handle(mut state: State, event: Event) {
         }
         .Shaped(shape) => state.asked = .Some(shape),
         .Framed(framed) => state.framing = framed,
-        .Closed => state.events.input.push(.Window(.Quit)),
+        .Closed => state.events.input.push(.Quit),
         .Capable { bits } => state.capable(bits),
         .Focused(focused) => { if state.keyboard.is_some() { state.focus(focused) } }
         .Typed { code, stroke, text } => { if state.keyboard.is_some() { state.key(code, stroke, text) } }
         .Keymap { .. } | .Modified(_) | .Paced { .. } | .Colored(_) => (),
-        .Turned { dx, dy } => { if state.captured { state.events.input.push(.Look { dx, dy }) } }
-        .Captured(captured) => { if state.locked.is_some() { state.capture(captured) } }
         .PointerEntered { .. } | .PointerLeft | .Moved { .. } | .Clicked { .. } | .Scrolled { .. } => {
             if state.pointer is .Some(pointer) { state.point(pointer, event) }
         }
@@ -221,43 +196,29 @@ fn State.capable(mut state: State, bits: u32) {
     if bits & HAS_KEYBOARD != 0 && state.keyboard.is_none() { state.requests.push(.TakeKeyboard) }
 }
 
-fn State.capture(mut state: State, captured: bool) {
-    state.captured = captured
-    if captured && state.pointer is .Some(pointer) {
-        state.requests.push(.HideCursor { pointer, serial: state.enter_serial })
-        state.grip = .Picture
-    }
-    if !captured { state.show_cursor() }
-}
-
 fn State.point(mut state: State, pointer: Proxy, event: Event) {
     match event {
         .PointerEntered { serial, x, y } => {
             state.enter_serial = serial
             state.last_pointer = .Some((x, y))
-            if state.captured { return state.requests.push(.HideCursor { pointer, serial }) }
             state.hover(x, y)
             state.show_cursor()
             state.follow()
         }
         .Moved { x, y } => {
-            if !state.can_lock_pointer() && state.last_pointer is .Some(last) {
-                state.events.input.push(.Look { dx: x - last.0, dy: y - last.1 })
-            }
             state.last_pointer = .Some((x, y))
             state.hover(x, y)
             state.follow()
         }
         .Clicked { serial, code, down } => {
             if if down { state.press(serial, code) } else { state.lift(code) } { return }
-            if button(code) is .Some(b) { state.events.input.push(.Button { button: b, down }) }
-            if code == LEFT_BUTTON && !state.captured {
-                state.pressing = down
-                state.show(if down { .Down } else { .Up })
-                state.follow()
-            }
+            let .Some(b) = button(code) else { return }
+            let bit = 1u32 << (code - LEFT_BUTTON)
+            if down { state.pressing |= bit } else { state.pressing &= ~bit }
+            state.show(if down { .Down(b) } else { .Up(b) })
+            state.follow()
         }
-        .Scrolled { distance } => { if state.grip == .Picture { state.events.input.push(.Window(.Wheel((distance / WHEEL_STEP).to_f32()))) } }
+        .Scrolled { distance } => { if state.grip == .Picture { state.events.input.push(.Wheel((distance / WHEEL_STEP).to_f32())) } }
         _ => state.leave(),
     }
 }
@@ -266,17 +227,17 @@ fn State.show(mut state: State, phase: aion.present.PointerPhase) {
     let .Some((x, y)) = state.last_pointer else { return }
     state.shown = !(phase is .Gone)
     let across = (x / state.size.0.to_f64(), (y - state.bar().to_f64()) / state.size.1.to_f64())
-    state.events.input.push(.Window(.Pointer { x: across.0, y: across.1, phase }))
+    state.events.input.push(.Pointer { x: across.0, y: across.1, phase })
 }
 
 fn State.follow(mut state: State) {
-    if !state.captured && (state.pressing || state.grip == .Picture) { state.show(.Move) } else if state.shown { state.show(.Gone) }
+    if state.pressing != 0 || state.grip == .Picture { state.show(.Move) } else if state.shown { state.show(.Gone) }
 }
 
-fn button(code: u32) -> Option<Button> {
+fn button(code: u32) -> Option<aion.present.PointerButton> {
     match code {
-        LEFT_BUTTON => .Some(.Left),
-        273 => .Some(.Right),
+        LEFT_BUTTON => .Some(.Primary),
+        273 => .Some(.Secondary),
         274 => .Some(.Middle),
         _ => .None,
     }
@@ -301,23 +262,22 @@ fn State.key(mut state: State, native: u32, stroke: Stroke, text: str) {
     let key = key_at(native)
     if down && !again && state.shortcut(key) is .Some(event) {
         state.taken.push(native)
-        return state.events.input.push(.Window(event))
+        return state.events.input.push(event)
     }
     if state.taken.view_of().any({ k => k == native }) {
         if !down { state.taken.retain({ k => k != native }) }
         return
     }
-    state.events.input.push(.Window(.Key { key, native, down, repeat: again, text: text.clone() }))
+    state.events.input.push(.Key { key, native, down, repeat: again, text: text.clone() })
 }
 
-fn Feedback.of(clock: Option<u32>, frame: u64, shown: Option<Shown>) -> Feedback {
+fn timed(clock: Option<u32>, frame: u64, shown: Option<Shown>) -> aion.present.Timing {
     let time = aion.present.Timing.new(frame, .Monotonic, .Compositor)
     let .Some(s) = shown else {
         time.discarded = true
-        return Feedback { time, sample_ns: .None }
+        return time
     }
-    let sample_ns: Option<u64> = if clock.is_some() { s.total() } else { .None }
-    if clock == .Some(MONOTONIC) { time.first_pixel_out_ns = sample_ns }
+    if clock == .Some(MONOTONIC) { time.first_pixel_out_ns = s.total() }
     if s.refresh != 0 { time.refresh_ns = .Some(s.refresh.to_u64()) }
     time.flags = aion.present.TimingFlags {
         vsync: s.flags & 1 != 0
@@ -325,7 +285,7 @@ fn Feedback.of(clock: Option<u32>, frame: u64, shown: Option<Shown>) -> Feedback
         hw_completion: s.flags & 4 != 0
         zero_copy: s.flags & 8 != 0
     }
-    Feedback { time, sample_ns }
+    time
 }
 
 fn Shown.total(shown: Shown) -> Option<u64> {
