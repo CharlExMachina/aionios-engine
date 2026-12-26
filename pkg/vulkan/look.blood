@@ -70,6 +70,7 @@ struct Leaflet {
 struct Brush {
     pass: u64
     lanes: Vec<u64>
+    rack: u64
     rows: Vec<Rows>
     art: Vec<Hanging>
     body: bool
@@ -116,6 +117,7 @@ linear struct Plate {
     image: Image
     levels: u32
     top: View
+    rungs: Vec<View>
     seen: bool
 }
 
@@ -153,7 +155,9 @@ linear struct Look {
     passes: Vec<aion.scene.Pass>
     single: Vec<aion.scene.Into>
     brushes: Vec<Brush>
+    presses: Vec<Press>
     mills: Vec<Mill>
+    climbed: Vec<bool>
     fits: aion.scene.Fits
     spares: Vec<Spare>
     awaited: Vec<Awaited>
@@ -173,7 +177,7 @@ linear struct Look {
     pool: Pool
     racks: Vec<aion.vk.DescriptorSet>
     bounds: Vec<Bound>
-    lists: Vec<(u64, List)>
+    lists: Tables
     troupe: Vec<Troupe>
     company: Vec<Company>
     shelves: Vec<Shelves>
@@ -197,11 +201,12 @@ linear struct Look {
 }
 
 fn Plate.empty() -> Plate {
-    Plate { size: (0, 0), image: Image.empty(), levels: 1, top: View { raw: aion.vk.ImageView {} }, seen: false }
+    Plate { size: (0, 0), image: Image.empty(), levels: 1, top: View { raw: aion.vk.ImageView {} }, rungs: Vec.new_linear(), seen: false }
 }
 
 fn Plate.release(move plate: Plate, gpu: Gpu) needs { Live } {
-    let Plate { image, top, .. } = plate
+    let Plate { image, top, rungs, .. } = plate
+    rungs.drain_with() { move rung => rung.release(gpu) }
     top.release(gpu)
     image.release(gpu)
 }
@@ -228,6 +233,15 @@ fn Plate.fit(
 
 fn Plate.held(plate: Plate) -> (aion.vk.Image, aion.vk.ImageView, aion.vk.Extent2D) {
     (plate.image.raw, if plate.levels > 1 { plate.top.raw } else { plate.image.view }, span(plate.size))
+}
+
+fn Plate.climb(mut plate: Plate, gpu: Gpu, format: aion.vk.Format) needs { Live } fails { aion.vk.Refused } {
+    for level in 1..plate.levels { plate.rungs.push_linear(View { raw: gpu.view(plate.image.raw, format, one(level))? }) }
+}
+
+fn Plate.rung(plate: Plate, level: u32) -> aion.vk.ImageView {
+    let at = std.num.min(level, plate.levels - 1).to_u64()
+    if at == 0 { plate.held().1 } else { plate.rungs.view_linear()[at - 1].raw }
 }
 
 fn Plate.leaf(plate: Plate) -> Leaf { Leaf { held: plate.held(), whole: plate.image.view, lodges: plate.image.lodges(), seen: plate.seen } }
@@ -396,7 +410,10 @@ fn within(what: str, wanted: u64, most: u64) fails { Error } {
     if wanted > most { fail Error.Asset("The look takes $wanted $what, and Vulkan promises $most on every graphics card") }
 }
 
-fn fits(look: aion.scene.Look, slots: Vec<u64>, bounds: Vec<Bound>) fails { Error } {
+fn fits(look: aion.scene.Look, slots: Vec<u64>, bounds: Vec<Bound>, lists: Vec<u64>) fails { Error } {
+    for bound in bounds {
+        if lists.contains(bound.slot) { fail Error.Asset("Slot ${bound.slot} of the look holds a block for one paint and a list for another, give each a slot of its own") }
+    }
     within("pictures at once", slots.len(), ART)?
     within("blocks at once", bounds.len(), BLOCKS)?
     for bound in bounds { within("bytes in one block", bound.bytes, BLOCK_BYTES)? }
@@ -425,6 +442,7 @@ fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint, samples: u32, tints
         inputs
         attributes
         constants: []
+        uses: paint.general()
         topology: aion.vk.PrimitiveTopology.TRIANGLE_LIST
         depth: if !pass.depth { .Absent } else if paint.fill == .Within { .Kept(aion.vk.CompareOp.EQUAL) } else if paint.fill.is_glass() { .Kept(nearer) } else if paint.fill == .Wipe { .Tested(aion.vk.CompareOp.ALWAYS) } else if paint.depth { .Tested(nearer) } else { .Attached }
         blend: if paint.fill.is_glass() { if tints { .Glass } else { .Grey } } else if paint.fill == .Stain { .Stain } else if paint.blend { .Premultiplied } else { .Off }
@@ -432,6 +450,7 @@ fn Raster.of(look: aion.scene.Look, paint: aion.scene.Paint, samples: u32, tints
         format: match pass.into { .Screen => COLOR_FORMAT, .Overlay => PRINT.format, .Picture(i) => native(look.pictures[i.to_u64()].format) }
         cull: if paint.fill == .Far { .Front } else if paint.fill == .Near { .Back } else if !paint.cull_back { .Neither } else if paint.body.is_some() { .Asked } else { .Back }
         covers: paint.fill == .Cut
+        mask: paint.fill == .Mask
         clamps: pass.clamps
     }
 }
@@ -489,12 +508,13 @@ fn Look.new(
     for i in 0..look.paints.len() { suits.push(Suit.of(look, i)?) }
     let slots = slots(look)
     let bounds = bounds(look, suits)
-    fits(look, slots, bounds)?
+    let lists = Tables.new(look)
+    let listed = lists.slots()
+    fits(look, slots, bounds, listed)?
     let walls = gpu.set_layout(bindings(slots, aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, aion.vk.ShaderStageFlags.FRAGMENT))?
     errdefer walls.release(gpu)
-    let lists = lists(look)
     let numbered = bindings([b.slot for b in bounds], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, BOTH_STAGES)
-    numbered.append_copy(bindings([slot for (slot, _) in lists], aion.vk.DescriptorType.STORAGE_BUFFER, aion.vk.ShaderStageFlags.VERTEX))
+    numbered.append_copy(bindings(listed, aion.vk.DescriptorType.STORAGE_BUFFER, aion.vk.ShaderStageFlags.VERTEX))
     let tables = gpu.set_layout(numbered)?
     errdefer tables.release(gpu)
     let layout = gpu.layout([walls.raw, tables.raw], aion.vk.PushConstantRange {})?
@@ -503,7 +523,7 @@ fn Look.new(
     skins.wear(meshes)
     let sets: u32 = 0
     for paint in look.paints { sets += (skins.walls(paint) * look.sides(paint)).to_u32() }
-    let racks: u32 = if lists.any({ each => each.1 == .Shelf }) { aion.scene.SHELVES.to_u32() } else { 1 }
+    let racks = (lists.racks() * lists.each.len()).to_u32()
     let sizes: Vec<aion.vk.DescriptorPoolSize> = [
         aion.vk.DescriptorPoolSize {
             r#type: aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
@@ -514,8 +534,8 @@ fn Look.new(
             descriptor_count: std.num.max(bounds.len().to_u32() * racks, 1)
         },
     ]
-    if !lists.is_empty() {
-        sizes.push(aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.STORAGE_BUFFER, descriptor_count: lists.len().to_u32() * racks })
+    if !listed.is_empty() {
+        sizes.push(aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.STORAGE_BUFFER, descriptor_count: listed.len().to_u32() * racks })
     }
     let pool = gpu.pool(sets + racks, sizes)?
     errdefer pool.release(gpu)
@@ -564,6 +584,7 @@ fn Look.new(
         brushes.push(Brush {
             pass: paint.pass.to_u64()
             lanes: [lane.stream.to_u64() for lane in paint.lanes]
+            rack: lists.of[i] * lists.racks()
             rows
             art
             body: paint.body.is_some()
@@ -575,9 +596,18 @@ fn Look.new(
         })
     }
     for _ in 0..fits.seats() { pipelines.push_linear(layout.blank()) }
+    let presses: Vec<Press> = Vec.new_linear()
+    errdefer presses.drain_with() { move press => press.release(gpu) }
     let mills: Vec<Mill> = Vec.new_linear()
     errdefer mills.drain_with() { move mill => mill.release(gpu) }
-    if aion.scene.Kernels.are_kept() { for kernel in look.kernels { mills.push_linear(gpu.mill(look, kernel, mut glasses, mut stamps)?) } }
+    if aion.scene.Kernels.are_kept() {
+        for i in 0..look.kernels.len() {
+            let twin = look.twin(i)
+            let at = if twin == i { presses.len_linear() } else { mills.view_linear()[twin].press }
+            if twin == i { presses.push_linear(gpu.press(look.kernels[i], mut stamps)?) }
+            mills.push_linear(gpu.mill(look, look.kernels[i], mut glasses, presses.view_linear()[at], at)?)
+        }
+    }
     let sets: Vec<aion.vk.DescriptorSet> = []
     for _ in 0..racks { sets.push(pool.set(mut gpu, tables)?) }
     let live = gpu.place(laid.live, if look.kernels.is_empty() { aion.vk.BufferUsageFlags.VERTEX_BUFFER } else { aion.vk.BufferUsageFlags.VERTEX_BUFFER.with(aion.vk.BufferUsageFlags.STORAGE_BUFFER) })?
@@ -593,13 +623,13 @@ fn Look.new(
     }
     let troupe: Vec<Troupe> = Vec.new_linear()
     errdefer troupe.drain_with() { move each => each.release(gpu) }
-    if lists.any({ each => each.1 == .Bones }) { troupe.push_linear(gpu.troupe()?) }
+    if lists.holds(.Bones) { troupe.push_linear(gpu.troupe()?) }
     let company: Vec<Company> = Vec.new_linear()
     errdefer company.drain_with() { move each => each.release(gpu) }
-    if lists.any({ each => each.1 == .Actors }) { company.push_linear(gpu.company()?) }
+    if lists.holds(.Actors) { company.push_linear(gpu.company()?) }
     let shelves: Vec<Shelves> = Vec.new_linear()
     errdefer shelves.drain_with() { move each => each.release(gpu) }
-    if lists.any({ each => each.1 == .Actors || each.1 == .Shelf }) { shelves.push_linear(gpu.shelves()?) }
+    if lists.holds(.Actors) || lists.holds(.Shelf) { shelves.push_linear(gpu.shelves()?) }
     let ink = gpu.stream(PAGE, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
     errdefer ink.release(gpu)
     let once = gpu.commands()?
@@ -624,6 +654,8 @@ fn Look.new(
         single: [pass.into for pass in look.passes if if pass.smooth { samples == 1 } else { pass.depth }]
         brushes
         mills
+        presses
+        climbed: [look.climbs(i.to_u32()) for i in 0..look.pictures.len()]
         fits
         spares
         awaited: Vec.new_linear()
@@ -682,7 +714,7 @@ fn Look.start(mut look: Look, made: [aion.vk.Pipeline]) needs { aion.scene.Kerne
 }
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
-    let Look { growing, live, ink, troupe, company, awaited, shelves, mills, pipelines, front, layout, walls, tables, pool, glasses, pictures, others, once, depths, overlay, .. } = look
+    let Look { growing, live, ink, troupe, company, awaited, shelves, presses, mills, pipelines, front, layout, walls, tables, pool, glasses, pictures, others, once, depths, overlay, .. } = look
     awaited.drain_with() { move each => each.release(gpu) }
     growing.drain_with() { move room => room.release(gpu) }
     live.release(gpu)
@@ -691,6 +723,7 @@ fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
     company.drain_with() { move each => each.release(gpu) }
     shelves.drain_with() { move each => each.release(gpu) }
     mills.drain_with() { move mill => mill.release(gpu) }
+    presses.drain_with() { move press => press.release(gpu) }
     pipelines.drain_with() { move pipeline => pipeline.release(gpu) }
     front.drain_with() { move each => each.release(gpu) }
     layout.release(gpu)
@@ -719,8 +752,9 @@ fn Look.table(look: Look, mut gpu: Gpu, numbers: Mapped) needs { Live } {
 }
 
 fn Look.enlist(look: Look, mut gpu: Gpu, store: Store) needs { Live } {
+    let racks = look.lists.racks()
     for i in 0..look.racks.len() {
-        for (slot, kind) in look.lists {
+        for (slot, kind) in look.lists.each[i / racks] {
             match kind {
                 .Bones => gpu.bind_list(look.racks[i], slot, look.troupe.view_linear()[0].bones.raw, 0)
                 .Actors => gpu.bind_list(look.racks[i], slot, look.company.view_linear()[0].actors.raw, 0)
@@ -728,7 +762,7 @@ fn Look.enlist(look: Look, mut gpu: Gpu, store: Store) needs { Live } {
                 .Clips => gpu.bind_list(look.racks[i], slot, store.buffer.raw, look.laid.clips)
                 .Shelf => {
                     let shelves = look.shelves.view_linear()[0].each.view_linear()
-                    if i < shelves.len { gpu.bind_list(look.racks[i], slot, shelves[i].places.raw, 0) }
+                    if i % racks < shelves.len { gpu.bind_list(look.racks[i], slot, shelves[i % racks].places.raw, 0) }
                 }
             }
         }
@@ -746,8 +780,8 @@ fn Gpu.picture(mut gpu: Gpu, format: aion.vk.Format, single: bool) -> Make needs
     make
 }
 
-fn shrinking(make: Make, size: (u32, u32), smaller: u32) -> Make {
-    Make { usage: HALVED, levels: std.num.min(smaller + 1, aion.scene.texture.levels(size)), ..make }
+fn shrinking(make: Make, size: (u32, u32), smaller: u32, climbed: bool) -> Make {
+    Make { usage: if climbed { make.usage } else { HALVED }, levels: std.num.min(smaller + 1, aion.scene.texture.levels(size)), ..make }
 }
 
 fn Look.pose(mut look: Look, mut gpu: Gpu, store: Store, frame: aion.scene.Frame) -> bool needs { Live } fails { aion.vk.Refused, Error } {
@@ -874,10 +908,11 @@ fn Look.stretch(mut look: Look, mut gpu: Gpu, picture: u32, used: bool, screen: 
     if size == held { return }
     look.hung = false
     let (make, turn) = (look.canvas(picture, gpu.picture(native(plan.format), look.single.contains(.Picture(picture)))), look.turn(.Picture(picture)))
-    look.pictures[at].fit(gpu, size, if plan.smaller > 0 { shrinking(make, size, plan.smaller) } else { make }, mut look.rooms, turn)?
+    look.pictures[at].fit(gpu, size, if plan.smaller > 0 { shrinking(make, size, plan.smaller, look.climbed[at]) } else { make }, mut look.rooms, turn)?
     if plan.past { look.others[at].fit(gpu, size, make, mut look.rooms, turn)? }
+    if look.is_stepped(picture) { look.pictures[at].climb(gpu, make.format)? }
     let plate = look.pictures.view_linear()[at]
-    if plate.levels > 1 { let _ = gpu.record_once(look.halvings[at])?.shrink(plate.image.raw, span(size), plate.levels, look.shows(picture)).finish()? }
+    if plate.levels > 1 && !look.climbed[at] { let _ = gpu.record_once(look.halvings[at])?.shrink(plate.image.raw, span(size), plate.levels, look.shows(picture)).finish()? }
 }
 
 fn Look.hang(mut look: Look, mut gpu: Gpu, images: Vec<Image>) needs { Live } {
@@ -908,6 +943,11 @@ fn Look.shown(look: Look, images: Vec<Image>, piece: Hanging, wall: u64, late: b
     }
 }
 
+fn Look.rung(look: Look, picture: u32, level: u32, late: bool) -> aion.vk.ImageView {
+    let at = picture.to_u64()
+    if look.is_other(picture, late) { look.others.view_linear()[at].rung(level) } else { look.pictures.view_linear()[at].rung(level) }
+}
+
 fn Look.is_other(look: Look, picture: u32, late: bool) -> bool { late && look.plans[picture.to_u64()].past }
 
 fn Look.leaf(look: Look, picture: u32, late: bool) -> Leaf {
@@ -929,12 +969,16 @@ fn Look.repeats(look: Look) -> bool {
 }
 
 fn Look.empty(mut look: Look, mut gpu: Gpu, move work: Recording, picture: u32, late: bool) -> Recording needs { Live } {
-    let (image, view, extent) = look.leaf(picture, late).held
-    gpu.stack.clear()
-    work.barrier(image, face(COLOR_FORMAT), FRESH, COLOR)
-    let nothing = aion.vk.RenderingAttachmentInfo.place([wiped(view, [0.0; 4])], mut gpu.stack)
-    work = work.begin(look.layout, below(extent, 0), nothing, aion.vk.RenderingAttachmentInfo.Ref {}).end()
-    work.barrier(image, face(COLOR_FORMAT), COLOR, look.shows(picture))
+    let (image, _, extent) = look.leaf(picture, late).held
+    let levels = if look.climbed[picture.to_u64()] { look.pictures.view_linear()[picture.to_u64()].levels } else { 1 }
+    let all = mips(aion.vk.ImageAspectFlags.COLOR, 0, levels)
+    work.barrier(image, all, FRESH, COLOR)
+    for level in 0..levels {
+        gpu.stack.clear()
+        let nothing = aion.vk.RenderingAttachmentInfo.place([wiped(look.rung(picture, level, late), [0.0; 4])], mut gpu.stack)
+        work = work.begin(look.layout, below(shrunk(extent, level), 0), nothing, aion.vk.RenderingAttachmentInfo.Ref {}).end()
+    }
+    work.barrier(image, all, COLOR, look.shows(picture))
     look.see(picture, late)
     work
 }
@@ -1110,7 +1154,7 @@ fn Look.draw(
         if pass.into is .Picture(k) {
             look.see(k, look.late)
             let levels = look.pictures.view_linear()[k.to_u64()].levels
-            if levels > 1 {
+            if levels > 1 && !look.climbed[k.to_u64()] {
                 work.replay(look.halvings[k.to_u64()])
                 continue
             }
@@ -1260,7 +1304,7 @@ fn Look.paint(
         let .Some(at) = rows.bound else { continue }
         on.place(at, look.berths[frame.blocks[draw.blocks.start + k].to_u64()].at.to_u32())
     }
-    if look.bounds.len() > 0 { on.numbers(look.racks[if draw.part is .Kept { shelf: rack, .. } { rack.to_u64() } else { 0 }], look.bounds.len()) }
+    if look.bounds.len() > 0 { on.numbers(look.racks[brush.rack + (if draw.part is .Kept { shelf: rack, .. } { rack.to_u64() } else { 0 })], look.bounds.len()) }
     match draw.part {
         .Loose { count, .. } => on.draw(count, 1, 0),
         .Net { net, first, count } => {
