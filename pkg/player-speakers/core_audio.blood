@@ -19,10 +19,15 @@ const WORN: [u32; 3] = [0x6864_7068, 0x0302, 0x0402]
 const STANDS: [u32; 9] = [0x7370_6b72, 0x6864_6d69, 0x6470_7274, 0x6c66_6573, 0x7273_706b, 0x0301, 0x0304, 0x0305, 0x0306]
 const NAMED: [[u32; 2]; 11] = [[1, 1], [2, 2], [3, 3], [5, 10], [6, 11], [33, 33], [34, 34], [13, 13], [15, 15], [52, 16], [54, 18]]
 
-linear struct Output { unit: u64 }
+linear struct Output {
+    unit: u64
+    running: bool = false
+    initialized: bool = false
+    missing: Vec<u32> = []
+}
 
 fn heard(status: i32, act: str) fails { aion.player.audio.Refused } {
-    if status != 0 { fail aion.player.audio.Refused { reason: "open 48 kHz output: $act returned status $status" } }
+    if status != 0 { fail aion.player.audio.Refused { reason: "Core Audio: $act returned status $status" } }
 }
 
 fn Output.open() -> Output needs { CoreAudio } fails { aion.player.audio.Refused } {
@@ -35,7 +40,7 @@ fn Output.open() -> Output needs { CoreAudio } fails { aion.player.audio.Refused
     Output { unit }
 }
 
-fn Output.begin(o: Output, deck: u64, sides: u64) needs { CoreAudio, Seats } fails { aion.player.audio.Refused } {
+fn Output.begin(mut o: Output, deck: u64, sides: u64) needs { CoreAudio, Seats, std.sys.Stdio } fails { aion.player.audio.Refused } {
     let across = 4 * sides.to_u32()
     let format = Format { rate: aion.player.audio.RATE.to_f64(), packet_bytes: across, frame_bytes: across, channels: sides.to_u32() }
     let bytes = std.mem.size_of<Format>().to_u32()
@@ -43,27 +48,42 @@ fn Output.begin(o: Output, deck: u64, sides: u64) needs { CoreAudio, Seats } fai
     let callback = Callback { render: Seats.work(), deck }
     let size = std.mem.size_of<Callback>().to_u32()
     heard(CoreAudio.set_callback(o.unit, RENDER_CALLBACK, INPUT, 0, callback, size), "setting the render callback")?
-    let _ = CoreAudio.set_frames(o.unit, FRAMES, 0, 0, Frames { count: aion.audio.BLOCK.to_u32() }, 4)
+    heard(CoreAudio.set_frames(o.unit, FRAMES, 0, 0, Frames { count: aion.audio.BLOCK.to_u32() }, 4), "setting the buffer size") catch {
+        problem => std.sys.Stdio.eprintln("${problem.reason}. Using the device buffer size.")
+    }
     heard(CoreAudio.initialize(o.unit), "AudioUnitInitialize")?
+    o.initialized = true
     heard(CoreAudio.start(o.unit), "AudioOutputUnitStart")?
+    o.running = true
 }
 
-fn Output.halt(o: Output) needs { CoreAudio } {
-    let _ = CoreAudio.stop(o.unit)
-    let _ = CoreAudio.uninitialize(o.unit)
+fn Output.halt(mut o: Output) needs { CoreAudio, std.sys.Stdio } {
+    if std.mem.replace(mut o.running, false) {
+        heard(CoreAudio.stop(o.unit), "AudioOutputUnitStop") catch { problem => std.sys.Stdio.eprintln(problem.reason) }
+    }
+    if std.mem.replace(mut o.initialized, false) {
+        heard(CoreAudio.uninitialize(o.unit), "AudioUnitUninitialize") catch { problem => std.sys.Stdio.eprintln(problem.reason) }
+    }
 }
 
-fn Output.frames(o: Output, property: u32) -> u64 needs { CoreAudio } {
+fn Output.frames(mut o: Output, property: u32) -> u64 needs { CoreAudio, std.sys.Stdio } {
     let (value, bytes) = (0u32, 4u32)
-    let _ = CoreAudio.get_frames(o.unit, property, 0, 0, mut value, mut bytes)
+    let status = CoreAudio.get_frames(o.unit, property, 0, 0, mut value, mut bytes)
+    if status != 0 {
+        if !o.missing.contains(property) {
+            o.missing.push(property)
+            std.sys.Stdio.eprintln("Core Audio property $property unavailable. AudioUnitGetProperty returned $status.")
+        }
+        return 0
+    }
     value.to_u64()
 }
 
-fn Output.delay(o: Output) -> u64 needs { CoreAudio } { o.frames(FRAMES) + o.frames(LATENCY) + o.frames(SAFETY) }
+fn Output.delay(mut o: Output) -> u64 needs { CoreAudio, std.sys.Stdio } { o.frames(FRAMES) + o.frames(LATENCY) + o.frames(SAFETY) }
 
-fn asked(object: u32, what: u32, scope: u32) -> u32 needs { CoreAudio } {
+fn asked(object: u32, what: u32, scope: u32) -> u32 needs { CoreAudio } fails { aion.player.audio.Refused } {
     let (answer, bytes) = (0u32, 4u32)
-    let _ = CoreAudio.ask(object, About { what, scope }, 0, 0, mut bytes, mut answer)
+    heard(CoreAudio.ask(object, About { what, scope }, 0, 0, mut bytes, mut answer), "AudioObjectGetPropertyData for $what")?
     answer
 }
 
@@ -83,17 +103,27 @@ fn described(labels: [u32], worn: Option<bool>) -> aion.audio.Device {
     aion.audio.Device { reaches: if count == 11 { .Surround714 } else if count >= 7 { .Surround71 } else { .Surround51 }, channels: labels.len, map, worn }
 }
 
-fn Output.device(o: Output) -> aion.audio.Device needs { CoreAudio } {
+fn Output.device(o: Output, current: u64) -> aion.audio.Device needs { CoreAudio, std.sys.Stdio } {
+    if current == 0 { return aion.audio.Device {} }
     let words: [u32; 83] = [0; 83]
     let bytes = std.mem.size_of<[u32; 83]>().to_u32()
-    let _ = CoreAudio.get_words(o.unit, PLACES, OUTPUT_SIDE, 0, mut words, mut bytes)
+    heard(CoreAudio.get_words(o.unit, PLACES, OUTPUT_SIDE, 0, mut words, mut bytes), "reading the channel layout") catch { problem => {
+        std.sys.Stdio.eprintln("${problem.reason}. Using stereo.")
+        return aion.audio.Device {}
+    } }
     let labels = [words[HEAD_WORDS + PLACE_WORDS * i] for i in 0..std.num.min(words[2].to_u64(), LOUDSPEAKERS)]
-    let stream = asked(o.frames(CURRENT).to_u32(), STREAMS, OUTWARD)
-    described(labels, worn(asked(stream, TERMINAL, GLOBAL)))
+    let headphones = try {
+        let stream = asked(current.to_u32(), STREAMS, OUTWARD)?
+        worn(asked(stream, TERMINAL, GLOBAL)?)
+    } catch { problem => {
+        std.sys.Stdio.eprintln("${problem.reason}. Headphone detection unavailable.")
+        .None
+    } }
+    described(labels, headphones)
 }
 
-fn Output.close(move o: Output) needs { CoreAudio } {
+fn Output.close(move o: Output) needs { CoreAudio, std.sys.Stdio } {
     o.halt()
-    let Output { unit } = o
-    let _ = CoreAudio.dispose(unit)
+    let Output { unit, .. } = o
+    heard(CoreAudio.dispose(unit), "AudioComponentInstanceDispose") catch { problem => std.sys.Stdio.eprintln(problem.reason) }
 }
