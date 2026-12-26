@@ -74,7 +74,8 @@ pub struct Room {
     pub air: Air
     pub lamps: Lamps
     @shade.Kit(only: "SHARED") pub shapes_or_matters: Shapes
-    @shade.Kit(only: "STYLED") pub dress: aion.world.dress.Dress
+    @shade.Kit(only: "PROFILED") pub profiles: [simd<u32, 4>; 4096]
+    pub dress: aion.world.dress.Dress
     @shade.Kit(only: "PICTURED") pub surface: shade.Texture
     @shade.Kit(only: "EMBOSSED") pub bumps: shade.Texture
     @shade.Kit(only: "RADIANT") pub own_light: shade.Texture
@@ -165,6 +166,8 @@ pub const BULB_STAINS: u32 = 4
 pub const BAND: u32 = 1024
 pub const MARGIN: u32 = 2
 pub const GLAZED: u32 = 15
+pub const PROFILED: bool = false
+pub const MEASURED: u32 = 1 << 23
 pub const AIMED: u32 = 1 << 22
 pub const ONE_SIDED: u32 = 1 << 30
 
@@ -1246,13 +1249,66 @@ pub fn share_of(own: simd<u32, 4>, ahead: f32) -> f32 {
     share * (if (own.lane(1) & ONE_SIDED) != 0 { 1.0 } else { share })
 }
 
-pub fn shine_of(own: simd<u32, 4>, off: simd<f32, 4>) -> simd<f32, 4> {
+pub fn measured(own: simd<u32, 4>) -> bool { (shade.from_bits(own).lane(3).to_u32() & MEASURED) != 0 }
+
+fn sample_of(row: simd<u32, 4>, i: u32) -> f32 {
+    let word = if i < 8 { if i < 4 { row.lane(0) } else { row.lane(1) } } else { if i < 12 { row.lane(2) } else { row.lane(3) } }
+    let root = ((word >> ((i & 3) * 8)) & 255).to_f32() / 255.0
+    root * root
+}
+
+fn between(row: simd<u32, 4>, i: u32, t: f32) -> f32 { shade.mix1(sample_of(row, i), sample_of(row, i + 1), t) }
+
+fn azimuth(axis: simd<f32, 4>, way: simd<f32, 4>) -> f32 {
+    let pole = if axis.lane(0).abs() < 0.9 { shade.vec3(1.0, 0.0, 0.0) } else { shade.vec3(0.0, 0.0, 1.0) }
+    let side = shade.cross(axis, pole)
+    let x = shade.dot(way, shade.cross(side, axis))
+    let y = shade.dot(way, side)
+    let t = x.abs().min(y.abs()) / x.abs().max(y.abs()).max(0.000001)
+    let angle = t * (0.125 + (1.0 - t) * (0.038946 + 0.010552 * t))
+    if y.abs() > x.abs() { angle = 0.25 - angle }
+    if x < 0.0 { angle = 0.5 - angle }
+    if y < 0.0 { angle = 1.0 - angle }
+    angle
+}
+
+pub fn profile(profiles: [simd<u32, 4>; 4096], own: simd<u32, 4>, axis: simd<f32, 4>, way: simd<f32, 4>) -> f32 {
+    let ahead = shade.dot(axis, way)
+    let full = (shade.from_bits(own).lane(3).to_u32() & (1 << 21)) != 0
+    if ahead < 0.0 && !full { return 0.0 }
+    let chord = (1.0 - ahead.abs()).max(0.0).sqrt()
+    let first = ((own.lane(2) >> 24) | (own.lane(0) & 256)) * 8
+    if (own.lane(1) >> 31) == 0 {
+        if full { chord = if ahead < 0.0 { 1.0 - chord * 0.5 } else { chord * 0.5 } }
+        let x = chord.sqrt() * 120.0
+        let band = (x / 15.0).min(7.0).to_u32()
+        let i = x.min(119.0).to_u32()
+        return between(profiles[first + band], i - band * 15, x - i.to_f32())
+    }
+    let turn = azimuth(axis, way) - (own.lane(0) & 255).to_f32() / 256.0
+    let a = ahead.abs()
+    let polar = chord * (0.999957 + a * (-0.13574 + a * (0.047276 - a * 0.011922)))
+    let x = if full { (if ahead < 0.0 { 2.0 - polar } else { polar }) * 18.0 } else { polar * 36.0 }
+    let circle = turn - turn.floor()
+    let y = if (own.lane(1) & (1 << 30)) != 0 { (1.0 - (2.0 * circle - 1.0).abs()) * 24.0 } else { circle * 24.0 }
+    let i = x.min(35.0).to_u32()
+    let j = y.min(23.0).to_u32()
+    let across = i / 3
+    let down = j / 3
+    let row = profiles[first + down * 12 + across]
+    let at = (j - down * 3) * 4 + (i - across * 3)
+    let t = x - i.to_f32()
+    shade.mix1(between(row, at, t), between(row, at + 4, t), y - j.to_f32())
+}
+
+pub fn shine_of(room: Room, own: simd<u32, 4>, off: simd<f32, 4>) -> simd<f32, 4> {
     if !is_aimed(own) { return color_of(own) }
+    if PROFILED { if measured(own) { return color_of(own) * profile(room.profiles, own, way_of(own.lane(2)), -shade.normalize(off)) } }
     color_of(own) * share_of(own, -shade.dot(off, way_of(own.lane(2))) / shade.dot(off, off).sqrt())
 }
 
 fn lamp_adds(p: Skin, s: Surface, off: simd<f32, 4>, share: f32, lamp: u32, all: simd<f32, 4>, room: Room) -> simd<f32, 4> {
-    let shine = shine_of(room.lamps.each[lamp + 1], off)
+    let shine = shine_of(room, room.lamps.each[lamp + 1], off)
     if shade.uses(aion.world.Feature.Aims.bit()) && highest(shine) <= 0.0 { return all }
     let code = shade.from_bits(room.lamps.each[lamp + 1]).lane(3).to_u32()
     let fall = 1.0 - share * share
@@ -1414,7 +1470,7 @@ pub fn shown(p: Skin, light: simd<f32, 4>, sky: simd<f32, 4>, room: Room) -> Sho
 }
 
 fn glare(p: Skin, room: Room) -> simd<f32, 4> {
-    if STYLED { if shade.uses(aion.world.Feature.Beams.bit()) { return aion.world.dress.glare(p.position, -shade.xyz(p.view), p.distance, room.air, room.lamps, room.dress) } }
+    if STYLED { if shade.uses(aion.world.Feature.Beams.bit()) { return aion.world.dress.glare(p.position, -shade.xyz(p.view), p.distance, room.air, room, room.dress) } }
     shade.splat3(0.0)
 }
 
@@ -1481,16 +1537,23 @@ pub fn sky_fragment(position: simd<f32, 4>, background: Background) -> simd<f32,
     let d = shade.normalize(ray(position, background.air))
     if PHOTOGRAPHED {
         if background.air.aureole.lane(3) < 0.0 {
-            let sky = photographed(background.air, d, 0.0, background.coarser, background.sharp)
-            let disc = shade.smoothstep(0.999987, 0.9999915, shade.dot(d, shade.xyz(background.air.sun)))
-            return shade.with_w((sky + shade.xyz(background.air.sunlight) * (46512.0 * disc)) * background.air.eye.lane(3), 1.0)
+            return photo_sky(background.air, d, photographed(background.air, d, 0.0, background.coarser, background.sharp))
         }
     }
-    let disc = shade.smoothstep(0.99985, 0.9999, shade.dot(d, shade.xyz(background.air.sun)))
-    let far = background.air.eye.lane(1).max(0.0) / (-d.lane(1)).max(0.0001)
-    let ground = shade.xyz(misted(shade.xyz(background.air.ground), shade.splat3(0.0), -d, far, background.air))
-    let c = sky_over(ground, background.air, d, 0.0) + shade.xyz(background.air.sunlight) * (60.0 * disc)
-    shade.with_w(c * background.air.eye.lane(3), 1.0)
+    plain_sky(background.air, d)
+}
+
+pub fn photo_sky(air: Air, d: simd<f32, 4>, seen: simd<f32, 4>) -> simd<f32, 4> {
+    let disc = shade.smoothstep(0.999987, 0.9999915, shade.dot(d, shade.xyz(air.sun)))
+    shade.with_w((seen + shade.xyz(air.sunlight) * (46512.0 * disc)) * air.eye.lane(3), 1.0)
+}
+
+pub fn plain_sky(air: Air, d: simd<f32, 4>) -> simd<f32, 4> {
+    let disc = shade.smoothstep(0.99985, 0.9999, shade.dot(d, shade.xyz(air.sun)))
+    let far = air.eye.lane(1).max(0.0) / (-d.lane(1)).max(0.0001)
+    let ground = shade.xyz(misted(shade.xyz(air.ground), shade.splat3(0.0), -d, far, air))
+    let c = sky_over(ground, air, d, 0.0) + shade.xyz(air.sunlight) * (60.0 * disc)
+    shade.with_w(c * air.eye.lane(3), 1.0)
 }
 
 pub fn spark_fragment(v: Spread, picture: shade.Texture, nooks: shade.Texture, soft: shade.Sampler, air: Air) -> simd<f32, 4> {
@@ -2249,4 +2312,15 @@ fn shaded(at: simd<f32, 4>, standing_near: shade.Relief, standing_mid: shade.Rel
     if last > 1.0 { return 1.0 - standing_far.lit(nearer, uv, deep) }
     if last > 0.0 { return 1.0 - standing_mid.lit(nearer, uv, deep) }
     1.0 - standing_near.lit(nearer, uv, deep)
+}
+
+pub const CORE: u64 = 3
+
+@repr(C) @derive(Copy)
+pub struct Core { pub face: simd<f32, 4> }
+
+pub fn outside_fragment(position: simd<f32, 4>, core: Core) {
+    let across = (shade.xy(position) - shade.xy(core.face)) * core.face.lane(2)
+    let radius = core.face.lane(3) * position.lane(3)
+    if 1.0 + shade.dot2(across, across) < radius * radius { shade.discard() }
 }
