@@ -45,6 +45,7 @@ pub const BIGGEST: u32 = 5
 
 pub const NEAR_WORDS: u32 = 15
 pub const MATES: u32 = 12
+pub const BEHIND_MATE: u32 = 13
 priv const SECOND_NAME: u32 = 8
 pub const TRIES: u32 = 7
 
@@ -73,6 +74,7 @@ priv const LIT: u32 = 1
 priv const BARE: u32 = 2
 priv const NEARLY: f32 = 0.25
 priv const CLOSE: f32 = 0.03
+priv const FAINT: f32 = 0.001
 priv const PLANES: f32 = 16383.0
 pub const ASTRAY: f32 = 27.0
 priv const CREASE: f32 = 0.8
@@ -84,11 +86,14 @@ priv const THIN: f32 = 0.002
 priv const MISSED: f32 = 1.0e30
 priv const FAR_OFF: f32 = 20.0
 priv const NEARER: f32 = 0.1
+priv const DOUBT: f32 = 1.5
+priv const DOUBTED: u32 = 0x40000000
 priv const EVENLY: u32 = 0x64020100
 priv const UP: simd<f32, 4> = shade.vec4(0.0, 1.0, 0.0, 0.0)
 pub const HOLDS: u32 = 0x400
 pub const MOST_TOUCHED: u32 = 128
 priv const SWAY: f32 = 4.0
+priv const AFTERWARDS: f32 = 24.0
 priv const TURNS: u32 = 0xfffff
 priv const SINCE: u32 = 12
 
@@ -259,19 +264,21 @@ pub fn touch_kernel(thread: simd<u32, 4>, air: aion.world.light.Air, touched: To
     let slot = slot_of(thread)
     let age = ages[slot]
     if names[slot] > GONE && state(age) >= DONE {
-        let kind = rows[slot].lane(1) >> 16
-        let at = stands(corner_of(rows[slot]) + shade.splat3(0.5), kind, air)
-        let is_near = false
-        let i = 0u32
-        while (i < MOST_TOUCHED && i < touched.count.lane(0) && !is_near) {
-            let far = touched.each[i].lane(3) * SWAY + width(kind, air)
-            let off = at - shade.xyz(touched.each[i])
-            is_near = shade.dot(off, off) < far * far
-            i += 1
+        let row = rows[slot]
+        let kind = if slot < SLOTS { row.lane(3) & 0xffff } else { row.lane(1) >> 16 }
+        let at = if slot < SLOTS { shade.xyz(shade.from_bits(row)) } else { stands(corner_of(row) + shade.splat3(0.5), kind, air) }
+        let ahead = if slot < SLOTS { front(row.lane(3) >> 16) } else { swung_back(shade.vec3(0.0, 0.0, if (kind & 1) == 0 { 1.0 } else { -1.0 }), (kind & 7) >> 1) }
+        let wanted = DONE
+        for i in 0u32..touched.count.lane(0) {
+            let ball = touched.each[i]
+            let size = ball.lane(3).abs()
+            let off = shade.xyz(ball) - at
+            let far = long(off) - width(kind, air)
+            if far < size * SWAY { wanted = WANTS_SHAPE } else if ball.lane(3) < 0.0 && wanted == DONE && state(age) == DONE && far < size * AFTERWARDS && ((kind & 7) == LOOSE || shade.dot(off, ahead) > -size) { wanted = WANTS_LIGHT }
         }
-        if is_near {
-            if slot < SLOTS { open[slot * OPEN_WORDS + 3] = 0 }
-            ages[slot] = (age & 0xfffffcff) | (if state(age) == DONE { HOLDS } else { 0 })
+        if wanted != DONE {
+            if slot < SLOTS && wanted == WANTS_SHAPE { open[slot * OPEN_WORDS + 3] = 0 }
+            ages[slot] = (age & 0xfffffcff) | wanted << 8 | (if state(age) == DONE { HOLDS } else { 0 })
         }
     }
 }
@@ -524,20 +531,55 @@ pub fn squeezed(c: simd<f32, 4>) -> u32 {
 
 fn spread(word: u32) -> simd<f32, 4> { shade.vec3((word & 511).to_f32(), (word >> 9 & 511).to_f32(), (word >> 18 & 511).to_f32()) * shade.from_bits(shade.uvec4(((word >> 27) + 95) << 23, 0, 0, 0)).lane(0) }
 
-fn given(slot: u32, i: u32, rows: [simd<u32, 4>], ages: [u32], near: [u32], glow: [u32], air: aion.world.light.Air) -> simd<f32, 4> {
-    let next = near[slot * NEAR_WORDS + i / 2] >> (i & 1) * 16 & 0xffff
-    let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
+fn counted(mask: u32) -> f32 {
+    let two = mask - (mask >> 1 & 0x5555)
+    let four = (two & 0x3333) + (two >> 2 & 0x3333)
+    let eight = four + (four >> 4) & 0x0f0f
+    ((eight & 15) + (eight >> 8)).to_f32()
+}
+
+@derive(Copy)
+struct Given { light: simd<f32, 4>, at: simd<f32, 4> }
+
+fn held(slot: u32, base: simd<f32, 4>, kind: u32, share: f32, rows: [simd<u32, 4>], glow: [u32], open: [u32], air: aion.world.light.Air) -> Given {
+    let p = swung(grid(shade.from_bits(rows[slot]), kind, air), (kind & 7) >> 1)
+    let own = open[slot * OPEN_WORDS + 1] >> 16
+    let grains = if own == 0 || (kind & 7) == LOOSE { ALL_GRAINS } else { own }
+    let count = counted(grains)
+    let u = p.lane(0)
+    let v = p.lane(1)
+    if (rows[slot].lane(3) & 7) == (kind & 7) {
+        u = u.floor() + 0.125 + 0.25 * (counted(grains & 0xaaaa) + 2.0 * counted(grains & 0xcccc)) / count
+        v = v.floor() + 0.125 + 0.25 * (counted(grains & 0xf0f0) + 2.0 * counted(grains & 0xff00)) / count
+    }
+    Given { light: shade.with_w(unpacked(glow[slot * 2], glow[slot * 2 + 1]), 1.0) * (share * count), at: shade.vec4(u - base.lane(0), v - base.lane(1), 0.0, 0.0) }
+}
+
+fn next_to(slot: u32, i: u32, near: [u32]) -> u32 {
+    let k = i + (if i < 3 { 6u32 } else if i < 5 { 8 } else { 10 })
+    if i == 8 { slot } else { near[slot * NEAR_WORDS + k / 2] >> (k & 1) * 16 & 0xffff }
+}
+
+fn given(slot: u32, next: u32, base: simd<f32, 4>, rows: [simd<u32, 4>], ages: [u32], glow: [u32], open: [u32], air: aion.world.light.Air) -> Given {
+    let none = Given { light: shade.vec4(0.0, 0.0, 0.0, 0.0), at: shade.vec4(0.0, 0.0, 0.0, 0.0) }
     if next == 0 { return none }
     if glow[next * 2 + 1] == 0 { return none }
     let row = rows[slot]
     let other = rows[next]
     let kind = row.lane(3) & 0xffff
+    if next == slot { return held(slot, base, kind, 1.0, rows, glow, open, air) }
+    if is_bare(ages[next], open[next * OPEN_WORDS + 3]) { return none }
     let normal = front(row.lane(3) >> 16)
     let off = (shade.xyz(shade.from_bits(other)) - shade.xyz(shade.from_bits(row))) / width(kind, air)
     if shade.dot(off, off) > ASTRAY { return none }
     let share = (ages[next] & 15).to_f32() / FULL.to_f32()
     if (kind & 7) != LOOSE { share *= shade.saturate1(1.5 - 3.0 * shade.dot(off, normal).abs()) * shade.saturate1((shade.dot(front(other.lane(3) >> 16), normal) - CREASE) * 8.0) }
-    shade.with_w(unpacked(glow[next * 2], glow[next * 2 + 1]), 1.0) * share
+    held(next, base, kind, share, rows, glow, open, air)
+}
+
+fn weighed(part: Given, node: u32) -> simd<f32, 4> {
+    let off = (shade.vec2((node % 3).to_f32(), (node / 3).to_f32()) * 0.5 - shade.vec2(part.at.lane(0), part.at.lane(1))).abs()
+    part.light * (shade.saturate1(1.0 - off.lane(0)).max(FAINT) * shade.saturate1(1.0 - off.lane(1)).max(FAINT))
 }
 
 fn plane(row: simd<u32, 4>, air: aion.world.light.Air) -> u32 {
@@ -545,8 +587,6 @@ fn plane(row: simd<u32, 4>, air: aion.world.light.Air) -> u32 {
     let high = shade.dot(at - floored(at), front(row.lane(3) >> 16))
     row.lane(3) >> 16 << 2 | ((high * 0.25 + 0.5) * PLANES + 0.5).to_u32() << 18
 }
-
-fn even_word(all: simd<f32, 4>) -> u32 { squeezed(shade.xyz(all) / all.lane(3)) }
 
 pub fn show_kernel(
     thread: simd<u32, 4>,
@@ -582,14 +622,29 @@ pub fn show_kernel(
         }
         told = if is_loose { shade.uvec4(name, words[0], words[1], words[2]) } else { shade.uvec4(name, if answers(age) { open[slot * OPEN_WORDS + 1] >> 16 } else { ALL_GRAINS }, words[0], (if !is_lit { 0 } else if is_bare(age, open[slot * OPEN_WORDS + 3]) { BARE } else { LIT }) | plane(rows[slot], air)) }
         if is_lit && is_due(slot, age, turn) {
-            let own = shade.with_w(unpacked(glow[slot * 2], glow[slot * 2 + 1]), 1.0)
-            for y in 0u32..2 {
-                let above = given(slot, if y == 0 { 7 } else { 16 }, rows, ages, near, glow, air)
-                for x in 0u32..2 {
-                    let beside = given(slot, 11 + x, rows, ages, near, glow, air)
-                    let across = given(slot, (if y == 0 { 6u32 } else { 15 }) + x * 2, rows, ages, near, glow, air)
-                    table.write(pane(slot, x, y), shade.uvec4(even_word(own), even_word(own + beside), even_word(own + above), even_word(own + beside + above + across)))
+            let kind = rows[slot].lane(3) & 0xffff
+            let base = floored(swung(grid(shade.from_bits(rows[slot]), kind, air), (kind & 7) >> 1))
+            let sums: [f32; 36] = [0.0; 36]
+            for i in 0u32..27 {
+                let first = next_to(slot, i % 9, near)
+                let next = if i < 9 { first } else if first == 0 || is_loose { 0 } else { near[first * NEAR_WORDS + BEHIND_MATE] >> (i / 9 - 1) * 16 & 0xffff }
+                let part = given(slot, next, base, rows, ages, glow, open, air)
+                if part.light.lane(3) > 0.0 {
+                    for node in 0u32..9 {
+                        let light = weighed(part, node)
+                        sums[node * 4] += light.lane(0)
+                        sums[node * 4 + 1] += light.lane(1)
+                        sums[node * 4 + 2] += light.lane(2)
+                        sums[node * 4 + 3] += light.lane(3)
+                    }
                 }
+            }
+            let nodes = [0u32; 9]
+            for node in 0u32..9 { nodes[node] = squeezed(shade.vec3(sums[node * 4], sums[node * 4 + 1], sums[node * 4 + 2]) / sums[node * 4 + 3]) }
+            for k in 0u32..4 {
+                let across = (k & 1) * 2
+                let down = (k >> 1) * 6
+                table.write(pane(slot, k & 1, k >> 1), shade.uvec4(nodes[4], nodes[3 + across], nodes[1 + down], nodes[across + down]))
             }
         }
     }
@@ -706,9 +761,9 @@ fn placed(world: simd<f32, 4>, kind: u32, ledger: shade.Numbers, air: aion.world
 }
 
 @derive(Copy)
-struct Lit { light: simd<f32, 4>, other: simd<f32, 4>, front: simd<f32, 4> }
+struct Lit { light: simd<f32, 4>, other: simd<f32, 4>, front: simd<f32, 4>, doubt: u32 }
 
-fn lit(light: simd<f32, 4>, front: simd<f32, 4>) -> Lit { Lit { light, other: light, front: shade.with_w(front, 0.0) } }
+fn lit(light: simd<f32, 4>, front: simd<f32, 4>, doubt: u32) -> Lit { Lit { light, other: light, front: shade.with_w(front, 0.0), doubt } }
 
 fn on_side(row: simd<u32, 4>, side: u32) -> u32 { (if side < 2 { row.lane(1) } else if side < 4 { row.lane(2) } else { row.lane(3) }) >> (side & 1) * 16 & 0xffff }
 
@@ -729,7 +784,7 @@ fn light_at(world: simd<f32, 4>, front: simd<f32, 4>, far: f32, plain: u32, ledg
                 if k != 2 { below = below + light * (if k == 3 { 2.0 } else { 1.0 }) }
             }
         }
-        if above.lane(3) > 0.0 && below.lane(3) > 0.0 { return Lit { light: above / above.lane(3), other: below / below.lane(3), front: UP } }
+        if above.lane(3) > 0.0 && below.lane(3) > 0.0 { return Lit { light: above / above.lane(3), other: below / below.lane(3), front: UP, doubt: 0 } }
     }
     let kind = kind_of(front, level)
     let side = kind & 7
@@ -742,6 +797,7 @@ fn light_at(world: simd<f32, 4>, front: simd<f32, 4>, far: f32, plain: u32, ledg
         i += 1
     }
     let slot = best.slot
+    let doubt = 0u32
     let p = shade.xyz(best.p)
     let at = shade.xyz(one.at)
     if slot == 0 {
@@ -761,11 +817,14 @@ fn light_at(world: simd<f32, 4>, front: simd<f32, 4>, far: f32, plain: u32, ledg
             loose = any.slot
         }
         slot = on_side(row, side)
-        if slot == 0 && (one.own.lane(3) & 3) == BARE { slot = one.first }
-        if slot == 0 { return lit(lent_light(world, side, level + ABOVE_PLACE, ledger, air), front) }
+        if slot == 0 {
+            doubt = DOUBTED
+            if (one.own.lane(3) & 3) == BARE { slot = one.first }
+        }
+        if slot == 0 { return lit(lent_light(world, side, level + ABOVE_PLACE, ledger, air), front, doubt) }
         if slot == loose { p = at }
     }
-    lit(shade.with_w(patched(slot, p, ledger), 1.0), front)
+    lit(shade.with_w(patched(slot, p, ledger), 1.0), front, doubt)
 }
 
 fn faced(n: simd<f32, 4>) -> u32 {
@@ -773,7 +832,7 @@ fn faced(n: simd<f32, 4>) -> u32 {
     all.lane(0).to_u32() | all.lane(1).to_u32() << 10 | all.lane(2).to_u32() << 20
 }
 
-fn facing(code: u32) -> simd<f32, 4> { (shade.vec3((code & 1023).to_f32(), (code >> 10 & 1023).to_f32(), (code >> 20).to_f32()) - 512.0) / 511.0 }
+fn facing(code: u32) -> simd<f32, 4> { (shade.vec3((code & 1023).to_f32(), (code >> 10 & 1023).to_f32(), (code >> 20 & 1023).to_f32()) - 512.0) / 511.0 }
 
 fn beyond(light: simd<f32, 4>, front: simd<f32, 4>, air: aion.world.light.Air) -> simd<f32, 4> { shade.xyz(light) / (aion.world.light.sky(air, shade.xyz(front), 1.0) + aion.world.light.DIMMEST) }
 
@@ -786,7 +845,7 @@ pub fn wash_kernel(thread: simd<u32, 4>, depth: shade.Texture, pages: shade.Numb
         let all = light_at(shade.xyz(own.world), shade.xyz(own.front), own.far, plain_at(x, y, own.depth, depth), pages, air)
         let code = faced(all.front)
         let last = shade.to_bits(shade.splat3(shade.dot(shade.xyz(facing(code)), shade.xyz(own.world)))).lane(0)
-        word = if all.light.lane(3) == 0.0 { shade.uvec4(EVENLY, code, last, EVENLY) } else { shade.uvec4(squeezed(beyond(all.light, all.front, air) / TIMES), code, last, squeezed(beyond(all.other, -all.front, air) / TIMES)) }
+        word = if all.light.lane(3) == 0.0 { shade.uvec4(EVENLY, code | DOUBTED, last, EVENLY) } else { shade.uvec4(squeezed(beyond(all.light, all.front, air) / TIMES), code | all.doubt, last, squeezed(beyond(all.other, -all.front, air) / TIMES)) }
     }
     wash[thread.lane(1) * WASH_WIDE + thread.lane(0)] = word
 }
@@ -812,6 +871,7 @@ pub fn thrown_at(world: simd<f32, 4>, front: simd<f32, 4>, far: f32, ledger: sha
             let turned = 1.0 - shade.dot(side, shade.xyz(front))
             let off = (shade.dot(side, shade.xyz(world)) - shade.from_bits(row).lane(2)).abs() / thick
             let miss = if turned < 1.0 - ALIKE && off < 1.0 { 0.0 } else { turned + off.min(FAR_OFF) * NEARER }
+            if row.lane(1) >= DOUBTED { miss += DOUBT }
             if miss < least {
                 least = miss
                 best = row
