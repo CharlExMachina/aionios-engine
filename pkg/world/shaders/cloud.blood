@@ -23,6 +23,7 @@ pub const LAYERS: u32 = 3
 pub const FIELD: u32 = 320
 pub const DEEP_DOWN: u32 = 1024
 pub const GLIMPSE: u32 = 256
+const DULL: u32 = FIELD - GLIMPSE - 2
 const GLAZED_WIDE: u32 = aion.world.light.STAIN_WIDE
 pub const SPAN: f32 = 12800.0
 pub const BULGE: f32 = 42.0
@@ -55,6 +56,11 @@ const GROUNDS: u32 = 32
 const COVERED: f32 = 1.15
 const LOW: f32 = 0.02
 const BLURRED: f32 = 0.3
+const DULLEST: f32 = 0.65
+const SLEEK: f32 = 0.2
+const STEEPER: f32 = 0.5655972
+const DULLS: u32 = 4
+const LOBE_PARTS: u32 = 96
 
 @repr(C) @derive(Copy, shade.Rows)
 pub struct Clouds {
@@ -244,17 +250,37 @@ pub fn land_fragment(position: simd<f32, 4>, sunward: shade.Texture, sunlit: sha
 
 fn corner_of(size: simd<f32, 2>) -> simd<f32, 2> { shade.vec2(size.lane(0) - FIELD.to_f32() - 1.0, if size.lane(0) < GLAZED_WIDE.to_f32() { 1.0 } else { size.lane(1) - DEEP_DOWN.to_f32() + 1.0 }) }
 
-fn beside(size: simd<f32, 2>) -> simd<f32, 2> { if size.lane(0) < GLAZED_WIDE.to_f32() { shade.vec2(0.0, (FIELD + 2).to_f32()) } else { shade.vec2(-(GLIMPSE + 2).to_f32(), 0.0) } }
+fn beside(size: simd<f32, 2>) -> simd<f32, 2> { if size.lane(0) < GLAZED_WIDE.to_f32() { shade.vec2(0.0, (FIELD + 2).to_f32()) } else { shade.vec2(-(FIELD + 2).to_f32(), 0.0) } }
 
 fn fallen(place: simd<f32, 2>, land: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
     let size = land.size()
     land.sample_level(soft, (aion.world.lumps.rest2(place) * FIELD.to_f32() + corner_of(size)) / size, 0.0)
 }
 
-pub fn mirrored(behind: simd<f32, 4>, d: simd<f32, 4>, land: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+fn glimpsed(at: simd<f32, 2>, land: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
     let size = land.size()
-    let c = land.sample_level(soft, (spot(d) * GLIMPSE.to_f32() + corner_of(size) + beside(size)) / size, 0.0)
+    land.sample_level(soft, (at * GLIMPSE.to_f32() + corner_of(size) + beside(size)) / size, 0.0)
+}
+
+fn dulled(at: simd<f32, 2>, step: f32, land: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let size = land.size()
+    land.sample_level(soft, (at * DULL.to_f32() + corner_of(size) + beside(size) + shade.vec2((GLIMPSE + 2).to_f32(), step * (DULL + 2).to_f32())) / size, 0.0)
+}
+
+pub fn mirrored(behind: simd<f32, 4>, d: simd<f32, 4>, land: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let c = glimpsed(spot(d), land, soft)
     behind * c.lane(3) + shade.xyz(c)
+}
+
+pub fn shone(average: simd<f32, 4>, behind: simd<f32, 4>, d: simd<f32, 4>, blur: f32, land: shade.Texture, soft: shade.Sampler) -> simd<f32, 4> {
+    let share = aion.world.light.above(shade.soft1(d.lane(1)), blur) * (1.0 - shade.smoothstep(DULLEST, 1.0, blur))
+    if share <= 0.0 { return average }
+    let at = spot(shade.vec3(d.lane(0), d.lane(1).max(0.0), d.lane(2)))
+    let step = ((blur / SLEEK).max(1.0).log2() / STEEPER).min((DULLS - 2).to_f32() + 0.999)
+    let finer = if blur < SLEEK { glimpsed(at, land, soft) } else { dulled(at, step.floor(), land, soft) }
+    let coarser = dulled(at, if blur < SLEEK { 0.0 } else { step.floor() + 1.0 }, land, soft)
+    let c = finer + (coarser - finer) * (if blur < SLEEK { blur / SLEEK } else { step.fract() })
+    shade.mix(average, behind * c.lane(3) + shade.xyz(c), share)
 }
 
 pub fn over(at: simd<f32, 4>, land: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air) -> simd<f32, 4> {
@@ -371,13 +397,34 @@ pub fn dome_fragment(position: simd<f32, 4>, s: Sky) -> simd<f32, 4> {
     march(d, s)
 }
 
-pub fn glimpse_fragment(position: simd<f32, 4>, dome: shade.Texture, soft: shade.Sampler, clouds: Clouds) -> simd<f32, 4> {
+fn overhead(at: simd<f32, 2>) -> simd<f32, 4> {
+    let far = at * 2.0 - 1.0
+    toward(far / shade.dot2(far, far).sqrt().max(1.0) * 0.5 + 0.5)
+}
+
+fn blurred(d: simd<f32, 4>, rough: f32, dome: shade.Texture, soft: shade.Sampler, clouds: Clouds) -> simd<f32, 4> {
+    let side = shade.normalize(shade.cross(d, if d.lane(0).abs() > 0.7 { shade.vec3(0.0, 0.0, 1.0) } else { shade.vec3(1.0, 0.0, 0.0) }))
+    let other = shade.cross(d, side)
     let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    for k in 0u32..16 {
-        let at = (shade.xy(position) - shade.vec2(clouds.sun.lane(3), clouds.sunlight.lane(3)) - 1.375 + shade.vec2((k % 4).to_f32(), (k / 4).to_f32()) * 0.25) * (2.0 / GLIMPSE.to_f32()) - 1.0
-        let d = toward((at / shade.dot2(at, at).sqrt().max(1.0)) * 0.5 + 0.5)
-        all = all + cover(d, dome, soft, clouds) * 0.0625
+    for k in 0u32..LOBE_PARTS {
+        let share = 0.92 * (k.to_f32() + 0.5) / LOBE_PARTS.to_f32()
+        let out = 2.0 * rough * rough * (share / (1.0 - share)).sqrt()
+        let angle = k.to_f32() * GOLDEN
+        let there = shade.normalize(d + side * (out * angle.cos()) + other * (out * angle.sin()))
+        all = all + cover(shade.vec3(there.lane(0), there.lane(1).abs(), there.lane(2)), dome, soft, clouds) / LOBE_PARTS.to_f32()
     }
+    all
+}
+
+pub fn glimpse_fragment(position: simd<f32, 4>, dome: shade.Texture, soft: shade.Sampler, clouds: Clouds) -> simd<f32, 4> {
+    let own = shade.xy(position) - shade.vec2(clouds.sun.lane(3), clouds.sunlight.lane(3))
+    let step = (own.lane(1) / (DULL + 2).to_f32()).floor()
+    if own.lane(0) > (GLIMPSE + 2).to_f32() {
+        if step >= DULLS.to_f32() { return shade.vec4(0.0, 0.0, 0.0, 1.0) }
+        return blurred(overhead((own - shade.vec2((GLIMPSE + 2).to_f32(), step * (DULL + 2).to_f32()) - 1.0) / DULL.to_f32()), SLEEK * (step * STEEPER).exp2(), dome, soft, clouds)
+    }
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for k in 0u32..16 { all = all + cover(overhead((own - 1.375 + shade.vec2((k % 4).to_f32(), (k / 4).to_f32()) * 0.25) / GLIMPSE.to_f32()), dome, soft, clouds) * 0.0625 }
     all
 }
 
