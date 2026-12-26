@@ -762,6 +762,17 @@ fn gathered(map: shade.Texture, exact: shade.Sampler, t: Target, cells: f32) -> 
 
 fn Gathered.nearer(u: Gathered, v: Gathered) -> Gathered { Gathered { a: u.a.max(v.a), b: u.b.max(v.b), c: u.c.max(v.c), d: u.d.max(v.d) } }
 
+fn thin(n: Net, x: f32, y: f32, depths: simd<f32, 4>, thick: f32) -> simd<f32, 4> { ((n.own + (n.middle + n.tilt.lane(0) * x + n.tilt.lane(1) * y) - depths * QUARTER_STEPS) * thick + 2.0).clamp(0.0, 1.0) }
+
+fn thin_share(t: Target, u: Gathered, thick: f32) -> f32 {
+    let n = net(t)
+    if shade.is_bare() {
+        let each = thin(n, 0.0, 0.0, u.a, thick)
+        return shade.mix1(shade.mix1(each.lane(3), each.lane(2), n.off.lane(0)), shade.mix1(each.lane(0), each.lane(1), n.off.lane(0)), n.off.lane(1))
+    }
+    (passed(n, -1.0, thin(n, -1.0, -1.0, u.a, thick), thin(n, 1.0, -1.0, u.b, thick)) + passed(n, 1.0, thin(n, -1.0, 1.0, u.c, thick), thin(n, 1.0, 1.0, u.d, thick))) / 16.0
+}
+
 fn lit_share(t: Target, u: Gathered) -> f32 {
     let n = net(t)
     if shade.is_bare() { passed_once(n, t, u.a) } else { passed_twice(n, t, u) }
@@ -772,15 +783,29 @@ pub fn sun_reaches(p: Skin, room: Room) -> f32 {
     if !(if STYLED { aion.world.dress.is_reached(up, p, room.dress) } else { up > 0.0 }) { return 0.0 }
     if !shade.uses(SHADOWS) || room.air.finish.lane(3) < 0.0 { return 1.0 }
     if STYLED {
-        let rounded = aion.world.dress.rounds(p, up, LIFT * room.air.nooks.lane(2))
-        if rounded <= 0.0 { return 0.0 }
+        let least: f32 = 1.0
+        let rounded: f32 = 1.0
+        if shade.uses(aion.world.dress.WRAP) && up < 0.0 {
+            least = sun_passes(upright(p, room.air), LIFT * room.air.nooks.lane(2), room)
+            if least <= 0.0 { return 0.0 }
+            rounded = aion.world.dress.rounds(p, up, LIFT * room.air.nooks.lane(2))
+            if rounded <= 0.0 { return least }
+        }
         let s = spot(aion.world.dress.passed(p, up, shade.xyz(room.air.sun)), room.air)
-        return rounded * (if shade.uses(SHADOW_EDGE) && room.dress.own_key.lane(3) >= 0.0 { aion.world.edge.sun_reaches(p, s, room) } else { sun_passes(s, room) })
+        return least * shade.mix1(1.0, if shade.uses(SHADOW_EDGE) && room.dress.own_key.lane(3) >= 0.0 { aion.world.edge.sun_reaches(p, s, room) } else { sun_passes(s, 0.0, room) }, rounded)
     }
-    sun_passes(spot(p, room.air), room)
+    sun_passes(spot(p, room.air), 0.0, room)
 }
 
-fn sun_passes(s: Spot, room: Room) -> f32 {
+fn upright(p: Skin, air: Air) -> Spot {
+    let world = shade.xyz(p.world)
+    let normal = shade.xyz(p.normal)
+    let at = shade.vec3(shade.dot(world, shade.xyz(air.across)), shade.dot(world, shade.xyz(air.along)), shade.dot(world, shade.xyz(air.sun)))
+    let away = (at - shade.vec3(air.across.lane(3), air.along.lane(3), air.sun.lane(3))).abs()
+    Spot { at: shade.pack3(at), lean: shade.vec2(shade.dot(normal, shade.xyz(air.across)), shade.dot(normal, shade.xyz(air.along))) / -shade.dot(normal, shade.xyz(air.sun)).min(-0.001), rise: 0.0, fold: 0.0, turn: LEVEL, radius: p.radius, step: away.lane(0).max(away.lane(1)).max(away.lane(2)) }
+}
+
+fn sun_passes(s: Spot, most: f32, room: Room) -> f32 {
     let fine = STANDING_CELLS.to_f32()
     let distant = STANDING_FAR_CELLS.to_f32()
     let coarse = MOVING_FAR_CELLS.to_f32()
@@ -788,17 +813,24 @@ fn sun_passes(s: Spot, room: Room) -> f32 {
     let maps = Gathered { a: none, b: none, c: none, d: none }
     let t = Target { at: shade.xy(none), depth: 0.0, tilt: shade.xy(none), fold: 0.0, turn: 0.0, step: 0.0, way: 0 }
     let stirs = false
+    let level = room.air.farthest
+    let cells = distant
     if s.step * room.air.near.lane(3) < REACH {
+        level = room.air.near
+        cells = fine
         t = target(s, room.air.near, fine)
         maps = gathered(room.standing_near, room.exact, t, fine)
         if room.air.corner.lane(3) > 0.0 { maps = maps.nearer(gathered(room.moving_near, room.exact, t, fine)) }
     } else {
         if s.step * room.air.mid.lane(3) < REACH {
+            level = room.air.mid
+            cells = fine
             t = target(s, room.air.mid, fine)
             maps = gathered(room.standing_mid, room.exact, t, fine)
             if room.air.right.lane(3) > 0.0 { maps = maps.nearer(gathered(room.moving_mid, room.exact, t, fine)) }
         } else {
             if s.step * room.air.far.lane(3) < REACH {
+                level = room.air.far
                 t = target(s, room.air.far, distant)
                 maps = gathered(room.standing_far, room.exact, t, distant)
                 stirs = room.air.down.lane(3) > 0.0
@@ -811,6 +843,12 @@ fn sun_passes(s: Spot, room: Room) -> f32 {
                 maps = gathered(room.standing_farthest, room.exact, t, distant)
             }
         }
+    }
+    if most > 0.0 {
+        let sun = thin_share(t, maps, 4.0 * t.step / (level.lane(3) * cells * most))
+        if !stirs || sun <= 0.0 { return sun }
+        let last = target(s, room.air.far, coarse)
+        return sun.min(thin_share(last, gathered(room.moving_far, room.exact, last, coarse), 4.0 * last.step / (room.air.far.lane(3) * coarse * most)))
     }
     let sun = lit_share(t, maps)
     if stirs && sun > 0.0 { return sun.min(sunlit(room.moving_far, room.exact, target(s, room.air.far, coarse), coarse)) }
