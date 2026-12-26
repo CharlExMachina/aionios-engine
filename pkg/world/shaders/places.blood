@@ -71,6 +71,7 @@ priv const HIDDEN: f32 = 0.08
 priv const LIT: u32 = 1
 priv const BARE: u32 = 2
 priv const NEARLY: f32 = 0.25
+priv const CLOSE: f32 = 0.03
 priv const PLANES: f32 = 16383.0
 pub const ASTRAY: f32 = 27.0
 priv const CREASE: f32 = 0.8
@@ -597,61 +598,109 @@ fn patched(slot: u32, p: simd<f32, 4>, ledger: shade.Numbers) -> simd<f32, 4> {
 fn before(p: simd<f32, 4>, side: u32, row: simd<u32, 4>) -> f32 { (along(p, side >> 1).fract() - (row.lane(2) >> 24).to_f32() / 255.0) * (if (side & 1) == 0 { 1.0 } else { -1.0 }) }
 
 fn lent_light(world: simd<f32, 4>, side: u32, level: u32, ledger: shade.Numbers, air: aion.world.light.Air) -> simd<f32, 4> {
-    let beside = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    let any = beside
+    let near = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    let beside = near
+    let any = near
     let i = 0u32
-    while i < 6 {
-        let next = side ^ i
+    while i < aion.world.bounce.MAINS + 5 {
+        let is_own = i < aion.world.bounce.MAINS
+        let next = if is_own { side } else { side ^ (i + 1 - aion.world.bounce.MAINS) }
         let kind = sender_kind(world, next, level, air)
         let at = grid(world, kind, air)
-        let row = page(ledger, named(floored(at), kind)).row
+        let row = page(ledger, named(floored(at), if is_own { kind | i << 3 } else { kind })).row
         if row.lane(0) > GONE && (row.lane(3) & 15) > 0 {
             let light = shade.with_w(unpacked(row.lane(1), row.lane(2)), 1.0)
             let p = swung(at, next >> 1)
             let gap = before(at, next, row)
-            let is_near = (row.lane(3) >> 4 & grains_by(p, p.lane(0).floor(), p.lane(1).floor())) != 0
-            if i == 0 && is_near && gap >= -HIDDEN { return light }
+            let members = row.lane(3) >> 4
+            let is_near = (members & grains_by(p, p.lane(0).floor(), p.lane(1).floor())) != 0
             any = any + light
-            if i > 1 && is_near && gap >= -ROUNDED { beside = beside + light }
+            if is_own {
+                if gap >= -HIDDEN && (members >> grain_in(p, p.lane(0).floor(), p.lane(1).floor()) & 1) == 1 { return light }
+                if gap >= -HIDDEN && is_near { near = near + light }
+            } else if i > aion.world.bounce.MAINS && is_near && gap >= -ROUNDED { beside = beside + light }
         }
         i += 1
     }
-    let all = if beside.lane(3) > 0.0 { beside } else { any }
+    let all = if beside.lane(3) > 0.0 { beside } else if near.lane(3) > 0.0 { near } else { any }
     if all.lane(3) == 0.0 { all } else { shade.with_w(shade.xyz(all) / all.lane(3), 1.0) }
 }
 
-fn covers(row: simd<u32, 4>, grains: u32, inside: simd<f32, 4>) -> bool {
-    let high = ((row.lane(3) >> 18).to_f32() / PLANES - 0.5) * 4.0
-    (row.lane(3) & 3) == LIT && (row.lane(1) & grains) != 0 && (shade.dot(inside, front(row.lane(3) >> 2 & 0xffff)) - high).abs() < NEARLY
+fn missed(row: simd<u32, 4>, grains: u32, inside: simd<f32, 4>) -> f32 {
+    if (row.lane(3) & 3) != LIT || (row.lane(1) & grains) == 0 { return NEARLY }
+    (shade.dot(inside, front(row.lane(3) >> 2 & 0xffff)) - ((row.lane(3) >> 18).to_f32() / PLANES - 0.5) * 4.0).abs()
+}
+
+fn reached(row: simd<u32, 4>, p: simd<f32, 4>, inside: simd<f32, 4>) -> f32 {
+    let u = p.lane(0).floor()
+    let v = p.lane(1).floor()
+    if missed(row, grains_by(p, u, v), inside) >= NEARLY { return 0.0 }
+    let x = ((p.lane(0) - u) * 4.0 - 0.5).clamp(0.0, 3.0)
+    let y = ((p.lane(1) - v) * 4.0 - 0.5).clamp(0.0, 3.0)
+    let sum: f32 = 0.0
+    for k in 0u32..4 {
+        let a = (x.floor() + (k & 1).to_f32()).min(3.0)
+        let b = (y.floor() + (k >> 1).to_f32()).min(3.0)
+        if (row.lane(1) >> a.to_u32() + b.to_u32() * 4 & 1) == 1 { sum += (1.0 - (x - a).abs()).max(0.01) * (1.0 - (y - b).abs()).max(0.01) }
+    }
+    sum
+}
+
+@derive(Copy)
+struct Placed { own: simd<u32, 4>, at: simd<f32, 4>, p: simd<f32, 4>, first: u32, slot: u32, miss: f32 }
+
+fn placed(world: simd<f32, 4>, kind: u32, ledger: shade.Numbers, air: aion.world.light.Air) -> Placed {
+    let at = grid(world, kind, air)
+    let corner = floored(at)
+    let p = swung(at, (kind & 7) >> 1)
+    let grain = 1u32 << grain_in(p, p.lane(0).floor(), p.lane(1).floor())
+    let own = page(ledger, named(corner, kind))
+    let miss = missed(own.row, grain, at - corner)
+    let slot = if miss < NEARLY { own.slot } else { 0 }
+    let second = own.row.lane(2) & 0xffff
+    if second != 0 && miss > CLOSE {
+        let other = missed(ledger.read(texel(second)), grain, at - corner)
+        if other < miss {
+            miss = other
+            slot = second
+        }
+    }
+    Placed { own: own.row, at: shade.with_w(at, 0.0), p: shade.with_w(p, 0.0), first: own.slot, slot, miss: miss.min(NEARLY) }
 }
 
 fn light_at(world: simd<f32, 4>, front: simd<f32, 4>, far: f32, ledger: shade.Numbers, air: aion.world.light.Air) -> simd<f32, 4> {
     let level = level(far, air)
     let kind = kind_of(front, level)
     let side = kind & 7
-    let at = grid(world, kind, air)
-    let corner = floored(at)
-    let p = swung(at, side >> 1)
-    let left = p.lane(0).floor()
-    let top = p.lane(1).floor()
-    let grain = 1u32 << grain_in(p, left, top)
-    let own = page(ledger, named(corner, kind))
-    let slot = if covers(own.row, grain, at - corner) { own.slot } else { 0 }
+    let one = placed(world, kind, ledger, air)
+    let best = one
+    let i = 1u32
+    while (i < aion.world.bounce.BESIDE && best.miss > CLOSE) {
+        let next = placed(world, aion.world.bounce.beside(kind, i), ledger, air)
+        if next.miss + CLOSE < best.miss { best = next }
+        i += 1
+    }
+    let slot = best.slot
+    let p = shade.xyz(best.p)
+    let at = shade.xyz(one.at)
     if slot == 0 {
-        let second = own.row.lane(2) & 0xffff
-        if second != 0 { if covers(ledger.read(texel(second)), grain, at - corner) { slot = second } }
-        if slot == 0 && covers(own.row, grains_by(p, left, top), at - corner) { slot = own.slot }
+        p = shade.xyz(one.p)
+        let inside = at - floored(at)
+        let second = one.own.lane(2) & 0xffff
+        let near = reached(one.own, p, inside)
+        if near > 0.0 { slot = one.first }
+        if second != 0 { if reached(ledger.read(texel(second)), p, inside) > near { slot = second } }
     }
     if slot == 0 {
-        let loose = own.row.lane(2) >> 16
+        let loose = one.own.lane(2) >> 16
         let row = shade.uvec4(0, 0, 0, 0)
         if loose != 0 { row = ledger.read(texel(loose)) } else {
-            let one = page(ledger, named(corner, loose_kind(level)))
-            row = one.row
-            loose = one.slot
+            let any = page(ledger, named(floored(at), loose_kind(level)))
+            row = any.row
+            loose = any.slot
         }
         slot = (if side < 2 { row.lane(1) } else if side < 4 { row.lane(2) } else { row.lane(3) }) >> (side & 1) * 16 & 0xffff
-        if slot == 0 && (own.row.lane(3) & 3) == BARE { slot = own.slot }
+        if slot == 0 && (one.own.lane(3) & 3) == BARE { slot = one.first }
         if slot == 0 { return lent_light(world, side, level + ABOVE_PLACE, ledger, air) }
         if slot == loose { p = at }
     }
