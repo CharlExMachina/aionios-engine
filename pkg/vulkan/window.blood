@@ -10,10 +10,7 @@ pub bundle Production = { std.sys.Env.Snapshot, Plugged, Inspect.Production, Gau
 
 pub bundle Development = { std.sys.Env.Snapshot, Plugged, Inspect.Development, Gauge.Development }
 
-const DISPLAY_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
-const EXTERNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
-const QUIT_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
-const SOURCES: u64 = 5
+const DUP_CLOEXEC: i32 = 1030
 const UNHEARD: str = "no memory for the compositor's events"
 const ABSENT: str = "the requested global was not found in the registry"
 
@@ -31,8 +28,8 @@ struct Armed {
 linear struct Window {
     title: str
     link: Connection
-    poller: std.sys.Poller
-    seen: Vec<std.sys.PollEvent>
+    poller: std.sync.IoSlot
+    shutdown: Option<i32>
     state: State
     typist: Typist
     registry: Proxy
@@ -47,6 +44,7 @@ linear struct Window {
     lens: Option<Lens>
     fitted: Fit
     shown: Option<Fit>
+    mood: Mood
     colors: Colors
     armed: Armed
 }
@@ -212,12 +210,11 @@ fn Window.create(
     toplevel.ask(SET_TITLE, [words.text(title).raw])
     toplevel.ask(SET_APP_ID, [words.text(app_id).raw])
     words.free()
-    let poller = link.watch()?
     Window {
         title: title.clone()
         link
-        poller
-        seen: Vec.with_capacity(SOURCES)
+        poller: std.sync.IoSlot.new()
+        shutdown: .None
         state
         typist: Typist.open(locale)
         registry
@@ -232,19 +229,10 @@ fn Window.create(
         lens
         fitted: Fit { size: (0, 0), scale: WHOLE }
         shown: .None
+        mood: Mood { active: false, closing: false }
         colors: Colors.new(wish, manager)
         armed: Armed {}
     }
-}
-
-fn Connection.watch(connection: Connection) -> std.sys.Poller needs { Client, std.sys.Poll } fails { Error } {
-    try {
-        let poller = std.sys.Poll.open()?
-        std.sys.Poll.register(
-            mut poller, Client.descriptor(connection.display), DISPLAY_TOKEN, std.sys.Interest.of(.Readable),
-        )?
-        poller
-    } catch { std.sys.IoError { kind, .. } => fail Error.Wayland(kind.message()) }
 }
 
 fn Window.close(move window: Window) needs { Windowing, std.sys.Fs } {
@@ -252,7 +240,7 @@ fn Window.close(move window: Window) needs { Windowing, std.sys.Fs } {
     window.state.release_keyboard()
     window.perform()
     let Window { link, poller, state, typist, registry, compositor, surface, shell, shell_surface, toplevel, presentation, decoration, cursors, lens, colors, .. } = window
-    std.sys.Poll.close(mut poller) catch { problem => std.sys.Stdio.eprintln("Closing the Wayland poller failed. $problem") }
+    poller.close() catch { problem => std.sys.Stdio.eprintln("Closing the Wayland poller failed. $problem") }
     typist.close()
     colors.close()
     if decoration is .Some(d) {
@@ -276,31 +264,60 @@ fn Window.set_fullscreen(mut window: Window, on: bool) needs { Client } {
     window.state.filling = on
 }
 
-fn Window.pump(mut window: Window, mut slots: Vec<Slot>, external: [i32], wait: bool) needs { Windowing, std.sys.Fs } fails { Error } {
+fn Window.pump(mut window: Window, mut slots: Vec<Slot>, external: [i32], wait: bool, step_ns: Option<u64>) -> bool needs { Windowing, std.sys.Fs } fails { Error } {
     let pending = window.dispatch(mut slots)?
     let idle = wait && pending == 0 && window.state.events.input.is_empty()
+    let due = false
     if Client.prepare_read(window.link.display) == 0 {
-        let readable = window.poll(external, idle) catch { problem => {
+        let (readable, fired) = window.poll(external, idle, step_ns) catch { problem => {
             Client.cancel_read(window.link.display)
             fail problem
         } }
+        due = fired
         if readable { window.link.read()? } else { Client.cancel_read(window.link.display) }
     }
     let _ = window.dispatch(mut slots)?
+    due
 }
 
-fn Window.poll(mut window: Window, external: [i32], idle: bool) -> bool needs { Windowing } fails { Error } {
+fn watch(mut poller: std.sync.IoSlot, mut files: Vec<std.os.Fd>, fd: i32, interest: std.sys.Interest) -> std.sync.WaitSource needs { Client, std.sys.Poll } fails { std.sys.IoError, std.os.Errno } {
+    files.push_linear(std.os.from_raw(Client.duplicate(fd, DUP_CLOEXEC, 0)?))
+    poller.io(files.view_linear()[files.len_linear() - 1].borrow(), interest)?
+}
+
+fn Window.poll(mut window: Window, external: [i32], idle: bool, step_ns: Option<u64>) -> (bool, bool) needs { Windowing, std.sys.Fs } fails { Error } {
     let display = Client.descriptor(window.link.display)
     let flushed = window.link.flush()?
+    let files: Vec<std.os.Fd> = Vec.new_linear()
+    defer files.drain_with() { move file => std.sys.Fs.close_quiet(move file) }
+    let sources: Vec<std.sync.WaitSource> = []
+    let ready: Vec<std.sync.WaitSource> = []
     try {
-        if !flushed { std.sys.Poll.modify(mut window.poller, display, DISPLAY_TOKEN, std.sys.Interest.of(.Readable).with(.Writable))? }
-        for fd in external { std.sys.Poll.register(mut window.poller, fd, EXTERNAL_TOKEN, std.sys.Interest.of(.Readable))? }
-        let _ = std.sys.Poll.wait(mut window.poller, mut window.seen, if idle { .None } else { .Some(0) })?
-        for fd in external { std.sys.Poll.deregister(mut window.poller, fd)? }
-        if !flushed { std.sys.Poll.modify(mut window.poller, display, DISPLAY_TOKEN, std.sys.Interest.of(.Readable))? }
-    } catch { std.sys.IoError { kind, .. } => fail Error.Wayland(kind.message()) }
-    if window.seen.view_of().any({ e => e.token == QUIT_TOKEN }) { window.state.events.input.push(.Quit) }
-    window.seen.view_of().any({ e => e.token == DISPLAY_TOKEN && (e.readable || e.hangup || e.error) })
+        let input = watch(mut window.poller, mut files, display, .of(.Readable))?
+        sources.push(input)
+        if !flushed { sources.push(watch(mut window.poller, mut files, display, .of(.Writable))?) }
+        for fd in external { sources.push(watch(mut window.poller, mut files, fd, .of(.Readable))?) }
+        let quit = std.sync.WaitSource.none()
+        if window.shutdown is .Some(fd) {
+            quit = watch(mut window.poller, mut files, fd, .of(.Readable))?
+            sources.push(quit)
+        }
+        let timer = std.sync.WaitSource.none()
+        if step_ns is .Some(at) {
+            timer = window.poller.timer(at)
+            sources.push(timer)
+        }
+        let won: Option<u32> = if idle { std.sync.wait_any(mut window.poller, sources, .None)? } else { .None }
+        let _ = window.poller.turn(mut ready)?
+        if won is .Some(index) { ready.push(sources[index.to_u64()]) }
+        for source in sources { let _ = window.poller.remove(source)? }
+        if ready.contains(quit) { window.state.events.input.push(.Quit) }
+        (ready.contains(input), ready.contains(timer))
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Wayland(kind.message()),
+        std.os.Errno { code } => fail Error.Wayland(std.os.Errno { code }.message()),
+        std.tasks.Cancelled { .. } => fail Error.Wayland("window input cancelled"),
+    }
 }
 
 fn Window.dispatch(mut window: Window, mut slots: Vec<Slot>) -> i32 needs { Windowing, std.sys.Fs } fails { Error } {
