@@ -11,11 +11,9 @@
 
 These are its limits:
 
-- The nearest 128 lamps in view shine, and the nearest 64 of them cast shadows. Light comes through walls from the others.
+- The nearest 128 lamps in view shine.
 - Light does not take on the colour of the walls that it comes from. Only smooth things mirror their neighbours, and only with `style.mirror`.
 - Glass casts no shadow and does not bend the light. Two panes that cross lie one in front of the other, and glass that moves lies in front of glass that stands.
 - A form with `holes` is there or not at each point, and lets no light through.
 - The shade in corners knows what the camera sees, and roofs. A wall outside the picture gives none.
-- Clouds repeat every 12.8 kilometres and are made to be seen from below. Water and metal mirror the sky without them, darker under a closed sky.
-
-The shapes of the clouds are grown. [aion.clouds](../pkg/clouds/main.blood) lets the air above a warm sea live for eighteen hours, with the winds and the moisture that ships and aircraft measured in the trade winds ([van Zanten and others, 2011](https://doi.org/10.1029/2011MS000056)), and writes the clouds that stand there at the end to [cumulus.blood](../pkg/world/cumulus.blood). `blood run --release aion.clouds.main` does it again in under an hour on eight cores.
+- Clouds repeat every 12.8 kilometres and look right from below. Water and metal mirror none.
