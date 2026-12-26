@@ -1,0 +1,193 @@
+namespace aion.world
+
+const MOST_FLAMES: u64 = 1024
+const GROVE_ROWS: u64 = 1 + (2 * MOST_FLAMES - 1) * aion.world.grove.ROWS.to_u64()
+priv const WORDS: u64 = 4 * aion.world.grove.ROWS.to_u64()
+priv const MAP: u64 = 10
+priv const PLOTS: f64 = 16.0
+priv const HALF_WORLD: f64 = 1048576.0
+priv const ALIGNED: f32 = 0.98
+priv const ENDLESS: f32 = std.f32.MAX
+
+struct Grove {
+    known: bool = false
+    given: Vec<u32> = []
+    near: Vec<u64> = []
+    each: Vec<Flame> = []
+    order: Vec<(u64, u64)> = []
+    leaves: Vec<u32> = []
+    words: Vec<u32> = []
+    fed: Vec<u32> = []
+    maps: Vec<(u64, f32)> = []
+    mapped: Vec<(u64, f32)> = []
+}
+
+@derive(Copy)
+struct Flame {
+    at: [f32; 3]
+    shine: [f32; 4]
+    light: [f32; 3]
+    reach: f32
+    size: f32
+    wide: f32
+    toward: [f32; 3]
+    edges: u32
+    joins: bool
+    first: u32
+}
+
+fn Flame.of(lamp: aion.scene.Lamp) -> Flame {
+    let shine = shining(lamp)
+    let aimed = aion.world.uses.AIMS && is_aimed(lamp)
+    Flame {
+        at: lamp.at
+        shine
+        light: [lamp.light[0] * SHINE, lamp.light[1] * SHINE, lamp.light[2] * SHINE]
+        reach: lamp.reach
+        size: lamp.size
+        wide: 0.0
+        toward: if aimed { unit(lamp.toward) } else { [0.0; 3] }
+        edges: if aimed { shine[0].to_bits() & 255 | shine[2].to_bits() >> 24 << 8 } else { 0 }
+        joins: !aimed || !is_measured(lamp)
+        first: 0
+    }
+}
+
+fn Flame.strength(b: Flame) -> f32 { (b.light[0] + b.light[1] + b.light[2]) * b.reach * b.reach }
+
+fn both(a: Flame, b: Flame) -> Flame {
+    let (one, other) = (a.strength(), b.strength())
+    let part = other / (one + other).max(std.f32.MIN_POSITIVE)
+    let (at, reach) = (blend(a.at, b.at, part), a.reach + (b.reach - a.reach) * part)
+    let off = (sum(a.at, at, -1.0), sum(b.at, at, -1.0))
+    let toward = sum(a.toward, sum(b.toward, a.toward, -1.0), part)
+    let joins = a.joins && b.joins && a.edges == b.edges && (dot(a.toward, a.toward) == 0.0 && dot(b.toward, b.toward) == 0.0 || dot(a.toward, b.toward) > ALIGNED)
+    let (near, far) = (a.reach * a.reach / (reach * reach), b.reach * b.reach / (reach * reach))
+    let light = sum([a.light[0] * near, a.light[1] * near, a.light[2] * near], b.light, far)
+    let lamp = aion.scene.Lamp { at, light: [light[0] / SHINE, light[1] / SHINE, light[2] / SHINE], reach, size: a.size + (b.size - a.size) * part, toward }
+    Flame {
+        shine: if aion.world.uses.AIMS && is_aimed(lamp) && joins { told_as(packed(lamp, light), a.edges) } else { row(light, 0.0) }
+        light
+        wide: (a.wide + dot(off.0, off.0).sqrt()).max(b.wide + dot(off.1, off.1).sqrt())
+        edges: a.edges
+        joins
+        at
+        reach
+        size: lamp.size
+        toward
+        first: if other > one { b.first } else { a.first }
+    }
+}
+
+fn told_as(shine: [f32; 4], edges: u32) -> [f32; 4] {
+    [std.f32.from_bits(shine[0].to_bits() & ~255u32 | edges & 255), shine[1], std.f32.from_bits(shine[2].to_bits() & 0xffffff | edges >> 8 << 24), shine[3]]
+}
+
+fn thinned(x: f32, metre: f32) -> u64 {
+    let v = ((x / metre).to_f64() * PLOTS + HALF_WORLD).clamp(0.0, 2.0 * HALF_WORLD - 1.0).to_u64()
+    v = (v | v << 32) & 0x1f00000000ffff
+    v = (v | v << 16) & 0x1f0000ff0000ff
+    v = (v | v << 8) & 0x100f00f00f00f00f
+    v = (v | v << 4) & 0x10c30c30c30c30c3
+    (v | v << 2) & 0x1249249249249249
+}
+
+fn Grove.grow(mut b: Grove, first: u64, last: u64) -> Flame {
+    let at = b.words.len()
+    let node = (at / WORDS).to_u32()
+    for _ in 0..WORDS { b.words.push(0) }
+    let own = if first == last {
+        b.leaves[b.order[first].1] = node
+        Flame { first: node, ..b.each[b.order[first].1] }
+    } else {
+        let split = b.split(first, last)
+        let one = b.grow(first, split)
+        both(one, b.grow(split + 1, last))
+    }
+    let joins = if !own.joins && first != last { ENDLESS } else { own.wide * own.wide * aion.world.grove.FAR }
+    let rows = [row(own.at, 1.0 / (own.reach * own.reach)), own.shine, [own.size, own.wide, joins, 0.0]]
+    for i in 0u64..3 { for lane in 0u64..4 { b.words[at + i * 4 + lane] = rows[i][lane].to_bits() } }
+    b.words[at + 11] = (b.words.len() / WORDS).to_u32() | own.first << aion.world.grove.FIRST_BIT
+    own
+}
+
+fn Grove.split(b: Grove, first: u64, last: u64) -> u64 {
+    let (from, to) = (b.order[first].0, b.order[last].0)
+    if from == to { return (first + last) / 2 }
+    let same = (from ^ to).leading_zeros()
+    let (low, high) = (first, last)
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if (from ^ b.order[middle].0).leading_zeros() > same { low = middle } else { high = middle }
+    }
+    low
+}
+
+fn Flame.told(b: Flame) -> [[f32; 4]; 3] { [row(b.at, b.reach), b.shine, row(b.toward, b.size)] }
+
+fn World.near_flames(w: World) -> Vec<u64> {
+    let near: Vec<(u32, u64)> = []
+    for i in 0..w.lamps.each.len() {
+        let lamp = w.lamps.each[i]
+        let off = sum(lamp.at, w.eye, -1.0)
+        near.push(((dot(off, off) / (lamp.reach * lamp.reach)).to_bits(), i))
+    }
+    near.sort()
+    let kept: Vec<u64> = [near[k].1 for k in 0..MOST_FLAMES]
+    kept.sort()
+    kept
+}
+
+fn World.plant(mut w: World, full: bool, mut out: aion.scene.Frame) {
+    let b = std.mem.replace(mut w.grove, Grove {})
+    let given: Vec<u32> = [if w.shadows.cast { 1u32 } else { 0u32 }, (CLOSE * w.metre).to_bits()]
+    b.each.clear()
+    b.near = if w.lamps.each.len() > MOST_FLAMES { w.near_flames() } else { [i for i in 0..w.lamps.each.len()] }
+    for i in b.near { b.each.push(Flame.of(w.lamps.each[i])) }
+    for bulb in b.each { for line in bulb.told() { for number in line { given.push(number.to_bits()) } } }
+    let grows = !b.known || full || given != b.given
+    if grows {
+        b.order.clear()
+        for i in 0..b.each.len() {
+            let at = b.each[i].at
+            b.order.push((thinned(at[0], w.metre) | thinned(at[1], w.metre) << 1 | thinned(at[2], w.metre) << 2, i))
+        }
+        b.order.sort()
+        b.words.clear()
+        b.leaves = Vec.filled(b.each.len(), 0)
+        if !b.order.is_empty() { let _ = b.grow(0, b.order.len() - 1) }
+        b.given = given
+    }
+    if grows || b.maps != b.mapped {
+        b.pin()
+        b.feed([(b.words.len() / WORDS).to_u32(), b.given[0], b.given[1], 0], full, mut out)
+        b.known = true
+    }
+    b.mapped = std.mem.take(mut b.maps)
+    w.grove = b
+}
+
+fn Grove.pin(mut b: Grove) {
+    for leaf in b.leaves { b.words[leaf.to_u64() * WORDS + MAP] = 0 }
+    for (lamp, code) in b.maps {
+        let i = b.near.binary_search(lamp) catch { std.NotFound => continue }
+        b.words[b.leaves[i].to_u64() * WORDS + MAP] = (-1.0 - code).to_bits()
+    }
+}
+
+fn Grove.feed(mut b: Grove, head: [u32; 4], full: bool, mut out: aion.scene.Frame) {
+    let next = head.to_vec()
+    next.append_copy(b.words)
+    let (first, last) = (0u64, next.len())
+    if b.known && !full && b.fed.len() == next.len() {
+        while first < last && b.fed[first] == next[first] { first += 1 }
+        while last > first && b.fed[last - 1] == next[last - 1] { last -= 1 }
+    }
+    if first < last {
+        first -= first % 4
+        last += (4 - last % 4) % 4
+        for i in first..last { out.words.push(next[i]) }
+        out.feed(GROVE, (first / 4).to_u32())
+    }
+    b.fed = next
+}
