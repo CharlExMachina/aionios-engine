@@ -3,17 +3,21 @@ namespace aion.grain
 pub const BLOCK: u64 = 256
 priv const CHILDREN: u64 = 4
 priv const BUNCH: u64 = 1024
+priv const PIECES: u64 = 64
+priv const FACES: u64 = 256
 priv const ROUNDS: u64 = 8
 priv const REACH: f32 = 3.0
-priv const TURNED: f32 = 0.5
+priv const TURNED: f32 = 0.7071
+priv const CROSSED: f32 = 1.4142
 priv const DYED: f32 = 0.7
-priv const WHOLE: f32 = 2.0
-priv const LOOSE: f32 = 3.0
+priv const SOFTEST: f32 = 0.02
 priv const STEPS: f32 = 2046.0
 priv const TURNING: f32 = 0.6
 priv const KEPT: u8 = 128
 priv const LEAST: f32 = 0.05
-pub const WIDEST: f32 = 0.5357143
+pub const WIDEST: f32 = 3.984375
+priv const ONE_WIDE: u32 = 64
+pub const THICKEST: f32 = 2.0
 pub const MOST_COVER: f32 = 2.0
 
 pub struct Part {
@@ -37,11 +41,22 @@ pub struct Pyramid {
     pub levels: Vec<Level> = []
     pub balls: Vec<[f32; 4]> = []
     pub bases: Vec<[f32; 4]> = []
+    pub spans: Vec<[f32; 2]> = []
     pub grains: Vec<u8> = []
 }
 
 @derive(Copy)
-struct Grain { at: [f32; 3], way: [f32; 3], round: [f32; 3], front: [f32; 3], rough: f32, metal: f32, cover: f32, shape: u32, spread: f32, closed: bool }
+struct Grain { at: [f32; 3], way: [f32; 3], round: [f32; 3], front: [f32; 3], rough: f32, metal: f32, cover: f32, spans: [f32; 6], turns: [f32; 6], closed: bool }
+
+fn outer(v: [f32; 3], times: f32) -> [f32; 6] { [v[0] * v[0] * times, v[1] * v[1] * times, v[2] * v[2] * times, v[0] * v[1] * times, v[0] * v[2] * times, v[1] * v[2] * times] }
+
+fn blend(a: [f32; 6], b: [f32; 6], times: f32) -> [f32; 6] {
+    let out = a
+    for k in 0u64..6 { out[k] += b[k] * times }
+    out
+}
+
+fn along(t: [f32; 6], v: [f32; 3]) -> f32 { v[0] * v[0] * t[0] + v[1] * v[1] * t[1] + v[2] * v[2] * t[2] + 2.0 * (v[0] * v[1] * t[3] + v[0] * v[2] * t[4] + v[1] * v[2] * t[5]) }
 
 struct Step { wide: u64, high: u64, texels: Vec<[f32; 4]> }
 
@@ -92,9 +107,19 @@ fn broadest(way: [f32; 3]) -> u64 {
     axis
 }
 
-fn Part.strew(p: Part, pitch: f32, mut out: Vec<Grain>) {
+fn Part.strew(p: Part, pitch: f32, mut out: Vec<Grain>) needs { std.tasks.Tasks } {
     let ladder: Vec<Step> = if p.picture is .Some(own) { steps(own, p.holes) } else { [] }
-    for t in 0..p.indices.len() / 3 {
+    let count = p.indices.len() / 3
+    let all = std.tasks.par_map_dynamic([i for i in 0..(count + FACES - 1) / FACES], 1) { i =>
+        let own: Vec<Grain> = []
+        p.scatter(ladder.view_of(), pitch, i * FACES, std.num.min((i + 1) * FACES, count), mut own)
+        own
+    }
+    for own in move all { out.append_move(own) }
+}
+
+fn Part.scatter(p: Part, ladder: [Step], pitch: f32, from: u64, to: u64, mut out: Vec<Grain>) {
+    for t in from..to {
         let (a, b, c) = (p.vertices[p.indices[t * 3].to_u64()], p.vertices[p.indices[t * 3 + 1].to_u64()], p.vertices[p.indices[t * 3 + 2].to_u64()])
         let (ab, ac) = (sum(b.position, a.position, -1.0), sum(c.position, a.position, -1.0))
         let flat = cross(ab, ac)
@@ -139,22 +164,23 @@ fn Part.strew(p: Part, pitch: f32, mut out: Vec<Grain>) {
                     long = -long
                     round = sum([0.0; 3], round, -1.0)
                 }
-                out.push(Grain { at: sum(sum(a.position, ab, v), ac, w), way: sum([0.0; 3], way, 1.0 / long), round: sum([0.0; 3], round, 1.0 / dot(round, round).sqrt().max(0.000001)), front, rough: p.rough, metal: p.metal, cover: each * kept, shape: 0, spread: 0.0, closed: !p.open && !p.holes })
+                let area = each * kept * pitch * pitch / 12.0
+                let facet = sum([0.0; 3], way, 1.0 / long)
+                out.push(Grain { at: sum(sum(a.position, ab, v), ac, w), way: facet, round: sum([0.0; 3], round, 1.0 / dot(round, round).sqrt().max(0.000001)), front, rough: p.rough, metal: p.metal, cover: each * kept, spans: blend([area, area, area, 0.0, 0.0, 0.0], outer(facet, area), -1.0), turns: outer(facet, 1.0), closed: !p.open && !p.holes })
             }
         }
     }
 }
 
-fn Grain.key(g: Grain, axis: u64) -> f32 { if axis < 3 { g.at[axis] } else { g.way[axis - 3] } }
+@derive(Copy)
+struct Pin { of: [f32; 6], i: u32 }
 
-fn widest(grains: [Grain], ways: bool) -> u64 {
+fn widest(pins: [Pin], ways: bool) -> u64 {
     let (low, high): ([f32; 6], [f32; 6]) = ([std.f32.INFINITY; 6], [-std.f32.INFINITY; 6])
-    for g in grains {
-        for k in 0u64..3 {
-            low[k] = low[k].min(g.at[k])
-            high[k] = high[k].max(g.at[k])
-            low[k + 3] = low[k + 3].min(g.way[k])
-            high[k + 3] = high[k + 3].max(g.way[k])
+    for p in pins {
+        for k in 0u64..6 {
+            low[k] = low[k].min(p.of[k])
+            high[k] = high[k].max(p.of[k])
         }
     }
     let axis: u64 = 0
@@ -165,65 +191,80 @@ fn widest(grains: [Grain], ways: bool) -> u64 {
     if (high[turned] - low[turned]) * TURNING > 1.0 { turned } else { axis }
 }
 
-fn split(mut grains: [Grain], at: u64, axis: u64) {
-    let (low, high) = (0u64, grains.len())
+fn split(mut pins: [Pin], at: u64, axis: u64) {
+    let (low, high) = (0u64, pins.len())
     while high - low > 1 {
-        let (a, b, c) = (grains[low].key(axis), grains[low + (high - low) / 2].key(axis), grains[high - 1].key(axis))
+        let (a, b, c) = (pins[low].of[axis], pins[low + (high - low) / 2].of[axis], pins[high - 1].of[axis])
         let middle = a.max(b).min(a.min(b).max(c))
         let (i, next, end) = (low, low, high)
         while next < end {
-            let own = grains[next].key(axis)
+            let own = pins[next].of[axis]
             if own < middle {
-                let g = grains[i]
-                grains[i] = grains[next]
-                grains[next] = g
+                let p = pins[i]
+                pins[i] = pins[next]
+                pins[next] = p
                 i += 1
                 next += 1
             } else if own > middle {
                 end -= 1
-                let g = grains[end]
-                grains[end] = grains[next]
-                grains[next] = g
+                let p = pins[end]
+                pins[end] = pins[next]
+                pins[next] = p
             } else { next += 1 }
         }
         if at < i { high = i } else if at >= end { low = end } else { return }
     }
 }
 
-fn gather(mut grains: [Grain], room: u64) {
-    if grains.len() <= 1 || room <= 1 { return }
+fn halve(mut pins: [Pin], room: u64) { if pins.len() > room / 2 { split(mut pins, room / 2, widest(pins, room <= BLOCK)) } }
+
+fn gather(mut pins: [Pin], room: u64) {
+    if pins.len() <= 1 || room <= 1 { return }
     let half = room / 2
-    if grains.len() > half {
-        split(mut grains, half, widest(grains, room <= BLOCK))
-        gather(mut grains[half..], half)
+    halve(mut pins, room)
+    if pins.len() > half { gather(mut pins[half..], half) }
+    let end = std.num.min(half, pins.len())
+    gather(mut pins[..end], half)
+}
+
+fn sorted(grains: [Grain]) -> Vec<Grain> needs { std.tasks.Tasks } {
+    let pins: Vec<Pin> = Vec.with_capacity(grains.len())
+    for i in 0..grains.len() { pins.push(Pin { of: [grains[i].at[0], grains[i].at[1], grains[i].at[2], grains[i].way[0], grains[i].way[1], grains[i].way[2]], i: i.to_u32() }) }
+    let room: u64 = 1
+    while room < grains.len() { room *= CHILDREN }
+    let wide = room
+    while wide * PIECES > room && wide > BLOCK {
+        std.tasks.par_for_chunks_mut(mut pins[..], wide) { _, mut own => halve(mut own, wide) }
+        wide /= 2
     }
-    let end = std.num.min(half, grains.len())
-    gather(mut grains[..end], half)
+    std.tasks.par_for_chunks_mut(mut pins[..], wide) { _, mut own => gather(mut own, wide) }
+    [grains[p.i.to_u64()] for p in pins]
 }
 
 @derive(Copy)
-struct Look { of: [f32; 9] }
+struct Look { of: [f32; 12] }
 
 fn Look.sum(a: Look, b: Look, times: f32) -> Look {
     let out = a
-    for k in 0u64..9 { out.of[k] += b.of[k] * times }
+    for k in 0u64..12 { out.of[k] += b.of[k] * times }
     out
 }
 
 fn Look.dot(a: Look, b: Look) -> f32 {
     let all: f32 = 0.0
-    for k in 0u64..9 { all += a.of[k] * b.of[k] }
+    for k in 0u64..12 { all += a.of[k] * b.of[k] }
     all
 }
 
 fn Look.apart(a: Look, b: Look) -> f32 { (a.of[0] - b.of[0]) * (a.of[0] - b.of[0]) + (a.of[1] - b.of[1]) * (a.of[1] - b.of[1]) + (a.of[2] - b.of[2]) * (a.of[2] - b.of[2]) }
 
 fn Grain.look(g: Grain, from: [f32; 3], size: f32) -> Look {
-    let out = Look { of: [0.0; 9] }
+    let out = Look { of: [0.0; 12] }
     for k in 0u64..3 {
         out.of[k] = (g.at[k] - from[k]) / size
-        out.of[k + 3] = g.way[k] * TURNED
-        out.of[k + 6] = g.front[k].sqrt() * DYED
+        out.of[k + 3] = g.front[k].sqrt() * DYED
+        out.of[k + 6] = if g.closed { g.way[k] } else { g.turns[k] * TURNED }
+        out.of[k + 9] = if g.closed { 0.0 } else { g.turns[k + 3] * TURNED * CROSSED }
     }
     out
 }
@@ -258,7 +299,7 @@ fn ordered(grains: [Grain], open: bool, size: f32) -> Vec<u32> {
         if swaps == 0 { break }
     }
     let over: Vec<Grain> = []
-    for g in 0..groups { over.push(joined([grains[order[g * 4 + k].to_u64()] for k in 0u64..4], open, size)) }
+    for g in 0..groups { over.push(joined([grains[order[g * 4 + k].to_u64()] for k in 0u64..4], open, size * 0.5)) }
     let out: Vec<u32> = Vec.with_capacity(grains.len())
     for g in ordered(over, open, size * 2.0) { for k in 0u64..4 { out.push(order[g.to_u64() * 4 + k]) } }
     out
@@ -274,54 +315,49 @@ fn bunched(move grains: Vec<Grain>, open: bool, size: f32) -> Vec<Grain> needs {
 }
 
 fn joined(children: [Grain], open: bool, size: f32) -> Grain {
-    let all = Grain { at: [0.0; 3], way: [0.0; 3], round: [0.0; 3], front: [0.0; 3], rough: 0.0, metal: 0.0, cover: 0.0, shape: 0, spread: 0.0, closed: children.all({ g => g.closed }) }
+    let all = Grain { at: [0.0; 3], way: [0.0; 3], round: [0.0; 3], front: [0.0; 3], rough: 0.0, metal: 0.0, cover: 0.0, spans: [0.0; 6], turns: [0.0; 6], closed: children.all({ g => g.closed }) }
+    for g in children { all.cover += g.cover }
     for g in children {
         let side: f32 = if open && dot(all.way, g.way) < 0.0 { -1.0 } else { 1.0 }
-        all.at = sum(all.at, g.at, g.cover)
-        all.way = sum(all.way, g.way, g.cover * side)
-        all.round = sum(all.round, g.round, g.cover * side)
-        all.front = sum(all.front, g.front, g.cover)
-        all.rough += g.rough * g.cover
-        all.metal += g.metal * g.cover
-        all.cover += g.cover
+        let part = g.cover / all.cover
+        all.at = sum(all.at, g.at, part)
+        all.way = sum(all.way, g.way, part * side)
+        all.round = sum(all.round, g.round, part * side)
+        all.front = sum(all.front, g.front, part)
+        all.rough += g.rough * part
+        all.metal += g.metal * part
+        all.turns = blend(all.turns, g.turns, part)
     }
-    let part = 1.0 / all.cover
-    let (at, way) = (sum([0.0; 3], all.at, part), sum([0.0; 3], all.way, part))
-    let axis = broadest(way)
-    let (shape, apart, wide): (u32, f32, f32) = (0, 0.0, 0.0)
-    for g in children {
-        let off = sum(g.at, at, -1.0)
-        wide += dot(off, off) * g.cover * part
-        shape |= 1 << ((if off[0] > 0.0 { 1u32 } else { 0 }) | (if off[1] > 0.0 { 2 } else { 0 }) | (if off[2] > 0.0 { 4 } else { 0 }))
-        apart += (off[(axis + 1) % 3].abs() + off[(axis + 2) % 3].abs()) * 0.5 * g.cover * part
-    }
-    let cover = all.cover / CHILDREN.to_f32()
-    let spread = half(apart / size / WIDEST).to_f32() / 15.0 * WIDEST
-    if wide <= WHOLE * 0.125 * size * size * cover {
-        shape = 0
-        spread = 0.0
-    }
-    let shown = Grain { at, way, round: sum([0.0; 3], all.round, part), front: sum([0.0; 3], all.front, part), rough: all.rough * part, metal: all.metal * part, cover, shape, spread, closed: all.closed }
-    if shape != 0 { shown.at = sum(at, shown.leans(axis, size), -1.0) }
-    shown
+    for g in children { all.spans = blend(all.spans, blend(g.spans, outer(sum(g.at, all.at, -1.0), 1.0), 1.0), g.cover / all.cover) }
+    let (wide, even) = (all.lengths()[0], all.even())
+    let (box, turned) = ((wide * wide).max(0.000001), 0.5 + 0.5 * even)
+    let solid = (all.cover * size * size / box).min(1.0) * even
+    let thick: f32 = 0.0
+    for g in children { thick += gain((g.covered(size) * turned / box).min(1.0), solid) }
+    all.cover = thick * box / turned / (size * size * CHILDREN.to_f32())
+    all
 }
 
-fn Grain.leans(g: Grain, axis: u64, size: f32) -> [f32; 3] {
-    let (all, count): ([f32; 3], f32) = ([0.0; 3], 0.0)
-    let long = dot(g.way, g.way).sqrt()
-    let loose = ((1.0 - long) * LOOSE).clamp(0.0, 1.0)
-    for k in 0u32..8 {
-        if (g.shape >> k & 1) == 0 { continue }
-        let off: [f32; 3] = [0.0; 3]
-        for i in 0u32..3 { off[i.to_u64()] = if (k >> i & 1) == 1 { g.spread * size } else { -g.spread * size } }
-        let own = off[axis]
-        off[axis] = 0.0
-        off[axis] = -dot(g.way, off) / g.way[axis] * (1.0 - loose) + own * loose
-        all = sum(all, off, 1.0)
-        count += 1.0
-    }
-    sum([0.0; 3], all, 1.0 / count)
+fn through(thick: f32, solid: f32) -> f32 { aion.libm.powf((1.0 - solid.max(SOFTEST) * thick).max(0.0), 1.0 / solid.max(SOFTEST)) }
+
+fn gain(cover: f32, solid: f32) -> f32 { cover + (1.0 - solid) * cover * cover * (0.5 + (2.0 - solid) * cover / 6.0) }
+
+fn Grain.even(g: Grain) -> f32 { (1.5 * along(g.turns, sum([0.0; 3], g.way, 1.0 / dot(g.way, g.way).sqrt().max(0.000001))) - 0.5).clamp(0.0, 1.0) }
+
+fn Grain.covered(g: Grain, size: f32) -> f32 {
+    let (wide, even) = (g.lengths()[0], g.even())
+    let (box, turned) = ((wide * wide).max(0.000001), 0.5 + 0.5 * even)
+    let own = g.cover * size * size / box
+    (1.0 - through(own * turned, own.min(1.0) * even)) * box / turned
 }
+
+fn Grain.lengths(g: Grain) -> [f32; 2] {
+    let main = sum([0.0; 3], g.way, 1.0 / dot(g.way, g.way).sqrt().max(0.000001))
+    let thick = along(g.spans, main).max(0.0)
+    [(6.0 * (g.spans[0] + g.spans[1] + g.spans[2] - thick)).max(0.0).sqrt(), (12.0 * thick).sqrt()]
+}
+
+fn Grain.reach(g: Grain, size: f32) -> u32 { byte(g.lengths()[0] / size / WIDEST) }
 
 fn byte(share: f32) -> u32 { (share.clamp(0.0, 1.0) * 255.0).round().to_u32() }
 
@@ -336,15 +372,16 @@ fn folded(way: [f32; 3]) -> u32 {
     signed(x) | signed(y) << 8
 }
 
-fn Grain.packed(g: Grain, base: [f32; 4]) -> [u32; 4] {
+fn Grain.packed(g: Grain, base: [f32; 4], size: f32) -> [u32; 4] {
     let at: [u32; 3] = [0; 3]
     for k in 0u64..3 { at[k] = ((g.at[k] - base[k]) / (if k == 2 { base[3] * 2.0 } else { base[3] })).round().clamp(0.0, 2047.0).to_u32() }
-    let long = dot(g.way, g.way).sqrt()
+    let main = sum([0.0; 3], g.way, 1.0 / dot(g.way, g.way).sqrt().max(0.000001))
+    let long = g.lengths()
     [
         at[0] | at[1] << 11 | at[2] << 22
         folded(g.way) | folded(g.round) << 16
-        half(1.0 - long) | half(g.spread / WIDEST) << 4 | byte(g.cover / MOST_COVER) << 8 | byte(g.front[0].sqrt()) << 16 | byte(g.front[1].sqrt()) << 24
-        byte(g.front[2].sqrt()) | (if g.closed { 1u32 << 15 } else { 0 }) | half(g.rough) << 16 | half(g.metal) << 20 | g.shape << 24
+        half(1.5 - 1.5 * along(g.turns, main)) | half(long[1] / size / THICKEST) << 4 | byte(g.cover / MOST_COVER) << 8 | byte(g.front[0].sqrt()) << 16 | byte(g.front[1].sqrt()) << 24
+        byte(g.front[2].sqrt()) | (if g.closed { 1u32 << 15 } else { 0 }) | half(g.rough) << 16 | half(g.metal) << 20 | g.reach(size) << 24
     ]
 }
 
@@ -373,36 +410,56 @@ fn around(own: [Grain], over: [Grain]) -> [f32; 4] {
     [0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1]), 0.5 * (low[2] + high[2]), 0.5 * dot(off, off).sqrt()]
 }
 
-pub fn Pyramid.of(parts: [Part], finest: f32) -> Pyramid needs { std.tasks.Tasks } {
-    let grains: Vec<Grain> = []
+struct Tile { words: Vec<[u32; 4]>, over: Vec<Grain>, base: [f32; 4], span: [f32; 2], ball: [f32; 4] }
+
+fn Tile.of(own: [Grain], open: bool, size: f32) -> Tile {
+    let over = [joined(own[k * CHILDREN..std.num.min((k + 1) * CHILDREN, own.len())], open, size) for k in 0..(own.len() + CHILDREN - 1) / CHILDREN]
+    let base = based(own)
+    let words = [g.packed(base, size) for g in own]
+    let span: [f32; 2] = [std.f32.INFINITY, 0.0]
+    for word in words { span[0] = span[0].min(counted(word[3] >> 24, size)) }
+    for g in over { span[1] = span[1].max(counted(g.reach(size * 2.0), size * 2.0)) }
+    Tile { words, base, span, ball: around(own, over), over }
+}
+
+fn counted(wide: u32, size: f32) -> f32 { std.num.clamp(wide, ONE_WIDE, 2 * ONE_WIDE).to_f32() / ONE_WIDE.to_f32() * size }
+
+pub fn Pyramid.of(parts: [Part], finest: f32, finer: u32) -> Pyramid needs { std.tasks.Tasks } {
+    let pitch = finest / (1u32 << finer).to_f32()
+    let strewn: Vec<Grain> = []
     let open = true
     for part in parts {
-        part.strew(finest, mut grains)
+        part.strew(pitch, mut strewn)
         open = open && (part.open || part.holes)
     }
-    let room: u64 = 1
-    while room < grains.len() { room *= CHILDREN }
-    gather(mut grains[..], room)
-    grains = bunched(move grains, open, finest * 2.0)
+    let grains = bunched(sorted(strewn), open, pitch * 2.0)
     let out = Pyramid { finest }
     let bytes = std.bytes.Bytes.with_capacity(grains.len() * 22)
-    let first: u32 = 0
-    let size = finest
+    let (first, size, step): (u32, f32, u32) = (0, pitch, 0)
     while !grains.is_empty() {
-        size *= 2.0
-        let over: Vec<Grain> = []
-        for i in 0..(grains.len() + CHILDREN - 1) / CHILDREN { over.push(joined(grains.view_of()[i * CHILDREN..std.num.min((i + 1) * CHILDREN, grains.len())], open, size)) }
-        out.levels.push(Level { first, count: grains.len().to_u32(), balls: out.balls.len().to_u32() })
-        for i in 0..(grains.len() + BLOCK - 1) / BLOCK {
-            let (from, to) = (i * BLOCK, std.num.min((i + 1) * BLOCK, grains.len()))
-            let base = based(grains.view_of()[from..to])
-            for g in grains.view_of()[from..to] { for word in g.packed(base) { bytes.push_u32_le(word) } }
-            out.bases.push(base)
-            out.balls.push(around(grains.view_of()[from..to], over.view_of()[from / CHILDREN..(to + CHILDREN - 1) / CHILDREN]))
+        let kept = step >= finer
+        if kept {
+            out.levels.push(Level { first, count: grains.len().to_u32(), balls: out.balls.len().to_u32() })
+            first += grains.len().to_u32()
         }
-        first += grains.len().to_u32()
-        if grains.len() == 1 { break }
-        grains = over
+        let tiles = std.tasks.par_map_dynamic([i for i in 0..(grains.len() + BLOCK - 1) / BLOCK], 16) { i =>
+            let (from, to) = (i * BLOCK, std.num.min((i + 1) * BLOCK, grains.len()))
+            Tile.of(grains.view_of()[from..to], open, size)
+        }
+        let is_last = grains.len() == 1
+        grains.clear()
+        for tile in move tiles {
+            if kept {
+                for words in tile.words { for word in words { bytes.push_u32_le(word) } }
+                out.bases.push(tile.base)
+                out.spans.push(tile.span)
+                out.balls.push(tile.ball)
+            }
+            grains.append_move(tile.over)
+        }
+        if is_last { break }
+        size *= 2.0
+        step += 1
     }
     out.grains = bytes.into_vec()
     out
