@@ -29,13 +29,6 @@ fn planned(
     frames
 }
 
-@derive(Copy)
-struct Heard {
-    part: u64
-    tick: u64
-    ear: aion.scene.Ear
-}
-
 struct Projector {
     settings: aion.capture.Settings
     frames: Vec<Shown>
@@ -45,7 +38,7 @@ struct Projector {
     ears: Vec<Heard>
 }
 
-bundle Lamp = { Easel, std.sys.Stdio }
+bundle Lamp = { Easel, aion.player.audio.Rooms, aion.player.native.Replies }
 
 fn Projector.new(settings: aion.capture.Settings, move frames: Vec<Shown>) -> Projector fails { aion.scene.Error } {
     let size = settings.frame_bytes() catch { problem => fail capture(problem) }
@@ -98,11 +91,11 @@ priv fn Projector.emit(
         }
     } catch { problem => fail capture(problem) }
     aion.player.native.say(header)?
-    std.sys.Stdio.write_out(p.bytes) catch { problem => fail told(problem) }
+    aion.player.native.Replies.write(p.bytes) catch { problem => fail told(problem) }
     p.next += 1
 }
 
-priv fn Projector.gaps<X: ?Discard, F: aion.player.Running + aion.player.Shown<X>>(
+priv fn Projector.gaps<X, F: aion.player.Running + aion.player.Shown<X>>(
     mut p: Projector,
     mut surface: Surface,
     mut film: F,
@@ -120,7 +113,7 @@ priv fn Projector.gaps<X: ?Discard, F: aion.player.Running + aion.player.Shown<X
         if flows && mix.at(weight) is .Some(told) {
             between.crop = before.crop
             between.show_hud = before.show_hud
-            surface.freeze(mut film, stage, mut between, .Some(aion.scene.Film { turn: .Give, moment: told, ..aion.scene.Film.new() }))
+            surface.freeze(mut film, stage, mut between, .Some(aion.scene.Film { turn: .Give, moment: told, ..aion.scene.Film.new() }))?
             between.wear(before, current, weight)
             p.emit(mut surface, between, .Interpolated)?
         } else if flows && between.blend(before, current, surface.strands, weight) {
@@ -151,7 +144,7 @@ priv fn Projector.exact(
     false
 }
 
-priv fn Projector.segment<X: ?Discard, R, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R>>(
+priv fn Projector.segment<X, R, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R>>(
     mut p: Projector,
     scenes: T,
     at: u64,
@@ -160,27 +153,45 @@ priv fn Projector.segment<X: ?Discard, R, F: aion.player.Running + aion.player.S
     part: u64,
     last: u64,
     stop: u64,
-    history: aion.capture.History,
+    segment: aion.capture.Segment,
+    traces: bool,
 ) -> Ending needs { Lamp } fails { aion.scene.Error } {
     let ending: Option<Ending> = .None
-    while aion.player.Running.tick(film) < last && !p.due(part, aion.player.Running.tick(film) + 1) {
+    while aion.player.Running.tick(film) < last {
+        let next = aion.player.Running.tick(film) + 1
+        if p.due(part, next) || traces && next >= segment.first() { break }
         aion.player.Filmed.step(mut film, stage)?
     }
     if aion.player.Running.tick(film) < last {
         let sheet = Sheet { width: p.settings.width, height: p.settings.height, pad: p.settings.fit == "pad", hud: p.settings.hud, hdr: p.settings.hdr() }
         let surface = Surface.open<X, R, T>(scenes, at, stage, sheet)?
         defer aion.player.screen.Easels.close()
+        if traces {
+            aion.player.Roster.lend(scenes, at, stage) { assets => aion.player.audio.Rooms.learn(assets) }
+            aion.player.audio.Track.open() catch { problem => fail noise(problem) }
+        }
+        defer if traces { aion.player.audio.Track.close() }
+        let listener = Listener.new()
         let (before, current, between, mix) = (Picture.new(), Picture.new(), Picture.new(), Mix.new())
-        surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()))
+        let history: view aion.capture.History = segment.history()
+        let next = 0u64
+        surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()))?
         mix.hear(std.mem.take(mut current.frame.film), false)
         let held = false
         while aion.player.Running.tick(film) < stop {
             if aion.player.Running.tick(film) == last { ending = .Some(ended<X, F>(film)) }
             aion.player.Filmed.step(mut film, stage)?
-            if !held && !p.due(part, aion.player.Running.tick(film)) { continue }
-            current.direct(history, aion.player.Running.tick(film))
-            surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()))
-            if current.frame.ear is .Some(ear) { p.ears.push(Heard { part, tick: current.frame.tick, ear }) }
+            let tick = aion.player.Running.tick(film)
+            let listens = traces && listener.due(segment, tick)?
+            if !held && !p.due(part, tick) && !traces { continue }
+            while next < history.markers.len() && history.markers[next].tick <= tick {
+                if history.markers[next].action is .Text { field, words } { aion.player.Filmed.restore(mut film, field, words.clone()) }
+                next += 1
+            }
+            current.direct(history, tick)
+            surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()), listens)?
+            let traced = if listens { listener.hear(mut current.frame) } else { [] }
+            if current.frame.ear.is_some() || !traced.is_empty() { p.ears.push(Heard { part, tick: current.frame.tick, ear: current.frame.ear, traced }) }
             mix.hear(std.mem.take(mut current.frame.film), aion.player.Running.cut(film))
             if held { p.gaps(mut surface, mut film, stage, mix, before, current, mut between, part)? }
             held = p.exact(mut surface, current, part, stop)?
@@ -193,10 +204,10 @@ priv fn Projector.segment<X: ?Discard, R, F: aion.player.Running + aion.player.S
 
 struct Ending {
     digest: str
-    outcome: Option<bool>
+    outcome: aion.core.Outcome
 }
 
-priv fn ended<X: ?Discard, F: aion.player.Running + aion.player.Filmed<X>>(film: F) -> Ending {
+priv fn ended<X, F: aion.player.Running + aion.player.Filmed<X>>(film: F) -> Ending {
     Ending { digest: "${aion.player.Filmed.digest(film)}", outcome: aion.player.Running.outcome(film) }
 }
 
@@ -214,7 +225,7 @@ priv fn soundtrack(
     audible?
 }
 
-priv fn supplied<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, T: aion.player.Roster<X, R>>(
+priv fn supplied<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, T: aion.player.Roster<X, R>>(
     scenes: T,
     stage: X,
     build: str,
@@ -224,13 +235,12 @@ priv fn supplied<X: ?Discard, R: aion.player.Running + aion.player.Kept<X> + aio
     let .Some(given) = order.take else {
         let at = aion.player.Roster.find(scenes, .Some(order.settings.scene))?
         let demo = Order { input: order.input.clone(), ticks: .None, preview: .None, record: true }
-        let (_, take) = taken<X, R, T>(scenes, at, stage, demo, build)?
-        let _ = save(take, path)?
+        let (performance, take) = taken<X, R, T>(scenes, at, stage, demo, build)?
+        let _ = save(take, path, aion.player.Running.outcome(performance.run))?
         return take
     }
     require(order.input.is_none(), "take already contains accepted commands")?
-    let bytes = contents(given, aion.capture.MAX_BYTES, "take exceeds byte limit")?
-    let take = aion.capture.Take.decode(bytes) catch { problem => fail capture(problem) }
+    let (take, bytes) = load(given)?
     place(path, bytes)?
     take
 }
@@ -240,11 +250,11 @@ priv fn until(history: aion.capture.History, last: u64) -> [aion.capture.Event] 
 }
 
 fn movie<
-    X: ?Discard,
+    X,
     R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>,
     F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>,
     T: aion.player.Roster<X, R> + aion.player.Archive<X, F>,
->(scenes: T, stage: X, build: str) needs { Room } fails { aion.scene.Error } {
+>(scenes: T, stage: X, build: str) needs { Room, aion.player.audio.Rooms } fails { aion.scene.Error } {
     let intake = Intake.new()
     let order: aion.capture.Render = decoded(intake.line({ mut into => typed(mut into) })?)?
     let settings: view aion.capture.Settings = order.settings
@@ -265,9 +275,9 @@ fn movie<
     let s: aion.capture.Schedule = decoded(intake.line({ mut into => typed(mut into) })?)?
     s.check_source(source, settings.fps) catch { problem => fail capture(problem) }
     let projector = Projector.new(settings, planned(take, s, log)?)?
+    let start = take.position(.at(s.first)) catch { problem => fail capture(problem) }
     let end = take.position(.at(s.end - 1)) catch { problem => fail capture(problem) }
     let parts: Vec<aion.capture.RenderedScene> = []
-    let gameplay: Option<bool> = .None
     for index in 0..end.segment + 1 {
         let segment: view aion.capture.Segment = take.segments()[index]
         let scene = segment.identity().scene.text().to_owned()
@@ -282,9 +292,9 @@ fn movie<
         let last = if index == end.segment { end.local.tick } else { segment.end() - 1 }
         let history: view aion.capture.History = segment.history()
         let stop = if last + 1 < segment.end() && projector.looks_past(index, last) { last + 1 } else { last }
-        let Ending { digest, outcome } = projector.segment<X, R, F, T>(scenes, at, stage, mut film, index, last, stop, history)?
+        let traces = aion.player.audio.Rooms.traces() && index >= start.segment
+        let Ending { digest, outcome } = projector.segment<X, R, F, T>(scenes, at, stage, mut film, index, last, stop, segment, traces)?
         require(until(aion.player.Filmed.history(film), last) == until(history, last), "event history differs for $scene")?
-        if outcome is .Some(won) { gameplay = .Some((gameplay ?? true) && won) }
         parts.push(aion.capture.RenderedScene {
             scene,
             tick: last,
@@ -307,7 +317,8 @@ fn movie<
     }
     aion.player.native.say(aion.capture.Receipt {
         through: s.end - 1,
-        digest: parts[parts.len() - 1].digest.clone(),
+        digest: parts[end.segment].digest.clone(),
+        outcome: parts[end.segment].outcome,
         expected_sound,
         presentation: aion.capture.Presentation {
             segments: parts,
@@ -319,6 +330,5 @@ fn movie<
             hud: settings.hud,
             quality: settings.quality.clone(),
         },
-        gameplay,
     })?
 }

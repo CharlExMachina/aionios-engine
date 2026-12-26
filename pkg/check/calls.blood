@@ -1,90 +1,174 @@
 namespace aion.check
 
-priv const DECLARES: [str; 8] = ["const", "enum", "fn", "layer", "service", "struct", "trait", "type"]
+priv const NOBODY: u32 = 0xffff_ffff
+priv const OWNED: u64 = 1
+priv const FREE: u64 = 2
+priv const KNOWN: u64 = 46
 
-priv fn opens_outside(t: Tree, from: u64) -> bool {
-    let c = t.code
-    let k = from
-    while k > 0 {
-        k -= 1
-        if any_mark(c, k, ")") { k = t.close(k) }
-        else if !c.kind(k, .Ident) && !c.punct(k, '@') { return false }
-        else if is_attribute(c, k) && among(FOREIGN_ATTRIBUTES, c.spelling(k)) { return true }
-    }
-    false
+@derive(Copy)
+priv struct Kin {
+    who: u32
+    next: u32
 }
 
-priv fn note_words(t: Tree, path: str, mut facts: Facts) {
-    let c = t.code
-    facts.words = Vec.with_capacity(c.len())
-    for k in 0..c.len() {
-        if c.kind(k, .Ident) { facts.words.push(hash_of(c.spelling(k))) } else if c.kind(k, .Text) || c.kind(k, .Segment) {
-            let text = c.spelling(k)
-            let at: u64 = 0
-            while at < text.len() {
-                let from = at
-                at = word_end(text, at)
-                if at == from { at += 1 }
-                else if path == POLICY && among(OFFERED_TO_GAMES, text[from..at]) { facts.offered.push(Named { text: owned(text[from..at]), line: c.line(k) }) }
-                else { facts.words.push(hash_of(text[from..at])) }
+priv struct Index {
+    heads: Map<u64, u32> = Map.new()
+    known: Vec<bool>
+    kin: Vec<Kin> = []
+}
+
+priv struct Links {
+    owners: Vec<u32> = []
+    ends: Vec<u64> = []
+    named: Vec<u32> = []
+}
+
+priv fn Index.add(mut x: Index, key: u64, who: u32) {
+    let next = x.heads.lookup(key) ?? NOBODY
+    x.heads.insert(key, x.kin.len().to_u32())
+    x.kin.push(Kin { who, next })
+}
+
+priv fn index_of(facts: Vec<Facts>) -> Index {
+    let x = Index { known: Vec.filled(1u64 << 64 - KNOWN, false) }
+    let who: u32 = 0
+    for f in facts {
+        for word in f.names.segments { x.known[word >> KNOWN] = true }
+        for d in f.names.defined {
+            if d.address != 0 {
+                x.add(d.address, who)
+                x.add(under(if d.from == d.owner { FREE } else { OWNED }, d.last), who)
+                x.known[d.last >> KNOWN] = true
+            }
+            if d.alias != 0 {
+                x.add(under(ROOT, d.alias), who)
+                x.known[d.alias >> KNOWN] = true
+            }
+            who += 1
+        }
+    }
+    x
+}
+
+priv fn Index.member(x: Index, from: u64, word: u64, mut out: Vec<u32>) {
+    if x.known[word >> KNOWN] && x.heads.lookup(under(from, word)) is .Some(head) { out.push(head) }
+}
+
+priv fn Index.follow(x: Index, spaces: [u64], path: [u64], mut out: Vec<u32>) -> u64 {
+    if !x.known[path[0] >> KNOWN] { return 0 }
+    let met: u64 = 0
+    for space in spaces {
+        let place = space
+        for k in 0..path.len() {
+            place = under(place, path[k])
+            if x.heads.lookup(place) is .Some(head) {
+                out.push(head)
+                met = k + 1
             }
         }
+        if met > 0 { break }
     }
-    if path.starts_with(VK_GENERATED) { return }
-    let at: u64 = 0
-    let declared: Vec<Named> = []
-    while at < c.len() {
-        if c.kind(at, .Ident) && among(DECLARES, c.spelling(at)) && c.kind(at + 1, .Ident) && !opens_outside(t, at) {
-            let name = at + 1
-            while c.punct(name + 1, '.') && c.kind(name + 2, .Ident) { name += 2 }
-            declared.push(Named { text: owned(c.spelling(name)), line: c.line(name) })
-            at = name
-        }
-        at = t.after(at)
-    }
-    let left: Map<u64, i64> = Map.new()
-    for d in declared {
-        let hash = hash_of(d.text)
-        left.insert(hash, (left.lookup(hash) ?? 0) - 1)
-    }
-    for word in facts.words {
-        if left.lookup(word) is .Some(n) { left.insert(word, n + 1) }
-    }
-    for d in declared {
-        if left.lookup(hash_of(d.text)) == .Some(0) { facts.lonely.push(d.clone()) }
-    }
+    met
 }
 
-priv fn names_among(facts: Facts, asked: Map<u64, u64>) -> Vec<u64> {
-    let own = [hash_of(d.text) for d in facts.lonely]
-    let out: Vec<u64> = []
-    for word in facts.words {
-        if asked.lookup(word) is .Some(n) && !own.contains(word) { out.push(n) }
+priv fn is_one_of(word: u64, words: [u64]) -> bool { words.any({ other => other == word }) }
+
+priv fn Index.links(x: Index, n: Names) -> Links {
+    let out = Links {}
+    let own: Vec<u64> = []
+    for d in 0..n.defined.len() {
+        let end = if d + 1 < n.defined.len() { n.defined[d + 1].from } else { n.words.len() }
+        let owner: u32 = NOBODY
+        let k = n.defined[d].from
+        own.clear()
+        for word in n.words[k..end] { if link_of(word) == BOUND && x.known[word >> KNOWN] { own.push(plain(word)) } }
+        while k < end {
+            let to = k + 1
+            if is_one_of(n.words[k], own) && (to == end || link_of(n.words[to]) != NEXT) {
+                k = to
+                continue
+            }
+            match link_of(n.words[k]) {
+                MEMBER => x.member(OWNED, n.words[k], mut out.named),
+                LOOSE => {
+                    x.member(OWNED, n.words[k], mut out.named)
+                    x.member(FREE, n.words[k], mut out.named)
+                },
+                BOUND => (),
+                _ => {
+                    while to < end && link_of(n.words[to]) == NEXT { to += 1 }
+                    let met = x.follow(n.spaces, n.words[k..to], mut out.named)
+                    if k < n.defined[d].owner && met == to - k { owner = x.kin[out.named[out.named.len() - 1].to_u64()].who }
+                    for rest in k + (if met == 0 { 1u64 } else { met })..to { x.member(OWNED, n.words[rest], mut out.named) }
+                },
+            }
+            k = to
+        }
+        out.owners.push(owner)
+        out.ends.push(out.named.len())
     }
     out
 }
 
 priv fn conclude_calls(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) needs { std.tasks.Tasks } {
-    let asked: Map<u64, u64> = Map.new()
-    for f in facts {
-        for d in f.lonely { if !asked.contains(hash_of(d.text)) { asked.insert(hash_of(d.text), asked.len()) } }
-    }
-    let named: Vec<bool> = Vec.filled(asked.len(), false)
-    let used = std.tasks.par_map_dynamic(facts, 8) { f => names_among(f, asked) }
-    for each in used {
-        for n in each { named[n] = true }
-    }
-    let stale: Vec<Named> = []
-    for f in facts {
-        for name in f.offered { stale.push(name.clone()) }
-    }
-    for k in 0..facts.len() {
-        for d in facts[k].lonely {
-            if asked.lookup(hash_of(d.text)) is .Some(n) && named[n] { continue }
-            if among(OFFERED_TO_GAMES, d.text) { stale.retain({ name => name.text != d.text }) } else { add(mut out, .Uncalled, world.files.files[k].path, d.line) }
+    let x = index_of(facts)
+    let linked = std.tasks.par_map_dynamic(facts, 8) { f => x.links(f.names) }
+    let homes: Vec<(u32, u32)> = []
+    let owners: Vec<u32> = []
+    let wanted: Vec<u32> = []
+    for f in 0..facts.len() {
+        let offered = is_offered(world, world.files.files[f].path)
+        for d in 0..facts[f].names.defined.len() {
+            let role = facts[f].names.defined[d].role
+            if role is .Start || offered && role is .Open { wanted.push(homes.len().to_u32()) }
+            homes.push((f.to_u32(), d.to_u32()))
+            owners.push(linked[f].owners[d])
         }
     }
-    for name in stale { add(mut out, .StaleCall, POLICY, name.line) }
+    let held: Vec<Vec<u32>> = Vec.filled(homes.len(), [])
+    let named: Vec<bool> = Vec.filled(homes.len(), false)
+    for who in 0..homes.len() {
+        if owners[who] != NOBODY { held[owners[who].to_u64()].push(who.to_u32()) }
+        if facts[homes[who].0.to_u64()].names.defined[homes[who].1.to_u64()].role is .Part {
+            named[who] = true
+            if owners[who] == NOBODY { wanted.push(who.to_u32()) }
+        }
+    }
+    let live: Vec<bool> = Vec.filled(homes.len(), false)
+    let seen: Vec<bool> = Vec.filled(x.kin.len(), false)
+    while (try wanted.pop()).ok() is .Some(next) {
+        let who = next.to_u64()
+        if live[who] { continue }
+        live[who] = true
+        for part in held[who] {
+            if named[part.to_u64()] { wanted.push(part) }
+        }
+        let (file, d) = homes[who]
+        let links = linked[file.to_u64()]
+        let from = if d == 0 { 0u64 } else { links.ends[d.to_u64() - 1] }
+        for link in links.named[from..links.ends[d.to_u64()]] {
+            let at = link
+            while at != NOBODY && !seen[at.to_u64()] {
+                seen[at.to_u64()] = true
+                let kin = x.kin[at.to_u64()]
+                let owner = owners[kin.who.to_u64()]
+                named[kin.who.to_u64()] = true
+                if owner == NOBODY || live[owner.to_u64()] { wanted.push(kin.who) }
+                at = kin.next
+            }
+        }
+    }
+    for who in 0..homes.len() {
+        let (file, d) = homes[who]
+        let defined = facts[file.to_u64()].names.defined[d.to_u64()]
+        if !live[who] && !(defined.role is .Part) { add(mut out, .Uncalled, world.files.files[file.to_u64()].path, defined.line) }
+    }
+}
+
+priv fn is_offered(world: World, path: str) -> bool {
+    let .Some(owner) = longest(world.packages, path) else { return false }
+    let name = world.packages[owner].name
+    name == HANDED_ON || world.packages.any({ p => p.name == HANDED_ON && p.deps.any({ dep => dep.name == name }) })
 }
 
 priv fn conclude_prose(world: World, mut out: Vec<Finding>) {

@@ -1,8 +1,12 @@
 namespace aion.vulkan
 
-pub bundle Desktop = { Live, Client, Raw, Keymaps }
+pub bundle Desktop = { Driver, Client, Raw, Keymaps }
 
-pub bundle Windowing = { Desktop, std.sys.Poll }
+pub bundle Windowing = { Desktop, std.sys.Poll, std.sys.Stdio, aion.scene.Kernels }
+
+pub bundle Production = { std.sys.Env.Snapshot, Desktop, Inspect.Production, Gauge.Production }
+
+pub bundle Development = { std.sys.Env.Snapshot, Desktop, Inspect.Development, Gauge.Development }
 
 const DISPLAY_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
 const EXTERNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
@@ -46,20 +50,25 @@ linear struct Window {
 
 fn Window.native(window: Window) -> Native { Native { display: window.link.display, surface: window.surface.at } }
 
-fn Window.arm(mut window: Window, frame: u64, callback: bool, tint: Option<Tint>) needs { Client, Raw } {
+fn Window.arm(mut window: Window, frame: u64, callback: bool, tint: Option<Tint>) needs { Client, Raw, std.sys.Stdio } fails { Error } {
     window.armed = Armed {}
     window.shown = .Some(window.fitted)
     window.fit(window.state.fit())
     window.colors.dress(window.link, window.surface, tint)
-    if callback { window.armed.callback = window.frame(DISPLAYED | frame << KIND_BITS) }
+    if callback { window.armed.callback = window.frame(DISPLAYED | frame << KIND_BITS)? }
     if window.presentation is .Some(clock) {
         window.armed.feedback = clock.create(PRESENTATION_FEEDBACK, window.link.interfaces.feedback, [window.surface.at.raw, 0])
-            .heard(window.link.ring, FEEDBACK | frame << KIND_BITS)
+            .heard(window.link.ring, FEEDBACK | frame << KIND_BITS) catch { problem => {
+                std.sys.Stdio.eprintln("Presentation feedback unavailable. ${problem.format()}")
+                clock.retire(0, 1)
+                window.presentation = .None
+                return
+            } }
     }
 }
 
-fn Window.frame(window: Window, tag: u64) -> Proxy needs { Client, Raw } {
-    window.surface.create(SURFACE_FRAME, window.link.interfaces.callback, [0]).heard(window.link.ring, tag)
+fn Window.frame(window: Window, tag: u64) -> Proxy needs { Client, Raw } fails { Error } {
+    window.surface.create(SURFACE_FRAME, window.link.interfaces.callback, [0]).heard(window.link.ring, tag)?
 }
 
 fn Window.disarm(mut window: Window) needs { Client } {
@@ -69,11 +78,6 @@ fn Window.disarm(mut window: Window) needs { Client } {
     window.armed = Armed {}
 }
 
-fn Window.landed(mut window: Window) {
-    window.armed = Armed {}
-    window.shown = .None
-}
-
 fn Window.finish(mut window: Window, target: aion.vk.Address) needs { Client } {
     if window.armed.callback.at == target { window.armed.callback = Proxy {} }
     if window.armed.feedback.at == target { window.armed.feedback = Proxy {} }
@@ -81,8 +85,8 @@ fn Window.finish(mut window: Window, target: aion.vk.Address) needs { Client } {
     Client.destroy(target)
 }
 
-fn Window.capacity(window: Window, attempt: u64) needs { Client, Raw } {
-    let _ = window.frame(VACATED | attempt << KIND_BITS)
+fn Window.capacity(window: Window, attempt: u64) needs { Client, Raw } fails { Error } {
+    let _ = window.frame(VACATED | attempt << KIND_BITS)?
     window.surface.ask(SURFACE_COMMIT, [])
 }
 
@@ -145,47 +149,61 @@ fn Window.create(
     let link = Connection.open()?
     errdefer link.close()
     let display = Proxy { at: link.display, version: 1 }
-    let registry = display.create(GET_REGISTRY, link.interfaces.registry, [0]).heard(link.ring, REGISTRY)
+    let registry = display.create(GET_REGISTRY, link.interfaces.registry, [0]).heard(link.ring, REGISTRY)?
     if Client.roundtrip(link.display) < 0 { fail link.fault() }
     link.events(mut slots)?
     let offers = offered(slots)
     let ring = link.ring
     let own = link.interfaces
     let compositor = registry.bind(own.compositor, find(offers, "wl_compositor") ?? fail Error.Wayland(ABSENT), 6)
-    let shell = registry.bind(own.shell, find(offers, "xdg_wm_base") ?? fail Error.Wayland(ABSENT), 6).heard(ring, SHELL)
+    let shell = registry.bind(own.shell, find(offers, "xdg_wm_base") ?? fail Error.Wayland(ABSENT), 6).heard(ring, SHELL)?
     let decorations = find(offers, "zxdg_decoration_manager_v1")
     let state = State.new(size, decorations.is_none())
-    if find(offers, "zwp_pointer_constraints_v1") is .Some(g) {
-        state.constraints = .Some(registry.bind(own.constraints, g, 1))
-    }
-    if find(offers, "zwp_relative_pointer_manager_v1") is .Some(g) {
-        state.relatives = .Some(registry.bind(own.relatives, g, 1))
-    }
     let cursors: Option<Proxy> = match find(offers, "wp_cursor_shape_manager_v1") {
         .Some(g) => .Some(registry.bind(own.cursors, g, 1)),
         .None => .None,
     }
     let presentation: Option<Proxy> = match find(offers, "wp_presentation") {
-        .Some(g) => .Some(registry.bind(own.presentation, g, 2).heard(ring, PRESENTATION)),
+        .Some(g) => match try registry.bind(own.presentation, g, 2).heard(ring, PRESENTATION) {
+            .Ok(clock) => .Some(clock),
+            .Err(problem) => {
+                std.sys.Stdio.eprintln("Presentation timing unavailable. ${problem.format()}")
+                .None
+            }
+        },
         .None => .None,
     }
-    let surface = compositor.create(CREATE_SURFACE, own.surface, [0]).heard(ring, SURFACE)
-    let shell_surface = shell.create(GET_XDG_SURFACE, own.shell_surface, [0, surface.at.raw]).heard(ring, SHELL_SURFACE)
-    let toplevel = shell_surface.create(GET_TOPLEVEL, own.toplevel, [0]).heard(ring, TOPLEVEL)
+    let surface = compositor.create(CREATE_SURFACE, own.surface, [0]).heard(ring, SURFACE)?
+    let shell_surface = shell.create(GET_XDG_SURFACE, own.shell_surface, [0, surface.at.raw]).heard(ring, SHELL_SURFACE)?
+    let toplevel = shell_surface.create(GET_TOPLEVEL, own.toplevel, [0]).heard(ring, TOPLEVEL)?
     let decoration: Option<(Proxy, Proxy)> = .None
     if decorations is .Some(g) {
         let manager = registry.bind(own.decorations, g, 1)
-        let frame = manager.create(GET_DECORATION, own.decoration, [0, toplevel.at.raw]).heard(ring, DECORATION)
-        frame.ask(SET_MODE, [SERVER_SIDE])
-        decoration = .Some((manager, frame))
+        match try manager.create(GET_DECORATION, own.decoration, [0, toplevel.at.raw]).heard(ring, DECORATION) {
+            .Ok(frame) => {
+                frame.ask(SET_MODE, [SERVER_SIDE])
+                decoration = .Some((manager, frame))
+            }
+            .Err(problem) => {
+                manager.retire(0, 1)
+                state.framed = true
+                std.sys.Stdio.eprintln("Using the game window frame. ${problem.format()}")
+            }
+        }
     }
     let lens: Option<Lens> = .None
     if find(offers, "wp_viewporter") is .Some(viewporter) && find(offers, "wp_fractional_scale_manager_v1") is .Some(scales) {
-        lens = .Some(Lens.new(registry, own, surface, viewporter, scales, ring))
+        match try Lens.new(registry, own, surface, viewporter, scales, ring) {
+            .Ok(fitted) => lens = .Some(fitted),
+            .Err(problem) => std.sys.Stdio.eprintln("Fractional scaling unavailable. ${problem.format()}"),
+        }
     }
     let manager: Option<Proxy> = .None
     if wish.hdr && find(offers, "wp_color_manager_v1") is .Some(g) {
-        manager = .Some(registry.bind(own.colors, g, 1).heard(ring, COLORS))
+        match try registry.bind(own.colors, g, 1).heard(ring, COLORS) {
+            .Ok(colors) => manager = .Some(colors),
+            .Err(problem) => std.sys.Stdio.eprintln("HDR unavailable. ${problem.format()}"),
+        }
     }
     let words = aion.vk.Stack.new(title.len() + app_id.len() + TEXT_BYTES)
     toplevel.ask(SET_TITLE, [words.text(title).raw])
@@ -226,19 +244,12 @@ fn Connection.watch(connection: Connection) -> std.sys.Poller needs { Client, st
     } catch { std.sys.IoError { kind, .. } => fail Error.Wayland(kind.message()) }
 }
 
-fn shut(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
-    try {
-        std.sys.Poll.close(mut poller)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
-
 fn Window.close(move window: Window) needs { Windowing, std.sys.Fs } {
     window.state.release_pointer()
     window.state.release_keyboard()
     window.perform()
     let Window { link, poller, state, typist, registry, compositor, surface, shell, shell_surface, toplevel, presentation, decoration, cursors, lens, colors, .. } = window
-    let _ = shut(mut poller)
+    std.sys.Poll.close(mut poller) catch { problem => std.sys.Stdio.eprintln("Closing the Wayland poller failed. $problem") }
     typist.close()
     colors.close()
     if decoration is .Some(d) {
@@ -247,7 +258,7 @@ fn Window.close(move window: Window) needs { Windowing, std.sys.Fs } {
     }
     if lens is .Some(l) { l.close() }
     for proxy in [toplevel, shell_surface, surface, shell] { proxy.retire(0, 1) }
-    for optional in [presentation, cursors, state.constraints, state.relatives] {
+    for optional in [presentation, cursors] {
         if optional is .Some(proxy) { proxy.retire(0, 1) }
     }
     if state.seat is .Some(seat) { seat.proxy.retire(SEAT_RELEASE, 5) }
@@ -260,19 +271,6 @@ fn Window.close(move window: Window) needs { Windowing, std.sys.Fs } {
 fn Window.set_fullscreen(mut window: Window, on: bool) needs { Client } {
     if on { window.toplevel.ask(SET_FULLSCREEN, [0]) } else { window.toplevel.ask(UNSET_FULLSCREEN, []) }
     window.state.filling = on
-}
-
-fn Window.lock_pointer(mut window: Window, lock: bool) needs { Client, Raw } {
-    if !lock || !window.state.can_lock_pointer() {
-        window.state.unlock()
-        return window.perform()
-    }
-    if window.state.locked.is_some() { return }
-    if window.state.constraints is .Some(constraints) && window.state.pointer is .Some(pointer) {
-        window.state.locked = .Some(constraints.create(LOCK_POINTER, window.link.interfaces.locked, [
-            0, window.surface.at.raw, pointer.at.raw, 0, PERSISTENT,
-        ]).heard(window.link.ring, LOCKED))
-    }
 }
 
 fn Window.pump(mut window: Window, mut slots: Vec<Slot>, external: [i32], wait: bool) needs { Windowing, std.sys.Fs } fails { Error } {
@@ -324,29 +322,37 @@ fn Window.settle(mut window: Window, slots: Vec<Slot>) needs { Windowing, std.sy
     }
 }
 
-fn Window.perform(mut window: Window) needs { Client, Raw } {
+fn Window.perform(mut window: Window) needs { Client, Raw, std.sys.Stdio } {
     let ring = window.link.ring
     for i in 0..window.state.requests.len() {
         match window.state.requests[i] {
             .Pong { serial } => window.shell.ask(SHELL_PONG, [serial.to_u64()]),
             .Acknowledge { serial } => window.shell_surface.ask(ACK_CONFIGURE, [serial.to_u64()]),
-            .HideCursor { pointer, serial } => pointer.ask(SET_CURSOR, [serial.to_u64(), 0, 0, 0]),
             .ShapeCursor { device, serial, shape } => device.ask(SET_SHAPE, [serial.to_u64(), shape.to_u64()]),
             .Move { serial } => window.drag(TOPLEVEL_MOVE, [serial.to_u64()]),
             .Resize { serial, edge } => window.drag(TOPLEVEL_RESIZE, [serial.to_u64(), edge.to_u64()]),
             .BindOutput(global) => {
                 let tag = OUTPUT | global.name.to_u64() << KIND_BITS
-                let proxy = window.registry.bind(window.link.interfaces.output, global, 4).heard(ring, tag)
+                let proxy = window.registry.bind(window.link.interfaces.output, global, 4).heard(ring, tag) catch { problem => {
+                    std.sys.Stdio.eprintln(problem.format())
+                    continue
+                } }
                 window.state.outputs.push(Output { name: global.name, proxy })
             }
             .BindSeat(global) => {
-                let proxy = window.registry.bind(window.link.interfaces.seat, global, 10).heard(ring, SEAT)
+                let proxy = window.registry.bind(window.link.interfaces.seat, global, 10).heard(ring, SEAT) catch { problem => {
+                    std.sys.Stdio.eprintln(problem.format())
+                    continue
+                } }
                 window.state.seat = .Some(Seat { name: global.name, proxy })
             }
             .TakePointer => window.take_pointer(),
             .TakeKeyboard => {
                 if window.state.seat is .Some(seat) {
-                    window.state.keyboard = .Some(seat.proxy.create(GET_KEYBOARD, window.link.interfaces.keyboard, [0]).heard(ring, KEYBOARD))
+                    match try seat.proxy.create(GET_KEYBOARD, window.link.interfaces.keyboard, [0]).heard(ring, KEYBOARD) {
+                        .Ok(keyboard) => window.state.keyboard = .Some(keyboard),
+                        .Err(problem) => std.sys.Stdio.eprintln(problem.format()),
+                    }
                 }
             }
             .Retire { proxy, opcode, since } => proxy.retire(opcode, since),
@@ -362,17 +368,15 @@ fn Window.drag(window: Window, opcode: u32, move args: Vec<u64>) needs { Client 
     window.toplevel.ask(opcode, words)
 }
 
-fn Window.take_pointer(mut window: Window) needs { Client, Raw } {
+fn Window.take_pointer(mut window: Window) needs { Client, Raw, std.sys.Stdio } {
     let .Some(seat) = window.state.seat else { return }
     let ring = window.link.ring
-    let pointer = seat.proxy.create(GET_POINTER, window.link.interfaces.pointer, [0]).heard(ring, POINTER)
+    let pointer = seat.proxy.create(GET_POINTER, window.link.interfaces.pointer, [0]).heard(ring, POINTER) catch { problem => {
+        std.sys.Stdio.eprintln(problem.format())
+        return
+    } }
     window.state.pointer = .Some(pointer)
     if window.cursors is .Some(manager) {
         window.state.shaper = .Some(manager.create(GET_CURSOR_SHAPES, window.link.interfaces.cursor, [0, pointer.at.raw]))
-    }
-    if window.state.relatives is .Some(manager) {
-        window.state.relative = .Some(
-            manager.create(GET_RELATIVE_POINTER, window.link.interfaces.relative, [0, pointer.at.raw]).heard(ring, RELATIVE),
-        )
     }
 }
