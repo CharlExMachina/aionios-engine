@@ -1,0 +1,88 @@
+namespace aion.gltf
+
+@derive(Copy)
+pub struct Change { pub key: u16, pub position: [f32; 3], pub normal: [f32; 3] }
+
+pub fn Model.weights(m: Model, node: u32) -> [f32] from { m } { m.nodes[node.to_u64()].weights.view_of() }
+
+fn Source.weights(s: Source, node: Knot, i: u64) -> Vec<f32> fails { aion.scene.Error } {
+    let .Some(mesh) = node.mesh else { return [] }
+    let .Some(solid) = s.file.meshes.get_view(mesh) else { fail fault("mesh $mesh is missing") }
+    let count = if solid.primitives.is_empty() { 0 } else { solid.primitives[0].targets.len() }
+    let weights = if node.weights.is_empty() { solid.weights.view_of() } else { node.weights.view_of() }
+    if weights.is_empty() { return Vec.filled(count, 0.0) }
+    if weights.len != count || weights.any({ w => !(w.abs() <= FARTHEST) }) { fail fault("node $i needs $count finite shape weights. Export the shape keys again") }
+    [w.to_f32() for w in weights]
+}
+
+fn Source.curve(s: Source, act: Act, channel: Channel, count: u64, name: str) -> aion.scene.Weights fails { aion.scene.Error } {
+    let .Some(sampler) = act.samplers.get_view(channel.sampler) else { fail fault("a part of the motion $name is missing") }
+    let (input, output) = (s.numbers(sampler.input)?, s.numbers(sampler.output)?)
+    let way: aion.scene.Interpolation = match sampler.interpolation ?? "LINEAR" {
+        "STEP" => .Step
+        "LINEAR" => .Line
+        "CUBICSPLINE" => .Curve
+        _ => fail fault("the motion $name needs step, linear or cubic spline interpolation")
+    }
+    if input.lanes != 1 || output.lanes != 1 { fail fault("the times and shape weights of $name must be scalars") }
+    let weights = aion.scene.Weights { way, times: [input.real(i, 0) for i in 0..input.count], values: [output.real(i, 0) for i in 0..output.count] }
+    if !weights.fits(count) || weights.times[weights.times.len() - 1].to_f64() > LONGEST { fail fault("the motion $name needs ordered times up to one hour and $count shape weights at each time. Export the motion again") }
+    weights
+}
+
+fn Source.deltas(s: Source, target: Map<str, u64>, key: str, count: u64, name: str) -> Vec<[f32; 3]> fails { aion.scene.Error } {
+    let .Some(at) = target.get_cloned(key) else { return [] }
+    let column = s.numbers(at)?
+    if column.lanes != 3 || column.count != count { fail fault("a shape of $name needs $count triples for $key. Export its shape keys again") }
+    let all: Vec<[f32; 3]> = Vec.with_capacity(count)
+    for v in 0..count {
+        let delta = [column.real(v, 0), column.real(v, 1), column.real(v, 2)]
+        if delta.any({ x => !(x.abs().to_f64() <= FARTHEST) }) { fail fault("a shape of $name moves corner $v too far. Reduce the change before export") }
+        all.push(delta)
+    }
+    all
+}
+
+fn Source.changes(s: Source, part: Primitive, count: u64, name: str, order: [u32], flat: [aion.scene.Vertex]) -> Vec<Vec<Change>> fails { aion.scene.Error } {
+    if part.targets.is_empty() { return [] }
+    let size = if order.is_empty() { count } else { order.len }
+    let changes: Vec<Vec<Change>> = [[] for _ in 0..size]
+    for k in 0..part.targets.len() {
+        let places = s.deltas(part.targets[k], "POSITION", count, name)?
+        let normals = s.deltas(part.targets[k], "NORMAL", count, name)?
+        let turned: [f32; 3] = [0.0; 3]
+        for i in 0..size {
+            if !flat.is_empty() && i % 3 == 0 && !places.is_empty() {
+                let triangle = [flat[i].position, flat[i + 1].position, flat[i + 2].position]
+                for j in 0u64..3 {
+                    let offset = places[order[i + j].to_u64()]
+                    for axis in 0u64..3 { triangle[j][axis] += offset[axis] }
+                }
+                let face = face_normal(triangle[0], triangle[1], triangle[2])
+                for axis in 0u64..3 { turned[axis] = face[axis] - flat[i].normal[axis] }
+            }
+            let v = if order.is_empty() { i } else { order[i].to_u64() }
+            let position: [f32; 3] = if places.is_empty() { [0.0; 3] } else { places[v] }
+            let normal: [f32; 3] = if normals.is_empty() { turned } else { normals[v] }
+            if position != [0.0; 3] || normal != [0.0; 3] { changes[i].push(Change { key: k.to_u16(), position, normal }) }
+        }
+    }
+    changes
+}
+
+pub fn Matrix.changes(m: Matrix, normal: [f32; 3], changes: [Change]) -> Vec<Change> {
+    let base = m.cofactor(normal)
+    let size = (base[0] * base[0] + base[1] * base[1] + base[2] * base[2]).sqrt()
+    let all: Vec<Change> = []
+    for change in changes {
+        let delta = change
+        let up = m.cofactor(change.normal)
+        for i in 0u64..3 {
+            let row = m.rows[i]
+            delta.position[i] = (row[0] * change.position[0].to_f64() + row[1] * change.position[1].to_f64() + row[2] * change.position[2].to_f64()).to_f32()
+            if size > 0.0 { delta.normal[i] = (up[i] / size).to_f32() }
+        }
+        all.push(delta)
+    }
+    all
+}
