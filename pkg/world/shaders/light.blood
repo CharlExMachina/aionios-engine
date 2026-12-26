@@ -53,6 +53,9 @@ pub struct Lamps {
 @repr(C) @derive(Copy)
 pub struct Shapes { pub each: [simd<f32, 4>; 128] }
 
+@repr(C) @derive(Copy)
+pub struct Lines { pub each: [simd<f32, 4>; 256] }
+
 @derive(shade.Kit)
 pub struct Room {
     pub art: shade.Texture
@@ -73,7 +76,7 @@ pub struct Room {
     pub stuff: Stuff
     pub air: Air
     pub lamps: Lamps
-    @shade.Kit(only: "TUBES") pub lines: Shapes
+    @shade.Kit(only: "TUBES") pub lines: Lines
     @shade.Kit(only: "SHARED") pub shapes_or_matters: Shapes
     @shade.Kit(only: "PROFILED") pub profiles: [simd<u32, 4>; 4096]
     pub dress: aion.world.dress.Dress
@@ -619,17 +622,18 @@ pub fn beam(s: Surface, toward: simd<f32, 4>, light: simd<f32, 4>) -> simd<f32, 
 }
 
 pub fn gleam(s: Surface, toward: simd<f32, 4>, facing: f32) -> simd<f32, 4> {
-    let normal = shade.xyz(s.normal)
-    let view = shade.xyz(s.view)
+    let half = shade.normalize(toward + shade.xyz(s.view))
+    gleam_at(s, shade.dot(shade.xyz(s.normal), half), shade.dot(shade.xyz(s.view), half), facing)
+}
+
+fn gleam_at(s: Surface, peak: f32, edge: f32, facing: f32) -> simd<f32, 4> {
     let shine = shade.xyz(s.shine)
-    let half = shade.normalize(toward + view)
-    let peak = shade.saturate1(shade.dot(normal, half))
-    let past = 1.0 - shade.soft1(shade.saturate1(shade.dot(view, half)))
+    let past = 1.0 - shade.soft1(shade.saturate1(edge))
     let thin = shade.soft(shine)
     let fresnel = thin + (shade.splat3(1.0) - thin) * grazing(past)
     let whole = shade.soft1(s.whole)
     let again = thin * ((1.0 - whole) / whole) + 1.0
-    fresnel * again * glint(s.spread, peak, facing, s.facing)
+    fresnel * again * glint(s.spread, shade.saturate1(peak), facing, s.facing)
 }
 
 fn halfway(aside: f32, view: simd<f32, 4>, toward: simd<f32, 4>) -> f32 { aside * 0.5 / shade.dot(view, shade.normalize(toward + view)).max(0.05).sqrt() }
@@ -1220,16 +1224,27 @@ fn visible_part(p: Skin, off: simd<f32, 4>, code: u32, size: f32, flat: f32, far
     lit
 }
 
-fn globe_adds(p: Skin, s: Surface, off: simd<f32, 4>, color: simd<f32, 4>, code: u32, size: f32, all: simd<f32, 4>, room: Room) -> simd<f32, 4> {
+@derive(Copy, shade.Sided)
+struct Shed { add: simd<f32, 4>, off: simd<f32, 4>, code: u32, size: f32, far: f32, flat: f32 }
+
+fn dark(off: simd<f32, 4>) -> Shed { Shed { add: shade.with_w(shade.splat3(0.0), 0.0), off: shade.with_w(off, 0.0), code: 0, size: 0.0, far: 1.0, flat: 0.0 } }
+
+fn arrived(p: Skin, l: Shed, all: simd<f32, 4>, room: Room) -> simd<f32, 4> {
+    let add = shade.xyz(l.add)
+    let off = shade.xyz(l.off)
+    if BULBS {
+        if highest(add - all * FAINT) <= 0.0 { return all }
+        add = add * (if SIZES { visible_part(p, off, l.code, l.size, l.flat, l.far, room) } else { bulb_reaches(p, off, l.code, room) })
+        if highest(add) <= 0.0 { return all }
+    }
+    if PANED { add = add * bulb_stain(p, off, l.code, room) }
+    all + add
+}
+
+fn globe_sheds(p: Skin, s: Surface, off: simd<f32, 4>, color: simd<f32, 4>, code: u32, size: f32, room: Room) -> Shed {
     let far = shade.dot(off, off).sqrt()
-    let toward = off / far
     let flat = flatness(p, far)
-    let add = globe_beam(p, s, toward, color, size / far, flat, room)
-    if highest(add - all * FAINT) <= 0.0 { return all }
-    let lit = visible_part(p, off, code, size, flat, far, room)
-    if lit <= 0.0 { return all }
-    if PANED { add = add * bulb_stain(p, off, code, room) }
-    all + add * lit
+    Shed { add: shade.with_w(globe_beam(p, s, off / far, color, size / far, flat, room), 0.0), off: shade.with_w(off, 0.0), code, size, far, flat }
 }
 
 pub fn way_of(folded: u32) -> simd<f32, 4> {
@@ -1314,154 +1329,162 @@ pub fn shine_of(room: Room, own: simd<u32, 4>, off: simd<f32, 4>) -> simd<f32, 4
     color_of(own) * share_of(own, -shade.dot(off, way_of(own.lane(2))) / shade.dot(off, off).sqrt())
 }
 
-fn lamp_adds(p: Skin, s: Surface, off: simd<f32, 4>, share: f32, lamp: u32, all: simd<f32, 4>, room: Room) -> simd<f32, 4> {
-    let shine = shine_of(room, room.lamps.each[lamp + 1], off)
-    if shade.uses(aion.world.Feature.Aims.bit()) && highest(shine) <= 0.0 { return all }
-    let code = shade.from_bits(room.lamps.each[lamp + 1]).lane(3).to_u32()
-    let fall = 1.0 - share * share
-    let metre = shade.from_bits(room.lamps.each[lamp]).lane(3)
-    if SIZES {
-        let size = room.shapes_or_matters.each[lamp / 2].lane(0)
-        if size > 0.0 { return globe_adds(p, s, off, shine * (fall * fall / share.max(size * size * metre)), code, size, all, room) }
-    }
-    let light = fall * fall / (share + BULB * BULB * metre)
+fn lamp_adds(p: Skin, s: Surface, off: simd<f32, 4>, light: f32, lamp: u32, shine: simd<f32, 4>, code: u32, all: simd<f32, 4>, room: Room) -> simd<f32, 4> {
     if MADE { return all + aion.world.matter.lamplit(p, s, off, shine * light, code, room) }
     if STYLED { return aion.world.dress.lamp_adds(p, s, off, light, lamp, shine, all, room) }
+    let left = light
     if BULBS {
-        light *= bulb_reaches(p, off, code, room)
-        if light <= 0.0 { return all }
+        left *= bulb_reaches(p, off, code, room)
+        if left <= 0.0 { return all }
     }
-    let color = shine * light
+    let color = shine * left
     if PANED { color = color * bulb_stain(p, off, code, room) }
     all + beam(s, off / shade.dot(off, off).sqrt(), color)
 }
 
-fn tail(x: f32) -> f32 {
-    let y = 1.0 / (1.0 + x * x).sqrt()
-    x * y * (0.78539816 + y * y * (0.39098103 - y * (0.31191528 - y * (0.19880627 - 0.06391549 * y))))
-}
+@derive(Copy, shade.Sided)
+struct Bar { radial: simd<f32, 4>, axis: simd<f32, 4>, height: f32, start: f32, end: f32, first: simd<f32, 2>, last: simd<f32, 2>, wide: f32 }
 
-fn streak(n: simd<f32, 4>, v: simd<f32, 4>, rough: f32, grain: simd<f32, 4>, a: simd<f32, 4>, across: simd<f32, 4>, radial: simd<f32, 4>, arc: f32, radius: f32) -> simd<f32, 4> {
-    let mirror = shade.reflect(-v, n)
-    let side = shade.cross(across, a)
-    let forward = shade.dot(mirror, a)
-    let sideways = shade.dot(mirror, side)
-    let start = sideways.atan2(if forward == 0.0 && sideways == 0.0 { 1.0 } else { forward })
-    let angle = start.clamp(0.0, arc)
-    let ray = a * angle.cos() + side * angle.sin()
-    let tangent = shade.cross(across, ray)
-    let sum = ray + v
-    let up = shade.dot(n, sum)
-    let slope = shade.dot(n, tangent)
-    let low = (shade.dot(sum, sum) - (1.0 - rough) * up * up).max(0.0000001)
-    let bend = (1.0 - (1.0 - rough) * slope * slope).max(0.0001)
-    let rise = shade.dot(sum, tangent) - (1.0 - rough) * up * slope
+fn tail(x: f32, y: f32) -> f32 { x * y * (0.78539816 + y * y * (0.3777906 - y * (0.24530602 - 0.08369394 * y))) }
+
+fn between_rays(from: simd<f32, 2>, to: simd<f32, 2>) -> f32 { 3.0 * (from.lane(0) * to.lane(1) - from.lane(1) * to.lane(0)) / (2.0 + shade.dot2(from, to)) }
+
+@derive(Copy, shade.Sided)
+struct Streak { way: simd<f32, 2>, aside: f32, level: f32, close: f32, part: f32 }
+
+
+fn streak(n: simd<f32, 4>, v: simd<f32, 4>, normal: simd<f32, 2>, seen: f32, rough: f32, grain: simd<f32, 4>, bar: Bar) -> Streak {
+    let radial = shade.xyz(bar.radial)
+    let axis = shade.xyz(bar.axis)
+    let view = shade.vec2(shade.dot(v, radial), shade.dot(v, axis))
+    let mirror = normal * (2.0 * seen) - view
+    let at = (bar.height * mirror.lane(1) / mirror.lane(0).max(0.00001)).clamp(bar.start, bar.end)
+    let ray = shade.vec2(bar.height, at) / (bar.height * bar.height + at * at).sqrt()
+    let turn = shade.vec2(-ray.lane(1), ray.lane(0))
+    let keep = 1.0 - rough
+    let up = shade.dot2(normal, ray) + seen
+    let slope = shade.dot2(normal, turn)
+    let low = (2.0 + 2.0 * shade.dot2(view, ray) - keep * up * up).max(0.0000001)
+    let bend = (1.0 - keep * slope * slope).max(0.0001)
+    let rise = shade.dot2(view, turn) - keep * up * slope
     if MADE && shade.uses(aion.world.Feature.Brushed.bit()) && grain.lane(3) > rough.sqrt() {
         let pull = 1.0 - rough / (grain.lane(3) * grain.lane(3))
-        let at = shade.dot(sum, shade.xyz(grain))
-        let step = shade.dot(tangent, shade.xyz(grain))
-        low -= pull * at * at
+        let strand = shade.vec2(shade.dot(shade.xyz(grain), radial), shade.dot(shade.xyz(grain), axis))
+        let lean = shade.dot2(strand, ray) + shade.dot(v, shade.xyz(grain))
+        let step = shade.dot2(strand, turn)
+        low -= pull * lean * lean
         bend = (bend - pull * step * step).max(0.0001)
-        rise -= pull * step * at
+        rise -= pull * step * lean
     }
     let shift = rise / bend
-    let center = angle - shift
-    let beyond = (center - center.clamp(0.0, arc)).abs()
-    let width = (low / bend - shift * shift).max(rough * up * up).sqrt().max(0.0001 + beyond * 0.25)
-    let first = -center / width
-    let last = (arc - center) / width
-    let area = (tail(last) - tail(first)).max(0.0000001)
-    let mean = ((1.0 / (1.0 + first * first) - 1.0 / (1.0 + last * last)) * 0.5 / area).clamp(first, last)
-    let peak = center + mean * width
-    let toward = a * peak.cos() + side * peak.sin()
+    let from = between_rays(ray, bar.first) + shift
+    let to = between_rays(ray, bar.last) + shift
+    let width = (low / bend - shift * shift).max(rough * up * up).sqrt().max(0.0001 + from.max(-to).max(0.0) * 0.25)
+    from /= width
+    to /= width
+    let near = 1.0 / (1.0 + from * from).sqrt()
+    let far = 1.0 / (1.0 + to * to).sqrt()
+    let area = (tail(to, far) - tail(from, near)).max(0.0000001)
+    let mean = ((near * near - far * far) * 0.5 / area).clamp(from, to)
+    let lean = mean * width - shift
+    let way = (ray + turn * lean) / (1.0 + lean * lean).sqrt()
     let scale = 1.0 + mean * mean
-    let part = width * area * scale * scale
-    if radius > 0.0 {
-        let facing = shade.saturate1(shade.dot(n, toward))
-        let wide = (radius * shade.dot(toward, radial)).min(1.0)
-        let away = shade.dot(mirror, across)
-        let spread = (rough * up * up * bend / (facing * facing * (1.0 - rough) + rough)).max(0.00000001)
-        let from = away - wide
-        let to = away + wide
-        let near = (spread + from * from).sqrt()
-        let far = (spread + to * to).sqrt()
-        let pull = (far - near) / (far + near)
-        toward = shade.normalize(toward + across * (wide * pull))
-        let left = away - wide * pull
-        part *= (spread + left * left) / (near * far * (spread + away * away)).max(0.000000000001).sqrt()
-    }
-    shade.with_w(toward, part)
+    let found = Streak { way, aside: 0.0, level: shade.dot2(normal, way), close: shade.dot2(view, way), part: width * area * scale * scale }
+    if bar.wide * bar.wide > rough * SMALL { found = widened(found, n, v, seen, rough, rough * up * up * bend, bar) }
+    found
 }
 
-fn tube_adds(p: Skin, s: Surface, off: simd<f32, 4>, lamp: u32, metre: f32, line: simd<f32, 4>, all: simd<f32, 4>, room: Room) -> simd<f32, 4> {
-    let span = shade.xyz(line)
-    let length = shade.dot(span, span).sqrt()
-    let axis = span / length
-    let far = shade.dot(axis, off)
-    let foot = off - axis * far
-    let near = off - axis * far.clamp(-0.5 * length, 0.5 * length)
-    let share = shade.dot(near, near) * metre
-    if share >= 1.0 { return all }
-    let n = shade.xyz(s.normal)
-    let start = off - span * 0.5
-    let end = off + span * 0.5
-    let left = shade.dot(start, n)
-    let right = shade.dot(end, n)
-    if left.max(right) <= 0.0 { return all }
-    let own = room.lamps.each[lamp + 1]
-    let code = shade.from_bits(own).lane(3).to_u32()
-    let toward_eye = shade.xyz(room.air.eye) - shade.xyz(p.world)
-    let origin = off + axis * (shade.dot(toward_eye, axis) - far).clamp(-0.5 * length, 0.5 * length)
-    let fall = 1.0 - share * share
-    let power = fall * fall / metre
-    let radius = line.lane(3)
-    if BULBS {
-        if SIZES && radius > 0.0 {
-            let distance = shade.dot(origin, origin).sqrt()
-            power *= visible_part(p, origin, code, radius, flatness(p, distance), distance, room)
-        } else { power *= bulb_reaches(p, origin, code, room) }
-        if power <= 0.0 { return all }
+fn widened(f: Streak, n: simd<f32, 4>, v: simd<f32, 4>, seen: f32, rough: f32, low: f32, bar: Bar) -> Streak {
+    let across = shade.cross(shade.xyz(bar.radial), shade.xyz(bar.axis))
+    let normal = shade.dot(n, across)
+    let view = shade.dot(v, across)
+    let facing = shade.saturate1(f.level)
+    let wide = (bar.wide * f.way.lane(0)).min(1.0)
+    let away = 2.0 * seen * normal - view
+    let spread = (low / (facing * facing * (1.0 - rough) + rough)).max(0.00000001)
+    let one = (spread + (away - wide) * (away - wide)).sqrt()
+    let other = (spread + (away + wide) * (away + wide)).sqrt()
+    let aside = wide * (other - one) / (other + one)
+    let left = away - aside
+    let whole = 1.0 / (1.0 + aside * aside).sqrt()
+    Streak {
+        way: f.way * whole
+        aside: aside * whole
+        level: (f.level + normal * aside) * whole
+        close: (f.close + view * aside) * whole
+        part: f.part * (spread + left * left) / (one * other * (spread + away * away)).max(0.000000000001).sqrt()
     }
-    if left < 0.0 { start = start + span * (left / (left - right)) }
-    if right < 0.0 { end = end - span * (right / (right - left)) }
-    let a = shade.normalize(start)
-    let b = shade.normalize(end)
-    let h = shade.dot(foot, foot).sqrt().max(0.0001)
-    let radial = foot / h
-    let across = shade.cross(radial, axis)
-    let sine = shade.dot(shade.cross(a, b), across).max(0.0)
-    let arc = sine.atan2(shade.dot(a, b))
+}
+
+fn Bar.ray(b: Bar, f: Streak) -> simd<f32, 4> {
+    shade.xyz(b.radial) * f.way.lane(0) + shade.xyz(b.axis) * f.way.lane(1) + shade.cross(shade.xyz(b.radial), shade.xyz(b.axis)) * f.aside
+}
+
+fn tube_sheds(p: Skin, s: Surface, off: simd<f32, 4>, lamp: u32, metre: f32, room: Room) -> Shed {
+    let axis = shade.xyz(room.lines.each[lamp])
+    let half_length = room.lines.each[lamp].lane(3)
+    let middle = shade.dot(axis, off)
+    let over = (middle.abs() - half_length).max(0.0)
+    let foot = off - axis * middle
+    let past = shade.dot(foot, foot)
+    let share = (past + over * over) * metre
+    let n = shade.xyz(s.normal)
+    let slope = shade.dot(n, axis)
+    let above = shade.dot(n, off)
+    if share >= 1.0 || above + slope.abs() * half_length <= 0.0 { return dark(off) }
+    let traits = room.lines.each[lamp + 1]
+    let rise = above - slope * middle
+    let start = middle - half_length
+    let end = middle + half_length
+    if rise + slope * start < 0.0 { start = -rise / slope }
+    if rise + slope * end < 0.0 { end = -rise / slope }
+    let own = room.lamps.each[lamp + 1]
+    let height = past.sqrt().max(0.0001)
+    let radial = foot / height
+    let near = 1.0 / (height * height + start * start).sqrt()
+    let far = 1.0 / (height * height + end * end).sqrt()
+    let radius = traits.lane(1)
+    let bar = Bar { radial: shade.with_w(radial, 0.0), axis: shade.with_w(axis, 0.0), height, start, end, first: shade.vec2(height, start) * near, last: shade.vec2(height, end) * far, wide: radius / height }
+    let open = (1.0 + shade.dot2(bar.first, bar.last)).max(0.000001)
+    let half = 1.0 / open.sqrt()
+    let middle_ray = (bar.first + bar.last) * half
+    let y = 0.70710678 * open * half
+    let bend = (1.5695954 + y * (y * (0.55995305 - 0.16924703 * y) - 0.96030138)) * 1.41421356 * half
+    let sine = height * (end - start) * near * far
+    let up = rise / height
+    let run = bar.last.lane(1) - bar.first.lane(1)
+    let fall = 1.0 - share * share
+    let power = fall * fall * traits.lane(2) / height.max(radius)
+    let color = shine_of(room, own, radial * middle_ray.lane(0) + axis * middle_ray.lane(1)) * power
     let aimed = is_aimed(own)
-    let middle = shade.normalize(a + b)
-    let energy = power / (h.max(radius) * length)
-    let color = shine_of(room, own, middle)
-    let toward = shade.cross(b - a, across)
-    let total = if aimed { arc } else { 1.27323954 * shade.dot(toward, radial) }
-    let flat = arc * shade.dot(n, radial) + sine * (2.0 * shade.dot(n, middle) * shade.dot(middle, radial) - shade.dot(n, radial))
-    let matte = if aimed { shade.dot(n, toward) } else { 0.63661977 * flat }
+    let total = if aimed { bend * sine } else { 1.27323954 * run }
+    let matte = if aimed { up * run + slope * (bar.first.lane(0) - bar.last.lane(0)) } else { 0.63661977 * sine * ((bend - 1.0) * up + (up * middle_ray.lane(0) + slope * middle_ray.lane(1)) * middle_ray.lane(0)) }
     if STYLED { matte = total * aion.world.dress.shaped(matte / total.max(0.000001), p, room.dress) }
     let v = shade.xyz(s.view)
     let grain = shade.vec4(0.0, 0.0, 0.0, 0.0)
     if MADE { grain = s.layers.strands }
-    let body = streak(n, v, s.spread, grain, a, across, radial, arc, radius / h)
-    let ray = shade.xyz(body)
+    let seen = shade.dot(n, v)
+    let body = streak(n, v, shade.vec2(up, slope), seen, s.spread, grain, bar)
     let gloss = shade.splat3(0.0)
     if MADE {
         let top = body
         if shade.uses(aion.world.Feature.Varnish.bit()) && s.layers.coat > 0.0 {
-            top = streak(shade.xyz(s.layers.varnish), v, s.layers.varnish.lane(3), shade.vec4(0.0, 0.0, 0.0, 0.0), a, across, radial, arc, radius / h)
+            let varnish = shade.xyz(s.layers.varnish)
+            top = streak(varnish, v, shade.vec2(shade.dot(varnish, radial), shade.dot(varnish, axis)), shade.dot(varnish, v), s.layers.varnish.lane(3), shade.vec4(0.0, 0.0, 0.0, 0.0), bar)
         }
-        gloss = aion.world.matter.layered(s, ray, shade.xyz(top), body.lane(3), if aimed { arc } else { shade.dot(toward, radial) / shade.dot(ray, radial).max(0.0001) }, top.lane(3))
+        gloss = aion.world.matter.layered(s, bar.ray(body), bar.ray(top), body.part, if aimed { total } else { run / body.way.lane(0).max(0.0001) }, top.part)
     } else {
-        let level = shade.saturate1(shade.dot(n, ray))
-        gloss = gleam(s, ray, level) * (level * body.lane(3))
+        let level = shade.saturate1(body.level)
+        let near_half = 1.0 / (2.0 + 2.0 * body.close).max(0.000001).sqrt()
+        gloss = gleam_at(s, (level + seen) * near_half, (1.0 + body.close) * near_half, level) * (level * body.part)
     }
-    let highlight = color * (1.27323954 * shade.dot(ray, radial))
-    if aimed { highlight = shine_of(room, own, ray) }
-    let add = (color * shade.xyz(s.base) * matte.max(0.0) + highlight * gloss) * energy
-    if PANED { add = add * bulb_stain(p, origin, code, room) }
-    all + add
+    let highlight = if aimed { shine_of(room, own, bar.ray(body)) * power } else { color * (1.27323954 * body.way.lane(0)) }
+    let origin = off + axis * traits.lane(0)
+    let distance = shade.dot(origin, origin).sqrt()
+    Shed { add: shade.with_w(color * shade.xyz(s.base) * matte.max(0.0) + highlight * gloss, 0.0), off: shade.with_w(origin, 0.0), code: shade.from_bits(own).lane(3).to_u32(), size: radius, far: distance, flat: flatness(p, distance) }
 }
+
+pub fn is_long(bulb: simd<f32, 4>) -> bool { shade.uses(aion.world.Feature.Long.bit()) && bulb.lane(3) < 0.0 }
 
 fn lit_by(p: Skin, s: Surface, left: u32, first: u32, room: Room) -> simd<f32, 4> {
     let all = shade.splat3(0.0)
@@ -1472,15 +1495,27 @@ fn lit_by(p: Skin, s: Surface, left: u32, first: u32, room: Room) -> simd<f32, 4
         still = still & (still - 1)
         let bulb = shade.from_bits(room.lamps.each[lamp])
         let off = shade.xyz(bulb) - shade.xyz(p.world)
-        let tube = shade.vec4(0.0, 0.0, 0.0, 0.0)
-        if TUBES { tube = room.lines.each[lamp / 2] }
-        if TUBES && shade.dot(shade.xyz(tube), shade.xyz(tube)) > 0.0 {
-            all = tube_adds(p, s, off, lamp, bulb.lane(3), tube, all, room)
-        } else {
+        let shed = dark(off)
+        if TUBES && is_long(bulb) { shed = tube_sheds(p, s, off, lamp, -bulb.lane(3), room) } else {
             let share = shade.dot(off, off) * bulb.lane(3)
             let up = shade.dot(off, shade.xyz(s.normal))
-            if share < 1.0 && (if MADE { true } else if STYLED { shade.uses(aion.world.Feature.Wrap.bit()) || up > 0.0 } else { up > 0.0 }) { all = lamp_adds(p, s, off, share, lamp, all, room) }
+            if share < 1.0 && (if MADE { true } else if STYLED { shade.uses(aion.world.Feature.Wrap.bit()) || up > 0.0 } else { up > 0.0 }) {
+                let shine = shine_of(room, room.lamps.each[lamp + 1], off)
+                if !shade.uses(aion.world.Feature.Aims.bit()) || highest(shine) > 0.0 {
+                    let code = shade.from_bits(room.lamps.each[lamp + 1]).lane(3).to_u32()
+                    let fall = 1.0 - share * share
+                    let size = 0.0
+                    if SIZES { size = room.shapes_or_matters.each[lamp / 2].lane(0) }
+                    if size > 0.0 {
+                        shed = globe_sheds(p, s, off, shine * (fall * fall / share.max(size * size * bulb.lane(3))), code, size, room)
+                        if !TUBES || !shade.uses(aion.world.Feature.Long.bit()) { all = arrived(p, shed, all, room) }
+                    } else {
+                        all = lamp_adds(p, s, off, fall * fall / (share + BULB * BULB * bulb.lane(3)), lamp, shine, code, all, room)
+                    }
+                }
+            }
         }
+        if TUBES && shade.uses(aion.world.Feature.Long.bit()) { all = arrived(p, shed, all, room) }
     }
     all
 }
