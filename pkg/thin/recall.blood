@@ -1,0 +1,146 @@
+namespace aion.thin
+
+const STEP_OF: u64 = 0x9e37_79b9_7f4a_7c15
+
+@inline @overflow(wrap) fn marked(mark: u64, low: u32, high: u32) -> u64 { ((mark ^ (low.to_u64() | high.to_u64() << 32)) * STEP_OF).rotate_left(29) }
+
+fn mark(mesh: aion.scene.Mesh) -> u64 {
+    let (a, b, c, d) = (1u64, 2u64, 3u64, 4u64)
+    for v in mesh.vertices {
+        a = marked(a, v.position[0].to_bits(), v.position[1].to_bits())
+        b = marked(b, v.position[2].to_bits(), v.normal[0].to_bits())
+        c = marked(c, v.normal[1].to_bits(), v.normal[2].to_bits())
+        d = marked(marked(d, v.uv[0].to_bits(), v.uv[1].to_bits()), std.bytes.load_u32_le(v.tint, 0), 0)
+    }
+    for t in 0..mesh.indices.len() / 3 {
+        a = marked(a, mesh.indices[t * 3], mesh.indices[t * 3 + 1])
+        b = marked(b, mesh.indices[t * 3 + 2], 0)
+    }
+    let whole: Vec<u8> = []
+    for part in [a, b, c, d, mesh.vertices.len(), mesh.indices.len(), mesh.glows.to_u64()] { whole.push_u64_le(part) }
+    for part in [mesh.open, mesh.full] { whole.push(if part { 1 } else { 0 }) }
+    std.hash.xxh64(whole, 0)
+}
+
+pub fn unfit(problem: aion.scene.Error) -> str { "This start works out its thinner shapes itself. ${problem.reason}." }
+
+pub struct Recall {
+    priv lists: aion.pack.Lists
+    priv order: Vec<(u64, u64)>
+    priv at: u64
+    priv part: u64
+    priv trail: aion.pack.Trail
+    priv faces: Vec<[u32; 3]>
+    priv spans: Vec<aion.scene.Span>
+    priv next: u32
+    priv known: Vec<u32>
+    priv load: Load
+    priv room: (u64, u64)
+    priv pieces: aion.scene.Pieces
+}
+
+pub fn recall(meshes: [aion.scene.Mesh], move bytes: Vec<u8>) -> Recall fails { aion.scene.Error } {
+    let lists = aion.pack.Lists.of(move bytes)?
+    let (order, room): (Vec<(u64, u64)>, (u64, u64)) = ([], (0, 0))
+    for i in smallest_first([meshes[i].indices.len() / 3 << 32 | i for i in 0..meshes.len if needs_work(meshes[i])]) {
+        let .Some(shape) = lists.find(mark(meshes[i])) else { fail aion.scene.Error { reason: "Shape $i of the scene is not one that the build saw" } }
+        order.push((i, shape))
+        for part in lists.shape(shape).parts { for thin in part.thins { room = (room.0 + thin.points.to_u64(), room.1 + thin.corners.to_u64()) } }
+    }
+    let pieces = aion.scene.Pieces.new()
+    for i in 0..meshes.len {
+        let mesh = meshes[i]
+        pieces.add([if needs_work(mesh) { aion.scene.Piece.whole(i.to_u32(), [0.0; 4]) } else { first_piece(i.to_u32(), mesh) }])
+    }
+    Recall { lists, order, at: 0, part: 0, trail: aion.pack.Trail { at: 0 }, faces: [], spans: [], next: meshes.len.to_u32(), known: [], load: Load.new(), room, pieces }
+}
+
+pub fn Recall.go(mut r: Recall, meshes: [aion.scene.Mesh]) -> Option<Load> {
+    if r.at < r.order.len() { r.load.reserve(r.room.0, r.room.1) }
+    while r.at < r.order.len() {
+        let (i, shape) = r.order[r.at]
+        r.raise(i, meshes[i], shape)
+        let is_last = r.at == r.order.len()
+        if !is_last && r.load.bytes() < LOAD { continue }
+        let load = std.mem.replace(mut r.load, Load.new())
+        if is_last { load.pieces = .Some(std.mem.take(mut r.pieces)) }
+        load.is_last = is_last
+        return .Some(load)
+    }
+    .None
+}
+
+fn Recall.raise(mut r: Recall, i: u64, mesh: aion.scene.Mesh, at: u64) {
+    let shape = r.lists.shape(at)
+    let (wear, is_large) = (Wear.of(mesh), oversized(mesh.indices.len() / 3))
+    if r.part == 0 {
+        r.trail = aion.pack.Trail { at: shape.at }
+        if is_large {
+            r.faces = [aion.thin.shape(mesh.indices, t) for t in 0..mesh.indices.len() / 3]
+            r.spans = parts(mesh.vertices, mut r.faces)
+            r.pieces.of[i] = aion.scene.Span { start: r.pieces.each.len(), count: r.spans.len() }
+        }
+    }
+    let part = shape.parts[r.part]
+    let piece = piece_of(part, i.to_u32())
+    if is_large {
+        r.load.add(wear, mesh.vertices, r.spans[r.part].of(r.faces), 0.0, 0.0, mut r.known)
+        let points = r.load.cuts[r.load.cuts.len() - 1].points.of(r.load.points).to_vec()
+        piece.versions = 0
+        piece.add(r.next, 0.0, 0.0)
+        r.next = r.load.raise(r.lists, part.thins, mut r.trail, wear, points, mut piece, r.next + 1)
+        r.pieces.each.push(piece)
+    } else {
+        r.next = r.load.raise(r.lists, part.thins, mut r.trail, wear, mesh.vertices, mut piece, r.next)
+        r.pieces.each[i] = piece
+    }
+    r.part += 1
+    if r.part < shape.parts.len() { return }
+    r.at += 1
+    r.part = 0
+    r.faces = []
+}
+
+fn piece_of(p: aion.pack.Part, number: u32) -> aion.scene.Piece {
+    let core = aion.scene.Core { low: p.core.0.lanes(), high: p.core.1.lanes(), outer_low: p.outer.0.lanes(), outer_high: p.outer.1.lanes() }
+    aion.scene.Piece { facing: p.facing.lanes(), core, ..aion.scene.Piece.boxed(number, p.ball.lanes(), p.half.lanes()) }
+}
+
+@inline fn moved(from: u32, step: u32) -> u32 { if step & 1 == 0 { from + (step >> 1) } else { from - (step >> 1) - 1 } }
+
+fn Load.raise(
+    mut l: Load,
+    lists: aion.pack.Lists,
+    thins: [aion.pack.Thin],
+    mut trail: aion.pack.Trail,
+    wear: Wear,
+    source: [aion.scene.Vertex],
+    mut piece: aion.scene.Piece,
+    first: u32,
+) -> u32 {
+    let (bytes, number) = (lists.body(), first)
+    for thin in thins {
+        let (points, corners) = (aion.scene.Span { start: l.points.len(), count: thin.points.to_u64() }, aion.scene.Span { start: l.corners.len(), count: thin.corners.to_u64() })
+        let next: u32 = 0
+        for _ in 0..thin.corners {
+            let back = trail.number(bytes)
+            l.corners.push(next - back)
+            if back == 0 { next += 1 }
+        }
+        let last: u32 = 0
+        for _ in 0..thin.points {
+            let step = trail.number(bytes)
+            if step > 0 {
+                last = moved(last, step - 1)
+                l.points.push(source[last.to_u64()])
+            } else {
+                last = moved(last, trail.number(bytes))
+                l.points.push(aion.scene.Vertex { position: source[last.to_u64()].position, ..source[moved(last, trail.number(bytes)).to_u64()] })
+            }
+        }
+        l.cuts.push(Cut { wear, points, corners, stray: thin.stray, mark: thin.mark })
+        piece.add(number, thin.stray, thin.mark)
+        number += 1
+    }
+    number
+}
