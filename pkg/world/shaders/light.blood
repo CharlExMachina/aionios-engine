@@ -701,6 +701,17 @@ fn gathered(map: shade.Texture, exact: shade.Sampler, t: Target, cells: f32) -> 
 
 fn Gathered.nearer(u: Gathered, v: Gathered) -> Gathered { Gathered { a: u.a.max(v.a), b: u.b.max(v.b), c: u.c.max(v.c), d: u.d.max(v.d) } }
 
+fn thin(n: Net, x: f32, y: f32, depths: simd<f32, 4>, thick: f32) -> simd<f32, 4> { ((n.own + (n.middle + n.tilt.lane(0) * x + n.tilt.lane(1) * y) - depths * QUARTER_STEPS) * thick + 2.0).clamp(0.0, 1.0) }
+
+fn thin_share(t: Target, u: Gathered, thick: f32) -> f32 {
+    let n = net(t)
+    if shade.is_bare() {
+        let each = thin(n, 0.0, 0.0, u.a, thick)
+        return shade.mix1(shade.mix1(each.lane(3), each.lane(2), n.off.lane(0)), shade.mix1(each.lane(0), each.lane(1), n.off.lane(0)), n.off.lane(1))
+    }
+    (passed(n, -1.0, thin(n, -1.0, -1.0, u.a, thick), thin(n, 1.0, -1.0, u.b, thick)) + passed(n, 1.0, thin(n, -1.0, 1.0, u.c, thick), thin(n, 1.0, 1.0, u.d, thick))) / 16.0
+}
+
 fn lit_share(t: Target, u: Gathered) -> f32 {
     let n = net(t)
     if shade.is_bare() { passed_once(n, t, u.a) } else { passed_twice(n, t, u) }
@@ -710,16 +721,21 @@ pub fn sun_reaches(p: Skin, room: Room) -> f32 {
     let up = shade.dot(shade.xyz(p.normal), shade.xyz(room.air.sun))
     if !(if STYLED { aion.world.dress.is_reached(up, p, room.dress) } else { up > 0.0 }) { return 0.0 }
     if !shade.uses(aion.world.Feature.Shadows.bit()) || room.air.finish.lane(3) < 0.0 { return 1.0 }
-    if STYLED {
-        let rounded = aion.world.dress.rounds(p, up, LIFT * room.air.nooks.lane(2))
-        if rounded <= 0.0 { return 0.0 }
-        let s = spot(aion.world.dress.passed(p, up, shade.xyz(room.air.sun)), room.air)
-        return rounded * (if shade.uses(aion.world.Feature.ShadowEdge.bit()) && room.dress.own_key.lane(3) >= 0.0 { aion.world.edge.sun_reaches(p, s, room) } else { sun_passes(s, room) })
-    }
-    sun_passes(spot(p, room.air), room)
+    if STYLED && shade.uses(aion.world.Feature.Wrap.bit()) && up < 0.0 { return sun_passes(unshifted(p, room.air), LIFT * room.air.nooks.lane(2), room) }
+    let s = spot(p, room.air)
+    if STYLED && shade.uses(aion.world.Feature.ShadowEdge.bit()) && room.dress.own_key.lane(3) >= 0.0 { return aion.world.edge.sun_reaches(p, s, room) }
+    sun_passes(s, 0.0, room)
 }
 
-fn sun_passes(s: Spot, room: Room) -> f32 {
+fn unshifted(p: Skin, air: Air) -> Spot {
+    let world = shade.xyz(p.world)
+    let normal = shade.xyz(p.normal)
+    let at = shade.vec3(shade.dot(world, shade.xyz(air.across)), shade.dot(world, shade.xyz(air.along)), shade.dot(world, shade.xyz(air.sun)))
+    let away = (at - shade.vec3(air.across.lane(3), air.along.lane(3), air.sun.lane(3))).abs()
+    Spot { at: shade.pack3(at), lean: shade.vec2(shade.dot(normal, shade.xyz(air.across)), shade.dot(normal, shade.xyz(air.along))) / -shade.dot(normal, shade.xyz(air.sun)).min(-0.001), rise: 0.0, fold: 0.0, turn: LEVEL, radius: p.radius, step: away.lane(0).max(away.lane(1)).max(away.lane(2)) }
+}
+
+fn sun_passes(s: Spot, most: f32, room: Room) -> f32 {
     let fine = STANDING_CELLS.to_f32()
     let distant = STANDING_FAR_CELLS.to_f32()
     let coarse = MOVING_FAR_CELLS.to_f32()
@@ -727,17 +743,21 @@ fn sun_passes(s: Spot, room: Room) -> f32 {
     let maps = Gathered { a: none, b: none, c: none, d: none }
     let t = Target { at: shade.xy(none), depth: 0.0, tilt: shade.xy(none), fold: 0.0, turn: 0.0, step: 0.0, way: 0 }
     let stirs = false
+    let level = room.air.farthest
     if s.step * room.air.near.lane(3) < REACH {
+        level = room.air.near
         t = target(s, room.air.near, fine)
         maps = gathered(room.standing_near, room.exact, t, fine)
         if room.air.corner.lane(3) > 0.0 { maps = maps.nearer(gathered(room.moving_near, room.exact, t, fine)) }
     } else {
         if s.step * room.air.mid.lane(3) < REACH {
+            level = room.air.mid
             t = target(s, room.air.mid, fine)
             maps = gathered(room.standing_mid, room.exact, t, fine)
             if room.air.right.lane(3) > 0.0 { maps = maps.nearer(gathered(room.moving_mid, room.exact, t, fine)) }
         } else {
             if s.step * room.air.far.lane(3) < REACH {
+                level = room.air.far
                 t = target(s, room.air.far, distant)
                 maps = gathered(room.standing_far, room.exact, t, distant)
                 stirs = room.air.down.lane(3) > 0.0
@@ -750,6 +770,13 @@ fn sun_passes(s: Spot, room: Room) -> f32 {
                 maps = gathered(room.standing_farthest, room.exact, t, distant)
             }
         }
+    }
+    if most > 0.0 {
+        let thick = (2.0 * DEPTHS / QUARTER_STEPS) / (level.lane(3) * most)
+        let sun = thin_share(t, maps, thick)
+        if !stirs || sun <= 0.0 { return sun }
+        let last = target(s, room.air.far, coarse)
+        return sun.min(thin_share(last, gathered(room.moving_far, room.exact, last, coarse), thick))
     }
     let sun = lit_share(t, maps)
     if stirs && sun > 0.0 { return sun.min(sunlit(room.moving_far, room.exact, target(s, room.air.far, coarse), coarse)) }
@@ -782,13 +809,13 @@ pub fn faced(ray: simd<f32, 4>, normal: simd<f32, 4>) -> Facing {
     Facing { ray: shade.vec4(ray.lane(1), ray.lane(0), ray.lane(2), 2.0), normal: shade.vec4(normal.lane(1), normal.lane(0), 0.0, 0.0) }
 }
 
-fn through(p: Skin, off: simd<f32, 4>, rise: f32, code: u32, whole: f32, near: f32) -> Target {
+fn through(p: Skin, off: simd<f32, 4>, rise: f32, code: u32, whole: f32, near: f32, behind: bool) -> Target {
     let part = whole / BULB_CELLS.to_f32()
     let side = (512 >> (code >> 13 & 3)).to_f32() * part
     let half = side * 0.5 - RIM
     let normal = shade.xyz(p.normal)
     let cell = highest(off.abs()) / half
-    let ray = normal * (cell * 0.5 + p.sunk.min(cell) + rise.min(cell * 3.0)) - off
+    let ray = if behind { -off } else { normal * (cell * 0.5 + p.sunk.min(cell) + rise.min(cell * 3.0)) - off }
     let way = faced(ray, normal)
     let turned = shade.xyz(way.ray)
     let level = way.normal
@@ -797,8 +824,10 @@ fn through(p: Skin, off: simd<f32, 4>, rise: f32, code: u32, whole: f32, near: f
     let back = turned.lane(2) < 0.0
     let sign: f32 = if back { -1.0 } else { 1.0 }
     let corner = shade.vec2((code >> 2 & 31).to_f32() * 128.0, (code >> 7 & 63).to_f32() * 64.0) * part + shade.vec2(if back { side } else { 0.0 }, face * side)
-    let most = (p.radius * 0.8 / cell).sqrt().min(STEEP)
-    let lean = (shade.vec2(level.lane(0) * sign, -level.lane(1)) * (deep / shade.dot(normal, ray).min(-0.0001))).clamp(-most, most)
+    let most = if behind { STEEP } else { (p.radius * 0.8 / cell).sqrt().min(STEEP) }
+    let up = shade.dot(normal, ray)
+    let angle = if behind { up.max(0.0001) } else { up.min(-0.0001) }
+    let lean = (shade.vec2(level.lane(0) * sign, -level.lane(1)) * (deep / angle)).clamp(-most, most)
     let depth = near / deep
     let high = turned.lane(1)
     let above = face == 1.0
@@ -808,7 +837,7 @@ fn through(p: Skin, off: simd<f32, 4>, rise: f32, code: u32, whole: f32, near: f
     let slope = depth * QUARTER_STEPS / half
     Target {
         at: corner + (side * 0.5 + 0.5) + shade.vec2(turned.lane(0) * sign, -turned.lane(1)) * (half / deep)
-        depth: (depth * (1.0 + 0.75 / half) + 0.00002) * QUARTER_STEPS + 1.0
+        depth: if behind { depth * QUARTER_STEPS } else { (depth * (1.0 + 0.75 / half) + 0.00002) * QUARTER_STEPS + 1.0 }
         tilt: lean * slope
         fold: sheer * slope
         turn: if flat { TURNED } else { LEVEL }
@@ -827,6 +856,20 @@ fn lamplit(map: shade.Texture, exact: shade.Sampler, t: Target, cells: f32, most
     lit_share(t, u)
 }
 
+fn lamp_through(map: shade.Texture, exact: shade.Sampler, t: Target, cells: f32, travel: f32) -> f32 {
+    thin_share(t, gathered(map, exact, t, cells), 2.0 * (travel - 1.0) / t.depth)
+}
+
+pub fn backlit(p: Skin, off: simd<f32, 4>, code: u32, away: f32, room: Room) -> f32 {
+    let near = room.lamps.size.lane(3)
+    let whole = BULB_CELLS.to_f32()
+    let travel = (away / (LIFT * room.air.nooks.lane(2))).max(2.0)
+    let light = 1.0
+    if (code & 1) != 0 { light = lamp_through(room.standing_bulbs, room.exact, through(p, off, 0.0, code, whole, near, true), whole, travel) }
+    if (code & 2) != 0 && light > 0.0 { light = light.min(lamp_through(room.moving_bulbs, room.exact, through(p, off, 0.0, code, whole * 0.5, near, true), whole * 0.5, travel)) }
+    light
+}
+
 fn bulb_reaches(p: Skin, off: simd<f32, 4>, code: u32, room: Room) -> f32 { bulb_passes(p, off, code, 1.0, room) }
 
 fn bulb_passes(p: Skin, off: simd<f32, 4>, code: u32, most: f32, room: Room) -> f32 {
@@ -835,8 +878,8 @@ fn bulb_passes(p: Skin, off: simd<f32, 4>, code: u32, most: f32, room: Room) -> 
     let grazed = shade.saturate1(2.0 - 3.0 * shade.dot(shade.xyz(p.normal), off) / shade.dot(off, off).sqrt())
     let rise = grazed * shade.saturate1(2.0 - p.radius / (ROUND * room.air.nooks.lane(2))) * p.radius * 0.25
     let light = 1.0
-    if (code & 1) != 0 { light = lamplit(room.standing_bulbs, room.exact, through(p, off, rise, code, whole, near), whole, most) }
-    if (code & 2) != 0 && light > 0.0 { light = light.min(lamplit(room.moving_bulbs, room.exact, through(p, off, rise, code, whole * 0.5, near), whole * 0.5, most)) }
+    if (code & 1) != 0 { light = lamplit(room.standing_bulbs, room.exact, through(p, off, rise, code, whole, near, false), whole, most) }
+    if (code & 2) != 0 && light > 0.0 { light = light.min(lamplit(room.moving_bulbs, room.exact, through(p, off, rise, code, whole * 0.5, near, false), whole * 0.5, most)) }
     light
 }
 
@@ -856,7 +899,7 @@ fn stain(at: simd<f32, 2>, depth: f32, room: Room) -> simd<f32, 4> {
 fn bulb_stain(p: Skin, off: simd<f32, 4>, code: u32, room: Room) -> simd<f32, 4> {
     if (code & (63 << GLAZED)) == 0 { return shade.splat3(1.0) }
     let tile = stain_tile(BULB_STAINS)
-    let t = through(p, off, 0.0, code, tile.lane(2), room.lamps.size.lane(3))
+    let t = through(p, off, 0.0, code, tile.lane(2), room.lamps.size.lane(3), false)
     if (code >> (GLAZED + t.way) & 1) == 0 { return shade.splat3(1.0) }
     stain(t.at - 0.5 + shade.xy(tile), (t.depth - 1.0) / QUARTER_STEPS, room)
 }
@@ -928,22 +971,16 @@ fn globe_adds(p: Skin, s: Surface, off: simd<f32, 4>, color: simd<f32, 4>, code:
     let add = globe_beam(p, s, toward, color, size / far, flat, room)
     if highest(add - all * FAINT) <= 0.0 { return all }
     let lit: f32 = 1.0
-    if STYLED {
-        lit = aion.world.dress.rounds(p, shade.dot(toward, shade.xyz(p.normal)), (LIFT * room.air.nooks.lane(2)).min(far * 0.5))
-        if lit <= 0.0 { return all }
-    }
     if (code & 3) != 0 {
-        let from = p
-        let way = off
-        if STYLED {
-            from = aion.world.dress.passed(p, shade.dot(toward, shade.xyz(p.normal)), toward)
-            way = off + (shade.xyz(p.world) - shade.xyz(from.world))
+        if STYLED && shade.uses(aion.world.Feature.Wrap.bit()) && shade.dot(toward, shade.xyz(p.normal)) < 0.0 {
+            lit = backlit(p, off, code, far, room)
+        } else {
+            let soft = aion.world.copies.softly(p, off, code, size, flat, room)
+            let open = soft.lane(0)
+            if soft.lane(1) < 1.0 { open = shade.mix1(bulb_reaches(p, off, code, room), open, soft.lane(1)) }
+            if soft.lane(2) > 0.0 && open > 0.0 { open = open.min(1.0 - soft.lane(2) * (1.0 - bulb_passes(p, off, code, soft.lane(3), room))) }
+            lit = open
         }
-        let soft = aion.world.copies.softly(from, way, code, size, flat, room)
-        let open = soft.lane(0)
-        if soft.lane(1) < 1.0 { open = shade.mix1(bulb_reaches(from, way, code, room), open, soft.lane(1)) }
-        if soft.lane(2) > 0.0 && open > 0.0 { open = open.min(1.0 - soft.lane(2) * (1.0 - bulb_passes(from, way, code, soft.lane(3), room))) }
-        lit *= open
     }
     if lit <= 0.0 { return all }
     if PANED { add = add * bulb_stain(p, off, code, room) }
