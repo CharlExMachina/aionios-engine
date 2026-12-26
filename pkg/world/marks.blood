@@ -31,6 +31,43 @@ pub struct Mark {
 @derive(Copy)
 struct Page { first: u32, width: u32, height: u32 }
 
+fn Page.smaller(p: Page) -> Page { Page { first: p.first + p.width * p.height, width: std.num.max(p.width / 2, 1), height: std.num.max(p.height / 2, 1) } }
+
+fn Page.texels(p: Page) -> u64 {
+    let (all, next) = (0u64, p)
+    while next.width * next.height > 1 {
+        all += next.width.to_u64() * next.height.to_u64()
+        next = next.smaller()
+    }
+    all + 1
+}
+
+fn Page.shrink(p: Page, mut bytes: Vec<u8>) {
+    let next = p.smaller()
+    for y in 0..next.height {
+        for x in 0..next.width {
+            let (sums, cover, plain): ([f32; 7], f32, [f32; 7]) = ([0.0; 7], 0.0, [0.0; 7])
+            for corner in 0u32..4 {
+                let (left, down) = (std.num.min(x * 2 + corner % 2, p.width - 1), std.num.min(y * 2 + corner / 2, p.height - 1))
+                let from = (p.first + down * p.width + left).to_u64() * 8
+                let alpha = bytes[from + 3].to_f32()
+                cover += alpha
+                for k in 0u64..7 {
+                    let value = bytes[from + k].to_f32()
+                    if k < 3 { value *= value }
+                    sums[k] += value * alpha
+                    plain[k] += value * 0.25
+                }
+            }
+            for k in 0u64..7 {
+                let mean = if cover > 0.0 { sums[k] / cover } else { plain[k] }
+                bytes.push((if k == 3 { cover * 0.25 } else if k < 3 { mean.sqrt() } else { mean }).round().to_u8())
+            }
+            bytes.push(0)
+        }
+    }
+}
+
 struct Album {
     limit: u64
     pages: Vec<Page>
@@ -76,18 +113,23 @@ pub fn Stock.marks(mut s: Stock, limit: u32, move sheets: Vec<MarkSheet>) fails 
         if pixels == 0 || pixels > BUFFER_BYTES / 8 || sheet.rgba.len() != pixels * 4 || sheet.normal_xy_roughness.len() != pixels * 3 {
             fail aion.scene.Error { reason: "Each mark pixel takes four colour bytes and three more for normal X, normal Y and roughness" }
         }
-        size += pixels * 8
+        size += Page { first: 0, width: sheet.width, height: sheet.height }.texels() * 8
     }
     if size > BUFFER_BYTES { fail aion.scene.Error { reason: "The mark sheets and limit need $size bytes. Reduce them to fit 128 MiB" } }
     let bytes: Vec<u8> = Vec.filled(start, 0)
     bytes.reserve(size - start + 8)
     let pages: Vec<Page> = []
     for sheet in sheets {
-        pages.push(Page { first: (bytes.len() / 8).to_u32(), width: sheet.width, height: sheet.height })
+        let page = Page { first: (bytes.len() / 8).to_u32(), width: sheet.width, height: sheet.height }
+        pages.push(page)
         for i in 0..sheet.rgba.len() / 4 {
             for c in sheet.rgba[i * 4..i * 4 + 4] { bytes.push(c) }
             for c in sheet.normal_xy_roughness[i * 3..i * 3 + 3] { bytes.push(c) }
             bytes.push(0)
+        }
+        while page.width * page.height > 1 {
+            page.shrink(mut bytes)
+            page = page.smaller()
         }
     }
     while bytes.len() % 16 != 0 { bytes.push(0) }
@@ -141,6 +183,19 @@ fn Album.imprints(a: Album, stream: u32) -> Imprints {
     }
 }
 
+fn Mark.seen(m: Mark, move page: Page, size: f32, bends: bool, gaze: Gaze, eye: [f32; 3], ball: [f32; 4], normal: [f32; 3]) -> (Page, aion.scene.Tile) {
+    let (rect, off) = (m.rect(page), sum([ball[0], ball[1], ball[2]], eye, -1.0))
+    let far = dot(off, off).sqrt()
+    let tilt = if bends || far <= ball[3] { 1.0 } else { (dot(off, normal).abs() / far).max(0.01) }
+    let texels = (rect.width.to_f32() / m.width).max(rect.height.to_f32() / m.height) / size * gaze.pixel * (far - ball[3]).max(0.0) / tilt.sqrt()
+    while texels > 1.42 && rect.width > 1 && rect.height > 1 {
+        texels *= 0.5
+        page = page.smaller()
+        rect = aion.scene.Tile { x: rect.x / 2, y: rect.y / 2, width: rect.width / 2, height: rect.height / 2 }
+    }
+    (page, rect)
+}
+
 fn Mark.rect(m: Mark, page: Page) -> aion.scene.Tile { m.tile ?? aion.scene.Tile { x: 0, y: 0, width: page.width, height: page.height } }
 
 fn World.accepts(w: World, m: Mark) -> bool {
@@ -184,8 +239,16 @@ fn Imprints.stamp(mut ink: Imprints, mark: Mark) {
     if ink.count == ink.limit { ink.oldest = (ink.oldest + 1) % ink.limit } else { ink.count += 1 }
 }
 
-fn Imprints.attach(mut ink: Imprints, id: u8, place: aion.scene.Place) requires id != 0 && ink.poses[id.to_u64()].is_none() {
-    ink.poses[id.to_u64()] = .Some(Stand { place })
+fn World.takes_marks(w: World, coat: u32) -> bool { w.coats[coat.to_u64()].sides == 0 && !w.coats[coat.to_u64()].own }
+
+fn World.bear(mut w: World, receiver: u8, place: aion.scene.Place) {
+    if w.imprints[0].poses[receiver.to_u64()].is_some() { return w.refuse("Receiver $receiver was drawn twice in one picture. Marks lie on one thing, so give each its own number from 1 to 255") }
+    w.imprints[0].poses[receiver.to_u64()] = .Some(Stand { place })
+}
+
+fn World.bear_on(mut w: World, form: u32, coat: u32, receiver: u8, place: aion.scene.Place) {
+    if !w.takes_marks(coat) { return w.refuse("Form $form is glass or has a shader of its own, and marks lie on neither. Draw it without a receiver") }
+    w.bear(receiver, place)
 }
 
 fn Imprints.wrap(mut ink: Imprints, id: u8, ball: [f32; 4]) {
@@ -204,7 +267,7 @@ fn enclosing(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 fn World.worn_by(mut w: World, coat: u32, ball: [f32; 4], place: aion.scene.Place, receiver: u8) -> aion.scene.Place {
-    if w.imprints.is_empty() || w.coats[coat.to_u64()].sides != 0 || w.coats[coat.to_u64()].own { return place }
+    if w.imprints.is_empty() || !w.takes_marks(coat) { return place }
     if receiver != 0 { w.imprints[0].wrap(receiver, ball) }
     aion.scene.Place { tint: [place.tint[0], place.tint[1], place.tint[2], receiver], ..place }
 }
@@ -214,7 +277,7 @@ fn World.may_shine(w: World, coat: Coat) -> bool { w.mirrors && !w.imprints.is_e
 fn World.prints(mut w: World, view: aion.scene.Viewport, gaze: Gaze, tick: u64, full: bool, mut out: aion.scene.Frame) {
     if w.imprints.is_empty() { return }
     for i in 0..w.used.len() {
-        if w.bends(i.to_u32()) || w.coats[i].sides != 0 || w.coats[i].own { continue }
+        if w.bends(i.to_u32()) || !w.takes_marks(i.to_u32()) { continue }
         for j in 0..w.used[i] { w.now[i][j].tint[3] = 0 }
     }
     for (form, at, id) in w.imprints[0].on { w.now[form][at].tint[3] = id }
@@ -353,13 +416,14 @@ fn Mark.project(m: Mark, stand: Stand, page: Page, gaze: Gaze, eye: [f32; 3], al
     let volume = stance.sizes[0] * stance.sizes[1] * stance.sizes[2]
     if volume == 0.0 { return .None }
     let own = row(center, stance.size() * (0.25 * (m.width * m.width + m.height * m.height) + m.depth * m.depth).sqrt())
-    let .Some(print) = gaze.print(eye, if stand.ball is .Some(ball) { enclosing(ball, own) } else { own }) else { return .None }
+    let ball = if stand.ball is .Some(whole) { enclosing(whole, own) } else { own }
+    let .Some(print) = gaze.print(eye, ball) else { return .None }
     let n = unit(m.normal)
     let down_axis = unit(cross(m.across, n))
     let normal = stance.facing(n)
     let u = stance.facing(cross(n, down_axis))
     let v = stance.facing(down_axis)
-    let r = m.rect(page)
+    let (page, r) = m.seen(page, stance.size(), stand.ball.is_some(), gaze, eye, ball, unit(normal))
     for value in center { words.push(value.to_bits()) }
     words.push(m.receiver.to_u32())
     for line in [row(unit(normal), m.depth * volume / dot(normal, normal).sqrt()), row(unit(u), dot(u, u).sqrt() / (volume * m.width)), row(unit(v), dot(v, v).sqrt() / (volume * m.height))] {
