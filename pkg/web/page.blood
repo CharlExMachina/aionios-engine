@@ -50,6 +50,7 @@ pub struct Page<P> {
     priv output: Output
     priv renderer: Renderer
     priv early: Vec<Early>
+    priv packs: u64
     priv load: u32
     priv waiting: u64
     priv strips: Vec<(u64, Strip)>
@@ -76,6 +77,8 @@ pub struct Page<P> {
     priv full: bool
     priv awaiting: Option<(u64, u64)>
     priv thinning: Thinning
+    priv brought: Brought
+    priv recall: Option<aion.thin.Recall>
     priv notes: Vec<str>
     priv quality: Quality
     priv reduced: bool
@@ -121,7 +124,7 @@ fn Outside.open(gpu: Gpu, move door: Door, move sounds: Vec<str>) -> Outside nee
     }
 }
 
-fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, quality: Quality, wishes: aion.present.Wishes, edges: Option<aion.present.Edges> = .None) -> Page<P> needs { aion.wasm.Browser } {
+fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, packs: u64, quality: Quality, wishes: aion.present.Wishes, edges: Option<aion.present.Edges> = .None) -> Page<P> needs { aion.wasm.Browser } {
     let vsync = outside.vsync(app)
     aion.scene.Player.restore_language(mut player) { => outside.saved(app, LANGUAGE) ?? "" }
     let Outside { dom, door, gpu, output, storage, warning, pads, sound, step, range, limit } = outside
@@ -146,6 +149,7 @@ fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outsid
         output,
         renderer: Renderer.new(gpu, aion.present.EdgeWish { player: edges, ..wishes.edges() }),
         early,
+        packs,
         load: 0,
         waiting: 0,
         strips: [],
@@ -182,6 +186,8 @@ fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outsid
         full: true,
         awaiting: .None,
         thinning: .Asked,
+        brought: .Nothing,
+        recall: .None,
         notes: [],
         quality,
         reduced: false,
@@ -261,14 +267,15 @@ fn Page.compile<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing } fails { 
     if p.waiting > 0 && p.view.width > 0 && p.renderer.desk.works.due.is_empty() { let _ = p.pose(p.renderer.plain())? }
 }
 
-pub fn Page.stop<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+pub fn Page.stop<P>(mut p: Page<P>) needs { aion.wasm.Browser, aion.scene.Vibration } fails { aion.wasm.Thrown } {
+    if aion.scene.Vibration.used() { p.stop_vibration()? }
     p.cancel()?
     p.clear()?
 }
 
 fn Page.load<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     p.unload()?
-    let (strips, thins, notes) = hand_over(p.player, mut p.renderer, mut p.early, p.load, p.quality)?
+    let (strips, thins, notes) = hand_over(p.player, mut p.renderer, mut p.early, p.packs, p.load, p.quality)?
     for unused in std.mem.take(mut p.early) { expect(unused.bitmap, UNUSED)? }
     let tiled = p.output.gpu.keeps_peak()?
     let early = thins && tiled
@@ -282,7 +289,7 @@ fn Page.load<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails
     if p.waiting == 0 { p.arrived()? }
 }
 
-fn hand_over<P: aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Early>, load: u32, quality: Quality) -> (Vec<(u64, Strip)>, bool, Vec<str>) needs { Drawing } fails { aion.wasm.Thrown } {
+fn hand_over<P: aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Early>, packs: u64, load: u32, quality: Quality) -> (Vec<(u64, Strip)>, bool, Vec<str>) needs { Drawing } fails { aion.wasm.Thrown } {
     let (strips, thins, notes): (Vec<(u64, Strip)>, bool, Vec<str>) = ([], false, [])
     let poured: Vec<(u32, u64)> = []
     let failure: Option<aion.wasm.Thrown> = .None
@@ -294,6 +301,7 @@ fn hand_over<P: aion.scene.Player>(player: P, mut r: Renderer, mut early: Vec<Ea
             for i in 0..look.streams.len() { if look.streams[i].poured > 0 { poured.push((i.to_u32(), look.streams[i].poured)) } }
         }
         if (try send_assets(mut r, mut early, assets, load, mut strips)) is .Err(problem) { failure = .Some(problem) }
+        if failure.is_none() && (try Packs.hang(packs, mut r, assets)) is .Err(problem) { failure = .Some(problem) }
     }
     if failure is .Some(problem) { fail problem }
     for (stream, bytes) in poured {
@@ -316,6 +324,7 @@ fn send_assets(mut r: Renderer, mut early: Vec<Early>, assets: aion.scene.Assets
             r.paint(i, pixels)?
             continue
         }
+        if Packs.keeps(assets.textures[i]) { continue }
         let files = assets.textures[i].strips()
         for row in 0..files.len() {
             let bitmap = claim(mut early, files[row]) ?? keep(decode(files[row])?)
@@ -383,9 +392,10 @@ fn Page.arrived<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fa
 
 fn Page.bind<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     p.bound = true
+    p.paused = .None
     p.dom.words(.Title, p.directory.title)?
     attribute(p.dom.at(.Stage), "aria-label", p.directory.title)?
-    p.controls.bind(p.dom, p.keymap.shown(aion.scene.Player.controls(p.player)))?
+    p.controls.bind(p.dom, aion.scene.Player.controls(p.player, p.keymap))?
 }
 
 fn Page.begin<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
@@ -428,7 +438,10 @@ fn Page.update<P: aion.scene.Player>(mut p: Page<P>, move next: aion.scene.Statu
 
 fn Page.follow<P: aion.scene.Player>(mut p: Page<P>, move next: aion.scene.Status) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     let moved = next.epoch != p.state.epoch
-    if moved { p.full = true }
+    if moved {
+        if aion.scene.Vibration.used() { p.stop_vibration()? }
+        p.full = true
+    }
     if next.changed { p.driver.request_redraw() }
     p.state = next
     if moved { p.catalog()? }
@@ -437,7 +450,11 @@ fn Page.follow<P: aion.scene.Player>(mut p: Page<P>, move next: aion.scene.Statu
         p.sound.add(aion.player.audio.time(p.state.tick, p.directory.hz), std.mem.take(mut p.state.orders))
     }
     for wish in p.state.wishes.clone() { p.grant(wish)? }
-    if aion.scene.Player.take_language(mut p.player) is .Some(tag) { p.keep(LANGUAGE, tag, "The language changed for this session. The browser could not save it.")? }
+    if aion.scene.Vibration.used() { p.vibrate()? }
+    if aion.scene.Player.take_language(mut p.player) is .Some(tag) {
+        p.keep(LANGUAGE, tag, "The language changed for this session. The browser could not save it.")?
+        p.bind()?
+    }
     if p.state.keys.take() is .Some(keys) { p.take_keys(keys)? }
     if aion.scene.Player.unsaved(mut p.player) is .Some(kept) { p.keep(KEPT, kept, KEPT_UNSAVED)? }
     if aion.scene.Player.saves<P>() { p.store()? }
@@ -452,6 +469,17 @@ fn Page.take_keys<P: aion.scene.Player>(mut p: Page<P>, keys: str) needs { aion.
     p.keep(KEYS, keys, KEYS_UNSAVED)?
 }
 
+fn Page.fill<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing } fails { aion.wasm.Thrown } {
+    if p.waiting > 0 || p.lost { return }
+    match Packs.fill(p.packs, mut p.renderer, p.course is .Open)? {
+        .Nothing => return
+        .Bytes => {}
+        .Shapes => p.full = true
+    }
+    p.driver.request_redraw()
+    p.schedule()?
+}
+
 fn Page.catalog<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fails { aion.wasm.Thrown } {
     let next = aion.scene.Player.catalog(p.player)
     p.dom.at(.Scene).set(.value, text(next.active))?
@@ -463,12 +491,12 @@ fn Page.catalog<P: aion.scene.Player>(mut p: Page<P>) needs { Drawing, Ears } fa
     p.look(.None)?
 }
 
-fn Page.report<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.report<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let paused = p.state.paused
     if p.paused != .Some(paused) {
         p.paused = .Some(paused)
         pressed(p.dom.at(.Pause), paused)?
-        name_button(p.dom.at(.Pause), if paused { "Continue" } else { "Pause" })?
+        name_button(p.dom.at(.Pause), aion.scene.Player.pause_label(p.player, paused))?
     }
     let next = match p.state.phase {
         .InspectOnly => Cover.Ended
@@ -573,7 +601,7 @@ fn Page.configure<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wa
     p.show_setting()?
 }
 
-fn Page.answer<P>(p: Page<P>, shown: aion.present.OutputReport, feature: aion.present.Feature) -> aion.present.Answer {
+fn Page.answer<P>(p: Page<P>, shown: aion.present.OutputReport, feature: aion.present.Feature) -> aion.present.Answer needs { Packs, aion.scene.Vibration } {
     match feature {
         .HdrOutput => if p.output.is_wanted() { shown.answer() } else { .Off }
         .ColorDescription => if shown.hdr() { .On("toneMapping") } else { .Off }
@@ -589,15 +617,16 @@ fn Page.answer<P>(p: Page<P>, shown: aion.present.OutputReport, feature: aion.pr
         .KeyRepeat => .On("KeyboardEvent.repeat")
         .AnisotropicFiltering => p.quality.sharpness()
         .ExactPictures => .Missing("The browser has no word that keeps pictures uncompressed. Two draws of one frame may differ in a few points.")
-        .PackedPictures => .Instead("texels", "The page unpacks every picture. Pictures take four times the memory.")
+        .PackedPictures => Packs.packing(p.gpu)
         .ColoredGlass => p.gpu.glazing()
         .FullEffects => p.quality.answer()
         .SmoothEdges => if p.renderer.smoothing is .Some(smoothing) { smoothing.answer.clone() } else { .Off }
+        .ControllerVibration => if aion.scene.Vibration.used() { p.pads.vibration.clone() } else { .Off }
         .WideCasters => p.gpu.casting()
     }
 }
 
-fn Page.consult<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+fn Page.consult<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Browser, Packs, aion.scene.Vibration } fails { aion.wasm.Thrown } {
     let made = p.driver.applied() + p.output.answers() + p.quality.changes + p.renderer.choices
     if made == p.heard { return }
     let .Some(shown) = p.output.answer() else { return }
