@@ -1,14 +1,18 @@
 namespace aion.world
 
+priv const LET_GO: str = "A district was used after let_go, or in a world that did not keep it"
+const KEPT_TWICE: str = "These models are kept at the same places already, and what is kept stands until let_go. Keep them once, where the world is made, not in every picture"
 priv const GROUP: u64 = 8
 priv const BLOCK: u64 = 64
 priv const WHOLE: u32 = 0xffff
 priv const NOBODY: f32 = -1e30
 priv const NONE: u32 = 0
+priv const ESTATES: u64 = 65536
 priv const EACH: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
 
 @derive(Copy, Eq, Show)
 pub struct District {
+    priv world: u64
     priv at: u32
     priv number: u32
     pub count: u64
@@ -33,8 +37,18 @@ struct Plot {
     widest: f32
 }
 
+@derive(Copy, Eq, Hash)
+struct Outline {
+    form: u32
+    lots: u64
+    count: u64
+    first: [u32; 3]
+    last: [u32; 3]
+}
+
 struct Estate {
     number: u32
+    outline: Outline
     parts: u64
     lots: Vec<Lot>
     places: Vec<aion.scene.Place>
@@ -56,18 +70,21 @@ struct Estate {
     low: f32
     is_built: bool
     is_loaded: bool
-    is_said: bool
+    stands: bool
     stood: bool
     leaves: bool
     was_over: bool
-    gone: Vec<u64>
-    going: Vec<u64>
+    without: Vec<u32>
+    turned: Vec<u64>
 }
 
 struct Kept {
+    world: u64
     forms: Vec<bool>
     estates: Vec<Estate>
+    outlines: Map<Outline, u64>
     given: u32
+    free: u64
     has_left: bool
     is_mixed: bool
     towns: Boxes
@@ -191,16 +208,61 @@ fn Eight.near(e: Eight, level: Level, light: Rays) -> u32 {
 }
 
 fn Kept.over(forms: Vec<Form>) -> Kept {
-    Kept { forms: [form.takes(.Kept) for form in forms], estates: [], given: 0, has_left: false, is_mixed: false, towns: Boxes.new(0), shelves: [], lists: [], picks: [[], [], [], [], []], deeps: [[], [], [], [], []], row: [] }
+    Kept { world: std.sync.next_unique_id(), forms: [form.takes(.Kept) for form in forms], estates: [], outlines: Map.new(), given: 0, free: 0, has_left: false, is_mixed: false, towns: Boxes.new(0), shelves: [], lists: [], picks: [[], [], [], [], []], deeps: [[], [], [], [], []], row: [] }
 }
 
-fn World.are_kept_and_still(w: World, models: [(u32, [aion.scene.Place])]) -> bool {
-    for (form, _) in models { if form.to_u64() >= w.kept.forms.len() || !w.kept.forms[form.to_u64()] { return false } }
+fn World.keeps_form(w: World, form: u32) -> bool { form.to_u64() < w.kept.forms.len() && w.kept.forms[form.to_u64()] }
+
+fn World.keeps_none_of(w: World, models: [(u32, [aion.scene.Place])]) -> bool {
+    let .Some(at) = w.kept.outlines.lookup(Outline.of(models)) else { return true }
+    !w.kept.estates[at].holds(models)
+}
+
+fn World.has_room(w: World) -> bool { w.kept.free > 0 || w.kept.estates.len() < ESTATES }
+
+fn crowded() -> str { "$ESTATES districts stand already, and the world looks at each of them in every picture. Keep what stands together with one call, and let_go what is over" }
+
+fn Outline.of(models: [(u32, [aion.scene.Place])]) -> Outline {
+    let outline = Outline { form: 0, lots: models.len, count: 0, first: [0; 3], last: [0; 3] }
+    for (form, places) in models {
+        if places.is_empty() { continue }
+        if outline.count == 0 {
+            outline.form = form
+            outline.first = bits_of(places[0])
+        }
+        outline.last = bits_of(places[places.len - 1])
+        outline.count += places.len
+    }
+    outline
+}
+
+fn bits_of(place: aion.scene.Place) -> [u32; 3] { [place.at[0].to_bits(), place.at[1].to_bits(), place.at[2].to_bits()] }
+
+fn Estate.holds(e: Estate, models: [(u32, [aion.scene.Place])]) -> bool {
+    if models.len == 0 || models.len != e.lots.len() { return false }
+    for i in 0..models.len {
+        let (form, places) = models[i]
+        if e.lots[i].form != form || e.lots[i].places.count != places.len { return false }
+        let first = e.models_before(i)
+        for k in 0..places.len { if !stands_as(e.places[e.order[first + k].to_u64()], places[k]) { return false } }
+    }
+    true
+}
+
+fn Estate.models_before(e: Estate, lot: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..lot { count += e.lots[i].places.count }
+    count
+}
+
+fn stands_as(one: aion.scene.Place, other: aion.scene.Place) -> bool {
+    for k in 0u64..3 { if one.at[k] != other.at[k] { return false } }
+    for k in 0u64..4 { if one.stance[k] != other.stance[k] { return false } }
     true
 }
 
 fn World.still_holds(w: World, district: District, models: [u32]) -> bool {
-    if district.at.to_u64() >= w.kept.estates.len() { return false }
+    if district.world != w.kept.world || district.at.to_u64() >= w.kept.estates.len() { return false }
     let estate: view Estate = w.kept.estates[district.at.to_u64()]
     if estate.number != district.number || estate.leaves { return false }
     for i in models { if i.to_u64() >= estate.count() { return false } }
@@ -212,6 +274,7 @@ fn Estate.count(e: Estate) -> u64 { e.order.len() / e.parts }
 fn Estate.new(parts: u64) -> Estate {
     Estate {
         number: NONE
+        outline: Outline.of([])
         parts
         lots: []
         places: []
@@ -233,45 +296,61 @@ fn Estate.new(parts: u64) -> Estate {
         low: NOTHING
         is_built: false
         is_loaded: false
-        is_said: false
+        stands: false
         stood: false
         leaves: false
         was_over: false
-        gone: []
-        going: []
+        without: []
+        turned: []
     }
 }
 
-pub fn World.keep(mut w: World, models: [(u32, [aion.scene.Place])]) -> District requires w.are_kept_and_still(models) {
+pub fn World.keep(mut w: World, models: [(u32, [aion.scene.Place])]) -> District {
+    if !w.keeps_none_of(models) { w.refuse(KEPT_TWICE) }
+    if !w.has_room() { w.refuse(crowded()) }
     let estate = Estate.new(1)
-    for (form, places) in models { if !places.is_empty() { estate.settle(form, places) } }
-    w.found(estate)
+    for (form, places) in models {
+        if !w.keeps_form(form) { w.refuse("Form $form cannot be kept. Set kept in the form, and give it no skin, no mover and no live") } else if !places.is_empty() { estate.settle(form, places) }
+    }
+    w.found(estate, Outline.of(models))
 }
 
 fn World.keeps(w: World, forms: [u32]) -> bool { aion.world.uses.DISTRICTS && w.kept.estates.any({ estate => estate.number != NONE && !estate.leaves && estate.lots.any({ lot => forms.any({ form => form == lot.form }) }) }) }
 
-fn World.found(mut w: World, move estate: Estate) -> District {
+fn World.found(mut w: World, move estate: Estate, outline: Outline) -> District {
     w.kept.given += 1
     estate.number = w.kept.given
+    estate.outline = outline
+    estate.stands = true
     let count = estate.count()
-    let at = w.kept.estates.find_index({ old => old.number == NONE }) ?? w.kept.estates.len()
-    if at == w.kept.estates.len() { w.kept.estates.push(estate) } else { w.kept.estates[at] = estate }
-    District { at: at.to_u32(), number: w.kept.given, count }
+    let at = w.kept.estates.len()
+    if w.kept.free > 0 { at = w.kept.estates.find_index({ old => old.number == NONE }) ?? at }
+    w.kept.outlines.insert(outline, at)
+    if at < w.kept.estates.len() {
+        w.kept.free -= 1
+        w.kept.estates[at] = estate
+    } else { w.kept.estates.push(estate) }
+    District { world: w.kept.world, at: at.to_u32(), number: w.kept.given, count }
 }
 
-pub fn World.let_go(mut w: World, district: District) requires w.still_holds(district, []) {
-    w.kept.estates[district.at.to_u64()].is_said = false
-    w.kept.estates[district.at.to_u64()].leaves = true
-}
-
-pub fn World.stand(mut w: World, district: District) { w.stand_without(district, []) }
-
-pub fn World.stand_without(mut w: World, district: District, gone: [u32]) requires w.still_holds(district, gone) {
+pub fn World.let_go(mut w: World, district: District) {
+    if !w.still_holds(district, []) { return w.refuse(LET_GO) }
     let at = district.at.to_u64()
-    w.kept.estates[at].is_said = true
-    w.kept.estates[at].going.clear()
-    let count = w.kept.estates[at].count()
-    for part in 0..w.kept.estates[at].parts { for number in gone { w.kept.estates[at].going.push(part * count + number.to_u64()) } }
+    let outline = w.kept.estates[at].outline
+    w.leave_out_all(district)
+    w.kept.estates[at].leaves = true
+    if w.kept.outlines.lookup(outline) == .Some(at) { let _ = w.kept.outlines.remove(outline) }
+}
+
+pub fn World.leave_out(mut w: World, district: District, numbers: [u32]) {
+    if !w.still_holds(district, []) { return w.refuse(LET_GO) }
+    if !w.still_holds(district, numbers) { return w.refuse("A district of ${district.count} models was to leave out a model that it does not have. The first is model 0") }
+    w.kept.estates[district.at.to_u64()].leave_out(numbers)
+}
+
+pub fn World.leave_out_all(mut w: World, district: District) {
+    if !w.still_holds(district, []) { return w.refuse(LET_GO) }
+    w.kept.estates[district.at.to_u64()].stands = false
 }
 
 fn Estate.settle(mut e: Estate, form: u32, places: [aion.scene.Place]) {
@@ -401,7 +480,7 @@ priv const EMPTY: aion.scene.Shelf = aion.scene.Shelf { made: 0, room: 0, count:
 
 fn Estate.waits(e: Estate) -> bool { !e.is_loaded && !e.is_over() && !e.places.is_empty() }
 
-fn Estate.is_over(e: Estate) -> bool { e.leaves && !e.is_said }
+fn Estate.is_over(e: Estate) -> bool { e.leaves && !e.stands }
 
 fn Kept.clear_out(mut k: Kept) -> Vec<u32> {
     if !k.has_left { return [] }
@@ -442,30 +521,28 @@ fn Kept.mixes(k: Kept) -> bool {
 
 fn World.attend(mut w: World) {
     if !aion.world.uses.DISTRICTS { return }
-    let light = w.shadow_light()
     for i in 0..w.kept.estates.len() {
-        let estate: view Estate = w.kept.estates[i]
-        let (comes, changes) = (estate.is_said != estate.stood, estate.is_said && estate.going != estate.gone)
-        if comes || changes {
+        if w.kept.estates[i].stands != w.kept.estates[i].stood {
             w.past.still = false
             if aion.world.uses.MIRRORS && w.mirrors { w.told.stale = true }
+            w.stir(w.kept.towns.from(i, [0.0; 3]))
         }
-        if comes { w.stir(light, w.kept.towns.from(i, [0.0; 3])) }
-        if !changes { continue }
-        let (was, now) = (estate.gone.clone(), estate.going.clone())
-        now.sort()
-        for number in was {
-            if (try now.view_of().binary_search_by { one => one.cmp(number) }) is .Ok(_) { continue }
-            w.kept.estates[i].turn(number, false)
-            w.uncover(light, i, number)
-        }
-        for number in now {
-            if w.kept.estates[i].lacks(number) { continue }
-            w.kept.estates[i].turn(number, true)
-            w.uncover(light, i, number)
-        }
-        std.mem.swap(mut w.kept.estates[i].gone, mut w.kept.estates[i].going)
+        if w.kept.estates[i].turned.is_empty() { continue }
+        let turned = std.mem.take(mut w.kept.estates[i].turned)
+        if !w.kept.estates[i].stands { continue }
+        w.past.still = false
+        if aion.world.uses.MIRRORS && w.mirrors { w.told.stale = true }
+        for number in turned { w.uncover(i, number) }
     }
+}
+
+fn Estate.leave_out(mut e: Estate, numbers: [u32]) {
+    e.stands = true
+    if e.without == numbers { return }
+    let now = numbers.to_vec()
+    now.sort()
+    for number in std.mem.replace(mut e.without, numbers.to_vec()) { if (try now.view_of().binary_search_by { one => one.cmp(number) }) is .Err(_) { e.turn(number, false) } }
+    for number in now { e.turn(number, true) }
 }
 
 fn Estate.lacks(e: Estate, number: u64) -> bool {
@@ -473,21 +550,26 @@ fn Estate.lacks(e: Estate, number: u64) -> bool {
     e.absent[slot / GROUP].to_u32() >> (slot % GROUP).to_u32() & 1 == 1
 }
 
-fn Estate.turn(mut e: Estate, number: u64, goes: bool) {
-    if e.lacks(number) == goes { return }
-    let slot = e.order[number].to_u64()
-    e.absent[slot / GROUP] ^= (1u32 << (slot % GROUP).to_u32()).to_u8()
-    if goes { e.missing[slot / BLOCK] += 1 } else { e.missing[slot / BLOCK] -= 1 }
-}
-
-fn World.stir(mut w: World, light: Rays, town: Eight) {
-    for shadow in mut w.shadows.each { if !shadow.stale && town.from(shadow.at).touches(shadow.reach) & 1 == 1 { shadow.stale = true } }
-    for k in 0..KEPT_LEVELS {
-        if !w.levels[k].stale && town.near(w.levels[k], if k < LEVELS { light } else { DOWN }) & 1 == 1 { w.levels[k].stale = true }
+fn Estate.turn(mut e: Estate, model: u32, goes: bool) {
+    let count = e.count()
+    for part in 0..e.parts {
+        let number = part * count + model.to_u64()
+        if e.lacks(number) == goes { continue }
+        let slot = e.order[number].to_u64()
+        e.absent[slot / GROUP] ^= (1u32 << (slot % GROUP).to_u32()).to_u8()
+        if goes { e.missing[slot / BLOCK] += 1 } else { e.missing[slot / BLOCK] -= 1 }
+        e.turned.push(number)
     }
 }
 
-fn World.uncover(mut w: World, light: Rays, i: u64, number: u64) {
+fn World.stir(mut w: World, town: Eight) {
+    for shadow in mut w.shadows.each { if !shadow.stale && town.from(shadow.at).touches(shadow.reach) & 1 == 1 { shadow.stale = true } }
+    for k in 0..w.levels.len() {
+        if !w.levels[k].stale && town.near(w.levels[k], w.lights[k]) & 1 == 1 { w.levels[k].stale = true }
+    }
+}
+
+fn World.uncover(mut w: World, i: u64, number: u64) {
     let slot = w.kept.estates[i].order[number].to_u64()
     for p in 0..w.kept.estates[i].plots.len() {
         let plot = w.kept.estates[i].plots[p]
@@ -496,8 +578,8 @@ fn World.uncover(mut w: World, light: Rays, i: u64, number: u64) {
         let at = plot.first + slot - places.start
         let ball = [w.kept.estates[i].x[at], w.kept.estates[i].y[at], w.kept.estates[i].z[at], w.kept.estates[i].size[at]]
         for shadow in mut w.shadows.each { if !shadow.stale && shadow.touches(ball) { shadow.stale = true } }
-        for k in 0..KEPT_LEVELS {
-            if !w.levels[k].stale && w.levels[k].near(if k < LEVELS { light } else { DOWN }, ball) { w.levels[k].stale = true }
+        for k in 0..w.levels.len() {
+            if !w.levels[k].stale && w.levels[k].near(w.lights[k], ball) { w.left.push((k, ball)) }
         }
     }
 }
@@ -510,7 +592,7 @@ fn World.muster(mut w: World, near: (Eight) -> u32) {
         while towns != 0 {
             let i = at + towns.trailing_zeros().to_u64()
             towns &= towns - 1
-            if !w.kept.estates[i].is_said { continue }
+            if !w.kept.estates[i].stands { continue }
             let p: u64 = 0
             while p < w.kept.estates[i].plots.len() {
                 let plots = within(near(w.kept.estates[i].grounds.from(p, [0.0; 3])), w.kept.estates[i].plots.len() - p)
@@ -579,12 +661,22 @@ trait Beam {
 }
 
 @derive(Copy)
-struct Fallen { level: Level, light: Rays }
+struct Fallen { eye: [f32; 3], level: Level, light: Rays, seen: Option<Fall> }
+
+fn Fallen.of(level: Level, light: Rays, casters: Casters) -> Fallen {
+    let .StandingSeen(fall) = casters else { return Fallen { eye: [0.0; 3], level, light, seen: .None } }
+    Fallen { eye: fall.eye, level: Level { middle: sum(level.middle, light.see(fall.eye), -1.0), ..level }, light, seen: .Some(fall) }
+}
 
 impl Beam for Fallen {
-    @inline(always) fn from(b: Self) -> [f32; 3] { [0.0; 3] }
+    @inline(always) fn from(b: Self) -> [f32; 3] { b.eye }
     @inline(always) fn meets(b: Self, box: Eight) -> u32 { box.near(b.level, b.light) }
-    @inline(always) fn takes(b: Self, ball: Balls, _places: [aion.scene.Place]) -> [u32; 6] { [ball.near(b.level, b.light), 0, 0, 0, 0, 0] }
+    @inline(always)
+    fn takes(b: Self, ball: Balls, _places: [aion.scene.Place]) -> [u32; 6] {
+        let near = ball.near(b.level, b.light)
+        if near != 0 && b.seen is .Some(fall) { near &= fall.reaches(ball) }
+        [near, 0, 0, 0, 0, 0]
+    }
 }
 
 @derive(Copy)
@@ -629,12 +721,18 @@ fn World.each_pane(mut w: World, aim: Aim, see: (Estate, Plot, u32, [Handful]) -
     }
 }
 
-fn World.cast_kept(mut w: World, map: u32, sheet: u32, level: Level, light: Rays, mut out: aion.scene.Frame) {
-    if !aion.world.uses.DISTRICTS || w.kept.estates.is_empty() { return }
+fn World.cast_kept(mut w: World, map: ShadowMap, sheet: u32, level: Level, light: Rays, casters: Casters, mut out: aion.scene.Frame) -> bool {
+    if !aion.world.uses.DISTRICTS || w.kept.estates.is_empty() { return false }
     w.muster({ box => box.near(level, light) })
     w.shadows.forget()
-    for form in 0..w.kept.forms.len() { if w.coats[form].sides == 0 { w.find_plots(form, Fallen { level, light }, level.cell(cells(map)) * aion.world.light.CLEAR) } }
-    for caster in w.shadows.casters[0] { if caster.thing is .Keeps(own) { shed(map, w.coats[own.form].caster, sheet, w.kept_part(own, caster, 0, mut out), mut out) } }
+    let (fallen, any) = (Fallen.of(level, light, casters), false)
+    for form in 0..w.kept.forms.len() { if w.coats[form].sides == 0 { w.find_plots(form, fallen, level.cell(map.cells) * aion.world.light.CLEAR) } }
+    for caster in w.shadows.casters[0] {
+        let .Keeps(own) = caster.thing else { continue }
+        shed(map, w.coats[own.form].caster, [sheet], w.kept_part(own, caster, 0, mut out), mut out)
+        any = true
+    }
+    any
 }
 
 fn World.find_kept(mut w: World, bulb: Bulb) {
@@ -917,7 +1015,7 @@ fn World.survey_kept(w: World, sight: Sight, light: Rays, mut s: Survey) {
             let lane = seen.trailing_zeros().to_u64()
             seen &= seen - 1
             let estate: view Estate = w.kept.estates[at + lane]
-            if !estate.is_said { continue }
+            if !estate.stands { continue }
             s.low = s.low.min(estate.low - sight.eye[1])
             if reach.lane(lane) > s.limits[s.last] { for plot in estate.plots { w.survey_plot(estate, plot, sight, sides, light, mut s) } }
         }
@@ -962,7 +1060,7 @@ fn World.is_kept_past(w: World, out: [f32; 3], edge: f32, sight: Sight) -> bool 
     let sides = sight.sides()
     for i in 0..w.kept.estates.len() {
         let estate: view Estate = w.kept.estates[i]
-        if !estate.is_said || w.kept.towns.from(i, sight.eye).past(out, edge) & 1 == 0 { continue }
+        if !estate.stands || w.kept.towns.from(i, sight.eye).past(out, edge) & 1 == 0 { continue }
         for plot in estate.plots {
             let count = blocks(estate.lots[plot.lot].places.count)
             for block in 0..count {
@@ -985,16 +1083,13 @@ fn World.keeping_as(w: World, form: u32) -> u32 { (w.kept.forms.len() * (MANNERS
 
 fn World.standing(w: World) -> Vec<aion.scene.Stand> {
     if !aion.world.uses.DISTRICTS { return [] }
-    [aion.scene.Stand { district: i.to_u32(), without: w.kept.estates[i].going.clone() } for i in 0..w.kept.estates.len() if w.kept.estates[i].is_said]
+    [aion.scene.Stand { district: i.to_u32(), without: w.kept.estates[i].without.clone() } for i in 0..w.kept.estates.len() if w.kept.estates[i].stands]
 }
 
 fn World.stand_as(mut w: World, stands: Vec<aion.scene.Stand>) {
     if !aion.world.uses.DISTRICTS { return }
-    for estate in mut w.kept.estates { estate.is_said = false }
-    for stand in stands {
-        w.kept.estates[stand.district.to_u64()].is_said = true
-        w.kept.estates[stand.district.to_u64()].going = stand.without.clone()
-    }
+    for estate in mut w.kept.estates { estate.stands = false }
+    for stand in stands { w.kept.estates[stand.district.to_u64()].leave_out(stand.without) }
 }
 
 fn World.rest(mut w: World, is_filmed: bool) {
@@ -1003,10 +1098,10 @@ fn World.rest(mut w: World, is_filmed: bool) {
         let is_over = w.kept.estates[i].is_over()
         let is_done = is_over && (!is_filmed || w.kept.estates[i].was_over)
         w.kept.estates[i].was_over = is_over
-        w.kept.estates[i].stood = w.kept.estates[i].is_said
-        w.kept.estates[i].is_said = false
+        w.kept.estates[i].stood = w.kept.estates[i].stands
         if !is_done { continue }
         w.kept.estates[i] = Estate.new(1)
+        w.kept.free += 1
         w.kept.has_left = true
         for k in 0u64..3 { w.kept.towns.half[k][i] = NOBODY }
         w.walls = [wall for wall in w.walls if wall.town != .Some(i.to_u32())]
@@ -1016,7 +1111,7 @@ fn World.rest(mut w: World, is_filmed: bool) {
 fn World.place_of(w: World, wall: Wall) -> Option<aion.scene.Place> {
     let .Some(i) = wall.town else { return .Some(w.now[wall.form.to_u64()][wall.place]) }
     let estate: view Estate = w.kept.estates[i.to_u64()]
-    if !estate.is_said || estate.absent[wall.place / GROUP].to_u32() >> (wall.place % GROUP).to_u32() & 1 == 1 { return .None }
+    if !estate.stands || estate.absent[wall.place / GROUP].to_u32() >> (wall.place % GROUP).to_u32() & 1 == 1 { return .None }
     .Some(estate.places[wall.place])
 }
 

@@ -1,0 +1,173 @@
+namespace aion.audio.traced
+
+const MIRROR_OFF: f32 = 0.003
+const MIRROR_TILT: f32 = 0.004
+const ASIDE: [f32; 3] = [0.0031, 0.0022, 0.0043]
+const TURNS: u64 = 256
+
+@derive(Copy)
+struct Mirror { at: [f32; 3], normal: [f32; 3] }
+
+fn Mirror.of(hit: Hit) -> Mirror { Mirror { at: plus(hit.at, hit.normal, -LIFT), normal: hit.normal } }
+
+fn Mirror.above(m: Mirror, at: [f32; 3]) -> f32 { along(plus(at, m.at, -1.0), m.normal) }
+
+fn Mirror.image(m: Mirror, of: [f32; 3]) -> [f32; 3] { plus(of, m.normal, -2.0 * m.above(of)) }
+
+fn Mirror.holds(m: Mirror, other: Mirror) -> bool { m.above(other.at).abs() <= MIRROR_OFF && length(cross(m.normal, other.normal)) <= MIRROR_TILT }
+
+@derive(Copy)
+struct Sheet { mirror: Mirror, first: [f32; 3], offs: [f32; 3], normals: [f32; 3] }
+
+fn Sheet.of(m: Mirror) -> Sheet { Sheet { mirror: m, first: m.at, offs: [0.0; 3], normals: m.normal } }
+
+fn Sheet.learn(mut s: Sheet, met: Mirror) {
+    s.offs = plus(s.offs, plus(met.at, s.first, -1.0), 1.0)
+    s.normals = plus(s.normals, met.normal, if along(met.normal, s.normals) < 0.0 { -1.0 } else { 1.0 })
+    s.mirror = Mirror { at: plus(s.first, s.offs, 1.0 / length(s.normals)), normal: unit(s.normals) }
+}
+
+@derive(Copy)
+struct Turn { sheet: u64, before: u64, met: u32 }
+
+struct Rows {
+    sheets: Vec<Sheet>
+    turns: Vec<Turn>
+    known: Map<u64, u64>
+}
+
+fn Rows.which(rows: Rows, met: Mirror) -> Option<u64> { rows.sheets.find_index({ sheet => sheet.mirror.holds(met) }) }
+
+fn Rows.learn(mut rows: Rows, met: Mirror) {
+    if rows.which(met) is .Some(found) { rows.sheets[found].learn(met) } else { rows.sheets.push(Sheet.of(met)) }
+}
+
+fn Rows.turn(mut rows: Rows, before: u64, sheet: u64) -> u64 {
+    let key = before << 32 | sheet
+    if rows.known.lookup(key) is .Some(found) {
+        rows.turns[found - 1].met += 1
+        return found
+    }
+    rows.turns.push(Turn { sheet, before, met: 1 })
+    rows.known.insert(key, rows.turns.len())
+    rows.turns.len()
+}
+
+fn Rows.keep(mut rows: Rows, trail: [Mirror]) {
+    let last: u64 = 0
+    for met in trail {
+        let .Some(sheet) = rows.which(met) else { return }
+        if last > 0 && rows.turns[last - 1].sheet == sheet { return }
+        last = rows.turn(last, sheet)
+    }
+}
+
+fn Rows.often(rows: Rows) -> Rows {
+    let best: Vec<u64> = [i for i in 0..rows.turns.len()]
+    best.sort_by { a, b => if rows.turns[a].met == rows.turns[b].met { a.cmp(b) } else { rows.turns[b].met.cmp(rows.turns[a].met) } }
+    best.truncate(TURNS)
+    best.sort()
+    let fewer = Rows { sheets: [], turns: [], known: Map.new() }
+    let (names, sheets): (Vec<u64>, Vec<u64>) = (Vec.filled(rows.turns.len() + 1, 0), Vec.filled(rows.sheets.len(), 0))
+    for i in best { sheets[rows.turns[i].sheet] = 1 }
+    for i in 0..sheets.len() {
+        if sheets[i] == 0 { continue }
+        sheets[i] = fewer.sheets.len()
+        fewer.sheets.push(rows.sheets[i])
+    }
+    for i in best { names[i + 1] = fewer.turn(names[rows.turns[i].before], sheets[rows.turns[i].sheet]) }
+    fewer
+}
+
+fn Room.trail(r: Room, ear: [f32; 3], toward: [f32; 3], order: u32) -> Vec<Mirror> {
+    let trail: Vec<Mirror> = []
+    let (at, way) = (ear, toward)
+    for _ in 0..order {
+        let .Some(hit) = r.meets(at, way, FAR) else { return trail }
+        trail.push(Mirror.of(hit))
+        at = hit.at
+        way = plus(way, hit.normal, -2.0 * along(way, hit.normal))
+    }
+    trail
+}
+
+fn Rows.echo(rows: Rows, r: Room, last: u64, close: Close, from: [f32; 3], ear: [f32; 3], stand: [f32; 3]) -> Option<Echo> {
+    let row: Vec<u64> = []
+    let images: Vec<[f32; 3]> = [from]
+    let turn = last
+    while turn > 0 {
+        let Turn { sheet, before } = rows.turns[turn - 1]
+        images.push(rows.sheets[sheet].mirror.image(images[row.len()]))
+        row.push(sheet)
+        turn = before
+    }
+    let count = row.len()
+    let keeps: [f32; 6] = [1.0; 6]
+    let at = stand
+    for i in 1..=count {
+        let k = count - i
+        let mirror = rows.sheets[row[k]].mirror
+        let behind = mirror.above(images[k])
+        if behind.abs() > LIFT && behind * mirror.above(at) <= 0.0 { return .None }
+        let .Some(hit) = r.meets(at, unit(plus(images[k + 1], at, -1.0)), FAR) else { return .None }
+        if rows.which(Mirror.of(hit)) != .Some(row[k]) { return .None }
+        let stuff = r.stuffs[hit.stuff]
+        for b in 0u64..6 { keeps[b] *= (1.0 - stuff.swallows[b]) * (1.0 - stuff.scatters) }
+        at = hit.at
+    }
+    if !r.clear(at, from) { return .None }
+    let way = plus(images[count], ear, -1.0)
+    if count == 1 {
+        let (first, last) = (length(plus(at, stand, -1.0)), length(plus(from, at, -1.0)))
+        let (one, two) = (r.grazed(close, stand, at, [0.0, last]), r.grazed(close, at, from, [first, 0.0]))
+        for b in 0u64..6 { keeps[b] *= one[b] * two[b] }
+    }
+    .Some(Echo { toward: unit(way), metres: length(way), keeps, bounces: count.to_u32() })
+}
+
+fn Room.beside(r: Room, ear: [f32; 3]) -> [f32; 3] {
+    let stand = plus(ear, ASIDE, 1.0)
+    if r.clear(ear, stand) { stand } else { plus(ear, ASIDE, -1.0) }
+}
+
+fn Echo.loud(e: Echo) -> f32 {
+    let sum: f32 = 0.0
+    for keep in e.keeps { sum += keep }
+    sum / (e.metres * e.metres)
+}
+
+fn Echo.before(a: Echo, b: Echo) -> std.Ordering {
+    let (one, two) = (a.loud(), b.loud())
+    if one > two || one == two && a.metres < b.metres { .Less } else if one < two || a.metres > b.metres { .Greater } else { .Equal }
+}
+
+fn Room.rows(r: Room, ear: [f32; 3], rays: u32, order: u32) -> Rows {
+    let rows = Rows { sheets: [], turns: [], known: Map.new() }
+    let trails = [r.trail(ear, even(i, rays), order) for i in 0..rays]
+    for trail in trails { for met in trail { rows.learn(met) } }
+    for trail in trails { rows.keep(trail) }
+    if rows.turns.len() > TURNS { rows.often() } else { rows }
+}
+
+fn Rows.echoes(mut rows: Rows, r: Room, close: Close, from: [f32; 3], ear: [f32; 3], order: u32) -> Vec<Echo> {
+    let echoes: Vec<Echo> = []
+    let stand = r.beside(ear)
+    let tried: u64 = 1
+    while tried <= rows.turns.len() {
+        let (at, turn) = (from, tried)
+        while turn > 0 {
+            at = rows.sheets[rows.turns[turn - 1].sheet].mirror.image(at)
+            turn = rows.turns[turn - 1].before
+        }
+        if rows.turns.len() < 2 * TURNS { rows.keep(r.trail(ear, unit(plus(at, ear, -1.0)), order)) }
+        tried += 1
+    }
+    for turn in 1..=rows.turns.len() { if rows.echo(r, turn, close, from, ear, stand) is .Some(echo) { echoes.push(echo) } }
+    echoes.sort_by { a, b => a.before(b) }
+    echoes
+}
+
+pub fn Room.echoes(r: Room, from: [f32; 3], ear: [f32; 3], rays: u32, order: u32) -> Vec<Echo> {
+    let rows = r.rows(ear, rays, order)
+    rows.echoes(r, Close.none(), from, ear, order)
+}

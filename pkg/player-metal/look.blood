@@ -84,6 +84,7 @@ pub linear struct Look {
     pictures: Vec<aion.scene.Picture>
     passes: Vec<aion.scene.Pass>
     brushes: Vec<Brush>
+    presses: Vec<aion.metal.ComputePipeline>
     mills: Vec<Mill>
     molds: Vec<Mold>
     plates: Vec<u64>
@@ -201,7 +202,7 @@ fn Cut.of(
     let depth: Option<aion.metal.DepthTest> = if !pass.depth { .None } else if paint.fill == .Within { .Some(.Equal) } else if paint.depth { .Some(nearer) } else { .Some(.Ignore) }
     let blend: Option<aion.metal.Blend> = if paint.fill.is_glass() { .Some(.Glass) } else if paint.fill == .Stain { .Some(.Stain) } else if paint.blend { .Some(.Premultiplied) } else { .None }
     let streams: Vec<aion.metal.Stream> = []
-    for lane in paint.lanes { streams.push(aion.metal.Stream { slot: slot(lane.slot)?, rate: .Vertex }) }
+    if paint.body.is_none() { for lane in paint.lanes { streams.push(aion.metal.Stream { slot: slot(lane.slot)?, rate: .Vertex }) } }
     if paint.body is .Some(body) {
         streams.push(aion.metal.Stream { slot: slot(body.points)?, rate: .Vertex })
         if body.places is .Some(places) { streams.push(aion.metal.Stream { slot: slot(places)?, rate: .Instance }) }
@@ -218,6 +219,7 @@ fn Cut.of(
         samples: if pass.smooth { samples } else { 1 }
         cull_back: paint.cull_back
         covers: paint.fill == .Cut && pass.smooth
+        mask: paint.fill == .Mask
         streams
     }
 }
@@ -297,7 +299,7 @@ fn Look.new(
         let (pass, format) = (passes[paint.pass.to_u64()], Look.format(passes, look.pictures, paint.pass.to_u64()))
         let home = paint.vertex_home().to_owned()
         let fragments = if paint.fragment.is_empty() { home.clone() } else { paint.shaders.clone() }
-        let mold = Mold { home, fragments, still, cut: Cut.of(paint, pass, format, canvas.samples)? }
+        let mold = Mold { home, fragments, uses: paint.general(), still, cut: Cut.of(paint, pass, format, canvas.samples)? }
         if !paint.idle && paint.display is .Some(display) { front.push_linear(Front.new(mut gpu, i, display)?) }
         let want = Want.of(paint, pass, format, canvas.samples)?
         if !paint.idle && paint.meanwhile.is_none() { plates[i] = forge.order(gpu, mold.clone())? }
@@ -324,9 +326,10 @@ fn Look.new(
     if brushes.any({ brush => brush.body is .Some(body) && body.bends is .Some(.Played { .. } | .Kept { .. }) }) { shelves.push_linear(Shelves.new(gpu)?) }
     let shrinkers: Vec<aion.metal.Shrinker> = Vec.new_linear()
     errdefer shrinkers.drain_with() { move shrinker => shrinker.release() }
-    for picture in look.pictures { if picture.smaller > 0 { shrinkers.push_linear(gpu.shrinker(native(picture.format))?) } }
-    let mills = mills(look, mut forge, mut glasses, gpu, still)?
-    errdefer mills.drain_with() { move each => each.release() }
+    for picture in if aion.scene.Kernels.are_kept() { look.shrunk() } else { look.pictures } { if picture.smaller > 0 { shrinkers.push_linear(gpu.shrinker(native(picture.format))?) } }
+    let presses: Vec<aion.metal.ComputePipeline> = Vec.new_linear()
+    errdefer presses.drain_with() { move press => press.release() }
+    let mills = mills(look, mut forge, mut glasses, gpu, still, mut presses)?
     Look {
         rows: gpu.zeroed<aion.metal.Row>(FIRST)?
         strides: [each.words() for each in look.streams]
@@ -339,6 +342,7 @@ fn Look.new(
         easel
         outline
         brushes
+        presses
         mills
         molds
         plates
@@ -357,8 +361,8 @@ fn Look.new(
 }
 
 fn Look.release(move look: Look) needs { aion.metal.Live } {
-    let Look { packer, front, glasses, shrinkers, streams, nets, rows, puppets, company, shelves, easel, mills, .. } = look
-    mills.drain_with() { move each => each.release() }
+    let Look { packer, front, glasses, shrinkers, streams, nets, rows, puppets, company, shelves, easel, presses, .. } = look
+    presses.drain_with() { move press => press.release() }
     packer.release()
     front.drain_with() { move each => each.release() }
     glasses.release()
@@ -537,7 +541,8 @@ fn Look.ask(mut look: Look, mut forge: Forge, gpu: aion.metal.Gpu, frame: aion.s
     let later = look.waits && look.is_drawn
     look.asked = if later { look.fits.later(frame) } else { look.fits.now(frame, !look.waits) }
     for fit in look.asked.clone() {
-        let mold = Mold { uses: if fit.seat == fit.paint { aion.scene.EVERYTHING } else { fit.uses }, ..look.molds[fit.paint].clone() }
+        let general = look.molds[fit.paint].clone()
+        let mold = if fit.seat == fit.paint { general } else { Mold { uses: fit.uses, ..general } }
         look.plates[fit.seat] = if look.is_lone(fit.seat) { forge.recast(gpu, look.plates[fit.seat], mold)? } else { forge.order(gpu, mold)? }
         if look.facing(fit.seat) is .Some(front) { look.lay(mut forge, gpu, front)? }
     }
@@ -588,6 +593,7 @@ fn Look.write(
     if look.puppets.len_linear() == 1 { look.puppets[0].pose(mut gpu, frame)? }
     if look.company.len_linear() == 1 { look.company[0].play(mut gpu, frame)? }
     if look.shelves.len_linear() == 1 { look.shelves[0].fill(mut gpu, frame)? }
+    for (stream, words) in frame.rooms { fit(mut look.streams[stream.to_u64()], gpu, words)? }
     for feed in frame.feeds {
         let stream = feed.stream.to_u64()
         look.streams[stream].write(mut gpu, feed.first.to_u64() * look.strides[stream], feed.words.of(frame.words))?
@@ -628,9 +634,9 @@ fn repainted(mut gpu: aion.metal.Gpu, shape: aion.metal.Shape, colors: bool, tex
     if shape.mips == 1 { gpu.upload(shape) { mut upload => upload.rows(0, 0, texels)? }? } else { gpu.upload_halved(shape, colors) { mut upload => upload.rows(0, 0, texels)? }? }
 }
 
-fn Look.shrinker(look: Look, picture: u64) -> view aion.metal.Shrinker from { look } {
+fn Look.shrinker(look: Look, picture: u64) -> view aion.metal.Shrinker from { look } needs { aion.scene.Kernels } {
     let before = 0u64
-    for each in look.pictures[0..picture] { if each.smaller > 0 { before += 1 } }
+    for i in 0..picture { if look.pictures[i].smaller > 0 && !look.climbs(i) { before += 1 } }
     look.shrinkers[before]
 }
 
@@ -655,7 +661,7 @@ fn Look.target(look: Look, canvas: Canvas, into: aion.scene.Into) -> view aion.m
 linear struct Wardrobe {
     textures: Hangings
     meshes: Meshes
-    places: aion.metal.Buffer<aion.shaders.scene.Place>
+    places: aion.metal.Buffer<aion.shaders.scene.Stored>
     rays: Vec<Rays>
     quill: Vec<Quill>
     forge: Forge
@@ -702,7 +708,7 @@ fn Look.draw(
             let relief: Option<view aion.metal.Texture> = .None
             if pass.depths is .Some(p) && look.is_read(frame, end, p) { relief = .Some(look.easel.pictures[p.to_u64()]) }
             encoder.render(aion.metal.Pass { color, depth, relief, reversed: pass.reversed, timed }) { mut to => look.paint(mut to, from, frame, first, end)? }?
-            if pass.into is .Picture(p) && look.pictures[p.to_u64()].smaller > 0 { encoder.shrink(look.shrinker(p.to_u64()), look.easel.steps[p.to_u64()])? }
+            if pass.into is .Picture(p) && look.pictures[p.to_u64()].smaller > 0 && !look.climbs(p.to_u64()) { encoder.shrink(look.shrinker(p.to_u64()), look.easel.steps[p.to_u64()])? }
         }
         first = end
     }
