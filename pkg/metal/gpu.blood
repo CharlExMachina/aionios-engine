@@ -44,6 +44,8 @@ pub linear struct Gpu {
     priv live: Vec<Work>
     priv failures: Vec<Failure>
     priv stores: bool
+    priv epoch: u64
+    priv sound: u64
     priv unplanned: u64
     priv filling: Vec<Encoder>
     priv staged: u64
@@ -79,6 +81,7 @@ fn Gpu.on(
     let set = residency(raw)?
     errdefer set.release()
     let line = line_to(raw)?
+    line.borrow().cell(LOST).set(0)
     let queue = commands_of(line.borrow())
     let home = Home.new(raw, queue, set)
     let info = aion.objc.pooled() { Info { name: text(Mtl.device_name(raw)), blocks: Mtl.supports_bc(raw).yes() } }
@@ -99,6 +102,8 @@ fn Gpu.on(
         live: []
         failures: []
         stores: false
+        epoch: 1
+        sound: 0
         unplanned: 0
         filling: Vec.new_linear()
         staged: 0
@@ -163,13 +168,13 @@ pub fn Gpu.encoder(mut gpu: Gpu) -> Encoder needs { Live } fails { Error } { gpu
 fn Gpu.encoder_on(mut gpu: Gpu, beside: Option<aion.objc.Ref<MTL4CommandQueue>>) -> Encoder needs { Live } fails { Error } {
     gpu.settle()
     for failure in mut gpu.failures {
-        if !failure.reported && !failure.is_overflow() {
+        if !failure.reported && (gpu.stores || !failure.is_overflow()) {
             failure.reported = true
             fail failure.error()
         }
     }
     let recorder = match gpu.idle.try_pop() { .Some(kept) => kept, .None => Recorder.new(gpu.device.borrow())? }
-    recorder.begin()
+    recorder.begin(gpu.line.borrow(), gpu.epoch)
     gpu.issued = gpu.issued + 1
     gpu.live.push(Work { serial: gpu.issued, is_aside: beside.is_some() })
     let order = Order.starts(gpu.issued, gpu.oldest(), beside.is_some())
@@ -293,13 +298,22 @@ pub fn Gpu.wait(mut gpu: Gpu, ticket: Ticket) needs { Live } fails { Error } {
     }
 }
 
+pub fn Gpu.has_failed(mut gpu: Gpu) -> bool needs { Live } {
+    gpu.settle()
+    gpu.failures.any({ failure => !failure.reported })
+}
+
 pub fn Gpu.has_overflowed(mut gpu: Gpu) -> bool needs { Live } {
     gpu.settle()
-    gpu.failures.any({ failure => !failure.reported && failure.is_overflow() })
+    !gpu.stores && gpu.failures.any({ failure => !failure.reported && failure.is_overflow() })
 }
+
+fn Gpu.has_lost_targets(gpu: Gpu) -> bool needs { Live } { gpu.line.borrow().cell(LOST).get() == gpu.epoch }
 
 pub fn Gpu.store_targets(mut gpu: Gpu) {
     gpu.stores = true
+    gpu.epoch += 1
+    gpu.sound = gpu.issued + 1
     gpu.unplanned = DRAWABLES
     for failure in mut gpu.failures { if failure.is_overflow() { failure.reported = true } }
 }
@@ -353,7 +367,10 @@ fn Gpu.place_of(gpu: Gpu, serial: u64) -> Option<u64> { gpu.live.find_index({ wo
 fn Gpu.retire(mut gpu: Gpu, at: u64) needs { Live } {
     if gpu.live.try_remove(at) is .Some(work) && work.recorder is .Some(kept) {
         let recorder = kept
-        if recorder.fault() is .Some(reason) { gpu.record_failure(work.serial, reason, false) }
+        if recorder.fault() is .Some(reason) {
+            let is_cured = work.serial < gpu.sound && reason.contains(OVERFLOW)
+            gpu.record_failure(work.serial, reason, is_cured)
+        }
         if work.part is .Some(part) { gpu.clock.shifts.push(recorder.shift(part)) }
         gpu.idle.push(recorder)
     }
