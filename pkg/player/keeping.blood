@@ -1,0 +1,166 @@
+namespace aion.player
+
+const CELL: [u8] = "aion.Kept"
+const UNREAD: str = "The kept values start again, because the stored text is broken"
+const UNNAMED: str = "The game keeps no value, because a type in its state writes its own std.Json without all its fields"
+
+struct Stored { name: str, text: str }
+
+@derive(Default)
+struct Cells {
+    names: Vec<str>
+    texts: Vec<str>
+    shelf: Vec<Stored>
+    remarks: Vec<str>
+}
+
+@derive(Copy)
+enum Step {
+    Field { from: u64, to: u64 }
+    Item(u64)
+}
+
+fn quoted(text: [u8], at: u64) -> u64 {
+    let end = at + 1
+    while end < text.len && text[end] != '"' { end += if text[end] == '\\' { 2 } else { 1 } }
+    end
+}
+
+fn next(text: [u8], from: u64) -> u8 fails { std.NotFound } { if from < text.len { text[from] } else { fail std.NotFound {} } }
+
+fn ending(text: [u8], from: u64) -> u64 fails { std.NotFound } {
+    let (at, depth): (u64, u64) = (from, 0)
+    loop {
+        match next(text, at)? {
+            '"' => at = quoted(text, at),
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                if depth == 0 { return at }
+                depth -= 1
+            }
+            ',' => if depth == 0 { return at },
+            _ => {}
+        }
+        at += 1
+    }
+}
+
+fn shelf(kept: str) -> Vec<Stored> fails { std.NotFound } {
+    let text: [u8] = kept
+    let shelf: Vec<Stored> = []
+    let at: u64 = 0
+    while text[at] != '}' {
+        let from = at + 1
+        let to = quoted(text, from)
+        if next(text, from)? != '"' || next(text, to + 1)? != ':' { fail std.NotFound {} }
+        at = ending(text, to + 2)?
+        shelf.push(Stored { name: kept[from + 1..to].clone(), text: kept[to + 2..at].clone() })
+    }
+    shelf
+}
+
+fn joined(path: [Step], text: str) -> str {
+    let out = ""
+    for step in path {
+        if out != "" { out.push(".") }
+        match step {
+            .Field { from, to } => out.push(text[from..to]),
+            .Item(i) => out.push("$i"),
+        }
+    }
+    out
+}
+
+fn names(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let names: Vec<str> = []
+    let path: Vec<Step> = []
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len {
+        match bytes[at] {
+            '{' => path.push(.Field { from: at, to: at }),
+            '[' => path.push(.Item(0)),
+            '}' | ']' => {
+                path.truncate(path.len() - 1)
+                if path.len() < kept { kept = 0 }
+            }
+            ',' => if path[path.len() - 1] is .Item(i) { path[path.len() - 1] = .Item(i + 1) },
+            '"' => {
+                let end = quoted(bytes, at)
+                if kept == 0 && end + 1 < bytes.len && bytes[end + 1] == ':' {
+                    if bytes[at + 1..end] == CELL {
+                        kept = path.len()
+                        names.push(joined(path[..kept - 1], text))
+                    } else {
+                        path[path.len() - 1] = .Field { from: at + 1, to: end }
+                    }
+                }
+                at = end
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    names
+}
+
+fn named<S: bind.Pack + std.Json>(state: [u8]) -> Vec<str> {
+    let read: Result<S, aion.core.Error> = try aion.core.unpack_state(state)
+    if read is .Ok(whole) { names(std.json.encode(whole)) } else { [] }
+}
+
+fn repacked<S: bind.Pack>(first: [u8], texts: [Option<str>]) -> Option<buf<u8>> {
+    let read: Result<S, aion.core.Error> = try aion.core.unpack_state(aion.core.asked(first, texts).view_of())
+    let .Ok(state) = read else { return .None }
+    let out: buf<u8> = std.buf.new()
+    state.pack(mut out)
+    .Some(out)
+}
+
+fn opened<S: bind.Pack + std.Json>(mut k: Cells, first: [u8], move kept: str) -> buf<u8> from {} {
+    k.shelf = if kept == "" { [] } else { shelf(kept) catch { std.NotFound => {
+        k.remarks.push(UNREAD.clone())
+        []
+    } } }
+    k.names = named<S>(first)
+    k.texts = aion.core.kept_texts(first)
+    let good: buf<u8> = std.buf.new()
+    good.reserve(first.len)
+    good.copy_from_slice(0, first, 0, first.len)
+    if k.names.len() != k.texts.len() {
+        k.remarks.push(UNNAMED.clone())
+        return good
+    }
+    let asked: Vec<Option<str>> = [k.shelf.find({ entry => entry.name == name }).map({ move entry => entry.text.clone() }) for name in k.names]
+    if repacked<S>(first, asked) is .Some(whole) { good = whole } else {
+        for i in 0..asked.len() {
+            let alone: Vec<Option<str>> = [if each == i { asked[i].clone() } else { .None } for each in 0..asked.len()]
+            if repacked<S>(good.view_of(), alone) is .Some(next) { good = next } else { k.remarks.push("The kept value ${k.names[i]} starts again, because the stored one is not of its type") }
+        }
+    }
+    k.texts = aion.core.kept_texts(good.view_of())
+    good
+}
+
+fn looked<S: bind.Pack + std.Json>(mut k: Cells, state: [u8]) -> Option<str> {
+    let texts = aion.core.kept_texts(state)
+    if texts == k.texts { return .None }
+    let names = named<S>(state)
+    if names.len() != texts.len() { return .None }
+    for i in 0..names.len() {
+        if i < k.names.len() && k.names[i] == names[i] && k.texts[i] == texts[i] { continue }
+        if k.shelf.find_index({ entry => entry.name == names[i] }) is .Some(at) { k.shelf[at].text = texts[i].clone() } else {
+            k.shelf.push(Stored { name: names[i].clone(), text: texts[i].clone() })
+        }
+    }
+    k.names = names
+    k.texts = texts
+    let kept = "{"
+    for entry in k.shelf {
+        if kept != "{" { kept.push(",") }
+        kept.push("\"${entry.name}\":${entry.text}")
+    }
+    kept.push("}")
+    .Some(kept)
+}
