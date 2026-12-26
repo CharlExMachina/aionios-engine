@@ -71,9 +71,10 @@ pub struct Part {
     pub vertices: Vec<aion.scene.Vertex>
     pub indices: Vec<u32>
     pub bonds: Vec<Bond>
+    pub changes: Vec<Vec<Change>> = []
 }
 
-pub struct Mesh { pub name: str, pub parts: Vec<Part> }
+pub struct Mesh { pub name: str, pub parts: Vec<Part>, pub names: Vec<str> }
 
 @derive(Copy)
 pub struct Matrix { pub rows: [[f64; 4]; 3] }
@@ -122,7 +123,7 @@ pub fn Matrix.turns_over(m: Matrix) -> bool {
     r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]) < 0.0
 }
 
-pub fn Matrix.normal(m: Matrix, n: [f32; 3]) -> [f32; 3] {
+fn Matrix.cofactor(m: Matrix, n: [f32; 3]) -> [f64; 3] {
     let r = m.rows
     let way = if m.turns_over() { -1.0 } else { 1.0 }
     let out: [f64; 3] = [0.0; 3]
@@ -130,6 +131,11 @@ pub fn Matrix.normal(m: Matrix, n: [f32; 3]) -> [f32; 3] {
         let (a, b) = (r[(i + 1) % 3], r[(i + 2) % 3])
         out[i] = way * ((a[1] * b[2] - a[2] * b[1]) * n[0].to_f64() + (a[2] * b[0] - a[0] * b[2]) * n[1].to_f64() + (a[0] * b[1] - a[1] * b[0]) * n[2].to_f64())
     }
+    out
+}
+
+pub fn Matrix.normal(m: Matrix, n: [f32; 3]) -> [f32; 3] {
+    let out = m.cofactor(n)
     let long = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2]).sqrt()
     if !(long > 0.0 && long <= std.f64.MAX) { return UP }
     [(out[0] / long).to_f32(), (out[1] / long).to_f32(), (out[2] / long).to_f32()]
@@ -400,35 +406,34 @@ fn Paint.cover(p: Paint, m: Material, mut report: Report) -> Cover {
     if alpha < HALF { .Pane(alpha) } else { .Faded(HALF / alpha) }
 }
 
-fn Source.meshes(mut s: Source, materials: Vec<Material>, mut report: Report) -> Vec<Mesh> fails { aion.scene.Error } {
+fn Source.meshes(s: Source, materials: Vec<Material>, mut report: Report) -> Vec<Mesh> fails { aion.scene.Error } {
     let meshes: Vec<Mesh> = []
-    for i in 0..s.file.meshes.len() { meshes.push(s.mesh(i, s.file.meshes[i].weights, materials, mut report)?) }
-    for i in 0..s.file.nodes.len() {
-        let knot = s.file.nodes[i]
-        let .Some(mesh) = knot.mesh else { continue }
-        let .Some(solid) = s.file.meshes.get_view(mesh) else { fail fault("mesh $mesh is missing") }
-        if !knot.weights.is_empty() && knot.weights != solid.weights {
-            let own = s.mesh(mesh, knot.weights, materials, mut report)?
-            s.file.nodes[i].mesh = .Some(meshes.len())
-            meshes.push(own)
-        }
-    }
+    for i in 0..s.file.meshes.len() { meshes.push(s.mesh(i, materials, mut report)?) }
     meshes
 }
 
-fn Source.mesh(s: Source, i: u64, weights: [f64], materials: Vec<Material>, mut report: Report) -> Mesh fails { aion.scene.Error } {
+fn Source.mesh(s: Source, i: u64, materials: Vec<Material>, mut report: Report) -> Mesh fails { aion.scene.Error } {
     let solid = s.file.meshes[i]
-    let mesh = Mesh { name: (solid.name ?? "mesh $i").clone(), parts: [] }
+    let mesh = Mesh { name: (solid.name ?? "mesh $i").clone(), parts: [], names: [] }
+    if !solid.primitives.is_empty() {
+        let targets = solid.primitives[0].targets
+        if targets.len() > 65536 { fail fault("${mesh.name} has more than 65536 shape keys. Split the mesh before export") }
+        for k in 0..targets.len() {
+            let name = if solid.extras is .Some(extra) && k < extra.names.len() { extra.names[k].clone() } else { "" }
+            if name.is_empty() && targets[k].get_cloned("POSITION") is .Some(at) && at < s.file.accessors.len() { name = (s.file.accessors[at].name ?? "").clone() }
+            mesh.names.push(if name.is_empty() { "shape $k" } else { name })
+        }
+    }
     for shape in solid.primitives {
         let material = shape.material ?? materials.len() - 1
         if material >= s.file.materials.len() && shape.material.is_some() { fail fault("material $material is missing") }
-        if weights.len != 0 && weights.len != shape.targets.len() { fail fault("${mesh.name} has ${weights.len} weights for ${shape.targets.len()} shapes. Export the shape keys again") }
+        if shape.targets.len() != mesh.names.len() { fail fault("${mesh.name} has a different number of shape keys on its parts. Export them together") }
         let mode = shape.mode ?? 4
         if mode < 4 {
             report.say(LINES, mesh.name)
             continue
         }
-        mesh.parts.push(s.part(shape, weights, mode, material.to_u32(), materials[material], mesh.name, mut report)?)
+        mesh.parts.push(s.part(shape, mode, material.to_u32(), materials[material], mesh.name, mut report)?)
     }
     mesh
 }
@@ -441,7 +446,7 @@ fn tinted(linear: f32) -> u8 {
     (s * 255.0 + 0.5).to_u8()
 }
 
-fn Source.part(s: Source, shape: Primitive, weights: [f64], mode: u64, own: u32, material: Material, name: str, mut report: Report) -> Part fails { aion.scene.Error } {
+fn Source.part(s: Source, shape: Primitive, mode: u64, own: u32, material: Material, name: str, mut report: Report) -> Part fails { aion.scene.Error } {
     let .Some(at) = shape.attributes.get_cloned("POSITION") else { fail fault("$name has corners without a place") }
     let places = s.numbers(at)?
     places.wide(3, "the places of $name")?
@@ -451,7 +456,6 @@ fn Source.part(s: Source, shape: Primitive, weights: [f64], mode: u64, own: u32,
         let position = [places.real(v, 0), places.real(v, 1), places.real(v, 2)]
         vertices.push(aion.scene.Vertex { position, normal: [0.0; 3], uv: [0.0; 2], tint: [255, 255, 255, 0] })
     }
-    s.morph(shape, weights, "POSITION", name, mut vertices)?
     for v in 0..count {
         if vertices[v].position.any({ x => !(x.abs().to_f64() <= FARTHEST) }) { fail fault("corner $v of $name lies too far away") }
     }
@@ -496,26 +500,12 @@ fn Source.part(s: Source, shape: Primitive, weights: [f64], mode: u64, own: u32,
         normals.wide(3, "the normals of $name")?
         if normals.count != count { fail fault("$name has ${normals.count} normals for $count corners") }
         for v in 0..count { vertices[v].normal = [normals.real(v, 0), normals.real(v, 1), normals.real(v, 2)] }
-        s.morph(shape, weights, "NORMAL", name, mut vertices)?
-        return Part { material: own, vertices, indices, bonds }
+        let changes = s.changes(shape, count, name, [], [])?
+        return Part { material: own, vertices, indices, bonds, changes }
     }
-    flat(own, vertices, indices, bonds)
-}
-
-fn Source.morph(s: Source, shape: Primitive, weights: [f64], key: str, name: str, mut vertices: Vec<aion.scene.Vertex>) fails { aion.scene.Error } {
-    for i in 0..weights.len {
-        if weights[i] == 0.0 { continue }
-        let .Some(index) = shape.targets[i].get_cloned(key) else { continue }
-        let change = s.numbers(index)?
-        change.wide(3, "the $key of shape $i of $name")?
-        if change.count != vertices.len() { fail fault("shape $i of $name has ${change.count} changes for ${vertices.len()} corners. Export the shape keys again") }
-        for v in 0..change.count {
-            for lane in 0u64..3 {
-                let delta = weights[i].to_f32() * change.real(v, lane)
-                if key == "POSITION" { vertices[v].position[lane] += delta } else { vertices[v].normal[lane] += delta }
-            }
-        }
-    }
+    let part = flat(own, vertices, indices, bonds)
+    part.changes = s.changes(shape, count, name, indices, part.vertices)?
+    part
 }
 
 fn faces(move order: Vec<u32>, mode: u64) -> Vec<u32> {
@@ -532,14 +522,18 @@ fn faces(move order: Vec<u32>, mode: u64) -> Vec<u32> {
     out
 }
 
+fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let (p, q) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]])
+    let n = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    let long = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    if long == 0.0 { [0.0, 1.0, 0.0] } else { [n[0] / long, n[1] / long, n[2] / long] }
+}
+
 fn flat(material: u32, corners: Vec<aion.scene.Vertex>, order: Vec<u32>, bonds: Vec<Bond>) -> Part {
     let part = Part { material, vertices: Vec.with_capacity(order.len()), indices: Vec.with_capacity(order.len()), bonds: if bonds.is_empty() { [] } else { [bonds[v.to_u64()] for v in order] } }
     for t in 0..order.len() / 3 {
         let (a, b, c) = (corners[order[t * 3].to_u64()], corners[order[t * 3 + 1].to_u64()], corners[order[t * 3 + 2].to_u64()])
-        let (p, q) = ([b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]], [c.position[0] - a.position[0], c.position[1] - a.position[1], c.position[2] - a.position[2]])
-        let n = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
-        let long = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
-        let normal: [f32; 3] = if long == 0.0 { [0.0, 1.0, 0.0] } else { [n[0] / long, n[1] / long, n[2] / long] }
+        let normal = face_normal(a.position, b.position, c.position)
         for corner in [a, b, c] {
             part.indices.push(part.vertices.len().to_u32())
             part.vertices.push(aion.scene.Vertex { normal, ..corner })
