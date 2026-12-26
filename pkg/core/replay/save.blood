@@ -1,0 +1,73 @@
+namespace aion.core
+
+pub const MAX_SAVE: u64 = 33_554_432
+
+pub fn snapshot<S: bind.Pack + Saved>(identity: Identity, tick: u64, state: S, words: Vec<(u64, str)>) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new()
+    identity.pack(mut out)
+    std.num.max(tick, 1).pack(mut out)
+    let layout = Saved.layout<S>()
+    if words.is_empty() {
+        Digest.of(layout).pack(mut out)
+    } else {
+        Digest.of("text\n$layout").pack(mut out)
+        words.pack(mut out)
+    }
+    state.pack(mut out)
+    Vec { items: out }
+}
+
+pub fn seal_save(snapshot: [u8]) -> Vec<u8> fails { Error } {
+    if snapshot.len > MAX_SAVE { fail .BadFile("save exceeds 32 MiB") }
+    let r = reader(snapshot)
+    let identity: Identity = unpack(snapshot, mut r)?
+    let tick: u64 = unpack(snapshot, mut r)?
+    let layout: Digest = unpack(snapshot, mut r)?
+    let account: Account<bool, bool> = Account.open(identity, tick, layout, snapshot[r.at..], 1, 0)?
+    let bytes = account.history.encode()?
+    if bytes.len() > MAX_SAVE { fail .BadFile("save exceeds 32 MiB") }
+    bytes
+}
+
+pub fn restore<S: bind.Pack + Saved>(identity: Identity, e: Envelope, first: [u8], mut words: Vec<(u64, str)>) -> S from {} fails { Error } {
+    check_identity(e.identity, identity)?
+    if e.ticks != 0 || e.start == 0 { fail .BadFile("expected one saved checkpoint") }
+    let r = reader(e.payload)
+    let layout = e.digest(e.start)?
+    let _ = e.marks(mut r)?
+    if e.payload.len - r.at < Digest.LEN + 2 { fail .BadFile("incomplete checkpoint") }
+    let end = e.payload.len - Digest.LEN - 2
+    let state = e.payload[r.at..end]
+    r.at = end
+    let seal: Digest = unpack(e.payload, mut r)?
+    let sealer = Sealer.new(identity)
+    if e.payload[r.at..] != [0, 0] || seal != sealer.seal(e.start, layout, state) { fail .BadFile("broken checkpoint seal") }
+    let fields = Saved.layout<S>()
+    let count: u64 = 0
+    let cursor = bind.reader_with_budget(0, MAX_SAVE + 1_048_576, 1_048_576)
+    if matches_state(layout, fields, state, mut cursor, mut words)? { return saved_state<S>(state, mut cursor)? }
+    for i in 0..fields.len() {
+        if fields.byte(i) != '\n' { continue }
+        if matches_state(layout, fields[..i], state, mut cursor, mut words)? {
+            let initial: S = unpack_state(first)?
+            let whole = state.to_vec()
+            Saved.append(initial, count, mut whole.items)
+            return saved_state<S>(whole, mut cursor)?
+        }
+        count += 1
+    }
+    fail .BadFile("A state field changed name, order or type. Only fields added at the end can use their starting values")
+}
+
+fn matches_state(layout: Digest, fields: str, bytes: [u8], mut r: bind.Reader, mut words: Vec<(u64, str)>) -> bool fails { Error } {
+    if layout == Digest.of(fields) { return true }
+    if layout != Digest.of("text\n$fields") { return false }
+    words = unpack(bytes, mut r)?
+    true
+}
+
+fn saved_state<S: bind.Pack>(bytes: [u8], mut r: bind.Reader) -> S from {} fails { Error } {
+    let state: S = unpack(bytes, mut r)?
+    if r.at != bytes.len { fail .BadFile("extra data in the saved state") }
+    state
+}

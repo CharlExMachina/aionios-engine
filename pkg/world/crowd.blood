@@ -245,15 +245,18 @@ fn Crowd.pick<T: Copy>(c: Crowd, own: [T], at: u64, picked: u32, mut room: [T], 
     }
 }
 
-fn Crowd.standing<T: Copy>(c: Crowd, own: [T], run: Run, level: Level, light: Rays, mut room: [T]) -> aion.scene.Pick {
+fn Crowd.standing<T: Copy>(c: Crowd, own: [T], run: Run, level: Level, light: Rays, seen: Option<Fall>, mut room: [T]) -> aion.scene.Pick {
     let (pick, end, last) = (aion.scene.Pick {}, run.start + run.count, (run.start + run.count + WIDE - 1) / WIDE)
     let herd = run.start / WIDE
     while herd < last {
         let herds = within(c.herds.balls(herd, [0.0; 3]).near(level, light), last - herd)
+        if herds != 0 && seen is .Some(fall) { herds &= fall.reaches(c.herds.balls(herd, fall.eye)) }
         while herds != 0 {
             let at = (herd + herds.trailing_zeros().to_u64()) * WIDE
             herds &= herds - 1
-            c.pick(own, at, within(c.near(at, level, light) & c.stood(at, level), end - at), mut room, mut pick)
+            let near = within(c.near(at, level, light) & c.stood(at, level), end - at)
+            if near != 0 && seen is .Some(fall) { near &= fall.reaches(c.balls(at, fall.eye)) }
+            c.pick(own, at, near, mut room, mut pick)
         }
         herd += WIDE
     }
@@ -389,16 +392,15 @@ fn cast_by(piece: aion.scene.Piece, size: f32, stray: f32) -> u32 {
 }
 
 @inline(always) fn bounds(form: [f32; 4], place: aion.scene.Place) -> [f32; 4] {
-    let off = turned(place.turn, [form[0], form[1], form[2]])
-    let q = place.turn
-    let size = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
-    [place.at[0] + off[0], place.at[1] + off[1], place.at[2] + off[2], form[3] * size]
+    let stance = place.stand()
+    let off = stance.put([form[0], form[1], form[2]])
+    [place.at[0] + off[0], place.at[1] + off[1], place.at[2] + off[2], form[3] * stance.size()]
 }
 
 @inline(always) fn halves(p: aion.scene.Place) -> (simd<u32, 4>, simd<u32, 4>) {
     (
         std.simd.u32x4.from_array([p.at[0].to_bits(), p.at[1].to_bits(), p.at[2].to_bits(), std.bytes.load_u32_le(p.tint, 0)]),
-        std.simd.u32x4.from_array([p.turn[0].to_bits(), p.turn[1].to_bits(), p.turn[2].to_bits(), p.turn[3].to_bits()]),
+        std.simd.u32x4.from_array(p.stance),
     )
 }
 
@@ -424,29 +426,42 @@ fn cast_by(piece: aion.scene.Piece, size: f32, stray: f32) -> u32 {
 }
 
 fn World.follow(mut w: World) {
-    while w.roused.len() < w.used.len() { w.roused.push(NEVER) }
-    let shifts = [w.shift(form) for form in 0..w.used.len()]
-    w.past.still = w.used == w.held && !shifts.any({ shift => shift.is_any() })
+    let shifts = std.mem.replace(mut w.shifts, [])
+    while shifts.len() < w.used.len() {
+        shifts.push(Shift {})
+        w.roused.push(NEVER)
+    }
+    let (regroup, moved) = (false, false)
+    for form in 0..w.used.len() {
+        w.shift(form, mut shifts[form])
+        if w.used[form] != w.held[form] || !shifts[form].from.is_empty() { regroup = true }
+        if !shifts[form].moved.is_empty() { moved = true }
+    }
+    w.past.still = !regroup && !moved
     w.crowd.arrivals.clear()
     w.crowd.landed.clear()
-    if w.past.still { return }
+    if !w.past.still { w.track(mut shifts, regroup) }
+    w.shifts = shifts
+}
+
+fn World.track(mut w: World, mut shifts: Vec<Shift>, regroup: bool) {
     w.judge(mut shifts)
-    let light = w.shadow_light()
-    if w.used != w.held || shifts.any({ shift => !shift.from.is_empty() }) { w.regroup(light, shifts) }
+    if regroup { w.regroup(shifts) }
     for r in 0..w.runs.len() {
         let run = w.runs[r]
         let form = run.form.to_u64()
+        if shifts[form].moved.is_empty() && shifts[form].jumped.is_empty() { continue }
         for start in shifts[form].moved {
             let i = start.to_u64()
             while i < run.count {
-                let k = w.bring(light, run, i)
+                let k = w.bring(run, i)
                 run.widest = run.widest.max(w.crowd.size[k])
                 w.crowd.since[k] = w.turn
                 i = if shifts[form].strolls { next_moved(w.now[form][0..run.count], w.before[form][0..run.count], i + 1) } else { run.count }
             }
         }
         for i in shifts[form].jumped {
-            let k = w.bring(light, run, i.to_u64())
+            let k = w.bring(run, i.to_u64())
             run.widest = run.widest.max(w.crowd.size[k])
             w.arrive(k)
         }
@@ -462,9 +477,9 @@ fn World.follow(mut w: World) {
     }
 }
 
-@inline(always) fn World.bring(mut w: World, light: Rays, run: Run, i: u64) -> u64 {
+@inline(always) fn World.bring(mut w: World, run: Run, i: u64) -> u64 {
     let k = w.crowd.slot_of(run, i)
-    w.leave(light, k)
+    w.leave(k)
     w.crowd.move_to(k, bounds(w.pieces.each[run.piece].ball, w.now[run.form.to_u64()][i]), w.turn)
     k
 }
@@ -484,7 +499,13 @@ fn World.judge(mut w: World, mut shifts: Vec<Shift>) {
         let form = run.form.to_u64()
         if run.piece != w.pieces.of[form].start || shifts[form].moved.is_empty() { continue }
         if w.rests(form) && !w.is_reshaped(run.form) {
-            for i in std.mem.replace(mut shifts[form].moved, []) { if w.jumps(run, i.to_u64()) { shifts[form].jumped.push(i) } else { shifts[form].moved.push(i) } }
+            let moved = std.mem.replace(mut shifts[form].moved, [])
+            moved.retain { i =>
+                let jumps = w.jumps(run, i.to_u64())
+                if jumps { shifts[form].jumped.push(i) }
+                !jumps
+            }
+            shifts[form].moved = moved
         }
         if !shifts[form].moved.is_empty() { w.roused[form] = w.turn }
     }
@@ -500,13 +521,13 @@ fn World.jumps(w: World, run: Run, i: u64) -> bool {
 }
 
 fn World.rouse(mut w: World, last: u64, sight: Sight, light: Rays) {
-    let oldest = w.turn
+    let oldest = if w.style.first_map() == 0 { w.levels[CLOSEST].drawn } else { w.turn }
     for level in w.levels[0..std.num.min(last + 1, MOVING_LEVELS)] { oldest = std.num.min(oldest, level.drawn) }
     w.crowd.loose.clear()
     w.crowd.strays.clear()
     let least = (oldest + 1).saturating_sub(CALM)
     let far = std.num.min(last, MOVING_LEVELS - 1)
-    let spare = (LIFTED + REACHES[far] / aion.world.light.REACH * 2.0 / cells(MOVING + far.to_u32()).to_f32() * SPREAD) * w.metre
+    let spare = (LIFTED + REACHES[far] / aion.world.light.REACH * 2.0 / ShadowMap.moving(far).cells.to_f32() * SPREAD) * w.metre
     for r in 0..w.runs.len() {
         let start = w.crowd.loose.len()
         w.crowd.awake(w.runs[r], least)
@@ -524,11 +545,10 @@ fn Crowd.awake(mut c: Crowd, run: Run, least: u32) {
     }
 }
 
-fn World.leave(mut w: World, light: Rays, i: u64) {
+fn World.leave(mut w: World, i: u64) {
     if w.crowd.since[i] + CALM > w.turn { return }
-    for k in 0..KEPT_LEVELS {
-        let light = if k < LEVELS { light } else { DOWN }
-        if !w.levels[k].stale && stood(w.crowd.since[i], w.levels[k]) && w.levels[k].near(light, w.crowd.ball(i)) { w.levels[k].stale = true }
+    for k in 0..w.levels.len() {
+        if !w.levels[k].stale && stood(w.crowd.since[i], w.levels[k]) && w.levels[k].near(w.lights[k], w.crowd.ball(i)) { w.left.push((k, w.crowd.ball(i))) }
     }
     w.shadows.leave(w.crowd.since[i], w.crowd.ball(i))
 }
@@ -540,7 +560,8 @@ fn Crowd.comes_near(c: Crowd, k: u64, level: Level, light: Rays) -> bool {
 
 fn Crowd.casting<T: Copy>(c: Crowd, own: [T], run: Run, some: aion.scene.Span, level: Level, light: Rays, casters: Casters, mut room: [T]) -> aion.scene.Pick {
     match casters {
-        .Standing => c.standing(own, run, level, light, mut room)
+        .Standing => c.standing(own, run, level, light, .None, mut room)
+        .StandingSeen(fall) => c.standing(own, run, level, light, .Some(fall), mut room)
         .Arriving => c.coming(own, some, level, light, mut room)
         .Moving(fall) => c.moving(own, some, level, light, fall, mut room)
     }
@@ -557,7 +578,7 @@ fn Crowd.coming<T: Copy>(c: Crowd, own: [T], landed: aion.scene.Span, level: Lev
     pick
 }
 
-fn World.regroup(mut w: World, light: Rays, shifts: Vec<Shift>) {
+fn World.regroup(mut w: World, shifts: Vec<Shift>) {
     let walls: Vec<Wall> = []
     for wall in w.walls {
         if wall.town is .Some(_) {
@@ -613,7 +634,7 @@ fn World.regroup(mut w: World, light: Rays, shifts: Vec<Shift>) {
         if held == 0 { continue }
         for r in old..if shift.keeps_all(held, count) { old } else { old + pieces.count } {
             let run = w.runs[r]
-            for k in run.start..run.start + run.count { if shift.now(w.crowd.of[k].to_u64(), count).is_none() { w.leave(light, k) } }
+            for k in run.start..run.start + run.count { if shift.now(w.crowd.of[k].to_u64(), count).is_none() { w.leave(k) } }
         }
         old += pieces.count
     }
