@@ -1,0 +1,531 @@
+namespace aion.flock
+
+pub const PLAN: u64 = 0
+pub const GIVEN: u64 = 1
+pub const PLACES: u64 = 2
+pub const HULLS: u64 = 3
+pub const KEYS: u64 = 4
+pub const ORDER: u64 = 5
+pub const NEXT: u64 = 6
+pub const FLOCK: u64 = 7
+pub const BOXES: u64 = 8
+pub const MARKS: u64 = 9
+pub const SEEN: u64 = 0
+
+pub const RUN: u32 = 512
+pub const WAYS: u32 = 16
+pub const HEAD: u32 = 12
+priv const FILL: u32 = 0x7fffffff
+priv const EDGE: f32 = 32.0
+priv const GRID: f32 = 2097024.0
+priv const SLACK: f32 = 0.03125
+priv const LAST: f32 = 65535.0
+priv const BIG: f32 = 3.0e38
+priv const NONE: u32 = 0xffff
+
+pub struct Plan {
+    pub size: simd<f32, 4>
+    pub counts: simd<f32, 4>
+    pub firsts: simd<f32, 4>
+    pub places: simd<f32, 4>
+    pub middle: simd<f32, 4>
+    pub half: simd<f32, 4>
+}
+
+@derive(Copy)
+struct Hull { low: simd<f32, 4>, high: simd<f32, 4> }
+
+@derive(Copy)
+struct Knot { x: simd<u32, 4>, y: simd<u32, 4>, z: simd<u32, 4> }
+
+fn least(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+fn most(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+fn stretched(a: u32, b: u32) -> u32 { least(a & 0xffff, b & 0xffff) | most(a >> 16, b >> 16) << 16 }
+
+fn whole(v: f32) -> u32 { (v + 0.5).to_u32() }
+
+pub fn fly_kernel(plan: Plan, given: [simd<u32, 4>], mut places: [simd<u32, 4>], thread: simd<u32, 4>) {
+    let i = thread.lane(0)
+    if i < whole(plan.size.lane(0)) {
+        if plan.size.lane(3) < 0.0 {
+            places[i * 2] = given[i * 2]
+            places[i * 2 + 1] = given[i * 2 + 1]
+        } else {
+            let place = aion.swarm.shaders.fly_place(i, plan.size.lane(3), plan.middle.lane(3))
+            let at = shade.to_bits(shade.with_w(shade.unpack3(place.at), 0.0))
+            places[i * 2] = shade.uvec4(at.lane(0), at.lane(1), at.lane(2), 0xffffffff)
+            places[i * 2 + 1] = place.stance
+        }
+    }
+}
+
+fn grown(h: Hull, at: simd<u32, 4>, stance: simd<u32, 4>, radius: f32) -> Hull {
+    let sizes = aion.shaders.place.stance(stance).size_back
+    let wide = sizes.lane(0).max(sizes.lane(1)).max(sizes.lane(2)) * radius
+    let p = shade.with_w(shade.xyz(shade.from_bits(at)), 0.0)
+    Hull { low: h.low.min(p - wide), high: h.high.max(p + wide) }
+}
+
+pub fn reach_kernel(plan: Plan, places: [simd<u32, 4>], mut hulls: [simd<f32, 4>], thread: simd<u32, 4>) {
+    let t = thread.lane(0)
+    let n = whole(plan.size.lane(0))
+    if t * 64 < n {
+        let h = Hull { low: shade.vec4(BIG, BIG, BIG, BIG), high: shade.vec4(0.0 - BIG, 0.0 - BIG, 0.0 - BIG, 0.0 - BIG) }
+        let radius = plan.half.lane(3)
+        for j in 0u32..16 {
+            let i = t * 64 + j * 4
+            let a = least(i, n - 1) * 2
+            let b = least(i + 1, n - 1) * 2
+            let c = least(i + 2, n - 1) * 2
+            let d = least(i + 3, n - 1) * 2
+            let pa = places[a]
+            let pb = places[b]
+            let pc = places[c]
+            let pd = places[d]
+            h = grown(h, pa, places[a + 1], radius)
+            h = grown(h, pb, places[b + 1], radius)
+            h = grown(h, pc, places[c + 1], radius)
+            h = grown(h, pd, places[d + 1], radius)
+        }
+        hulls[t * 2] = h.low
+        hulls[t * 2 + 1] = h.high
+    }
+}
+
+pub fn join_kernel(plan: Plan, mut hulls: [simd<f32, 4>], thread: simd<u32, 4>) {
+    let t = thread.lane(0)
+    let n = whole(plan.counts.lane(0))
+    if t * 64 < n {
+        let from = whole(plan.counts.lane(1)) * 2
+        let low = shade.vec4(BIG, BIG, BIG, BIG)
+        let high = 0.0 - low
+        for j in 0u32..16 {
+            let i = t * 64 + j * 4
+            let a = from + least(i, n - 1) * 2
+            let b = from + least(i + 1, n - 1) * 2
+            let c = from + least(i + 2, n - 1) * 2
+            let d = from + least(i + 3, n - 1) * 2
+            low = low.min(hulls[a]).min(hulls[b]).min(hulls[c]).min(hulls[d])
+            high = high.max(hulls[a + 1]).max(hulls[b + 1]).max(hulls[c + 1]).max(hulls[d + 1])
+        }
+        let to = (whole(plan.counts.lane(2)) + t) * 2
+        hulls[to] = low
+        hulls[to + 1] = high
+    }
+}
+
+fn widest(low: simd<f32, 4>, high: simd<f32, 4>) -> f32 {
+    let wide = high - low
+    wide.lane(0).max(wide.lane(1)).max(wide.lane(2)).max(1.0e-6)
+}
+
+fn spread(v: u32) -> u32 {
+    let a = (v | v << 16) & 0x30000ff
+    let b = (a | a << 8) & 0x300f00f
+    let c = (b | b << 4) & 0x30c30c3
+    (c | c << 2) & 0x9249249
+}
+
+fn curve(at: simd<f32, 4>) -> u32 {
+    let x = least(at.lane(0).to_u32(), 1023)
+    let y = least(at.lane(1).to_u32(), 1023)
+    let z = least(at.lane(2).to_u32(), 1023)
+    let bit = 512u32
+    while bit > 1 {
+        let low = bit - 1
+        if (x & bit) != 0 { x = x ^ low }
+        if (y & bit) != 0 { x = x ^ low } else {
+            let t = (x ^ y) & low
+            x = x ^ t
+            y = y ^ t
+        }
+        if (z & bit) != 0 { x = x ^ low } else {
+            let t = (x ^ z) & low
+            x = x ^ t
+            z = z ^ t
+        }
+        bit = bit >> 1
+    }
+    y = y ^ x
+    z = z ^ y
+    let t = 0u32
+    bit = 512
+    while bit > 1 {
+        if (z & bit) != 0 { t = t ^ (bit - 1) }
+        bit = bit >> 1
+    }
+    spread(x ^ t) << 2 | spread(y ^ t) << 1 | spread(z ^ t)
+}
+
+pub fn keys_kernel(plan: Plan, places: [simd<u32, 4>], hulls: [simd<f32, 4>], mut keys: [u32], thread: simd<u32, 4>) {
+    let i = thread.lane(0)
+    if i < whole(plan.size.lane(1)) {
+        let key = FILL
+        if i < whole(plan.size.lane(0)) {
+            let hull = whole(plan.places.lane(1)) * 2
+            let low = hulls[hull]
+            let at = shade.with_w(shade.xyz(shade.from_bits(places[i * 2])), 0.0)
+            key = curve((at - low) * (1024.0 / widest(low, hulls[hull + 1])))
+        }
+        keys[i] = key
+    }
+}
+
+@overflow(wrap)
+fn under(keys: simd<u32, 4>, than: u32) -> simd<u32, 4> { (keys - than) >> 31 }
+
+fn sum(v: simd<u32, 4>) -> u32 { v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3) }
+
+pub fn rank_kernel(plan: Plan, keys: [simd<u32, 4>], mut order: [u32], thread: simd<u32, 4>) {
+    let i = thread.lane(0)
+    if i < whole(plan.size.lane(1)) {
+        let base = i / RUN * RUN
+        let own = i >> 2
+        let row = keys[own]
+        let lane = i & 3
+        let key = if lane < 2 { if lane == 0 { row.lane(0) } else { row.lane(1) } } else if lane == 2 { row.lane(2) } else { row.lane(3) }
+        let before = shade.uvec4(0, 0, 0, 0)
+        let first = base >> 2
+        for j in 0u32..RUN / 16 {
+            let k = first + j * 4
+            let a = keys[k]
+            let b = keys[k + 1]
+            let c = keys[k + 2]
+            let d = keys[k + 3]
+            before += under(a, key + if k < own { 1 } else { 0 }) + under(b, key + if k + 1 < own { 1 } else { 0 }) + under(c, key + if k + 2 < own { 1 } else { 0 }) + under(d, key + if k + 3 < own { 1 } else { 0 })
+        }
+        let equal = if lane > 0 && row.lane(0) == key { 1u32 } else { 0u32 }
+        if lane > 1 && row.lane(1) == key { equal += 1 }
+        if lane > 2 && row.lane(2) == key { equal += 1 }
+        let to = (base + sum(before) + equal) * 2
+        order[to] = key
+        order[to + 1] = i
+    }
+}
+
+fn picked(order: [u32], at: simd<u32, 4>, last: u32) -> simd<u32, 4> {
+    shade.uvec4(order[least(at.lane(0), last) * 2], order[least(at.lane(1), last) * 2], order[least(at.lane(2), last) * 2], order[least(at.lane(3), last) * 2])
+}
+
+fn within(at: simd<u32, 4>, size: u32) -> simd<u32, 4> { under(at, size) }
+
+@overflow(wrap)
+fn less(keys: simd<u32, 4>, than: simd<u32, 4>) -> simd<u32, 4> { (keys - than) >> 31 }
+
+pub fn merge_kernel(plan: Plan, order: [u32], mut next: [u32], thread: simd<u32, 4>) {
+    let i = thread.lane(0)
+    let size = whole(plan.size.lane(1))
+    if i < size {
+        let long = whole(plan.size.lane(2))
+        let run = i / long
+        let own = run % WAYS
+        let first = (run - own) * long
+        let key = order[i * 2]
+        let total = i % long
+        for four in 0u32..WAYS / 4 {
+            let r = shade.uvec4(four * 4, four * 4 + 1, four * 4 + 2, four * 4 + 3)
+            let from = r * long + first
+            let than = under(r, own) + key
+            let at = shade.uvec4(0, 0, 0, 0)
+            let half = long >> 1
+            while half > 0 {
+                let probe = from + at + (half - 1)
+                at = at + less(picked(order, probe, size - 1), than) * within(probe, size) * half
+                half = half >> 1
+            }
+            let probe = from + at
+            at = at + less(picked(order, probe, size - 1), than) * within(probe, size)
+            let other = shade.uvec4(if r.lane(0) == own { 0 } else { 1 }, if r.lane(1) == own { 0 } else { 1 }, if r.lane(2) == own { 0 } else { 1 }, if r.lane(3) == own { 0 } else { 1 })
+            total += sum(at * other)
+        }
+        let to = (first + total) * 2
+        next[to] = key
+        next[to + 1] = order[i * 2 + 1]
+    }
+}
+
+fn ground(low: simd<f32, 4>, high: simd<f32, 4>) -> simd<f32, 4> {
+    let cell = widest(low, high) / GRID
+    shade.with_w(shade.xyz(low) - EDGE * cell, cell)
+}
+
+fn pressed(low: f32, high: f32) -> u32 { (low - SLACK).max(0.0).to_u32() | ((high + SLACK).min(LAST - 1.0).to_u32() + 1) << 16 }
+
+fn boxed(plan: Plan, ground: simd<f32, 4>, at: simd<u32, 4>, stance: simd<u32, 4>) -> simd<u32, 4> {
+    let s = aion.shaders.place.stance(stance)
+    let half = shade.xyz(plan.half) * shade.xyz(s.size_back)
+    let x = s.turned(shade.vec3(half.lane(0), 0.0, 0.0))
+    let y = s.turned(shade.vec3(0.0, half.lane(1), 0.0))
+    let z = s.turned(shade.vec3(0.0, 0.0, half.lane(2)))
+    let wide = shade.vec3(x.lane(0).abs() + y.lane(0).abs() + z.lane(0).abs(), x.lane(1).abs() + y.lane(1).abs() + z.lane(1).abs(), x.lane(2).abs() + y.lane(2).abs() + z.lane(2).abs())
+    let middle = shade.xyz(shade.from_bits(at)) + s.put(shade.xyz(plan.middle)) - shade.xyz(ground)
+    let scale = 1.0 / (ground.lane(3) * EDGE)
+    let low = (middle - wide) * scale
+    let high = (middle + wide) * scale
+    shade.uvec4(pressed(low.lane(0), high.lane(0)), pressed(low.lane(1), high.lane(1)), pressed(low.lane(2), high.lane(2)), 0)
+}
+
+fn turned_over(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>) -> Knot {
+    Knot { x: shade.uvec4(a.lane(0), b.lane(0), c.lane(0), d.lane(0)), y: shade.uvec4(a.lane(1), b.lane(1), c.lane(1), d.lane(1)), z: shade.uvec4(a.lane(2), b.lane(2), c.lane(2), d.lane(2)) }
+}
+
+fn joined(row: simd<u32, 4>) -> u32 {
+    let low = row & 0xffff
+    let high = row >> 16
+    least(least(low.lane(0), low.lane(1)), least(low.lane(2), low.lane(3))) | most(most(high.lane(0), high.lane(1)), most(high.lane(2), high.lane(3))) << 16
+}
+
+fn shut(k: Knot) -> simd<u32, 4> { shade.uvec4(joined(k.x), joined(k.y), joined(k.z), 0) }
+
+fn kept(box: simd<u32, 4>, is_there: bool) -> simd<u32, 4> { if is_there { box } else { shade.uvec4(NONE, NONE, NONE, 0) } }
+
+fn birds(plan: Plan, places: [simd<u32, 4>], order: [u32], ground: simd<f32, 4>, i: u32) -> Knot {
+    let n = whole(plan.size.lane(0))
+    let a = order[least(i, n - 1) * 2 + 1] * 2
+    let b = order[least(i + 1, n - 1) * 2 + 1] * 2
+    let c = order[least(i + 2, n - 1) * 2 + 1] * 2
+    let d = order[least(i + 3, n - 1) * 2 + 1] * 2
+    let pa = places[a]
+    let pb = places[b]
+    let pc = places[c]
+    let pd = places[d]
+    let sa = places[a + 1]
+    let sb = places[b + 1]
+    let sc = places[c + 1]
+    let sd = places[d + 1]
+    turned_over(kept(boxed(plan, ground, pa, sa), i < n), kept(boxed(plan, ground, pb, sb), i + 1 < n), kept(boxed(plan, ground, pc, sc), i + 2 < n), kept(boxed(plan, ground, pd, sd), i + 3 < n))
+}
+
+fn name(first: u32, step: u32, i: u32, count: u32) -> u32 { if i < count { first + i * step } else { aion.rays.walk.NOTHING } }
+
+fn names(first: u32, step: u32, i: u32, count: u32) -> simd<u32, 4> { shade.uvec4(name(first, step, i, count), name(first, step, i + 1, count), name(first, step, i + 2, count), name(first, step, i + 3, count)) }
+
+pub fn stands_kernel(plan: Plan, places: [simd<u32, 4>], hulls: [simd<f32, 4>], order: [u32], world: aion.rays.ask.World, mut flock: [simd<u32, 4>], mut boxes: [simd<u32, 4>], thread: simd<u32, 4>) {
+    if aion.rays.ask.IN_TREE { stands(plan, places, hulls, order, world, mut flock, mut boxes, thread) }
+}
+
+fn stands(plan: Plan, places: [simd<u32, 4>], hulls: [simd<f32, 4>], order: [u32], world: aion.rays.ask.World, mut flock: [simd<u32, 4>], mut boxes: [simd<u32, 4>], thread: simd<u32, 4>) {
+    let t = thread.lane(0)
+    let n = whole(plan.size.lane(0))
+    let hull = whole(plan.places.lane(1)) * 2
+    let floor = ground(hulls[hull], hulls[hull + 1])
+    let stands = whole(plan.places.lane(0))
+    let small = whole(plan.counts.lane(0))
+    let large = whole(plan.counts.lane(1))
+    let yard = world.nodes[0].lane(0) & 0x1fffffff
+    let model = world.nodes[world.nodes[yard + 4].lane(0) * 4 + 3].lane(0) & 0x1fffffff
+    if t < n {
+        let id = order[t * 2 + 1]
+        let at = places[id * 2]
+        let s = aion.shaders.place.stance(places[id * 2 + 1])
+        let p = shade.xyz(shade.from_bits(at))
+        let x = s.turned(shade.vec3(1.0, 0.0, 0.0)) / s.size_back.lane(0)
+        let y = s.turned(shade.vec3(0.0, 1.0, 0.0)) / s.size_back.lane(1)
+        let z = s.turned(shade.vec3(0.0, 0.0, 1.0)) / s.size_back.lane(2)
+        let row = stands + t * 5
+        flock[row] = shade.to_bits(shade.with_w(x, 0.0 - shade.dot(x, p)))
+        flock[row + 1] = shade.to_bits(shade.with_w(y, 0.0 - shade.dot(y, p)))
+        flock[row + 2] = shade.to_bits(shade.with_w(z, 0.0 - shade.dot(z, p)))
+        flock[row + 3] = world.nodes[model + 3]
+        let door = world.nodes[model + 4]
+        flock[row + 4] = shade.uvec4(HEAD / 4, door.lane(1), door.lane(2), at.lane(3))
+    } else if t < n + small {
+        let j = t - n
+        let row = (whole(plan.firsts.lane(0)) + j) * 4
+        let k = birds(plan, places, order, floor, j * 4)
+        flock[row] = k.x
+        flock[row + 1] = k.y
+        flock[row + 2] = k.z
+        flock[row + 3] = names(aion.rays.walk.STAND | stands, 5, j * 4, n)
+    } else if t < n + small + large {
+        let j = t - n - small
+        let row = (whole(plan.firsts.lane(1)) + j) * 4
+        let k = turned_over(shut(birds(plan, places, order, floor, j * 16)), shut(birds(plan, places, order, floor, j * 16 + 4)), shut(birds(plan, places, order, floor, j * 16 + 8)), shut(birds(plan, places, order, floor, j * 16 + 12)))
+        flock[row] = k.x
+        flock[row + 1] = k.y
+        flock[row + 2] = k.z
+        flock[row + 3] = names(whole(plan.firsts.lane(0)), 1, j * 4, small)
+        boxes[j] = shut(k)
+    } else {
+        let row = t - n - small - large
+        let root = world.nodes[model + 4].lane(0)
+        let one = shade.to_bits(shade.vec4(1.0, 0.0, 0.0, 0.0)).lane(0)
+        if row == 0 { flock[0] = shade.uvec4(aion.rays.walk.STAND | 4, aion.rays.walk.NOTHING, 0, 0) }
+        if row == 4 { flock[4] = shade.uvec4(one, 0, 0, 0) }
+        if row == 5 { flock[5] = shade.uvec4(0, one, 0, 0) }
+        if row == 6 { flock[6] = shade.uvec4(0, 0, one, 0) }
+        if row == 7 { flock[7] = shade.to_bits(floor) }
+        if row == 8 { flock[8] = shade.uvec4(whole(plan.places.lane(2)), 0, aion.rays.walk.YARD, 0) }
+        if row >= HEAD && row < HEAD + whole(plan.places.lane(3)) {
+            let own = world.nodes[root * 4 + row - HEAD]
+            if (row & 3) == 3 { own = shade.uvec4(moved(own.lane(0), root), moved(own.lane(1), root), moved(own.lane(2), root), moved(own.lane(3), root)) }
+            flock[row] = own
+        }
+    }
+}
+
+fn moved(who: u32, root: u32) -> u32 { if who < aion.rays.walk.LEAF { who - root + HEAD / 4 } else { who } }
+
+fn four(boxes: [simd<u32, 4>], base: u32, i: u32, count: u32) -> Knot {
+    let a = boxes[base + least(i, count - 1)]
+    let b = boxes[base + least(i + 1, count - 1)]
+    let c = boxes[base + least(i + 2, count - 1)]
+    let d = boxes[base + least(i + 3, count - 1)]
+    turned_over(kept(a, i < count), kept(b, i + 1 < count), kept(c, i + 2 < count), kept(d, i + 3 < count))
+}
+
+fn wider(a: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> { shade.uvec4(stretched(a.lane(0), b.lane(0)), stretched(a.lane(1), b.lane(1)), stretched(a.lane(2), b.lane(2)), 0) }
+
+fn bundle(boxes: [simd<u32, 4>], base: u32, first: u32, fours: u32, count: u32) -> simd<u32, 4> {
+    let all = shade.uvec4(NONE, NONE, NONE, 0)
+    for m in 0u32..fours { if first + m * 4 < count { all = wider(all, shut(four(boxes, base, first + m * 4, count))) } }
+    all
+}
+
+pub fn knots_kernel(plan: Plan, mut flock: [simd<u32, 4>], mut boxes: [simd<u32, 4>], thread: simd<u32, 4>) {
+    let base = whole(plan.places.lane(0))
+    let into = whole(plan.places.lane(1))
+    let count = whole(plan.places.lane(2))
+    let below = whole(plan.places.lane(3))
+    let last = whole(plan.size.lane(2))
+    let level = 0u32
+    let j = thread.lane(0)
+    let own = whole(plan.counts.lane(0))
+    let first = whole(plan.firsts.lane(0))
+    let beneath = count
+    if j >= own {
+        j -= own
+        below = first
+        beneath = own
+        first = whole(plan.firsts.lane(1))
+        own = whole(plan.counts.lane(1))
+        level = 1
+        if j >= own {
+            j -= own
+            below = first
+            beneath = own
+            first = whole(plan.firsts.lane(2))
+            own = whole(plan.counts.lane(2))
+            level = 2
+            if j >= own {
+                j -= own
+                below = first
+                beneath = own
+                first = whole(plan.firsts.lane(3))
+                own = whole(plan.counts.lane(3))
+                level = 3
+            }
+        }
+    }
+    if j >= own { level = 9 }
+    let k = four(boxes, base, j * 4, count)
+    if level > 0 && level < 4 {
+        let span = 1u32 << level * 2
+        let fours = span >> 2
+        let from = j * 4 * span
+        k = turned_over(bundle(boxes, base, from, fours, count), bundle(boxes, base, from + span, fours, count), bundle(boxes, base, from + span * 2, fours, count), bundle(boxes, base, from + span * 3, fours, count))
+    }
+    if level < 4 {
+        let row = (first + j) * 4
+        flock[row] = k.x
+        flock[row + 1] = k.y
+        flock[row + 2] = k.z
+        flock[row + 3] = names(below, 1, j * 4, beneath)
+    }
+    if level == last { boxes[into + j] = shut(k) }
+}
+
+pub fn mark_kernel(plan: Plan, order: [u32], mut marks: [u32], thread: simd<u32, 4>) {
+    let i = thread.lane(0)
+    if i < whole(plan.size.lane(0)) { marks[order[i * 2 + 1]] = i }
+}
+
+fn holds(outer: u32, inner: u32) -> bool { (outer & 0xffff) <= (inner & 0xffff) && (outer >> 16) >= (inner >> 16) }
+
+pub fn check_kernel(plan: Plan, places: [simd<u32, 4>], hulls: [simd<f32, 4>], order: [u32], marks: [u32], flock: [simd<u32, 4>], mut seen: shade.Canvas, thread: simd<u32, 4>) {
+    let n = whole(plan.size.lane(0))
+    let i = thread.lane(1) * whole(plan.size.lane(2)) + thread.lane(0)
+    let fault: f32 = 0.0
+    if i < n {
+        let id = order[i * 2 + 1]
+        if id >= n { fault = 1.0 } else {
+            if marks[id] != i || order[marks[i] * 2 + 1] != i { fault = 2.0 }
+            if i > 0 {
+                if order[i * 2 - 2] > order[i * 2] { fault = 3.0 }
+                if order[i * 2 - 2] == order[i * 2] && order[i * 2 - 1] >= id { fault = 4.0 }
+            }
+            let hull = whole(plan.places.lane(1)) * 2
+            let box = boxed(plan, ground(hulls[hull], hulls[hull + 1]), places[id * 2], places[id * 2 + 1])
+            let first = whole(plan.firsts.lane(0))
+            let size = (n + 3) / 4
+            let j = i
+            let expected = aion.rays.walk.STAND | whole(plan.places.lane(0)) + i * 5
+            for level in 0u32..12 {
+                let row = (first + j / 4) * 4
+                let k = Knot { x: flock[row], y: flock[row + 1], z: flock[row + 2] }
+                let who = flock[row + 3]
+                let own = shade.uvec4(one_of(k.x, j & 3), one_of(k.y, j & 3), one_of(k.z, j & 3), 0)
+                if !holds(own.lane(0), box.lane(0)) || !holds(own.lane(1), box.lane(1)) || !holds(own.lane(2), box.lane(2)) { fault = 5.0 }
+                if one_of(who, j & 3) != expected { fault = 6.0 }
+                box = own
+                expected = first + j / 4
+                if size == 1 {
+                    if flock[8].lane(0) != expected { fault = 7.0 }
+                    break
+                }
+                first += size
+                j = j / 4
+                size = (size + 3) / 4
+            }
+        }
+    }
+    seen.write(thread, shade.vec4(fault, if i < n { 1.0 } else { 0.0 }, 0.0, 1.0))
+}
+
+fn one_of(row: simd<u32, 4>, k: u32) -> u32 { if k < 2 { if k == 0 { row.lane(0) } else { row.lane(1) } } else if k == 2 { row.lane(2) } else { row.lane(3) } }
+
+pub fn ray_kernel(plan: Plan, flock: [simd<u32, 4>], world: aion.rays.ask.World, mut seen: shade.Canvas, thread: simd<u32, 4>) {
+    if aion.rays.ask.IN_TREE { ray(plan, flock, world, mut seen, thread) }
+}
+
+fn ray(plan: Plan, flock: [simd<u32, 4>], world: aion.rays.ask.World, mut seen: shade.Canvas, thread: simd<u32, 4>) {
+    let x = thread.lane(0).to_f32() + 0.5
+    let y = thread.lane(1).to_f32() + 0.5
+    let wide = plan.size.lane(1)
+    let high = plan.size.lane(2)
+    let from = shade.vec4(0.0, 0.0, 26.0, 0.0)
+    let toward = shade.normalize(shade.vec3((x * 2.0 - wide) / high, (high - y * 2.0) / high, -2.2))
+    if plan.counts.lane(0) > 0.0 {
+        let k = (thread.lane(1) * 8192 + thread.lane(0)) * 5
+        from = shade.vec4(aion.shaders.place.chance(k) * 24.0 - 12.0, aion.shaders.place.chance(k + 1) * 12.0 - 6.0, aion.shaders.place.chance(k + 2) * 8.0 - 4.0, 0.0)
+        let up = aion.shaders.place.chance(k + 3) * 2.0 - 1.0
+        let turn = aion.shaders.place.chance(k + 4) * 6.2831853
+        let side = (1.0 - up * up).max(0.0).sqrt()
+        toward = shade.vec3(side * turn.cos(), up, side * turn.sin())
+    }
+    let ray = aion.rays.walk.Ray { kinds: 1, from, toward: shade.with_w(toward, 1000.0) }
+    let mode = whole(plan.size.lane(0))
+    if mode < 2 {
+        let met = aion.rays.walk.Met { at: shade.vec2(0.0, 0.0), far: 0.0, side: 0, stand: 0 }
+        if mode == 0 { met = aion.rays.walk.nearest(flock, world.blocks, world.points, ray, false) } else { met = aion.rays.walk.nearest(world.nodes, world.blocks, world.points, ray, false) }
+        seen.write(thread, shade.vec4(if met.side == aion.rays.walk.NOTHING { 0.0 } else { met.far }, 0.0, 0.0, 1.0))
+    } else {
+        let a = aion.rays.walk.nearest(flock, world.blocks, world.points, ray, false)
+        let b = aion.rays.walk.nearest(world.nodes, world.blocks, world.points, ray, false)
+        let one = a.side != aion.rays.walk.NOTHING
+        let two = b.side != aion.rays.walk.NOTHING
+        let off = if one && two { (a.far - b.far).abs() / b.far } else { 0.0 }
+        seen.write(thread, shade.vec4(if one { 1.0 } else { 0.0 }, if two { 1.0 } else { 0.0 }, off * 1000.0, if one && two && a.side == b.side { 1.0 } else { 0.0 }))
+    }
+}
+
+priv const CORNERS: [simd<f32, 2>; 3] = [shade.vec2(-1.0, -1.0), shade.vec2(3.0, -1.0), shade.vec2(-1.0, 3.0)]
+
+pub fn whole_vertex(vertex_index: u32) -> simd<f32, 4> {
+    let corner = CORNERS[vertex_index]
+    shade.vec4(corner.lane(0), corner.lane(1), 0.0, 1.0)
+}
+
+pub fn seen_fragment(position: simd<f32, 4>, seen: shade.Texture) -> simd<f32, 4> { seen.read(shade.to_uvec2(shade.xy(position))) }
