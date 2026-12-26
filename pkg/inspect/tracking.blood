@@ -1,0 +1,166 @@
+namespace aion.inspect.flicker
+
+const PPD: u64 = 67
+const RADIUS: u64 = 4
+const DEPTH_TOLERANCE: f32 = 0.01
+
+struct Picture {
+    id: str
+    history: aion.world.History
+    light: Vec<u8>
+    depth: Vec<f32>
+    levels: Vec<f32>
+}
+
+fn weights() -> [f32; 5] {
+    let kernel = [1.0f32; 5]
+    let sum = 1.0f32
+    for k in 1..=RADIUS {
+        let d = std.f64.PI * k.to_f64() / PPD.to_f64()
+        kernel[k] = aion.libm.exp(-d * d / 0.0047).to_f32()
+        sum += 2.0 * kernel[k]
+    }
+    for k in 0..=RADIUS { kernel[k] /= sum }
+    kernel
+}
+
+@inline
+fn filtered(values: [simd<f32, 4>], kernel: [f32; 5], i: u64, stride: u64, at: u64, last: u64) -> simd<f32, 4> {
+    let y = values[i] * std.simd.f32x4.splat(kernel[0])
+    for k in 1..=RADIUS {
+        y += (values[i - std.num.min(at, k) * stride] + values[i + std.num.min(last - at, k) * stride]) * std.simd.f32x4.splat(kernel[k])
+    }
+    y
+}
+
+@inline
+fn rgba(bytes: [u8], i: u64) -> [f32; 4] { std.simd.f16x4.load(bytes, 8 * i).to_f32().to_array() }
+
+fn luminance(light: [u8], width: u64, height: u64) -> Vec<f32> needs { std.tasks.Tasks } fails { aion.inspect.Refusal } {
+    let levels = Vec.filled(width * height, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut levels[0..], width) { y, mut row =>
+        for x in 0..width {
+            let c = rgba(light, y * width + x)
+            row[x] = aion.color.y709([c[0].to_f64(), c[1].to_f64(), c[2].to_f64()]).to_f32()
+        }
+    }
+    if levels.any({ v => !v.is_finite() }) { fail aion.inspect.refuse("non-finite display light") }
+    levels
+}
+
+@inline
+fn visible(a: Sample, b: Sample) -> bool { a.weight >= 0.5 && b.weight >= 0.5 }
+
+fn reversals(past: [Sample], now: Picture, future: [Sample]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (width, height) = (now.history.width.to_u64(), now.history.height.to_u64())
+    let kernel = weights()
+    let rows = Vec.filled(width * height, std.simd.f32x4.splat(0.0))
+    std.tasks.par_for_chunks_mut(mut rows[0..], width) { y, mut row =>
+        let line: Vec<simd<f32, 4>> = Vec.with_capacity(width)
+        for x in 0..width {
+            let i = y * width + x
+            let (a, b) = (past[i], future[i])
+            if visible(a, b) {
+                line.push(std.simd.f32x4.from_array([a.sum / a.weight, now.levels[i], b.sum / b.weight, 1.0]))
+            } else { line.push(std.simd.f32x4.splat(0.0)) }
+        }
+        for x in 0..width { row[x] = filtered(line, kernel, x, 1, x, width - 1) }
+    }
+    let out = Vec.filled(width * height, std.f32.NAN)
+    std.tasks.par_for_chunks_mut(mut out[0..], width) { y, mut row =>
+        for x in 0..width {
+            let i = y * width + x
+            if !visible(past[i], future[i]) { continue }
+            let s = filtered(rows, kernel, i, width, y, height - 1).to_array()
+            let middle = s[1] / s[3]
+            let bound = s[1].clamp(s[0].min(s[2]), s[0].max(s[2])) / s[3]
+            row[x] = (116.0 * (aion.color.lab_curve(middle.to_f64()) - aion.color.lab_curve(bound.to_f64())).abs()).to_f32()
+        }
+    }
+    out
+}
+
+fn plane(path: str, pixels: u64) -> Vec<u8> needs { std.sys.Fs } fails { aion.inspect.Refusal, std.sys.IoError } {
+    let file = aion.inspect.attach(path)?
+    defer aion.inspect.detach(move file)?
+    let bytes = file.view_of()
+    if bytes.len() != pixels * 8 { fail aion.inspect.refuse("expected $pixels RGBA16F pixels in $path") }
+    bytes.to_vec()
+}
+
+fn Picture.load(id: str) -> Picture needs { std.sys.Fs, std.tasks.Tasks } fails { aion.inspect.Refusal, std.sys.IoError } {
+    let json = std.sys.Fs.read_text("$id.json") catch { std.Malformed { .. } => fail aion.inspect.refuse("invalid text in $id.json"), _ => ? }
+    let history = std.json.decode<aion.world.History>(json) catch { _ => fail aion.inspect.refuse("expected World.history in $id.json") }
+    let (width, height) = (history.width.to_u64(), history.height.to_u64())
+    let pixels = width * height
+    let limits = aion.inspect.LIMITS
+    if pixels == 0 || pixels > limits.pixels || history.width > limits.side || history.height > limits.side || !(history.near > 0.0) {
+        fail aion.inspect.refuse("invalid dimensions or near plane in $id.json")
+    }
+    let fresh = plane("$id.fresh", pixels)?
+    let depth = Vec.filled(pixels, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut depth[0..], width) { y, mut row =>
+        for x in 0..width {
+            let z = std.f16.from_bits(std.bytes.load_u16_le(fresh, 8 * (y * width + x) + 6)).to_f32()
+            row[x] = if z == -aion.world.past.LEAST { 0.0 } else { z.abs() }
+        }
+    }
+    if depth.any({ z => !(z >= 0.0 && z <= 1.0) }) { fail aion.inspect.refuse("invalid reverse depth in $id.fresh") }
+    let light = plane("$id.f16", pixels)?
+    let levels = luminance(light, width, height)?
+    Picture { id: id.clone(), history, light, depth, levels }
+}
+
+@derive(Copy, Default)
+struct Sample { sum: f32, weight: f32 }
+
+struct Pair {
+    before: Vec<Sample>
+    after: Vec<Sample>
+}
+
+@inline
+fn back(h: aion.world.History, x: f32, y: f32, depth: f32, moves: [u8], i: u64) -> (f32, f32, f32) {
+    let distance = h.z.at(x, y, depth)
+    if distance <= 0.0 { return (-1.0, -1.0, 0.0) }
+    let previous = h.near * depth / distance
+    if !moves.is_empty() {
+        let m = rgba(moves, i)
+        if m[3] > 0.0 && (m[2] - depth).abs() < 0.003 * depth { return (x + m[0], y + m[1], previous) }
+    }
+    (h.x.at(x, y, depth) / distance - 0.5, h.y.at(x, y, depth) / distance - 0.5, previous)
+}
+
+@inline
+fn Sample.add(mut s: Sample, value: f32, weight: f32) {
+    s.sum += value * weight
+    s.weight += weight
+}
+
+fn link(earlier: Picture, later: Picture) -> Pair needs { std.sys.Fs } fails { aion.inspect.Refusal, std.sys.IoError } {
+    let h: view aion.world.History = later.history
+    let (width, height) = (h.width.to_u64(), h.height.to_u64())
+    if h.width != earlier.history.width || h.height != earlier.history.height { fail aion.inspect.refuse("resolution changed at ${later.id}") }
+    let pixels = width * height
+    let pair = Pair { before: Vec.filled(pixels, Sample.default()), after: Vec.filled(pixels, Sample.default()) }
+    if !h.known { return pair }
+    let moves: Vec<u8> = if h.moves.is_some() { plane("${later.id}.moves", pixels)? } else { [] }
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x
+            let (u, v, z) = back(h, x.to_f32(), y.to_f32(), later.depth[i], moves, i)
+            if !(u >= 0.0 && v >= 0.0 && u <= (width - 1).to_f32() && v <= (height - 1).to_f32()) { continue }
+            let (left, top) = (u.to_u64(), v.to_u64())
+            for b in top..std.num.min(top + 2, height) {
+                for a in left..std.num.min(left + 2, width) {
+                    let j = b * width + a
+                    if (earlier.depth[j] - z).abs() > DEPTH_TOLERANCE * z { continue }
+                    let weight = (1.0 - (a.to_f32() - u).abs()) * (1.0 - (b.to_f32() - v).abs())
+                    pair.before[i].add(earlier.levels[j], weight)
+                    pair.after[j].add(later.levels[i], weight)
+                }
+            }
+        }
+    }
+    pair
+}
