@@ -1,0 +1,230 @@
+namespace aion.game.build
+
+const CHROMES: [str; 5] = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+const SWITCHES: [str; 7] = ["--headless", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--force-color-profile=srgb", "--enable-unsafe-webgpu", "--enable-webgpu-developer-features"]
+const ON_LINUX: [str; 3] = ["--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist"]
+const ISOLATED: str = "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+const BLANK: str = "\r\n\r\n"
+const SIZED: str = "content-length:"
+const DOCUMENT: str = "<!doctype html><meta charset=\"utf-8\"><title>Aionios</title><script type=\"module\" src=\"./player.mjs\"></script>"
+const DOOR: std.sys.Token = std.sys.Token { raw: 0 }
+const CHUNK: u64 = 65_536
+
+bundle Wire = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+
+struct Letter { verb: str, name: str, body: str }
+
+linear struct Caller { socket: std.os.Fd, heard: std.bytes.Bytes, reply: std.bytes.Bytes, sent: u64 }
+
+enum Heard { More, Gone, Letter(Letter) }
+
+fn Caller.fd(c: Caller) -> i32 { c.socket.borrow().raw_fd() }
+
+fn Caller.token(c: Caller) -> std.sys.Token { std.sys.Token { raw: c.fd().to_u64() } }
+
+fn Caller.release(move c: Caller) needs { std.sys.Net } {
+    let Caller { socket, .. } = c
+    std.sys.Net.close_quiet(move socket)
+}
+
+fn letter(heard: [u8]) -> Option<Letter> {
+    let end = std.bytes.find(heard, 0, heard.len, std.bytes.of_str(BLANK))
+    if end == heard.len { return .None }
+    let head = std.text.from_utf8_lossy(heard[..end])
+    let long: u64 = 0
+    for line in head.lines() {
+        if std.text.ascii_lower_str(line).starts_with(SIZED) { long = std.text.parse_u64(line[SIZED.len()..].trim()) ?? 0 }
+    }
+    let from = end + BLANK.len()
+    if heard.len < from + long { return .None }
+    let words = head.split(" ")
+    if words.len() < 2 { return .Some(Letter { verb: "", name: "", body: "" }) }
+    .Some(Letter { verb: words[0].clone(), name: words[1][1..].clone(), body: std.text.from_utf8_lossy(heard[from..from + long]) })
+}
+
+fn Caller.hear(mut c: Caller) -> Heard needs { std.sys.Net } {
+    let count = std.sys.Net.recv_upto(c.socket, mut c.heard, CHUNK) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .More
+        _ => return .Gone
+    }
+    if count == 0 { return .Gone }
+    if letter(c.heard.view_of()) is .Some(letter) { .Letter(letter) } else { .More }
+}
+
+fn Caller.tell(mut c: Caller) -> bool needs { std.sys.Net } {
+    c.sent += std.sys.Net.send_from(c.socket, c.reply, c.sent) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true
+        _ => return false
+    }
+    c.sent < c.reply.len()
+}
+
+priv fn kind_of(name: str) -> str {
+    if name.ends_with(".html") { return "text/html" }
+    if name.ends_with(".mjs") { return "text/javascript" }
+    if name.ends_with(".wasm") { "application/wasm" } else { "application/octet-stream" }
+}
+
+fn Caller.answer(mut c: Caller, kind: str, bytes: [u8]) {
+    c.reply.push_str("HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nContent-Length: ${bytes.len}\r\n$ISOLATED")
+    c.reply.push_bytes(bytes)
+}
+
+fn Caller.refuse(mut c: Caller) { c.reply.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n$ISOLATED") }
+
+struct Desk { folder: str, files: Vec<str>, order: str }
+
+fn Desk.serve(d: Desk, mut caller: Caller, letter: Letter) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { aion.project.Refused, std.sys.IoError } {
+    if letter.verb == "POST" {
+        caller.answer("text/plain", [])
+        match letter.name {
+            "answer" => return .Some(letter.body.clone())
+            "trouble" => fail aion.game.pack.refuse(letter.body.clone())
+            _ => std.sys.Stdio.eprintln(letter.body)
+        }
+        return .None
+    }
+    let name = if letter.name == "" { "index.html" } else { letter.name.clone() }
+    if name == "order" { caller.answer("application/json", std.bytes.of_str(d.order)) }
+    else if d.files.contains(name) { caller.answer(kind_of(name), std.sys.Fs.read("${d.folder}/$name")?) }
+    else { caller.refuse() }
+    .None
+}
+
+linear struct Host { listener: std.os.Fd, poller: std.sys.Poller, callers: Vec<Caller> }
+
+fn Host.open() -> Host needs { Wire } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), DOOR, .of(.Readable))?
+    Host { listener, poller, callers: [] }
+}
+
+fn Host.close(move h: Host) needs { Wire } {
+    let Host { listener, poller, callers } = h
+    for caller in move callers { caller.release() }
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+fn Host.admit(mut h: Host) needs { Wire } fails { std.sys.IoError } {
+    let socket = std.sys.Net.accept(h.listener) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        problem => fail problem
+    }
+    let caller = Caller { socket, heard: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new(), sent: 0 }
+    errdefer caller.release()
+    std.sys.Net.set_nonblocking(caller.socket, true)?
+    std.sys.Poll.register_fd(mut h.poller, caller.socket.borrow(), caller.token(), .of(.Readable))?
+    h.callers.push(caller)
+}
+
+fn Host.dismiss(mut h: Host, at: u64) needs { Wire } fails { std.sys.IoError } {
+    let caller = h.callers.swap_remove(at) catch { std.NotFound => return }
+    let left = try std.sys.Poll.deregister_fd(mut h.poller, caller.socket.borrow())
+    caller.release()
+    left?
+}
+
+fn Host.attend(mut h: Host, desk: Desk, token: std.sys.Token) -> Option<str> needs { Wire } fails { aion.project.Refused, std.sys.IoError } {
+    let .Some(at) = h.callers.find_index({ caller => caller.token().raw == token.raw }) else { return .None }
+    if h.callers[at].reply.len() > 0 {
+        if !h.callers[at].tell() { h.dismiss(at)? }
+        return .None
+    }
+    match h.callers[at].hear() {
+        .More => .None
+        .Gone => {
+            h.dismiss(at)?
+            .None
+        }
+        .Letter(letter) => {
+            let answer = desk.serve(mut h.callers[at], letter)?
+            std.sys.Poll.modify_fd(mut h.poller, h.callers[at].socket.borrow(), token, .of(.Writable))?
+            answer
+        }
+    }
+}
+
+fn Host.run(mut h: Host, desk: Desk) -> Option<str> needs { Wire } fails { aion.project.Refused, std.sys.IoError } {
+    loop {
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut h.poller, mut events, .None)?
+        for event in events {
+            if event.token.raw == std.sys.WAKE_TOKEN.raw { return .None }
+            if event.token.raw == DOOR.raw { h.admit()? } else if h.attend(desk, event.token)? is .Some(answer) { return .Some(answer) }
+        }
+    }
+}
+
+fn chrome(asked: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { aion.project.Refused } {
+    if asked is .Some(program) { return std.sys.which(program, .BinaryOnly) ?? fail aion.game.pack.refuse("there is no browser $program") }
+    for name in CHROMES { if std.sys.which(name, .BinaryOnly) is .Some(program) { return program } }
+    fail aion.game.pack.refuse("the browser is measured in Chrome, and this computer has none. Name another one with --browser FILE")
+}
+
+fn start(program: str, folder: str, port: u16) -> std.sys.Command {
+    let args: Vec<str> = [word.clone() for word in SWITCHES]
+    if System.here() == .Some(.Linux) { for word in ON_LINUX { args.push(word.clone()) } }
+    args.append_move(["--user-data-dir=$folder", "http://127.0.0.1:$port/"])
+    std.sys.Command { program: program.clone(), args, cwd: "", stdout: .Null, stderr: .Capture, timeout_ns: 0 }
+}
+
+fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() { if line.trim() != "" { last = line.clone() } }
+    last
+}
+
+fn browse(program: str, profile: str, desk: Desk) -> str needs { Wire, std.sys.Process, std.tasks.Tasks } fails { aion.project.Refused, std.sys.IoError } {
+    let host = Host.open()?
+    defer host.close()
+    let command = start(program, profile, std.sys.Net.local_port(host.listener)?)
+    let waker = host.poller.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move waker)
+    let ended: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    let answer = scope {
+        let browser = fork {
+            let output = try std.sys.Process.run_status(command)
+            ended.with() { mut words => words = match output { .Ok(output) => last_line(output.stderr), .Err(problem) => "$problem" } }
+            waker.wake()
+        }
+        let answer: Result<Option<str>, aion.project.Refused> = try {
+            host.run(desk) catch {
+                aion.project.Refused { reason } => fail aion.game.pack.refuse(reason)
+                problem => fail aion.game.pack.refuse("$problem")
+            }
+        }
+        if answer is .Ok(.None) { std.tasks.Task.join_ok(move browser) } else { std.tasks.Task.cancel(move browser) }
+        answer
+    }
+    let words = std.sync.Mutex.into_inner(move ended)
+    answer? ?? fail aion.game.pack.refuse("the browser ended before it had measured. $words")
+}
+
+fn Shop.page(s: Shop, pin: str) -> str needs { Machine, std.tasks.Tasks } fails { aion.project.Refused, std.sys.IoError } {
+    let folder = "${s.work}/measure"
+    std.sys.Fs.with_lock("${s.work}/$LOCK", .Exclusive) {
+        let stock = s.stock(pin)?
+        let ground = s.ground(.Dev)?
+        let own = "${s.leave_out(ground, .UnusedButTrial)?}$stock"
+        let module = "${s.work}/game-measure.wasm"
+        s.system.step("Compiling WebAssembly and shaders")
+        let (made, chosen) = all {
+            try s.make(MEASURER, ["--target", TARGET, "--emit", "cdylib", "--release", "--lto", "full"], own, module)
+            try s.chosen(ground, .Dev, [])
+        }
+        made?
+        let (shaders, wants) = chosen?
+        let texts = shaders.packed(wants) catch { problem => fail aion.game.pack.refuse(problem.text()) }
+        if std.sys.Fs.exists(folder)? { aion.project.clear_away(folder) }
+        std.sys.Fs.make_dir_all(folder)?
+        lay(module, texts, s.files, folder)?
+        aion.game.pack.put("$folder/player.mjs", "${aion.wasm.RIG}${aion.wasm.TRIAL}", aion.game.pack.PUBLIC)?
+        aion.game.pack.put("$folder/index.html", DOCUMENT, aion.game.pack.PUBLIC)?
+    }?
+    folder
+}

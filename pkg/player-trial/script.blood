@@ -1,0 +1,83 @@
+namespace aion.player.trial
+
+const EXPECTED: str = "expected ticks and a list of batches with tick and commands"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Batch {
+    pub tick: u64
+    pub commands: Vec<aion.json.Canonical>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Script {
+    pub ticks: u64
+    pub batches: Vec<Batch>
+}
+
+pub fn Script.of(name: str, bytes: [u8]) -> Script fails { aion.scene.Error } {
+    let script: Script = aion.json.decode<Script>(bytes) catch { bad => fail refuse("$name: $EXPECTED: ${aion.json.flaw(bad, bytes)}") }
+    let previous: u64 = 0
+    for batch in script.batches {
+        if batch.tick <= previous || batch.tick > script.ticks { fail refuse("$name: input ticks must increase and fit the selected duration") }
+        if batch.commands.is_empty() { fail refuse("$name has no commands at tick ${batch.tick}") }
+        previous = batch.tick
+    }
+    script
+}
+
+pub struct Feed {
+    priv batches: Vec<Batch>
+    priv next: u64
+}
+
+pub struct Course {
+    pub ticks: u64
+    pub is_demo: bool
+    pub feed: Feed
+}
+
+pub fn Course.of(info: aion.capture.Playable, script: Option<Script>, ticks: Option<u64>) -> Course fails { aion.scene.Error } {
+    let hz = info.identity.hz.to_u64()
+    let scripted: Option<u64> = if script is .Some(own) { .Some(own.ticks) } else { .None }
+    let demo: Option<u64> = if scripted.is_none() { info.demo_ticks } else { .None }
+    let usual = if scripted.is_some() { scripted } else { demo }
+    let .Some(duration) = if ticks.is_some() { ticks } else { usual } else {
+        fail refuse("scene ${info.identity.scene} has no demo. Use --input FILE, --drive or --ticks N")
+    }
+    require(duration > 0 && duration <= hz * 3_600, "play for up to one hour")?
+    require((scripted ?? duration) == duration && duration <= (demo ?? duration), "requested ticks exceed the script or demo")?
+    let batches: Vec<Batch> = if script is .Some(own) { own.batches.clone() } else { [] }
+    Course { ticks: duration, is_demo: demo.is_some(), feed: Feed { batches, next: 0 } }
+}
+
+pub fn Course.mode(c: Course) -> aion.player.Mode { if c.is_demo { .Demo } else { .Live } }
+
+pub fn Feed.step<X, R: aion.player.Kept<X>>(mut f: Feed, mut run: R, stage: X, tick: u64) fails { aion.scene.Error } {
+    if f.next == f.batches.len() || f.batches[f.next].tick != tick { return aion.player.Kept.step(mut run, stage, [])? }
+    aion.player.Kept.step(mut run, stage, f.batches[f.next].commands)?
+    f.next += 1
+}
+
+pub fn roomy<X, R: aion.player.Kept<X>>(run: R, _stage: X, tick: u64) fails { aion.scene.Error } {
+    if aion.player.Kept.truncated(run) { fail refuse("recording limit reached at tick $tick. Start a fresh segment") }
+}
+
+fn rehearsed<X, R: aion.player.Running + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(scenes: T, stage: X, ask: Ask) -> aion.capture.Take fails { aion.scene.Error } {
+    let at = aion.player.Roster.find(scenes, if ask.scene is .Some(name) { .Some(name) } else { .None })?
+    let script: Option<Script> = if ask.input is .Some(bytes) { .Some(Script.of("the input", bytes)?) } else { .None }
+    let course = Course.of(aion.player.Roster.info(scenes, at), script, .None)?
+    let run: R = aion.player.Roster.open(scenes, at, stage, course.mode())?
+    for tick in 1..course.ticks + 1 {
+        course.feed.step(mut run, stage, tick)?
+        roomy(run, stage, tick)?
+    }
+    let appearance = aion.capture.Appearance {
+        digest: aion.player.Roster.appearance(scenes, at, stage, aion.player.Roster.bank(scenes, at, stage))
+        renderer: ask.renderer.clone()
+        build: ask.build.clone()
+    }
+    let parts: Vec<aion.capture.Segment> = [aion.player.Kept.seal(run, move appearance)?]
+    aion.capture.Take.new(mut parts) catch { problem => fail refuse(problem.reason) }
+}

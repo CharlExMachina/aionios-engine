@@ -1,33 +1,6 @@
 namespace aion.player.studio
 
 const LONGEST_SCRIPT: u64 = 33_554_432
-const EXPECTED: str = "expected ticks and a list of batches with tick and commands"
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-struct Batch {
-    tick: u64
-    commands: Vec<aion.json.Canonical>
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-struct Script {
-    ticks: u64
-    batches: Vec<Batch>
-}
-
-fn Script.load(path: str) -> Script needs { std.sys.Fs } fails { aion.scene.Error } {
-    let bytes = contents(path, LONGEST_SCRIPT)?
-    let script: Script = decoded(bytes) catch { problem => fail within("$path: $EXPECTED", problem) }
-    let previous: u64 = 0
-    for batch in script.batches {
-        if batch.tick <= previous || batch.tick > script.ticks { fail refuse("$path: input ticks must increase and fit the selected duration") }
-        if batch.commands.is_empty() { fail refuse("$path has no commands at tick ${batch.tick}") }
-        previous = batch.tick
-    }
-    script
-}
 
 struct Order {
     input: Option<str>
@@ -49,21 +22,6 @@ struct Performance<R> {
     preview: Option<Preview>
 }
 
-struct Feed {
-    batches: Vec<Batch>
-    next: u64
-}
-
-priv fn Feed.step<X, R: aion.player.Kept<X>>(mut f: Feed, mut run: R, stage: X, tick: u64) fails { aion.scene.Error } {
-    if f.next == f.batches.len() || f.batches[f.next].tick != tick { return aion.player.Kept.step(mut run, stage, [])? }
-    aion.player.Kept.step(mut run, stage, f.batches[f.next].commands)?
-    f.next += 1
-}
-
-priv fn roomy<X, R: aion.player.Kept<X>>(run: R, _stage: X, order: Order, tick: u64) fails { aion.scene.Error } {
-    if order.record && aion.player.Kept.truncated(run) { fail refuse("recording limit reached at tick $tick. Start a fresh segment") }
-}
-
 priv fn affordable(rate: aion.capture.Rate, hz: u64, duration: u64) fails { aion.scene.Error } {
     rate.check_frames() catch { problem => fail capture(problem) }
     require(
@@ -83,41 +41,24 @@ fn perform<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X
 } fails { aion.scene.Error } {
     let info = aion.player.Roster.info(scenes, at)
     let hz = info.identity.hz.to_u64()
-    let batches: Vec<Batch> = []
-    let scripted: Option<u64> = .None
-    if order.input is .Some(path) {
-        let script = Script.load(path)?
-        scripted = .Some(script.ticks)
-        batches = script.batches
-    }
-    let demo: Option<u64> = if scripted.is_none() { info.demo_ticks } else { .None }
-    let usual = if scripted.is_some() { scripted } else { demo }
-    let chosen = if order.ticks.is_some() { order.ticks } else { usual }
-    let .Some(duration) = chosen else {
-        fail refuse("scene ${info.identity.scene} has no demo. Use --input FILE, --drive or --ticks N")
-    }
-    require(duration > 0 && duration <= hz * 3_600, "play for up to one hour")?
-    require(
-        (scripted ?? duration) == duration && duration <= (demo ?? duration),
-        "requested ticks exceed the script or demo",
-    )?
-    let run: R = aion.player.Roster.open(scenes, at, stage, if demo.is_some() { .Demo } else { .Live })?
-    let feed = Feed { batches, next: 0 }
+    let script: Option<aion.player.trial.Script> = if order.input is .Some(path) { .Some(aion.player.trial.Script.of(path, contents(path, LONGEST_SCRIPT)?)?) } else { .None }
+    let course = aion.player.trial.Course.of(info, script, order.ticks)?
+    let run: R = aion.player.Roster.open(scenes, at, stage, course.mode())?
     let .Some(rate) = order.preview else {
-        for tick in 1..duration + 1 {
-            feed.step(mut run, stage, tick)?
-            roomy(run, stage, order, tick)?
+        for tick in 1..course.ticks + 1 {
+            course.feed.step(mut run, stage, tick)?
+            if order.record { aion.player.trial.roomy(run, stage, tick)? }
         }
         return Performance { run, preview: .None }
     }
-    affordable(rate, hz, duration)?
+    affordable(rate, hz, course.ticks)?
     let frames: u64 = 0
     let surface = Surface.open<X, R, T>(scenes, at, stage, PREVIEW)?
     defer aion.player.screen.Easels.close()
     let picture = Picture.new()
     let began = std.sys.Clock.now()
-    for tick in 1..duration + 1 {
-        feed.step(mut run, stage, tick)?
+    for tick in 1..course.ticks + 1 {
+        course.feed.step(mut run, stage, tick)?
         if 1 + frames * hz * rate.denominator() / rate.numerator() == tick {
             surface.freeze(mut run, stage, mut picture)?
             let submitted_us = (std.sys.Clock.now() - began) / 1_000
@@ -126,7 +67,7 @@ fn perform<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X
             let draw = aion.capture.Draw.submitted(frames, tick, submitted_us)
             aion.player.Kept.draw(mut run, draw, (std.sys.Clock.now() - began) / 1_000)
         }
-        roomy(run, stage, order, tick)?
+        if order.record { aion.player.trial.roomy(run, stage, tick)? }
     }
     let shown = still(surface.light()?, PREVIEW.width, PREVIEW.height)?
     Performance { run, preview: .Some(Preview { fps: rate, frames, size: [PREVIEW.width, PREVIEW.height], still: shown }) }

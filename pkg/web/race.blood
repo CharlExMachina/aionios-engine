@@ -1,0 +1,291 @@
+namespace aion.web
+
+priv const EXACT_NS: u64 = 1_000
+priv const POST: str = "post"
+
+pub bundle Pit = { Drawing, aion.build.Dev, aion.wasm.Pause }
+
+struct News { topic: Topic, detail: u32, value: aion.wasm.Ref }
+
+fn next() -> News needs { aion.wasm.Browser, aion.wasm.Pause } fails { aion.wasm.Thrown } {
+    while member(aion.wasm.ASIDE, POST)?.number(.length)? == 0.0 { aion.wasm.rest() }
+    let news = send(member(aion.wasm.ASIDE, POST)?, "shift", [])?
+    let topic = Topic.at(aion.wasm.Browser.number(news.at(0)?).to_u64()) ?? fail aion.wasm.thrown("The page sent an unknown event")
+    News { topic, detail: aion.wasm.Browser.number(news.at(1)?).to_u32(), value: news.at(2)? }
+}
+
+fn awaited(promise: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser, aion.wasm.Pause } fails { aion.wasm.Thrown } {
+    settle(promise, .Stored, .Broken, 0)?
+    loop {
+        let news = next()?
+        if news.topic is .Stored { return news.value }
+        if news.topic is .Broken { fail aion.wasm.Thrown { error: news.value } }
+    }
+}
+
+fn reply(name: str) -> aion.wasm.Ref needs { aion.wasm.Browser, aion.wasm.Pause } fails { aion.wasm.Thrown } {
+    let answer = awaited(aion.wasm.GLOBAL.call(.fetch, [text("./$name")])?)?
+    if !answer.flag(.ok)? { fail aion.wasm.thrown("Could not load $name (HTTP ${answer.number(.status)?.to_u64()}).") }
+    answer
+}
+
+pub fn fetched(name: str) -> Vec<u8> needs { aion.build.Dev, aion.wasm.Browser, aion.wasm.Pause } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    awaited(reply(name)?.call(.arrayBuffer, [])?)?.bytes()
+}
+
+fn post(name: str, words: str) -> aion.wasm.Ref needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let order = aion.wasm.record([(.body, text(words))])?
+    order.assign(text("method"), text("POST"))?
+    aion.wasm.GLOBAL.call(.fetch, [text("./$name"), .Of(order)])?
+}
+
+pub fn report(name: str, words: str) needs { aion.build.Dev, aion.wasm.Browser, aion.wasm.Pause } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let _ = awaited(post(name, words)?)?
+}
+
+pub fn mention(name: str, words: str) needs { aion.build.Dev, aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    settle(post(name, words)?, .Unheard, .Unheard, 0)?
+}
+
+pub fn now_ns() -> u64 needs { aion.wasm.Browser } {
+    let ms = try { aion.wasm.GLOBAL.get(.performance)?.call(.now, [])? } catch { aion.wasm.Thrown { .. } => aion.wasm.NOTHING }
+    (aion.wasm.Browser.number(ms) * 1e6).to_u64()
+}
+
+struct Yard { packs: u64, names: Vec<str>, fronts: Vec<Vec<u8>> }
+
+fn Yard.open(names: [str]) -> Yard needs { aion.wasm.Browser, aion.wasm.Pause, Packs } fails { aion.wasm.Thrown } {
+    let yard = Yard { packs: Packs.open()?, names: [name.clone() for name in names if Packs.holds(name)], fronts: [] }
+    for i in 0..yard.names.len() {
+        Packs.begin(yard.packs, i.to_u32(), yard.names[i], reply(yard.names[i])?)?
+        while yard.fronts.len() == i {
+            let news = next()?
+            if news.topic is .Spilt { fail aion.wasm.Thrown { error: news.value } }
+            if !(news.topic is .Poured) { continue }
+            if Packs.hear(yard.packs, news.detail, news.value)? is .Front(front) { yard.fronts.push(front) }
+        }
+    }
+    yard
+}
+
+fn Yard.is_full(y: Yard) -> bool {
+    if y.names.is_empty() { return true }
+    let hold = std.hot.box_take<Hold>(y.packs)
+    let full = hold.cargos.all({ cargo => cargo.wants.is_empty() })
+    std.hot.box_put(y.packs, move hold)
+    full
+}
+
+fn Yard.close(y: Yard) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if y.names.is_empty() { return }
+    let hold = std.hot.box_take<Hold>(y.packs)
+    for cargo in mut hold.cargos { cargo.leave()? }
+}
+
+pub fn files(names: [str]) -> aion.scene.Files needs { aion.build.Dev, aion.wasm.Browser, aion.wasm.Pause, Packs } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let files = aion.scene.Files.new()
+    errdefer files.close()
+    let yard = Yard.open(names)?
+    yard.close()?
+    for i in 0..yard.names.len() { files.give(yard.names[i], std.mem.take(mut yard.fronts[i])) }
+    for name in names { if !Packs.holds(name) { files.give(name, fetched(name)?) } }
+    files
+}
+
+@derive(Copy)
+struct Flight { watch: Option<u64>, sent: u64, begun: u64, ended: u64 }
+
+pub struct Race {
+    priv renderer: Renderer
+    priv yard: Yard
+    priv size: (u32, u32)
+    priv image: aion.wasm.Ref
+    priv paper: aion.wasm.Ref
+    priv strips: Vec<(u64, Strip)>
+    priv watches: Vec<Watch>
+    priv flights: Vec<Flight>
+    priv last: u64
+    priv step: u64
+    priv is_timed: bool
+}
+
+fn enter() -> Gpu needs { aion.wasm.Browser, aion.wasm.Pause, aion.scene.Kernels, Packs } fails { aion.wasm.Thrown } {
+    let door = Door {}
+    door.knock()?
+    loop {
+        let news = next()?
+        match news.topic {
+            .Adapter => if !door.enter(news.value, true)? { fail unoffered()? }
+            .Device => return door.open(news.value)?
+            .Denied => fail aion.wasm.Thrown { error: news.value }
+            _ => {}
+        }
+    }
+}
+
+pub fn Race.open(names: [str], assets: aion.scene.Assets, size: (u32, u32), edges: aion.present.Edges) -> (Race, aion.scene.Pieces) needs { Pit } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let gpu = enter()?
+    let race = Race {
+        renderer: Renderer.new(gpu, aion.present.EdgeWish { edges })
+        yard: Yard.open(names)?
+        size, image: aion.wasm.NOTHING, paper: aion.wasm.NOTHING, strips: [], watches: [], flights: [], last: 0, step: 0
+        is_timed: offers(gpu.device, TIMES)?
+    }
+    race.renderer.take(assets)?
+    if race.renderer.taken() != edges { fail aion.wasm.thrown("This page cannot draw with ${edges.title()}. ${if race.renderer.smoothing is .Some(smoothing) && smoothing.answer is .Instead(_, reason) { reason.clone() } else { "" }}") }
+    race.hang(gpu)?
+    race.fill(assets)?
+    let pieces = aion.scene.Pieces.new()
+    if aion.thin.has_work(assets.meshes) {
+        let work = aion.thin.Work.new(aion.thin.Forms.of(assets.meshes), assets.meshes.len())
+        while !work.is_done() {
+            let .Some(load) = work.go(std.u64.MAX) else { continue }
+            race.renderer.extend(load.meshes().view_of())?
+            if load.pieces is .Some(made) { pieces = made.clone() }
+        }
+    }
+    if !race.yard.names.is_empty() { Packs.enclose(race.yard.packs, mut pieces) }
+    (race, pieces)
+}
+
+fn Race.hang(mut r: Race, gpu: Gpu) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let show = r.renderer.plain()
+    let views: Vec<aion.wasm.Arg> = if show is .Paper { [gpu.word(.Paper)] } else { [] }
+    r.image = keep(gpu.device.call(.createTexture, [made_of([
+        (.size, listed_of([.Num(r.size.0.to_f64()), .Num(r.size.1.to_f64())])?), (.format, gpu.word(.Shown)), (.usage, .Num(DRAWN)), (.viewFormats, listed_of(views)?),
+    ])?])?)
+    let through: Vec<aion.wasm.Arg> = if show is .Paper { [made_of([(.format, gpu.word(.Paper))])?] } else { [] }
+    let sheet = painted(r.image.call(.createView, through)?, aion.wasm.NOTHING, [0.0, 0.0, 0.0, 1.0])?
+    r.paper = keep(aion.wasm.record([(.colorAttachments, listed_of([.Of(sheet)])?)])?)
+}
+
+fn Race.fill(mut r: Race, assets: aion.scene.Assets) needs { Pit } fails { aion.wasm.Thrown } {
+    let early: Vec<Early> = []
+    send_assets(mut r.renderer, mut early, assets, 0, mut r.strips)?
+    Packs.hang(r.yard.packs, mut r.renderer, assets)?
+    r.renderer.seal()?
+    let left = r.strips.len()
+    while left > 0 {
+        let news = next()?
+        r.heed(news)?
+        if news.topic is .Decoded { left -= 1 }
+    }
+    while !r.yard.is_full() {
+        if !(Packs.fill(r.yard.packs, mut r.renderer, true, aion.wasm.NOTHING)? is .Nothing) { continue }
+        if !r.yard.is_full() { r.heed(next()?)? }
+    }
+}
+
+fn Race.heed(mut r: Race, news: News) needs { Pit } fails { aion.wasm.Thrown } {
+    match news.topic {
+        .Decoded => {
+            let (texture, strip) = r.strips[news.detail.to_u64()]
+            r.renderer.texture(texture, strip, news.value)?
+            let _ = news.value.call(.close, [])?
+        }
+        .Poured => { let _ = Packs.hear(r.yard.packs, news.detail, news.value)? }
+        .Pipeline => r.renderer.made(news.detail, news.value)?
+        .Held => {
+            if !news.value.is_none() { fail fault(news.value)? }
+            r.renderer.held()
+        }
+        .Landed => {
+            r.renderer.landed(news.detail)?
+            r.land()
+        }
+        .Timed => r.collect(news.detail.to_u64())?
+        .Faulted => fail fault(news.value.get(.error)?)?
+        .Lost => fail aion.wasm.thrown("The browser lost the graphics device")
+        .Refused | .Broken | .Spilt => fail aion.wasm.Thrown { error: news.value }
+        _ => {}
+    }
+}
+
+fn Race.land(mut r: Race) needs { aion.wasm.Browser } {
+    if r.is_timed { return }
+    let .Some(at) = r.flights.find_index({ flight => flight.ended == 0 }) else { return }
+    r.flights[at].begun = r.flights[at].sent
+    r.flights[at].ended = now_ns()
+}
+
+fn common(a: u64, b: u64) -> u64 {
+    let (one, other) = (a, b)
+    while other > 0 { (one, other) = (other, one % other) }
+    one
+}
+
+fn Race.collect(mut r: Race, watch: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let mapped = r.watches[watch].read.call(.getMappedRange, [])?.bytes()
+    act(r.watches[watch].read, .unmap, [])?
+    r.watches[watch].busy = false
+    let at = r.flights.find_index({ flight => flight.watch == .Some(watch) && flight.ended == 0 }) ?? fail aion.wasm.thrown("The browser timed a picture twice")
+    r.flights[at].begun = moment(mapped[0..8])
+    r.flights[at].ended = moment(mapped[8..16])
+    r.step = common(common(r.step, r.flights[at].begun), r.flights[at].ended)
+}
+
+pub fn Race.draw(mut r: Race, frame: aion.scene.Frame) needs { Pit } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    let show = r.renderer.plain()
+    while !r.renderer.gather(frame, r.renderer.way(show, r.renderer.captions(frame, show)))? { r.heed(next()?)? }
+    let watch: Option<u64> = .None
+    if r.is_timed {
+        let at = r.watches.find_index({ watch => !watch.busy }) ?? r.watches.len()
+        if at == r.watches.len() { r.watches.push(Watch.new(r.renderer.desk.gpu)?) }
+        r.renderer.stamps = .Some(r.watches[at].stamps()?)
+        watch = .Some(at)
+    }
+    let sent = now_ns()
+    if !r.renderer.draw(frame, r.size, show, r.paper)? { fail aion.wasm.thrown("The browser lost the graphics device") }
+    if watch is .Some(at) {
+        r.renderer.desk.gpu.submit([r.watches[at].solve(r.renderer.desk.gpu)?])?
+        r.watches[at].busy = true
+        settle(r.watches[at].read.call(.mapAsync, [.Num(MAPPED)])?, .Timed, .Broken, at.to_u32())?
+    }
+    r.flights.push(Flight { watch, sent, begun: 0, ended: 0 })
+}
+
+pub fn Race.wait(mut r: Race, left: u64, mut chip: Vec<u64>) needs { Pit } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    while r.flights.len() > left || !r.renderer.ready() {
+        r.heed(next()?)?
+        while !r.flights.is_empty() && r.flights[0].ended > 0 {
+            let flight = r.flights.remove(0) catch { std.NotFound => return }
+            chip.push(flight.ended.saturating_sub(std.num.max(flight.begun, r.last)))
+            r.last = flight.ended
+        }
+    }
+}
+
+pub fn Race.extend(mut r: Race, meshes: [aion.scene.Mesh]) needs { Pit } fails { aion.wasm.Thrown } { r.renderer.extend(meshes)? }
+
+pub fn Race.traces(r: Race) -> bool needs { aion.scene.Kernels } { aion.scene.Kernels.traces() && !r.renderer.desk.lists.forest.is_empty() }
+
+pub fn Race.chip(r: Race) -> Option<str> needs { aion.wasm.Browser } { (try r.renderer.desk.gpu.name()).ok() ?? .None }
+
+pub fn Race.doubts(r: Race) -> Vec<str> {
+    if !r.is_timed { return ["This browser gives no times of the graphics chip. Each time is the time between two finished pictures, as the page heard of them."] }
+    if r.step <= EXACT_NS { return [] }
+    ["This browser rounds the times of the graphics chip to ${std.text.fmt_f64_fixed_ties_even(r.step.to_f64() / 1e6, 3)} ms."]
+}
+
+pub fn Race.close(mut r: Race) needs { Pit } fails { aion.wasm.Thrown } {
+    aion.build.Dev.only()
+    while !r.flights.is_empty() || !r.renderer.is_idle() {
+        r.heed(next()?)?
+        r.flights.retain { flight => flight.ended == 0 }
+    }
+    let gpu = r.renderer.desk.gpu
+    r.renderer.close()?
+    r.yard.close()?
+    act(r.image, .destroy, [])?
+    for each in [r.image, r.paper] { aion.wasm.Browser.free(each) }
+    for watch in r.watches { for each in [watch.set, watch.solved, watch.read] { aion.wasm.Browser.free(each) } }
+    gpu.close()?
+    while !(next()?.topic is .Lost) {}
+}
