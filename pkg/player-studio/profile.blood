@@ -1,186 +1,298 @@
 namespace aion.player.studio
 
-const WARM_FRAMES: u64 = 60
-const TIMED_FRAMES: u64 = 240
-const LAST_FRAMES: u64 = 3
-const MOST_FRAMES: u64 = 1_000_000
-const MEASUREMENT: str = "measurement.json"
+const WARM: u64 = 10
+const GOAL: f64 = 0.01
+const LEAST_GOAL_MS: f64 = 0.02
+const MOST_PAIRS: u64 = 16
+const MOST_PRICED: u64 = 50
+const MOST_LAMPS: u64 = 8
+const LONGEST_NAMES: u64 = 16_777_216
+const MS: f64 = 1e6
+
+bundle Bench = { Easel, aion.player.screen.Races, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 
 struct Trial {
-    folder: str
-    target: str
+    take: Option<str>
     scene: Option<str>
-    frames: u64
-    demo: bool
+    input: Option<str>
+    names: Option<str>
+    json: bool
+    size: (u32, u32)
+    edges: aion.present.Edges
 }
 
-struct Readings {
-    asked: Vec<u64>
-    graphics: Vec<Option<u64>>
-    causes: Vec<str>
-    work: Vec<u64>
-    gaps: Vec<u64>
-    sizes: Vec<Vec<u32>>
-}
-
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-struct Pace {
-    interval_p50_ms: Option<f64>
-    interval_p95_ms: Option<f64>
-    reasons: Vec<str>
-    unresolved: u64
-    work_p95_ms: Option<f64>
-}
-
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-struct Setting {
-    build: str
-    demo: bool
-    render: Vec<Vec<u32>>
-    warm_up: u64
-    window: Option<aion.player.screen.Gear>
-}
-
-@derive(std.Json)
-struct Measured {
-    measurement: str
-    ok: bool
-}
-
-priv fn given(name: str) -> str needs { std.sys.Env } fails { aion.scene.Error } {
-    let .Some(value) = std.sys.Env.var(name) else { fail refuse("$name is missing. Start this with aionios profile gpu") }
-    value
-}
-
-fn Trial.read(mut args: aion.player.native.Args) -> Trial needs { std.sys.Env } fails { aion.scene.Error } {
-    let frames = args.number("--frames")? ?? TIMED_FRAMES
-    let demo = args.flag("--demo")
+fn Trial.read(mut args: aion.player.native.Args) -> Trial fails { aion.scene.Error } {
+    let trial = Trial {
+        take: args.text("--take")?
+        scene: args.text("--scene")?
+        input: args.text("--input")?
+        names: args.text("--names")?
+        json: args.flag("--json")
+        size: ((args.number("--width")? ?? 2_560).to_u32(), (args.number("--height")? ?? 1_440).to_u32())
+        edges: args.value("--edges", { word => aion.present.Edges.from_name(word).ok_or("choose off, fxaa, msaa2, taa, msaa4 or msaa8") })? ?? .Msaa4
+    }
     args.finish()?
-    require(frames >= 1 && frames <= MOST_FRAMES, "choose --frames from 1 to 1000000")?
-    Trial {
-        folder: given("AIONIOS_PROFILE_DIR")?,
-        target: given("AIONIOS_PROFILE_TARGET")?,
-        scene: std.sys.Env.var("AIONIOS_PROFILE_SCENE"),
-        frames,
-        demo,
+    aion.capture.check_size(trial.size.0, trial.size.1) catch { problem => fail capture(problem) }
+    trial
+}
+
+struct Stand {
+    title: str
+    size: (u32, u32)
+    edges: aion.present.Edges
+    rays: bool
+    pieces: aion.scene.Pieces
+}
+
+fn Stand.show<X, F: aion.player.Running + aion.player.Shown<X>>(s: Stand, mut film: F, stage: X, full: bool, trial: aion.scene.Trial, mut frame: aion.scene.Frame) -> u64 needs { std.sys.Clock } fails { aion.scene.Error } {
+    let view = aion.scene.Viewport {
+        title: s.title, width: s.size.0, height: s.size.1, full, samples: s.edges.samples(), joins: s.edges == .Taa, rays: s.rays, trial: .Some(trial)
     }
+    let from = std.sys.Clock.now()
+    aion.player.Shown.frame(mut film, stage, view, "", mut frame)
+    aion.player.fill(film, mut frame)
+    let took = std.sys.Clock.now() - from
+    frame.check()?
+    took
 }
 
-priv fn Readings.hear(mut r: Readings, times: [aion.present.FrameTime]) {
-    for time in times {
-        let .Some(at) = r.asked.find_index({ id => id == time.frame }) else { continue }
-        r.graphics[at] = time.worked_ns
-        if time.error is .Some(error) && !r.causes.contains(error.name()) { r.causes.push(error.name().clone()) }
-    }
+@derive(Copy)
+struct Beat { step: u64, show: u64, submit: u64, chip: u64 }
+
+fn Beat.processor(b: Beat) -> u64 { b.step + b.show + b.submit }
+
+fn Beat.whole(b: Beat) -> u64 { std.num.max(b.processor(), b.chip) }
+
+priv fn reach<X, F: aion.player.Running + aion.player.Filmed<X>>(mut film: F, stage: X, tick: u64) fails { aion.scene.Error } {
+    while aion.player.Running.tick(film) < tick { aion.player.Filmed.step(mut film, stage)? }
 }
 
-priv fn milliseconds(samples: [u64], percent: u64) -> Option<f64> {
-    if samples.is_empty() { return .None }
-    let sorted = samples.to_vec()
-    sorted.sort()
-    .Some(sorted[(sorted.len() - 1) * percent / 100].to_f64() / 1e6)
-}
-
-priv fn Readings.section(move r: Readings, name: str, draws: u64, timed: bool) -> aion.profile.Section fails { aion.scene.Error } {
-    let unresolved = r.graphics.count({ time => time.is_none() })
-    let context = canonical(Pace {
-        interval_p50_ms: milliseconds(r.gaps, 50),
-        interval_p95_ms: milliseconds(r.gaps, 95),
-        reasons: r.causes,
-        unresolved,
-        work_p95_ms: milliseconds(r.work, 95),
-    })?
-    aion.profile.Section { name: name.clone(), draws, gpu_ns: if timed { r.graphics } else { [] }, context: .Some(context) }
-}
-
-priv fn film<X, R: aion.player.Running + aion.player.Shown<X> + aion.player.Kept<X>>(
-    mut show: aion.player.native.Show<R>,
-    stage: X,
-    thinner: aion.player.screen.Thinner,
-    label: str,
-    frames: u64,
-) -> Readings needs { Stage } fails { aion.scene.Error } {
-    let readings = Readings { asked: [], graphics: [], causes: [], work: [], gaps: [], sizes: [] }
-    let events: Vec<aion.present.WindowEvent> = []
-    let times: Vec<aion.present.FrameTime> = []
-    let (drawn, stepped, before) = (0u64, false, 0u64)
-    while drawn < WARM_FRAMES + frames + LAST_FRAMES {
-        show.wait(.None, mut events)?
-        require(!events.contains(.Quit), "the window closed before the last frame")?
-        if !aion.player.screen.Windows.ready() { continue }
+fn Stand.survey<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>>(s: Stand, mut film: F, stage: X, first: u64, last: u64) -> Vec<Beat> needs { aion.player.screen.Races, std.sys.Clock } fails { aion.scene.Error } {
+    reach(mut film, stage, first)?
+    let (beats, chip): (Vec<Beat>, Vec<u64>) = ([], [])
+    let frame = aion.scene.Frame.of(s.pieces)
+    while aion.player.Running.tick(film) < last {
         let from = std.sys.Clock.now()
-        if !stepped { aion.player.Kept.step(mut show.play.run, stage, [])? }
-        stepped = show.paint(stage, thinner, label)?.is_none()
-        if stepped || show.awaits_shapes() { continue }
-        if drawn >= WARM_FRAMES && drawn < WARM_FRAMES + frames {
-            readings.work.push(std.sys.Clock.now() - from)
-            readings.gaps.push(from - before)
-            readings.asked.push(aion.player.screen.Watch.last_submission() ?? 0)
-            readings.graphics.push(.None)
-            let (width, height) = aion.player.screen.Windows.size()
-            let size: Vec<u32> = [width, height]
-            if !readings.sizes.contains(size) { readings.sizes.push(size) }
-        }
-        times.clear()
-        aion.player.screen.Watch.times(mut times)
-        readings.hear(times)
-        before = from
-        drawn += 1
+        aion.player.Filmed.step(mut film, stage)?
+        let step = std.sys.Clock.now() - from
+        let show = s.show(mut film, stage, beats.is_empty(), aion.scene.Trial { without: [], uses: .None }, mut frame)?
+        aion.player.screen.Races.wait(1, mut chip)?
+        from = std.sys.Clock.now()
+        aion.player.screen.Races.draw(frame)?
+        beats.push(Beat { step, show, submit: std.sys.Clock.now() - from, chip: 0 })
     }
-    readings
+    aion.player.screen.Races.wait(0, mut chip)?
+    require(chip.len() == beats.len(), "the graphics chip timed ${chip.len()} of ${beats.len()} pictures")?
+    for i in 0..beats.len() { beats[i].chip = chip[i] }
+    beats
 }
 
-priv fn gpu(machine: aion.present.Device) -> str { if machine.gpu is .Known(name) { name.clone() } else { "unknown" } }
+priv fn worst(beats: [Beat], count: u64) -> (u64, u64) {
+    let sum: u64 = 0
+    for beat in beats[..count] { sum += beat.whole() }
+    let (at, most) = (0u64, sum)
+    for i in count..beats.len {
+        sum = sum + beats[i].whole() - beats[i - count].whole()
+        if sum > most {
+            at = i + 1 - count
+            most = sum
+        }
+    }
+    (at, most)
+}
 
-fn profile<X, R: aion.player.Running + aion.player.Playing<X> + aion.player.Shown<X> + aion.player.Kept<X>, T: aion.player.Roster<X, R>>(
+struct Reel {
+    frames: Vec<aion.scene.Frame>
+    wins: Vec<f64>
+}
+
+fn Stand.film<X, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>>(s: Stand, mut film: F, mut whole: F, stage: X, first: u64, count: u64, without: [aion.scene.Item], uses: [u32]) -> Reel needs { std.sys.Clock } fails { aion.scene.Error } {
+    let start = first.saturating_sub(WARM)
+    reach(mut film, stage, start)?
+    reach(mut whole, stage, start)?
+    let reel = Reel { frames: [], wins: [] }
+    let beside = aion.scene.Frame.of(s.pieces)
+    for i in 0..first - start + count {
+        aion.player.Filmed.step(mut film, stage)?
+        aion.player.Filmed.step(mut whole, stage)?
+        let frame = if reel.frames.is_empty() { aion.scene.Frame.of(s.pieces) } else { aion.scene.Frame.following(reel.frames[reel.frames.len() - 1]) }
+        let trial = aion.scene.Trial { without, uses: if uses.is_empty() { .None } else { .Some(uses[i]) } }
+        let (with, less) = (0u64, 0u64)
+        if i % 2 == 0 {
+            with = s.show(mut whole, stage, i == 0, aion.scene.Trial { without: [], uses: .None }, mut beside)?
+            less = s.show(mut film, stage, i == 0, trial, mut frame)?
+        } else {
+            less = s.show(mut film, stage, i == 0, trial, mut frame)?
+            with = s.show(mut whole, stage, i == 0, aion.scene.Trial { without: [], uses: .None }, mut beside)?
+        }
+        if start + i >= first { reel.wins.push((with.to_f64() - less.to_f64()) / MS) }
+        reel.frames.push(frame)
+    }
+    reel
+}
+
+@derive(Copy)
+struct Lap { chip: f64, submit: f64 }
+
+priv fn laps(whole: [aion.scene.Frame], less: [aion.scene.Frame], plays: [bool], warm: u64) -> Vec<Lap> needs { aion.player.screen.Races, std.sys.Clock } fails { aion.scene.Error } {
+    let (chip, submits): (Vec<u64>, Vec<u64>) = ([], [])
+    for play in plays {
+        for frame in if play { whole } else { less } {
+            aion.player.screen.Races.wait(1, mut chip)?
+            let from = std.sys.Clock.now()
+            aion.player.screen.Races.draw(frame)?
+            submits.push(std.sys.Clock.now() - from)
+        }
+    }
+    aion.player.screen.Races.wait(0, mut chip)?
+    require(chip.len() == submits.len() && !chip.contains(0), "the graphics chip gave no time for a picture")?
+    let (laps, at): (Vec<Lap>, u64) = ([], 0)
+    let count = whole.len - warm
+    for _ in plays {
+        let (busy, told) = (0u64, 0u64)
+        for i in at + warm..at + whole.len {
+            busy += chip[i]
+            told += submits[i]
+        }
+        laps.push(Lap { chip: busy.to_f64() / count.to_f64() / MS, submit: told.to_f64() / count.to_f64() / MS })
+        at += whole.len
+    }
+    laps
+}
+
+struct Wins { chip: Vec<f64>, submit: Vec<f64>, whole: Vec<Lap> }
+
+fn Wins.race(mut w: Wins, whole: [aion.scene.Frame], less: [aion.scene.Frame], pairs: u64, warm: u64) needs { aion.player.screen.Races, std.sys.Clock } fails { aion.scene.Error } {
+    let begun = w.chip.len()
+    let plays: Vec<bool> = []
+    for pair in begun..begun + pairs {
+        plays.push(pair % 2 == 0)
+        plays.push(pair % 2 != 0)
+    }
+    let laps = laps(whole, less, plays, warm)?
+    for i in 0..pairs {
+        let (one, two) = (laps[i * 2], laps[i * 2 + 1])
+        let (with, less) = if (begun + i) % 2 == 0 { (one, two) } else { (two, one) }
+        w.chip.push(with.chip - less.chip)
+        w.submit.push(with.submit - less.submit)
+        w.whole.push(with)
+    }
+}
+
+priv fn quarters(wins: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in 0u64..aion.profile.FIRST_LOOK {
+        let (from, to) = (wins.len * k / aion.profile.FIRST_LOOK, wins.len * (k + 1) / aion.profile.FIRST_LOOK)
+        let sum: f64 = 0.0
+        for win in wins[from..to] { sum += win }
+        out.push(sum / (to - from).to_f64())
+    }
+    out
+}
+
+priv fn listed_things(frames: [aion.scene.Frame], triangles: [u64]) -> Vec<aion.scene.Found> {
+    let found: Vec<aion.scene.Found> = []
+    for frame in frames {
+        let .Some(census) = frame.census else { continue }
+        for each in census.found {
+            if found.find_index({ known => known.item == each.item }) is .Some(at) { found[at].count = std.num.max(found[at].count, each.count) } else { found.push(each) }
+        }
+    }
+    let lamps = found.count({ each => each.item is .Lamp(_) })
+    found.retain() { each => !(each.item is .Lamp(_)) || lamps > 1 && lamps <= MOST_LAMPS }
+    found.sort_by_key() { each => if each.item is .Form(form) { std.u64.MAX - each.count * triangles[form.to_u64()] } else { 0 } }
+    found
+}
+
+priv fn who(found: aion.scene.Found, calls: [aion.profile.Called]) -> aion.profile.Who {
+    let (kind, number, name): (aion.profile.Kind, u32, str) = match found.item {
+        .Form(form) => (.Form, form, "form $form")
+        .Lamp(lamp) => (.Lamp, lamp, "lamp ${lamp + 1}")
+        .Lamps => (.Lamps, 0, if found.count == 1 { "the lamp" } else { "all lamps" })
+        .Effect(effect) => (.Effect, 0, effect.name().clone())
+    }
+    let who = aion.profile.Who { kind, number, name, places: [], count: found.count }
+    who.learn(calls)
+    who
+}
+
+fn profile<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>, F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>, T: aion.player.Roster<X, R> + aion.player.Archive<X, F>>(
     scenes: T,
     stage: X,
     build: str,
-    wishes: aion.present.Wishes,
-    move trial: Trial,
-) needs { Stage } fails { aion.scene.Error } {
-    let (orders, loads) = (std.sync.Channel.new<aion.player.screen.Order>(0), std.sync.Channel.new<aion.player.screen.Finished>(0))
-    defer orders.release()
-    defer loads.release()
-    scope {
-        let thinning = fork { aion.player.screen.thinning(orders, loads) }
-        defer thinning.join_ok()
-        defer orders.close()
-        let making = fork { aion.player.native.making() }
-        defer making.join_ok()
-        defer aion.player.screen.Windows.close()
-        let show: aion.player.native.Show<R> = aion.player.native.Show.open(scenes, stage, aion.player.native.named(trial.scene), wishes)?
-        defer show.close()
-        let at = show.play.at()
-        let run: R = aion.player.Roster.open(scenes, at, stage, if trial.demo { .Demo } else { .Live })?
-        show.enter(move run, at)?
-        let name = aion.player.Running.identity(show.play.run).scene.text().to_owned()
-        std.sys.Stdio.eprintln("Timing ${trial.frames} frames of $name.")
-        let readings = film(mut show, stage, aion.player.screen.Thinner { orders, loads }, signed(build).0, trial.frames)?
-        let gear = aion.player.screen.Watch.gear()
-        let (device, device_kind, timed) = if gear is .Some(g) { (gpu(g.machine), g.make.name().clone(), g.timed) } else { ("unknown", "unknown", false) }
-        let details = canonical(Setting {
-            build: build.clone(),
-            demo: trial.demo,
-            render: readings.sizes.clone(),
-            warm_up: WARM_FRAMES,
-            window: move gear,
-        })?
-        let measurement = aion.profile.Measurement {
-            schema: 1,
-            target: trial.target,
-            backend: aion.player.screen.Renderer.name(),
-            device,
-            device_kind,
-            timer: if timed { "timestamp" } else { "none" },
-            scope: if timed { "frame" } else { "none" },
-            sections: [readings.section(name, WARM_FRAMES + trial.frames, timed)?],
-            details,
-        }
-        let path = std.path.join(trial.folder, MEASUREMENT)
-        place(path, std.bytes.of_str(std.json.encode(measurement)))?
-        aion.player.native.say(canonical(Measured { measurement: path, ok: true })?)?
+    trial: Trial,
+) needs { Bench, aion.player.native.Replies } fails { aion.scene.Error } {
+    let take = if trial.take is .Some(path) { load(path)?.0 } else {
+        let at = aion.player.Roster.find(scenes, if trial.scene is .Some(name) { .Some(name) } else { .None })?
+        taken<X, R, T>(scenes, at, stage, Order { input: trial.input.clone(), ticks: .None, preview: .None, record: true }, build)?.1
     }
+    let calls: Vec<aion.profile.Called> = if trial.names is .Some(path) { decoded(contents(path, LONGEST_NAMES)?)? } else { [] }
+    let segment: view aion.capture.Segment = take.segments()[0]
+    let at = aion.player.Roster.find(scenes, .Some(segment.identity().scene.text()))?
+    let (opened, triangles): (Result<aion.scene.Pieces, aion.scene.Error>, Vec<u64>) = (.Err(refuse("the stage lent no art")), [])
+    aion.player.Roster.lend(scenes, at, stage) { assets =>
+        triangles = [std.num.max(mesh.indices.len() / 3, 1) for mesh in assets.meshes]
+        opened = try aion.player.screen.race(assets, trial.size, trial.edges)
+    }
+    let pieces = move opened?
+    defer aion.player.screen.Races.close()
+    let stand = Stand { title: aion.player.Roster.info(scenes, at).title.clone(), size: trial.size, edges: trial.edges, rays: aion.player.screen.Races.traces(), pieces }
+    let hz = segment.identity().hz.to_u64()
+    let survey: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+    std.sys.Stdio.eprintln("Playing ${segment.end() - segment.first()} ticks to find the worst second.")
+    let beats = stand.survey(mut survey, stage, segment.first(), segment.end() - 1)?
+    let count = std.num.min(hz, beats.len())
+    let first = segment.first() + worst(beats, count).0
+    let warm = first - first.saturating_sub(WARM)
+    let one: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+    let two: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+    let whole = stand.film(mut one, mut two, stage, first, count, [], [])?
+    let uses: Vec<u32> = [if frame.census is .Some(census) { census.uses } else { aion.scene.EVERYTHING } for frame in whole.frames]
+    let found = listed_things(whole.frames, triangles)
+    std.sys.Stdio.eprintln("The worst second begins at tick $first. Playing it without each of ${found.len()} things.")
+    let _ = laps(whole.frames, whole.frames, [true, true], warm)?
+    let things = [who(each, calls) for each in found]
+    let base = Beat { step: 0, show: 0, submit: 0, chip: 0 }
+    let from = first - segment.first()
+    for beat in beats[from..from + count] {
+        base.step += beat.step
+        base.show += beat.show
+    }
+    let (step_ms, show_ms) = (base.step.to_f64() / count.to_f64() / MS, base.show.to_f64() / count.to_f64() / MS)
+    let trials: Vec<aion.profile.Trial> = []
+    let seen: Vec<Lap> = []
+    for i in 0..found.len() {
+        let film: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+        let beside: F = aion.player.Archive.film(scenes, at, stage, segment.recording())?
+        let frozen: [u32] = if found[i].item is .Form(_) || found[i].item is .Lamp(_) { uses.view_of() } else { [] }
+        let reel = stand.film(mut film, mut beside, stage, first, count, [found[i].item], frozen)?
+        let wins = Wins { chip: [], submit: [], whole: [] }
+        wins.race(whole.frames, reel.frames, aion.profile.FIRST_LOOK, warm)?
+        let goal = (wins.whole[0].chip * GOAL).max(LEAST_GOAL_MS)
+        let more = aion.profile.rounds(wins.chip, goal, MOST_PAIRS) - aion.profile.FIRST_LOOK
+        if more > 0 { wins.race(whole.frames, reel.frames, more, warm)? }
+        seen.append_move(wins.whole)
+        let chip = aion.profile.Price.of(wins.chip)
+        let processor = aion.profile.Price.of(quarters(reel.wins)).plus(aion.profile.Price.of(wins.submit))
+        trials.push(aion.profile.Trial { without: [i.to_u32()], win: aion.profile.Cost { chip, processor, picture: chip }, flat: .None, last: .None, rounds: wins.chip.len() })
+        std.sys.Stdio.eprintln("  ${i + 1} of ${found.len()}: ${things[i].name}")
+    }
+    let (chip_ms, submit_ms) = (0.0f64, 0.0f64)
+    for lap in seen {
+        chip_ms += lap.chip / seen.len().to_f64()
+        submit_ms += lap.submit / seen.len().to_f64()
+    }
+    let processor = step_ms + show_ms + submit_ms
+    for each in mut trials {
+        let left = (chip_ms - each.win.chip.ms).max(processor - each.win.processor.ms)
+        each.win.picture = aion.profile.Price { ms: chip_ms.max(processor) - left, sure: if chip_ms >= processor { each.win.chip.sure } else { each.win.processor.sure } }
+    }
+    let answer = aion.profile.Answer {
+        schema: aion.profile.SCHEMA
+        setting: aion.profile.Setting { build: build.clone(), renderer: aion.player.screen.Renderer.name(), machine: if aion.player.screen.Races.machine().gpu is .Known(name) { name.clone() } else { "an unknown chip" }, width: trial.size.0, height: trial.size.1, edges: trial.edges.title().to_owned() }
+        worst: aion.profile.Second { scene: segment.identity().scene.text().to_owned(), first, pictures: count, hz, work: aion.profile.Work { step_ms, show_ms, submit_ms, chip_ms } }
+        limit: if chip_ms >= processor { .Chip } else { .Show }
+        things, trials, rest: .None, shared: .None, spans: [], memory: [], doubts: []
+    }
+    if trial.json { aion.player.native.say(answer)? } else { aion.player.native.Replies.write(std.bytes.of_str(answer.text())) catch { problem => fail told(problem) } }
 }
