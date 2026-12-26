@@ -30,9 +30,13 @@ struct Keeper {
 
 fn close(file: i32) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.os.from_raw(file)) }
 
-fn is_ready(file: i32, event: i16) -> bool needs { Linux } {
+fn is_ready(file: i32, event: i16) -> bool needs { Linux, std.sys.Stdio } {
     let asked: [std.os.PollFd; 1] = [std.os.PollFd { fd: file, events: event, revents: 0 }]
-    Linux.poll(mut asked[..], 1, 0) > 0
+    let count = Linux.poll(mut asked[..], 1, 0) catch { std.os.Errno { code } => {
+        std.sys.Stdio.eprintln("$MARK: poll failed for descriptor $file. ${std.os.Errno { code }.message()}")
+        return false
+    } }
+    count > 0
 }
 
 fn next_block(file: i32, mut into: std.bytes.Bytes) -> bool needs { Kernel } {
@@ -153,7 +157,20 @@ fn Keeper.attend(mut k: Keeper) -> i32 needs { Keeping } {
                 revents: 0
             },
         ]
-        let _ = Linux.poll(mut asked[..], 4, NOTHING)
+        if (try Linux.poll(mut asked[..], 4, NOTHING)) is .Err(problem) {
+            if problem.code == std.os.EINTR { continue }
+            std.sys.Stdio.eprintln("$MARK: the watcher cannot poll the game. ${problem.message()}")
+            let status = std.sys.SpawnStatus { value: 0 }
+            loop {
+                match try Kernel.wait(k.game.to_i32(), mut status, 0) {
+                    .Ok(_) => return status.value,
+                    .Err(error) => if error.code != std.os.EINTR {
+                        std.sys.Stdio.eprintln("$MARK: waitpid failed. ${error.message()}")
+                        Kernel.exit(1)
+                    }
+                }
+            }
+        }
         if asked[0].revents != 0 { k.heed() }
         if asked[1].revents != 0 { k.hear() }
         if asked[2].revents != 0 { k.note() }
@@ -186,12 +203,14 @@ fn Keeper.ending(k: Keeper, status: i32) -> Ending needs { Keeping } {
     if k.groups.kills(group) > before { .Starved } else { ending }
 }
 
-fn unmask() needs { Linux } { let _ = masked(std.sys.SIG_SETMASK, SignalSet.of([])) }
+fn unmask() needs { Linux, std.sys.Stdio } {
+    admit(try masked(std.sys.SIG_SETMASK, SignalSet.of([])), "could not clear the signal mask")
+}
 
 fn apart(keep: i32) -> bool needs { Keeping } {
     let forked = try Kernel.fork()
     if !(forked is .Ok(0)) { return false }
-    let _ = Linux.new_session()
+    admit(try Linux.new_session(), "setsid failed for the watcher")
     let first = if keep == NOTHING {
         KEPT_OPEN
     } else {
@@ -202,15 +221,15 @@ fn apart(keep: i32) -> bool needs { Keeping } {
         admit(kept, "the log is closed to the message")
         KEPT_OPEN + 1
     }
-    let _ = Linux.close_range(first.to_u32(), LAST, 0)
+    admit(try Linux.close_range(first.to_u32(), LAST, 0), "close_range failed for the watcher")
     for stream in [STDIN, STDOUT] { discard_stream(stream) }
     true
 }
 
 fn die(signal: i32) needs { Keeping } {
-    let _ = Linux.process(DUMPABLE, 0)
-    let _ = Linux.on(signal, std.os.SIG_DFL)
-    let _ = masked(std.os.SIG_UNBLOCK, SignalSet.of([signal]))
+    admit(try Linux.process(DUMPABLE, 0), "could not disable core dumps")
+    if signal != KILL { admit(try Linux.on(signal, std.os.SIG_DFL), "could not restore signal $signal") }
+    admit(try masked(std.os.SIG_UNBLOCK, SignalSet.of([signal])), "could not unblock signal $signal")
     let sent = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal)
     admit(sent, "signal $signal did not end the starter")
     Kernel.exit(128 + signal)
@@ -245,8 +264,8 @@ fn Keeper.report(mut k: Keeper, status: i32) needs { Keeping } {
             let log = if published is .Some(file) { file.borrow().raw_fd() } else { NOTHING }
             if apart(log) {
                 discard_stream(STDERR)
-                let _ = Linux.on(std.os.SIGPIPE, std.os.SIG_DFL)
-                if ending is .Starved { let _ = Linux.on(std.os.SIGTERM, std.os.SIG_IGN) }
+                admit(try Linux.on(std.os.SIGPIPE, std.os.SIG_DFL), "could not restore SIGPIPE")
+                if ending is .Starved { admit(try Linux.on(std.os.SIGTERM, std.os.SIG_IGN), "could not ignore SIGTERM") }
                 unmask()
                 notice.show(k.app, ending)
                 Kernel.exit(0)
@@ -257,7 +276,7 @@ fn Keeper.report(mut k: Keeper, status: i32) needs { Keeping } {
 }
 
 fn follow(starter: u32) needs { Keeping } {
-    let _ = Linux.process(PARENT_DEATH, KILL.to_u64())
+    admit(try Linux.process(PARENT_DEATH, KILL.to_u64()), "the game cannot follow its watcher on exit")
     if Linux.parent() != starter.to_i32() { Kernel.exit(128 + KILL) }
 }
 
@@ -338,8 +357,10 @@ fn begin(app: str, audience: Audience) needs { Keeping } fails { std.os.Errno } 
 pub fn attend(app: str) needs { Keeping } {
     let audience = audience_here()
     if audience is .Stderr { return }
-    let _ = Linux.on(std.os.SIGCHLD, std.os.SIG_DFL)
-    let before = masked(std.sys.SIG_BLOCK, heeded())
+    let before = try {
+        let _ = Linux.on(std.os.SIGCHLD, std.os.SIG_DFL)?
+        masked(std.sys.SIG_BLOCK, heeded())?
+    } catch { std.os.Errno { code } => return hand_tether(unwatched(code, app)) }
     begin(app, audience) catch { std.os.Errno { code } => hand_tether(unwatched(code, app)) }
-    let _ = masked(std.sys.SIG_SETMASK, before)
+    admit(try masked(std.sys.SIG_SETMASK, before), "could not restore the signal mask")
 }

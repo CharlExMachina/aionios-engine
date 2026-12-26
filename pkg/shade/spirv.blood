@@ -7,6 +7,7 @@ priv enum Held {
     Texture(u32)
     Canvas(u32)
     Block { pointer: u32, class: u32 }
+    List(u32)
     Rows(Vec<u32>)
 }
 
@@ -47,6 +48,8 @@ priv const FUNCTION: u32 = 7
 const PUSH: u32 = 9
 const STORAGE: u32 = 12
 priv const PUSH_LIMIT: u32 = 128
+priv const ROW: u32 = 16
+priv const NUMBERS: Type = .Lanes { lane: .U32, width: 4 }
 priv const LAID: u32 = 1
 priv const WRITTEN: u32 = 2
 priv const LOCAL: u32 = 0
@@ -60,10 +63,10 @@ const VARIABLE: u32 = 59
 const DECORATE: u32 = 71
 const DECORATE_MEMBER: u32 = 72
 
-pub fn Tree.spirv(t: Tree, path: str) -> Vec<u32> fails { Error } { t.spirv_by(path, Book.new())?.0 }
+pub fn Tree.spirv(t: Tree, path: str) -> Vec<u32> fails { Error } { t.cuts([.Words(path.clone())])?.cut(0).spirv_by(path, Book.new())?.0 }
 
-fn Tree.spirv_by(t: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails { Error } {
-    try { vulkan(t, path, book)? } catch { Refusal { at, message } => fail locate(t.files, Refusal { at, message }) }
+fn Cut.spirv_by(cut: Cut, path: str, move book: Book) -> (Vec<u32>, Book) fails { Error } {
+    try { vulkan(cut.tree, parted(path).1, book)? } catch { Refusal { at, message } => fail locate(cut.tree.files, Refusal { at, message }) }
 }
 
 fn write(mut to: Vec<u32>, op: u32, words: [u32]) {
@@ -275,6 +278,13 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, runs: bool,
         }
         .Slice { element, writable: false } => match u.nested[element] {
             .Matrix(_) => refuse<Held>(input.at, "Vulkan shaders take no list of matrices")?
+            .Record(r) if input.listed => {
+                if u.layout(.Record(r), .C).size % ROW != 0 || !u.records[r].fields.all({ f => f.type is .Lanes { .. } | .Packed { .. } }) {
+                    refuse<()>(input.at, "a list of `${u.records[r].name}` holds only numbers and vectors in rows of $ROW bytes on this target")?
+                }
+                let list = m.list(u, NUMBERS, false)
+                .List(m.bound_at(STORAGE, list, slot))
+            }
             .Record(r) => .Rows([m.attribute(u, f.type, mut location) for f in u.records[r].fields])
             type if type.fills_row() => {
                 let list = m.list(u, type, false)
@@ -291,10 +301,14 @@ priv fn Module.uniform(mut m: Module, type: u32, slot: u32, push: bool) -> Held 
 }
 
 priv fn Module.held_at(mut m: Module, class: u32, type: u32, slot: u32) -> Held {
+    .Block { pointer: m.bound_at(class, type, slot), class }
+}
+
+priv fn Module.bound_at(mut m: Module, class: u32, type: u32, slot: u32) -> u32 {
     let id = m.variable(class, type, slot)
     m.decorate(id, .Set, 1)
     m.decorate(id, .Binding, slot)
-    .Block { pointer: id, class }
+    id
 }
 
 priv fn Module.list(mut m: Module, u: Unit, type: Type, writable: bool) -> u32 {
@@ -339,13 +353,13 @@ priv fn Module.varyings(mut m: Module, u: Unit, r: u32, class: u32) -> Vec<u32> 
     out
 }
 
-priv fn Module.colors(mut m: Module) -> Vec<u32> {
+priv fn Module.colors(mut m: Module, count: u32) -> Vec<u32> {
     let four = m.vector(.F32, 4)
     let out: Vec<u32> = []
-    for i in 0u32..2 {
+    for i in 0u32..count {
         let id = m.variable(OUTPUT, four, i)
         m.decorate(id, .Location, 0)
-        m.decorate(id, .Index, i)
+        if count > 1 { m.decorate(id, .Index, i) }
         out.push(id)
     }
     out
@@ -466,6 +480,43 @@ priv fn Module.literal(mut m: Module, tree: Tree, u: Unit, k: Marks, e: u64) -> 
     m.fixed(44, joined([type], parts))
 }
 
+priv fn Module.record(mut m: Module, u: Unit, mut f: Routine, list: u32, r: u32, index: u32) -> u32 {
+    let (one, four) = (m.lane(.U32), m.type(u, NUMBERS))
+    let pointer = m.kind(POINTER, [STORAGE, four])
+    let count = u.layout(.Record(r), .C).size / ROW
+    let first = m.gives(mut f, 132, one, [index, m.whole(count)])
+    let rows: Vec<u32> = []
+    for i in 0..count {
+        let at = m.gives(mut f, 128, one, [first, m.whole(i)])
+        let from = m.gives(mut f, 65, pointer, [list, m.whole(0), at])
+        rows.push(m.gives(mut f, 61, four, [from]))
+    }
+    let offsets = u.offsets(r, .C)
+    let fields: Vec<u32> = []
+    for i in 0..offsets.len() { fields.push(m.member(u, mut f, rows, u.records[r].fields[i].type, offsets[i])) }
+    let type = m.type(u, .Record(r))
+    m.gives(mut f, 80, type, fields)
+}
+
+priv fn Module.member(mut m: Module, u: Unit, mut f: Routine, rows: Vec<u32>, type: Type, offset: u32) -> u32 {
+    let (lane, width): (Lane, u32) = if type is .Lanes { lane, width } | .Packed { lane, width } { (lane, width) } else { (.U32, 1) }
+    let one = m.lane(.U32)
+    let bytes: u32 = if lane is .U8 { 1 } else { 4 }
+    let parts: Vec<u32> = []
+    for i in 0..width {
+        let at = offset + i * bytes
+        let word = m.gives(mut f, 81, one, [rows[at / ROW], at % ROW / 4])
+        if lane is .U8 {
+            let down = m.gives(mut f, 194, one, [word, m.whole(at % 4 * 8)])
+            word = m.gives(mut f, 199, one, [down, m.whole(255)])
+        }
+        parts.push(word)
+    }
+    let numbers = m.vector(.U32, width)
+    let whole = if width == 1 { parts[0] } else { m.gives(mut f, 80, numbers, parts) }
+    if lane is .F32 { m.gives(mut f, 124, m.type(u, type), [whole]) } else { whole }
+}
+
 priv fn number(digits: str, sign: f32, at: At) -> f32 fails { Refusal } {
     try { sign * std.num.parse_f32(digits.replace("_", ""))? } catch { std.Malformed { .. } => fail Refusal { at, message: "`$digits` is not a number" } }
 }
@@ -497,14 +548,17 @@ priv fn Module.value(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routin
         }
         .Index { base, index } => {
             if k.sense(base) is .Input(i) && m.held[i] is .Rows(rows) {
-                let known = tree.nodes[index] is .Name(name) && (name == "vertex_index" || name == "instance_index")
-                if !known { refuse<()>(at, "a vertex buffer is read at `vertex_index` or `instance_index` on this target")? }
+                if k.sense(index) != .Running { refuse<()>(at, "a vertex buffer is read at `vertex_index` or `instance_index` on this target")? }
                 let parts: Vec<u32> = []
                 for i in 0..rows.len() {
                     let field = if k.type(e) is .Record(r) { m.type(u, u.records[r].fields[i].type) } else { type }
                     parts.push(m.gives(mut f, 61, field, [rows[i]]))
                 }
                 return if k.type(e) is .Record(_) { m.gives(mut f, 80, type, parts) } else { parts[0] }
+            }
+            if k.sense(base) is .Input(i) && m.held[i] is .List(list) && k.type(e) is .Record(r) {
+                let at = m.value(tree, u, k, mut f, index)?
+                return m.record(u, mut f, list, r, at)
             }
             let .Int(n) = tree.nodes[index] else { return refuse<u32>(at, "declare this array as a constant to index it")? }
             let owner = m.value(tree, u, k, mut f, base)?
@@ -910,8 +964,7 @@ priv fn Module.enter(mut m: Module, name: str) {
     m.turn = 0
 }
 
-priv fn vulkan(whole: Tree, name: str, move book: Book) -> (Vec<u32>, Book) fails { Refusal } {
-    let (tree, path) = whole.one_way(name)?
+priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails { Refusal } {
     let u = check(tree, [tree.entry(path)?], .Entry)?
     let entry = u.entries[0]
     let runs = entry.stage == .Kernel
@@ -968,7 +1021,7 @@ priv fn vulkan(whole: Tree, name: str, move book: Book) -> (Vec<u32>, Book) fail
         f.label(after)
     }
     if result is .Record(r) {
-        let to = if entry.stage == .Vertex { m.varyings(u, r, OUTPUT) } else { m.colors() }
+        let to = if entry.stage == .Vertex { m.varyings(u, r, OUTPUT) } else { m.colors(u.records[r].fields.len().to_u32()) }
         for i in 0..to.len() {
             let one = m.type(u, u.records[r].fields[i].type)
             let v = m.gives(mut f, 81, one, [out, i.to_u32()])

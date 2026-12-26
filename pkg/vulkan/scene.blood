@@ -66,7 +66,7 @@ struct Drawn {
     indices: aion.scene.IndexRoom
     count: u32
     texture: u64
-    worn: [u64; 1]
+    worn: [u64; 3]
     plain: bool
     open: bool
     live: bool
@@ -393,7 +393,7 @@ fn placed() -> [aion.vk.VertexInputAttributeDescription; 7] {
         surface[3],
         attribute(4, 1, aion.vk.Format.R32G32B32_SFLOAT, 0),
         attribute(5, 1, aion.vk.Format.R8G8B8A8_UINT, 12),
-        attribute(6, 1, aion.vk.Format.R32G32B32A32_SFLOAT, 16),
+        attribute(6, 1, aion.vk.Format.R32G32B32A32_UINT, 16),
     ]
 }
 
@@ -464,6 +464,12 @@ fn Plan.new(assets: aion.scene.Assets, limits: Limits) -> Plan needs { aion.scen
     plan
 }
 
+fn pictures(mesh: aion.scene.Mesh, blank: u64) -> [u64; 3] {
+    let worn: [u64; 3] = [blank; 3]
+    for i in 0..worn.len { if mesh.worn[i] is .Some(t) { worn[i] = t.to_u64() } }
+    worn
+}
+
 fn Plan.lay(mut plan: Plan, meshes: [aion.scene.Mesh], store: u64, blank: u64) {
     let influences: Vec<Option<u64>> = [if mesh.skin is .Some(skin) { .Some(plan.take(skin.influences.len * INFLUENCE_BYTES)) } else { .None } for mesh in meshes]
     let corners = plan.geometry
@@ -488,7 +494,7 @@ fn Plan.lay(mut plan: Plan, meshes: [aion.scene.Mesh], store: u64, blank: u64) {
             indices
             count: meshes[i].indices.len.to_u32()
             texture: match meshes[i].texture { .Some(t) => t.to_u64(), .None => blank }
-            worn: [match meshes[i].worn[0] { .Some(t) => t.to_u64(), .None => blank }]
+            worn: pictures(meshes[i], blank)
             plain: meshes[i].texture.is_none()
             open: meshes[i].open
             live: meshes[i].live
@@ -508,7 +514,7 @@ fn Gpu.scene(
     mut gpu: Gpu,
     runner: Runner,
     assets: aion.scene.Assets,
-    ready: std.sync.Channel<aion.scene.texture.Delivery>,
+    ready: aion.scene.texture.Feed,
     samples: u32,
     nib: aion.vk.Format,
 ) -> Scene needs { Live, aion.shade.Shaders, std.tasks.Tasks } fails { aion.vk.Refused, Error } {
@@ -543,10 +549,14 @@ fn Gpu.scene(
         for i in 0..plan.meshes.len() { if plan.meshes[i].live { look.view_linear()[0].reshape(plan.meshes[i], 0, assets.meshes[i].vertices) } }
     }
     let coarse: Vec<(u64, aion.vk.Extent2D, Paper)> = []
+    let woods: Vec<aion.rays.Forest> = []
+    if aion.scene.Kernels.are_kept() && gpu.limits.tree && assets.look is .Some(style) && style.asks_rays() {
+        woods.push(aion.rays.Forest.new())
+    }
     let device = gpu.device
     scope {
         let compiling = fork { built(device, recipes, stamps)? }
-        loader.load(mut gpu, stores.view_linear()[0], plan, assets, ready, mut images, mut coarse) catch { problem => {
+        loader.load(mut gpu, stores.view_linear()[0], plan, assets, ready, mut images, mut coarse, mut woods) catch { problem => {
             if compiling.join() is .Ok(made) { for raw in made { device.destroy_pipeline(raw) } }
             fail problem
         } }
@@ -588,9 +598,7 @@ fn Gpu.scene(
     } else { gpu.bind_list(pose, aion.shaders.scene.BONE, numbers.raw, 0) }
     let rays: Vec<Rays> = Vec.new_linear()
     errdefer rays.drain_with() { move each => each.release(gpu) }
-    if aion.scene.Kernels.are_kept() && gpu.limits.tree && assets.look is .Some(style) && style.asks_rays() {
-        let forest = aion.rays.Forest.new()
-        forest.masks(assets) catch { problem => fail Error.asset(problem) }
+    if aion.scene.Kernels.are_kept() && (try woods.pop()) is .Ok(forest) {
         forest.add(assets.meshes)
         rays.push_linear(Rays { forest, buffers: Vec.new_linear() })
     }
@@ -676,9 +684,10 @@ fn Loader.load(
     store: Store,
     plan: Plan,
     assets: aion.scene.Assets,
-    ready: std.sync.Channel<aion.scene.texture.Delivery>,
+    ready: aion.scene.texture.Feed,
     mut images: Vec<Image>,
     mut coarse: Vec<(u64, aion.vk.Extent2D, Paper)>,
+    mut woods: Vec<aion.rays.Forest>,
 ) needs { Live } fails { aion.vk.Refused, Error } {
     loader.geometry(mut gpu, store, plan.meshes, assets.meshes.view_of())?
     if assets.look is .Some(look) && plan.laid is .Some(laid) { loader.fill(mut gpu, store, laid, look)? }
@@ -687,7 +696,13 @@ fn Loader.load(
         if picture.levels < paper.levels(picture.size) {
             coarse.push((images.len_linear(), aion.vk.Extent2D { width: picture.size.0, height: picture.size.1 }, paper))
         }
-        images.push_linear(loader.picture(mut gpu, picture, paper, ready)?)
+        let index = images.len_linear().to_u32()
+        let gather = aion.scene.Kernels.are_kept() && !woods.is_empty() && assets.meshes.any({ mesh => mesh.texture == .Some(index) })
+        let pixels: Vec<u8> = []
+        images.push_linear(loader.picture(mut gpu, picture, paper, ready, gather, mut pixels)?)
+        if aion.scene.Kernels.are_kept() && gather {
+            woods[0].hang(index, picture.size, pixels, assets.meshes.any({ mesh => mesh.texture == .Some(index) && mesh.holes }))
+        }
     }
     images.push_linear(loader.blank(mut gpu)?)
     loader.finish(mut gpu)?
