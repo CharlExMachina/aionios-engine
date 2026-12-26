@@ -1,0 +1,100 @@
+namespace aion.land
+
+pub struct Extent { pub width: u32, pub height: u32 }
+
+pub struct Land {
+    priv samples: Vec<u8>
+    priv across: u32
+    priv metres: u32
+    priv low: i64
+    priv high: i64
+}
+
+priv const LIMIT: u32 = 8192
+priv const BIAS: i64 = 8388608
+priv const SCALE: i64 = 4096
+priv const ONE: i64 = 4294967296
+
+fn blank(width: u32, side: u32) -> Land fails { aion.scene.Error } {
+    if width == 0 || width > LIMIT || side < 2 || side > LIMIT + 1 {
+        fail aion.scene.Error { reason: "Land spans 1 to $LIMIT metres and needs 2 to ${LIMIT + 1} samples per side" }
+    }
+    let n = side.to_u64()
+    let samples = Vec.zeroed_u8(16 + ((n * n + 3) / 4) * 16)
+    std.bytes.store_u32_le(mut samples.items, 0, side)
+    std.bytes.store_u32_le(mut samples.items, 4, width)
+    Land { samples, metres: width, across: side, low: BIAS, high: -BIAS }
+}
+
+@inline
+fn Land.put(mut land: Land, at: u64, y: i64) fails { aion.scene.Error } {
+    if y < -BIAS || y >= BIAS { fail aion.scene.Error { reason: "Land elevations must be at least -2048 and below 2048 metres" } }
+    land.low = std.num.min(land.low, y)
+    land.high = std.num.max(land.high, y)
+    std.bytes.store_u32_le(mut land.samples.items, 16 + at * 4, (y + BIAS).to_u32())
+}
+
+pub fn Land.open(mut files: aion.scene.Files, name: str, extent: Extent) -> Land fails { aion.scene.Error } {
+    let file = files.take(name)?
+    let limits = aion.raster.Limits { side: LIMIT + 1, pixels: 8193 * 8193, bytes: 2 * 8193 * 8193 }
+    let (wide, high, samples) = aion.raster.png.grey16(file, limits) catch {
+        _ => fail aion.scene.Error { reason: "Land needs a 16-bit greyscale PNG with up to 8193 samples per side in $name" }
+    }
+    if wide != high || extent.height == 0 { fail aion.scene.Error { reason: "Land needs a square picture and a positive height for $name" } }
+    let land = blank(extent.width, wide)?
+    let scale = extent.height.to_i64() * SCALE
+    for i in 0..samples.len() { land.put(i, (samples[i].to_i64() * scale + 32767) / 65535)? }
+    land
+}
+
+pub fn Land.new(width: u32, rise: (aion.math.Fx, aion.math.Fx) -> aion.math.Fx fails E) -> Land fails { E, aion.scene.Error } {
+    let land = blank(width, width.saturating_add(1))?
+    let half = width.to_i64() * (ONE / 2)
+    for z in 0u64..land.across.to_u64() {
+        let north = aion.math.Fx.from_raw(z.to_i64() * ONE - half)
+        for x in 0u64..land.across.to_u64() {
+            let y = rise(aion.math.Fx.from_raw(x.to_i64() * ONE - half), north)?
+            let raw = y.raw()
+            land.put(z * land.across.to_u64() + x, (raw >> 20) + ((raw >> 19) & 1))?
+        }
+    }
+    land
+}
+
+pub fn Land.data(land: Land) -> [u8] { land.samples.view_of() }
+
+pub fn Land.extent(land: Land) -> (u32, u32, i64, i64) { (land.metres, land.across - 1, land.low, land.high) }
+
+fn Land.axis(land: Land, coordinate: aion.math.Fx) -> (u64, i64) {
+    let half = land.metres.to_i64() * (ONE / 2)
+    let last = land.across.to_i64() - 1
+    let t = (std.num.max(-half, std.num.min(half, coordinate.raw())) + half) * last / land.metres.to_i64()
+    let cell = std.num.min(last - 1, t >> 32)
+    (cell.to_u64(), t - cell * ONE)
+}
+
+fn Land.sample(land: Land, at: u64) -> i64 { std.bytes.load_u32_le(land.samples, 16 + 4 * at).to_i64() - BIAS }
+
+priv struct Face { y: i64, dx: i64, dz: i64 }
+
+fn Land.face(land: Land, x: aion.math.Fx, z: aion.math.Fx) -> Face {
+    let (i, u) = land.axis(x)
+    let (j, v) = land.axis(z)
+    let step = land.across.to_u64()
+    let at = j * step + i
+    let a = land.sample(at)
+    let b = land.sample(at + step + 1)
+    let dx = if u > v { land.sample(at + 1) - a } else { b - land.sample(at + step) }
+    let dz = b - a - dx
+    Face { y: (a * ONE + dx * u + dz * v) >> 12, dx, dz }
+}
+
+pub fn Land.height(land: Land, x: aion.math.Fx, z: aion.math.Fx) -> aion.math.Fx {
+    aion.math.Fx.from_raw(land.face(x, z).y)
+}
+
+pub fn Land.slope(land: Land, x: aion.math.Fx, z: aion.math.Fx) -> [aion.math.Fx; 2] {
+    let face = land.face(x, z)
+    let scale = (land.across.to_i64() - 1) * (ONE / SCALE)
+    [aion.math.Fx.from_raw(face.dx * scale / land.metres.to_i64()), aion.math.Fx.from_raw(face.dz * scale / land.metres.to_i64())]
+}
