@@ -1,8 +1,5 @@
 namespace aion.gltf
 
-const MAGIC: u32 = 0x46546c67
-const JSON: u32 = 0x4e4f534a
-const BIN: u32 = 0x004e4942
 const TILED: u64 = 10497
 const FARTHEST: f64 = 1e9
 const NEAREST: f64 = 0.001
@@ -28,7 +25,7 @@ const EDGE: f32 = 0.001
 const UP: [f32; 3] = [0.0, 1.0, 0.0]
 const BENT: str = "Picture places that are no numbers are taken as zero"
 
-pub struct Picture { pub name: str, pub start: u64, pub count: u64 }
+pub struct Picture { pub name: str, pub home: u64, pub span: aion.scene.Span }
 
 @derive(Copy, Eq)
 pub enum Cover {
@@ -60,10 +57,12 @@ pub struct Material {
     pub deep: f32 = 1.0
     pub cover: Cover = .Whole
     pub both: bool = false
+    pub matter: Matter = Matter {}
     pub unlit: bool = false
-    priv set: u64 = 0
+    priv set: Option<i64> = .None
     priv turned: Option<[f32; 6]> = .None
-    priv repeats: [bool; 2] = [true; 2]
+    pub tile: u8 = 0
+    priv mixed: [bool; 2] = [false; 2]
 }
 
 pub struct Part {
@@ -71,9 +70,10 @@ pub struct Part {
     pub vertices: Vec<aion.scene.Vertex>
     pub indices: Vec<u32>
     pub bonds: Vec<Bond>
+    pub changes: Vec<Vec<Change>> = []
 }
 
-pub struct Mesh { pub name: str, pub parts: Vec<Part> }
+pub struct Mesh { pub name: str, pub parts: Vec<Part>, pub names: Vec<str> }
 
 @derive(Copy)
 pub struct Matrix { pub rows: [[f64; 4]; 3] }
@@ -122,7 +122,7 @@ pub fn Matrix.turns_over(m: Matrix) -> bool {
     r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]) < 0.0
 }
 
-pub fn Matrix.normal(m: Matrix, n: [f32; 3]) -> [f32; 3] {
+fn Matrix.cofactor(m: Matrix, n: [f32; 3]) -> [f64; 3] {
     let r = m.rows
     let way = if m.turns_over() { -1.0 } else { 1.0 }
     let out: [f64; 3] = [0.0; 3]
@@ -130,6 +130,11 @@ pub fn Matrix.normal(m: Matrix, n: [f32; 3]) -> [f32; 3] {
         let (a, b) = (r[(i + 1) % 3], r[(i + 2) % 3])
         out[i] = way * ((a[1] * b[2] - a[2] * b[1]) * n[0].to_f64() + (a[2] * b[0] - a[0] * b[2]) * n[1].to_f64() + (a[0] * b[1] - a[1] * b[0]) * n[2].to_f64())
     }
+    out
+}
+
+pub fn Matrix.normal(m: Matrix, n: [f32; 3]) -> [f32; 3] {
+    let out = m.cofactor(n)
     let long = (out[0] * out[0] + out[1] * out[1] + out[2] * out[2]).sqrt()
     if !(long > 0.0 && long <= std.f64.MAX) { return UP }
     [(out[0] / long).to_f32(), (out[1] / long).to_f32(), (out[2] / long).to_f32()]
@@ -155,44 +160,11 @@ fn Knot.seat(k: Knot) -> Seat fails { aion.scene.Error } {
     Seat { at: [t[0], t[1], t[2]], turn: unit([q[0], q[1], q[2], q[3]]), size: [s[0], s[1], s[2]] }
 }
 
-fn chunk(bytes: [u8], at: u64) -> (u32, aion.scene.Span) fails { aion.scene.Error } {
-    if bytes.len < at + 8 { fail fault("the file ends early") }
-    let count = std.bytes.load_u32_le(bytes, at).to_u64()
-    if count > bytes.len - at - 8 { fail fault("the file ends early") }
-    (std.bytes.load_u32_le(bytes, at + 4), aion.scene.Span { start: at + 8, count })
-}
-
-fn data(bytes: [u8], after: u64) -> aion.scene.Span fails { aion.scene.Error } {
-    let at = after
-    while at + 8 <= bytes.len {
-        let (kind, span) = chunk(bytes, at)?
-        if kind == BIN { return span }
-        at = span.start + span.count
-    }
-    aion.scene.Span { start: bytes.len, count: 0 }
-}
-
-fn unread(problem: std.json.Bad) -> aion.scene.Error {
-    let field = if problem.field is .Some(name) { " in the field \"$name\"" } else { "" }
-    fault("its description is damaged at byte ${problem.at}$field. Export the model again")
-}
-
-pub fn read(bytes: [u8]) -> Model fails { aion.scene.Error } {
-    if bytes.len < 12 || std.bytes.load_u32_le(bytes, 0) != MAGIC { fail fault("this is no binary glTF file (.glb)") }
-    if std.bytes.load_u32_le(bytes, 4) != 2 { fail fault("this is glTF ${std.bytes.load_u32_le(bytes, 4)}, and only glTF 2 is read") }
-    let (kind, words) = chunk(bytes, 12)?
-    if kind != JSON { fail fault("the file does not begin with its description") }
-    let file = std.json.decode_bytes<File>(words.of(bytes)) catch { e => fail unread(e) }
-    let bin = data(bytes, words.start + words.count)?
-    for name in file.extensions_used { if COMPRESSED.any({ known => known == name }) { fail fault("the shapes are compressed with $name. Export them without compression") } }
-    for name in file.extensions_required {
-        if KNOWN.any({ known => known == name }) { continue }
-        if name.starts_with("KHR_materials_") { fail fault("the model requires $name. Bake the material into metallic-roughness textures and export without this extension") }
-        fail fault("the model requires $name. Export it as standard glTF 2 without this extension")
-    }
-    let source = Source { file, bin: bin.of(bytes) }
+pub fn Book.read(move b: Book, homes: Vec<[u8]>) -> Model fails { aion.scene.Error } requires homes.len() == b.homes + 1 {
+    let Book { file, bin, stores, sheets, .. } = b
+    let source = Source { file, homes, bin, stores, sheets }
     let report = source.report()
-    let pictures = source.pictures(bin.start)?
+    let pictures = source.pictures()?
     let materials: Vec<Material> = []
     for i in 0..source.file.materials.len() { materials.push(source.material(i, mut report)?) }
     if source.file.meshes.any({ solid => solid.primitives.any({ shape => shape.material.is_none() }) }) { materials.push(Material { name: PLAIN }) }
@@ -208,11 +180,17 @@ pub fn read(bytes: [u8]) -> Model fails { aion.scene.Error } {
     model
 }
 
-const KNOWN: [str; 9] = [
+const KNOWN: [str; 15] = [
     "EXT_mesh_gpu_instancing",
     "EXT_texture_webp",
     "KHR_lights_punctual",
+    "KHR_materials_anisotropy",
+    "KHR_materials_clearcoat",
+    "KHR_materials_diffuse_transmission",
     "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_sheen",
+    "KHR_materials_specular",
     "KHR_materials_transmission",
     "KHR_materials_unlit",
     "KHR_mesh_quantization",
@@ -233,13 +211,18 @@ fn Source.title(s: Source) -> str {
     if s.file.scenes.get_view(i) is .Some(stage) { (stage.name ?? "scene $i").clone() } else { "the file" }
 }
 
-fn Source.pictures(s: Source, from: u64) -> Vec<Picture> fails { aion.scene.Error } {
+fn Source.pictures(s: Source) -> Vec<Picture> fails { aion.scene.Error } {
     let pictures: Vec<Picture> = []
     for i in 0..s.file.images.len() {
         let image = s.file.images[i]
-        let .Some(home) = image.buffer_view else { fail fault("picture $i lies in another file. Export the pictures into the .glb") }
-        let run = s.range(home)?
-        pictures.push(Picture { name: (image.name ?? "picture $i").clone(), start: from + run.at, count: run.count })
+        let name = (image.name ?? "picture $i").clone()
+        if s.sheets[i] is .Some(home) {
+            pictures.push(Picture { name, home, span: aion.scene.Span { start: 0, count: s.homes[home].len } })
+            continue
+        }
+        let .Some(place) = image.buffer_view else { fail fault("$name has no data") }
+        let run = s.range(place)?
+        pictures.push(Picture { name, home: run.home, span: aion.scene.Span { start: run.at, count: run.count } })
     }
     pictures
 }
@@ -303,7 +286,14 @@ fn Model.worn(m: Model, knot: Knot, mesh: u64, name: str) -> Option<u32> fails {
     .Some(skin.to_u32())
 }
 
-fn Source.worn(s: Source, wish: Option<Use>, mut into: Material, mut first: bool, mut report: Report) -> Option<u32> fails { aion.scene.Error } {
+fn address(value: u64) -> u8 fails { aion.scene.Error } {
+    if value == TILED { return 0 }
+    if value == 33071 { return 1 }
+    if value == 33648 { return 2 }
+    fail fault("Unknown texture wrap $value. Set the sampler to repeat, clamp to edge or mirrored repeat")
+}
+
+fn Source.worn(s: Source, wish: Option<Use>, mut into: Material, mut report: Report) -> Option<u32> fails { aion.scene.Error } {
     let .Some(use) = wish else { return .None }
     let .Some(skein) = s.file.textures.get_view(use.index) else { fail fault("texture ${use.index} is missing") }
     let found: Option<u64> = if skein.extensions is .Some(more) && more.webp is .Some(webp) { .Some(webp.source) } else { skein.source }
@@ -312,22 +302,30 @@ fn Source.worn(s: Source, wish: Option<Use>, mut into: Material, mut first: bool
         return .None
     }
     if picture >= s.file.images.len() { fail fault("picture $picture is missing") }
-    if skein.sampler is .Some(i) {
+    let tile: u8 = if skein.sampler is .Some(i) {
         let .Some(lens) = s.file.samplers.get_view(i) else { fail fault("sampler $i is missing") }
-        if (lens.wrap_s ?? TILED) != TILED { into.repeats[0] = false }
-        if (lens.wrap_t ?? TILED) != TILED { into.repeats[1] = false }
+        address(lens.wrap_s ?? TILED)? + 3 * address(lens.wrap_t ?? TILED)?
+    } else { 0 }
+    if into.set is .None { into.tile = tile } else {
+        if tile % 3 != into.tile % 3 { into.mixed[0] = true }
+        if tile / 3 != into.tile / 3 { into.mixed[1] = true }
     }
-    let hung: Option<Turned> = if use.extensions is .Some(more) { more.turned.clone() } else { .None }
-    let (set, turned) = match hung {
-        .Some(t) => (t.tex_coord ?? use.tex_coord ?? 0, t.rows()?)
-        .None => (use.tex_coord ?? 0, Option<[f32; 6]>.None)
-    }
-    if first {
-        into.set = set
+    let (set, turned) = use.laid()?
+    if into.set is .Some(earlier) && set >= 0 {
+        if earlier >= 0 && (earlier != set || into.turned != turned) { fail fault("${into.name} uses different UV maps or transforms. Bake its textures onto one UV map before export") }
+    } else {
+        into.set = .Some(set)
         into.turned = turned
-        first = false
-    } else if into.set != set || into.turned != turned { fail fault("${into.name} uses different UV maps or transforms. Bake its textures onto one UV map before export") }
+    }
     .Some(picture.to_u32())
+}
+
+fn Use.laid(u: Use) -> (i64, Option<[f32; 6]>) fails { aion.scene.Error } {
+    let hung: Option<Turned> = if u.extensions is .Some(more) { more.turned.clone() } else { .None }
+    match hung {
+        .Some(t) => (t.tex_coord ?? u.tex_coord ?? 0, t.rows()?)
+        .None => (u.tex_coord ?? 0, .None)
+    }
 }
 
 fn Turned.rows(t: Turned) -> Option<[f32; 6]> fails { aion.scene.Error } {
@@ -341,17 +339,17 @@ fn Turned.rows(t: Turned) -> Option<[f32; 6]> fails { aion.scene.Error } {
 fn Source.material(s: Source, i: u64, mut report: Report) -> Material fails { aion.scene.Error } {
     let paint = s.file.materials[i]
     let m = Material { name: (paint.name ?? "material $i").clone(), both: paint.double_sided ?? false }
-    let first = true
     if paint.pbr_metallic_roughness is .Some(finish) {
         if list(finish.base_color_factor, 4, "a colour")? is .Some(c) { m.color = [c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()] }
         m.rough = (finish.roughness_factor ?? 1.0).clamp(0.0, 1.0).to_f32()
         m.metal = (finish.metallic_factor ?? 1.0).clamp(0.0, 1.0).to_f32()
-        m.picture = s.worn(finish.base_color_texture, mut m, mut first, mut report)?
+        m.picture = s.worn(finish.base_color_texture, mut m, mut report)?
     }
     m.unlit = paint.extensions is .Some(more) && more.unlit.is_some()
     m.cover = paint.cover(m, mut report)
     if m.unlit { return m }
-    if m.cover is .Pane(_) { m.polish(paint, mut report) } else { s.finish(paint, mut m, mut first, mut report)? }
+    if m.cover is .Pane(_) { m.polish(paint, mut report) } else { s.finish(paint, mut m, mut report)? }
+    if paint.extensions is .Some(more) { m.matter = s.matter(more, mut m, mut report)? }
     m
 }
 
@@ -362,15 +360,15 @@ fn Material.polish(mut m: Material, paint: Paint, mut report: Report) {
     m.metal = 0.0
 }
 
-fn Source.finish(s: Source, paint: Paint, mut m: Material, mut first: bool, mut report: Report) fails { aion.scene.Error } {
-    if paint.pbr_metallic_roughness is .Some(finish) { m.surface = s.worn(finish.metallic_roughness_texture, mut m, mut first, mut report)? }
-    m.bumps = s.worn(paint.normal_texture, mut m, mut first, mut report)?
+fn Source.finish(s: Source, paint: Paint, mut m: Material, mut report: Report) fails { aion.scene.Error } {
+    if paint.pbr_metallic_roughness is .Some(finish) { m.surface = s.worn(finish.metallic_roughness_texture, mut m, mut report)? }
+    m.bumps = s.worn(paint.normal_texture, mut m, mut report)?
     if paint.normal_texture is .Some(use) { m.deep = (use.scale ?? 1.0).clamp(-DEEPEST, DEEPEST).to_f32() }
     if paint.occlusion_texture.is_some() { report.say(SHADE, m.name) }
     if list(paint.emissive_factor, 3, "a glow")? is .Some(c) && c.any({ lane => lane > 0.0 }) {
         let strong = if paint.extensions is .Some(more) && more.strength is .Some(x) { x.emissive_strength ?? 1.0 } else { 1.0 }
         for lane in 0u64..3 { m.glow[lane] = (c[lane] * strong).clamp(0.0, BRIGHTEST).to_f32() }
-        m.shine = s.worn(paint.emissive_texture, mut m, mut first, mut report)?
+        m.shine = s.worn(paint.emissive_texture, mut m, mut report)?
     }
 }
 
@@ -400,35 +398,34 @@ fn Paint.cover(p: Paint, m: Material, mut report: Report) -> Cover {
     if alpha < HALF { .Pane(alpha) } else { .Faded(HALF / alpha) }
 }
 
-fn Source.meshes(mut s: Source, materials: Vec<Material>, mut report: Report) -> Vec<Mesh> fails { aion.scene.Error } {
+fn Source.meshes(s: Source, materials: Vec<Material>, mut report: Report) -> Vec<Mesh> fails { aion.scene.Error } {
     let meshes: Vec<Mesh> = []
-    for i in 0..s.file.meshes.len() { meshes.push(s.mesh(i, s.file.meshes[i].weights, materials, mut report)?) }
-    for i in 0..s.file.nodes.len() {
-        let knot = s.file.nodes[i]
-        let .Some(mesh) = knot.mesh else { continue }
-        let .Some(solid) = s.file.meshes.get_view(mesh) else { fail fault("mesh $mesh is missing") }
-        if !knot.weights.is_empty() && knot.weights != solid.weights {
-            let own = s.mesh(mesh, knot.weights, materials, mut report)?
-            s.file.nodes[i].mesh = .Some(meshes.len())
-            meshes.push(own)
-        }
-    }
+    for i in 0..s.file.meshes.len() { meshes.push(s.mesh(i, materials, mut report)?) }
     meshes
 }
 
-fn Source.mesh(s: Source, i: u64, weights: [f64], materials: Vec<Material>, mut report: Report) -> Mesh fails { aion.scene.Error } {
+fn Source.mesh(s: Source, i: u64, materials: Vec<Material>, mut report: Report) -> Mesh fails { aion.scene.Error } {
     let solid = s.file.meshes[i]
-    let mesh = Mesh { name: (solid.name ?? "mesh $i").clone(), parts: [] }
+    let mesh = Mesh { name: (solid.name ?? "mesh $i").clone(), parts: [], names: [] }
+    if !solid.primitives.is_empty() {
+        let targets = solid.primitives[0].targets
+        if targets.len() > 65536 { fail fault("${mesh.name} has more than 65536 shape keys. Split the mesh before export") }
+        for k in 0..targets.len() {
+            let name = if solid.extras is .Some(extra) && k < extra.names.len() { extra.names[k].clone() } else { "" }
+            if name.is_empty() && targets[k].get_cloned("POSITION") is .Some(at) && at < s.file.accessors.len() { name = (s.file.accessors[at].name ?? "").clone() }
+            mesh.names.push(if name.is_empty() { "shape $k" } else { name })
+        }
+    }
     for shape in solid.primitives {
         let material = shape.material ?? materials.len() - 1
         if material >= s.file.materials.len() && shape.material.is_some() { fail fault("material $material is missing") }
-        if weights.len != 0 && weights.len != shape.targets.len() { fail fault("${mesh.name} has ${weights.len} weights for ${shape.targets.len()} shapes. Export the shape keys again") }
+        if shape.targets.len() != mesh.names.len() { fail fault("${mesh.name} has a different number of shape keys on its parts. Export them together") }
         let mode = shape.mode ?? 4
         if mode < 4 {
             report.say(LINES, mesh.name)
             continue
         }
-        mesh.parts.push(s.part(shape, weights, mode, material.to_u32(), materials[material], mesh.name, mut report)?)
+        mesh.parts.push(s.part(shape, mode, material.to_u32(), materials[material], mesh.name, mut report)?)
     }
     mesh
 }
@@ -441,7 +438,7 @@ fn tinted(linear: f32) -> u8 {
     (s * 255.0 + 0.5).to_u8()
 }
 
-fn Source.part(s: Source, shape: Primitive, weights: [f64], mode: u64, own: u32, material: Material, name: str, mut report: Report) -> Part fails { aion.scene.Error } {
+fn Source.part(s: Source, shape: Primitive, mode: u64, own: u32, material: Material, name: str, mut report: Report) -> Part fails { aion.scene.Error } {
     let .Some(at) = shape.attributes.get_cloned("POSITION") else { fail fault("$name has corners without a place") }
     let places = s.numbers(at)?
     places.wide(3, "the places of $name")?
@@ -451,11 +448,10 @@ fn Source.part(s: Source, shape: Primitive, weights: [f64], mode: u64, own: u32,
         let position = [places.real(v, 0), places.real(v, 1), places.real(v, 2)]
         vertices.push(aion.scene.Vertex { position, normal: [0.0; 3], uv: [0.0; 2], tint: [255, 255, 255, 0] })
     }
-    s.morph(shape, weights, "POSITION", name, mut vertices)?
     for v in 0..count {
         if vertices[v].position.any({ x => !(x.abs().to_f64() <= FARTHEST) }) { fail fault("corner $v of $name lies too far away") }
     }
-    if shape.attributes.get_cloned("TEXCOORD_${material.set}") is .Some(at) {
+    if shape.attributes.get_cloned("TEXCOORD_${material.set ?? 0}") is .Some(at) {
         let uvs = s.numbers(at)?
         uvs.wide(2, "the picture places of $name")?
         if uvs.count != count { fail fault("$name has ${uvs.count} picture places for $count corners") }
@@ -465,10 +461,12 @@ fn Source.part(s: Source, shape: Primitive, weights: [f64], mode: u64, own: u32,
             if uv.all({ x => x.abs().to_f64() <= FARTHEST }) { vertices[v].uv = uv } else { report.say(BENT, name) }
         }
         for axis in 0u64..2 {
-            if !material.repeats[axis] && vertices.any({ v => v.uv[axis] < -EDGE || v.uv[axis] > 1.0 + EDGE }) {
-                fail fault("${material.name} clamps or mirrors a texture outside its UV range. Bake the texture inside 0 to 1 or set the sampler to repeat")
+            if material.mixed[axis] && vertices.any({ v => v.uv[axis] < -EDGE || v.uv[axis] > 1.0 + EDGE }) {
+                fail fault("${material.name} has textures with different wrap modes outside 0 to 1. Give them the same wrap modes or bake them into that range")
             }
         }
+    } else if material.set.is_some() {
+        fail fault("$name has no UV map for the picture on its material ${material.name}. In Blender, give $name a UV map or take the picture off the material, then export again")
     }
     if shape.attributes.get_cloned("COLOR_0") is .Some(at) {
         let colors = s.numbers(at)?
@@ -496,26 +494,12 @@ fn Source.part(s: Source, shape: Primitive, weights: [f64], mode: u64, own: u32,
         normals.wide(3, "the normals of $name")?
         if normals.count != count { fail fault("$name has ${normals.count} normals for $count corners") }
         for v in 0..count { vertices[v].normal = [normals.real(v, 0), normals.real(v, 1), normals.real(v, 2)] }
-        s.morph(shape, weights, "NORMAL", name, mut vertices)?
-        return Part { material: own, vertices, indices, bonds }
+        let changes = s.changes(shape, count, name, [], [])?
+        return Part { material: own, vertices, indices, bonds, changes }
     }
-    flat(own, vertices, indices, bonds)
-}
-
-fn Source.morph(s: Source, shape: Primitive, weights: [f64], key: str, name: str, mut vertices: Vec<aion.scene.Vertex>) fails { aion.scene.Error } {
-    for i in 0..weights.len {
-        if weights[i] == 0.0 { continue }
-        let .Some(index) = shape.targets[i].get_cloned(key) else { continue }
-        let change = s.numbers(index)?
-        change.wide(3, "the $key of shape $i of $name")?
-        if change.count != vertices.len() { fail fault("shape $i of $name has ${change.count} changes for ${vertices.len()} corners. Export the shape keys again") }
-        for v in 0..change.count {
-            for lane in 0u64..3 {
-                let delta = weights[i].to_f32() * change.real(v, lane)
-                if key == "POSITION" { vertices[v].position[lane] += delta } else { vertices[v].normal[lane] += delta }
-            }
-        }
-    }
+    let part = flat(own, vertices, indices, bonds)
+    part.changes = s.changes(shape, count, name, indices, part.vertices)?
+    part
 }
 
 fn faces(move order: Vec<u32>, mode: u64) -> Vec<u32> {
@@ -532,14 +516,18 @@ fn faces(move order: Vec<u32>, mode: u64) -> Vec<u32> {
     out
 }
 
+fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let (p, q) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]])
+    let n = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    let long = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    if long == 0.0 { [0.0, 1.0, 0.0] } else { [n[0] / long, n[1] / long, n[2] / long] }
+}
+
 fn flat(material: u32, corners: Vec<aion.scene.Vertex>, order: Vec<u32>, bonds: Vec<Bond>) -> Part {
     let part = Part { material, vertices: Vec.with_capacity(order.len()), indices: Vec.with_capacity(order.len()), bonds: if bonds.is_empty() { [] } else { [bonds[v.to_u64()] for v in order] } }
     for t in 0..order.len() / 3 {
         let (a, b, c) = (corners[order[t * 3].to_u64()], corners[order[t * 3 + 1].to_u64()], corners[order[t * 3 + 2].to_u64()])
-        let (p, q) = ([b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2]], [c.position[0] - a.position[0], c.position[1] - a.position[1], c.position[2] - a.position[2]])
-        let n = [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
-        let long = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
-        let normal: [f32; 3] = if long == 0.0 { [0.0, 1.0, 0.0] } else { [n[0] / long, n[1] / long, n[2] / long] }
+        let normal = face_normal(a.position, b.position, c.position)
         for corner in [a, b, c] {
             part.indices.push(part.vertices.len().to_u32())
             part.vertices.push(aion.scene.Vertex { normal, ..corner })
