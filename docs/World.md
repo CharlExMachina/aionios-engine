@@ -12,7 +12,7 @@
 These are its limits:
 
 - The nearest 128 lamps in view shine, and the nearest 64 of them cast shadows. Light comes through walls from the others.
-- Light does not take on the colour of the walls that it comes from. Metal mirrors the sky and the ground, not its neighbours.
+- Light does not take on the colour of the walls that it comes from. Only smooth things mirror their neighbours, and only with `style.mirror`.
 - Glass casts no shadow and does not bend the light. Two panes that cross lie one in front of the other, and glass that moves lies in front of glass that stands.
 - A form with `holes` is there or not at each point, and lets no light through.
 - The shade in corners knows what the camera sees, and roofs. A wall outside the picture gives none.

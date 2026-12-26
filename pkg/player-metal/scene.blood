@@ -16,6 +16,7 @@ struct Mesh {
     worn: [u64; 4]
     plain: bool
     open: bool
+    holes: bool
     ball: [f32; 4]
 }
 
@@ -134,6 +135,7 @@ fn Meshes.add(mut m: Meshes, mut gpu: aion.metal.Gpu, meshes: [aion.scene.Mesh])
                 worn: m.pictures(mesh)
                 plain: mesh.texture.is_none()
                 open: mesh.open
+                holes: mesh.holes
                 ball: aion.scene.ball(mesh.vertices)
             }))
         }
@@ -294,7 +296,7 @@ fn SceneResources.new(
         pipelines: []
         movers: []
         packer: Packer.new([], false)
-        stock: Wardrobe { textures, meshes, places, quill: Vec.new_linear(), forge }
+        stock: Wardrobe { textures, meshes, places, rays: Vec.new_linear(), quill: Vec.new_linear(), forge }
         files: assets.textures.len()
         sheets: assets.sheets()
         look: Vec.new_linear()
@@ -326,6 +328,7 @@ fn SceneResources.wear(
     }
     if has_marks() { resources.stock.quill.push_linear(Quill.new(gpu, assets)?) }
     if assets.look is .Some(look) {
+        if look.asks_rays() && gpu.traces() { resources.stock.rays.push_linear(Rays.new(mut resources.stock.forge, gpu, look)?) }
         resources.look.push_linear(Look.new(mut gpu, mut resources.stock.forge, look, assets.textures.len(), assets.joints(), canvas, waits)?)
         return
     }
@@ -350,7 +353,7 @@ fn Forge.read(mut f: Forge, gpu: aion.metal.Gpu, assets: aion.scene.Assets) need
     f.read_kernels(gpu, look, still)?
 }
 
-fn SceneResources.heat(mut resources: SceneResources, gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+fn SceneResources.heat(mut resources: SceneResources, gpu: aion.metal.Gpu, frame: aion.scene.Frame) needs { aion.metal.Live, aion.scene.Kernels, aion.shade.Shaders } fails { aion.metal.Error } {
     if !frame.after.is_empty() && resources.captions.is_empty() { resources.captions.push_linear(Captions.new(mut resources.stock.forge, gpu)?) }
     if !resources.look.is_empty() { resources.look[0].ask(mut resources.stock.forge, gpu, frame)? }
     if !resources.stock.forge.is_hot() {
@@ -358,7 +361,8 @@ fn SceneResources.heat(mut resources: SceneResources, gpu: aion.metal.Gpu, frame
         if !resources.look.is_empty() { resources.look[0].calls(frame, mut wanted) }
         if !frame.after.is_empty() { wanted[resources.captions[0].pipeline] = true }
         if resources.inks() { for face in resources.stock.quill[0].faces { wanted[face] = !frame.ink.is_blank() } }
-        resources.stock.forge.heat(gpu, wanted)?
+        let launched = if resources.look.is_empty() { [] } else { resources.stock.launches(resources.look[0], frame) }
+        resources.stock.forge.heat(gpu, wanted, launched)?
     }
     if !resources.look.is_empty() { resources.look[0].wear(resources.stock.forge) }
 }
@@ -370,6 +374,8 @@ fn SceneResources.is_making(resources: SceneResources) -> bool { !resources.look
 fn SceneResources.faces_display(resources: SceneResources) -> bool {
     resources.look.len_linear() == 1 && !resources.look[0].front.is_empty()
 }
+
+fn SceneResources.waits(resources: SceneResources, frame: aion.scene.Frame) -> bool { resources.faces_display() && frame.after.is_empty() }
 
 fn SceneResources.fit_look(
     mut resources: SceneResources,
@@ -403,8 +409,9 @@ fn SceneResources.overlay(resources: SceneResources) -> Option<view aion.metal.T
 
 pub fn SceneResources.release(move resources: SceneResources) needs { aion.metal.Live } {
     let SceneResources { stock, poses, sprites, joints, models, camera, numbers, captions, packer, look, .. } = resources
-    let Wardrobe { textures, meshes, places, quill, forge } = stock
+    let Wardrobe { textures, meshes, places, rays, quill, forge } = stock
     forge.release()
+    rays.drain_with() { move each => each.release() }
     quill.drain_with() { move each => each.release() }
     look.drain_with() { move each => each.release() }
     captions.drain_with() { move each =>
@@ -465,6 +472,7 @@ fn SceneResources.write(
         resources.look[0].write(mut gpu, mut resources.stock.textures, frame)?
         resources.stock.meshes.reshape(mut gpu, frame)?
         resources.stock.stand(mut gpu, frame)?
+        resources.stock.trace(mut gpu, resources.look[0], frame)?
         resources.look[0].sift(mut gpu, resources.stock.meshes, frame)?
         return
     }
@@ -499,6 +507,12 @@ fn Wardrobe.stand(mut w: Wardrobe, mut gpu: aion.metal.Gpu, frame: aion.scene.Fr
     w.places.write(mut gpu, 0, frame.places())?
 }
 
+fn Wardrobe.trace(mut w: Wardrobe, mut gpu: aion.metal.Gpu, look: Look, frame: aion.scene.Frame) needs { aion.metal.Live, aion.scene.Kernels } fails { aion.metal.Error } {
+    if !aion.scene.Kernels.traces() || w.rays.is_empty() { return }
+    w.rays[0].hear(mut gpu, w.meshes, frame)?
+    if look.asks_rays(frame) { w.rays[0].write(mut gpu, w.forge, w.meshes, w.textures, look, frame)? } else { w.rays[0].rest(frame) }
+}
+
 fn SceneResources.pose(
     mut resources: SceneResources,
     mut gpu: aion.metal.Gpu,
@@ -518,40 +532,31 @@ fn SceneResources.pose(
     }
 }
 
-fn SceneResources.most_passes(resources: SceneResources) -> u64 {
-    if resources.look.len_linear() == 0 { 1 + resources.packer.most() } else { resources.look[0].passes.len() + resources.look[0].packer.most() }
-}
-
-fn SceneResources.passes(resources: SceneResources, frame: aion.scene.Frame) -> u64 {
-    if resources.look.len_linear() == 0 { 1 + resources.packer.passes() } else { resources.look[0].runs(frame) }
-}
-
 fn SceneResources.draw(
     resources: SceneResources,
+    mut gpu: aion.metal.Gpu,
     mut encoder: aion.metal.Encoder,
     canvas: Canvas,
     frame: aion.scene.Frame,
-    timed: [aion.metal.Timed],
-    glass: Option<Glass>,
     after: bool,
-) needs { aion.metal.Live, aion.scene.Kernels } fails { aion.metal.Error } {
+) -> Option<aion.metal.Ticket> needs { aion.metal.Live, aion.scene.Kernels } fails { aion.metal.Error } {
     if resources.look.len_linear() == 1 {
-        resources.look[0].draw(mut encoder, canvas, resources.stock, frame, timed, glass)?
+        let cut = resources.look[0].draw(mut gpu, mut encoder, canvas, resources.stock, frame)?
         if after && !frame.after.is_empty() {
+            if resources.faces_display() { resources.show(mut encoder, frame, resources.light(canvas))? }
             encoder.render(aion.metal.Pass { color: canvas.light().stored(.Keep) }) { mut pass =>
                 resources.caption(mut pass, frame)?
             }?
         }
-        return
+        return cut
     }
-    resources.packer.run(mut encoder, entry(timed, 0)) { mut pass, i =>
+    resources.packer.run(mut encoder) { mut pass, i =>
         pass.buffer(aion.shaders.scene.NUMBERS, resources.numbers, i * NUMBER_ROWS)?
     }?
     let pipelines: view Pipelines = resources.pipelines[0]
     encoder.render(aion.metal.Pass {
         color: canvas.smooth(frame.light(), canvas.light())
         depth: .Some(canvas.depth)
-        timed: entry(timed, resources.packer.passes())
     }) { mut pass =>
         pass.fragment_sampler(aion.shaders.scene.BILINEAR, resources.captions[0].sampler)?
         if !frame.before.is_empty() {
@@ -564,6 +569,20 @@ fn SceneResources.draw(
         for i in 0..frame.herds.len() { resources.herd(mut pass, frame.herds[i], i)? }
         if after && !frame.after.is_empty() { resources.paint(mut pass, pipelines.sprite, frame.after, frame.canvas.tile, frame.herds.len() * NUMBER_ROWS + frame.before.len())? }
     }?
+    .None
+}
+
+fn SceneResources.show(
+    resources: SceneResources,
+    mut encoder: aion.metal.Encoder,
+    frame: aion.scene.Frame,
+    glass: Glass,
+) needs { aion.metal.Live } fails { aion.metal.Error } {
+    resources.look[0].show(mut encoder, resources.stock, frame, glass)?
+}
+
+fn SceneResources.light(resources: SceneResources, canvas: Canvas) -> Glass {
+    Glass { target: canvas.light(), signal: resources.look[0].front[0].light, last: false }
 }
 
 fn SceneResources.caption(

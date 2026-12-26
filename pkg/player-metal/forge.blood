@@ -23,14 +23,23 @@ linear struct Plate {
     made: Vec<aion.metal.RenderPipeline>
 }
 
+linear struct Stone {
+    home: str
+    name: str
+    still: bool
+    asked: Vec<aion.metal.Later<aion.metal.Task>>
+    made: Vec<aion.metal.ComputePipeline>
+}
+
 linear struct Forge {
     repeats: bool
     texts: Vec<Text>
     plates: Vec<Plate>
+    stones: Vec<Stone>
     cold: u64
 }
 
-fn Forge.new(repeats: bool) -> Forge { Forge { repeats, texts: Vec.new_linear(), plates: Vec.new_linear(), cold: 0 } }
+fn Forge.new(repeats: bool) -> Forge { Forge { repeats, texts: Vec.new_linear(), plates: Vec.new_linear(), stones: Vec.new_linear(), cold: 0 } }
 
 fn Text.release(move text: Text) needs { aion.metal.Live } {
     let Text { asked, made, .. } = text
@@ -39,10 +48,15 @@ fn Text.release(move text: Text) needs { aion.metal.Live } {
 }
 
 fn Forge.release(move f: Forge) needs { aion.metal.Live } {
-    let Forge { texts, plates, .. } = f
+    let Forge { texts, plates, stones, .. } = f
     texts.drain_with() { move text => text.release() }
     plates.drain_with() { move plate =>
         let Plate { asked, made, .. } = plate
+        asked.drain_with() { move each => each.release() }
+        made.drain_with() { move each => each.release() }
+    }
+    stones.drain_with() { move stone =>
+        let Stone { asked, made, .. } = stone
         asked.drain_with() { move each => each.release() }
         made.drain_with() { move each => each.release() }
     }
@@ -60,6 +74,8 @@ fn Forge.is_made(f: Forge, at: u64) -> bool {
 fn Plate.face(p: Plate) -> view aion.metal.RenderPipeline from { p } { p.made[0] }
 
 fn Forge.plate(f: Forge, at: u64) -> view aion.metal.RenderPipeline from { f } { f.plates[at].face() }
+
+fn Forge.kernel(f: Forge, at: u64) -> view aion.metal.ComputePipeline from { f } { f.stones[at].made[0] }
 
 fn Forge.text(mut f: Forge, gpu: aion.metal.Gpu, name: str, uses: u32, still: bool) -> u64 needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
     for i in 0..f.texts.len_linear() {
@@ -88,6 +104,17 @@ fn Forge.order(mut f: Forge, gpu: aion.metal.Gpu, move mold: Mold) -> u64 needs 
     f.plates.push_linear(Plate { mold, asked: Vec.new_linear(), made: Vec.new_linear() })
     f.cold += 1
     f.count() - 1
+}
+
+fn Forge.grind(mut f: Forge, gpu: aion.metal.Gpu, home: str, name: str, still: bool) -> u64 needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    for i in 0..f.stones.len_linear() {
+        let known: view Stone = f.stones.view_linear()[i]
+        if known.home == home && known.name == name && known.still == still { return i }
+    }
+    let _ = f.text(gpu, home, aion.scene.EVERYTHING, still)?
+    f.stones.push_linear(Stone { home: home.clone(), name: name.clone(), still, asked: Vec.new_linear(), made: Vec.new_linear() })
+    f.cold += 1
+    f.stones.len_linear() - 1
 }
 
 fn Forge.recast(mut f: Forge, gpu: aion.metal.Gpu, at: u64, move mold: Mold) -> u64 needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
@@ -120,11 +147,23 @@ fn Forge.ask(mut f: Forge, gpu: aion.metal.Gpu, at: u64, waits: bool) needs { ai
     f.plates[at].asked.push_linear(mold.cut.ask(gpu, f.texts[home].made[0], f.texts[fragments].made[0])?)
 }
 
-fn Forge.start(mut f: Forge, gpu: aion.metal.Gpu) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
-    for i in 0..f.count() { f.ask(gpu, i, false)? }
+fn Stone.is_asked(stone: Stone) -> bool { !stone.asked.is_empty() || !stone.made.is_empty() }
+
+fn Forge.whet(mut f: Forge, gpu: aion.metal.Gpu, at: u64, waits: bool) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    if f.stones[at].is_asked() { return }
+    let (home, name, still) = (f.stones[at].home.clone(), f.stones[at].name.clone(), f.stones[at].still)
+    let text = f.text(gpu, home, aion.scene.EVERYTHING, still)?
+    if !waits && !f.texts[text].is_ready() { return }
+    f.texts[text].settle()?
+    f.stones[at].asked.push_linear(gpu.compute_pipeline_later(f.texts[text].made[0], name)?)
 }
 
-fn Forge.heat(mut f: Forge, gpu: aion.metal.Gpu, wanted: [bool]) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+fn Forge.start(mut f: Forge, gpu: aion.metal.Gpu) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
+    for i in 0..f.count() { f.ask(gpu, i, false)? }
+    for i in 0..f.stones.len_linear() { f.whet(gpu, i, false)? }
+}
+
+fn Forge.heat(mut f: Forge, gpu: aion.metal.Gpu, wanted: [bool], launched: [bool]) needs { aion.metal.Live, aion.shade.Shaders } fails { aion.metal.Error } {
     if f.is_hot() { return }
     f.start(gpu)?
     for i in 0..wanted.len() {
@@ -132,9 +171,19 @@ fn Forge.heat(mut f: Forge, gpu: aion.metal.Gpu, wanted: [bool]) needs { aion.me
         f.ask(gpu, i, true)?
         for k in i + 1..wanted.len() { f.ask(gpu, k, false)? }
     }
+    for i in 0..launched.len() {
+        if !launched[i] || f.stones[i].is_asked() { continue }
+        f.whet(gpu, i, true)?
+        f.start(gpu)?
+    }
     for i in 0..wanted.len() {
         if f.plates[i].asked.is_empty() || !wanted[i] && !f.plates[i].asked[0].is_ready() { continue }
         if move f.plates[i].asked.try_remove(0) is .Some(later) { f.plates[i].made.push_linear(later.pipeline(gpu)?) }
+        f.cold -= 1
+    }
+    for i in 0..launched.len() {
+        if f.stones[i].asked.is_empty() || !launched[i] && !f.stones[i].asked[0].is_ready() { continue }
+        if move f.stones[i].asked.try_remove(0) is .Some(later) { f.stones[i].made.push_linear(later.compute_pipeline(gpu)?) }
         f.cold -= 1
     }
     if f.is_hot() { std.mem.replace(mut f.texts, Vec.new_linear()).drain_with() { move text => text.release() } }
