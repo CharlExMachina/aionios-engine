@@ -14,6 +14,7 @@ struct Failure {
     first: u64
     last: u64
     reason: str
+    reported: bool
 }
 
 linear struct Painter {
@@ -100,15 +101,20 @@ fn Gpu.on(
 }
 
 pub fn Gpu.close(move gpu: Gpu) needs { Live } {
-    let Gpu { device, line, compiler, home, idle, live, painters, filling, .. } = gpu
+    let Gpu { device, line, compiler, home, idle, live, painters, filling, failures, .. } = gpu
+    for failure in failures {
+        if !failure.reported { Warnings.tell(failure.error().text) }
+    }
     filling.drain_with() { move encoder => idle.push(encoder.abandon()) }
     painters.drain_with() { move painter =>
         let Painter { pipeline, .. } = painter
         pipeline.release()
     }
     for work in live {
-        if work.recorder is .Some(recorder) {
+        if work.recorder is .Some(kept) {
+            let recorder = kept
             recorder.wait()
+            recorder.report_fault()
             idle.push(recorder)
         }
     }
@@ -137,17 +143,23 @@ fn sysctl_name(name: std.ffi.CStr, unread: str) -> aion.present.Probe<str> needs
 }
 
 pub fn Gpu.sample_counts(gpu: Gpu) -> Vec<u32> needs { Live } {
-    [count for count in SAMPLE_COUNTS if Mtl.draws_samples(gpu.device.borrow(), count.to_u64())]
+    [count for count in SAMPLE_COUNTS if Mtl.draws_samples(gpu.device.borrow(), count.to_u64()).yes()]
 }
 
 fn Gpu.takes(gpu: Gpu, samples: u32) needs { Live } fails { Error } {
-    if !Mtl.draws_samples(gpu.device.borrow(), samples.to_u64()) { fail Error { text: "this graphics chip does not draw $samples samples a pixel" } }
+    if !Mtl.draws_samples(gpu.device.borrow(), samples.to_u64()).yes() { fail Error { text: "this graphics chip does not draw $samples samples a pixel" } }
 }
 
 pub fn Gpu.info(gpu: Gpu) -> view Info { gpu.info }
 
 pub fn Gpu.encoder(mut gpu: Gpu) -> Encoder needs { Live } fails { Error } {
     gpu.settle()
+    for failure in mut gpu.failures {
+        if !failure.reported {
+            failure.reported = true
+            fail failure.error()
+        }
+    }
     let recorder = match gpu.idle.try_pop() { .Some(kept) => kept, .None => Recorder.new(gpu.device.borrow())? }
     recorder.begin()
     gpu.issued = gpu.issued + 1
@@ -198,7 +210,7 @@ pub fn Gpu.discard(mut gpu: Gpu, move encoder: Encoder) needs { Live } {
     let serial = encoder.serial
     gpu.idle.push(encoder.abandon())
     gpu.live.retain() { work => work.serial != serial }
-    gpu.record_failure(serial, "the work was discarded before it was submitted")
+    gpu.record_failure(serial, "the work was discarded before it was submitted", true)
 }
 
 pub fn Gpu.encode(
@@ -235,9 +247,10 @@ pub fn Gpu.wait(mut gpu: Gpu, ticket: Ticket) needs { Live } fails { Error } {
         gpu.retire(at)
     }
     gpu.settle()
-    for failure in gpu.failures {
+    for failure in mut gpu.failures {
         if failure.covers(ticket.serial) {
-            fail Error { text: "Metal command buffer failed: ${failure.reason}" }
+            failure.reported = true
+            fail failure.error()
         }
     }
 }
@@ -262,12 +275,15 @@ fn Gpu.owns(gpu: Gpu, owner: u64) fails { Error } { if owner != gpu.id { fail fo
 
 fn Failure.covers(failure: Failure, serial: u64) -> bool { failure.first <= serial && serial <= failure.last }
 
-fn Gpu.record_failure(mut gpu: Gpu, serial: u64, move reason: str) {
+fn Failure.error(failure: Failure) -> Error { Error { text: "Metal command buffer failed: ${failure.reason}" } }
+
+fn Gpu.record_failure(mut gpu: Gpu, serial: u64, move reason: str, reported: bool) {
     let count = gpu.failures.len()
     if count > 0 && gpu.failures[count - 1].last + 1 == serial && gpu.failures[count - 1].reason == reason {
         gpu.failures[count - 1].last = serial
+        gpu.failures[count - 1].reported = reported
     } else {
-        gpu.failures.push(Failure { first: serial, last: serial, reason })
+        gpu.failures.push(Failure { first: serial, last: serial, reason, reported })
     }
 }
 
@@ -287,7 +303,7 @@ fn Gpu.retire(mut gpu: Gpu, at: u64) needs { Live } {
     if gpu.live.try_remove(at) is .Some(work) && work.recorder is .Some(kept) {
         let recorder = kept
         if recorder.was_late() is .Some(late) { gpu.late = late }
-        if recorder.fault() is .Some(reason) { gpu.record_failure(work.serial, reason) }
+        if recorder.fault() is .Some(reason) { gpu.record_failure(work.serial, reason, false) }
         gpu.idle.push(recorder)
     }
 }
