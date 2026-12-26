@@ -8,33 +8,51 @@ struct Fetched {
     bytes: Vec<u8>
 }
 
+enum Brought { Nothing, Listed, Coming, Lost(str), Held(aion.wasm.Ref) }
+
+fn Brought.ask() -> Brought needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    settle(aion.wasm.GLOBAL.call(.fetch, [text("./${aion.web.page.LISTS}")])?, .Brought, .Unbrought, 0)?
+    .Coming
+}
+
+fn Brought.next(step: u32, value: aion.wasm.Ref) -> Brought needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if step > 0 { return .Held(keep(value)) }
+    if !value.flag(.ok)? { return Brought.lost("HTTP ${value.number(.status)?.to_u64()}") }
+    settle(value.call(.arrayBuffer, [])?, .Brought, .Unbrought, 1)?
+    .Coming
+}
+
+fn Brought.lost(reason: str) -> Brought { .Lost("${aion.web.page.LISTS} did not arrive. $reason") }
+
 pub struct Host<P> {
     priv app: str
     priv files: Vec<Fetched>
     priv sounds: Vec<str>
     priv ears: u64
     priv missing: u64
+    priv brought: Brought
     priv early: Vec<Early>
     priv door: Door
     priv gpu: Option<Gpu>
     priv page: Vec<Page<P>>
-    priv wishes: aion.present.Wishes
+    priv wishes: Result<aion.present.Wishes, aion.scene.Error>
 }
 
 fn listed(names: [str]) -> Vec<Fetched> { [Fetched { name: name.clone(), bytes: [] } for name in names] }
 
-pub fn Host.new<P>(app: str, files: [str], sounds: [str], wishes: aion.present.Wishes) -> Host<P> {
+pub fn Host.new<P>(app: str, files: [str], sounds: [str], move wishes: Result<aion.present.Wishes, aion.scene.Error>) -> Host<P> {
     Host {
         app: app.clone(),
         files: listed(files),
         sounds: sounds.to_vec(),
         ears: 0,
         missing: 0,
+        brought: .Nothing,
         early: [],
         door: Door {},
         gpu: .None,
         page: [],
-        wishes: wishes.clone(),
+        wishes,
     }
 }
 
@@ -74,6 +92,7 @@ fn Host.event<P: aion.scene.Player>(
     }
     match topic {
         .Start => h.begin()?
+        .Seal => if aion.scene.Player.saves<P>() { return seal<P>(value)? }
         .Thin => return Forms.thin(value)?
         .Hear => return h.hear(detail, value)?
         .Answered => h.answered(detail, value)?
@@ -84,14 +103,23 @@ fn Host.event<P: aion.scene.Player>(
             h.files[detail.to_u64()].bytes = bytes
             h.missing -= 1
         }
+        .Brought => h.brought = Brought.next(detail, value)?
+        .Unbrought => h.brought = Brought.lost(aion.wasm.Thrown { error: value }.reason())
         .Adapter => if !h.door.enter(value, aion.build.Kind.dev())? { fail unoffered()? }
-        .Device => h.gpu = .Some(h.door.open(value)?)
+        .Device => {
+            let gpu = h.door.open(value)?
+            if h.brought is .Listed && gpu.keeps_peak()? { h.brought = Brought.ask()? }
+            h.gpu = .Some(gpu)
+        }
         .Lost => fail aion.wasm.thrown(GONE)
         .Faulted => fail aion.wasm.Thrown { error: value.get(.error)? }
         _ => fail aion.wasm.Thrown { error: value }
     }
     if h.missing > 0 { return }
-    if h.gpu.take() is .Some(gpu) { h.launch(gpu, load)? }
+    if h.gpu.take() is .Some(gpu) {
+        let wishes = match h.wishes { .Ok(wishes) => wishes, .Err(problem) => fail aion.wasm.thrown(problem.reason) }
+        h.launch(gpu, wishes, load)?
+    }
 }
 
 fn Host.hear<P>(mut h: Host<P>, detail: u32, value: aion.wasm.Ref) needs { Ears } fails { aion.wasm.Thrown } {
@@ -110,6 +138,7 @@ fn Host.begin<P>(mut h: Host<P>) needs { aion.wasm.Browser } fails { aion.wasm.T
     for i in 0..h.files.len() {
         settle(aion.wasm.GLOBAL.call(.fetch, [text("./${h.files[i].name}")])?, .Answered, .Broken, i.to_u32())?
     }
+    if !aion.wasm.GLOBAL.get(.document)?.call(.getElementById, [text(aion.web.page.LISTED)])?.is_none() { h.brought = .Listed }
 }
 
 fn Host.answered<P>(h: Host<P>, detail: u32, answer: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
@@ -123,6 +152,7 @@ fn Host.answered<P>(h: Host<P>, detail: u32, answer: aion.wasm.Ref) needs { aion
 fn Host.launch<P: aion.scene.Player>(
     mut h: Host<P>,
     gpu: Gpu,
+    wishes: aion.present.Wishes,
     load: (mut aion.scene.Files, str) -> Result<P, aion.scene.Error>,
 ) needs { Drawing, Ears, Forms, aion.build.Kind } fails { aion.wasm.Thrown } {
     let outside = Outside.open(gpu, std.mem.take(mut h.door), std.mem.take(mut h.sounds))?
@@ -131,6 +161,7 @@ fn Host.launch<P: aion.scene.Player>(
     let edges = aion.present.Edges.from_name(outside.saved(h.app, EDGES) ?? "")
     let (loud, keys) = (outside.saved(h.app, LOUDNESS) ?? "", outside.saved(h.app, KEYS) ?? "")
     if outside.saved(h.app, BRIGHT) == .Some(OFF) { outside.dom.at(.Hdr).set(.checked, flag(false))? }
+    if aion.scene.Vibration.used() && wishes.want(.ControllerVibration) != .Off { outside.pads.rumble.recall(outside.saved(h.app, aion.scene.VIBRATION) ?? "") }
     let files = aion.scene.Files.new()
     let fetched = std.mem.take(mut h.files)
     for file in move fetched {
@@ -143,11 +174,12 @@ fn Host.launch<P: aion.scene.Player>(
     match move loaded {
         .Ok(player) => {
             notes.append_move(aion.scene.Player.remarks(player))
-            h.page.push(Page.new(move player, h.app, move outside, std.mem.take(mut h.early), Quality.of(tier)?, h.wishes, edges))
+            h.page.push(Page.new(move player, h.app, move outside, std.mem.take(mut h.early), Quality.of(tier)?, wishes, edges))
         }
         .Err(problem) => fail aion.wasm.thrown(problem.reason)
     }
     h.page[0].recall(loud, keys)
+    h.page[0].brought = std.mem.replace(mut h.brought, .Nothing)
     h.page[0].prepare()?
     h.page[0].fit()?
     let alone = aion.wasm.ASIDE.get(.trouble)?.text()
