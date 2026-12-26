@@ -1,9 +1,5 @@
 namespace aion.world.copies
 
-pub const STANDING_BULBS: u64 = 0
-pub const MOVING_BULBS: u64 = 1
-pub const EXACT: u64 = 1
-pub const COPIES: u64 = 0
 pub const COPYING: u64 = 2
 pub const COPY_ROWS: u32 = 2
 pub const COPIES_WIDE: u32 = 1024
@@ -18,6 +14,8 @@ priv const SLACK: f32 = 0.5
 priv const STEEP: f32 = 10.0
 priv const SHEER: f32 = 40.0
 priv const LEAST: f32 = 0.3
+priv const CLOSER: f32 = 0.5
+priv const CLOSEST: f32 = 4.0
 priv const SPLIT: f32 = 1000000000000.0
 
 @repr(C) @derive(Copy)
@@ -98,30 +96,90 @@ fn cell(at: simd<f32, 2>, part: simd<f32, 2>, copies: shade.Texture, map: simd<f
     copies.read(shade.to_uvec2(placed(spot, shade.xy(map), map.lane(2), RIM))) * shade.vec4(spot.deep, spot.deep, spot.deep, 1.0)
 }
 
-pub fn coarse_fragment(position: simd<f32, 4>, copies: shade.Texture, copying: Copying) -> simd<f32, 4> {
+@derive(Copy)
+struct Area { first: simd<f32, 2>, pace: f32, last: f32, part: simd<f32, 2>, folds: u32, map: simd<f32, 4> }
+
+@derive(Copy)
+struct Row { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4> }
+
+@derive(Copy)
+struct Nine { a: Row, b: Row, c: Row }
+
+fn area(position: simd<f32, 4>, copying: Copying) -> Area {
     let part = part_of(position, copying.tile)
     let half = copying.tile.lane(2) * 0.5 - RIM
-    let first = middle_of(position, copying.tile, part) - 0.5
-    let step = 1.0 / copying.tile.lane(3)
-    let steps = copying.tile.lane(3).to_u32()
+    let middle = middle_of(position, copying.tile, part)
+    let first = (middle - 0.5) / half
+    let pace = 1.0 / (copying.tile.lane(3) * half)
+    let last = copying.tile.lane(3) - 0.5
+    if middle.lane(0).abs().max(middle.lane(1).abs()) + 0.5 > half { return Area { first, pace, last, part, folds: 1, map: copying.map } }
+    let start = placed(Spot { at: first, part, deep: 1.0 }, shade.xy(copying.map), copying.map.lane(2), RIM)
+    Area { first: start, pace: pace * (copying.map.lane(2) * 0.5 - RIM), last, part, folds: 0, map: copying.map }
+}
+
+fn straight(x: f32, y: f32, a: Area, copies: shade.Texture) -> simd<f32, 4> { copies.read(shade.to_uvec2(a.first + shade.vec2(x, y) * a.pace)) }
+
+fn bent(x: f32, y: f32, a: Area, copies: shade.Texture) -> simd<f32, 4> { cell(a.first + shade.vec2(x, y) * a.pace, a.part, copies, a.map) }
+
+fn three(k: u32, a: Area) -> simd<f32, 4> { (shade.vec3(0.5, 1.5, 2.5) + (k * 3).to_f32()).min(shade.splat3(a.last)) }
+
+fn nine(across: u32, down: u32, a: Area, copies: shade.Texture) -> Nine {
+    let x = three(across, a)
+    let y = three(down, a)
+    if a.folds == 0 {
+        return Nine {
+            a: Row { a: straight(x.lane(0), y.lane(0), a, copies), b: straight(x.lane(1), y.lane(0), a, copies), c: straight(x.lane(2), y.lane(0), a, copies) }
+            b: Row { a: straight(x.lane(0), y.lane(1), a, copies), b: straight(x.lane(1), y.lane(1), a, copies), c: straight(x.lane(2), y.lane(1), a, copies) }
+            c: Row { a: straight(x.lane(0), y.lane(2), a, copies), b: straight(x.lane(1), y.lane(2), a, copies), c: straight(x.lane(2), y.lane(2), a, copies) }
+        }
+    }
+    Nine {
+        a: Row { a: bent(x.lane(0), y.lane(0), a, copies), b: bent(x.lane(1), y.lane(0), a, copies), c: bent(x.lane(2), y.lane(0), a, copies) }
+        b: Row { a: bent(x.lane(0), y.lane(1), a, copies), b: bent(x.lane(1), y.lane(1), a, copies), c: bent(x.lane(2), y.lane(1), a, copies) }
+        c: Row { a: bent(x.lane(0), y.lane(2), a, copies), b: bent(x.lane(1), y.lane(2), a, copies), c: bent(x.lane(2), y.lane(2), a, copies) }
+    }
+}
+
+fn nearest_of(r: Row) -> f32 { r.a.lane(0).max(r.b.lane(0)).max(r.c.lane(0)) }
+
+fn farthest_of(r: Row) -> f32 { r.a.lane(2).min(r.b.lane(2)).min(r.c.lane(2)) }
+
+fn halved(own: simd<f32, 4>, middle: f32) -> simd<f32, 4> {
+    let share = shade.vec4(own.lane(3), 1.0 - own.lane(3), 0.0, 0.0)
+    let deep = shade.vec4(own.lane(1), own.lane(2), 0.0, 0.0)
+    let closer = share * over(deep, middle)
+    let other = share - closer
+    shade.vec4(total(closer * deep), total(other * deep), total(closer), total(other))
+}
+
+fn halves(r: Row, middle: f32, counts: simd<f32, 4>) -> simd<f32, 4> { halved(r.a, middle) * counts.lane(0) + halved(r.b, middle) * counts.lane(1) + halved(r.c, middle) * counts.lane(2) }
+
+fn counted(k: u32, a: Area) -> simd<f32, 4> { (shade.vec3(0.5, -0.5, -1.5) - (k * 3).to_f32() + a.last).clamp(0.0, 1.0) }
+
+pub fn coarse_fragment(position: simd<f32, 4>, copies: shade.Texture, copying: Copying) -> simd<f32, 4> {
+    let a = area(position, copying)
+    let threes = (copying.tile.lane(3).to_u32() + 2) / 3
     let near: f32 = 0.0
     let far: f32 = 1.0
-    for k in 0..steps * steps {
-        let own = cell((first + shade.vec2((k % steps).to_f32() + 0.5, (k / steps).to_f32() + 0.5) * step) / half, part, copies, copying.map)
-        near = near.max(own.lane(0))
-        far = far.min(own.lane(2))
+    for y in 0..threes {
+        for x in 0..threes {
+            let own = nine(x, y, a, copies)
+            near = near.max(nearest_of(own.a)).max(nearest_of(own.b).max(nearest_of(own.c)))
+            far = far.min(farthest_of(own.a)).min(farthest_of(own.b).min(farthest_of(own.c)))
+        }
     }
+    if near <= far { return shade.vec4(near, near, near, 1.0) }
     let middle = (near + far) * 0.5
     let sums = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    for k in 0..steps * steps {
-        let own = cell((first + shade.vec2((k % steps).to_f32() + 0.5, (k / steps).to_f32() + 0.5) * step) / half, part, copies, copying.map)
-        let share = shade.vec4(own.lane(3), 1.0 - own.lane(3), 0.0, 0.0)
-        let deep = shade.vec4(own.lane(1), own.lane(2), 0.0, 0.0)
-        let closer = share * over(deep, middle)
-        let other = share - closer
-        sums = sums + shade.vec4(total(closer * deep), total(other * deep), total(closer), total(other))
+    for y in 0..threes {
+        let down = counted(y, a)
+        for x in 0..threes {
+            let own = nine(x, y, a, copies)
+            let across = counted(x, a)
+            sums = sums + halves(own.a, middle, across) * down.lane(0) + halves(own.b, middle, across) * down.lane(1) + halves(own.c, middle, across) * down.lane(2)
+        }
     }
-    if near <= far || sums.lane(3) <= 0.0 || sums.lane(2) <= 0.0 { return shade.vec4(near, near, near, 1.0) }
+    if sums.lane(3) <= 0.0 || sums.lane(2) <= 0.0 { return shade.vec4(near, near, near, 1.0) }
     shade.vec4(near, sums.lane(0) / sums.lane(2), sums.lane(1) / sums.lane(3), sums.lane(2) / (sums.lane(2) + sums.lane(3)))
 }
 
@@ -226,18 +284,18 @@ fn weighed(depths: simd<f32, 4>, aside: simd<f32, 2>, tilt: simd<f32, 2>, least:
     shade.vec3(weight * (near + far), some * depths.lane(1) + more * depths.lane(2), some + more)
 }
 
-pub fn softly(p: aion.world.light.Skin, off: simd<f32, 4>, code: u32, size: f32, flat: f32, room: aion.world.light.Room) -> simd<f32, 2> {
+pub fn softly(p: aion.world.light.Skin, off: simd<f32, 4>, code: u32, size: f32, flat: f32, room: aion.world.light.Room) -> simd<f32, 4> {
     let c = cone(p, off, code, size, flat, room.lamps.size.lane(3))
     let half = c.most * 0.5 - RIM
     let wide = narrowed(c, room)
-    if wide < 0.0 { return shade.vec2(1.0, 1.0) }
-    if wide * half <= LEAST { return shade.vec2(1.0, 0.0) }
+    if wide < 0.0 { return shade.vec4(1.0, 1.0, 0.0, 0.0) }
+    if wide * half <= LEAST { return shade.vec4(1.0, 0.0, 0.0, 0.0) }
     let level = rung(wide * half * 2.0, c.last)
     let seen = held(c, level, room)
-    if seen.lane(2) <= 0.002 { return shade.vec2(1.0, 0.0) }
+    if seen.lane(2) <= 0.002 { return shade.vec4(1.0, 0.0, 0.0, 0.0) }
     let cells = c.spread * (seen.lane(1) / seen.lane(2) - c.own) * half
     let share = shade.smoothstep(LEAST, 1.0, cells)
-    if share <= 0.0 { return shade.vec2(1.0, 0.0) }
+    if share <= 0.0 { return shade.vec4(1.0, 0.0, 0.0, 0.0) }
     let step = cells.max(1.0).log2().min(c.last.to_f32())
     let low = step.to_u32()
     let high = if low < c.last { low + 1 } else { low }
@@ -245,5 +303,6 @@ pub fn softly(p: aion.world.light.Skin, off: simd<f32, 4>, code: u32, size: f32,
     let coarse = seen.lane(0)
     if low != level { fine = held(c, low, room).lane(0) }
     if high != level { coarse = held(c, high, room).lane(0) }
-    shade.vec2(1.0 - shade.mix1(fine, coarse, step - low.to_f32()), share)
+    let reach = (cells * CLOSER).min(CLOSEST)
+    shade.vec4(1.0 - shade.mix1(fine, coarse, step - low.to_f32()), share, shade.saturate1(reach / LEAST - 1.0), c.own + reach / (c.spread * half))
 }
