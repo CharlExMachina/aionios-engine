@@ -1,0 +1,124 @@
+namespace aion.web
+
+priv const SIDE: u32 = 4
+priv const BLOCK: u32 = 16
+priv const PACKED: str = "bc7-rgba-unorm"
+priv const PACKED_LIGHT: str = "bc7-rgba-unorm-srgb"
+
+@derive(Copy)
+struct Canvas { texture: u64, image: aion.wasm.Ref, pane: aion.scene.Pane, first: u32, is_packed: bool }
+
+struct Fill { canvas: Canvas, part: u64, level: u32, end: u32, row: u32, left: Vec<u8> }
+
+@derive(Copy)
+enum Listed {
+    Points
+    Shorts
+    Longs
+}
+
+struct Row { mesh: u64, buffer: aion.wasm.Ref, at: u64, kind: Listed, corners: aion.pack.Corners, left: Vec<u32>, count: u32 }
+
+fn side(size: (u32, u32), level: u32) -> (u32, u32) { (std.num.max(size.0 >> level, 1), std.num.max(size.1 >> level, 1)) }
+
+fn Renderer.canvas(mut r: Renderer, texture: u64, pane: aion.scene.Pane) -> Canvas needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (gpu, colors, first) = (r.desk.gpu, r.laid[texture].kind.colors, 0u32)
+    let limit = gpu.limit(.maxTextureDimension2D)?.to_u32()
+    while std.num.max(pane.size.0, pane.size.1) >> first > limit { first += 1 }
+    let size = side(pane.size, first)
+    let is_packed = pane.packed && size.0 % SIDE == 0 && size.1 % SIDE == 0 && gpu.packs
+    let options = aion.wasm.record([
+        (.size, listed_of([.Num(size.0.to_f64()), .Num(size.1.to_f64())])?), (.format, if is_packed { text(PACKED) } else { .Word(.rgba8unorm) }),
+        (.usage, .Num(PASTED + READ)), (.mipLevelCount, .Num((pane.levels() - first).to_f64())),
+    ])?
+    if colors { options.set(.viewFormats, listed_of([if is_packed { text(PACKED_LIGHT) } else { .Of(gpu.lit) }])?)? }
+    let image = r.desk.stock.own(gpu.device.call(.createTexture, [.Of(options)])?)
+    r.desk.props.textures[texture] = image
+    r.desk.props.views[texture + 1] = r.desk.props.views[0]
+    if colors { r.desk.props.lights[texture + 1] = r.desk.props.lights[0] }
+    Canvas { texture, image, pane, first, is_packed }
+}
+
+fn Canvas.fill(c: Canvas, part: u64) -> Option<Fill> {
+    let (from, end) = c.pane.part(part)
+    if from < c.first { .None } else { .Some(Fill { canvas: c, part, level: from, end, row: 0, left: [] }) }
+}
+
+fn Fill.pour(mut f: Fill, gpu: Gpu, bytes: [u8]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let used: u64 = 0
+    f.left.push_bytes(bytes)
+    while f.level < f.end {
+        let (wide, tall) = side(f.canvas.pane.size, f.level)
+        let (line, lines) = if f.canvas.pane.packed { ((wide + SIDE - 1) / SIDE * BLOCK, (tall + SIDE - 1) / SIDE) } else { (wide * 4, tall) }
+        let ready = std.num.min((f.left.len() - used) / line.to_u64(), (lines - f.row).to_u64())
+        if ready == 0 { break }
+        f.write(gpu, f.left[used..used + ready * line.to_u64()], line, ready.to_u32())?
+        used += ready * line.to_u64()
+        f.row += ready.to_u32()
+        if f.row < lines { continue }
+        f.row = 0
+        f.level += 1
+    }
+    f.left = f.left[used..].to_vec()
+}
+
+fn Fill.write(f: Fill, gpu: Gpu, lines: [u8], line: u32, count: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let ((wide, tall), pane) = (side(f.canvas.pane.size, f.level), f.canvas.pane)
+    let top = if pane.packed { f.row * SIDE } else { f.row }
+    if !pane.packed { return f.lay(gpu, lines, line, top, (wide, count))? }
+    if f.canvas.is_packed { return f.lay(gpu, lines, line, top, (line / BLOCK * SIDE, count * SIDE))? }
+    let size = (wide, std.num.min(count * SIDE, tall - top))
+    f.lay(gpu, aion.scene.texture.unpacked(lines, size), wide * 4, top, size)?
+}
+
+fn Fill.lay(f: Fill, gpu: Gpu, texels: [u8], line: u32, top: u32, size: (u32, u32)) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.wasm.Browser.texture(gpu.queue, aion.wasm.Patch { image: f.canvas.image, level: f.level - f.canvas.first, top, size, line }, texels)?
+}
+
+fn Renderer.unveil(mut r: Renderer, fill: Fill) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let Canvas { texture, image, pane, first, is_packed } = fill.canvas
+    let from = pane.part(fill.part).0
+    r.desk.props.views[texture + 1] = r.desk.stock.hold(levels_of(image, from - first, pane.levels() - from)?)
+    if !r.laid[texture].kind.colors { return }
+    let light = if is_packed { aion.wasm.Browser.text(PACKED_LIGHT) } else { r.desk.gpu.lit }
+    r.desk.props.lights[texture + 1] = r.desk.stock.hold(levels_of(image, from - first, pane.levels() - from, light)?)
+}
+
+@derive(Copy)
+struct Space { points: u64, corners: u64 }
+
+fn Renderer.rooms(mut r: Renderer, meshes: [aion.scene.Mesh]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (most, first, spaces): (u64, u64, Vec<Space>) = (r.desk.gpu.limit(.maxStorageBufferBindingSize)?.to_u64(), r.desk.props.stores.len(), [])
+    for i in 0..meshes.len {
+        let .Some(kept) = meshes[i].kept else { continue }
+        let (own, count) = (kept.shape[aion.scene.POINTS].size, kept.shape[aion.scene.CORNERS].size)
+        if spaces.is_empty() || spaces[spaces.len() - 1].points + own > most { spaces.push(Space { points: 0, corners: 0 }) }
+        let last = spaces.len() - 1
+        let room = aion.scene.IndexRoom.of(own / POINT_BYTES, count, spaces[last].corners)
+        r.desk.props.parts[i] = Part { store: first + last, base: (spaces[last].points / POINT_BYTES).to_u32(), first: room.first(), short: room.short, corners: own / POINT_BYTES, ..r.desk.props.parts[i] }
+        spaces[last] = Space { points: spaces[last].points + own, corners: room.end() }
+    }
+    for space in spaces {
+        let (points, indices) = (r.desk.stock.room(space.points, LISTS)?, r.desk.stock.room(space.corners, INDICES)?)
+        r.desk.props.stores.push(Store { points, pulls: r.desk.props.stores[0].pulls, indices })
+    }
+}
+
+fn Row.put(mut r: Row, gpu: Gpu, bytes: [u8]) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    aion.wasm.Browser.buffer(gpu.queue, r.buffer, r.at, bytes)?
+    r.at += bytes.len
+}
+
+fn Row.pour(mut r: Row, gpu: Gpu, bytes: [u8], is_last: bool) needs { aion.wasm.Browser } fails { aion.scene.Error, aion.wasm.Thrown } {
+    if r.kind is .Points { return r.put(gpu, bytes)? }
+    let before = r.left.len()
+    r.corners.take(bytes, mut r.left)?
+    r.count += (r.left.len() - before).to_u32()
+    if is_last { r.corners.close(r.count.to_u64())? }
+    let ready = if r.kind is .Longs || is_last { r.left.len() } else { r.left.len() / 2 * 2 }
+    let listed: Vec<u8> = Vec.with_capacity(ready * 4)
+    for corner in r.left[..ready] { if r.kind is .Longs { listed.push_u32_le(corner) } else { listed.push_u16_le(corner.to_u16()) } }
+    if listed.len() % 4 > 0 { listed.push_u16_le(0) }
+    r.put(gpu, listed)?
+    r.left = r.left[ready..].to_vec()
+}
