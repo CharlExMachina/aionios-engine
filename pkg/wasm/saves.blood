@@ -4,7 +4,7 @@ pub const SAVES: str = r#"
 const saves = app => new Promise((resolve, reject) => {
   const opening = indexedDB.open('Aionios/' + app + '/Saves', 1)
   opening.onupgradeneeded = () => {
-    for (const name of ['slots', 'current', 'previous']) opening.result.createObjectStore(name)
+    for (const name of ['slots', 'current', 'previous', 'leaving']) opening.result.createObjectStore(name)
   }
   opening.onerror = () => reject(opening.error)
   opening.onblocked = () => reject(Error('Close the other game tabs to open your saves.'))
@@ -12,7 +12,9 @@ const saves = app => new Promise((resolve, reject) => {
 })
 
 let database
-const progress = async (app, topic, action, name, snapshot, sealed) => {
+const newest = new Map()
+let left = true
+const progress = async (app, topic, action, name, snapshot, sealed, fresh) => {
   if (action === 'list') {
     database = await saves(app)
     database.onversionchange = () => database.close()
@@ -25,8 +27,8 @@ const progress = async (app, topic, action, name, snapshot, sealed) => {
   const pieces = slot => IDBKeyRange.bound([slot, 0], [slot, Infinity])
   let file
   if (writing && sealed) {
-    const write = db.transaction('current', 'readwrite', {durability: 'strict'})
-    const staged = write.objectStore('current')
+    const write = db.transaction('leaving', 'readwrite', {durability: 'strict'})
+    const staged = write.objectStore('leaving')
     staged.delete(pieces(name))
     staged.put([name, Date.now(), action === 'recover'], [name])
     const size = 32768
@@ -36,15 +38,21 @@ const progress = async (app, topic, action, name, snapshot, sealed) => {
       write.oncomplete = resolve
       write.onabort = () => reject(write.error ?? Error('Save cancelled.'))
     })
+    left = true
   } else if (writing) {
     const [bytes] = await aside.run('twin', aside.module, topic, snapshot)
+    if (!fresh()) return
     file = new Blob([bytes])
   }
   const result = await new Promise((resolve, reject) => {
-    const transaction = db.transaction(['slots', 'current', 'previous'], 'readwrite', {durability: 'strict'})
+    const gather = left
+    const transaction = db.transaction(['slots', 'current', 'previous', ...gather ? ['leaving'] : []], 'readwrite', {durability: 'strict'})
     const slots = transaction.objectStore('slots'), current = transaction.objectStore('current')
     let reply
-    transaction.oncomplete = () => resolve(reply)
+    transaction.oncomplete = () => {
+      if (gather) left = false
+      resolve(reply)
+    }
     transaction.onabort = () => reject(transaction.error ?? Error('Save cancelled.'))
     const save = (slot, stamp, recovered, blob, done) => {
       const earlier = current.get(slot)
@@ -57,24 +65,25 @@ const progress = async (app, topic, action, name, snapshot, sealed) => {
         done(row)
       }
     }
-    const pending = current.openCursor(IDBKeyRange.lowerBound([]))
+    const answer = () => {
+      if (file) return save(name, Date.now(), action === 'recover', file, row => { reply = row })
+      const read = action === 'list' ? slots.getAll() : writing ? slots.get(name) : transaction.objectStore(action).get(name)
+      read.onsuccess = () => { reply = read.result }
+    }
+    if (!gather) return answer()
+    const leaving = transaction.objectStore('leaving')
+    const pending = leaving.openCursor()
     pending.onsuccess = () => {
       const cursor = pending.result
-      if (cursor) {
-        const [slot, stamp, recovered] = cursor.value
-        const range = pieces(slot)
-        const parts = current.getAll(range)
-        parts.onsuccess = () => save(slot, stamp, recovered, new Blob(parts.result), () => {
-          current.delete(range)
-          cursor.delete()
-          cursor.continue()
-        })
-      } else if (file) {
-        save(name, Date.now(), action === 'recover', file, row => { reply = row })
-      } else {
-        const read = action === 'list' ? slots.getAll() : writing ? slots.get(name) : transaction.objectStore(action).get(name)
-        read.onsuccess = () => { reply = read.result }
-      }
+      if (!cursor) return answer()
+      const [slot, stamp, recovered] = cursor.value
+      const range = pieces(slot)
+      const parts = leaving.getAll(range)
+      parts.onsuccess = () => save(slot, stamp, recovered, new Blob(parts.result), () => {
+        leaving.delete(range)
+        cursor.delete()
+        cursor.continue()
+      })
     }
   })
   if (action === 'list') {
@@ -89,6 +98,10 @@ const progress = async (app, topic, action, name, snapshot, sealed) => {
 }
 
 aside.store = (app, receive, topic, action, name, snapshot, sealed) => {
-  progress(app, topic, action, name, snapshot, sealed).then(receive, error => receive(['error', String(error.message ?? error)]))
+  const turn = {}
+  newest.set(name, turn)
+  const fresh = () => newest.get(name) === turn
+  const reply = value => { if (fresh()) receive(value) }
+  progress(app, topic, action, name, snapshot, sealed, fresh).then(reply, error => reply(['error', String(error.message ?? error)]))
 }
 "#
