@@ -3,27 +3,33 @@ namespace aion.player.screen
 pub struct Begun {
     priv early: Option<aion.thin.Load>
     priv work: Option<aion.thin.Work>
+    priv seeds: Option<aion.rays.Seeds>
 }
 
-pub fn Begun.none() -> Begun { Begun { early: .None, work: .None } }
+pub fn Begun.none() -> Begun { Begun { early: .None, work: .None, seeds: .None } }
 
-fn Begun.of(meshes: [aion.scene.Mesh], early: bool) -> Begun {
-    let forms = aion.thin.Forms.of(meshes)
-    if forms.is_empty() { return Begun.none() }
-    let work = aion.thin.Work.new(forms, meshes.len)
-    if !early { return Begun { early: .None, work: .Some(work) } }
-    let early = work.first()
-    Begun { early: .Some(early), work: if work.is_done() { .None } else { .Some(work) } }
+fn Begun.of(assets: aion.scene.Assets, early: bool, grows: bool) -> Begun {
+    let begun = Begun.none()
+    if grows && aion.rays.asked(assets) { begun.seeds = .Some(aion.rays.Seeds.of(assets.meshes)) }
+    let forms = aion.thin.Forms.of(assets.meshes)
+    if forms.is_empty() { return begun }
+    let work = aion.thin.Work.new(forms, assets.meshes.len())
+    if early { begun.early = .Some(work.first()) }
+    if !early || !work.is_done() { begun.work = .Some(work) }
+    begun
 }
 
 pub struct Order {
     priv number: u64
-    priv work: aion.thin.Work
+    priv work: Option<aion.thin.Work>
+    priv seeds: Option<aion.rays.Seeds>
 }
+
+enum Made { Forms(aion.thin.Load), Trees(aion.rays.Grown), Nothing(aion.scene.Error) }
 
 pub struct Finished {
     priv number: u64
-    priv load: aion.thin.Load
+    priv made: Made
 }
 
 @derive(Copy)
@@ -34,21 +40,34 @@ pub struct Thinner {
 
 priv const TRIES: u64 = 500
 
-pub fn thinning(orders: std.sync.Channel<Order>, loads: std.sync.Channel<Finished>) {
+pub fn thinning(orders: std.sync.Channel<Order>, loads: std.sync.Channel<Finished>) needs { aion.scene.Shelves } {
     loop {
         let order = orders.recv() catch { std.sync.ChannelClosed => return }
         finish(move order, orders, loads)
     }
 }
 
-fn finish(move order: Order, orders: std.sync.Channel<Order>, loads: std.sync.Channel<Finished>) {
-    let Order { number, work } = order
-    while goes_on(mut work, number, orders, loads) {}
+fn finish(move order: Order, orders: std.sync.Channel<Order>, loads: std.sync.Channel<Finished>) needs { aion.scene.Shelves } {
+    let Order { number, work, seeds } = order
+    if move seeds is .Some(growing) {
+        loop {
+            if orders.len() > 0 || orders.is_closed() { return }
+            let more = growing.go() catch { problem => {
+                let _ = loads.send(Finished { number, made: .Nothing(aion.scene.Error { reason: "Rays unavailable. ${problem.reason}" }) })
+                break
+            } }
+            if more { continue }
+            let _ = loads.send(Finished { number, made: .Trees(growing.grown()) })
+            break
+        }
+    }
+    let .Some(thinner) = work else { return }
+    while goes_on(mut thinner, number, orders, loads) {}
 }
 
 fn goes_on(mut work: aion.thin.Work, number: u64, orders: std.sync.Channel<Order>, loads: std.sync.Channel<Finished>) -> bool {
     if work.is_done() || orders.len() > 0 || orders.is_closed() { return false }
-    if move work.go(TRIES) is .Some(load) { let _ = loads.send(Finished { number, load }) }
+    if move work.go(TRIES) is .Some(load) { let _ = loads.send(Finished { number, made: .Forms(load) }) }
     true
 }
 
@@ -56,35 +75,48 @@ pub struct Fitting {
     priv number: u64
     priv begun: Begun
     priv awaited: bool
+    priv grows: bool
 }
 
-fn Begun.is_none(b: Begun) -> bool { b.early.is_none() && b.work.is_none() }
+fn Begun.shapes(b: Begun) -> bool { b.early.is_some() || b.work.is_some() }
 
-pub fn Fitting.new(move begun: Begun) -> Fitting { Fitting { number: 0, awaited: !begun.is_none(), begun } }
+pub fn Fitting.new(move begun: Begun) -> Fitting { Fitting { number: 0, awaited: begun.shapes(), grows: begun.seeds.is_some(), begun } }
 
 pub fn Fitting.renew(mut f: Fitting, move begun: Begun) {
     f.number += 1
-    f.awaited = !begun.is_none()
+    f.awaited = begun.shapes()
+    f.grows = begun.seeds.is_some()
     f.begun = begun
 }
 
-pub fn Fitting.awaited(f: Fitting) -> bool { f.awaited }
+pub fn Fitting.awaited(f: Fitting) -> bool needs { Windows } { f.awaited || f.grows && !Windows.traces() }
 
 pub fn Fitting.ask(mut f: Fitting, thinner: Thinner) {
-    let .Some(work) = f.begun.work.take() else { return }
-    let _ = thinner.orders.send(Order { number: f.number, work })
+    if f.begun.work.is_none() && f.begun.seeds.is_none() { return }
+    let _ = thinner.orders.send(Order { number: f.number, work: f.begun.work.take(), seeds: f.begun.seeds.take() })
 }
 
 pub fn Fitting.take(mut f: Fitting, thinner: Thinner) -> Option<aion.scene.Pieces> needs { Windows } fails { aion.scene.Error } {
     if f.begun.early.take() is .Some(load) { return f.fit(load)? }
     loop {
         let .Ok(finished) = thinner.loads.try_recv() else { return .None }
-        if finished.number == f.number { return f.fit(finished.load)? }
+        if finished.number != f.number { continue }
+        match move finished.made {
+            .Forms(load) => if f.awaited { return f.fit(load)? },
+            .Trees(trees) => f.grows = Windows.plant(trees),
+            .Nothing(problem) => {
+                f.grows = false
+                fail problem
+            }
+        }
     }
 }
 
 fn Fitting.fit(mut f: Fitting, load: aion.thin.Load) -> Option<aion.scene.Pieces> needs { Windows } fails { aion.scene.Error } {
-    Windows.extend(load.meshes())?
+    Windows.extend(load.meshes()) catch { problem => {
+        f.awaited = false
+        fail aion.scene.Error { reason: "Thinner shapes unavailable. ${problem.reason}" }
+    } }
     f.awaited = !load.is_last
     load.pieces.clone()
 }

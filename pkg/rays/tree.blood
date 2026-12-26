@@ -2,10 +2,9 @@ namespace aion.rays
 
 const EDGE: f32 = 32.0
 const GRID: f32 = 2097024.0
-const EMPTY: simd<u32, 4> = std.simd.u32x4.from_array([0xffff, 0xffff, 0xffff, 0xffff])
-const NOBODY: simd<u32, 4> = std.simd.u32x4.from_array([0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff])
 priv const CORNER: u64 = 0x1fffff
 priv const LOOK: u64 = 12
+priv const NEAR: u32 = 512
 
 @derive(Copy)
 struct Box { low: simd<f32, 4>, high: simd<f32, 4> }
@@ -23,36 +22,12 @@ fn Box.skin(b: Box) -> f32 {
     x * y + y * z + z * x
 }
 
-struct Tree {
-    nodes: Vec<simd<u32, 4>>
-    blocks: Vec<simd<u32, 4>>
-    leaves: Vec<[u32; 4]>
-    sides: Vec<[u32; 4]>
-    low: [f32; 3]
-    cell: f32
-}
+struct Tree { nodes: Vec<[u32; 4]>, pairs: Vec<[u32; 2]>, low: [f32; 3], cell: f32 }
 
-fn leaf(mesh: aion.scene.Mesh, face: u64, turn: u64, mask: u32) -> [u32; 4] {
-    let uv = [[0.0f32; 2]; 3]
-    for i in 0u64..3 { uv[i] = mesh.vertices[mesh.indices[face * 3 + (turn + i) % 3]].uv }
-    let u = uv[0][0].min(uv[1][0]).min(uv[2][0]).floor()
-    let v = uv[0][1].min(uv[1][1]).min(uv[2][1]).floor()
-    let across = (uv[0][0].max(uv[1][0]).max(uv[2][0]) - u).max(uv[0][1].max(uv[1][1]).max(uv[2][1]) - v)
-    let wide = 0u32
-    while wide < 7 && (1u32 << wide).to_f32() < across { wide += 1 }
-    let scale = 4096.0 / (1u32 << wide).to_f32()
-    let words = [0u32; 4]
-    for i in 0u64..3 { words[i] = std.num.min(4095, ((uv[i][0] - u) * scale).to_u32()) | std.num.min(4095, ((uv[i][1] - v) * scale).to_u32()) << 12 }
-    words[1] = words[1] | wide << 24
-    words[3] = mask
-    words
-}
-
-fn Tree.of(mesh: aion.scene.Mesh, mask: Option<u32>) -> Tree {
-    let indices = mesh.indices
+fn Tree.of(points: [[f32; 3]], indices: [u32]) -> Tree {
     let (low, high) = ([3.0e38f32; 3], [-3.0e38f32; 3])
     for i in indices {
-        let at = mesh.vertices[i].position
+        let at = points[i]
         for d in 0u64..3 {
             low[d] = low[d].min(at[d])
             high[d] = high[d].max(at[d])
@@ -61,30 +36,30 @@ fn Tree.of(mesh: aion.scene.Mesh, mask: Option<u32>) -> Tree {
     let widest = (high[0] - low[0]).max(high[1] - low[1]).max(high[2] - low[2])
     let cell = widest.max(1.0e-6) / GRID
     for d in 0u64..3 { low[d] -= EDGE * cell }
-    let paired = Paired.of([snapped(p.position, low, cell) for p in mesh.vertices], indices)
-    let plan = Plan { items: paired.items, nodes: [], order: Vec.with_capacity(paired.raw.len()), leaf: 2 }
+    let Paired { corners, items } = Paired.of([snapped(p, low, cell) for p in points], indices)
+    let plan = Plan.of(items, 2)
     plan.grow(TREE_ROOM)
-    let blocks: Vec<simd<u32, 4>> = Vec.with_capacity(plan.order.len() * 2)
-    let leaves: Vec<[u32; 4]> = []
-    let sides: Vec<[u32; 4]> = Vec.with_capacity(plan.order.len() * 2 + mesh.vertices.len())
-    for k in 0..plan.order.len() {
-        let raw = paired.raw[plan.order[k]]
-        for corner in raw.faces {
-            let face = corner / 3 * 3
-            sides.push([indices[corner], indices[face + (corner + 1) % 3], indices[face + (corner + 2) % 3], 0])
-        }
-        blocks.push(raw.first)
-        blocks.push(raw.last)
-        if mask is .Some(at) {
-            for corner in raw.faces { leaves.push(leaf(mesh, corner / 3, corner % 3, at)) }
-        }
+    Tree { nodes: plan.nodes, pairs: packed(corners, plan.order), low, cell }
+}
+
+fn packed(corners: Vec<[u32; 4]>, order: Vec<u32>) -> Vec<[u32; 2]> {
+    let (pairs, apart): (Vec<[u32; 2]>, Vec<[u32; 2]>) = (Vec.with_capacity(order.len()), [])
+    for i in order {
+        let c = corners[i]
+        if c.any({ corner => corner + NEAR < c[0] || corner >= c[0] + NEAR }) {
+            pairs.push([((order.len() + apart.len()) * 2).to_u32(), aion.rays.walk.APART])
+            apart.push([c[0], c[1]])
+            apart.push([c[2], c[3]])
+        } else { pairs.push([c[0], c[1] + NEAR - c[0] | c[2] + NEAR - c[0] << 10 | c[3] + NEAR - c[0] << 20]) }
     }
-    for v in mesh.vertices {
-        let n = v.normal
-        let up = axis(n[0]) | axis(n[1]) << 10 | axis(n[2]) << 20
-        sides.push([v.uv[0].to_bits(), v.uv[1].to_bits(), up, paint_of(v.tint)])
-    }
-    Tree { nodes: plan.nodes, blocks, leaves, sides, low, cell }
+    pairs.append_move(apart)
+    pairs
+}
+
+fn Tree.pair(t: Tree, i: u64, shift: u32) -> [u32; 2] {
+    let own = t.pairs.get(i) ?? [0; 2]
+    if own[1] == aion.rays.walk.APART { own[0] += shift }
+    own
 }
 
 @derive(Copy)
@@ -99,16 +74,16 @@ fn Tree.hull(t: Tree) -> Hull {
 fn Tree.within(t: Tree, node: u32) -> Vec<(u32, Hull)> {
     let all: Vec<(u32, Hull)> = []
     let first = node.to_u64() * 4
-    let who = std.simd.u32x4.to_array(t.nodes[first + 3])
     for k in 0u64..4 {
-        if who[k] == aion.rays.walk.NOTHING { continue }
+        let who = t.nodes[first + 3][k]
+        if who == aion.rays.walk.NOTHING { continue }
         let hull = Hull { low: t.low, high: t.low }
         for d in 0u64..3 {
-            let row = std.simd.u32x4.to_array(t.nodes[first + d])[k]
+            let row = t.nodes[first + d][k]
             hull.low[d] += (row & 0xffff).to_f32() * EDGE * t.cell
             hull.high[d] += (row >> 16).to_f32() * EDGE * t.cell
         }
-        all.push((who[k], hull))
+        all.push((who, hull))
     }
     all
 }
@@ -131,51 +106,28 @@ fn place(key: u64) -> simd<f32, 4> {
     std.simd.f32x4.from_array([(key & CORNER).to_f32(), (key >> 21 & CORNER).to_f32(), (key >> 42).to_f32(), 0.0])
 }
 
-@derive(Copy)
-struct Raw { first: simd<u32, 4>, last: simd<u32, 4>, faces: [u64; 2] }
-
-fn Raw.of(p: [u64; 4], faces: [u64; 2]) -> Raw {
-    let z = p[2] >> 42
-    let (x3, y3, z3) = (p[3] & CORNER, p[3] >> 21 & CORNER, p[3] >> 42)
-    let row = [
-        p[0] & CORNER | (z & 0x7ff) << 21,
-        p[0] >> 21 & CORNER | z >> 11 << 21,
-        p[0] >> 42 | (x3 & 0x7ff) << 21,
-        p[1] & CORNER | x3 >> 11 << 21,
-        p[1] >> 21 & CORNER | (y3 & 0x7ff) << 21,
-        p[1] >> 42 | y3 >> 11 << 21,
-        p[2] & CORNER | (z3 & 0x7ff) << 21,
-        p[2] >> 21 & CORNER | z3 >> 11 << 21,
-    ]
-    Raw {
-        faces
-        first: std.simd.u32x4.from_array([row[0].to_u32(), row[1].to_u32(), row[2].to_u32(), row[3].to_u32()])
-        last: std.simd.u32x4.from_array([row[4].to_u32(), row[5].to_u32(), row[6].to_u32(), row[7].to_u32()])
-    }
-}
-
-struct Paired { raw: Vec<Raw>, items: Vec<Item> }
+struct Paired { corners: Vec<[u32; 4]>, items: Vec<Item> }
 
 @derive(Copy)
 struct Match { other: u64, turn: u64, twist: u64, gain: f32 }
 
 @inline fn around(a: [u64; 3]) -> Box { Box.empty().reach(place(a[0])).reach(place(a[1])).reach(place(a[2])) }
 
-@inline fn corners(keys: Vec<u64>, indices: [u32], t: u64) -> [u64; 3] { [keys[indices[t * 3]], keys[indices[t * 3 + 1]], keys[indices[t * 3 + 2]]] }
+@inline fn spots(keys: Vec<u64>, indices: [u32], t: u64) -> [u64; 3] { [keys[indices[t * 3]], keys[indices[t * 3 + 1]], keys[indices[t * 3 + 2]]] }
 
 fn Paired.of(keys: Vec<u64>, indices: [u32]) -> Paired {
     let count = indices.len() / 3
     let used: Vec<bool> = Vec.filled(count, false)
-    let out = Paired { raw: Vec.with_capacity(count / 2 + 1), items: Vec.with_capacity(count / 2 + 1) }
+    let out = Paired { corners: Vec.with_capacity(count / 2 + 1), items: Vec.with_capacity(count / 2 + 1) }
     for t in 0..count {
         if used[t] { continue }
-        let a = corners(keys, indices, t)
+        let a = spots(keys, indices, t)
         if a[0] == a[1] || a[1] == a[2] || a[2] == a[0] { continue }
         let own = around(a)
-        let best = Match { other: count, turn: 0, twist: 0, gain: 1.0 }
+        let best = Match { other: t, turn: 0, twist: 0, gain: 1.0 }
         for s in t + 1..std.num.min(count, t + LOOK) {
             if used[s] { continue }
-            let b = corners(keys, indices, s)
+            let b = spots(keys, indices, s)
             for i in 0u64..3 {
                 for j in 0u64..3 {
                     if a[i] != b[(j + 1) % 3] || a[(i + 1) % 3] != b[j] { continue }
@@ -185,22 +137,10 @@ fn Paired.of(keys: Vec<u64>, indices: [u32]) -> Paired {
                 }
             }
         }
-        let (r, j) = (best.turn, best.twist)
-        let name = out.raw.len().to_u32()
-        if best.other == count {
-            out.raw.push(Raw.of([a[0], a[1], a[2], a[2]], [t * 3; 2]))
-            out.items.push(Item { box: own, name })
-            continue
-        }
+        let box = if best.other == t { own } else { own.join(around(spots(keys, indices, best.other))) }
         used[best.other] = true
-        let b = corners(keys, indices, best.other)
-        out.raw.push(Raw.of([a[r], a[(r + 1) % 3], a[(r + 2) % 3], b[(j + 2) % 3]], [t * 3 + r, best.other * 3 + j]))
-        out.items.push(Item { box: own.join(around(b)), name })
+        out.items.push(Item { box, name: out.corners.len().to_u32() })
+        out.corners.push([indices[t * 3 + best.turn], indices[t * 3 + (best.turn + 1) % 3], indices[t * 3 + (best.turn + 2) % 3], indices[best.other * 3 + (best.twist + 2) % 3]])
     }
     out
 }
-
-
-fn axis(value: f32) -> u32 { (value.clamp(-1.0, 1.0) * 511.0 + 511.5).to_u32() }
-
-fn paint_of(tint: [u8; 4]) -> u32 { tint[0].to_u32() | tint[1].to_u32() << 8 | tint[2].to_u32() << 16 | tint[3].to_u32() << 24 }
