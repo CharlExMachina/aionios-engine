@@ -14,49 +14,75 @@ priv fn opens_outside(t: Tree, from: u64) -> bool {
     false
 }
 
+priv fn is_open(c: Code, from: u64) -> bool {
+    let k = from
+    while k > 0 && c.kind(k - 1, .Ident) {
+        k -= 1
+        if c.ident(k, "pub") { return true }
+        if c.line(k) < c.line(from) { return false }
+    }
+    false
+}
+
+priv fn opened(c: Code) -> str {
+    if !c.ident(0, "namespace") { return "" }
+    let end: u64 = 2
+    while c.punct(end, '.') { end += 2 }
+    std.text.join([owned(c.spelling(k)) for k in 1..end if k % 2 == 1], ".")
+}
+
+priv fn Declared.asks(d: Declared, path: str) -> Vec<u64> {
+    let out = [hash_of(d.name), hash_of("\"${d.address}\"")]
+    if in_shaders(path) { out.push(hash_of("\"${d.name}\"")) }
+    out
+}
+
+priv fn note_held(text: [u8], mut words: Vec<u64>) {
+    for from in 1..text.len() {
+        if text[from - 1] == '$' && word_end(text, from) > from { words.push(hash_of(text[from..word_end(text, from)])) }
+    }
+}
+
 priv fn note_words(t: Tree, path: str, mut facts: Facts) {
     let c = t.code
     facts.words = Vec.with_capacity(c.len())
     for k in 0..c.len() {
-        if c.kind(k, .Ident) { facts.words.push(hash_of(c.spelling(k))) } else if c.kind(k, .Text) || c.kind(k, .Segment) {
-            let text = c.spelling(k)
-            let at: u64 = 0
-            while at < text.len() {
-                let from = at
-                at = word_end(text, at)
-                if at == from { at += 1 }
-                else if path == POLICY && among(OFFERED_TO_GAMES, text[from..at]) { facts.offered.push(Named { text: owned(text[from..at]), line: c.line(k) }) }
-                else { facts.words.push(hash_of(text[from..at])) }
-            }
-        }
+        let kind = c.tokens[k].kind
+        if kind is .Ident | .Text { facts.words.push(hash_of(c.spelling(k))) }
+        if kind is .Text | .Segment { note_held(c.spelling(k), mut facts.words) }
     }
     if path.starts_with(VK_GENERATED) { return }
     let at: u64 = 0
-    let declared: Vec<Named> = []
+    let space = opened(c)
+    let declared: Vec<Declared> = []
     while at < c.len() {
         if c.kind(at, .Ident) && among(DECLARES, c.spelling(at)) && c.kind(at + 1, .Ident) && !opens_outside(t, at) {
             let name = at + 1
-            while c.punct(name + 1, '.') && c.kind(name + 2, .Ident) { name += 2 }
-            declared.push(Named { text: owned(c.spelling(name)), line: c.line(name) })
+            let address = "$space.${owned(c.spelling(name))}"
+            while c.punct(name + 1, '.') && c.kind(name + 2, .Ident) {
+                name += 2
+                address = "$address.${owned(c.spelling(name))}"
+            }
+            declared.push(Declared { name: owned(c.spelling(name)), address, line: c.line(name), open: is_open(c, at) })
             at = name
         }
         at = t.after(at)
     }
     let left: Map<u64, i64> = Map.new()
     for d in declared {
-        let hash = hash_of(d.text)
+        let hash = hash_of(d.name)
         left.insert(hash, (left.lookup(hash) ?? 0) - 1)
     }
     for word in facts.words {
         if left.lookup(word) is .Some(n) { left.insert(word, n + 1) }
     }
     for d in declared {
-        if left.lookup(hash_of(d.text)) == .Some(0) { facts.lonely.push(d.clone()) }
+        if left.lookup(hash_of(d.name)) == .Some(0) { facts.lonely.push(d.clone()) }
     }
 }
 
 priv fn names_among(facts: Facts, asked: Map<u64, u64>) -> Vec<u64> {
-    let own = [hash_of(d.text) for d in facts.lonely]
+    let own = [hash_of(d.name) for d in facts.lonely]
     let out: Vec<u64> = []
     for word in facts.words {
         if asked.lookup(word) is .Some(n) && !own.contains(word) { out.push(n) }
@@ -66,25 +92,29 @@ priv fn names_among(facts: Facts, asked: Map<u64, u64>) -> Vec<u64> {
 
 priv fn conclude_calls(world: World, facts: Vec<Facts>, mut out: Vec<Finding>) needs { std.tasks.Tasks } {
     let asked: Map<u64, u64> = Map.new()
-    for f in facts {
-        for d in f.lonely { if !asked.contains(hash_of(d.text)) { asked.insert(hash_of(d.text), asked.len()) } }
+    for k in 0..facts.len() {
+        for d in facts[k].lonely {
+            for ask in d.asks(world.files.files[k].path) { if !asked.contains(ask) { asked.insert(ask, asked.len()) } }
+        }
     }
     let named: Vec<bool> = Vec.filled(asked.len(), false)
     let used = std.tasks.par_map_dynamic(facts, 8) { f => names_among(f, asked) }
     for each in used {
         for n in each { named[n] = true }
     }
-    let stale: Vec<Named> = []
-    for f in facts {
-        for name in f.offered { stale.push(name.clone()) }
-    }
     for k in 0..facts.len() {
+        let offered = is_offered(world, world.files.files[k].path)
         for d in facts[k].lonely {
-            if asked.lookup(hash_of(d.text)) is .Some(n) && named[n] { continue }
-            if among(OFFERED_TO_GAMES, d.text) { stale.retain({ name => name.text != d.text }) } else { add(mut out, .Uncalled, world.files.files[k].path, d.line) }
+            let known = d.asks(world.files.files[k].path).any({ ask => asked.lookup(ask) is .Some(n) && named[n] })
+            if !known && !(offered && d.open) { add(mut out, .Uncalled, world.files.files[k].path, d.line) }
         }
     }
-    for name in stale { add(mut out, .StaleCall, POLICY, name.line) }
+}
+
+priv fn is_offered(world: World, path: str) -> bool {
+    let .Some(owner) = longest(world.packages, path) else { return false }
+    let name = world.packages[owner].name
+    name == HANDED_ON || world.packages.any({ p => p.name == HANDED_ON && p.deps.any({ dep => dep.name == name }) })
 }
 
 priv fn conclude_prose(world: World, mut out: Vec<Finding>) {
