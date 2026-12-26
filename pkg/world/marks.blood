@@ -43,6 +43,9 @@ struct Print {
     down: (u64, u64)
 }
 
+@derive(Copy, Eq)
+struct Stand { place: aion.scene.Place, ball: Option<[f32; 4]> = .None }
+
 struct Imprints {
     stream: u32
     limit: u64
@@ -51,9 +54,9 @@ struct Imprints {
     oldest: u64
     count: u64
     expires: u64
-    poses: Vec<Option<aion.scene.Place>>
+    poses: Vec<Option<Stand>>
     on: Vec<(u64, u64, u8)>
-    previous: Vec<Option<aion.scene.Place>>
+    previous: Vec<Option<Stand>>
     camera: Option<(Gaze, [f32; 3])>
     visible: Vec<Option<Print>>
     fresh: Vec<bool>
@@ -106,9 +109,11 @@ fn printed(lane: aion.scene.Lane, mut paints: Vec<aion.scene.Paint>) {
     for paint in mut paints {
         let lit = paint.pass == SCENE && (paint.fragment == "lit_fragment" || paint.fragment == "lamplit_fragment")
         if !lit && !(paint.pass == GLOSS && paint.fragment == "gloss_fragment") { continue }
-        if paint.vertex_name() != "lit_vertex" || !paint.vertex_home().starts_with("aion.world.light") || !paint.shaders.starts_with("aion.world.light") { continue }
+        let bends = match paint.vertex_name() { "bent_lit_vertex" | "played_lit_vertex" | "shaped_lit_vertex" => true, _ => false }
+        if !bends && paint.vertex_name() != "lit_vertex" || !paint.vertex_home().starts_with("aion.world.light") || !paint.shaders.starts_with("aion.world.light") { continue }
         paint.vertex = paint.vertex.replace("aion.world.light", "aion.world.marks")
         paint.shaders = paint.shaders.replace("aion.world.light", "aion.world.marks")
+        if bends { paint.fragment = "bent_${paint.fragment}" }
         paint.lanes.push(lane)
     }
 }
@@ -180,8 +185,31 @@ fn Imprints.stamp(mut ink: Imprints, mark: Mark) {
 }
 
 fn Imprints.attach(mut ink: Imprints, id: u8, place: aion.scene.Place) requires id != 0 && ink.poses[id.to_u64()].is_none() {
-    ink.poses[id.to_u64()] = .Some(place)
+    ink.poses[id.to_u64()] = .Some(Stand { place })
 }
+
+fn Imprints.wrap(mut ink: Imprints, id: u8, ball: [f32; 4]) {
+    let .Some(stand) = ink.poses[id.to_u64()] else { return }
+    ink.poses[id.to_u64()] = .Some(Stand { ball: .Some(if stand.ball is .Some(other) { enclosing(other, ball) } else { ball }), ..stand })
+}
+
+fn enclosing(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let off = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let apart = dot(off, off).sqrt()
+    if apart + b[3] <= a[3] { return a }
+    if apart + a[3] <= b[3] { return b }
+    let size = (apart + a[3] + b[3]) * 0.5
+    let share = (size - a[3]) / apart
+    [a[0] + off[0] * share, a[1] + off[1] * share, a[2] + off[2] * share, size]
+}
+
+fn World.worn_by(mut w: World, coat: u32, ball: [f32; 4], place: aion.scene.Place, receiver: u8) -> aion.scene.Place {
+    if w.imprints.is_empty() || w.coats[coat.to_u64()].sides != 0 || w.coats[coat.to_u64()].own { return place }
+    if receiver != 0 { w.imprints[0].wrap(receiver, ball) }
+    aion.scene.Place { tint: [place.tint[0], place.tint[1], place.tint[2], receiver], ..place }
+}
+
+fn World.may_shine(w: World, coat: Coat) -> bool { w.mirrors && !w.imprints.is_empty() && coat.sleek.is_some() }
 
 fn World.prints(mut w: World, view: aion.scene.Viewport, gaze: Gaze, tick: u64, full: bool, mut out: aion.scene.Frame) {
     if w.imprints.is_empty() { return }
@@ -229,14 +257,14 @@ fn Imprints.send(mut ink: Imprints, view: aion.scene.Viewport, gaze: Gaze, eye: 
             if !redraw && !ink.fresh[i] && !moved[id] && !(m.tick > ink.last && tick >= m.tick) && !(tick >= fade && ink.last < m.tick.saturating_add(m.life)) { continue }
             let before = ink.visible[i]
             let after: Option<Print> = .None
-            if live && ink.poses[id] is .Some(place) {
+            if live && ink.poses[id] is .Some(stand) {
                 if start != ink.each.len() && i != end {
                     out.feed(ink.stream, (FIRST_PRINT + start * PRINT_ROWS).to_u32())
                     start = ink.each.len()
                 }
                 let left = m.life - (tick - m.tick)
                 let alpha = if left < m.fade { left.to_f32() / m.fade.to_f32() } else { 1.0 }
-                after = m.project(place, ink.pages[m.sheet.to_u64()], gaze, eye, alpha, mut out.words)
+                after = m.project(stand, ink.pages[m.sheet.to_u64()], gaze, eye, alpha, mut out.words)
                 if after.is_some() {
                     if start == ink.each.len() { start = i }
                     end = i + 1
@@ -309,16 +337,23 @@ fn Imprints.index(mut ink: Imprints, rows: [bool; 128], mut out: aion.scene.Fram
     }
 }
 
-fn Mark.project(m: Mark, place: aion.scene.Place, page: Page, gaze: Gaze, eye: [f32; 3], alpha: f32, mut words: Vec<u32>) -> Option<Print> {
-    let stance = place.stand()
-    let center = sum(place.at, stance.put(m.at), 1.0)
-    let off = sum(center, eye, -1.0)
-    let z = dot(off, cross(gaze.up, gaze.right))
+fn Gaze.print(g: Gaze, eye: [f32; 3], ball: [f32; 4]) -> Option<Print> {
+    let off = sum([ball[0], ball[1], ball[2]], eye, -1.0)
+    let z = dot(off, cross(g.up, g.right))
+    let radius = ball[3] + g.pixel * z.abs()
+    if z + radius <= 0.0 { return .None }
+    let .Some(across) = strips(dot(off, g.right), z, radius, g.wide, g.aside[0]) else { return .None }
+    let .Some(down) = strips(-dot(off, g.up), z, radius, g.high, -g.aside[1]) else { return .None }
+    .Some(Print { across, down })
+}
+
+fn Mark.project(m: Mark, stand: Stand, page: Page, gaze: Gaze, eye: [f32; 3], alpha: f32, mut words: Vec<u32>) -> Option<Print> {
+    let stance = stand.place.stand()
+    let center = sum(stand.place.at, stance.put(m.at), 1.0)
     let volume = stance.sizes[0] * stance.sizes[1] * stance.sizes[2]
-    let radius = stance.size() * (0.25 * (m.width * m.width + m.height * m.height) + m.depth * m.depth).sqrt() + gaze.pixel * z.abs()
-    if z + radius <= 0.0 || volume == 0.0 { return .None }
-    let .Some(across) = strips(dot(off, gaze.right), z, radius, gaze.wide, gaze.aside[0]) else { return .None }
-    let .Some(down) = strips(-dot(off, gaze.up), z, radius, gaze.high, -gaze.aside[1]) else { return .None }
+    if volume == 0.0 { return .None }
+    let own = row(center, stance.size() * (0.25 * (m.width * m.width + m.height * m.height) + m.depth * m.depth).sqrt())
+    let .Some(print) = gaze.print(eye, if stand.ball is .Some(ball) { enclosing(ball, own) } else { own }) else { return .None }
     let n = unit(m.normal)
     let down_axis = unit(cross(m.across, n))
     let normal = stance.facing(n)
@@ -336,5 +371,5 @@ fn Mark.project(m: Mark, place: aion.scene.Place, page: Page, gaze: Gaze, eye: [
     words.push(r.height)
     words.push(alpha.to_bits())
     for _ in 0..3 { words.push(0) }
-    .Some(Print { across, down })
+    .Some(print)
 }
