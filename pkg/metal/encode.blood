@@ -61,7 +61,8 @@ pub struct ComputePass {
     priv table: aion.objc.Ref<MTL4ArgumentTable>
     priv owner: u64
     priv order: Order
-    priv begun: bool = false
+    priv settled: u64
+    priv waits: bool = false
     priv threads: u64 = 0
     priv holes: Option<aion.objc.Ref<MTLIntersectionFunctionTable>> = .None
     priv stage: Stage = Stage {}
@@ -193,6 +194,7 @@ fn Encoder.fill(
 
 pub fn Encoder.compute(
     mut encoder: Encoder,
+    is_drawn: bool = true,
     body: (mut ComputePass) -> () fails E,
 ) needs { Live } fails { E, Error } {
     let raw = aion.objc.pooled() {
@@ -203,10 +205,10 @@ pub fn Encoder.compute(
         raw
     }
     defer Mtl.release(raw.any())
-    defer end_dispatches(raw)
+    defer end_dispatches(raw, is_drawn)
     encoder.order.advance()
     Mtl.use_compute_table(raw, encoder.recorder.vertex)
-    let open = ComputePass { raw, table: encoder.recorder.vertex, owner: encoder.owner, order: encoder.order }
+    let open = ComputePass { raw, table: encoder.recorder.vertex, owner: encoder.owner, order: encoder.order, settled: encoder.order.now }
     body(mut open)?
     encoder.order.now = open.order.now
 }
@@ -348,7 +350,7 @@ pub fn RenderPass.fragment_buffer<T>(
     let at: u64 = slot
     let address = buffer.now.address + offset
     if changed(mut pass.fragment_held.buffers[at], address) {
-        let _ = buffer.marks.reads(pass.order.now)
+        pass.order.pixels_wait(buffer.marks.reads(pass.order.now), pass.raw)
         Mtl.put_address(pass.fragment_table, address, slot)
     }
 }
@@ -471,6 +473,11 @@ fn Target.line(t: Target) -> str {
 
 fn inside(at: u32, length: u32, limit: u32) -> bool { length > 0 && at <= limit && length <= limit - at }
 
+fn ComputePass.wait(mut pass: ComputePass, since: u64) needs { Live } {
+    if since >= pass.settled { pass.waits = true }
+    pass.order.dispatches_wait(since, pass.raw)
+}
+
 pub fn ComputePass.pipeline(mut pass: ComputePass, pipeline: ComputePipeline) needs { Live } fails { Error } {
     owned(pass.owner, pipeline.owner)?
     Mtl.use_compute_pipeline(pass.raw, pipeline.raw.borrow())
@@ -484,7 +491,7 @@ pub fn ComputePass.pipeline(mut pass: ComputePass, pipeline: ComputePipeline) ne
 pub fn ComputePass.world<T>(mut pass: ComputePass, slot: Slot, crowds: [Option<view Crowd>; 2], masks: Buffer<T>) needs { Live } fails { Error } {
     owned(pass.owner, masks.owner)?
     let .Some(holes) = pass.holes else { fail Error { text: "a world was bound before the pipeline that asks it" } }
-    pass.order.dispatches_wait(masks.marks.reads(pass.order.now), pass.raw)
+    pass.wait(masks.marks.reads(pass.order.now))
     Mtl.put_masks(holes, masks.now.raw, 0, 0)
     for k in 0u64..2 {
         let id = match crowds[k] {
@@ -501,7 +508,7 @@ pub fn ComputePass.world<T>(mut pass: ComputePass, slot: Slot, crowds: [Option<v
 
 pub fn ComputePass.reads<T>(mut pass: ComputePass, buffer: Buffer<T>) needs { Live } fails { Error } {
     owned(pass.owner, buffer.owner)?
-    pass.order.dispatches_wait(buffer.marks.reads(pass.order.now), pass.raw)
+    pass.wait(buffer.marks.reads(pass.order.now))
 }
 
 pub fn ComputePass.indices(mut pass: ComputePass, slot: Slot, indices: Indices) needs { Live } fails { Error } {
@@ -521,14 +528,14 @@ pub fn ComputePass.buffer<T>(
     if pass.threads == 0 { fail Error { text: "a buffer was bound before the pipeline that says whether it is written" } }
     let offset = pass.bound.buffer(slot, buffer.bytes(), first.saturating_mul(std.mem.size_of<T>()))?
     let (writes, now) = (pass.stage.written & (1u32 << slot.to_u32()) != 0, pass.order.now)
-    pass.order.dispatches_wait(if writes { buffer.marks.writes(now) } else { buffer.marks.reads(now) }, pass.raw)
+    pass.wait(if writes { buffer.marks.writes(now) } else { buffer.marks.reads(now) })
     Mtl.put_address(pass.table, buffer.now.address + offset, slot)
 }
 
 pub fn ComputePass.texture(mut pass: ComputePass, slot: Slot, texture: Texture) needs { Live } fails { Error } {
     owned(pass.owner, texture.owner)?
     readable(texture)?
-    pass.order.dispatches_wait(pass.order.reads(texture), pass.raw)
+    pass.wait(pass.order.reads(texture))
     Mtl.put_texture(pass.table, texture.id, slot)
     pass.bound.texture(slot, texture.shape.format.is_depth())
 }
@@ -536,7 +543,7 @@ pub fn ComputePass.texture(mut pass: ComputePass, slot: Slot, texture: Texture) 
 pub fn ComputePass.canvas(mut pass: ComputePass, slot: Slot, texture: Texture) needs { Live } fails { Error } {
     owned(pass.owner, texture.owner)?
     if !texture.written { fail Error { text: "a kernel writes only textures that were made as a canvas" } }
-    pass.order.dispatches_wait(texture.marks.with() { marks => marks.writes(pass.order.now) }, pass.raw)
+    pass.wait(texture.marks.with() { marks => marks.writes(pass.order.now) })
     Mtl.put_texture(pass.table, texture.id, slot)
     pass.bound.canvas(slot)
 }
@@ -558,8 +565,11 @@ pub fn ComputePass.dispatch(mut pass: ComputePass, grid: [u32; 2], group: [u32; 
     let count = grid[0].to_u64() * grid[1].to_u64()
     if count == 0 { fail Error { text: "an empty ${grid[0]}x${grid[1]} grid" } }
     pass.stage.check(pass.bound, Counts { threads: count }, "")?
-    if pass.begun { Mtl.dispatch_after(pass.raw, DISPATCH, DISPATCH, DEVICE) }
-    pass.begun = true
+    if pass.waits {
+        Mtl.dispatch_after(pass.raw, DISPATCH, DISPATCH, DEVICE)
+        pass.settled = pass.order.now
+        pass.waits = false
+    }
     Mtl.dispatch(
         pass.raw,
         Extent { width: grid[0].to_u64(), height: grid[1].to_u64() },
