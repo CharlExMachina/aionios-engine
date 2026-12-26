@@ -70,6 +70,7 @@ struct Leaflet {
 struct Brush {
     pass: u64
     lanes: Vec<u64>
+    rack: u64
     rows: Vec<Rows>
     art: Vec<Hanging>
     body: bool
@@ -173,7 +174,7 @@ linear struct Look {
     pool: Pool
     racks: Vec<aion.vk.DescriptorSet>
     bounds: Vec<Bound>
-    lists: Vec<(u64, List)>
+    lists: Tables
     troupe: Vec<Troupe>
     company: Vec<Company>
     shelves: Vec<Shelves>
@@ -396,7 +397,10 @@ fn within(what: str, wanted: u64, most: u64) fails { Error } {
     if wanted > most { fail Error.Asset("The look takes $wanted $what, and Vulkan promises $most on every graphics card") }
 }
 
-fn fits(look: aion.scene.Look, slots: Vec<u64>, bounds: Vec<Bound>) fails { Error } {
+fn fits(look: aion.scene.Look, slots: Vec<u64>, bounds: Vec<Bound>, lists: Vec<u64>) fails { Error } {
+    for bound in bounds {
+        if lists.contains(bound.slot) { fail Error.Asset("Slot ${bound.slot} of the look holds a block for one paint and a list for another, give each a slot of its own") }
+    }
     within("pictures at once", slots.len(), ART)?
     within("blocks at once", bounds.len(), BLOCKS)?
     for bound in bounds { within("bytes in one block", bound.bytes, BLOCK_BYTES)? }
@@ -489,12 +493,13 @@ fn Look.new(
     for i in 0..look.paints.len() { suits.push(Suit.of(look, i)?) }
     let slots = slots(look)
     let bounds = bounds(look, suits)
-    fits(look, slots, bounds)?
+    let lists = Tables.new(look)
+    let listed = lists.slots()
+    fits(look, slots, bounds, listed)?
     let walls = gpu.set_layout(bindings(slots, aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, aion.vk.ShaderStageFlags.FRAGMENT))?
     errdefer walls.release(gpu)
-    let lists = lists(look)
     let numbered = bindings([b.slot for b in bounds], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, BOTH_STAGES)
-    numbered.append_copy(bindings([slot for (slot, _) in lists], aion.vk.DescriptorType.STORAGE_BUFFER, aion.vk.ShaderStageFlags.VERTEX))
+    numbered.append_copy(bindings(listed, aion.vk.DescriptorType.STORAGE_BUFFER, aion.vk.ShaderStageFlags.VERTEX))
     let tables = gpu.set_layout(numbered)?
     errdefer tables.release(gpu)
     let layout = gpu.layout([walls.raw, tables.raw], aion.vk.PushConstantRange {})?
@@ -503,7 +508,7 @@ fn Look.new(
     skins.wear(meshes)
     let sets: u32 = 0
     for paint in look.paints { sets += (skins.walls(paint) * look.sides(paint)).to_u32() }
-    let racks: u32 = if lists.any({ each => each.1 == .Shelf }) { aion.scene.SHELVES.to_u32() } else { 1 }
+    let racks = (lists.racks() * lists.each.len()).to_u32()
     let sizes: Vec<aion.vk.DescriptorPoolSize> = [
         aion.vk.DescriptorPoolSize {
             r#type: aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
@@ -514,8 +519,8 @@ fn Look.new(
             descriptor_count: std.num.max(bounds.len().to_u32() * racks, 1)
         },
     ]
-    if !lists.is_empty() {
-        sizes.push(aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.STORAGE_BUFFER, descriptor_count: lists.len().to_u32() * racks })
+    if !listed.is_empty() {
+        sizes.push(aion.vk.DescriptorPoolSize { r#type: aion.vk.DescriptorType.STORAGE_BUFFER, descriptor_count: listed.len().to_u32() * racks })
     }
     let pool = gpu.pool(sets + racks, sizes)?
     errdefer pool.release(gpu)
@@ -564,6 +569,7 @@ fn Look.new(
         brushes.push(Brush {
             pass: paint.pass.to_u64()
             lanes: [lane.stream.to_u64() for lane in paint.lanes]
+            rack: lists.of[i] * lists.racks()
             rows
             art
             body: paint.body.is_some()
@@ -593,13 +599,13 @@ fn Look.new(
     }
     let troupe: Vec<Troupe> = Vec.new_linear()
     errdefer troupe.drain_with() { move each => each.release(gpu) }
-    if lists.any({ each => each.1 == .Bones }) { troupe.push_linear(gpu.troupe()?) }
+    if lists.holds(.Bones) { troupe.push_linear(gpu.troupe()?) }
     let company: Vec<Company> = Vec.new_linear()
     errdefer company.drain_with() { move each => each.release(gpu) }
-    if lists.any({ each => each.1 == .Actors }) { company.push_linear(gpu.company()?) }
+    if lists.holds(.Actors) { company.push_linear(gpu.company()?) }
     let shelves: Vec<Shelves> = Vec.new_linear()
     errdefer shelves.drain_with() { move each => each.release(gpu) }
-    if lists.any({ each => each.1 == .Actors || each.1 == .Shelf }) { shelves.push_linear(gpu.shelves()?) }
+    if lists.holds(.Actors) || lists.holds(.Shelf) { shelves.push_linear(gpu.shelves()?) }
     let ink = gpu.stream(PAGE, aion.vk.BufferUsageFlags.TRANSFER_SRC)?
     errdefer ink.release(gpu)
     let once = gpu.commands()?
@@ -719,8 +725,9 @@ fn Look.table(look: Look, mut gpu: Gpu, numbers: Mapped) needs { Live } {
 }
 
 fn Look.enlist(look: Look, mut gpu: Gpu, store: Store) needs { Live } {
+    let racks = look.lists.racks()
     for i in 0..look.racks.len() {
-        for (slot, kind) in look.lists {
+        for (slot, kind) in look.lists.each[i / racks] {
             match kind {
                 .Bones => gpu.bind_list(look.racks[i], slot, look.troupe.view_linear()[0].bones.raw, 0)
                 .Actors => gpu.bind_list(look.racks[i], slot, look.company.view_linear()[0].actors.raw, 0)
@@ -728,7 +735,7 @@ fn Look.enlist(look: Look, mut gpu: Gpu, store: Store) needs { Live } {
                 .Clips => gpu.bind_list(look.racks[i], slot, store.buffer.raw, look.laid.clips)
                 .Shelf => {
                     let shelves = look.shelves.view_linear()[0].each.view_linear()
-                    if i < shelves.len { gpu.bind_list(look.racks[i], slot, shelves[i].places.raw, 0) }
+                    if i % racks < shelves.len { gpu.bind_list(look.racks[i], slot, shelves[i % racks].places.raw, 0) }
                 }
             }
         }
@@ -1260,7 +1267,7 @@ fn Look.paint(
         let .Some(at) = rows.bound else { continue }
         on.place(at, look.berths[frame.blocks[draw.blocks.start + k].to_u64()].at.to_u32())
     }
-    if look.bounds.len() > 0 { on.numbers(look.racks[if draw.part is .Kept { shelf: rack, .. } { rack.to_u64() } else { 0 }], look.bounds.len()) }
+    if look.bounds.len() > 0 { on.numbers(look.racks[brush.rack + (if draw.part is .Kept { shelf: rack, .. } { rack.to_u64() } else { 0 })], look.bounds.len()) }
     match draw.part {
         .Loose { count, .. } => on.draw(count, 1, 0),
         .Net { net, first, count } => {
