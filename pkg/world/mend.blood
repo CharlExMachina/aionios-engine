@@ -1,0 +1,531 @@
+namespace aion.world
+
+priv const LEAST: u64 = 4096
+priv const SHARE: u64 = 32
+priv const AREAS: u64 = 4
+priv const PATCHES: u64 = 8
+priv const CRUMB: u32 = 64
+priv const STRIDES: u32 = 16
+const SPARE: f32 = 0.2
+priv const DEEPEST: f32 = aion.world.light.DEPTHS * 0.5 - 1.0
+priv const AHEAD: f32 = 0.4
+const LARGE: f32 = 0.5
+priv const NARROWEST: f32 = 0.01
+const ANYWHERE: Area = Area { low: [std.f32.MIN; 2], high: [std.f32.MAX; 2] }
+
+@derive(Copy)
+struct Region { k: u64, tile: aion.scene.Tile }
+
+struct Mending {
+    due: Vec<Region>
+    later: Vec<Region>
+    areas: Vec<Area>
+    take: u64
+    purse: u64
+    spent: u64
+}
+
+fn Mending.new() -> Mending { Mending { due: [], later: [], areas: [], take: LEAST, purse: LEAST, spent: 0 } }
+
+fn Mending.drop_later(mut m: Mending, k: u64) { m.later = [patch for patch in m.later if patch.k != k] }
+
+fn Mending.is_worn(m: Mending, k: u64) -> bool { m.due.any({ patch => patch.k == k }) || aion.world.uses.DISTRICTS && m.later.any({ patch => patch.k == k }) }
+
+fn cells_of(t: aion.scene.Tile) -> u64 { t.width.to_u64() * t.height.to_u64() }
+
+fn patch_of(a: aion.scene.Tile, b: aion.scene.Tile) -> aion.scene.Tile {
+    let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    aion.scene.Tile { x, y, width: std.num.max(a.x + a.width, b.x + b.width) - x, height: std.num.max(a.y + a.height, b.y + b.height) - y }
+}
+
+fn split(t: aion.scene.Tile) -> (aion.scene.Tile, aion.scene.Tile) {
+    if t.width > t.height {
+        let half = t.width / 2
+        (aion.scene.Tile { width: half, ..t }, aion.scene.Tile { x: t.x + half, width: t.width - half, ..t })
+    } else {
+        let half = t.height / 2
+        (aion.scene.Tile { height: half, ..t }, aion.scene.Tile { y: t.y + half, height: t.height - half, ..t })
+    }
+}
+
+fn wear_in(mut all: Vec<Region>, k: u64, tile: aion.scene.Tile) -> bool {
+    let (best, least, count, worn) = (0u64, std.u64.MAX, 0u64, 0u64)
+    for i in 0..all.len() {
+        if all[i].k != k { continue }
+        let more = cells_of(patch_of(all[i].tile, tile)) - cells_of(all[i].tile)
+        count += 1
+        worn += cells_of(all[i].tile)
+        if more < least {
+            best = i
+            least = more
+        }
+    }
+    let is_beside = least > cells_of(tile)
+    if is_beside && count < PATCHES { all.push(Region { k, tile }) } else { all[best].tile = patch_of(all[best].tile, tile) }
+    is_beside && count == PATCHES || (worn + std.num.min(least, cells_of(tile))) * 2 > cells_of(square(0, cells(STANDING + k.to_u32())))
+}
+
+@derive(Copy)
+struct Area { low: [f32; 2], high: [f32; 2] }
+
+@derive(Copy)
+struct Batch { area: Area, count: u64 }
+
+fn Batch.is_wide(b: Batch) -> bool { (b.area.high[0] - b.area.low[0]).max(b.area.high[1] - b.area.low[1]) > NARROWEST }
+
+fn Area.halves(a: Area, eye: [f32; 3]) -> (Area, Area) {
+    let (k, low, high) = (if a.high[0] - a.low[0] > a.high[1] - a.low[1] { 0u64 } else { 1 }, a, a)
+    let middle = (a.low[k] + a.high[k]) * 0.5
+    low.high[k] = middle
+    high.low[k] = middle
+    if eye[k * 2] < middle { (low, high) } else { (high, low) }
+}
+
+fn Area.meets(a: Area, rooms: Boxes, at: u64) -> bool {
+    for k in 0u64..2 { if rooms.middle[k * 2][at] - rooms.half[k * 2][at] > a.high[k] || rooms.middle[k * 2][at] + rooms.half[k * 2][at] < a.low[k] { return false } }
+    rooms.half[0][at] >= 0.0
+}
+
+fn Area.covers(a: Area, of: Area) -> bool { of.low[0] >= a.low[0] && of.low[1] >= a.low[1] && of.high[0] <= a.high[0] && of.high[1] <= a.high[1] }
+
+fn Boxes.area(b: Boxes, at: u64) -> Area { Area { low: [b.middle[0][at] - b.half[0][at], b.middle[2][at] - b.half[2][at]], high: [b.middle[0][at] + b.half[0][at], b.middle[2][at] + b.half[2][at]] } }
+
+fn Batch.new() -> Batch { Batch { area: Area { low: [std.f32.MAX; 2], high: [std.f32.MIN; 2] }, count: 0 } }
+
+fn Batch.hold(mut b: Batch, area: Area) {
+    for k in 0u64..2 {
+        b.area.low[k] = b.area.low[k].min(area.low[k])
+        b.area.high[k] = b.area.high[k].max(area.high[k])
+    }
+}
+
+@derive(Copy)
+struct Swath {
+    low: [[f32; 2]; 5]
+    high: [[f32; 2]; 5]
+    room: ([f32; 3], [f32; 3])
+    weight: u64
+    closes: bool
+}
+
+fn Swath.new() -> Swath { Swath { low: [[std.f32.MAX; 2]; 5], high: [[std.f32.MIN; 2]; 5], room: ([std.f32.MAX; 3], [std.f32.MIN; 3]), weight: 0, closes: false } }
+
+@inline(always)
+fn least(a: simd<f32, 8>, seen: u32) -> f32 { std.simd.f32x8.select((many(seen) & std.simd.u32x8.from_array(LANES)) == many(0), all(std.f32.MAX), a).reduce_min() }
+
+fn Swath.fall(mut s: Swath, k: u64, light: Rays, balls: Balls, seen: u32) {
+    let (x, y) = (balls.off(light.across), balls.off(light.along))
+    s.low[k] = [s.low[k][0].min(least(x - balls.size, seen)), s.low[k][1].min(least(y - balls.size, seen))]
+    s.high[k] = [s.high[k][0].max(-least(all(0.0) - x - balls.size, seen)), s.high[k][1].max(-least(all(0.0) - y - balls.size, seen))]
+}
+
+fn Swath.fill(mut s: Swath, balls: Balls, seen: u32) {
+    let axes = [balls.x, balls.y, balls.z]
+    for k in 0u64..3 {
+        s.room.0[k] = s.room.0[k].min(least(axes[k] - balls.size, seen))
+        s.room.1[k] = s.room.1[k].max(-least(all(0.0) - axes[k] - balls.size, seen))
+    }
+}
+
+fn Swath.tile(s: Swath, k: u64, level: Level) -> Option<aion.scene.Tile> { if s.low[k][0] > s.high[k][0] { .None } else { level.tile(k, s.low[k], s.high[k]) } }
+
+fn Level.tile(level: Level, k: u64, low: [f32; 2], high: [f32; 2]) -> Option<aion.scene.Tile> {
+    let side = cells(STANDING + k.to_u32())
+    let (cell, most) = (level.cell(side), side.to_f32())
+    let (left, top) = (level.middle[0] - level.half, level.middle[1] + level.half)
+    let (x, y) = (((low[0] - left) / cell - 1.0).clamp(0.0, most).to_u32(), ((top - high[1]) / cell - 1.0).clamp(0.0, most).to_u32())
+    let (right, foot) = (((high[0] - left) / cell + 2.0).clamp(0.0, most).to_u32(), ((top - low[1]) / cell + 2.0).clamp(0.0, most).to_u32())
+    if right <= x || foot <= y { .None } else { .Some(aion.scene.Tile { x, y, width: right - x, height: foot - y }) }
+}
+
+fn Sheet.within(s: Sheet, tile: aion.scene.Tile) -> Sheet {
+    let (level, cell) = (s.level, s.level.cell(s.map.cells))
+    level.middle[0] += (tile.x.to_f32() + tile.width.to_f32() * 0.5) * cell - level.half
+    level.middle[1] += level.half - (tile.y.to_f32() + tile.height.to_f32() * 0.5) * cell
+    level.sides = [(tile.width.to_f32() * 0.5 + 1.0) * cell, (tile.height.to_f32() * 0.5 + 1.0) * cell]
+    Sheet { level, ..s }
+}
+
+fn lap(from: u32, count: u32, turned: u32, side: u32, next: u32) -> (u32, u32) {
+    let seam = std.num.clamp(side - turned, from, from + count)
+    if next == 0 { (from, seam - from) } else { (seam, from + count - seam) }
+}
+
+fn Sheet.part(s: Sheet, tile: aion.scene.Tile, right: u32, down: u32, mut out: aion.scene.Frame) -> Option<Sheet> {
+    let (laid, side) = (s.level, s.map.cells)
+    let (cell, turned) = (laid.cell(side), laid.turned(side))
+    let ((x, width), (y, height)) = (lap(tile.x, tile.width, turned[0], side, right), lap(tile.y, tile.height, turned[1], side, down))
+    if width == 0 || height == 0 { return .None }
+    laid.middle[0] = laid.laid[0] + (laid.slid[0] - turned[0].to_i32() + (right * side).to_i32()).to_f32() * cell
+    laid.middle[1] = laid.laid[1] + (laid.slid[1] + turned[1].to_i32() - (down * side).to_i32()).to_f32() * cell
+    let place = aion.scene.Tile { x: x + turned[0] - right * side, y: y + turned[1] - down * side, width, height }
+    .Some(Sheet { map: ShadowMap { tile: .Some(place), ..s.map }, block: out.block(laid.sheet(s.light, aion.world.light.DEPTHS)), ..s.within(aion.scene.Tile { x, y, width, height }) })
+}
+
+fn slip(t: aion.scene.Tile, way: u64, by: i32, side: u32) -> Option<aion.scene.Tile> {
+    let (from, count) = if way == 0 { (t.x, t.width) } else { (t.y, t.height) }
+    let first = std.num.clamp(from.to_i32() + by, 0, side.to_i32()).to_u32()
+    let left = std.num.clamp(from.to_i32() + count.to_i32() + by, 0, side.to_i32()).to_u32() - first
+    if left == 0 { return .None }
+    .Some(if way == 0 { aion.scene.Tile { x: first, width: left, ..t } } else { aion.scene.Tile { y: first, height: left, ..t } })
+}
+
+fn World.lay(mut w: World, k: u64, light: Rays, ahead: f32 = 0.0) {
+    let (level, was, side) = (w.levels[k], w.lights[k], cells(STANDING + k.to_u32()))
+    level.half = REACHES[k] * w.metre / aion.world.light.REACH
+    level.sides = [level.half; 2]
+    if level.drawn == NEVER || was.toward != light.toward || level.strayed(light, w.eye) > SPENT {
+        let (eye, cell) = (light.see(w.eye), level.cell(side))
+        if was.toward != light.toward { level.middle = light.see(was.back(level.middle)) }
+        for way in 0u64..3 { level.middle[way] += ((eye[way] - level.middle[way]) / cell).round() * cell }
+        level.middle[2] += level.half * ahead
+    }
+    level.laid = [level.middle[0], level.middle[1]]
+    level.slid = [0; 2]
+    level.drawn = w.turn
+    level.changed = w.turn
+    level.stale = false
+    level.is_worn = false
+    w.levels[k] = level
+    w.lights[k] = light
+    if k == CLOSEST { return }
+    w.serves[k] = .Left
+    if aion.world.uses.DISTRICTS { w.mending.drop_later(k) }
+}
+
+fn Rays.spare(l: Rays) -> f32 { SPARE - aion.world.light.REACH * ASKEW * l.askew }
+
+fn Rays.is_askew(l: Rays) -> bool { l.spare() * STRIDES.to_f32() < 1.0 }
+
+fn World.slide(mut w: World, k: u64) {
+    let (level, light, side) = (w.levels[k], w.lights[k], cells(STANDING + k.to_u32()))
+    if level.stale || light.is_askew() { return }
+    let eye = light.see(w.eye)
+    let off = [eye[0] - level.middle[0], eye[1] - level.middle[1], eye[2] - level.middle[2]]
+    if off.any({ x => x.abs() > level.half }) {
+        w.levels[k].stale = true
+        return
+    }
+    if off[2].abs() > level.half * DEEPEST {
+        w.lay(k, light, AHEAD * off[2].signum())
+        return
+    }
+    let (cell, stride) = (level.cell(side), side / STRIDES)
+    for way in 0u64..2 {
+        let past = off[way].abs() - level.half * light.spare()
+        if past <= 0.0 { continue }
+        let (count, is_first) = ((past / (cell * stride.to_f32())).ceil().to_u32() * stride, (off[way] > 0.0) != (way == 0))
+        level.slid[way] += if off[way] > 0.0 { count.to_i32() } else { -count.to_i32() }
+        level.middle[way] = level.laid[way] + level.slid[way].to_f32() * cell
+        level.moved = w.turn
+        let first = if is_first { 0 } else { side - count }
+        w.mending.due.push(Region { k, tile: if way == 0 { aion.scene.Tile { x: first, y: 0, width: count, height: side } } else { aion.scene.Tile { x: 0, y: first, width: side, height: count } } })
+        if aion.world.uses.DISTRICTS { w.mending.slip(k, way, if is_first { count.to_i32() } else { -count.to_i32() }, side) }
+    }
+    w.levels[k] = level
+}
+
+fn Level.holds(level: Level) -> bool { !level.stale && !level.is_worn }
+
+fn Level.turned(level: Level, side: u32) -> [u32; 2] {
+    let last = side.to_i32() - 1
+    [(level.slid[0] & last).to_u32(), (-level.slid[1] & last).to_u32()]
+}
+
+fn Mending.slip(mut m: Mending, k: u64, way: u64, by: i32, side: u32) {
+    let left: Vec<Region> = []
+    for patch in m.later { if patch.k != k { left.push(patch) } else if slip(patch.tile, way, by, side) is .Some(tile) { left.push(Region { k, tile }) } }
+    m.later = left
+}
+
+fn World.wear(mut w: World, ball: [f32; 4], since: u32) {
+    for k in 0..w.levels.len() {
+        let (level, light) = (w.levels[k], w.lights[k])
+        if !level.holds() || !stood(since, level) || ball[3] < level.small() || !level.near(light, ball) { continue }
+        if !level.is_used {
+            w.levels[k].stale = true
+            continue
+        }
+        let at = light.see([ball[0], ball[1], ball[2]])
+        if level.tile(k, [at[0] - ball[3], at[1] - ball[3]], [at[0] + ball[3], at[1] + ball[3]]) is .Some(tile) { w.levels[k].is_worn = wear_in(mut w.mending.due, k, tile) }
+    }
+}
+
+fn World.sheet(w: World, k: u64) -> Sheet { Sheet.over(ShadowMap.whole(STANDING + k.to_u32()), w.levels[k], w.lights[k]) }
+
+fn World.weigh(mut w: World, on: Sheet) -> u64 {
+    let weight: u64 = 0
+    for run in w.runs { weight += w.crowd.weight(run, on.level, on.light) }
+    w.find_fallen(on, .Standing(NEVER))
+    for caster in w.shadows.casters[0] { weight += caster.count }
+    weight
+}
+
+fn World.gravity(mut w: World, patch: Region) -> u64 { w.weigh(w.sheet(patch.k).within(patch.tile)) }
+
+fn World.redraw(mut w: World, patch: Region, casters: Casters, mut out: aion.scene.Frame) {
+    let (on, is_anew) = (w.sheet(patch.k), casters is .StandingSeen(_) || casters is .Standing(NEVER))
+    if !(casters is .Arriving) { w.levels[patch.k].changed = w.turn }
+    for i in 0u32..4 {
+        let .Some(part) = on.part(patch.tile, i & 1, i >> 1, mut out) else { continue }
+        if is_anew { shed(part, WIPE, [], SHEET, mut out) }
+        if !(casters is .Fresh) { let _ = w.cast(part, casters, mut out) }
+        if is_anew || casters is .Fresh { let _ = w.cast_kept(part, casters, mut out) }
+    }
+}
+
+fn World.mend(mut w: World, k: u64, mut out: aion.scene.Frame) {
+    let own = [patch.tile for patch in w.mending.later if patch.k == k]
+    if own.is_empty() || w.mending.spent >= w.mending.purse { return }
+    w.mending.drop_later(k)
+    while (try own.pop()) is .Ok(next) {
+        let (tile, weight) = (next, w.gravity(Region { k, tile: next }))
+        if w.mending.spent + weight > w.mending.purse && w.mending.spent * 2 > w.mending.purse {
+            own.push(tile)
+            break
+        }
+        while w.mending.spent + weight > w.mending.purse && std.num.max(tile.width, tile.height) > CRUMB {
+            let (here, there) = split(tile)
+            own.push(there)
+            tile = here
+            weight = w.gravity(Region { k, tile })
+        }
+        w.redraw(Region { k, tile }, .Standing(NEVER), mut out)
+        w.mending.spent += weight
+    }
+    for tile in own { w.mending.later.push(Region { k, tile }) }
+}
+
+fn Estate.turning(e: Estate, at: u64) -> u32 { if e.stands { e.absent[at] & ~e.lost[at] } else { ~e.absent[at] }.to_u32() & 0xff }
+
+fn Estate.due(e: Estate, at: u64, balls: Balls, area: Area, large: bool) -> u32 {
+    let turns = e.turning(at)
+    if turns == 0 { return 0 }
+    let sized = std.simd.boolx8.bitmask(balls.size > all(e.large))
+    turns & (if large { sized } else { ~sized })
+        & std.simd.boolx8.bitmask((balls.x >= all(area.low[0])) & (balls.x <= all(area.high[0])) & (balls.z >= all(area.low[1])) & (balls.z <= all(area.high[1])))
+}
+
+fn Estate.turn(mut e: Estate, at: u64, due: u32) {
+    let (count, block) = (due.popcount(), at * GROUP / BLOCK)
+    if e.absent[at].to_u32() & due != 0 {
+        e.present += count.to_u64()
+        e.missing[block] -= count.to_u8()
+        e.fresh[at] |= due.to_u8()
+        e.is_fresh = true
+    } else {
+        e.present -= count.to_u64()
+        e.missing[block] += count.to_u8()
+        e.fresh[at] &= ~due.to_u8()
+    }
+    e.absent[at] ^= due.to_u8()
+}
+
+fn World.turn_whole(mut w: World, i: u64) {
+    for at in 0..w.kept.estates[i].absent.len() {
+        let due = w.kept.estates[i].turning(at)
+        if due != 0 { w.kept.estates[i].turn(at, due) }
+    }
+    w.kept.estates[i].unsettled = false
+    w.retell()
+    w.levels[CLOSEST].stale = true
+    w.shadows.fade(w.kept.towns.over(i, 1))
+}
+
+fn World.turn_one(mut w: World, i: u64, slot: u64) {
+    let (at, bit) = (slot / GROUP, 1u32 << (slot % GROUP).to_u32())
+    let (goes, is_absent) = (w.kept.estates[i].lost[at].to_u32() & bit != 0, w.kept.estates[i].absent[at].to_u32() & bit != 0)
+    if goes == is_absent || !w.kept.estates[i].stands || w.kept.estates[i].unsettled && !goes { return }
+    w.kept.estates[i].turn(at, bit)
+    w.retell()
+    w.uncover(i, slot, goes)
+    w.past.still = false
+}
+
+fn World.uncover(mut w: World, i: u64, slot: u64, goes: bool) {
+    for p in 0..w.kept.estates[i].plots.len() {
+        let plot = w.kept.estates[i].plots[p]
+        let places = w.kept.estates[i].lots[plot.lot].places
+        if slot < places.start || slot >= places.start + places.count { continue }
+        let at = plot.first + slot - places.start
+        let ball = [w.kept.estates[i].x[at], w.kept.estates[i].y[at], w.kept.estates[i].z[at], w.kept.estates[i].size[at]]
+        w.shadows.come(ball)
+        if goes { w.wear(ball, 0) } else if w.levels[CLOSEST].near(w.lights[CLOSEST], ball) { w.levels[CLOSEST].stale = true }
+    }
+}
+
+fn Estate.each_block(e: Estate, area: Area, see: (Plot, bool, u64, u64, u64) -> ()) {
+    let lead: u64 = 0
+    for p in 0..e.plots.len() {
+        let plot = e.plots[p]
+        if plot.lot != e.plots[lead].lot { lead = p }
+        let (places, first) = (e.lots[plot.lot].places, e.plots[lead].first / BLOCK)
+        for block in 0..blocks(places.count) {
+            let missing = e.missing[places.start / BLOCK + block].to_u64()
+            let due = if e.stands { missing } else { BLOCK - missing }
+            if due > 0 && area.meets(e.blocks, first + block) { see(plot, p == lead, block, first + block, due) }
+        }
+    }
+}
+
+fn Estate.each_in(e: Estate, plot: Plot, block: u64, room: u64, area: Area, large: bool, see: (u64, u32) -> ()) {
+    for k in 0..BLOCK / GROUP {
+        let at = block * BLOCK + k * GROUP
+        let due = e.due((e.lots[plot.lot].places.start + at) / GROUP, e.balls(room * BLOCK + k * GROUP, [0.0; 3]), area, large)
+        if due != 0 { see(at, due) }
+    }
+}
+
+fn Estate.each_due(e: Estate, area: Area, large: bool, see: (Plot, bool, u64, u32) -> ()) {
+    e.each_block(area) { plot, leads, block, room, _ => if !large || e.sizes[room].1 > e.large { e.each_in(plot, block, room, area, large) { at, due => see(plot, leads, at, due) } } }
+}
+
+fn World.span(w: World, who: [u64], area: Area) -> Option<Batch> {
+    let batch = Batch.new()
+    for i in who {
+        let estate: view Estate = w.kept.estates[i]
+        estate.each_block(area) { plot, leads, block, room, due =>
+            let own = estate.blocks.area(room)
+            if area.covers(own) {
+                batch.count += due
+                if leads { batch.hold(own) }
+            } else {
+                estate.each_in(plot, block, room, area, false) { at, due =>
+                    batch.count += due.popcount().to_u64()
+                    if leads {
+                        let balls = estate.balls(plot.first + at, [0.0; 3])
+                        batch.hold(Area { low: [least(balls.x, due), least(balls.z, due)], high: [-least(all(0.0) - balls.x, due), -least(all(0.0) - balls.z, due)] })
+                    }
+                }
+            }
+        }
+    }
+    if batch.count == 0 { .None } else { .Some(batch) }
+}
+
+fn Estate.larges(e: Estate) -> Vec<Area> {
+    let all: Vec<Area> = []
+    e.each_due(ANYWHERE, true) { plot, leads, at, due =>
+        let left = if leads { due } else { 0 }
+        while left != 0 {
+            let own = plot.first + at + left.trailing_zeros().to_u64()
+            left &= left - 1
+            all.push(Area { low: [e.x[own], e.z[own]], high: [e.x[own], e.z[own]] })
+        }
+    }
+    all
+}
+
+fn World.gauge(mut w: World, who: [u64], area: Area, large: bool) -> Swath {
+    let (swath, levels, lights) = (Swath.new(), w.levels, w.lights)
+    for i in who {
+        let estate: view Estate = w.kept.estates[i]
+        estate.each_due(area, large) { plot, _, at, due =>
+            let balls = estate.balls(plot.first + at, [0.0; 3])
+            swath.fill(balls, due)
+            swath.closes = swath.closes || balls.near(levels[CLOSEST], lights[CLOSEST]) & due != 0
+            for k in 0..KEPT_LEVELS {
+                let near = if levels[k].holds() { balls.near(levels[k], lights[k]) & due } else { 0 }
+                if near == 0 { continue }
+                if estate.stands { swath.weight += near.popcount().to_u64() } else { swath.fall(k, lights[k], balls, near) }
+            }
+        }
+    }
+    for k in 0..KEPT_LEVELS { if swath.tile(k, w.levels[k]) is .Some(tile) { swath.weight += w.gravity(Region { k, tile }) } }
+    swath
+}
+
+fn World.turn_over(mut w: World, who: [u64], area: Area, large: bool, swath: Swath) {
+    let turns: Vec<(u64, u64, u32)> = []
+    for i in who {
+        let estate: view Estate = w.kept.estates[i]
+        estate.each_due(area, large) { plot, leads, at, due => if leads { turns.push((i, (estate.lots[plot.lot].places.start + at) / GROUP, due)) } }
+    }
+    for (i, at, due) in turns { w.kept.estates[i].turn(at, due) }
+    for k in 0..KEPT_LEVELS {
+        if swath.tile(k, w.levels[k]) is .Some(tile) { if swath.weight > w.mending.purse { let _ = wear_in(mut w.mending.later, k, tile) } else { w.mending.due.push(Region { k, tile }) } }
+    }
+    if swath.closes { w.levels[CLOSEST].stale = true }
+    w.shadows.fade(swath.room)
+    w.mending.spent += std.num.max(swath.weight, w.mending.purse / AREAS)
+}
+
+fn Shadows.fade(mut s: Shadows, room: ([f32; 3], [f32; 3])) {
+    for shadow in mut s.each { if !shadow.stale && is_close(room, shadow.at, shadow.reach) { shadow.stale = true } }
+}
+
+fn is_close(room: ([f32; 3], [f32; 3]), at: [f32; 3], reach: f32) -> bool {
+    let off: [f32; 3] = [0.0; 3]
+    for k in 0u64..3 { off[k] = (room.0[k] - at[k]).max(at[k] - room.1[k]).max(0.0) }
+    dot(off, off) < reach * reach
+}
+
+fn World.turn_larges(mut w: World, who: [u64], stands: bool, most: u64) -> bool {
+    for i in who {
+        if w.kept.estates[i].stands != stands { continue }
+        for area in w.kept.estates[i].larges() {
+            let swath = w.gauge([i], area, true)
+            if w.mending.spent > 0 && w.mending.spent + swath.weight > most { return false }
+            w.turn_over([i], area, true, swath)
+        }
+    }
+    true
+}
+
+fn World.change_over(mut w: World) {
+    if !aion.world.uses.DISTRICTS { return }
+    let who = [i for i in 0..w.kept.estates.len() if w.kept.estates[i].unsettled]
+    if who.is_empty() && w.mending.later.is_empty() { return }
+    let standing = w.crowd.count
+    for estate in w.kept.estates { standing += estate.order.len() }
+    w.mending.purse = std.num.max(LEAST, standing / SHARE)
+    let is_laid = w.levels[0..KEPT_LEVELS].any({ level => level.drawn == w.turn })
+    w.mending.spent = if is_laid { w.mending.purse } else { 0 }
+    if who.is_empty() { return }
+    w.past.still = false
+    for k in 0..KEPT_LEVELS { if !w.levels[k].is_used { w.levels[k].stale = true } }
+    if !w.levels[0..KEPT_LEVELS].any({ level => level.holds() }) {
+        for i in who { w.turn_whole(i) }
+        return
+    }
+    if is_laid { return }
+    let most = if !w.mending.later.is_empty() { w.mending.purse / 2 } else { w.mending.purse }
+    if !w.turn_larges(who, true, most) { return }
+    while w.mending.spent * 2 <= most && (try w.mending.areas.pop()) is .Ok(area) {
+        let .Some(next) = w.span(who, area) else { continue }
+        let (room, swath) = (most - w.mending.spent, Swath.new())
+        loop {
+            while next.count > w.mending.take && next.is_wide() {
+                let (near, far) = next.area.halves(w.eye)
+                match w.span(who, near) {
+                    .Some(half) => {
+                        w.mending.areas.push(far)
+                        next = half
+                    }
+                    .None => next.area = far
+                }
+            }
+            swath = w.gauge(who, next.area, false)
+            w.mending.take = std.num.clamp(next.count * room / std.num.max(swath.weight, 1), 1, most)
+            if swath.weight <= room || !next.is_wide() { break }
+        }
+        if w.mending.spent > 0 && swath.weight > room {
+            w.mending.areas.push(next.area)
+            break
+        }
+        w.turn_over(who, next.area, false, swath)
+    }
+    if w.mending.areas.is_empty() && !w.turn_larges(who, false, most) { return }
+    for i in who {
+        w.kept.estates[i].unsettled = w.kept.estates[i].present != if w.kept.estates[i].stands { w.kept.estates[i].order.len() - w.kept.estates[i].lacking } else { 0 }
+        if !w.kept.estates[i].unsettled { w.retell() } else if w.mending.areas.is_empty() { w.mending.areas.push(ANYWHERE) }
+    }
+}
+
+fn Kept.freshen(mut k: Kept) {
+    for estate in mut k.estates {
+        if !estate.is_fresh { continue }
+        estate.is_fresh = false
+        for some in mut estate.fresh { some = 0 }
+    }
+}
