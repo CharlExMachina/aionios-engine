@@ -9,7 +9,7 @@ enum Manner {
 }
 
 @derive(Copy, Eq)
-enum Maps { None, Surface, Bumps, Glow, Both }
+enum Maps { None, Surface, Bumps, Glow, Both, Matter }
 
 @derive(Copy)
 struct Coat {
@@ -20,6 +20,7 @@ struct Coat {
     sides: u8
     maps: Maps
     uses: u32
+    matter: u32
 }
 
 @derive(Eq)
@@ -27,6 +28,7 @@ struct Worn {
     shader: str
     manner: Manner
     holes: bool
+    tiling: aion.scene.Wrap
     cloth: bool
     sides: u8
     maps: Maps
@@ -59,7 +61,7 @@ fn Form.sides(f: Form) -> u8 { if !aion.world.uses.GLASS || !f.glass { 0 } else 
 fn Form.is_holed(f: Form) -> bool { aion.world.uses.HOLES && f.holes && !f.glass }
 
 @inline(never)
-fn Form.worn(f: Form, manner: Manner) -> Worn { Worn { shader: f.shader.clone(), manner, cloth: f.is_cloth(), holes: f.is_holed(), sides: f.sides(), maps: f.maps(), open: f.is_open() && !f.glass } }
+fn Form.worn(f: Form, manner: Manner) -> Worn { Worn { shader: f.shader.clone(), manner, tiling: f.tiling, cloth: f.is_cloth(), holes: f.is_holed(), sides: f.sides(), maps: f.maps(), open: f.is_open() && !f.glass } }
 
 fn Form.takes(f: Form, manner: Manner) -> bool {
     match manner {
@@ -91,7 +93,7 @@ fn worn(forms: Vec<Form>) -> Vec<Worn> {
     for form in forms {
         for manner in MANNERS {
             let own = form.worn(manner)
-            if (form.shader != "" || form.holes || form.glass || own.maps != .None || own.cloth) && form.takes(manner) && !(manner == .Kept && form.glass) && !all.contains(own) { all.push(own) }
+            if (form.shader != "" || form.holes || form.glass || own.maps != .None || own.cloth || aion.world.uses.TILING && own.tiling != .Repeat) && form.takes(manner) && !(manner == .Kept && form.glass) && !all.contains(own) { all.push(own) }
         }
     }
     all
@@ -102,6 +104,7 @@ struct Wardrobe {
     movements: Vec<Movement>
     shaded: Vec<u32>
     twins: Vec<u32>
+    tracing: Tracing
     stains: Stains
 }
 
@@ -118,6 +121,17 @@ fn wardrobe(forms: Vec<Form>, casting: Casting) -> Wardrobe {
         let first = whole.paints.len()
         whole.paints.append_move(each.paints())
         face(mut whole.paints, first, each.open)
+        if aion.world.uses.TILING && each.tiling != .Repeat {
+            for i in first..whole.paints.len() {
+                for piece in mut whole.paints[i].art {
+                    if piece.from is .Mesh | .Worn(_) && piece.sampler is .Some(s) { piece.sampler = .Some(aion.scene.Sampler { wrap: each.tiling, ..s }) }
+                }
+            }
+        }
+        if aion.world.uses.MATTER && each.maps == .Matter {
+            let kinds = each.kinds(forms)
+            for i in first..whole.paints.len() { whole.paints[i].tailored = std.num.max(whole.paints[i].tailored, kinds) }
+        }
     }
     let movements = fledge(forms, mut whole.paints)
     let sized = aion.world.uses.SIZES && casting.lamp_sizes
@@ -125,25 +139,22 @@ fn wardrobe(forms: Vec<Form>, casting: Casting) -> Wardrobe {
     let shaded: Vec<u32> = if casts || stained { twin(mut whole.paints, Lamplight { shadows: casts, stained, sized }) } else { [] }
     let stains = if stained { stain_all(forms, mut whole.paints) } else { Stains.new() }
     let twins = dress_up(mut whole.paints)
-    let joined = route(whole, twins, forms)
+    let tracing = trace(forms, mut whole.paints)
+    let joined = route(whole, twins)
     if stained {
         stains.unfold(mut whole.passes, mut whole.paints)
         stains.unfold(mut joined.passes, mut joined.paints)
     }
-    if aion.world.uses.LAND && is_landed(forms) {
-        ground_movers(mut whole.paints)
-        ground_movers(mut joined.paints)
-    }
     whole.joined = .Some(joined)
-    Wardrobe { look: whole, movements, shaded, twins, stains }
+    Wardrobe { look: whole, movements, shaded, twins, tracing, stains }
 }
 
 fn Worn.paints(own: Worn) -> Vec<aion.scene.Paint> {
     let fills = [own.manner.wear(fill) for fill in surfaces(own.shader, own.holes, own.sides)]
     if own.cloth {
         for fill in mut fills {
-            fill.shaders = "aion.world.cloth"
-            fill.vertex = "aion.world.cloth.lit_vertex"
+            fill.shaders = CLOTH
+            fill.vertex = "$CLOTH.lit_vertex"
         }
     }
     if own.maps != .None { for fill in mut fills { fill = mapped(fill, own.maps) } }
@@ -155,6 +166,12 @@ fn Worn.paints(own: Worn) -> Vec<aion.scene.Paint> {
     all
 }
 
+fn Worn.kinds(own: Worn, forms: Vec<Form>) -> u32 {
+    let all: Vec<u32> = []
+    for form in forms { if form.takes(own.manner) && form.worn(own.manner) == own && !all.contains(form.uses()) { all.push(form.uses()) } }
+    all.len().to_u32()
+}
+
 fn coats_for(forms: Vec<Form>) -> Vec<Coat> {
     let (worn, firsts): (Vec<Worn>, Vec<u32>) = (worn(forms), [])
     let kept = if take_any(forms, .Played) { PLAYED + LAMPLIT + 1 - CLOSEUP } else if take_any(forms, .Posed) { PLAYED } else { BENT }
@@ -164,11 +181,13 @@ fn coats_for(forms: Vec<Form>) -> Vec<Coat> {
         next += each.paints().len().to_u32()
     }
     let coats: Vec<Coat> = []
+    let matters = matters_of(forms)
     for manner in MANNERS {
-        for form in forms {
+        for i in 0..forms.len() {
+            let form = forms[i]
             let own = form.worn(manner)
             let found = worn.find_index({ each => each == own })
-            coats.push(if found is .Some(i) { manner.coat(form, firsts[i], manner.usual(form, kept)) } else { manner.usual(form, kept) })
+            coats.push(Coat { matter: matters[i], ..if found is .Some(at) { manner.coat(form, firsts[at], manner.usual(form, kept)) } else { manner.usual(form, kept) } })
         }
     }
     coats
@@ -182,7 +201,16 @@ fn Manner.usual(m: Manner, form: Form, kept: u32) -> Coat {
         .Kept => kept
     }
     let (first, end) = m.casts()
-    Coat { paint: from + end - first, own: false, caster: from - first, cut: .None, sides: 0, maps: form.maps(), uses: form.uses() }
+    Coat { paint: from + end - first, own: false, caster: from - first, cut: .None, sides: 0, maps: form.maps(), uses: form.uses(), matter: 0 }
+}
+
+fn matters_of(forms: Vec<Form>) -> Vec<u32> {
+    let (next, all): (u32, Vec<u32>) = (forms.len().to_u32() * aion.world.light.KINDS, [])
+    for i in 0..forms.len() {
+        all.push(if forms[i].is_special() { next - i.to_u32() * aion.world.light.KINDS } else { 0 })
+        if forms[i].is_special() { next += aion.world.matter.ROWS }
+    }
+    all
 }
 
 fn Manner.coat(m: Manner, form: Form, from: u32, usual: Coat) -> Coat {
