@@ -1,28 +1,34 @@
 namespace aion.mac
 
 @derive(Copy) pub struct Acquisition {}
+@derive(Copy) pub struct CaDisplayLink {}
 
 const LAYER: u64 = 0
 const DRAWABLE: u64 = 1
-const NANOSECONDS: u64 = 2
-const DONE: u64 = 3
-const ABANDONED: u64 = 4
-const RETURNED: u64 = 5
-const CALLS: u64 = 6
-const SHOWN: u64 = 7
-const HALF_REFRESH: u64 = 8
-const BETWEEN: u64 = 9
-const LOOK: u64 = 10
-const EVEN: u64 = 11
+const DONE: u64 = 2
+const ABANDONED: u64 = 3
+const RETURNED: u64 = 4
+const CALLS: u64 = 5
+const SHOWN: u64 = 6
+const SENT: u64 = 7
+const SEEN: u64 = 8
+const OWED: u64 = 9
+const MISSED: u64 = 10
+const DOUBLED: u64 = 11
 
-const MOST_OUT: u64 = 6
-const MOST_PLANNED: u64 = 3
-
-const PLAIN_RUN: u64 = 60
-const REST: u64 = 120
-const AFTER: u64 = 6
-
-const UPTIME: u32 = 8
+const LIGHT: u64 = 3
+const HEAVY: u64 = 4
+const CALM: u64 = 480
+const SOON: u64 = 120
+const REST: u64 = 7680
+const FARTHER: u64 = 8
+const PLENTY: u64 = 2
+const DEBT: u64 = 4
+const LAPSE: u64 = 120
+const PLAIN_DEBT: u64 = 8
+const PLAIN_LAPSE: u64 = 30
+const PROOF: u64 = 10
+const OPENING: u64 = 30
 
 pub extern service Acquiring {
     priv fn new_queue(
@@ -34,7 +40,6 @@ pub extern service Acquiring {
     priv fn pop_pool(pool: u64) = "objc_autoreleasePoolPop";
     @objc("nextDrawable")
     priv fn next_drawable(layer: aion.objc.Ref<aion.objc.Object>) -> Option<aion.objc.Ref<aion.objc.Object>>;
-    priv fn nanoseconds(clock: u32) -> u64 = "clock_gettime_nsec_np";
     @c_symbol("aion_mac_acquire") priv fn acquire_imp() -> std.ffi.CFn<fn(aion.objc.Block) -> ()>;
     @objc("addPresentedHandler:") priv fn on_presented(
         drawable: aion.objc.Ref<aion.metal.CAMetalDrawable>,
@@ -46,17 +51,32 @@ pub extern service Acquiring {
     priv fn returned_imp() -> std.ffi.CFn<
         fn(aion.objc.Block, aion.objc.Ref<aion.metal.CAMetalDrawable>) -> ()
     >;
+    @objc("displayLinkWithTarget:selector:") priv fn new_link(
+        view: aion.objc.Ref<NsView>,
+        target: aion.objc.Ref<Acquisition>,
+        call: aion.objc.Selector,
+    ) -> aion.objc.Ref<CaDisplayLink>;
+    @objc("addToRunLoop:forMode:") priv fn add_link(
+        link: aion.objc.Ref<CaDisplayLink>,
+        to: aion.objc.Ref<NsRunLoop>,
+        mode: aion.objc.Ref<aion.objc.NsString>,
+    );
+    @objc("isPaused") priv fn is_paused(link: aion.objc.Ref<CaDisplayLink>) -> aion.objc.Is;
+    @objc("setPaused:") priv fn set_paused(link: aion.objc.Ref<CaDisplayLink>, on: bool);
+    @objc("invalidate") priv fn end_link(link: aion.objc.Ref<CaDisplayLink>);
+    @c_symbol("aion_mac_refreshed")
+    priv fn refreshed_imp() -> std.ffi.CFn<
+        fn(aion.objc.Ref<Acquisition>, aion.objc.Selector, aion.objc.Ref<CaDisplayLink>) -> ()
+    >;
 }
 
 @c_fn("aion_mac_acquire")
 pub fn acquire_next(work: aion.objc.Block) needs { Acquiring, Inbox } {
     let slot = Inbox.cells(work.owner<aion.objc.Object>())
     if collect(slot.at(LAYER)) is .Some(layer) {
-        let start = Acquiring.nanoseconds(UPTIME)
         let pool = Acquiring.push_pool()
         if Acquiring.next_drawable(layer) is .Some(drawable) { leave(slot.at(DRAWABLE), drawable) }
         Acquiring.pop_pool(pool)
-        let _ = swap(slot.at(NANOSECONDS), Acquiring.nanoseconds(UPTIME) - start)
         Inbox.release(layer)
     }
     mark(slot.at(DONE))
@@ -66,24 +86,9 @@ pub fn acquire_next(work: aion.objc.Block) needs { Acquiring, Inbox } {
     ring()
 }
 
-fn shown_ns(drawable: aion.objc.Ref<aion.metal.CAMetalDrawable>) -> u64 needs { Acquiring } {
-    (Acquiring.presented_time(drawable).max(0.0) * 1000000000.0).round().to_u64()
-}
-
 fn number_of(drawable: aion.objc.Ref<aion.metal.CAMetalDrawable>) -> u64 needs { Acquiring } {
     Acquiring.drawable_id(drawable) + 1
 }
-
-@overflow(wrap)
-fn is_between(last: u64, shown: u64, step: u64) -> bool {
-    if last == 0 { return false }
-    if step == 0 { return true }
-    let rest = (shown - last) % step
-    rest > step / 8 && rest < step - step / 8
-}
-
-@overflow(wrap)
-fn is_even(last: u64, shown: u64, step: u64) -> bool { shown - last > step && shown - last < step * 3 }
 
 @c_fn("aion_mac_returned")
 pub fn drawable_returned(
@@ -91,55 +96,82 @@ pub fn drawable_returned(
     drawable: aion.objc.Ref<aion.metal.CAMetalDrawable>,
 ) needs { Acquiring, Inbox } {
     let slot = Inbox.cells(work.owner<aion.objc.Object>())
-    let shown = shown_ns(drawable)
-    let (number, look) = (number_of(drawable), Inbox.load(slot.at(LOOK), ORDERED))
-    let is_free = if shown == 0 {
-        number == look || number + 1 == look
-    } else {
-        let last = swap(slot.at(SHOWN), shown)
-        let step = Inbox.load(slot.at(HALF_REFRESH), ORDERED)
-        let even = is_even(last, shown, step)
-        let was_even = swap(slot.at(EVEN), if even { 1 } else { 0 }) != 0
-        number >= look && is_between(last, shown, step) || number == look && was_even && !even
-    }
-    if is_free { let _ = swap(slot.at(BETWEEN), std.num.max(number, look)) }
-    lift(slot.at(RETURNED), number)
+    if Acquiring.presented_time(drawable) > 0.0 { count(slot.at(SHOWN)) }
+    lift(slot.at(RETURNED), number_of(drawable))
     if swap(slot.at(CALLS), 0) != 0 { ring() }
+}
+
+@c_fn("aion_mac_refreshed")
+pub fn refreshed(
+    this: aion.objc.Ref<Acquisition>,
+    _: aion.objc.Selector,
+    link: aion.objc.Ref<CaDisplayLink>,
+) needs { Acquiring, Inbox } {
+    let slot = Inbox.cells(this.any())
+    let (sent, returned, shown) = (Inbox.load(slot.at(SENT), ORDERED), Inbox.load(slot.at(RETURNED), ORDERED), Inbox.load(slot.at(SHOWN), ORDERED))
+    let fresh = shown - swap(slot.at(SEEN), shown)
+    if fresh >= 2 { mark(slot.at(DOUBLED)) }
+    if sent <= returned && fresh == 0 { Acquiring.set_paused(link, true) }
+    let owed = Inbox.load(slot.at(OWED), ORDERED)
+    let due = owed + (if sent >= returned + PLENTY { 1 } else { 0 })
+    if due > owed + fresh { let _ = swap(slot.at(MISSED), returned + 1) }
+    let _ = swap(slot.at(OWED), due - std.num.min(due, fresh))
 }
 
 fn drop_drawable(cell: aion.objc.Cell) needs { aion.objc.Runtime, aion.objc.CellRuntime } {
     if move cell.pick<aion.metal.CAMetalDrawable>() is .Some(drawable) { drawable.release() }
 }
 
-linear struct Acquired {
-    drawable: aion.objc.Retained<aion.metal.CAMetalDrawable>
-    acquire_ns: u64
-}
-
 linear struct Queue {
     queue: aion.objc.Retained<DispatchObject>
     slot: aion.objc.Retained<Acquisition>
+    link: Option<aion.objc.Retained<CaDisplayLink>>
     first: u64
-    sent: u64
     synced: bool
-    doubted: bool
-    due: u64
-    early: bool
+    plain: bool
+    pause: u64
+    rest: u64
+    turn: u64
+    debt: u64
+    drawn: Option<aion.metal.Ticket>
+    whole: Option<aion.metal.Ticket>
+    held: bool
+    holds: bool
+    late: u64
+    calm: u64
+    most: u64
 }
 
-fn Queue.new() -> Queue needs { Kit } {
-    let slot = aion.objc.Class.define(c"AionAcquisition", 0, []).instance<Acquisition>(12)
+fn link(window: Window, slot: aion.objc.Ref<Acquisition>) -> Option<aion.objc.Retained<CaDisplayLink>> needs { Kit } {
+    let .Some(screen) = window.screen else { return .None }
+    aion.objc.pooled() {
+        let made = Acquiring.new_link(screen.view.borrow(), slot, aion.objc.Runtime.selector(c"refreshed:")).retain()
+        Acquiring.add_link(made.borrow(), AppKit.main_run_loop(AppKit.run_loop_class()), window.waits.mode.borrow())
+        .Some(made)
+    }
+}
+
+fn Queue.new(window: Window) -> Queue needs { Kit } {
+    let slot = aion.objc.Class.define(c"AionAcquisition", 0, [
+        aion.objc.Method { selector: c"refreshed:", imp: aion.objc.Imp.of(Acquiring.refreshed_imp()), types: c"v@:@" },
+    ]).instance<Acquisition>(12)
     slot.borrow().cell(DONE).set(1)
     Queue {
-        queue: Acquiring.new_queue(c"aionios.metal.acquire", .None), slot
-        first: 0, sent: 0, synced: false, doubted: false, due: 0, early: false
+        queue: Acquiring.new_queue(c"aionios.metal.acquire", .None)
+        link: link(window, slot.borrow())
+        slot, first: 0, synced: false, plain: false, pause: SOON, rest: SOON, turn: 0, debt: 0, drawn: .None
+        whole: .None, held: false, holds: false, late: 0, calm: 0, most: LIGHT
     }
 }
 
 fn Queue.release(move queue: Queue) needs { Kit } {
     queue.slot.borrow().cell(ABANDONED).set(1)
     queue.discard()
-    let Queue { queue: worker, slot, .. } = queue
+    let Queue { queue: worker, slot, link, .. } = queue
+    if move link is .Some(made) {
+        Acquiring.end_link(made.borrow())
+        made.release()
+    }
     slot.release()
     worker.release()
 }
@@ -148,95 +180,116 @@ fn Queue.idle(queue: Queue) -> bool needs { Kit } { queue.slot.borrow().cell(DON
 
 fn Queue.discard(queue: Queue) needs { Kit } { drop_drawable(queue.slot.borrow().cell(DRAWABLE)) }
 
-fn Queue.take(queue: Queue) -> Acquired needs { Kit } fails { aion.metal.Error } {
-    let slot = queue.slot.borrow()
-    let .Some(drawable) = slot.cell(DRAWABLE).pick<aion.metal.CAMetalDrawable>() else {
-        fail aion.metal.Error { text: "Metal failed to allocate a drawable" }
+fn Queue.take(queue: Queue) -> Option<aion.objc.Retained<aion.metal.CAMetalDrawable>> needs { Kit } {
+    queue.slot.borrow().cell(DRAWABLE).pick<aion.metal.CAMetalDrawable>()
+}
+
+fn Queue.adapt(mut queue: Queue, synced: bool) needs { Kit } {
+    if queue.synced == synced { return }
+    queue.synced = synced
+    queue.go(false)
+    queue.look_soon()
+}
+
+fn Queue.owe(mut queue: Queue, debt: u64) needs { Kit } {
+    queue.debt = debt
+    queue.slot.borrow().cell(OWED).set(debt)
+}
+
+fn Queue.go(mut queue: Queue, plain: bool) needs { Kit } {
+    queue.plain = plain
+    queue.turn = 0
+    queue.slot.borrow().cell(DOUBLED).set(0)
+    queue.owe(0)
+}
+
+fn Queue.look_soon(mut queue: Queue) {
+    queue.pause = SOON
+    queue.rest = SOON
+}
+
+fn Queue.leave_plain(mut queue: Queue) needs { Kit } {
+    if queue.slot.borrow().cell(DOUBLED).get() != 0 {
+        queue.look_soon()
+    } else {
+        queue.pause = std.num.min(queue.pause * FARTHER, REST)
+        queue.rest = queue.pause
     }
-    Acquired { drawable, acquire_ns: slot.cell(NANOSECONDS).get() }
+    queue.go(false)
 }
 
-fn Queue.adapt(mut queue: Queue, refresh: f64, synced: bool) needs { Kit } {
-    let slot = queue.slot.borrow()
-    let step = (refresh * 500000000.0).round().to_u64()
-    if slot.cell(HALF_REFRESH).swap(step) != step || synced != queue.synced {
-        queue.synced = synced
-        queue.go_plain()
-    } else if slot.cell(LOOK).get() != 0 {
-        queue.look_after(1)
-    }
-}
-
-fn Queue.go_plain(mut queue: Queue) needs { Kit } {
-    let slot = queue.slot.borrow()
-    slot.cell(LOOK).set(0)
-    slot.cell(BETWEEN).set(slot.cell(RETURNED).get())
-}
-
-fn Queue.look_after(mut queue: Queue, pictures: u64) needs { Kit } {
-    queue.doubted = pictures == 0
-    queue.slot.borrow().cell(LOOK).set(queue.sent + pictures)
-}
-
-fn Queue.choose(mut queue: Queue) needs { Kit } {
-    let slot = queue.slot.borrow()
-    let (look, returned) = (slot.cell(LOOK).get(), slot.cell(RETURNED).get())
-    let between = slot.cell(BETWEEN).get()
-    if look == 0 {
-        if returned >= between + PLAIN_RUN { queue.look_after(REST) }
-    } else if queue.early {
-        queue.look_after(REST)
-    } else if returned >= look + AFTER {
-        if between < look {
-            queue.look_after(REST)
-        } else if queue.doubted {
-            queue.go_plain()
-        } else {
-            queue.look_after(0)
-        }
-    }
-}
-
-fn Queue.follow(mut queue: Queue, drawable: aion.metal.Drawable) -> Option<u64> needs { Kit } {
+fn Queue.plan(mut queue: Queue, drawable: aion.metal.Drawable) -> bool needs { Kit } {
     let number = number_of(drawable.handle())
     if queue.out() == 0 { queue.first = number - 1 }
-    queue.sent = number
-    if !queue.synced { queue.choose() }
     let slot = queue.slot.borrow()
-    let look = slot.cell(LOOK).get()
+    slot.cell(SENT).set(number)
     Acquiring.on_presented(drawable.handle(), aion.objc.Block.on(slot, aion.objc.Imp.of(Acquiring.returned_imp())))
-    if queue.synced || look != 0 && look != queue.sent { .Some(queue.due) } else { .None }
+    if queue.link is .Some(link) && Acquiring.is_paused(link.borrow()).yes() { Acquiring.set_paused(link.borrow(), false) }
+    !queue.plain
 }
 
-fn Queue.begin(mut queue: Queue) needs { Kit } {
-    let slot = queue.slot.borrow()
-    let step = slot.cell(HALF_REFRESH).get()
-    queue.due = slot.cell(SHOWN).get() + step * 2 + step / 8
-    queue.early = queue.is_planned() && queue.out() >= MOST_PLANNED
+fn Queue.begin(mut queue: Queue, mut gpu: aion.metal.Gpu) needs { Kit } {
+    let (slot, holds) = (queue.slot.borrow(), std.mem.replace(mut queue.holds, false))
+    let fits = queue.whole is .Some(whole) && gpu.is_over(whole)
+    if queue.held && !(holds && fits) { queue.late = slot.cell(SENT).get() }
+    queue.held = holds
+    queue.turn += 1
+    if queue.turn % (if queue.plain { PLAIN_LAPSE } else { LAPSE }) == 0 && slot.cell(OWED).get() > 0 {
+        slot.cell(OWED).set(slot.cell(OWED).get() - 1)
+    }
+    let owed = slot.cell(OWED).get()
+    if queue.plain {
+        let stands_free = queue.turn < PROOF || slot.cell(DOUBLED).get() != 0
+        if !stands_free || owed >= PLAIN_DEBT { queue.leave_plain() }
+        return
+    }
+    queue.owe(if queue.turn < OPENING {
+        0
+    } else if slot.cell(MISSED).get() > queue.late {
+        std.num.min(owed, queue.debt)
+    } else {
+        owed
+    })
+    if queue.debt >= DEBT {
+        queue.owe(0)
+        queue.most = HEAVY
+        queue.calm = 0
+    } else if queue.most == HEAVY {
+        queue.calm = if queue.out() >= LIGHT && !fits { 0 } else { queue.calm + 1 }
+        if queue.calm == CALM {
+            queue.most = LIGHT
+            queue.owe(0)
+        }
+    }
+    if queue.synced { return }
+    queue.rest -= 1
+    if queue.rest == 0 { queue.go(true) }
 }
-
-fn Queue.is_planned(queue: Queue) -> bool needs { Kit } { queue.synced || queue.slot.borrow().cell(LOOK).get() != 0 }
 
 fn Queue.out(queue: Queue) -> u64 needs { Kit } {
-    queue.sent - std.num.max(queue.slot.borrow().cell(RETURNED).get(), queue.first)
-}
-
-fn Queue.forget(mut queue: Queue) { queue.first = queue.sent }
-
-fn Queue.is_under(queue: Queue, most: u64) -> bool needs { Kit } {
-    if queue.out() < most { return true }
-    queue.slot.borrow().cell(CALLS).set(1)
-    queue.out() < most
-}
-
-fn Queue.may_ask(queue: Queue) -> bool needs { Kit } { queue.is_under(MOST_OUT) }
-
-fn Queue.may_start(queue: Queue, mut gpu: aion.metal.Gpu) -> bool needs { Kit } {
-    !queue.is_planned() || queue.is_under(MOST_PLANNED) || gpu.is_late()
-}
-
-fn Queue.start(queue: Queue, layer: aion.metal.Layer) needs { Kit } {
     let slot = queue.slot.borrow()
+    slot.cell(SENT).get() - std.num.max(slot.cell(RETURNED).get(), queue.first)
+}
+
+fn Queue.start_over(mut queue: Queue) needs { Kit } {
+    queue.first = queue.slot.borrow().cell(SENT).get()
+    queue.look_soon()
+}
+
+fn Queue.has_room(queue: Queue) -> bool needs { Kit } { queue.out() < (if queue.plain { LIGHT } else { queue.most }) }
+
+fn Queue.may_start(mut queue: Queue, mut gpu: aion.metal.Gpu) -> bool needs { Kit } {
+    if queue.drawn is .Some(drawn) && !gpu.is_past(drawn) { return false }
+    if queue.plain && !queue.idle() { return false }
+    if queue.has_room() { return true }
+    queue.holds = true
+    queue.slot.borrow().cell(CALLS).set(1)
+    queue.has_room()
+}
+
+fn Queue.ask(queue: Queue, layer: aion.metal.Layer) needs { Kit } {
+    let slot = queue.slot.borrow()
+    if !queue.idle() || slot.cell(DRAWABLE).get() != 0 { return }
     slot.cell(DONE).set(0)
     slot.cell(LAYER).put(layer.handle().retain())
     let work = aion.objc.Imp.of(Acquiring.acquire_imp())
