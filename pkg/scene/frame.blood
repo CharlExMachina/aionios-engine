@@ -57,14 +57,79 @@ pub struct Model {
 pub struct Place {
     pub at: [f32; 3]
     pub tint: [u8; 4]
-    pub turn: [f32; 4]
+    pub stance: [u32; 4]
 }
 
+priv const FINE: f32 = 1048576.0
+priv const LEAST: f32 = 0.000030517578125
+priv const LONGEST: f32 = 100000.0
+priv const LOW: u32 = 0x1f_ffff
+
 @inline(always)
-pub fn Place.new(at: [f32; 3], turn: [f32; 4], size: f32, tint: [u8; 4]) -> Place {
-    let s = size.sqrt()
-    Place { at, tint, turn: [turn[0] * s, turn[1] * s, turn[2] * s, turn[3] * s] }
+pub fn Place.new(at: [f32; 3], turn: [f32; 4], size: f32, tint: [u8; 4]) -> Place { Place.stretched(at, turn, [size; 3], tint) }
+
+@inline(always)
+pub fn Place.stretched(at: [f32; 3], turn: [f32; 4], sizes: [f32; 3], tint: [u8; 4]) -> Place {
+    let part = (if turn[3] < 0.0 { -FINE } else { FINE }) / (1.0 + turn[3].abs())
+    let (x, y, z) = (step(turn[0] * part + FINE, 2.0 * FINE - 1.0), step(turn[1] * part + FINE, 2.0 * FINE - 1.0), step((turn[2] * part + FINE) * 2.0, 4.0 * FINE - 1.0))
+    let (wide, high, deep) = (short(sizes[0]), short(sizes[1]), short(sizes[2]))
+    Place { at, tint, stance: [x | y << 21, y >> 11 | z << 10, wide | high << 21, high >> 11 | deep << 10] }
 }
+
+@inline(always) fn step(x: f32, last: f32) -> u32 { (x + 0.5).min(last).to_u32() }
+
+@inline(always) fn short(size: f32) -> u32 { (size.clamp(0.0, LONGEST) + LEAST).to_bits() - LEAST.to_bits() + 64 >> 7 }
+
+@derive(Copy)
+pub struct Stance {
+    pub axis: [f32; 3]
+    pub sizes: [f32; 3]
+    priv across: f32
+    priv back: f32
+}
+
+@inline(always) pub fn Place.steps(p: Place) -> [u32; 3] { [p.stance[2] & LOW, (p.stance[2] >> 21 | p.stance[3] << 11) & LOW, p.stance[3] >> 10 & LOW] }
+
+@inline(always)
+pub fn Place.stand(p: Place) -> Stance {
+    let (a, b, steps) = (p.stance[0], p.stance[1], p.steps())
+    let axis = [(a & LOW).to_f32() / FINE - 1.0, ((a >> 21 | b << 11) & LOW).to_f32() / FINE - 1.0, (b >> 10).to_f32() * 0.5 / FINE - 1.0]
+    let long = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]
+    let back = 8.0 / ((1.0 + long) * (1.0 + long))
+    Stance { axis, sizes: [whole(steps[0]), whole(steps[1]), whole(steps[2])], across: back * (1.0 - long) * 0.5, back }
+}
+
+@inline(always) fn whole(short: u32) -> f32 { std.f32.from_bits((short << 7) + LEAST.to_bits()) - LEAST }
+
+@inline(always)
+priv fn Stance.spun(s: Stance, v: [f32; 3], across: f32) -> [f32; 3] {
+    let e = s.axis
+    let c = [e[1] * v[2] - e[2] * v[1], e[2] * v[0] - e[0] * v[2], e[0] * v[1] - e[1] * v[0]]
+    [
+        v[0] + c[0] * across + (e[1] * c[2] - e[2] * c[1]) * s.back,
+        v[1] + c[1] * across + (e[2] * c[0] - e[0] * c[2]) * s.back,
+        v[2] + c[2] * across + (e[0] * c[1] - e[1] * c[0]) * s.back,
+    ]
+}
+
+@inline(always) pub fn Stance.turned(s: Stance, v: [f32; 3]) -> [f32; 3] { s.spun(v, s.across) }
+
+@inline(always) pub fn Stance.unturned(s: Stance, v: [f32; 3]) -> [f32; 3] { s.spun(v, -s.across) }
+
+@inline(always) pub fn Stance.put(s: Stance, v: [f32; 3]) -> [f32; 3] { s.turned([v[0] * s.sizes[0], v[1] * s.sizes[1], v[2] * s.sizes[2]]) }
+
+@inline(always)
+pub fn Stance.facing(s: Stance, v: [f32; 3]) -> [f32; 3] {
+    s.turned([v[0] * s.sizes[1] * s.sizes[2], v[1] * s.sizes[2] * s.sizes[0], v[2] * s.sizes[0] * s.sizes[1]])
+}
+
+pub fn Stance.turn(s: Stance) -> [f32; 4] {
+    let long = s.axis[0] * s.axis[0] + s.axis[1] * s.axis[1] + s.axis[2] * s.axis[2]
+    let part = 2.0 / (1.0 + long)
+    [s.axis[0] * part, s.axis[1] * part, s.axis[2] * part, part - 1.0]
+}
+
+@inline(always) pub fn Stance.size(s: Stance) -> f32 { s.sizes[0].max(s.sizes[1]).max(s.sizes[2]) }
 
 @derive(Copy, Eq, Show)
 @repr(C)
@@ -182,7 +247,11 @@ pub struct Named {
     pub place: u64
 }
 
+@derive(Copy, Eq)
+pub enum Panel { Play, WithPause, Menu, Own }
+
 pub struct Frame {
+    pub panel: Panel = .Play
     pub full: bool
     pub uses: u32
     pub tick: u64
@@ -341,6 +410,7 @@ pub fn Frame.begin(mut f: Frame, full: bool, tick: u64, epoch: u64, camera: [f32
     f.names.clear()
     f.wishes.clear()
     f.ink.stretches.clear()
+    f.panel = .Play
     f.placed = 0
     f.bent = 0
     f.called = 0
@@ -389,6 +459,7 @@ pub fn Frame.repeat(mut f: Frame, from: Frame) {
     f.texels.append_copy(from.texels)
     f.repaints.append_copy(from.repaints)
     f.ink.repeat(from.ink)
+    f.panel = from.panel
     f.batched = from.batched
     f.posed = from.posed
     f.patched = from.patched
@@ -492,7 +563,7 @@ pub fn Frame.figures(f: Frame) -> [Figure] from { f } { f.figures[..f.bent] }
 
 pub fn Frame.figures_mut(mut f: Frame) -> [Figure] from { f } { f.figures.slice_mut(0, f.bent) }
 
-priv const NOWHERE: Place = Place { at: [0.0; 3], tint: [0; 4], turn: [0.0; 4] }
+priv const NOWHERE: Place = Place { at: [0.0; 3], tint: [0; 4], stance: [0; 4] }
 
 fn Frame.room(mut f: Frame, count: u64) -> [Place] from { f } {
     let start = more(mut f.places, mut f.placed, count, NOWHERE)
