@@ -6,7 +6,6 @@ pub linear struct Encoder {
     priv serial: u64
     priv door: aion.objc.Ref<NSMutableArray>
     priv order: Order
-    priv shown: Option<aion.objc.Ref<CAMetalDrawable>> = .None
 }
 
 pub struct Pass {
@@ -91,7 +90,7 @@ pub fn Encoder.render(
     let shape = pass.color.target.shape
     encoder.fits(pass)?
     encoder.order.advance()
-    encoder.takes(pass.color.target)
+    encoder.order.writes(pass.color.target)
     let descriptor = Mtl.new_descriptor(Mtl.pass_class())
     defer descriptor.release()
     let d = descriptor.borrow()
@@ -99,7 +98,7 @@ pub fn Encoder.render(
         let color = Mtl.attachment_at(Mtl.colors(d), 0)
         Mtl.set_target(color, pass.color.target.raw.borrow())
         if pass.color.resolve is .Some(into) {
-            encoder.takes(into)
+            encoder.order.writes(into)
             Mtl.set_resolve(color, into.raw.borrow())
         }
         match pass.color.load {
@@ -117,7 +116,7 @@ pub fn Encoder.render(
             Mtl.set_clear_depth(at, if pass.reversed { 0.0 } else { 1.0 })
             Mtl.set_store(at, DISCARD)
             if pass.relief is .Some(into) {
-                encoder.takes(into)
+                encoder.order.writes(into)
                 if shape.samples == 1 { Mtl.set_target(at, into.raw.borrow()) } else { Mtl.set_resolve(at, into.raw.borrow()) }
                 Mtl.set_store(at, if shape.samples == 1 { STORE } else { RESOLVE })
             }
@@ -143,7 +142,7 @@ pub fn Encoder.cast(
     let shape = cast.relief.shape
     if !shape.format.is_depth() { fail Error { text: "a ${shape.format.name()} texture takes no cast" } }
     encoder.order.advance()
-    encoder.takes(cast.relief)
+    encoder.order.writes(cast.relief)
     let descriptor = Mtl.new_descriptor(Mtl.pass_class())
     defer descriptor.release()
     let d = descriptor.borrow()
@@ -163,14 +162,6 @@ pub fn Encoder.cast(
     let target = Target { format: .None, width: shape.width, height: shape.height, samples: 1, depth: .Some(shape.format) }
     if cast.clamps { Mtl.use_clip(raw, CLAMP) }
     encoder.fill(raw, target, cast.timed, body)?
-}
-
-fn Encoder.takes(mut encoder: Encoder, target: Texture) needs { Live } {
-    if target.shown is .Some(drawable) && encoder.shown is .None {
-        encoder.shown = .Some(drawable)
-        encoder.recorder.split()
-    }
-    encoder.order.writes(target)
 }
 
 fn Encoder.start(
@@ -220,6 +211,7 @@ pub fn Encoder.compute(
     Mtl.use_compute_table(raw, encoder.recorder.vertex)
     let open = ComputePass { raw, table: encoder.recorder.vertex, owner: encoder.owner, order: encoder.order }
     body(mut open)?
+    encoder.order.now = open.order.now
 }
 
 fn Encoder.abandon(move encoder: Encoder) -> Recorder needs { Live } {
@@ -503,6 +495,7 @@ pub fn ComputePass.pipeline(mut pass: ComputePass, pipeline: ComputePipeline) ne
     Mtl.use_compute_pipeline(pass.raw, pipeline.raw.borrow())
     pass.stage = pipeline.stage.clone()
     pass.threads = pipeline.threads
+    pass.bound.buffers = 0
 }
 
 pub fn ComputePass.buffer<T>(
@@ -513,8 +506,10 @@ pub fn ComputePass.buffer<T>(
 ) needs { Live } fails { Error } {
     owned(pass.owner, buffer.owner)?
     buffer.shared()?
+    if pass.threads == 0 { fail Error { text: "a buffer was bound before the pipeline that says whether it is written" } }
     let offset = pass.bound.buffer(slot, buffer.bytes(), first.saturating_mul(std.mem.size_of<T>()))?
-    pass.order.dispatches_wait(buffer.marks.writes(pass.order.now), pass.raw)
+    let (writes, now) = (pass.stage.written & (1u32 << slot.to_u32()) != 0, pass.order.now)
+    pass.order.dispatches_wait(if writes { buffer.marks.writes(now) } else { buffer.marks.reads(now) }, pass.raw)
     Mtl.put_address(pass.table, buffer.now.address + offset, slot)
 }
 
@@ -524,6 +519,20 @@ pub fn ComputePass.texture(mut pass: ComputePass, slot: Slot, texture: Texture) 
     pass.order.dispatches_wait(pass.order.reads(texture), pass.raw)
     Mtl.put_texture(pass.table, texture.id, slot)
     pass.bound.texture(slot, texture.shape.format.is_depth())
+}
+
+pub fn ComputePass.canvas(mut pass: ComputePass, slot: Slot, texture: Texture) needs { Live } fails { Error } {
+    owned(pass.owner, texture.owner)?
+    if !texture.written { fail Error { text: "a kernel writes only textures that were made as a canvas" } }
+    pass.order.dispatches_wait(texture.marks.with() { marks => marks.writes(pass.order.now) }, pass.raw)
+    Mtl.put_texture(pass.table, texture.id, slot)
+    pass.bound.canvas(slot)
+}
+
+pub fn ComputePass.sampler(mut pass: ComputePass, slot: SamplerSlot, sampler: Sampler) needs { Live } fails { Error } {
+    owned(pass.owner, sampler.owner)?
+    Mtl.put_sampler(pass.table, sampler.id, slot)
+    pass.bound.samplers = pass.bound.samplers | (1u32 << slot.to_u32())
 }
 
 pub fn ComputePass.dispatch(mut pass: ComputePass, grid: [u32; 2], group: [u32; 2]) needs { Live } fails { Error } {
@@ -544,4 +553,5 @@ pub fn ComputePass.dispatch(mut pass: ComputePass, grid: [u32; 2], group: [u32; 
         Extent { width: grid[0].to_u64(), height: grid[1].to_u64() },
         Extent { width: group[0].to_u64(), height: group[1].to_u64() },
     )
+    pass.order.advance()
 }

@@ -1,0 +1,336 @@
+namespace aion.web
+
+priv const AHEAD: u64 = 8 << 20
+priv const SHARE: u64 = 2 << 20
+priv const FILE_BITS: u32 = 10
+priv const WANT_BITS: u32 = 24
+priv const LAST_WANT: u64 = (1u64 << WANT_BITS) - 1
+const PACKING: str = "texture-compression-bc"
+priv const UNPACKED: str = "The browser reads no packed pictures. Pictures take four times the memory."
+
+@derive(Copy)
+pub enum Filled {
+    Nothing
+    Bytes
+    Shapes
+}
+
+pub enum Heard {
+    Nothing
+    More
+    Front(Vec<u8>)
+}
+
+pub service Packs {
+    fn offered(from: aion.wasm.Ref) -> bool fails { aion.wasm.Thrown }
+    fn holds(file: str) -> bool
+    fn keeps(texture: aion.scene.Texture) -> bool
+    fn open() -> u64 fails { aion.wasm.Thrown }
+    fn begin(packs: u64, file: u32, name: str, answer: aion.wasm.Ref) fails { aion.wasm.Thrown }
+    fn hear(packs: u64, detail: u32, value: aion.wasm.Ref) -> Heard fails { aion.wasm.Thrown }
+    fn hang(packs: u64, mut renderer: Renderer, assets: aion.scene.Assets) fails { aion.wasm.Thrown }
+    fn enclose(packs: u64, mut pieces: aion.scene.Pieces)
+    fn fill(packs: u64, mut renderer: Renderer, open: bool) -> Filled fails { aion.wasm.Thrown }
+    fn lost(packs: u64, detail: u32, error: aion.wasm.Ref) -> Option<str>
+    fn packing(gpu: Gpu) -> aion.present.Answer
+}
+
+pub layer Packs.Absent: Packs needs { Skies } {
+    fn offered(from: aion.wasm.Ref) -> bool fails { aion.wasm.Thrown } { Skies.blocks(from)? }
+    fn holds(_file: str) -> bool { false }
+    fn keeps(texture: aion.scene.Texture) -> bool { Skies.keeps(texture) }
+    fn open() -> u64 { 0 }
+    fn begin(_packs: u64, _file: u32, _name: str, _answer: aion.wasm.Ref) {}
+    fn hear(_packs: u64, _detail: u32, _value: aion.wasm.Ref) -> Heard { .Nothing }
+    fn hang(_packs: u64, mut renderer: Renderer, assets: aion.scene.Assets) fails { aion.wasm.Thrown } { Skies.hang(mut renderer, assets)? }
+    fn enclose(_packs: u64, mut _pieces: aion.scene.Pieces) {}
+    fn fill(_packs: u64, mut _renderer: Renderer, _open: bool) -> Filled { .Nothing }
+    fn lost(_packs: u64, _detail: u32, _error: aion.wasm.Ref) -> Option<str> { .None }
+    fn packing(gpu: Gpu) -> aion.present.Answer { Skies.packing(gpu) }
+}
+
+struct Want { store: aion.scene.Store, piece: u64, fills: Vec<Fill>, rows: Vec<Row> }
+
+struct Cargo {
+    file: u32
+    name: str
+    turn: u32
+    reader: aion.wasm.Ref
+    asks: bool
+    ended: bool
+    chunks: Vec<aion.wasm.Ref>
+    ahead: u64
+    from: u64
+    held: Vec<u8>
+    front: u64
+    is_open: bool
+    wants: Vec<Want>
+}
+
+@derive(Copy)
+struct Box { mesh: u32, ball: [f32; 4], half: [f32; 3] }
+
+struct Shut { mesh: u64, count: u32, pictures: Vec<u32>, rooms: u32 }
+
+struct Hold { cargos: Vec<Cargo>, desk: aion.pack.Desk, boxes: Vec<Box>, shut: Vec<Shut>, is_fresh: bool }
+
+fn Cargo.new(file: u32, name: str) -> Cargo {
+    Cargo { file, name: name.clone(), turn: 0, reader: aion.wasm.NOTHING, asks: false, ended: false, chunks: [], ahead: 0, from: 0, held: [], front: 0, is_open: false, wants: [] }
+}
+
+fn Cargo.mark(c: Cargo) -> u32 { c.turn << FILE_BITS | c.file }
+
+fn Cargo.spoilt(c: Cargo, problem: aion.scene.Error) -> aion.wasm.Thrown needs { aion.wasm.Browser } { aion.wasm.thrown("${c.name}: ${problem.reason}") }
+
+fn Cargo.begin(mut c: Cargo, answer: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.reader = keep(send(answer.get(.body)?, "getReader", [])?)
+    c.ask()?
+}
+
+fn Cargo.ask(mut c: Cargo) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if c.asks || c.ended || c.ahead >= AHEAD { return }
+    c.asks = true
+    settle(send(c.reader, "read", [])?, .Poured, .Spilt, c.mark())?
+}
+
+fn Cargo.hear(mut c: Cargo, read: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.asks = false
+    let chunk = read.get(.value)?
+    if chunk.is_none() { c.ended = true } else {
+        c.ahead += chunk.number(.length)?.to_u64()
+        c.chunks.push(keep(chunk))
+    }
+    c.ask()?
+}
+
+fn Cargo.pull(mut c: Cargo) -> bool needs { aion.wasm.Browser } {
+    let chunk = c.chunks.remove(0) catch { std.NotFound => return false }
+    let none: [u8; 0] = []
+    let (at, size) = (c.held.len(), aion.wasm.Browser.read(chunk, mut none))
+    c.held.resize_u8(at + size, 0)
+    let _ = aion.wasm.Browser.read(chunk, mut c.held[at..])
+    aion.wasm.Browser.free(chunk)
+    c.ahead -= size
+    true
+}
+
+fn Cargo.reach(mut c: Cargo, at: u64, count: u64) -> bool needs { aion.wasm.Browser } {
+    let before = std.num.min(at - c.from, c.held.len())
+    c.held = c.held[before..].to_vec()
+    c.from += before
+    while c.from < at || c.held.len() < count {
+        if !c.pull() { return false }
+        let past = std.num.min(at - c.from, c.held.len())
+        if past > 0 { c.held = c.held[past..].to_vec() }
+        c.from += past
+    }
+    true
+}
+
+fn Cargo.open(mut c: Cargo) -> Option<Vec<u8>> needs { aion.wasm.Browser } fails { aion.scene.Error } {
+    while c.pull() {}
+    if c.front == 0 && c.held.len() >= aion.pack.HEAD {
+        let long = aion.pack.head_bytes(c.held)?
+        if c.held.len() >= long { c.front = long + aion.pack.read(c.held[..long])?.opening() }
+    }
+    if c.front == 0 || c.held.len() < c.front {
+        if c.ended { fail aion.pack.damaged("it ends early") }
+        return .None
+    }
+    c.is_open = true
+    .Some(c.held[..c.front].to_vec())
+}
+
+@overflow(wrap)
+fn Cargo.leave(mut c: Cargo) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.turn += 1
+    for chunk in c.chunks { aion.wasm.Browser.free(chunk) }
+    c.chunks.clear()
+    c.held = []
+    c.ahead = 0
+    if c.reader.is_none() { return }
+    if !c.ended { let _ = send(c.reader, "cancel", [])? }
+    aion.wasm.Browser.free(c.reader)
+    c.reader = aion.wasm.NOTHING
+}
+
+fn Cargo.fetch(mut c: Cargo) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    c.leave()?
+    c.from = 0
+    c.asks = false
+    c.ended = false
+    settle(aion.wasm.GLOBAL.call(.fetch, [text("./${c.name}")])?, .Poured, .Spilt, c.mark())?
+}
+
+fn Want.join(mut w: Want, move other: Want) {
+    w.fills.append_move(other.fills)
+    w.rows.append_move(other.rows)
+}
+
+fn Cargo.line_up(mut c: Cargo) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let all = std.mem.take(mut c.wants)
+    let order = [all[i].store.at << WANT_BITS | i for i in 0..all.len()]
+    order.sort()
+    let joined: Vec<Want> = []
+    for one in order {
+        let want = all[one & LAST_WANT].clone()
+        if !joined.is_empty() && joined[joined.len() - 1].store.at == want.store.at { joined[joined.len() - 1].join(want) } else { joined.push(want) }
+    }
+    joined.reverse()
+    c.wants = joined
+    if c.wants.is_empty() { return c.leave()? }
+    if c.reader.is_none() || c.wants[c.wants.len() - 1].store.at < c.from { c.fetch()? }
+}
+
+fn Cargo.next(mut c: Cargo, mut desk: aion.pack.Desk, gpu: Gpu, mut want: Want) -> u64 needs { aion.wasm.Browser } fails { aion.scene.Error, aion.wasm.Thrown } {
+    let ((from, to), room) = (want.store.piece(want.piece), want.store.room(want.piece))
+    if !c.reach(want.store.at + from, to - from) {
+        if c.ended { fail aion.pack.damaged("it ends early") }
+        return 0
+    }
+    let (raw, is_last) = (desk.open(c.held[..to - from], room)?, want.piece + 1 == want.store.ends.len())
+    for fill in mut want.fills { fill.pour(gpu, raw)? }
+    for row in mut want.rows { row.pour(gpu, raw, is_last)? }
+    want.piece += 1
+    room
+}
+
+fn Hold.find(h: Hold, name: str) -> u64 needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    h.cargos.find_index({ cargo => cargo.name == name }) ?? fail aion.wasm.thrown("The game's file $name is missing")
+}
+
+fn Hold.hear(mut h: Hold, detail: u32, value: aion.wasm.Ref) -> Heard needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let .Some(own) = h.cargos.find_index({ cargo => cargo.mark() == detail }) else { return .Nothing }
+    if h.cargos[own].reader.is_none() {
+        if !value.flag(.ok)? { fail aion.wasm.thrown("Could not load ${h.cargos[own].name} (HTTP ${value.number(.status)?.to_u64()}).") }
+        h.cargos[own].begin(value)?
+        return .More
+    }
+    h.cargos[own].hear(value)?
+    if h.cargos[own].is_open { return .More }
+    let front = h.cargos[own].open() catch { problem => fail h.cargos[own].spoilt(problem) }
+    if move front is .Some(bytes) { .Front(bytes) } else { .More }
+}
+
+fn Shut.await_picture(mut shut: Shut, picture: Option<u32>, assets: aion.scene.Assets) {
+    if picture is .Some(own) && assets.textures[own.to_u64()] is .Stored(_) && !shut.pictures.contains(own) { shut.pictures.push(own) }
+}
+
+fn Hold.hang(mut h: Hold, mut r: Renderer, assets: aion.scene.Assets) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    h.shut.clear()
+    h.boxes.clear()
+    h.is_fresh = false
+    for cargo in mut h.cargos { cargo.wants.clear() }
+    for i in 0..assets.textures.len() {
+        let .Stored(kept) = assets.textures[i] else { continue }
+        let (own, canvas) = (h.find(kept.place)?, r.canvas(i, kept.pane)?)
+        for part in 0..kept.parts.len { if canvas.fill(part) is .Some(fill) { h.cargos[own].wants.push(Want { store: kept.parts[part].clone(), piece: 0, fills: [fill], rows: [] }) } }
+    }
+    r.rooms(assets.meshes)?
+    for i in 0..assets.meshes.len() {
+        let mesh: view aion.scene.Mesh = assets.meshes[i]
+        let part = r.desk.props.parts[i]
+        let shut = Shut { mesh: i, count: part.count, pictures: [], rooms: 0 }
+        shut.await_picture(mesh.texture, assets)
+        for worn in mesh.worn { shut.await_picture(worn, assets) }
+        if mesh.kept is .Some(kept) {
+            let (own, store) = (h.find(kept.place)?, r.desk.props.stores[part.store])
+            h.boxes.push(Box { mesh: i.to_u32(), ball: kept.ball, half: kept.half })
+            let trail = aion.pack.Corners.of(kept.shape[aion.scene.POINTS].size / POINT_BYTES)
+            let points = Row { mesh: i, buffer: store.points, at: part.base.to_u64() * POINT_BYTES, kind: .Points, corners: trail.clone(), left: [], count: 0 }
+            let corners = Row { mesh: i, buffer: store.indices, at: part.first.to_u64() * if part.short { 2 } else { 4 }, kind: if part.short { .Shorts } else { .Longs }, corners: trail, left: [], count: 0 }
+            h.cargos[own].wants.push(Want { store: kept.shape[aion.scene.POINTS].clone(), piece: 0, fills: [], rows: [points] })
+            h.cargos[own].wants.push(Want { store: kept.shape[aion.scene.CORNERS].clone(), piece: 0, fills: [], rows: [corners] })
+            shut.rooms = 2
+        }
+        if shut.rooms == 0 && shut.pictures.is_empty() { continue }
+        r.desk.props.parts[i].count = 0
+        h.shut.push(shut)
+    }
+    for cargo in mut h.cargos { cargo.line_up()? }
+}
+
+fn Hold.reveal(mut h: Hold, mut r: Renderer) {
+    for shut in h.shut {
+        if shut.rooms > 0 || !shut.pictures.is_empty() { continue }
+        r.desk.props.parts[shut.mesh].count = shut.count
+        h.is_fresh = true
+    }
+    h.shut.retain { shut => shut.rooms > 0 || !shut.pictures.is_empty() }
+}
+
+fn Hold.finish(mut h: Hold, mut r: Renderer, want: Want) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for row in want.rows { for shut in mut h.shut { if shut.mesh == row.mesh {
+        shut.rooms -= 1
+        if !(row.kind is .Points) { shut.count = row.count }
+    } } }
+    for fill in want.fills {
+        r.unveil(fill)?
+        if fill.part == 0 { for shut in mut h.shut { shut.pictures.retain { own => own.to_u64() != fill.canvas.texture } } }
+    }
+}
+
+fn Hold.fill(mut h: Hold, mut r: Renderer, open: bool) -> Filled needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (left, gpu, done): (u64, Gpu, Vec<Want>) = (SHARE, r.desk.gpu, [])
+    for i in 0..h.cargos.len() {
+        if h.cargos[i].wants.is_empty() || h.cargos[i].reader.is_none() { continue }
+        while left > 0 {
+            let want = h.cargos[i].wants.pop() catch { std.NotFound => break }
+            let opened = h.cargos[i].next(mut h.desk, gpu, mut want) catch {
+                aion.scene.Error { reason } => fail h.cargos[i].spoilt(aion.scene.Error { reason })
+                aion.wasm.Thrown { error } => fail aion.wasm.Thrown { error }
+            }
+            left -= std.num.min(left, opened)
+            if want.piece == want.store.ends.len() { done.push(want) } else { h.cargos[i].wants.push(want) }
+            if opened == 0 { break }
+        }
+        if h.cargos[i].wants.is_empty() { h.cargos[i].leave()? } else { h.cargos[i].ask()? }
+    }
+    if done.any({ want => !want.fills.is_empty() }) { r.desk.rehang() }
+    for want in done { h.finish(mut r, want)? }
+    if !done.is_empty() { h.reveal(mut r) }
+    if open && std.mem.take(mut h.is_fresh) { return .Shapes }
+    if left < SHARE { .Bytes } else { .Nothing }
+}
+
+fn holding<T>(packs: u64, work: (mut Hold) -> Result<T, aion.wasm.Thrown>) -> T fails { aion.wasm.Thrown } {
+    let hold = std.hot.box_take<Hold>(packs)
+    let made = work(mut hold)
+    std.hot.box_put(packs, move hold)
+    made?
+}
+
+pub layer Packs.Streamed: Packs needs { aion.wasm.Browser, Skies } {
+    fn offered(from: aion.wasm.Ref) -> bool fails { aion.wasm.Thrown } { offers(from, PACKING)? }
+    fn holds(file: str) -> bool { file.ends_with(".pack") }
+    fn keeps(texture: aion.scene.Texture) -> bool { texture is .Stored(_) || Skies.keeps(texture) }
+    fn open() -> u64 fails { aion.wasm.Thrown } {
+        let hold = Hold { cargos: [], desk: aion.pack.Desk.new(), boxes: [], shut: [], is_fresh: false }
+        match move std.hot.try_box_new(hold) { .Ok(packs) => packs, .Err(_) => fail aion.wasm.thrown("The browser has no room for the models.") }
+    }
+    fn begin(packs: u64, file: u32, name: str, answer: aion.wasm.Ref) fails { aion.wasm.Thrown } {
+        holding(packs) { mut hold =>
+            hold.cargos.push(Cargo.new(file, name))
+            try hold.cargos[hold.cargos.len() - 1].begin(answer)
+        }?
+    }
+    fn hear(packs: u64, detail: u32, value: aion.wasm.Ref) -> Heard fails { aion.wasm.Thrown } { holding(packs) { mut hold => try hold.hear(detail, value) }? }
+    fn hang(packs: u64, mut renderer: Renderer, assets: aion.scene.Assets) fails { aion.wasm.Thrown } {
+        Skies.hang(mut renderer, assets)?
+        holding(packs) { mut hold => try hold.hang(mut renderer, assets) }?
+    }
+    fn enclose(packs: u64, mut pieces: aion.scene.Pieces) {
+        let hold = std.hot.box_take<Hold>(packs)
+        for own in hold.boxes { pieces.each[pieces.of[own.mesh.to_u64()].start] = aion.scene.Piece.boxed(own.mesh, own.ball, own.half) }
+        std.hot.box_put(packs, move hold)
+    }
+    fn fill(packs: u64, mut renderer: Renderer, open: bool) -> Filled fails { aion.wasm.Thrown } { holding(packs) { mut hold => try hold.fill(mut renderer, open) }? }
+    fn lost(packs: u64, detail: u32, error: aion.wasm.Ref) -> Option<str> {
+        let hold = std.hot.box_take<Hold>(packs)
+        let own = hold.cargos.find({ cargo => cargo.mark() == detail && !cargo.wants.is_empty() })
+        let note: Option<str> = if own is .Some(cargo) { .Some("${cargo.name} did not arrive whole: ${aion.wasm.Thrown { error }.reason()}. Reload the page") } else { .None }
+        std.hot.box_put(packs, move hold)
+        note
+    }
+    fn packing(gpu: Gpu) -> aion.present.Answer { if gpu.packs { .On(PACKING.clone()) } else { .Instead("texels", UNPACKED.clone()) } }
+}

@@ -1,6 +1,6 @@
 namespace aion.world
 
-priv const AIR_ROWS: u32 = 44
+priv const AIR_ROWS: u32 = 54
 const REACHES: [f32; 6] = [24.0, 64.0, 170.0, 400.0, 170.0, 6.0]
 const SPENT: f32 = 0.9
 priv const NOTHING_CAST: aion.scene.Part = .Many { mesh: 0, places: aion.scene.Span { start: 0, count: 0 } }
@@ -19,7 +19,8 @@ priv const BLURRED: f32 = 0.5
 priv const GLOW: f32 = 0.06
 priv const EDGES: f32 = 0.35
 priv const FAR_BLUR: f32 = 0.008
-priv const MOST_BLUR: f32 = 0.014
+priv const FILM: f32 = 0.024
+priv const MOST_BLUR: f32 = 0.04
 priv const NEVER: u32 = 0
 priv const TICKS: u64 = 1024
 priv const TICK_ROW: u64 = 16
@@ -40,10 +41,12 @@ struct Level {
 }
 
 pub struct World {
+    priv measured: Option<Day> = .None
     pub hour: f32
     pub sun: [f32; 3]
     pub ground: [u8; 4]
     pub style: Style
+    pub look: Cube
     priv worn: Costume
     priv waits: bool
     pub lens: f32
@@ -94,6 +97,8 @@ pub struct World {
     priv kept: Kept
     priv shown: u64
     priv past: Past
+    priv eyesight: Eyesight
+    priv hung: u64
     priv tracing: Tracing
     priv parts: Vec<Part>
     priv finishes: Vec<Named>
@@ -101,6 +106,7 @@ pub struct World {
     priv names: Vec<str>
     priv wrong: Option<str>
     priv astray: Vec<aion.scene.Place>
+    priv playing: aion.world.uses.Playing = aion.world.uses.Playing {}
 }
 
 fn World.over(move pieces: Vec<aion.scene.Piece>, move stuff: Vec<[f32; 4]>, move coats: Vec<Coat>, move kept: Kept) -> World {
@@ -119,6 +125,7 @@ fn World.over(move pieces: Vec<aion.scene.Piece>, move stuff: Vec<[f32; 4]>, mov
         sun: [0.0; 3]
         ground: EARTH
         style: Style {}
+        look: Cube {}
         worn: Costume {}
         waits: false
         lens: 50.0
@@ -140,7 +147,7 @@ fn World.over(move pieces: Vec<aion.scene.Piece>, move stuff: Vec<[f32; 4]>, mov
         shadows: Shadows.new()
         stains: Stains.new()
         turn: CALM - 1
-        levels: [Level { middle: [0.0; 3], half: 0.0, sides: [0.0; 2], laid: [0.0; 2], slid: [0; 2], drawn: NEVER, changed: NEVER, moved: NEVER, is_used: false, stale: true }; 6]
+        levels: [Level { middle: [0.0; 3], half: 1.0, sides: [1.0; 2], laid: [0.0; 2], slid: [0; 2], drawn: NEVER, changed: NEVER, moved: NEVER, is_used: false, stale: true }; 6]
         lights: [DOWN; 6]
         steady: ([0.0; 3], 0)
         serves: [.Left; 5]
@@ -161,6 +168,8 @@ fn World.over(move pieces: Vec<aion.scene.Piece>, move stuff: Vec<[f32; 4]>, mov
         kept
         shown: 0
         past: Past.new()
+        eyesight: Eyesight.new()
+        hung: 0
         tracing: Tracing { join: 0, stiff: [0; 2], bent: [0; 2], played: [0; 2], flocks: [] }
         parts: []
         finishes: []
@@ -215,6 +224,13 @@ struct Gaze {
     aside: [f32; 2]
 }
 
+pub fn World.f_stop(w: World, stop: f32) -> f32 requires stop > 0.0 {
+    let off = sum(w.to, w.eye, -1.0)
+    let (sine, cosine) = aion.libm.sin_cos(w.lens.to_f64() * std.f64.PI / 360.0)
+    let steep = (sine / cosine).to_f32()
+    FILM / (8.0 * FAR_BLUR * stop * steep * steep * (dot(off, off).sqrt() / w.metre).max(NEAREST))
+}
+
 fn Gaze.of(w: World, view: aion.scene.Viewport, shift: [f32; 2] = [0.0; 2]) -> Gaze {
     let off = sum(w.to, w.eye, -1.0)
     let ahead: [f32; 3] = if dot(off, off) > 0.0 { unit(off) } else { [0.0, 0.0, -1.0] }
@@ -235,21 +251,40 @@ struct Effects {
     shadows: bool
     contact: bool
     blur: f32
+    shutter: f32
     beams: f32
     lamps: u64
 }
 
 fn World.effects(w: World, tier: aion.scene.Tier) -> Effects {
     let beams = if w.style.fog > 0.0 && !w.lamps.each.is_empty() { w.style.beams } else { 0.0 }
-    let all = Effects { glow: w.style.glow, shadows: w.style.shadows, contact: w.style.contact, blur: w.style.blur, beams, lamps: MOST }
+    let all = Effects { glow: w.style.glow, shadows: w.style.shadows, contact: w.style.contact, blur: w.style.blur, shutter: w.style.shutter, beams, lamps: MOST }
     match tier {
         .Full => all,
-        .Light => Effects { blur: 0.0, lamps: FEWER, ..all },
-        .Bare => Effects { glow: 0.0, contact: false, blur: 0.0, beams: 0.0, lamps: FEWEST, ..all },
+        .Light => Effects { blur: 0.0, shutter: 0.0, lamps: FEWER, ..all },
+        .Bare => Effects { glow: 0.0, contact: false, blur: 0.0, shutter: 0.0, beams: 0.0, lamps: FEWEST, ..all },
     }
 }
 
-fn Effects.last(e: Effects, joins: bool) -> u32 { if joins { FRESHEN } else if e.contact || e.blur > 0.0 { DEEP } else { FINISH } }
+@derive(Copy)
+struct Ending { first: u32, dresses_first: bool, join: u32, second: u32, dresses_second: bool }
+
+fn World.ending(w: World, shown: Effects, joins: bool) -> Ending {
+    let (framed, finished, adapts) = (w.style.is_framed(), w.style.is_grainy() || w.is_graded(), w.style.adapt > 0.0)
+    let (plain, deep) = if adapts { (SEEN_FINISH, SEEN_DEEP) } else { (FINISH, DEEP) }
+    let first = if joins || shown.tracks() || shown.contact || shown.blur > 0.0 { deep } else { plain }
+    let dresses_first = if joins { framed && !adapts } else { framed || finished }
+    let dresses_second = joins && (finished || framed && adapts)
+    Ending {
+        first: if dresses_first { w.twins[first.to_u64()] } else { first }
+        dresses_first
+        join: if adapts { w.tracing.join + 1 } else { w.tracing.join }
+        second: if dresses_second { w.twins[plain.to_u64()] } else { plain }
+        dresses_second
+    }
+}
+
+fn Effects.tracks(e: Effects) -> bool { aion.world.uses.STREAKS && e.shutter > 0.0 }
 
 fn Gaze.wider(g: Gaze) -> Gaze {
     let (wide, high) = (g.wide + 0.5 * g.pixel, g.high + 0.5 * g.pixel)
@@ -265,19 +300,22 @@ pub fn World.show(mut w: World, view: aion.scene.Viewport, tick: u64, mut out: a
     if w.wrong is .Some(reason) { out.refuse(reason) }
     if view.lent is .Some(lent) { w.lend(lent, mut out.film) }
     let asked = w.style
-    if aion.world.uses.SUITED { w.change_style(view.joins, mut out) }
+    if aion.world.uses.DRESSED { w.change_style(view.joins, mut out) }
     w.gather(mut out)
+    if aion.world.uses.MORPHS { w.playing.morphs[0].deform(w.casts, full, mut w.past.still, mut out) }
     w.turn += 1
-    let day = Day.at(w.hour, w.sun, shade.pack3(aion.world.light.painted(w.ground)))
+    let day = w.day()
     let shift: [f32; 2] = if view.joins { w.past.shift() } else { [0.0; 2] }
     let gaze = Gaze.of(w, view, shift)
     out.ear = .Some(aion.scene.Ear { at: .of(w.eye), ahead: .of(cross(gaze.up, gaze.right)), up: .of(gaze.up), metre: w.metre })
     let around = if view.joins { Gaze.of(w, view).wider() } else { gaze }
     let shown = w.effects(out.tier())
-    let (framed, grainy) = (aion.world.uses.STYLE && !w.style.is_plainly_shown(), aion.world.uses.STYLE && w.style.grain > 0.0)
+    if aion.world.uses.OPEN_SKY && w.measured.is_some() && day.direct == 0.0 { shown.shadows = false }
+    let grainy = w.style.is_grainy()
+    if aion.world.uses.CUBE_TYPE { w.hang_cube(full, mut out) }
     if aion.world.uses.SUITED {
         w.is_dressed = !w.style.is_plainly_lit() || !w.anchors.is_empty() || shown.beams > 0.0
-        w.suit = if w.is_dressed || framed || grainy || w.coats.any({ coat => coat.is_apart() }) { .Some(out.block(w.cut(day, gaze, shown.beams))) } else { .None }
+        w.suit = if w.is_dressed || w.style.is_framed() || grainy || w.is_graded() || w.coats.any({ coat => coat.is_apart() }) { .Some(out.block(w.cut(day, gaze, shown.beams))) } else { .None }
         if w.is_dressed { day = day.wear(w.style) }
     }
     let is_new = full && w.learn_pieces(out.pieces)
@@ -293,7 +331,7 @@ pub fn World.show(mut w: World, view: aion.scene.Viewport, tick: u64, mut out: a
     w.change_over()
     let sight = w.sight(around, view.near_first)
     let survey = w.survey(sight, light)
-    w.rouse(survey.last, sight, light)
+    w.rouse(survey, sight, light)
     let stuff = out.block(w.stuff.view_of())
     let numbers = out.block(w.numbers.view_of())
     let stirred = w.shade(light, around, shown, survey, numbers, mut out)
@@ -301,46 +339,67 @@ pub fn World.show(mut w: World, view: aion.scene.Viewport, tick: u64, mut out: a
     let lamps = w.light_up(gaze, view, shown.lamps, numbers, mut out)
     let glazed = if shown.shadows { w.stain_sun(survey.last, numbers, mut out) } else { 0.0 }
     let air = w.air(view, day, gaze, light, shown, survey.last, stirred, glazed, mut out)
-    out.uses = w.uses(shown)
+    out.uses = w.uses(shown) | day.uses()
     if SHOWN.any({ k => w.is_used(k, shown, survey) && w.lights[k].toward != light.toward }) { out.uses |= 1 << Feature.Turning.bit() }
-    w.model(mut sight, stuff, numbers, air, lamps, view.joins, mut out)
+    let tracks = view.joins || shown.tracks()
+    w.model(mut sight, stuff, numbers, air, lamps, tracks, mut out)
     if aion.world.uses.STYLE && shown.beams > 0.0 && lamps is .Some(lamps) && w.suit is .Some(suit) { out.draw(w.twins[SKY.to_u64()], [air, lamps, suit], SHEET) } else { out.draw(SKY, [air], SHEET) }
     if aion.world.uses.GLASS && !w.panes.is_empty() { w.glaze(gaze, air, lamps, mut out) }
-    if view.joins { w.trail(air, shift, aion.scene.Viewport { full, ..view }, mut out) }
+    let runs = if tracks { w.trail(air, shift, aion.scene.Viewport { full, ..view }, tick, shown.shutter, mut out) } else { false }
+    w.past.known = tracks
+    out.uses = shown.uses()
     if shown.contact {
         out.draw(NOOK, [air], SHEET)
         out.draw(EVEN, [air], SHEET)
     }
-    if aion.world.uses.BLURS && shown.blur > 0.0 {
+    let blurs = aion.world.uses.BLURS && shown.blur > 0.0
+    if aion.world.uses.STREAKS && runs {
+        out.draw(WAY, [air, w.past.row], SHEET)
+        for step in 0u32..2 { out.draw(LONG + step, [], SHEET) }
+        out.draw(NEARBY, [], SHEET)
+    }
+    if blurs {
         out.draw(FOCUS, [air], SHEET)
         out.draw(EMBER, [], SHEET)
         out.draw(HALVE, [], SHEET)
         out.draw(SHRINK, [], SHEET)
-        out.draw(SMEAR, [air], SHEET)
+        out.draw(SMEAR, [], SHEET)
+        out.draw(FILL, [], SHEET)
     } else if shown.glow > 0.0 {
         out.draw(SPARK, [air], SHEET)
         out.draw(HALVE, [], SHEET)
         out.draw(SHRINK, [], SHEET)
     }
+    if aion.world.uses.STREAKS && runs {
+        if blurs { out.draw(DULL, [], SHEET) } else { out.draw(CELL, [air], SHEET) }
+        out.draw(STREAK, [], SHEET)
+    }
     if shown.glow > 0.0 { out.draw(WIDEN, [], SHEET) }
-    let last = shown.last(view.joins)
-    let (blocks, count) = ([air, w.past.row, 0], if view.joins { 2u64 } else { 1 })
+    w.expose(air, day.dusk, full, tick, mut out)
     if grainy && w.suit is .Some(suit) { out.rows[suit.to_u64() + TICK_ROW][3] = (tick % TICKS).to_f32() }
-    if (framed || grainy && !view.joins) && w.suit is .Some(suit) {
-        last = w.twins[last.to_u64()]
+    let ending = w.ending(shown, view.joins)
+    let (blocks, count) = ([air, w.past.row, 0], if view.joins { 2u64 } else { 1 })
+    if ending.dresses_first && w.suit is .Some(suit) {
         blocks[count] = suit
         count += 1
     }
-    out.draw(last, blocks[..count], SHEET)
+    out.draw(ending.first, blocks[..count], SHEET)
     if view.joins {
-        out.draw(w.tracing.join, [w.past.row], SHEET)
-        if grainy && w.suit is .Some(suit) { out.draw(w.twins[SHOW.to_u64()], [suit], SHEET) } else { out.draw(SHOW, [], SHEET) }
+        out.draw(ending.join, [w.past.row], SHEET)
+        let (blocks, count) = ([air, 0], if w.style.adapt > 0.0 { 1u64 } else { 0 })
+        if ending.dresses_second && w.suit is .Some(suit) {
+            blocks[count] = suit
+            count += 1
+        }
+        out.draw(ending.second, blocks[..count], SHEET)
     }
+    if aion.world.uses.TRACED && view.listens { w.hand_walls(mut out) }
     std.mem.swap(mut w.now, mut w.before)
     std.mem.swap(mut w.used, mut w.held)
     for count in mut w.used { count = 0 }
     for shape in mut w.shapes { shape.moved = false }
     w.style = asked
+    if aion.world.uses.CUBE_TYPE && w.waits { std.mem.swap(mut w.look, mut w.worn.look) }
     w.anchors.clear()
     w.dismiss()
     w.rest(view.lent.is_some())
@@ -424,7 +483,7 @@ fn Level.sheet(level: Level, l: Rays, depths: f32) -> [[f32; 4]; 3] {
 
 fn World.is_used(w: World, k: u64, shown: Effects, survey: Survey) -> bool {
     if k == LEVELS { return shown.contact }
-    shown.shadows && (if k == CLOSEST { w.style.first_map() == 0 } else { k <= survey.last })
+    shown.shadows && (if k == CLOSEST { survey.is_close } else { k <= survey.last })
 }
 
 fn World.due(mut w: World, now: Rays, gaze: Gaze, shown: Effects, survey: Survey) -> u32 {
@@ -491,7 +550,7 @@ fn World.shade(mut w: World, now: Rays, gaze: Gaze, shown: Effects, survey: Surv
     if !closest.stale && w.crowd.arrivals.any({ slot => w.crowd.comes_near(slot, closest, light) }) { w.levels[CLOSEST].stale = true }
     let stirred: [f32; 3] = [0.0; 3]
     if !shown.shadows { return stirred }
-    if w.style.first_map() == 0 {
+    if survey.is_close {
         let is_fresh = w.levels[CLOSEST].stale || due >> CLOSEST.to_u32() & 1 != 0
         if is_fresh { w.lay(CLOSEST, now) }
         w.shade_closest(is_fresh, gaze, survey.low, numbers, mut out)
@@ -605,6 +664,10 @@ fn World.paint(w: World, d: Dressed, air: u32, lamps: Option<u32>, mut out: aion
         blocks[count] = suit
         count += 1
     }
+    if d.coat.maps == .Matter {
+        blocks[count] = d.stuff + d.coat.matter
+        count += 1
+    }
     out.draw(paint, blocks[..count], d.part)
     out.uses = words
 }
@@ -667,7 +730,7 @@ fn World.air(w: World, view: aion.scene.Viewport, day: Day, gaze: Gaze, light: R
     let (right, up) = (sum([0.0; 3], gaze.right, 1.0 / gaze.wide), sum([0.0; 3], gaze.up, 1.0 / gaze.high))
     let e = w.eye
     let forward = cross(gaze.up, gaze.right)
-    let rows: [[f32; 4]; 44] = [[0.0; 4]; 44]
+    let rows: [[f32; 4]; 54] = [[0.0; 4]; 54]
     for k in 0u64..3 { rows[k] = [right[k] - gaze.aside[0] * forward[k], up[k] - gaze.aside[1] * forward[k], 0.0, forward[k]] }
     rows[3] = [-dot(e, right) + gaze.aside[0] * dot(e, forward), -dot(e, up) + gaze.aside[1] * dot(e, forward), near, -dot(e, forward)]
     rows[4] = row(e, day.exposure * w.style.bright)
@@ -699,9 +762,13 @@ fn World.air(w: World, view: aion.scene.Viewport, day: Day, gaze: Gaze, light: R
     rows[23] = [sharp, shown.blur * tall * FAR_BLUR / sharp, tall * MOST_BLUR, if shown.blur > 0.0 { aion.scene.parts(view.height, BLUR_ROWS).to_f32() } else { 0.0 }]
     rows[24] = [1.0 + 0.15 * w.style.warmth, 1.0 - 0.2 * w.style.warmth, w.style.vivid, w.style.contrast]
     rows[25] = row(w.levels[CLOSEST].middle, 1.0 / w.levels[CLOSEST].half)
+    rows[41] = if day.daylight == 0.0 { row(sum([0.0; 3], day.sunlight, day.back), 1.0 - 0.1 * day.back) } else { shade.pack4(day.aureole) }
+    rows[42] = shade.pack4(day.ambient)
+    rows[43] = [day.tilt, 0.0, day.daylight, 0.0]
+    for k in 0u64..7 { rows[44 + k] = shade.pack4(day.arch[k]) }
     for k in 0..KEPT_LEVELS {
         let turned = w.levels[k].turned(cells(STANDING + k.to_u32()))
-        for way in 0u64..2 { rows[41 + k / 2][k % 2 * 2 + way] = turned[way].to_f32() }
+        for way in 0u64..2 { rows[51 + k / 2][k % 2 * 2 + way] = turned[way].to_f32() }
     }
     out.block(rows)
 }
