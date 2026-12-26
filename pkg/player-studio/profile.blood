@@ -178,36 +178,46 @@ priv fn laps(one: [aion.scene.Frame], two: [aion.scene.Frame], plays: [bool]) ->
     laps
 }
 
-priv fn settle(frames: [aion.scene.Frame]) needs { aion.player.screen.Races, std.sys.Clock } fails { aion.scene.Error } {
+priv fn settle(frames: [aion.scene.Frame]) -> f64 needs { aion.player.screen.Races, std.sys.Clock } fails { aion.scene.Error } {
     let before = laps(frames, frames, [true])?[0].chip
     for _ in 1..MOST_SETTLING {
         let now = laps(frames, frames, [true])?[0].chip
-        if (now - before).abs() <= now * GOAL { return }
+        let is_steady = (now - before).abs() <= now * GOAL
         before = now
+        if is_steady { break }
     }
+    before
 }
 
-struct Wins { chip: Vec<f64>, submit: Vec<f64>, one: Vec<Lap>, goal: f64 }
+struct Wins { share: Vec<f64>, submit: Vec<f64>, whole: Vec<Lap>, goal: f64 }
 
 fn Wins.add(mut w: Wins, one: [aion.scene.Frame], two: [aion.scene.Frame], pairs: u64) needs { aion.player.screen.Races, std.sys.Clock } fails { aion.scene.Error } {
-    let begun = w.chip.len()
+    let begun = w.share.len()
     let plays: Vec<bool> = [begun % 2 != 0]
     for pair in begun..begun + pairs { plays.append_move([pair % 2 == 0, pair % 2 != 0]) }
     let laps = laps(one, two, plays)?
     for i in 0..pairs {
         let (early, late) = (laps[i * 2 + 1], laps[i * 2 + 2])
         let (with, less) = if (begun + i) % 2 == 0 { (early, late) } else { (late, early) }
-        w.chip.push(with.chip - less.chip)
+        w.share.push((with.chip - less.chip) / with.chip)
         w.submit.push(with.submit - less.submit)
-        w.one.push(with)
+        w.whole.push(with)
     }
 }
 
+fn Wins.price(w: Wins) -> aion.profile.Price { aion.profile.Price.of(w.share) }
+
+fn Wins.pace(w: Wins) -> f64 {
+    let sum: f64 = 0.0
+    for lap in w.whole { sum += lap.chip }
+    sum / w.whole.len().to_f64()
+}
+
 priv fn race(one: [aion.scene.Frame], two: [aion.scene.Frame]) -> Wins needs { aion.player.screen.Races, std.sys.Clock } fails { aion.scene.Error } {
-    let wins = Wins { chip: [], submit: [], one: [], goal: 0.0 }
+    let wins = Wins { share: [], submit: [], whole: [], goal: 0.0 }
     wins.add(one, two, aion.profile.FIRST_LOOK)?
-    wins.goal = (wins.one[0].chip * GOAL).max(LEAST_GOAL_MS)
-    let more = aion.profile.rounds(wins.chip, wins.goal, MOST_PAIRS) - aion.profile.FIRST_LOOK
+    wins.goal = GOAL.max(LEAST_GOAL_MS / wins.whole[0].chip)
+    let more = aion.profile.rounds(wins.share, wins.goal, MOST_PAIRS) - aion.profile.FIRST_LOOK
     if more > 0 { wins.add(one, two, more)? }
     wins
 }
@@ -308,20 +318,30 @@ priv fn who(found: aion.scene.Found, calls: [aion.profile.Called]) -> aion.profi
     who
 }
 
-struct Bill { trials: Vec<aion.profile.Trial>, laps: Vec<Lap>, unsure: u64 }
+struct Bill { trials: Vec<aion.profile.Trial>, paces: Vec<f64>, submit_ms: f64, unsure: u64 }
 
 fn Bill.add(mut b: Bill, move without: Vec<u32>, shown: [f64], wins: Wins) {
-    let chip = aion.profile.Price.of(wins.chip)
+    let chip = wins.price()
     let processor = aion.profile.Price.of(quarters(shown)).plus(aion.profile.Price.of(wins.submit))
-    b.laps.append_copy(wins.one)
+    b.paces.push(wins.pace())
+    for lap in wins.whole { b.submit_ms += lap.submit / wins.whole.len().to_f64() }
     if chip.sure > wins.goal { b.unsure += 1 }
-    b.trials.push(aion.profile.Trial { without, win: aion.profile.Cost { chip, processor, picture: chip }, flat: .None, last: .None, why: .None, rounds: wins.chip.len() })
+    b.trials.push(aion.profile.Trial { without, win: aion.profile.Cost { chip, processor, picture: chip }, flat: .None, last: .None, why: .None, rounds: wins.share.len() })
 }
 
-priv fn doubts(b: Bill) -> Vec<str> {
+fn Bill.pace(b: Bill) -> (f64, f64) {
+    let (least, most) = (b.paces[0], b.paces[0])
+    for pace in b.paces {
+        least = least.min(pace)
+        most = most.max(pace)
+    }
+    (least, most)
+}
+
+fn Bill.doubts(b: Bill) -> Vec<str> {
     let out: Vec<str> = []
-    let (early, late) = (b.laps[0].chip, b.laps[b.laps.len() - 1].chip)
-    if (late - early).abs() > early * DRIFT { out.push("The same pictures took ${std.text.fmt_f64_fixed_ties_even(early, 2)} ms at the start and ${std.text.fmt_f64_fixed_ties_even(late, 2)} ms at the end. Heat or other work changed this machine's speed. The prices compare neighbours, so they hold, but the whole does not.") }
+    let (least, most) = b.pace()
+    if most - least > least * DRIFT { out.push("The chip changed its speed while this was measured: the same pictures took ${std.text.fmt_f64_fixed_ties_even(least, 2)} to ${std.text.fmt_f64_fixed_ties_even(most, 2)} ms. Every price is a share of the picture played right beside it, given for the fastest.") }
     if b.unsure > 0 { out.push("${b.unsure} of ${b.trials.len()} prices stayed less sure than ${std.text.fmt_f64_fixed_ties_even(GOAL * 100.0, 0)} % of the picture. Other work on this machine disturbs the chip.") }
     out
 }
@@ -373,8 +393,9 @@ fn profile<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X
     let things = [who(each, calls) for each in found]
     let named = std.num.min(found.len(), MOST_PRICED)
     std.sys.Stdio.eprintln("The ${if trial.tick is .Some(_) { "second" } else { "worst second" }} begins at tick ${second.first}. Playing it without each of $named things.")
-    settle(whole.frames)?
-    let bill = Bill { trials: [], laps: [], unsure: 0 }
+    let _ = settle(whole.frames)?
+    let coated = 1.0 - race(whole.frames, dressed.frames)?.price().ms
+    let bill = Bill { trials: [], paces: [], submit_ms: 0.0, unsure: 0 }
     for i in 0..named {
         let item = found[i].item
         let steady: [u32] = if item is .Form(_) || item is .Lamp(_) { whole.uses.view_of() } else { [] }
@@ -383,11 +404,11 @@ fn profile<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X
         bill.add(move [i.to_u32()], less.wins, wins)
         if !steady.is_empty() && less.uses != whole.uses {
             let last = reel<X, F, T>(scenes, at, stage, segment, stand, second, .Without([item]), [])?
-            bill.trials[i].last = .Some(aion.profile.Price.of(race(less.frames, last.frames)?.chip))
+            bill.trials[i].last = .Some(race(less.frames, last.frames)?.price().times(1.0 - bill.trials[i].win.chip.ms))
         }
         if item is .Form(form) {
             let flat = reel<X, F, T>(scenes, at, stage, segment, stand, second, .Flat(.Some(form)), whole.uses)?
-            bill.trials[i].flat = .Some(aion.profile.Price.of(race(dressed.frames, flat.frames)?.chip))
+            bill.trials[i].flat = .Some(race(dressed.frames, flat.frames)?.price().times(coated))
         }
         std.sys.Stdio.eprintln("  ${i + 1} of $named: ${things[i].name}")
     }
@@ -409,12 +430,14 @@ fn profile<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X
         work.step_ms += beat.step.to_f64() / MS / second.count.to_f64()
         work.show_ms += beat.show.to_f64() / MS / second.count.to_f64()
     }
-    for lap in bill.laps {
-        work.chip_ms += lap.chip / bill.laps.len().to_f64()
-        work.submit_ms += lap.submit / bill.laps.len().to_f64()
+    work.chip_ms = bill.pace().0
+    work.submit_ms = bill.submit_ms / bill.paces.len().to_f64()
+    let doubts = bill.doubts()
+    for each in mut bill.trials {
+        each.win = work.win(each.win.chip.times(work.chip_ms), each.win.processor)
+        each.flat = each.flat.map({ move flat => flat.times(work.chip_ms) })
+        each.last = each.last.map({ move last => last.times(work.chip_ms) })
     }
-    let doubts = doubts(bill)
-    for each in mut bill.trials { each.win = work.win(each.win.chip, each.win.processor) }
     let all = bill.trials.pop() catch { _ => fail refuse("nothing was priced") }
     let rest: Option<aion.profile.Trial> = if named < found.len() { .Some(bill.trials.pop() catch { _ => fail refuse("nothing was priced") }) } else { .None }
     let answer = aion.profile.Answer {
@@ -425,21 +448,28 @@ fn profile<X, R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X
     }
     let dear = answer.dearest(EXPLAINED)
     let shadows: Vec<Option<aion.profile.Price>> = []
+    let pace = bill.paces[bill.paces.len() - 1]
     for i in dear {
         let item = items[answer.trials[i].without[0].to_u64()]
-        shadows.push(if item is .Form(form) { .Some(aion.profile.Price.of(race(whole.frames, stand.shadowless(whole.frames, board, form))?.chip)) } else { .None })
+        if item is .Form(form) {
+            let wins = race(whole.frames, stand.shadowless(whole.frames, board, form))?
+            pace = wins.pace()
+            shadows.push(.Some(wins.price().times(work.chip_ms)))
+        } else { shadows.push(.None) }
     }
-    aion.player.screen.Races.close()
-    let (small, _) = Stand.open<X, R, T>(scenes, at, stage, (trial.size.0 / 2, trial.size.1 / 2), trial.edges)?
-    require(small.pieces == stand.pieces, "the models are not the same at half the size")?
-    settle(whole.frames)?
-    for k in 0..dear.len() {
-        let of = answer.trials[dear[k]].without[0].to_u64()
-        std.sys.Stdio.eprintln("  why ${answer.things[of].name}")
-        let steady: [u32] = if items[of] is .Form(_) || items[of] is .Lamp(_) { whole.uses.view_of() } else { [] }
-        let less = reel<X, F, T>(scenes, at, stage, segment, stand, second, .Without([items[of]]), steady)?
-        let half = aion.profile.Price.of(race(whole.frames, less.frames)?.chip)
-        answer.trials[dear[k]].why = .Some(aion.profile.Why.of(answer.trials[dear[k]].win.chip, half, answer.trials[dear[k]].flat, shadows[k]))
+    if !dear.is_empty() {
+        aion.player.screen.Races.close()
+        let (small, _) = Stand.open<X, R, T>(scenes, at, stage, (trial.size.0 / 2, trial.size.1 / 2), trial.edges)?
+        require(small.pieces == stand.pieces, "the models are not the same at half the size")?
+        let smaller = settle(whole.frames)? / pace
+        for k in 0..dear.len() {
+            let of = answer.trials[dear[k]].without[0].to_u64()
+            std.sys.Stdio.eprintln("  why ${answer.things[of].name}")
+            let steady: [u32] = if items[of] is .Form(_) || items[of] is .Lamp(_) { whole.uses.view_of() } else { [] }
+            let less = reel<X, F, T>(scenes, at, stage, segment, stand, second, .Without([items[of]]), steady)?
+            let half = race(whole.frames, less.frames)?.price().times(smaller * work.chip_ms)
+            answer.trials[dear[k]].why = .Some(aion.profile.Why.of(answer.trials[dear[k]].win.chip, half, answer.trials[dear[k]].flat, shadows[k]))
+        }
     }
     if trial.json { aion.player.native.say(answer)? } else { aion.player.native.Replies.write(std.bytes.of_str(answer.text(trial.all))) catch { problem => fail told(problem) } }
 }
