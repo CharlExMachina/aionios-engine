@@ -1,0 +1,194 @@
+namespace aion.pack.make
+
+const MOST_JOINTS: u64 = 256
+const LEVEL: f64 = 1e-5
+const RIGID: u32 = std.u32.MAX
+
+@derive(Copy)
+struct Joint { skin: u32, node: u64, after: aion.gltf.Matrix }
+
+struct Troupe { moved: Vec<bool>, keys: Map<(u32, u32), u8>, joints: Vec<Joint> }
+
+struct Puppet { material: u32, troupe: u64, vertices: Vec<aion.scene.Vertex>, influences: Vec<aion.scene.Influence>, indices: Vec<u32> }
+
+struct Stage {
+    rest: Vec<aion.gltf.Matrix>
+    moved: Vec<Vec<bool>>
+    troupes: Vec<Troupe>
+    puppets: Vec<Puppet>
+}
+
+fn Stage.new(file: aion.gltf.Model) -> Stage { Stage { rest: file.pose(.None), moved: [file.moved(k) for k in 0..file.motions.len()], troupes: [], puppets: [] } }
+
+fn Stage.stirs(s: Stage, file: aion.gltf.Model, stand: aion.gltf.Stand) -> Vec<bool> {
+    if stand.skin is .Some(skin) { return [any_of(moved, file.skins[skin.to_u64()].joints) for moved in s.moved] }
+    [moved[stand.node.to_u64()] for moved in s.moved]
+}
+
+fn any_of(all: Vec<bool>, joints: Vec<u32>) -> bool { joints.any({ joint => all[joint.to_u64()] }) }
+
+fn draped(file: aion.gltf.Model, rest: Vec<aion.gltf.Matrix>, skin: aion.gltf.Skin, part: aion.gltf.Part) -> aion.gltf.Part {
+    let joints = [rest[skin.joints[j].to_u64()].of(skin.binds[j]) for j in 0..skin.joints.len()]
+    let vertices: Vec<aion.scene.Vertex> = Vec.with_capacity(part.vertices.len())
+    for v in 0..part.vertices.len() {
+        let (bond, all) = (part.bonds[v], aion.gltf.Matrix { rows: [[0.0; 4]; 3] })
+        for i in 0u64..4 {
+            if bond.weights[i] == 0.0 { continue }
+            let own = joints[bond.joints[i].to_u64()]
+            for r in 0u64..3 { for c in 0u64..4 { all.rows[r][c] += own.rows[r][c] * bond.weights[i].to_f64() } }
+        }
+        vertices.push(aion.scene.Vertex { position: all.point(part.vertices[v].position), normal: all.normal(part.vertices[v].normal), ..part.vertices[v] })
+    }
+    let indices = part.indices.clone()
+    if joints[0].turns_over() { for t in 0..indices.len() / 3 { indices.swap(t * 3 + 1, t * 3 + 2) } }
+    aion.gltf.Part { material: part.material, vertices, indices, bonds: [] }
+}
+
+fn Stage.home(mut s: Stage, moved: Vec<bool>, keys: [(u32, u32)]) -> u64 {
+    let (room, k): (Option<u64>, u64) = (.None, 0)
+    for troupe in s.troupes {
+        if troupe.moved == moved {
+            let fresh: u64 = 0
+            for i in 0..keys.len { if !troupe.keys.contains(keys[i]) && !keys[..i].any({ key => key == keys[i] }) { fresh += 1 } }
+            if fresh == 0 { return k }
+            if room is .None && troupe.joints.len() + fresh <= MOST_JOINTS { room = .Some(k) }
+        }
+        k += 1
+    }
+    if room is .Some(own) { return own }
+    s.troupes.push(Troupe { moved: moved.clone(), keys: Map.new(), joints: [] })
+    s.troupes.len() - 1
+}
+
+fn Stage.puppet(mut s: Stage, material: u32, troupe: u64) -> u64 {
+    if s.puppets.find_index({ puppet => puppet.material == material && puppet.troupe == troupe }) is .Some(i) { return i }
+    s.puppets.push(Puppet { material, troupe, vertices: [], influences: [], indices: [] })
+    s.puppets.len() - 1
+}
+
+fn Troupe.joint(mut t: Troupe, key: (u32, u32), joint: Joint) -> u8 {
+    if t.keys.get_cloned(key) is .Some(own) { return own }
+    let own = t.joints.len().to_u8()
+    t.keys.insert(key, own)
+    t.joints.push(joint)
+    own
+}
+
+struct Cast { skin: u32, joints: Vec<Joint>, base: aion.gltf.Matrix, moved: Vec<bool> }
+
+fn Stage.cast(s: Stage, file: aion.gltf.Model, stand: aion.gltf.Stand, skinned: bool, moved: Vec<bool>) -> Cast {
+    let (nodes, binds): (Vec<u64>, Vec<aion.gltf.Matrix>) = ([stand.node.to_u64()], [aion.gltf.STILL])
+    if skinned && stand.skin is .Some(i) {
+        nodes = [joint.to_u64() for joint in file.skins[i.to_u64()].joints]
+        binds = file.skins[i.to_u64()].binds.clone()
+    }
+    let first = s.rest[nodes[0]].of(binds[0])
+    let (base, back) = if first.back() is .Some(back) { (first, back) } else { (aion.gltf.STILL, aion.gltf.STILL) }
+    let skin = if skinned { stand.skin ?? RIGID } else { RIGID }
+    Cast {
+        skin
+        joints: [Joint { skin, node: nodes[j], after: binds[j].of(back) } for j in 0..nodes.len()]
+        base
+        moved: moved.clone()
+    }
+}
+
+fn Stage.act(mut s: Stage, cast: Cast, stand: aion.gltf.Stand, part: aion.gltf.Part) {
+    let (skinned, over) = (cast.skin != RIGID, cast.base.turns_over())
+    let known: Map<(u64, u32), u32> = Map.new()
+    for t in 0..part.indices.len() / 3 {
+        let (a, b, c) = (part.indices[t * 3], part.indices[t * 3 + 1], part.indices[t * 3 + 2])
+        let corners = [a, if over { c } else { b }, if over { b } else { c }]
+        let keys: Vec<(u32, u32)> = []
+        if skinned {
+            for v in corners { for i in 0u64..4 { if part.bonds[v.to_u64()].weights[i] > 0.0 { keys.push((cast.skin, part.bonds[v.to_u64()].joints[i])) } } }
+        } else { keys.push((RIGID, stand.node)) }
+        let troupe = s.home(cast.moved, keys)
+        let own = s.puppet(part.material, troupe)
+        for v in corners {
+            let at = v.to_u64()
+            let next = s.puppets[own].vertices.len().to_u32()
+            let index = known.get_cloned((own, v)) ?? next
+            if index == next {
+                known.insert((own, v), next)
+                let influence = aion.scene.Influence { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }
+                if skinned {
+                    for i in 0u64..4 {
+                        let (joint, share) = (part.bonds[at].joints[i], part.bonds[at].weights[i])
+                        influence.weights[i] = share
+                        if share > 0.0 { influence.joints[i] = s.troupes[troupe].joint((cast.skin, joint), cast.joints[joint.to_u64()]) }
+                    }
+                } else { influence.joints[0] = s.troupes[troupe].joint((RIGID, stand.node), cast.joints[0]) }
+                s.puppets[own].influences.push(influence)
+                s.puppets[own].vertices.push(aion.scene.Vertex { position: cast.base.point(part.vertices[at].position), normal: cast.base.normal(part.vertices[at].normal), ..part.vertices[at] })
+            }
+            s.puppets[own].indices.push(index)
+        }
+    }
+}
+
+fn is_level(m: aion.gltf.Matrix) -> bool {
+    for r in 0u64..3 { for c in 0u64..4 { if (m.rows[r][c] - aion.gltf.STILL.rows[r][c]).abs() > LEVEL { return false } } }
+    true
+}
+
+fn write_bone(mut out: Vec<u8>, at: u64, m: aion.gltf.Matrix) {
+    for r in 0u64..3 { for c in 0u64..4 { std.bytes.store_u32_le(mut out.items, at + (r * 4 + c) * 4, m.rows[r][c].to_f32().to_bits()) } }
+}
+
+fn Troupe.bones(t: Troupe, places: Vec<aion.gltf.Matrix>, mut out: Vec<u8>, moment: u64, moments: u64) {
+    for j in 0..t.joints.len() { write_bone(mut out, (j * moments + moment) * aion.pack.BONE, places[t.joints[j].node].of(t.joints[j].after)) }
+}
+
+fn Stage.films(s: Stage, file: aion.gltf.Model, walks: Vec<Vec<aion.gltf.Moment>>) -> Vec<Vec<Vec<u8>>> {
+    let films: Vec<Vec<Vec<u8>>> = [[] for _ in s.troupes]
+    for k in 0..walks.len() {
+        let counts = [if troupe.moved[k] { walks[k].len() } else { 2 } for troupe in s.troupes]
+        for i in 0..s.troupes.len() { films[i].push(Vec.filled(counts[i] * s.troupes[i].joints.len() * aion.pack.BONE, 0)) }
+        for m in 0..walks[k].len() {
+            let places = file.pose(.Some((k, walks[k][m])))
+            for i in 0..s.troupes.len() { if m < counts[i] { s.troupes[i].bones(places, mut films[i][k], m, counts[i]) } }
+        }
+    }
+    films
+}
+
+fn Troupe.rest(t: Troupe, places: Vec<aion.gltf.Matrix>) -> Option<Vec<u8>> {
+    if t.joints.all({ joint => is_level(places[joint.node].of(joint.after)) }) { return .None }
+    let out: Vec<u8> = Vec.filled(t.joints.len() * aion.pack.BONE, 0)
+    t.bones(places, mut out, 0, 1)
+    .Some(out)
+}
+
+fn laid(raw: Vec<u8>, mut front: Vec<u8>) -> aion.scene.Store needs { std.tasks.Tasks } {
+    let held = Held.of(raw)
+    let store = held.store(front.len())
+    front.push_bytes(held.bytes)
+    store
+}
+
+fn Puppet.figure(p: Puppet, mut front: Vec<u8>) -> aion.pack.Figure needs { std.tasks.Tasks } {
+    let (points, corners, bonds): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for v in p.vertices { put(mut points, v) }
+    let before: u32 = 0
+    for v in p.indices {
+        corners.push_u32_le(v.wrapping_sub(before))
+        before = v
+    }
+    for influence in p.influences {
+        bonds.push_bytes(influence.joints)
+        for share in influence.weights { bonds.push_u32_le(share.to_bits()) }
+    }
+    aion.pack.Figure { material: p.material, troupe: p.troupe.to_u32(), points: laid(points, mut front), corners: laid(corners, mut front), bonds: laid(bonds, mut front) }
+}
+
+fn Stage.troupes(s: Stage, file: aion.gltf.Model, walks: Vec<Vec<aion.gltf.Moment>>, mut front: Vec<u8>) -> Vec<aion.pack.Troupe> needs { std.tasks.Tasks } {
+    let films = s.films(file, walks)
+    let all: Vec<aion.pack.Troupe> = []
+    for i in 0..s.troupes.len() {
+        let rest: Option<aion.scene.Store> = if s.troupes[i].rest(s.rest) is .Some(raw) { .Some(laid(raw, mut front)) } else { .None }
+        let motions = [laid(film, mut front) for film in films[i]]
+        all.push(aion.pack.Troupe { joints: s.troupes[i].joints.len().to_u32(), rest, moved: s.troupes[i].moved.clone(), motions })
+    }
+    all
+}
