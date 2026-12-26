@@ -1,0 +1,194 @@
+namespace aion.inspect.flicker
+
+const SIDE: u64 = 8
+const CROP: u64 = 96
+const ZOOM: u64 = 3
+const COUNT: u64 = 5
+const HEAT_MAX: f32 = 10.0
+
+@derive(Copy, std.Json)
+struct Tile {
+    x: u64
+    y: u64
+    width: u64
+    height: u64
+    visible: u64
+    rms_lstar: f64
+    peak_lstar: f32
+    peak_x: u32
+    peak_y: u32
+}
+
+@derive(std.Json)
+struct Spot {
+    frame: u64
+    tick: u64
+    before: str
+    now: str
+    after: str
+    tile: Tile
+}
+
+@derive(std.Json)
+struct Report {
+    dimensions: Vec<u32>
+    frames: u64
+    pixels_per_degree: u64
+    heat_max_lstar: f32
+    skipped_pixels: u64
+    skipped_tiles: u64
+    measured_tiles: u64
+    worst_rms_lstar: f64
+    ranked: Vec<Spot>
+}
+
+@derive(Copy)
+struct Window {
+    before: view Picture
+    now: view Picture
+    after: view Picture
+    jumps: [f32]
+}
+
+fn Window.measure(w: Window, x: u64, y: u64) -> Tile {
+    let (width, height) = (w.now.history.width.to_u64(), w.now.history.height.to_u64())
+    let tile = Tile { x, y, width: std.num.min(SIDE, width - x), height: std.num.min(SIDE, height - y), visible: 0, rms_lstar: 0.0, peak_lstar: 0.0, peak_x: x.to_u32(), peak_y: y.to_u32() }
+    let energy = 0.0
+    for row in y..y + tile.height {
+        for col in x..x + tile.width {
+            let jump = w.jumps[row * width + col]
+            if jump.is_nan() { continue }
+            tile.visible += 1
+            energy += jump.to_f64() * jump.to_f64()
+            if jump > tile.peak_lstar {
+                tile.peak_lstar = jump
+                tile.peak_x = col.to_u32()
+                tile.peak_y = row.to_u32()
+            }
+        }
+    }
+    if tile.visible > 0 { tile.rms_lstar = (energy / tile.visible.to_f64()).sqrt() }
+    tile
+}
+
+fn Tile.near(a: Tile, b: Tile) -> bool {
+    let reach = (CROP / 2).to_i64()
+    (a.x.to_i64() - b.x.to_i64()).abs() < reach && (a.y.to_i64() - b.y.to_i64()).abs() < reach
+}
+
+struct Winner {
+    spot: Spot
+    crop: Vec<u8>
+}
+
+fn Report.add(mut report: Report, mut best: Vec<Winner>, w: Window, frame: u64) {
+    let (width, height) = (w.now.history.width.to_u64(), w.now.history.height.to_u64())
+    let y = 0u64
+    while y < height {
+        let x = 0u64
+        while x < width {
+            let t = w.measure(x, y)
+            x += SIDE
+            let area = t.width * t.height
+            report.skipped_pixels += area - t.visible
+            if t.visible * 2 < area {
+                report.skipped_tiles += 1
+                continue
+            }
+            report.measured_tiles += 1
+            if t.rms_lstar == 0.0 && !best.is_empty() { continue }
+            if best.len() == COUNT && t.rms_lstar <= best[COUNT - 1].spot.tile.rms_lstar { continue }
+            if best.any({ found => found.spot.tile.rms_lstar >= t.rms_lstar && t.near(found.spot.tile) }) { continue }
+            best.retain({ found => found.spot.tile.rms_lstar > 0.0 && !t.near(found.spot.tile) })
+            let spot = Spot { frame, tick: w.now.history.tick, before: w.before.id.clone(), now: w.now.id.clone(), after: w.after.id.clone(), tile: t }
+            best.push(Winner { spot, crop: [] })
+            best.sort_by { a, b => b.spot.tile.rms_lstar.cmp(a.spot.tile.rms_lstar) }
+            if best.len() > COUNT { best.truncate(COUNT) }
+        }
+        y += SIDE
+    }
+    for winner in mut best {
+        if winner.spot.frame == frame { winner.crop = w.crop(winner.spot.tile) }
+    }
+}
+
+fn color(p: Picture, i: u64) -> [u8; 3] {
+    let c = rgba(p.light, i)
+    let rgb = [0u8; 3]
+    for k in 0u64..3 { rgb[k] = aion.inspect.byte(aion.color.to_srgb(c[k].to_f64())) }
+    rgb
+}
+
+fn Window.crop(w: Window, t: Tile) -> Vec<u8> {
+    let (width, height) = (w.now.history.width.to_u64(), w.now.history.height.to_u64())
+    let out = Vec.zeroed_u8(4 * CROP * CROP * 3)
+    for y in 0..CROP {
+        for x in 0..CROP {
+            let (u, v) = (x + t.x + SIDE / 2, y + t.y + SIDE / 2)
+            if u < CROP / 2 || v < CROP / 2 || u >= width + CROP / 2 || v >= height + CROP / 2 { continue }
+            let i = (v - CROP / 2) * width + u - CROP / 2
+            let at = y * CROP * 4 + x
+            let jump = w.jumps[i]
+            let mark = if jump.is_nan() { [61u8, 61, 61] } else { aion.inspect.heat((jump / HEAT_MAX).to_f64()) }
+            aion.inspect.paint(mut out, at, color(w.before, i))
+            aion.inspect.paint(mut out, at + CROP, color(w.now, i))
+            aion.inspect.paint(mut out, at + 2 * CROP, color(w.after, i))
+            aion.inspect.paint(mut out, at + 3 * CROP, mark)
+        }
+    }
+    out
+}
+
+fn sheet(best: [Winner]) -> aion.inspect.Map {
+    let width = 4 * CROP * ZOOM
+    let height = best.len() * CROP * ZOOM
+    let rows = Vec.zeroed_u8(width * height * 3)
+    let start = (CROP - SIDE) / 2 * ZOOM
+    for i in 0..best.len() {
+        let t = best[i].spot.tile
+        for y in 0..CROP * ZOOM {
+            let v = y >= start && y < start + t.height * ZOOM
+            let edge = y + 1 == start || y == start + t.height * ZOOM
+            for x in 0..width {
+                let u = x % (CROP * ZOOM)
+                let source = (y / ZOOM * CROP * 4 + x / ZOOM) * 3
+                let pixel = (i * CROP * ZOOM + y) * width + x
+                if u == 0 || y == 0 { continue }
+                if (edge && u >= start && u < start + t.width * ZOOM) || (v && (u + 1 == start || u == start + t.width * ZOOM)) {
+                    aion.inspect.paint(mut rows, pixel, [255, 90, 177])
+                } else {
+                    for c in 0u64..3 { rows[pixel * 3 + c] = best[i].crop[source + c] }
+                }
+            }
+        }
+    }
+    aion.inspect.Map { name: "flicker", file: aion.raster.png.encode(width.to_u32(), height.to_u32(), 3, rows) }
+}
+
+fn run(out: str, args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { aion.inspect.Refusal, std.sys.IoError } {
+    let frames: Vec<str> = []
+    for (key, value) in aion.inspect.pairs(args)? {
+        if key != "--frame" { fail aion.inspect.refuse("unknown flicker option $key") }
+        frames.push(value.clone())
+    }
+    if frames.len() < 3 { fail aion.inspect.refuse("flicker needs at least three consecutive TAA frames") }
+    let before = Picture.load(frames[0])?
+    let report = Report { dimensions: [before.history.width, before.history.height].to_vec(), frames: frames.len(), pixels_per_degree: PPD, heat_max_lstar: HEAT_MAX, skipped_pixels: 0, skipped_tiles: 0, measured_tiles: 0, worst_rms_lstar: 0.0, ranked: [] }
+    let best: Vec<Winner> = []
+    let now = Picture.load(frames[1])?
+    let past = link(before, now)?.before
+    for i in 2..frames.len() {
+        let after = Picture.load(frames[i])?
+        let pair = link(now, after)?
+        let jumps = reversals(past, now, pair.after)
+        report.add(mut best, Window { before, now, after, jumps }, i - 1)
+        past = pair.before
+        before = move now
+        now = move after
+    }
+    if best.is_empty() { fail aion.inspect.refuse("no tile visible across three frames, ${report.skipped_tiles} tiles skipped") }
+    aion.inspect.save(out, [sheet(best)])?
+    report.worst_rms_lstar = best[0].spot.tile.rms_lstar
+    for found in move best { report.ranked.push(found.spot) }
+    aion.inspect.finish(out, report, [])?
+}
