@@ -10,9 +10,19 @@ struct Binding<C> {
     pads: u32 = 0
     blocked: u32 = 0
     active: bool = false
+    mouse: Option<aion.present.PointerButton> = .None
+    pointer: Option<u64> = .None
+}
+
+@derive(Copy)
+struct Edge {
+    action: u64
+    down: bool
 }
 
 pub struct Actions<C> {
+    priv pressed: aion.scene.Buttons
+    priv deferred: Vec<Edge> = []
     priv rows: Vec<aion.scene.Control>
     priv actions: Vec<Binding<C>>
     priv mouse: Option<fn(f32, f32) -> C> = .None
@@ -22,7 +32,7 @@ pub struct Actions<C> {
 }
 
 pub fn Actions.new<C>(stick: aion.input.Axis = aion.input.Axis.DIRECTION) -> Actions<C> {
-    Actions { rows: [], actions: [], analog: [], triggers: [], sticks: [[stick; 2]; 4] }
+    Actions { pressed: aion.scene.Buttons.default(), rows: [], actions: [], analog: [], triggers: [], sticks: [[stick; 2]; 4] }
 }
 
 pub fn Actions.view_of<C>(a: Actions<C>) -> [aion.scene.Control] { a.rows.view_of() }
@@ -65,8 +75,11 @@ fn Actions.bind<C: std.Copy + std.Storable>(mut a: Actions<C>, label: str, butto
 
 fn title(name: str) -> str { "${std.text.ascii_upper_str(name[0..1].clone())}${name[1..]}" }
 
-pub fn Actions.hold<C: std.Copy + std.Storable>(mut a: Actions<C>, button: aion.scene.Button, keys: [aion.present.Key], down: C, up: C) fails { aion.scene.Error } {
+pub fn Actions.hold<C: std.Copy + std.Storable>(mut a: Actions<C>, button: aion.scene.Button, keys: [aion.present.Key], down: C, up: C, mouse: Option<aion.present.PointerButton> = .None) fails { aion.scene.Error } {
+    if mouse.is_some() && a.actions.any({ action => action.mouse == mouse }) { fail refuse("This mouse button already has a binding") }
+    let i = a.actions.len()
     a.bind(title(button.name()), button, keys, down, .Some(up), [], .None)?
+    a.actions[i].mouse = mouse
 }
 
 pub fn Actions.press<C: std.Copy + std.Storable>(mut a: Actions<C>, label: str, button: aion.scene.Button, keys: [aion.present.Key], command: C, move translations: Vec<(str, str)> = [], area: Option<[f32; 4]> = .None) fails { aion.scene.Error } {
@@ -83,7 +96,7 @@ pub fn Actions.menu<C>(mut a: Actions<C>, role: aion.scene.Role, keys: [aion.pre
     a.add(aion.scene.Control.new(title(role.name()), keys, .Some(role), .None)?)?
 }
 
-fn Binding.held<C>(a: Binding<C>) -> bool { a.pads != 0 || a.keys.contains(true) }
+fn Binding.held<C>(a: Binding<C>) -> bool { a.pointer.is_some() || a.pads != 0 || a.keys.contains(true) }
 
 fn Actions.stick<C>(mut a: Actions<C>, change: aion.scene.Input) -> (i8, i8) {
     match change {
@@ -137,6 +150,25 @@ fn Actions.target<C>(a: Actions<C>, at: [f32; 2]) -> Option<u64> {
     .None
 }
 
+fn Actions.mouse_button<C>(a: Actions<C>, phase: aion.present.PointerPhase) -> bool {
+    match phase {
+        .Down(button) | .Up(button) => a.actions.any({ action => action.mouse == .Some(button) })
+        .Gone => a.actions.any({ action => action.mouse.is_some() })
+        .Move => false
+    }
+}
+
+fn Actions.send<C: std.Copy + std.Storable>(mut a: Actions<C>, edge: Edge, mut commands: aion.session.Commands<C>) {
+    let button = a.actions[edge.action].button
+    let axis = match button { .Right => aion.scene.Button.Left, .Down => aion.scene.Button.Up, _ => button }
+    if a.pressed.has(axis) {
+        a.deferred.push(edge)
+    } else if edge.down {
+        a.pressed = a.pressed.with_button(axis)
+        commands.push_copy(a.actions[edge.action].down)
+    } else if a.actions[edge.action].up is .Some(rest) { commands.push_copy(rest) }
+}
+
 impl<C> Bindings for Actions<C> {
     fn inputs(a: Self) -> aion.input.Inputs {
         aion.input.Inputs { right_stick: a.analog.any({ stick => stick.right }), triggers: !a.triggers.is_empty(), mouse_look: a.mouse.is_some() }
@@ -144,7 +176,8 @@ impl<C> Bindings for Actions<C> {
     fn accepts(a: Self, input: aion.scene.Input) -> bool {
         match input {
             .MouseMotion { .. } => a.mouse.is_some()
-            .BoardPointer { phase: .Down(.Primary), at, .. } => a.target(at).is_some()
+            .BoardPointer { phase, at, .. } => a.mouse_button(phase) || (phase is .Down(.Primary) && a.target(at).is_some())
+            .Pointer { phase, .. } => a.mouse_button(phase)
             .Key { code, .. } => held(a.rows.view_of(), code).is_some()
             .Connected(_) | .Changed(_) | .Disconnected { .. } => true
             _ => false
@@ -153,14 +186,24 @@ impl<C> Bindings for Actions<C> {
 }
 
 impl<C: std.Copy + std.Storable> aion.session.Mapper<aion.scene.Input, C> for Actions<C> {
+    fn deferred(a: Self) -> u64 { a.deferred.len() }
+    fn begin_tick(mut a: Self, mut commands: aion.session.Commands<C>) {
+        a.pressed = aion.scene.Buttons.default()
+        if a.deferred.is_empty() { return }
+        let edges = std.mem.take(mut a.deferred)
+        for edge in edges { a.send(edge, mut commands) }
+        if a.deferred.is_empty() {
+            edges.clear()
+            a.deferred = move edges
+        }
+    }
     fn map(mut a: Self, move change: aion.scene.Input, mut commands: aion.session.Commands<C>) -> aion.session.Flow {
         if change is .MouseMotion { dx, dy } {
             if a.mouse is .Some(command) { commands.push(command(dx, dy)) }
             return .Continue
         }
         if change is .BoardPointer { phase: .Down(.Primary), at, .. } {
-            if a.target(at) is .Some(i) { commands.push_copy(a.actions[i].down) }
-            return .Continue
+            if a.target(at) is .Some(i) { commands.push_copy(a.actions[i].down); return .Continue }
         }
         match change {
             .Connected(pad) | .Changed(pad) => a.sample(pad, mut commands)
@@ -171,6 +214,11 @@ impl<C: std.Copy + std.Storable> aion.session.Mapper<aion.scene.Input, C> for Ac
         for i in 0..a.actions.len() {
             let was = a.actions[i].held()
             match change {
+                .Pointer { id, phase, .. } | .BoardPointer { id, phase, .. } => {
+                    let .Some(button) = a.actions[i].mouse else { continue }
+                    if phase == .Down(button) { a.actions[i].pointer = .Some(id) }
+                    if a.actions[i].pointer == .Some(id) && (phase == .Up(button) || phase is .Gone) { a.actions[i].pointer = .None }
+                }
                 .Key { code, down, cancel } => {
                     let row = a.actions[i].row
                     let .Some(k) = a.rows[row].key(code) else { continue }
@@ -190,26 +238,27 @@ impl<C: std.Copy + std.Storable> aion.session.Mapper<aion.scene.Input, C> for Ac
                     if opposite(button, other.button) { other.active = false }
                 }
                 a.actions[i].active = true
-            }
-            commands.push_copy(a.actions[i].down)
+                a.send(Edge { action: i, down: true }, mut commands)
+            } else { commands.push_copy(a.actions[i].down) }
         }
         for i in 0..a.actions.len() {
             if !a.actions[i].active || a.actions[i].held() { continue }
             a.actions[i].active = false
-            let .Some(rest) = a.actions[i].up else { continue }
             let button = a.actions[i].button
-            let next = rest.clone()
-            for other in mut a.actions {
-                if opposite(button, other.button) && other.up.is_some() && other.held() {
-                    other.active = true
-                    next = other.down.clone()
+            let next = Edge { action: i, down: false }
+            for j in 0..a.actions.len() {
+                if opposite(button, a.actions[j].button) && a.actions[j].up.is_some() && a.actions[j].held() {
+                    a.actions[j].active = true
+                    next = Edge { action: j, down: true }
                 }
             }
-            commands.push_copy(next)
+            a.send(next, mut commands)
         }
         .Continue
     }
     fn clear(mut a: Self) {
+        a.deferred.clear()
+        a.pressed = aion.scene.Buttons.default()
         for stick in mut a.analog {
             stick.held = [[0.0; 2]; 4]
             stick.value = [0.0; 2]
@@ -220,6 +269,7 @@ impl<C: std.Copy + std.Storable> aion.session.Mapper<aion.scene.Input, C> for Ac
         }
         for stick in mut a.sticks { for axis in mut stick { axis.reset() } }
         for action in mut a.actions {
+            action.pointer = .None
             action.active = false
             action.pads = 0
             action.blocked = 0
