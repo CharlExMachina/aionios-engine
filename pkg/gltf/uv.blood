@@ -1,0 +1,140 @@
+namespace aion.gltf
+
+@derive(Copy)
+struct Layout { set: i64, layer: aion.scene.Layer, tile: u8, rows: [f32; 6] }
+
+priv const TOLERANCE: f32 = 0.00001
+priv const MOST_ISLANDS: u64 = 32
+
+fn Material.common(m: Material) -> [f32; 6] {
+    if m.maps.is_empty() { return aion.scene.UNCHANGED }
+    let first = m.maps[0]
+    if m.maps.all({ map => map.set == first.set && map.rows == first.rows }) || m.cover is .Cut(_) | .Faded(_) { return first.rows }
+    aion.scene.UNCHANGED
+}
+
+fn Material.other(m: Material) -> Option<i64> fails { aion.scene.Error } {
+    let other: Option<i64> = .None
+    for map in m.maps {
+        if map.set == m.maps[0].set { continue }
+        if other is .Some(set) && set != map.set { fail fault("${m.name} uses more than two UV maps. Keep two or bake the pictures together") }
+        other = .Some(map.set)
+    }
+    other
+}
+
+fn Source.uv(s: Source, shape: Primitive, set: i64, count: u64, name: str) -> Numbers from { s } fails { aion.scene.Error } {
+    let .Some(at) = shape.attributes.get_cloned("TEXCOORD_$set") else { fail fault("$name has no UV map $set. In Blender, add that UV map or remove the picture, then export again") }
+    let uv = s.numbers(at)?
+    uv.wide(2, "the picture places of $name")?
+    if uv.count != count { fail fault("$name has ${uv.count} picture places for $count corners") }
+    uv
+}
+
+fn Source.coordinates(s: Source, shape: Primitive, m: Material, name: str, mut vertices: Vec<aion.scene.Vertex>, mut report: Report) -> Vec<[f32; 2]> fails { aion.scene.Error } {
+    if m.maps.is_empty() && !shape.attributes.contains("TEXCOORD_0") { return [] }
+    let first = if m.maps.is_empty() { 0 } else { m.maps[0].set }
+    let uv = s.uv(shape, first, vertices.len(), name)?
+    let rows = m.common()
+    for i in 0..vertices.len() {
+        let pair = aion.scene.mapped(rows, [uv.real(i, 0), uv.real(i, 1)])
+        if pair.all({ x => x.abs().to_f64() <= FARTHEST }) { vertices[i].uv = pair } else { report.say(BENT, name) }
+    }
+    let .Some(set) = m.other()? else { return [] }
+    let extra = s.uv(shape, set, vertices.len(), name)?
+    [[extra.real(i, 0), extra.real(i, 1)] for i in 0..vertices.len()]
+}
+
+fn compose(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    let rows: [f32; 6] = [0.0; 6]
+    for i in [0u64, 3] {
+        for j in 0u64..3 { rows[i + j] = a[i] * b[j] + a[i + 1] * b[j + 3] }
+        rows[i + 2] += a[i + 2]
+    }
+    rows
+}
+
+fn inverse(a: [f32; 6]) -> Option<[f32; 6]> {
+    let d = a[0] * a[4] - a[1] * a[3]
+    if d == 0.0 { return .None }
+    .Some([a[4] / d, -a[1] / d, (a[1] * a[5] - a[4] * a[2]) / d, -a[3] / d, a[0] / d, (a[3] * a[2] - a[0] * a[5]) / d])
+}
+
+fn Material.project(m: Material, other: [f32; 6]) -> Vec<aion.scene.Mapping> fails { aion.scene.Error } {
+    let all: Vec<aion.scene.Mapping> = []
+    let common = m.common()
+    for map in m.maps {
+        let rows = if map.set != m.maps[0].set { compose(map.rows, other) } else if map.rows == common { aion.scene.UNCHANGED } else {
+            let .Some(back) = inverse(common) else { fail fault("Give the mask on ${m.name} a nonzero scale on both axes") }
+            compose(map.rows, back)
+        }
+        if rows.any({ value => !value.is_finite() }) { fail fault("Reduce the UV scale on ${m.name} before export") }
+        if rows != aion.scene.UNCHANGED || map.tile != m.tile { all.push(aion.scene.Mapping { layer: map.layer, tile: map.tile, u: (rows[0], rows[1], rows[2]), v: (rows[3], rows[4], rows[5]) }) }
+    }
+    all
+}
+
+fn basis(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> [f32; 6] {
+    [b[0] - a[0], c[0] - a[0], a[0], b[1] - a[1], c[1] - a[1], a[1]]
+}
+
+fn fits(rows: [f32; 6], part: Part, extra: [[f32; 2]], triangle: [u32]) -> bool {
+    for corner in triangle {
+        let i = corner.to_u64()
+        let pair = aion.scene.mapped(rows, part.vertices[i].uv)
+        for axis in 0u64..2 { if !((pair[axis] - extra[i][axis]).abs() <= TOLERANCE) { return false } }
+    }
+    true
+}
+
+struct Island { rows: [f32; 6], indices: Vec<u32> }
+
+fn islands(part: Part, extra: [[f32; 2]], name: str) -> Vec<Island> fails { aion.scene.Error } {
+    let all: Vec<Island> = []
+    for i in 0..part.indices.len() / 3 {
+        let triangle = part.indices[i * 3..i * 3 + 3]
+        let at = all.find_index({ island => fits(island.rows, part, extra, triangle) }) ?? all.len()
+        if at == all.len() {
+            let (a, b, c) = (triangle[0].to_u64(), triangle[1].to_u64(), triangle[2].to_u64())
+            let frame = basis(part.vertices[a].uv, part.vertices[b].uv, part.vertices[c].uv)
+            let .Some(back) = inverse(frame) else { fail fault("$name has a collapsed UV triangle. Unwrap it or bake the pictures onto one UV map") }
+            let rows = compose(basis(extra[a], extra[b], extra[c]), back)
+            if at >= MOST_ISLANDS || !fits(rows, part, extra, triangle) { fail fault("$name uses unrelated UV maps. Bake its pictures onto one UV map before export") }
+            all.push(Island { rows, indices: [] })
+        }
+        for v in triangle { all[at].indices.push(v) }
+    }
+    all
+}
+
+fn Part.piece(p: Part, indices: Vec<u32>, material: u32) -> Part {
+    let piece = Part { material, vertices: [], indices: [], bonds: [] }
+    let known: Map<u32, u32> = Map.new()
+    for index in indices {
+        let at = known.get_cloned(index) ?? piece.vertices.len().to_u32()
+        if at.to_u64() == piece.vertices.len() {
+            known.insert(index, at)
+            let i = index.to_u64()
+            piece.vertices.push(p.vertices[i])
+            if !p.bonds.is_empty() { piece.bonds.push(p.bonds[i]) }
+            if !p.changes.is_empty() { piece.changes.push(p.changes[i].clone()) }
+        }
+        piece.indices.push(at)
+    }
+    piece
+}
+
+fn spread(move part: Part, extra: [[f32; 2]], mut materials: Vec<Material>, mut parts: Vec<Part>) fails { aion.scene.Error } {
+    let i = part.material.to_u64()
+    if extra.len == 0 {
+        materials[i].mappings = materials[i].project(aion.scene.UNCHANGED)?
+        parts.push(part)
+        return
+    }
+    for island in islands(part, extra, materials[i].name)? {
+        let own = materials[i].clone()
+        own.mappings = own.project(island.rows)?
+        parts.push(part.piece(island.indices, materials.len().to_u32()))
+        materials.push(own)
+    }
+}
