@@ -1,0 +1,217 @@
+namespace aion.pack.make
+
+const SIDE: u64 = 4
+const BLOCK: u64 = 16
+const ABREAST: u64 = 8
+const REACH: u64 = SIDE * ABREAST
+const TOGETHER: u64 = aion.scene.PIECE
+const TURNS: u32 = 2
+const LAST: f32 = 7.0
+const FLATTEST: f32 = 0.01
+const WHOLES: f32 = 12_582_912.0
+const MIDDLE: f32 = 128.0
+const SETS: u64 = 16
+const FRESH: f32 = 48.0
+const AGAIN: f32 = 26.0
+const STILL: f32 = 12.0
+const LEAST: f32 = 0.25
+const ROUGH: f32 = 16.0
+const MOST: f32 = 3.0
+
+@derive(Copy)
+struct Lane { at: [simd<f32, 8>; 16] }
+
+@derive(Copy)
+struct Span { low: simd<f32, 8>, high: simd<f32, 8>, steps: [simd<f32, 8>; 16], off: simd<f32, 8> }
+
+@derive(Copy)
+struct Word { low: f32, high: f32, taps: u64, cost: f32 }
+
+@derive(Copy)
+struct Known { fars: [simd<f32, 8>; 16], near: simd<f32, 8>, both: simd<f32, 8>, far: simd<f32, 8>, words: [u64; 8] }
+
+struct Memory { sets: Vec<Known>, count: u64 }
+
+fn real(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+fn whole(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline
+fn nearest(x: simd<f32, 8>) -> simd<f32, 8> { x + real(WHOLES) - real(WHOLES) }
+
+fn pairs(texels: [u8], pane: aion.scene.Pane) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.filled(pane.span(0, pane.levels()), 0)
+    let (from, to) = (0u64, 0u64)
+    for level in 0..pane.levels() {
+        let (wide, tall) = (std.num.max(pane.size.0 >> level, 1).to_u64(), std.num.max(pane.size.1 >> level, 1).to_u64())
+        let (own, row) = (texels[from..from + wide * tall * 4], (wide + SIDE - 1) / SIDE * BLOCK)
+        let rows = std.num.max(TOGETHER / row, 1)
+        std.tasks.par_for_chunks_mut(mut out[to..to + pane.bytes(level)], rows * row) { part, mut into => press(own, (wide, tall), part * rows, mut into) }
+        from += own.len
+        to += pane.bytes(level)
+    }
+    out
+}
+
+fn press(texels: [u8], size: (u64, u64), first: u64, mut into: [u8]) {
+    let (row, memory) = ((size.0 + SIDE - 1) / SIDE * BLOCK, Memory { sets: Vec.with_capacity(SETS), count: 0 })
+    for down in 0..into.len / row {
+        for right in 0..(size.0 + REACH - 1) / REACH {
+            let to = down * row + right * ABREAST * BLOCK
+            let count = std.num.min((down + 1) * row - to, ABREAST * BLOCK) / BLOCK
+            for lane in 0u64..2 {
+                let read = Lane.read(texels, size, (right * REACH, (first + down) * SIDE), lane)
+                let span = read.fitted()
+                let taps = span.taps()
+                for i in 0..count {
+                    let word = memory.word(read, span, taps[i], i)
+                    std.bytes.store_u64_le_slice(mut into, to + i * BLOCK + lane * 8, word.high.to_u64() | word.low.to_u64() << 8 | word.taps << 16)
+                }
+            }
+        }
+    }
+}
+
+fn Memory.word(mut m: Memory, l: Lane, span: Span, taps: u64, i: u64) -> Word requires i < 8 {
+    let (texels, sum, square): ([f32; 16], f32, f32) = ([0.0; 16], 0.0, 0.0)
+    for k in 0u64..16 {
+        texels[k] = l.at[k].lane(i) - MIDDLE
+        sum += texels[k]
+        square += texels[k] * texels[k]
+    }
+    let (mean, spread) = ((sum / 16.0).round(), (square / 16.0 - sum * sum / 256.0).max(0.0))
+    let thrift = (LEAST * (1.0 + spread / ROUGH)).min(MOST)
+    let own = Word { low: span.low.lane(i), high: span.high.lane(i), taps, cost: span.off.lane(i) + thrift * FRESH }
+    let even = Word { low: mean + MIDDLE, high: mean + MIDDLE, taps: 0, cost: square - 2.0 * mean * sum + 16.0 * mean * mean + thrift * STILL }
+    let known = m.closest(texels, sum, square, thrift * AGAIN)
+    if even.cost <= own.cost && even.cost <= known.cost { return even }
+    if known.cost <= own.cost { return known }
+    if own.high > own.low { m.keep(span, taps, i) }
+    own
+}
+
+fn Memory.closest(m: Memory, texels: [f32; 16], sum: f32, square: f32, price: f32) -> Word {
+    let best = Word { low: 0.0, high: 0.0, taps: 0, cost: std.f32.MAX }
+    for i in 0..m.sets.len() {
+        let known: view Known = m.sets[i]
+        let to = real(0.0)
+        for k in 0u64..16 { to = std.simd.f32x8.fma(real(texels[k]), known.fars[k], to) }
+        let from = real(sum) - to
+        let share = real(1.0) / (known.near * known.far - known.both * known.both)
+        let low = nearest(std.simd.f32x8.clamp((from * known.far - to * known.both) * share, -MIDDLE, MIDDLE - 1.0))
+        let high = nearest(std.simd.f32x8.clamp((to * known.near - from * known.both) * share, -MIDDLE, MIDDLE - 1.0))
+        let off = real(square) - (low * from + high * to) * real(2.0) + low * low * known.near + low * high * known.both * real(2.0) + high * high * known.far
+        let costs = std.simd.f32x8.select(high > low, off + real(price), real(std.f32.MAX))
+        if std.simd.f32x8.reduce_min(costs) >= best.cost { continue }
+        for k in 0u64..std.num.min(m.count - i * 8, 8) {
+            if costs.lane(k) < best.cost { best = Word { low: low.lane(k) + MIDDLE, high: high.lane(k) + MIDDLE, taps: known.words[k], cost: costs.lane(k) } }
+        }
+    }
+    best
+}
+
+fn Memory.keep(mut m: Memory, span: Span, taps: u64, i: u64) requires i < 8 {
+    let (at, lane) = (m.count / 8 % SETS, m.count % 8)
+    if at == m.sets.len() { m.sets.push(Known { fars: [real(0.0); 16], near: real(1.0), both: real(0.0), far: real(1.0), words: [0; 8] }) }
+    let (near, both, far) = (0.0f32, 0.0f32, 0.0f32)
+    for k in 0u64..16 {
+        let share = span.steps[k].lane(i) / LAST
+        set_lane(mut m.sets[at].fars[k], lane, share)
+        near += (1.0 - share) * (1.0 - share)
+        both += (1.0 - share) * share
+        far += share * share
+    }
+    set_lane(mut m.sets[at].near, lane, near)
+    set_lane(mut m.sets[at].both, lane, both)
+    set_lane(mut m.sets[at].far, lane, far)
+    m.sets[at].words[lane] = taps
+    m.count += 1
+}
+
+fn set_lane(mut into: simd<f32, 8>, i: u64, x: f32) requires i < 8 {
+    let all = std.simd.f32x8.to_array(into)
+    all[i] = x
+    into = std.simd.f32x8.from_array(all)
+}
+
+fn Lane.read(texels: [u8], size: (u64, u64), at: (u64, u64), lane: u64) -> Lane {
+    let read = Lane { at: [real(0.0); 16] }
+    for i in 0u64..16 {
+        let (line, row): (u64, [f32; 8]) = (std.num.min(at.1 + i / SIDE, size.1 - 1) * size.0, [0.0; 8])
+        for block in 0..ABREAST { row[block] = texels[(line + std.num.min(at.0 + block * SIDE + i % SIDE, size.0 - 1)) * 4 + lane].to_f32() }
+        read.at[i] = std.simd.f32x8.from_array(row)
+    }
+    read
+}
+
+fn Lane.fitted(l: Lane) -> Span {
+    let (low, high) = (l.at[0], l.at[0])
+    for i in 1u64..16 {
+        low = std.simd.f32x8.min(low, l.at[i])
+        high = std.simd.f32x8.max(high, l.at[i])
+    }
+    let best = l.span(low, high)
+    let last = best
+    for _ in 0..TURNS {
+        last = l.closer(last)
+        best = best.or(last)
+    }
+    best
+}
+
+@inline
+fn Lane.span(l: Lane, low: simd<f32, 8>, high: simd<f32, 8>) -> Span {
+    let wide = high - low
+    let share = std.simd.f32x8.select(wide > real(0.0), real(LAST) / std.simd.f32x8.max(wide, real(1.0)), real(0.0))
+    let span = Span { low, high, steps: [real(0.0); 16], off: real(0.0) }
+    for i in 0u64..16 {
+        let step = nearest(std.simd.f32x8.clamp((l.at[i] - low) * share, 0.0, LAST))
+        let off = low + step * wide / real(LAST) - l.at[i]
+        span.steps[i] = step
+        span.off = span.off + off * off
+    }
+    span
+}
+
+fn Lane.closer(l: Lane, span: Span) -> Span {
+    let (nears, both, fars, from, to) = (real(0.0), real(0.0), real(0.0), real(0.0), real(0.0))
+    for i in 0u64..16 {
+        let far = span.steps[i] / real(LAST)
+        let near = real(1.0) - far
+        nears = nears + near * near
+        both = both + near * far
+        fars = fars + far * far
+        from = from + near * l.at[i]
+        to = to + far * l.at[i]
+    }
+    let room = nears * fars - both * both
+    let (fits, share) = (room > real(FLATTEST), real(1.0) / std.simd.f32x8.max(room, real(FLATTEST)))
+    let low = nearest(std.simd.f32x8.clamp((from * fars - to * both) * share, 0.0, 255.0))
+    let high = nearest(std.simd.f32x8.clamp((to * nears - from * both) * share, 0.0, 255.0))
+    l.span(std.simd.f32x8.select(fits, low, span.low), std.simd.f32x8.select(fits, high, span.high))
+}
+
+fn Span.or(a: Span, b: Span) -> Span {
+    let closer = b.off < a.off
+    let best = Span { low: std.simd.f32x8.select(closer, b.low, a.low), high: std.simd.f32x8.select(closer, b.high, a.high), steps: a.steps, off: std.simd.f32x8.min(a.off, b.off) }
+    for i in 0u64..16 { best.steps[i] = std.simd.f32x8.select(closer, b.steps[i], a.steps[i]) }
+    best
+}
+
+fn Span.taps(s: Span) -> [u64; 8] {
+    let (some, others) = (whole(0), whole(0))
+    for i in 0u64..8 {
+        let place = whole(i.to_u32() * 3)
+        some = some | s.tap(i) << place
+        others = others | s.tap(i + 8) << place
+    }
+    let words: [u64; 8] = [0; 8]
+    for i in 0u64..8 { words[i] = some.lane(i).to_u64() | others.lane(i).to_u64() << 24 }
+    words
+}
+
+@inline
+fn Span.tap(s: Span, i: u64) -> simd<u32, 8> requires i < 16 {
+    let down = whole(7) - s.steps[i].to_u32()
+    std.simd.u32x8.select(down == whole(0), whole(0), std.simd.u32x8.select(down == whole(7), whole(1), down + whole(1)))
+}
