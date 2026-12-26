@@ -29,13 +29,6 @@ fn planned(
     frames
 }
 
-@derive(Copy)
-struct Heard {
-    part: u64
-    tick: u64
-    ear: aion.scene.Ear
-}
-
 struct Projector {
     settings: aion.capture.Settings
     frames: Vec<Shown>
@@ -45,7 +38,7 @@ struct Projector {
     ears: Vec<Heard>
 }
 
-bundle Lamp = { Easel, aion.player.native.Replies }
+bundle Lamp = { Easel, aion.player.audio.Rooms, aion.player.native.Replies }
 
 fn Projector.new(settings: aion.capture.Settings, move frames: Vec<Shown>) -> Projector fails { aion.scene.Error } {
     let size = settings.frame_bytes() catch { problem => fail capture(problem) }
@@ -160,17 +153,27 @@ priv fn Projector.segment<X, R, F: aion.player.Running + aion.player.Shown<X> + 
     part: u64,
     last: u64,
     stop: u64,
-    history: aion.capture.History,
+    segment: aion.capture.Segment,
+    traces: bool,
 ) -> Ending needs { Lamp } fails { aion.scene.Error } {
     let ending: Option<Ending> = .None
-    while aion.player.Running.tick(film) < last && !p.due(part, aion.player.Running.tick(film) + 1) {
+    while aion.player.Running.tick(film) < last {
+        let next = aion.player.Running.tick(film) + 1
+        if p.due(part, next) || traces && next >= segment.first() { break }
         aion.player.Filmed.step(mut film, stage)?
     }
     if aion.player.Running.tick(film) < last {
         let sheet = Sheet { width: p.settings.width, height: p.settings.height, pad: p.settings.fit == "pad", hud: p.settings.hud, hdr: p.settings.hdr() }
         let surface = Surface.open<X, R, T>(scenes, at, stage, sheet)?
         defer aion.player.screen.Easels.close()
+        if traces {
+            aion.player.Roster.lend(scenes, at, stage) { assets => aion.player.audio.Rooms.learn(assets) }
+            aion.player.audio.Track.open() catch { problem => fail noise(problem) }
+        }
+        defer if traces { aion.player.audio.Track.close() }
+        let listener = Listener.new()
         let (before, current, between, mix) = (Picture.new(), Picture.new(), Picture.new(), Mix.new())
+        let history: view aion.capture.History = segment.history()
         let next = 0u64
         surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()))?
         mix.hear(std.mem.take(mut current.frame.film), false)
@@ -178,15 +181,17 @@ priv fn Projector.segment<X, R, F: aion.player.Running + aion.player.Shown<X> + 
         while aion.player.Running.tick(film) < stop {
             if aion.player.Running.tick(film) == last { ending = .Some(ended<X, F>(film)) }
             aion.player.Filmed.step(mut film, stage)?
-            if !held && !p.due(part, aion.player.Running.tick(film)) { continue }
             let tick = aion.player.Running.tick(film)
+            let listens = traces && listener.due(segment, tick)?
+            if !held && !p.due(part, tick) && !traces { continue }
             while next < history.markers.len() && history.markers[next].tick <= tick {
-                if history.markers[next].action is .Text { field, words } { aion.player.Filmed.restore(mut film, field, words) }
+                if history.markers[next].action is .Text { field, words } { aion.player.Filmed.restore(mut film, field, words.clone()) }
                 next += 1
             }
             current.direct(history, tick)
-            surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()))?
-            if current.frame.ear is .Some(ear) { p.ears.push(Heard { part, tick: current.frame.tick, ear }) }
+            surface.freeze(mut film, stage, mut current, .Some(aion.scene.Film.new()), listens)?
+            let traced = if listens { listener.hear(mut current.frame) } else { [] }
+            if current.frame.ear.is_some() || !traced.is_empty() { p.ears.push(Heard { part, tick: current.frame.tick, ear: current.frame.ear, traced }) }
             mix.hear(std.mem.take(mut current.frame.film), aion.player.Running.cut(film))
             if held { p.gaps(mut surface, mut film, stage, mix, before, current, mut between, part)? }
             held = p.exact(mut surface, current, part, stop)?
@@ -249,7 +254,7 @@ fn movie<
     R: aion.player.Running + aion.player.Kept<X> + aion.player.Shown<X>,
     F: aion.player.Running + aion.player.Shown<X> + aion.player.Filmed<X>,
     T: aion.player.Roster<X, R> + aion.player.Archive<X, F>,
->(scenes: T, stage: X, build: str) needs { Room } fails { aion.scene.Error } {
+>(scenes: T, stage: X, build: str) needs { Room, aion.player.audio.Rooms } fails { aion.scene.Error } {
     let intake = Intake.new()
     let order: aion.capture.Render = decoded(intake.line({ mut into => typed(mut into) })?)?
     let settings: view aion.capture.Settings = order.settings
@@ -270,6 +275,7 @@ fn movie<
     let s: aion.capture.Schedule = decoded(intake.line({ mut into => typed(mut into) })?)?
     s.check_source(source, settings.fps) catch { problem => fail capture(problem) }
     let projector = Projector.new(settings, planned(take, s, log)?)?
+    let start = take.position(.at(s.first)) catch { problem => fail capture(problem) }
     let end = take.position(.at(s.end - 1)) catch { problem => fail capture(problem) }
     let parts: Vec<aion.capture.RenderedScene> = []
     for index in 0..end.segment + 1 {
@@ -286,7 +292,8 @@ fn movie<
         let last = if index == end.segment { end.local.tick } else { segment.end() - 1 }
         let history: view aion.capture.History = segment.history()
         let stop = if last + 1 < segment.end() && projector.looks_past(index, last) { last + 1 } else { last }
-        let Ending { digest, outcome } = projector.segment<X, R, F, T>(scenes, at, stage, mut film, index, last, stop, history)?
+        let traces = aion.player.audio.Rooms.traces() && index >= start.segment
+        let Ending { digest, outcome } = projector.segment<X, R, F, T>(scenes, at, stage, mut film, index, last, stop, segment, traces)?
         require(until(aion.player.Filmed.history(film), last) == until(history, last), "event history differs for $scene")?
         parts.push(aion.capture.RenderedScene {
             scene,
