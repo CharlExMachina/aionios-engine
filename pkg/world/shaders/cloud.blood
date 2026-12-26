@@ -50,6 +50,8 @@ const VIEWS: u32 = 64
 const GOLDEN: f32 = 2.3999632
 const GROUNDS: u32 = 32
 const COVERED: f32 = 1.15
+const LOW: f32 = 0.02
+const BLURRED: f32 = 0.3
 
 @repr(C) @derive(Copy)
 pub struct Clouds {
@@ -330,14 +332,16 @@ fn march(d: simd<f32, 4>, s: Sky) -> simd<f32, 4> {
     let body = 1.0 - clear
     if body <= 0.0 { return shade.vec4(0.0, 0.0, 0.0, 1.0) }
     let foot = (shade.xz(from + d * start) + shade.xz(shade.xyz(s.clouds.sun)) * (floor_of(s) / s.clouds.sun.lane(1))) / SPAN
-    let below: f32 = 0.0
+    let round = shade.vec4(0.0, 0.0, 0.0, 0.0)
     for k in 0u32..GROUNDS {
         let share = (k.to_f32() + 0.5) / GROUNDS.to_f32()
         let angle = k.to_f32() * GOLDEN
-        below += fallen(foot + shade.vec2(angle.cos(), angle.sin()) * ((share / (1.0 - share)).sqrt() * floor_of(s) / SPAN), s.land, s.soft).lane(3)
+        round = round + fallen(foot + shade.vec2(angle.cos(), angle.sin()) * ((share / (1.0 - share)).sqrt() * floor_of(s) / SPAN), s.land, s.soft) / GROUNDS.to_f32()
     }
     let seen = (-away / body * s.clouds.eye.lane(3)).exp()
-    shade.with_w((light + ground * (under * below / GROUNDS.to_f32())) * seen, 1.0 - body * seen)
+    let clear_air = aion.world.light.sky(s.air, d, 0.0)
+    let air = shade.xyz(left_of(clear_air, 0.0, 1.0, round, shade.xyz(s.air.sunlight))) - clear_air
+    shade.with_w((light + ground * (under * round.lane(3))) * seen + air * (body * (1.0 - seen)), 1.0 - body * seen)
 }
 
 fn toward(uv: simd<f32, 2>) -> simd<f32, 4> {
@@ -361,24 +365,46 @@ fn part_at(spot: simd<f32, 2>) -> u32 {
     at.lane(1).to_u32() * PARTS + at.lane(0).to_u32()
 }
 
+fn risen(d: simd<f32, 4>) -> f32 { shade.smoothstep(0.0, LOW, d.lane(1)) }
+
 fn clouded(d: simd<f32, 4>, behind: simd<f32, 4>, dome: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air, clouds: Clouds) -> simd<f32, 4> {
     if d.lane(1) <= 0.0 { return behind }
     let far = (clouds.layer.lane(0) + MIDDLE - clouds.eye.lane(1)).max(100.0) / (d.lane(1) + 0.02)
     let near = clouds.moved[part_at(spot(d))]
     let own = clouds.moved[part_at(spot(past(d, far, near)))]
-    let c = dome.sample_level(soft, spot(past(d, far, own)), 0.0)
+    let whole = dome.sample_level(soft, spot(past(d, far, own)), 0.0)
+    let c = shade.with_w(shade.xyz(whole), whole.lane(3) - 1.0) * risen(d) + shade.vec4(0.0, 0.0, 0.0, 1.0)
     let hidden = shade.saturate1((1.0 - c.lane(3)) * COVERED * (far * clouds.eye.lane(3)).exp())
     let open = shade.xyz(behind) - shade.xyz(air.sunlight) * (aion.world.light.disc(d, air) * hidden * air.eye.lane(3))
     shade.with_w(open * c.lane(3) + shade.xyz(c) * air.eye.lane(3), 1.0)
 }
 
-pub fn open_fragment(position: simd<f32, 4>, dome: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air, clouds: Clouds) -> simd<f32, 4> {
+fn over_land(d: simd<f32, 4>, land: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air) -> simd<f32, 4> {
+    let far = (air.eye.lane(1).max(0.0) / (-d.lane(1)).max(0.0001)).min(FARTHEST * air.nooks.lane(2))
+    let at = shade.xyz(air.eye) + d * far
+    let all = shade.vec4(0.0, 0.0, 0.0, 0.0)
+    for k in 0u32..GROUNDS {
+        let wide = ((k.to_f32() + 0.5) / GROUNDS.to_f32()).sqrt() * far * BLURRED
+        let angle = k.to_f32() * GOLDEN
+        all = all + over(at + shade.vec3(angle.cos() * wide, 0.0, angle.sin() * wide), land, soft, air) / GROUNDS.to_f32()
+    }
+    all
+}
+
+pub fn open_fragment(position: simd<f32, 4>, dome: shade.Texture, stains_or_mist: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air, clouds: Clouds) -> simd<f32, 4> {
     let d = shade.normalize(aion.world.light.ray(position, air))
-    clouded(d, aion.world.light.plain_sky(air, d), dome, soft, air, clouds)
+    let behind = aion.world.light.plain_sky(air, d)
+    if d.lane(1) < LOW {
+        let under = left_of(shade.xyz(behind), 0.0, 1.0, over_land(d, stains_or_mist, soft, air), shade.xyz(air.sunlight) * air.eye.lane(3))
+        behind = shade.with_w(shade.mix(under, shade.xyz(behind), risen(d)), 1.0)
+    }
+    clouded(d, behind, dome, soft, air, clouds)
 }
 
 pub fn misted_fragment(position: simd<f32, 4>, dome: shade.Texture, stains_or_mist: shade.Texture, soft: shade.Sampler, air: aion.world.light.Air, clouds: Clouds, dress: aion.world.dress.Dress) -> simd<f32, 4> {
     let d = shade.normalize(aion.world.light.ray(position, air))
-    let behind = clouded(d, aion.world.light.sky_behind(d, shade.xyz(air.ground), air), dome, soft, air, clouds)
+    let ground = shade.xyz(air.ground)
+    if d.lane(1) < LOW { ground = ground * over_land(d, stains_or_mist, soft, air).lane(3) }
+    let behind = clouded(d, aion.world.light.sky_behind(d, ground, air), dome, soft, air, clouds)
     aion.world.dress.veiled(position, d, behind, stains_or_mist, soft, air, dress)
 }
