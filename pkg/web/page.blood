@@ -4,10 +4,11 @@ priv const INDEX_BITS: u32 = 12
 priv const UNUSED: u32 = 0
 priv const LEGIBLE: f64 = 0.8
 priv const WINDOW: f64 = 440.0
-priv const UNREAD: str = "The saved VSync setting could not be read. Changes apply to this session."
+priv const UNREAD: str = "The browser could not open local storage for game settings."
 priv const UNSAVED: str = "VSync changed for this session. The browser could not save it."
 const QUALITY: str = "quality"
 const EDGES: str = "edges"
+const SOUND: str = "sound"
 const LOUDNESS: str = "loudness"
 const BRIGHT: str = "bright"
 const OFF: str = "off"
@@ -90,7 +91,7 @@ struct Outside {
     gpu: Gpu
     output: Output
     storage: Option<aion.wasm.Ref>
-    vsync: aion.present.VSync
+    warning: str
     pads: Pads
     sound: Sound
     step: aion.wasm.Ref
@@ -98,15 +99,15 @@ struct Outside {
     limit: f64
 }
 
-fn Outside.open(app: str, gpu: Gpu, move door: Door, move sounds: Vec<str>) -> Outside needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+fn Outside.open(gpu: Gpu, move door: Door, move sounds: Vec<str>) -> Outside needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
     let dom = Dom.open()?
-    let (storage, vsync) = saved_vsync(app)
+    let storage: Option<aion.wasm.Ref> = try aion.wasm.GLOBAL.get(.localStorage)
     Outside {
         door,
         gpu,
         output: Output.open(dom, gpu)?,
-        storage,
-        vsync,
+        storage: if storage is .Some(store) { .Some(keep(store)) } else { .None },
+        warning: if storage.is_none() { UNREAD } else { "" },
         pads: Pads.open()?,
         sound: Sound.open(dom, move sounds)?,
         step: keep(listen(.Drawn, 0)),
@@ -116,8 +117,9 @@ fn Outside.open(app: str, gpu: Gpu, move door: Door, move sounds: Vec<str>) -> O
     }
 }
 
-fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, quality: Quality, wishes: aion.present.Wishes, edges: Option<aion.present.Edges> = .None) -> Page<P> {
-    let Outside { dom, door, gpu, output, storage, vsync, pads, sound, step, range, limit } = outside
+fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outside, move early: Vec<Early>, quality: Quality, wishes: aion.present.Wishes, edges: Option<aion.present.Edges> = .None) -> Page<P> needs { aion.wasm.Browser } {
+    let vsync = outside.vsync(app)
+    let Outside { dom, door, gpu, output, storage, warning, pads, sound, step, range, limit } = outside
     let directory = aion.scene.Player.catalog(player)
     Page {
         player,
@@ -127,7 +129,7 @@ fn Page.new<P: aion.scene.Player>(move player: P, app: str, move outside: Outsid
         gpu,
         fault: aion.wasm.NOTHING,
         driver: aion.present.Driver.new(vsync),
-        warning: if storage.is_none() { UNREAD } else { "" },
+        warning,
         storage,
         controls: Controls.new(),
         pads,
@@ -203,25 +205,31 @@ fn Page.choose_scene<P: aion.scene.Player>(mut p: Page<P>) needs { aion.wasm.Bro
     p.directory = aion.scene.Player.catalog(p.player)
 }
 
-fn setting_key(app: str) -> str { "aionios.$app.vsync" }
-
-fn saved_vsync(app: str) -> (Option<aion.wasm.Ref>, aion.present.VSync) needs { aion.wasm.Browser } {
+fn Outside.saved(mut o: Outside, app: str, name: str) -> Option<str> needs { aion.wasm.Browser } {
+    let .Some(storage) = o.storage else { return .None }
+    let key = "aionios.$app.$name"
     try {
-        let storage = aion.wasm.GLOBAL.get(.localStorage)?
-        let saved = storage.call(.getItem, [text(setting_key(app))])?
-        let vsync = match if saved.is_none() { "off" } else { saved.text() } {
-            "off" => aion.present.VSync.Off
-            "on" => aion.present.VSync.On
-            _ => return (.None, .Off)
+        let saved = storage.call(.getItem, [text(key)])?
+        if saved.is_none() { return .None }
+        if saved.number(.length)? <= aion.present.SETTING_BYTES.to_f64() {
+            let word = saved.text()
+            if word.len() <= aion.present.SETTING_BYTES { return .Some(word) }
         }
-        (.Some(keep(storage)), vsync)
-    } catch { aion.wasm.Thrown { .. } => (.None, .Off) }
+        o.warning = "$key exceeds ${aion.present.SETTING_BYTES} bytes"
+        .None
+    } catch { aion.wasm.Thrown { .. } => {
+        o.warning = "The browser could not read $key"
+        .None
+    } }
 }
 
-fn Outside.saved(o: Outside, app: str, name: str) -> str needs { aion.wasm.Browser } {
-    let .Some(storage) = o.storage else { return "" }
-    let saved = storage.call(.getItem, [text("aionios.$app.$name")]) catch { aion.wasm.Thrown { .. } => return "" }
-    if saved.is_none() { "" } else { saved.text() }
+fn Outside.vsync(mut o: Outside, app: str) -> aion.present.VSync needs { aion.wasm.Browser } {
+    let .Some(word) = o.saved(app, "vsync") else { return .Off }
+    let .Some(value) = aion.present.VSync.from_word(word) else {
+        o.warning = "aionios.$app.vsync must contain on or off"
+        return .Off
+    }
+    value
 }
 
 fn Page.recall<P>(mut p: Page<P>, loud: str, keys: str) {
@@ -231,6 +239,7 @@ fn Page.recall<P>(mut p: Page<P>, loud: str, keys: str) {
 
 fn Page.keep<P>(mut p: Page<P>, name: str, word: str, unsaved: str) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
     let .Some(storage) = p.storage else { return }
+    if word.len() > aion.present.SETTING_BYTES { return p.warn("aionios.${p.app}.$name is too long to save")? }
     try {
         let _ = storage.call(.setItem, [text("aionios.${p.app}.$name"), text(word)])?
     } catch { aion.wasm.Thrown { .. } => p.warn(unsaved)? }
@@ -627,7 +636,7 @@ fn Page.toggle<P>(mut p: Page<P>) needs { aion.wasm.Browser } fails { aion.wasm.
     p.driver.set_vsync(p.driver.status().requested.toggled())
     if p.storage is .Some(storage) {
         p.warning = try {
-            let _ = storage.call(.setItem, [text(setting_key(p.app)), text(p.vsync_word())])?
+            let _ = storage.call(.setItem, [text("aionios.${p.app}.vsync"), text(p.vsync_word())])?
             ""
         } catch { aion.wasm.Thrown { .. } => UNSAVED }
     }
