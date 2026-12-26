@@ -4,7 +4,7 @@
 
 ## License
 
-The database is Copyright 2018, University of York, and licensed `SPDX-License-Identifier: Apache-2.0`. `ears.blood` is derived from it and carries the same licence. A copy of the licence goes to whoever receives the database or something made from it. [LICENSE.txt](LICENSE.txt) is that copy, below the credit to the university and a line on what was changed. The packager puts it as `SADIE-II-LICENSE.txt` into every game that says `.at`: into `Contents/Resources` of the app, beside the player on Linux and beside the page.
+The database is Copyright 2018, University of York, and licensed `SPDX-License-Identifier: Apache-2.0`. `ears.blood` is derived from it and carries the same licence. A copy of the licence goes to whoever receives the database or something made from it. [LICENSE.txt](LICENSE.txt) is that copy, below the credit to the university and a line on what was changed. The packager puts it in `LICENSES.txt` into every game that says `.at`: into `Contents/Resources` of the app, beside the player on Linux and beside the page.
 
 ## What was changed
 

@@ -1,10 +1,16 @@
 # Aionios Engine
 
-A game engine written in [Blood](https://github.com/anomalyco/blood). A game is one library: a state that moves in fixed ticks, and a view that draws it. The same source becomes an app for macOS with Metal, a program for Linux with Vulkan and Wayland, and a website with WebGPU. Every run can be recorded, played again to the last bit and rendered as an HDR movie.
+A game engine in [Blood](https://github.com/anomalyco/blood). The same game runs on macOS with Metal, Linux with Vulkan and Wayland, and the web with WebGPU. Record a run, replay it exactly or render it as an HDR movie.
+
+## License
+
+Sell your game and keep its source private. The [engine](pkg/core/LICENSE.txt) uses [MPL 2.0](LICENSE). [Starters and generated code](pkg/0BSD.txt) use 0BSD. The name and logo are separate.
+
+Each build includes licenses and source directions. If you ship a changed engine, give players access to that exact engine source under MPL 2.0. Set `creditEngine` to `false` in `modules.game` to omit the optional credit.
 
 ## Start
 
-You need Git and Blood 0.0.23, the version that [workspace.blood](workspace.blood) names.
+Install Git and Blood 0.0.23.
 
 - **Linux** needs a Vulkan 1.4 driver and a Wayland desktop. On Debian and Ubuntu: `sudo apt-get install clang lld libvulkan-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers xz-utils`
 - **macOS** needs version 27, an Apple chip and Xcode 26.4 or later, or its command line tools.
@@ -16,7 +22,7 @@ blood pkg fetch
 blood run aion.install.main
 ```
 
-This puts `aionios` into `~/.local/bin`. Now make a game and play it:
+With `~/.local/bin` on your PATH:
 
 ```sh
 aionios new my-game
@@ -30,7 +36,7 @@ This is a ground, a block and a key, in [one file](pkg/world-empty/game.blood).
 
 ## Learn from the samples
 
-A word after the name begins with more, as in `aionios new my-game marble`.
+Try `aionios new my-game marble`.
 
 | Word | Shows |
 | --- | --- |
@@ -38,11 +44,11 @@ A word after the name begins with more, as in `aionios new my-game marble`.
 | [sample](pkg/game-sample/sample.blood) | Two plain scenes with sprites and models |
 | [swarm](pkg/swarm/sample.blood) | A flock that the graphics chip moves |
 
-A game can name every package in `pkg`, and a build holds only those it names. Begin with [aion.player](pkg/player), [aion.world](pkg/world), [aion.ui](pkg/ui) and [aion.audio](pkg/audio).
+Start with [aion.player](pkg/player), [aion.world](pkg/world), [aion.ui](pkg/ui) and [aion.audio](pkg/audio).
 
-To move a game to another revision of the engine, write it in the game's `package.blood` and run `blood pkg lock`.
+To update the engine, change its revision in `package.blood` and run `blood pkg lock`.
 
-Two short pages hold what no name and no error can tell you: [worlds](docs/World.md) and [shaders](docs/Shaders.md).
+Read about [worlds](docs/World.md) and [shaders](docs/Shaders.md).
 
 ## Work on the engine
 
