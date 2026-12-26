@@ -1,0 +1,349 @@
+namespace aion.web
+
+priv const ATTIC: u32 = 1u32 << 31
+priv const STEPS: u32 = 27
+priv const LAST_OWN: u32 = (1u32 << STEPS) - 1
+priv const STORE: str = "aion"
+priv const AWAY: u64 = 2
+priv const LOAD: u64 = 2 << 20
+priv const NO_ROOM: str = "The browser keeps no files for this page. Pictures stay whole and take more memory."
+
+@derive(Copy, std.EnumTag, std.Variants)
+enum Stage { Opened, Found, Held, Stored, Again, Kept, Refused, Brought, Dropped }
+
+struct Shelf { file: u32, name: str, answer: aion.wasm.Ref, cabinet: aion.wasm.Ref, blob: aion.wasm.Ref, is_begun: bool }
+
+@derive(Copy)
+struct Batch { part: u64, level: u32, first: u32, count: u32 }
+
+struct Trip { number: u32, canvas: Canvas, plan: Vec<Batch>, loads: aion.wasm.Ref, at: u64 }
+
+struct Attic { hold: Hold, shelves: Vec<Shelf>, near: aion.scene.texture.Near, trips: Vec<Trip>, count: u32, drafts: Vec<Canvas>, is_refused: bool, note: Option<str> }
+
+fn Stage.detail(s: Stage, own: u32) -> u32 { ATTIC | s.tag().to_u32() << STEPS | own }
+
+fn await_step(promise: aion.wasm.Ref, step: Stage, refused: Stage, own: u32) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    act(promise, .then, [.Of(listen(.Poured, step.detail(own))), .Of(listen(.Poured, refused.detail(own)))])?
+}
+
+fn heading(answer: aion.wasm.Ref, name: str) -> str needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let word = send(member(answer, "headers")?, "get", [text(name)])?
+    if word.is_none() { "" } else { word.text() }
+}
+
+fn is_same(answer: aion.wasm.Ref, stored: aion.wasm.Ref) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if stored.is_none() { return false }
+    let (tag, date) = (heading(answer, "etag")?, heading(answer, "last-modified")?)
+    if tag == "" && date == "" { return false }
+    tag == heading(stored, "etag")? && date == heading(stored, "last-modified")? && heading(answer, "content-length")? == heading(stored, "content-length")?
+}
+
+fn Canvas.lines(c: Canvas, level: u32) -> (u64, u32) {
+    let (wide, tall) = side(c.pane.size, level)
+    if c.pane.packed { (((wide + SIDE - 1) / SIDE * BLOCK).to_u64(), (tall + SIDE - 1) / SIDE) } else { (wide.to_u64() * 4, tall) }
+}
+
+fn Canvas.plan(c: Canvas) -> Vec<Batch> {
+    let room = if c.pane.packed && !c.is_packed { LOAD / 4 } else { LOAD }
+    let all: Vec<Batch> = []
+    for part in 0..c.pane.parts() {
+        let (from, end) = c.pane.part(part)
+        if from < c.first { continue }
+        for level in from..end {
+            let (line, lines) = c.lines(level)
+            let most = std.num.max(room / line, 1).to_u32()
+            let first: u32 = 0
+            while first < lines {
+                all.push(Batch { part, level, first, count: std.num.min(most, lines - first) })
+                first += most
+            }
+        }
+    }
+    all
+}
+
+fn Canvas.shown(c: Canvas, load: Batch) -> (u32, (u32, u32), u32) {
+    let (wide, tall) = side(c.pane.size, load.level)
+    let (line, _) = c.lines(load.level)
+    if !c.pane.packed { return (load.first, (wide, load.count), line.to_u32()) }
+    let top = load.first * SIDE
+    if c.is_packed { return (top, (line.to_u32() / BLOCK * SIDE, load.count * SIDE), line.to_u32()) }
+    (top, (wide, std.num.min(load.count * SIDE, tall - top)), wide * 4)
+}
+
+fn Attic.begin(mut a: Attic, file: u32, name: str, answer: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    a.hold.cargos.push(Cargo.new(file, name))
+    a.shelves.push(Shelf { file, name: name.clone(), answer: keep(answer), cabinet: aion.wasm.NOTHING, blob: aion.wasm.NOTHING, is_begun: false })
+    let caches = member(aion.wasm.GLOBAL, "caches")?
+    if caches.is_none() { return a.stream(a.shelves.len() - 1)? }
+    await_step(send(caches, "open", [text(STORE)])?, .Opened, .Refused, file)?
+}
+
+fn Attic.stream(mut a: Attic, i: u64) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    a.refuse(NO_ROOM)
+    a.shelves[i].is_begun = true
+    a.hold.cargos[i].begin(a.shelves[i].answer)?
+}
+
+fn Attic.refuse(mut a: Attic, note: str) {
+    if a.is_refused { return }
+    a.is_refused = true
+    a.note = .Some(note.clone())
+}
+
+fn Attic.hear(mut a: Attic, detail: u32, value: aion.wasm.Ref) -> Heard needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if detail & ATTIC == 0 { return a.hold.hear(detail, value)? }
+    let own = detail & LAST_OWN
+    let .Some(step) = Stage.at(((detail & ~ATTIC) >> STEPS).to_u64()) else { return .Nothing }
+    match step {
+        .Brought => {
+            if a.trips.find_index({ trip => trip.number == own }) is .Some(at) { a.trips[at].loads = keep(value) }
+            return .More
+        }
+        .Dropped => {
+            if a.trips.any({ trip => trip.number == own }) { a.refuse("$NO_ROOM ${aion.wasm.Thrown { error: value }.reason()}") }
+            return .More
+        }
+        _ => {}
+    }
+    let .Some(i) = a.shelves.find_index({ shelf => shelf.file == own }) else { return .Nothing }
+    a.store(i, step, value)?
+    .More
+}
+
+fn Attic.store(mut a: Attic, i: u64, step: Stage, value: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let shelf: view Shelf = a.shelves[i]
+    let (file, name, answer, cabinet) = (shelf.file, "./${shelf.name}", shelf.answer, shelf.cabinet)
+    match step {
+        .Opened => {
+            a.shelves[i].cabinet = keep(value)
+            await_step(send(value, "match", [text(name)])?, .Found, .Refused, file)?
+        }
+        .Found => {
+            if is_same(answer, value)? {
+                let _ = send(answer.get(.body)?, "cancel", [])?
+                return await_step(send(value, "blob", [])?, .Held, .Refused, file)?
+            }
+            await_step(send(cabinet, "put", [text(name), .Of(send(answer, "clone", [])?)])?, .Stored, .Refused, file)?
+            a.shelves[i].is_begun = true
+            a.hold.cargos[i].begin(answer)?
+        }
+        .Held => {
+            a.shelves[i].blob = keep(value)
+            a.shelves[i].is_begun = true
+            a.hold.cargos[i].read(send(value, "stream", [])?)?
+        }
+        .Stored => await_step(send(cabinet, "match", [text(name)])?, .Again, .Refused, file)?
+        .Again => if value.is_none() { a.refuse(NO_ROOM) } else { await_step(send(value, "blob", [])?, .Kept, .Refused, file)? }
+        .Kept => a.shelves[i].blob = keep(value)
+        _ => {
+            a.refuse("$NO_ROOM ${aion.wasm.Thrown { error: value }.reason()}")
+            if std.mem.replace(mut a.shelves[i].is_begun, true) { return }
+            a.hold.cargos[i].fetch()?
+        }
+    }
+}
+
+fn Attic.hang(mut a: Attic, mut r: Renderer, assets: aion.scene.Assets) needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+    for trip in a.trips { if !trip.loads.is_none() { aion.wasm.Browser.free(trip.loads) } }
+    a.trips.clear()
+    a.drafts.clear()
+    a.near = if a.is_refused { aion.scene.texture.Near.default() } else { aion.scene.texture.Near.of(assets) }
+    a.hold.hang(mut r, [aion.scene.texture.begins(assets.textures[i], a.is_refused, false) for i in 0..assets.textures.len()], assets.meshes)?
+    for i in 0..a.hold.cargos.len() {
+        if !a.hold.cargos[i].sorts()? { continue }
+        if a.shelves[i].blob.is_none() { a.hold.cargos[i].fetch()? } else {
+            a.hold.cargos[i].start()?
+            a.hold.cargos[i].read(send(a.shelves[i].blob, "stream", [])?)?
+        }
+    }
+}
+
+fn Attic.follow(mut a: Attic, mut r: Renderer, asked: [u8]) -> Option<str> needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    if a.near.is_empty() { return a.note.take() }
+    if a.is_refused {
+        a.stay_whole(mut r)?
+        return a.note.take()
+    }
+    if asked.is_empty() || a.hold.cargos.any({ cargo => !cargo.wants.is_empty() }) || a.shelves.any({ shelf => shelf.blob.is_none() }) { return .None }
+    a.near.follow(asked, false)
+    while a.trips.len() < AWAY {
+        let .Some(errand) = a.near.next() else { return .None }
+        a.set_out(mut r, errand)?
+    }
+    .None
+}
+
+fn Attic.set_out(mut a: Attic, mut r: Renderer, errand: aion.scene.texture.Errand) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let shelf: view Shelf = a.shelves[a.hold.find(errand.place)?]
+    let canvas = r.draft(errand.at, errand.pane)?
+    let pane = canvas.pane
+    let head: Vec<u32> = [pane.size.0, pane.size.1, if pane.packed { 1 } else { 0 }, if pane.pairs { 1 } else { 0 }, canvas.first, if canvas.is_packed { 1 } else { 0 }]
+    let slices: Vec<aion.wasm.Arg> = []
+    for part in 0..errand.parts.len() {
+        if pane.part(part).0 < canvas.first { continue }
+        let store: view aion.scene.Store = errand.parts[part]
+        head.push(store.size.to_u32())
+        head.push(store.ends.len().to_u32())
+        for end in store.ends { head.push(end) }
+        slices.push(.Of(shelf.blob.call(.slice, [.Num(store.at.to_f64()), .Num((store.at + store.held()).to_f64())])?))
+    }
+    let parts: Vec<aion.wasm.Arg> = [.Of(aion.wasm.Browser.copy(.Words(head))?)]
+    parts.append_move(slices)
+    let order = aion.wasm.create(.Blob, [listed_of(parts)?])?
+    a.count = (a.count + 1) & LAST_OWN
+    let aside = aion.wasm.ASIDE
+    await_step(aside.call(.run, [.Word(.twin), .Of(aside.get(.module)?), .Num(Topic.Poured.tag().to_f64()), .Of(order)])?, .Brought, .Dropped, a.count)?
+    a.trips.push(Trip { number: a.count, canvas, plan: canvas.plan(), loads: aion.wasm.NOTHING, at: 0 })
+}
+
+fn Attic.stay_whole(mut a: Attic, mut r: Renderer) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    for trip in a.trips {
+        if !trip.loads.is_none() { aion.wasm.Browser.free(trip.loads) }
+        r.desk.stock.drop(trip.canvas.image)?
+        a.near.lose(trip.canvas.texture)
+    }
+    a.trips.clear()
+    let near = std.mem.take(mut a.near)
+    near.follow([], true)
+    while near.next() is .Some(errand) {
+        let (own, canvas) = (a.hold.find(errand.place)?, r.draft(errand.at, errand.pane)?)
+        for part in 0..errand.parts.len() { if canvas.fill(part) is .Some(fill) { a.hold.cargos[own].wants.push(Want { store: errand.parts[part].clone(), piece: 0, fills: [fill], rows: [] }) } }
+        a.drafts.push(canvas)
+    }
+    for cargo in mut a.hold.cargos { cargo.line_up()? }
+}
+
+fn Attic.fill(mut a: Attic, mut r: Renderer, open: bool, helper: aion.wasm.Ref) -> Filled needs { aion.wasm.Browser, Ears } fails { aion.wasm.Thrown } {
+    let filled = a.hold.fill(mut r, open, helper)?
+    if !a.drafts.is_empty() {
+        let drafts = std.mem.take(mut a.drafts)
+        for draft in drafts {
+            if a.hold.cargos.any({ cargo => cargo.wants.any({ want => want.fills.any({ fill => fill.canvas.image == draft.image }) }) }) { a.drafts.push(draft) } else { r.swap(draft)? }
+        }
+    }
+    if !(filled is .Nothing) { return filled }
+    let .Some(at) = a.trips.find_index({ trip => !trip.loads.is_none() }) else { return .Nothing }
+    if a.trips[at].pour(r.desk.gpu)? {
+        let trip = a.trips.remove(at) catch { std.NotFound => assert false }
+        aion.wasm.Browser.free(trip.loads)
+        r.swap(trip.canvas)?
+    }
+    .Bytes
+}
+
+fn Trip.pour(mut t: Trip, gpu: Gpu) -> bool needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let left = LOAD
+    while left > 0 && t.at < t.plan.len() {
+        let load = t.plan[t.at]
+        let (top, size, line) = t.canvas.shown(load)
+        let into = aion.wasm.record([(.texture, .Of(t.canvas.image)), (.mipLevel, .Num((load.level - t.canvas.first).to_f64())), (.origin, listed_of([.Num(0.0), .Num(top.to_f64())])?)])?
+        let rows = aion.wasm.record([])?
+        rows.assign(text("bytesPerRow"), .Num(line.to_f64()))?
+        let _ = send(gpu.queue, "writeTexture", [.Of(into), .Of(t.loads.at(t.at)?), .Of(rows), listed_of([.Num(size.0.to_f64()), .Num(size.1.to_f64())])?])?
+        left -= std.num.min(left, line.to_u64() * load.count.to_u64())
+        t.at += 1
+    }
+    t.at == t.plan.len()
+}
+
+fn Renderer.swap(mut r: Renderer, c: Canvas) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let old = std.mem.replace(mut r.desk.props.textures[c.texture], c.image)
+    let count = c.pane.levels() - c.first
+    r.desk.props.views[c.texture + 1] = r.desk.stock.renew(r.desk.props.views[c.texture + 1], levels_of(c.image, 0, count)?)
+    if r.laid[c.texture].kind.colors {
+        let light = if c.is_packed { aion.wasm.Browser.text(PACKED_LIGHT) } else { r.desk.gpu.lit }
+        r.desk.props.lights[c.texture + 1] = r.desk.stock.renew(r.desk.props.lights[c.texture + 1], levels_of(c.image, 0, count, light)?)
+    }
+    r.desk.rehang()
+    r.desk.stock.drop(old)?
+}
+
+fn Stock.renew(mut s: Stock, old: aion.wasm.Ref, fresh: aion.wasm.Ref) -> aion.wasm.Ref needs { aion.wasm.Browser } {
+    let count = s.held.len()
+    s.held.retain { each => each != old }
+    if s.held.len() < count { aion.wasm.Browser.free(old) }
+    s.hold(fresh)
+}
+
+fn entry(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at * 4) }
+
+fn unpack(order: aion.wasm.Ref) needs { aion.wasm.Browser } fails { aion.wasm.Thrown } {
+    let (bytes, made) = (order.get(.given)?.bytes(), order.get(.made)?)
+    let pane = aion.scene.Pane { size: (entry(bytes, 0), entry(bytes, 1)), packed: entry(bytes, 2) == 1, pairs: entry(bytes, 3) == 1 }
+    let canvas = Canvas { texture: 0, image: aion.wasm.NOTHING, pane, first: entry(bytes, 4), is_packed: entry(bytes, 5) == 1 }
+    let stores: Vec<aion.scene.Store> = []
+    let at: u64 = 6
+    for part in 0..pane.parts() {
+        if pane.part(part).0 < canvas.first { continue }
+        let count = entry(bytes, at + 1).to_u64()
+        stores.push(aion.scene.Store { at: 0, size: entry(bytes, at).to_u64(), ends: [entry(bytes, at + 2 + i) for i in 0..count] })
+        at += 2 + count
+    }
+    at *= 4
+    let desk = aion.pack.Desk.new()
+    let plan = canvas.plan()
+    let next: u64 = 0
+    for store in stores {
+        let raw: Vec<u8> = Vec.with_capacity(store.size)
+        for piece in 0..store.ends.len() {
+            let (from, to) = store.piece(piece)
+            raw.push_bytes(desk.open(bytes[at + from..at + to], store.room(piece)) catch { aion.scene.Error { reason } => fail aion.wasm.thrown(reason) })
+        }
+        at += store.held()
+        let used: u64 = 0
+        while used < raw.len() {
+            let load = plan[next]
+            let lines = raw[used..used + canvas.lines(load.level).0 * load.count.to_u64()]
+            let blob = if pane.packed && !canvas.is_packed {
+                aion.wasm.Browser.blob(aion.scene.texture.unpacked(lines, canvas.shown(load).1, pane.pairs), "")?
+            } else { aion.wasm.Browser.blob(lines, "")? }
+            act(made, .push, [.Of(blob)])?
+            used += lines.len
+            next += 1
+        }
+    }
+}
+
+fn storing<T>(packs: u64, work: (mut Attic) -> Result<T, aion.wasm.Thrown>) -> T fails { aion.wasm.Thrown } {
+    let attic = std.hot.box_take<Attic>(packs)
+    let made = work(mut attic)
+    std.hot.box_put(packs, move attic)
+    made?
+}
+
+pub layer Packs.Stored: Packs needs { aion.wasm.Browser, Ears, Skies } {
+    fn offered(from: aion.wasm.Ref) -> bool fails { aion.wasm.Thrown } { offers(from, PACKING)? }
+    fn holds(file: str) -> bool { is_pack(file) }
+    fn keeps(texture: aion.scene.Texture) -> bool { texture is .Stored(_) || Skies.keeps(texture) }
+    fn open() -> u64 fails { aion.wasm.Thrown } {
+        let attic = Attic { hold: Hold.new(), shelves: [], near: aion.scene.texture.Near.default(), trips: [], count: 0, drafts: [], is_refused: false, note: .None }
+        match move std.hot.try_box_new(attic) { .Ok(packs) => packs, .Err(_) => fail aion.wasm.thrown(NO_SPACE) }
+    }
+    fn begin(packs: u64, file: u32, name: str, answer: aion.wasm.Ref) fails { aion.wasm.Thrown } { storing(packs) { mut attic => try attic.begin(file, name, answer) }? }
+    fn hear(packs: u64, detail: u32, value: aion.wasm.Ref) -> Heard fails { aion.wasm.Thrown } {
+        if packs == 0 {
+            unpack(value)?
+            return .Nothing
+        }
+        storing(packs) { mut attic => try attic.hear(detail, value) }?
+    }
+    fn hang(packs: u64, mut renderer: Renderer, assets: aion.scene.Assets) fails { aion.wasm.Thrown } {
+        Skies.hang(mut renderer, assets)?
+        storing(packs) { mut attic => try attic.hang(mut renderer, assets) }?
+    }
+    fn enclose(packs: u64, mut pieces: aion.scene.Pieces) {
+        let attic = std.hot.box_take<Attic>(packs)
+        attic.hold.enclose(mut pieces)
+        std.hot.box_put(packs, move attic)
+    }
+    fn follow(packs: u64, mut renderer: Renderer, asked: [u8]) -> Option<str> fails { aion.wasm.Thrown } { storing(packs) { mut attic => try attic.follow(mut renderer, asked) }? }
+    fn fill(packs: u64, mut renderer: Renderer, open: bool, helper: aion.wasm.Ref) -> Filled fails { aion.wasm.Thrown } { storing(packs) { mut attic => try attic.fill(mut renderer, open, helper) }? }
+    fn lost(packs: u64, detail: u32, error: aion.wasm.Ref) -> Option<str> {
+        let attic = std.hot.box_take<Attic>(packs)
+        let note = attic.hold.lost(detail, error)
+        std.hot.box_put(packs, move attic)
+        note
+    }
+    fn packing(gpu: Gpu) -> aion.present.Answer { gpu.packing() }
+}
