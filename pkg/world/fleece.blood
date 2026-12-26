@@ -1,0 +1,301 @@
+namespace aion.world
+
+priv const IN_TUFT: u64 = 16
+priv const IN_BUNCH: u64 = 64
+priv const MOST_KNOTS: u32 = 255
+priv const PLACE_STEPS: f32 = 8191.0
+priv const WIDE_STEPS: f32 = 31.0
+priv const ALONG_STEPS: f32 = 15.0
+priv const THICK_STEPS: f32 = 65535.0
+priv const SORTED: f32 = 1023.0
+priv const UV_STEPS: f32 = 4096.0
+
+pub struct Hair {
+    pub knots: Vec<Knot> = []
+    pub strands: Vec<Strand> = []
+    pub influences: Vec<aion.scene.Influence> = []
+}
+
+@derive(Copy)
+pub struct Knot { pub at: [f32; 3], pub wide: f32 }
+
+@derive(Copy)
+pub struct Strand {
+    pub knots: u32
+    pub uv: [f32; 2]
+    pub normal: [f32; 3]
+    pub kind: u8 = 0
+    pub variety: u8 = 128
+}
+
+@derive(Copy)
+struct Tress { form: u32, first: u32, tufts: u32, whole: Bunch, half: [f32; 3], bunches: aion.scene.Span, full: bool, unrooted: Option<u32> }
+
+struct Fleece {
+    points: u64 = 0
+    knots: Vec<[u8; 4]> = []
+    hairs: Vec<[u8; 4]> = []
+    roots: Vec<[u8; 4]> = []
+    tufts: Vec<[f32; 4]> = []
+    bunches: Vec<Bunch> = []
+    tresses: Vec<Tress> = []
+}
+
+@derive(Copy)
+struct Lock { order: u64, strand: u32, first: u32 }
+
+fn Hair.is_whole(h: Hair) -> bool {
+    let knots: u64 = 0
+    for strand in h.strands {
+        if strand.knots < 2 || strand.knots > MOST_KNOTS { return false }
+        knots += strand.knots.to_u64()
+    }
+    for knot in h.knots { if !(knot.wide >= 0.0) { return false } }
+    knots == h.knots.len() && (h.influences.is_empty() || h.influences.len() == h.strands.len())
+}
+
+fn widest(knots: [Knot]) -> f32 {
+    let wide: f32 = 0.0
+    for knot in knots { wide = wide.max(knot.wide) }
+    wide
+}
+
+fn bytes_of(word: u32) -> [u8; 4] { [(word & 255).to_u8(), (word >> 8 & 255).to_u8(), (word >> 16 & 255).to_u8(), (word >> 24).to_u8()] }
+
+fn spread_out(place: f32) -> u64 {
+    let x = place.clamp(0.0, SORTED).to_u64()
+    x = (x | x << 16) & 0x30000ff
+    x = (x | x << 8) & 0x300f00f
+    x = (x | x << 4) & 0x30c30c3
+    (x | x << 2) & 0x9249249
+}
+
+fn strayed(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (way, off) = (sum(b, a, -1.0), sum(p, a, -1.0))
+    let long = dot(way, way)
+    let left = sum(off, way, if long > 0.0 { -(dot(off, way) / long).clamp(0.0, 1.0) } else { 0.0 })
+    dot(left, left)
+}
+
+fn bowed(knots: [Knot]) -> f32 {
+    let worst: f32 = 0.0
+    for k in 2..knots.len { worst = worst.max(strayed(knots[k - 1].at, knots[k - 2].at, knots[k].at)) }
+    0.25 * worst.sqrt()
+}
+
+fn span_of(bend: u32, level: u32) -> f32 { aion.libm.exp2f((level.to_f32() * 0.5 - bend.to_f32() / (2.0 * aion.world.fleece.STEPS)).clamp(0.0, 7.0)) }
+
+fn coded(error: f32) -> u32 { ((aion.libm.log2(error.max(0.00000006).to_f64()).to_f32() + aion.world.fleece.FINEST) * aion.world.fleece.STEPS).ceil().clamp(0.0, 255.0).to_u32() }
+
+fn Fleece.lay(mut f: Fleece, knots: [Knot], middle: [f32; 3], scale: f32) {
+    let (whole, gone, wide): (f32, f32, f32) = (0.0, 0.0, widest(knots).max(std.f32.MIN_POSITIVE))
+    for k in 1..knots.len { whole += apart(knots[k - 1], knots[k]) }
+    for k in 0..knots.len {
+        if k > 0 { gone += apart(knots[k - 1], knots[k]) }
+        let place: [u32; 3] = [0; 3]
+        for i in 0u64..3 { place[i] = ((knots[k].at[i] - middle[i]) / scale + 0.5 * PLACE_STEPS).round().clamp(0.0, PLACE_STEPS).to_u32() }
+        f.pack([place[0] | place[1] << 13 | (place[2] & 63) << 26, place[2] >> 6 | stepped(knots[k].wide / wide, WIDE_STEPS) << 7 | stepped(gone / whole.max(std.f32.MIN_POSITIVE), ALONG_STEPS) << 12])
+    }
+}
+
+fn apart(a: Knot, b: Knot) -> f32 {
+    let off = sum(b.at, a.at, -1.0)
+    dot(off, off).sqrt()
+}
+
+fn stepped(share: f32, steps: f32) -> u32 { (share.clamp(0.0, 1.0) * steps).round().to_u32() }
+
+fn Fleece.pack(mut f: Fleece, point: [u32; 2]) {
+    let (one, two) = (bytes_of(point[0]), bytes_of(point[1]))
+    if f.points % 2 == 0 {
+        f.knots.push(one)
+        f.knots.push([two[0], two[1], 0, 0])
+    } else {
+        let last = f.knots.len() - 1
+        f.knots[last][2] = one[0]
+        f.knots[last][3] = one[1]
+        f.knots.push([one[2], one[3], two[0], two[1]])
+    }
+    f.points += 1
+}
+
+fn Fleece.wide_share(f: Fleece, point: u64) -> f32 {
+    let half = point * 3 + 2
+    let word = f.knots[half / 2]
+    let bits = if half % 2 == 0 { word[0].to_u32() | word[1].to_u32() << 8 } else { word[2].to_u32() | word[3].to_u32() << 8 }
+    (bits >> 7 & 31).to_f32() / WIDE_STEPS
+}
+
+fn boxed(low: [f32; 3], high: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let (middle, half): ([f32; 3], [f32; 3]) = ([0.0; 3], [0.0; 3])
+    for i in 0u64..3 {
+        middle[i] = 0.5 * (low[i] + high[i])
+        half[i] = 0.5 * (high[i] - low[i])
+    }
+    (middle, half)
+}
+
+fn enclosed(knots: [Knot], mut low: [f32; 3], mut high: [f32; 3]) {
+    for knot in knots {
+        for i in 0u64..3 {
+            low[i] = low[i].min(knot.at[i])
+            high[i] = high[i].max(knot.at[i])
+        }
+    }
+}
+
+fn Hair.locks(h: Hair, low: [f32; 3], high: [f32; 3]) -> Vec<Lock> {
+    let long = (high[0] - low[0]).max(high[1] - low[1]).max(high[2] - low[2]).max(std.f32.MIN_POSITIVE)
+    let (locks, first): (Vec<Lock>, u32) = (Vec.with_capacity(h.strands.len()), 0)
+    for i in 0..h.strands.len() {
+        let count = h.strands[i].knots
+        let own = h.knots[first.to_u64()..(first + count).to_u64()]
+        let late = own[(count * 2 / 3).to_u64()]
+        let order = h.strands[i].kind.to_u64() << 36
+        for k in 0u64..3 { order |= spread_out((late.at[k] - low[k]) / long * SORTED) << k }
+        locks.push(Lock { order, strand: i.to_u32(), first })
+        first += count
+    }
+    locks.sort_by { a, b => a.order.cmp(b.order) }
+    locks
+}
+
+fn Fleece.is_strung(f: Fleece, bends: bool) -> bool { f.tresses.any({ tress => tress.unrooted.is_some() == bends }) }
+
+fn Fleece.covers(f: Fleece, form: u64) -> bool { f.tresses.any({ tress => tress.form.to_u64() == form }) }
+
+fn Fleece.take(mut f: Fleece, hair: Hair, form: u32, full: bool) -> Tress requires hair.is_whole() && !hair.strands.is_empty() {
+    let (low, high) = ([std.f32.INFINITY; 3], [-std.f32.INFINITY; 3])
+    enclosed(hair.knots, mut low, mut high)
+    let locks = hair.locks(low, high)
+    let first = (f.tufts.len() / aion.world.fleece.TUFT.to_u64()).to_u32()
+    let unrooted: Option<u32> = if hair.influences.is_empty() { .None } else { .Some((first.to_u64() * IN_TUFT - f.roots.len() / 2).to_u32()) }
+    let (at, seed) = (0u64, 1u32)
+    while at < locks.len() {
+        let end = std.num.min(at + IN_TUFT, locks.len())
+        for i in at..end {
+            let other = i + (roll(mut seed) * (end - i).to_f32()).to_u64()
+            let own = locks[i]
+            locks[i] = locks[other]
+            locks[other] = own
+        }
+        f.bind(hair, locks[at..end])
+        at = end
+    }
+    let (middle, half) = boxed(low, high)
+    let (tufts, start) = ((f.tufts.len() / aion.world.fleece.TUFT.to_u64()).to_u32() - first, f.bunches.len())
+    let whole = Bunch { ball: row(middle, dot(half, half).sqrt()), widest: 0.0, joint: 0, pieces: [0.0; 33], thin: [0.0; 33] }
+    let next = first.to_u64()
+    while next < (first + tufts).to_u64() {
+        let end = std.num.min(next + IN_BUNCH, (first + tufts).to_u64())
+        let own = f.bunch(next, end, full)
+        if unrooted is .Some(shift) { own.joint = f.leader(next * IN_TUFT - shift.to_u64()) }
+        for k in 0..LEVELS_OF_HAIR {
+            whole.pieces[k] += own.pieces[k]
+            whole.thin[k] += own.thin[k]
+        }
+        whole.widest = whole.widest.max(own.widest)
+        f.bunches.push(own)
+        next = end
+    }
+    Tress { form, first, tufts, whole, half, bunches: aion.scene.Span { start, count: f.bunches.len() - start }, full, unrooted }
+}
+
+fn Fleece.bind(mut f: Fleece, hair: Hair, locks: [Lock]) {
+    let (low, high) = ([std.f32.INFINITY; 3], [-std.f32.INFINITY; 3])
+    let most: f32 = 0.0
+    for lock in locks {
+        let strand = hair.strands[lock.strand.to_u64()]
+        let own = hair.knots[lock.first.to_u64()..(lock.first + strand.knots).to_u64()]
+        enclosed(own, mut low, mut high)
+        most = most.max(widest(own))
+    }
+    let (middle, half) = boxed(low, high)
+    let scale = 2.0 * half[0].max(half[1]).max(half[2]).max(std.f32.MIN_POSITIVE) / PLACE_STEPS
+    f.tufts.push(row(middle, scale))
+    f.tufts.push([dot(half, half).sqrt(), std.f32.from_bits(f.points.to_u32()), most, std.f32.from_bits(locks.len.to_u32())])
+    let offset: u32 = 0
+    for slot in 0..IN_TUFT {
+        if !hair.influences.is_empty() { f.root(if slot < locks.len { hair.influences[locks[slot].strand.to_u64()] } else { aion.scene.Influence { joints: [0; 4], weights: [0.0; 4] } }) }
+        if slot >= locks.len {
+            for _ in 0u32..aion.world.fleece.HAIR { f.hairs.push([0; 4]) }
+            continue
+        }
+        let lock = locks[slot]
+        let strand = hair.strands[lock.strand.to_u64()]
+        let fold = pinned(strand.normal)
+        let own = hair.knots[lock.first.to_u64()..(lock.first + strand.knots).to_u64()]
+        let thick = ((widest(own) / aion.world.fleece.WIDEST).sqrt().min(1.0) * THICK_STEPS).round().to_u32()
+        f.hairs.push(bytes_of(offset | strand.knots << 12 | (if strand.kind.to_u32() < aion.world.light.KINDS { strand.kind.to_u32() } else { 0 }) << 20 | strand.variety.to_u32() << 24))
+        f.hairs.push(bytes_of(fold[0].to_u32() | fold[1].to_u32() << 8 | thick << 16))
+        f.hairs.push(bytes_of(wrapped(strand.uv[0]) | wrapped(strand.uv[1]) << 12 | coded(bowed(own)) << 24))
+        f.lay(own, middle, scale)
+        offset += strand.knots
+    }
+}
+
+fn Fleece.root(mut f: Fleece, own: aion.scene.Influence) {
+    let shares: [u8; 4] = [0; 4]
+    let (left, most) = (255u8, 0u64)
+    for k in 0u64..4 { if own.weights[k] > own.weights[most] { most = k } }
+    for k in 0u64..4 {
+        if k == most { continue }
+        shares[k] = std.num.min((own.weights[k].clamp(0.0, 1.0) * 255.0).round().to_u8(), left)
+        left -= shares[k]
+    }
+    shares[most] = left
+    f.roots.push(own.joints)
+    f.roots.push(shares)
+}
+
+fn Fleece.leader(f: Fleece, root: u64) -> u32 {
+    let (joints, shares, most) = (f.roots[root * 2], f.roots[root * 2 + 1], 0u64)
+    for k in 0u64..4 { if shares[k] > shares[most] { most = k } }
+    joints[most].to_u32()
+}
+
+fn wrapped(at: f32) -> u32 { ((at - at.floor()) * UV_STEPS).to_u32() & 4095 }
+
+fn Fleece.bunch(f: Fleece, first: u64, end: u64, full: bool) -> Bunch {
+    let (low, high) = ([std.f32.INFINITY; 3], [-std.f32.INFINITY; 3])
+    let bunch = Bunch { ball: [0.0; 4], widest: 0.0, joint: 0, pieces: [0.0; 33], thin: [0.0; 33] }
+    let each = aion.world.fleece.TUFT.to_u64()
+    for tuft in first..end {
+        let (box, more) = (f.tufts[tuft * each], f.tufts[tuft * each + 1])
+        for i in 0u64..3 {
+            low[i] = low[i].min(box[i] - more[0])
+            high[i] = high[i].max(box[i] + more[0])
+        }
+        bunch.widest = bunch.widest.max(more[2])
+        for hair in tuft * IN_TUFT..tuft * IN_TUFT + more[3].to_bits().to_u64() { f.count(hair, more[1].to_bits().to_u64(), full, mut bunch) }
+    }
+    let (middle, half) = boxed(low, high)
+    bunch.ball = row(middle, dot(half, half).sqrt())
+    bunch
+}
+
+fn Fleece.count(f: Fleece, hair: u64, first: u64, full: bool, mut bunch: Bunch) {
+    let each = aion.world.fleece.HAIR.to_u64()
+    let (word, thick, bend) = (f.hairs[hair * each], f.hairs[hair * each + 1], f.hairs[hair * each + 2][3].to_u32())
+    let last = (word[1].to_u32() >> 4 | (word[2].to_u32() & 15) << 4) - 1
+    let share = (thick[2].to_u32() | thick[3].to_u32() << 8).to_f32() / THICK_STEPS
+    let wide = share * share * aion.world.fleece.WIDEST
+    let start = first + (word[0].to_u32() | (word[1].to_u32() & 15) << 8).to_u64()
+    let (left, most): ([f32; 256], f32) = ([0.0; 256], 0.0)
+    for k in 0..last.to_u64() {
+        let at = last.to_u64() - 1 - k
+        most = most.max(f.wide_share(start + at) * wide)
+        left[at] = most
+    }
+    let span: f32 = 0.0
+    for level in 0..LEVELS_OF_HAIR {
+        if span < last.to_f32() { span = span_of(bend, level.to_u32()) }
+        let floor = if full { 0.0 } else { FINEST_WIDE / aion.world.fleece.SLACK * aion.libm.exp2f(level.to_f32() - aion.world.fleece.FINEST) }
+        for piece in 0u32..aion.world.fleece.MOST_PIECES {
+            let at = (piece.to_f32() * 2.0 * span).to_u64()
+            if at >= last.to_u64() { break }
+            bunch.pieces[level] += if left[at] < floor { left[at] / floor } else { 1.0 }
+            bunch.thin[level] += left[at]
+        }
+    }
+}
