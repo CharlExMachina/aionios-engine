@@ -4,16 +4,16 @@ pub const STATE: u64 = 20
 pub const GRAINS: u64 = 22
 pub const JOBS: u64 = 23
 pub const FRONTS: u64 = 24
-pub const LOOKS: u64 = 25
-pub const WAYS: u64 = 26
+pub const OWNERS: u64 = 25
 pub const RECORDS: u64 = 27
 pub const VIEW: u64 = 28
 pub const BLOCK: u32 = 256
 pub const LAST: u32 = 1 << 16
 pub const FIRST: u32 = 1 << 17
-priv const ROUND: f32 = 0.5641896
-priv const APART: f32 = 0.70710677
 priv const NEARLY: u32 = 8
+priv const WIDEST: f32 = 0.5357143
+priv const LOOSE: f32 = 3.0
+priv const EDGE_ON: f32 = 0.02
 
 @repr(C) @derive(Copy)
 pub struct View {
@@ -26,19 +26,20 @@ pub struct View {
 }
 
 @derive(Copy)
-struct Grain { at: simd<f32, 4>, way: simd<f32, 4>, front: simd<f32, 4>, cover: f32, rough: f32 }
+struct Grain { at: simd<f32, 4>, way: simd<f32, 4>, front: simd<f32, 4>, cover: f32, rough: f32, spread: f32, shape: u32 }
 
 @derive(Copy)
 struct Splat {
     middle: simd<f32, 4>
     way: simd<f32, 4>
     ahead: simd<f32, 4>
-    reach: f32
+    broad: simd<f32, 4>
+    box: simd<f32, 4>
+    step: simd<f32, 4>
     facing: f32
-    wide: f32
-    cell: f32
-    look: u32
-    turn: u32
+    loose: f32
+    shape: u32
+    seen: u32
 }
 
 fn sign(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
@@ -55,16 +56,21 @@ fn folded(way: simd<f32, 4>) -> simd<f32, 2> {
     shade.vec2(flat.lane(0) + sign(flat.lane(0)) * under, flat.lane(1) + sign(flat.lane(1)) * under)
 }
 
+fn place_of(g: simd<u32, 4>, view: View) -> simd<f32, 4> {
+    shade.xyz(view.low) + shade.vec3((g.lane(0) & 65535).to_f32(), (g.lane(0) >> 16).to_f32(), (g.lane(1) & 65535).to_f32()) * view.low.lane(3)
+}
+
 fn opened(g: simd<u32, 4>, view: View) -> Grain {
-    let at = shade.vec3((g.lane(0) & 65535).to_f32(), (g.lane(0) >> 16).to_f32(), (g.lane(1) & 65535).to_f32())
     let way = unfolded(((g.lane(1) >> 16 & 255).to_f32() - 128.0) / 127.0, ((g.lane(1) >> 24).to_f32() - 128.0) / 127.0)
     let root = shade.vec3((g.lane(2) >> 16 & 255).to_f32(), (g.lane(2) >> 24).to_f32(), (g.lane(3) & 255).to_f32()) / 255.0
     Grain {
-        at: shade.with_w(shade.xyz(view.low) + at * view.low.lane(3), 1.0)
-        way: shade.with_w(way * (1.0 - (g.lane(2) & 255).to_f32() / 255.0), 0.0)
+        at: shade.with_w(place_of(g, view), 1.0)
+        way: shade.with_w(way, 1.0 - (g.lane(2) & 15).to_f32() / 15.0)
         front: shade.with_w(root * root, 1.0)
-        cover: (g.lane(2) >> 8 & 255).to_f32() / 255.0
-        rough: (g.lane(3) >> 16 & 255).to_f32() / 255.0
+        cover: (g.lane(2) >> 8 & 255).to_f32() / 127.5
+        rough: (g.lane(3) >> 16 & 15).to_f32() / 15.0
+        spread: (g.lane(2) >> 4 & 15).to_f32() / 15.0 * WIDEST
+        shape: g.lane(3) >> 24
     }
 }
 
@@ -77,66 +83,95 @@ fn squared(word: u32) -> simd<f32, 4> {
     c * c
 }
 
-fn turned(way: simd<f32, 4>, rough: f32) -> u32 {
-    let flat = folded(way) * 0.5 + 0.5
-    let long = shade.dot(way, way).sqrt().min(1.0)
-    (flat.lane(0) * 1023.0 + 0.5).to_u32() | (flat.lane(1) * 1023.0 + 0.5).to_u32() << 10 | (long * 63.0 + 0.5).to_u32() << 20 | (rough * 63.0 + 0.5).to_u32() << 26
+fn long_of(v: simd<f32, 4>) -> f32 { shade.dot(v, v).sqrt() }
+
+fn counted(bits: u32) -> u32 {
+    let pairs = bits - (bits >> 1 & 85)
+    let fours = (pairs & 51) + (pairs >> 2 & 51)
+    (fours + (fours >> 4)) & 15
 }
 
-fn way_of(word: u32) -> simd<f32, 4> {
-    unfolded((word & 1023).to_f32() / 1023.0 * 2.0 - 1.0, (word >> 10 & 1023).to_f32() / 1023.0 * 2.0 - 1.0) * ((word >> 20 & 63).to_f32() / 63.0)
+fn broadest(way: simd<f32, 4>) -> simd<f32, 4> {
+    let size = way.abs()
+    if size.lane(0) >= size.lane(1) && size.lane(0) >= size.lane(2) { return shade.vec3(1.0, 0.0, 0.0) }
+    if size.lane(1) >= size.lane(2) { return shade.vec3(0.0, 1.0, 0.0) }
+    shade.vec3(0.0, 0.0, 1.0)
 }
 
 fn splat(own: simd<u32, 4>, over: simd<u32, 4>, job: simd<u32, 4>, view: View, air: aion.world.light.Air) -> Splat {
     let nothing = shade.vec4(0.0, 0.0, 0.0, 0.0)
-    let none = Splat { middle: nothing, way: nothing, ahead: nothing, reach: 0.0, facing: 1.0, wide: 0.0, cell: 1.0, look: 0, turn: 0 }
+    let none = Splat { middle: nothing, way: nothing, ahead: nothing, broad: nothing, box: nothing, step: nothing, facing: 1.0, loose: 0.0, shape: 0, seen: 0 }
     let size = shade.from_bits(job).lane(2)
-    let one = opened(own, view)
-    let two = opened(over, view)
     let eye = shade.xyz(air.eye)
     let scale = size * view.size.lane(3) / view.size.lane(2)
-    let mine = scale / shade.dot(shade.xyz(one.at) - eye, shade.xyz(one.at) - eye).sqrt()
-    let grown = 2.0 * scale / shade.dot(shade.xyz(two.at) - eye, shade.xyz(two.at) - eye).sqrt()
-    if grown < 1.0 && (job.lane(3) & LAST) == 0 || mine >= 1.0 && (job.lane(3) & FIRST) == 0 { return none }
-    let t = (2.0 - grown).clamp(0.0, 1.0)
-    let at = shade.mix(shade.xyz(one.at), shade.xyz(two.at), t)
-    let off = shade.xyz(two.at) - at
-    let apart = shade.dot(off, off).sqrt() / (APART * size)
+    if (job.lane(3) & FIRST) == 0 && scale >= long_of(place_of(own, view) - eye) { return none }
+    if (job.lane(3) & LAST) == 0 && 2.0 * scale < long_of(place_of(over, view) - eye) { return none }
+    let one = opened(own, view)
+    let at = shade.xyz(one.at)
     let place = air.clip.apply(shade.with_w(at, 1.0))
     let deep = place.lane(3)
-    if deep <= place.lane(2) { return none }
-    let reach = ROUND * size * shade.mix1(one.cover, two.cover, t).sqrt() * (1.0 + (1.0 - apart).max(0.0))
-    let cell = deep / view.size.lane(3)
-    let x = (place.lane(0) / deep * 0.5 + 0.5) * view.size.lane(0) - view.rect.lane(0).to_f32() * 2.0
-    let y = (0.5 - place.lane(1) / deep * 0.5) * view.size.lane(1) - view.rect.lane(1).to_f32() * 2.0
-    let same: f32 = if shade.dot(shade.xyz(one.way), shade.xyz(two.way)) < 0.0 { -1.0 } else { 1.0 }
-    let way = shade.mix(shade.xyz(one.way), shade.xyz(two.way) * same, t)
-    let long = shade.dot(way, way).sqrt()
-    let flat = way / long.max(0.000001)
+    if deep <= place.lane(2) + size { return none }
+    let way = shade.xyz(one.way)
+    let broad = broadest(way)
+    let up = shade.dot(way, broad)
+    let shape = if one.shape == 0 { 1 } else { one.shape }
+    let corners = counted(shape).to_f32()
+    let loose = 1.0 - one.way.lane(3)
+    let half = 0.5 * size * (one.cover * up.abs() / corners).sqrt() + view.low.lane(3)
+    let tilt = way / up - broad
+    let rise = half * (tilt.lane(0).abs() + tilt.lane(1).abs() + tilt.lane(2).abs() + loose) + view.low.lane(3)
     let ahead = shade.normalize(at - eye)
-    let faced = shade.dot(flat, ahead)
-    let facing = sign(faced) * faced.abs().max(1.0 - long).max(0.02)
+    let faced = shade.dot(way, ahead)
     Splat {
-        middle: shade.vec4(x, y, deep, 0.0)
-        way: shade.with_w(flat, 0.0)
+        middle: shade.vec4((place.lane(0) / deep * 0.5 + 0.5) * view.size.lane(0) - view.rect.lane(0).to_f32() * 2.0, (0.5 - place.lane(1) / deep * 0.5) * view.size.lane(1) - view.rect.lane(1).to_f32() * 2.0, deep, deep / view.size.lane(3))
+        way: shade.with_w(way, 0.0)
         ahead: shade.with_w(ahead, 0.0)
-        reach
-        facing
-        wide: reach / cell
-        cell
-        look: rooted(shade.mix(shade.xyz(one.front), shade.xyz(two.front), t))
-        turn: turned(way, shade.mix1(one.rough, two.rough, t))
+        broad: shade.with_w(broad, up)
+        box: shade.with_w((shade.splat3(1.0) - broad) * half + broad * rise, 0.0)
+        step: shade.with_w(shade.splat3(one.spread * size), 0.0)
+        facing: sign(faced) * faced.abs().max(loose).max(EDGE_ON)
+        loose: shade.saturate1(loose * LOOSE)
+        shape
+        seen: if one.shape == 0 { 1 } else { 2 }
     }
 }
 
-fn near_of(s: Splat, x: u32, y: u32, view: View) -> u32 {
-    let across = x.to_f32() + 0.75 - 0.5 * (y & 1).to_f32() - s.middle.lane(0)
-    let down = y.to_f32() + 0.25 + 0.5 * (x & 1).to_f32() - s.middle.lane(1)
-    let off = shade.xyz(view.right) * (across * s.cell) - shade.xyz(view.up) * (down * s.cell)
+fn corner_of(s: Splat, k: u32) -> simd<f32, 4> {
+    if s.seen == 1 { return shade.splat3(0.0) }
+    let way = shade.xyz(s.way)
+    let broad = shade.xyz(s.broad)
+    let out = shade.vec3((k & 1).to_f32() * 2.0 - 1.0, (k >> 1 & 1).to_f32() * 2.0 - 1.0, (k >> 2 & 1).to_f32() * 2.0 - 1.0) * s.step.lane(0)
+    let flat = out * (shade.splat3(1.0) - broad)
+    flat + broad * shade.mix1(-shade.dot(way, flat) / s.broad.lane(3), shade.dot(out, broad), s.loose)
+}
+
+@derive(Copy)
+struct Patch { x: f32, y: f32, wide: f32, high: f32, deep: f32, cell: f32 }
+
+fn patch_of(s: Splat, off: simd<f32, 4>, view: View) -> Patch {
+    let deep = s.middle.lane(2) + shade.dot(off, shade.xyz(view.ahead))
+    let cell = deep / view.size.lane(3)
+    let box = shade.xyz(s.box)
+    let from = s.middle.lane(2) / deep
+    let middle = shade.vec2(view.size.lane(0) * 0.5 - view.rect.lane(0).to_f32() * 2.0, view.size.lane(1) * 0.5 - view.rect.lane(1).to_f32() * 2.0)
+    Patch {
+        x: middle.lane(0) + (s.middle.lane(0) - middle.lane(0)) * from + shade.dot(off, shade.xyz(view.right)) / cell
+        y: middle.lane(1) + (s.middle.lane(1) - middle.lane(1)) * from - shade.dot(off, shade.xyz(view.up)) / cell
+        wide: shade.dot(box, shade.xyz(view.right).abs()) / cell
+        high: shade.dot(box, shade.xyz(view.up).abs()) / cell
+        deep
+        cell
+    }
+}
+
+fn near_of(s: Splat, p: Patch, x: u32, y: u32, view: View) -> u32 {
+    let across = x.to_f32() + 0.75 - 0.5 * (y & 1).to_f32() - p.x
+    let down = y.to_f32() + 0.25 + 0.5 * (x & 1).to_f32() - p.y
+    let off = shade.xyz(view.right) * (across * p.cell) - shade.xyz(view.up) * (down * p.cell)
     let along = -shade.dot(shade.xyz(s.way), off) / s.facing
-    let hit = off + shade.xyz(s.ahead) * along
-    if shade.dot(hit, hit) > s.reach * s.reach { return 0 }
-    let deep = s.middle.lane(2) + along * shade.dot(shade.xyz(s.ahead), shade.xyz(view.ahead))
+    let hit = (off + shade.xyz(s.ahead) * along).abs()
+    if hit.lane(0) > s.box.lane(0) || hit.lane(1) > s.box.lane(1) || hit.lane(2) > s.box.lane(2) { return 0 }
+    let deep = p.deep + along * shade.dot(shade.xyz(s.ahead), shade.xyz(view.ahead))
     shade.to_bits(shade.vec4(1.0 / deep.max(0.0001), 0.0, 0.0, 0.0)).lane(0)
 }
 
@@ -144,11 +179,10 @@ fn from_of(middle: f32, wide: f32) -> u32 { (-((wide + 0.75 - middle).floor())).
 
 fn to_of(middle: f32, wide: f32, most: u32) -> u32 { ((middle + wide - 0.25).floor() + 1.0).max(0.0).min(most.to_f32()).to_u32() }
 
-pub fn clear_kernel(thread: simd<u32, 4>, view: View, mut fronts: [u32], mut looks: [u32], mut ways: [u32]) {
+pub fn clear_kernel(thread: simd<u32, 4>, view: View, mut fronts: [u32], mut owners: [u32]) {
     let at = thread.lane(1) * view.rect.lane(2) * 2 + thread.lane(0)
     fronts[at] = 0
-    looks[at] = 0
-    ways[at] = 0
+    owners[at] = 0
 }
 
 pub fn front_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air, grains: [simd<u32, 4>], jobs: [simd<u32, 4>], mut fronts: shade.Highest) {
@@ -156,11 +190,15 @@ pub fn front_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air,
     let i = thread.lane(0)
     if i < (job.lane(3) & 65535) {
         let s = splat(grains[job.lane(0) + i], grains[job.lane(1) + i / 4], job, view, air)
-        if s.wide > 0.0 {
-            let across = view.rect.lane(2) * 2
-            for y in from_of(s.middle.lane(1), s.wide)..to_of(s.middle.lane(1), s.wide, view.rect.lane(3) * 2) {
-                for x in from_of(s.middle.lane(0), s.wide)..to_of(s.middle.lane(0), s.wide, across) {
-                    let near = near_of(s, x, y, view)
+        let across = view.rect.lane(2) * 2
+        let left = s.shape
+        for _ in 0u32..8 {
+            if left == 0 { break }
+            let p = patch_of(s, corner_of(s, left.trailing_zeros()), view)
+            left = left & (left - 1)
+            for y in from_of(p.y, p.high)..to_of(p.y, p.high, view.rect.lane(3) * 2) {
+                for x in from_of(p.x, p.wide)..to_of(p.x, p.wide, across) {
+                    let near = near_of(s, p, x, y, view)
                     if near != 0 { fronts.raise(y * across + x, near) }
                 }
             }
@@ -168,28 +206,34 @@ pub fn front_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air,
     }
 }
 
-pub fn look_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air, grains: [simd<u32, 4>], jobs: [simd<u32, 4>], fronts: [u32], mut looks: shade.Highest, mut ways: shade.Highest) {
+pub fn owner_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air, grains: [simd<u32, 4>], jobs: [simd<u32, 4>], fronts: [u32], mut owners: shade.Highest) {
     let job = jobs[thread.lane(1)]
     let i = thread.lane(0)
     if i < (job.lane(3) & 65535) {
         let s = splat(grains[job.lane(0) + i], grains[job.lane(1) + i / 4], job, view, air)
-        if s.wide > 0.0 {
-            let across = view.rect.lane(2) * 2
-            for y in from_of(s.middle.lane(1), s.wide)..to_of(s.middle.lane(1), s.wide, view.rect.lane(3) * 2) {
-                for x in from_of(s.middle.lane(0), s.wide)..to_of(s.middle.lane(0), s.wide, across) {
-                    let near = near_of(s, x, y, view)
-                    let at = y * across + x
-                    if near != 0 && near + NEARLY >= fronts[at] {
-                        looks.raise(at, s.look)
-                        ways.raise(at, s.turn)
-                    }
+        let across = view.rect.lane(2) * 2
+        let left = s.shape
+        for _ in 0u32..8 {
+            if left == 0 { break }
+            let p = patch_of(s, corner_of(s, left.trailing_zeros()), view)
+            left = left & (left - 1)
+            for y in from_of(p.y, p.high)..to_of(p.y, p.high, view.rect.lane(3) * 2) {
+                for x in from_of(p.x, p.wide)..to_of(p.x, p.wide, across) {
+                    let near = near_of(s, p, x, y, view)
+                    if near != 0 && near + NEARLY >= fronts[y * across + x] { owners.raise(y * across + x, thread.lane(1) << 8 | i) }
                 }
             }
         }
     }
 }
 
-pub fn gather_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air, fronts: [u32], looks: [u32], ways: [u32], mut records: [u32], mut state: shade.NumberCanvas) {
+fn part_lit(up: f32, loose: f32) -> f32 {
+    if up >= loose { return up }
+    if up <= -loose { return 0.0 }
+    (up + loose) * (up + loose) / (4.0 * loose)
+}
+
+pub fn gather_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air, grains: [simd<u32, 4>], jobs: [simd<u32, 4>], fronts: [u32], owners: [u32], mut records: [u32], mut state: shade.NumberCanvas) {
     let across = view.rect.lane(2) * 2
     let place = shade.uvec2(thread.lane(0) + view.rect.lane(0), thread.lane(1) + view.rect.lane(1))
     let toward = aion.world.light.ray(shade.vec4(place.lane(0).to_f32() + 0.5, place.lane(1).to_f32() + 0.5, 0.0, 0.0), air)
@@ -199,6 +243,8 @@ pub fn gather_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air
     let front = shade.splat3(0.0)
     let way = shade.splat3(0.0)
     let rough: f32 = 0.0
+    let sunny: f32 = 0.0
+    let deep: f32 = 0.0
     for k in 0u32..4 {
         let at = (thread.lane(1) * 2 + (k >> 1)) * across + thread.lane(0) * 2 + (k & 1)
         let near = fronts[at]
@@ -206,10 +252,15 @@ pub fn gather_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air
             if near > nearest { nearest = near }
             mask |= 1 << k
             count += 1.0
-            front = front + squared(looks[at])
-            let own = way_of(ways[at])
-            way = way + (if shade.dot(own, toward) > 0.0 { -own } else { own })
-            rough += (ways[at] >> 26).to_f32() / 63.0
+            let number = owners[at]
+            let own = opened(grains[jobs[number >> 8].lane(0) + (number & 255)], view)
+            let long = own.way.lane(3)
+            let turned = shade.xyz(own.way) * (if shade.dot(shade.xyz(own.way), toward) > 0.0 { -long } else { long })
+            front = front + shade.xyz(own.front)
+            way = way + turned
+            rough += own.rough
+            sunny += part_lit(shade.dot(turned, shade.xyz(air.sun)), 1.0 - long)
+            deep += shade.from_bits(shade.uvec4(near, 0, 0, 0)).lane(0)
         }
     }
     let record = (thread.lane(1) * view.rect.lane(2) + thread.lane(0)) * 2
@@ -221,8 +272,8 @@ pub fn gather_kernel(thread: simd<u32, 4>, view: View, air: aion.world.light.Air
         state.write(place, shade.uvec4(
             rooted(front / count),
             (flat.lane(0) * 65535.0 + 0.5).to_u32() | (flat.lane(1) * 65535.0 + 0.5).to_u32() << 16,
-            (shade.dot(mean, mean).sqrt().min(1.0) * 65535.0 + 0.5).to_u32() | (rough / count * 65535.0 + 0.5).to_u32() << 16,
-            mask,
+            (long_of(mean).min(1.0) * 255.0 + 0.5).to_u32() | (rough / count * 255.0 + 0.5).to_u32() << 8 | (shade.saturate1(sunny / count) * 65535.0 + 0.5).to_u32() << 16,
+            shade.to_bits(shade.vec4(count / deep, 0.0, 0.0, 0.0)).lane(0),
         ))
     }
 }
@@ -259,13 +310,14 @@ pub fn dot_vertex(
 
 pub fn dot_fragment(v: Dot) -> aion.world.holes.Mask { aion.world.holes.Mask { sample_mask: v.mask } }
 
-fn skin(position: simd<f32, 4>, own: simd<u32, 4>, room: aion.world.light.Room) -> aion.world.light.Skin {
-    let to_eye = -aion.world.light.ray(position, room.air) / position.lane(3).abs()
+fn skin(position: simd<f32, 4>, own: simd<u32, 4>, for_sun: bool, room: aion.world.light.Room) -> aion.world.light.Skin {
+    let to_eye = -aion.world.light.ray(position, room.air) * shade.from_bits(own).lane(3)
     let distance = shade.dot(to_eye, to_eye).sqrt()
     let view = to_eye / distance
     let given = unfolded((own.lane(1) & 65535).to_f32() / 65535.0 * 2.0 - 1.0, (own.lane(1) >> 16).to_f32() / 65535.0 * 2.0 - 1.0)
-    let normal = if shade.dot(given, view) < 0.0 { -given } else { given }
-    let long = (own.lane(2) & 65535).to_f32() / 65535.0
+    let seen = if shade.dot(given, view) < 0.0 { -given } else { given }
+    let normal = if for_sun { sunward(seen, shade.xyz(room.air.sun)) } else { seen }
+    let long = (own.lane(2) & 255).to_f32() / 255.0
     let bend = (2.0 * (1.0 - long)).min(0.18)
     let none = shade.vec4(0.0, 0.0, 0.0, 0.0)
     aion.world.light.Skin {
@@ -288,7 +340,6 @@ fn skin(position: simd<f32, 4>, own: simd<u32, 4>, room: aion.world.light.Room) 
 }
 
 fn sun_reaches(p: aion.world.light.Skin, room: aion.world.light.Room) -> f32 {
-    if shade.dot(shade.xyz(p.normal), shade.xyz(room.air.sun)) <= 0.0 { return 0.0 }
     if !shade.uses(aion.world.Feature.Shadows.bit()) || room.air.finish.lane(3) < 0.0 { return 1.0 }
     let spot = aion.world.light.spot(p, room.air)
     let fine = aion.world.light.sun_passes(spot, false, 0.0, room)
@@ -296,11 +347,20 @@ fn sun_reaches(p: aion.world.light.Skin, room: aion.world.light.Room) -> f32 {
     shade.mix1(fine.sun, aion.world.light.sun_passes(spot, true, 0.0, room).sun, fine.past)
 }
 
+fn sunward(normal: simd<f32, 4>, sun: simd<f32, 4>) -> simd<f32, 4> {
+    shade.normalize(normal + sun * (0.5 - shade.dot(normal, sun).min(0.0) * 2.0))
+}
+
 pub fn dot_lit_fragment(v: Dot, state: shade.Numbers, room: aion.world.light.Room) -> aion.world.light.Shown {
     let own = state.read(shade.uvec2(v.position.lane(0).to_u32(), v.position.lane(1).to_u32()))
-    let p = skin(v.position, own, room)
-    let s = aion.world.light.surface(p.normal, p.view, p.color, (own.lane(2) >> 16).to_f32() / 65535.0, 0.0, p.bend)
-    let sun = sun_reaches(p, room)
-    let direct = aion.world.light.beam(s, shade.xyz(room.air.sun), shade.xyz(room.air.sunlight) * sun)
+    let p = skin(v.position, own, false, room)
+    let s = aion.world.light.surface(p.normal, p.view, p.color, (own.lane(2) >> 8 & 255).to_f32() / 255.0, 0.0, p.bend)
+    let sun = shade.xyz(room.air.sun)
+    let share = (own.lane(2) >> 16).to_f32() / 65535.0
+    let direct = shade.splat3(0.0)
+    if share > 0.0 {
+        let facing = shade.saturate1(shade.dot(shade.xyz(p.normal), sun))
+        direct = (shade.xyz(s.base) * share + aion.world.light.gleam(s, sun, facing) * facing) * shade.xyz(room.air.sunlight) * sun_reaches(skin(v.position, own, true, room), room)
+    }
     aion.world.light.shown(p, direct, aion.world.light.open_sky(s, room), room)
 }
