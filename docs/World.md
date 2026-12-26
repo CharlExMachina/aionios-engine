@@ -5,7 +5,7 @@
 - Draw the models of a form in the same order in every picture. In another order every shadow is cast again and TAA smears.
 - Build a floor or a roof from parts of at most 60 metres. The sun shines through one triangle that is much longer. `ground` has no end, so put nothing under it.
 - Leave a millimetre between flat things that lie on each other.
-- A picture is ready soonest when its sides are powers of two. Every core then decodes a JPEG that went through `jpegtran -restart 1`.
+- A picture is ready soonest when its sides are powers of two.
 
 These are its limits:
 
