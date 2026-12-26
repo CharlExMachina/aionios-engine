@@ -60,6 +60,7 @@ pub struct Stream {
     pub cells: Vec<Cell>
     pub data: Data
     pub live: bool = false
+    pub grows: bool = false
     pub poured: u64 = 0
 }
 
@@ -235,6 +236,7 @@ struct Run {
     vertices: u64
     words: u64
     live: bool
+    grows: bool
 }
 
 pub const LONGEST_SIDE: u32 = 4096
@@ -383,16 +385,17 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline needs { Ke
         if bytes == 0 || !can_hold(sheet.width, sheet.height) || sheet.bytes().len() != bytes { fail wrong("sheet", i) }
         sheets.push(bytes)
     }
-    for i in 0..l.pictures.len() { if !l.pictures[i].is_drawable() { fail wrong("picture", i) } }
+    for i in 0..l.pictures.len() { if !l.pictures[i].is_drawable(Kernels.are_kept() && l.climbs(i.to_u32())) { fail wrong("picture", i) } }
     for i in 0..l.passes.len() { if !l.draws_into(l.passes[i]) { fail wrong("pass", i) } }
     if !l.passes.any({ pass => pass.into == .Screen }) { fail Error { reason: "A look draws into the screen in at least one pass" } }
     let runs: Vec<Run> = []
     for i in 0..l.streams.len() {
         let stream = l.streams[i]
         let (words, bytes) = (stream.words(), stream.bytes())
-        if stream.poured > 0 && (stream.live || bytes > stream.poured || bytes % 16 != 0) { fail wrong("stream", i) }
+        if stream.grows && (!Kernels.are_kept() || !l.kernels.any({ kernel => kernel.takes(i.to_u32()) })) { fail wrong("growing stream", i) }
+        if stream.poured > 0 && (stream.grows || stream.live || bytes > stream.poured || bytes % 16 != 0) { fail wrong("stream", i) }
         if words == 0 || bytes == 0 || bytes % (words * 4) != 0 || !fits(bytes / 4) { fail wrong("stream", i) }
-        runs.push(Run { vertices: bytes / (words * 4), words, live: stream.live })
+        runs.push(Run { vertices: bytes / (words * 4), words, live: stream.live, grows: stream.grows })
     }
     let nets: Vec<Net> = []
     for i in 0..l.nets.len() {
@@ -406,6 +409,7 @@ pub fn Look.outline(l: Look, textures: u64, joints: [u32]) -> Outline needs { Ke
     let (blocks, art): (Vec<u64>, Vec<u64>) = ([], [])
     for i in 0..l.paints.len() {
         let paint = l.paints[i]
+        if Kernels.are_kept() && paint.art.any({ art => art.step().is_some() }) { fail Error { reason: "Paint $i of the look reads one level of a picture, and only a kernel does. Read the whole picture, and name the level in `sample_level`" } }
         if !l.can_paint(paint, textures) || !l.can_wait(paint) { fail wrong("paint", i) }
         let vertices = std.u32.MAX.to_u64()
         for lane in paint.lanes { vertices = std.num.min(vertices, runs[lane.stream.to_u64()].vertices) }
@@ -453,8 +457,8 @@ pub fn Look.heads(l: Look) -> Vec<[f32; 4]> {
     heads
 }
 
-fn Picture.is_drawable(p: Picture) -> bool {
-    if p.smaller > 0 && (p.past || p.format is .Numbers) || p.past && p.format is .Relief | .Depth { return false }
+fn Picture.is_drawable(p: Picture, climbed: bool) -> bool {
+    if p.smaller > 0 && (p.past || p.format is .Numbers && !climbed) || p.past && p.format is .Relief | .Depth { return false }
     match p.size {
         .Screen => true,
         .Rows(most) => most > 0,
@@ -515,9 +519,14 @@ fn Look.can_paint(l: Look, paint: Paint, textures: u64) -> bool needs { Kernels 
     if l.holds_numbers(pass.into) && paint.mixes() { return false }
     if paint.fragment.is_empty() && !l.is_cast(pass) || l.is_cast(pass) && !paint.depth { return false }
     if paint.fill == .Stain { if paint.depth || paint.blend || pass.smooth || !l.is_light(pass) { return false } } else if paint.fill != .Whole && (!paint.depth || paint.blend || l.is_cast(pass) != (paint.fill == .Wipe)) { return false }
-    if paint.body is .Some(_) && !paint.lanes.is_empty() || paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
+    if paint.body is .Some(Body { places: .None, bends: .Some(_), .. }) { return false }
     if paint.body is .Some(Body { bends: .Some(.Played { .. }), .. }) && l.clips.is_empty() { return false }
-    if paint.lanes.any({ lane => lane.stream.to_u64() >= l.streams.len() }) { return false }
+    for lane in paint.lanes {
+        let .Some(stream) = l.streams.get_view(lane.stream.to_u64()) else { return false }
+        if paint.body.is_some() {
+            if stream.words() != 4 || !l.kernels.any({ kernel => kernel.takes(lane.stream) }) { return false }
+        } else if stream.grows { return false }
+    }
     if paint.blocks.any({ block => block.rows == 0 || block.rows > MOST_ROWS }) { return false }
     if paint.blocks.len() > MOST_BLOCKS || paint.art.len() > MOST_ART || l.cells(paint) > MOST_CELLS { return false }
     let done = Done { passes: paint.pass.to_u64(), kernels: if Kernels.are_kept() { l.kernels.count({ k => k.before <= paint.pass }) } else { 0 } }
@@ -562,7 +571,7 @@ fn Look.is_ready(l: Look, picture: u32, done: Done) -> bool needs { Kernels } {
 }
 
 fn Look.is_filled(l: Look, picture: u32, done: Done) -> bool needs { Kernels } {
-    l.passes[0..done.passes].any({ p => p.into == .Picture(picture) }) || Kernels.are_kept() && l.kernels[0..done.kernels].any({ k => k.canvases.any({ canvas => canvas.picture == picture }) })
+    l.passes[0..done.passes].any({ p => p.into == .Picture(picture) }) || Kernels.are_kept() && l.kernels[0..done.kernels].any({ k => k.paints(picture) })
 }
 
 fn Look.suits(l: Look, picture: u32, sampler: Option<Sampler>) -> bool {
@@ -584,11 +593,15 @@ pub fn Outline.check(o: Outline, f: Frame) needs { Kernels } fails { Error } {
         pass = brush.pass
     }
     o.launches(f)?
+    for (stream, words) in f.rooms {
+        let .Some(run) = o.runs.get_cloned(stream.to_u64()) else { fail stray("stream", stream.to_u64()) }
+        if !run.grows || words == 0 || !fits(words) || words % run.words != 0 { fail stray("stream", stream.to_u64()) }
+    }
     for i in 0..f.feeds.len() {
         let feed = f.feeds[i]
         let .Some(run) = o.runs.get_cloned(feed.stream.to_u64()) else { fail stray("feed", i) }
         let end = feed.first.to_u64() * run.words + feed.words.count
-        if !run.live || feed.words.count % run.words != 0 || end > run.vertices * run.words { fail stray("feed", i) }
+        if !run.live || feed.words.count % run.words != 0 || end > run.vertices * run.words && !(run.grows && f.rooms.any({ room => room.0 == feed.stream && end <= room.1 })) { fail stray("feed", i) }
     }
     for i in 0..f.shelves.len() { if i >= SHELVES || f.shelves[i].count > f.shelves[i].room || !fits(f.shelves[i].room) { fail stray("shelf", i) } }
     for i in 0..f.loads.len() {
