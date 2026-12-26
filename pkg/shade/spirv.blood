@@ -5,6 +5,7 @@ struct Book { ids: Map<Vec<u32>, u32> }
 priv enum Held {
     Value(u32)
     Texture(u32)
+    Canvas(u32)
     Block { pointer: u32, class: u32 }
     List(u32)
     Rows(Vec<u32>)
@@ -26,12 +27,15 @@ priv struct Module {
     math: u32
 }
 
+@derive(Copy)
+priv struct Asked { thread: u32, grid: u32 }
+
 priv struct Spot { name: str, id: u32, stored: bool }
 
 priv struct Routine { spots: Vec<Spot>, stored: Vec<str>, variables: Vec<u32>, code: Vec<u32>, end: u32, open: bool }
 
 @derive(Copy)
-enum Decor { SpecId, Block, ArrayStride, MatrixStride, Builtin, Flat, Centroid, Invariant, NonWritable, Location, Index, Binding, Set, Offset }
+enum Decor { SpecId, Block, ArrayStride, MatrixStride, Builtin, Flat, Centroid, Invariant, NonWritable, NonReadable, Location, Index, Binding, Set, Offset }
 
 priv struct Chain { base: u32, class: u32, steps: Vec<u32>, type: Type }
 
@@ -47,6 +51,7 @@ priv const PUSH_LIMIT: u32 = 128
 priv const ROW: u32 = 16
 priv const NUMBERS: Type = .Lanes { lane: .U32, width: 4 }
 priv const LAID: u32 = 1
+priv const WRITTEN: u32 = 2
 priv const LOCAL: u32 = 0
 priv const FIRST: u32 = 2
 priv const BUILT_IN: u32 = 1 << 16
@@ -197,6 +202,7 @@ fn Decor.number(d: Decor) -> u32 {
         .Centroid => 16
         .Invariant => 18
         .NonWritable => 24
+        .NonReadable => 25
         .Location => 30
         .Index => 32
         .Binding => 33
@@ -206,7 +212,7 @@ fn Decor.number(d: Decor) -> u32 {
 }
 
 priv fn Module.decorate(mut m: Module, id: u32, d: Decor, value: u32) {
-    if d is .Block | .Flat | .Centroid { write(mut m.decorations, DECORATE, [id, d.number()]) } else { write(mut m.decorations, DECORATE, [id, d.number(), value]) }
+    if d is .Block | .Flat | .Centroid | .NonReadable { write(mut m.decorations, DECORATE, [id, d.number()]) } else { write(mut m.decorations, DECORATE, [id, d.number(), value]) }
 }
 
 priv fn Module.variable(mut m: Module, class: u32, type: u32, place: u32) -> u32 {
@@ -229,7 +235,13 @@ priv fn Module.sampled(mut m: Module, picture: Type) -> (u32, u32) {
     (image, m.kind(27, [image]))
 }
 
-priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, mut location: u32, mut pushed: bool) -> Held fails { Refusal } {
+priv fn Module.painted(mut m: Module, canvas: Type) -> u32 {
+    let (lane, format): (Lane, u32) = if canvas is .NumberCanvas { (.U32, 30) } else { (.F32, 2) }
+    let texel = m.lane(lane)
+    m.kind(25, [texel, 1, 0, 0, 0, 2, format])
+}
+
+priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, runs: bool, mut location: u32, mut pushed: bool) -> Held fails { Refusal } {
     match input.type {
         .Texture | .Numbers | .Relief => {
             let (_, both) = m.sampled(input.type)
@@ -237,6 +249,14 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, mut locatio
             m.decorate(id, .Set, 0)
             m.decorate(id, .Binding, slot)
             .Texture(id)
+        }
+        .Canvas | .NumberCanvas => {
+            let image = m.painted(input.type)
+            let id = m.variable(UNIFORM_CONSTANT, image, slot)
+            m.decorate(id, .Set, 0)
+            m.decorate(id, .Binding, slot)
+            m.decorate(id, .NonReadable, 0)
+            .Canvas(id)
         }
         .Sampler => .Value(0)
         .Record(r) => {
@@ -248,23 +268,31 @@ priv fn Module.bind(mut m: Module, u: Unit, input: Input, slot: u32, mut locatio
             if push && held is .Block { pointer, .. } { write(mut m.names, NAME, joined([pointer], letters(input.name))) }
             held
         }
+        .Highest if runs => {
+            let list = m.list(u, U1, true)
+            m.held_at(STORAGE, list, slot)
+        }
+        .Slice { element, writable } if runs => {
+            let list = m.list(u, u.nested[element], writable)
+            m.held_at(STORAGE, list, slot)
+        }
         .Slice { element, writable: false } => match u.nested[element] {
             .Matrix(_) => refuse<Held>(input.at, "Vulkan shaders take no list of matrices")?
             .Record(r) if input.listed => {
                 if u.layout(.Record(r), .C).size % ROW != 0 || !u.records[r].fields.all({ f => f.type is .Lanes { .. } | .Packed { .. } }) {
                     refuse<()>(input.at, "a list of `${u.records[r].name}` holds only numbers and vectors in rows of $ROW bytes on this target")?
                 }
-                let list = m.list(u, NUMBERS)
+                let list = m.list(u, NUMBERS, false)
                 .List(m.bound_at(STORAGE, list, slot))
             }
             .Record(r) => .Rows([m.attribute(u, f.type, mut location) for f in u.records[r].fields])
             type if type.fills_row() => {
-                let list = m.list(u, type)
+                let list = m.list(u, type, false)
                 m.held_at(STORAGE, list, slot)
             }
             type => .Rows([m.attribute(u, type, mut location)])
         }
-        _ => refuse<Held>(input.at, "Vulkan shaders take uniform structs, textures and vertex buffers")?
+        _ => refuse<Held>(input.at, "a shader on Linux takes structs, pictures and lists, and only a kernel takes a `mut` list or a canvas")?
     }
 }
 
@@ -283,15 +311,15 @@ priv fn Module.bound_at(mut m: Module, class: u32, type: u32, slot: u32) -> u32 
     id
 }
 
-priv fn Module.list(mut m: Module, u: Unit, type: Type) -> u32 {
+priv fn Module.list(mut m: Module, u: Unit, type: Type, writable: bool) -> u32 {
     let row = m.type(u, type)
     let (rows, fresh) = m.once(29, false, [row], LAID)
     if fresh { m.decorate(rows, .ArrayStride, u.layout(type, .Block).size) }
-    let (id, new) = m.once(30, false, [rows], LAID)
+    let (id, new) = m.once(30, false, [rows], if writable { WRITTEN } else { LAID })
     if new {
         m.decorate(id, .Block, 0)
         write(mut m.decorations, DECORATE_MEMBER, [id, 0, Decor.Offset.number(), 0])
-        write(mut m.decorations, DECORATE_MEMBER, [id, 0, Decor.NonWritable.number()])
+        if !writable { write(mut m.decorations, DECORATE_MEMBER, [id, 0, Decor.NonWritable.number()]) }
     }
     id
 }
@@ -596,6 +624,16 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
             ids.push(m.gives(mut f, 61, both, [held]))
             continue
         }
+        if k.type(given[i]).is_canvas() {
+            let held = if k.sense(given[i]) is .Input(n) && m.held[n] is .Canvas(id) { id } else { 0u32 }
+            let image = m.painted(k.type(given[i]))
+            ids.push(m.gives(mut f, 61, image, [held]))
+            continue
+        }
+        if k.type(given[i]) is .Highest {
+            ids.push(if k.sense(given[i]) is .Input(n) && m.held[n] is .Block { pointer, .. } { pointer } else { 0u32 })
+            continue
+        }
         let id = if k.type(given[i]) is .Sampler { 0u32 } else { m.value(tree, u, k, mut f, given[i])? }
         let each = i > 0 && w.takes[i - 1] is .Each
         ids.push(if each { m.wide(mut f, id, lane, width) } else { id })
@@ -626,6 +664,17 @@ priv fn Module.spoken(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routi
             let zero = m.whole(0)
             let plain = m.gives(mut f, 100, image, [ids[0]])
             m.gives(mut f, 95, type, [plain, ids[1], 2, zero])
+        }
+        "write" => {
+            f.op(99, ids)
+            0
+        }
+        "raise" => {
+            let whole = m.lane(.U32)
+            let (zero, device, pointer) = (m.whole(0), m.whole(1), m.kind(POINTER, [STORAGE, whole]))
+            let cell = m.gives(mut f, 65, pointer, [ids[0], zero, ids[1]])
+            m.gives(mut f, 239, whole, [cell, device, zero, ids[2]])
+            0
         }
         "sample" => m.gives(mut f, 87, type, [ids[0], ids[2]])
         "lit" => {
@@ -768,7 +817,11 @@ priv fn Module.step(mut m: Module, tree: Tree, u: Unit, k: Marks, mut f: Routine
             let .Some(c) = m.chain(tree, u, k, mut f, place)? else { return refuse<()>(tree.places[e], "this cannot be assigned on this target")? }
             let type = m.type(u, c.type)
             let id = if op is .Some(o) { m.binary(tree, u, k, mut f, o, place, value, type)? } else { m.value(tree, u, k, mut f, value)? }
-            f.op(62, [c.base, id])
+            let to = if c.steps.is_empty() { c.base } else {
+                let pointer = m.kind(POINTER, [c.class, type])
+                m.gives(mut f, 65, pointer, joined([c.base], c.steps))
+            }
+            f.op(62, [to, id])
         }
         .For { name, from, to, body } => {
             let outer = f.spots.len()
@@ -888,13 +941,14 @@ priv fn Module.enter(mut m: Module, name: str) {
 priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails { Refusal } {
     let u = check(tree, [tree.entry(path)?], .Entry)?
     let entry = u.entries[0]
-    if entry.stage == .Kernel { refuse<()>(tree.fns[tree.entry(path)?].at, "the Vulkan renderer runs no kernel")? }
+    let runs = entry.stage == .Kernel
     let m = Module { book, scope: 0, turn: 0, bound: FIRST, names: [], decorations: [], globals: [], functions: [], known: Set.new(), interface: [], held: [], bodies: [], math: 1 }
     m.enter(path)
     let f = Routine { spots: [], stored: [], variables: [], code: [], end: 0, open: true }
     let args: Vec<u32> = []
     let location = 0u32
-    let pushed = false
+    let pushed = runs
+    let asked: Option<Asked> = if runs { .Some(m.asked(u, mut f)) } else { .None }
     for input in entry.inputs {
         if input.idle {
             m.held.push(.Value(0))
@@ -902,7 +956,7 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
         }
         let type = m.type(u, input.type)
         match input.role {
-            .Slot(slot) => m.held.push(m.bind(u, input, slot, mut location, mut pushed)?)
+            .Slot(slot) => m.held.push(m.bind(u, input, slot, runs, mut location, mut pushed)?)
             .Fixed => if input.type is .Record(r) { m.held.push(.Value(m.constants(u, r))) }
             .Stage => if input.type is .Record(r) {
                 let parts: Vec<u32> = []
@@ -912,6 +966,10 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
                     parts.push(m.gives(mut f, 61, one, [from[i]]))
                 }
                 args.push(m.gives(mut f, 80, type, parts))
+                m.held.push(.Value(0))
+            }
+            .Built(.Thread) | .Built(.Grid) => {
+                if asked is .Some(Asked { thread, grid }) { args.push(if input.role == .Built(.Thread) { thread } else { grid }) }
                 m.held.push(.Value(0))
             }
             .Built(b) => {
@@ -930,8 +988,21 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
     for b in u.bodies { m.bodies.push(m.routine(tree, u, b)?) }
     let result = u.bodies[entry.body].result
     let gives = m.type(u, result)
+    let after = if asked is .Some(range) { m.enters(mut f, range) } else { 0 }
     let out = m.gives(mut f, 57, gives, joined([m.bodies[entry.body]], args))
-    if result is .Record(r) {
+    if runs {
+        f.leave(after)
+        f.label(after)
+    }
+    if result is .Record(r) && entry.stage == .Fragment && u.is_mask(r) {
+        let lane = m.lane(.U32)
+        let size = m.whole(1)
+        let mask = m.kind(28, [lane, size])
+        let to = m.builtin(OUTPUT, mask, 20)
+        let bits = m.gives(mut f, 81, lane, [out, 0])
+        let value = m.gives(mut f, 80, mask, [bits])
+        f.op(62, [to, value])
+    } else if result is .Record(r) {
         let to = if entry.stage == .Vertex { m.varyings(u, r, OUTPUT) } else { m.colors(u.records[r].fields.len().to_u32()) }
         for i in 0..to.len() {
             let one = m.type(u, u.records[r].fields[i].type)
@@ -947,7 +1018,43 @@ priv fn vulkan(tree: Tree, path: str, move book: Book) -> (Vec<u32>, Book) fails
     (words, m.book)
 }
 
+priv fn Module.asked(mut m: Module, u: Unit, mut f: Routine) -> Asked {
+    let (pair, triple) = (m.vector(.U32, 2), m.vector(.U32, 3))
+    let id = m.builtin(INPUT, triple, 28)
+    let whole = m.gives(mut f, 61, triple, [id])
+    let thread = m.gives(mut f, 79, pair, [whole, whole, 0, 1])
+    let type = m.block(u, [U2], [0])
+    let (threads, pointer, first) = (m.variable(PUSH, type, GRID_SLOT), m.kind(POINTER, [PUSH, pair]), m.whole(0))
+    let at = m.gives(mut f, 65, pointer, [threads, first])
+    Asked { thread, grid: m.gives(mut f, 61, pair, [at]) }
+}
+
+priv fn Module.enters(mut m: Module, mut f: Routine, range: Asked) -> u32 {
+    let (pair, truth) = (m.vector(.Bool, 2), m.lane(.Bool))
+    let each = m.gives(mut f, 176, pair, [range.thread, range.grid])
+    let is_in = m.gives(mut f, 155, truth, [each])
+    let (inside, after) = (m.fresh(), m.fresh())
+    f.op(247, [after, 0])
+    f.op(250, [is_in, inside, after])
+    f.label(inside)
+    after
+}
+
+priv fn Module.group(mut m: Module) -> Vec<u32> {
+    let whole = m.lane(.U32)
+    let sides: Vec<u32> = []
+    for i in 0..GROUP_NAMES.len().to_u32() {
+        let id = m.fresh()
+        write(mut m.globals, 50, [whole, id, 1])
+        m.decorate(id, .SpecId, FIRST_GROUP + i)
+        sides.push(id)
+    }
+    sides.push(m.whole(1))
+    sides
+}
+
 priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> Vec<u32> {
+    let group = if stage == .Kernel { m.group() } else { [] }
     let nothing = m.kind(19, [])
     let kind = m.kind(33, [nothing])
     let main = m.scope
@@ -957,9 +1064,14 @@ priv fn Module.finished(mut m: Module, stage: Stage, f: Routine) -> Vec<u32> {
     write(mut out, 17, [50])
     write(mut out, 11, joined([m.math], letters("GLSL.std.450")))
     write(mut out, 14, [0, 1])
-    let model = if stage == .Vertex { 0u32 } else { 4u32 }
+    let model = match stage {
+        .Vertex => 0u32
+        .Fragment => 4u32
+        .Kernel => 5u32
+    }
     write(mut out, 15, joined(joined([model, main], letters("main")), m.interface))
     if stage == .Fragment { write(mut out, 16, [main, 7]) }
+    if stage == .Kernel { write(mut out, 331, joined([main, 38], group)) }
     out.append_copy(m.names)
     out.append_copy(m.decorations)
     out.append_copy(m.globals)
