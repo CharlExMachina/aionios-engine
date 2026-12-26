@@ -11,56 +11,84 @@ const saves = app => new Promise((resolve, reject) => {
   opening.onsuccess = () => resolve(opening.result)
 })
 
-const progress = async (app, topic, action, name, snapshot) => {
+let database
+const progress = async (app, topic, action, name, snapshot, sealed) => {
   if (action === 'list') {
+    database = await saves(app)
+    database.onversionchange = () => database.close()
     navigator.storage?.persist().then(kept => {
       if (!kept) console.warn('The browser may clear saves when space runs low.')
     }).catch(error => console.warn('Persistent storage unavailable.', error))
   }
+  const db = database
+  const writing = action === 'save' || action === 'recover'
+  const pieces = slot => IDBKeyRange.bound([slot, 0], [slot, Infinity])
   let file
-  if (action === 'save' || action === 'recover') {
+  if (writing && sealed) {
+    const write = db.transaction('current', 'readwrite', {durability: 'strict'})
+    const staged = write.objectStore('current')
+    staged.delete(pieces(name))
+    staged.put([name, Date.now(), action === 'recover'], [name])
+    const size = 32768
+    for (let at = 0; at < snapshot.length; at += size) staged.put(snapshot.slice(at, at + size), [name, at])
+    write.commit()
+    await new Promise((resolve, reject) => {
+      write.oncomplete = resolve
+      write.onabort = () => reject(write.error ?? Error('Save cancelled.'))
+    })
+  } else if (writing) {
     const [bytes] = await aside.run('twin', aside.module, topic, snapshot)
     file = new Blob([bytes])
   }
-  const db = await saves(app)
-  try {
-    const result = await new Promise((resolve, reject) => {
-      const transaction = db.transaction(['slots', 'current', 'previous'], file ? 'readwrite' : 'readonly', {durability: 'strict'})
-      const slots = transaction.objectStore('slots')
-      let reply
-      transaction.oncomplete = () => resolve(reply)
-      transaction.onabort = () => reject(transaction.error ?? Error('Save cancelled.'))
-      if (action === 'list') {
-        const all = slots.getAll()
-        all.onsuccess = () => { reply = all.result }
+  const result = await new Promise((resolve, reject) => {
+    const transaction = db.transaction(['slots', 'current', 'previous'], 'readwrite', {durability: 'strict'})
+    const slots = transaction.objectStore('slots'), current = transaction.objectStore('current')
+    let reply
+    transaction.oncomplete = () => resolve(reply)
+    transaction.onabort = () => reject(transaction.error ?? Error('Save cancelled.'))
+    const save = (slot, stamp, recovered, blob, done) => {
+      const earlier = current.get(slot)
+      earlier.onsuccess = () => {
+        const previous = earlier.result instanceof Blob
+        if (previous && !recovered) transaction.objectStore('previous').put(earlier.result, slot)
+        current.put(blob, slot)
+        const row = [slot, stamp, previous]
+        slots.put(row, slot)
+        done(row)
+      }
+    }
+    const pending = current.openCursor(IDBKeyRange.lowerBound([]))
+    pending.onsuccess = () => {
+      const cursor = pending.result
+      if (cursor) {
+        const [slot, stamp, recovered] = cursor.value
+        const range = pieces(slot)
+        const parts = current.getAll(range)
+        parts.onsuccess = () => save(slot, stamp, recovered, new Blob(parts.result), () => {
+          current.delete(range)
+          cursor.delete()
+          cursor.continue()
+        })
       } else if (file) {
-        const current = transaction.objectStore('current')
-        const read = current.get(name)
-        read.onsuccess = () => {
-          const previous = read.result instanceof Blob
-          if (previous && action !== 'recover') transaction.objectStore('previous').put(read.result, name)
-          current.put(file, name)
-          reply = [name, Date.now(), previous]
-          slots.put(reply, name)
-        }
+        save(name, Date.now(), action === 'recover', file, row => { reply = row })
       } else {
-        const read = transaction.objectStore(action).get(name)
+        const read = action === 'list' ? slots.getAll() : writing ? slots.get(name) : transaction.objectStore(action).get(name)
         read.onsuccess = () => { reply = read.result }
       }
-    })
-    if (action === 'list') {
-      const valid = row => Array.isArray(row) && typeof row[0] === 'string' && row[0].length && new TextEncoder().encode(row[0]).length <= 96 && Number.isSafeInteger(row[1]) && typeof row[2] === 'boolean'
-      if (!result.every(valid)) throw Error('The list of saves is damaged.')
-      return ['list', result]
     }
-    if (file) return ['save', result]
-    if (!(result instanceof Blob)) throw Error('The save is missing or damaged.')
-    if (result.size > 33554432) throw Error('The save exceeds 32 MiB.')
-    return ['load', await result.arrayBuffer()]
-  } finally { db.close() }
+  })
+  if (action === 'list') {
+    const valid = row => Array.isArray(row) && typeof row[0] === 'string' && row[0].length && new TextEncoder().encode(row[0]).length <= 96 && Number.isSafeInteger(row[1]) && typeof row[2] === 'boolean'
+    if (!result.every(valid)) throw Error('The list of saves is damaged.')
+    return ['list', result]
+  }
+  if (writing) return ['save', result]
+  if (!(result instanceof Blob)) throw Error('The save is missing or damaged.')
+  if (result.size > 33554432) throw Error('The save exceeds 32 MiB.')
+  return ['load', await result.arrayBuffer()]
 }
 
-aside.store = (app, receive, topic, action, name, snapshot) => {
-  progress(app, topic, action, name, snapshot).then(receive, error => receive(['error', String(error.message ?? error)]))
+aside.store = (app, receive, topic, action, name, snapshot, sealed) => {
+  progress(app, topic, action, name, snapshot, sealed).then(receive, error => receive(['error', String(error.message ?? error)]))
 }
 "#
