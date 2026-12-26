@@ -1,0 +1,195 @@
+namespace aion.world
+
+priv const SPECTRUM: str = "aion.world.spectrum"
+priv const LAYERS: u32 = 10
+priv const TRANSFORM: u32 = 3
+priv const BAND_KERNELS: u32 = TRANSFORM + LAYERS
+priv const WIDTH: u32 = 320
+priv const HEIGHT: u32 = 480
+priv const FIELD_WORDS: u64 = 1048576
+priv const SPAN: u32 = 3
+priv const LAKES: u32 = if aion.world.uses.LAKE_TYPE { 1 } else { 0 }
+priv const SEAS: u32 = if aion.world.uses.SEA_TYPE { 1 } else { 0 }
+const BANDS: u32 = LAKES + 2 * SEAS
+priv const KINDS: u32 = LAKES + SEAS
+const TIDES: u32 = if aion.world.uses.WATER { KINDS + BANDS * BAND_KERNELS } else { 0 }
+
+struct Tide {
+    mesh: u32 = 0
+    paint: [u32; 2] = [0; 2]
+    first: u32 = 0
+    streams: u32 = 0
+    wind: [f32; 2] = [0.0; 2]
+    sent: [Option<[f32; 2]>; 2] = [.None; 2]
+    waves: Vec<(Basin, Water)> = []
+    drawn: u64 = 0
+}
+
+struct WaterGrid {
+    points: Vec<aion.scene.Vertex> = []
+    corners: Vec<u32> = []
+}
+
+fn WaterGrid.build(mut g: WaterGrid) {
+    g.points.reserve((WIDTH + 1).to_u64() * (HEIGHT + 1).to_u64())
+    g.corners.reserve(WIDTH.to_u64() * HEIGHT.to_u64() * 6)
+    for j in 0u32..HEIGHT + 1 {
+        let t = j.to_f32() / HEIGHT.to_f32()
+        for i in 0u32..WIDTH + 1 {
+            let u = i.to_f32() / WIDTH.to_f32()
+            g.points.push(aion.scene.Vertex { position: [u, 0.0, t], normal: [0.0, 1.0, 0.0], uv: [u, t], tint: [255; 4] })
+            if j == HEIGHT || i == WIDTH { continue }
+            let v = j * (WIDTH + 1) + i
+            let next = v + WIDTH + 1
+            for k in [v, next, v + 1, v + 1, next, next + 1] { g.corners.push(k) }
+        }
+    }
+}
+
+fn WaterGrid.mesh(g: WaterGrid) -> aion.scene.Mesh from { g } {
+    aion.scene.Mesh { texture: .None, vertices: g.points.view_of(), indices: g.corners.view_of(), skin: .None, open: true, full: true }
+}
+
+priv fn input_list(stream: u32) -> aion.scene.List {
+    aion.scene.List { name: "source_rows", slot: aion.world.spectrum.Lists.SourceRows.slot(), stream }
+}
+
+priv fn stage_of_band(name: str, from_row: u32, target: u32) -> aion.scene.Kernel {
+    aion.scene.Kernel {
+        before: 0
+        shaders: SPECTRUM
+        name: name.clone()
+        blocks: [rows("control", aion.world.spectrum.Lists.Control.slot(), 1)]
+        reads: [input_list(from_row)]
+        writes: [aion.scene.List { name: "destination", slot: aion.world.spectrum.Lists.Destination.slot(), stream: target }]
+    }
+}
+
+priv fn wave_passes(stream: u32, maps: u32, mut kernels: Vec<aion.scene.Kernel>) {
+    let scratch = stream + 1
+    let result = stream + 2
+    kernels.push(stage_of_band("phases_kernel", stream, result))
+    kernels.push(stage_of_band("rows_kernel", result, scratch))
+    kernels.push(stage_of_band("rows_kernel", scratch, result))
+    for level in 0u32..LAYERS {
+        let side = std.num.min(8u32, SIDE >> level)
+        let step = aion.scene.Kernel {
+            before: 0
+            shaders: SPECTRUM
+            name: if level == 0 { "slopes_kernel" } else { "lower_kernel" }
+            group: [side, side]
+            canvases: [
+                aion.scene.KernelCanvas { name: "slopes", slot: aion.world.spectrum.Images.Slopes.slot(), picture: aion.scene.level_of(maps, level) }
+                aion.scene.KernelCanvas { name: "spread", slot: aion.world.spectrum.Images.Spread.slot(), picture: aion.scene.level_of(maps + 1, level) }
+            ]
+        }
+        if level == 0 { step.reads.push(input_list(result)) }
+        else {
+            step.art = [
+                read("prior", aion.world.spectrum.Images.Prior.slot(), aion.scene.level_of(maps, level - 1))
+                read("squares", aion.world.spectrum.Images.Squares.slot(), aion.scene.level_of(maps + 1, level - 1))
+            ]
+        }
+        kernels.push(move step)
+    }
+}
+
+fn Tide.of(s: Stock, look: aion.scene.Look) -> Tide {
+    let faces = if aion.world.uses.MORPHS { s.originals.morphs[0].changes.len().to_u32() } else { 0 }
+    let measured = if aion.world.uses.BEAM && !s.profiles.rows.is_empty() { if aion.world.uses.MIRRORS { 2 } else { 1 } } else { 0 }
+    let land: u32 = if aion.world.uses.LAND && !s.originals.land[0].heights.is_empty() { 1 } else { 0 }
+    let marks: u32 = if aion.world.uses.MARK && !s.album.is_empty() { 1 } else { 0 }
+    let first = look.paints.len().to_u32() + SPARK_PAINTS
+    let joined = if look.joined is .Some(route) { route.paints.len().to_u32() + SPARK_PAINTS } else { first }
+    Tide { mesh: s.forms.len().to_u32(), paint: [first, joined], first: faces, streams: WEIGHT_ROWS + marks + measured + land + if faces == 0 { 0 } else { faces + 2 } }
+}
+
+priv fn column_pass(sheet: u32, column: u32) -> aion.scene.Kernel {
+    aion.scene.Kernel {
+        before: 0
+        shaders: SPECTRUM
+        name: "column_kernel"
+        blocks: [rows("control", aion.world.spectrum.Lists.Control.slot(), 1)]
+        art: [aion.scene.Art { name: "suns", slot: aion.world.spectrum.Images.Suns.slot(), from: .Sheet(sheet), reads: .Numbers }]
+        canvases: [aion.scene.KernelCanvas { name: "column", slot: aion.world.spectrum.Images.Column.slot(), picture: column }]
+    }
+}
+
+fn included(sea: bool) -> bool { if sea { aion.world.uses.SEA_TYPE } else { aion.world.uses.LAKE_TYPE } }
+
+fn start_band(sea: bool) -> u32 { if sea { LAKES } else { 0 } }
+
+fn Tide.prepare(t: Tide, sheet: u32, mut pictures: Vec<aion.scene.Picture>, mut kernels: Vec<aion.scene.Kernel>, mut paints: Vec<aion.scene.Paint>) {
+    let columns = pictures.len().to_u32()
+    let early: Vec<aion.scene.Kernel> = []
+    for i in 0u32..KINDS {
+        early.push(column_pass(sheet, pictures.len().to_u32()))
+        pictures.push(aion.scene.Picture { format: .Light, size: .Fixed { width: 16, height: 64 } })
+    }
+    let base = pictures.len().to_u32()
+    for band in 0u32..BANDS {
+        for _ in 0..2 { pictures.push(aion.scene.Picture { format: .Light, size: .Fixed { width: SIDE, height: SIDE }, smaller: LAYERS - 1 }) }
+        wave_passes(t.streams + band * SPAN, base + band * 2, mut early)
+    }
+    let pass = paints[SKY.to_u64()].pass
+    for sea in [false, true] {
+        if !included(sea) { continue }
+        let band = start_band(sea)
+        let first = t.streams + band * SPAN + 2
+        let at = base + band * 2
+        let second = if sea { at + 2 } else { at }
+        let paint = lit("aion.world.water", "waves_fragment", false)
+        paint.pass = pass
+        paint.vertex = "waves_vertex"
+        paint.cull_back = false
+        paint.body = .Some(aion.scene.Body { points: BufferSlot.Points.slot() })
+        paint.lanes = [
+            aion.scene.Lane { slot: BufferSlot.Weights.slot(), stream: first }
+            aion.scene.Lane { slot: BufferSlot.Changed.slot(), stream: if sea { first + SPAN } else { first } }
+        ]
+        paint.blocks = [air(), rows("batch", BufferSlot.Batch.slot(), WATER_ROWS)]
+        paint.art[0] = waves_art("art", ImageSlot.Art.slot(), at)
+        paint.art.push(waves_art("variance", aion.world.water.Maps.Variance.slot(), at + 1))
+        paint.art.push(waves_art("ripples", aion.world.water.Maps.Ripples.slot(), second))
+        paint.art.push(waves_art("creases", aion.world.water.Maps.Creases.slot(), second + 1))
+        paint.art.push(read("bottom", aion.world.water.Maps.Bottom.slot(), ABOVE))
+        paint.art.push(seen("column", aion.world.water.Maps.Column.slot(), columns + band, SamplerSlot.Soft.slot(), false))
+        paint.art.push(aion.scene.Art {
+            name: "response"
+            slot: aion.world.water.Maps.Response.slot()
+            from: .Sheet(sheet + 1)
+            reads: .Numbers
+            sampler: .Some(aion.scene.Sampler { slot: SamplerSlot.Soft.slot() })
+        })
+        paint.art.push(aion.scene.Art {
+            name: "detail"
+            slot: aion.world.water.Maps.Detail.slot()
+            from: .Sheet(sheet + 2 + band)
+            reads: .Numbers
+            sampler: .Some(sharp())
+        })
+        paints.push(move paint)
+    }
+    let late: Vec<aion.scene.Kernel> = []
+    for kernel in move std.mem.take(mut kernels) { if kernel.before == 0 { kernels.push(move kernel) } else { late.push(move kernel) } }
+    kernels.append_move(early)
+    kernels.append_move(late)
+}
+
+priv fn waves_art(name: str, slot: u64, picture: u32) -> aion.scene.Art {
+    aion.scene.Art { name: name.clone(), slot, from: .Picture(picture), sampler: .Some(sharp()) }
+}
+
+fn Tide.run(t: Tide, band: u32, tick: u64, hz: u32, mut out: aion.scene.Frame) {
+    let slot = t.streams + band * SPAN
+    out.rooms.push((slot, WAVE_ROWS * 4))
+    out.rooms.push((slot + 1, FIELD_WORDS))
+    out.rooms.push((slot + 2, FIELD_WORDS))
+    let kernel = t.first + KINDS + band * BAND_KERNELS
+    for i in 0u32..TRANSFORM {
+        let phase = if i == 0 { tick.to_f32() * (60.0 / hz.to_f32()) } else if i == 1 { 8.0 } else { 64.0 }
+        let data = out.block([[phase, 0.0, 0.0, 0.0]])
+        out.run(kernel + i, [data], .Of { wide: SIDE, high: 64 })
+    }
+    for i in 0u32..LAYERS { out.run(kernel + TRANSFORM + i, [], .Of { wide: SIDE >> i, high: SIDE >> i }) }
+}
