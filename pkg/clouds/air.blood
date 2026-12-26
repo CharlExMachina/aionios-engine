@@ -1,0 +1,253 @@
+namespace aion.clouds
+
+const HEAT: f32 = 2490.0
+const RAINS: f32 = 0.0008
+const RAIN: f32 = 0.002
+const HAZE: f32 = 0.0000001
+const CALM: f64 = 600.0
+const MIXES: [f64; 3] = [0.001094, 0.001133, 0.001229]
+const NUDGE: f32 = 0.5
+const LONGEST: f64 = 0.9
+
+struct Air {
+    body: Body
+    cloud: Vec<f32>
+    lift: Vec<f32>
+    press: Vec<f32>
+    old: [Vec<f32>; 5]
+    rate: [Vec<f32>; 5]
+    waves: Waves
+    spread: Vec<f32>
+    turned: Vec<f32>
+    drift: [f64; 2]
+    now: f64
+}
+
+@overflow(wrap)
+fn dice(mut state: u64) -> f32 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    (state >> 40).to_f32() / 8_388_608.0 - 1.0
+}
+
+fn Air.empty(grid: Grid) -> Air {
+    let waves = Waves.new(grid.wide)
+    let turned: Vec<f32> = Vec.filled(grid.tall * grid.wide * 2 * waves.row, 0.0)
+    Air {
+        body: Body { grid, layers: grid.layers(), fields: [grid.room(), grid.room(), grid.room(), grid.room(), grid.room()] }
+        cloud: grid.room()
+        lift: grid.room()
+        press: grid.room()
+        old: [grid.room(), grid.room(), grid.room(), grid.room(), grid.room()]
+        rate: [grid.room(), grid.room(), grid.room(), grid.room(), grid.room()]
+        waves
+        spread: turned.clone()
+        turned
+        drift: [0.0; 2]
+        now: 0.0
+    }
+}
+
+fn Air.calm(grid: Grid) -> Air needs { std.tasks.Tasks } {
+    let a = Air.empty(grid)
+    let (low, state) = ([k for k in 0..grid.tall if grid.middle(k) < 1500.0], 88172645463333171u64)
+    for k in low { a.drift[0] += a.body.layers[k].trade / low.len().to_f64() }
+    a.drift[1] = SIDEWAYS
+    for k in 0..grid.tall {
+        let (layer, stirs) = (a.body.layers[k], grid.middle(k) < 1600.0)
+        for j in 0..grid.wide {
+            for i in grid.at(k, j)..grid.at(k, j) + grid.wide {
+                let (one, two) = (dice(mut state), dice(mut state))
+                a.body.fields[EAST][i] = (layer.trade - a.drift[0]).to_f32()
+                a.body.fields[WARM][i] = layer.warm.to_f32() + if stirs { 0.1 * one } else { 0.0 }
+                a.body.fields[WET][i] = layer.water.to_f32() + if stirs { 0.000025 * two } else { 0.0 }
+            }
+        }
+    }
+    a.settle()
+    a
+}
+
+fn lean(i: u64, on_face: bool) -> (u64, f32) {
+    let at = if on_face { i.to_f32() * 0.5 } else { (i.to_f32() + 0.5) * 0.5 + 0.5 }
+    let base = at.floor();
+    (base.to_u64() + if on_face { 1 } else { 0 }, at - base)
+}
+
+fn finer(from: Vec<f32>, coarse: Grid, mut to: Vec<f32>, fine: Grid, faces: [bool; 3]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut to[fine.lay * RIM..fine.lay * (RIM + fine.tall)], fine.lay) { k, mut sheet =>
+        let (z, c) = lean(k, faces[2])
+        for j in 0..fine.wide {
+            let (y, b) = lean(j, faces[1])
+            for i in 0..fine.wide {
+                let (x, a) = lean(i, faces[0])
+                let all: f32 = 0.0
+                for n in 0u64..8 {
+                    let (nx, ny, nz) = (n & 1, n >> 1 & 1, n >> 2)
+                    let part = (if nx == 1 { a } else { 1.0 - a }) * (if ny == 1 { b } else { 1.0 - b }) * (if nz == 1 { c } else { 1.0 - c })
+                    all += part * from[((z + nz + RIM - 1) * coarse.line + y + ny + RIM - 1) * coarse.line + x + nx + RIM - 1]
+                }
+                sheet[(j + RIM) * fine.line + i + RIM] = all
+            }
+        }
+    }
+}
+
+fn Air.halved(air: Air) -> Air needs { std.tasks.Tasks } {
+    let old = air.body.grid
+    let grid = Grid.new(old.wide * 2, old.tall * 2, old.cell / 2.0)
+    let a = Air.empty(grid)
+    finer(air.body.fields[EAST], old, mut a.body.fields[EAST], grid, [true, false, false])
+    finer(air.body.fields[NORTH], old, mut a.body.fields[NORTH], grid, [false, true, false])
+    finer(air.body.fields[UP], old, mut a.body.fields[UP], grid, [false, false, true])
+    finer(air.body.fields[WARM], old, mut a.body.fields[WARM], grid, [false; 3])
+    finer(air.body.fields[WET], old, mut a.body.fields[WET], grid, [false; 3])
+    a.drift = air.drift
+    a.now = air.now
+    a.settle()
+    a
+}
+
+fn Air.settle(mut a: Air) needs { std.tasks.Tasks } {
+    let g = a.body.grid
+    g.wrap(mut a.body.fields[WARM], .Flat)
+    g.wrap(mut a.body.fields[WET], .Flat)
+    g.wrap(mut a.body.fields[UP], .Lifted)
+    a.even_out(1.0)
+}
+
+fn Air.condense(mut a: Air) needs { std.tasks.Tasks } {
+    let g = a.body.grid
+    let (warm, water, layers): ([f32], [f32], view Vec<Layer>) = (a.body.fields[WARM], a.body.fields[WET], a.body.layers)
+    std.tasks.par_for_chunks_mut(mut a.cloud[g.lay * RIM..g.lay * (RIM + g.tall)], g.lay) { k, mut sheet =>
+        let (share, press, turns) = (all(layers[k].share.to_f32()), all(layers[k].press.to_f32()), all(HEAT))
+        for j in 0..g.wide {
+            let (from, i) = (g.at(k, j), 0u64)
+            while i < g.wide {
+                let (dry, wet) = (eight(warm, from + i) * share, eight(water, from + i))
+                let now = dry
+                for _ in 0u32..4 {
+                    let off = now - all(29.65)
+                    let full = all(611.2) * grown(all(17.67) * (now - all(273.15)) / off)
+                    let holds = all(0.622) * full / (press - all(0.378) * full)
+                    let more = all(4302.645) / (off * off)
+                    now = larger(now - (now - dry - turns * (wet - holds)) / (all(1.0) + turns * holds * more), dry)
+                }
+                let drops = (now - dry) / turns
+                put(std.simd.f32x8.select(drops < all(HAZE), all(0.0), drops), mut sheet, (j + RIM) * g.line + RIM + i)
+                i += LANES
+            }
+        }
+    }
+    let cloud: [f32] = a.cloud
+    std.tasks.par_for_chunks_mut(mut a.lift[g.lay * RIM..g.lay * (RIM + g.tall)], g.lay) { k, mut sheet =>
+        let per = all(HEAT / layers[k].share.to_f32())
+        let sum: f64 = 0.0
+        for j in 0..g.wide {
+            let (from, to, line, i) = (g.at(k, j), (j + RIM) * g.line + RIM, all(0.0), 0u64)
+            while i < g.wide {
+                let drops = eight(cloud, from + i)
+                let light = (eight(warm, from + i) + per * drops) * (all(1.0) + all(0.608) * (eight(water, from + i) - drops) - drops)
+                put(light, mut sheet, to + i)
+                line = line + light
+                i += LANES
+            }
+            sum += std.simd.f32x8.reduce_add(line).to_f64()
+        }
+        let mean = (sum / (g.wide * g.wide).to_f64()).to_f32()
+        for x in mut sheet { x -= mean }
+    }
+}
+
+fn Air.even_out(mut a: Air, seconds: f64) needs { std.tasks.Tasks } {
+    let g = a.body.grid
+    let (n, row, tall) = (g.wide, a.waves.row, g.tall)
+    let per = (1.0 / (g.cell * seconds)).to_f32()
+    g.wrap(mut a.body.fields[EAST], .Flat)
+    g.wrap(mut a.body.fields[NORTH], .Flat)
+    let (winds, waves, layers): (view [Vec<f32>; 5], view Waves, view Vec<Layer>) = (a.body.fields, a.waves, a.body.layers)
+    std.tasks.par_for_chunks_mut(mut a.spread, 2 * n * 2 * row) { pair, mut out =>
+        let (bench, plane): (Bench, Vec<f32>) = (waves.bench(), Vec.filled(n * n, 0.0))
+        for l in 0..out.len() / (n * 2 * row) {
+            let k = pair * 2 + l
+            let (dense, under, over) = (all(layers[k].dense.to_f32()), all(if k > 0 { layers[k].under.to_f32() } else { 0.0 }), all(if k + 1 < tall { layers[k + 1].under.to_f32() } else { 0.0 }))
+            for j in 0..n {
+                let (at, i) = (g.at(k, j), 0u64)
+                while i < n {
+                    let sides = eight(winds[EAST], at + i + 1) - eight(winds[EAST], at + i) + eight(winds[NORTH], at + i + g.line) - eight(winds[NORTH], at + i)
+                    put(all(per) * (dense * sides + over * eight(winds[UP], at + i + g.lay) - under * eight(winds[UP], at + i)), mut plane, j * n + i)
+                    i += LANES
+                }
+            }
+            waves.there(plane, mut bench, mut out[l * n * 2 * row..(l + 1) * n * 2 * row])
+        }
+    }
+    let spread: [f32] = a.spread
+    let square = 1.0 / (g.cell * g.cell)
+    std.tasks.par_for_chunks_mut(mut a.turned, tall * 2 * row) { r, mut column =>
+        let bend: Vec<f32> = [((4.0 - 2.0 * waves.cosines[r].to_f64() - 2.0 * waves.cosines[p % n].to_f64()) * square).to_f32() for p in 0..row]
+        let swing: Vec<f32> = Vec.filled(tall * row, 0.0)
+        for k in 0..tall {
+            let (under, over) = (if k > 0 { (layers[k].under * square).to_f32() } else { 0.0 }, if k + 1 < tall { (layers[k + 1].under * square).to_f32() } else { 0.0 })
+            let (dense, from, to, i) = (layers[k].dense.to_f32(), (k * n + r) * 2 * row, k * 2 * row, 0u64)
+            while i < row {
+                let (real, other, held) = (eight(spread, from + i), eight(spread, from + row + i), all(-(under + over)) - all(dense) * eight(bend, i))
+                if k > 0 {
+                    held = held - all(under) * eight(swing, (k - 1) * row + i)
+                    real = real - all(under) * eight(column, to - 2 * row + i)
+                    other = other - all(under) * eight(column, to - row + i)
+                }
+                if r == 0 && i == 0 && k + 1 == tall { held = std.simd.f32x8.from_array([-1.0e30, held.lane(1), held.lane(2), held.lane(3), held.lane(4), held.lane(5), held.lane(6), held.lane(7)]) }
+                put(all(over) / held, mut swing, k * row + i)
+                put(real / held, mut column, to + i)
+                put(other / held, mut column, to + row + i)
+                i += LANES
+            }
+        }
+        for up in 1..tall {
+            let k = tall - 1 - up
+            let (to, i) = (k * 2 * row, 0u64)
+            while i < row {
+                let c = eight(swing, k * row + i)
+                put(eight(column, to + i) - c * eight(column, to + 2 * row + i), mut column, to + i)
+                put(eight(column, to + row + i) - c * eight(column, to + 3 * row + i), mut column, to + row + i)
+                i += LANES
+            }
+        }
+    }
+    let turned: [f32] = a.turned
+    std.tasks.par_for_chunks_mut(mut a.press[g.lay * RIM..g.lay * (RIM + tall)], g.lay * 2) { pair, mut sheets =>
+        let (bench, plane): (Bench, Vec<f32>) = (waves.bench(), Vec.filled(n * n, 0.0))
+        for l in 0..sheets.len() / g.lay {
+            let k = pair * 2 + l
+            for r in 0..n {
+                let from = (r * tall + k) * 2 * row
+                for p in 0..row {
+                    bench.turned.real[r * row + p] = turned[from + p]
+                    bench.turned.other[r * row + p] = turned[from + row + p]
+                }
+            }
+            waves.home(mut bench, mut plane)
+            for j in 0..n { for i in 0..n { sheets[(l * g.line + j + RIM) * g.line + RIM + i] = plane[j * n + i] } }
+        }
+    }
+    g.wrap(mut a.press, .Flat)
+    let (press, by): ([f32], f32) = (a.press, (seconds / g.cell).to_f32())
+    for way in 0u64..3 {
+        let back = [1u64, g.line, g.lay][way]
+        std.tasks.par_for_chunks_mut(mut a.body.fields[way][g.lay * RIM..g.lay * (RIM + tall)], g.lay) { k, mut sheet =>
+            if way == UP && k == 0 { return }
+            for j in 0..n {
+                let (from, to, i) = (g.at(k, j), (j + RIM) * g.line + RIM, 0u64)
+                while i < n {
+                    put(eight(sheet, to + i) - all(by) * (eight(press, from + i) - eight(press, from + i - back)), mut sheet, to + i)
+                    i += LANES
+                }
+            }
+        }
+    }
+    g.wrap(mut a.body.fields[EAST], .Flat)
+    g.wrap(mut a.body.fields[NORTH], .Flat)
+    g.wrap(mut a.body.fields[UP], .Lifted)
+}

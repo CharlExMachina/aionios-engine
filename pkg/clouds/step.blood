@@ -1,0 +1,150 @@
+namespace aion.clouds
+
+const RISES: f32 = 0.016404682
+
+struct Sea { heat: f32, vapour: f32, drag: f32 }
+
+fn Air.sea(a: Air, means: [Vec<f64>; 2]) -> Sea {
+    let g = a.body.grid
+    let speed: f64 = 0.0
+    for j in 0..g.wide {
+        for i in g.at(0, j)..g.at(0, j) + g.wide {
+            let (x, y) = (a.body.fields[EAST][i].to_f64() + a.drift[0], a.body.fields[NORTH][i].to_f64() + a.drift[1])
+            speed += (x * x + y * y).sqrt()
+        }
+    }
+    speed /= (g.wide * g.wide).to_f64()
+    let full = 611.2 * aion.libm.exp(17.67 * (SEA - 273.15) / (SEA - 29.65))
+    let holds = 0.622 * full / (GROUND - 0.378 * full)
+    Sea {
+        heat: (MIXES[0] * speed * (SEA / aion.libm.pow(GROUND / STANDARD, DRY) - means[0][0]) / g.cell).to_f32()
+        vapour: (MIXES[1] * speed * (holds - means[1][0]) / g.cell).to_f32()
+        drag: (MIXES[2] * speed * speed / g.cell).to_f32()
+    }
+}
+
+@derive(Copy)
+struct Push { warm: f32, water: f32, rest: f32, drag: f32, trade: f32, rain: f32, mean_warm: f32, mean_water: f32 }
+
+fn Air.pushes(a: Air) -> Vec<Push> needs { std.tasks.Tasks } {
+    let g = a.body.grid
+    let means = [g.means(a.body.fields[WARM]), g.means(a.body.fields[WET])]
+    let sea = a.sea(means)
+    let out: Vec<Push> = []
+    for k in 0..g.tall {
+        let layer = a.body.layers[k]
+        let (warm, water) = (COOLS, layer.dries)
+        if layer.sinks < 0.0 && k + 1 < g.tall {
+            warm -= layer.sinks * (means[0][k + 1] - means[0][k]) / g.cell
+            water -= layer.sinks * (means[1][k + 1] - means[1][k]) / g.cell
+        }
+        let above = g.middle(k) - g.tall.to_f64() * g.cell + CALM
+        out.push(Push {
+            warm: warm.to_f32() + if k == 0 { sea.heat } else { 0.0 }
+            water: water.to_f32() + if k == 0 { sea.vapour } else { 0.0 }
+            rest: if above > 0.0 { (0.02 * above / CALM).to_f32() } else { 0.0 }
+            drag: if k == 0 { sea.drag } else { 0.0 }
+            trade: layer.trade.to_f32()
+            rain: HEAT / layer.share.to_f32()
+            mean_warm: means[0][k].to_f32()
+            mean_water: means[1][k].to_f32()
+        })
+    }
+    out
+}
+
+fn Air.advance(mut a: Air, seconds: f64) needs { std.tasks.Tasks } {
+    let g = a.body.grid
+    for kind in 0u64..5 { a.body.carry(kind, if kind == WARM { 0.000001 } else { 0.000000000001 }, mut a.rate[kind]) }
+    a.condense()
+    let pushes = a.pushes()
+    let (cloud, lift, spin): ([f32], [f32], f32) = (a.cloud, a.lift, SPIN.to_f32())
+    let (rises, by, drift) = (RISES, seconds.to_f32(), [a.drift[0].to_f32(), a.drift[1].to_f32()])
+    let winds: view [Vec<f32>; 5] = a.body.fields
+    for kind in 0u64..5 {
+        std.tasks.par_for_chunks_mut(mut a.rate[kind][g.lay * RIM..g.lay * (RIM + g.tall)], g.lay) { k, mut sheet =>
+            let p = pushes[k]
+            if kind == UP && k == 0 { return }
+            for j in 0..g.wide {
+                let (from, to, i) = (g.at(k, j), (j + RIM) * g.line + RIM, 0u64)
+                while i < g.wide {
+                    let own = eight(winds[kind], from + i)
+                    let more = if kind <= NORTH {
+                        let (x, y) = (eight(winds[EAST], from + i) + all(drift[0]), eight(winds[NORTH], from + i) + all(drift[1]))
+                        let pull = all(p.drag) / (root(x * x + y * y) + all(0.1))
+                        if kind == EAST { all(spin) * (y - all(drift[1])) - pull * x - all(p.rest) * (x - all(p.trade)) } else { all(-spin) * (x - all(p.trade)) - pull * y - all(p.rest) * (y - all(drift[1])) }
+                    } else if kind == UP {
+                        all(rises) * (eight(lift, from + i) + eight(lift, from + i - g.lay)) - all(p.rest) * own
+                    } else {
+                        let falls = all(RAIN) * larger(eight(cloud, from + i) - all(RAINS), all(0.0))
+                        if kind == WARM { all(p.warm) + falls * all(p.rain) - all(p.rest) * (own - all(p.mean_warm)) } else { all(p.water) - falls - all(p.rest) * (own - all(p.mean_water)) }
+                    }
+                    put(eight(sheet, to + i) + more, mut sheet, to + i)
+                    i += LANES
+                }
+            }
+        }
+    }
+    let (old, rate): (view [Vec<f32>; 5], view [Vec<f32>; 5]) = (a.old, a.rate)
+    for kind in 0u64..5 {
+        std.tasks.par_for_chunks_mut(mut a.body.fields[kind][g.lay * RIM..g.lay * (RIM + g.tall)], g.lay) { k, mut sheet =>
+            let (first, i) = ((k + RIM) * g.lay, 0u64)
+            while i < g.lay {
+                put(eight(old[kind], first + i) + all(by) * eight(rate[kind], first + i), mut sheet, i)
+                i += LANES
+            }
+        }
+    }
+    g.wrap(mut a.body.fields[WARM], .Flat)
+    g.wrap(mut a.body.fields[WET], .Flat)
+    g.wrap(mut a.body.fields[UP], .Lifted)
+    a.even_out(seconds)
+}
+
+fn Air.fastest(a: Air) -> f64 needs { std.tasks.Tasks } {
+    let g = a.body.grid
+    let winds: view [Vec<f32>; 5] = a.body.fields
+    let levels: Vec<u64> = [k for k in 0..g.tall]
+    let each = std.tasks.par_map(levels) { k =>
+        let most = all(1.0)
+        for j in 0..g.wide {
+            let (from, i) = (g.at(k, j), 0u64)
+            while i < g.wide {
+                most = larger(most, unsigned(eight(winds[EAST], from + i)) + unsigned(eight(winds[NORTH], from + i)) + unsigned(eight(winds[UP], from + i)))
+                i += LANES
+            }
+        }
+        std.simd.f32x8.reduce_max(most)
+    }
+    let most: f32 = 1.0
+    for one in each { most = most.max(one) }
+    most.to_f64()
+}
+
+fn Air.turn(mut a: Air, most: f64) -> f64 needs { std.tasks.Tasks } {
+    let g = a.body.grid
+    let seconds = most.min(LONGEST * g.cell / a.fastest())
+    for kind in 0u64..5 {
+        let field: [f32] = a.body.fields[kind]
+        std.tasks.par_for_chunks_mut(mut a.old[kind], g.lay) { k, mut sheet =>
+            let _ = std.slice.copy_from(mut sheet, field[k * g.lay..(k + 1) * g.lay])
+        }
+    }
+    a.advance(seconds / 3.0)
+    a.advance(seconds / 2.0)
+    a.advance(seconds)
+    a.now += seconds
+    seconds
+}
+
+fn Air.live(mut a: Air, seconds: f64, most: f64, say: f64, tell: (Air) -> ()) needs { std.tasks.Tasks } {
+    let (end, next) = (a.now + seconds, a.now + say)
+    while a.now < end - 0.000001 {
+        let _ = a.turn(most.min(end - a.now))
+        if a.now >= next - 0.000001 || a.now >= end - 0.000001 {
+            a.condense()
+            tell(a)
+            next += say
+        }
+    }
+}
