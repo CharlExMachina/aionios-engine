@@ -64,14 +64,16 @@ pub fn waves_vertex(
     let y = (air.eye.lane(1) - middle.lane(1)) / metre
     let reach = y.abs().max(1.0)
     let row = uv.lane(1)
-    let z = if row < 0.75 { (row * 6.0).exp() * 0.3 - 0.3 } else { 26.70514 * ((row - 0.75) * 20.0).exp() }
+    let z = if row < 0.75 { (row * 6.0).exp() * 0.3 - 0.3 } else { 26.70514 * ((row - 0.75) * (if batch.time.lane(3) > 0.0 { 20.0 } else { 80.0 })).exp() }
     let depth = (z - batch.time.lane(2)) * reach
     let wide = (z + 1.0) * reach * batch.right.lane(3)
     let world = shade.xyz(air.eye) + (along * depth + right * ((2.0 * uv.lane(0) - 1.0) * wide)) * metre
-    let p = shade.xz(world) / metre
+    let centre = shade.xz(batch.middle)
+    let half = shade.xy(batch.half)
+    let p = (shade.xz(world) / metre).max(centre - half).min(centre + half)
     let h = height(weights, p / batch.half.lane(2))
     if batch.time.lane(3) > 0.0 { h += height(changed, p / 8.0) }
-    let place = shade.vec4(world.lane(0), middle.lane(1) + h * metre, world.lane(2), 1.0)
+    let place = shade.vec4(p.lane(0) * metre, middle.lane(1) + h * metre, p.lane(1) * metre, 1.0)
     Crest { position: air.clip.apply(place), place }
 }
 
@@ -105,6 +107,8 @@ fn along(m: simd<f32, 4>, v: simd<f32, 2>) -> f32 {
     shade.dot(m, shade.vec3(x * x, 2.0 * x * y, y * y)) / shade.dot2(v, v).max(0.0000001)
 }
 
+fn facing_seen(facing: f32, variance: f32) -> f32 { 0.5 * (facing + (facing * facing + 4.0 * variance).sqrt()) }
+
 fn joint(a: f32, b: f32) -> f32 { a * b / (a + b - a * b).max(0.00000001) }
 
 fn tangent(v: simd<f32, 4>, n: simd<f32, 4>) -> simd<f32, 2> {
@@ -120,6 +124,7 @@ fn glint(view: simd<f32, 4>, sun: simd<f32, 4>, n: simd<f32, 4>, face: f32, m: s
     let y = m.lane(0) * dir.lane(1) - m.lane(1) * dir.lane(0)
     let solve = shade.vec2(x, y) / det
     let density = (-shade.dot2(dir, solve)).exp() / (PI * det.sqrt() * square(square(up)))
+    if density < 0.00001 { return 0.0 }
     let unit = shade.vec3(1.0, 0.0, 1.0)
     let residual = m - unit * rough
     let eye = tangent(view, n)
@@ -128,16 +133,10 @@ fn glint(view: simd<f32, 4>, sun: simd<f32, 4>, n: simd<f32, 4>, face: f32, m: s
     let b = visible(shade.dot(n, sun), along(residual, beam))
     let centre = dir - solve * rough
     let conditional = (unit - shade.vec3(m.lane(2), -m.lane(1), m.lane(0)) * (rough / det)) * rough
-    let offset = eye * (along(conditional, eye).max(0.0) * 0.5 / shade.dot2(eye, eye).max(0.0000001)).sqrt()
-    let total: f32 = 0.0
-    for i in 0u32..5 {
-        let slope = centre + offset * ((i.to_f32() - 2.0) * 1.22)
-        let norm = 1.0 / (1.0 + shade.dot2(slope, slope)).sqrt()
-        let facing = (shade.dot(n, view) + shade.dot2(slope, eye)) * norm
-        let facing_sun = (shade.dot(n, sun) + shade.dot2(slope, beam)) * norm
-        let weight = if i == 2 { 0.488 } else if i == 1 || i == 3 { 0.233 } else { 0.023 }
-        total += weight * joint(visible(facing, rough), visible(facing_sun, rough))
-    }
+    let norm = 1.0 / (1.0 + shade.dot2(centre, centre)).sqrt()
+    let facing = (shade.dot(n, view) + shade.dot2(centre, eye)) * norm
+    let facing_sun = (shade.dot(n, sun) + shade.dot2(centre, beam)) * norm
+    let total = joint(visible(facing, rough + along(conditional, eye).max(0.0)), visible(facing_sun, rough + along(conditional, beam).max(0.0)))
     density * fresnel(shade.dot(h, view)) * joint(a, b) * total * 0.25 / face
 }
 
@@ -160,34 +159,36 @@ pub struct Daylight {
     @shade.Kit(only: "PHOTOGRAPHED") pub coarser: shade.Texture
 }
 
-fn reflected(room: Daylight, d: simd<f32, 4>, blur: f32) -> simd<f32, 4> {
+fn reflected(room: Daylight, ray: simd<f32, 4>) -> simd<f32, 4> {
+    let d = shade.vec3(ray.lane(0), ray.lane(1).abs().max(0.02), ray.lane(2))
     if PHOTOGRAPHED {
-        if room.air.aureole.lane(3) < 0.0 { return aion.world.light.photographed(room.air, d, blur, room.coarser, room.sharp) }
+        if room.air.aureole.lane(3) < 0.0 { return aion.world.light.photographed(room.air, d, 0.0, room.coarser, room.sharp) }
     }
-    aion.world.light.sky(room.air, d, blur)
+    aion.world.light.clear_sky(room.air, d)
 }
 
-fn reaches(v: Crest, view: simd<f32, 4>, n: simd<f32, 4>, distance: f32, room: Daylight) -> f32 {
+fn reaches(v: Crest, view: simd<f32, 4>, distance: f32, room: Daylight) -> f32 {
+    let up = shade.vec4(0.0, 1.0, 0.0, 0.0)
     let p = aion.world.light.Skin {
         position: v.position
         world: v.place
-        normal: shade.with_w(n, 0.0)
+        normal: up
         view: shade.with_w(view, 0.0)
         color: shade.vec4(0.0, 0.0, 0.0, 0.0)
         distance
-        face: shade.with_w(n, 0.0)
+        face: up
         radius: 1000000.0
         sunk: 0.0
         bend: 0.0
         ramp: shade.vec2(1.0, 0.0)
         own: 0.0
-        leaning: shade.with_w(n, 0.0)
+        leaning: up
         made: shade.vec4(0.0, 0.0, 0.0, 0.0)
         matter: aion.world.matter.none()
     }
-    if shade.dot(n, shade.xyz(room.air.sun)) <= 0.0 { return 0.0 }
+    if room.air.sun.lane(1) <= 0.0 { return 0.0 }
     if !shade.uses(aion.world.Feature.Shadows.bit()) || room.air.finish.lane(3) < 0.0 { return 1.0 }
-    aion.world.light.cast_share(aion.world.light.spot(p, room.air), 0.0, room.air, room.exact, room.standing_near, room.standing_mid, room.standing_far, room.standing_farthest, room.moving_past_closest, room.moving_past_near, room.closest)
+    aion.world.light.cast_share(aion.world.light.spot(p, room.air), 0.0, true, room.air, room.exact, room.standing_near, room.standing_mid, room.standing_far, room.standing_farthest, room.moving_past_closest, room.moving_past_near, room.closest)
 }
 
 fn refract(view: simd<f32, 4>, n: simd<f32, 4>, face: f32) -> simd<f32, 4> {
@@ -198,31 +199,20 @@ fn fade(c: simd<f32, 4>, path: f32) -> simd<f32, 4> {
     shade.vec3((-c.lane(0) * path).exp(), (-c.lane(1) * path).exp(), (-c.lane(2) * path).exp())
 }
 
-fn table(column: shade.Texture, soft: shade.Sampler, at: simd<f32, 2>, t: f32, u: f32) -> simd<f32, 4> {
-    let cell = shade.vec2(1.0, 1.0) / column.size()
-    let a = shade.xyz(column.sample_level(soft, at * cell, 0.0))
-    let b = shade.xyz(column.sample_level(soft, (at + shade.vec2(0.0, 16.0)) * cell, 0.0))
-    let c = shade.xyz(column.sample_level(soft, (at + shade.vec2(0.0, 64.0)) * cell, 0.0))
-    let d = shade.xyz(column.sample_level(soft, (at + shade.vec2(0.0, 80.0)) * cell, 0.0))
-    let response = shade.mix(shade.mix(a, b, t), shade.mix(c, d, t), u)
-    response * response
-}
-
-fn column_light(column: shade.Texture, soft: shade.Sampler, through: simd<f32, 4>, sun: simd<f32, 4>, deep: f32, slice: f32, light: simd<f32, 4>, diffuse: simd<f32, 4>) -> simd<f32, 4> {
+fn column_light(column: shade.Texture, soft: shade.Sampler, through: simd<f32, 4>, sun: simd<f32, 4>, deep: f32, light: simd<f32, 4>, diffuse: simd<f32, 4>) -> simd<f32, 4> {
     let s = shade.xz(sun)
     let d = shade.xz(through)
     let bearing = 1.5 * (1.0 + shade.dot2(s, d) / (shade.dot2(s, s) * shade.dot2(d, d)).max(0.00000001).sqrt())
     let base = bearing.floor().min(2.0)
-    let depth = (1.8 * (1.0 + 4.0 * deep).log2()).min(15.0)
-    let x = 7.0 * shade.saturate1((-through.lane(1) - 0.4) / 0.6)
-    let elevation = slice.floor()
-    let at = shade.vec2(x + 0.5, elevation * 64.0 + base * 16.0 + depth + 0.5)
-    let beam = table(column, soft, at, bearing - base, slice - elevation)
-    let sky = table(column, soft, at + shade.vec2(8.0, 0.0), bearing - base, slice - elevation)
-    beam * light + sky * diffuse
+    let cell = shade.vec2(1.0, 1.0) / column.size()
+    let at = shade.vec2(7.0 * shade.saturate1((-through.lane(1) - 0.4) / 0.6) + 0.5, (1.8 * (1.0 + 4.0 * deep).log2()).min(15.0) + 0.5)
+    let ahead = at + shade.vec2(0.0, base * 16.0)
+    let beam = shade.mix(shade.xyz(column.sample_level(soft, ahead * cell, 0.0)), shade.xyz(column.sample_level(soft, (ahead + shade.vec2(0.0, 16.0)) * cell, 0.0)), bearing - base)
+    let sky = shade.xyz(column.sample_level(soft, (at + shade.vec2(8.0, 0.0)) * cell, 0.0))
+    beam * beam * light + sky * sky * diffuse
 }
 
-fn surface(room: Daylight, response: shade.Texture, view: simd<f32, 4>, normal: simd<f32, 4>, m: simd<f32, 4>, rough: f32, body: simd<f32, 4>, second: bool) -> simd<f32, 4> {
+fn surface(room: Daylight, response: shade.Texture, view: simd<f32, 4>, normal: simd<f32, 4>, m: simd<f32, 4>, rough: f32, body: simd<f32, 4>, first: f32) -> simd<f32, 4> {
     let face = shade.dot(normal, view).max(0.0001)
     let to_eye = shade.normalize(view - normal * face + shade.vec3(0.000001, 0.0, 0.0))
     let way = axes(shade.xz(to_eye))
@@ -233,19 +223,20 @@ fn surface(room: Daylight, response: shade.Texture, view: simd<f32, 4>, normal: 
     let shear = shade.dot2(cov, across) / projected
     let sideways = shade.cross(normal, to_eye)
     let skew = to_eye + sideways * shear
-    let y = (if second { 64.0 } else { 0.0 }) + 63.0 * shade.saturate1(2.0 * (projected - rough).max(0.0).sqrt())
+    let y = first + 63.0 * shade.saturate1(2.0 * (projected - rough).max(0.0).sqrt())
     let sample = response.sample_level(room.soft, shade.vec2(127.0 * face + 0.5, y + 0.5) / response.size(), 0.0)
     let facet = shade.normalize(normal + skew * ((sample.lane(2) - 0.125) * 0.5))
     let out = shade.reflect(-view, facet)
     let forward = shade.dot(view, facet)
     let dd = (skew * forward + facet * shade.dot(view, skew)) * sample.lane(3)
     let side = sideways * ((0.5 * (along(m, across) - shear * shear * projected).max(0.00001)).sqrt() * 2.0 * forward)
-    let around = reflected(room, out, 0.0) * 0.5
-    around += (reflected(room, shade.normalize(out + dd * 1.73205), 0.0) + reflected(room, shade.normalize(out - dd * 1.73205), 0.0)) / 6.0
-    around += (reflected(room, shade.normalize(out + side * 2.44949), 0.0) + reflected(room, shade.normalize(out - side * 2.44949), 0.0)) / 12.0
+    let around = reflected(room, out) * 0.5
+    around += (reflected(room, shade.normalize(out + dd * 1.73205)) + reflected(room, shade.normalize(out - dd * 1.73205))) / 6.0
+    around += (reflected(room, shade.normalize(out + side * 2.44949)) + reflected(room, shade.normalize(out - side * 2.44949))) / 12.0
     let span = 1.95 * (square(dd.lane(1)) + square(side.lane(1))).sqrt() + 0.00001
     let show = shade.smoothstep(-span, span, out.lane(1))
-    around * (square(sample.lane(0)) * show) + body * sample.lane(1)
+    let again = fresnel(facing_seen(out.lane(1).abs(), 0.5 * projected))
+    (around * (show + (1.0 - show) * again) + body * ((1.0 - show) * (1.0 - again))) * square(sample.lane(0)) + body * sample.lane(1)
 }
 
 priv const LAKE: [f32; 10] = [0.96875, 0.92871, 0.81787, 0.65039, 0.46631, 0.26733, 0.06131, 0.00315, 0.00006, 0.0]
@@ -271,15 +262,17 @@ fn focus(room: Daylight, sun: simd<f32, 4>, source: simd<f32, 2>, beam: simd<f32
     let step = radius.max(0.0234375).max(0.032 * depth)
     let level = (step * (512.0 / 12.0)).log2()
     let shift = shade.xz(beam) * (depth / -beam.lane(1))
+    let root = (1.0 - ETA * ETA + square(ETA * sun.lane(1))).sqrt()
+    let least = depth * (root - ETA * sun.lane(1)) / (step * root)
+    let reach = shade.soft1(least)
+    let bent = shade.soft2(shade.xz(sun) * (ETA * least.sqrt() / root))
     let sum: f32 = 0.0
     for k in 0u32..9 {
         let off = shade.vec2((k % 3).to_f32() - 1.0, (k / 3).to_f32() - 1.0) * step
         let uv = (source - shift + off) / 12.0 + 0.0009765625
-        let s = shade.yz(room.art.sample_level(room.sharp, uv, level))
-        let n = shade.normalize(shade.vec3(-s.lane(0), 1.0, -s.lane(1)))
-        let d = refract(sun, n, shade.dot(sun, n).max(0.0))
-        let delta = (shade.xz(d) * (depth / (-d.lane(1)).max(0.32)) - shift) / step
-        sum += beam_weight(k % 3, delta.lane(0)) * beam_weight(k / 3, delta.lane(1))
+        let s = shade.soft2(shade.yz(room.art.sample_level(room.sharp, uv, level)))
+        let d = s * reach + bent * shade.dot2(bent, s)
+        sum += beam_weight(k % 3, d.lane(0)) * beam_weight(k / 3, d.lane(1))
     }
     sum
 }
@@ -307,8 +300,6 @@ pub fn waves_fragment(
         lost += shade.xyz(creases.sample(room.sharp, small)) - moments(r)
         s += r
     }
-    let away = (p - shade.xz(batch.middle)).abs()
-    if away.lane(0) > batch.half.lane(0) || away.lane(1) > batch.half.lane(1) { shade.discard() }
     let ray = shade.xyz(v.place) - shade.xyz(room.air.eye)
     let distance = shade.dot(ray, ray).sqrt()
     let view = -ray / distance
@@ -317,9 +308,13 @@ pub fn waves_fragment(
     let m = lost * 2.0 + shade.vec3(rough, 0.0, rough)
     let n = shade.normalize(shade.vec3(-s.lane(0), 1.0, -s.lane(1)))
     let metre = batch.time.lane(0)
-    let radius = distance * room.air.ground.lane(3) / (metre * view.lane(1).abs().max(0.001))
+    let level_view = shade.xz(view)
+    let level_part = shade.dot2(level_view, level_view)
+    let open = facing_seen(view.lane(1) - shade.dot2(s, level_view), 0.5 * along(m, axes(level_view)) * level_part)
+    let radius = distance * room.air.ground.lane(3) / (metre * open.max(0.001))
     let covered = 1.0 - shade.smoothstep(5.0, 16.0, distance / metre)
-    let fine = n
+    let tilt = s
+    let seen = s
     let disk = 0.0000013514 * (1.0 + 2.0 / (1.0 + shade.dot(sun, view)).max(0.01))
     let change = disk
     if covered > 0.0 && rough > 0.00001 {
@@ -328,14 +323,19 @@ pub fn waves_fragment(
         let a = shade.xy(detail.sample_level(room.sharp, (p - shade.vec2(0.022, 0.255) * time) / 0.768, level))
         let b = shade.xy(detail.sample_level(room.sharp, (p - shade.vec2(0.224, 0.156) * time) / 0.768, level))
         let resolved = if sea { SEA[0] } else { LAKE[0] }
-        let q = s + ((a + b) * 255.0 - 256.0) * ((0.5 * resolved * rough).sqrt() * covered / 32.0)
-        fine = shade.normalize(shade.vec3(-q.lane(0), 1.0, -q.lane(1)))
-        change -= rough * covered * covered * remaining(level, sea)
+        tilt = s + ((a + b) * 255.0 - 256.0) * ((0.5 * resolved * rough).sqrt() * covered / 32.0)
+        let kept = rough * covered * covered * remaining(level, sea)
+        change -= kept
+        seen = tilt
+        if sea {
+            let facing = view.lane(1) - shade.dot2(tilt, level_view)
+            seen -= level_view * ((facing_seen(facing, 0.5 * kept * level_part) - facing) / level_part.max(0.000001))
+        }
     }
-    let fine_face = shade.dot(fine, view).max(0.0001)
-    let share = reaches(v, view, n, distance, room)
+    let fine = shade.normalize(shade.vec3(-tilt.lane(0), 1.0, -tilt.lane(1)))
+    let share = reaches(v, view, distance, room)
     let light = shade.xyz(room.air.sunlight) * share
-    let glitter = glint(view, sun, fine, fine_face, m + shade.vec3(change, 0.0, change), rough + change)
+    let glitter = glint(view, sun, fine, shade.dot(fine, view).max(0.0001), m + shade.vec3(change, 0.0, change), rough + change)
     let measured = batch.middle.lane(3)
     let deep = if measured > 0.0 { measured + v.place.lane(1) / metre - batch.middle.lane(1) } else { 80.0 }
     let above = room.air.above
@@ -344,20 +344,21 @@ pub fn waves_fragment(
         if bed < v.place.lane(1) { deep = deep.min((v.place.lane(1) - bed) / metre) }
     }
     deep = deep.max(0.0)
-    let through = refract(view, fine, fine_face)
+    let shown = shade.normalize(shade.vec3(-seen.lane(0), 1.0, -seen.lane(1)))
+    let through = refract(view, shown, shade.dot(shown, view).max(0.0001))
     let slope = (-through.lane(1)).max(0.32)
     let beam = refract(sun, shade.vec3(0.0, 1.0, 0.0), sun.lane(1))
     let extinction = if sea { shade.vec3(0.403, 0.1255, 0.09122) } else { shade.vec3(0.532, 0.2865, 0.40922) }
     let amount = fade(extinction, deep / slope)
     let floor = shade.xyz(batch.sand) * amount * fade(extinction, deep / -beam.lane(1))
     let direct = light * (sun.lane(1) * (1.0 - fresnel(sun.lane(1))) * ETA * ETA)
-    if !sea && deep < 10.0 && share > 0.0 {
+    if !sea && deep < 10.0 && share > 0.0 && radius < 0.25 {
         let at = p + shade.xz(through) * (deep / slope)
         direct = direct * focus(room, sun, at, beam, deep, radius)
     }
     let diffuse = aion.world.light.dull_sky(room.air, shade.vec3(0.0, 1.0, 0.0))
-    let body = floor * direct + column_light(column, room.soft, through, sun, deep, batch.sand.lane(3), light, diffuse)
-    let color = surface(room, response, view, if sea { fine } else { n }, m, rough, body, batch.sand.lane(3) >= 31.0) + light * (PI * glitter)
+    let body = floor * direct + column_light(column, room.soft, through, sun, deep, light, diffuse)
+    let color = surface(room, response, view, if sea { shown } else { n }, m, rough, body, batch.sand.lane(3)) + light * (PI * glitter)
     let mist = aion.world.light.misted(color, shade.xyz(v.place), view, distance, room.air)
     shade.with_w(shade.xyz(mist) * room.air.eye.lane(3), 1.0)
 }
