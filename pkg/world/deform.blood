@@ -1,0 +1,122 @@
+namespace aion.world
+
+const WEIGHT_ROWS: u32 = 0
+const DEFORMED: u32 = 1
+
+struct Seat {
+    start: u32 = 0
+    at: u32 = 0
+    before: u32 = 0
+    fresh: bool = true
+    values: Vec<f32> = []
+    previous: Vec<f32> = []
+}
+
+fn Troupers.seat(mut t: Troupers, i: u64, seat: u64) {
+    let size = t.faces[i].count
+    if seat == t.faces[i].seats.len() { t.faces[i].seats.push(Seat {}) }
+    let old = t.faces[i].seats[seat].at
+    t.faces[i].seats[seat].before = old
+    t.faces[i].seats[seat].fresh = t.faces[i].seats[seat].values.is_empty()
+    if t.faces[i].seats[seat].values == t.faces[i].weights { return }
+    let at: u32 = 0
+    if t.faces[i].weights.any({ value => value != 0.0 }) {
+        if t.faces[i].seats[seat].start == 0 {
+            t.faces[i].seats[seat].start = t.room.to_u32()
+            t.room += size.to_u64() * 2
+        }
+        let first = t.faces[i].seats[seat].start
+        at = if old == first { first + size } else { first }
+    }
+    t.faces[i].seats[seat].at = at
+    if t.faces[i].seats[seat].fresh { t.faces[i].seats[seat].before = at }
+    std.mem.swap(mut t.faces[i].weights, mut t.faces[i].seats[seat].previous)
+    std.mem.swap(mut t.faces[i].seats[seat].previous, mut t.faces[i].seats[seat].values)
+}
+
+fn shaped_paints(mut paints: Vec<aion.scene.Paint>) {
+    for paint in mut paints {
+        if !(paint.body is .Some(body) && body.bends is .Some(.Played { .. })) { continue }
+        let name = paint.vertex_name()
+        let shaped = if name == "played_lit_vertex" { "shaped_lit_vertex" } else if name == "played_moved_vertex" { "shaped_moved_vertex" } else { "shaped_cast_vertex" }
+        paint.vertex = paint.vertex.replace(name, shaped)
+        paint.lanes = [
+            aion.scene.Lane { slot: BufferSlot.Weights.slot(), stream: WEIGHT_ROWS }
+            aion.scene.Lane { slot: BufferSlot.Changed.slot(), stream: DEFORMED }
+        ]
+    }
+}
+
+fn Stock.shape_streams(s: Stock, empty: [u8]) -> aion.scene.Look from { s, empty } {
+    let look = wardrobe(s.forms, s.casting).look
+    look.streams.push(aion.scene.Stream { cells: [.F32x4], data: .U8(empty), live: true, grows: true })
+    look.streams.push(aion.scene.Stream { cells: [.F32x4], data: .U8(empty), grows: true })
+    for i in 0..s.changes.len() {
+        let stream = look.streams.len().to_u32()
+        look.streams.push(aion.scene.Stream { cells: [.F32x4], data: .U8(s.changes[i].view_of()) })
+        look.kernels.push(aion.scene.Kernel {
+            before: 0
+            shaders: "aion.world.morph"
+            name: "shapes_kernel"
+            group: [128, 1]
+            blocks: [rows("batch", BufferSlot.Batch.slot(), 1)]
+            reads: [
+                aion.scene.List { name: "deltas", slot: BufferSlot.Deltas.slot(), stream }
+                aion.scene.List { name: "weights", slot: BufferSlot.Weights.slot(), stream: WEIGHT_ROWS }
+            ]
+            writes: [aion.scene.List { name: "changed", slot: BufferSlot.Changed.slot(), stream: DEFORMED }]
+        })
+    }
+    shaped_paints(mut look.paints)
+    if std.mem.replace(mut look.joined, .None) is .Some(route) {
+        shaped_paints(mut route.paints)
+        route.kernels = look.kernels.clone()
+        look.joined = .Some(route)
+    }
+    look
+}
+
+fn Face.sum(f: Face, kernel: u32, values: [f32], to: u32, mut out: aion.scene.Frame) {
+    let at = (out.words.len() / 4).to_u32()
+    for j in 0..values.len {
+        out.words.push((values[j] * f.scales[j][0]).to_bits())
+        out.words.push((values[j] * f.scales[j][1]).to_bits())
+        out.words.push(0)
+        out.words.push(0)
+    }
+    let batch = out.block([[std.f32.from_bits(at), std.f32.from_bits(to), 0.0, 0.0]])
+    out.run(kernel, [batch], .Of { wide: f.count, high: 1 })
+}
+
+fn World.deform(mut w: World, full: bool, mut out: aion.scene.Frame) {
+    let grows = w.troupers.room > w.troupers.saved
+    if grows { w.troupers.saved = 1u64 << 64 - (w.troupers.room - 1).leading_zeros() }
+    out.rooms.push((DEFORMED, w.troupers.room * 4))
+    for _ in 0..out.actors.len() * 4 { out.words.push(0) }
+    for i in 0..w.troupers.faces.len() {
+        let actors = w.casts[w.troupers.faces[i].form.to_u64()].actors.view_of()
+        for k in actors.len..w.troupers.faces[i].seats.len() {
+            w.troupers.faces[i].seats[k].values.clear()
+            w.troupers.faces[i].seats[k].at = 0
+        }
+        let face = w.troupers.faces[i]
+        for k in 0..actors.len {
+            let seat = face.seats[k]
+            let row = actors[k].to_u64() * 4
+            let before = if full { seat.at } else { seat.before }
+            out.words[row] = seat.at
+            out.words[row + 1] = before
+            if before != seat.at {
+                w.past.still = false
+                if grows && before != 0 { face.sum(i.to_u32(), seat.previous.view_of(), before, mut out) }
+            }
+            if seat.at != 0 && (grows || full || before != seat.at || seat.fresh) {
+                face.sum(i.to_u32(), seat.values.view_of(), seat.at, mut out)
+            }
+        }
+    }
+    if !out.words.is_empty() {
+        out.rooms.push((WEIGHT_ROWS, out.words.len()))
+        out.feed(WEIGHT_ROWS, 0)
+    }
+}
