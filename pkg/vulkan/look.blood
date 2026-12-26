@@ -76,7 +76,7 @@ struct Brush {
     body: bool
     hides: bool
     skinned: bool
-    turns: bool
+    sides: u64
     idle: bool
     walls: Vec<aion.vk.DescriptorSet>
 }
@@ -175,6 +175,8 @@ linear struct Look {
     walls: SetLayout
     tables: SetLayout
     pool: Pool
+    wall_slots: u32
+    extra: Vec<Pool>
     racks: Vec<aion.vk.DescriptorSet>
     bounds: Vec<Bound>
     lists: Tables
@@ -495,6 +497,48 @@ fn Skins.wear(mut skins: Skins, meshes: [Drawn]) {
     }
 }
 
+fn Look.extend(
+    mut look: Look,
+    mut gpu: Gpu,
+    images: Vec<Image>,
+    drawn: [Drawn],
+    mut geometry: aion.scene.Geometry,
+    meshes: [aion.scene.Mesh],
+) needs { Live } fails { aion.vk.Refused, Error } {
+    let (first, worn) = (look.skins.each.len(), look.skins.worn.len())
+    look.skins.wear(drawn)
+    errdefer {
+        look.skins.each.truncate(first)
+        look.skins.worn.truncate(worn)
+        for i in 0..look.brushes.len() {
+            let sides = look.brushes[i].sides
+            if look.brushes[i].skinned { look.brushes[i].walls.truncate(first * sides) }
+        }
+    }
+    let added = look.skins.each.len() - first
+    let sets = 0u64
+    if added > 0 { for brush in look.brushes { if brush.skinned { sets += added * brush.sides } } }
+    if sets > 0 {
+        let pool = gpu.pool(sets.to_u32(), [aion.vk.DescriptorPoolSize {
+            r#type: aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER
+            descriptor_count: sets.to_u32() * look.wall_slots
+        }])?
+        errdefer pool.release(gpu)
+        for i in 0..look.brushes.len() {
+            if !look.brushes[i].skinned { continue }
+            for _ in 0..added * look.brushes[i].sides { look.brushes[i].walls.push(pool.set(mut gpu, look.walls)?) }
+        }
+        geometry.extend(meshes) catch { problem => fail Error.asset(problem) }
+        look.extra.push_linear(pool)
+        if look.hung {
+            for brush in look.brushes { if brush.skinned { look.hang_brush(mut gpu, images, brush, first) } }
+        }
+    } else {
+        geometry.extend(meshes) catch { problem => fail Error.asset(problem) }
+    }
+    look.laid.outline.extend(meshes)
+}
+
 fn Look.new(
     mut gpu: Gpu,
     look: aion.scene.Look,
@@ -592,7 +636,7 @@ fn Look.new(
             body: paint.body.is_some()
             hides: paint.cull_back
             skinned: is_skinned(paint)
-            turns: look.turns(paint.art)
+            sides: look.sides(paint)
             idle: paint.idle
             walls: sets
         })
@@ -675,6 +719,8 @@ fn Look.new(
         walls
         tables
         pool
+        wall_slots: slots.len().to_u32()
+        extra: Vec.new_linear()
         racks: sets
         bounds
         lists
@@ -716,7 +762,7 @@ fn Look.start(mut look: Look, made: [aion.vk.Pipeline]) needs { aion.scene.Kerne
 }
 
 fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
-    let Look { growing, live, ink, troupe, company, awaited, shelves, presses, mills, pipelines, front, layout, walls, tables, pool, glasses, pictures, others, once, depths, overlay, .. } = look
+    let Look { growing, live, ink, troupe, company, awaited, shelves, presses, mills, pipelines, front, layout, walls, tables, pool, extra, glasses, pictures, others, once, depths, overlay, .. } = look
     awaited.drain_with() { move each => each.release(gpu) }
     growing.drain_with() { move room => room.release(gpu) }
     live.release(gpu)
@@ -732,6 +778,7 @@ fn Look.release(move look: Look, gpu: Gpu) needs { Live } {
     walls.release(gpu)
     tables.release(gpu)
     pool.release(gpu)
+    extra.drain_with() { move each => each.release(gpu) }
     glasses.release(gpu)
     release_plates(pictures, gpu)
     release_plates(others, gpu)
@@ -917,13 +964,15 @@ fn Look.stretch(mut look: Look, mut gpu: Gpu, picture: u32, used: bool, screen: 
     if plate.levels > 1 && !look.climbed[at] { let _ = gpu.record_once(look.halvings[at])?.shrink(plate.image.raw, span(size), plate.levels, look.shows(picture)).finish()? }
 }
 
-fn Look.hang(mut look: Look, mut gpu: Gpu, images: Vec<Image>) needs { Live } {
-    for brush in look.brushes {
-        for k in 0..brush.walls.len() {
-            let walls = if brush.turns { brush.walls.len() / 2 } else { brush.walls.len() }
-            for piece in brush.art { gpu.bind_image(brush.walls[k], piece.slot, piece.glass, look.shown(images, piece, k % walls, k >= walls)) }
-        }
+fn Look.hang_brush(look: Look, mut gpu: Gpu, images: Vec<Image>, brush: Brush, first: u64) needs { Live } {
+    for k in first * brush.sides..brush.walls.len() {
+        let (wall, late) = (k / brush.sides, k % brush.sides == 1)
+        for piece in brush.art { gpu.bind_image(brush.walls[k], piece.slot, piece.glass, look.shown(images, piece, wall, late)) }
     }
+}
+
+fn Look.hang(mut look: Look, mut gpu: Gpu, images: Vec<Image>) needs { Live } {
+    for brush in look.brushes { look.hang_brush(mut gpu, images, brush, 0) }
     for each in look.front.view_linear() {
         let .Some(slot) = each.overlay else { continue }
         for wall in look.brushes[each.paint].walls { gpu.bind_image(wall, slot, each.glass, look.overlay.image.view) }
@@ -1295,7 +1344,7 @@ fn Look.paint(
     let brush = look.brush(draw)
     let from: u64 = if draw.part is .Loose { first, .. } { first.to_u64() } else { 0 }
     let wall: u64 = if brush.skinned && crowded(draw.part) is .Some((mesh, _)) { look.skins.worn[mesh] } else { 0 }
-    if brush.turns && look.late { wall += brush.walls.len() / 2 }
+    if brush.sides == 2 { wall = wall * 2 + if look.late { 1 } else { 0 } }
     if brush.art.len() > 0 { on.show(brush.walls[wall]) }
     for k in 0..(if brush.body { 0 } else { brush.lanes.len() }) {
         let strip = look.laid.strips[brush.lanes[k]]
