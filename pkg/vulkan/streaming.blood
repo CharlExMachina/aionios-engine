@@ -1,0 +1,76 @@
+namespace aion.vulkan
+
+linear struct TextureUpload { at: u64, levels: u32, paper: Paper, image: Image }
+
+linear struct TextureUploads { loader: Loader, open: Vec<TextureUpload>, written: Vec<TextureUpload> }
+
+fn TextureUpload.release(move u: TextureUpload, gpu: Gpu) needs { Live } {
+    let TextureUpload { image, .. } = u
+    image.release(gpu)
+}
+
+fn TextureUploads.new() -> TextureUploads { TextureUploads { loader: Loader.new(), open: Vec.new_linear(), written: Vec.new_linear() } }
+
+fn TextureUploads.release(move u: TextureUploads, gpu: Gpu) needs { Live } {
+    let TextureUploads { loader, open, written } = u
+    loader.release(gpu)
+    open.drain_with() { move each => each.release(gpu) }
+    written.drain_with() { move each => each.release(gpu) }
+}
+
+fn TextureUploads.begin(mut u: TextureUploads, mut gpu: Gpu, at: u64, picture: aion.scene.texture.Picture) needs { Live } fails { aion.vk.Refused, Error } {
+    if u.open.len_linear() > 0 {
+        if u.loader.used == 0 { u.loader.opened.clear() }
+        u.loader.finish(mut gpu)?
+        std.mem.replace(mut u.open, Vec.new_linear()).drain_with() { move left => left.release(gpu) }
+    }
+    let paper = gpu.paper(picture, PRINT)
+    let image = gpu.sheet_of(picture, paper)?
+    u.loader.opened.push((image.raw, picture.levels))
+    u.open.push_linear(TextureUpload { at, levels: picture.levels, paper, image })
+}
+
+fn TextureUploads.write(mut u: TextureUploads, mut gpu: Gpu, strip: aion.scene.texture.Strip) needs { Live } fails { aion.vk.Refused, Error } {
+    let (image, extent, paper) = (u.open.view_linear()[0].image.raw, u.open.view_linear()[0].image.extent, u.open.view_linear()[0].paper)
+    u.loader.put(mut gpu, image, shrunk(extent, strip.level), paper, strip)?
+}
+
+fn TextureUploads.finish(mut u: TextureUploads, mut gpu: Gpu) needs { Live } fails { aion.vk.Refused } {
+    let at = u.open.view_linear()[0].at
+    if u.written.view_linear().find_index({ each => each.at == at }) is .Some(i) {
+        u.loader.finish(mut gpu)?
+        let .Some(older) = move u.written.try_remove(i) else { assert false }
+        older.release(gpu)
+    }
+    let .Some(done) = move u.open.try_remove(0) else { assert false }
+    u.loader.closed.push((done.image.raw, done.levels))
+    u.written.push_linear(done)
+}
+
+fn Scene.swap(mut scene: Scene, mut gpu: Gpu, at: u64, move image: Image) needs { Live } {
+    gpu.bind_image(scene.art[at], aion.shaders.scene.ART, scene.sampler.raw, image.view)
+    std.mem.replace(mut scene.images[at], image).release(gpu)
+    if scene.look.len_linear() == 1 { scene.look[0].hung = false }
+    scene.reel.forget()
+}
+
+fn Scene.swap_textures(mut scene: Scene, mut gpu: Gpu) -> bool needs { Live } fails { aion.vk.Refused } {
+    if scene.uploads.written.len_linear() == 0 { return false }
+    if scene.uploads.loader.used > 0 { scene.uploads.loader.send(mut gpu)? }
+    while move scene.uploads.written.try_remove(0) is .Some(done) {
+        let TextureUpload { at, image, .. } = done
+        scene.swap(mut gpu, at, image)
+    }
+    true
+}
+
+fn Scene.load_mips(mut scene: Scene, mut gpu: Gpu, places: [u64], ready: aion.scene.texture.Feed) needs { Live } fails { aion.vk.Refused, Error } {
+    for at in places {
+        let .Some(picture) = aion.scene.texture.next(ready) catch { problem => fail Error.asset(problem) } else { return }
+        let paper = gpu.paper(picture, PRINT)
+        let pixels: Vec<u8> = []
+        let image = scene.uploads.loader.picture(mut gpu, picture, paper, ready, false, mut pixels)?
+        scene.uploads.written.push_linear(TextureUpload { at, levels: picture.levels, paper, image })
+    }
+    let _ = scene.swap_textures(mut gpu)?
+}

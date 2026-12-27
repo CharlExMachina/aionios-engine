@@ -1,0 +1,91 @@
+namespace aion.player.screen
+
+const LOADS_AHEAD: u64 = 2
+const FRAME_BYTES: u64 = 2 << 20
+
+@derive(Copy)
+struct Sent { texture: u64, is_finer: bool }
+
+pub struct TextureStreamer {
+    priv residency: aion.scene.texture.Residency
+    priv sent: Vec<Option<Sent>>
+    priv size: (u32, u32)
+    priv strips: Option<aion.scene.texture.Strips>
+    priv at: (u64, u64)
+    priv is_new: bool
+    pub notes: Vec<str>
+}
+
+pub fn TextureStreamer.new(mut begun: Begun) -> TextureStreamer { TextureStreamer { residency: std.mem.take(mut begun.residency), sent: [], size: (0, 0), strips: .None, at: (0, 0), is_new: true, notes: [] } }
+
+pub fn TextureStreamer.renew(mut s: TextureStreamer, mut begun: Begun) {
+    s.residency = std.mem.take(mut begun.residency)
+    s.is_new = true
+    for one in mut s.sent { one = .None }
+}
+
+pub fn TextureStreamer.follow(mut s: TextureStreamer, wanted: [u8], thinner: Thinner) needs { Windows } fails { aion.scene.Error } {
+    if s.residency.is_empty() && s.sent.is_empty() { return }
+    s.residency.follow(wanted, !Windows.streams_textures())
+    if std.mem.replace(mut s.is_new, false) { return s.settle(thinner)? }
+    let room = FRAME_BYTES
+    while s.lay(mut room, thinner)? {}
+    while s.sent.len() < LOADS_AHEAD {
+        let .Some(load) = s.residency.next() else { return }
+        s.sent.push(.Some(Sent { texture: load.at, is_finer: load.is_finer }))
+        let _ = thinner.mip_loads.send([load])
+    }
+}
+
+pub fn TextureStreamer.sharpens(s: TextureStreamer) -> bool { s.sent.any({ sent => sent is .Some(load) && load.is_finer }) }
+
+fn TextureStreamer.settle(mut s: TextureStreamer, thinner: Thinner) needs { Windows } fails { aion.scene.Error } {
+    if s.strips.take() is .Some(strips) { thinner.ready.back(strips) }
+    while !s.sent.is_empty() { s.hear(thinner.ready.wait(), thinner)? }
+    let loads: Vec<aion.scene.texture.MipLoad> = []
+    while s.residency.next() is .Some(load) { loads.push(load) }
+    if loads.is_empty() { return }
+    let places = [load.at for load in loads]
+    let _ = thinner.mip_loads.send(loads)
+    Windows.load_mips(places, thinner.ready)?
+}
+
+fn TextureStreamer.lay(mut s: TextureStreamer, mut room: u64, thinner: Thinner) -> bool needs { Windows } fails { aion.scene.Error } {
+    let .Some(strips) = s.strips.take() else {
+        let .Some(news) = thinner.ready.poll() else { return false }
+        s.hear(news, thinner)?
+        return true
+    }
+    while room > 0 {
+        let .Some((strip, next)) = strips.part(s.at, s.size, room) else {
+            thinner.ready.back(strips)
+            return true
+        }
+        Windows.write_mip(strip)?
+        room = room.saturating_sub(strip.texels.len)
+        s.at = next
+    }
+    s.strips = .Some(strips)
+    false
+}
+
+fn TextureStreamer.hear(mut s: TextureStreamer, move news: aion.scene.texture.News, thinner: Thinner) needs { Windows } fails { aion.scene.Error } {
+    match move news {
+        .Begun(picture) => {
+            s.size = picture.size
+            if s.sent[0] is .Some(sent) { Windows.begin_texture(sent.texture, picture)? }
+        }
+        .Strips(strips) => if s.sent[0].is_some() {
+            s.strips = .Some(strips)
+            s.at = (0, 0)
+        } else { thinner.ready.back(strips) }
+        .Done => {
+            let .Some(told) = s.sent.try_remove(0) else { assert false }
+            if told.is_some() { Windows.finish_texture()? }
+        }
+        .Failed(problem) => if s.sent[0].is_some() {
+            s.sent[0] = .None
+            s.notes.push("A texture stays at its low mip. ${problem.reason}")
+        }
+    }
+}
