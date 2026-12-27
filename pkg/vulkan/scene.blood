@@ -7,7 +7,7 @@ const INFLUENCE_BYTES: u64 = 20
 const MODEL_BYTES: u64 = 104
 const NUMBER_WORDS: u64 = 4 + aion.shade.MOST_NUMBERS
 const CALL_BYTES: u64 = 20
-const STANDS: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.VERTEX_BUFFER.with(aion.vk.BufferUsageFlags.INDIRECT_BUFFER)
+const STANDS: aion.vk.BufferUsageFlags = aion.vk.BufferUsageFlags.VERTEX_BUFFER.with(aion.vk.BufferUsageFlags.INDIRECT_BUFFER).with(aion.vk.BufferUsageFlags.STORAGE_BUFFER)
 const PLACE_BYTES: u64 = 32
 const PAGE: u64 = 1 << 14
 const WHITE: [u8; 4] = [255; 4]
@@ -64,6 +64,7 @@ linear struct Canvas {
 struct Drawn {
     store: u64
     vertices: u64
+    points: u32
     first: u32
     influences: Option<u64>
     indices: aion.scene.IndexRoom
@@ -183,7 +184,7 @@ fn Gpu.target(
 fn Canvas.deepen(mut target: Canvas, gpu: Gpu, settles: bool) -> bool needs { Live } fails { aion.vk.Refused, Error } {
     if target.depth.raw.raw != 0 && (target.settles || !settles) { return false }
     std.mem.replace(mut target.depth, Image.empty()).release(gpu)
-    let usage = if settles { DEPTH_ONLY.with(aion.vk.ImageUsageFlags.INPUT_ATTACHMENT) } else { DEPTH_ONLY }
+    let usage = if settles { aion.vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT.with(aion.vk.ImageUsageFlags.INPUT_ATTACHMENT) } else { DEPTH_ONLY }
     let depth = gpu.image(target.extent, Make { format: DEPTH, usage, samples: grid(target.samples) })?
     std.mem.replace(mut target.depth, depth).release(gpu)
     target.settles = settles
@@ -456,6 +457,7 @@ fn Pipelines.release(move pipelines: Pipelines, gpu: Gpu) needs { Live } {
 }
 
 struct Plan {
+    steps: Option<(u64, u64)>
     meshes: Vec<Drawn>
     geometry: u64
     live: u64
@@ -463,7 +465,8 @@ struct Plan {
 }
 
 fn Plan.new(assets: aion.scene.RenderAssets, limits: Limits) -> Plan needs { aion.scene.Kernels } fails { Error } {
-    let plan = Plan { meshes: [], geometry: 0, live: 0, laid: .None }
+    let steps: Option<(u64, u64)> = if assets.render_graph is .Some(look) && aion.scene.Kernels.are_kept() && look.kernels.any({ kernel => kernel.mesh.is_some() }) { .Some(limits.mesh_steps()) } else { .None }
+    let plan = Plan { steps, meshes: [], geometry: 0, live: 0, laid: .None }
     for i in 0..assets.textures.len() {
         let (width, height) = aion.scene.texture.measure(i, assets.textures[i]) catch { problem => fail Error.asset(problem) }
         if std.num.max(width, height) > limits.side { fail Error.Asset("Texture $i exceeds the device image limit") }
@@ -482,23 +485,29 @@ fn pictures(mesh: aion.scene.Mesh, blank: u64) -> [u64; 4] {
 
 fn Plan.lay(mut plan: Plan, meshes: [aion.scene.Mesh], store: u64, blank: u64) {
     let influences: Vec<Option<u64>> = [if mesh.skin is .Some(skin) { .Some(plan.take(skin.influences.len * INFLUENCE_BYTES)) } else { .None } for mesh in meshes]
+    if plan.steps is .Some((points, _)) { plan.geometry = multiple(plan.geometry, points) }
     let corners = plan.geometry
     let vertices: Vec<u64> = Vec.filled(meshes.len, 0)
     for bends in [true, false] {
         for i in 0..meshes.len {
-            if influences[i].is_some() == bends && !meshes[i].dynamic { vertices[i] = plan.take(meshes[i].vertices.len * VERTEX_BYTES) }
+            if influences[i].is_some() != bends || meshes[i].dynamic { continue }
+            vertices[i] = plan.take(meshes[i].vertices.len * VERTEX_BYTES)
+            if plan.steps is .Some((points, _)) { plan.geometry = multiple(plan.geometry, points) }
         }
     }
     for i in 0..meshes.len {
         if meshes[i].dynamic {
             vertices[i] = plan.live
             plan.live += meshes[i].vertices.len * VERTEX_BYTES
+            if plan.steps is .Some((points, _)) { plan.live = multiple(plan.live, points) }
         }
+        if plan.steps is .Some((_, corners)) { plan.geometry = multiple(plan.geometry, corners) }
         let indices = meshes[i].index_room(plan.geometry)
         plan.geometry = indices.end()
         plan.meshes.push(Drawn {
             store
             vertices: vertices[i]
+            points: meshes[i].vertices.len.to_u32()
             first: if meshes[i].dynamic { 0 } else { ((vertices[i] - corners) / VERTEX_BYTES).to_u32() }
             influences: influences[i]
             indices
@@ -602,9 +611,9 @@ fn Gpu.scene(
     }
     errdefer numbers.release(gpu)
     if look.len_linear() == 1 {
-        look.view_linear()[0].table(mut gpu, numbers)
+        look[0].table(mut gpu, numbers)
         look.view_linear()[0].enlist(mut gpu, stores.view_linear()[0])
-        look.view_linear()[0].stock_mills(mut gpu, stores.view_linear()[0])
+        look[0].stock_mills(mut gpu, Shelf { stores: stores.view_linear(), places: places.raw })
     } else { gpu.bind_list(pose, aion.shaders.scene.BONE, numbers.raw, 0) }
     let rays: Vec<Rays> = Vec.new_linear()
     errdefer rays.drain_with() { move each => each.release(gpu) }
@@ -639,7 +648,8 @@ fn Gpu.scene(
 fn release_stores(move stores: Vec<Store>, gpu: Gpu) needs { Live } { stores.drain_with() { move store => store.release(gpu) } }
 
 fn Scene.extend(mut scene: Scene, mut gpu: Gpu, meshes: [aion.scene.Mesh]) needs { Live } fails { aion.vk.Refused, Error } {
-    let plan = Plan { meshes: [], geometry: 0, live: 0, laid: .None }
+    let steps: Option<(u64, u64)> = if scene.look.len_linear() == 1 && scene.look.view_linear()[0].reads_meshes() { .Some(gpu.limits.mesh_steps()) } else { .None }
+    let plan = Plan { steps, meshes: [], geometry: 0, live: 0, laid: .None }
     plan.lay(meshes, scene.stores.len_linear(), scene.images.len_linear() - 1)
     let loader = Loader.new()
     defer loader.release(gpu)
@@ -796,7 +806,10 @@ fn Scene.upload(
     if scene.sprites.grow(gpu, sprites, aion.vk.BufferUsageFlags.VERTEX_BUFFER)? { scene.reel.forget() }
     Upload.sprites(scene.sprites.room(0, sprites), frame.sprites, size(sprites))
     let (places, models) = (frame.places().len() * PLACE_BYTES, frame.models.len() * MODEL_BYTES)
-    if scene.places.widen(gpu, places + models + frame.models.len() * CALL_BYTES, STANDS)? { scene.reel.forget() }
+    if scene.places.widen(gpu, places + models + frame.models.len() * CALL_BYTES, STANDS)? {
+        scene.reel.forget()
+        if scene.look.len_linear() == 1 { scene.look[0].stock_mills(mut gpu, Shelf { stores: scene.stores.view_linear(), places: scene.places.raw }) }
+    }
     let line = scene.places.room(places, models)
     scene.geometry.update_each(frame) { share =>
         let _ = Upload.models(aion.vk.Address { raw: line.raw + share.start * MODEL_BYTES }, share.of(frame.models), size(share.count * MODEL_BYTES))
@@ -878,18 +891,21 @@ fn Scene.dress(
     if aion.scene.Kernels.traces() && scene.rays.len_linear() > 0 && scene.rays[0].write(mut gpu, scene.look.view_linear()[0], frame)? { scene.reel.forget() }
     let dressed = scene.look[0].dress(gpu, frame, waits)?
     scene.look[0].divide(frame)
+    scene.look[0].trade(mut gpu, scene.images, frame)
     if scene.deepen(gpu, mut target)? { scene.reel.forget() }
     let overlay = scene.fit(mut gpu, target)?
-    if frame.repaints.len() > 0 || !frame.after.is_empty() { scene.reel.forget() }
+    if frame.repaints.len() > 0 || !frame.trades.is_empty() || !frame.after.is_empty() { scene.reel.forget() }
     if dressed || !scene.script.tells(frame) {
         scene.reel.forget()
         let numbers = scene.look[0].lay(frame, gpu.limits.alignment) + scene.look.view_linear()[0].widest()
         if scene.numbers.grow(gpu, numbers, aion.vk.BufferUsageFlags.UNIFORM_BUFFER)? {
-            scene.look.view_linear()[0].table(mut gpu, scene.numbers)
+            scene.look[0].table(mut gpu, scene.numbers)
         }
         scene.script.follow(frame)
     }
-    if scene.look[0].pose(mut gpu, scene.stores.view_linear()[0], frame)? { scene.reel.forget() }
+    let shelf = Shelf { stores: scene.stores.view_linear(), places: scene.places.raw }
+    if scene.look[0].pose(mut gpu, shelf, frame)? { scene.reel.forget() }
+    scene.look[0].settle_on(mut gpu, Supply { shelf, meshes: scene.meshes, numbers: scene.numbers }, frame)?
     scene.look.view_linear()[0].tell(frame, scene.numbers)
     scene.look[0].feed(gpu, frame)?
     for reshape in frame.reshapes { scene.look.view_linear()[0].reshape(scene.meshes[reshape.mesh.to_u64()], reshape.start, reshape.vertices.of(frame.vertices)) }
