@@ -2,6 +2,62 @@ namespace aion.player.screen
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+pub struct StreamBarrier {
+    pub kernel: str
+    pub stream: u32
+    pub name: str
+    pub writes: bool
+    pub frames: u64 = 1
+    pub first_submission: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Occupancy {
+    pub name: str
+    pub slots: u64
+    pub nonzero_words: u64
+    pub peak_nonzero_words: u64
+    pub longest_run: u64
+    pub empty_frames: u64
+    pub full_frames: u64
+}
+
+pub fn Occupancy.of(queue: aion.scene.WorkQueue, words: [u8]) -> Occupancy {
+    let slots = queue.slots.to_u64()
+    let (filled, first, last, longest) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..slots {
+        if std.bytes.load_u32_le(words, i * 4) != 0 {
+            filled += 1
+            last += 1
+            if first == i { first += 1 }
+            longest = std.num.max(longest, last)
+        } else { last = 0 }
+    }
+    if queue.wraps && filled != slots { longest = std.num.max(longest, first + last) }
+    Occupancy {
+        name: queue.name.clone()
+        slots
+        nonzero_words: filled
+        peak_nonzero_words: filled
+        longest_run: longest
+        empty_frames: if filled == 0 { 1 } else { 0 }
+        full_frames: if filled == slots { 1 } else { 0 }
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MeshDraws {
+    pub submission: u64
+    pub mesh: u32
+    pub calls: u64 = 0
+    pub instances: u64 = 0
+    pub triangles: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct Work {
     pub pass: u64
     pub shader: str
@@ -9,13 +65,19 @@ pub struct Work {
     pub calls: u64 = 0
     pub threads: u64 = 0
     pub tile_pixels: u64 = 0
+    pub distinct_tiles: u64 = 0
+    pub distinct_tile_pixels: u64 = 0
     pub mesh_triangles: u64 = 0
+    pub distinct_meshes: u64 = 0
+    pub distinct_mesh_triangles: u64 = 0
+    pub busiest_mesh: Option<MeshDraws> = .None
     pub indirect_triangles_at_end: u64 = 0
     pub whole_mesh_draws: u64 = 0
     pub generated_triangle_capacity: u64 = 0
     pub generated_triangles_requested: u64 = 0
     pub generated_triangles_dropped: u64 = 0
     pub generated_draws_at_capacity: u64 = 0
+    pub queues_at_end: Vec<Occupancy> = []
 }
 
 @derive(std.Json)
@@ -62,6 +124,8 @@ pub struct Timed {
     pub kernel: Option<str> = .None
     pub start_ns: u64
     pub end_ns: u64
+    pub alone_ns: Option<u64> = .None
+    pub outside_stages_ns: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -77,6 +141,7 @@ pub struct Timeline {
     pub submission: u64
     pub span_ns: u64
     pub outside_stages_ns: u64 = 0
+    pub overlapping_stages_ns: u64 = 0
     pub longest_stage_gap: Option<StageGap> = .None
     pub events: Vec<Timed> = []
     pub work: Vec<Work> = []
@@ -84,7 +149,63 @@ pub struct Timeline {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+pub struct StreamMemory {
+    pub stream: u32
+    pub bindings: Vec<str>
+    pub buffer_bytes: u64
+    pub allocated_bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TargetMemory {
+    pub target: u32
+    pub width: u32
+    pub height: u32
+    pub format: str
+    pub mip_levels: u32
+    pub allocated_bytes: u64
+    pub previous_frame_bytes: u64
+    pub passes: Vec<u32>
+    pub writers: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DeviceMemory {
+    pub submission: u64
+    pub allocated_bytes: u64
+    pub texture_bytes: u64 = 0
+    pub vertex_bytes: u64 = 0
+    pub index_bytes: u64 = 0
+    pub acceleration_structure_bytes: u64 = 0
+    pub streams: Vec<StreamMemory> = []
+    pub targets: Vec<TargetMemory> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LampFace {
+    pub lamp: u64
+    pub face: u32
+    pub pass: u64
+    pub side: u32
+    pub active_frames: u64 = 0
+    pub moved_frames: u64 = 0
+    pub calls: u64 = 0
+    pub instances: u64 = 0
+    pub mesh_triangles: u64 = 0
+    pub indirect_triangles_at_end: u64 = 0
+    pub peak_triangles: u64 = 0
+    pub peak_submission: u64
+    pub busiest_mesh: Option<MeshDraws> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct Workload {
+    pub lamp_faces: Vec<LampFace> = []
+    pub peak_device_memory: Option<DeviceMemory> = .None
     pub longest: Option<Timeline> = .None
     pub dynamic_streams: Vec<DynamicStream> = []
     pub intervals: Vec<Interval> = []
@@ -98,21 +219,50 @@ pub struct Workload {
 fn Timeline.gap(mut t: Timeline, start: u64, end: u64) {
     let length = end - start
     t.outside_stages_ns += length
+    for event in mut t.events {
+        if event.start_ns >= end { break }
+        if event.end_ns <= start || event.is_stage() { continue }
+        let overlap = std.num.min(event.end_ns, end) - std.num.max(event.start_ns, start)
+        event.outside_stages_ns = .Some((event.outside_stages_ns ?? 0) + overlap)
+    }
     if t.longest_stage_gap is .Some(had) && length <= had.end_ns - had.start_ns { return }
     t.longest_stage_gap = .Some(StageGap { start_ns: start, end_ns: end })
+}
+
+fn Timed.is_stage(event: Timed) -> bool {
+    event.start_ns < event.end_ns && (event.stage == "vertex" || event.stage == "fragment" || event.stage == "kernel")
+}
+
+fn Timeline.alone(t: Timeline, i: u64, until: u64) -> u64 {
+    let end = t.events[i].end_ns
+    let at = std.num.max(t.events[i].start_ns, until)
+    let alone = 0u64
+    for j in i + 1..t.events.len() {
+        let next: view Timed = t.events[j]
+        if at >= end || next.start_ns >= end { break }
+        if !next.is_stage() { continue }
+        if at < next.start_ns { alone += next.start_ns - at }
+        at = std.num.max(at, next.end_ns)
+    }
+    if at < end { alone += end - at }
+    alone
 }
 
 pub fn Timeline.in_order(mut t: Timeline) {
     t.events.sort_by({ a, b => std.Ord.cmp(a.start_ns, b.start_ns) })
     let until = 0u64
+    let single = 0u64
     for i in 0..t.events.len() {
-        let event = t.events[i]
-        if event.stage != "vertex" && event.stage != "fragment" && event.stage != "kernel" { continue }
-        if event.start_ns == event.end_ns { continue }
-        if event.start_ns > until { t.gap(until, event.start_ns) }
-        until = std.num.max(until, event.end_ns)
+        if !t.events[i].is_stage() { continue }
+        let (start, end) = (t.events[i].start_ns, t.events[i].end_ns)
+        if start > until { t.gap(until, start) }
+        let alone = t.alone(i, until)
+        single += alone
+        until = std.num.max(until, end)
+        t.events[i].alone_ns = .Some(alone)
     }
     if until < t.span_ns { t.gap(until, t.span_ns) }
+    t.overlapping_stages_ns = t.span_ns - t.outside_stages_ns - single
 }
 
 pub fn Workload.job(mut w: Workload, pass: u64, shader: str) -> u64 {
@@ -121,20 +271,76 @@ pub fn Workload.job(mut w: Workload, pass: u64, shader: str) -> u64 {
     w.work.len() - 1
 }
 
+pub fn Work.count_mesh(mut w: Work, part: MeshDraws, triangles: u64) {
+    w.distinct_meshes += 1
+    w.distinct_mesh_triangles += triangles
+    w.mesh_triangles += part.triangles
+    largest(mut w.busiest_mesh, part)
+}
+
+fn largest(mut prior: Option<MeshDraws>, part: MeshDraws) {
+    if prior is .Some(old) {
+        if old.triangles > part.triangles { return }
+        if old.triangles == part.triangles && (old.submission < part.submission || old.submission == part.submission && old.mesh < part.mesh) { return }
+    }
+    prior = .Some(part)
+}
+
+pub fn LampFace.count_mesh(mut f: LampFace, part: MeshDraws) {
+    f.instances += part.instances
+    f.mesh_triangles += part.triangles
+    largest(mut f.busiest_mesh, part)
+}
+
+fn Workload.lamp(mut w: Workload, face: LampFace) {
+    let at = w.lamp_faces.find_index({ f => f.lamp == face.lamp && f.face == face.face && f.pass == face.pass && f.side == face.side }) ?? w.lamp_faces.len()
+    if at == w.lamp_faces.len() {
+        w.lamp_faces.push(LampFace { lamp: face.lamp, face: face.face, pass: face.pass, side: face.side, peak_submission: face.peak_submission })
+    }
+    w.lamp_faces[at].active_frames += 1
+    w.lamp_faces[at].moved_frames += face.moved_frames
+    w.lamp_faces[at].calls += face.calls
+    w.lamp_faces[at].instances += face.instances
+    w.lamp_faces[at].mesh_triangles += face.mesh_triangles
+    w.lamp_faces[at].indirect_triangles_at_end += face.indirect_triangles_at_end
+    if face.busiest_mesh is .Some(part) { largest(mut w.lamp_faces[at].busiest_mesh, part) }
+    let triangles = face.mesh_triangles + face.indirect_triangles_at_end
+    if triangles > w.lamp_faces[at].peak_triangles {
+        w.lamp_faces[at].peak_triangles = triangles
+        w.lamp_faces[at].peak_submission = face.peak_submission
+    }
+}
+
 pub fn Workload.add(mut w: Workload, now: Workload) {
+    for face in now.lamp_faces { w.lamp(face) }
     for item in now.work {
         let i = w.job(item.pass, item.shader)
         w.work[i].active_frames += 1
         w.work[i].calls += item.calls
         w.work[i].threads += item.threads
         w.work[i].tile_pixels += item.tile_pixels
+        w.work[i].distinct_tiles += item.distinct_tiles
+        w.work[i].distinct_tile_pixels += item.distinct_tile_pixels
         w.work[i].mesh_triangles += item.mesh_triangles
+        w.work[i].distinct_meshes += item.distinct_meshes
+        w.work[i].distinct_mesh_triangles += item.distinct_mesh_triangles
+        if item.busiest_mesh is .Some(part) { largest(mut w.work[i].busiest_mesh, part) }
         w.work[i].indirect_triangles_at_end += item.indirect_triangles_at_end
         w.work[i].whole_mesh_draws += item.whole_mesh_draws
         w.work[i].generated_triangle_capacity += item.generated_triangle_capacity
         w.work[i].generated_triangles_requested += item.generated_triangles_requested
         w.work[i].generated_triangles_dropped += item.generated_triangles_dropped
         w.work[i].generated_draws_at_capacity += item.generated_draws_at_capacity
+        for sample in item.queues_at_end {
+            if w.work[i].queues_at_end.find_index({ entry => entry.name == sample.name }) is .Some(j) {
+                w.work[i].queues_at_end[j].slots += sample.slots
+                w.work[i].queues_at_end[j].nonzero_words += sample.nonzero_words
+                w.work[i].queues_at_end[j].peak_nonzero_words = std.num.max(w.work[i].queues_at_end[j].peak_nonzero_words, sample.peak_nonzero_words)
+                w.work[i].queues_at_end[j].longest_run = std.num.max(w.work[i].queues_at_end[j].longest_run, sample.longest_run)
+                w.work[i].queues_at_end[j].empty_frames += sample.empty_frames
+                w.work[i].queues_at_end[j].full_frames += sample.full_frames
+            } else { w.work[i].queues_at_end.push(sample.clone()) }
+        }
     }
 }
 

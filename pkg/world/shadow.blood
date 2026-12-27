@@ -50,6 +50,7 @@ struct Shadow {
 @derive(Copy)
 enum Girth {
     Solid
+    Panel { bounds: Extent, axis: u32, solid: bool }
     Glowing
     Mixed { middle: [f32; 3], half: [f32; 3] }
 }
@@ -67,6 +68,7 @@ struct Shadows {
     casters: [Vec<Caster>; 6]
     picks: [Vec<Handful>; 6]
     falls: bool
+    rungs: Vec<Rung>
 }
 
 @derive(Copy)
@@ -92,7 +94,7 @@ struct Caster {
 @derive(Copy, Eq)
 enum Who { Resting, Stirred, Everyone }
 
-fn Shadows.new() -> Shadows { Shadows { cast: false, sized: false, twins: [], girths: [], each: [], held: [], of: [], order: [], close: [], casters: [[], [], [], [], [], []], picks: [[], [], [], [], [], []], falls: false } }
+fn Shadows.new() -> Shadows { Shadows { cast: false, sized: false, twins: [], girths: [], each: [], held: [], of: [], order: [], close: [], casters: [[], [], [], [], [], []], picks: [[], [], [], [], [], []], falls: false, rungs: [] } }
 
 fn Shadows.is_doubled(s: Shadows) -> bool { s.each.len() == PLACES }
 
@@ -219,7 +221,7 @@ fn Shadow.fit(mut s: Shadow, reach: f32, ways: u32, size: f32) {
     s.stale = true
 }
 
-fn World.darken(mut w: World, numbers: u32, mut out: aion.scene.Frame) {
+fn World.darken(mut w: World, gaze: Gaze, numbers: u32, mut out: aion.scene.Frame) {
     w.shadows.falls = false
     if !aion.world.uses.LAMP_MAPS || w.shadows.twins.is_empty() { return }
     if w.shadows.each.is_empty() {
@@ -231,6 +233,7 @@ fn World.darken(mut w: World, numbers: u32, mut out: aion.scene.Frame) {
     w.come_to_rest()
     w.settle()
     if w.shadows.sized { w.shadows.falls = w.lamps.lit.any({ lamp => w.lamps.each[lamp].radius > 0.0 }) }
+    if w.shadows.cast && w.unobstructed(gaze) { return }
     let casts: [u32; 128] = [0; 128]
     if aion.world.uses.BULBS && w.shadows.cast { w.throw_all(mut casts[..w.lamps.lit.len()], numbers, mut out) }
     if aion.world.uses.SIZES && w.shadows.sized { w.copy_all(casts[..w.lamps.lit.len()], mut out) }
@@ -251,12 +254,11 @@ fn World.throw_all(mut w: World, mut casts: [u32], numbers: u32, mut out: aion.s
         if !w.shadows.each[place].stale { continue }
         w.shadows.each[place] = Shadow { drawn: w.turn, stale: false, ..w.shadows.each[place] }
         out.draw_in(bulb_tile(place), w.shadows.twins[w.shadows.twins.len() - 1], [], SHEET)
-        let _ = w.throw(place, .Resting, numbers, mut out)
+        let _ = w.throw(k, .Resting, numbers, mut out)
     }
     for rank in 0..casts.len() {
         let k = w.shadows.ranked(rank)
-        let place = w.shadows.of[k].to_u64()
-        if w.throw(place, if casts[k] == 0 { .Everyone } else { .Stirred }, numbers, mut out) { casts[k] |= STIRS }
+        if w.throw(k, if casts[k] == 0 { .Everyone } else { .Stirred }, numbers, mut out) { casts[k] |= STIRS }
     }
 }
 
@@ -296,14 +298,16 @@ fn Bulb.sees(b: Bulb, balls: Balls) -> [u32; 6] {
     sides
 }
 
-fn World.throw(mut w: World, place: u64, who: Who, numbers: u32, mut out: aion.scene.Frame) -> bool {
+fn World.throw(mut w: World, light: u64, who: Who, numbers: u32, mut out: aion.scene.Frame) -> bool {
+    let place = w.shadows.of[light].to_u64()
     let (whole, shadow) = (bulb_tile(place), w.shadows.each[place])
     let part: u32 = if who == .Resting { 1 } else { 2 }
     let bulb = Bulb.new(shadow, whole.width / 2 / part)
     w.find_casters(bulb, who, shadow.drawn)
     let any = false
     for k in 0..WAYS {
-        if w.shadows.casters[k].is_empty() { continue }
+        let terrain: Option<(u32, aion.scene.Part)> = if aion.world.uses.CREATE_TERRAIN { w.lamp_land(bulb, k, who, mut out) } else { .None }
+        if terrain.is_none() && w.shadows.casters[k].is_empty() { continue }
         let into = aion.scene.Tile { x: whole.x / part + (k / 3).to_u32() * bulb.side, y: whole.y / part + (k % 3).to_u32() * bulb.side, width: bulb.side, height: bulb.side }
         let near = CLOSE * w.units_per_meter
         let rows = [out.block(bulb.sheet(k, near)), 0u32]
@@ -312,6 +316,8 @@ fn World.throw(mut w: World, place: u64, who: Who, numbers: u32, mut out: aion.s
             rows[1] = out.block([[into.x.to_f32() + half, into.y.to_f32() + half, bulb.spread / half, shadow.size / near]])
         }
         let blocks = rows[..if w.shadows.sized { 2 } else { 1 }]
+        let start = out.draws.len()
+        if terrain is .Some((paint, part)) { out.draw_in(into, paint, blocks, part) }
         for caster in w.shadows.casters[k] {
             match caster.thing {
                 .Stands(r) => w.throw_run(r, caster, k, bulb, who, into, blocks, mut out)
@@ -319,6 +325,15 @@ fn World.throw(mut w: World, place: u64, who: Who, numbers: u32, mut out: aion.s
                 .Plays(form) => if aion.world.uses.FIGURES { w.throw_actors(form, caster, k, into, blocks, mut out) }
                 .Flies(i) => if aion.world.uses.FLOCKS { w.throw_flock(w.flocks[i], into, blocks, numbers, mut out) }
             }
+        }
+        if out.measuring && out.draws.len() > start {
+            out.shadow_faces.push(aion.scene.ShadowFace {
+                lamp: w.lamps.lit[light]
+                face: k.to_u32()
+                pass: if who == .Resting { RESTING } else { STIRRING }
+                tile: into
+                moved: shadow.moved == w.turn
+            })
         }
         any = true
     }
@@ -471,7 +486,7 @@ fn Crowd.picked<T: Copy>(c: Crowd, own: [T], picks: [Handful], mut room: [T]) ->
 
 fn Girth.holds(g: Girth, lamp: [f32; 3], place: aion.scene.Transform, meter: f32) -> bool {
     let (middle, extent) = match g {
-        .Solid | .Glowing => return false
+        .Solid | .Glowing | .Panel { .. } => return false
         .Mixed { middle, half } => (middle, half)
     }
     let stance = place.rotation_scale()
@@ -493,7 +508,9 @@ fn Mesh.girth(f: Mesh) -> Girth {
             high[k] = high[k].max(v.position[k])
         }
     }
-    f.girth_in(sum(sum([0.0; 3], low, 0.5), high, 0.5), sum(sum([0.0; 3], high, 0.5), low, -0.5))
+    let girth = f.girth_in(sum(sum([0.0; 3], low, 0.5), high, 0.5), sum(sum([0.0; 3], high, 0.5), low, -0.5))
+    if girth is .Solid && f.partition(Extent { low, high }) is .Some(wall) { return wall }
+    girth
 }
 
 fn Mesh.girth_in(f: Mesh, middle: [f32; 3], half: [f32; 3]) -> Girth {

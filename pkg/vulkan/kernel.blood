@@ -2,6 +2,8 @@ namespace aion.vulkan
 
 const COMPUTE: aion.vk.PipelineBindPoint = aion.vk.PipelineBindPoint.COMPUTE
 const COMPUTING: aion.vk.PipelineStageFlags = aion.vk.PipelineStageFlags.COMPUTE_SHADER
+priv const DRAWING: aion.vk.PipelineStageFlags = aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.VERTEX_SHADER).with(aion.vk.PipelineStageFlags.FRAGMENT_SHADER)
+const NARROW: u32 = 32
 const EVERY_THREAD: u32 = 0xffffffff
 const REWRITTEN: aion.vk.AccessFlags = aion.vk.AccessFlags.SHADER_READ.with(aion.vk.AccessFlags.SHADER_WRITE)
 const CANVAS: Use = Use {
@@ -14,6 +16,7 @@ struct Stamp {
     layout: aion.vk.PipelineLayout
     words: Vec<u32>
     group: [u32; 2]
+    narrow: bool
 }
 
 linear struct Press {
@@ -53,8 +56,11 @@ fn Stamp.compile(stamp: Stamp, device: aion.vk.Device) -> aion.vk.Pipeline needs
         data_size: 8
         data: stack.words(stamp.group)
     }], mut stack)
+    let next = aion.vk.Address {}
+    if stamp.narrow { next.raw = aion.vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo.place([aion.vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo { required_subgroup_size: NARROW }], mut stack).raw }
     device.create_compute_pipelines(aion.vk.PipelineCache {}, [aion.vk.ComputePipelineCreateInfo {
         stage: aion.vk.PipelineShaderStageCreateInfo {
+            next
             stage: aion.vk.ShaderStageFlags.COMPUTE
             module: program
             name: stack.text("main")
@@ -90,11 +96,11 @@ fn both(kernel: aion.scene.Kernel) -> Vec<aion.scene.StorageBinding> {
     lists
 }
 
-fn Gpu.branches(gpu: Gpu, kernel: aion.scene.Kernel) -> Vec<u64> needs { aion.scene.Kernels } { if aion.scene.Kernels.traces() && kernel.rays && gpu.limits.tree { aion.rays.SLOTS.to_vec() } else { [] } }
+fn Gpu.roots(gpu: Gpu, kernel: aion.scene.Kernel) -> bool needs { aion.scene.Kernels } { aion.scene.Kernels.traces() && kernel.rays && gpu.limits.tree }
 
 fn Gpu.press(mut gpu: Gpu, kernel: aion.scene.Kernel, mut stamps: Vec<Stamp>) -> Press needs { Live, aion.shade.Shaders, aion.scene.Kernels } fails { aion.vk.Refused, Error } {
-    let branches = gpu.branches(kernel)
-    let words = checked(kernel, !branches.is_empty())?
+    let tree = gpu.roots(kernel)
+    let words = checked(kernel, tree)?
     let stage = aion.vk.ShaderStageFlags.COMPUTE
     let shown = bindings([piece.slot for piece in kernel.pieces()], aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, stage)
     shown.append_copy(bindings([canvas.slot for canvas in kernel.canvases], aion.vk.DescriptorType.STORAGE_IMAGE, stage))
@@ -102,13 +108,14 @@ fn Gpu.press(mut gpu: Gpu, kernel: aion.scene.Kernel, mut stamps: Vec<Stamp>) ->
     errdefer walls.release(gpu)
     let numbered = bindings([block.slot for block in kernel.blocks], aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, stage)
     numbered.append_copy(bindings([list.slot for list in both(kernel)], aion.vk.DescriptorType.STORAGE_BUFFER, stage))
-    numbered.append_copy(bindings(branches, aion.vk.DescriptorType.STORAGE_BUFFER, stage))
+    let slots = if tree { aion.rays.SLOTS.to_vec() } else { [] }
+    numbered.append_copy(bindings(slots, aion.vk.DescriptorType.STORAGE_BUFFER, stage))
     numbered.append_copy(bindings(mesh_slots(kernel), aion.vk.DescriptorType.STORAGE_BUFFER, stage))
     numbered.append_copy(bindings(place_slots(kernel), aion.vk.DescriptorType.STORAGE_BUFFER, stage))
     let tables = gpu.set_layout(numbered)?
     errdefer tables.release(gpu)
     let layout = gpu.layout([walls.raw, tables.raw], aion.vk.PushConstantRange { stage_flags: stage, size: 8 })?
-    stamps.push(Stamp { layout: layout.raw, words, group: kernel.group })
+    stamps.push(Stamp { layout: layout.raw, words, group: kernel.group, narrow: tree && gpu.limits.narrows })
     Press { pipeline: layout.blank(), walls, tables, layout }
 }
 
@@ -129,6 +136,7 @@ fn Gpu.mill(
     at: u64,
 ) -> Mill needs { Live, aion.scene.Kernels } fails { aion.vk.Refused } {
     let pieces = kernel.pieces()
+    let rooted = if gpu.roots(kernel) { aion.rays.SLOTS.len().to_u32() } else { 0 }
     let hands = pieces.clone()
     for canvas in kernel.canvases { hands.push(aion.scene.TextureBinding { name: "", slot: canvas.slot, from: .RenderTarget(canvas.base()) }) }
     let sides: u32 = if look.turns(hands) { 2 } else { 1 }
@@ -138,7 +146,7 @@ fn Gpu.mill(
         (aion.vk.DescriptorType.COMBINED_IMAGE_SAMPLER, pieces.len().to_u32() * sides),
         (aion.vk.DescriptorType.STORAGE_IMAGE, kernel.canvases.len().to_u32() * sides),
         (aion.vk.DescriptorType.UNIFORM_BUFFER_DYNAMIC, kernel.blocks.len().to_u32() * whole),
-        (aion.vk.DescriptorType.STORAGE_BUFFER, (both(kernel).len() + gpu.branches(kernel).len() + place_slots(kernel).len()).to_u32() * whole),
+        (aion.vk.DescriptorType.STORAGE_BUFFER, ((both(kernel).len() + place_slots(kernel).len()).to_u32() + rooted) * whole),
     ] { if count > 0 { sizes.push(aion.vk.DescriptorPoolSize { r#type: kind, descriptor_count: count }) } }
     let pool = gpu.pool(sides + whole, sizes)?
     errdefer pool.release(gpu)
@@ -406,7 +414,7 @@ fn Look.await(look: Look, mut gate: Gate, frame: aion.scene.Frame, at: u64, pass
         gate.turn(look.leaf(canvas.base(), look.late).held.0, canvas.level(), Use { stages, access: aion.vk.AccessFlags.NONE, ..shown }, CANVAS)
     }
     for list in mill.kernel.writes {
-        if look.is_laned(list.stream, pass) { gate.wait(aion.vk.PipelineStageFlags.VERTEX_INPUT.with(aion.vk.PipelineStageFlags.VERTEX_SHADER), COMPUTING) }
+        if look.is_laned(list.stream, pass) { gate.wait(DRAWING, COMPUTING) }
         if look.is_obeyed(list.stream, pass) { gate.wait(aion.vk.PipelineStageFlags.DRAW_INDIRECT, COMPUTING) }
         if look.is_taken(frame, at, list.stream) { gate.wait(COMPUTING, COMPUTING) }
         if look.hands_out(frame, list.stream) { gate.wait(TOLD, COMPUTING) }
@@ -452,7 +460,7 @@ fn Look.settle(mut look: Look, mut gate: Gate, frame: aion.scene.Frame, at: u64)
         gate.reads = gate.reads.with(aion.vk.AccessFlags.INDIRECT_COMMAND_READ)
     }
     if writes.any({ list => look.is_laned(list.stream, look.passes.len()) }) {
-        gate.to = gate.to.with(aion.vk.PipelineStageFlags.VERTEX_INPUT).with(aion.vk.PipelineStageFlags.VERTEX_SHADER)
+        gate.to = gate.to.with(DRAWING)
         gate.reads = gate.reads.with(aion.vk.AccessFlags.VERTEX_ATTRIBUTE_READ)
     }
     if writes.any({ list => look.hands_out(frame, list.stream) }) {
