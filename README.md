@@ -2,6 +2,12 @@
 
 A game engine written in [Blood](https://github.com/anomalyco/blood). A game is one library: a state that moves in fixed ticks, and a view that draws it. The same source becomes an app for macOS with Metal, a program for Linux with Vulkan and Wayland, and a website with WebGPU. Every run can be recorded, played again to the last bit and rendered as an HDR movie.
 
+## License
+
+Sell your game and keep its source private. The [engine](pkg/core/LICENSE.txt) uses [MPL 2.0](LICENSE). [Starters and generated code](pkg/0BSD.txt) use 0BSD. The name and logo are separate.
+
+Builds include notices and a source link. If you ship a changed engine, give players that exact engine source under MPL 2.0. Set `modules.game.creditEngine` to `false` to omit the credit.
+
 ## Start
 
 You need Git and Blood 0.0.23, the version that [workspace.blood](workspace.blood) names.
