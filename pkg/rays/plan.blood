@@ -1,9 +1,17 @@
 namespace aion.rays
 
-const TREE_ROOM: u64 = 60
-const YARD_ROOM: u64 = 36
+const TREE_ROOM: u64 = 20
+const YARD_ROOM: u64 = 12
 priv const BINS: u64 = 16
 priv const SLACK: f32 = 0.03125
+priv const FEW: u64 = 16
+priv const GROVE: u64 = 512
+priv const GROVE_ROOM: u64 = 12
+const STAND_ROWS: u32 = 5
+priv const PAIR_WORDS: u32 = 2
+priv const MOST: u64 = 6
+const PAIR: f32 = 0.4
+const NONE: [[u32; 4]; 4] = [[0xffff; 4], [0xffff; 4], [0xffff; 4], [aion.rays.walk.NOTHING; 4]]
 
 @derive(Copy)
 struct Item { box: Box, name: u32 }
@@ -11,12 +19,29 @@ struct Item { box: Box, name: u32 }
 @derive(Copy)
 struct Part { start: u64, end: u64, box: Box }
 
-struct Plan { items: Vec<Item>, nodes: Vec<simd<u32, 4>>, order: Vec<u32>, leaf: u64 }
+@derive(Copy)
+struct Twig { part: Part, left: u64, right: u64, costs: [f32; 4], picks: [u64; 5], is_leaf: bool }
 
-fn Plan.grow(mut p: Plan, room: u64) {
-    p.nodes.append_copy([EMPTY, EMPTY, EMPTY, NOBODY])
-    let whole = Part { start: 0, end: p.items.len(), box: p.around(0, p.items.len()) }
-    if whole.end > 0 { p.fill(0, whole, room) }
+@derive(Copy)
+struct Bud { slot: u64, part: Part, room: u64 }
+
+struct Plan { items: Vec<Item>, leaf: u64, pair: f32, buds: Vec<Bud>, twigs: Vec<Twig>, nodes: Vec<[u32; 4]>, order: Vec<u32> }
+
+fn Plan.of(move items: Vec<Item>, leaf: u64, room: u64, pair: f32 = PAIR) -> Plan {
+    let p = Plan { items, leaf, pair, buds: [], twigs: [], nodes: [row for row in NONE], order: [] }
+    let part = Part { start: 0, end: p.items.len(), box: p.around(0, p.items.len()) }
+    if part.end > 0 { p.buds.push(Bud { slot: 0, part, room }) }
+    p
+}
+
+fn Plan.grow(mut p: Plan, most: u64) -> u64 {
+    let done: u64 = 0
+    while done < most {
+        let Bud { slot, part, room } = p.buds.pop() catch { std.NotFound => break }
+        p.fill(slot, part, room)
+        done += part.size()
+    }
+    done
 }
 
 fn Plan.around(p: Plan, start: u64, end: u64) -> Box {
@@ -25,8 +50,12 @@ fn Plan.around(p: Plan, start: u64, end: u64) -> Box {
     box
 }
 
-fn Plan.levels(p: Plan, count: u64) -> u64 {
-    let (levels, most) = (1u64, p.leaf * 4)
+fn Plan.most(p: Plan) -> u64 { if p.leaf == 1 { 1 } else { MOST } }
+
+fn Part.size(p: Part) -> u64 { p.end - p.start }
+
+fn levels(count: u64) -> u64 {
+    let (levels, most) = (1u64, 4u64)
     while most < count {
         levels += 1
         most *= 4
@@ -34,58 +63,159 @@ fn Plan.levels(p: Plan, count: u64) -> u64 {
     levels
 }
 
+@derive(Copy)
+struct Ways { parts: [Part; 4], twigs: [u64; 4], leaves: [bool; 4], count: u64 }
+
+fn Ways.of(part: Part, twig: u64, is_leaf: bool) -> Ways { Ways { parts: [part; 4], twigs: [twig; 4], leaves: [is_leaf; 4], count: 1 } }
+
 fn Plan.fill(mut p: Plan, slot: u64, whole: Part, room: u64) {
-    let is_tight = p.levels(whole.end - whole.start) * 3 + 3 > room
-    let parts = [whole; 4]
-    let count: u64 = 1
-    while count < 4 {
-        let (pick, most, is_leaf) = (4u64, -1.0f32, true)
-        for k in 0..count {
-            let size = parts[k].end - parts[k].start
-            if size < 2 { continue }
-            let small = size <= p.leaf
-            let worth = if is_tight { size.to_f32() } else { parts[k].box.skin() }
-            if (is_leaf && !small) || (is_leaf == small && worth > most) {
+    if whole.size() <= GROVE && room >= GROVE_ROOM {
+        p.twigs.clear()
+        let root = p.twig(whole, GROVE_ROOM)
+        p.weave(slot, root)
+        return
+    }
+    let is_tight = levels(whole.size()) >= room
+    let ways = Ways.of(whole, 0, whole.size() <= p.leaf)
+    while ways.count < 4 {
+        let (pick, most) = (4u64, -1.0f32)
+        for k in 0..ways.count {
+            let part = ways.parts[k]
+            let worth = if is_tight { part.size().to_f32() } else { part.box.skin() }
+            if part.size() > p.leaf && worth > most {
                 pick = k
                 most = worth
-                is_leaf = small
             }
         }
         if pick == 4 { break }
-        let (one, two) = if is_tight { p.halves(parts[pick]) } else { p.cut(parts[pick]) }
-        parts[pick] = one
-        parts[count] = two
-        count += 1
+        let (one, two) = p.parted(ways.parts[pick], is_tight)
+        ways.parts[pick] = one
+        ways.parts[ways.count] = two
+        ways.leaves[pick] = one.size() <= p.leaf
+        ways.leaves[ways.count] = two.size() <= p.leaf
+        ways.count += 1
     }
+    let _ = p.wrap(slot, ways)
+    let next = p.nodes.len()
+    for k in 1..ways.count + 1 {
+        if ways.leaves[ways.count - k] { continue }
+        next -= 4
+        p.buds.push(Bud { slot: next, part: ways.parts[ways.count - k], room: room - 1 })
+    }
+}
+
+fn Plan.parted(mut p: Plan, whole: Part, is_tight: bool) -> (Part, Part) {
+    if is_tight { p.halves(whole) } else if whole.size() <= FEW { p.share(whole) } else { p.cut(whole) }
+}
+
+fn Plan.twig(mut p: Plan, whole: Part, room: u64) -> u64 {
+    let at = p.twigs.len()
+    let solid = if whole.size() <= p.most() { whole.box.skin() * whole.size().to_f32() * p.pair } else { 3.0e38f32 }
+    p.twigs.push(Twig { part: whole, left: 0, right: 0, costs: [solid; 4], picks: [0; 5], is_leaf: true })
+    if whole.size() == 1 { return at }
+    let (one, two) = p.parted(whole, whole.size() > 1 << room - 1)
+    let (left, right) = (p.twig(one, room - 1), p.twig(two, room - 1))
+    let (a, b) = (p.twigs[left].costs, p.twigs[right].costs)
+    let (spread, picks) = ([3.0e38f32; 5], [0u64; 5])
+    for j in 2u64..5 {
+        for k in 1..j {
+            if k > 3 || j - k > 3 || a[k] + b[j - k] >= spread[j] { continue }
+            spread[j] = a[k] + b[j - k]
+            picks[j] = k
+        }
+    }
+    let open = whole.box.skin() + spread[4]
+    let costs = [open.min(solid); 4]
+    for j in 2u64..4 {
+        costs[j] = costs[j - 1]
+        if spread[j] < costs[j] { costs[j] = spread[j] } else { picks[j] = 0 }
+    }
+    p.twigs[at] = Twig { part: whole, left, right, costs, picks, is_leaf: solid <= open }
+    at
+}
+
+fn Plan.weave(mut p: Plan, slot: u64, twig: u64) {
+    let ways = Ways.of(p.twigs[twig].part, twig, p.twigs[twig].is_leaf)
+    if !p.twigs[twig].is_leaf {
+        ways.count = 0
+        p.gather(twig, 4, mut ways)
+    }
+    let next = p.wrap(slot, ways)
+    for k in 0..ways.count {
+        if ways.leaves[k] { continue }
+        p.weave(next, ways.twigs[k])
+        next += 4
+    }
+}
+
+fn Plan.gather(p: Plan, twig: u64, most: u64, mut ways: Ways) {
+    let own = p.twigs[twig]
+    let j = most
+    while j > 1 && own.picks[j] == 0 { j -= 1 }
+    if j == 1 {
+        ways.parts[ways.count] = own.part
+        ways.twigs[ways.count] = twig
+        ways.leaves[ways.count] = own.is_leaf
+        ways.count += 1
+        return
+    }
+    p.gather(own.left, own.picks[j], mut ways)
+    p.gather(own.right, j - own.picks[j], mut ways)
+}
+
+fn Plan.wrap(mut p: Plan, slot: u64, ways: Ways) -> u64 {
     let first = p.nodes.len()
-    let who = [aion.rays.walk.NOTHING; 4]
-    let (x, y, z) = ([0xffffu32; 4], [0xffffu32; 4], [0xffffu32; 4])
-    for k in 0..count {
-        let part = parts[k]
-        let size = part.end - part.start
-        if size <= p.leaf {
-            who[k] = p.order.len().to_u32() | (if p.leaf == 1 { 7 } else { size.to_u32() }) << 29
+    let node = NONE
+    for k in 0..ways.count {
+        let part = ways.parts[k]
+        if ways.leaves[k] {
+            node[3][k] = if p.leaf == 1 { p.order.len().to_u32() * STAND_ROWS + aion.rays.walk.STAND } else { p.order.len().to_u32() * PAIR_WORDS + part.size().to_u32() * aion.rays.walk.LEAF }
             for i in part.start..part.end { p.order.push(p.items[i].name) }
         } else {
-            who[k] = (p.nodes.len() / 4).to_u32()
-            p.nodes.append_copy([EMPTY, EMPTY, EMPTY, NOBODY])
+            node[3][k] = (p.nodes.len() / 4).to_u32()
+            for row in NONE { p.nodes.push(row) }
         }
         let low = std.simd.f32x4.to_array(part.box.low / EDGE - SLACK)
         let high = std.simd.f32x4.to_array(part.box.high / EDGE + SLACK)
-        x[k] = low[0].to_u32() | high[0].ceil().to_u32() << 16
-        y[k] = low[1].to_u32() | high[1].ceil().to_u32() << 16
-        z[k] = low[2].to_u32() | high[2].ceil().to_u32() << 16
+        for d in 0u64..3 { node[d][k] = low[d].to_u32() | high[d].ceil().to_u32() << 16 }
     }
-    p.nodes[slot] = std.simd.u32x4.from_array(x)
-    p.nodes[slot + 1] = std.simd.u32x4.from_array(y)
-    p.nodes[slot + 2] = std.simd.u32x4.from_array(z)
-    p.nodes[slot + 3] = std.simd.u32x4.from_array(who)
-    let next = first
-    for k in 0..count {
-        if parts[k].end - parts[k].start <= p.leaf { continue }
-        p.fill(next, parts[k], room - 3)
-        next += 4
+    for d in 0u64..4 { p.nodes[slot + d] = node[d] }
+    first
+}
+
+fn Plan.share(mut p: Plan, whole: Part) -> (Part, Part) {
+    let size = whole.size()
+    let items = [p.items[whole.start]; 16]
+    for i in 1..size { items[i] = p.items[whole.start + i] }
+    let (best, edge, seen) = (3.0e38f32, 1u64, [0u64; 16])
+    let (left, right) = (Box.empty(), Box.empty())
+    for d in 0u64..3 {
+        let order = [0u64; 16]
+        for i in 1..size {
+            let (at, own) = (i, items[i].middle(d))
+            while at > 0 && items[order[at - 1]].middle(d) > own {
+                order[at] = order[at - 1]
+                at -= 1
+            }
+            order[at] = i
+        }
+        let (rest, box) = ([Box.empty(); 17], Box.empty())
+        for i in 1..size { rest[size - i] = rest[size - i + 1].join(items[order[size - i]].box) }
+        for i in 1..size {
+            box = box.join(items[order[i - 1]].box)
+            let cost = box.skin() * i.to_f32() + rest[i].skin() * (size - i).to_f32()
+            if cost < best {
+                best = cost
+                edge = i
+                seen = order
+                left = box
+                right = rest[i]
+            }
+        }
     }
+    for i in 0..size { p.items[whole.start + i] = items[seen[i]] }
+    let middle = whole.start + edge
+    (Part { start: whole.start, end: middle, box: left }, Part { start: middle, end: whole.end, box: right })
 }
 
 fn Plan.halves(mut p: Plan, whole: Part) -> (Part, Part) {
