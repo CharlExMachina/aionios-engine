@@ -1,0 +1,179 @@
+namespace aion.shade
+
+pub const LINE_COUNTS: u64 = 27
+priv const MARK: str = " //"
+priv const READS: [str; 4] = [".read(", ".sample(", ".gather(", ".sample_compare("]
+priv const STAGES_OF_METAL: [str; 3] = ["vertex ", "fragment ", "kernel "]
+
+@derive(Copy, Eq, Show)
+pub enum Turn { Function, Branch, Otherwise, Loop, After }
+
+@derive(Eq, Show)
+pub struct Stretch { pub turn: Turn, pub file: str, pub line: u32, pub reads: Vec<(u32, u32)>, pub text_line: u64 }
+
+pub struct Counted { pub text: str, pub stretches: Vec<Stretch> }
+
+priv struct Counter { out: Vec<str>, stretches: Vec<Stretch>, file: str, at: Option<u64>, pending: u64 }
+
+priv fn marked(line: str) -> Option<(str, str)> {
+    let at = line.rfind(MARK) ?? return .None
+    .Some((line[..at].clone(), line[at + MARK.len()..].clone()))
+}
+
+priv fn number_of(mark: str) -> u32 { std.num.parse_u32(mark[(if mark.contains(":") { (mark.rfind(":") ?? 0) + 1 } else { 0 })..]) ?? 0 }
+
+priv fn reads_in(code: str) -> u32 {
+    let sum = 0u32
+    for word in READS { sum += (code.split(word).len() - 1).to_u32() }
+    sum
+}
+
+priv fn is_stage(line: str) -> bool { STAGES_OF_METAL.any({ stage => line.starts_with(stage) }) }
+
+priv fn threaded(code: str, names: Map<str, u64>, given: str) -> str {
+    let (out, from) = ("", 0u64)
+    for i in 0..code.len() {
+        if code.byte(i) != '(' { continue }
+        let start = i
+        while start > 0 && is_word(code.byte(start - 1)) { start -= 1 }
+        if start == i || start > 0 && code.byte(start - 1) == '.' || !names.contains(code[start..i]) { continue }
+        out.push(code[from..i + 1])
+        out.push(given)
+        if i + 1 < code.len() && code.byte(i + 1) != ')' { out.push(", ") }
+        from = i + 1
+    }
+    out.push(code[from..])
+    out
+}
+
+priv fn Counter.begin(mut c: Counter, turn: Turn, line: u32, depth: u64, text_line: u64) {
+    let n = c.stretches.len()
+    c.stretches.push(Stretch { turn, file: c.file.clone(), line, reads: [], text_line })
+    c.out.push("${"    ".repeat(depth)}atomic_fetch_add_explicit(&tally[${n + 1}], 1u, memory_order_relaxed);")
+    if turn is .Loop { c.out.push("${"    ".repeat(depth)}atomic_fetch_add_explicit(&tally[pixel + 1], 1u, memory_order_relaxed);") }
+    c.out.push("")
+    c.pending = c.out.len() - 1
+    c.at = .Some(n)
+}
+
+priv fn Counter.settle(mut c: Counter, depth: u64) {
+    let .Some(at) = c.at else { return }
+    let sum = 0u32
+    for (_, reads) in c.stretches[at].reads { sum += reads }
+    if sum > 0 { c.out[c.pending] = "${"    ".repeat(depth)}atomic_fetch_add_explicit(&tally[pixel], ${sum}u, memory_order_relaxed);" }
+    c.at = .None
+}
+
+pub fn counted(text: str, entry: str) -> Option<Counted> {
+    let lines = text.split("\n")
+    let names = Map<str, u64>.new()
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("static ") || marked(lines[i]).is_none() { continue }
+        let end = lines[i].find("(") ?? continue
+        let start = lines[i][..end].rfind(" ") ?? continue
+        names.insert(lines[i][start + 1..end].clone(), i)
+    }
+    let c = Counter { out: [], stretches: [], file: "", at: .None, pending: 0 }
+    let (i, found) = (0u64, false)
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if is_stage(line) {
+            let end = i
+            while end < lines.len() && lines[end] != "}" { end += 1 }
+            if line.contains(" $entry(") {
+                found = c.enter(lines[i..end + 1], i, names)
+            }
+            i = end + 1
+            continue
+        }
+        if line.starts_with("static ") && marked(line) is .Some((code, mark)) {
+            c.file = mark[..mark.rfind(":") ?? mark.len()].clone()
+            let end = i + 1
+            while end < lines.len() && lines[end] != "}" { end += 1 }
+            c.out.push(threaded(code, names, "device atomic_uint* tally, uint pixel"))
+            c.begin(.Function, number_of(mark), 1, i)
+            c.follow(lines[i + 1..end], i + 1, names)
+            c.out.push("}")
+            i = end + 1
+            continue
+        }
+        c.out.push(line)
+        i += 1
+    }
+    if found { .Some(Counted { text: std.text.join(c.out, "\n"), stretches: c.stretches }) } else { .None }
+}
+
+priv fn given(head: str, role: str) -> Option<str> {
+    let end = head.find(" [[$role]]") ?? return .None
+    let start = head[..end].rfind(" ") ?? return .None
+    .Some(head[start + 1..end].clone())
+}
+
+priv fn place_in(head: str) -> Option<str> {
+    if given(head, "position") is .Some(name) { return .Some(name) }
+    let name = given(head, "stage_in") ?? return .None
+    .Some("$name.position_")
+}
+
+priv fn Counter.enter(mut c: Counter, lines: [str], first: u64, names: Map<str, u64>) -> bool {
+    let head = 0u64
+    while head < lines.len && !lines[head].starts_with(") {") { head += 1 }
+    let .Some(place) = place_in(lines[0]) else { return false }
+    for k in 0..head { c.out.push(if k == 0 { "${lines[0]}, device atomic_uint* tally [[buffer($LINE_COUNTS)]]" } else { lines[k].clone() }) }
+    c.file = ""
+    c.out.push(") {")
+    c.out.push("    uint laid = atomic_load_explicit(&tally[0], memory_order_relaxed), pixel = (laid & 65535u) + 2u * (uint($place.y) * (laid >> 16) + uint($place.x));")
+    c.begin(.Function, 0, 1, first + head)
+    c.follow(lines[head + 1..lines.len - 1], first + head + 1, names)
+    c.out.push("}")
+    true
+}
+
+priv fn Counter.follow(mut c: Counter, lines: [str], first: u64, names: Map<str, u64>) {
+    let (depth, stale) = (1u64, false)
+    for k in 0..lines.len {
+        let (code, mark) = marked(lines[k]) ?? (lines[k].clone(), "")
+        let step = code.trim_start()
+        let line = number_of(mark)
+        if step.starts_with("}") {
+            c.settle(depth)
+            depth -= 1
+            c.out.push(threaded(code, names, "tally, pixel"))
+            stale = true
+            if step.ends_with("{") {
+                depth += 1
+                c.begin(.Otherwise, line, depth, first + k)
+                stale = false
+            }
+            continue
+        }
+        if step.starts_with("#") {
+            c.out.push(code)
+            continue
+        }
+        if stale {
+            c.begin(.After, line, depth, first + k)
+            stale = false
+        }
+        if c.at is .Some(at) && reads_in(step) > 0 { c.stretches[at].reads.push((line, reads_in(step))) }
+        c.out.push(threaded(code, names, "tally, pixel"))
+        if step.ends_with("{") {
+            c.settle(depth)
+            depth += 1
+            c.begin(if step.starts_with("if ") { .Branch } else { .Loop }, line, depth, first + k)
+        }
+    }
+    c.settle(depth)
+}
+
+pub fn without_unused(text: str, stretches: [Stretch], counts: [u32]) -> str {
+    let lines = text.split("\n")
+    for n in 0..stretches.len {
+        let own = stretches[n]
+        if counts[n] > 0 || own.file == "" || !(own.turn is .Branch) { continue }
+        let line = lines[own.text_line].clone()
+        let start = line.find("if (") ?? continue
+        lines[own.text_line] = "${line[..start]}if (false) {"
+    }
+    std.text.join(lines, "\n")
+}

@@ -15,14 +15,25 @@ pub fn Tree.probed(move tree: Tree) -> Tree fails { Error } {
             tree = tree.read(made, at.file)?
         }
     } catch { Refusal { at, message } => fail locate(files, Refusal { at, message }) }
+    tree.lines = [[i.to_u32() for i in 0..file.text.len() if file.text.byte(i) == '\n'] for file in tree.files]
     tree
+}
+
+fn Tree.mark(t: Tree, at: At, whole: bool) -> str {
+    if t.lines.is_empty() || at == NOWHERE { return "" }
+    let (low, high) = (0u64, t.lines[at.file.to_u64()].len())
+    while low < high {
+        let middle = (low + high) / 2
+        if t.lines[at.file.to_u64()][middle] < at.offset { low = middle + 1 } else { high = middle }
+    }
+    if whole { " //${t.files[at.file.to_u64()].path}:${low + 1}" } else { " //${low + 1}" }
 }
 
 priv fn Tree.twins(t: Tree, f: FnDecl) -> str fails { Refusal } {
     let .Some(gives) = f.gives else { return if stage_of(f.name) is .Some(.Vertex) { t.same(f)? } else { "" } }
     match stage_of(f.name) {
         .Some(.Vertex) => t.vertices(f, gives)?
-        .Some(.Fragment) => "${t.flattened(f, gives)}${t.once(f, gives)?}"
+        .Some(.Fragment) => "${t.flattened(f, gives)}${t.once(f, gives)?}${t.parted(f, gives)?}${t.spread(f, gives)?}"
         _ => ""
     }
 }
@@ -165,5 +176,107 @@ priv fn Tree.told(t: Tree, space: str, spelled: u64) -> str {
         .Lanes { lane, width } => "simd<$lane, $width>"
         .Fixed { element, length } => "[${t.told(space, element)}; $length]"
         .Slice(element) => "[${t.told(space, element)}]"
+    }
+}
+
+priv fn Tree.where_seen(t: Tree, f: FnDecl) -> Option<str> {
+    for p in f.params {
+        if p.name == "position" { return .Some("position") }
+        let type = t.told(f.space, p.spelled)
+        if t.records.any({ r => r.path == type && r.varying && r.fields.any({ field => field.name == "position" }) }) { return .Some("${p.name}.position") }
+    }
+    .None
+}
+
+priv fn Tree.zero(t: Tree, f: FnDecl, gives: u64) -> str {
+    let (result, colors) = (t.told(f.space, gives), t.colors(f.space, gives))
+    if result == ROW4 { "$PROBE.nothing()" } else { "$result { ${std.text.join(["$color: $PROBE.nothing()" for color in colors], ", ")} }" }
+}
+
+priv fn Tree.parted(t: Tree, f: FnDecl, gives: u64) -> str fails { Refusal } {
+    if t.colors(f.space, gives).is_empty() || t.needs_pixels(f) { return "" }
+    let .Some(position) = t.where_seen(f) else { return "" }
+    let Corner { takes, given, slots } = t.corner(f)
+    let own = [name.clone() for name in slots if name != "position" && !position.starts_with("$name.")]
+    "namespace ${f.space}$PROBES
+${t.slots(f.space, own, f.at)?}${t.slots(PROBE, ["kept"], f.at)?}pub fn part_${f.name}($takes, kept: $PROBE.Kept) -> ${t.told(f.space, gives)} {
+    if $PROBE.is_left_out($position, kept) { return ${t.zero(f, gives)} }
+    ${f.path}($given)
+}
+"
+}
+
+priv fn Tree.spread(t: Tree, f: FnDecl, gives: u64) -> str fails { Refusal } {
+    if t.told(f.space, gives) != ROW4 || f.params.is_empty() || t.needs_pixels(f) { return "" }
+    let first = f.params[0]
+    let (type, seen) = (t.told(f.space, first.spelled), "")
+    if first.name == "position" && type == ROW4 { seen = "$PROBE.middle(thread, area)" } else {
+        let .Some(from) = t.sheet(type) else { return "" }
+        let .Some(r) = t.records.find_index({ r => r.path == type }) else { return "" }
+        let parts = [if field.name == "position" { "position: at" } else { "${field.name}: a.${field.name} * share.lane(0) + b.${field.name} * share.lane(1) + c.${field.name} * share.lane(2)" } for field in t.records[r].fields]
+        seen = "between_${f.name[..f.name.len() - "_fragment".len()]}($PROBE.middle(thread, area), $PROBE.shares(${from}(0).position, ${from}(1).position, ${from}(2).position, thread, area), ${from}(0), ${from}(1), ${from}(2))"
+        let helper = "fn between_${f.name[..f.name.len() - "_fragment".len()]}(at: simd<f32, 4>, share: simd<f32, 4>, a: $type, b: $type, c: $type) -> $type { $type { ${std.text.join(parts, ", ")} } }
+"
+        return t.kernel(f, helper, seen)?
+    }
+    t.kernel(f, "", seen)?
+}
+
+priv fn Tree.kernel(t: Tree, f: FnDecl, helper: str, seen: str) -> str fails { Refusal } {
+    let (takes, given, slots): (Vec<str>, Vec<str>, Vec<str>) = ([], [seen.clone()], [])
+    for p in f.params[1..] {
+        let type = t.told(f.space, p.spelled)
+        if p.writable || p.name == "primitive_index" || p.name == "position" { return "" }
+        takes.push("${p.name}: $type")
+        given.push(p.name.clone())
+        if !t.records.any({ r => r.path == type && (r.kit || r.fixed) }) { slots.push(p.name.clone()) }
+    }
+    takes.append_move(["thread: simd<u32, 4>", "area: $PROBE.Area", "mut spread: shade.Canvas"])
+    "namespace ${f.space}$PROBES
+${t.slots(f.space, slots, f.at)?}${t.slots(PROBE, ["area", "spread"], f.at)?}${helper}pub fn spread_${f.name[..f.name.len() - "_fragment".len()]}_kernel(${std.text.join(takes, ", ")}) {
+    if $PROBE.is_inside(thread, area) { spread.write($PROBE.landing(thread, area), ${f.path}(${std.text.join(given, ", ")})) }
+}
+"
+}
+
+priv fn Tree.sheet(t: Tree, type: str) -> Option<str> {
+    let fits = [f.path.clone() for f in t.fns if stage_of(f.name) == .Some(.Vertex) && f.gives is .Some(gives) && t.told(f.space, gives) == type && f.params.len() == 1 && f.params[0].name == "vertex_index"]
+    let .Some(r) = t.records.find_index({ r => r.path == type && r.varying }) else { return .None }
+    if fits.len() != 1 || t.records[r].fields.any({ field => field.name != "position" && !t.is_smooth(field) }) { return .None }
+    .Some(fits[0].clone())
+}
+
+priv fn Tree.is_smooth(t: Tree, field: FieldDecl) -> bool {
+    if field.flat || field.only != "" { return false }
+    match t.spelled[field.spelled] {
+        .Named(name) => name == "f32"
+        .Lanes { lane, .. } => lane == "f32"
+        _ => false
+    }
+}
+
+priv fn Tree.needs_pixels(t: Tree, f: FnDecl) -> bool {
+    let (seen, left): (Vec<bool>, Vec<u64>) = (Vec.filled(t.fns.len(), false), [])
+    if t.find_fn(f.space, f.name) is .Some(at) { left.push(at) }
+    while !left.is_empty() {
+        let at = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        if seen[at] { continue }
+        seen[at] = true
+        for e in t.fns[at].first..t.fns[at].end {
+            let .Call { base, name, .. } = t.nodes[e] else { continue }
+            let full = if base is .Some(b) && t.dotted(b) is .Some(path) { "$path.$name" } else { name.clone() }
+            if is_neighbourly(full) || is_neighbourly(name) { return true }
+            if t.find_fn(t.fns[at].space, full) is .Some(called) { left.push(called) } else { for k in 0..t.fns.len() { if t.fns[k].name.ends_with(".$name") { left.push(k) } } }
+        }
+    }
+    false
+}
+
+priv fn Tree.dotted(t: Tree, e: u64) -> Option<str> {
+    match t.nodes[e] {
+        .Name(name) => .Some(name.clone())
+        .Field { base, name } => if t.dotted(base) is .Some(path) { .Some("$path.$name") } else { .None }
+        _ => .None
     }
 }
