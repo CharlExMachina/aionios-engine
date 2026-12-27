@@ -1,0 +1,175 @@
+namespace aion.world
+
+priv const PATCHES: u64 = 8
+priv const STRIDES: f32 = 16.0
+const SPARE: f32 = 0.2
+priv const DEEPEST: f32 = aion.world.light.DEPTHS * 0.5 - 1.0
+priv const HEADSTART: f32 = 0.4
+
+@derive(Copy)
+struct Region { k: u64, area: Area }
+
+fn Area.of(k: u64) -> Area { Area { low: [0.0; 2], high: [cells(STANDING + k.to_u32()).to_f32(); 2] } }
+
+fn wear_in(mut all: Vec<Region>, k: u64, area: Area) -> bool {
+    let (is_new, count, worn) = (true, 0u64, 0.0f32)
+    for some in mut all {
+        if some.k != k { continue }
+        let both = some.area.with(area)
+        if is_new && both.size() - some.area.size() <= area.size() {
+            some.area = both
+            is_new = false
+        }
+        count += 1
+        worn += some.area.size()
+    }
+    if is_new {
+        all.push(Region { k, area })
+        count += 1
+        worn += area.size()
+    }
+    count > PATCHES || worn * 2.0 > Area.of(k).size()
+}
+
+@derive(Copy)
+struct Area { low: [f32; 2], high: [f32; 2] }
+
+fn Area.size(a: Area) -> f32 { (a.high[0] - a.low[0]) * (a.high[1] - a.low[1]) }
+
+fn Area.with(a: Area, b: Area) -> Area {
+    let all = b
+    for way in 0u64..2 {
+        if a.low[way] < b.low[way] { all.low[way] = a.low[way] }
+        if a.high[way] > b.high[way] { all.high[way] = a.high[way] }
+    }
+    all
+}
+
+fn Area.tile(a: Area) -> aion.scene.Tile { aion.scene.Tile { x: a.low[0].to_u32(), y: a.low[1].to_u32(), width: (a.high[0] - a.low[0]).to_u32(), height: (a.high[1] - a.low[1]).to_u32() } }
+
+fn Level.area(level: Level, k: u64, low: [f32; 2], high: [f32; 2]) -> Option<Area> {
+    let side = cells(STANDING + k.to_u32())
+    let (cell, most, left, top) = (level.cell(side), side.to_f32(), level.middle[0] - level.half, level.middle[1] + level.half)
+    let (from, to) = ([(low[0] - left) / cell, (top - high[1]) / cell], [(high[0] - left) / cell, (top - low[1]) / cell])
+    let area = Area { low: [0.0; 2], high: [0.0; 2] }
+    for way in 0u64..2 {
+        area.low[way] = (from[way] - 1.0).clamp(0.0, most).floor()
+        area.high[way] = (to[way] + 2.0).clamp(0.0, most).floor()
+        if area.high[way] <= area.low[way] { return .None }
+    }
+    .Some(area)
+}
+
+fn Sheet.within(s: Sheet, area: Area) -> Sheet {
+    let (level, cell) = (s.level, s.level.cell(s.map.cells))
+    level.middle[0] += (area.low[0] + area.high[0]) * 0.5 * cell - level.half
+    level.middle[1] += level.half - (area.low[1] + area.high[1]) * 0.5 * cell
+    level.sides = [((area.high[0] - area.low[0]) * 0.5 + 1.0) * cell, ((area.high[1] - area.low[1]) * 0.5 + 1.0) * cell]
+    Sheet { level, ..s }
+}
+
+fn World.lay(mut w: World, k: u64, light: Rays, ahead: f32 = 0.0) {
+    let (level, was, side) = (w.levels[k], w.lights[k], cells(STANDING + k.to_u32()))
+    level.half = w.half(k)
+    level.sides = [level.half; 2]
+    if level.drawn == NEVER || was.toward != light.toward || level.strayed(light, w.eye) > SPENT {
+        let (eye, cell) = (light.see(w.eye), level.cell(side))
+        if was.toward != light.toward { level.middle = light.see(was.back(level.middle)) }
+        for way in 0u64..3 { level.middle[way] += ((eye[way] - level.middle[way]) / cell).round() * cell }
+        level.middle[2] += level.half * ahead
+    }
+    level.laid = [level.middle[0], level.middle[1]]
+    level.slid = [0.0; 2]
+    level.drawn = w.turn
+    level.changed = w.turn
+    level.stale = false
+    level.is_worn = false
+    w.levels[k] = level
+    w.lights[k] = light
+    if k == CLOSEST { return }
+    w.serves[k] = .Left
+}
+
+fn Rays.spare(l: Rays) -> f32 { SPARE * SPENT - aion.world.light.REACH * ASKEW * l.askew }
+
+fn Rays.is_askew(l: Rays) -> bool { l.spare() * STRIDES < 1.0 }
+
+fn World.slide(mut w: World, k: u64) {
+    let (level, light, all) = (w.levels[k], w.lights[k], Area.of(k))
+    if level.stale || light.is_askew() || w.is_landed() { return }
+    let eye = light.see(w.eye)
+    let off = [eye[0] - level.middle[0], eye[1] - level.middle[1], eye[2] - level.middle[2]]
+    if off.any({ x => x.abs() > level.half }) {
+        w.mark_stale(k, .Camera)
+        return
+    }
+    if off[2].abs() > level.half * DEEPEST {
+        w.lay(k, light, if off[2] > 0.0 { HEADSTART } else { -HEADSTART })
+        return
+    }
+    let side = all.high[0]
+    for way in 0u64..2 {
+        let past = off[way].abs() - level.half * light.spare()
+        if past <= 0.0 { continue }
+        let (count, area) = ((past / (level.half * 2.0 / STRIDES)).ceil() * (side / STRIDES), all)
+        let by = if off[way] > 0.0 { count } else { -count }
+        if (by > 0.0) == (way == 0) { area.low[way] = side - count } else { area.high[way] = count }
+        level.slid[way] += by
+        level.middle[way] = level.laid[way] + level.slid[way] * level.half * 2.0 / side
+        level.moved = w.turn
+        level.is_worn = wear_in(mut w.mending, k, area) || level.is_worn
+        if aion.world.uses.MEASURED_TRIAL { w.marks[k] = .Camera }
+    }
+    w.levels[k] = level
+}
+
+fn Level.holds(level: Level) -> bool { !level.stale && !level.is_worn }
+
+fn Level.turned(level: Level, side: f32) -> [f32; 2] { [wrapped(level.slid[0], side), wrapped(-level.slid[1], side)] }
+
+fn wrapped(x: f32, side: f32) -> f32 { x - (x / side).floor() * side }
+
+fn World.wear(mut w: World, ball: [f32; 4], since: u32, reason: aion.scene.Reason) {
+    for k in 0..w.levels.len() {
+        let (level, light) = (w.levels[k], w.lights[k])
+        if !level.holds() || !stood(since, level) || ball[3] < level.small() || !level.near(light, ball) { continue }
+        let at = light.see([ball[0], ball[1], ball[2]])
+        w.wear_at(k, [at[0] - ball[3], at[1] - ball[3]], [at[0] + ball[3], at[1] + ball[3]], reason)
+    }
+}
+
+fn World.wear_at(mut w: World, k: u64, low: [f32; 2], high: [f32; 2], reason: aion.scene.Reason) {
+    if !w.levels[k].is_used { return w.mark_stale(k, reason) }
+    let .Some(area) = w.levels[k].area(k, low, high) else { return }
+    w.levels[k].is_worn = wear_in(mut w.mending, k, area)
+    if aion.world.uses.MEASURED_TRIAL { w.marks[k] = reason }
+}
+
+fn World.sheet(w: World, k: u64) -> Sheet { Sheet.over(ShadowMap.whole(STANDING + k.to_u32()), w.levels[k], w.lights[k]) }
+
+fn World.redraw(mut w: World, patch: Region, casters: Casters, mut out: aion.scene.Frame) {
+    let (on, level, place) = (w.sheet(patch.k).within(patch.area), w.levels[patch.k], patch.area)
+    let side = on.map.cells.to_f32()
+    let turned = level.turned(side)
+    for way in 0u64..2 {
+        let (seam, by) = (side - turned[way], turned[way])
+        if place.low[way] < seam && seam < place.high[way] {
+            let (near, far) = (patch, patch)
+            near.area.high[way] = seam
+            far.area.low[way] = seam
+            w.redraw(near, casters, mut out)
+            w.redraw(far, casters, mut out)
+            return
+        }
+        if place.low[way] >= seam { by -= side }
+        place.low[way] += by
+        place.high[way] += by
+        level.middle[way] = level.laid[way] + (level.slid[way] + if way == 0 { -by } else { by }) * level.cell(on.map.cells)
+    }
+    on.map.tile = .Some(place.tile())
+    on.block = out.block(level.sheet(on.light, aion.world.light.DEPTHS))
+    if !(casters is .Arriving) { w.levels[patch.k].changed = w.turn }
+    if casters.is_anew() { shed(on, WIPE, [], SHEET, mut out) }
+    if !(casters is .Fresh(_)) { let _ = w.cast(on, casters, mut out) }
+    if casters.is_anew() || casters is .Fresh(_) { let _ = w.cast_kept(on, casters, mut out) }
+}
